@@ -16,6 +16,76 @@ def isolated_tail_cache(monkeypatch):
     monkeypatch.setattr(dashboard, "_TAIL_CACHE", {})
 
 
+@pytest.mark.parametrize("restart", [False, True])
+def test_session_index_count_avoids_second_full_scan_and_survives_restart(tmp_path, monkeypatch, restart):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv(dashboard._LEDGER_SESSION_INDEX_CACHE_ENV, str(cache))
+    monkeypatch.setattr(dashboard, "_LEDGER_SESSION_INDEX_CACHE", {})
+    monkeypatch.setattr(dashboard, "_LINE_COUNT_CACHE", {})
+    path = tmp_path / "signals.jsonl"
+    path.write_bytes(b'{"session_date":"2026-11-12"}\n\n {"session_date":"2026-11-13"}\r\n')
+    index = dashboard._ledger_session_index(path, recorded_at_fallback=False)
+    assert index.line_count == 3
+    if restart:
+        dashboard._LEDGER_SESSION_INDEX_CACHE.clear()
+    original_open = dashboard.open_paper_journal
+    class NoScanning:
+        def __init__(self, handle):
+            self.handle = handle
+        def __getattr__(self, name):
+            if name in {"read", "readline", "readlines", "__iter__"}:
+                pytest.fail("count rescanned an exact, fully indexed source")
+            return getattr(self.handle, name)
+        def __enter__(self):
+            self.handle.__enter__()
+            return self
+        def __exit__(self, *args):
+            return self.handle.__exit__(*args)
+    monkeypatch.setattr(dashboard, "open_paper_journal", lambda *args, **kwargs: NoScanning(original_open(*args, **kwargs)))
+    assert dashboard._line_count(path) == 3
+
+
+def test_count_seed_rejects_rewrite_growth_and_unterminated_index(tmp_path, monkeypatch):
+    monkeypatch.setattr(dashboard, "_LEDGER_SESSION_INDEX_CACHE", {})
+    monkeypatch.setattr(dashboard, "_LINE_COUNT_CACHE", {})
+    path = tmp_path / "signals.jsonl"
+    first = b'{"session_date":"2026-11-12","unused":"' + b"x" * 100 + b'"}\n'
+    path.write_bytes(first)
+    assert dashboard._ledger_session_index(path).line_count == 1
+    # Same inode plus growth is not proof of append-only content.
+    changed = b'{"session_date":"2026-11-12"}\n' * 10
+    path.write_bytes(changed)
+    assert dashboard._line_count(path) == 10
+    path.write_bytes(changed + b' {"unfinished":')
+    index = dashboard._ledger_session_index(path, force_refresh=True)
+    assert index.scanned_offset < index.observed_size and index.line_count == 10
+    dashboard._LINE_COUNT_CACHE.clear()
+    assert dashboard._line_count(path) == 10
+
+
+def test_old_index_count_is_derived_during_required_prefix_verification(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv(dashboard._LEDGER_SESSION_INDEX_CACHE_ENV, str(cache))
+    monkeypatch.setattr(dashboard, "_LEDGER_SESSION_INDEX_CACHE", {})
+    monkeypatch.setattr(dashboard, "_LINE_COUNT_CACHE", {})
+    path = tmp_path / "signals.jsonl"
+    path.write_bytes(b'{"session_date":"2026-11-12"}\n\n')
+    dashboard._ledger_session_index(path, recorded_at_fallback=False)
+    cache_path = dashboard._persistent_ledger_index_path(path, recorded_at_fallback=False)
+    payload = json.loads(cache_path.read_bytes())
+    payload.pop("line_count")  # Actual v1 indexes predate this optimization.
+    cache_path.write_text(json.dumps(payload))
+    dashboard._LEDGER_SESSION_INDEX_CACHE.clear()
+    with path.open("ab") as stream:
+        stream.write(b'{"session_date":"2026-11-13"}\n')
+    index = dashboard._ledger_session_index(path, recorded_at_fallback=False)
+    assert index.line_count == 3 and index.scanned_offset == path.stat().st_size
+    monkeypatch.setattr(dashboard, "_hash_jsonl_prefix", lambda *_: pytest.fail("verified prefix scanned twice"))
+    assert dashboard._line_count(path) == 3
+
+
 @pytest.mark.parametrize("separator", (b"\n", b"\r\n"))
 @pytest.mark.parametrize("trailing_newline", (False, True))
 @pytest.mark.parametrize("maximum_rows", (1, 2, 3, 7, 100))
@@ -408,6 +478,27 @@ def test_opening_tail_projection_survives_process_cache_loss(tmp_path, monkeypat
     monkeypatch.delenv("STOCKAGENT_DASHBOARD_INDEX_CACHE_DIR")
     assert dashboard._tail(path, 4, **args) == [expected[-1], {"source": "executor", "i": 2}]
     assert path.read_bytes().startswith(raw)
+
+
+@pytest.mark.parametrize("legacy_envelope", [False, True])
+def test_opening_projection_checks_exact_persisted_bytes_without_reencoding(tmp_path, monkeypatch, legacy_envelope):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv(dashboard._LEDGER_SESSION_INDEX_CACHE_ENV, str(cache))
+    path = tmp_path / "opening_signal_latency.jsonl"
+    path.write_bytes(b'{"source":"executor","i":1152921504606846977,"x":-0.0}\n')
+    args = dict(row_decoder=dashboard._decode_opening_latency_row_for_dashboard, verified_append=True)
+    expected = dashboard._tail(path, 10_000, **args)
+    cache_file = next(cache.iterdir())
+    if legacy_envelope:
+        cache_file.write_text(json.dumps(json.loads(cache_file.read_bytes()), indent=2))
+    else:
+        monkeypatch.setattr(dashboard.private_json, "ledger_bytes",
+                            lambda *_: pytest.fail("verified canonical bytes must not be encoded again"))
+    monkeypatch.setattr(dashboard, "_read_jsonl_tail",
+                        lambda *_a, **_k: pytest.fail("projection should survive restart"))
+    dashboard._TAIL_CACHE.clear()
+    assert dashboard._tail(path, 10_000, **args) == expected
 
 
 @pytest.mark.parametrize("change", ["append_rewrite", "replace", "ctime_rewrite", "corrupt_source"])

@@ -124,7 +124,7 @@ def test_indexing_one_legacy_source_does_not_block_another(tmp_path, monkeypatch
     signals.write_text('{"session_date":"2026-01-02"}\n')
     marks.write_text('{"session_date":"2026-01-02"}\n')
     started, release = threading.Event(), threading.Event()
-    original = module.open_paper_journal
+    original = module.open_paper_journal_from_parent
 
     @contextmanager
     def reader(path, *args, **kwargs):
@@ -134,7 +134,7 @@ def test_indexing_one_legacy_source_does_not_block_another(tmp_path, monkeypatch
         with original(path, *args, **kwargs) as stream:
             yield stream
 
-    monkeypatch.setattr(module, "open_paper_journal", reader)
+    monkeypatch.setattr(module, "open_paper_journal_from_parent", reader)
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(module._ledger_session_index, signals)
         try:

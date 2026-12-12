@@ -107,7 +107,12 @@ def verify_case(context, base, kind, path, api, output, screenshot=True, exercis
         if kind == "overview":
             assert row["firstHubLink"] == "data-monitor/"
         else:
-            assert row["metricCount"] == 4
+            assert row["metricCount"] >= 4
+            if kind == "finlab":
+                assert {"capture-state", "history-incremental", "quota-used", "download-global-eta", "market-eta"} <= {
+                    item["source"] for item in row["metrics"]}
+                assert page.locator(".acq-metric:has([data-acq-source='market-eta']) .acq-metric-label").inner_text() == (
+                    page.locator("#market-eta-label").text_content().strip())
             assert row["summaryTop"] < 650
             assert all(not item["open"] for item in row["details"])
             assert all(item["value"] == item["original"] for item in row["metrics"])
@@ -205,7 +210,9 @@ def main():
                     row = verify_case(context, base, "provider", path, "/data-monitor/api/provider", directory)
                     row["profile"] = name
                     results.append(row)
-        # No-IO progressive fallback is a real compatibility behavior, not a skip.
+        # A fresh context exercises defaults without the earlier disclosure clicks.
+        context.close()
+        context = browser.new_context(viewport={"width":1366,"height":768})
         directory = args.output_dir / "no-io"
         directory.mkdir(parents=True, exist_ok=True)
         results.append(verify_case(context, base, "data-monitor", "/data-monitor/", "/data-monitor/api/summary", directory, without_io=True))

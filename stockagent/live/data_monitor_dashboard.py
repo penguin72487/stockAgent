@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from statistics import median
 import subprocess
 import time as clock
 from typing import Any, Final, Iterable, Mapping
@@ -43,6 +44,7 @@ from downloader.finmind_catalog import (
     WIDE_INSTITUTIONAL as FINMIND_DERIVED_WIDE,
 )
 from downloader.finmind_scheduling import (
+    PRODUCT_HISTORY_STARTS as FINMIND_PRODUCT_HISTORY,
     SOURCES as FINMIND_SPONSOR_SOURCES,
     SESSION_DAY_DATASETS as FINMIND_SESSION_DAY_DATASETS,
 )
@@ -118,6 +120,7 @@ _GROUP_MARKET_CATEGORY: Final[dict[str, str]] = {
     "finmind-free": "taiwan_public",
     "tej-research": "taiwan_public",
     "yahoo-market": "cross_market",
+    "us-shioaji-history": "global_equity",
     "openbb-compact": "cross_market",
     "openbb-task-shards-local": "cross_market",
     "forex-frankfurter": "forex",
@@ -135,6 +138,8 @@ OPENBB_L1_TIMER_JITTER_SECONDS: Final[int] = 2 * 60
 OPENBB_L1_WORST_CASE_RUN_SECONDS: Final[int] = 40 * 60
 
 _GROUP_META: Final[dict[str, dict[str, Any]]] = {
+    "us-shioaji-history": {"title":"永豐美股分鐘、正規盤日 K 與逐筆", "provider":"永豐 Shioaji",
+        "cadence":"每小時檢查，盤外依剩餘流量增量", "owner":"Shioaji 美股歷史下載器", "window": 24*3600},
     "tej-research": {
         "title": "TEJ 帳號目錄與本機查詢格點匯出",
         "provider": "TEJ", "cadence": "有限桌面持有者；新增候選 → 歷史缺口 → 校驗候選",
@@ -337,11 +342,12 @@ _GROUP_META: Final[dict[str, dict[str, Any]]] = {
         "window": 72 * 3600,
     },
     "forex-pepperstone": {
-        "title": "Pepperstone 市場資料",
-        "provider": "Pepperstone",
-        "cadence": "每日",
-        "owner": "Pepperstone 更新器",
-        "window": 72 * 3600,
+        "title": "Pepperstone 研究名單的 Yahoo 行情封存",
+        "provider": "Yahoo Finance",
+        "cadence": "凍結封存",
+        "owner": "歷史封存",
+        "window": None,
+        "acquisition_retired": True,
     },
     "legacy-parquet": {
         "title": "舊版 Parquet 封存",
@@ -422,6 +428,11 @@ _STATUS_PRIORITY: Final[dict[str, int]] = {
     "legacy": 0,
 }
 
+_TW_ETF_HISTORY_IDS: Final = frozenset({
+    "tw-public:mops_etf_quarterly_filing_holdings",
+    "tw-public:yuanta_passive_etf_daily_holdings",
+})
+
 _REFRESH_UNITS: Final[dict[str, dict[str, str | None]]] = {
     "finmind_free": {
         "service": "stockagent-finmind-free.service",
@@ -439,9 +450,21 @@ _REFRESH_UNITS: Final[dict[str, dict[str, str | None]]] = {
         "service": "stockagent-finlab-local-refresh.service",
         "timer": "stockagent-finlab-local-refresh.timer",
     },
+    "tej_history": {
+        "service": "stockagent-tej-history.service",
+        "timer": None,
+    },
+    "tej_api_trial": {
+        "service": "stockagent-tej-api-trial.service",
+        "timer": "stockagent-tej-api-trial.timer",
+    },
     "registered_daily": {
         "service": "stockagent-registered-data-daily.service",
         "timer": "stockagent-registered-data-daily.timer",
+    },
+    "registered_crypto_daily": {
+        "service": "stockagent-registered-data-crypto-daily.service",
+        "timer": "stockagent-registered-data-crypto-daily.timer",
     },
     "registered_intraday": {
         "service": "stockagent-registered-data-intraday.service",
@@ -499,6 +522,9 @@ _REFRESH_UNITS: Final[dict[str, dict[str, str | None]]] = {
         "service": "stockagent-shioaji-historical-market-data.service",
         "timer": None,
     },
+    "shioaji_us_history": {
+        "service": "stockagent-shioaji-us-history.service", "timer": "stockagent-shioaji-us-history.timer",
+    },
     "openbb_archive": {
         "service": "stockagent-openbb-archive.service",
         "timer": None,
@@ -522,6 +548,14 @@ _REFRESH_UNITS: Final[dict[str, dict[str, str | None]]] = {
     "tw_public_publication": {
         "service": "stockagent-tw-public-publication-sweep.service",
         "timer": "stockagent-tw-public-publication-sweep.timer",
+    },
+    "tw_public_catalogs": {
+        "service": "stockagent-tw-public-official-catalogs.service",
+        "timer": "stockagent-tw-public-official-catalogs.timer",
+    },
+    "tw_public_etf_history": {
+        "service": "stockagent-tw-public-etf-history.service",
+        "timer": "stockagent-tw-public-etf-history.timer",
     },
     "tw_public_source_events": {
         "service": "stockagent-tw-public-source-events.service",
@@ -736,6 +770,10 @@ _AUTOMATION_PROFILES: Final[dict[str, dict[str, Any]]] = {
         "service_keys": ("shioaji_historical_market_data",),
         "schedule_label": "常駐 receipt 回補；即時行情優先並受實測流量閘門保護",
     },
+    "group:us-shioaji-history": {
+        "mode": "quota_backfill", "service_keys": ("shioaji_us_history",),
+        "schedule_label": "每小時 :05 檢查，台美盤外依剩餘額度與優先順序續抓",
+    },
     "group:forex-frankfurter": {
         "mode": "timer",
         "service_keys": ("registered_daily",),
@@ -744,11 +782,16 @@ _AUTOMATION_PROFILES: Final[dict[str, dict[str, Any]]] = {
         "calendar_time": "06:30",
     },
     "group:forex-pepperstone": {
-        "mode": "timer",
-        "service_keys": ("registered_daily",),
-        "schedule_label": "每日 06:30（Asia/Taipei）",
-        "calendar_weekdays": False,
-        "calendar_time": "06:30",
+        "mode": "frozen",
+        "service_keys": (),
+        "schedule_label": "已退出自動下載",
+        "active_means_running": False,
+    },
+    "group:tej-research": {
+        "mode": "continuous",
+        "service_keys": ("tej_history",),
+        "schedule_label": "Smart Wizard 常駐排程，依介面與查詢範圍派工",
+        "active_means_running": False,
     },
     "group:legacy-parquet": {
         "mode": "frozen",
@@ -867,41 +910,11 @@ def _systemd_properties(unit: str, properties: tuple[str, ...]) -> dict[str, str
 
 
 def _systemd_property_sets(
-    units: tuple[str, ...], properties: tuple[str, ...]
+    units: tuple[str, ...], properties: tuple[str, ...], timeout: float = 3.0,
 ) -> dict[str, dict[str, str]]:
-    """Read all fixed units through one D-Bus round trip."""
-
-    if not units:
-        return {}
-    try:
-        result = subprocess.run(
-            (
-                "systemctl",
-                "show",
-                *units,
-                f"--property=Id,{','.join(properties)}",
-                "--no-pager",
-            ),
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=3.0,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    output: dict[str, dict[str, str]] = {}
-    fields: dict[str, str] = {}
-    for line in [*result.stdout.splitlines(), ""]:
-        if line:
-            key, separator, value = line.partition("=")
-            if separator:
-                fields[key] = value
-            continue
-        unit_id = str(fields.get("Id") or "")
-        if unit_id:
-            output[unit_id] = fields
-        fields = {}
-    return output
+    """Keep each complete observation even if a later unit times out."""
+    from stockagent.data_sync.storage_automation import systemd_unit_properties
+    return systemd_unit_properties(units, properties=properties, timeout=timeout)
 
 
 def _fresh_refresh_service_snapshot(
@@ -933,7 +946,8 @@ def _fresh_refresh_service_snapshot(
             continue
         output[str(key)] = {
             **dict(value),
-            "evidence_source": "systemd_snapshot",
+            "evidence_source": ("cgroup_snapshot" if value.get("evidence_source") == "cgroup_fallback"
+                                else "systemd_snapshot"),
             "evidence_generated_at_utc": generated.astimezone(UTC).isoformat(),
         }
     return output or None
@@ -1013,15 +1027,23 @@ def _refresh_service_states(
     snapshot_path: Path | None = None,
     now: datetime | None = None,
     prefer_snapshot: bool = False,
+    service_names: tuple[str, ...] | None = None,
+    systemd_timeout: float = 3.0,
 ) -> dict[str, dict[str, Any]]:
+    selected = _REFRESH_UNITS if service_names is None else {
+        name: _REFRESH_UNITS[name] for name in service_names
+    }
     if prefer_snapshot and snapshot_path is not None:
         snapshot = _fresh_refresh_service_snapshot(snapshot_path, now=now)
         if snapshot is not None:
-            return snapshot
+            if service_names is None:
+                return snapshot
+            if selected.keys() <= snapshot.keys():
+                return {name: snapshot[name] for name in selected}
     units = tuple(
         dict.fromkeys(
             str(unit)
-            for values in _REFRESH_UNITS.values()
+            for values in selected.values()
             for unit in (values.get("service"), values.get("timer"))
             if unit
         )
@@ -1039,22 +1061,26 @@ def _refresh_service_states(
             "NextElapseUSecMonotonic",
             "LastTriggerUSec",
         ),
+        systemd_timeout,
     )
     if not property_sets and snapshot_path is not None:
         snapshot = _fresh_refresh_service_snapshot(snapshot_path, now=now)
         if snapshot is not None:
-            return snapshot
+            if service_names is None:
+                return snapshot
+            if selected.keys() <= snapshot.keys():
+                return {name: snapshot[name] for name in selected}
     states = {
         name: _service_state(
             str(units["service"]),
             str(units["timer"]) if units.get("timer") else None,
             property_sets=property_sets,
         )
-        for name, units in _REFRESH_UNITS.items()
+        for name, units in selected.items()
     }
-    evidence_source = "systemd_live" if property_sets else "cgroup_fallback"
-    for state in states.values():
-        state["evidence_source"] = evidence_source
+    for name, state in states.items():
+        state["evidence_source"] = ("systemd_live" if selected[name]["service"] in property_sets
+                                    else "cgroup_fallback")
     return states
 
 
@@ -1082,31 +1108,20 @@ def _tail_text(path: Path, maximum_bytes: int = 2 * 1024 * 1024) -> str:
         return ""
 
 
-def _runtime_progress(repo_root: Path) -> list[dict[str, Any]]:
-    roots = (
-        repo_root / "artifacts/daily_downloader/registered_daily",
-        repo_root / "artifacts/daily_downloader/registered_intraday",
-    )
-    paths: list[Path] = []
-    for directory in roots:
-        try:
-            # A busy intraday collector leaves thousands of historical logs.
-            # Only the newest by *mtime* is relevant: filenames are not a
-            # safe proxy because a resumed older run may still be appending.
-            # DirEntry avoids allocating/sorting one Path per old log.
-            with os.scandir(directory) as entries:
-                latest = max(
-                    (entry for entry in entries if entry.name.endswith(".log")),
-                    key=lambda entry: entry.stat().st_mtime,
-                    default=None,
-                )
-        except OSError:
-            latest = None
-        if latest is not None:
-            paths.append(directory / latest.name)
+def _runtime_progress(repo_root: Path, *, allow_legacy_scan: bool = False) -> list[dict[str, Any]]:
+    from downloader import registered_runtime_log as registered
+
     output: list[dict[str, Any]] = []
-    for path in paths:
-        text = _ANSI_RE.sub("", _tail_text(path).replace("\r", "\n"))
+    for scope in registered.SCOPES:
+        tail = registered.read_tail(repo_root, scope)
+        # Explicit offline diagnosis only. A missing/changed head cannot
+        # delay the source-fenced minute publisher with a directory sweep.
+        if tail is None and allow_legacy_scan:
+            path = registered.legacy_latest(registered.paths(repo_root, scope)[0])
+            tail = _tail_text(path) if path is not None else None
+        if tail is None:
+            continue
+        text = _ANSI_RE.sub("", tail.replace("\r", "\n"))
         latest_by_label: dict[str, dict[str, Any]] = {}
         for match in _TQDM_RE.finditer(text):
             current = int(match.group("current"))
@@ -1252,6 +1267,730 @@ def _complete_eta(basis: str = "來源稽核已完成。") -> dict[str, Any]:
     }
 
 
+def _local_phase_eta(current, total, elapsed, observed, now, basis):
+    if not (observed and elapsed and current and total and 0 < current < total):
+        return _unknown_eta("running_unmeasured", basis)
+    finish = observed + timedelta(seconds=math.ceil(elapsed * (total - current) / current))
+    return {"state": "phase_estimate", "remaining_seconds": max(0, int((finish - now).total_seconds())),
+            "estimated_complete_at_utc": _iso(finish), "confidence": "low", "basis": basis}
+
+
+def _tej_batch_wall_seconds(queue: Mapping, now: datetime, alive: bool) -> int | None:
+    recent = sorted(stamp for value in queue.get("recent_completion_times", [])
+                    if (stamp := _parse_time(value)) and timedelta(0) <= now - stamp <= timedelta(hours=2))
+    pending = _integer(queue.get("active_batches"))
+    if not alive or len(recent) < 4 or not pending:
+        return None
+    interval = (recent[-1] - recent[0]).total_seconds() / (len(recent) - 1)
+    if interval <= 0 or (now - recent[-1]).total_seconds() > max(900, 2 * interval):
+        return None
+    return math.ceil(max(queue.get("remaining_service_seconds") or 0, pending * interval))
+
+
+def _recovery_phase_row(identifier, parent, title, provider, stage, description, observed, now, coverage, eta):
+    # An accepted, bounded historical scope has a durable receipt. A wall
+    # clock only measures liveness while the recovery is still in progress.
+    fixed_complete = (stage == "current" and eta.get("state") == "complete"
+                      and (coverage is None or coverage.get("ratio") == 1.0))
+    owners = {
+        "openbb:fred-long": "OpenBB L1 壓實與查詢發布",
+        "openbb:fred-incremental": "OpenBB FRED 增量下載",
+        "openbb:fred-l1-wave": "OpenBB L1 壓實與查詢發布",
+        "openbb:fred-l1-backlog": "OpenBB L1 壓實與查詢發布",
+        "binance:cold-publication": "Binance 冷庫發布",
+        "bybit:cold-publication": "Bybit 訓練資料發布",
+        "taifex:rule-pdf-ocr": "TAIFEX 原檔 OCR",
+        "tej:option-axis-verification": "TEJ Smart Wizard",
+        "tej:option-market-batches": "TEJ Smart Wizard",
+        "yahoo:pool-history-recovery": "CoinGecko Demo 池級日線",
+        "dune:usdc-issuance-recovery": "Etherscan 與 Ethereum 公開 RPC",
+    }
+    return {"id": identifier, "parent_id": parent, "scope": "logical_source", "title": title,
+            "provider": provider, "category": "source_recovery", "status": stage,
+            "market_category": "macro" if identifier.startswith("openbb:fred-") else
+                "taiwan_derivatives" if identifier.startswith(("taifex:", "tej:")) else "crypto",
+            "status_label": description, "detail": description, "latest_at_utc": _iso(observed),
+            "data_through": None, "freshness": _freshness(observed, now=now, window_seconds=None if fixed_complete else 12 * 3600),
+            "coverage": coverage, "eta": eta, "rows": None, "publishable": True,
+            "update_owner": owners[identifier],
+            "automation_eligible": identifier.startswith(("tej:", "openbb:fred-")) or identifier in {
+                "binance:cold-publication", "bybit:cold-publication"},
+            "warnings": []}
+
+
+def _tej_option_axis_eta(directory: Path, stage: Mapping[str, Any], raw: Path, *, checking: bool, complete: bool,
+                         later_remaining: int | None = None, reference_stages=()) -> dict[str, Any]:
+    if complete:
+        return _complete_eta("已核對並登記固定清冊。")
+    dates = sorted((stage.get("registered_requests") or {}).keys())
+    remaining = (later_remaining if later_remaining is not None else
+                 (_integer(stage.get("days_total")) or 0) - len(dates) - len(stage.get("source_dates_rejected") or {}))
+    durations = []
+    references = {day: source for source, progress in (*reference_stages, (directory, stage))
+                  for day in (progress.get("registered_requests") or {})}
+    for day in sorted(references, reverse=True)[:5]:
+        if not re.fullmatch(r"20[0-9]{2}-[0-9]{2}-[0-9]{2}", day):
+            continue
+        witness = _read_json(references[day] / f"tej_finite_option_axis_{day.replace('-', '')}_live_readback_v1.json", {})
+        if not isinstance(witness, Mapping):
+            continue
+        attempt = str(witness.get("query_attempt_id") or "")
+        if (witness.get("contract") != "tej_finite_company_date_axis_independent_readback_v1"
+                or witness.get("date") != day or witness.get("date_menu_contains_day") is not True
+                or not re.fullmatch(r"[0-9a-f]{24}-[0-9a-f]{32}", attempt)):
+            continue
+        flow = _read_json(raw / f"{attempt}.json.flow.json", {})
+        if not isinstance(flow, Mapping):
+            continue
+        duration = _number(flow.get("windows_bridge_seconds"))
+        if (flow.get("contract") == "tej_monotonic_windows_full_flow_v1" and flow.get("action") == "plan"
+                and flow.get("task_id") == attempt[:24] and duration and 0 < duration <= 900):
+            durations.append(duration)
+    if remaining > 0 and len(durations) >= 2:
+        return {"state": "phase_estimate", "remaining_seconds": math.ceil(remaining * median(durations)),
+                "estimated_complete_at_utc": None, "confidence": "low",
+                "basis": f"依 {len(durations)} 個同類原生清冊耗時估計剩餘 {remaining} 日的桌面核對時間，排隊另計。"}
+    return _unknown_eta("running_unmeasured" if checking else "waiting_schedule",
+                        "待原桌面核對日期和契約，排隊與逐日驗收時間尚無穩定估計。")
+
+
+def _cold_work_stage(phase):
+    stage = phase.get('stage')
+    if stage == 'installing_sealed_source_batch':
+        if isinstance(phase.get('small_pack_work'), Mapping):
+            return 'packing_changed_small_files'
+        if isinstance(phase.get('loose_file_work'), Mapping):
+            return 'packing_changed_loose_files'
+    return stage
+
+
+def _cold_phase_measurement(phase):
+    stage = phase.get('stage')
+    labels = {'censusing_source': '清點來源檔案', 'loading_sealed_pack_hints': '核對上次已封裝的檔案',
+              'routing_and_hashing': '核對來源並分配封裝', 'packing_changed_loose_files': '驗證及封裝大型檔案',
+              'packing_changed_small_files': '封裝小檔', 'installing_sealed_source_batch': '安裝冷庫物件',
+              'verifying_complete_file_storage': '核對每個檔案的冷庫位置',
+              'committing_complete_inventory': '提交冷庫清冊', 'verifying_observation_cohort_stability': '核對來源版本'}
+    done, total = (_integer(phase.get(k)) for k in ('phase_completed_items', 'phase_total_items'))
+    unit = '項'
+    if stage in {'censusing_source', 'routing_and_hashing'}:
+        done = _integer(phase.get('files_routed' if stage == 'routing_and_hashing' else 'files_completed'))
+        total, unit = _integer(phase.get('files_total')), '檔'
+    work_stage = _cold_work_stage(phase)
+    if work_stage == 'packing_changed_small_files' and isinstance(phase.get('small_pack_work'), Mapping):
+        work = phase['small_pack_work']
+        done, total, unit = _integer(work.get('completed_bytes')), _integer(work.get('total_bytes')), 'bytes'
+    elif work_stage == 'packing_changed_loose_files' and isinstance(phase.get('loose_file_work'), Mapping):
+        work = phase['loose_file_work']
+        done, total, unit = _integer(work.get('processed_bytes')), _integer(work.get('total_bytes')), 'bytes'
+    label = labels.get(stage, '等待原發布者')
+    if work_stage != stage:
+        label += f'（{labels[work_stage]}進度）'
+    return label, done, total, unit
+
+
+def _cold_publication_row(venue, state, phase, now, *, started=None, published=None, phase_since=None):
+    stamp = _parse_time(phase.get('observed_at_utc')) or _parse_time(started)
+    live = (state in {'attempting', 'processing'} and stamp is not None
+            and -timedelta(minutes=1) <= now - stamp < timedelta(minutes=15))
+    stage = phase.get('stage')
+    label, done, total, unit = _cold_phase_measurement(phase)
+    eta = _unknown_eta('running_unmeasured' if live else 'waiting_schedule', '等候同一階段的工作總量與實測速度。')
+    if published:
+        done = total = _integer(published.get('source_files'))
+        unit, label = '檔', '已提交固定冷庫版本及清冊'
+        eta = _complete_eta('冷庫發布收據已核對。')
+    elif state in {'waiting_for_capacity', 'capacity_deferred'} or stage in {'capacity_deferred', 'waiting_E_staging_turn', 'waiting_D_source_capacity'}:
+        volume = 'D 冷庫' if phase.get('volume') == 'D' or stage == 'waiting_D_source_capacity' else 'E 工作卷'
+        label = f'等待 {volume} 可寫空間'
+        eta = _unknown_eta('waiting_capacity', '可用空間足以容納下一個物件並保留作業餘裕後續跑。')
+        live = False
+    elif stage == 'waiting_D_publication_turn' or state == 'waiting_for_cold_turn':
+        label = '等待冷庫寫入鎖'
+        eta = _unknown_eta('waiting_schedule', '既有寫入者釋放同一把鎖後續跑。')
+        live = False
+    elif state in {'deferred_source_lock', 'deferred_raw_writer', 'deferred_cold_source_capture'}:
+        label = '分鐘線寫入中，等待來源交接'
+    elif state in {'failed', 'outcome_unknown'}:
+        label = '發布中斷，等待核對固定版本'
+    elif state == 'waiting_retry':
+        label = '排隊等待冷庫重新取件'
+        done = total = None
+    elif state == 'awaiting_readback':
+        label = '等待核對固定冷庫版本及清冊'
+    elif state == 'processing' and not live:
+        label = '等待發布者的新進度收據'
+    elif live:
+        since = _parse_time(phase_since or phase.get('phase_started_at_utc'))
+        if since and since < stamp:
+            eta = _local_phase_eta(done, total, (stamp - since).total_seconds(), stamp, now,
+                                   '依本輪同階段的平均速度估算，後續冷庫驗證另計。')
+        elif (seconds := _integer(phase.get('phase_remaining_seconds'))) is not None and seconds > 0:
+            finish = stamp + timedelta(seconds=seconds)
+            eta = {'state': 'phase_estimate', 'remaining_seconds': max(0, int((finish - now).total_seconds())),
+                   'estimated_complete_at_utc': _iso(finish), 'confidence': 'low', 'basis': '依本輪發布者的階段速度估算。'}
+    if not published and done is not None and total is not None and done >= total:
+        done = total = None
+    return _recovery_phase_row(f'{venue.lower()}:cold-publication', f'group:{venue.lower()}', f'{venue} 冷庫發布',
+        venue, 'current' if published else 'updating' if live else 'waiting', label, stamp, now,
+        _coverage(done, total, unit=unit, label='發布階段'), eta)
+
+
+def _binance_publication_row(versions: Path, now: datetime, read):
+    pointer = read(versions / 'current.json')
+    op = Path(str(pointer.get('operation_directory') or ''))
+    if (pointer.get('contract') != 'all_catalog_incremental_migration_v1' or op.parent != versions / 'operations'
+            or not re.fullmatch(r'[0-9a-f]{16}-[0-9a-f]{32}', op.name) or op.resolve() != op):
+        return None
+    journal = read(op / 'progress.json')
+    if journal.get('plan_sha256') != pointer.get('plan_sha256'):
+        return None
+    owner = (journal.get('datasets') or {}).get('binance') or {}
+    if not owner:
+        return None
+    phase = read(op / 'publication/binance.json')
+    history = read(op / 'publication/binance.phases.json')
+    attempt = owner.get('attempt_id')
+    runtime = journal.get('runtime_owner') or {}
+    state = owner.get('state')
+    if state == 'processing' and (runtime.get('active_dataset') != 'binance'
+                                 or runtime.get('active_attempt_id') != attempt):
+        state = 'waiting_retry'
+    if state == 'waiting_retry' or not attempt or phase.get('attempt_id') != attempt or phase.get('dataset') != 'binance':
+        phase = {}
+    since = None
+    if history.get('attempt_id') == attempt and history.get('dataset') == 'binance':
+        work_stage = _cold_work_stage(phase)
+        since = ((history.get('phases') or {}).get(work_stage) or {}).get('first_observed_at_utc')
+    published = None
+    if owner.get('state') in {'migration_committed', 'verified'}:
+        proof = read(op / 'migration-commits/binance.json')
+        if (proof.get('contract') == 'stockagent.dataset_migration_commit.v1' and proof.get('dataset') == 'binance'
+                and proof.get('encoded_members_present_at_expected_size') is True
+                and proof.get('snapshot_id') == owner.get('snapshot_id') and owner.get('snapshot_id')
+                and re.fullmatch(r'[0-9a-f]{64}', str(proof.get('manifest_sha256') or ''))
+                and re.fullmatch(r'[0-9a-f]{64}', str(proof.get('inventory_sha256') or ''))
+                and proof['manifest_sha256'] == owner.get('manifest_sha256')):
+            published = proof
+            phase = {'observed_at_utc': proof.get('accepted_at_utc')}
+    interruption = owner.get('last_interruption') or {}
+    queued_at = interruption.get('detected_at_utc') if state == 'waiting_retry' and interruption.get('attempt_id') == attempt else None
+    row = _cold_publication_row('Binance', state, phase, now, started=queued_at or owner.get('started_at_utc'),
+                                published=published, phase_since=since)
+    holder = runtime.get('active_dataset')
+    names = {'finlab-research': 'FinLab', 'finmind-free': 'FinMind'}
+    if state == 'waiting_retry' and holder in names:
+        peer = read(op / 'publication' / f'{holder}.json')
+        peer_id = runtime.get('active_attempt_id')
+        if peer_id and peer.get('dataset') == holder and peer.get('attempt_id') == peer_id:
+            label = f'等待 {names[holder]} 交接冷庫'
+            row.update(status_label=label, detail=label)
+            peer_history = read(op / 'publication' / f'{holder}.phases.json')
+            stamp = _parse_time(peer.get('observed_at_utc'))
+            if (peer_history.get('dataset') == holder and peer_history.get('attempt_id') == peer_id
+                    and stamp and timedelta(0) <= now - stamp < timedelta(minutes=15)):
+                since = _parse_time(((peer_history.get('phases') or {}).get(_cold_work_stage(peer)) or {}).get('first_observed_at_utc'))
+                stage, done, total, _unit = _cold_phase_measurement(peer)
+                elapsed = (stamp - since).total_seconds() if since and since < stamp else None
+                eta = _local_phase_eta(done, total, elapsed, stamp, now, '依工作階段的平均速度估算。')
+                finish = _parse_time(eta.get('estimated_complete_at_utc'))
+                if finish and finish > now:
+                    row['eta'].update(predecessor_phase_complete_at_utc=_iso(finish),
+                        basis=f'{names[holder]} 的「{stage}」預估台北 {finish.astimezone(TAIPEI):%m/%d %H:%M} 完成。'
+                              'Binance 的交接和封裝在其後另計。')
+    return row
+
+
+def _targeted_recovery_sources(root: Path, *, now: datetime, openbb: Mapping[str, Any]):
+    def status(path):
+        value = _read_json(path, {})
+        return value if isinstance(value, Mapping) else {}
+
+    rows = []
+    if root.resolve() == Path(__file__).resolve().parents[2]:
+        row = _binance_publication_row(Path('/var/lib/stockagent/lakehouse-control/dataset-versions'), now, status)
+        if row is not None:
+            rows.append(row)
+    bybit_root = root / 'artifacts/data_quality/crypto_training_latest'
+    bybit = status(bybit_root / 'refresh_receipt.json')
+    if bybit:
+        phase = {}
+        phase_path = Path(str(bybit.get('publication_progress_path') or ''))
+        if (phase_path.parent.resolve() == bybit_root.resolve()
+                and re.fullmatch(r'publication-[a-f0-9]{32}\.progress\.json', phase_path.name)):
+            phase = status(phase_path)
+        if not phase and bybit.get('state') == 'capacity_deferred':
+            phase = {**(bybit.get('admission') or {}), 'observed_at_utc': bybit.get('finished_at_utc')}
+        published = bybit.get('publication_result')
+        if (bybit.get('publication_state') != 'published' or not isinstance(published, Mapping)
+                or published.get('fixed_manifest_and_inventory_verified') is not True
+                or not published.get('snapshot_id') or not re.fullmatch(r'[a-f0-9]{64}', str(published.get('manifest_sha256') or ''))
+                or not re.fullmatch(r'[a-f0-9]{64}', str(published.get('inventory_sha256') or ''))):
+            published = None
+        state = bybit.get('publication_state')
+        if state == 'published' and not published:
+            state = 'awaiting_readback'
+            phase = {'observed_at_utc': bybit.get('finished_at_utc')}
+        rows.append(_cold_publication_row('Bybit', bybit.get('state') if state == 'not_attempted' else state,
+                                          phase, now, started=bybit.get('started_at_utc'), published=published))
+
+    for row in rows:
+        venue = row['id'].partition(':')[0]
+        minute = root / f'data_{venue}' / '1m'
+        capacity = status(minute / 'acquisition_capacity.json')
+        checked = _parse_time(capacity.get('observed_at_utc'))
+        if capacity.get('state') == 'capacity_deferred' and checked and timedelta(0) <= now-checked <= timedelta(minutes=15):
+            finished = _parse_time(status(minute / 'download_summary.json').get('ended_at_utc'))
+            progress = status(minute / 'progress.json')
+            progress_at = _parse_time(progress.get('updated_at_utc'))
+            resumed = (progress_at and progress_at > checked and progress.get('state') in {'running','completed'}
+                       and (_integer((progress.get('status_counts') or {}).get('updated')) or 0) > 0)
+            if (not finished or checked >= finished) and not resumed:
+                admission = capacity.get('admission') or {}
+                reason = admission.get('reason')
+                waiting = '等待工作卷寫入空間'
+                if reason in {'capacity_sample_pending','capacity_sample_expired',
+                            'capacity_probe_failed','physical_backing_headroom_unconfirmed'}:
+                    waiting = '等候新的磁碟容量量測'
+                elif reason == 'namespace_lock_busy':
+                    waiting = '等待其他寫入者完成容量登記'
+                note = f'分鐘追新於台北 {checked.astimezone(TAIPEI):%H:%M} {waiting}。'
+                required, available = (_integer(admission.get(k)) for k in ('required_bytes','available_bytes'))
+                if (reason in {'filesystem_reserve','filesystem_headroom_exhausted','physical_backing_reserve'}
+                        and required is not None and available is not None and required > available):
+                    note += f'當時距寫入門檻差 {(required-available)/2**20:,.2f} MiB。'
+                if capacity.get('provider_calls') == 0:
+                    note += '這次檢查未使用 API 配額。'
+                row['warnings'].append(note)
+                row['detail'] += '。' + note
+
+    openbb_state = root / 'data_openBB/_state'
+    attempt = status(openbb_state / 'l1_compaction_attempt_latest.json')
+    catalog = openbb.get('l1_compaction') or {}
+    work = catalog.get('fred_workload') or {}
+    done, total, pending, rows_pending = (_integer(work.get(k)) for k in (
+        'compacted_files', 'success_files', 'pending_files', 'pending_rows'))
+    stamp = _parse_time(catalog.get('generated_at_utc'))
+    if (stamp and catalog.get('fred_query_published') is True and done is not None and total
+            and pending is not None and done >= 0 and pending >= 0 and done + pending == total):
+        eta = _complete_eta('這份收據內的 FRED 原檔都已可查。')
+        if pending:
+            eta = _unknown_eta('waiting_schedule', '等待兩次同一計畫的查詢發布收據。')
+            last = catalog.get('fred_previous_publication') or {}
+            start, old = _parse_time(last.get('at_utc')), _integer(last.get('files'))
+            if (start and old is not None and 0 <= old < done and timedelta(minutes=1) <= stamp - start <= timedelta(days=1)
+                    and timedelta(0) <= now - stamp <= timedelta(hours=2)):
+                eta = _local_phase_eta(done-old, done-old+pending, (stamp-start).total_seconds(), stamp, now,
+                    '依兩次正式發布間已轉成可查資料的原檔數估算，含排隊及驗證。其後新下載的資料另計。')
+        label = f'已發布 {done:,} 個原檔，待發布 {pending:,} 個'
+        if rows_pending is not None:
+            label += f'，待發布共 {rows_pending:,} 列'
+        rows.append(_recovery_phase_row('openbb:fred-l1-backlog', 'group:openbb-compact', 'FRED 已下載原檔的查詢進度',
+            'FRED', 'waiting' if pending else 'current', label, stamp, now,
+            _coverage(done, total, unit='原檔', label='已下載並發布至查詢庫'), eta))
+    if attempt.get('concurrent_acquisition_endpoint') == 'economy.fred_series':
+        phase = attempt.get('phase')
+        start = _parse_time(attempt.get('phase_started_at_utc'))
+        stamp = _parse_time(attempt.get('finished_at_utc') or attempt.get('observed_at_utc')) or start
+        total, done = _integer(attempt.get('planned_batches')), _integer(attempt.get('processed_batches'))
+        catalog_clock, invocation = _parse_time(catalog.get('generated_at_utc')), _parse_time(attempt.get('started_at_utc'))
+        published = (attempt.get('state') == 'completed' and attempt.get('publication_stage') == 'status_published'
+                     and catalog.get('fred_query_published') is True and catalog_clock and invocation
+                     and catalog_clock >= invocation)
+        live = attempt.get('state') == 'running' and stamp and timedelta(0) <= now - stamp < timedelta(hours=2)
+        description = {'source_journal_prepare':'核對來源異動日誌', 'manifest_open':'開啟來源清冊',
+                       'stale_contract_audit':'檢查來源修訂', 'unassigned_source_load':'挑選尚未壓實的來源',
+                       'segment_build':'合併原始檔', 'query_view_publish':'發布 DuckDB 查詢版本',
+                       'status_publish':'發布讀回收據'}.get(phase, '核對本次資料')
+        label = ('這一批已發布' if published else f'正在{description}' if live else '已封存分段，等待下一輪發布'
+                 if attempt.get('reason') == 'archive_resumed' else '等待原壓實服務')
+        count = _integer(attempt.get('new_segments'))
+        if count is not None:
+            label += f'，本輪新增 {count:,} 個分段'
+        eta = (_complete_eta('原壓實服務已發布這批資料。') if published else
+               _unknown_eta('running_unmeasured' if live else 'waiting_schedule', '依已完成批次估計，查詢發布需等驗證收據。'))
+        if live and phase == 'segment_build' and start and stamp:
+            eta = _local_phase_eta(done, total, (stamp - start).total_seconds(), stamp, now, '依本輪分段的處理速度估算。')
+        rows.append(_recovery_phase_row('openbb:fred-l1-wave', 'group:openbb-compact', 'FRED 本輪壓實與查詢發布',
+            'FRED', 'current' if published else 'updating' if live else 'waiting', label, stamp, now,
+            _coverage(done, total, unit='批', label='本輪分段') if total and (published or (done or 0) < total) else None, eta))
+    elif attempt or catalog.get('fred_query_published'):
+        stamp = _parse_time(catalog.get('generated_at_utc'))
+        label = ('上一版 FRED 長表已發布，等待下一批來源進入壓實' if catalog.get('fred_query_published')
+                 else '等待原壓實服務確認本輪 FRED 來源')
+        rows.append(_recovery_phase_row('openbb:fred-l1-wave', 'group:openbb-compact', 'FRED 本輪壓實與查詢發布',
+            'FRED', 'waiting', label, stamp, now, None,
+            _unknown_eta('waiting_schedule', '本輪選定 FRED 工作量後，以實際批次進度估算。')))
+    fred_receipts = []
+    for name in ('fred_incremental_plan.json', 'public_priority_plan.json'):
+        plan = status(openbb_state / name)
+        sampled = _parse_time(plan.get('updated_at_utc'))
+        if sampled and isinstance(plan.get('datasets'), list):
+            fred_receipts.extend((sampled, entry) for entry in plan['datasets'] if isinstance(entry, Mapping)
+                                 and entry.get('mode') == 'fred_release_incremental_v1'
+                                 and isinstance(entry.get('observation_status'), Mapping))
+    if fred_receipts:
+        sampled, work = max(fred_receipts, key=lambda item: item[0])
+        counts = work.get('observation_status')
+        counts = counts if isinstance(counts, Mapping) else {}
+        tasks = {key: _integer(value.get('tasks')) or 0 for key, value in counts.items() if isinstance(value, Mapping)}
+        total = sum(tasks.values())
+        done = tasks.get('success', 0) + tasks.get('empty', 0)
+        pending = sum(tasks.get(k, 0) for k in ('pending', 'running', 'retry', 'deferred'))
+        bad = tasks.get('failed', 0) + tasks.get('unavailable', 0)
+        pages = work.get('catalog_page_status')
+        pages = pages if isinstance(pages, Mapping) else {}
+        open_pages = sum(_integer(n) or 0 for key, n in pages.items() if key not in {'success', 'empty'})
+        scheduler = status(openbb_state / 'provider_scheduler.json')
+        rate = _number((scheduler.get('providers', {}).get('fred') or {}).get('requests_per_second'))
+        eta = _unknown_eta('waiting_schedule', '觀測請求由原下載器排程，新增分頁會更新已知工作量。')
+        if pending and rate and rate > 0 and timedelta(0) <= now - sampled <= timedelta(hours=2):
+            earliest = sampled + timedelta(seconds=math.ceil(pending / rate))
+            finish = earliest
+            basis = f'目前排程每秒 {rate:g} 次，此為已知請求的最快時間。'
+            previous = work.get('previous_observation_sample') or {}
+            points = [previous, *(work.get('observation_samples') or [])]
+            window = sorted((first, count) for p in points if isinstance(p,Mapping)
+                            and (first := _parse_time(p.get('at_utc'))) and (count := _integer(p.get('resolved'))) is not None
+                            and 0 <= count <= done and timedelta(minutes=1) <= sampled-first <= timedelta(hours=4))
+            if window and done > window[0][1]:
+                first, prior_done = window[0]
+                span = (sampled - first).total_seconds()
+                observed_rate = min(rate, (done - prior_done) / span)
+                finish = sampled + timedelta(seconds=math.ceil(pending / observed_rate))
+                basis = f'同批最近 {span/60:.0f} 分鐘含排隊時間，每秒完成 {observed_rate:.2f} 個請求。'
+                last, recent_done = window[-1]
+                if last != first:
+                    recent_rate = (done-recent_done)/(sampled-last).total_seconds()
+                    basis += f'最近 {(sampled-last).total_seconds()/60:.0f} 分鐘為每秒 {recent_rate:.2f} 個。'
+            elif window:
+                finish = None
+                basis = '已取得兩次收據，該時段尚無新增完成請求。'
+            eta = {'state': 'phase_estimate' if finish else 'running_unmeasured',
+                   'remaining_seconds': max(0, int((finish - now).total_seconds())) if finish else None,
+                   'estimated_complete_at_utc': _iso(finish) if finish else None, 'earliest_complete_at_utc': _iso(earliest),
+                   'confidence': 'low', 'basis': basis + '後續目錄、重試與查詢發布另計。'}
+        source_rows = _integer((counts.get('success') or {}).get('rows')) or 0
+        label = (f'已抓 {tasks.get("success", 0):,} 個請求、{source_rows:,} 列，來源回覆空資料 {tasks.get("empty", 0):,} 個，'
+                 f'待處理 {pending:,} 個，剩餘目錄 {open_pages:,} 頁')
+        if bad:
+            label += f'，待修復或來源受限 {bad:,} 個'
+        complete = bool(total and done == total and pages and not open_pages)
+        rows.append(_recovery_phase_row('openbb:fred-incremental', 'group:openbb-compact',
+            'OpenBB FRED 增量下載', 'FRED', 'current' if complete else 'updating' if pending else 'waiting', label, sampled, now,
+            _coverage(done if complete or done < total else None, total, unit='請求', label='已知觀測請求'),
+            _complete_eta('這一輪的目錄和觀測請求皆有終態收據。') if complete else eta))
+
+    fred_root = root / "data_openBB/compact_l1/economy/fred_series/long_v1"
+    fred = status(fred_root / "progress.json")
+    if isinstance(fred, Mapping) and fred.get("contract") == "openbb_l1_fred_long_v1":
+        stamp = _parse_time(fred.get("observed_at_utc"))
+        total = _integer(fred.get("source_rows_total"))
+        done = _integer(fred.get("source_rows_complete")) or 0
+        segments = _integer(fred.get("source_segments_complete")) or 0
+        segment_total = _integer(fred.get("source_segments_total")) or 0
+        ready = fred.get("state") == "ready"
+        l1 = openbb.get("l1_compaction")
+        l1 = l1 if isinstance(l1, Mapping) else {}
+        accepted_at = _parse_time(l1.get("generated_at_utc"))
+        accepted = (ready and stamp and accepted_at and accepted_at >= stamp
+                    and l1.get("fred_query_published") is True)
+        head = status(fred_root / "current.json") if accepted else {}
+        accepted = (accepted and head.get("contract") == fred.get("contract")
+                    and _integer(head.get("source_segments")) == segments == segment_total
+                    and _integer(head.get("rows")) == done == total)
+        if accepted:
+            if _freshness(stamp, now=now, window_seconds=12 * 3600)["state"] == "stale":
+                state, label = "stale", "長表可查詢，等待新增量收據"
+                eta = _unknown_eta("waiting_schedule", "已發布的快照可查詢。下一批依上游資料與發布收據判定。")
+            else:
+                state, label = "current", "最近的長表快照已發布到 OpenBB L1 查詢目錄"
+                eta = _complete_eta("固定原始分段及長表目錄已驗證。")
+        elif ready:
+            state, label = "waiting", "長表分段已完成，等待原 L1 查詢目錄發布"
+            eta = _unknown_eta("waiting_schedule", "長表已建成；發布等候既有 L1 寫入者。")
+        elif fred.get("state") == "running" and stamp and now - stamp < timedelta(minutes=10):
+            state, label = "updating", "正在轉換 FRED 原始觀測"
+            close_to_rows = total and done / total >= 0.995 and segments
+            eta = _local_phase_eta(
+                segments if close_to_rows else done, segment_total if close_to_rows else total,
+                _number(fred.get("seconds_elapsed")), stamp, now,
+                "依本輪轉換速度估計。資料列密集階段以列數估算，尾端依剩餘分段估算。")
+        else:
+            state, label = "partial", "FRED 長表轉換等待恢復"
+            eta = _unknown_eta("blocked", "等待新的分段轉換或查詢發布收據。")
+        description = f"{label}。{segments:,}／{segment_total:,} 個來源分段。"
+        row = _recovery_phase_row("openbb:fred-long", "group:openbb-compact", "OpenBB FRED 觀測長表",
+            "FRED", state, description, stamp, now, _coverage(done, total, unit="列", label="來源觀測轉長表"), eta)
+        if accepted:
+            row["data_through"] = head.get("last_date")
+            row["record_stats"] = {"count": done, "first": head.get("first_date"),
+                "last": head.get("last_date"), "state": "receipt_only", "basis": "原生長表發布收據。"}
+        rows.append(row)
+
+    ocr_root = root / "artifacts/ocr/taifex_rule_archive_pending_v1"
+    reconciliation = status(root / "artifacts/ocr/taifex_rule_ocr_reconciled_v1/progress.json")
+    inventory = status(ocr_root / "page_inventory.json")
+    if (isinstance(reconciliation, Mapping) and
+            reconciliation.get("contract") == "taifex_pending_pdf_ocr_reconciliation_v1" and
+            reconciliation.get("worklist_sha256") == inventory.get("worklist_sha256")):
+        stamp = _parse_time(reconciliation.get("observed_at_utc"))
+        documents = _integer(reconciliation.get("documents_total")) or 0
+        complete = _integer(reconciliation.get("documents_complete")) or 0
+        total = _integer(reconciliation.get("pages_total")) or 0
+        done = _integer(reconciliation.get("pages_covered")) or 0
+        retained = _integer(reconciliation.get("retained_pages_at_start")) or 0
+        running = reconciliation.get("state") == "ocr_remaining" and stamp and now - stamp < timedelta(minutes=10)
+        finish = _parse_time(reconciliation.get("estimated_finish_at_utc")) if running else None
+        finished = reconciliation.get("state") == "complete" and total > 0 and done == total
+        attempted = reconciliation.get("state") == "partial" and reconciliation.get("unattempted_pages") == 0
+        eta = ({"state": "phase_estimate", "remaining_seconds": max(0, int((finish - now).total_seconds())),
+                "estimated_complete_at_utc": _iso(finish), "confidence": "low",
+                "basis": "依本輪缺頁實測估計首輪完成；無可靠文字的頁面另留缺口。"} if finish else
+               _complete_eta("已核對固定清冊的全部可用文字或空白頁證據。") if finished else
+               _unknown_eta("blocked", "首輪全部嘗試完畢，剩餘頁面需人工核對或更清楚的原件。") if attempted else
+               _unknown_eta("waiting_schedule", "等待缺頁辨識或來源原頁查核。"))
+        row = _recovery_phase_row("taifex:rule-pdf-ocr", "group:taifex-public-history",
+            "期交所掃描公告 OCR", "TAIFEX", "updating" if running else "current" if finished else "partial",
+            (f"{complete:,}／{documents:,} 份 PDF 已有全頁證據，沿用 {retained:,} 頁，尚缺 {max(total-done, 0):,} 頁。"
+             + ("缺頁首輪已全部嘗試。" if attempted else "")),
+            stamp, now, _coverage(done, total, unit="頁", label="通過原檔及文字雜湊核對"), eta)
+        row["record_stats"] = {"count": complete, "row_unit": "全頁已核對的 PDF", "state": "receipt_only"}
+        rows.append(row)
+    elif (ocr := status(ocr_root / "progress.json")).get(
+            "contract") == "taifex_pending_ocr_progress_v1":
+        stamp = _parse_time(ocr.get("observed_at_utc"))
+        documents = _integer(ocr.get("documents_total"))
+        complete = _integer(ocr.get("documents_complete")) or 0
+        pages = _integer(ocr.get("pages_extracted")) or 0
+        pages_total = (_integer(inventory.get("pages_total"))
+                       if inventory.get("documents_total") == documents else None)
+        partial = _integer(ocr.get("documents_partial")) or 0
+        failed = _integer(ocr.get("documents_failed")) or 0
+        urls = _integer(ocr.get("source_urls_complete")) or 0
+        urls_total = _integer(ocr.get("source_urls_total")) or 0
+        running = ocr.get("state") in ("starting", "running") and stamp and now - stamp < timedelta(minutes=10)
+        finished = ocr.get("state") == "complete" and complete == documents
+        description = (f"{complete:,}／{documents or 0:,} 份不同 PDF。"
+            f"{urls:,}／{urls_total:,} 個網址。{partial:,} 份部分可讀，{failed:,} 份失敗。")
+        eta = (_local_phase_eta(pages, pages_total, _number(ocr.get("elapsed_seconds")), stamp, now,
+                                "依本輪每頁耗時估計首輪辨識；仍需查核辨識內容。") if running else
+               _complete_eta("已覆蓋固定待 OCR PDF 清冊。") if finished else
+               _unknown_eta("waiting_schedule", "等待未完成頁面複查或執行者恢復。"))
+        coverage = (_coverage(pages, pages_total, unit="頁", label="固定清冊已擷取頁面") if pages_total else
+                    _coverage(complete, documents, unit="PDF", label="完整擷取文件"))
+        rows.append(_recovery_phase_row("taifex:rule-pdf-ocr", "group:taifex-public-history",
+            "期交所掃描公告 OCR", "TAIFEX", "updating" if running else "current" if finished else "partial",
+            description, stamp, now, coverage, eta))
+
+    tej_stage = root / "artifacts/markets/tej_options_20261124_v1"
+    tej = status(tej_stage / "batch_progress.json")
+    if isinstance(tej, Mapping) and tej.get("contract") == "tej_finite_option_archive_batches_v1":
+        from stockagent.live.tej_dashboard import _worker_alive, option_archive_queue_progress
+
+        stamp = _parse_time(tej.get("observed_at_utc"))
+        done, total = _integer(tej.get("days_registered")) or 0, _integer(tej.get("days_total")) or 0
+        contract_days = _integer(tej.get("contract_days_total")) or 0
+        label = f"9 月已登記 {done:,}／{total:,} 個交易日。"
+        stages = [(tej_stage, tej)]
+        backlog = status(tej_stage / "retained_month_backlog.json") or status(tej_stage / "older_month_backlog.json")
+        scope = "9 月"
+        if backlog.get("contract") == "tej_option_retained_archive_backlog_v1":
+            months = [item for item in backlog.get("offline_candidate_batches") or [] if isinstance(item, Mapping)]
+            total += sum((_integer(item.get("days")) or 0) for item in months)
+            contract_days += sum((_integer(item.get("unique_contract_days")) or 0) for item in months)
+            scope = str(backlog.get("scope_label") or "1–9 月")
+            for item in months:
+                month = str(item.get("month"))
+                if not re.fullmatch(r"20[0-9]{2}-(?:0[1-9]|1[0-2])", month):
+                    continue
+                directory = tej_stage / "backlog" / month
+                stage = status(directory / "batch_progress.json")
+                if (stage.get("contract") == "tej_finite_option_archive_batches_v1"
+                        and stage.get("candidate_manifest_sha256") == item.get("source_manifest_sha256")):
+                    stages.append((directory, stage))
+            done += sum((_integer(stage.get("days_registered")) or 0) for _, stage in stages[1:])
+        current_dir, current = max(stages, key=lambda item: _parse_time(item[1].get("observed_at_utc"))
+                                   or datetime.min.replace(tzinfo=timezone.utc))
+        stamp = _parse_time(current.get("observed_at_utc")) or stamp
+        day = str(current.get("current_day") or "")
+        proof = status(root / "artifacts/operations/downloader_recovery_2026-11-24/tej-option-axis-readback.json")
+        retained_labels = _integer((proof.get("source_proof") or {}).get("unique_exact_labels"))
+        worker = status(root / "data_tej/worker_status.json")
+        attempt_at = _parse_time(worker.get("observed_at_utc"))
+        alive = worker.get("state") == "running" and _worker_alive(worker, now)
+        discovery = proof.get("task_id")
+        requests = [request for _, stage in stages for request in (stage.get("registered_requests") or {}).values()]
+        queue = option_archive_queue_progress(root / "data_tej", requests, discovery if day else None)
+        checking = day and alive and discovery and worker.get("task_id") == discovery
+        running = alive and queue.get("running")
+        label += f"{scope}候選 {total:,} 個交易日、{contract_days:,} 個契約日。"
+        native_backlog = status(tej_stage / "backlog_progress.json")
+        excluded = native_backlog.get("deferred_scope_by_month")
+        later_remaining = None
+        later_done = 0
+        later_requests = []
+        later_total = _integer(native_backlog.get("archive_witness_target_days"))
+        later_start, later_end = (native_backlog.get(f"archive_witness_{part}") for part in ("start", "end"))
+        if (later_total and native_backlog.get("contract") == "tej_retained_option_backlog_progress_v1"
+                and all(isinstance(value, str) and re.fullmatch(r"20\d\d-\d\d-\d\d", value)
+                        for value in (later_start, later_end))):
+            later_by_day = {date: request for _, stage in stages for date, request in (stage.get("registered_requests") or {}).items()
+                            if later_start <= date <= later_end}
+            later_rejected = {date for _, stage in stages for date in (stage.get("source_dates_rejected") or {})
+                              if later_start <= date <= later_end and date not in later_by_day}
+            later_done = len(later_by_day)
+            later_remaining = max(0, later_total - later_done - len(later_rejected))
+            later_requests = list(later_by_day.values())
+            label += (f"全部候選已登記 {done:,}／{total:,} 日。"
+                      f"本輪 {later_start[5:]} 至 {later_end[5:]} 已核對並登記 {later_done:,}／{later_total:,} 日。")
+            if later_rejected:
+                label += f"其中另有 {len(later_rejected):,} 個交易日待來源確認。"
+        if (native_backlog.get("contract") == "tej_retained_option_backlog_progress_v1"
+                and isinstance(excluded, Mapping) and (end := native_backlog.get("native_date_end"))
+                and re.fullmatch(r"20\d\d-\d\d-\d\d", str(end))):
+            waiting_scope = sum(_integer(value) or 0 for value in excluded.values())
+            if waiting_scope:
+                label += f"有 {waiting_scope:,} 個候選日超過已驗證原生範圍 {end}，等候新範圍核對。"
+        if retained_labels:
+            label += f"已獨立核對選單快照 {retained_labels:,} 筆契約及標籤。"
+        if day:
+            label += (f"原執行者正在核對 {day} 的日期與契約選單。" if checking else
+                      f"{day} 等待原執行者核對日期與契約選單。")
+            retry_at = _parse_time(queue.get("discovery_retry_at_utc"))
+            if retry_at and retry_at > now and not checking:
+                label += f"最早續驗 {retry_at.astimezone(TAIPEI):%m/%d %H:%M}。"
+        scope_ready = done == total and total > 0
+        axis_done = later_done if later_remaining is not None else done
+        axis_total = later_total if later_remaining is not None else total
+        axis_complete = bool(axis_total and axis_done == axis_total)
+        axis_eta = _tej_option_axis_eta(current_dir, current, root / "data_tej/raw",
+                                       checking=bool(checking), complete=axis_complete,
+                                       later_remaining=later_remaining, reference_stages=stages if later_remaining is not None else ())
+        rows.append(_recovery_phase_row("tej:option-axis-verification", "group:tej-research",
+            "TEJ 選擇權日期及契約清冊", "TEJ", "updating" if checking else "current" if axis_complete else "waiting",
+            label, attempt_at if checking else stamp, now,
+            _coverage(axis_done, axis_total, unit="交易日", label="已核對並登記行情查詢"), axis_eta))
+
+        batches = queue.get("batches") or 0
+        accepted = queue.get("accepted") or 0
+        empty = queue.get("empty") or 0
+        label = (f"已收到 {accepted:,}／{batches:,} 批行情收據。" if batches else
+                 "等待日期及契約清冊核對後登記行情批次。")
+        if empty:
+            label += f"其中 {empty:,} 批為來源明示空回。"
+        if not scope_ready and batches:
+            label += "清冊核對後會增加批次。"
+        if later_remaining is not None:
+            later_queue = option_archive_queue_progress(root / "data_tej", later_requests, None) if later_requests else {}
+            label += (f"本輪確認 {later_queue.get('accepted', 0):,}／{later_queue.get('batches', 0):,} 批。"
+                      if later_requests else "本輪新增日期的行情等候原生清冊核對。")
+            if later_seconds := _tej_batch_wall_seconds(later_queue, now, alive):
+                finish = (now + timedelta(seconds=later_seconds)).astimezone(TAIPEI)
+                label += f"依本輪近期實際收據間隔（含排隊與空回），預計臺北 {finish:%m/%d %H:%M} 收齊已登記批次。"
+        service_seconds = queue.get("remaining_service_seconds")
+        queries_done = scope_ready and batches > 0 and accepted == batches
+        complete = queries_done and not empty
+        if queries_done and empty:
+            label += "固定清單的查詢全部已有回覆，行情列數以實際匯出為準。"
+        eta = (_complete_eta("日期與已登記查詢均已核對收據。") if queries_done else
+               _unknown_eta("running_unmeasured" if running else "waiting_schedule",
+                            "行情需至少兩批有資料的下載實測才能估計執行時間。"))
+        if service_seconds is not None:
+            eta = {"state": "phase_estimate", "remaining_seconds": math.ceil(service_seconds),
+                   "estimated_complete_at_utc": None, "confidence": "low",
+                   "basis": "依已取得行情的批次實測估算已登記部分的桌面執行時間，尚須計入排隊與清冊核對。"}
+            if seconds := _tej_batch_wall_seconds(queue, now, alive):
+                eta.update(remaining_seconds=seconds, estimated_complete_at_utc=_iso(now + timedelta(seconds=seconds)),
+                           basis="依近期實際收據間隔估計已登記批次，已計入共用桌面排隊。"
+                                 f"其中純執行時間約 {math.ceil(service_seconds / 60):,} 分鐘，新登記批次另計。")
+        row = _recovery_phase_row("tej:option-market-batches", "group:tej-research",
+            "TEJ 選擇權日行情批次", "TEJ", "updating" if running else "current" if complete else "partial" if queries_done else "waiting",
+            label, _parse_time(queue.get("latest_data_receipt_at_utc")), now,
+            _coverage(accepted, batches, unit="批", label="有收據的已登記行情批次"), eta)
+        if accepted:
+            row["record_stats"] = {"count": queue['exported_rows'], "row_unit": "原生行情匯出列",
+                                   "state": "receipt_only"}
+        rows.append(row)
+
+    alternatives = root / "data_crypto_historical_public/recovery"
+    yahoo = status(alternatives / "yahoo_pool_daily/progress.json")
+    if isinstance(yahoo, Mapping) and yahoo.get("contract") == "yahoo_crypto_geckoterminal_pool_recovery_v1":
+        stamp = _parse_time(yahoo.get("observed_at_utc"))
+        total, checked = _integer(yahoo.get("target")) or 0, _integer(yahoo.get("checked")) or 0
+        available, count = _integer(yahoo.get("available")) or 0, _integer(yahoo.get("rows")) or 0
+        running = yahoo.get("state") == "running" and stamp and now - stamp < timedelta(minutes=6)
+        description = f"已查 {checked:,}／{total:,} 檔，{available:,} 檔有池級美元日線，共 {count:,} 根。"
+        eta = (_local_phase_eta(checked, total, _number(yahoo.get("elapsed_seconds")), stamp, now,
+                                 "依本輪已檢查的標的估計。") if running else
+               _unknown_eta("blocked", "其餘標的需找到可確認身分及日期的免費原始資料。")
+               if available < total else _complete_eta("已取得固定範圍的池級日線。"))
+        row = _recovery_phase_row("yahoo:pool-history-recovery", "group:yahoo-market",
+            "Yahoo 舊檔替代來源 · 池級日線", "Yahoo Finance", "updating" if running else "partial",
+            description, stamp, now, _coverage(available, total, unit="標的", label="取得獨立池級日線"), eta)
+        dates = [(item["first"], item["last"]) for item in yahoo.get("results", [])
+                 if isinstance(item, Mapping) and item.get("status") == "available"
+                 and isinstance(item.get("first"), str) and isinstance(item.get("last"), str)]
+        if dates:
+            row["record_stats"] = {"count": count, "first": min(span[0] for span in dates),
+                "last": max(span[1] for span in dates), "row_unit": "池級 USD 日線", "state": "receipt_only"}
+        rows.append(row)
+
+    ethereum = alternatives / "ethereum_usdc_issuance"
+    indexed_range = status(ethereum / "range_progress.json")
+    dune = status(ethereum / "progress.json")
+    if indexed_range.get("contract") == "ethereum_usdc_indexed_issuance_range_v1":
+        stamp = _parse_time(indexed_range.get("observed_at_utc"))
+        total = _integer(indexed_range.get("days_total")) or 0
+        checked = _integer(indexed_range.get("days_reconciled")) or 0
+        running = indexed_range.get("state") == "running" and stamp and now - stamp < timedelta(minutes=6)
+        finished = indexed_range.get("state") == "reconciled" and total > 0 and checked == total
+        finish = _parse_time(indexed_range.get("estimated_finish_at_utc")) if running else None
+        eta = ({"state": "phase_estimate", "estimated_complete_at_utc": _iso(finish),
+                "remaining_seconds": max(0, int((finish - now).total_seconds())), "confidence": "low",
+                "basis": "依本輪已對帳的 UTC 日實測，估計此 Ethereum USDC 批次。"} if finish else
+               _complete_eta("此批次全部日期均已對帳合約總供應量。") if finished else
+               _unknown_eta("waiting_schedule" if running else "blocked", "等待索引事件和合約總供應量對帳。"))
+        event_rows = _integer(indexed_range.get("event_logs")) or 0
+        reused = _integer(indexed_range.get("days_already_in_dune")) or 0
+        description = (f"UTC {indexed_range['first']} 至 {indexed_range['last']}，"
+                       f"{checked:,}／{total:,} 日已對帳，{event_rows:,} 個原鏈事件。")
+        if reused:
+            description += f"另沿用 Dune 已取得的 {reused:,} 日。"
+        row = _recovery_phase_row("dune:usdc-issuance-recovery", "group:dune-crypto",
+            "Dune 替代來源 · Ethereum USDC 鑄造銷毀", "Dune",
+            "current" if finished else "updating" if running else "partial",
+            description,
+            stamp, now, _coverage(checked, total, unit="UTC 日", label="日界及合約總供應量均核對"), eta)
+        if checked:
+            row["record_stats"] = {"count": _integer(indexed_range.get("rows")),
+                "first": indexed_range.get("oldest_verified"), "last": indexed_range.get("newest_verified"),
+                "row_unit": "原生代幣日彙總", "state": "receipt_only"}
+        rows.append(row)
+    elif dune.get("contract") == "ethereum_usdc_zero_address_issuance_v1":
+        stamp = _parse_time(dune.get("observed_at_utc"))
+        total, checked = _integer(dune.get("windows_total")) or 0, _integer(dune.get("windows_complete")) or 0
+        date_label = str(dune.get("day") or "")
+        finished = dune.get("state") == "reconciled" and total > 0 and checked == total
+        running = dune.get("state") == "running" and stamp and now - stamp < timedelta(minutes=6)
+        finish = _parse_time(dune.get("estimated_finish_at_utc")) if running else None
+        eta = ({"state": "phase_estimate", "estimated_complete_at_utc": _iso(finish),
+                "remaining_seconds": max(0, int((finish - now).total_seconds())),
+                "confidence": "low", "basis": "依實測區塊查詢速度估計目前交易日。"} if finish else
+               _complete_eta("已與鏈上代幣總供應量變動對帳。") if finished else
+               _unknown_eta("waiting_schedule", "等待鏈上區塊完整性與代幣供應量對帳。"))
+        row = _recovery_phase_row("dune:usdc-issuance-recovery", "group:dune-crypto",
+            "Dune 替代來源 · Ethereum USDC 鑄造銷毀", "Dune",
+            "current" if finished else "updating" if running else "partial",
+            f"UTC {date_label}。{checked:,}／{total:,} 個區塊查詢已讀。範圍為 Ethereum USDC 原生代幣數量。",
+            stamp, now, _coverage(checked, total, unit="區塊查詢", label="目前 UTC 日的已驗證範圍"), eta)
+        if finished:
+            row["record_stats"] = {"count": _integer(dune.get("rows")), "first": date_label, "last": date_label,
+                                   "row_unit": "原生代幣日彙總", "state": "receipt_only"}
+        rows.append(row)
+    return rows
+
+
 def _unknown_eta(state: str, basis: str) -> dict[str, Any]:
     return {
         "state": state,
@@ -1305,12 +2044,17 @@ def _normalize_eta(
         )
         return
     if operation == "waiting_publication":
-        row["eta"] = _unknown_eta(
-            "waiting_publication", "尚無新批次發布證據，不能計算下載完工時間。"
-        )
+        if eta.get("state") == "waiting_source_lock":
+            row["eta"] = _unknown_eta("waiting_source_lock", "共用寫入鎖釋放時間尚未確定。")
+            if (seconds := _integer(eta.get("remaining_service_seconds"))) is not None:
+                row["eta"]["remaining_service_seconds"] = seconds
+        else:
+            row["eta"] = _unknown_eta(
+                "waiting_publication", "尚無新批次發布證據，不能計算下載完工時間。"
+            )
         return
     if operation == "complete" and execution == "idle_current":
-        eta["state"] = "complete"
+        eta["state"] = "batch_complete" if row.get("category") == "source_recovery" else "complete"
         eta["remaining_seconds"] = 0
         eta["estimated_complete_at_utc"] = None
         eta["confidence"] = "high"
@@ -1490,6 +2234,7 @@ def _generic_group(
 ) -> dict[str, Any]:
     dataset = str(config.get("dataset") or "unknown")
     meta = _GROUP_META.get(dataset, {})
+    retired = meta.get("acquisition_retired") is True
     source = str(config.get("source") or "")
     source_root = root / source
     candidates = [
@@ -1582,7 +2327,10 @@ def _generic_group(
     completed = max(0, total - failure)
     coverage = _coverage(completed, total, unit="項", label="最近批次")
 
-    if not source_root.exists():
+    if retired:
+        status = "deferred"
+        status_label = "已停用下載，保留歷史清冊"
+    elif not source_root.exists():
         status = "unavailable"
         status_label = "資料根目錄不存在"
     elif dataset == "legacy-parquet":
@@ -1605,7 +2353,9 @@ def _generic_group(
         status = "current"
         status_label = "在新鮮度範圍內"
 
-    if (
+    if retired:
+        eta = _not_applicable_eta("deferred", "歷史封存沒有待下載任務。")
+    elif (
         status in {"current", "legacy"}
         and (coverage is None or failure == 0)
         and not batch_incomplete
@@ -1619,7 +2369,7 @@ def _generic_group(
             "尚無執行中吞吐率；更新器開始並寫入進度後才能估算。",
         )
 
-    if isinstance(progress_payload, Mapping):
+    if not retired and isinstance(progress_payload, Mapping):
         progress_state = str(progress_payload.get("state") or "").lower()
         progress_updated = _parse_time(progress_payload.get("updated_at_utc"))
         progress_age = (
@@ -1793,7 +2543,7 @@ def _generic_group(
         "eta": eta,
         "rows": _extract_group_rows(dataset, payloads),
         "publishable": bool(config.get("publish")),
-        "automation_eligible": dataset != "legacy-parquet",
+        "automation_eligible": not retired and dataset != "legacy-parquet",
         "detail": str(config.get("note") or "已登錄資料群組。"),
         "warnings": warning,
         "detail_link": None,
@@ -1855,6 +2605,310 @@ def _tw_public_publication_index(root: Path) -> dict[str, list[dict[str, Any]]]:
             )
         )
     return output
+
+
+def _etf_history_eta(work: Mapping[str, Any], remaining: int | None, now: datetime, *, pdf: bool) -> dict[str, Any]:
+    if remaining is None or remaining <= 0:
+        return _unknown_eta("waiting_schedule", "仍需核對來源與解析結果。")
+    if pdf:
+        unavailable = _integer(work.get("source_not_found")) or 0
+        if remaining <= unavailable:
+            return _unknown_eta("waiting_publication", "剩餘原檔目前回 404，取得替代原檔後才能估算。")
+        remaining -= unavailable
+    samples = []
+    for item in work.get("recent_rounds", ()):
+        stamp = _parse_time(item.get("observed_at_utc"))
+        advanced, elapsed = _integer(item.get("advanced")), _number(item.get("elapsed_seconds"))
+        attempted = _integer(item.get("attempted"))
+        if pdf and (not advanced or not attempted or advanced > attempted):
+            continue
+        if stamp and timedelta(0) <= now - stamp <= timedelta(hours=1) and advanced is not None and elapsed and elapsed > 0:
+            samples.append((stamp, advanced, elapsed, attempted is not None and attempted > 0 and advanced * 2 < attempted))
+    if not samples:
+        return _unknown_eta("waiting_schedule", "等待近期有進展的回補批次。")
+    # A long lock or provider pause should remove the old wall-clock samples
+    # from the new forecast. Subsequent rounds establish the resumed pace.
+    maximum_gap = timedelta(minutes=16)
+    for index in range(len(samples) - 1, 0, -1):
+        if (samples[index][0] - samples[index - 1][0] > maximum_gap
+                or not pdf and samples[index][3] != samples[index - 1][3]):
+            samples = samples[index:]
+            break
+    active = sum(sample[2] for sample in samples)
+    advanced = sum(sample[1] for sample in samples)
+    if not advanced:
+        return _unknown_eta("waiting_schedule", "等待恢復後首批有進展的回補收據。")
+    if now - samples[-1][0] > maximum_gap:
+        return {"state": "phase_estimate", "remaining_seconds": math.ceil(remaining * active / advanced),
+                "estimated_complete_at_utc": None, "confidence": "low",
+                "basis": ("依最近批次估計剩餘取檔執行時間，排程、寫入鎖與後續解析另計。" if pdf else
+                          "依最近批次的速度估計剩餘執行時間，寫入鎖與來源等待另外計算。")}
+    wall = max(active, (samples[-1][0] - samples[0][0]).total_seconds() + samples[0][2])
+    if pdf:
+        # The source owner next schedules this phase eight minutes after a
+        # committed PDF round. Local OCR-only work is not an HTTP sample.
+        wall = max(wall, active + 8 * 60 * len(samples))
+    seconds = math.ceil(remaining * wall / advanced)
+    basis = f"最近 {len(samples)} 輪已核對 {advanced:,} 個單位，用時 {wall / 60:.1f} 分鐘。"
+    basis += "估算取回剩餘原檔，解析與官方錯鏈另計。" if pdf else "依同一回補節奏估計，官方尚未發布及重試時間會變動。"
+    if (resume_at := _parse_time(work.get("cooldown_until_utc"))) and resume_at > now:
+        seconds += math.ceil((resume_at - now).total_seconds())
+        basis += "已計入來源要求的暫停時間。"
+    return {"state": "phase_estimate", "remaining_seconds": seconds,
+            "estimated_complete_at_utc": _iso(now + timedelta(seconds=seconds)) if pdf or len(samples) >= 2 else None,
+            "confidence": "low", "basis": basis}
+
+
+def _tw_research_platform_sources(root: Path, now: datetime) -> list[dict[str, Any]]:
+    base = root / "artifacts/data_refresh/tw_public"
+    catalog = _read_json(root / "configs/tw_research_openapi_routes.json", {})
+    titles = {
+        venue["api"] + path: title
+        for venue in catalog.get("venues", {}).values()
+        for path, title in venue["additional_snapshots"].items()
+    }
+    latest = {}
+    etf_tags = {"official_etf_filing_index", "official_etf_filing_holdings", "official_etf_issuer_holdings"}
+    for directory in (base / "research-platforms/latest", base / "catalogs/latest",
+                      base / "official-research-reports/latest",
+                      *(base / "etf-filings" / stage for stage in ("indexes", "holdings", "issuer-holdings"))):
+        receipt = directory / "download_summary.json"
+        report = directory / "download_report.csv"
+        manifest_path = directory / "dataset_manifest.json"
+        try:
+            files = (receipt, report, manifest_path)
+            def generations():
+                return [(s.st_ino, s.st_size, s.st_mtime_ns) for path in files for s in (path.stat(),)]
+            before = generations()
+            if max(row[2] for row in before[1:]) > before[0][2]:
+                continue
+            summary = _read_json(receipt, {})
+            stamp = _parse_time(summary.get("generated_at_utc"))
+            manifest = {item["name"]: item for item in _read_json(manifest_path, [])
+                        if (etf_tags | {"research_platform", "official_research_report"}).intersection(item.get("tags", ()))}
+            if not stamp or not manifest:
+                continue
+            with report.open(encoding="utf-8", newline="") as f:
+                batch = [r for r in csv.DictReader(f) if r["dataset"] in manifest]
+            if generations() != before or {r["dataset"] for r in batch} != set(manifest):
+                continue
+        except (OSError, ValueError, KeyError, TypeError, csv.Error):
+            continue
+        for item in batch:
+            name = item["dataset"]
+            if name not in latest or stamp > latest[name][0]:
+                latest[name] = stamp, manifest[name], item
+    dispatch = _read_json(root / "artifacts/data_refresh/tw_public/etf-filings/dispatch.json", {})
+    checked_at = _parse_time(dispatch.get("observed_at_utc")) if isinstance(dispatch, Mapping) else None
+    horizon = max(180, min(_integer(dispatch.get("waiting_seconds")) or 0, 480)) if checked_at else 180
+    lock_wait = (checked_at and timedelta(0) <= now - checked_at <= timedelta(seconds=horizon)
+                 and dispatch.get("contract") == "tw_official_etf_dispatch_v1"
+                 and dispatch.get("state") == "waiting_source_lock")
+    rows = []
+    for name, (stamp, spec, item) in sorted(latest.items()):
+        count = _integer(item.get("rows"))
+        fresh = _freshness(stamp, now=now, window_seconds=36 * 3600)
+        title = ("股票與 ETF 定期定額交易戶數月排行" if spec["kind"] == "monthly_rank"
+                 else titles.get(spec["url"], spec["description"]))
+        stats = {"count": count, "first": None, "last": None,
+                 "state": "receipt_only", "basis": "官方下載批次回報的列數"}
+        through = None
+        time_column = {
+            "monthly_rank": "report_month", "tpex_monthly_rank": "report_month",
+            "settlement_default": "date", "etf_quarterly_holdings": "date",
+            "etf_filing_index": "date", "etf_filing_holdings": "date", "etf_issuer_holdings": "date",
+        }.get(spec["kind"])
+        if time_column:
+            from stockagent.data.partitioned_parquet import resolve_source
+            from stockagent.live.data_monitor_inventory import parquet_footer_stats
+            path = root / "data_tw_public" / f"{name}.parquet"
+            try:
+                bounds = parquet_footer_stats(resolve_source(path))
+            except (OSError, ValueError):
+                bounds = None
+            if bounds and bounds["time_column"] == time_column and bounds["count"] == count:
+                through = bounds["last"]
+                stats.update(first=bounds["first"], last=through, state="verified",
+                             time_column=time_column, basis="官方報表的 Parquet 列數與資料期間")
+        result = item["status"]
+        if result == "empty":
+            state, label = "waiting", "本次官方回覆為空，已保存回應"
+        elif result == "pending_publication":
+            state, label = "waiting", "等待最近一期官方資料公布"
+        elif result == "backfill_pending":
+            state, label = "partial", "歷史資料持續回補"
+        elif result in {"ok", "up_to_date"} and count is not None and count > 0:
+            state = "current" if fresh["state"] == "current" else "stale"
+            label = "已取得官方資料" if state == "current" else "已有觀測，等候下一批檢查"
+        else:
+            state, label = "degraded", "來源或寫入尚待完成"
+        detail = "保存官方報表的資料期間及擷取時間" if time_column else "從首次實際擷取起保存內容變更"
+        coverage = None
+        cadence = "每日 01:30 台北時間"
+        eta = (_complete_eta("本批已取得。") if state == "current" else
+               _unknown_eta("waiting_schedule", "依原計時器重查官方來源。"))
+        if spec["kind"] in {"etf_filing_holdings", "etf_issuer_holdings"}:
+            staged, ledger, transport = {}, {}, {}
+            checkpoint = root / "data_tw_public/state" / f"{name}.json"
+            work = _read_json(checkpoint.with_suffix(".progress.json"))
+            if work is None:
+                # Earlier receipts predate the compact read-only projection.
+                work = _read_json(checkpoint, {})
+            elif work.get("rows") != count:
+                work = {}
+            cadence = "每分鐘可派工，依共用寫入鎖及開盤保護放行"
+            if spec["kind"] == "etf_filing_holdings":
+                outside = _integer(work.get("outside_fund_life")) or 0
+                indexed = _integer(work.get("indexed")) or 0
+                coverage = _coverage(work.get("published"), indexed - outside, unit="份季報", label="已通過持股驗證")
+                if coverage:
+                    detail = f"待取原檔 {work.get('download_pending', 0):,} 份，已保存原檔、待補正或解析 {work.get('parse_pending', 0):,} 份"
+                    if shared_pending := _integer(work.get("shared_fund_pending")):
+                        detail += f"，另有 {shared_pending:,} 個加掛代號等待同基金原檔"
+                    if outside:
+                        detail += f"，另有 {outside:,} 個錯鏈指向基金存續期外"
+                    wrong_type = _integer(work.get("incorrect_performance_files")) or 0
+                    wrong_identity = _integer(work.get("incorrect_fund_or_period_files")) or 0
+                    if wrong_type or wrong_identity:
+                        detail += f"。待補原件中有 {wrong_type:,} 份是績效比較表，{wrong_identity:,} 份的基金或季度不符"
+                    if work.get("scans_total"):
+                        detail += (f"。0080／0081 已讀權重 {work['scans_with_weights']:,}／{work['scans_total']:,} 份，"
+                                   f"尚有 {work['scans_names_to_review']:,} 個名稱待校對。")
+                    archived_scan = work.get("00667_2017_q1_ocr") or {}
+                    if archived_scan.get("pages_total"):
+                        detail += (f"00667 2017-Q1 已驗收 {archived_scan.get('pages_verified', 0):,}／"
+                                   f"{archived_scan['pages_total']:,} 頁，共 {archived_scan.get('rows', 0):,} 筆。")
+                    if partial := _integer(work.get("verified_partial")):
+                        detail += f"另有 {partial:,} 份僅驗收到部分明細。"
+                    if linked := _integer(work.get("issuer_referenced_filings")):
+                        detail += (f"{linked:,} 份待補季報可查元大同期已驗證的 "
+                                   f"{work['issuer_referenced_positions']:,} 筆部位。")
+                    archive = _read_json(root / "artifacts/data_refresh/tw_public/etf-filings/financial-statements/progress.json", {})
+                    if archive.get("contract") == "twse_etf_financial_statement_archive_v1":
+                        documents = _integer(archive.get("documents")) or 0
+                        archived = _integer(archive.get("archived")) or 0
+                        total = _integer(archive.get("estimated_bytes")) or 0
+                        stored = _integer(archive.get("archived_bytes")) or 0
+                        detail += (f" 證交所備援財報已保存 {archived:,}／{documents:,} 份原檔"
+                                   f"（{stored/2**20:,.1f}／{total/2**20:,.1f} MiB），個別持股另行驗收。")
+                        if pending := _integer(archive.get("index_pending_quarters")):
+                            detail += f" 尚有 {pending:,} 個基金季度待核對財報目錄。"
+                        if (seconds := _integer(archive.get("remaining_transfer_seconds"))) and archived < documents:
+                            detail += f" 依實測剩餘傳輸約 {math.ceil(seconds/60):,} 分鐘，排程等待另計。"
+                        financial_rows = (archive.get("additional_reports") or {}).values()
+                        published_statements = [f"{r['fund_symbol']} {r['period']}（{r['rows']:,} 筆）"
+                                                for r in financial_rows if r.get("rows") and r.get("period") and r.get("fund_symbol")]
+                        if published_statements:
+                            detail += f" 獨立可查的基金財報有{'、'.join(published_statements)}，各自保留該份財報的發布時間。"
+                    association = _read_json(root / "artifacts/data_refresh/tw_public/etf-filings/association-quarterly/index.json", {})
+                    if association.get("contract") == "sitca_etf_quarterly_gap_supplement_v1" and association.get("matched"):
+                        verified = list(association["matched"].values())
+                        detail += (f" 投信投顧公會另有 {len(verified):,} 個缺季可核對，共 "
+                                   f"{sum(_integer(item.get('rows')) or 0 for item in verified):,} 筆，占淨資產 1% 以上。")
+                    if financial_rows := _integer(work.get("00658L_2018_q2_official_positions")):
+                        description = ("個別 ETF 為 00657 國泰日經225。" if work.get("00658L_2018_q2_named_fund_verified")
+                                       else "個別持有基金明細仍待驗收。")
+                        detail += f"00658L 2018-Q2 已核對證交所半年報 {financial_rows:,} 項。{description}"
+                    if state != "current":
+                        downloads = _integer(work.get("download_pending"))
+                        missing = _integer(work.get("source_not_found")) or 0
+                        if missing:
+                            detail += f"其中 {missing:,} 份官方原檔目前回 404，待替代原檔。"
+                        eta = _etf_history_eta(work, downloads, now, pdf=True)
+                        if not downloads and _integer(work.get("parse_pending")):
+                            eta = _unknown_eta("blocked", "原檔已在本機。剩餘需辨識持股表、校對 OCR 或找到正確原檔，目前沒有全量完成日。")
+                    if samples := work.get("recent_parse_rounds"):
+                        last = samples[-1]
+                        detail += (f" 最近一輪檢查 {last.get('attempted', 0):,} 份原檔，"
+                                   f"其中完整修復 {last.get('accepted', 0):,} 份。")
+                        if last.get("partial_updated"):
+                            detail += f" 部分揭露更新 {last['partial_updated']:,} 份，驗收 {last['partial_rows']:,} 筆。"
+                    if repair_ready := _integer(work.get("parse_retry_ready")):
+                        detail += f"{repair_ready:,} 份已排新版解析。"
+                        if eta["state"] == "blocked":
+                            eta = _unknown_eta("waiting_schedule", "新版解析已排入回補，正在累積可用的速度樣本。")
+                        samples = work.get("recent_parse_rounds") or []
+                        attempted = sum(_integer(item.get("attempted")) or 0 for item in samples)
+                        elapsed = sum(_number(item.get("elapsed_seconds")) or 0 for item in samples)
+                        if attempted and elapsed:
+                            seconds = math.ceil(elapsed * repair_ready / attempted)
+                            detail += f"依上輪本機實測約需 {math.ceil(seconds / 60):,} 分鐘執行時間。"
+                            measured_at = _parse_time(samples[-1].get("observed_at_utc"))
+                            capacity = max(_integer(item.get("attempted")) or 0 for item in samples)
+                            finish = None
+                            if measured_at and capacity and timedelta(0) <= now - measured_at <= timedelta(minutes=16):
+                                interval = timedelta(minutes=8)
+                                finish = (max(now, measured_at + interval) + timedelta(seconds=seconds)
+                                          + (math.ceil(repair_ready / capacity) - 1) * interval)
+                            eta = {"state": "phase_estimate",
+                                   "remaining_seconds": math.ceil((finish - now).total_seconds()) if finish else seconds,
+                                   "estimated_complete_at_utc": _iso(finish), "confidence": "low",
+                                   "basis": ("依新版解析速度與批間排程估算，寫入鎖等待及未識別格式另計。" if finish else
+                                             "已排新版解析的執行時間，等待派工與未識別格式另計。")}
+            else:
+                coverage = _coverage(work.get("queried"), work.get("scheduled"), unit="基金公布日", label="已核對的逐日公布日")
+                if coverage:
+                    detail = f"涵蓋 {work.get('funds', 0):,} 檔元大 ETF，仍待核對 {work.get('remaining', 0):,} 個基金公布日。"
+                    if historical := _integer(work.get("historical_only_funds")):
+                        detail += f"其中 {historical:,} 檔依歷史報價期間排程。"
+                    if unresolved := work.get("funds_without_verified_dates"):
+                        detail += f"{len(unresolved):,} 檔仍待查證可排程日期。"
+                    if work.get("failed_waiting_retry"):
+                        detail += f"其中 {work['failed_waiting_retry']:,} 個待重試。"
+                    transport = work.get("latest_round_transport") or {}
+                    elapsed = _number(transport.get("dispatch_seconds"))
+                    slots = _integer(transport.get("start_slots"))
+                    if elapsed and slots:
+                        detail += f"上輪平均發送 {slots / elapsed:.2f} 次／秒。"
+                    if (timeouts := _integer(transport.get("read_timeouts"))) is not None:
+                        detail += f"上輪讀取逾時 {timeouts:,} 次，重試派工 {transport.get('retry_attempts', 0):,} 次。"
+                    if worker_limit := _integer(transport.get("active_worker_limit")):
+                        detail += f"上輪最多同時查詢 {worker_limit:,} 個公布日，依逾時比例調整。"
+                    if local_limit := _number(transport.get("local_requests_per_second")):
+                        detail += f"本機上限每秒 {local_limit:g} 次。"
+                    pending_root = root / "artifacts/data_refresh/tw_public/etf-filings/issuer-prepared"
+                    staged = _read_json(pending_root / "progress.json", {})
+                    flushed = _read_json(pending_root / "accepted.json", {})
+                    if staged.get("contract") == "yuanta_response_preparation_v1":
+                        ledger = max((staged, flushed), key=lambda item: item.get("observed_at_utc", ""))
+                        if ready := _integer(ledger.get("prepared_keys")):
+                            detail += f" 已保留 {ready:,} 個基金公布日的官方回應，等正式入庫即可重用。"
+                            if (staged.get("state") == "drained" and staged.get("remaining_to_prepare") == 0
+                                    and ready == work.get("remaining") and not work.get("failed_waiting_retry")):
+                                detail += f" 本輪 {work['scheduled']:,} 個既定基金公布日均已有官方回應。"
+                    resume_at = _parse_time(work.get("cooldown_until_utc"))
+                    if resume_at and resume_at > now:
+                        detail += f"依來源回應最早 {resume_at.astimezone(TAIPEI):%m/%d %H:%M} 續抓。"
+                    if state != "current":
+                        eta = _etf_history_eta(work, _integer(work.get("remaining")), now, pdf=False)
+            if (lock_wait and eta["state"] != "complete" and
+                    (spec["kind"] == "etf_issuer_holdings" or work.get("parse_retry_ready") or work.get("download_pending"))):
+                detail += " 最近一輪在等共用寫入鎖，原排程會自動續跑。"
+                eta = _unknown_eta("waiting_source_lock", "共用寫入鎖釋放時間尚未確定。")
+                if spec["kind"] == "etf_issuer_holdings" and (remaining := _integer(work.get("remaining"))):
+                    recent = [r for r in work.get("recent_rounds", []) if (_integer(r.get("advanced")) or 0) > 0
+                              and (_number(r.get("elapsed_seconds")) or 0) > 0
+                              and (stamp_recent := _parse_time(r.get("observed_at_utc"))) and timedelta(0) <= now-stamp_recent <= timedelta(hours=1)]
+                    if recent:
+                        local = [r for r in recent if r.get("provider_requests") == 0]
+                        # The first readback from older versions has transport evidence on its head.
+                        if not local and transport.get("start_slots") == 0 and recent[-1] == work.get("recent_rounds", [None])[-1]:
+                            local = [recent[-1]]
+                        ready = min(remaining, _integer(ledger.get("prepared_keys")) or 0) if staged else 0
+                        service_samples = local if ready == remaining and local else recent
+                        seconds = math.ceil(remaining * sum(r["elapsed_seconds"] for r in service_samples) /
+                                            sum(r["advanced"] for r in service_samples))
+                        eta["remaining_service_seconds"] = seconds
+                        detail += f" 按已完成批次推算，取得鎖後尚需約 {math.ceil(seconds/60):,} 分鐘實際執行時間。"
+        rows.append({"id": f"tw-public:{name}", "parent_id": "group:tw-public", "scope": "logical_source",
+            "title": title, "provider": spec["source"], "category": "tw_research_platform",
+            "market_category": "taiwan_stock", "status": state, "status_label": label,
+            "rows": count, "record_stats": stats, "latest_at_utc": _iso(stamp),
+            "data_through": through, "freshness": fresh, "coverage": coverage,
+            "eta": eta, "update_owner": "台灣官方資料目錄下載器", "cadence": cadence,
+            "detail": detail,
+            "warnings": [], "publishable": True, "automation_eligible": True, "detail_link": spec["url"]})
+    return rows
 
 
 def _tw_public_sources(root: Path, *, now: datetime) -> list[dict[str, Any]]:
@@ -2648,6 +3702,7 @@ def _tw_public_sources(root: Path, *, now: datetime) -> list[dict[str, Any]]:
                     + ([f"最近一次失敗：{str(xbrl.get('last_error'))[:240]}"] if xbrl.get("last_error") else []),
         "detail_link": "https://mopsov.twse.com.tw/mops/web/t203sb02",
     })
+    rows.extend(_tw_research_platform_sources(root, now))
     return rows
 
 
@@ -2679,6 +3734,7 @@ def _shioaji_sources(
             {
                 "id": f"shioaji:{pipeline.get('id')}",
                 "parent_id": (
+                    "group:us-shioaji-history" if pipeline.get("id") in ("us_stock_kbars","us_stock_ticks") else
                     "group:tw-futures"
                     if pipeline.get("id") == "futures_history"
                     else "group:tw-shioaji-history"
@@ -2697,6 +3753,7 @@ def _shioaji_sources(
                 "update_owner": "Shioaji 資料服務",
                 "latest_at_utc": _iso(latest),
                 "data_through": str(pipeline.get("data_through") or "") or None,
+                "data_first": pipeline.get("data_first"),
                 "freshness": _freshness(
                     latest,
                     now=now,
@@ -2709,7 +3766,7 @@ def _shioaji_sources(
                 "eta": dict(eta)
                 if isinstance(eta, Mapping)
                 else _unknown_eta("unknown", "來源尚未提供 ETA 證據。"),
-                "rows": None,
+                "rows": pipeline.get("rows"),
                 "publishable": False,
                 "automation_eligible": pipeline.get("category") != "on_demand",
                 "detail": str(pipeline.get("detail") or "Shioaji 資料管線。"),
@@ -3374,7 +4431,13 @@ def _product_granularity_sources(root: Path, *, now: datetime) -> list[dict[str,
             summary_path = root / summary_relative if summary_relative else None
             progress_path = root / progress_relative if progress_relative else None
             summary = _read_json(summary_path, {}) if summary_path else {}
+            if not isinstance(summary, Mapping):
+                summary = {}
             progress = _read_json(progress_path, {}) if progress_path else {}
+            local_perp_daily = (
+                grain == "daily" and parent in {"binance", "okx", "bybit"}
+                and implementation == "implemented_materialized"
+            )
             latest = _latest_time(
                 [
                     path
@@ -3392,6 +4455,12 @@ def _product_granularity_sources(root: Path, *, now: datetime) -> list[dict[str,
                 if isinstance(summary, Mapping)
                 else None
             )
+            yahoo_daily_receipt = product_id == "yahoo_global_equities" and grain == "daily" and summary.get("mode") == "daily-update"
+            if yahoo_daily_receipt:
+                data_through = summary.get("observed_last_date")
+            if local_perp_daily:
+                # A request's end date or summary mtime proves no daily bar.
+                data_through = summary.get("last_data_date") if summary.get("output_contract") == "logical_symbol_daily_v1" else None
             data_through_time = _parse_time(data_through)
             if data_through_time is not None:
                 latest = data_through_time
@@ -3411,6 +4480,13 @@ def _product_granularity_sources(root: Path, *, now: datetime) -> list[dict[str,
                 )
             )
             completed = max(0, total - failures)
+            if yahoo_daily_receipt:
+                # This receipt contains both precheck states and outcomes.
+                # Count actual writes and failed repair attempts only once.
+                completed = sum(counts.get(name, 0) for name in (
+                    "updated", "repaired", "schema_repaired", "new_symbol_repaired",
+                ))
+                total = completed + failures
             storage_present = storage_path is not None and storage_path.exists()
             # A directory proves only that storage exists.  It says nothing
             # about date/symbol completeness, so it must never create a 1/1
@@ -3439,7 +4515,13 @@ def _product_granularity_sources(root: Path, *, now: datetime) -> list[dict[str,
                 or spec.get("acquisition_enabled") is False
             )
             warnings: list[str] = []
-            if deferred:
+            retired = implementation == "retired_archive"
+            if retired:
+                status = "deferred"
+                status_label = "已停用下載，保留歷史"
+                eta = _not_applicable_eta("deferred", "既有資料與來源收據可供回讀。")
+                automation_eligible = False
+            elif deferred:
                 status = "deferred"
                 exchange_scope = "exchange_scope" in implementation
                 status_label = (
@@ -3504,15 +4586,41 @@ def _product_granularity_sources(root: Path, *, now: datetime) -> list[dict[str,
                 eta = _unknown_eta("blocked", "註冊資料不完整。")
                 automation_eligible = False
 
+            if local_perp_daily and implemented and not failures:
+                required_day = (now.astimezone(UTC).date() - timedelta(days=1)).isoformat()
+                current_day = _integer(summary.get("symbols_through_latest_completed_day"))
+                full_grid = _integer(summary.get("symbols_with_complete_latest_minute_grid"))
+                symbols = _integer(summary.get("symbol_count"))
+                if data_through == required_day and current_day is not None and current_day > 0:
+                    status, status_label = "current", f"日線到 {required_day} UTC · {current_day:,}/{symbols or total:,} 個歷史標的有當日 K 棒"
+                    coverage = _coverage(completed, total, unit="標的", label="已處理的歷史標的")
+                    eta = _complete_eta("已完成最新 UTC 日線投影批次。")
+                    if full_grid is not None:
+                        warnings.append(f"當日有 {full_grid:,} 個標的具備完整 1,440 格；其他日線保留原分鐘覆蓋率。")
+                else:
+                    status, status_label = "stale", f"待驗證 {required_day} UTC 的日線"
+                    eta = _unknown_eta("waiting_schedule", "下一輪從本機分鐘來源投影；等待有效日線與實測速率。")
+                freshness = {**freshness, "state": status, "required_data_through_utc": required_day}
+
             if not deferred and isinstance(progress, Mapping) and progress:
                 progress_updated = _parse_time(progress.get("updated_at_utc"))
+                progress_state = str(progress.get("state") or "").lower()
                 progress_age = (
                     max(0.0, (now - progress_updated).total_seconds())
                     if progress_updated is not None
                     else None
                 )
-                if (
-                    str(progress.get("state") or "").lower() == "running"
+                summary_ended = _parse_time(summary.get("ended_at_utc"))
+                if (local_perp_daily and progress_state == "source_deferred"
+                        and progress_updated is not None and progress_updated <= now
+                        and (summary_ended is None or progress_updated > summary_ended)):
+                    status = "deferred"
+                    status_label = "日線暫停，等待工作磁碟就緒"
+                    coverage = _coverage(progress.get("current"), progress.get("total"),
+                                         unit="標的", label="本輪已處理")
+                    eta = _unknown_eta("waiting_schedule", "保留上一輪資料收據，待原排程重試。")
+                elif (
+                    progress_state == "running"
                     and progress_age is not None
                     and progress_age <= 15 * 60
                 ):
@@ -3525,14 +4633,18 @@ def _product_granularity_sources(root: Path, *, now: datetime) -> list[dict[str,
                         label="目前批次",
                     )
                     remaining = _integer(progress.get("remaining_seconds"))
+                    if local_perp_daily and (
+                        (_integer(progress.get("current")) or 0) < 20
+                        or not str(progress.get("basis") or "").startswith("Processed symbol snapshots")
+                    ):
+                        remaining = None
                     eta = {
                         "state": "estimating"
                         if remaining is not None
                         else "warming_up",
                         "remaining_seconds": remaining,
-                        "estimated_complete_at_utc": progress.get(
-                            "estimated_complete_at_utc"
-                        ),
+                        "estimated_complete_at_utc": progress.get("estimated_complete_at_utc")
+                        if remaining is not None else None,
                         "confidence": "low"
                         if remaining is not None
                         else "not_available",
@@ -3570,6 +4682,15 @@ def _product_granularity_sources(root: Path, *, now: datetime) -> list[dict[str,
                     "rows": _extract_rows([summary])
                     if isinstance(summary, Mapping)
                     else None,
+                    **({"record_stats": {
+                        "count": _extract_rows([summary]),
+                        "first": summary.get("first_data_date"), "last": data_through,
+                        "state": "receipt_only", "basis": "日線投影完成收據與實存日期。",
+                    }, "_publication_hint": {
+                        "schedule_kind": "derived_utc_day",
+                        "schedule_label": "UTC 日界（台北 08:00）收盤後，依本機分鐘來源彙整",
+                        "basis": "日線以實際分鐘資料與完成收據為準。",
+                    }} if local_perp_daily else {}),
                     "publishable": True,
                     "automation_eligible": automation_eligible,
                     "acquisition_enabled": not deferred,
@@ -4005,10 +5126,16 @@ def _finlab_receipt_file_exists(finlab_root: Path, data_path: str) -> bool:
     return resolved.is_relative_to(finlab_root) and resolved.is_file()
 
 
-def _tej_sources(root: Path, *, now: datetime) -> list[dict[str, Any]]:
-    from stockagent.live.tej_dashboard import build_tej_public_status, METHOD
+def _tej_sources(root: Path, *, now: datetime, catalog_snapshot: Path | None = None) -> list[dict[str, Any]]:
+    from stockagent.live.tej_dashboard import build_tej_public_status, tables_needing_review, METHOD
     status = build_tej_public_status(root, now=now)
-    catalog_only = status.get('state') == 'metadata_unavailable'
+    catalog_fields = ('table_id', 'smart_id', 'name', 'category', 'phase', 'frequency')
+    cached_catalog = _read_json(catalog_snapshot, {}) if catalog_snapshot is not None else {}
+    if not isinstance(cached_catalog, Mapping):
+        cached_catalog = {}
+    from_cache = False
+    catalog_only = status.get('state') in {'metadata_unavailable', 'not_registered'}
+    review_at = now
     if catalog_only:
         # The full status query has a bounded read budget. If it expires,
         # keep the independently readable native catalog visible without
@@ -4022,11 +5149,41 @@ def _tej_sources(root: Path, *, now: datetime) -> list[dict[str, Any]]:
                     'SELECT table_id,smart_id,name,category,phase,frequency FROM tables ORDER BY phase,category,name')]
         except (sqlite3.Error, OSError, ValueError):
             tables = []
+            cached_rows = cached_catalog.get('tables')
+            if isinstance(cached_rows, list):
+                tables = [table for table in cached_rows if isinstance(table, dict)
+                          and table.keys() == set(catalog_fields) and isinstance(table['table_id'], str)]
+                from_cache = bool(tables)
         status = {**status, 'tables': [{**table, 'state': 'metadata_unavailable'} for table in tables]}
+        try:
+            reviews = tables_needing_review(root / 'data_tej')
+        except (sqlite3.Error, OSError, ValueError):
+            reviews = set(cached_catalog.get('pending_review') or [])
+            review_at = _parse_time(cached_catalog.get('review_at_utc'))
+    else:
+        reviews = {table['table_id'] for table in status.get('tables', []) if table.get('state') == 'needs_review'}
+    if catalog_snapshot is not None and (status.get('tables') or not catalog_only):
+        rows = [{key: table[key] for key in catalog_fields} for table in status.get('tables', [])]
+        checked = _parse_time(cached_catalog.get('review_at_utc'))
+        if (rows != cached_catalog.get('tables') or sorted(reviews) != cached_catalog.get('pending_review', [])
+                or reviews and review_at and (checked is None or review_at-checked >= timedelta(minutes=10))):
+            from downloader.artifact_io import atomic_write_json
+            try:
+                atomic_write_json(catalog_snapshot, {'tables': rows, 'pending_review': sorted(reviews), 'review_at_utc': _iso(review_at)})
+            except OSError:
+                pass  # Catalog retention is independent of the live provider evidence.
     output = []
     for table in status.get("tables", []):
         state = table.get("state")
+        pending_review = catalog_only and review_at is not None and table['table_id'] in reviews
+        reference_only = (catalog_only and not pending_review) or state == "empty_field_menu"
         category = table.get("category")
+        remaining = _number(table.get("remaining_seconds"))
+        eta = _unknown_eta("blocked" if state in {"needs_review", "metadata_unavailable"} else "warming_up" if state == "running" else "waiting_schedule", table.get("eta_basis") or METHOD)
+        if remaining == 0:
+            eta = _complete_eta("此表已完成有收據的查詢範圍。")
+        elif remaining is not None and remaining > 0:
+            eta = {**eta, "state": "phase_estimate", "remaining_seconds": math.ceil(remaining), "confidence": "low"}
         market = ("taiwan_derivatives" if category in {"futures", "options"} else
                   "forex" if category == "fx" else "macro" if category == "macro_banking" else
                   "cross_market" if category in {"global_indices", "funds_bonds"} else "taiwan_public")
@@ -4036,24 +5193,52 @@ def _tej_sources(root: Path, *, now: datetime) -> list[dict[str, Any]]:
             "market_category": market, "update_owner": "TEJ Smart Wizard 下載器",
             "cadence": f"{table['frequency']} 查詢格點；原生頻率與發布規律待核對",
             "status": "degraded" if state in {"needs_review", "stalled_requires_recovery", "empty_field_menu", "empty_query_axis_unverified", "metadata_unavailable"} else "updating" if state == "running" else "waiting",
-            "status_label": "資料目錄可讀；詳細狀態暫不可用" if catalog_only else "查詢範圍完成；含來源空回，原生歷史與追新尚未驗證" if state == "query_scope_checked" else "查詢格點匯出完成；原生歷史與追新尚未驗證" if state == "query_grid_exported" else state,
+            "status_label": (f'原生清冊或佇列有待複核項目，上次核對台北 {review_at.astimezone(TAIPEI):%m/%d %H:%M}'
+                if pending_review else "沿用前次目錄；詳細狀態暫不可用" if from_cache else "資料目錄可讀；詳細狀態暫不可用" if catalog_only else "查詢範圍完成；含來源空回，原生歷史與追新尚未驗證" if state == "query_scope_checked" else "查詢格點匯出完成；原生歷史與追新尚未驗證" if state == "query_grid_exported" else state),
             "rows": table.get("exported_rows"), "latest_at_utc": None,
-            "data_through": None, "publishable": False, "automation_eligible": False,
-            "acquisition_enabled": True, "registry_alias": False,
+            "data_through": None, "publishable": False, "automation_eligible": not reference_only,
+            "acquisition_enabled": not reference_only, "registry_alias": reference_only,
             "record_stats": {"state": "metadata_unavailable" if catalog_only else "receipt_profile_not_native_observations",
                              "count": table.get("exported_rows"), "first": table.get("first_query_period"),
                              "last": table.get("last_query_period"), "basis": METHOD},
             "coverage": _coverage(table.get("exported_rows"), table.get("grid_rows"), unit="查詢格點", label="查詢格點匯出率，不是原生歷史完整率"),
-            "eta": _unknown_eta("blocked" if state in {"needs_review", "metadata_unavailable"} else "warming_up" if state == "running" else "waiting_schedule", table.get("eta_basis") or METHOD),
+            "eta": eta,
             "freshness": {"state": "unknown", "age_seconds": None},
             "detail": f"{table['smart_id']} · 欄位與詳細狀態暫不可讀 · {table['phase']}" if catalog_only else f"{table['smart_id']} · {table['fields']} 欄 · {table['phase']}；{METHOD}",
             "warnings": ["桌面限額與原生歷史發布時點未核實；原始授權值不對外提供。"],
             "detail_link": f"/tej/#features",
         })
+    trial = _read_json(root / "data_tej/api_trial_v1/worker_status.json", {})
+    if trial:
+        quota = trial.get("quota") or {}
+        limits = quota.get("quota") or {}
+        states = trial.get("task_states") or {}
+        done = _integer(states.get("complete")) or 0
+        pending = sum(_integer(states.get(k)) or 0 for k in ("pending", "retry", "blocked", "running"))
+        reason, stamp = trial.get("reason"), _parse_time(trial.get("observed_at_utc"))
+        quota_full = reason == "waiting_quota"
+        rows_used, rows_limit = _integer(quota.get("rows_used")), _integer(limits.get("rows_per_day"))
+        calls_used, calls_limit = _integer(quota.get("calls_used")), _integer(limits.get("calls_per_day"))
+        quota_text = (f"列數 {rows_used:,}/{rows_limit:,}，呼叫 {calls_used:,}/{calls_limit:,}。"
+                      if None not in (rows_used, rows_limit, calls_used, calls_limit)
+                      else "等候官方試用配額收據。")
+        output.append({
+            "id": "tej-api:trial", "parent_id": "group:tej-research",
+            "scope": "registered_endpoint", "provider": "TEJ", "title": "TEJ 試用 API",
+            "status": "waiting" if pending else "current",
+            "status_label": "等待試用配額回補" if quota_full else f"已完成 {done:,} 項，剩餘 {pending:,} 項",
+            "cadence": "原定時器依官方日配額續傳", "update_owner": "TEJ 試用 API 下載器",
+            "latest_at_utc": _iso(stamp), "data_through": None, "rows": _integer(trial.get("stored_rows")),
+            "coverage": _coverage(done, done + pending, unit="任務", label="試用 API 查詢範圍"),
+            "eta": _unknown_eta("waiting_quota" if quota_full else "waiting_schedule",
+                                "完成時間依官方剩餘列數與在途查詢；下一輪只採用官方配額確認。"),
+            "publishable": False, "automation_eligible": True,
+            "detail": quota_text, "warnings": [quota_text],
+        })
     return output
 
 
-def _finlab_candidate_sources(root: Path, *, now: datetime) -> list[dict[str, Any]]:
+def _finlab_candidate_sources(root: Path, *, now: datetime, receipt_projection=None) -> list[dict[str, Any]]:
     """Expose every discovered key without treating catalog membership as data."""
 
     catalog = _read_json(root / "configs/finlab_history_candidates.json", {})
@@ -4070,7 +5255,8 @@ def _finlab_candidate_sources(root: Path, *, now: datetime) -> list[dict[str, An
     attempts_by_key: dict[str, Mapping[str, Any]] = {}
     if receipts_root.is_dir():
         for path in receipts_root.glob("*.json"):
-            receipt = _read_json_once(path)
+            receipt = receipt_projection.read(path) if receipt_projection is not None else None
+            if receipt is None:receipt = _read_json_once(path)
             if isinstance(receipt, Mapping) and receipt.get("dataset"):
                 by_key[str(receipt["dataset"])] = receipt
     if attempts_root.is_dir():
@@ -4461,6 +5647,7 @@ def _finmind_stock_release_hint(last_day: date, hour: int, minute: int, *,
 def _finmind_free_sources(
     root: Path, *, now: datetime, service: Mapping[str, Any],
     complement_service: Mapping[str, Any] | None = None,
+    sponsor_service: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Project receipt-backed FinMind tasks without scanning daily Parquet."""
 
@@ -4600,8 +5787,10 @@ def _finmind_free_sources(
             "basis": "最新每日主檔收據；非歷史 PIT 主檔。",
         },
     })
+    for row in rows:
+        row["finmind_owner"] = "finmind_free"
     return (rows + _finmind_complement_sources(storage, now=now, service=complement_service or {})
-            + _finmind_sponsor_sources(storage, now=now))
+            + _finmind_sponsor_sources(storage, now=now, service=sponsor_service))
 
 
 def _finmind_complement_sources(storage: Path, *, now: datetime,
@@ -4637,10 +5826,12 @@ def _finmind_complement_sources(storage: Path, *, now: datetime,
                 row_state = "complete"
         elif active and companion_fresh and companion_state == "running":
             row_state = "updating"
-        elif failed or invalid or exhausted or companion_state in {"rate_limited", "not_entitled", "disk_guard", "ip_banned", "invalid_token"}:
+        elif failed or blocked or invalid or exhausted or companion_state in {"not_entitled", "ip_banned", "invalid_token"}:
             row_state = "degraded"
         else:
             row_state = "waiting"
+        gate = {"rate_limited": "等候 FinMind 配額恢復", "disk_guard": "等候工作卷容量"}.get(companion_state)
+        wait = f"。{gate}，尚有 {total-checked:,} 個分區" if gate and companion_fresh and row_state == "waiting" and total > checked else ""
         record_count = _integer(item.get("rows"))
         rows.append({
             "id": f"finmind:{dataset}", "parent_id": "group:finmind-free",
@@ -4648,7 +5839,7 @@ def _finmind_complement_sources(storage: Path, *, now: datetime,
             "provider": "FinMind", "category": "cross_market_source",
             "status": row_state,
             "status_label": ("已讓渡給 Sponsor 全市場批量管線；保留既有收據" if dataset in delegated else
-                             f"已查驗 {checked:,}/{total:,} 分區（非空 {complete:,}、來源空回 {empty:,}）；失敗 {failed:,}；重試耗盡 {exhausted:,}（停止自動重試、舊資料保留）；權限 {blocked:,}；無效請求 {invalid:,}"),
+                             f"已查驗 {checked:,}/{total:,} 分區（非空 {complete:,}、來源空回 {empty:,}）；失敗 {failed:,}；重試耗盡 {exhausted:,}（停止自動重試、舊資料保留）；權限 {blocked:,}；無效請求 {invalid:,}{wait}"),
             "retry_exhausted_tasks": exhausted,
             "retained_rows": _integer(item.get('retained_rows')) or 0,
             "cadence": ("本機由法人長表衍生，不呼叫 FinMind API" if dataset == FINMIND_DERIVED_WIDE
@@ -4661,7 +5852,8 @@ def _finmind_complement_sources(storage: Path, *, now: datetime,
             "eta": _unknown_eta("running_unmeasured" if row_state == "updating" else "waiting_schedule",
                                 "與 FinMind 盤中工作共用額度；空回與來源修訂使完工時間不可精確預測。"),
             "rows": record_count, "publishable": False,
-            "automation_eligible": active and dataset not in delegated, "registry_alias": False,
+            "automation_eligible": active and dataset not in delegated, "registry_alias": dataset in delegated,
+            "finmind_owner": "finmind_sponsor" if dataset in delegated else "finmind_complement",
             "detail": ("從 FinMind 法人長表於本機轉成寬表，缺席的歷史類別填 0；非獨立 API 來源，不代表歷史 PIT 或訓練可用。"
                        if dataset == FINMIND_DERIVED_WIDE else
                        "FinMind 原始研究資料；與 FinLab／官方來源分開，不代表歷史 PIT 或訓練可用。"),
@@ -4680,7 +5872,7 @@ def _finmind_complement_sources(storage: Path, *, now: datetime,
     return rows
 
 
-def _finmind_sponsor_sources(storage: Path, *, now: datetime) -> list[dict[str, Any]]:
+def _finmind_sponsor_sources(storage: Path, *, now: datetime, service: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
     sponsor = _read_json(storage / "sponsor" / "status.json", {})
     series = sponsor.get("series") if isinstance(sponsor.get("series"), Mapping) else {}
     session_policy = sponsor.get("session_policy") if isinstance(sponsor.get("session_policy"), Mapping) else {}
@@ -4693,6 +5885,7 @@ def _finmind_sponsor_sources(storage: Path, *, now: datetime) -> list[dict[str, 
     rows: list[dict[str, Any]] = []
     for spec in FINMIND_SPONSOR_SOURCES:
         running = service_running and spec.dataset in active_datasets
+        subscription_wait = sponsor.get("state") == "not_entitled" and sponsor.get("tier") in {"Free", "Backer"}
         item = series.get(spec.dataset) if isinstance(series.get(spec.dataset), Mapping) else {}
         total = _integer(item.get("target")) or 0
         complete = _integer(item.get("complete")) or 0
@@ -4726,8 +5919,9 @@ def _finmind_sponsor_sources(storage: Path, *, now: datetime) -> list[dict[str, 
             "id": f"finmind:sponsor:{spec.dataset}", "parent_id": "group:finmind-free",
             "scope": "source_registry", "title": f"{spec.dataset}（Sponsor 全市場）",
             "provider": "FinMind", "category": "taiwan_market_sponsor",
-            "status": state,
-            "status_label": (f"已查驗 {checked:,}/{total:,} 分區；非空 {complete:,}、空回 {empty:,}、失敗 {failed:,}、重試耗盡 {exhausted:,}（停止自動重試、舊資料保留）、受阻 {blocked:,}"
+            "status": "waiting" if subscription_wait else state, "subscription_wait": subscription_wait,
+            "status_label": (("目前方案未開放 Sponsor，全市場查詢等待權限更新。 " if subscription_wait else "")
+                             + f"已查驗 {checked:,}/{total:,} 分區；非空 {complete:,}、空回 {empty:,}、失敗 {failed:,}、重試耗盡 {exhausted:,}（停止自動重試、舊資料保留）、受阻 {blocked:,}"
                              + (f"；已驗證非交易日排除 {non_session:,}" if calendar_verified and non_session else "")
                              + (f"；等待日曆重判 {calendar_wait:,}（不計下載完成）" if calendar_wait else "")),
             "cadence": "按官方實際帳號額度共用節流；全市場日期分區增量",
@@ -4741,8 +5935,11 @@ def _finmind_sponsor_sources(storage: Path, *, now: datetime) -> list[dict[str, 
             "coverage": _coverage(checked, total, unit="來源分區", label="已查驗；空回非資料") if total else None,
             "eta": _unknown_eta("running_unmeasured" if running else "waiting_schedule",
                                 "官方額度只是請求下界，回應大小、服務時間及缺口未知。"),
-            "rows": count, "publishable": False, "automation_eligible": service_running,
-            "registry_alias": False,
+            "rows": count, "publishable": False, "automation_eligible": (
+                (service_running or (service or {}).get("active") is True) and not subscription_wait
+                and spec.dataset not in FINMIND_PRODUCT_HISTORY),
+            "registry_alias": spec.dataset in FINMIND_PRODUCT_HISTORY,
+            "finmind_owner": "finmind_complement" if spec.dataset in FINMIND_PRODUCT_HISTORY else "finmind_sponsor",
             "detail": (
                 "與三大法人長表為同一來源數值；在本機由已驗雜湊的長表分區轉成寬表，不再重複呼叫 API。"
                 if spec.dataset == FINMIND_DERIVED_WIDE else
@@ -4883,13 +6080,15 @@ def _taifex_rule_history_sources(
     running = (service_state or {}).get("active") is True and heartbeat and payload.get("status") == "running"
     index_done, index_total = counts["index_years_complete"], counts["index_years_total"]
     done, pending, failed = counts["documents_complete"], counts["documents_pending"], counts["documents_failed"]
+    unavailable = _integer(raw_counts.get("documents_source_unavailable")) or 0
     parse_gaps, external = counts["parse_gaps"], counts["external_links_not_crawled"]
     known_counts = all(value is not None for value in (index_done, index_total, done, pending, failed, parse_gaps, external))
     clock_valid = latest is not None and latest <= now + timedelta(seconds=60)
-    consistent = known_counts and clock_valid and index_total > 0 and index_done <= index_total and failed <= pending
+    consistent = (known_counts and clock_valid and index_total > 0 and index_done <= index_total
+                  and 0 <= unavailable <= pending - failed)
     index_complete = consistent and index_done == index_total
     documents_complete = consistent and index_complete and pending == 0 and coverage.get("all_documents_fetched") is True
-    acquiring = running and consistent and (not index_complete or pending > 0)
+    acquiring = running and consistent and (not index_complete or pending > unavailable)
     document_total = done + pending if done is not None and pending is not None else None
     show = lambda value: f"{value:,}" if value is not None else "未提供"
     detail = (f"公告 {show(counts['announcements'])} 筆；索引 {show(index_done)}/{show(index_total)} 年；"
@@ -4900,15 +6099,19 @@ def _taifex_rule_history_sources(
                 "發布日不等於生效時間；目前快照不能倒填歷史，PIT 與可執行保證金規則仍未驗證。"]
     if external:
         warnings.append(f"另有 {external:,} 筆外站連結未抓取，不能宣稱所有歷史文件齊全。")
+    if unavailable:
+        warnings.append(f"官方確認 {unavailable:,} 個舊網址目前無檔，列入定期複查。")
     if not payload:
         status, label = "waiting", "已註冊，等待第一份公告／契約規則收據"
     elif not consistent:
         status, label = "degraded", "清冊缺必要計數或分子／分母矛盾；無法判定完成"
-    elif failed or parse_gaps or external:
+    elif failed or parse_gaps or external or unavailable:
         # Execution and data health are independent: retained parse/source
         # gaps must not hide an active document transfer's real progress.
         status = "updating" if acquiring else "degraded"
         label = f"{'正在回補；' if acquiring else ''}文件失敗 {failed:,}、解析缺口 {parse_gaps:,}、外站未抓 {external:,}"
+        if unavailable:
+            label += f"、官方舊檔無法取得 {unavailable:,}"
     elif not index_complete:
         status = "updating" if running else "waiting"
         label = f"歷史公告索引尚未列全：{index_done:,}/{index_total:,} 年；文件總量仍會增加"
@@ -5063,6 +6266,57 @@ def _public_economic_history_sources(root: Path, *, now: datetime) -> list[dict[
         for provider in providers:
             if not isinstance(provider, Mapping) or not isinstance(provider.get("datasets"), list):
                 continue
+            if provider.get("provider") == "moi":
+                live = _read_json(folder / "status/moi.json", {})
+                live_stamp = _parse_time(live.get("updated_at_utc"))
+                active = (live.get("state") == "running" and live_stamp is not None
+                          and -60 <= (now - live_stamp).total_seconds() <= 120)
+                provider_stamp = _parse_time(provider.get("updated_at_utc"))
+                newer_finished = (live.get("state") in {"requested_scope_current", "partial"}
+                                  and live_stamp is not None and (provider_stamp is None or live_stamp >= provider_stamp))
+                stage = live if active or newer_finished else provider
+                total = _integer(stage.get("planned_datasets")) or 0
+                processed = _integer(stage.get("processed")) if active else total
+                accepted = sum(item.get("status") in {"acquired", "current_cached"}
+                               for item in stage.get("datasets", []) if isinstance(item, Mapping))
+                stage_eta = _unknown_eta("warming_up" if active else "waiting_schedule",
+                                         "剩餘時間依本輪批次實測，下一次發布依內政部公告。")
+                if active and processed and processed >= 3 and live_stamp is not None:
+                    started = _parse_time(live.get("started_at_utc"))
+                    elapsed = (live_stamp - started).total_seconds() if started is not None else sum(
+                        _number((item.get("operation_timing") or {}).get("seconds")) or 0
+                        for item in stage.get("datasets", []) if isinstance(item, Mapping)
+                    )
+                    if elapsed > 0:
+                        seconds = math.ceil(max(0, total - processed) * elapsed / processed)
+                        stage_eta = {**stage_eta, "state": "estimating", "remaining_seconds": seconds,
+                                     "estimated_complete_at_utc": _iso(live_stamp + timedelta(seconds=seconds)),
+                                     "confidence": "low"}
+                elif not active and total and accepted == total:
+                    stage_eta = _complete_eta("已取得目前官方公佈的 ZIP；來源日期或格式疑義另列。")
+                current_batch = next((item for item in stage.get("datasets", [])
+                                      if isinstance(item, Mapping) and item.get("dataset") == "current"), {})
+                next_probe = _parse_time(current_batch.get("next_check_at_utc"))
+                next_probe_day = next_probe.astimezone(TAIPEI).date() if next_probe else None
+                publication_label = "內政部每月 1、11、21 日發布"
+                if next_probe_day and next_probe_day > now.astimezone(TAIPEI).date():
+                    publication_label += f" · 下次當期資料檢查 {next_probe_day.isoformat()}"
+                output.append({
+                    "id": "economic-batch:moi", "parent_id": f"group:{group}",
+                    "scope": "source_registry", "title": "MOI 實價登錄批次",
+                    "provider": "moi", "category": "taiwan_public",
+                    "status": "updating" if active else "current" if total and accepted == total else "waiting",
+                    "status_label": f"已取得 {accepted:,}/{total:,} 個發布批次",
+                    "cadence": "每月 1、11、21 日追新；季檔依原清冊重核",
+                    "update_owner": "內政部實價登錄下載器",
+                    "latest_at_utc": stage.get("updated_at_utc"),
+                    "data_through": None, "rows": None, "publishable": False, "automation_eligible": True,
+                    "coverage": _coverage(accepted, total, unit="ZIP 批次", label="已取得的官方批次"),
+                    "eta": stage_eta,
+                    "_publication_hint": {"schedule_label": publication_label},
+                    "detail": "區分原始 ZIP 取得、交易日期品質與發布時點。",
+                    "warnings": [],
+                })
             for item in provider["datasets"]:
                 if not isinstance(item, Mapping):
                     continue
@@ -5079,6 +6333,11 @@ def _public_economic_history_sources(root: Path, *, now: datetime) -> list[dict[
                 rejected = int(receipt.get("rejected_rows", 0) or 0)
                 date_issues = int(receipt.get("suspicious_transaction_dates", 0) or 0)
                 ready = good and health in {"acquired", "current_cached"}
+                archive_acquired = (name == 'moi' and ready and receipt.get('requested_scope_acquired') is True
+                    and receipt.get('dataset') == dataset and any(
+                        f.get('kind') == 'raw' and re.fullmatch(r'[a-f0-9]{64}', str(f.get('sha256') or ''))
+                        and f.get('path') == f"objects/moi/{f['sha256']}.zip" and (_integer(f.get('bytes')) or 0) > 0
+                        for f in receipt.get('files', []) if isinstance(f, Mapping)))
                 status = "current" if ready else "waiting" if health in {"pending", "request_budget_exhausted", "provider_deferred"} else "degraded"
                 label = "已取得指定範圍；不是全來源或歷史 PIT 完成" if ready else f"待處理：{health}"
                 if rejected:
@@ -5105,6 +6364,7 @@ def _public_economic_history_sources(root: Path, *, now: datetime) -> list[dict[
                     "warnings": ["資料量為收據統計；頁面不執行完整檔案掃描或上游呼叫。"],
                     "coverage": None, "eta": _unknown_eta("not_measured", "需累積成功下載耗時；權限阻擋不能推算完成時間。"),
                     "economic_history": {"history_complete": False, "historical_point_in_time": False,
+                                         "requested_archive_acquired": archive_acquired,
                                          "rejected_rows": rejected, "next_check_at_utc": _iso(next_check),
                                          "suspicious_transaction_dates": date_issues,
                                          "retry_at_utc": item.get("retry_at_utc")},
@@ -5191,6 +6451,8 @@ def _free_public_registry_sources(root: Path, *, now: datetime) -> list[dict[str
         )
         fresh = _freshness(latest, now=now, window_seconds=26 * 3600)
         explicitly_deferred = implementation.startswith("deferred_by_user")
+        dataset_group = str(source.get("dataset_group") or "free-public-context")
+        planned_only = dataset_group.startswith("future-") and not evidence
         registry_alias = (
             source.get("registry_alias") is True
             or implementation.startswith("reused_existing")
@@ -5202,6 +6464,10 @@ def _free_public_registry_sources(root: Path, *, now: datetime) -> list[dict[str
                 "waiting_schedule",
                 "目前只啟用 Binance、OKX、Bybit；既有檔案保留但不再自動抓取。",
             )
+        elif planned_only:
+            status = "deferred"
+            label = "已登錄候選，尚未排入下載"
+            eta = _not_applicable_eta("deferred", "目前只有來源清冊，等待可執行資料範圍。")
         elif registry_alias:
             status = "current"
             label = "清冊參照；由既有專用端點維護"
@@ -5232,7 +6498,6 @@ def _free_public_registry_sources(root: Path, *, now: datetime) -> list[dict[str
             status = "waiting"
             label = "已登錄，等待首批可驗證回執"
             eta = _unknown_eta("waiting_schedule", "尚無批次速率可估算。")
-        dataset_group = str(source.get("dataset_group") or "free-public-context")
         parent_id = (
             f"group:{dataset_group}"
             if dataset_group in _GROUP_META
@@ -5271,11 +6536,12 @@ def _free_public_registry_sources(root: Path, *, now: datetime) -> list[dict[str
                 "publishable": True,
                 "automation_eligible": not registry_alias
                 and not explicitly_deferred
+                and not planned_only
                 and not any(
                     token in implementation
                     for token in ("pending", "gate", "next_backfill")
                 ),
-                "acquisition_enabled": not registry_alias and not explicitly_deferred,
+                "acquisition_enabled": not registry_alias and not explicitly_deferred and not planned_only,
                 "registry_alias": registry_alias,
                 "detail": str(
                     source.get("history_contract")
@@ -5293,18 +6559,18 @@ def _free_public_registry_sources(root: Path, *, now: datetime) -> list[dict[str
     return output
 
 
-def _calendar_partition_count(start_text: str, end: date, chunk_months: int) -> int:
+def _calendar_partition_windows(start_text: str, end: date, chunk_months: int) -> dict[str, str]:
+    from downloader.download_dune_crypto_history import _add_months
     try:
         cursor = date.fromisoformat(start_text)
     except ValueError:
-        return 0
-    count = 0
+        return {}
+    windows = {}
     while cursor < end:
-        absolute = cursor.year * 12 + cursor.month - 1 + max(1, chunk_months)
-        year, month0 = divmod(absolute, 12)
-        cursor = min(date(year, month0 + 1, 1), end)
-        count += 1
-    return count
+        boundary = min(_add_months(cursor, max(1, chunk_months)), end)
+        windows[cursor.isoformat()] = boundary.isoformat()
+        cursor = boundary
+    return windows
 
 
 def _crypto_history_sources(root: Path, *, now: datetime) -> list[dict[str, Any]]:
@@ -5348,15 +6614,28 @@ def _crypto_history_sources(root: Path, *, now: datetime) -> list[dict[str, Any]
             (root / "data_dune_crypto/receipts" / query_id).glob("*.json")
         )
         receipt_payloads = [_read_json(path, {}) for path in receipts]
-        completed = sum(
-            isinstance(item, Mapping) and item.get("status") == "complete"
-            for item in receipt_payloads
-        )
-        expected = _calendar_partition_count(
+        windows = _calendar_partition_windows(
             str(query.get("history_start") or ""),
             now.date(),
             int(query.get("chunk_months") or 3),
         )
+        expected = len(windows)
+        covered_windows = {}
+        for item in receipt_payloads:
+            if not isinstance(item, Mapping) or item.get("status") != "complete":
+                continue
+            start, end = str(item.get("window_start") or ""), str(item.get("window_end_exclusive") or "")
+            if start not in windows or (start in covered_windows and end <= covered_windows[start]["window_end_exclusive"]):
+                continue
+            try:
+                end_date = date.fromisoformat(end)
+            except ValueError:
+                continue
+            if end_date.isoformat() == end and end > start:
+                covered_windows[start] = item
+        completed = sum(str(item["window_end_exclusive"]) >= windows[start]
+                        for start, item in covered_windows.items())
+        data_through = max(covered_windows.values(), key=lambda item: item["window_end_exclusive"], default=None)
         latest = _latest_time(receipts, receipt_payloads)
         query_results = dune_results.get(query_id, [])
         query_statuses = {str(item.get("status") or "") for item in query_results}
@@ -5367,6 +6646,8 @@ def _crypto_history_sources(root: Path, *, now: datetime) -> list[dict[str, Any]
                     "blocked_subscription",
                     "not_started_subscription",
                     "blocked_credits",
+                    "not_started_credits",
+                    "blocked_execution",
                     "failed",
                     "not_started",
                     "complete",
@@ -5383,6 +6664,7 @@ def _crypto_history_sources(root: Path, *, now: datetime) -> list[dict[str, Any]
         elif dune_run_blocked and query_statuses & {
             "blocked_credits",
             "not_started",
+            "not_started_credits",
         }:
             result_status = "blocked_credits"
         query_progress_live = progress_live and query_id in str(
@@ -5400,6 +6682,9 @@ def _crypto_history_sources(root: Path, *, now: datetime) -> list[dict[str, Any]
             eta = _unknown_eta(
                 "waiting_quota", "HTTP 402 後 fail-closed；等待 credits 恢復。"
             )
+        elif result_status == "blocked_execution":
+            status, label = "blocked", "已送出紀錄待核對"
+            eta = _unknown_eta("external_input", "查詢執行識別碼或精確區間尚待核對。")
         elif result_status in {"failed", "not_started"}:
             status, label = "degraded", "最近分區失敗／尚未啟動"
             eta = _unknown_eta("waiting_schedule", "完成分區保留，下一輪只重試缺口。")
@@ -5441,14 +6726,8 @@ def _crypto_history_sources(root: Path, *, now: datetime) -> list[dict[str, Any]
                 + " 個月",
                 "update_owner": "Dune 版本化 SQL 回補器",
                 "latest_at_utc": _iso(latest),
-                "data_through": max(
-                    (
-                        str(item.get("window_end_exclusive"))
-                        for item in receipt_payloads
-                        if isinstance(item, Mapping)
-                    ),
-                    default=None,
-                ),
+                "data_through": (date.fromisoformat(data_through["window_end_exclusive"]) - timedelta(days=1)).isoformat()
+                if data_through else None,
                 "freshness": fresh,
                 "coverage": _coverage(
                     completed, expected, unit="分區", label="歷史分區"
@@ -5458,8 +6737,7 @@ def _crypto_history_sources(root: Path, *, now: datetime) -> list[dict[str, Any]
                 "eta": eta,
                 "rows": sum(
                     _integer(item.get("rows")) or 0
-                    for item in receipt_payloads
-                    if isinstance(item, Mapping)
+                    for item in covered_windows.values()
                 ),
                 "publishable": False,
                 "automation_eligible": True,
@@ -5468,6 +6746,7 @@ def _crypto_history_sources(root: Path, *, now: datetime) -> list[dict[str, Any]
                 "warnings": [
                     "原始 SQL SHA、execution_id、查詢視窗與可用時間均會落盤。",
                     "鏈上地址標籤流量不等於交易所儲備或償付能力證明。",
+                    "已有免費 DefiLlama 歷史供應量與 DEX 彙總，各沿用其來源定義。",
                 ],
                 "detail_link": None,
             }
@@ -6160,6 +7439,33 @@ def _next_declared_calendar(
 
 def _profile_for_row(row: Mapping[str, Any]) -> dict[str, Any]:
     row_id = str(row.get("id") or "")
+    if row_id.startswith("finmind:") and row.get("finmind_owner") in {"finmind_free", "finmind_sponsor", "finmind_complement"}:
+        return {**_AUTOMATION_PROFILES["group:finmind-free"], "service_keys": (row["finmind_owner"],)}
+    if row_id in _TW_ETF_HISTORY_IDS:
+        return {"mode": "timer", "service_keys": ("tw_public_etf_history",),
+                "schedule_label": "每分鐘由官方 ETF 回補計時器派工", "requires_timer_active": True}
+    if row.get("category") == "tw_research_platform":
+        return {"mode": "timer", "service_keys": ("tw_public_catalogs",), "calendar_time": "01:30",
+                "schedule_label": "每日 01:30 讀取官方資料", "requires_timer_active": True}
+    if row_id == "openbb:fred-long":
+        return dict(_AUTOMATION_PROFILES["group:openbb-compact"])
+    if row_id in {"tej:option-axis-verification", "tej:option-market-batches"}:
+        return dict(_AUTOMATION_PROFILES["group:tej-research"])
+    if row.get("category") == "source_recovery":
+        return {"mode": "on_demand", "service_keys": (),
+                "schedule_label": "依本次固定缺口工作清單"}
+    if row_id == "tej-api:trial":
+        return {"mode": "timer", "service_keys": ("tej_api_trial",),
+                "schedule_label": "以官方日配額與原服務計時器續傳", "requires_timer_active": True}
+    if (row.get("granularity") == "daily" and row.get("implementation") == "implemented_materialized"
+            and row.get("parent_id") in {"group:binance", "group:okx", "group:bybit"}):
+        return {"mode": "timer", "service_keys": ("registered_crypto_daily", "registered_backfill"),
+                "schedule_label": "每日 08:10（台北）由 1m 投影；週日重核全歷史",
+                "calendar_time": "08:10", "requires_timer_active": True}
+    if row_id == "economic-batch:moi":
+        return {"mode": "timer", "service_keys": ("public_economic_history",),
+                "schedule_label": "每月 1、11、21 日依原每小時計時器取樣（台北）",
+                "requires_timer_active": True}
     if row_id.startswith("economic:") and row.get("provider") != "frankfurter":
         return {"mode": "timer", "service_keys": ("public_economic_history",),
                 "schedule_label": "每小時檢查；按來源 TTL 與配額續抓，休市日照常",
@@ -6222,6 +7528,8 @@ def _profile_for_row(row: Mapping[str, Any]) -> dict[str, Any]:
         "shioaji:historical_market_data": _AUTOMATION_PROFILES[
             "group:tw-shioaji-history"
         ],
+        "shioaji:us_stock_kbars": _AUTOMATION_PROFILES["group:us-shioaji-history"],
+        "shioaji:us_stock_ticks": _AUTOMATION_PROFILES["group:us-shioaji-history"],
         "shioaji:on_demand_snapshots": {
             "mode": "on_demand",
             "service_keys": (),
@@ -6468,6 +7776,21 @@ def _operation_state(
     release_state = str((expectation or {}).get("state") or "unknown")
     recent_stream_heartbeat = freshness_age is not None and freshness_age <= 10 * 60
 
+    if row.get("subscription_wait") is True and not row.get("registry_alias"):
+        return "deferred", "waiting_credential", str(row["status_label"])
+    if row.get("category") == "source_recovery":
+        detail = str(row.get("status_label") or "等待來源收據")
+        if raw_status == "updating":
+            return "catching_up", "running", detail
+        if raw_status == "waiting":
+            return "catching_up", "waiting", detail
+        if raw_status == "stale" and automation.get("automatic_update") is True:
+            state = "scheduled" if automation.get("next_run_at_utc") else "waiting"
+            return "catching_up", state, detail
+        if raw_status == "current":
+            return "complete", "idle_current", detail
+        return "unable", "blocked", detail
+
     if scope == "credential_gate":
         return (
             "control",
@@ -6552,9 +7875,21 @@ def _operation_state(
         return "unable", "failed", "自動 timer 已啟用，但沒有下一次觸發"
     if raw_status in {"blocked", "unavailable"}:
         return "unable", "blocked", str(row.get("status_label") or "來源不可用")
+    if raw_status == "partial" and row.get("id") in _TW_ETF_HISTORY_IDS:
+        if eta_state == "blocked":
+            return "unable", "blocked", str((row.get("eta") or {}).get("basis") or "等待官方原件修復")
+        if automation.get("job_running") is True and eta_state != "waiting_source_lock":
+            return "catching_up", "running", "官方 ETF 回補服務執行中"
+        if automation.get("automatic_update") is not True:
+            return "unable", "unverified", "等待 ETF 回補計時器的運行證據"
+        return "catching_up", scheduled_execution, str(row.get("status_label") or "等待 ETF 回補排程")
     if raw_status == "degraded":
         if actively_working:
             return "catching_up", "running", "正在修復已知缺口"
+        if eta_state == "source_gaps":
+            return "unable", "source_quality_review", str(row.get("status_label") or "已到目標日期，來源缺口待核對")
+        if eta_state == "waiting_audit":
+            return "unable", "unverified", str(row.get("status_label") or "等待資料稽核")
         return "unable", "failed", str(row.get("status_label") or "完整性稽核未通過")
     if mode == "on_demand":
         # No standing acquisition target exists. The last snapshot's age must
@@ -6782,7 +8117,8 @@ def _acquisition_progress(
     # The main history receipt stops at verified sessions; adding a calendar
     # day would invent a target on weekends/holidays (e.g. 2026-09-25).
     main_history = row.get("id") == "taifex:public-history"
-    preparing_for_date = None if rule_archive or aggregate_archive or main_history else _next_data_date(data_through)
+    fixed_batch = row.get("category") == "source_recovery"
+    preparing_for_date = None if fixed_batch or rule_archive or aggregate_archive or main_history else _next_data_date(data_through)
     if str(row.get('id', '')).startswith('finmind:'):
         release_hint = publication
         if isinstance(release_hint, Mapping) and release_hint.get('schedule_kind') == 'historical_release_inference':
@@ -6794,7 +8130,7 @@ def _acquisition_progress(
         or ((_integer(row.get("rows")) or 0) > 0)
         or operation == "streaming"
     )
-    up_to_date = operation in {"complete", "streaming"}
+    up_to_date = not fixed_batch and operation in {"complete", "streaming"}
     coverage_complete = ratio >= 1.0 if ratio is not None else False
     batch_complete = operation == "complete" or (
         coverage_complete and execution not in {"running", "streaming"}
@@ -6808,6 +8144,9 @@ def _acquisition_progress(
     elif up_to_date:
         state = "complete"
         label = "取得完成且已到最新"
+    elif fixed_batch and operation == "complete":
+        state = "complete"
+        label = "已驗收本批工作範圍"
     elif operation == "unable":
         state = "blocked"
         label = (
@@ -6834,6 +8173,9 @@ def _acquisition_progress(
     elif first_data_observed and preparing_for_date:
         state = "acquiring"
         label = f"首筆已到；取得中並準備下一資料日 {preparing_for_date}"
+    elif fixed_batch:
+        state = "acquiring" if execution == "running" else "waiting"
+        label = "正在處理本批" if execution == "running" else "本批等待原排程"
     elif first_data_observed:
         state = "acquiring"
         label = "已收到資料；取得中"
@@ -6905,8 +8247,10 @@ def _row_sort_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
         "registry_alias": 10,
         "not_applicable": 11,
         "not_configured": 12,
+        "source_quality_review": 13,
         "failed": 13,
         "blocked": 14,
+        "unverified": 15,
         "unknown": 15,
     }
     eta = _number((row.get("eta") or {}).get("remaining_seconds"))
@@ -6958,6 +8302,11 @@ def _enrich_and_sort_rows(
         row["endpoint_id"] = str(row.get("id") or "")
         row["operation_state"] = operation
         row["operation_label"] = _OPERATION_LABELS[operation]
+        fixed_batch = row.get("category") == "source_recovery"
+        if fixed_batch and operation == "complete":
+            row["operation_label"] = "已完成本批"
+        elif fixed_batch and operation == "catching_up":
+            row["operation_label"] = "回補中" if execution == "running" else "已排程等待"
         row["operation_rank"] = _OPERATION_ORDER[operation]
         row["execution_state"] = execution
         row["operation_reason"] = reason
@@ -6966,7 +8315,7 @@ def _enrich_and_sort_rows(
             "control",
             "reference",
         }
-        row["is_latest"] = operation == "streaming" or (operation == "complete")
+        row["is_latest"] = not fixed_batch and operation in {"streaming", "complete"}
         row["last_verified_at_utc"] = row.get("latest_at_utc")
         row["automation"] = automation
         row["publication"] = publication
@@ -7100,6 +8449,8 @@ def _monitor_integrity_checks(
 def _market_category(row: Mapping[str, Any]) -> str:
     row_id = str(row.get("id") or "")
     parent = str(row.get("parent_id") or "")
+    if row.get('category') == 'source_recovery' and row.get('market_category') in _MARKET_CATEGORY_LABELS:
+        return row['market_category']
     if row_id.startswith("economic:"):
         return "taiwan_public" if row.get("provider") == "moi" else "forex" if row.get("provider") == "frankfurter" else "macro"
     if row_id.startswith("inventory:pepperstone:"):
@@ -7157,9 +8508,15 @@ def _market_category(row: Mapping[str, Any]) -> str:
 def _record_stats_for_row(
     row: Mapping[str, Any], inventory: Mapping[str, Any]
 ) -> dict[str, Any]:
-    if (str(row.get("id") or "").startswith(("finlab:", "keyed-public:", "economic:")) or row.get("id") == "taifex:rule-history") and isinstance(row.get("record_stats"), Mapping):
-        return dict(row["record_stats"])
     row_id = str(row.get("id") or "")
+    daily_projection = (
+        row_id.startswith("product:") and row.get("granularity") == "daily"
+        and row.get("implementation") == "implemented_materialized"
+        and row.get("parent_id") in {"group:binance", "group:okx", "group:bybit"}
+    )
+    if (row_id.startswith(("finlab:", "keyed-public:", "economic:")) or row_id == "taifex:rule-history"
+            or row.get("category") == "source_recovery" or daily_projection) and isinstance(row.get("record_stats"), Mapping):
+        return dict(row["record_stats"])
     provisional_stats = row.get("_provisional_feature_stats")
     if row_id.startswith("tw-public:provisional-feature:") and isinstance(provisional_stats, Mapping):
         return {
@@ -7205,6 +8562,8 @@ def _record_stats_for_row(
             + (" 此列沿用實體檔案統計，不可與母群組重複加總。" if key != row_id else "")
         )
         return result
+    if row.get("category") == "tw_research_platform" and isinstance(row.get("record_stats"), Mapping):
+        return dict(row["record_stats"])
     return {
         "count": None, "first": None, "last": None,
         "files_inspected": 0, "files_total": None, "state": "unverified",
@@ -7352,6 +8711,8 @@ def build_data_monitor_public_status(
     record_inventory: Mapping[str, Any] | None = None,
     tick_inventory: Mapping[str, Any] | None = None,
     bar_inventory: Mapping[str, Any] | None = None,
+    tej_catalog_snapshot: Path | None = None,
+    finlab_receipts: Any = None,
     timing_ms: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Build the complete public registry and current monitor projection."""
@@ -7489,8 +8850,9 @@ def build_data_monitor_public_status(
     finmind_sources = _finmind_free_sources(
         root, now=observed, service=finmind_service,
         complement_service=finmind_complement_service,
+        sponsor_service=finmind_sponsor_service,
     )
-    finlab_sources = _finlab_candidate_sources(root, now=observed)
+    finlab_sources = _finlab_candidate_sources(root, now=observed,receipt_projection=finlab_receipts)
     finlab_acquisition = _finlab_acquisition_status(
         root, finlab_sources,
         service=service_states.get("finlab_local", {}), now=observed,
@@ -7569,7 +8931,8 @@ def build_data_monitor_public_status(
         + finmind_sources
         + ([finlab_catalog_endpoint] if finlab_catalog_endpoint is not None else [])
         + finlab_sources
-        + _tej_sources(root, now=observed)
+        + _tej_sources(root, now=observed, catalog_snapshot=tej_catalog_snapshot)
+        + _targeted_recovery_sources(root, now=observed, openbb=openbb)
         + _yahoo_inventory_rows()
         + history_logical
     )

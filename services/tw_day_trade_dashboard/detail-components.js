@@ -51,14 +51,74 @@
       return `<small class="price-entry-distance" data-price-field="${esc(key)}">距進場 ${signed(metric.change_pct)}% · ${metric.approximate_ticks ? "約 " : ""}${signed(metric.ticks)} tick</small>`;
     }
 
+    function exitReplayNotice(row) {
+      if (row?.exit_simulation_replay !== true
+        || row.exit_replay_contract !== "post_interruption_retained_inventory_minute_replay_v1") return "";
+      return `<small class="execution-recovery">出場修復回放（非券商成交）</small><small>修復記錄 ${esc(sourceClock(row.exit_reconstructed_at))}（臺北） · 原始進場保留</small>`;
+    }
+
+    function terminalPaperCloseLabel(reason, closingStatus) {
+      if (reason === "13_33_delayed_close_paper_settlement") return "13:33 延後收盤紙上結算（非券商成交）";
+      if (reason === "13_30_unlimited_close_paper_settlement" || closingStatus === "paper_settled_not_exchange_fill") {
+        return "紙上收盤結算（非券商成交）";
+      }
+      return "";
+    }
+
+    function brokerFirstNotice(position) {
+      const row = position?.broker_first_execution;
+      if (product !== "tw_day_trade" || row?.contract !== "shioaji_stock_simulation_first_paper_residual_v1") return "";
+      const status = {
+        broker_fully_confirmed: "已收到全數模擬成交回報",
+        broker_rejected: "永豐模擬委託遭拒",
+        broker_cancelled_unfilled_remainder: "未成交餘量已取消",
+        broker_outcome_unknown: "永豐原單結果不明",
+        partial_broker_report_by_deadline: "時限內只收到部分回報",
+        broker_no_deal_report_by_deadline: "逾時未收到永豐成交回報",
+        broker_not_sent_by_deadline: "永豐未能在時限內送出",
+        broker_pre_send_failure: "永豐委託送出前失敗",
+        broker_partial_owned_inventory: "已平倉可核對的永豐模擬庫存",
+        waiting_for_broker: "等待永豐模擬回報",
+        simulation_unavailable: "永豐模擬路徑未就緒",
+        broker_inventory_unverified: "無可核對的永豐模擬庫存",
+        send_window_missed: "已錯過永豐送單時間",
+        decision_superseded_before_send: "未送出，已有更新的策略訊號",
+        submission_uncertain: "暫無法確認永豐原單",
+      }[row.status];
+      if (!status) return "";
+      const phase = {entry: "開盤", rebalance_entry: "加碼", rebalance_exit: "減碼",
+        take_profit: "停利", stop_loss: "停損", passive_exit: "尾盤限價",
+        force_exit: "尾盤市價", closing_auction: "收盤集合競價"}[row.phase];
+      const reference = {official_open: "官方開盤價", official_close: "官方收盤價", local_paper: "本機紙上模擬"}[row.paper_fallback_basis];
+      const items = [`${phase ? `${phase} · ` : ""}${status} · 確認 ${number(row.broker_confirmed_shares)} 股`];
+      if (Number(row.paper_fallback_shares) > 0 && reference) items.push(`紙上回補 ${number(row.paper_fallback_shares)} 股 · ${reference}（非永豐成交）`);
+      if (Number(row.unresolved_broker_order_shares) > 0) items.push(`原單 ${number(row.unresolved_broker_order_shares)} 股待對帳`);
+      if (Number(row.unpriced_shares) > 0) items.push(`${number(row.unpriced_shares)} 股尚無可核對結果`);
+      if (Number(row.late_broker_shares) > 0) items.push(`含晚到回報 ${number(row.late_broker_shares)} 股`);
+      return items.map(text => `<small class="broker-first-outcome">${esc(text)}</small>`).join("");
+    }
+
     function liquidation(row, signedShares) {
       if (row.nontrade_settlement_contract || row.status === "nontrade_book_settled") {
         return {fields: null, label: row.nontrade_reference_time_unknown ? "官方日報收盤價（非成交、時間未知）" : "最後觀測（非成交）", at: row.nontrade_reference_observed_at};
       }
       const closed = row.status === "closed" || (Number(row.filled_shares) > 0 && signedShares === 0);
       return {fields: closed ? ["exit_price", "last_exit_price"] : "last_mark_price",
-        label: closed ? "清算（已平倉）" : "清算",
+        label: closed ? (terminalPaperCloseLabel(row.exit_reason, row.closing_auction_order_status) ? "收盤帳面價" : "清算（已平倉）") : "清算",
         at: closed ? row.exit_exchange_at || row.exit_at || row.last_exit_at : row.last_quote_at};
+    }
+
+    function exitPriceText(row, signedShares, paperClose) {
+      const fields = ["exit_price", "last_exit_price"];
+      const closed = row.status === "closed" || signedShares === 0;
+      if (row.exit_price != null && !withheld(row, "exit_price")) return quoteText(row, "exit_price");
+      if (row.last_exit_price != null && !withheld(row, "last_exit_price")) {
+        return `${closed ? "" : "部分 "}${quoteText(row, "last_exit_price")}`;
+      }
+      if (fields.some(field => withheld(row, field))) {
+        return `${paperClose ? "帳面已結算・" : closed ? "已平倉・" : "部分出場・"}${pendingQuoteText(row, fields)}`;
+      }
+      return paperClose ? "帳面已結算" : "持倉中";
     }
 
     function dailyReference(row) {
@@ -84,7 +144,7 @@
         ? ` · ${esc(daily.requested_session_date)} 日行情待發布，非當日報價` : "";
       const overview = `<small class="public-daily-quote" data-daily-session="${esc(daily.session_date)}">官方日行情 ${esc(daily.session_date)} · ${lines.shift()}${prior}</small>`;
       const details = lines.length
-        ? `<details class="daily-reference-details"><summary>完整官方日資料${visible("next_upper_limit") || visible("next_lower_limit") ? "／次日界線" : ""}</summary>${lines.map(line => `<small>${line}</small>`).join("")}</details>` : "";
+        ? `<details class="daily-reference-details" data-disclosure-key="quote/${esc([row.symbol || row.benchmark_id, daily.session_date, daily.requested_session_date].join("/"))}"><summary>完整官方日資料${visible("next_upper_limit") || visible("next_lower_limit") ? "／次日界線" : ""}</summary>${lines.map(line => `<small>${line}</small>`).join("")}</details>` : "";
       return `${overview}${details}<small>來源 ${esc(source.source)} · 取得 ${sourceClock(daily.received_at)}（臺北） · 非分鐘成交</small>`;
     }
 
@@ -169,11 +229,11 @@
       const {signedShares, realized:realizedNet, unrealized:unrealizedNet, total:totalNet} = resolvedPositionPnl(row);
       const mark = liquidation(row, signedShares);
       const nontrade = Boolean(row.nontrade_settlement_contract || row.status === "nontrade_book_settled");
-      const bracketNotes = `${row.price_limit_band_kind === "recorded_system_band_without_daily_price_limit"
+      const bracketNotes = `${exitReplayNotice(row)}${brokerFirstNotice(row)}${row.price_limit_band_kind === "recorded_system_band_without_daily_price_limit"
         ? "<small>無每日漲跌幅限制；TP／SL 依系統委託邊界推導，並非一般漲跌停。</small>" : ""}${row.paper_bracket_full_cross_assumed
         ? "<small>穿價後全數出場為模擬假設，非交易所或券商成交。</small>" : ""}`;
-      const exitReason = row.exit_reason === "13_33_delayed_close_paper_settlement"
-        ? "13:33 延後收盤模擬沖銷（非券商成交）" : (row.exit_reason || row.status || "—");
+      const paperClose = terminalPaperCloseLabel(row.exit_reason, row.closing_auction_order_status);
+      const exitReason = paperClose || row.exit_reason || row.status || "—";
       if (product === "tw_overnight") {
         const openStatus = row.opening_exit_order_status || "尚未送出";
         return `<tr data-public-signal-key="${esc(row.public_signal_key || "")}">
@@ -186,18 +246,22 @@
         </tr>`;
       }
       return `<tr data-public-signal-key="${esc(row.public_signal_key || "")}">
-        <td><strong>${esc(strategyLabel(row))}</strong> ${badge(row.side === "long" ? "多" : "空", row.side === "long" ? "good" : "bad")}<small>${esc(row.session_date)} · ${esc(row.symbol)} ${esc(row.name || "")}</small></td>
+        <td><strong>${esc(strategyLabel(row))}</strong> ${badge(row.side === "long" ? "多" : "空", row.side === "long" ? "good" : "bad")}<small>${row.closeReferenceSession ? "原交易日 " : ""}${esc(row.session_date)} · ${esc(row.symbol)} ${esc(row.name || "")}</small>${row.closeReferenceSession ? `<small>${esc(row.closeReferenceSession)} 官方收盤參考：${Number.isFinite(row.closeReference) ? money(row.closeReference) : row.verifiedNoTrade ? "官方確認零成交，無收盤成交價" : "未取得"}（非成交）</small>` : ""}</td>
         <td><strong>${pct(row.target_weight)}</strong><small>成交 ${number(row.filled_shares)}／預計 ${number(row.requested_shares)} 股</small><small>${nontrade ? "帳面剩餘" : "未平倉"} ${number(Math.abs(signedShares))} 股${Number(row.target_unsubmitted_shares || 0) > 0 ? ` · 目標缺口 ${number(row.target_unsubmitted_shares)} 股` : ""}</small></td>
-        <td><strong>進 ${quoteText(row, "entry_price")}</strong><small>${esc(row.counterfactual_open_replay ? replayTimingText(row, row.entry_at) : shortTime(row.entry_at))}</small>${row.historical_open_fallback_fill ? "<small>09:01 開盤價假設進場；首筆時間及成交量未確認</small>" : ""}<small>${mark.label} ${mark.fields ? quoteText(row, mark.fields) : "—"} · ${shortTime(mark.at)}</small>${mark.fields ? priceDistanceText(row, mark.fields) : ""}</td>
-        <td><strong>TP ${quoteText(row, "take_profit_price", sourceNumber)} · SL ${quoteText(row, "stop_trigger_price", sourceNumber)}</strong>${bracketNotes}<small>${esc(row.stop_order_status)}</small><small>13:20 ${quoteText(row, "eod_limit_price", sourceNumber)} · ${esc(row.eod_limit_order_status || "未到")} · ${shortTime(row.eod_limit_submitted_at)}</small><small>13:25 ${quoteText(row, "closing_auction_limit_price", sourceNumber)} · ${nontrade ? "未成交・假設帳面結算" : esc(row.closing_auction_order_status || "未到")}</small></td>
-        <td>${nontrade ? `<strong>假設帳面結算（非成交）</strong><small>${number(row.nontrade_settlement_shares)} 股 · ${row.nontrade_reference_time_unknown ? "官方日報收盤價，成交時間未知" : `最後觀測 ${shortTime(row.nontrade_reference_observed_at)}`}</small>${row.nontrade_reference_before_entry ? "<small>參考成交早於回放進場時間</small>" : ""}${row.last_exit_at ? `<small>先前部分模擬出場 ${shortTime(row.last_exit_at)}</small>` : ""}` : `<strong>${row.exit_price != null && !withheld(row, "exit_price") ? quoteText(row, "exit_price") : row.last_exit_price != null && !withheld(row, "last_exit_price") ? `${row.status === "closed" || signedShares === 0 ? "" : "部分 "}${quoteText(row, "last_exit_price")}` : withheld(row, "exit_price") || withheld(row, "last_exit_price") ? `${row.status === "closed" || signedShares === 0 ? "已平倉・" : "部分出場・"}${pendingQuoteText(row, ["exit_price", "last_exit_price"])}` : "持倉中"}</strong>${priceDistanceText(row, ["exit_price", "last_exit_price"])}<small>${esc(exitReason)}</small><small>${shortTime(row.exit_at || row.last_exit_at)}</small>`}</td>
-        <td><strong class="${pnlClass(totalNet)}">總 ${money(totalNet)}</strong><small class="${pnlClass(realizedNet)}">${nontrade ? "帳面損益（含假設結算）" : "已實現"} ${money(realizedNet)}</small>${nontrade ? `<small>模擬成交已實現 ${money(row.execution_realized_net_pnl_twd)} · 假設出場成本 ${money(row.nontrade_assumed_exit_fee_twd)}</small>` : `<small class="${pnlClass(unrealizedNet)}">未實現 ${money(unrealizedNet)} · ${row.valuation_stale ? badge("延用", "warn") : badge("新鮮", "good")}</small>`}</td>
+        <td><strong>進 ${quoteText(row, "entry_price")}</strong><small>${esc(row.counterfactual_open_replay ? replayTimingText(row, row.entry_at) : shortTime(row.entry_at))}</small>${row.historical_open_fallback_fill ? "<small>09:01 開盤價假設進場；首筆時間及成交量未確認</small>" : ""}${row.entry_open_capacity_proxy_shares > 0 ? `<small>${number(row.entry_open_capacity_proxy_shares)} 股採開盤價備援 · 無即時買賣盤，非券商成交</small>` : ""}<small>${mark.label} ${mark.fields ? quoteText(row, mark.fields) : "—"} · ${shortTime(mark.at)}</small>${mark.fields ? priceDistanceText(row, mark.fields) : ""}</td>
+        <td><strong>TP ${quoteText(row, "take_profit_price", sourceNumber)} · SL ${quoteText(row, "stop_trigger_price", sourceNumber)}</strong>${bracketNotes}<small>${esc(row.stop_order_status)}</small><small>13:20 ${quoteText(row, "eod_limit_price", sourceNumber)} · ${esc(row.eod_limit_order_status || "未到")} · ${shortTime(row.eod_limit_submitted_at)}</small><small>13:25 ${quoteText(row, "closing_auction_limit_price", sourceNumber)} · ${nontrade ? "未成交・假設帳面結算" : paperClose ? "已作紙上收盤結算" : esc(row.closing_auction_order_status || "未到")}</small></td>
+        <td>${nontrade ? `<strong>假設帳面結算（非成交）</strong><small>${number(row.nontrade_settlement_shares)} 股 · ${row.nontrade_reference_time_unknown ? "官方日報收盤價，成交時間未知" : `最後觀測 ${shortTime(row.nontrade_reference_observed_at)}`}</small>${row.nontrade_reference_before_entry ? "<small>參考成交早於回放進場時間</small>" : ""}${row.last_exit_at ? `<small>先前部分模擬出場 ${shortTime(row.last_exit_at)}</small>` : ""}` : `<strong>${exitPriceText(row, signedShares, paperClose)}</strong>${priceDistanceText(row, ["exit_price", "last_exit_price"])}<small>${esc(exitReason)}</small><small>${shortTime(row.exit_at || row.last_exit_at)}</small>`}</td>
+        <td><strong class="${pnlClass(totalNet)}">${row.closeReferenceSession ? "帳本總損益" : "總"} ${money(totalNet)}</strong><small class="${pnlClass(realizedNet)}">${nontrade ? "帳面損益（含假設結算）" : "已實現"} ${money(realizedNet)}</small>${nontrade ? `<small>模擬成交已實現 ${money(row.execution_realized_net_pnl_twd)} · 假設出場成本 ${money(row.nontrade_assumed_exit_fee_twd)}</small>` : `<small class="${pnlClass(unrealizedNet)}">未實現 ${money(unrealizedNet)} · ${row.closeReferenceSession && String(mark.at || "").slice(0, 10) !== row.closeReferenceSession ? badge("前期帳本估值", "warn") : row.valuation_stale ? badge("延用", "warn") : badge("新鮮", "good")}</small>`}</td>
       </tr>`;
 
     }
 
     function signalRow(row, {position, mode, sessionDate, selectedKey = ""} = {}) {
-      position = row.position || position;
+      const href = product === "tw_day_trade" ? Dashboard.stockResearchHref?.(row.symbol,
+        {date: row.session_date, mode: row.market, key: row.public_signal_key, view: "ledger"}) : "";
+      const ticker = href ? `<a class="stock-research-link" href="${esc(href)}">${esc(row.symbol)}</a>` : `<strong>${esc(row.symbol)}</strong>`;
+      const sourceRecovered = row.reason === "original_published_targets_recovered_unexecuted";
+      position = sourceRecovered ? null : row.position || position;
       const sideLabel = row.side === "long" ? "多" : row.side === "short" ? "空" : row.side;
       const positionPnl = position ? resolvedPositionPnl(position) : null;
       const hasFill = product === "tw_overnight"
@@ -216,21 +280,25 @@
       const minuteReplay = row.counterfactual_0901_price_fill === true
         || String(row.entry_fill_policy || "").startsWith("official_open_signal_0900_execute_0901");
       const openFallback = row.historical_open_fallback_fill === true || position?.historical_open_fallback_fill === true;
+      const capacityProxy = Number(position?.entry_open_capacity_proxy_shares || 0) > 0;
       const fillLabel = openFallback ? "09:01 假設進場（官方當日開盤價；首筆時間、成交量未確認）"
+        : capacityProxy ? "部分或全部採用開盤價備援（紙上假設）"
         : minuteReplay ? "09:01 首分鐘價反事實模擬" : "因果報價紙上模擬";
       const targetGap = Math.max(0, Number(row.requested_shares || 0) - Number(row.filled_shares || 0));
-      const inventory = row.current_target_inventory;
+      const inventory = sourceRecovered ? null : row.current_target_inventory;
+      const recoveryNotice = exitReplayNotice(position) + (sourceRecovered ? "" :
+        brokerFirstNotice(row.broker_first_execution ? row : position));
       const inventoryHtml = inventory
         ? `<small>版本 ${number(inventory.signal_revision)} · 庫存 ${number(inventory.signed_shares)} 股／目標 ${inventory.target_signed_shares == null ? "待取價" : `${number(inventory.target_signed_shares)} 股`}</small><small>本版增倉成交 ${number(row.filled_shares)} 股 · 減倉成交 ${number(row.reduction_filled_shares)} 股</small>`
         : "";
       const entryHeading = hasTarget
         ? `<strong class="${openingPrice == null && !withheld(row, "sizing_open_price") && !withheld(row, "execution_price") ? "negative" : ""}">開盤計價 ${quoteText(row, row.counterfactual_open_replay ? ["sizing_open_price", "execution_price"] : "sizing_open_price")}</strong>`
         : `<strong>${inventory ? "零目標・減倉至零" : "零權重・不下單"}</strong>`;
-      const entryDescription = hasFill
+      const entryDescription = sourceRecovered ? "原始模型輸出已找回；未重播委託或成交" : hasFill
         ? `${fillLabel} ${row.execution_price != null || withheld(row, "execution_price") ? quoteText(row, "execution_price") : quoteText(position, "entry_price")} · 名目 ${money(entryNotional)}`
         : inventory ? "本版無增倉成交；既有成交與費用另行保留"
         : hasTarget ? "完整模型訊號已保留 · 0 股紙上成交" : "不需開盤計價";
-      const entryCounters = inventory
+      const entryCounters = sourceRecovered ? "已核對無成交；原始委託數量未記錄，不視為零目標" : inventory
         ? `本版增倉委託 ${number(row.requested_shares)}／增倉成交 ${number(row.filled_shares)}／尚未成交 ${number(targetGap)} 股 · 減倉委託 ${number(row.reduction_requested_shares)}／減倉成交 ${number(row.reduction_filled_shares)} 股`
         : `${hasTarget && !hasFill ? `${esc(signalReasonLabel(row.reason || row.status))} · ` : ""}模型目標 ${number(row.requested_shares)}／紙上成交 ${number(row.filled_shares)}／${minuteReplay ? "容量限制未建立委託" : "尚未成交"} ${number(targetGap)} 股${openFallback ? " · 數量為假設，非券商或交易所成交" : minuteReplay ? ` · 09:01 容量 ${number(row.minute_kbar_capacity_shares)}` : ` · L1 ${number(row.top_book_capacity_shares)}`}`;
       const modeTotalEquity = row.session_date === sessionDate ? Number(mode?.total_equity_twd) : NaN;
@@ -238,15 +306,18 @@
         ? Number(positionPnl.total) / modeTotalEquity * 100
         : null;
       const currentPrice = isOpen ? position.last_mark_price : position?.exit_price ?? position?.last_exit_price;
-      const currentLabel = nontrade ? "假設帳面結算（非成交）" : isOpen ? (indicative ? "參考快照估值（非成交證據）" : "現在可清算價") : hasPosition ? "已平倉價" : hasFill ? "紙上已成交・估值未取得" : inventory ? "本版無新增持倉" : "未成交";
+      const paperClose = terminalPaperCloseLabel(position?.exit_reason, position?.closing_auction_order_status);
+      const currentLabel = nontrade ? "假設帳面結算（非成交）" : isOpen ? (indicative ? "參考快照估值（非成交證據）" : "現在可清算價") : hasPosition ? (paperClose || "已平倉價") : hasFill ? "紙上已成交・估值未取得" : inventory ? "本版無新增持倉" : "未成交";
       const missingPnlLabel = hasFill ? "估值資料未取得" : inventory ? "請見原成交生命週期" : "不計盈虧";
       const currentAt = nontrade ? position?.nontrade_reference_observed_at : isOpen ? position.last_quote_at : position?.exit_at ?? position?.last_exit_at;
       const reasonText = signalReasonLabel(row.reason || row.status);
-      const eligibility = row.day_trade_eligible
+      const eligibility = sourceRecovered ? badge("原始資格欄位未記錄", "warn") : row.day_trade_eligible
         ? badge(row.sell_first_allowed ? "可雙向" : "僅買先", row.sell_first_allowed ? "good" : "warn")
         : badge("不可當沖", "bad");
-      const result = openFallback ? badge("假設進場", "warn") : badge(row.status, row.status === "ready" ? "good" : row.status === "partial_depth" ? "warn" : row.status === "hold" ? "" : "bad");
-      const selected = signalRowKey(row) === selectedKey ? " is-selected" : "";
+      const result = sourceRecovered ? badge("未執行", "warn") : openFallback || capacityProxy ? badge("假設進場", "warn") : badge(row.status, row.status === "ready" ? "good" : row.status === "partial_depth" ? "warn" : row.status === "hold" ? "" : "bad");
+      const featureOpen = signalRowKey(row) === selectedKey;
+      const selected = featureOpen ? " is-selected" : "";
+      const featureButton = `<button type="button" class="signal-feature-toggle" data-signal-feature-toggle aria-pressed="${featureOpen}" aria-controls="signal-feature-panel" aria-label="特徵摘要：${esc(row.symbol)} ${esc(strategyLabel(row))}">特徵摘要</button>`;
       if (product === "tw_overnight") {
         const historical = row.counterfactual_overnight_replay === true;
         const sizingLabel = row.sizing_price_at_decision != null ? "13:20 計價" : "13:25 歷史計價";
@@ -262,8 +333,8 @@
           ? Number(positionPnl.total) / modeTotalEquity * 100
           : null;
         return `<tr data-signal-key="${esc(signalRowKey(row))}" data-public-signal-key="${esc(row.public_signal_key || "")}" class="signal-row${selected}">
-          <td><strong>${esc(strategyLabel(row))}</strong><small>${shortTime(row.signal_at)}</small></td>
-          <td><strong>${esc(row.symbol)}</strong> ${badge(sideLabel, row.side === "long" ? "good" : row.side === "short" ? "bad" : "")}<small>${esc(row.name || "")}</small><small>${eligibility} ${result}</small>${futuresBadge(row.stock_futures)}</td>
+          <td><strong>${esc(strategyLabel(row))}</strong><small>${shortTime(row.signal_at)}</small>${featureButton}</td>
+          <td>${ticker} ${badge(sideLabel, row.side === "long" ? "good" : row.side === "short" ? "bad" : "")}<small>${esc(row.name || "")}</small><small>${eligibility} ${result}</small>${futuresBadge(row.stock_futures)}</td>
           <td><strong>${sourceNumber(row.raw_score ?? row.score)}</strong><small>持倉目標 ${pct(row.target_weight)}</small><small>${esc(signalReasonLabel(row.reason || row.status))}</small></td>
           <td><strong>${sizingLabel} ${quoteText(row, ["sizing_price_at_decision", "sizing_price_at_13_25", "sizing_open_price"])}</strong><small>${row.side === "long" ? "漲停買進" : row.side === "short" ? "跌停賣空" : "零權重"} · ${quoteText(row, "order_limit_price")}</small><small>目標 ${number(row.requested_shares)} 股 · ${row.simtrade === true ? "目前為試撮" : "等待／已見正式行情"}</small></td>
           <td><strong>${hasFill ? `${historical ? "官方收盤反事實" : "收盤成交"} ${position ? quoteText(position, "entry_price") : quoteText(row, "execution_price")}` : historical ? "歷史反事實未成交" : "尚無實際收盤成交"}</strong><small>${hasPosition ? `${isOpen ? (historical ? "期末估值" : "可清算") : (historical ? "官方開盤反事實沖銷" : "開盤沖銷")} ${quoteText(position, isOpen ? "last_mark_price" : ["exit_price", "last_exit_price"])} · ${shortTime(currentAt)}` : hasFill ? "紙上已成交；對應持倉估值未取得" : historical ? "不補造歷史成交" : `訊號時 bid／ask ${quoteText(row, "bid", sourceNumber)}／${quoteText(row, "ask", sourceNumber)}`}</small>${hasPosition ? priceDistanceText(position, isOpen ? "last_mark_price" : ["exit_price", "last_exit_price"]) : ""}<small class="${pnlClass(positionPnl?.total)}">該檔盈虧 ${hasPosition ? money(positionPnl.total) : missingPnlLabel}</small></td>
@@ -271,10 +342,10 @@
         </tr>`;
       }
       return `<tr data-signal-key="${esc(signalRowKey(row))}" data-public-signal-key="${esc(row.public_signal_key || "")}" class="signal-row${selected}">
-        <td><strong>${esc(strategyLabel(row))}</strong><small>${esc(signalTimingText(row))}</small></td>
-        <td><strong>${esc(row.symbol)}</strong> ${badge(sideLabel, row.side === "long" ? "good" : row.side === "short" ? "bad" : "")}<small>${esc(row.name || "")}</small><small>${eligibility} ${result}</small>${futuresBadge(row.stock_futures)}</td>
+        <td><strong>${esc(strategyLabel(row))}</strong><small>${esc(signalTimingText(row))}</small>${featureButton}</td>
+        <td>${ticker} ${badge(sideLabel, row.side === "long" ? "good" : row.side === "short" ? "bad" : "")}<small>${esc(row.name || "")}</small><small>${eligibility} ${result}</small>${futuresBadge(row.stock_futures)}</td>
         <td><strong>${sourceNumber(row.raw_score ?? row.score)}</strong><small>持倉目標 ${pct(row.target_weight)}</small>${inventoryHtml}<small>${esc(reasonText)}</small></td>
-        <td>${entryHeading}<small>${entryDescription}</small><small>${entryCounters}</small></td>
+        <td>${entryHeading}<small>${entryDescription}</small><small>${entryCounters}</small>${recoveryNotice}</td>
         <td><strong>${currentLabel} ${hasPosition && !nontrade ? quoteText(position, isOpen ? "last_mark_price" : ["exit_price", "last_exit_price"]) : "—"}</strong><small>${hasPosition ? `${nontrade ? "最後觀測 " : ""}${shortTime(currentAt)}` : `訊號時 bid／ask ${quoteText(row, "bid", sourceNumber)}／${quoteText(row, "ask", sourceNumber)}`}</small>${hasPosition && !nontrade ? priceDistanceText(position, isOpen ? "last_mark_price" : ["exit_price", "last_exit_price"]) : ""}<small class="${pnlClass(positionPnl?.total)}">該檔盈虧 ${hasPosition ? money(positionPnl.total) : missingPnlLabel}</small></td>
         <td><strong class="${pnlClass(positionPnl?.total)}">佔該模式總權益 ${equityImpactPct == null ? "—" : `${equityImpactPct >= 0 ? "+" : ""}${displayPct(equityImpactPct)}`}</strong><small>模式總權益 ${Number.isFinite(modeTotalEquity) ? summaryMoney(modeTotalEquity) : "—"}</small><small>${hasPosition ? (nontrade ? badge("非成交帳面估算", "warn") : position.valuation_stale ? badge("估值延用", "warn") : badge("估值新鮮", "good")) : hasFill ? "已成交；待取得對應持倉估值" : inventory ? "庫存盈虧歸屬原成交，不重複歸入本版" : "未成交不納入"}</small></td>
       </tr>`;
@@ -283,8 +354,13 @@
 
     function eventRow(row) {
       const nontrade = row.purpose === "nontrade_last_observed_accounting_settlement";
-      const assumed = row.historical_open_fallback_fill === true;
-      return `<tr><td>${esc(row.session_date)}<small>${shortTime(row.fill_at || row.recorded_at)}</small></td><td>${esc(strategyLabel(row))}<small>${esc(row.symbol)}</small></td><td>${nontrade ? "假設帳面結算" : assumed ? "開盤價假設進場" : esc(row.purpose)}</td><td>${nontrade ? "帳務事件" : assumed ? "紙上假設" : esc(row.order_type || row.event_kind)}</td><td>${nontrade ? "—" : quoteText(row, "price", sourceNumber)} × ${number(row.quantity)}</td><td>${nontrade ? "非成交" : assumed ? "非實際成交" : esc(row.status || row.event_kind)}</td></tr>`;
+      const paperClose = terminalPaperCloseLabel(row.purpose);
+      const assumed = row.historical_open_fallback_fill === true
+        || row.fill_contract === "paper_entry_observed_open_subscription_capacity_v1"
+        || row.order_type === "PAPER_OPEN_CAPACITY_PROXY";
+      const replay = row.simulation_replay === true
+        ? `<small>模擬回放（非券商成交） · 記錄 ${esc(sourceClock(row.recorded_at))}（臺北）</small>` : "";
+      return `<tr><td>${esc(row.session_date)}<small>${shortTime(row.fill_at || row.recorded_at)}</small>${replay}</td><td>${esc(strategyLabel(row))}<small>${esc(row.symbol)}</small></td><td>${nontrade ? "假設帳面結算" : assumed ? "開盤價假設進場" : paperClose || esc(row.purpose)}</td><td>${nontrade || paperClose ? "帳務事件" : assumed ? "紙上假設" : esc(row.order_type || row.event_kind)}</td><td>${nontrade ? "—" : quoteText(row, "price", sourceNumber)} × ${number(row.quantity)}</td><td>${nontrade ? "非成交" : assumed ? "非實際成交" : paperClose ? "已作帳面結算" : esc(row.status || row.event_kind)}</td></tr>`;
     }
 
     // These projections are explicitly narrower than the ledger pages. In

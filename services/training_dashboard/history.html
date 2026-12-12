@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#071019">
+  <meta name="robots" content="noindex,nofollow">
+  <title>訓練紀錄｜StockAgent</title>
+  <link rel="stylesheet" href="../../dashboard-core.css?v=6">
+  <link rel="stylesheet" href="../styles.css?v=1942e725461e">
+  <link rel="stylesheet" href="../../dashboard-responsive.css?v=12">
+  <script src="../../dashboard-core.js?v=20" defer></script>
+  <script src="../history.js?v=4" defer></script>
+</head>
+<body class="training-dashboard">
+  <a class="skip-link" href="#main">跳到主要內容</a>
+  <header class="public-nav">
+    <a class="public-brand" href="../../" aria-label="StockAgent 首頁">STOCKAGENT</a>
+    <nav data-dashboard-nav="training" aria-label="公開面板導覽"></nav>
+  </header>
+  <main id="main" class="shell experiment-shell history-shell">
+    <header class="training-header">
+      <div><h1>訓練紀錄</h1>
+        <nav class="training-subnav" aria-label="訓練導覽"><a href="../#live-training">即時訓練</a><a href="../#futures-schedule">期貨排程</a><a href="../#final-folds">末折回測</a><a href="./" aria-current="page">歷史紀錄</a></nav>
+        <p id="history-totals" class="muted" role="status">讀取紀錄中。</p></div>
+      <p id="history-source" class="muted" role="status"></p>
+    </header>
+    <section class="training-panel" aria-label="已完成實驗">
+      <div class="training-section-head history-filters">
+        <label for="history-search">搜尋實驗 <input type="search" id="history-search" maxlength="120" autocomplete="off"></label>
+        <label for="history-version">資料版本 <select id="history-version"><option value="all">全部版本</option></select></label>
+      </div>
+      <p id="history-window" class="muted" role="status"></p>
+      <div id="history-rows"></div>
+      <div class="history-paging" id="history-pages" hidden>
+        <button id="history-previous" type="button">上一頁</button>
+        <span id="history-page-number" class="muted"></span>
+        <button id="history-next" type="button">下一頁</button>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

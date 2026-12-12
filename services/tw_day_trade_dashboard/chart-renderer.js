@@ -116,13 +116,33 @@
     };
   }
 
-  function legendButton(item, label, hidden, formatNumber, pnlClass) {
+  function selectedStrategyCoverage(history, markets, {expectedSessionDay = false} = {}) {
+    if (!history || !Array.isArray(history.minute_series)) return null;
+    const byMarket = new Map(history.minute_series.filter(item => item.series_type === "strategy")
+      .map(item => [item.series_id, item]));
+    const summaries = new Map((history.range_summary || []).map(row => [row.series_id, row]));
+    const singleDay = Boolean(history.start_date && history.start_date === history.end_date);
+    return markets.map(market => {
+      const row = byMarket.get(market);
+      const summary = summaries.get(market);
+      const cashOnly = (row?.quality_flags || []).reduce((n, flag) => n + Number((flag & 8) !== 0), 0);
+      const count = row?.minute_indexes?.length || 0;
+      const regular = count - (summary?.delayed_auction_event_points || 0);
+      return {market, count, regular, cashOnly,
+        expected: singleDay && (expectedSessionDay || summary) ? Number(history.expected_strategy_session_points_from_09_01 || 270)
+          : (summary?.expected_minute_points || null)};
+    });
+  }
+
+  function legendButton(item, label, hidden, formatNumber, pnlClass, coverage, isReference) {
     const button = global.document.createElement("button");
     button.type = "button";
     button.className = `legend-toggle${hidden ? " is-hidden" : ""}`;
     button.dataset.seriesId = item.seriesId;
-    button.setAttribute("aria-pressed", String(!hidden));
-    button.setAttribute("aria-label", `${hidden ? "顯示" : "隱藏"}${label}曲線`);
+    button.disabled = !item.validCount;
+    button.setAttribute("aria-pressed", String(!hidden && !button.disabled));
+    button.setAttribute("aria-label", button.disabled ? `${label}：沒有可顯示的估值`
+      : `${hidden ? "顯示" : "隱藏"}${label}曲線`);
     const marker = global.document.createElement("i");
     marker.className = `series-${item.index % COLORS.length}`;
     marker.setAttribute("aria-hidden", "true");
@@ -133,6 +153,14 @@
       ? "—"
       : `${item.latest >= 0 ? "+" : ""}${formatNumber(item.latest)}%`;
     button.append(value);
+    if (coverage && (isReference || coverage.cashOnly || !coverage.count || coverage.regular < coverage.expected)) {
+      const detail = global.document.createElement("small");
+      detail.className = "legend-coverage";
+      detail.textContent = `${isReference ? "所選日：" : ""}${coverage.expected
+        ? `${coverage.regular}/${coverage.expected} 點`
+        : (coverage.count ? `${coverage.count} 點` : "尚無估值")}${coverage.cashOnly ? ` · 未執行現金估值 ${coverage.cashOnly} 點` : ""}`;
+      button.append(detail);
+    }
     return button;
   }
 
@@ -150,6 +178,8 @@
       isOvernight,
       strategyLabel,
       chartWindowLabel,
+      referenceDay = null,
+      coverageHistory = history,
       formatNumber,
       formatCount,
       pnlClass,
@@ -179,6 +209,8 @@
     const renderKey = JSON.stringify([
       selectedMode,
       detailRangeKey,
+      referenceDay,
+      coverageHistory?.history_revision || null,
       [...hiddenSeries],
       data.modes.map((row) => [row.market, strategyLabel(row)]),
       (data.benchmarks || []).map((row) => [row.benchmark_id, row.label]),
@@ -195,6 +227,13 @@
     const selectedModes = selectedMode === "all"
       ? data.modes.map((row) => row.market)
       : [selectedMode];
+    const scopedDay = coverageHistory?.start_date;
+    const verifiedCalendar = data.service_sync?.session_clock;
+    const coverage = isOvernight ? null : selectedStrategyCoverage(coverageHistory, selectedModes, {
+      expectedSessionDay: (verifiedCalendar?.calendar_verified === true && verifiedCalendar.display_session_date === scopedDay)
+        || (data.available_session_dates || []).includes(scopedDay),
+    });
+    const coverageByMarket = new Map((coverage || []).map(row => [row.market, row]));
     const labels = new Map([
       ...data.modes.map((row) => [row.market, strategyLabel(row)]),
       ...(data.benchmarks || []).map((row) => [row.benchmark_id, row.label || row.benchmark_id]),
@@ -207,7 +246,7 @@
         let validCount = 0;
         let latest = null;
         for (const value of item.return_pct || []) {
-          if (!Number.isFinite(Number(value))) continue;
+          if (value == null || !Number.isFinite(Number(value))) continue;
           validCount += 1;
           latest = Number(value);
         }
@@ -220,14 +259,28 @@
         };
       });
     const allPointCount = series.reduce((total, item) => total + item.validCount, 0);
-    const visibleSeries = series.filter((item) => !hiddenSeries.has(item.seriesId));
+    const visibleSeries = series.filter((item) => item.validCount && !hiddenSeries.has(item.seriesId));
     const visiblePointCount = visibleSeries.reduce((total, item) => total + item.validCount, 0);
-    legend.replaceChildren(...series.map((item) => legendButton(
+    const coverageGaps = coverage?.filter(row => !row.count || (row.expected != null && row.regular < row.expected)) || [];
+    const modesWithPoints = coverage?.filter(row => row.count).length || 0;
+    const cashOnlyPoints = coverage?.reduce((n, row) => n + row.cashOnly, 0) || 0;
+    const coverageQuality = isOvernight ? "" : (coverage
+      ? `；所選期間策略有估值 ${modesWithPoints}/${coverage.length}${coverageGaps.length
+        ? `；尚未齊全：${coverageGaps.map(row => `${labels.get(row.market) || row.market} ${formatCount(row.regular)}/${row.expected == null ? "待核對" : formatCount(row.expected)}`).join("、")}`
+        : "；已列出各模式的已讀回估值"}${cashOnlyPoints ? `；${formatCount(cashOnlyPoints)} 點為未執行的現金估值，不代表成交或策略成功` : ""}`
+      : "；所選期間的估值待核對");
+    const seen = new Set(series.map(item => item.seriesId));
+    const legendSeries = [...series, ...(!isOvernight ? selectedModes.filter(market => !seen.has(market)).map(market => ({
+      seriesId:market, index:labelOrder.get(market) || 0, validCount:0, latest:null,
+    })) : [])];
+    legend.replaceChildren(...legendSeries.map((item) => legendButton(
       item,
       labels.get(item.seriesId) || item.seriesId,
       hiddenSeries.has(item.seriesId),
       formatNumber,
       pnlClass,
+      coverageByMarket.get(item.seriesId),
+      Boolean(referenceDay),
     )));
     empty.textContent = allPointCount
       ? "所有曲線已隱藏；點選圖例圓點可重新顯示。"
@@ -236,6 +289,7 @@
     host.classList.toggle("hidden", visiblePointCount === 0);
     if (!visiblePointCount || typeof global.uPlot !== "function") {
       destroy();
+      note.textContent = `${chartWindowLabel}${coverageQuality}${staleNote}`;
       if (visiblePointCount) {
         empty.textContent = "曲線繪圖元件載入失敗";
         empty.classList.remove("hidden");
@@ -274,7 +328,8 @@
       const stale = [];
       for (let index = 0; index < item.minute_indexes.length; index += 1) {
         const position = minutePosition[item.minute_indexes[index]];
-        const value = Number(item.return_pct[index]);
+        const rawValue = item.return_pct[index];
+        const value = rawValue == null ? NaN : Number(rawValue);
         if (position < 0 || !Number.isFinite(value)) continue;
         values[position] = value;
         const quality = Number(item.quality_flags?.[index] || 0);
@@ -349,20 +404,22 @@
     const delayedAuctionEvents = Number(history.historical_delayed_auction_event_points || 0);
     const replayMean = Number(history.historical_minute_mean_fresh_trade_notional_coverage_ratio);
     const replayMissing = Number(history.historical_minute_missing_price_points || 0);
+    const carriedValuation = (history.historical_minute_valuation_sources || [])
+      .includes("paper_carried_book_minute_valuation_without_execution_v1");
     const replayQuality = replayPoints
       ? isOvernight
         ? `；歷史反事實集合競價事件 ${formatCount(replayPoints)} 點，缺價／延用 ${formatCount(replayMissing)} 點`
         : `；歷史分鐘 ${formatCount(replayPoints)} 點${delayedAuctionEvents ? `，延後收盤事件 ${formatCount(delayedAuctionEvents)} 點` : ""}，平均新成交名目覆蓋 ${Number.isFinite(replayMean) ? `${formatNumber(replayMean * 100)}%` : "—"}，缺價 ${formatCount(replayMissing)} 點（無新成交觀測時延用上一筆，不等於已證實無成交）`
       : "";
-    const coverageGaps = (history.range_summary || []).filter((row) => Number(row.minute_coverage_ratio) < .999999);
-    const coverageQuality = coverageGaps.length
-      ? `；${isOvernight ? "事件來源未齊" : "分鐘來源未齊"}：${coverageGaps.map((row) => `${labels.get(row.series_id) || row.series_id} ${formatCount(row.point_count)}/${formatCount(row.expected_minute_points)}`).join("、")}`
-      : `；${isOvernight ? "集合競價事件" : "分鐘"}時間點齊全`;
     const staleQuality = staleObservationCount
       ? `；警告：${formatCount(staleObservationCount)} 個顯示點使用延用估值或缺價，非即時可成交報價（圖中以黃色標記）`
       : "";
     host.setAttribute("aria-label", `${isOvernight ? "集合競價事件" : "分鐘"}報酬率曲線，${start}至${end}，顯示${formatCount(visiblePointCount)}點與${formatCount(visibleSeries.length)}條線`);
-    renderedNote = `${chartWindowLabel} · ${isOvernight ? "收盤／次日開盤事件曲線（歷史為反事實近似）" : "一分鐘曲線"} · 每條線第一個有效${isOvernight ? "事件" : "分鐘"}固定為 0%；期末權益與累積淨損益仍沿用原始帳本 · ${start} ～ ${end} · 顯示 ${formatCount(visiblePointCount)} 點、${formatCount(visibleSeries.length)}/${formatCount(series.length)} 條線；全體無資料的時間已壓縮${sampled}${replayQuality}${coverageQuality}${staleQuality}`;
+    const referenceLabel = referenceDay ? ` · 所選日無可用策略估值，圖中為 ${referenceDay} 參考（未混入所選期間）` : "";
+    const accountBasis = carriedValuation
+      ? "含前期未平持倉的盤後重建估值，不代表當日有訊號、成交或平倉"
+      : "期末權益與累積淨損益仍沿用原始帳本";
+    renderedNote = `${chartWindowLabel}${referenceLabel} · ${isOvernight ? "收盤／次日開盤事件曲線（歷史為反事實近似）" : "一分鐘曲線"} · 每條線第一個有效${isOvernight ? "事件" : "分鐘"}固定為 0%；${accountBasis} · ${start} ～ ${end} · 顯示 ${formatCount(visiblePointCount)} 點、${formatCount(visibleSeries.length)}/${formatCount(legendSeries.length)} 條線；全體無資料的時間已壓縮${sampled}${replayQuality}${coverageQuality}${staleQuality}`;
     note.textContent = renderedNote + staleNote;
     renderedHistory = history;
     renderedKey = renderKey;
@@ -467,6 +524,7 @@
     version: 1,
     render,
     decodeHistory,
+    selectedStrategyCoverage,
     destroy,
   });
 })(globalThis);

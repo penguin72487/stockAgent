@@ -24,6 +24,7 @@ const allPages = [
   ["openbb", "/openbb/"],
   ["data-monitor", "/data-monitor/"],
   ["data-provider", "/data-monitor/providers/FinMind/"],
+  ["training", "/training/"],
   ["traffic", "/traffic/"],
 ];
 const requestedPages = new Set(String(process.argv[7] || "").split(",").filter(Boolean)
@@ -44,6 +45,7 @@ const representativeControls = {
   openbb: {selector: "button[data-range='1h']", apiPath: "/openbb/api/history"},
   "data-monitor": {selector: "#status-filter", value: "complete"},
   "data-provider": {selector: "#provider-status-filter", value: "complete"},
+  training: {selector: "#queue-filter", value: "queued"},
   traffic: {selector: "#browser-kind-filter", value: "interaction"},
 };
 
@@ -69,6 +71,7 @@ async function connect(webSocketUrl) {
   const pending = new Map();
   const consoleErrors = [];
   const pendingApi = new Map();
+  const apiTransport = new Map();
   const failedApi = [];
   socket.addEventListener("close", () => {
     for (const {reject, timer} of pending.values()) {
@@ -89,11 +92,22 @@ async function connect(webSocketUrl) {
     if (message.method === "Network.requestWillBeSent") {
       const url = new URL(message.params.request.url);
       if (url.pathname.includes("/api/") && !url.pathname.endsWith("/updates")) pendingApi.set(message.params.requestId, url.pathname);
+      if (url.pathname.includes("/api/") && !url.pathname.endsWith("/updates")) {
+        apiTransport.set(message.params.requestId, {path:url.pathname + url.search,
+          startedAt:message.params.timestamp, status:null, finished:false});
+      }
+    }
+    if (message.method === "Network.responseReceived") {
+      const row = apiTransport.get(message.params.requestId);
+      if (row) { row.status = message.params.response.status; row.headersMs = (message.params.timestamp-row.startedAt)*1000; }
     }
     if (message.method === "Network.loadingFinished" || message.method === "Network.loadingFailed") {
       const apiPath = pendingApi.get(message.params.requestId);
       if (apiPath && message.method === "Network.loadingFailed" && !message.params.canceled) failedApi.push({path:apiPath, error:message.params.errorText});
       pendingApi.delete(message.params.requestId);
+      const row = apiTransport.get(message.params.requestId);
+      if (row) { row.finished = true; row.elapsedMs = (message.params.timestamp-row.startedAt)*1000;
+        if (message.method === "Network.loadingFailed") row.error = message.params.errorText; }
     }
     if (message.method === "Runtime.exceptionThrown") {
       consoleErrors.push(
@@ -113,7 +127,7 @@ async function connect(webSocketUrl) {
     try { socket.send(JSON.stringify({id, method, params})); }
     catch (error) { clearTimeout(timer); pending.delete(id); reject(error); }
   });
-  return {socket, send, consoleErrors, pendingApi, failedApi};
+  return {socket, send, consoleErrors, pendingApi, failedApi, apiTransport};
 }
 
 async function waitUntilReady(send, pendingApi, {requiredApiPath = null} = {}) {
@@ -777,7 +791,9 @@ for (const [name, suffix] of pages) {
     pendingApi:[...pendingApi.values()],
   });
   } catch(error) {
-    results.push({url:`${baseUrl}${suffix}`,auditError:String(error),consoleErrors});
+    results.push({url:`${baseUrl}${suffix}`,auditError:String(error),consoleErrors,
+      failedApi:client?.failedApi || [], pendingApi:[...(client?.pendingApi?.values() || [])],
+      apiTransport:[...(client?.apiTransport?.values() || [])]});
   } finally {
     client?.socket.close();
     if (target) await fetch(`http://127.0.0.1:${port}/json/close/${target.id}`, {signal:AbortSignal.timeout(5000)}).catch(() => {});

@@ -51,7 +51,7 @@
     </div>
     <p id="tick-empty" class="empty-state" hidden>沒有符合條件的資料集。</p>
     <button id="tick-more" class="load-more" type="button" hidden>載入更多資料集</button>
-    <details class="tick-definitions"><summary>如何閱讀筆數、天數與資料日期</summary>
+    <details class="tick-definitions" data-disclosure-key="ticks/read-guide"><summary>如何閱讀筆數、天數與資料日期</summary>
       <p>天數只計實際非空資料的相異日期，不以起訖日相減。FinMind 期權按事件日期，期交所與永豐期權按交易日，夜盤邊界不同。</p>
       <p>原始來源、每日聚合、Tick 合成分鐘與重疊視圖分列；不可相加當成唯一資料量。FinLab 寬表的日期／期間列與非空資料格分開；財報、月營收等保留原生頻率，未確認時不標成每日。</p>
       <p>日期欄位清點會沿用未變動檔案的結果；尚未核實的天數保持待核實。最早、最新是觀測資料日，與發布或模型可用時間不同。</p>
@@ -100,6 +100,7 @@
     evidence.dataset.label = "統計證據";
     evidence.append(make("span", "tick-evidence-state", labels[row.statistics_state] || "待核實"));
     const detail = make("details", "tick-row-detail");
+    detail.dataset.disclosureKey = "ticks/dataset/" + row.id;
     detail.append(make("summary", "", "日期口徑與證據"), make("p", "", row.date_basis || "日期口徑待核實"),
       make("p", "", row.basis || "來源尚無可核對收據"));
     if (row.first_event && row.last_event) detail.append(make("p", "",

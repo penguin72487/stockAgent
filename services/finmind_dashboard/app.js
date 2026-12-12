@@ -7,7 +7,7 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 const state = {latest: null, inFlight: false, filter: "all", quotaRange: "1d", retryTimer: null, retryDelayMs: 3000};
 const integer = new Intl.NumberFormat("zh-TW", {maximumFractionDigits: 0});
 const oneDecimal = new Intl.NumberFormat("zh-TW", {maximumFractionDigits: 1});
-const statusLabels = {complete: "本輪已查驗", backfilling: "回補中", pending: "待取得", delegated: "由 Sponsor 主責", unavailable: "來源不可取", stale: "待追新", retry_exhausted: "重試耗盡，舊資料保留"};
+const statusLabels = {complete: "本輪已查驗", backfilling: "回補中", pending: "待取得", delegated: "由 Sponsor 主責", unavailable: "來源不可取", waiting_entitlement: "等待付費權限", stale: "待追新", retry_exhausted: "重試耗盡，舊資料保留"};
 
 function valueNumber(value) { if (value === null || value === undefined || value === "") return null; const parsed = Number(value); return Number.isFinite(parsed) ? parsed : null; }
 function count(value) { const parsed = valueNumber(value); return parsed === null ? "—" : integer.format(parsed); }
@@ -20,6 +20,7 @@ function historyEstimate(row) {
   return (state.latest?.acquisition?.completion_estimate?.stages || []).find(item => item.dataset === row.id);
 }
 function networkTimeLabel(row) {
+  if (row.state === "waiting_entitlement") return "方案恢復後重新估時";
   if (valueNumber(row.retry_exhausted_partitions) > 0 && row.state === "retry_exhausted") return "自動重試已停止，待人工修復";
   const estimate = historyEstimate(row);
   if (estimate) return stageHasNoPendingWork(estimate, estimate.scenarios?.central || {})
@@ -92,7 +93,7 @@ function completionEstimateView(estimate, nowMs = Date.now()) {
       && Number.isFinite(deadline) && deadline < nowMs && seconds > 0));
     const available = (usable || conditional) && !overdue && scenario.state === "estimated" && Number.isFinite(deadline) && seconds !== null && seconds >= 0;
     const retrying = !expired && info.state === "waiting_retry";
-    const waiting = !expired && ["waiting_admission", "waiting_quota", "waiting_retry"].includes(info.state);
+    const waiting = !expired && ["waiting_admission", "waiting_quota", "waiting_retry", "waiting_storage"].includes(info.state);
     const activeSeconds = valueNumber(scenario.active_work_seconds);
     const ownSeconds = valueNumber(scenario.standalone_active_work_seconds);
     const ownWork = usable && !available && !overdue && ownSeconds > 0;
@@ -124,7 +125,7 @@ function completionEstimateView(estimate, nowMs = Date.now()) {
     estimated: "三情境估算", conditional: "條件式三情境估算", current: "本輪可執行工作已查驗",
     warming_up: scenarios.some(row => row.complete.startsWith("預計 ")) ? "部分情境可估，其餘待耗時樣本" : "等待估算樣本", unavailable: "估算暫不可用",
     waiting_admission: "等待必要下載完成／校驗放行", waiting_quota: "等待共用配額恢復",
-    waiting_retry: "尚未完成：等待成功重試",
+    waiting_retry: "尚未完成：等待成功重試", waiting_storage: "等待工作卷寫入空間",
   })[info.state] || "尚無全域估算";
   const blockers = Array.isArray(info.blockers) ? info.blockers.filter((row) => row && typeof row.reason === "string") : [];
   const rates = info.rate_evidence || {};
@@ -339,7 +340,7 @@ function renderPipelines(data) {
   text("pipeline-total", count(rows.length));
   text("pipeline-active", count(rows.filter((row) => row.state === "backfilling").length));
   text("pipeline-ready", count(rows.filter((row) => row.state === "complete").length));
-  text("pipeline-attention", count(rows.filter((row) => !["backfilling", "complete"].includes(row.state)).length));
+  text("pipeline-attention", count(rows.filter((row) => !["backfilling", "complete", "waiting_entitlement", "delegated"].includes(row.state)).length));
   const selected = rows.filter((row) => state.filter === "all" || (state.filter === "reference" ? ["reference", "snapshot"].includes(row.kind) : row.kind === state.filter));
   $("pipeline-empty").hidden = selected.length > 0;
   const grid = $("pipeline-grid"); grid.replaceChildren();

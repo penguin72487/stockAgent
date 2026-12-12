@@ -11,10 +11,13 @@ const strategyLabel = (value) => Presentation.strategyLabel(value, snapshot?.mod
 const fetchWithTimeout = Dashboard.createFetch({timeoutMs: 15000});
 // A full multi-month minute history is intentionally lossless and larger than
 // the summary APIs; cancellation still makes newer filter selections win.
-const fetchMinuteHistory = Dashboard.createFetch({timeoutMs: 60000});
+const ARCHIVE_READ_TIMEOUT_MS = 90000; // matches the scoped reverse-proxy archive budget
+const fetchMinuteHistory = Dashboard.createFetch({timeoutMs: ARCHIVE_READ_TIMEOUT_MS});
 const SIGNAL_PAGE_SIZE = 100;
 const POSITION_PAGE_SIZE = 100;
 const EVENT_PAGE_SIZE = 100;
+const DETAIL_PAGE_LIMIT = 250; // gateway limit, not the visible window size
+const DETAIL_REFRESH_WINDOW_LIMIT = 1000;
 const DATA_MONITOR_STATUS_PATHS = [
   "api/public-data-status",
   "/data-monitor/api/status",
@@ -34,6 +37,7 @@ const revisionPaintObserver = Dashboard.createRevisionPaintObserver?.({
 });
 let chartHistory = null;
 let chartHistoryKey = "";
+let chartReference = null;
 let hiddenEquitySeries = new Set();
 let chartHistoryCache = new Map();
 let historyInFlight = false;
@@ -44,11 +48,14 @@ let historyAbortController = null;
 let historyLoadError = "";
 let lastFetchMs = null;
 let refreshInFlight = false;
+let statusRequest = null;
 let refreshQueued = false;
 let refreshForceQueued = false;
 let refreshPushedQueued = null;
 let statusRecoveryTimer = null;
 let statusRecoveryAttempts = 0;
+const detailRecoveries = new Map();
+const detailPageRevisions = new Map();
 let latestServiceNotice = null;
 let lastRenderedRevision = null;
 let lastFilterRevision = null;
@@ -69,7 +76,9 @@ let signalRequestSequence = 0;
 let signalRequestRevisionInFlight = "";
 let signalRequestScopeInFlight = "";
 let signalFeatureDrivers = {};
-let featurePanelSignalKey = "";
+const featurePanelPreferenceKey = "signals/feature-summary";
+let featurePanelPreference = Dashboard.disclosures?.get(featurePanelPreferenceKey, null);
+let featurePanelSignalKey = "", featurePanelRow = null;
 let featurePanelScopeText = "";
 let signalFilterTimer = null;
 let dateFilterTimer = null;
@@ -81,6 +90,7 @@ let sessionRolloverTimer = null;
 let sessionRolloverDeadline = "";
 let sessionRolloverDue = Infinity;
 let signalAbortController = null;
+let initialSignalRead = null;
 let signalFallbackActive = false;
 let signalFallbackVisible = SIGNAL_PAGE_SIZE;
 let eventRows = [];
@@ -88,6 +98,8 @@ let eventTotal = 0;
 let eventOrderTotal = 0;
 let eventFillTotal = 0;
 let eventHasMore = false;
+let eventPageOffset = 0;
+let eventAtomicWindowSupported = null;
 let eventRecordRevision = null;
 let eventSelectionKey = null;
 let eventLoading = false;
@@ -108,6 +120,7 @@ let positionDataRevision = null;
 let positionSelectionKey = null;
 let positionRequestRevisionInFlight = "";
 let positionRequestScopeInFlight = "";
+let positionLoadNotice = "";
 let positionAbortController = null;
 let positionFallbackActive = false;
 let positionFallbackVisible = POSITION_PAGE_SIZE;
@@ -255,7 +268,11 @@ const signalRowKey = (row = {}) => {
   if (!sessionDate || !market || !symbol) return "";
   return signalAt ? `${sessionDate}|${market}|${symbol}|${signalAt}` : `${sessionDate}|${market}|${symbol}`;
 };
-const selectedSignalRow = () => signalRows.find((row) => signalRowKey(row) === featurePanelSignalKey) || null;
+const featurePanelIdentity = row => {
+  const {market, symbol} = row;
+  return typeof market === "string" && /^[A-Za-z0-9_-]{1,120}$/.test(market)
+    && typeof symbol === "string" && /^[A-Za-z0-9_.-]{1,32}$/.test(symbol) ? market + "/" + symbol : "";
+};
 const resolveSignalFeatureRecord = (row = null, rowKey = "") => {
   const candidates = [];
   if (rowKey) candidates.push(rowKey);
@@ -313,9 +330,18 @@ const formatFeatureValue = (value) => {
   return String(value);
 };
 
-function syncFeaturePanelSelection() {
-  const exists = signalRows.some((row) => signalRowKey(row) === featurePanelSignalKey);
-  if (!exists) featurePanelSignalKey = "";
+function syncFeaturePanelSelection(rows) {
+  let chosen = null, newest = "";
+  if (featurePanelPreference) for (const row of rows) {
+    if (featurePanelIdentity(row) !== featurePanelPreference) continue;
+    if (signalRowKey(row) === featurePanelSignalKey) { chosen = row; break; }
+    const stamp = row.session_date + "/" + (row.signal_at || "");
+    if (stamp > newest) { chosen = row; newest = stamp; }
+  }
+  const changed = featurePanelRow !== chosen;
+  featurePanelRow = chosen;
+  featurePanelSignalKey = chosen ? signalRowKey(chosen) : "";
+  if (changed) renderSignalFeaturePanel();
 }
 const displayPct = (value) => {
   if (value == null || !Number.isFinite(Number(value))) return "—";
@@ -332,17 +358,28 @@ const shortTime = (value) => {
 };
 const replayTimingText = (row = {}, fallbackAt = null) => {
   const rebuiltAt = row.open_reconstructed_at || fallbackAt || row.signal_at;
+  const entryMs = Date.parse(String(row.entry_at || ""));
+  const rebuiltMs = Date.parse(String(row.open_reconstructed_at || ""));
+  const laterObservedEntry = row.counterfactual_open_replay === true
+    && Number.isFinite(entryMs) && Number.isFinite(rebuiltMs) && entryMs > rebuiltMs;
+  const entryClock = laterObservedEntry
+    ? `${shortTime(row.entry_at)} · 首個符合價量限制的分鐘模擬進場；開盤目標 ${shortTime(rebuiltAt)} 重建`
+    : null;
   if (row.replay_signal_origin === "current_model_counterfactual"
       || /-counterfactual-official-open-\d{4}-\d{2}-\d{2}$/.test(String(row.signal_id || ""))) {
-    return `${shortTime(rebuiltAt)} · 目前模型反事實回放（非當時訊號）`;
+    return entryClock
+      ? `${entryClock}；目前模型反事實回放（非當時訊號）`
+      : `${shortTime(rebuiltAt)} · 目前模型反事實回放（非當時訊號）`;
   }
   const originalAt = row.source_signal_at;
   // An isolated replay envelope may repeat the effective ledger clock here.
   // Do not claim that duplicate is the immutable model generation time.
   const distinctOriginalAt = originalAt && originalAt !== rebuiltAt;
-  return `${shortTime(rebuiltAt)} · 開盤價重建${distinctOriginalAt ? `；原始訊號 ${shortTime(originalAt)}` : ""}`;
+  return `${entryClock || `${shortTime(rebuiltAt)} · 開盤價重建`}${distinctOriginalAt ? `；原始訊號 ${shortTime(originalAt)}` : ""}`;
 };
-const signalTimingText = (row = {}, fallbackAt = null) => row.counterfactual_open_replay
+const signalTimingText = (row = {}, fallbackAt = null) => row.reason === "original_published_targets_recovered_unexecuted"
+  ? `${shortTime(row.signal_at || fallbackAt)} · 原始訊號紀錄補回（未執行）`
+  : row.counterfactual_open_replay
   ? replayTimingText(row, fallbackAt)
   : shortTime(row.signal_at || fallbackAt);
 const signalReasonLabel = Presentation.signalReasonLabel;
@@ -557,12 +594,21 @@ function detailSelectionKey(kind) {
 function detailDataRevision(kind) {
   const service = snapshot?.service_sync || {};
   const history = snapshot?.historical_replay || {};
+  // A hint invalidates the detail read; it is never substituted for a DTO's
+  // own source/commit proof. Keep historical and overnight scopes separate.
+  const notice = typeof IS_OVERNIGHT !== "undefined" && IS_OVERNIGHT ? null
+    : globalThis.StockAgentTwExecutionUpdates?.getSnapshot?.();
+  const execution = notice?.execution_available && notice.session_date
+    && selectedDetailStartDate() === notice.session_date && selectedDetailEndDate() === notice.session_date
+    ? notice.execution_revision : null;
   return JSON.stringify([
     detailSelectionKey(kind),
     service.engine_generation ?? null,
     service.content_revision ?? null,
+    kind === "signals" ? service.public_quote_revision ?? null : null,
     history.generated_at || null,
     history.end_date || null,
+    execution,
   ]);
 }
 function detailReadScopeKey(kind) {
@@ -576,13 +622,23 @@ function chartWindowLabel() {
   const end = selectedDetailEndDate();
   return `${start || "最早資料"} ～ ${end || "最新資料"}`;
 }
-function chartRequestKey() {
+function currentMinuteNotice() {
+  if (IS_OVERNIGHT || !snapshot) return null;
+  const notice = window.StockAgentTwExecutionUpdates?.getSnapshot();
+  const service = snapshot.service_sync || {};
+  return notice?.history_revision && notice.valuation_revision
+    && notice.session_date === selectedDetailStartDate() && notice.session_date === selectedDetailEndDate()
+    && notice.valuation_engine_generation === service.engine_generation
+    && notice.valuation_state_revision >= (service.state_revision || 0) ? notice : null;
+}
+
+function chartRequestKey(admittedHistoryRevision = null) {
   const service = snapshot?.service_sync || {};
   const history = snapshot?.historical_replay || {};
   // A status/content revision can advance without a new mark. The 14-MB chart
   // must reload only when its source fingerprint or selected dates change.
   // Older gateways without history_revision retain the conservative fallback.
-  const sourceRevision = service.history_revision || null;
+  const sourceRevision = admittedHistoryRevision || currentMinuteNotice()?.history_revision || service.history_revision || null;
   return JSON.stringify([
     detailRangeKey(),
     service.engine_generation ?? null,
@@ -625,7 +681,8 @@ function beginSilentTableUpdate(bodyId, loadMoreId, append) {
   loadMore.textContent = "載入中…";
 }
 
-function validateDetailPage(page, {kind, offset, limit, expectedTotal = null}) {
+function validateDetailPage(page, {kind, params, expectedTotal = null}) {
+  const offset = Number(params.get("offset")), limit = Number(params.get("limit"));
   const count = page?.rows?.length;
   if (!Array.isArray(page?.rows) || !Number.isSafeInteger(page.total)
     || page.total < 0 || !Number.isSafeInteger(page.returned)
@@ -635,8 +692,9 @@ function validateDetailPage(page, {kind, offset, limit, expectedTotal = null}) {
     || page.has_more !== (offset + count < page.total)
     || (page.has_more && count === 0)
     || (expectedTotal !== null && page.total !== expectedTotal)
-    || page.start_date !== selectedDetailStartDate()
-    || page.end_date !== selectedDetailEndDate()) {
+    || page.start_date !== params.get("start_date")
+    || page.end_date !== params.get("end_date")
+    || (params.has("revision_scope") && page.revision_scope !== params.get("revision_scope"))) {
     throw new Error(`${kind}分頁範圍或筆數不完整`);
   }
   if (kind === "事件" && (!Number.isSafeInteger(page.order_total)
@@ -645,6 +703,84 @@ function validateDetailPage(page, {kind, offset, limit, expectedTotal = null}) {
     || page.order_total + page.fill_total !== page.total)) {
     throw new Error("事件分頁統計不完整");
   }
+}
+
+let detailWindowSupported = false;
+
+function detailPageRevision(page) {
+  return /^[a-f0-9]{64}$/.test(page?.detail_read_revision || "") ? page.detail_read_revision : null;
+}
+
+async function readDetailWindow(params, {kind, size, read, first = null, previous = null, allowRebase = true}) {
+  // Build off-screen; never replace an accepted window with a partial refresh.
+  const baseOffset = Number(params.get("offset"));
+  const next = new URLSearchParams(params);
+  // Refresh the entire already-visible prefix under one backend commit.
+  // A rolling downgrade may not understand this optional contract yet.
+  if (!previous && baseOffset === 0 && size > DETAIL_PAGE_LIMIT && size <= DETAIL_REFRESH_WINDOW_LIMIT) {
+    next.set("window", "1");
+    next.set("limit", String(size));
+    try {
+      const view = await read(next);
+      validateDetailPage(view, {kind, params:next});
+      if (view.returned !== Math.min(size, view.total) || !detailPageRevision(view)
+          || view.retainedPaperView) {
+        throw new Error(`${kind}完整視窗未通過單一版本驗證；保留上次結果`);
+      }
+      return view;
+    } catch (error) {
+      if (!error?.unsupportedDetailWindow && error?.httpStatus !== 400) throw error;
+    }
+    next.delete("window");
+  }
+  let head, tail;
+  const rows = [], drivers = Object.create(null);
+  while (rows.length < size) {
+    next.set("offset", String(baseOffset + rows.length));
+    next.set("limit", String(Math.min(size - rows.length, DETAIL_PAGE_LIMIT)));
+    tail = !head && first ? first : await read(next);
+    const earlier = head || previous;
+    const revision = detailPageRevision(tail);
+    const previousRevision = detailPageRevision(earlier);
+    const moved = !!previousRevision && !!revision && revision !== previousRevision;
+    validateDetailPage(tail, {kind, params: next,
+      expectedTotal: tail.retainedPaperView || moved ? null : earlier?.total ?? null});
+    if (tail.retainedPaperView) {
+      if (!head && !previous) return tail;
+      throw new Error(`${kind}版本更新中，未混入未驗證分頁`);
+    }
+    if (earlier) {
+      if (moved && allowRebase && baseOffset + size <= DETAIL_REFRESH_WINDOW_LIMIT) {
+        // Do not splice the new page into old rows. Recover the whole requested
+        // visible window off-screen, on the NEW verified source. Retry at most once.
+        const reset = new URLSearchParams(params);
+        reset.set("offset", "0");
+        const rebuilt = await readDetailWindow(reset, {kind, size:baseOffset + size,
+          read, allowRebase:false});
+        if (rebuilt.retainedPaperView) throw new Error(`${kind}版本更新中，保留上次結果`);
+        return {...rebuilt, replacesWindow:true};
+      }
+      if (!revision || revision !== previousRevision
+          || (kind === "事件" && (tail.order_total !== earlier.order_total
+            || tail.fill_total !== earlier.fill_total))) {
+        throw new Error(`${kind}資料已換版；保留上次結果並重新讀取`);
+      }
+    }
+    head ??= tail;
+    rows.push(...tail.rows);
+    Object.assign(drivers, tail.feature_drivers_by_signal);
+    if (!tail.has_more) break;
+  }
+  return {...head, rows, feature_drivers_by_signal: drivers, has_more: tail.has_more};
+}
+
+function detailWindowSize(append, sameSelection, count, pageSize) {
+  if (append || !sameSelection) return pageSize;
+  return count > DETAIL_REFRESH_WINDOW_LIMIT ? null : Math.max(pageSize, count);
+}
+
+function detailWindowNotice() {
+  return `已展開超過 ${number(DETAIL_REFRESH_WINDOW_LIMIT)} 筆，保留上次結果；請縮小篩選後更新`;
 }
 
 function healthPresentation(value) {
@@ -671,6 +807,8 @@ function engineStatusLabel(value) {
     critical_adverse_limit_exception: "不利漲跌停無對手量・例外留倉待沖銷",
     critical_prior_inventory_liquidation: "優先清理前日殘餘・暫停新增曝險",
     critical_legacy_carry_requires_review: "舊規則殘餘持倉待核對・未改寫歷史成交",
+    margin_carried_waiting_next_signal: "前期部位仍未平倉・等待沖銷／轉倉核對",
+    flat: "目前無未平倉",
     active: "執行正常",
     ready: "已就緒",
     waiting: "等待時段",
@@ -764,6 +902,20 @@ function resolvedPositionPnl(row = {}) {
 }
 
 function renderOverview(data) {
+  const minuteValuation = currentDashboardValuation(data);
+  if (minuteValuation && data.modes.every(mode => minuteValuation.modes.has(mode.market))) {
+    const fields = ["initial_capital_twd", "total_equity_twd", "cumulative_realized_net_pnl_twd",
+      "open_net_liquidation_pnl_twd", "stale_position_count", "cumulative_nontrade_settlement_net_pnl_twd",
+      "nontrade_settlement_count"];
+    const adjustments = ["cumulative_carry_cost_twd", "cumulative_corporate_action_net_twd"];
+    data = {...data, modes: data.modes.map(mode => {
+      const valuation = minuteValuation.modes.get(mode.market);
+      return {...mode, ...Object.fromEntries(fields.map(key => [key, valuation[key]])),
+        account_performance: {...mode.account_performance,
+          ...Object.fromEntries(adjustments.filter(key => Object.hasOwn(valuation, key))
+            .map(key => [key, valuation[key]]))}};
+    })};
+  }
   const modes = Array.isArray(data.modes) ? data.modes : [];
   const healthyModes = modes.filter((mode) => Presentation.modeOperationallyReady(
     mode, data.operational_issues || [],
@@ -905,7 +1057,7 @@ function renderHeader(data) {
     if (alert.dataset.signature !== signature) {
       const [primaryMessage, ...remainingMessages] = messages;
       const remaining = remainingMessages.length
-        ? `<details><summary>查看其餘 ${number(remainingMessages.length)} 項完整說明</summary><div>${remainingMessages.map((message) => `<span>${esc(message)}</span>`).join("")}</div></details>`
+        ? `<details data-disclosure-key="notice/other"><summary>查看其餘 ${number(remainingMessages.length)} 項完整說明</summary><div>${remainingMessages.map((message) => `<span>${esc(message)}</span>`).join("")}</div></details>`
         : "";
       setHtml(alert, `<strong>需要注意 · ${number(messages.length)} 項</strong><span>${esc(primaryMessage)}</span>${remaining}`);
       alert.dataset.signature = signature;
@@ -993,6 +1145,8 @@ function syncFilters(data) {
 }
 
 function clearDateScopedViews() {
+  for (const view of detailRecoveries.keys()) resetDetailRecovery(view);
+  detailPageRevisions.clear();
   for (const controller of [signalAbortController, eventAbortController, positionAbortController, historyAbortController]) controller?.abort();
   // Cancellation cannot stop a response whose JSON was already decoded.
   ++signalRequestSequence; ++eventRequestSequence; ++positionRequestSequence; ++historyRequestSequence;
@@ -1003,13 +1157,14 @@ function clearDateScopedViews() {
   signalDirectionSummary = {}; signalOpeningExecutionAudit = {}; signalFeatureDrivers = {};
   signalTotal = eventTotal = eventOrderTotal = eventFillTotal = positionTotal = 0;
   signalHasMore = eventHasMore = positionHasMore = false;
+  eventPageOffset = 0;
   signalFallbackVisible = SIGNAL_PAGE_SIZE; positionFallbackVisible = POSITION_PAGE_SIZE;
   signalDataRevision = positionDataRevision = eventRecordRevision = lastRenderedRevision = null;
   signalSelectionKey = positionSelectionKey = eventSelectionKey = null;
   signalRequestRevisionInFlight = positionRequestRevisionInFlight = eventRequestRevisionInFlight = "";
   signalRequestScopeInFlight = positionRequestScopeInFlight = eventRequestScopeInFlight = "";
   featurePanelScopeText = featurePanelSignalKey = "";
-  signalLoadError = signalLoadNotice = eventLoadError = eventLoadNotice = positionLoadError = historyLoadError = "";
+  signalLoadError = signalLoadNotice = eventLoadError = eventLoadNotice = positionLoadError = positionLoadNotice = historyLoadError = "";
   chartHistory = null;
   chartHistoryKey = "";
 }
@@ -1065,6 +1220,137 @@ function renderLiveModeFallback() {
   </article>`).join(""));
 }
 
+function modeCardExecution(mode, {committed = false} = {}) {
+  const status = !committed && mode.model_signal_status === "published_waiting_engine" && mode.engine_status === "waiting_signal"
+    ? "model_ready_waiting_engine" : String(mode.engine_status || "unknown");
+  const nontrade = Number(mode.nontrade_settlement_count || 0) > 0;
+  const kind = nontrade ? "warn" : status === "active" ? "good" : status.startsWith("blocked") || status.startsWith("critical") ? "bad" : "warn";
+  const fill = fillOutcomePresentation((!committed && mode.today_execution_outcome) || mode.entry_fill_outcome);
+  const shares = [mode.entry_requested_shares, mode.entry_filled_shares, mode.entry_unfilled_shares];
+  const known = shares.every(value => Number.isSafeInteger(value) && value >= 0);
+  return {badgeLabel: nontrade ? "帳面結算（非成交）" : engineStatusShortLabel(status), kind, fill,
+    known, shares, sharesLabel: known ? `${number(shares[0])}／${number(shares[1])}／${number(shares[2])} 股` : "等待成交資訊"};
+}
+
+function retainedInventoryLabel(mode, session) {
+  return mode && /^\d{4}-\d{2}-\d{2}$/.test(mode.session_date || "")
+    && mode.session_date < session && Number.isSafeInteger(mode.open_position_count) && mode.open_position_count > 0
+    ? `${mode.session_date} 帳本仍有 ${number(mode.open_position_count)} 筆未平倉 · ${engineStatusLabel(mode.engine_status)}` : "";
+}
+
+function renderCommittedModeExecution() {
+  if (IS_OVERNIGHT) return;
+  if (!snapshot) { renderLiveModeFallback(); return; }
+  const liveRead = window.StockAgentTwLivePaper?.getSnapshot();
+  const live = liveRead?.data;
+  const base = appliedStatusRevision;
+  const session = snapshot.session_date;
+  const currentSession = window.StockAgentTwExecutionUpdates?.getSnapshot()?.session_date
+    || base?.session_clock?.display_session_date;
+  if (!live?.engine_generation || live.engine_generation !== base?.engine_generation
+      || !Number.isSafeInteger(live.state_revision) || live.state_revision < base.state_revision
+      || !Number.isSafeInteger(live.content_revision) || live.content_revision < base.content_revision
+      || !session || session !== currentSession || (selectedDate() && selectedDate() !== session)) return;
+  const modes = new Map(live.modes.map(mode => [mode.market, mode]));
+  for (const card of $("mode-cards").querySelectorAll(".mode-card[data-market]")) {
+    const mode = modes.get(card.dataset.market);
+    if (!mode) continue;
+    const inventory = card.querySelector("[data-mode-retained-inventory]");
+    if (inventory && !liveRead.error) {
+      const label = retainedInventoryLabel(mode, session);
+      if (inventory.lastElementChild.textContent !== label) inventory.lastElementChild.textContent = label;
+      inventory.classList.toggle("hidden", !label);
+    }
+    if (mode.session_date !== session || !/^[a-f0-9]{32}$/.test(mode.public_signal_key || "")
+        || live.state_revision <= Number(card.dataset.paperExecutionVersion || 0)) continue;
+    const mark = card.querySelector("[data-mode-execution-badge]");
+    const fill = card.querySelector("[data-mode-execution-fill]");
+    const counts = card.querySelector("[data-mode-execution-counts]");
+    if (!mark || !fill || !counts) continue;
+    const next = modeCardExecution(mode, {committed: true});
+    mark.textContent = next.badgeLabel;
+    mark.className = `badge ${next.kind}`;
+    fill.textContent = next.fill.label;
+    fill.className = next.fill.kind;
+    counts.textContent = next.sharesLabel;
+    counts.toggleAttribute("data-paper-entry-counts", next.known);
+    for (const [index, field] of ["requested", "filled", "unfilled"].entries()) {
+      if (next.known) counts.dataset[field] = String(next.shares[index]);
+      else delete counts.dataset[field];
+    }
+    const time = card.querySelector("[data-mode-execution-time]");
+    if (time) time.textContent = shortTime(mode.signal_at);
+    card.dataset.publicSignalKey = mode.public_signal_key;
+    card.dataset.paperExecutionVersion = String(live.state_revision);
+  }
+}
+
+function currentDashboardValuation(data) {
+  if (IS_OVERNIGHT || !data || !appliedStatusRevision) return null;
+  const live = window.StockAgentTwLivePaper?.getSnapshot().valuation;
+  const session = data.session_date;
+  const currentSession = window.StockAgentTwExecutionUpdates?.getSnapshot()?.session_date
+    || appliedStatusRevision.session_clock?.display_session_date;
+  if (!live || live.engine_generation !== appliedStatusRevision.engine_generation
+      || live.state_revision < appliedStatusRevision.state_revision || session !== currentSession
+      || selectedDetailStartDate() !== session || selectedDetailEndDate() !== session) return null;
+  return {live, modes: new Map(live.modes.filter(mode => mode.session_date === session).map(mode => [mode.market, mode]))};
+}
+
+function renderCommittedModeValuation({refreshOverview = true} = {}) {
+  const valuation = currentDashboardValuation(snapshot);
+  if (!valuation) return;
+  const {live, modes} = valuation;
+  let changed = false;
+  for (const card of $("mode-cards").querySelectorAll(".mode-card[data-market]")) {
+    const mode = modes.get(card.dataset.market);
+    if (!mode || live.state_revision <= Number(card.dataset.paperValuationVersion || 0)) continue;
+    for (const [name, value] of [["realized", mode.cumulative_realized_net_pnl_twd],
+      ["unrealized", mode.open_net_liquidation_pnl_twd]]) {
+      const amount = card.querySelector(`[data-mode-valuation-${name}]`);
+      if (!amount) continue;
+      amount.textContent = summaryMoney(value);
+      amount.className = pnlClass(value);
+      amount.title = `已確認估值快照 ${shortDateTime(live.as_of)}`;
+    }
+    const label = card.querySelector("[data-mode-valuation-realized-label]");
+    if (label) label.textContent = mode.cumulative_nontrade_settlement_net_pnl_twd != null
+      || Number(mode.nontrade_settlement_count || 0) > 0 ? "帳面已結算（含假設）" : "已實現淨損益";
+    card.dataset.paperValuationVersion = String(live.state_revision);
+    changed = true;
+  }
+  if (refreshOverview && changed && snapshot.modes.every(mode => modes.has(mode.market))) renderOverview(snapshot);
+}
+
+function modeRangeMetrics(summary) {
+  const equity = summary?.end_equity_twd ?? null;
+  const pnl = summary?.cumulative_net_pnl_twd ?? null;
+  const returnPct = summary?.return_pct ?? null;
+  return {
+    rate: returnPct == null ? "尚無估值" : `${returnPct >= 0 ? "+" : ""}${displayPct(returnPct)}`,
+    rateKind: pnlClass(returnPct),
+    value: pnl == null ? "所選日期尚無估值" : `期末權益 ${summaryMoney(equity)} · 累積淨損益 ${pnl >= 0 ? "+" : ""}${summaryMoney(pnl)}`,
+    valueKind: pnlClass(pnl),
+  };
+}
+
+function renderModeRangeMetrics() {
+  const summaries = new Map((chartHistory?.range_summary || []).map(row => [row.series_id, row]));
+  for (const card of $("mode-cards").querySelectorAll(".mode-card[data-market]")) {
+    const rate = card.querySelector("[data-mode-range-return]");
+    const equity = card.querySelector("[data-mode-range-equity]");
+    if (!rate || !equity) continue;
+    const summary = summaries.get(card.dataset.market);
+    const next = modeRangeMetrics(summary);
+    rate.textContent = next.rate;
+    rate.className = `equity ${next.rateKind}`;
+    equity.textContent = next.value;
+    equity.className = `delta ${next.valueKind}`;
+    const capital = card.querySelector("[data-mode-range-capital]");
+    if (capital) capital.textContent = money(summary?.initial_capital_twd ?? null);
+  }
+}
+
 function renderModes(data) {
   if (IS_OVERNIGHT) {
     setHtml("mode-cards", data.modes.map((mode) => {
@@ -1091,7 +1377,7 @@ function renderModes(data) {
           <div><span>已實現淨損益</span><strong class="${pnlClass(mode.cumulative_realized_net_pnl_twd)}">${summaryMoney(mode.cumulative_realized_net_pnl_twd)}</strong></div>
           <div><span>未實現淨清算損益</span><strong class="${pnlClass(mode.open_net_liquidation_pnl_twd)}">${summaryMoney(mode.open_net_liquidation_pnl_twd)}</strong></div>
         </div>
-        <details><summary>查看執行契約</summary><div class="metrics">
+        <details data-disclosure-key="mode/execution/${esc(mode.market)}"><summary>查看執行契約</summary><div class="metrics">
           <div><span>資金基準</span><strong>${money(mode.initial_capital_twd)}</strong></div>
           <div><span>訊號時間</span><strong>${shortTime(mode.signal_at)}</strong></div>
           <div><span>收盤成交結果</span><strong>${esc(mode.entry_fill_outcome || "尚未執行")}</strong></div>
@@ -1106,24 +1392,19 @@ function renderModes(data) {
   setHtml("mode-cards", data.modes.map((mode) => {
     const rangeSummary = rangeSummaryFor(mode.market);
     const initial = rangeSummary?.initial_capital_twd == null ? null : Number(rangeSummary.initial_capital_twd);
-    const equity = rangeSummary?.end_equity_twd == null ? null : Number(rangeSummary.end_equity_twd);
-    const pnl = rangeSummary?.cumulative_net_pnl_twd == null ? null : Number(rangeSummary.cumulative_net_pnl_twd);
-    const returnPct = rangeSummary?.return_pct == null ? null : Number(rangeSummary.return_pct);
+    const period = modeRangeMetrics(rangeSummary);
     const account = mode.account_performance;
     const accountReturnPct = account?.status === "available" && account.return_pct != null
       ? Number(account.return_pct)
       : IS_OVERNIGHT && rangeSummary?.cumulative_return_pct != null
         ? Number(rangeSummary.cumulative_return_pct) : null;
-    const status = mode.model_signal_status === "published_waiting_engine" && mode.engine_status === "waiting_signal"
-      ? "model_ready_waiting_engine" : String(mode.engine_status || "unknown");
     const execution = executionStatusPresentation(mode.today_execution_status);
-    const fillOutcome = fillOutcomePresentation(mode.today_execution_outcome || mode.entry_fill_outcome);
+    const dayValuation = Presentation.sessionValuationText?.(mode.session_valuation, data.session_date, summaryMoney);
+    const retained = retainedInventoryLabel(mode.retained_inventory, mode.session_date);
     // Absence is not zero: keep the real paper-order quantities visible and
     // separately attributable to this exact rendered mode revision.
-    const entryCounts = [mode.entry_requested_shares, mode.entry_filled_shares, mode.entry_unfilled_shares];
-    const entryCountsKnown = entryCounts.every((value) => Number.isSafeInteger(value) && value >= 0);
-    const nontrade = Number(mode.nontrade_settlement_count || 0) > 0;
-    const kind = nontrade ? "warn" : status === "active" ? "good" : status.startsWith("blocked") || status.startsWith("critical") ? "bad" : "warn";
+    const cardExecution = modeCardExecution(mode);
+    const {shares: entryCounts, known: entryCountsKnown, fill: fillOutcome} = cardExecution;
     const offsetTicks = Number(mode.price_limit_offset_ticks || 0);
     const bracketPolicy = offsetTicks > 0
       ? `TP／SL 依價格界線內縮 ${sourceNumber(offsetTicks)} Tick（無幅限者為系統委託邊界，非漲跌停；成交不保證）`
@@ -1136,33 +1417,35 @@ function renderModes(data) {
       .map(([reason, count]) => `${signalReasonLabel(reason)} ${number(count)}`)
       .join("、") || "無";
     return `<article class="panel mode-card" data-market="${esc(mode.market || "")}" data-public-signal-key="${esc(mode.public_signal_key || "")}">
-      <header><h3>${esc(strategyLabel(mode))}</h3>${badge(nontrade ? "帳面結算（非成交）" : engineStatusShortLabel(status), kind)}</header>
-      <div class="equity ${pnlClass(returnPct)}">${returnPct == null ? "尚無估值" : `${returnPct >= 0 ? "+" : ""}${displayPct(returnPct)}`}</div>
-      <div class="metric-context">所選期間報酬 · 起始${IS_OVERNIGHT ? "集合競價事件" : "有效分鐘"} = 0%</div>
+      <header><h3>${esc(strategyLabel(mode))}</h3><span class="badge ${esc(cardExecution.kind)}" data-mode-execution-badge>${esc(cardExecution.badgeLabel)}</span></header>
+      <div class="equity ${period.rateKind}" data-mode-range-return>${period.rate}</div>
+      <div class="metric-context">交易日 ${esc(data.session_date)} · 所選期間報酬 · 起始${IS_OVERNIGHT ? "集合競價事件" : "有效分鐘"} = 0%</div>
+      ${dayValuation ? `<div class="metric-context" data-session-valuation="${esc(mode.session_valuation.state)}">${esc(dayValuation)}</div>` : ""}
       ${mode.provisional_minute_source_coverage ? `<div class="mode-replay-warning" role="status">暫定回放：分鐘資料可能不完整；缺口估值延用，結果可能改變，並非券商成交。</div>` : ""}
       ${mode.cumulative_provisional_minute_source_coverage && !mode.provisional_minute_source_coverage ? `<div class="mode-replay-warning" role="status">累積績效包含分鐘資料可能不完整的暫定歷史；結果可能改變，並非券商成交。</div>` : ""}
       ${Number(mode.nontrade_settlement_count || 0) > 0 ? `<div class="mode-replay-warning" role="status">${number(mode.nontrade_settlement_count)} 筆為非成交假設帳面結算，包含假設成本。</div>` : ""}
-      <div class="delta ${pnlClass(pnl)}">${pnl == null ? "所選日期尚無估值" : `期末權益 ${summaryMoney(equity)} · 累積淨損益 ${pnl >= 0 ? "+" : ""}${summaryMoney(pnl)}`}</div>
+      <div class="delta ${period.valueKind}" data-mode-range-equity>${period.value}</div>
       <div class="mode-glance">
-        <div><span>帳戶累積報酬（Discord 同口徑）</span><strong class="${pnlClass(accountReturnPct)}">${accountReturnPct == null ? "資料不可用" : `${accountReturnPct >= 0 ? "+" : ""}${displayPct(accountReturnPct)}`}</strong></div>
+        <div><span>${mode.ledger_session_date ? esc(mode.ledger_session_date) + " 帳本累積報酬" : "帳戶累積報酬（Discord 同口徑）"}</span><strong class="${pnlClass(accountReturnPct)}">${accountReturnPct == null ? "資料不可用" : `${accountReturnPct >= 0 ? "+" : ""}${displayPct(accountReturnPct)}`}</strong></div>
         <div><span>該日策略執行</span><strong class="${esc(execution.kind)}">${esc(execution.label)}</strong></div>
-        <div><span>最新訊號紙上成交</span><strong class="${esc(fillOutcome.kind)}">${esc(fillOutcome.label)}</strong></div>
-        <div><span>最新訊號目標／成交／缺口</span><strong${entryCountsKnown ? ` data-paper-entry-counts data-requested="${entryCounts[0]}" data-filled="${entryCounts[1]}" data-unfilled="${entryCounts[2]}"` : ""}>${entryCountsKnown ? `${number(entryCounts[0])}／${number(entryCounts[1])}／${number(entryCounts[2])} 股` : "等待成交資訊"}</strong></div>
+        <div data-mode-retained-inventory${retained ? "" : ' class="hidden"'}><span>前期帳本（與該日訊號分開）</span><strong>${esc(retained)}</strong></div>
+        <div><span>最新訊號紙上成交</span><strong class="${esc(fillOutcome.kind)}" data-mode-execution-fill>${esc(fillOutcome.label)}</strong></div>
+        <div><span>最新訊號目標／成交／缺口</span><strong data-mode-execution-counts${entryCountsKnown ? ` data-paper-entry-counts data-requested="${entryCounts[0]}" data-filled="${entryCounts[1]}" data-unfilled="${entryCounts[2]}"` : ""}>${cardExecution.sharesLabel}</strong></div>
         <div><span>持倉／缺價</span><strong>${number(mode.open_position_count)} / ${number(mode.stale_position_count)}</strong></div>
         ${Number(mode.indicative_valuation_position_count || 0) > 0 ? `<div><span>參考快照估值（非成交證據）</span><strong>${number(mode.indicative_valuation_position_count)} 個持倉</strong></div>` : ""}
-        <div><span>${mode.cumulative_nontrade_settlement_net_pnl_twd != null || Number(mode.nontrade_settlement_count || 0) > 0 ? "帳面已結算（含假設）" : "已實現淨損益"}</span><strong class="${pnlClass(mode.cumulative_realized_net_pnl_twd)}">${summaryMoney(mode.cumulative_realized_net_pnl_twd)}</strong></div>
-        <div><span>未實現淨清算損益</span><strong class="${pnlClass(mode.open_net_liquidation_pnl_twd)}">${summaryMoney(mode.open_net_liquidation_pnl_twd)}</strong></div>
+        <div><span data-mode-valuation-realized-label>${mode.cumulative_nontrade_settlement_net_pnl_twd != null || Number(mode.nontrade_settlement_count || 0) > 0 ? "帳面已結算（含假設）" : "已實現淨損益"}</span><strong class="${pnlClass(mode.cumulative_realized_net_pnl_twd)}" data-mode-valuation-realized>${summaryMoney(mode.cumulative_realized_net_pnl_twd)}</strong></div>
+        <div><span>未實現淨清算損益</span><strong class="${pnlClass(mode.open_net_liquidation_pnl_twd)}" data-mode-valuation-unrealized>${summaryMoney(mode.open_net_liquidation_pnl_twd)}</strong></div>
         ${account?.margin_carry_contract ? `<div><span>累積現金權益（含減資退款）</span><strong>${summaryMoney(account.cumulative_corporate_action_net_twd || 0)}</strong></div><div><span>累積跨日成本</span><strong>${summaryMoney(account.cumulative_carry_cost_twd || 0)}</strong></div>` : ""}
       </div>
-      <details><summary>查看資金、訊號與曝險細節</summary><div class="metrics">
+      <details data-disclosure-key="mode/funding/${esc(mode.market)}"><summary>查看資金、訊號與曝險細節</summary><div class="metrics">
         <div class="wide"><span>帳戶累積報酬基準</span><strong>原始帳戶資金至本次估值；與上方篩選區間報酬分開</strong></div>
-        <div><span>帳戶估值時間</span><strong>${shortTime(account?.asof)}</strong></div>
+        <div><span>${mode.ledger_session_date ? "帳本快照時間（非行情時間）" : "帳戶估值時間"}</span><strong>${shortTime(account?.asof)}</strong></div>
         <div><span>帳本版本</span><strong>${esc(account?.state_revision ?? "歷史估值")}</strong></div>
-        <div><span>原始資金基準</span><strong>${money(initial)}</strong></div>
+        <div><span>原始資金基準</span><strong data-mode-range-capital>${money(initial)}</strong></div>
         <div><span>已賺手續費退佣</span><strong>${money(mode.cumulative_commission_rebate_accrued_twd)}</strong></div>
         ${mode.counterfactual_open_replay
           ? `<div class="wide"><span>訊號／重建時間</span><strong>${esc(replayTimingText(mode))}</strong></div>`
-          : `<div><span>訊號時間</span><strong>${shortTime(mode.signal_at)}</strong></div>`}
+          : `<div><span>訊號時間</span><strong data-mode-execution-time>${shortTime(mode.signal_at)}</strong></div>`}
         <div><span>13:24 市價重試後殘餘</span><strong class="${Number(mode.force_exit_failures || 0) ? "negative" : ""}">${number(mode.force_exit_failures || 0)}</strong></div>
         <div><span>13:30 帳務強平</span><strong>${number(mode.terminal_flatten_count || 0)}</strong></div>
         <div><span>強平價替代值</span><strong class="${Number(mode.terminal_flatten_degraded_count || 0) ? "negative" : ""}">${number(mode.terminal_flatten_degraded_count || 0)}</strong></div>
@@ -1174,6 +1457,8 @@ function renderModes(data) {
       </div></details>
     </article>`;
   }).join(""));
+  renderCommittedModeExecution();
+  renderCommittedModeValuation({refreshOverview: false});
 }
 
 function renderBenchmarks(data) {
@@ -1181,10 +1466,15 @@ function renderBenchmarks(data) {
   setHtml("benchmark-cards", rows.map((row) => {
     const rangeSummary = rangeSummaryFor(row.benchmark_id);
     const returnPct = rangeSummary?.return_pct == null ? null : Number(rangeSummary.return_pct);
-    const dailyReturnPct = row.daily_return_pct == null ? null : Number(row.daily_return_pct);
+    const quoteDay = String(row.last_quote_at || row.last_mark_at || "").slice(0, 10);
+    const currentQuote = quoteDay === data.session_date;
+    const dailyReturnPct = !currentQuote || row.daily_return_pct == null ? null : Number(row.daily_return_pct);
     const equity = rangeSummary?.end_equity_twd == null ? null : Number(rangeSummary.end_equity_twd);
     const netPnl = rangeSummary?.cumulative_net_pnl_twd == null ? null : Number(rangeSummary.cumulative_net_pnl_twd);
     const isTx = row.instrument_type === "continuous_long_future";
+    const close = row.official_daily_quote;
+    const hasOfficialClose = !isTx && currentQuote && row.valuation_read_model === "verified_session_benchmark"
+      && close?.session_date === data.session_date && !close.prior_session_reference_only && Number.isFinite(close.close);
     const waitingRoll = String(row.valuation_source || "").includes("roll_waiting");
     const actionBlocked = !isTx && String(row.valuation_source || "").includes("corporate_action_reference_unavailable");
     const stale = Boolean(row.valuation_stale);
@@ -1222,13 +1512,14 @@ function renderBenchmarks(data) {
       : `今日相對昨收 ${dailyReturnPct >= 0 ? "+" : ""}${displayPct(dailyReturnPct)}`;
     return `<article class="panel benchmark-card">
       <header><h3>${esc(row.label || row.benchmark_id)}</h3>${badge(status.label, status.kind)}</header>
-      <div class="equity ${pnlClass(dailyReturnPct)}">${dailyReturnPct == null ? "尚無前收基準" : `${dailyReturnPct >= 0 ? "+" : ""}${displayPct(dailyReturnPct)}`}</div>
+      <div class="metric-context" data-benchmark-session="${esc(quoteDay)}">${esc(data.session_date)} · ${currentQuote ? "本交易日估值" : `等待本交易日估值；上次 ${esc(quoteDay || "未知")}`}</div>
+      <div class="equity ${pnlClass(dailyReturnPct)}">${dailyReturnPct == null ? "本日報酬待確認" : `${dailyReturnPct >= 0 ? "+" : ""}${displayPct(dailyReturnPct)}`}</div>
       <div class="delta ${pnlClass(returnPct)}">${returnPct == null ? "所選日期等待完整來源" : `${dailyReturnText} · 所選期間 ${returnPct >= 0 ? "+" : ""}${displayPct(returnPct)} · 累積損益 ${netPnl >= 0 ? "+" : ""}${summaryMoney(netPnl)}`}</div>
       <div class="benchmark-facts">
         <div><span>持有標的</span><strong class="benchmark-contract">${esc(holding)}</strong></div>
         <div><span>${esc(priorCloseLabel)}</span><strong>${detailComponents.quoteText(row, ["daily_return_reference_price", "daily_return_previous_close"], sourceNumber)}</strong></div>
         <div><span>Buy & Hold 起點</span><strong>${detailComponents.quoteText(row, "entry_price", sourceNumber)}<small>${shortTime(row.entry_at)}</small></strong></div>
-        <div><span>帳本清算估值</span><strong>${detailComponents.quoteText(row, "last_mark_price", sourceNumber)}<small>${shortTime(row.last_quote_at || row.last_mark_at)}</small></strong></div>
+        <div><span>${hasOfficialClose ? "官方收盤價" : "基準估值"}</span><strong>${hasOfficialClose ? detailComponents.quoteText(close, "close", sourceNumber) : detailComponents.quoteText(row, "last_mark_price", sourceNumber)}<small>${shortTime(row.last_quote_at || row.last_mark_at)}</small></strong></div>
         <div><span>${isTx ? "自動換月" : "持有契約"}</span><strong>${esc(rollText)}</strong></div>
         <div><span>追蹤成本（不扣報酬）</span><strong>${Number.isFinite(totalCosts) ? money(totalCosts) : "—"}</strong></div>
         ${isTx ? `<div><span>1:1 名目資金</span><strong>${collateral}</strong></div><div><span>換月資金流</span><strong>${funding}</strong></div><div class="wide"><span>換月規則</span><strong>同一實體合約以前收計日報酬；換月價差只補入／提回現金，不列報酬，槓桿上限 1×</strong></div>` : ""}
@@ -1413,17 +1704,19 @@ function renderOperations(data) {
   const syncNote = `${ageContext}engine ${duration(serviceSync.engine_age_seconds)}前 · Discord ${duration(discordSync.age_seconds)}前 · ${refreshNote}`;
   const guardian = data.unattended_guardian || {};
   const guardianComponents = guardian.components || {};
-  const guardianKind = guardian.status === "repairing"
+  // Even off-session the slowest scheduled check is every five minutes.
+  const guardianFresh = Number.isFinite(guardian.age_seconds) && guardian.age_seconds >= 0 && guardian.age_seconds <= 420;
+  const guardianKind = !guardianFresh ? "bad" : guardian.status === "repairing"
     ? "warn"
     : guardian.ready
       ? "good"
       : "bad";
-  const guardianLabel = guardian.status === "repairing"
+  const guardianLabel = !guardianFresh ? "守護回報未更新" : guardian.status === "repairing"
     ? "自我修復中"
     : guardian.ready
       ? "長期守護 READY"
       : `長期守護 ${String(guardian.status || "MISSING").toUpperCase()}`;
-  const guardianNote = `時間 ${guardianComponents.time_sync ? "OK" : "FAIL"} · 156來源 ${guardianComponents.source_events ? "OK" : "FAIL"} · 服務同步 ${guardianComponents.runtime_sync ? "OK" : "FAIL"} · 磁碟 ${guardianComponents.disk ? "OK" : "FAIL"} · ${duration(guardian.age_seconds)}前`;
+  const guardianNote = `上次檢查：時間 ${guardianComponents.time_sync ? "OK" : "FAIL"} · 官方來源 ${guardianComponents.source_events ? "OK" : "FAIL"} · 服務同步 ${guardianComponents.runtime_sync ? "OK" : "FAIL"} · 網站讀回 ${guardianComponents.public_dashboard ? "OK" : "FAIL"} · 磁碟 ${guardianComponents.disk ? "OK" : "FAIL"} · ${duration(guardian.age_seconds)}前`;
   const openingModes = openingLatency.modes || [];
   const firstOpeningMode = openingModes.reduce((best, row) => !best || Number(row.ready_from_0900_ms) < Number(best.ready_from_0900_ms) ? row : best, null);
   const openingChangeMs = openingLatency.change_vs_previous_ms == null
@@ -1774,11 +2067,54 @@ async function loadTwPublicMonitor() {
   }
 }
 
+function lastSessionReference(data, actualHistory) {
+  const day = selectedDetailStartDate();
+  if (IS_OVERNIGHT || !day || day !== selectedDetailEndDate() || day !== data.session_date) return null;
+  const market = selectedMode();
+  const selected = item => market === "all" || (item.market ?? item.series_id) === market;
+  if (actualHistory?.minute_series.some(item => selected(item) && item.series_type === "strategy" && item.minute_indexes?.length)) return null;
+  // On a fresh tab do not read a second day if the current snapshot already
+  // shows a mark. If the primary read fails we can still show the dated reference.
+  if (!actualHistory && !historyLoadError && data.modes.some(item => selected(item)
+      && String(item.last_mark_at || "").slice(0, 10) === day)) return null;
+  const earlier = availableDetailDates.find(item => item < day);
+  if (!earlier) return null;
+  const key = JSON.stringify([day, earlier, data.service_sync?.engine_generation || null]);
+  if (chartReference?.key !== key || (!chartReference.pending && !chartReference.payload
+      && Date.now() >= chartReference.retryAfter)) {
+    const request = chartReference = {key, earlier, pending:true, retryAfter:0, payload:null};
+    void loadLastSessionReference(request);
+  }
+  return chartReference?.key === key && chartReference.payload?.minute_series.some(item => selected(item)
+    && item.series_type === "strategy" && item.minute_indexes?.length) ? chartReference : null;
+}
+
+async function loadLastSessionReference(request) {
+  const params = new URLSearchParams({range:"all", resolution:"1m", encoding:"v2",
+    start_date:request.earlier, end_date:request.earlier});
+  try {
+    const response = await fetchWithTimeout(`api/history?${params}`, {cache:"default"});
+    const payload = await Dashboard.readJsonResponse(response, {expectedRoot:"object"});
+    validateMinuteHistory(payload, {startDate:request.earlier, endDate:request.earlier, unbounded:false});
+    request.payload = decodeChartHistory(payload);
+  } catch (_error) {
+    request.retryAfter = Date.now() + PRICE_REFRESH_MS;
+  } finally {
+    request.pending = false;
+    if (snapshot && chartReference === request) renderChart(snapshot);
+  }
+}
+
 function renderChart(data) {
+  const accepted = chartHistoryMatchesSelection();
+  const current = accepted ? chartHistory : null;
+  const reference = lastSessionReference(data, current);
   Chart.render({
     data,
-    history: chartHistory,
-    historyMatchesSelection: chartHistoryMatchesSelection(),
+    history: reference?.payload || chartHistory,
+    historyMatchesSelection: Boolean(reference || accepted),
+    referenceDay: reference?.earlier,
+    coverageHistory: current,
     historyPendingRevision: Boolean(chartHistory && chartHistoryKey !== chartRequestKey()),
     historyLoadError,
     historyInFlight,
@@ -1821,14 +2157,19 @@ function validateMinuteHistory(payload, {startDate, endDate, unbounded}) {
 }
 
 function applyChartHistory(payload, key) {
+  resetDetailRecovery("history");
   chartHistory = payload;
   chartHistoryKey = key;
   historyLoadError = "";
   if (snapshot) {
     renderOverview(snapshot);
-    renderModes(snapshot);
+    if (IS_OVERNIGHT) renderModes(snapshot);
+    else renderModeRangeMetrics();
     renderBenchmarks(snapshot);
     renderChart(snapshot);
+    // Signals can arrive before the annual curve. Refresh their contribution
+    // denominator when that same, revision-checked accounting becomes ready.
+    renderSignals();
   }
 }
 
@@ -1874,6 +2215,7 @@ async function loadChartHistory({preferCache = false} = {}) {
     const coversAllAvailableDates = Boolean(
       requestedStart
       && requestedEnd
+      && requestedStart !== requestedEnd
       && availableDetailDates.length
       && requestedStart <= availableDetailDates.at(-1)
       && requestedEnd >= availableDetailDates[0]
@@ -1886,7 +2228,26 @@ async function loadChartHistory({preferCache = false} = {}) {
     if (sequence !== historyRequestSequence) return;
     if (requestedScope !== chartReadScopeKey()) return;
     validateMinuteHistory(payload, {startDate: requestedStart, endDate: requestedEnd, unbounded: coversAllAvailableDates});
-    if (!chartHistoryCache.has(requestedKey) && chartHistoryCache.size >= HISTORY_CLIENT_CACHE_MAX_ENTRIES) {
+    // When the producer advances during the request, never label an answer
+    // with the revision we asked for. Otherwise its cache hit can suppress
+    // all later reads of that genuinely new minute.
+    const versioned = /^[a-f0-9]{16}$/.test(payload.history_revision || "");
+    const actualKey = versioned ? chartRequestKey(payload.history_revision) : requestedKey;
+    const retained = response.headers.get("X-StockAgent-Paper-View") === "retained";
+    if (retained) {
+      // Show only a verified previous curve for this selection; do not mark
+      // the requested key complete, even if the notification is also late.
+      if (versioned && !chartHistoryMatchesSelection()) {
+        const decoded = decodeChartHistory(payload);
+        applyChartHistory(coversAllAvailableDates
+          ? {...decoded, start_date: requestedStart, end_date: requestedEnd} : decoded, actualKey);
+      }
+      historyLoadError = "版本更新中，保留上一份已驗證的曲線";
+      if (snapshot) renderChart(snapshot);
+      scheduleDetailRecovery("history", chartReadScopeKey, () => loadChartHistory());
+      return;
+    }
+    if (!chartHistoryCache.has(actualKey) && chartHistoryCache.size >= HISTORY_CLIENT_CACHE_MAX_ENTRIES) {
       chartHistoryCache.delete(chartHistoryCache.keys().next().value);
     }
     const decodedPayload = decodeChartHistory(payload);
@@ -1896,9 +2257,15 @@ async function loadChartHistory({preferCache = false} = {}) {
     const decoded = coversAllAvailableDates
       ? {...decodedPayload, start_date: requestedStart, end_date: requestedEnd}
       : decodedPayload;
-    chartHistoryCache.set(requestedKey, {payload: decoded});
-    if (requestedKey === chartRequestKey() || chartHistoryKey !== chartRequestKey()) {
-      applyChartHistory(decoded, requestedKey);
+    chartHistoryCache.set(actualKey, {payload: decoded});
+    const latestKey = chartRequestKey();
+    if (actualKey === latestKey || !chartHistoryMatchesSelection() || (!versioned && chartHistoryKey !== latestKey)) {
+      applyChartHistory(decoded, actualKey);
+    }
+    if (requestedKey === latestKey && actualKey !== requestedKey && chartHistoryKey !== requestedKey) {
+      scheduleDetailRecovery("history", chartReadScopeKey, () => loadChartHistory({preferCache: true}));
+    } else if (chartHistoryKey === latestKey) {
+      resetDetailRecovery("history");
     }
     loaded = true;
   } catch (error) {
@@ -1906,7 +2273,7 @@ async function loadChartHistory({preferCache = false} = {}) {
         || (error?.name === "AbortError" && controller.signal.aborted)) return;
     historyLoadError = `歷史載入失敗：${error}`;
     if (snapshot) renderChart(snapshot);
-    scheduleStatusRecovery();
+    scheduleDetailRecovery("history", chartReadScopeKey, () => loadChartHistory({preferCache: true}));
   } finally {
     if (historyAbortController === controller) {
       historyAbortController = null;
@@ -1930,17 +2297,7 @@ function renderPriceSources(data = snapshot) {
   quoteNotice.textContent = detailComponents.priceNoticeText(data);
   quoteNotice.classList.toggle("hidden", !data.price_display_policy);
   setHtml("price-source-list", view.sourcesHtml);
-  const referenceList = $("price-reference-list");
-  const openKeys = new Set([...referenceList.querySelectorAll("li[data-reference-key]")]
-    .filter(node => node.querySelector(".daily-reference-details[open]"))
-    .map(node => node.dataset.referenceKey));
-  setHtml(referenceList, view.referencesHtml);
-  for (const node of referenceList.querySelectorAll("li[data-reference-key]")) {
-    if (openKeys.has(node.dataset.referenceKey)) {
-      const details = node.querySelector(".daily-reference-details");
-      if (details) details.open = true;
-    }
-  }
+  setHtml("price-reference-list", view.referencesHtml);
   $("price-reference-count").textContent = number(view.referenceCount);
   priceSourceInputs = inputs;
 }
@@ -2013,6 +2370,7 @@ function renderPositions() {
     renderRow: detailComponents.positionRow,
     emptyText: acceptedSelection && positionDataRevision === detailDataRevision("positions")
       ? "目前沒有符合篩選的持倉" : "正在讀取符合篩選的持倉…",
+    countDetail: acceptedSelection && positionLoadNotice ? ` · ${positionLoadNotice}` : "",
   });
   if (!positionLoading && acceptedSelection && positionDataRevision === detailDataRevision("positions")) {
     const revision = positionDataRevision, selection = positionSelectionKey;
@@ -2023,7 +2381,6 @@ function renderPositions() {
 }
 
 function renderSignals() {
-  syncFeaturePanelSelection();
   const acceptedSelection = signalSelectionKey === detailSelectionKey("signals");
   const shared = !IS_OVERNIGHT ? window.StockAgentPublishedSignals?.getSnapshot() : null;
   const selection = {start: selectedDetailStartDate(), end: selectedDetailEndDate(),
@@ -2035,6 +2392,7 @@ function renderSignals() {
     ? detailComponents.publishedSignalFallback(shared.data, selection, {ledgerReady}) : null;
   signalFallbackActive = !!fallback;
   if (fallback) {
+    syncFeaturePanelSelection([]);
     const rows = fallback.rows.slice(0, signalFallbackVisible);
     const warning = shared.error ? ` · ${shared.error}` : "";
     setHtml("signal-direction-summary", `<div><span>最新已發布訊號</span><strong>${esc(fallback.note)}${esc(warning)}</strong></div>`);
@@ -2047,13 +2405,19 @@ function renderSignals() {
     return;
   }
   const visibleRows = acceptedSelection ? signalRows : [];
+  syncFeaturePanelSelection(visibleRows);
   const visibleSummary = acceptedSelection ? signalDirectionSummary : {};
   const visibleAudit = acceptedSelection ? signalOpeningExecutionAudit : {};
   const target = visibleSummary.target || {};
   const actual = visibleSummary.actual || {};
   const visiblePositions = positionSelectionKey === detailSelectionKey("positions") ? positionRows : [];
-  const positionMap = new Map(visiblePositions.map((row) => [`${row.session_date}\u0000${row.market}\u0000${row.symbol}\u0000${row.signal_id || ""}`, row]));
-  const modeMap = new Map((snapshot?.modes || []).map((mode) => [mode.market, mode]));
+  const positionMap = Presentation.uniqueSignalPositionMap(visiblePositions);
+  const modeMap = new Map((snapshot?.modes || []).map((mode) => {
+    // Match the mode cards' accepted selected-period accounting. A public
+    // live quote may be withheld while the sourced historical NAV is known.
+    const rangeSummary = rangeSummaryFor(mode.market);
+    return [mode.market, {...mode, total_equity_twd: rangeSummary?.end_equity_twd ?? mode.total_equity_twd}];
+  }));
   const directionHtml = [
     ["區間訊號目標", target],
     [IS_OVERNIGHT ? "整張／隔夜放空守門後收盤成交" : "資格／整張／深度後實際成交", actual],
@@ -2069,7 +2433,7 @@ function renderSignals() {
     const completeness = expected
       ? `模型決策列 ${number(recorded)}/${number(expected)}${complete ? " 完整" : " 缺漏"}`
       : `模型決策列 ${number(recorded)}`;
-    return `<div><span>${esc(strategyLabel(market))} 完整訊號／執行稽核</span><strong class="${missing || (expected && !complete) ? "negative" : "positive"}">${completeness} · 非零訊號 ${number(row.nonzero_signal_count)} · 成交 ${number(row.filled_signal_count)}</strong><small>${belowLot ? `資金不足一張 ${number(belowLot)} 筆，完整訊號仍保留於下表` : esc(reasons || "全部非零訊號皆已成交")}</small></div>`;
+    return `<div><span>${esc(strategyLabel(market))} 完整訊號／執行稽核</span><strong class="${missing || (expected && !complete) ? "negative" : "positive"}">${completeness} · 非零訊號 ${number(row.nonzero_signal_count)} · 有成交紀錄 ${number(row.filled_signal_count)}</strong><small>${belowLot ? `資金不足一張 ${number(belowLot)} 筆，完整訊號仍保留於下表` : esc(reasons || "有成交紀錄不等於全數成交；股數見下表")}</small></div>`;
   }).join("");
   const revisionHtml = (snapshot?.modes || []).filter((mode) =>
     mode.day_trade_signal_update_policy === "progressive_open_reference_rebalance_v1"
@@ -2093,7 +2457,7 @@ function renderSignals() {
       ? "目前沒有符合篩選的訊號" : "正在讀取符合篩選的訊號…",
     countDetail: acceptedSelection && signalLoadNotice ? ` · ${signalLoadNotice}` : "",
     renderRow: (row) => detailComponents.signalRow(row, {
-      position: row.position || positionMap.get(`${row.session_date}\u0000${row.market}\u0000${row.symbol}\u0000${row.signal_id || ""}`),
+      position: row.position || positionMap.get(Presentation.signalPositionKey(row)),
       mode: modeMap.get(row.market), sessionDate: snapshot?.session_date,
       selectedKey: featurePanelSignalKey,
     }),
@@ -2113,13 +2477,14 @@ function renderSignalFeaturePanel() {
   const empty = $("signal-feature-empty");
   if (!panel || !body || !scope || !empty) return;
 
-  const row = selectedSignalRow();
+  const row = featurePanelRow;
   if (!row) {
     panel.classList.add("empty");
     setHtml(body, "");
     scope.textContent = featureDriversSummaryText();
     empty.classList.remove("hidden");
-    empty.textContent = "請點選「所有訊號」中的一列，載入該筆完整 feature 資料。";
+    empty.textContent = IS_OVERNIGHT ? "選擇「特徵摘要」，查看該模式的輸入。"
+      : "選擇「特徵摘要」查看該模式的全市場輸入；個股研究由股票代號進入（需權限）。";
     return;
   }
 
@@ -2165,17 +2530,26 @@ function renderSignalFeaturePanel() {
 
 function renderEvents() {
   const acceptedSelection = eventSelectionKey === detailSelectionKey("events");
+  const independentPages = usesIndependentEventPages();
+  const pageLabel = independentPages && eventRows.length
+    ? ` · 第 ${number(eventPageOffset + 1)}～${number(eventPageOffset + eventRows.length)} 筆` : "";
   detailComponents.pagedTable({
     id: "event", rows: acceptedSelection ? eventRows : [],
     total: acceptedSelection ? eventTotal : 0,
     loading: eventLoading || (eventViewActivated && !acceptedSelection),
     hasMore: acceptedSelection && eventHasMore, error: eventLoadError,
-    countDetail: acceptedSelection ? `（委託 ${number(eventOrderTotal)}／成交 ${number(eventFillTotal)}）${eventLoadNotice ? ` · ${eventLoadNotice}` : ""}` : "",
+    countDetail: acceptedSelection ? `（委託 ${number(eventOrderTotal)}／成交 ${number(eventFillTotal)}）${pageLabel}${eventLoadNotice ? ` · ${eventLoadNotice}` : ""}` : "",
     renderRow: detailComponents.eventRow,
     emptyText: !eventViewActivated ? "捲動到本區時載入完整委託與成交事件。"
       : acceptedSelection && eventRecordRevision === detailDataRevision("events")
         ? "尚無委託／成交事件" : "正在讀取委託／成交事件…",
   });
+  const previous = $("previous-events"), next = $("load-more-events");
+  if (previous && next) {
+    previous.classList.toggle("hidden", !acceptedSelection || !independentPages || eventPageOffset <= 0);
+    previous.disabled = eventLoading;
+    if (!eventLoading) next.textContent = independentPages ? "下一頁" : "載入更多";
+  }
   renderPriceSources();
 }
 
@@ -2269,16 +2643,92 @@ function render({heavy = true} = {}) {
   measureRevisionPaint("status_revision_paint", snapshot.modes, "mode-cards");
 }
 
+function signalPageParams(start, end, offset = 0, limit = SIGNAL_PAGE_SIZE) {
+  return new URLSearchParams({
+    start_date: start, end_date: end, mode: selectedMode(),
+    symbol: $("symbol-filter").value.trim(), status: $("status-filter").value,
+    hide_zero_targets: "1", revision_scope: selectedSignalRevisionScope(),
+    offset: String(offset), limit: String(limit),
+  });
+}
+
+async function fetchDetailPage(resource, params, signal) {
+  // Negotiate on a normal first page. Old native releases never receive
+  // an unknown public query just because the static bundle arrived first.
+  if (params.has("window") && !detailWindowSupported)
+    throw Object.assign(new Error("detail window not advertised"), {unsupportedDetailWindow:true});
+  // The full order/fill ledger may need a cold session index even on one
+  // day. Recent execution has its own compact live-events fast path.
+  // Keep the current session's latest-signal deadline independent.
+  const start = params.get("start_date");
+  const currentSession = snapshot?.session_clock?.display_session_date || snapshot?.session_date;
+  // A single *historical* day still uses closed-session files. Only a
+  // positively identified current-day view has the short live deadline.
+  const historicalDay = Boolean(start && start !== currentSession);
+  const usesArchive = resource === "events" || historicalDay || start !== params.get("end_date")
+    || (resource === "signals" && !IS_OVERNIGHT && params.get("revision_scope") === "all");
+  const timeoutMs = usesArchive ? ARCHIVE_READ_TIMEOUT_MS : 15000;
+  const response = await fetchWithTimeout(`api/${resource}?${params}`, {cache: "no-store", signal, timeoutMs});
+  if (!response.ok) {
+    Dashboard.cancelResponse(response);
+    const error = new Error(`HTTP ${response.status}`);
+    error.httpStatus = response.status;
+    if (params.has("window") && response.status === 400) detailWindowSupported = false;
+    throw error;
+  }
+  const payload = await Dashboard.readJsonResponse(response, {expectedRoot: "object"});
+  detailWindowSupported = response.headers.get("X-StockAgent-Detail-Window") === String(DETAIL_REFRESH_WINDOW_LIMIT);
+  return {...payload, atomicDetailWindow: detailWindowSupported,
+    retainedPaperView: response.headers.get("X-StockAgent-Paper-View") === "retained"};
+}
+
+function prefetchInitialDaySignals() {
+  if (snapshot || initialSignalRead || document.hidden || !followLatestSession
+      || followPerformanceRange || selectedDetailStartDate() || selectedDetailEndDate()) return;
+  const live = window.StockAgentTwLivePaper?.getSnapshot().data;
+  const day = live?.modes[0]?.session_date;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day || "")
+      || !live.modes.every(mode => mode.session_date === day)
+      || day.slice(0, 4) !== performanceYear({generated_at_utc: live.as_of})) return;
+  // The compact projection is an early date hint, not permission to render.
+  // Admit the result only against the accepted full status and active filters.
+  const params = signalPageParams(day, day);
+  const controller = new AbortController();
+  initialSignalRead = {query: String(params), controller,
+    page: fetchDetailPage("signals", params, controller.signal).catch(() => null)};
+}
+
+function signalCommitMatchesStatus(page) {
+  const commit = page?.paper_view, status = snapshot.service_sync || {};
+  return commit?.contract === "durable_captured_paper_detail_v1"
+    && commit.as_of_committed_version === true
+    && typeof status.engine_generation === "string"
+    && commit.engine_generation === status.engine_generation.slice(0, 16)
+    && commit.content_revision === status.content_revision
+    && !!status.public_quote_revision && commit.public_quote_revision === status.public_quote_revision;
+}
+
+function signalPageCoversCurrentExecution(page) {
+  const notice = globalThis.StockAgentTwExecutionUpdates?.getSnapshot?.();
+  return notice?.execution_available && /^[a-f0-9]{64}$/.test(notice.execution_revision || "")
+    && notice.session_date === selectedDetailStartDate() && notice.session_date === selectedDetailEndDate()
+    && page?.paper_view?.execution_revision === notice.execution_revision && signalCommitMatchesStatus(page);
+}
+
 async function loadSignals({append = false, force = false} = {}) {
   if (!snapshot) return;
   const requestRevision = detailDataRevision("signals");
   const requestSelection = detailSelectionKey("signals");
   const requestScope = detailReadScopeKey("signals");
-  if (append && (signalSelectionKey !== requestSelection || signalDataRevision !== requestRevision)) append = false;
+  // A revision notification is a hint, not proof the user's paging intent is
+  // obsolete. The verified page token decides whether to append or rebuild.
+  if (append && signalSelectionKey !== requestSelection) append = false;
   if (!append && !force && (
     signalDataRevision === requestRevision
     || (signalLoading && signalRequestScopeInFlight === requestScope)
   )) return;
+  const size = detailWindowSize(append, signalSelectionKey === requestSelection, signalRows.length, SIGNAL_PAGE_SIZE);
+  if (size === null) { signalLoadNotice = detailWindowNotice(); renderSignals(); return; }
   if (signalAbortController) signalAbortController.abort();
   signalAbortController = new AbortController();
   const controller = signalAbortController;
@@ -2288,52 +2738,63 @@ async function loadSignals({append = false, force = false} = {}) {
   signalRequestScopeInFlight = requestScope;
   let loaded = false;
   const requestOffset = append ? signalRows.length : 0;
-  const params = new URLSearchParams({
-    start_date: selectedDetailStartDate(),
-    end_date: selectedDetailEndDate(),
-    mode: selectedMode(),
-    symbol: $("symbol-filter").value.trim(),
-    status: $("status-filter").value,
-    hide_zero_targets: "1",
-    revision_scope: selectedSignalRevisionScope(),
-    offset: String(requestOffset),
-    limit: String(SIGNAL_PAGE_SIZE),
-  });
+  const params = signalPageParams(selectedDetailStartDate(), selectedDetailEndDate(), requestOffset, Math.min(size, DETAIL_PAGE_LIMIT));
+  const previous = append ? {total: signalTotal, detail_read_revision: detailPageRevisions.get("signals")} : null;
+  const early = initialSignalRead;
+  initialSignalRead = null;
+  const useEarly = early && !force && !append && early.query === String(params);
+  if (early && !useEarly) early.controller.abort();
   signalLoading = true;
   beginSilentTableUpdate("signal-body", "load-more-signals", append);
   try {
-    // A cross-session query may need to validate persistent historical
-    // projections after a cold start. Keep the ordinary latest-day deadline
-    // unchanged, while allowing the complete range to finish under contention.
-    const timeoutMs = params.get("start_date") !== params.get("end_date") ? 30000 : 15000;
-    const response = await fetchWithTimeout(`api/signals?${params.toString()}`, {cache: "no-store", signal: controller.signal, timeoutMs});
-    const page = await Dashboard.readJsonResponse(response, {expectedRoot: "object"});
+    let page;
+    if (useEarly) {
+      const cancelEarly = () => early.controller.abort();
+      controller.signal.addEventListener("abort", cancelEarly, {once: true});
+      page = await early.page;
+      controller.signal.removeEventListener("abort", cancelEarly);
+      if (controller.signal.aborted || sequence !== signalRequestSequence) return;
+      if (!signalCommitMatchesStatus(page)
+          || (requestRevision !== detailDataRevision("signals") && !signalPageCoversCurrentExecution(page))) page = null;
+    }
+    page = await readDetailWindow(params, {kind: "訊號", size, first: page, previous,
+      read: next => fetchDetailPage("signals", next, controller.signal)});
     if (sequence !== signalRequestSequence) return;
     if (requestRange !== detailRangeKey() || requestScope !== detailReadScopeKey("signals")) return;
-    if (append && requestRevision !== detailDataRevision("signals")) { loaded = true; return; }
-    validateDetailPage(page, {kind: "訊號", offset: requestOffset, limit: SIGNAL_PAGE_SIZE,
-      expectedTotal: append ? signalTotal : null});
-    if (page.revision_scope !== selectedSignalRevisionScope()) throw new Error("訊號版本範圍不符，保留前次結果");
+    if (page.retainedPaperView) {
+      signalLoadError = "";
+      signalLoadNotice = "版本更新中，顯示上一份已驗證的訊號";
+      scheduleDetailRecovery("signals", () => detailReadScopeKey("signals"),
+        () => loadSignals({force: true}));
+      // Do not append stale rows to a newer page or acknowledge its version.
+      if (append || signalSelectionKey === requestSelection) return;
+    } else {
+      resetDetailRecovery("signals");
+      signalLoadNotice = page.scan_limit_reached
+        ? `已達 ${number(page.scan_limit)} 筆跨日掃描上限；縮小日期可查完整單日，事件曲線不受影響`
+        : "";
+    }
     featurePanelScopeText = page.feature_drivers_scope
       ? `訊號頁面欄位 ${String(page.feature_drivers_scope)}`
       : "訊號頁面欄位 all_feature_drivers_if_available_else_top_feature_drivers";
     signalLoadError = "";
-    signalLoadNotice = page.scan_limit_reached
-      ? `已達 ${number(page.scan_limit)} 筆跨日掃描上限；縮小日期可查完整單日，事件曲線不受影響`
-      : "";
-    signalRows = append ? signalRows.concat(page.rows) : page.rows;
+    signalRows = append && !page.replacesWindow ? signalRows.concat(page.rows) : page.rows;
     signalRows.sort(compareByAbsoluteWeight);
     signalTotal = page.total;
     signalHasMore = page.has_more;
-    signalDataRevision = requestRevision;
+    detailPageRevisions.set("signals", detailPageRevision(page));
+    // An initial SSE frame may arrive after the request starts, yet name
+    // exactly the durable state already in this page. Do not fetch it twice.
+    signalDataRevision = page.retainedPaperView ? null : (!append && signalPageCoversCurrentExecution(page)
+      ? detailDataRevision("signals") : requestRevision);
     signalSelectionKey = requestSelection;
     signalDirectionSummary = page.direction_summary || {};
     signalOpeningExecutionAudit = page.opening_execution_audit || {};
     const incomingDrivers = page.feature_drivers_by_signal || {};
-    signalFeatureDrivers = append
+    signalFeatureDrivers = append && !page.replacesWindow
       ? {...signalFeatureDrivers, ...incomingDrivers}
       : incomingDrivers;
-    loaded = true;
+    loaded = !page.retainedPaperView;
   } catch (error) {
     if (sequence !== signalRequestSequence || requestScope !== detailReadScopeKey("signals")) return;
     // Only our own superseded selection is intentionally silent. A timeout
@@ -2342,17 +2803,17 @@ async function loadSignals({append = false, force = false} = {}) {
     signalLoadError = `訊號明細暫時無法更新：${error}`;
     signalLoadNotice = "";
     signalDataRevision = null;
-    scheduleStatusRecovery();
+    scheduleDetailRecovery("signals", () => detailReadScopeKey("signals"),
+      () => loadSignals());
   } finally {
     if (sequence === signalRequestSequence) {
       if (signalAbortController === controller) signalAbortController = null;
       signalRequestRevisionInFlight = "";
       signalRequestScopeInFlight = "";
       signalLoading = false;
-      syncFeaturePanelSelection();
       renderSignals();
       renderSignalFeaturePanel();
-      if (loaded && requestRevision !== detailDataRevision("signals")) void loadSignals();
+      if (loaded && signalDataRevision !== detailDataRevision("signals")) void loadSignals();
     }
   }
 }
@@ -2362,11 +2823,13 @@ async function loadPositions({append = false, force = false} = {}) {
   const requestRevision = detailDataRevision("positions");
   const requestSelection = detailSelectionKey("positions");
   const requestScope = detailReadScopeKey("positions");
-  if (append && (positionSelectionKey !== requestSelection || positionDataRevision !== requestRevision)) append = false;
+  if (append && positionSelectionKey !== requestSelection) append = false;
   if (!append && !force && (
     positionDataRevision === requestRevision
     || (positionLoading && positionRequestScopeInFlight === requestScope)
   )) return;
+  const size = detailWindowSize(append, positionSelectionKey === requestSelection, positionRows.length, POSITION_PAGE_SIZE);
+  if (size === null) { positionLoadNotice = detailWindowNotice(); renderPositions(); return; }
   if (positionAbortController) positionAbortController.abort();
   positionAbortController = new AbortController();
   const controller = positionAbortController;
@@ -2383,22 +2846,24 @@ async function loadPositions({append = false, force = false} = {}) {
     symbol: $("symbol-filter").value.trim(),
     status: $("status-filter").value,
     offset: String(requestOffset),
-    limit: String(POSITION_PAGE_SIZE),
+    limit: String(Math.min(size, DETAIL_PAGE_LIMIT)),
   });
+  const previous = append ? {total: positionTotal, detail_read_revision: detailPageRevisions.get("positions")} : null;
   positionLoading = true;
   beginSilentTableUpdate("position-body", "load-more-positions", append);
   try {
-    const response = await fetchWithTimeout(`api/positions?${params.toString()}`, {cache: "no-store", signal: controller.signal});
-    const page = await Dashboard.readJsonResponse(response, {expectedRoot: "object"});
+    const page = await readDetailWindow(params, {kind: "持倉", size, previous,
+      read: next => fetchDetailPage("positions", next, controller.signal)});
     if (sequence !== positionRequestSequence) return;
     if (requestRange !== detailRangeKey() || requestScope !== detailReadScopeKey("positions")) return;
-    if (append && requestRevision !== detailDataRevision("positions")) { loaded = true; return; }
-    validateDetailPage(page, {kind: "持倉", offset: requestOffset, limit: POSITION_PAGE_SIZE,
-      expectedTotal: append ? positionTotal : null});
+    if (page.retainedPaperView) throw new Error("持倉版本更新中，保留上次結果");
     positionLoadError = "";
-    positionRows = append ? positionRows.concat(page.rows) : page.rows;
+    positionLoadNotice = "";
+    resetDetailRecovery("positions");
+    positionRows = append && !page.replacesWindow ? positionRows.concat(page.rows) : page.rows;
     positionTotal = page.total;
     positionHasMore = page.has_more;
+    detailPageRevisions.set("positions", detailPageRevision(page));
     positionDataRevision = requestRevision;
     positionSelectionKey = requestSelection;
     loaded = true;
@@ -2407,7 +2872,8 @@ async function loadPositions({append = false, force = false} = {}) {
     if (error?.name === "AbortError" && controller.signal.aborted) return;
     positionLoadError = `持倉明細暫時無法更新：${error}`;
     positionDataRevision = null;
-    scheduleStatusRecovery();
+    scheduleDetailRecovery("positions", () => detailReadScopeKey("positions"),
+      () => loadPositions());
   } finally {
     if (sequence === positionRequestSequence) {
       if (positionAbortController === controller) positionAbortController = null;
@@ -2422,16 +2888,21 @@ async function loadPositions({append = false, force = false} = {}) {
   }
 }
 
-async function loadEvents({append = false, force = false} = {}) {
+async function loadEvents({append = false, force = false, pageDelta = 0} = {}) {
   if (!snapshot) return;
   const requestRevision = detailDataRevision("events");
   const requestSelection = detailSelectionKey("events");
   const requestScope = detailReadScopeKey("events");
-  if (append && (eventSelectionKey !== requestSelection || eventRecordRevision !== requestRevision)) append = false;
-  if (!append && !force && (
+  const sameSelection = eventSelectionKey === requestSelection;
+  const independentPages = usesIndependentEventPages();
+  if (append && (!sameSelection || independentPages)) append = false;
+  if (pageDelta && (!sameSelection || !independentPages || eventLoading)) return;
+  if (!append && !pageDelta && !force && (
     eventRecordRevision === requestRevision
     || (eventLoading && eventRequestScopeInFlight === requestScope)
   )) return;
+  const size = independentPages ? EVENT_PAGE_SIZE : detailWindowSize(append, sameSelection, eventRows.length, EVENT_PAGE_SIZE);
+  if (size === null) { eventLoadNotice = detailWindowNotice(); renderEvents(); return; }
   if (eventAbortController) eventAbortController.abort();
   eventAbortController = new AbortController();
   const controller = eventAbortController;
@@ -2440,31 +2911,36 @@ async function loadEvents({append = false, force = false} = {}) {
   eventRequestRevisionInFlight = requestRevision;
   eventRequestScopeInFlight = requestScope;
   let loaded = false;
-  const requestOffset = append ? eventRows.length : 0;
+  const requestOffset = independentPages ? Math.max(0, sameSelection ? eventPageOffset + pageDelta * EVENT_PAGE_SIZE : 0)
+    : append ? eventRows.length : 0;
   const params = new URLSearchParams({
     start_date: selectedDetailStartDate(),
     end_date: selectedDetailEndDate(),
     mode: selectedMode(),
     symbol: $("symbol-filter").value.trim(),
     offset: String(requestOffset),
-    limit: String(EVENT_PAGE_SIZE),
+    limit: String(Math.min(size, DETAIL_PAGE_LIMIT)),
   });
+  const previous = append ? {total: eventTotal, order_total: eventOrderTotal, fill_total: eventFillTotal,
+    detail_read_revision: detailPageRevisions.get("events")} : null;
   eventLoading = true;
   beginSilentTableUpdate("event-body", "load-more-events", append);
   try {
-    const response = await fetchWithTimeout(`api/events?${params.toString()}`, {cache: "no-store", signal: controller.signal});
-    const page = await Dashboard.readJsonResponse(response, {expectedRoot: "object"});
+    const page = await readDetailWindow(params, {kind: "事件", size, previous,
+      read: next => fetchDetailPage("events", next, controller.signal)});
     if (sequence !== eventRequestSequence) return;
     if (requestRange !== detailRangeKey() || requestScope !== detailReadScopeKey("events")) return;
-    if (append && requestRevision !== detailDataRevision("events")) { loaded = true; return; }
-    validateDetailPage(page, {kind: "事件", offset: requestOffset, limit: EVENT_PAGE_SIZE,
-      expectedTotal: append ? eventTotal : null});
+    if (page.retainedPaperView) throw new Error("事件版本更新中，保留上次結果");
     eventLoadError = "";
-    eventRows = append ? eventRows.concat(page.rows) : page.rows;
+    resetDetailRecovery("events");
+    eventRows = append && !page.replacesWindow ? eventRows.concat(page.rows) : page.rows;
     eventTotal = page.total;
     eventOrderTotal = page.order_total;
     eventFillTotal = page.fill_total;
     eventHasMore = page.has_more;
+    eventPageOffset = independentPages ? requestOffset : 0;
+    eventAtomicWindowSupported = page.atomicDetailWindow !== false;
+    detailPageRevisions.set("events", detailPageRevision(page));
     eventLoadNotice = page.scan_limit_reached
       ? `僅統計最近每種帳本最多 ${number(page.scan_limit)} 筆，較早紀錄未計入` : "";
     eventRecordRevision = requestRevision;
@@ -2475,7 +2951,8 @@ async function loadEvents({append = false, force = false} = {}) {
     if (error?.name === "AbortError" && controller.signal.aborted) return;
     eventLoadError = `事件明細暫時無法更新：${error}`;
     eventRecordRevision = null;
-    scheduleStatusRecovery();
+    scheduleDetailRecovery("events", () => detailReadScopeKey("events"),
+      () => loadEvents({pageDelta}));
   } finally {
     if (sequence === eventRequestSequence) {
       if (eventAbortController === controller) eventAbortController = null;
@@ -2488,12 +2965,31 @@ async function loadEvents({append = false, force = false} = {}) {
   }
 }
 
+function usesIndependentEventPages() {
+  // A legacy gateway cannot return a multi-page coherent prefix, so replace
+  // rather than splice each independently verified window. Modern gateways
+  // keep the expandable atomic view.
+  return !IS_OVERNIGHT && (eventPageOffset > 0 || eventAtomicWindowSupported === false);
+}
+
+function matchesStatusContent(accepted, incoming) {
+  return !!accepted && typeof incoming.revision_token === "string" && !!incoming.revision_token
+    && accepted.engine_generation === incoming.engine_generation
+    && accepted.revision_token === incoming.revision_token
+    && Number.isSafeInteger(incoming.content_revision)
+    && accepted.content_revision === incoming.content_revision;
+}
+
 async function refresh({force = false, pushedSnapshot = null} = {}) {
   if (document.hidden) return;
+  const date = selectedDate();
   if (refreshInFlight) {
     refreshQueued = true;
     refreshForceQueued = refreshForceQueued || force;
     if (pushedSnapshot) refreshPushedQueued = pushedSnapshot;
+    // A superseded date may be a genuinely cold ledger read. Its transport
+    // must not serialize the newly selected session behind its full timeout.
+    if (statusRequest && statusRequest.date !== date) statusRequest.controller.abort();
     return;
   }
   cancelStatusRecovery();
@@ -2503,13 +2999,22 @@ async function refresh({force = false, pushedSnapshot = null} = {}) {
     if (eventAbortController) eventAbortController.abort();
   }
   refreshInFlight = true;
+  const request = {date, controller: new AbortController()};
+  statusRequest = request;
   try {
     const started = performance.now();
-    const date = selectedDate();
     let nextSnapshot = pushedSnapshot || await (async () => {
-      const response = await fetchWithTimeout(`api/status${date ? `?date=${encodeURIComponent(date)}` : ""}`, {cache: "no-store"});
+      const early = !IS_OVERNIGHT && !snapshot && !force && !date
+        ? globalThis.StockAgentTwExecutionUpdates?.takeInitialStatus?.() : null;
+      if (early) {
+        const data = await early;
+        if (data) return data;
+      }
+      const response = await fetchWithTimeout(`api/status${date ? `?date=${encodeURIComponent(date)}` : ""}`,
+        {cache: "no-store", signal: request.controller.signal});
       return Dashboard.readJsonResponse(response, {expectedRoot: "object"});
     })();
+    if (request.controller.signal.aborted) return;
     if (date !== selectedDate()) { refreshQueued = true; return; }
     // A pending HTTP response must not roll back a newer pushed commit. A
     // pushed latest-session DTO can never replace a user's historical scope.
@@ -2522,22 +3027,17 @@ async function refresh({force = false, pushedSnapshot = null} = {}) {
     if (appliedStatusRevision?.engine_generation && appliedStatusRevision.engine_generation === sync.engine_generation && (
       Number(sync.state_revision) < Number(appliedStatusRevision.state_revision) ||
       Number(sync.content_revision) < Number(appliedStatusRevision.content_revision))) {
-      // A different status-query cache may predate an operational commit while
-      // its complete financial/history/quote token is unchanged. Keep the newer
-      // committed snapshot, but still fulfill a user's newly selected range.
-      // Returning here strands the cleared tables/chart until the next minute.
-      const retained = snapshot?.service_sync;
-      if (retained && typeof sync.revision_token === "string" && sync.revision_token
-          && retained.engine_generation === sync.engine_generation
-          && retained.revision_token === sync.revision_token
-          && Number.isSafeInteger(sync.content_revision)
-          && retained.content_revision === sync.content_revision
-          && snapshot.session_date === nextSnapshot.session_date
-          && (!date || snapshot.session_date === date)) nextSnapshot = snapshot;
-      else {
+      // Independently cached session views can have different operational
+      // clocks for the exact same financial/history/quote revision. Preserve
+      // the newest status for the same day; for a deliberate date switch use
+      // only the HTTP response scoped to that selection, never an SSE frame.
+      if (!matchesStatusContent(appliedStatusRevision, sync)
+        || (date && date !== nextSnapshot.session_date)) {
         scheduleStatusRecovery();
         return;
       }
+      if (snapshot?.session_date === nextSnapshot.session_date) nextSnapshot = snapshot;
+      else if (pushedSnapshot) { scheduleStatusRecovery(); return; }
     }
     if (!Array.isArray(nextSnapshot.modes)) throw new TypeError("Invalid dashboard mode snapshot");
     const previousRange = detailRangeKey();
@@ -2563,16 +3063,16 @@ async function refresh({force = false, pushedSnapshot = null} = {}) {
     const revision = revisionOf(snapshot);
     const heavy = revision !== lastRenderedRevision;
     lastRenderedRevision = revision;
+    // Send the admitted signal query before synchronous card/table layout.
+    // Neither card layout nor the completed curve gates its network request.
+    const shouldReloadSignals = force || signalDataRevision !== detailDataRevision("signals");
+    if (shouldReloadSignals) void loadSignals({force});
     render({heavy});
-    // A successful compact status is not recovery of an independently failed
-    // table/history. Keep bounded backoff until those views succeed too.
-    if (!signalLoadError && !positionLoadError && !historyLoadError
-        && (!eventViewActivated || !eventLoadError)) statusRecoveryAttempts = 0;
+    statusRecoveryAttempts = 0;
     // First paint depends only on the compact status snapshot.  History and
     // the three detail tables are independent read-only views; loading them
     // after paint prevents a cold multi-session curve from holding the whole
     // dashboard blank.
-    const shouldReloadSignals = force || signalDataRevision !== detailDataRevision("signals");
     const shouldReloadEvents = force || eventRecordRevision !== detailDataRevision("events");
     // The compact status intentionally omits position rows. Only the scoped
     // positions API owns the complete open + closed lifecycle table.
@@ -2580,17 +3080,18 @@ async function refresh({force = false, pushedSnapshot = null} = {}) {
     // Signals are the latency-critical view. A cold lossless minute history can
     // take seconds. Send signals first, then start the independent history;
     // neither a cold historical signal query nor a curve may gate the other.
-    if (shouldReloadSignals) void loadSignals({force});
     if (shouldReloadPositions) void loadPositions({force});
     if (shouldReloadEvents && eventViewActivated) void loadEvents({force});
     void loadChartHistory({preferCache: !force});
   } catch (error) {
+    if (request.controller.signal.aborted) return;
     const alert = $("alert"); alert.classList.remove("hidden");
     alert.textContent = `完整面板讀取失敗：${error}${IS_OVERNIGHT ? "" : "；上方訊號與持倉快照獨立顯示，歷史及曲線仍待恢復。"}`;
     $("health").textContent = "UNAVAILABLE"; $("health").className = "pill critical";
     renderLiveModeFallback();
     scheduleStatusRecovery();
   } finally {
+    statusRequest = null;
     refreshInFlight = false;
     if (!document.hidden && twPublicMonitorActivated) void loadTwPublicMonitor();
     if (refreshQueued) {
@@ -2611,16 +3112,37 @@ function cancelStatusRecovery() {
 }
 
 function scheduleStatusRecovery() {
-  // One existing, coalesced recovery owner covers status and independent
-  // detail/history failures, including an unchanged engine revision. Refresh
-  // uses the CURRENT selection and reloads only invalid views; no page reload.
-  // Failure recovery is separate from the minute-based price cadence. One
-  // coalesced timer retries promptly, then backs off during prolonged faults.
+  // Only a status failure may advance the whole status outside its normal
+  // cadence. Details below recover without repainting minute quotes/equity.
   if (document.hidden || statusRecoveryTimer !== null) return;
   const delay = Math.min(250 * (2 ** Math.min(statusRecoveryAttempts++, 7)), 30000);
   statusRecoveryTimer = window.setTimeout(() => {
     statusRecoveryTimer = null;
     void refresh();
+  }, delay);
+}
+
+function resetDetailRecovery(view) {
+  const current = detailRecoveries.get(view);
+  if (current?.timer != null) window.clearTimeout(current.timer);
+  detailRecoveries.delete(view);
+}
+
+function scheduleDetailRecovery(view, readScope, retry) {
+  if (!snapshot || document.hidden) return;
+  const scope = readScope();
+  let state = detailRecoveries.get(view);
+  if (!state || state.scope !== scope) {
+    resetDetailRecovery(view);
+    state = {scope, attempts: 0, timer: null};
+    detailRecoveries.set(view, state);
+  }
+  if (state.timer !== null) return;
+  const delay = Math.min(250 * (2 ** Math.min(state.attempts++, 7)), 30000);
+  state.timer = window.setTimeout(() => {
+    state.timer = null;
+    if (document.hidden || readScope() !== scope) { resetDetailRecovery(view); return; }
+    void retry();
   }, delay);
 }
 
@@ -2729,7 +3251,7 @@ function filtersChanged({debounceSignals = false, includeChart = false, reloadEv
   featurePanelSignalKey = "";
   featurePanelScopeText = "";
   signalFeatureDrivers = {};
-  signalLoadError = positionLoadError = "";
+  signalLoadError = signalLoadNotice = positionLoadError = positionLoadNotice = "";
   if (reloadEvents) eventLoadError = eventLoadNotice = "";
   if (includeChart && snapshot) renderChart(snapshot);
   renderSignalFeaturePanel();
@@ -2789,6 +3311,15 @@ function detailDateChanged(event) {
   dateFilterTimer = window.setTimeout(() => {
     dateFilterTimer = null;
     void refresh();
+    // These reads already have an accepted owner and an explicit date scope.
+    // An independently stale/slow status projection must not hold the curve
+    // and tables blank. Their own selection and read-revision fences apply.
+    if (snapshot && !document.hidden) {
+      void loadSignals();
+      void loadPositions();
+      if (eventViewActivated) void loadEvents();
+      void loadChartHistory({preferCache: true});
+    }
   }, DATE_FILTER_DEBOUNCE_MS);
 }
 $("detail-start-date").addEventListener("change", detailDateChanged);
@@ -2822,7 +3353,9 @@ $("load-more-signals").addEventListener("click", () => {
   if (signalFallbackActive) { signalFallbackVisible += SIGNAL_PAGE_SIZE; renderSignals(); }
   else void loadSignals({append: true});
 });
-$("load-more-events").addEventListener("click", () => loadEvents({append: true}));
+$("load-more-events").addEventListener("click", () => usesIndependentEventPages()
+  ? loadEvents({pageDelta: 1}) : loadEvents({append: true}));
+$("previous-events")?.addEventListener("click", () => loadEvents({pageDelta: -1}));
 $("load-more-positions").addEventListener("click", () => {
   if (positionFallbackActive) { positionFallbackVisible += POSITION_PAGE_SIZE; renderPositions(); }
   else void loadPositions({append: true});
@@ -2831,18 +3364,41 @@ if (!IS_OVERNIGHT) {
   // Projections already validated and fetched by the independent panels. A
   // failed full status or history request must not leave the tables blank.
   window.addEventListener("stockagent:published-signals", () => renderSignals());
-  window.addEventListener("stockagent:live-paper", () => { renderPositions(); renderLiveModeFallback(); });
+  window.addEventListener("stockagent:live-paper", () => {
+    prefetchInitialDaySignals();
+    renderPositions();
+    renderCommittedModeExecution();
+    renderCommittedModeValuation();
+  });
   if (window.StockAgentPublishedSignals?.getSnapshot().data) renderSignals();
-  if (window.StockAgentTwLivePaper?.getSnapshot().data) { renderPositions(); renderLiveModeFallback(); }
+  if (window.StockAgentTwLivePaper?.getSnapshot().data) {
+    prefetchInitialDaySignals();
+    renderPositions();
+    renderCommittedModeExecution();
+  }
 }
 $("signal-body").addEventListener("click", (event) => {
+  if (event.target.closest("a")) return;
   const row = event.target.closest("tr[data-signal-key]");
   if (!row) return;
   const nextKey = String(row.dataset.signalKey || "");
   if (!nextKey) return;
-  featurePanelSignalKey = featurePanelSignalKey === nextKey ? "" : nextKey;
+  const fromButton = Boolean(event.target.closest("button[data-signal-feature-toggle]"));
+  const selected = signalRows.find(row => signalRowKey(row) === nextKey);
+  if (!selected) return;
+  featurePanelPreference = featurePanelSignalKey === nextKey ? null : featurePanelIdentity(selected) || null;
+  featurePanelSignalKey = featurePanelPreference ? nextKey : "";
+  Dashboard.disclosures?.set(featurePanelPreferenceKey, featurePanelPreference);
   renderSignals();
   renderSignalFeaturePanel();
+  if (fromButton) $("signal-body").querySelector(
+    `tr[data-signal-key="${CSS.escape(nextKey)}"] button[data-signal-feature-toggle]`,
+  )?.focus({preventScroll: true});
+});
+Dashboard.disclosures?.subscribe(featurePanelPreferenceKey, value => {
+  featurePanelPreference = typeof value === "string" ? value : null;
+  featurePanelSignalKey = "";
+  renderSignals();
 });
 const forceRefreshButton = $("force-refresh");
 if (forceRefreshButton) {
@@ -2875,6 +3431,29 @@ if (IS_OVERNIGHT) {
 if (IS_OVERNIGHT) {
   Dashboard.subscribeRevisions("api/updates", acceptServiceRevision, refreshServiceRevision, {
     fallbackMs: SERVICE_REVISION_REFRESH_MS, onStatus: acceptServiceStatus,
+  });
+}
+// Financial notices refresh current-session detail DTOs only. Do not
+// repaint prices, equity cards or charts, change filters, or abort every
+// in-flight request when several modes commit together.
+if (!IS_OVERNIGHT && window.StockAgentTwExecutionUpdates) {
+  const updates = window.StockAgentTwExecutionUpdates;
+  const readLatestExecution = updates.latestTask(async () => {
+    const notice = updates.getSnapshot();
+    if (!snapshot || document.hidden || !notice?.session_date
+        || selectedDetailStartDate() !== notice.session_date
+        || selectedDetailEndDate() !== notice.session_date) return;
+    const jobs = [];
+    jobs.push(loadSignals(), loadPositions());
+    if (eventViewActivated) jobs.push(loadEvents());
+    await Promise.allSettled(jobs);
+  });
+  updates.subscribe("execution", () => readLatestExecution());
+  // A minute mark is independent of the compact status, signals and fills.
+  // A date-range selection has its own archive refresh; a live pulse never
+  // starts a full-year transfer or changes the user's selected window.
+  updates.subscribe("valuation", () => {
+    if (currentMinuteNotice()) return loadChartHistory({preferCache: true});
   });
 }
 installTwPublicMonitorActivation();

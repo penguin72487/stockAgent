@@ -7,7 +7,7 @@ import argparse
 from bisect import bisect_left
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 import gzip
 import hashlib
@@ -18,6 +18,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import stat as stat_module
 import sys
 import threading
@@ -49,14 +50,20 @@ from stockagent.live.dashboard_updates import (
     DashboardUpdateHub,
     json_snapshot_metrics,
     metadata_signature,
+    metadata_file_signature,
 )  # noqa: E402
 from stockagent.live.public_daily_quotes import OfficialDailyQuoteSource  # noqa: E402
 from stockagent.live.dashboard_access import (  # noqa: E402
+    PERSONAL_RESEARCH_APIS,
+    PERSONAL_RESEARCH_ROUTES,
     access_description,
+    personal_research_reader,
     permitted_path,
     project_html,
+    TW_LOCAL_ASSETS, TW_SHARED_ASSETS, tw_shell_assets, tw_asset_version, public_release_version,
 )
 from stockagent.live.public_quote_display import public_quote_display_policy  # noqa: E402
+from stockagent.live import carried_valuation_view
 from stockagent.live.benchmark_history_projection import (  # noqa: E402
     projection_head_path as benchmark_projection_head_path,
 )
@@ -95,6 +102,7 @@ from stockagent.live.tick_inventory import KINDS as TICK_KINDS, MARKETS as TICK_
 from stockagent.live.bar_inventory import GRAINS, SERIES_KINDS, series_page  # noqa: E402
 from stockagent.data_sync.storage_monitor import public_status as storage_public_status, read_snapshot as read_storage_snapshot  # noqa: E402
 from stockagent.live.data_monitor_api_contract import FeaturePageQuery  # noqa: E402
+from stockagent.live.data_monitor_feature_projection import load_feature_projection  # noqa: E402
 from stockagent.live.data_monitor_feature_receipt import (  # noqa: E402
     trusted_feature_preview,
     trusted_feature_snapshot,
@@ -121,6 +129,7 @@ from stockagent.live.tw_day_trade_dashboard import (  # noqa: E402
     history_projection_work,
     warm_dashboard_session_indexes,
 )
+from stockagent.live import paper_journal  # noqa: E402
 from stockagent.live.tw_day_trade_service_sync import (  # noqa: E402
     PaperReadChanged,
     SERVICE_SYNC_DURABLE_ACK_FILENAME,
@@ -129,6 +138,9 @@ from stockagent.live.tw_day_trade_service_sync import (  # noqa: E402
     committed_paper_history_read_guard,
     load_service_sync,
 )
+# Older pinned paper_journal releases report these races as PaperReadChanged.
+# A gateway-only rollout must not require changing the engine's journal ABI.
+PaperJournalProjectionChanged = getattr(paper_journal, "PaperJournalProjectionChanged", PaperReadChanged)
 from stockagent.live.tw_day_trade_published_signals import (  # noqa: E402
     build_published_signal_snapshot,
 )
@@ -137,12 +149,22 @@ from stockagent.live.tw_day_trade_research_candidates import (  # noqa: E402
 )
 from stockagent.live.tw_day_trade_live_snapshot import build_live_paper_snapshot  # noqa: E402
 from stockagent.live.tw_day_trade_live_events import build_live_paper_events  # noqa: E402
+from stockagent.live.tw_signal_research import (  # noqa: E402
+    build_market_research, build_official_research_facts, build_panel_research, build_stock_official_history, build_stock_research,
+    build_stock_score_attribution, market_research_query, panel_research_query, stock_attribution_query,
+    stock_history_query, stock_research_query, stock_official_query, stock_versions_query, build_stock_versions,
+)
+from stockagent.live.tw_research_library import build_research_library, research_library_query  # noqa: E402
 
 
 MAX_UPSTREAM_BYTES: Final[int] = 8 * 1024 * 1024
 MAX_REQUEST_TARGET_BYTES: Final[int] = 2_048
 PUBLIC_SIGNAL_LIMIT: Final[int] = 250
 PUBLIC_EVENT_LIMIT: Final[int] = 250
+PUBLIC_DETAIL_WINDOW_LIMIT: Final[int] = 1000
+_WINDOW_ROUTES = frozenset(f"/{product}/api/{resource}" for product in ("tw-day-trade","tw-overnight")
+                           for resource in ("signals","positions","events"))
+
 MAX_CACHE_ENTRIES: Final[int] = 512
 MAX_CACHE_BYTES: Final[int] = 128 * 1024 * 1024
 MONITOR_STATUS_STALE_GRACE_SECONDS: Final[float] = 30.0
@@ -151,6 +173,10 @@ MAX_SHIOAJI_SNAPSHOT_AGE_SECONDS: Final[float] = 60.0
 OVERVIEW_STALE_GRACE_SECONDS: Final[float] = 5 * 60.0
 OVERVIEW_PEER_WAIT_SECONDS: Final[float] = 8.0
 HISTORY_STALE_GRACE_SECONDS: Final[float] = 15 * 60.0
+# Minute snapshots can be 60 seconds apart. This is the maximum age of a
+# verified, explicitly marked *old* response, never its freshness TTL.
+LIVE_PAPER_RETAIN_SECONDS: Final[float] = 65.0
+RECENT_EVENTS_RETAIN_SECONDS: Final[float] = 65.0
 IMMUTABLE_ASSET_CACHE_CONTROL: Final[str] = "public, max-age=31536000, immutable"
 _OPENER = build_opener(ProxyHandler({}))
 _LATENCY_BUCKETS_MS: Final[tuple[float, ...]] = (
@@ -184,6 +210,7 @@ _CACHE_OUTCOMES: Final[frozenset[str]] = frozenset(
         "build",
         "coalesced_hit",
         "fresh_hit",
+        "live_paper_retained",
         "revision_build",
         "revision_coalesced",
         "revision_log_failed",
@@ -218,6 +245,15 @@ _PUBLIC_API_ROUTES: Final[frozenset[str]] = frozenset(
         "/tw-day-trade/api/published-signals",
         "/tw-day-trade/api/research-candidates",
         "/tw-day-trade/api/research-minute",
+        "/tw-day-trade/api/stock-research",
+        "/tw-day-trade/api/stock-score-attribution",
+        "/tw-day-trade/api/stock-signal-versions",
+        "/tw-day-trade/api/research-library",
+        "/tw-day-trade/api/stock-official-history",
+        "/tw-day-trade/api/stock-profile",
+        "/tw-day-trade/api/market-observations",
+        "/tw-day-trade/api/market-research",
+        "/tw-day-trade/api/research-features",
         "/tw-day-trade/api/live-snapshot",
         "/tw-day-trade/api/live-events",
         "/tw-day-trade/api/events",
@@ -247,6 +283,12 @@ _PUBLIC_API_ROUTES: Final[frozenset[str]] = frozenset(
         "/data-monitor/api/storage",
         "/data-monitor/api/features",
         "/data-monitor/api/features/page",
+        "/training/api/status",
+        "/training/api/live",
+        "/training/api/live-loss",
+        "/training/api/experiment",
+        "/training/api/history",
+        "/training/api/final-folds",
         "/traffic/api/status",
         "/traffic/api/history",
     }
@@ -256,6 +298,8 @@ _PUBLIC_PAGE_ROUTES: Final[frozenset[str]] = frozenset(
         "/",
         "/taifex/",
         "/tw-day-trade/",
+        "/tw-day-trade/stock/",
+        "/tw-day-trade/market/",
         "/tw-overnight/",
         "/shioaji/",
         "/finlab/",
@@ -265,6 +309,9 @@ _PUBLIC_PAGE_ROUTES: Final[frozenset[str]] = frozenset(
         "/openbb/",
         "/data-monitor/",
         "/data-monitor/providers/{provider}/",
+        "/training/",
+        "/training/experiment/",
+        "/training/history/",
         "/traffic/",
     }
 )
@@ -277,12 +324,23 @@ _QUERY_API_ROUTES: Final[frozenset[str]] = frozenset(
         "/tw-day-trade/api/positions",
         "/tw-day-trade/api/signals",
         "/tw-day-trade/api/research-minute",
+        "/tw-day-trade/api/stock-research",
+        "/tw-day-trade/api/stock-score-attribution",
+        "/tw-day-trade/api/stock-signal-versions",
+        "/tw-day-trade/api/research-library",
+        "/tw-day-trade/api/stock-official-history",
+        "/tw-day-trade/api/stock-profile",
+        "/tw-day-trade/api/market-observations",
+        "/tw-day-trade/api/market-research",
+        "/tw-day-trade/api/research-features",
         "/tw-day-trade/api/events",
         "/openbb/api/history",
         "/data-monitor/api/provider",
         "/data-monitor/api/ticks",
         "/data-monitor/api/series",
         "/data-monitor/api/features/page",
+        "/training/api/live-loss",
+        "/training/api/experiment",
         "/tej/api/features",
         "/tw-overnight/api/status",
         "/tw-overnight/api/history",
@@ -299,6 +357,18 @@ class InvalidPublicRequest(ValueError):
     """A caller-controlled query error that is safe to report as HTTP 400."""
 
 
+def _public_detail_limit(query: dict[str, list[str]], offset: int, page_limit: int) -> int:
+    """Normal pages stay small; only a bounded offset-zero refresh is atomic."""
+    size = int(query.get("limit", [str(page_limit)])[0])
+    if size < 1:
+        raise InvalidPublicRequest("limit must be positive")
+    if "window" not in query:
+        return min(size, page_limit)
+    if query["window"] != ["1"] or offset != 0 or not page_limit < size <= PUBLIC_DETAIL_WINDOW_LIMIT:
+        raise InvalidPublicRequest("invalid bounded detail refresh window")
+    return size
+
+
 class PublicRouteNotFound(KeyError):
     """An unknown public route, distinct from an internal mapping failure."""
 
@@ -312,6 +382,7 @@ class PreparedResponse:
     gzip_etag: str
     cache_control: str
     cache_deadline_epoch: float | None = None
+    retained_paper_view: bool = False
 
     @property
     def resident_bytes(self) -> int:
@@ -329,6 +400,7 @@ class CacheEntry:
     response: PreparedResponse
     last_accessed_at: float
     published_at: float
+    paper_readback_scope: str | None = None
 
 
 @dataclass
@@ -345,6 +417,7 @@ class RevisionBuildJob:
 class StaticCacheEntry:
     signature: tuple[int, ...]
     response: PreparedResponse
+    dependencies: tuple[Path, ...] = ()
 
 
 @dataclass
@@ -1716,12 +1789,22 @@ class PublicDashboardServer(ThreadingHTTPServer):
         traffic_history_root: Path | None = None,
         audience: str = "public",
         traffic_observer: PublicTrafficObserver | None = None,
+        verified_code_version: str | None = None,
+        verified_ui_root: Path | None = None,
+        verified_ui_version: str | None = None,
     ) -> None:
         if audience not in {"public", "member", "owner"}:
             raise ValueError("unknown dashboard audience")
         if audience != "public" and address[0] not in {"127.0.0.1", "::1", "localhost"}:
             raise ValueError("authenticated dashboard listener must be loopback-only")
         self.audience = audience
+        if verified_code_version is not None and not re.fullmatch(r"[0-9a-f]{64}", verified_code_version):
+            raise ValueError("invalid verified website source identity")
+        self.verified_code_version = verified_code_version
+        if verified_ui_version is not None and not re.fullmatch(r"[0-9a-f]{64}",verified_ui_version):
+            raise ValueError("invalid verified UI identity")
+        self.verified_ui_version = verified_ui_version
+        self._notification_epoch = hashlib.sha256(f'{os.getpid()}:{time.monotonic_ns()}'.encode()).hexdigest()[:16]
         self.is_owner = audience == "owner"
         self.can_view_all_pages = audience != "public"
         super().__init__(address, PublicDashboardHandler)
@@ -1729,6 +1812,12 @@ class PublicDashboardServer(ThreadingHTTPServer):
         self.taifex_static_root = Path(taifex_static_root)
         self.tw_static_root = Path(tw_static_root)
         self.overnight_static_root = Path(overnight_static_root or tw_static_root)
+        self.verified_ui_root = verified_ui_root
+        if verified_ui_root is not None:
+            same_ui = self.overnight_static_root.resolve() == self.tw_static_root.resolve()
+            self.tw_static_root = verified_ui_root / "services/tw_day_trade_dashboard"
+            if same_ui:
+                self.overnight_static_root = self.tw_static_root
         self.shioaji_static_root = Path(shioaji_static_root)
         self.finlab_static_root = Path(finlab_static_root or repo_root / "services/finlab_dashboard")
         self.finmind_static_root = Path(finmind_static_root or repo_root / "services/finmind_dashboard")
@@ -1780,6 +1869,8 @@ class PublicDashboardServer(ThreadingHTTPServer):
                     benchmark_projection_head_path(
                         self.repo_root / f"artifacts/live/{directory}"
                     ),
+                    *((carried_valuation_view.head_path(self.repo_root / f"artifacts/live/{directory}"),)
+                      if topic == "tw" else ()),
                     bot / "service_status.json",
                     bot / "preopen_readiness.json",
                 )
@@ -1800,7 +1891,13 @@ class PublicDashboardServer(ThreadingHTTPServer):
                     "benchmark_history.json",
                 )
             } | set(self.public_quote_source.paths),
+            fast_reconcile_topics={"tw-notices"},
         )
+        self.update_hub.set_paths('tw-notices', (
+            self.repo_root/'services/discord_bot/markets',
+            self.repo_root/'artifacts/live/tw_day_trade_simulation/service_sync.json',
+            self.repo_root/'artifacts/live/tw_day_trade_simulation'/SERVICE_SYNC_DURABLE_ACK_FILENAME,
+        ))
         for topic, directory in (
             ("tw", "tw_day_trade_simulation"),
             ("overnight", "tw_overnight_simulation"),
@@ -1851,6 +1948,25 @@ class PublicDashboardServer(ThreadingHTTPServer):
             if outer:
                 metrics["build_ms"] += (time.perf_counter() - started) * 1000
 
+    def tw_execution_notification(self) -> PreparedResponse:
+        from stockagent.live.tw_day_trade_notifications import build_notification
+
+        def history_revision(engine_generation, markets):
+            try:
+                return self._tw_history_revision(engine_generation, markets)
+            except (PaperReadChanged, DashboardSnapshotChanged, PaperJournalProjectionChanged):
+                # A hint can omit valuation history until the next coherent
+                # read set. It cannot suppress a genuinely published signal
+                # or pretend the moving ledger has a new validated history.
+                return None
+
+        payload, paths = build_notification(self.repo_root, history_revision=history_revision)
+        self.update_hub.set_paths('tw-notices', paths)
+        payload.update(server_generation=self._notification_epoch,
+            observed_monotonic_ms=time.monotonic_ns() // 1_000_000)
+        return _prepared((json.dumps(payload,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n').encode(),
+            content_type='application/json; charset=utf-8',cache_control='no-store')
+
     def content_token(self, topic: str = "tw", *, history_only: bool = False) -> str:
         response = self.tw_revision() if topic == "tw" else self.overnight_revision()
         revision_payload = _response_json(response)
@@ -1878,26 +1994,38 @@ class PublicDashboardServer(ThreadingHTTPServer):
         *,
         content_type: str,
         cache_control: str,
+        _retries: int = 2,
     ) -> PreparedResponse:
         """Reuse immutable bytes until metadata changes, including atomic swaps."""
 
+        def published(path):
+            pinned = getattr(self, "verified_ui_root", None)
+            if pinned is not None and path.is_relative_to(self.public_static_root):
+                member = path.relative_to(self.public_static_root).as_posix()
+                if member in TW_SHARED_ASSETS:
+                    return pinned / "services/public_dashboards" / member
+            return path
+        target = published(target)
         is_html = content_type.startswith("text/html")
-        core_target = self.public_static_root / "dashboard-core.js"
+        core_target = published(self.public_static_root / "dashboard-core.js")
+        tw_shell = is_html and target.parent in (self.tw_static_root, self.overnight_static_root)
 
-        def signature_now() -> tuple[int, ...]:
+        def signature_now(dependencies=()) -> tuple[int, ...]:
             signature = metadata_signature(target.stat())
-            if is_html:
+            if is_html and core_target not in dependencies:
                 # The projected page embeds this dependency's URL. Updating
                 # only the shared JS must invalidate every cached page shell.
                 signature += metadata_signature(core_target.stat())
-            return signature
+            return signature + tuple(part for path in dependencies for part in metadata_signature(path.stat()))
 
-        signature = signature_now()
         with self._static_cache_lock:
             cached = self._static_cache.get(target)
-            if cached is not None and cached.signature == signature:
-                self._cache_observation("static_hit")
-                return cached.response
+        if cached is not None and cached.signature == signature_now(cached.dependencies):
+            self._cache_observation("static_hit")
+            return cached.response
+        initial = signature_now()
+        dependencies = ()
+        signature = initial
         body = target.read_bytes()
         if is_html:
             core = self.cached_static(
@@ -1905,17 +2033,36 @@ class PublicDashboardServer(ThreadingHTTPServer):
                 cache_control="public, max-age=31536000, immutable",
             )
             core_version = "core-" + core.etag.removeprefix('"sha256-').removesuffix('"')
-            body = project_html(body, audience=self.audience, core_version=core_version)
+            body = project_html(body, audience=self.audience, core_version=core_version,
+                                stock_research=target.parent == self.tw_static_root)
+            if tw_shell:
+                prefix = "/tw-day-trade/" if target.parent == self.tw_static_root else "/tw-overnight/"
+                _, keys = tw_shell_assets(body, prefix)
+                paths = {k:published((target.parent if k[0] == "local" else self.public_static_root) / k[1]) for k in keys}
+                dependencies = tuple(paths.values())
+                signature = signature_now(dependencies)
+                def version(group, name):
+                    asset = paths[group, name]
+                    response = self.cached_static(asset, content_type=("text/css; charset=utf-8" if name.endswith(".css")
+                        else "text/javascript; charset=utf-8"), cache_control=IMMUTABLE_ASSET_CACHE_CONTROL)
+                    return tw_asset_version(name, response.etag)
+                body, _ = tw_shell_assets(body, prefix, version)
+                ui_version = getattr(self,"verified_ui_version",None)
+                if ui_version:
+                    meta = f'<meta name="stockagent-ui-version" content="{ui_version}">'.encode("ascii")
+                    body = body.replace(b"</head>",meta+b"\n</head>",1)
         response = _prepared(
             body,
             content_type=content_type,
             cache_control=cache_control,
         )
-        if signature_now() == signature:
-            with self._static_cache_lock:
-                self._static_cache[target] = StaticCacheEntry(
-                    signature=signature, response=response
-                )
+        if signature_now() != initial or signature_now(dependencies) != signature:
+            if _retries:
+                return self.cached_static(target, content_type=content_type, cache_control=cache_control,
+                                          _retries=_retries-1)
+            raise DashboardSnapshotChanged("static source changed during projection")
+        with self._static_cache_lock:
+            self._static_cache[target] = StaticCacheEntry(signature, response, dependencies)
         self._cache_observation("static_build")
         return response
 
@@ -1938,12 +2085,37 @@ class PublicDashboardServer(ThreadingHTTPServer):
             ttl_seconds = min(float(ttl_seconds), max(0.0, response.cache_deadline_epoch - time.time()))
             stale_grace = 0.0
         with self._cache_lock:
+            feature_prefix='data-monitor-features:'
+            if cache_key.startswith(feature_prefix) and cache_key!=feature_prefix+'missing':
+                # This endpoint exposes the current source only. Retire bodies
+                # for unreachable generations, rather than accumulating full
+                # exports until the generic capacity policy evicts them.
+                try:
+                    current=feature_prefix+str(metadata_signature(
+                        (self.repo_root/'artifacts/live/data_monitor/feature_inventory.json').stat()))
+                except OSError:
+                    return
+                if cache_key!=current:
+                    return  # A late old builder cannot displace the current view.
+                for key in tuple(self._cache):
+                    if key.startswith(feature_prefix) and key!=cache_key:
+                        expired=self._cache.pop(key)
+                        self._cache_bytes-=expired.response.resident_bytes
             if cache_key.startswith("news-status:"):
                 # News heartbeats create a new file generation every few
                 # seconds. Retain one sanitized snapshot, not hundreds of
                 # obsolete full-source inventories. Other routes are untouched.
                 for key in tuple(self._cache):
                     if key.startswith("news-status:") and key != cache_key:
+                        expired = self._cache.pop(key)
+                        self._cache_bytes -= expired.response.resident_bytes
+            if cache_key.startswith("training-final-folds:"):
+                from stockagent.live.training_final_folds import final_fold_version
+
+                if cache_key != f"training-final-folds:{final_fold_version()}":
+                    return  # A previous index generation finished after a new one was published.
+                for key in tuple(self._cache):
+                    if key.startswith("training-final-folds:") and key != cache_key:
                         expired = self._cache.pop(key)
                         self._cache_bytes -= expired.response.resident_bytes
             previous = self._cache.pop(cache_key, None)
@@ -2177,7 +2349,7 @@ class PublicDashboardServer(ThreadingHTTPServer):
                 with committed_paper_read_guard(root):
                     pass
                 return True
-            except PaperReadChanged:
+            except (PaperReadChanged, PaperJournalProjectionChanged):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
@@ -2185,40 +2357,283 @@ class PublicDashboardServer(ThreadingHTTPServer):
         return False
 
     def cached_paper_json(
-        self, topic: str, *, source_token: str, builder: Callable[..., Mapping[str, Any]],
-        history_only: bool = False, **cache_options,
+        self, topic: str, *, source_token: str | None = None, builder: Callable[..., Mapping[str, Any]],
+        history_only: bool = False, projection_only: bool = False,
+        journal_names: tuple[str, ...] | None = None,
+        history_token: Callable[[], str] | None = None, **cache_options,
     ) -> PreparedResponse:
         """One source/commit fence for every paper detail and history DTO."""
         directory = {"tw": "tw_day_trade_simulation", "overnight": "tw_overnight_simulation"}[topic]
         original_key = cache_options["cache_key"]
-        if not source_token or not original_key.endswith(source_token):
+        if source_token is None and original_key.endswith(":"):
+            # Current TW routes need only the normalized query until the
+            # guarded reader captures its actual source. A preflight token
+            # can race an append before retry or retention is available.
+            prefix = original_key
+        elif source_token and original_key.endswith(source_token):
+            prefix = original_key[:-len(source_token)]
+        else:
             raise ValueError("paper cache key must end with its exact source token")
-        prefix = original_key[:-len(source_token)]
+        # Absorb a short writer burst only for today's bounded latest decisions,
+        # projection-only positions and minute curve. Do not multiply expensive
+        # historical/full-journal retries or admit mixed revisions.
+        detail_prefix = next((p for p in ("tw-signals:", "tw-positions:") if prefix.startswith(p)), "")
+        pageable = prefix.startswith(("tw-signals:", "tw-positions:", "tw-events:",
+                                      "overnight-signals:", "overnight-positions:", "overnight-events:"))
+        event_page = prefix.startswith(("tw-events:", "overnight-events:"))
+        def detail_page_token(token: str) -> str:
+            # The cache key includes offset/limit, but the read fence must
+            # identify the same source across every page. Never expose paths,
+            # clock metadata, or native commit identities in this value.
+            return hashlib.sha256(f"paper_detail_page_v1:{topic}:{token}".encode()).hexdigest()
 
-        for attempt in range(2):
+        query = parse_qs(prefix[len(detail_prefix):-1]) if detail_prefix else {}
+        root = self.repo_root / "artifacts/live" / directory
+        retainable = topic == "tw" and (bool(detail_prefix) or history_only and history_token is not None)
+        def scope():
+            return self._tw_paper_owner_scope(root, include_mode_sessions=not history_only)
+        boundary = scope() if retainable else None
+        # The normalized query (including filters/pagination/encoding) and
+        # audience's isolated cache are part of the exact readback identity.
+        certified_scope = (hashlib.sha256(repr((prefix, boundary)).encode()).hexdigest()
+                           if boundary is not None else None)
+
+        def verify_response(key, response):
+            if boundary is not None:
+                if scope() != boundary:
+                    raise DashboardSnapshotChanged("paper readback owner scope changed")
+                with self._cache_lock:
+                    entry = self._cache.get(key)
+                    if entry is not None and entry.response is response:
+                        entry.paper_readback_scope = certified_scope
+            return response
+
+        def retain():
+            if certified_scope is None or scope() != boundary:
+                return None
+            response = self._retained_committed_paper_view(prefix, max_age=65.0,
+                                                          certified_scope=certified_scope)
+            if response is not None and scope() == boundary:
+                self._cache_observation("paper_history_retained" if history_only else
+                                        "paper_positions_retained" if detail_prefix == "tw-positions:" else
+                                        "paper_signals_retained")
+                return response
+            return None
+        today = datetime.now(ZoneInfo("Asia/Taipei")).date().isoformat()
+        latest_day = (topic == "tw" and (
+                (detail_prefix == "tw-signals:" and journal_names == ("signals.jsonl",)
+                 and query.get("revision_scope") in (["latest"], ["all"]))
+                or (detail_prefix == "tw-positions:" and projection_only))
+            and query.get("start_date", query.get("date")) == [today]
+            and query.get("end_date", query.get("date")) == [today])
+        history_parts = prefix.split(":")
+        current_history = (topic == "tw" and history_only and len(history_parts) in (7, 8)
+            and history_parts[0] == "tw-history" and history_parts[2:4] == [today, today]
+            and history_parts[4] == "1m")
+        bounded_current_read = latest_day or current_history
+        maximum_attempts = 8 if bounded_current_read else 2
+        retry_deadline = time.monotonic() + 10.0 if bounded_current_read else None
+
+        for attempt in range(maximum_attempts):
+            try:
+                if not history_only:
+                    from stockagent.live.tw_day_trade_service_sync import (
+                        captured_paper_read_guard, validate_captured_paper_read,
+                        paper_journal_generations, scoped_paper_journal_generations,
+                    )
+                    # Detail builders do not read benchmark curves or preopen
+                    # diagnostics. Their uncaptured sources are public quotes,
+                    # formal history and the request-local archive read set.
+                    archives_needed = True
+                    auxiliary_names = ("rebuild_receipt.json", "overnight_history.json",
+                                       "overnight_signal_history.parquet", "overnight_event_history.parquet")
+                    if event_page:
+                        from stockagent.live.paper_mode_commit import RECOGNIZED
+                        auxiliary_names += (RECOGNIZED,)
+                    def auxiliary(*, include_archives=True):
+                        from stockagent.live.tw_day_trade_dashboard import _position_history_source_signature
+                        # Cache invalidation inventory is not a consumed source.
+                        # Builders still register their exact archive read set.
+                        archive_signature = (tuple(item[1] for item in _position_history_source_signature(
+                            root.resolve(), _record_dependency=False))
+                                             if include_archives and archives_needed else ())
+                        return (tuple((str(path), self.update_hub.signature(path))
+                            for path in self.public_quote_source.paths),
+                            archive_signature,
+                            tuple((name, metadata_file_signature(root / name)) for name in auxiliary_names),
+                            public_quote_display_policy().revision)
+                    # These detail builders read positions from captured state,
+                    # never the separately materialized positions.json file.
+                    with captured_paper_read_guard(root, projection_names=("state.json", "status.json"),
+                                                  reads_journals=not projection_only, journal_names=journal_names) as receipt:
+                        if receipt is not None:
+                            # Exact current decisions join captured positions,
+                            # not archived acquisitions. Prove that scope from
+                            # THIS captured state (not wall-clock "today").
+                            # Historical/carry/unknown requests retain the full
+                            # inventory fence and all request-local read sets.
+                            from stockagent.live.tw_day_trade_service_sync import captured_paper_object
+                            day = query.get("start_date", query.get("date", [""]))[0]
+                            end = query.get("end_date", query.get("date", [""]))[0]
+                            if (detail_prefix == "tw-signals:" and topic == "tw"
+                                    and query.get("revision_scope") == ["latest"]
+                                    and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day or "")
+                                    and day == end and not (root / "overnight_signal_history.parquet").is_file()):
+                                captured = captured_paper_object(root / "state.json") or {}
+                                selected = str(query.get("mode", [""])[0])
+                                enabled = captured.get("enabled_markets")
+                                modes = [item for market, item in (captured.get("modes") or {}).items()
+                                    if (enabled is None or market in enabled)
+                                    and (not selected or selected == "all" or market == selected)]
+                                valid = [str(item.get("session_date") or "") for item in modes if isinstance(item, Mapping)]
+                                archives_needed = not (modes and len(valid) == len(modes) and
+                                    (all(value == day for value in valid) or (day == today
+                                     and day in valid and all(re.fullmatch(r"\d{4}-\d{2}-\d{2}", d) and d <= day for d in valid))))
+                            before_auxiliary = auxiliary()
+                            before_consumed_auxiliary = auxiliary(include_archives=False)
+                            public_quote_revision = None
+                            if detail_prefix == "tw-signals:":
+                                public_quote_revision = (
+                                    f"{self.public_quote_source.revision()}:"
+                                    f"{public_quote_display_policy().revision}"
+                                )
+                            identity = {key: receipt.get(key) for key in (
+                                "engine_run_id", "state_revision", "content_revision", "projection_generations",
+                                "journal_generations", "durability_ack")}
+                            token = "captured:" + hashlib.sha256(repr((identity, before_auxiliary)).encode()).hexdigest()
+                            built_here = [False]
+                            def captured_builder():
+                                built_here[0] = True
+                                payload = dict(builder())
+                                if auxiliary(include_archives=False) != before_consumed_auxiliary:
+                                    raise DashboardSnapshotChanged("captured paper auxiliary source changed")
+                                validate_captured_paper_read()
+                                payload["paper_view"] = {
+                                    "contract": "durable_captured_paper_detail_v1", "as_of_committed_version": True,
+                                    "engine_generation": hashlib.sha256(("public_paper_engine_v1:" + receipt["engine_run_id"]).encode()).hexdigest()[:16],
+                                    "state_revision": receipt["state_revision"], "content_revision": receipt["content_revision"],
+                                    "committed_at": receipt.get("published_at"),
+                                }
+                                if public_quote_revision is not None:
+                                    if public_quote_revision != (
+                                        f"{self.public_quote_source.revision()}:"
+                                        f"{public_quote_display_policy().revision}"
+                                    ):
+                                        raise DashboardSnapshotChanged("captured paper auxiliary source changed")
+                                    payload["paper_view"]["public_quote_revision"] = public_quote_revision
+                                    from stockagent.live.tw_day_trade_notifications import committed_execution_revision
+                                    payload["paper_view"]["execution_revision"] = committed_execution_revision(receipt)
+                                if pageable:
+                                    if event_page:
+                                        # A heartbeat republishes state/status and its ACK but
+                                        # does not change this order/fill read-set. Two pages
+                                        # may share this exact material version while keeping
+                                        # their individual as-of commit metadata above.
+                                        event_journals = scoped_paper_journal_generations(
+                                            receipt["journal_generations"], ("orders.jsonl", "fills.jsonl"))
+                                        page_source = ("events", receipt["engine_run_id"], receipt["content_revision"],
+                                                       tuple(sorted(event_journals.items())), before_auxiliary,
+                                                       tuple(payload.get("session_dates") or ()))
+                                        payload["detail_read_revision"] = detail_page_token(repr(page_source))
+                                    else:
+                                        payload["detail_read_revision"] = detail_page_token(token)
+                                return payload
+                            options = cache_options | {"cache_key": prefix + token, "refresh_in_background": False}
+                            if (latest_day and journal_names == ("signals.jsonl",)
+                                    and paper_journal_generations(root, names=journal_names)
+                                    != scoped_paper_journal_generations(receipt["journal_generations"], journal_names)):
+                                # The immutable response is coherent, but this
+                                # request must revalidate its exact retained
+                                # signal read-set, not skip proof on a cache hit.
+                                options.update(ttl_seconds=0.0, stale_grace_seconds=0.0)
+                            response = self.cached_local_json(builder=captured_builder, **options)
+                            expected_auxiliary = before_consumed_auxiliary if built_here[0] else before_auxiliary
+                            if auxiliary(include_archives=not built_here[0]) != expected_auxiliary:
+                                raise DashboardSnapshotChanged("captured paper auxiliary source changed")
+                    if receipt is not None:
+                        # The guard's EXIT also validates all sources. A body
+                        # encoded just before a failed exit is not a fallback.
+                        return verify_response(options["cache_key"], response)
+            except (PaperReadChanged, DashboardSnapshotChanged, PaperJournalProjectionChanged) as error:
+                # Classify only our fixed consistency errors. Never log a
+                # provider message, pathname or record through this channel.
+                reasons = {
+                    "captured paper journals changed": "journals_changed",
+                    "captured paper owner changed": "owner_changed",
+                    "captured paper projection disappeared": "projection_missing",
+                    "captured paper projection rewritten in place": "projection_rewritten",
+                    "captured paper auxiliary source changed": "auxiliary_changed",
+                    "projection differs from captured commit": "capture_race",
+                    "durable captured snapshot is unavailable": "capture_unavailable",
+                    "journal differs before committed tail capture": "tail_capture_race",
+                    "journal changed during committed tail capture": "tail_copy_race",
+                    "copied paper journal read-set was rewritten": "tail_rewritten",
+                    "journal head changed during read": "journal_head_race",
+                    "paper journal projection changed outside accepted lineage": "journal_projection_race",
+                }
+                reason = reasons.get(str(error), "dependency_changed" if str(error).startswith(
+                    "captured paper dependency changed") else "consistency_changed")
+                self._cache_observation("paper_view_" + reason)
+                sys.stderr.write("public-dashboard paper_view_changed "
+                    f"topic={topic} attempt={attempt + 1} reason={reason}\n")
+                previous = retain()
+                if previous is not None:
+                    return previous
+                if attempt + 1 >= maximum_attempts or (retry_deadline is not None and time.monotonic() >= retry_deadline):
+                    raise
+                self._cache_observation("paper_view_commit_retry")
+                if retry_deadline is None:
+                    self._wait_for_paper_commit(self.repo_root / "artifacts/live" / directory)
+                else:
+                    wait_budget = min(0.75, max(0.0, retry_deadline - time.monotonic()))
+                    self._wait_for_paper_commit(self.repo_root / "artifacts/live" / directory, budget_seconds=wait_budget)
+                continue
             # A queued read may already be obsolete. Bind the cache key to
             # admission, not to the source from before waiting for its scope.
-            observed_token = self.content_token(topic, history_only=history_only)
-
-            def checked(expected=observed_token):
-                read_guard = committed_paper_history_read_guard if history_only else committed_paper_read_guard
-                with read_guard(self.repo_root / "artifacts/live" / directory) as history_state:
-                    if self.content_token(topic, history_only=history_only) != expected:
+            revision = history_token or (lambda: self.content_token(topic, history_only=history_only))
+            def checked(expected):
+                if history_token is not None:
+                    from stockagent.live.tw_day_trade_service_sync import committed_tw_curve_read_guard
+                    read_guard, guard_options = committed_tw_curve_read_guard, {}
+                else:
+                    read_guard = committed_paper_history_read_guard if history_only else committed_paper_read_guard
+                    guard_options = {"captured_commit_as_of": True} if history_only else {}
+                with read_guard(self.repo_root / "artifacts/live" / directory, **guard_options) as history_state:
+                    if revision() != expected:
                         raise DashboardSnapshotChanged("paper query was superseded before admission")
                     payload = builder(history_state) if history_only else builder()
-                    if self.content_token(topic, history_only=history_only) != expected:
+                    if revision() != expected:
                         raise DashboardSnapshotChanged("paper query source changed during construction")
+                    if history_only and topic == "tw":
+                        admitted = expected.split(":", 1)[0]
+                        if re.fullmatch(r"[a-f0-9]{16}", admitted):
+                            # This is the admitted history version, not a
+                            # requested ID or a receipt sampled after the read.
+                            return dict(payload, history_revision=admitted)
+                    if pageable:
+                        return dict(payload, detail_read_revision=detail_page_token(f"checked:{expected}"))
                     return payload
 
             try:
-                return self.cached_local_json(builder=checked,
-                    **(cache_options | {"cache_key": prefix + observed_token}))
-            except OSError as exc:
-                if attempt:
+                observed_token = revision()
+                admitted_key = prefix + observed_token
+                response = self.cached_local_json(builder=lambda: checked(observed_token),
+                    **(cache_options | {"cache_key": admitted_key, "refresh_in_background": False}))
+                return verify_response(admitted_key, response)
+            except (PaperReadChanged, DashboardSnapshotChanged, PaperJournalProjectionChanged):
+                previous = retain()
+                if previous is not None:
+                    return previous
+                if attempt + 1 >= maximum_attempts or (retry_deadline is not None and time.monotonic() >= retry_deadline):
                     raise
                 self._cache_observation("paper_view_commit_retry")
-                if isinstance(exc, (PaperReadChanged, DashboardSnapshotChanged)):
-                    self._wait_for_paper_commit(self.repo_root / "artifacts/live" / directory)
+                if history_token is not None:
+                    time.sleep(min(.04 * (attempt + 1), .15))
+                elif retry_deadline is None:
+                    self._wait_for_paper_commit(root)
+                else:
+                    self._wait_for_paper_commit(root,
+                        budget_seconds=min(0.75, max(0.0, retry_deadline - time.monotonic())))
         raise AssertionError("bounded paper view retry exhausted")
 
     def cached_json(
@@ -2428,7 +2843,14 @@ class PublicDashboardServer(ThreadingHTTPServer):
         # while the browser must acknowledge a different engine generation.
         # Neither a fresh cache hit nor stale fallback may cross that owner.
         generation = revision.get("engine_generation")
-        return prefix if generation is None else f"{prefix}owner:{generation}:"
+        scope = prefix if generation is None else f"{prefix}owner:{generation}:"
+        if prefix.startswith("tw-status:") and revision.get("public_quote_revision") and revision.get("history_revision"):
+            # A newer acknowledged engine heartbeat may retain an as-of view;
+            # a different official-price or history publication must not borrow
+            # that old view (including a previously missing price).
+            sources = (revision["public_quote_revision"], revision["history_revision"])
+            scope += "sources:" + hashlib.sha256(repr(sources).encode()).hexdigest()[:24] + ":"
+        return scope
 
     @staticmethod
     def _only_newer_engine_commit(before: Mapping[str, Any], after: Mapping[str, Any]) -> bool:
@@ -2471,6 +2893,21 @@ class PublicDashboardServer(ThreadingHTTPServer):
         the query's prior bounded verified view rather than busy-retrying or
         blessing a mixed generation. The executor is never blocked by readers.
         """
+        class CapturedStatusRekey(Exception):
+            def __init__(self, payload, revision):
+                self.payload = payload
+                self.revision = revision
+
+        def publishable(payload, sync, revision, *, superseded):
+            if superseded:
+                sync["snapshot_as_of_superseded"] = True
+            sync["revision_token"] = revision.get("revision_token")
+            sync["history_revision"] = revision.get("history_revision")
+            if "public_quote_revision" in revision:
+                sync["public_quote_revision"] = revision["public_quote_revision"]
+            payload["service_sync"] = sync
+            return payload
+
         for attempt in range(2):
             revision = _response_json(revision_reader())
             if display_session is not None and (
@@ -2484,6 +2921,19 @@ class PublicDashboardServer(ThreadingHTTPServer):
                 sync = dict(payload.get("service_sync") or {})
                 expected_engine = revision.get("engine_revision_token")
                 if expected_engine is not None and sync.get("revision_token") != expected_engine:
+                    if captured:
+                        # Capture can legitimately start after admission. The
+                        # exact new engine commit can reuse this body only if
+                        # all independent read-set identities stayed fixed.
+                        after = _response_json(revision_reader())
+                        if (self._only_newer_engine_commit(revision, after)
+                                and sync.get("revision_token") == after.get("engine_revision_token")
+                                and sync.get("engine_generation") == after.get("engine_generation")
+                                and type(sync.get("content_revision")) is int
+                                and sync["content_revision"] == after.get("content_revision")
+                                and type(sync.get("state_revision")) is int
+                                and revision["state_revision"] < sync["state_revision"] <= after["state_revision"]):
+                            raise CapturedStatusRekey(payload, after)
                     raise DashboardSnapshotChanged("dashboard commit differs from requested revision")
                 for field in ("engine_generation", "content_revision"):
                     if field in revision and sync.get(field) != revision[field]:
@@ -2496,12 +2946,7 @@ class PublicDashboardServer(ThreadingHTTPServer):
                 for field in ("engine_generation", "content_revision"):
                     if field in revision and after.get(field) != revision[field] and not (superseded and field == "content_revision"):
                         raise DashboardSnapshotChanged("dashboard owner changed during status build")
-                if superseded:
-                    sync["snapshot_as_of_superseded"] = True
-                sync["revision_token"] = revision.get("revision_token")
-                sync["history_revision"] = revision.get("history_revision")
-                payload["service_sync"] = sync
-                return payload
+                return publishable(payload, sync, revision, superseded=superseded)
 
             try:
                 return self.cached_local_json(
@@ -2512,10 +2957,41 @@ class PublicDashboardServer(ThreadingHTTPServer):
                 if attempt:
                     raise
                 self._cache_observation("revision_commit_retry")
+            except CapturedStatusRekey as read:
+                def rebind_verified() -> Mapping[str, Any]:
+                    latest = _response_json(revision_reader())
+                    admitted = read.revision
+                    same = all(latest.get(key) == admitted.get(key) for key in (
+                        "revision_token", "engine_generation", "content_revision", "session_clock",
+                        "enabled_markets", "history_revision", "public_quote_revision",
+                    ))
+                    if not same and not self._only_newer_engine_commit(admitted, latest):
+                        raise DashboardSnapshotChanged("captured status lost its new publication scope")
+                    return publishable(read.payload, dict(read.payload["service_sync"]), admitted,
+                                       superseded=not same)
+
+                try:
+                    self._cache_observation("revision_capture_rekey")
+                    return self.cached_local_json(
+                        cache_key=cache_key(read.revision), ttl_seconds=55.0,
+                        cache_control="no-store", stale_grace_seconds=120.0,
+                        builder=rebind_verified, refresh_in_background=False)
+                except DashboardSnapshotChanged:
+                    if attempt:
+                        raise
+                    self._cache_observation("revision_commit_retry")
         raise AssertionError("bounded snapshot retry exhausted")  # pragma: no cover
 
     def tw_status(self, session_date: str | None = None) -> PreparedResponse:
         normalized_date = str(session_date or "").strip()
+        # This journal is independently owned, not part of a paper commit.
+        # Decode it BEFORE admitting that commit; a cold diagnostic read must
+        # not make the subsequently captured financial state appear too new.
+        from stockagent.live.tw_day_trade_dashboard import (
+            dashboard_opening_attempt_rows, dashboard_opening_diagnostics,
+        )
+        opening_diagnostics = None
+        opening_rows = None
         revision = _response_json(self.tw_revision())
         revision_token = str(
             revision.get("revision_token")
@@ -2562,6 +3038,8 @@ class PublicDashboardServer(ThreadingHTTPServer):
                     include_ledger_session_dates=False,
                     require_committed_revision=True,
                     captured_commit_as_of=True,
+                    _opening_attempt_rows=opening_rows,
+                    _opening_diagnostics=opening_diagnostics,
                 )
             payload = sanitize_tw_status(
                 raw, quote_source=self.public_quote_source, private_prices=self.is_owner,
@@ -2572,6 +3050,20 @@ class PublicDashboardServer(ThreadingHTTPServer):
             return payload
 
         def build_response() -> PreparedResponse:
+            nonlocal opening_diagnostics, opening_rows
+            # The exact display day and the undated request consume identical
+            # opening diagnostics. Keep financial date-scoped bodies separate.
+            markets = revision.get("enabled_markets")
+            if display_session and normalized_date in ("", display_session) and isinstance(markets, list) and markets:
+                opening_diagnostics = dashboard_opening_diagnostics(
+                    self.repo_root / "artifacts/live/tw_day_trade_simulation",
+                    display_session, markets,
+                )
+            # Keep even the legacy, historical and changing-source paths out
+            # of the financial admission window.
+            if opening_diagnostics is None:
+                opening_rows = dashboard_opening_attempt_rows(
+                    self.repo_root / "artifacts/live/tw_day_trade_simulation")
             return self._committed_status_response(
                 revision_reader=self.tw_revision,
                 cache_key=lambda current: f"{self._status_owner_prefix(date_prefix, current)}{current.get('revision_token') or current.get('state_revision') or 'missing'}:registry:{registry_token}",
@@ -2600,6 +3092,23 @@ class PublicDashboardServer(ThreadingHTTPServer):
             builder=lambda: build_tw_public_monitor_status(self.repo_root),
         )
 
+    def _paper_history_signature(self, topic: str) -> tuple:
+        directory = {"tw": "tw_day_trade_simulation", "overnight": "tw_overnight_simulation"}[topic]
+        root = self.repo_root / "artifacts/live" / directory
+        names = ["marks.jsonl", "benchmark_marks.jsonl", "benchmark_history.json"]
+        if topic == "overnight":
+            names += ["overnight_history.json", "overnight_signal_history.parquet", "overnight_event_history.parquet"]
+        paths = [*(root / name for name in names), benchmark_projection_head_path(root)]
+        signatures = tuple((str(path), self.update_hub.signature(path)) for path in paths)
+        if topic == "tw":
+            signatures += carried_valuation_view.revision_scope(root)
+        return signatures
+
+    def _tw_history_revision(self, engine_generation: str | None, enabled_markets: list[str]) -> str:
+        return hashlib.sha256(
+            repr((self._paper_history_signature("tw"), engine_generation, enabled_markets)).encode("utf-8")
+        ).hexdigest()[:16]
+
     def tw_revision(self) -> PreparedResponse:
         signature = tuple(
             self.update_hub.signature(path) for path in self.update_hub.paths["tw"]
@@ -2616,9 +3125,7 @@ class PublicDashboardServer(ThreadingHTTPServer):
                 discord_service_status_path=self.repo_root
                 / "artifacts/discord_bot/service_status.json",
             )
-            history_revision = hashlib.sha256(
-                repr((signature[5:], payload.get("engine_generation"), payload.get("enabled_markets"))).encode("utf-8")
-            ).hexdigest()[:16]
+            history_revision = self._tw_history_revision(payload.get("engine_generation"), payload.get("enabled_markets"))
             payload["history_revision"] = history_revision
             payload["engine_revision_token"] = payload.get("revision_token") or "missing"
             payload["revision_token"] = (
@@ -2635,6 +3142,214 @@ class PublicDashboardServer(ThreadingHTTPServer):
             builder=build,
         )
 
+    def tw_live_events(self) -> PreparedResponse:
+        return self._tw_live_view(events=True)
+
+    def tw_live_snapshot(self) -> PreparedResponse:
+        return self._tw_live_view(events=False)
+
+    @staticmethod
+    def _tw_paper_owner_scope(root: Path, *, include_mode_sessions: bool = False) -> tuple | None:
+        from stockagent.live.tw_day_trade_service_sync import read_json_object, SERVICE_SYNC_FILENAME
+
+        try:
+            marker = read_json_object(root / SERVICE_SYNC_FILENAME)
+        except (OSError, ValueError, TypeError):
+            return None
+        run, markets = marker.get("engine_run_id"), marker.get("enabled_markets")
+        if (not isinstance(run, str) or not run or not isinstance(markets, list)
+                or not markets or any(not isinstance(m, str) or not m for m in markets)
+                or marker.get("simulation_only") is not True
+                or marker.get("production_order_possible") is not False):
+            return None
+        sessions = ()
+        if include_mode_sessions:
+            modes = marker.get("modes")
+            if not isinstance(modes, Mapping):
+                return None
+            sessions = tuple(row.get("session_date") if isinstance(row, Mapping) else None
+                             for row in map(modes.get, markets))
+            if any(day is not None and (not isinstance(day, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day))
+                   for day in sessions):
+                return None
+        return (run, tuple(markets), datetime.now(ZoneInfo("Asia/Taipei")).date().isoformat(),
+                public_quote_display_policy().revision, sessions)
+
+    def _retained_committed_paper_view(self, prefix: str, *, max_age: float = LIVE_PAPER_RETAIN_SECONDS,
+                                       certified_scope: str | None = None) -> PreparedResponse | None:
+        with self._cache_lock:
+            now = time.monotonic()
+            latest = max((entry for key, entry in self._cache.items()
+                          if key.startswith(prefix) and now - entry.published_at <= max_age
+                          and (certified_scope is None or entry.paper_readback_scope == certified_scope)),
+                         key=lambda entry: entry.published_at, default=None)
+            if latest is None:
+                return None
+            latest.last_accessed_at = now
+            return replace(latest.response, retained_paper_view=True)
+
+    def _tw_live_view(self, *, events: bool, retry_changed_ack: bool = True) -> PreparedResponse:
+        """A bounded as-of frame independent of the signal notification catalog."""
+        from stockagent.live.tw_day_trade_notifications import (
+            committed_execution_revision, committed_valuation_revision,
+        )
+        from stockagent.live.tw_day_trade_service_sync import (
+            read_json_object, SERVICE_SYNC_FILENAME,
+        )
+        root = self.repo_root / "artifacts/live/tw_day_trade_simulation"
+
+        def identity(marker):
+            run, markets = marker.get("engine_run_id"), marker.get("enabled_markets")
+            if (not isinstance(run, str) or not run or not isinstance(markets, list)
+                    or not markets or any(not isinstance(m, str) or not m for m in markets)
+                    or marker.get("simulation_only") is not True
+                    or marker.get("production_order_possible") is not False):
+                raise PaperReadChanged("live paper view owner unavailable")
+            modes = marker.get("modes")
+            modes = modes if isinstance(modes, Mapping) else {}
+            mode_sessions = tuple(
+                item.get("session_date") if isinstance(item, Mapping) else None
+                for item in map(modes.get, markets)
+            )
+            if any(day is not None and (not isinstance(day, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day))
+                   for day in mode_sessions):
+                raise PaperReadChanged("live paper view session scope unavailable")
+            return run, tuple(markets), mode_sessions
+
+        def scope():
+            try:
+                marker = read_json_object(root / SERVICE_SYNC_FILENAME)
+            except (OSError, ValueError, TypeError) as error:
+                raise PaperReadChanged("live paper view owner unavailable") from error
+            extra = ()
+            if not events:
+                from stockagent.live.carried_valuation_view import head_path
+                # The accepted valuation publisher can advance independently
+                # of an unchanged trading account. Fence only its small head
+                # and the native marks generation, not historical data scans.
+                for path in (head_path(root), root / "marks.jsonl"):
+                    try:
+                        info = path.stat()
+                        extra += ((info.st_ino, info.st_size, info.st_mtime_ns),)
+                    except FileNotFoundError:
+                        extra += (None,)
+            return (identity(marker), datetime.now(ZoneInfo("Asia/Taipei")).date().isoformat(),
+                    public_quote_display_policy().revision, extra)
+
+        boundary = scope()
+        quote_revision = self.public_quote_source.revision()
+        kind = "events" if events else "snapshot"
+        scope_token = hashlib.sha256(repr(boundary).encode()).hexdigest()
+        prefix = f"tw-live-paper-{kind}:{scope_token}:"
+
+        def retain() -> PreparedResponse | None:
+            # A failure neither refreshes the age nor populates the new key.
+            # Owner, date, roster and display policy must still match. A
+            # public quote tick by itself doesn't invalidate an already
+            # verified as-of response; the new cache key still includes it.
+            # Separate audiences have separate server instances and caches.
+            if scope() != boundary:
+                return None
+            response = self._retained_committed_paper_view(prefix,
+                max_age=RECENT_EVENTS_RETAIN_SECONDS if events else LIVE_PAPER_RETAIN_SECONDS)
+            return response if response is not None and scope() == boundary else None
+
+        if events:
+            from stockagent.live.tw_day_trade_live_events import (
+                build_committed_recent_events, committed_recent_events_head, paper_event_scope,
+            )
+            event_scope = paper_event_scope(*boundary[0])
+            try:
+                head = committed_recent_events_head(root, scope_sha256=event_scope)
+                for _ in range(3):
+                    if head is None:
+                        break  # A legacy writer still has the bounded journal reader.
+
+                    def build_projected_events():
+                        return build_committed_recent_events(root, head,
+                            quote_source=self.public_quote_source, private_prices=self.is_owner)
+
+                    try:
+                        response = self.cached_local_json(cache_key=f"{prefix}ack:{head['sha256']}:{quote_revision}",
+                            cache_control="no-store", ttl_seconds=55.0, stale_grace_seconds=0.0,
+                            refresh_in_background=False, builder=build_projected_events)
+                    except (OSError, ValueError) as error:
+                        # The inactive slot can be reused after two newer ACKs.
+                        # Retry only on a different ACK, not on corrupt data.
+                        after = committed_recent_events_head(root, scope_sha256=event_scope)
+                        if after == head:
+                            raise PaperReadChanged("acknowledged event projection unavailable") from error
+                        head = after
+                        continue
+                    if scope() != boundary or self.public_quote_source.revision() != quote_revision:
+                        raise DashboardSnapshotChanged("live paper view source scope changed before response")
+                    return response
+                else:
+                    raise PaperReadChanged("event projection was superseded during read")
+            except (PaperReadChanged, DashboardSnapshotChanged):
+                retained = retain()
+                if retained is None:
+                    raise
+                self._cache_observation("live_paper_retained")
+                return retained
+
+        receipt = load_service_sync(root)
+        initial_ack = (receipt or {}).get("durability_ack")
+        if receipt is not None and identity(receipt) != boundary[0]:
+            raise PaperReadChanged("live paper view owner changed before capture")
+        execution = committed_execution_revision(receipt)
+        valuation = None if events else committed_valuation_revision(receipt)
+
+        # A previously acknowledged frame is immediately usable within this
+        # scope. Keep a cold reader's normal full admission window, but do not
+        # spend it rereading busy legacy event journals on a warm update.
+        last_good = retain() if events else None
+
+        def build():
+            if events:
+                payload = build_live_paper_events(state_dir=root,
+                    quote_source=self.public_quote_source, private_prices=self.is_owner,
+                    captured_commit_as_of=True, retry_limit=1 if last_good is not None else 16)
+            else:
+                payload = build_live_paper_snapshot(state_dir=root,
+                    quote_source=self.public_quote_source, private_prices=self.is_owner)
+            if scope() != boundary or self.public_quote_source.revision() != quote_revision:
+                raise DashboardSnapshotChanged("live paper view source scope changed")
+            return payload
+
+        cursor_known = execution is not None and (events or valuation is not None)
+        try:
+            if not cursor_known:
+                retained = retain()
+                if retained is not None:
+                    self._cache_observation("live_paper_retained")
+                    return retained
+            # A cold reader still gets the canonical builder's bounded admission
+            # window. A missing cursor never creates a fresh cache hit.
+            response = self.cached_local_json(
+                cache_key=f"{prefix}{execution}:{valuation}:{quote_revision}", cache_control="no-store",
+                ttl_seconds=(55.0 if events else 0.5) if cursor_known else 0.0,
+                stale_grace_seconds=0.0, refresh_in_background=False, builder=build)
+        except (PaperReadChanged, DashboardSnapshotChanged):
+            retained = retain()
+            if retained is None:
+                if not events and retry_changed_ack:
+                    # No last good body: retry only on an actual new durable
+                    # acknowledgment, with a new cache key and all fences.
+                    # A silent/dead writer is not a reason for more full reads.
+                    newer = load_service_sync(root)
+                    if (newer and newer.get("durability_ack") and newer["durability_ack"] != initial_ack
+                            and identity(newer) == boundary[0] and scope() == boundary):
+                        self._cache_observation("live_snapshot_new_ack_retry")
+                        return self._tw_live_view(events=False, retry_changed_ack=False)
+                raise
+            self._cache_observation("live_paper_retained")
+            return retained
+        if scope() != boundary:
+            # Includes cache hits; there may have been a cutover while waiting.
+            raise DashboardSnapshotChanged("live paper view source scope changed before response")
+        return response
+
     def tw_history(
         self,
         range_key: str,
@@ -2647,41 +3362,52 @@ class PublicDashboardServer(ThreadingHTTPServer):
         date_key = (
             f"{start_date or ''}:{end_date or ''}:{resolution}:{history_encoding}"
         )
-        revision_token = self.content_token(history_only=True)
-        cache_prefix = f"tw-history:{range_key}:{date_key}:"
-        cache_key = f"{cache_prefix}{revision_token}"
+        root = self.repo_root / "artifacts/live/tw_day_trade_simulation"
+
+        def owner_scope():
+            return self._tw_paper_owner_scope(root)
+
+        boundary = owner_scope()
+        scope_token = hashlib.sha256(repr(boundary).encode()).hexdigest()
+        def history_token():
+            if boundary is None:
+                return self.content_token(history_only=True)
+            run, markets, *_ = boundary
+            # Same public identity as build_dashboard_revision; no dependency
+            # on position, order, Discord or quote heartbeats.
+            generation = hashlib.sha256(("public_paper_engine_v1:" + run).encode()).hexdigest()[:32]
+            return self._tw_history_revision(generation, list(markets))
+        cache_prefix = f"tw-history:{range_key}:{date_key}:{scope_token}:"
+
+        def scoped_history(history_state=None):
+            if owner_scope() != boundary:
+                raise DashboardSnapshotChanged("paper history owner scope changed before construction")
+            payload = sanitize_tw_history(build_dashboard_history_snapshot(
+                state_dir=root, range_key=range_key, start_date=start_date, end_date=end_date,
+                resolution=resolution, history_encoding=history_encoding,
+                # The serialized gateway response already owns the cached copy.
+                use_memory_cache=False, _committed_history_state=history_state,
+            ), private_prices=self.is_owner)
+            if owner_scope() != boundary:
+                raise DashboardSnapshotChanged("paper history owner scope changed during construction")
+            return payload
 
         def build_response() -> PreparedResponse:
-            return self.cached_paper_json("tw", source_token=revision_token, history_only=True,
-                cache_key=cache_key,
+            return self.cached_paper_json("tw", history_only=True,
+                history_token=history_token if boundary is not None else None,
+                cache_key=cache_prefix,
                 ttl_seconds=55.0,
                 cache_control="no-cache",
-                stale_grace_seconds=HISTORY_STALE_GRACE_SECONDS,
-                builder=lambda history_state=None: sanitize_tw_history(
-                    build_dashboard_history_snapshot(
-                        state_dir=self.repo_root
-                        / "artifacts/live/tw_day_trade_simulation",
-                        range_key=range_key,
-                        start_date=start_date,
-                        end_date=end_date,
-                        resolution=resolution,
-                        history_encoding=history_encoding,
-                        # The gateway already retains the serialized and compressed
-                        # response. Keeping the decoded graph too doubles the
-                        # largest dashboard allocation without reducing latency.
-                        use_memory_cache=False,
-                        _committed_history_state=history_state,
-                    ), private_prices=self.is_owner,
-                ),
+                stale_grace_seconds=0.0,
+                builder=scoped_history,
             )
 
-        # History is revision-addressed and drives the visible equity curve.
-        # Returning the prior revision here can leave a tab permanently one
-        # commit behind: the SSE notification has already been consumed and a
-        # completed background history build does not create a new engine
-        # revision. Coalesce concurrent readers on the new key, but make the
-        # first reader wait for that exact immutable revision.
-        return build_response()
+        # Do not key a newly captured result under a previous owner; otherwise
+        # it could become that owner's warm retention candidate on recovery.
+        response = build_response()
+        if boundary is not None and owner_scope() != boundary:
+            raise DashboardSnapshotChanged("paper history owner scope changed before response")
+        return response
 
     def overnight_revision(self) -> PreparedResponse:
         signature = tuple(
@@ -2700,7 +3426,7 @@ class PublicDashboardServer(ThreadingHTTPServer):
                 discord_engine_revision_field="overnight_engine_state_revision",
             )
             history_revision = hashlib.sha256(
-                repr((signature[5:], payload.get("engine_generation"), payload.get("enabled_markets"))).encode("utf-8")
+                repr((self._paper_history_signature("overnight"), payload.get("engine_generation"), payload.get("enabled_markets"))).encode("utf-8")
             ).hexdigest()[:16]
             payload["history_revision"] = history_revision
             payload["engine_revision_token"] = payload.get("revision_token") or "missing"
@@ -2720,6 +3446,8 @@ class PublicDashboardServer(ThreadingHTTPServer):
 
     def overnight_status(self, session_date: str | None = None) -> PreparedResponse:
         normalized_date = str(session_date or "").strip()
+        from stockagent.live.tw_day_trade_dashboard import dashboard_opening_attempt_rows
+        opening_rows = None
         revision = _response_json(self.overnight_revision())
         revision_token = str(
             revision.get("revision_token")
@@ -2740,6 +3468,7 @@ class PublicDashboardServer(ThreadingHTTPServer):
                     include_ledger_session_dates=False,
                     discord_markets_field="overnight_markets",
                     discord_engine_revision_field="overnight_engine_state_revision",
+                    _opening_attempt_rows=opening_rows,
                     require_committed_revision=True,
                 ), quote_source=self.public_quote_source, private_prices=self.is_owner,
             )
@@ -2799,6 +3528,9 @@ class PublicDashboardServer(ThreadingHTTPServer):
         cache_prefix = self._status_owner_prefix(date_prefix, revision)
 
         def build_response() -> PreparedResponse:
+            nonlocal opening_rows
+            opening_rows = dashboard_opening_attempt_rows(
+                self.repo_root / "artifacts/live/tw_overnight_simulation")
             return self._committed_status_response(
                 revision_reader=self.overnight_revision,
                 cache_key=lambda current: f"{self._status_owner_prefix(date_prefix, current)}{current.get('revision_token') or current.get('state_revision') or 'missing'}",
@@ -3040,12 +3772,28 @@ class PublicDashboardServer(ThreadingHTTPServer):
             except (OSError, ValueError):
                 pass
             for key, name in (("d_backup_inventory", "d_backup_inventory.json"),
+                              ("c_wsl_inventory", "c_wsl_inventory.json"),
                               ("d_pack_layout", "d_pack_layout.json"),
+                              ("cached_archive_footprint", "cached_archive_footprint.json"),
+                              ("source_daily_capacity", "source_daily_capacity.json"),
+                              ("d_pack_layout_progress", "d_pack_layout_progress.json"),
                               ("d_backup_inventory_progress", "d_backup_inventory_progress.json")):
                 try:
                     snapshot[key] = read_storage_snapshot(service_path("data_monitor/" + name, root=self.repo_root))
                 except (OSError, ValueError):
                     pass
+            try:
+                projection=read_storage_snapshot(service_path('data_monitor/staged_source_progress.json',root=self.repo_root))
+                operations=snapshot.get('operations')
+                if isinstance(operations,dict):
+                    snapshot['operations']={**operations,'staged_source_projection':projection}
+            except (OSError,ValueError):
+                pass
+            try:
+                snapshot['metadata_scratch_maintenance'] = read_storage_snapshot(Path(
+                    '/var/lib/stockagent-storage-pressure/metadata-scratch/status.json'))
+            except (OSError, ValueError):
+                pass
             try:
                 snapshot["d_pack_trial"] = read_storage_snapshot(Path(
                     "/srv/stockagent-workspace/verify/format-trial-tw-options-20261105T1049.json"))
@@ -3092,6 +3840,14 @@ class PublicDashboardServer(ThreadingHTTPServer):
             def reject_nonfinite(value: str) -> None:
                 raise ValueError(f"data-monitor feature snapshot has non-finite JSON: {value}")
 
+            factored = (load_feature_projection(snapshot, descriptor=json.loads(body))
+                        if b'data-monitor-feature-projection-v2' in body[:160] else None)
+            if factored is not None:
+                return _prepared(
+                    factored.materialize_body()+b'\n',
+                    content_type="application/json; charset=utf-8",
+                    cache_control="public, max-age=30, stale-while-revalidate=90",
+                )
             if not trusted_feature_snapshot(snapshot, source_stat=stat, body=body):
                 # The sidecar is only an optional producer proof. Never trust
                 # a missing, stale or tampered receipt over the JSON contract.
@@ -3214,6 +3970,16 @@ class PublicDashboardServer(ThreadingHTTPServer):
         """Return all matching fields through bounded, generation-safe pages."""
 
         def build() -> PreparedResponse:
+            try:
+                factored = load_feature_projection(self.repo_root/'artifacts/live/data_monitor/feature_inventory.json')
+            except FileNotFoundError:
+                factored = None
+            if factored is not None:
+                page = factored.page(offset=offset, limit=limit, search=search,
+                    category=category, source=source, requested_revision=revision)
+                return _prepared(
+                    (json.dumps(page, ensure_ascii=False, separators=(",", ":"), allow_nan=False)+"\n").encode(),
+                    content_type="application/json; charset=utf-8", cache_control="no-store")
             source_page = (
                 self._small_source_page(
                     offset=offset, limit=limit, search=search,
@@ -3392,152 +4158,6 @@ class PublicDashboardServer(ThreadingHTTPServer):
         result["unavailable_sources"] = unavailable_sources
         return result
 
-    def prewarm_overview(self) -> None:
-        try:
-            self.cached_local_json(
-                cache_key="public-overview",
-                ttl_seconds=55.0,
-                cache_control="no-store",
-                stale_grace_seconds=OVERVIEW_STALE_GRACE_SECONDS,
-                builder=self.public_overview,
-            )
-        except Exception as error:
-            sys.stderr.write(
-                f"public-dashboard prewarm_failed error={type(error).__name__}\n"
-            )
-
-    def prewarm_default_views(self) -> None:
-        if not self.is_owner:
-            # The member listener shares source owners, not their large
-            # response caches. Build requested pages lazily instead of adding
-            # a third full history scan at startup.
-            self.prewarm_overview()
-            return
-        """Warm every first-view cache without delaying the listener."""
-
-        def taifex_history_builder() -> PreparedResponse:
-            return self.cached_json(
-                cache_key="taifex-history:1d",
-                upstream_url=f"{self.taifex_upstream}/api/history?range=1d",
-                ttl_seconds=55.0,
-                cache_control="no-cache",
-                stale_grace_seconds=0.0,
-                sanitizer=sanitize_taifex_history,
-            )
-
-        # The landing page is the public readiness surface and aggregates the
-        # monitor snapshots.  Warm it before the large history scans so a cold
-        # gateway cannot make the first /api/overview request compete for disk
-        # and exceed the reverse proxy's timeout.
-        try:
-            self.prewarm_overview()
-        except Exception as error:
-            sys.stderr.write(
-                "public-dashboard critical_overview_prewarm_failed "
-                f"error={type(error).__name__}\n"
-            )
-        # The detailed TW page still receives the complete source-backed
-        # snapshot. Warm it after the compact landing card is ready, so its
-        # historical joins cannot hold the public readiness surface hostage.
-        current_tw_session_date: str | None = None
-        try:
-            warmed_tw_status = self.tw_status()
-            current_tw_session_date = (
-                str(_response_json(warmed_tw_status).get("session_date") or "") or None
-            )
-        except Exception as error:
-            sys.stderr.write(
-                "public-dashboard critical_tw_status_prewarm_failed "
-                f"error={type(error).__name__}\n"
-            )
-        # The day-trade page asks for an explicit selected-date curve as soon
-        # as status paints.  Warm that exact response before lower-priority
-        # cross-dashboard histories so its request reuses the status-built
-        # benchmark index and never queues behind an unrelated TAIFEX scan.
-        if current_tw_session_date:
-            try:
-                self.tw_history(
-                    "all",
-                    start_date=current_tw_session_date,
-                    end_date=current_tw_session_date,
-                    resolution="1m",
-                    history_encoding="minute_columns_v2",
-                )
-            except Exception as error:
-                sys.stderr.write(
-                    "public-dashboard critical_tw_history_prewarm_failed "
-                    f"error={type(error).__name__}\n"
-                )
-            # Match the browser's EXACT first detail query. Warming all rows
-            # used another cache key (zero targets are hidden on the page), so
-            # a large progressive session was decoded again by its first user.
-            # Never warm an unbounded date range when status was unavailable.
-            try:
-                build_dashboard_signal_page(
-                    state_dir=self.repo_root / "artifacts/live/tw_day_trade_simulation",
-                    start_date=current_tw_session_date,
-                    end_date=current_tw_session_date,
-                    mode="all", status="all", hide_zero_targets=True, revision_scope="latest",
-                    offset=0, limit=100,
-                )
-            except Exception as error:
-                sys.stderr.write(
-                    "public-dashboard critical_tw_signals_prewarm_failed "
-                    f"error={type(error).__name__}\n"
-                )
-        # Build the largest detail payload next.  An immediate request joins
-        # this cache key's single flight, while the remaining detail views wait
-        # instead of competing for CPU and disk bandwidth.
-        try:
-            taifex_history_builder()
-        except Exception as error:
-            sys.stderr.write(
-                "public-dashboard critical_view_prewarm_failed "
-                f"error={type(error).__name__}\n"
-            )
-        # Complete history is the largest optional TW view.  Build it on the
-        # existing asynchronous startup worker after critical first-paint data
-        # is ready, so a browser opening the full range does not become the
-        # process that pays the one-time source reconstruction cost.
-        try:
-            self.tw_history(
-                "all",
-                resolution="1m",
-                history_encoding="minute_columns_v2",
-            )
-        except Exception as error:
-            sys.stderr.write(
-                "public-dashboard full_history_prewarm_failed "
-                f"error={type(error).__name__}\n"
-            )
-        # Optional cross-dashboard views follow the requested TW first page.
-        # Do not prebuild unbounded position/event/signal histories here.
-        builders: tuple[Callable[[], object], ...] = (
-            lambda: self.openbb_history("1d"),
-        )
-        with ThreadPoolExecutor(
-            max_workers=len(builders),
-            thread_name_prefix="public-prewarm",
-        ) as executor:
-            futures = [executor.submit(builder) for builder in builders]
-            for future in futures:
-                try:
-                    future.result()
-                except Exception as error:
-                    sys.stderr.write(
-                        "public-dashboard view_prewarm_failed "
-                        f"error={type(error).__name__}\n"
-                    )
-        try:
-            warm_dashboard_session_indexes(
-                state_dir=self.repo_root / "artifacts/live/tw_day_trade_simulation"
-            )
-        except Exception as error:
-            sys.stderr.write(
-                "public-dashboard session_index_prewarm_failed "
-                f"error={type(error).__name__}\n"
-            )
-
 
 class PublicDashboardHandler(BaseHTTPRequestHandler):
     server: PublicDashboardServer
@@ -3594,9 +4214,15 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
         )
         self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive")
         self.send_header("X-StockAgent-Audience", self.server.audience)
+        if getattr(self.server, "verified_code_version", None):
+            self.send_header("X-StockAgent-Public-Version", self.server.verified_code_version)
+        if getattr(self.server,"verified_ui_version",None):
+            self.send_header("X-StockAgent-UI-Version", self.server.verified_ui_version)
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self'; style-src 'self'; "
+            # Cloudflare's challenge injector reads response-header nonces.
+            # Keep inline scripts/handlers blocked; never use unsafe-inline.
+            "default-src 'self'; script-src 'self' 'nonce-" + secrets.token_urlsafe(24) + "'; style-src 'self'; "
             "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
             "font-src 'self'; media-src 'none'; frame-src 'none'; "
             "worker-src 'none'; manifest-src 'none'; base-uri 'none'; "
@@ -3649,7 +4275,9 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
             # after the same browser moves between LAN/VPN identities.
             etag = f'"{self.server.audience}-{etag.strip(chr(34))}"'
             cache_control = "private, no-store" if self.server.can_view_all_pages else "no-store"
-        if status == HTTPStatus.OK and _etag_matches(
+        if response.retained_paper_view:
+            cache_control = "no-store"
+        if status == HTTPStatus.OK and not response.retained_paper_view and _etag_matches(
             self.headers.get("If-None-Match"), etag
         ):
             self.send_response(HTTPStatus.NOT_MODIFIED)
@@ -3661,10 +4289,14 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
             return
         self.send_response(status)
         self.send_header("Content-Type", response.content_type)
+        if status == HTTPStatus.OK and self.path.partition("?")[0] in _WINDOW_ROUTES:
+            self.send_header("X-StockAgent-Detail-Window", str(PUBLIC_DETAIL_WINDOW_LIMIT))
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache_control)
         self.send_header("ETag", etag)
         self.send_header("Vary", "Accept-Encoding")
+        if response.retained_paper_view:
+            self.send_header("X-StockAgent-Paper-View", "retained")
         if use_gzip:
             self.send_header("Content-Encoding", "gzip")
         self._security_headers()
@@ -3800,6 +4432,7 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
             ("/tej/", self.server.tej_static_root),
             ("/openbb/", self.server.openbb_static_root),
             ("/data-monitor/", self.server.data_monitor_static_root),
+            ("/training/", self.server.repo_root / "services/training_dashboard"),
             ("/traffic/", self.server.traffic_static_root),
         ):
             suffix = path.removeprefix(prefix) if path.startswith(prefix) else None
@@ -3807,9 +4440,17 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
                 routes[path] = (
                     root / "index.html",
                     "text/html; charset=utf-8",
-                    "no-cache, must-revalidate" if prefix in {"/finlab/", "/finmind/", "/news/", "/tej/"} else "public, max-age=60",
+                    "no-cache, must-revalidate" if prefix in {"/tw-day-trade/", "/tw-overnight/", "/finlab/", "/finmind/", "/news/", "/tej/"} else "public, max-age=60",
                 )
-            elif suffix == "app.js" or (prefix == "/data-monitor/" and suffix in {"provider.js", "ticks.js", "storage.js"}) or (
+            elif prefix == "/training/" and suffix in {"experiment/", "history/"}:
+                routes[path] = (root / (suffix.rstrip("/") + ".html"), "text/html; charset=utf-8", "no-store")
+            elif prefix == "/tw-day-trade/" and suffix in {"stock/", "market/"}:
+                routes[path] = (root / (suffix.rstrip("/") + ".html"), "text/html; charset=utf-8", "no-cache, must-revalidate")
+            elif prefix == "/tw-day-trade/" and suffix == "research.css":
+                routes[path] = (root / suffix, "text/css; charset=utf-8", IMMUTABLE_ASSET_CACHE_CONTROL)
+            elif suffix == "app.js" or (prefix == "/training/" and suffix in {"experiment.js", "history.js", "final-folds.js"}) or (
+                prefix == "/data-monitor/" and suffix in {"provider.js", "ticks.js", "storage.js"}
+            ) or (
                 prefix in {"/tw-day-trade/", "/tw-overnight/"}
                 and suffix
                 in {
@@ -3817,8 +4458,10 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
                     "detail-components.js",
                     "chart-renderer.js",
                     "published-signals.js",
+                    "execution-notifications.js",
                     "live-snapshot.js",
                     "research-candidates.js",
+                    *(('research.js', 'score-attribution.js', 'research-library.js', 'research-visuals.js', 'research-archive.js') if prefix == '/tw-day-trade/' else ()),
                 }
             ):
                 routes[path] = (
@@ -4007,7 +4650,7 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
                 raw_query,
                 keep_blank_values=True,
                 strict_parsing=False,
-                max_num_fields=8 + 2 * int(allow_hide_zero_targets),
+                max_num_fields=9 + 2 * int(allow_hide_zero_targets),
             )
             allowed = {
                 "date",
@@ -4022,6 +4665,7 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
             if allow_hide_zero_targets:
                 allowed.add("hide_zero_targets")
                 allowed.add("revision_scope")
+            allowed.add("window")
             if set(query) - allowed or any(
                 len(values) != 1 for values in query.values()
             ):
@@ -4041,12 +4685,9 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
             if start_date and end_date and start_date > end_date:
                 raise InvalidPublicRequest("start_date must not be after end_date")
             offset = int(query.get("offset", ["0"])[0])
-            limit = int(query.get("limit", [str(PUBLIC_SIGNAL_LIMIT)])[0])
             if offset < 0 or offset > 10_000_000:
                 raise InvalidPublicRequest("offset is outside the public range")
-            if limit < 1:
-                raise InvalidPublicRequest("limit must be positive")
-            limit = min(limit, PUBLIC_SIGNAL_LIMIT)
+            limit = _public_detail_limit(query, offset, PUBLIC_SIGNAL_LIMIT)
             normalized = {"date": session_date}
             if start_date:
                 normalized["start_date"] = start_date
@@ -4184,7 +4825,7 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
                 raw_query,
                 keep_blank_values=True,
                 strict_parsing=False,
-                max_num_fields=7,
+                max_num_fields=8,
             )
             allowed = {
                 "date",
@@ -4194,6 +4835,7 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
                 "symbol",
                 "offset",
                 "limit",
+                "window",
             }
             if set(query) - allowed or any(
                 len(values) != 1 for values in query.values()
@@ -4213,14 +4855,11 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
             if start_date and end_date and start_date > end_date:
                 raise InvalidPublicRequest("start_date must not be after end_date")
             offset = int(query.get("offset", ["0"])[0])
-            limit = int(query.get("limit", [str(PUBLIC_EVENT_LIMIT)])[0])
             # Session projections page by offset without materializing the
             # intervening event dictionaries. Keep a finite public bound.
             if offset < 0 or offset > 10_000_000:
                 raise InvalidPublicRequest("offset is outside the public range")
-            if limit < 1:
-                raise InvalidPublicRequest("limit must be positive")
-            limit = min(limit, PUBLIC_EVENT_LIMIT)
+            limit = _public_detail_limit(query, offset, PUBLIC_EVENT_LIMIT)
             normalized = {"date": session_date}
             if start_date:
                 normalized["start_date"] = start_date
@@ -4241,6 +4880,8 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
             raise InvalidPublicRequest("invalid event query") from error
 
     def _api_response(self, path: str, raw_query: str) -> PreparedResponse:
+        if path in PERSONAL_RESEARCH_APIS and not self.server.is_owner:
+            raise PublicRouteNotFound(path)
         if raw_query and path in _PUBLIC_API_ROUTES and path not in _QUERY_API_ROUTES:
             raise InvalidPublicRequest("endpoint does not accept query fields")
         if path == "/api/access":
@@ -4310,16 +4951,84 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
                     _response_json(self.server.tw_status(session_date))
                 ),
             )
+        if path == '/tw-day-trade/api/notifications':
+            if raw_query:
+                raise InvalidPublicRequest('notifications do not accept query fields')
+            return self.server.tw_execution_notification()
         if path == "/tw-day-trade/api/published-signals":
             # This producer-owned target view is deliberately independent of
             # the paper commit fence. It never includes orders or fills.
-            today = datetime.now(ZoneInfo("Asia/Taipei")).date().isoformat()
+            from stockagent.live.tw_day_trade_notifications import published_signal_revision
+
+            observed = datetime.now(UTC)
+            token = published_signal_revision(self.server.repo_root, observed_at=observed)
             return self.server.cached_local_json(
-                cache_key=f"tw-published-signals:{today}",
+                cache_key=f"tw-published-signals:{token}",
                 ttl_seconds=0.5,
                 cache_control="no-store",
                 stale_grace_seconds=0.0,
-                builder=lambda: build_published_signal_snapshot(repo_root=self.server.repo_root),
+                builder=lambda: build_published_signal_snapshot(repo_root=self.server.repo_root, observed_at=observed),
+            )
+        if path in PERSONAL_RESEARCH_APIS or path in {"/tw-day-trade/api/stock-research", "/tw-day-trade/api/stock-score-attribution",
+                    "/tw-day-trade/api/stock-official-history", "/tw-day-trade/api/market-research",
+                    "/tw-day-trade/api/research-features", "/tw-day-trade/api/stock-profile",
+                    "/tw-day-trade/api/market-observations"}:
+            scope = path.rsplit("/", 1)[-1]
+            if scope == "research-features" and not self.server.is_owner:
+                raise PublicRouteNotFound(path)
+            try:
+                query = {"stock-research": stock_research_query, "stock-score-attribution": stock_attribution_query,
+                         "stock-signal-versions": stock_versions_query, "research-library": research_library_query,
+                         "stock-official-history": stock_official_query,
+                         "stock-profile": stock_history_query, "market-observations": market_research_query,
+                         "market-research": market_research_query,
+                         "research-features": panel_research_query}[scope](raw_query)
+                now = datetime.now(ZoneInfo("Asia/Taipei"))
+                if "date" in query and not "1990-01-01" <= query["date"] <= now.date().isoformat():
+                    raise ValueError("research date is out of scope")
+            except ValueError as error:
+                raise InvalidPublicRequest("invalid research query") from error
+            repo = self.server.repo_root
+            if scope == "research-library":
+                def builder():
+                    try:
+                        return build_research_library(repo=repo, query=query, now=now, owner=self.server.is_owner)
+                    except ValueError as error:
+                        raise InvalidPublicRequest("invalid source selection") from error
+                # Profile steps carry their own generation-fenced continuation.
+                # An HTTP cache hit must not stall or impersonate scan progress.
+                ttl = 0.0 if query["kind"] == "profile" else 3.0
+            elif scope == "stock-signal-versions":
+                def builder():
+                    try:
+                        return build_stock_versions(repo=repo,query=query,now=now)
+                    except ValueError as error:
+                        raise InvalidPublicRequest("invalid signal version selection") from error
+                ttl = 1.0
+            elif scope == "stock-research":
+                builder = lambda: build_stock_research(repo=repo, state_dir=repo / "artifacts/live/tw_day_trade_simulation",
+                    query=query, owner=self.server.is_owner, now=now)
+                ttl = 5.0
+            elif scope == "stock-score-attribution":
+                builder = lambda: build_stock_score_attribution(repo=repo, state_dir=repo / "artifacts/live/tw_day_trade_simulation",
+                    query=query, owner=self.server.is_owner, now=now)
+                ttl = 10.0
+            elif scope == "stock-official-history":
+                builder = lambda: build_stock_official_history(quotes=self.server.public_quote_source, query=query, now=now)
+                ttl = 30.0
+            elif scope in {"stock-profile", "market-observations"}:
+                builder = lambda: build_official_research_facts(repo=repo, query=query, now=now,
+                                                               market=scope == "market-observations")
+                ttl = 60.0
+            elif scope == "market-research":
+                builder = lambda: build_market_research(repo=repo, query=query, owner=self.server.is_owner, now=now)
+                ttl = 30.0
+            else:
+                builder = lambda: build_panel_research(repo=repo, query=query, now=now)
+                ttl = 60.0
+            return self.server.cached_local_json(
+                cache_key=f"tw-{scope}:{urlencode(sorted(query.items()))}", ttl_seconds=0.0 if query.get("view")=="close" else ttl,
+                cache_control="no-store", stale_grace_seconds=0.0, builder=builder,
             )
         if path == "/tw-day-trade/api/research-candidates":
             if raw_query:
@@ -4341,31 +5050,16 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
         if path == "/tw-day-trade/api/live-snapshot":
             if raw_query:
                 raise InvalidPublicRequest("live snapshot does not accept query fields")
-            return self.server.cached_local_json(
-                cache_key="tw-live-paper-snapshot", ttl_seconds=0.5,
-                cache_control="no-store", stale_grace_seconds=0.0,
-                builder=lambda: build_live_paper_snapshot(
-                    state_dir=self.server.repo_root / "artifacts/live/tw_day_trade_simulation",
-                    quote_source=self.server.public_quote_source, private_prices=self.server.is_owner,
-                ),
-            )
+            return self.server.tw_live_snapshot()
         if path == "/tw-day-trade/api/live-events":
             if raw_query:
                 raise InvalidPublicRequest("live events do not accept query fields")
-            return self.server.cached_local_json(
-                cache_key="tw-live-paper-events", ttl_seconds=0.5,
-                cache_control="no-store", stale_grace_seconds=0.0,
-                builder=lambda: build_live_paper_events(
-                    state_dir=self.server.repo_root / "artifacts/live/tw_day_trade_simulation",
-                    quote_source=self.server.public_quote_source, private_prices=self.server.is_owner,
-                ),
-            )
+            return self.server.tw_live_events()
         if path == "/tw-day-trade/api/signals":
             normalized = self._signal_query(raw_query, allow_hide_zero_targets=True)
             query = parse_qs(normalized, keep_blank_values=True)
-            token = self.server.content_token()
-            return self.server.cached_paper_json("tw", source_token=token,
-                cache_key=f"tw-signals:{normalized}:{token}",
+            return self.server.cached_paper_json("tw", cache_key=f"tw-signals:{normalized}:",
+                journal_names=("signals.jsonl",),
                 ttl_seconds=2.0,
                 cache_control="no-store",
                 stale_grace_seconds=0.0,
@@ -4389,9 +5083,8 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
         if path == "/tw-day-trade/api/positions":
             normalized = self._signal_query(raw_query)
             query = parse_qs(normalized, keep_blank_values=True)
-            token = self.server.content_token()
-            return self.server.cached_paper_json("tw", source_token=token,
-                cache_key=f"tw-positions:{normalized}:{token}",
+            return self.server.cached_paper_json("tw", cache_key=f"tw-positions:{normalized}:",
+                projection_only=any(query.get(key, [""])[0] for key in ("date", "start_date", "end_date")),
                 ttl_seconds=2.0,
                 cache_control="no-store",
                 stale_grace_seconds=0.0,
@@ -4420,9 +5113,8 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
             symbol = str(query.get("symbol", [""])[0])
             offset = int(query.get("offset", ["0"])[0])
             limit = int(query.get("limit", [str(PUBLIC_EVENT_LIMIT)])[0])
-            token = self.server.content_token()
-            return self.server.cached_paper_json("tw", source_token=token,
-                cache_key=f"tw-events:{normalized}:{token}",
+            return self.server.cached_paper_json("tw", cache_key=f"tw-events:{normalized}:",
+                journal_names=("orders.jsonl", "fills.jsonl"),
                 ttl_seconds=2.0,
                 cache_control="no-store",
                 stale_grace_seconds=0.0,
@@ -4478,6 +5170,7 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
             token = self.server.content_token("overnight")
             return self.server.cached_paper_json("overnight", source_token=token,
                 cache_key=f"overnight-signals:{normalized}:{token}",
+                journal_names=("signals.jsonl",),
                 ttl_seconds=2.0,
                 cache_control="no-store",
                 stale_grace_seconds=0.0,
@@ -4504,6 +5197,7 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
             token = self.server.content_token("overnight")
             return self.server.cached_paper_json("overnight", source_token=token,
                 cache_key=f"overnight-positions:{normalized}:{token}",
+                projection_only=any(query.get(key, [""])[0] for key in ("date", "start_date", "end_date")),
                 ttl_seconds=2.0,
                 cache_control="no-store",
                 stale_grace_seconds=0.0,
@@ -4528,6 +5222,7 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
             token = self.server.content_token("overnight")
             return self.server.cached_paper_json("overnight", source_token=token,
                 cache_key=f"overnight-events:{normalized}:{token}",
+                journal_names=("orders.jsonl", "fills.jsonl"),
                 ttl_seconds=2.0,
                 cache_control="no-store",
                 stale_grace_seconds=0.0,
@@ -4617,6 +5312,109 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
             return self.server.data_monitor_feature_page(
                 **self._feature_page_query(raw_query)
             )
+        if path == "/training/api/status":
+            from stockagent.live.training_monitor import read_training_monitor_snapshot
+
+            return self.server.cached_local_json(
+                cache_key="training-monitor", ttl_seconds=3., cache_control="no-store",
+                stale_grace_seconds=0., builder=read_training_monitor_snapshot,
+            )
+        if path == "/training/api/live":
+            from stockagent.live.training_live import read_training_live_snapshot
+
+            return self.server.cached_local_json(
+                cache_key="training-live", ttl_seconds=2., cache_control="no-store",
+                stale_grace_seconds=0., builder=read_training_live_snapshot,
+            )
+        if path == "/training/api/live-loss":
+            from stockagent.live.training_live import JOB_ID, NODE_ID, read_training_live_loss
+
+            try:
+                query = parse_qs(raw_query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+                if set(query) != {"node", "job"} or any(len(values) != 1 for values in query.values()):
+                    raise ValueError("invalid fields")
+                node, job_id = query["node"][0], query["job"][0]
+                if not NODE_ID.fullmatch(node) or not JOB_ID.fullmatch(job_id):
+                    raise ValueError("invalid job identity")
+            except ValueError as error:
+                raise InvalidPublicRequest("invalid live training query") from error
+
+            def live_loss():
+                result = read_training_live_loss(node=node, job_id=job_id)
+                if result is None:
+                    raise PublicRouteNotFound(path)
+                return result
+
+            return self.server.cached_local_json(
+                cache_key=f"training-live-loss:{node}:{job_id}", ttl_seconds=2., cache_control="no-store",
+                stale_grace_seconds=0., builder=live_loss,
+            )
+        if path == "/training/api/history":
+            from stockagent.live.training_history import read_history_catalog
+
+            return self.server.cached_local_json(
+                cache_key="training-history", ttl_seconds=10., cache_control="no-store", stale_grace_seconds=0.,
+                builder=lambda: read_history_catalog(include_locations=self.server.audience == "owner"),
+            )
+        if path == "/training/api/final-folds":
+            from stockagent.live.training_final_folds import final_fold_version, read_final_fold_results
+
+            return self.server.cached_local_json(
+                cache_key=f"training-final-folds:{final_fold_version()}", ttl_seconds=120., cache_control="no-store",
+                stale_grace_seconds=0., builder=lambda: read_final_fold_results(self.server.repo_root),
+            )
+        if path == "/training/api/experiment":
+            from stockagent.live.training_backtest_day import read_training_backtest_day, valid_day
+            from stockagent.live.training_experiment import read_experiment
+            from stockagent.live.training_history import RUN_KEY
+            from stockagent.live.training_live import JOB_ID, NODE_ID
+            from stockagent.live.training_monitor import EXPERIMENT_KEY
+            from stockagent.live.training_monitor_detail import LEGACY_RUN_KEY
+
+            try:
+                query = parse_qs(raw_query, keep_blank_values=True, strict_parsing=True, max_num_fields=4)
+                if set(query) - {"run", "node", "job", "fold", "date", "revision"} or any(len(values) != 1 for values in query.values()):
+                    raise ValueError("invalid fields")
+                run, node, job_id = (query.get(key, [None])[0] for key in ("run", "node", "job"))
+                if run is not None:
+                    if node is not None or job_id is not None or not any(key.fullmatch(run) for key in (RUN_KEY, EXPERIMENT_KEY, LEGACY_RUN_KEY)):
+                        raise ValueError("invalid experiment identity")
+                elif not (node and job_id and NODE_ID.fullmatch(node) and JOB_ID.fullmatch(job_id)):
+                    raise ValueError("invalid job identity")
+                fold_text = query.get("fold", [None])[0]
+                fold = int(fold_text) if fold_text is not None and re.fullmatch(r"0|[1-9][0-9]{0,2}", fold_text) else None
+                if fold_text is not None and fold is None:
+                    raise ValueError("invalid fold")
+                day = query.get("date", [None])[0]
+                revision = query.get("revision", [""])[0]
+                if ("revision" in query or day is not None) and (
+                        run is None or fold is None or not valid_day(day) or not re.fullmatch(r"[0-9a-f]{64}", revision)):
+                    raise ValueError("invalid backtest day")
+            except ValueError as error:
+                raise InvalidPublicRequest("invalid training experiment query") from error
+
+            def experiment():
+                try:
+                    if day is None:
+                        result = read_experiment(run, fold, node=node, job_id=job_id, include_locations=self.server.audience == "owner")
+                    else:
+                        source = run
+                        if EXPERIMENT_KEY.fullmatch(run):
+                            selection = read_experiment(run, fold)
+                            source = selection["view"].get("backtest_run") if selection else None
+                        result = read_training_backtest_day(source, fold, day, revision, repo=self.server.repo_root) if source else None
+                        if result:
+                            result = {**result, "run": run}
+                except ValueError as error:
+                    raise InvalidPublicRequest("unknown training experiment or fold") from error
+                if result is None:
+                    raise PublicRouteNotFound(path)
+                return result
+
+            return self.server.cached_local_json(
+                cache_key=f"training-experiment:{run}:{node}:{job_id}:{fold}:{day}:{revision}", ttl_seconds=3., cache_control="no-store",
+                stale_grace_seconds=0., builder=experiment,
+            )
         if path == "/traffic/api/status":
             payload = self.server.traffic_observer.snapshot(
                 exclude_current_request=True
@@ -4670,7 +5468,8 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
             )
         raise PublicRouteNotFound(path)
 
-    def _stream_updates(self, topic: str, *, head_only: bool, include_status: bool = False) -> None:
+    def _stream_updates(self, topic: str, *, head_only: bool, include_status: bool = False,
+                        publication_notifications: bool = False) -> None:
         # Legacy small notifications retain identity. Opt-in full-status
         # streams can negotiate gzip, but EVERY event must be sync-flushed;
         # ordinary buffered whole-response compression would strand the UI.
@@ -4721,11 +5520,22 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
             version = -1
             last_status_body = None
             last_status_identity = None
+            last_notification = None
             while not hub.closed:
                 current = hub.wait(topic, version)
                 if hub.closed:
                     break
-                if current != version:
+                if publication_notifications:
+                    payload = _response_json(self.server.tw_execution_notification())
+                    identity = tuple(payload.get(key) for key in (
+                        'server_generation','signal_revision','execution_revision','valuation_revision','session_date'))
+                    if identity != last_notification:
+                        frame = b'event: revision\ndata: ' + json.dumps(payload,separators=(',',':')).encode() + b'\n\n'
+                        last_notification = identity
+                    else:
+                        frame = b': heartbeat\n\n'
+                    version = current
+                elif current != version:
                     revision = (
                         self.server.tw_revision()
                         if topic == "tw"
@@ -4832,7 +5642,14 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
             return
         path = parsed.path
         if not permitted_path(path, audience=self.server.audience):
-            self._send_json(HTTPStatus.FORBIDDEN, {"error": "access_denied"}, head_only=head_only)
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "access_denied"}, head_only=head_only, cache_control="no-store")
+            return
+        # Same /24 as the owner is not the individual owner. Gate before
+        # projection, cache lookup, conditional responses and HEAD alike.
+        if path in PERSONAL_RESEARCH_ROUTES and not personal_research_reader(
+                    audience=self.server.audience, peer=self.client_address[0], headers=self.headers):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error":"personal_research_denied"}, head_only=head_only,
+                            cache_control="no-store")
             return
         if path in {
             "/taifex",
@@ -4845,6 +5662,7 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
             "/tej",
             "/openbb",
             "/data-monitor",
+            "/training",
             "/traffic",
         }:
             self._redirect(f"{path}/", head_only=head_only)
@@ -4867,7 +5685,8 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
 
         is_api = "/api/" in path
         if path in {"/tw-day-trade/api/updates", "/tw-overnight/api/updates"}:
-            if parsed.query not in {"", "status=1"}:
+            notifications = path.startswith('/tw-day-trade/') and parsed.query == 'notifications=1'
+            if parsed.query not in {"", "status=1"} and not notifications:
                 self._send_json(
                     HTTPStatus.BAD_REQUEST,
                     {"error": "invalid_request"},
@@ -4875,9 +5694,10 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
                 )
             else:
                 self._stream_updates(
-                    "tw" if path.startswith("/tw-day-trade/") else "overnight",
+                    'tw-notices' if notifications else "tw" if path.startswith("/tw-day-trade/") else "overnight",
                     head_only=head_only,
                     include_status=parsed.query == "status=1",
+                    **({'publication_notifications':True} if notifications else {}),
                 )
             return
         if is_api:
@@ -4923,6 +5743,9 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
 
         try:
             response = self._static_response(path)
+        except DashboardSnapshotChanged:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "asset_version_changing"}, head_only=head_only)
+            return
         except OSError:
             response = None
         if response is None:
@@ -4932,6 +5755,17 @@ class PublicDashboardHandler(BaseHTTPRequestHandler):
                 head_only=head_only,
             )
             return
+        name = path.lstrip("/")
+        if path.startswith(("/tw-day-trade/","/tw-overnight/")):
+            name = path.split("/", 2)[2]
+            guard = name in TW_LOCAL_ASSETS
+        else:
+            guard = name in TW_SHARED_ASSETS
+        if guard and response.cache_control == IMMUTABLE_ASSET_CACHE_CONTROL:
+            if parsed.query != "v=" + tw_asset_version(name, response.etag):
+                # A stale template or bookmarked URL may fetch today's file,
+                # but must never store its bytes under yesterday's immutable key.
+                response = replace(response, cache_control="no-store")
         self._send_prepared(HTTPStatus.OK, response, head_only=head_only)
 
     def _observe_request(self, callback: Callable[[], None]) -> None:
@@ -5097,6 +5931,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    verified_code_version = None
+    verified_ui_root = None
+    verified_ui_version = None
+    if os.environ.get("STOCKAGENT_PUBLIC_PINNED_SOURCE") == "1":
+        from stockagent.live.service_code_release import verify_startup_namespace
+        proof = verify_startup_namespace(Path(args.repo_root).resolve(), role="public")
+        verified_code_version = public_release_version(proof["source_sha256"], proof.get("public_ui_sha256"))
+        if proof.get("public_ui_root"):
+            verified_ui_root = Path(proof["public_ui_root"])
+            verified_ui_version = proof["public_ui_sha256"]
     if not 1 <= int(args.port) <= 65_535:
         raise ValueError("port must be between 1 and 65535")
     if args.owner_port and (not 1 <= args.owner_port <= 65_535 or args.owner_port == args.port):
@@ -5118,6 +5962,9 @@ def main(argv: list[str] | None = None) -> int:
         data_monitor_static_root=Path(args.data_monitor_static_root),
         traffic_static_root=Path(args.traffic_static_root),
         repo_root=Path(args.repo_root),
+        verified_code_version=verified_code_version,
+        verified_ui_root=verified_ui_root,
+        verified_ui_version=verified_ui_version,
         taifex_upstream=str(args.taifex_upstream),
         tw_upstream=str(args.tw_upstream),
         traffic_history_root=Path(args.traffic_history_root),
@@ -5133,17 +5980,10 @@ def main(argv: list[str] | None = None) -> int:
         member_server = PublicDashboardServer(("127.0.0.1", args.member_port), **server_options,
                                                audience="member", traffic_observer=server.traffic_observer)
         threading.Thread(target=member_server.serve_forever, name="member-dashboard-listener", daemon=True).start()
-    threading.Thread(
-        target=server.prewarm_default_views,
-        name="public-default-views-prewarm",
-        daemon=True,
-    ).start()
-    if owner_server is not None:
-        threading.Thread(target=owner_server.prewarm_default_views,
-                         name="owner-default-views-prewarm", daemon=True).start()
-    if member_server is not None:
-        threading.Thread(target=member_server.prewarm_default_views,
-                         name="member-default-views-prewarm", daemon=True).start()
+    # Prepare expensive, audience-specific responses on demand. Starting all
+    # three summary builders plus private history scans here competes with the
+    # first clients and warms different caches; the HTTP paths already coalesce
+    # matching requests and reuse their version-checked source projections.
     print(
         f"[public-dashboards] listening=http://{args.host}:{args.port} "
         "upstreams=localhost-only",

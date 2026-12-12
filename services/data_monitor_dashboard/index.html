@@ -151,14 +151,53 @@
       <div class="storage-explorer-heading"><h3>三端運行狀況</h3><span class="storage-copy">背景每 60 秒取樣</span></div>
       <div id="storage-runtime" class="storage-runtime" aria-label="Penguin、lab203、Vast 運行狀況"></div>
       <p class="storage-clock">在線及程序活動不代表備份、還原或訓練驗收完成；各機器保留自己的量測時間。</p>
+      <p id="storage-remote-format-policy" class="storage-clock">遷移規則：lab203／NAS 改收新封裝，當地舊封裝在完整遷移驗收後才回收；Penguin 繼續邊遷移邊回收。接收端採用、傳輸與 NAS 驗收分開列管。</p>
       <div id="storage-operations" class="storage-operations" aria-labelledby="storage-operations-title">
         <div class="storage-explorer-heading"><h3 id="storage-operations-title">備份、驗證與空間回收</h3><span class="storage-copy">唯讀 · 每分鐘取樣</span></div>
         <p id="storage-operations-observed" class="storage-copy" role="status">等待原程序進度快照。</p>
+        <section id="storage-dispatch" class="storage-archive-role" aria-labelledby="storage-dispatch-title">
+          <h4 id="storage-dispatch-title">Penguin 封裝與回收派工</h4>
+          <p id="storage-dispatch-sequence" class="storage-copy">E 清點與封裝 → D 逐包寫入 → D 讀回核對 → E 回收。</p>
+          <p id="storage-dispatch-budget" class="storage-copy" role="status">等待原排程的容量核對結果。</p>
+          <div class="storage-return-scroll">
+            <table class="storage-phase-table"><thead><tr><th scope="col">順位與資料集</th><th scope="col">階段</th><th scope="col">D 新增／E 工作峰值</th><th scope="col">E 回收</th><th scope="col">預估或最近時間（台北）</th></tr></thead>
+            <tbody id="storage-dispatch-rows"></tbody></table>
+          </div>
+        </section>
+        <section id="storage-return-pipeline" class="storage-archive-role" hidden aria-labelledby="storage-return-title">
+          <h4 id="storage-return-title">E 工作卷回存 D 冷庫</h4>
+          <p id="storage-return-summary" class="storage-copy"></p>
+          <progress id="storage-return-bar" aria-label="已完成回存與回收的資料量"></progress>
+          <p id="storage-return-eta" class="storage-copy"></p>
+          <div class="storage-return-scroll">
+            <table class="storage-phase-table"><thead><tr><th scope="col">階段</th><th scope="col">目前進度</th><th scope="col">本包預計完成</th><th scope="col">整批此階段預計完成（台北）</th><th scope="col">剩餘作業工時</th></tr></thead>
+              <tbody id="storage-return-stages"></tbody>
+            </table>
+          </div>
+          <p id="storage-return-clock" class="storage-clock"></p>
+        </section>
         <div id="storage-operations-summary" class="storage-operation-summary"></div>
+        <section id="storage-sqlite-delta" class="storage-archive-role" hidden aria-labelledby="storage-sqlite-title">
+          <h4 id="storage-sqlite-title">SQLite 分塊增量與回收</h4>
+          <p id="storage-sqlite-progress" class="storage-copy"></p>
+          <progress id="storage-sqlite-bar" aria-label="新舊版本逐檔還原進度"></progress>
+          <p id="storage-sqlite-space" class="storage-copy"></p>
+          <p id="storage-sqlite-return" class="storage-copy"></p>
+          <p id="storage-sqlite-eta" class="storage-clock"></p>
+          <details data-disclosure-key="storage/sqlite-members" class="storage-operation-details"><summary>九個資料集的還原與阻塞</summary><div id="storage-sqlite-members"></div><p id="storage-sqlite-census" class="storage-clock" hidden></p></details>
+        </section>
         <p id="storage-operations-eta" class="storage-copy"></p>
         <p id="storage-operations-focus" class="storage-copy"></p>
         <div id="storage-operation-attention" class="storage-operation-attention" aria-label="目前阻礙與接續方式"></div>
-        <div id="storage-archive-policy" class="storage-archive-policy" aria-label="目標分工與增量規則"></div>
+        <details data-disclosure-key="storage/migration-health" class="storage-operation-details" id="storage-migration-health">
+          <summary id="storage-migration-health-title">遷移功能與服務檢查</summary>
+          <p id="storage-migration-health-observed" class="storage-clock"></p>
+          <ul id="storage-migration-health-results"></ul>
+        </details>
+        <div id="storage-local-architecture" class="storage-archive-policy" aria-label="本機架構現況與下一步"></div>
+        <details data-disclosure-key="storage/archive-rules" class="storage-operation-details"><summary>封裝、版本與增量規則</summary>
+          <div id="storage-archive-policy" class="storage-archive-policy" aria-label="封裝與增量規則"></div>
+        </details>
         <div class="storage-phase-overview" aria-labelledby="storage-phase-overview-title">
           <h4 id="storage-phase-overview-title">遷移各階段與預計時間</h4>
           <p class="storage-clock">每分鐘更新本機遷移階段。各資料集逐批接續、可互相平行；NAS 備份及暫緩的獨立還原另列於下方完整排程，不作這次遷移的共同前置。可估時間只涵蓋已量測步驟。</p>
@@ -183,16 +222,25 @@
       <p id="storage-tiers" class="storage-copy" hidden></p>
       <div class="storage-explorer-heading"><h3>D／E 已登錄封存內容</h3><span class="storage-copy">唯讀清冊</span></div>
       <p id="storage-pack-layout" class="storage-copy" role="status" hidden></p>
+      <div id="storage-pack-remaining" class="storage-copy" hidden></div>
+      <details id="storage-pack-datasets" class="storage-operation-details" hidden>
+        <summary id="storage-pack-datasets-summary">依來源查看目前與歷史封裝格式</summary>
+        <p class="storage-clock">主版本已更新，不代表舊版本已回收。待確認、未盤點與缺件分開列出；D／E 參照長度可能共用同一物件，不能相加作磁碟占用，也不是內容還原驗收。</p>
+        <table class="storage-phase-table">
+          <thead><tr><th scope="col">來源</th><th scope="col">主版本<br>新／舊／待確認</th><th scope="col">現存版本<br>新／舊／未確認</th><th scope="col">封包參照長度與缺件</th></tr></thead>
+          <tbody id="storage-pack-dataset-rows"></tbody>
+        </table>
+      </details>
       <p id="storage-d-backup-summary" class="storage-copy" role="status">等待備份清冊分類。</p>
       <details id="storage-d-backup-details" class="storage-operation-details" hidden>
         <summary>依資料種類展開清冊</summary>
         <p class="storage-clock">依固定 D 清冊分類，常用封包的實際位置可在 E；群組可能共用物件，因此不能相加。顯示的是已登錄檔案長度，不是 D 的實際占用；未列入的私有與未發布資料不當作零。清冊不代表 NAS 或原件還原驗收。</p>
         <div id="storage-d-backup-groups"></div>
       </details>
-      <details class="storage-operation-details"><summary>D 備份分批整理規劃與目前階段</summary>
+      <details data-disclosure-key="storage/d-backup-plan" class="storage-operation-details"><summary>D 備份分批整理規劃與目前階段</summary>
         <p class="storage-clock">C 留服務、帳本與控制索引；E 負責下載增量、整理與備份中轉；D 保存按資料集封裝的壓縮備份。仍需保留的舊包優先移 E，整理後回 D；D 不足時已登錄封存可暫留 E。NAS 驗收另列，當沖服務優先。</p>
         <p id="storage-d-pack-trial" class="storage-copy">2026-11-05 E 槽小樣本：選擇權 Parquet 原始 4,262,994 bytes；Zstd 3 為 3,895,882 bytes、寫入 0.54 秒，Zstd 19 為 3,791,292 bytes、寫入 3.72 秒。已核對欄位、數值與空值；僅單次熱快取樣本，未改動正式檔案，不代表 D 槽整批效能。</p>
-        <p class="storage-copy">每批最多 8 GiB，自動中斷續跑；一般增量每日 03:00–07:00 合併，研究固定版本共用未變動的封包。舊版獨有資料及研究引用繼續保留。上方依本批實際位元組估時；等待鎖或容量時顯示原因，不沿用過期時間。</p>
+        <p class="storage-copy">依實際可用空間自動分批，保留工作預留量與中斷續跑；封裝不按固定 GiB 切分。一般增量每日 03:00–07:00 合併，研究固定版本共用未變動的封包。舊版獨有資料及研究引用繼續保留。上方依本批實際位元組估時；等待鎖或容量時顯示原因，不沿用過期時間。</p>
       </details>
       <p id="storage-error" class="storage-error" role="status" hidden></p>
       <div class="storage-explorer" id="storage-explorer" hidden>
@@ -202,9 +250,9 @@
         <div id="storage-honeycomb" class="storage-honeycomb" aria-label="點選資料分類往下查看"></div>
         <button id="storage-more" class="storage-more" type="button" hidden>顯示更多分類</button>
         <p id="storage-direct" class="storage-copy"></p>
-        <details class="storage-tree-details"><summary>展開目錄數值清冊</summary><div id="storage-tree" class="storage-tree"></div></details>
+        <details data-disclosure-key="storage/directory-tree" class="storage-tree-details"><summary>展開目錄數值清冊</summary><div id="storage-tree" class="storage-tree"></div></details>
       </div>
-      <details class="storage-method"><summary>空間計算方式與安全回收</summary>
+      <details data-disclosure-key="storage/method" class="storage-method"><summary>空間計算方式與安全回收</summary>
         <p>容量每分鐘量測；已登錄專案目錄每六小時以低優先序清點。分類顯示檔案系統回報的配置空間，掃描期間資料仍可能變動；NAS 的檔案配置量不代表伺服器壓縮／去重後占用。蜂巢大小相同，比例由數字與長條表示；每層先顯示最大的 12 個目錄，可繼續展開，超過 128 個的尾端目錄合併計量。</p>
         <p>WSL 虛擬磁碟包含在 Windows 磁碟內；D 槽掛載別名只登錄一次。各磁碟不加總成一個可能重複的數字。來源、備份及還原副本分開呈現；未知與連線失敗保留上次實測時間。</p>
         <p>目錄分類不代表可刪除。正式來源、交易帳本及使用中的模型／快取，須通過引用與獨立恢復檢查後才可回收。NAS 的整體使用量包含同磁碟其他使用者，專案分類只清點授權目錄。</p>
@@ -339,11 +387,11 @@
 
   <footer>StockAgent 全資料監控 · 介面時鐘為台北時間；實存首末筆保留來源欄位原值 · 每 10 秒讀取最新回執</footer>
   <script src="../dashboard-core.js?v=20" defer></script>
-  <script src="../dashboard-acquisition.js?v=11" defer></script>
+  <script src="../dashboard-acquisition.js?v=a52578e1ea4f" defer></script>
   <script src="../feature-page-constraints.js?v=1" defer></script>
   <script src="../feature-page-contract.js?v=1" defer></script>
-  <script src="app.js?v=53" defer></script>
-  <script src="ticks.js?v=6" defer></script>
-  <script src="storage.js?v=95" defer></script>
+  <script src="app.js?v=54" defer></script>
+  <script src="ticks.js?v=63f8772d6046" defer></script>
+  <script src="storage.js?v=f88ca235f4be" defer></script>
 </body>
 </html>

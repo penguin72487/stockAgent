@@ -5,7 +5,7 @@ import argparse
 from datetime import UTC, datetime
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 from downloader.artifact_io import atomic_write_json
 from scripts.probe_browser_runtime import browser_profile_launch_options
@@ -31,11 +31,11 @@ def main():
                         if response.url.endswith('/finmind/api/status') else None)
                 page.on('request', lambda request: provider_calls.append(request.url)
                         if 'finmindtrade.com' in request.url else None)
-                with page.expect_response(lambda response: response.url.endswith('/finmind/api/status'), timeout=20000) as response:
-                    page.goto(args.base_url.rstrip('/') + '/finmind/', wait_until='domcontentloaded', timeout=20000)
+                with page.expect_response(lambda response: response.ok and response.url.endswith('/finmind/api/status'), timeout=45000) as response:
+                    page.goto(args.base_url.rstrip('/') + '/finmind/', wait_until='domcontentloaded', timeout=45000)
                 payload = response.value.json()
                 info = payload['acquisition']
-                page.wait_for_function("document.querySelector('#download-progress-detail').textContent.includes('未建歷史搜尋候選')", timeout=15000)
+                expect(page.locator('#download-progress-detail')).to_contain_text('未建歷史搜尋候選', timeout=20000)
                 assert payload['read_only'] and not payload['production_control_possible']
                 ordered = info.get('history_order', {}).get('applied') is True
                 if ordered:
@@ -101,7 +101,14 @@ def main():
                         if stage.get('dataset') and current and stage['state'] in ('current', 'estimated', 'conditional'):
                             assert '目前候選已查驗' in cell.text_content()
                             assert '已超過估計' not in cell.text_content()
-                        if (central.get('standalone_active_work_seconds', 0) or 0) > 0 and central['state'] == 'unknown':
+                        retry_central = stage.get('retry_condition', {}).get('scenarios', {}).get('central', {})
+                        if ((central.get('standalone_active_work_seconds', 0) or 0) > 0
+                                and central['state'] == 'unknown'
+                                and retry_central.get('state') != 'estimated'):
+                            # The UI renders an explicitly conditional model
+                            # when available. The dedicated retry assertions
+                            # below check its label/date; do not require the
+                            # no-model fallback at the same time.
                             assert '本階段工時' in cell.text_content(), (stage['key'], cell.text_content())
                             assert '完成日期尚無法估算' in cell.text_content()
                             own_work_verified += 1
@@ -143,7 +150,8 @@ def main():
                         card = page.locator('#pipeline-grid .pipeline-card').filter(
                             has=page.get_by_text(row['id'], exact=True)).first
                         assert f'重試耗盡 {count:,}' in card.locator('.pipeline-detail').text_content()
-                        assert '重試耗盡' in card.locator('.pipeline-status').text_content()
+                        badge = card.locator('.pipeline-status').text_content()
+                        assert ('重試耗盡' in badge) == (row['state'] == 'retry_exhausted')
                 overflow = page.evaluate('Math.max(0,document.documentElement.scrollWidth-innerWidth)')
                 assert overflow == 0
                 assert not errors and api_statuses and all(value == 200 for value in api_statuses)

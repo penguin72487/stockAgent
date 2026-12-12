@@ -19,6 +19,7 @@ from stockagent.data.finlab_acquisition_contract import (
 )
 from scripts.snapshot_finlab_quota import load_quota_history
 from stockagent.data.finlab_progress import annotate_inventory
+from stockagent.data.finlab_plan_access import account_plan_kind
 from stockagent.data.finlab_tick_eta import estimate_tick_progress, load_batches
 from stockagent.data.finlab_quota_policy import ACQUISITION_POLICY_VERSION, load_policy, quota_admission
 
@@ -91,7 +92,7 @@ def _public_workload(root: Path, datasets: list[dict], now: datetime) -> dict:
                         "remaining_bytes_estimate unknown_transfer_keys remaining_work_seconds_estimate "
                         "unknown_time_keys next_check_at_utc reason source_weight_total_bytes "
                         "source_weight_completed_bytes progress_ratio promoted_keys incremental_quota_exempt_keys")
-        public.update(fields(stage, "next_retry_at_utc cooldown_keys"))
+        public.update(fields(stage, "next_retry_at_utc cooldown_keys measured_finish_at_utc measured_keys"))
         public["records"] = [fields(row, "unit count") for row in stage.get("records", [])
                              if isinstance(row, Mapping) and row.get("unit") in {
                                  "wide_values", "event_rows", "metadata_values"}]
@@ -113,12 +114,37 @@ def _public_workload(root: Path, datasets: list[dict], now: datetime) -> dict:
                           for row in rows if isinstance(row, Mapping) and row.get("key") in known]
     age = _age_seconds(raw.get("generated_at_utc"), now)
     result["age_seconds"] = age
-    expected = {key for key in known if key.split(":", 1)[0] not in {"tw_tick", "tw_minute"}}
+    capacity = raw.get("dispatch_capacity")
+    if isinstance(capacity, Mapping) and capacity.get("state") == "deferred":
+        capacity_at = _utc(capacity.get("observed_at_utc"))
+        if capacity_at is not None and 0 <= (now - capacity_at).total_seconds() <= 180:
+            result["dispatch_capacity"] = fields(capacity, "state reason available_bytes required_bytes "
+                                                          "physical_free_bytes required_bytes_including_reserve observed_at_utc")
+    expected = {key for key in known if not key.startswith(("tw_tick:", "tw_minute:", "tw_futures_minute:"))}
+    visible = {row["key"] for row in result["datasets"]}
+    # The scheduler can include paid-capture/priority keys outside the
+    # public roster. Bind the projection to native discovery, then redact
+    # those extra names without discarding the aggregate workload.
+    exact_discovery = False
+    if raw.get("discovery_keys_sha256"):
+        discovery = _read_json(root / "data_finlab/catalog/discovery.json", {})
+        keys = discovery.get("keys") if isinstance(discovery, Mapping) else None
+        if isinstance(keys, list) and keys and all(isinstance(key, str) for key in keys):
+            digest = hashlib.sha256(json.dumps(sorted(keys), ensure_ascii=False).encode()).hexdigest()
+            exact_discovery = (digest == raw["discovery_keys_sha256"]
+                               and expected.intersection(keys) <= visible)
     if age is None or age > 180 or _utc(raw.get("generated_at_utc")) > now:
         result["state"] = "stale"
-    elif (set(row["key"] for row in result["datasets"]) != expected
-          or len(result["datasets"]) != len(expected)):
+    elif (not exact_discovery if raw.get("discovery_keys_sha256") else visible != expected) or len(result["datasets"]) != len(visible):
         result["state"] = "catalog_mismatch"
+    if result["state"] in {"available", "catalog_unverified"} and exact_discovery:
+        result["measured_queue"] = fields(raw.get("measured_queue"),
+            "state scheduled_keys priced_keys timed_keys unknown_payload_keys sdk_sample_keys estimated_payload_bytes "
+            "processing_seconds finish_at_utc quota_reset_at_utc basis")
+    else:
+        for stage in result["stages"]:
+            stage.pop("measured_finish_at_utc", None)
+            stage.pop("measured_keys", None)
     if result["state"] != "available":
         result["transfer"]["ratio"] = None
         result["work_time"]["ratio"] = None
@@ -522,6 +548,7 @@ def build_finlab_public_status(
     safe_quota = {key: quota[key] for key in (
         "observed_at_utc", "used_mb", "limit_mb", "remaining_mb", "used_ratio", "reset_at_utc",
     ) if key in quota}
+    safe_quota["plan_kind"] = account_plan_kind(quota, observed)
     safe_acquisition = {key: acquisition[key] for key in (
         "state", "catalog_total", "downloaded", "not_downloaded", "deferred_resource",
         "not_downloaded_by_reason", "failed_or_entitlement", "recent_downloaded_15m", "last_receipt_at_utc",
@@ -529,6 +556,8 @@ def build_finlab_public_status(
     ) if key in acquisition}
     running_receipt = _read_json(root / "data_finlab/runs/latest.json", {})
     market_raw = _read_json(root / "data_finlab/intraday/market_status.json", {})
+    core = _read_json(root / "data_finlab/core_acquisition_status.json", {})
+    core_at = _utc(core.get("checked_at_utc")) if isinstance(core, Mapping) else None
     market_status = {}
     if isinstance(market_raw, Mapping) and market_raw.get("schema_version") in (1, 2, 3, 4):
         market_status = {key: market_raw.get(key) for key in (
@@ -548,6 +577,11 @@ def build_finlab_public_status(
             "actionable_known_window_partitions", "blocked_known_window_partitions", "publication_recheck_seconds",
             "older_discovery_is_bounded", "next_source_check_at_utc", "basis")} if isinstance(priority, Mapping) else {}
         admission = market_raw.get("general_acquisition_admission", {})
+        market_clock = _utc(market_raw.get("observed_at_utc"))
+        if (core_at is not None and timedelta(0) <= observed - core_at <= timedelta(minutes=3)
+                and core.get("priority_queue_contract") == "finlab_general_priority_counts_v1"
+                and (market_clock is None or core_at > market_clock)):
+            admission = core
         market_status["general_acquisition_admission"] = {key: admission.get(key) for key in (
             "supplemental_allowed", "minute_residual_allowed", "actionable_pending",
             "required_pending", "required_blocked", "scheduled_reserve_mb")} if isinstance(admission, Mapping) else {}
@@ -636,7 +670,7 @@ def build_finlab_public_status(
     ) if k in tick_worker and (tick_worker[k] is None or isinstance(tick_worker[k], (str, int, float, bool)))}
     try:
         quota_settings = load_policy(root / "configs/finlab_quota_policy.json")
-        admission = market_raw.get("general_acquisition_admission", {}) if isinstance(market_raw, Mapping) else {}
+        admission = market_status.get("general_acquisition_admission", {})
         admission = admission if isinstance(admission, Mapping) else {}
         intraday_quota_policy = {
             "state": "available", "contract_version": 1,
@@ -684,7 +718,7 @@ def build_finlab_public_status(
         phase = "transition" if acquisition.get("service_active") else "idle"
     # Only bounded local batch/quantity receipts. The browser never causes an
     # SDK request or reads Tick rows/the acquisition writer's partition index.
-    from scripts.finlab_workload import _opening_policy
+    from stockagent.data.finlab_quota_policy import opening_workload_policy as _opening_policy
     batches = load_batches(root / "data_finlab")
     estimate_args = dict(batches=batches, quota=safe_quota,
         workload=workload, quota_history=quota_history_raw, now=observed,

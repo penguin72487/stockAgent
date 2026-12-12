@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#071019">
+  <meta name="robots" content="noindex,nofollow">
+  <title>實驗明細｜訓練｜StockAgent</title>
+  <link rel="stylesheet" href="../../dashboard-core.css?v=6">
+  <link rel="stylesheet" href="../../vendor/uplot/uPlot.min.css?v=1.6.32">
+  <link rel="stylesheet" href="../styles.css?v=1942e725461e">
+  <link rel="stylesheet" href="../../dashboard-responsive.css?v=12">
+  <script src="../../dashboard-core.js?v=20" defer></script>
+  <script src="../../vendor/uplot/uPlot.iife.min.js?v=1.6.32" defer></script>
+  <script src="../experiment.js?v=662457d7a7b5" defer></script>
+</head>
+<body class="training-dashboard">
+  <a class="skip-link" href="#main">跳到主要內容</a>
+  <header class="public-nav">
+    <a class="public-brand" href="../../" aria-label="StockAgent 首頁">STOCKAGENT</a>
+    <nav data-dashboard-nav="training" aria-label="公開面板導覽"></nav>
+  </header>
+  <main id="main" class="shell experiment-shell">
+    <header class="training-header">
+      <div>
+        <a class="training-experiment-link" id="experiment-back" href="../">← 訓練</a>
+        <h1 id="experiment-title">實驗明細</h1>
+        <nav class="training-subnav" aria-label="訓練導覽"><a href="../#live-training">即時訓練</a><a href="../#futures-schedule">期貨排程</a><a href="../#final-folds">末折回測</a><a href="../history/">歷史紀錄</a></nav>
+        <p id="experiment-progress" class="muted"></p>
+      </div>
+      <div class="training-feed" role="status">
+        <div><span class="training-pill" id="detail-feed" data-tone="waiting">讀取中</span>
+          <small>同步時間（台北） <time id="detail-observed">—</time></small></div>
+      </div>
+    </header>
+    <p id="detail-notice" class="training-notice" role="status" hidden></p>
+    <section id="forward-progress-panel" class="panel training-panel" aria-labelledby="forward-title" hidden>
+      <div class="training-section-head"><h2 id="forward-title">前瞻驗證</h2><span id="forward-stage" class="training-pill"></span></div>
+      <dl id="forward-progress" class="forward-stats"></dl>
+    </section>
+    <section id="forward-history-panel" class="panel training-panel" aria-labelledby="forward-history-title" hidden>
+      <div class="training-section-head"><h2 id="forward-history-title">費後績效比較</h2>
+        <div class="forward-selects"><label for="forward-period">資料期間<select id="forward-period"></select></label>
+          <label for="forward-measure">比較指標<select id="forward-measure"><option value="performance">報酬與回撤</option><option value="market">大台漲跌日</option></select></label></div></div>
+      <p id="forward-window" class="muted"></p>
+      <p id="forward-nav-label" class="chart-caption" hidden>逐日累積淨值（期初為 1）</p>
+      <div id="forward-nav" class="experiment-chart forward-chart" role="img" aria-label="策略與對照的逐日累積淨值" hidden></div>
+      <div id="forward-metrics"></div>
+      <p id="forward-benchmark" class="muted"></p>
+      <button id="forward-download" class="training-action" type="button" hidden>下載本期逐日淨值 CSV</button>
+    </section>
+    <section id="forward-artifacts" class="panel training-panel" aria-labelledby="forward-artifacts-title" hidden>
+      <h2 id="forward-artifacts-title">產物位置</h2><div id="forward-files"></div><p id="forward-copied" role="status" class="muted" hidden></p>
+    </section>
+    <section id="experiment-dataset" class="training-panel" aria-labelledby="dataset-title" hidden>
+      <h2 id="dataset-title">訓練資料版本</h2>
+      <div id="dataset-version"></div>
+    </section>
+
+    <div id="experiment-content" class="experiment-content" hidden>
+      <div class="training-section-head experiment-fields" id="experiment-fields">
+        <label for="fold-select">折數 <select id="fold-select"></select></label>
+        <label for="scope-select" id="scope-field">回測區間
+          <select id="scope-select">
+            <option value="first_year">測試首年</option>
+            <option value="full">完整測試區間</option>
+          </select>
+        </label>
+        <label for="nav-scale" id="nav-scale-field">淨值座標 <select id="nav-scale">
+          <option value="log">log10 淨值</option><option value="linear">累積淨值</option>
+        </select></label>
+      </div>
+
+      <section class="panel training-panel" aria-labelledby="loss-title">
+        <h2 id="loss-title">訓練、驗證與測試損失（Loss）</h2>
+        <p id="fold-splits" class="muted" hidden></p>
+        <div id="loss-chart" class="experiment-chart" role="img" aria-labelledby="loss-title" hidden></div>
+        <p id="loss-caption" class="muted"></p>
+      </section>
+
+      <section class="panel training-panel" aria-labelledby="compare-title" id="compare-panel">
+        <div class="training-section-head">
+          <h2 id="compare-title">回測比較</h2>
+          <p id="compare-period" class="muted"></p>
+        </div>
+        <p class="muted" id="benchmark-note"></p>
+        <p class="muted" id="curve-recovery" hidden><a class="training-experiment-link" id="curve-recovery-link"></a></p>
+        <div id="nav-chart" class="experiment-chart" role="group" aria-label="策略與基準累積淨值" hidden></div>
+        <p id="nav-inspect-help" class="muted" hidden>移到曲線查看單日資料，點選或輕觸固定日期。</p>
+        <p id="nav-caption" class="muted" hidden>累積淨值以 1 為起點，沿實際帳務日期繪製。</p>
+        <section id="backtest-day" class="backtest-day" aria-labelledby="backtest-day-title" hidden>
+          <div class="training-section-head">
+            <h3 id="backtest-day-title"><time id="backtest-day-date"></time> 單日回測</h3>
+            <button type="button" id="backtest-day-unpin" hidden>解除固定</button>
+          </div>
+          <p id="backtest-day-status" class="muted" role="status" hidden></p>
+          <div id="backtest-day-metrics"></div>
+          <div id="backtest-day-portfolios" class="backtest-day-portfolios"></div>
+        </section>
+        <div id="comparison-result"></div>
+      </section>
+
+      <section class="panel training-panel" aria-labelledby="fold-list-title" id="fold-list-panel">
+        <h2 id="fold-list-title">各折回測</h2>
+        <div id="fold-results"></div>
+      </section>
+
+      <section class="panel training-panel" aria-labelledby="walkforward-title" id="walkforward-panel">
+        <h2 id="walkforward-title">各折測試首年的 Walk-Forward 回報</h2>
+        <p id="walkforward-note" class="muted"></p>
+        <div id="walkforward-chart" class="experiment-chart" role="img" aria-label="測試首年串接的 log10 累積淨值" hidden></div>
+        <div class="training-section-head history-filters" id="fold-metric-controls" hidden>
+          <label for="fold-metric">首年折間指標 <select id="fold-metric">
+            <option value="log_return">累積對數報酬</option><option value="excess">超額對數報酬</option>
+            <option value="adjusted">Sharpe 與 Sortino</option><option value="max_drawdown">最大回撤</option>
+          </select></label>
+        </div>
+        <div id="fold-metric-chart" class="experiment-chart" role="img" aria-label="各折測試首年指標" hidden></div>
+        <div id="fold-metric-table"></div>
+      </section>
+
+      <section class="panel training-panel" aria-labelledby="artifact-title" id="artifact-panel" hidden>
+        <h2 id="artifact-title">報表與模型產物</h2>
+        <p class="muted" id="artifact-place">位置以 StockAgent 的 artifacts 根目錄為起點。</p>
+        <div id="artifact-list"></div>
+        <p id="copy-status" class="muted" role="status" hidden></p>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#071019">
   <title>台股多模式當沖模擬</title>
-  <link rel="stylesheet" href="styles.css?v=32">
+  <link rel="stylesheet" href="styles.css?v=3ef285160081">
   <link rel="stylesheet" href="../dashboard-core.css?v=7">
   <link rel="stylesheet" href="../dashboard-responsive.css?v=12">
   <link rel="stylesheet" href="../vendor/uplot/uPlot.min.css?v=1.6.32">
@@ -22,19 +22,22 @@
       <div>
         <p class="eyebrow">TW STOCKS · PUBLIC READ-ONLY SIMULATION</p>
         <h1>台股多模式當沖模擬</h1>
-        <p class="subtitle">每分鐘顯示最近取得的版本；先看已發布的模型訊號，再核對模擬成交、持倉與風險。</p>
+        <p class="subtitle">新訊號與模擬成交即時更新；行情與權益每分鐘更新。訊號、委託與成交分開核對。</p>
       </div>
     <div id="connection-status" class="healthbox" role="status" aria-live="polite">
       <small>資料狀態</small>
       <span id="health" class="pill">載入中</span>
       <small id="freshness">—</small>
+      <small id="execution-update-status" aria-live="polite">訊號／成交通知連線中</small>
       <strong>僅模擬，絕不送正式單</strong>
       <button id="force-refresh" class="secondary" type="button">立即更新資料</button>
+      <button id="apply-site-version" class="secondary" type="button" hidden>新版介面已就緒 · 重新載入套用</button>
     </div>
   </header>
 
   <nav class="jump-nav" aria-label="本頁快速導覽">
     <a href="#published-signals">搶先看訊號</a>
+    <a href="/tw-day-trade/market/" data-stock-research-link hidden>總體觀察</a>
     <a href="#live-paper">最新模擬持倉</a>
     <a href="#live-events">最新模擬紀錄</a>
     <a href="#operations">執行進度</a>
@@ -43,7 +46,7 @@
     <a href="#details">持倉與訊號</a>
     <a href="#audit">資料稽核</a>
     <a href="#tw-public-status">台股官方公開資料</a>
-    <a href="#signal-feature-panel">訊號特徵明細</a>
+    <a href="#signal-feature-panel">模式特徵摘要</a>
     <a href="#price-sources">資料來源</a>
   </nav>
 
@@ -51,19 +54,30 @@
     <section id="alert" class="alert hidden" role="alert" aria-live="assertive"></section>
 
     <section id="published-signals" class="panel table-panel hidden" aria-labelledby="published-signals-title">
-      <div class="panel-head"><div><h2 id="published-signals-title">搶先看訊號</h2><p>各模式顯示每分鐘讀取的最新模型目標；不代表模擬委託已送出或已成交。成交及歷史篩選見下方明細。</p></div><div class="table-actions"><span id="published-signal-count" class="count">讀取中</span><button id="published-signal-more" class="secondary hidden" type="button">載入更多</button></div></div>
+      <div class="panel-head"><div><h2 id="published-signals-title">搶先看訊號</h2><p>同一套策略分別顯示盤後、08:30 盤前、08:45 期貨參考及 09:00 起的現股訊號。策略目標不代表模擬委託已送出或已成交；目前不送真實委託。</p><span id="published-signal-phase" class="count" aria-live="polite"></span></div><div class="table-actions"><span id="published-signal-count" class="count">讀取中</span><button id="published-signal-more" class="secondary hidden" type="button">載入更多</button></div></div>
       <div id="published-signal-status" class="direction-summary" role="status" aria-live="polite"><div>等待訊號資料</div></div>
       <div class="table-scroll short" tabindex="0" role="region" aria-label="已發布模型訊號"><table class="compact-table published-signal-table"><thead><tr><th>模式／訊號完成時間</th><th>標的／方向</th><th>目標權重</th></tr></thead><tbody id="published-signal-body"><tr><td colspan="3">正在讀取已發布訊號…</td></tr></tbody></table></div>
     </section>
 
+    <details id="completed-reference" class="panel table-panel hidden">
+      <summary class="panel-head"><span>盤後收盤參考 · 不送交開盤執行</span><span id="completed-reference-count" class="count">讀取中</span></summary>
+      <div class="panel-head"><p>正式收盤資料通過驗收後自動計算。當日尚未就緒時，上一版保留並標明原始日期。</p><button id="completed-reference-more" class="secondary hidden" type="button">載入更多參考</button></div>
+      <div class="table-scroll short" tabindex="0" role="region" aria-label="盤後模型參考"><table class="compact-table published-signal-table"><thead><tr><th>模式／資料日／計算時間</th><th>標的／方向</th><th>參考權重</th></tr></thead><tbody id="completed-reference-body"><tr><td colspan="3">正在核對盤後參考…</td></tr></tbody></table></div>
+    </details>
+    <details id="preopen-reference" class="panel table-panel hidden">
+      <summary class="panel-head"><span>08:30 盤前重算 · 不送交開盤執行</span><span id="preopen-reference-count" class="count">讀取中</span></summary>
+      <div class="panel-head"><p>當日最新所需資料通過驗收後，以最近交易日的正式收盤價重新推論；沒有開盤行情，也不會建立委託。</p><button id="preopen-reference-more" class="secondary hidden" type="button">載入更多參考</button></div>
+      <div class="table-scroll short" tabindex="0" role="region" aria-label="08:30 盤前模型參考"><table class="compact-table published-signal-table"><thead><tr><th>模式／資料日／計算時間</th><th>標的／方向</th><th>參考權重</th></tr></thead><tbody id="preopen-reference-body"><tr><td colspan="3">等待當日資料驗收與盤前重算…</td></tr></tbody></table></div>
+    </details>
+
     <section id="live-paper" class="panel table-panel hidden" aria-labelledby="live-paper-title">
-      <div class="panel-head"><div><h2 id="live-paper-title">最新模擬持倉與模式狀態</h2><p>每分鐘讀取已確認落盤版本；僅顯示未平倉，完整生命週期與歷史仍在下方。這不是券商成交。</p></div><div class="table-actions"><span id="live-paper-count" class="count">讀取中</span><button id="live-paper-more" class="secondary hidden" type="button">載入更多</button></div></div>
+      <div class="panel-head"><div><h2 id="live-paper-title">最新模擬持倉與模式狀態</h2><p>未平倉保留原交易日；行情與權益每分鐘讀取，收盤後另列當日估值。盤後參考訊號與收盤估值都不是新成交。</p></div><div class="table-actions"><span id="live-paper-count" class="count">讀取中</span><button id="live-paper-more" class="secondary hidden" type="button">載入更多</button></div></div>
       <div id="live-paper-status" class="direction-summary" role="status" aria-live="polite"><div>等待已確認的模擬帳本快照</div></div>
       <div class="table-scroll short" tabindex="0" role="region" aria-label="即時模擬未平倉"><table class="compact-table"><thead><tr><th>標的／方向</th><th>訊號／成交</th><th>進場／清算</th><th>TP／SL・13:20</th><th>出場</th><th>損益拆分／估值</th></tr></thead><tbody id="live-paper-body"><tr><td colspan="6">正在讀取模擬帳本快照…</td></tr></tbody></table></div>
     </section>
 
     <section id="live-events" class="panel table-panel hidden" aria-labelledby="live-events-title">
-      <div class="panel-head"><div><h2 id="live-events-title">最新模擬委託、成交與流程紀錄</h2><p>各帳本最近最多 50 筆，與持倉快照各自標示版本；僅是紙上紀錄，完整歷史在下方。</p></div><span id="live-events-count" class="count">讀取中</span></div>
+      <div class="panel-head"><div><h2 id="live-events-title">最新模擬委託、成交與流程紀錄</h2><p>每類最多顯示 50 筆，與持倉快照各自標示版本。委託不等於成交，這裡不列真實交易。</p></div><span id="live-events-count" class="count">讀取中</span></div>
       <div id="live-events-status" class="direction-summary" role="status" aria-live="polite"><div>等待已確認的模擬紀錄</div></div>
       <div class="table-scroll short" tabindex="0" role="region" aria-label="最新模擬紀錄"><table class="compact-table"><thead><tr><th>日期／時間</th><th>模式／標的</th><th>原因</th><th>類型</th><th>價格／股數</th><th>狀態</th></tr></thead><tbody id="live-events-body"><tr><td colspan="6">正在讀取模擬紀錄…</td></tr></tbody></table></div>
     </section>
@@ -149,12 +163,12 @@
       <article class="panel timeline-panel">
         <div class="panel-head"><div><h2>當沖執行時鐘</h2><p>依時間看模擬策略預計做什麼；實際成交與未平倉狀態請看下方明細。</p></div></div>
         <ol class="timeline">
-          <li><time>09:00</time><div><strong>發布訊號並嘗試進場</strong><span>開盤資料到齊後產生當日訊號，再依訊號後的最佳買賣價與可見量模擬進場；錯過開盤的回補另行標示，不冒充即時成交。</span></div></li>
-          <li><time>盤中</time><div><strong>監控持倉與停利停損</strong><span>價格觸及各模式設定的停利或停損時，依對應規則嘗試退出；未成交的持倉繼續監控。</span></div></li>
+          <li><time>09:00</time><div><strong>發布訊號並嘗試進場</strong><span>依各模式的合格開盤資料產生訊號，必要時隨行情補齊更新。訊號計價、可執行報價與模擬成交分開；錯過開盤的回放另行標示。</span></div></li>
+          <li><time>盤中</time><div><strong>監控持倉與停利停損</strong><span>依各模式約定的停利、停損觸發及成交條件嘗試退出；未成交部位繼續監控。</span></div></li>
           <li><time>13:20</time><div><strong>開始被動限價平倉</strong><span>多單掛最佳賣價、空單回補掛最佳買價；未成交委託隨新的一分鐘報價調整，已觸發的停損仍優先處理。</span></div></li>
           <li><time>13:24</time><div><strong>改用市價方式嘗試平倉</strong><span>撤換尚未成交的限價委託，以可成交的一檔報價持續嘗試至 13:25；沒有足夠報價或量時保留剩餘持倉。</span></div></li>
           <li><time>13:25</time><div><strong>送出收盤集合競價平倉單</strong><span>剩餘多單掛當日跌停賣出，剩餘空單掛當日漲停回補；試撮價格不算正式成交。</span></div></li>
-          <li><time>13:30</time><div><strong>依收盤價不限容量紙上平倉</strong><span>使用有效的當日官方收盤或非試撮收盤價格，依研究假設結清可交付殘倉，不限制成交量。缺收盤價、停牌或未交付的部位仍顯示未平倉；這是紙上平倉，不是券商成交回報。</span></div></li>
+          <li><time>13:30</time><div><strong>核對收盤沖銷</strong><span>先核對永豐模擬成交回報。採「收盤價不限容量紙上平倉」的模式，須有有效的當日官方收盤價或當日非試撮收盤價格，不限制成交量；缺收盤價、停牌或未交付仍顯示未平倉。紙上備援與非成交帳面結算分開列示，都不是券商成交回報。</span></div></li>
         </ol>
         <template id="overnight-source-contract"><dl class="source-list">
           <div><dt>訊號</dt><dd id="source-signal">—</dd></div>
@@ -189,7 +203,7 @@
     </div>
     <section class="grid-two compact">
       <article class="panel table-panel">
-        <div class="panel-head"><div><h2>委託與成交事件</h2><p>伺服器分頁呈現所選交易日的全部模擬委託、成交、撤單替換與 OCO 原因</p></div><div class="table-actions"><span id="event-count" class="count"></span><button id="load-more-events" class="secondary hidden" type="button">載入更多</button></div></div>
+        <div class="panel-head"><div><h2>委託與成交事件</h2><p>伺服器分頁呈現所選交易日的全部模擬委託、成交、撤單替換與 OCO 原因</p></div><div class="table-actions"><span id="event-count" class="count"></span><button id="previous-events" class="secondary hidden" type="button">上一頁</button><button id="load-more-events" class="secondary hidden" type="button">載入更多</button></div></div>
         <div class="table-scroll short" tabindex="0" role="region" aria-label="模擬委託與成交事件"><table class="compact-table event-table"><thead><tr><th>時間</th><th>模式／股票</th><th>目的</th><th>類型</th><th>價量</th><th>狀態</th></tr></thead><tbody id="event-body"></tbody></table></div>
       </article>
       <article class="panel">
@@ -198,13 +212,13 @@
       </article>
     </section>
 
-    <section id="signal-feature-panel" class="panel table-panel feature-panel">
+    <section id="signal-feature-panel" class="panel table-panel feature-panel" aria-labelledby="signal-feature-title">
       <div class="panel-head">
-        <div><h2>訊號特徵資料</h2><p>點選上方訊號列，顯示該筆訊號對應的全部 feature 名單</p></div>
-        <span id="signal-feature-scope" class="count"></span>
+        <div><h2 id="signal-feature-title">模式特徵摘要</h2><p>透過訊號列的按鈕查看全市場加權輸入摘要，不代表某檔股票的歸因。</p></div>
+        <span id="signal-feature-scope" class="count" aria-live="polite"></span>
       </div>
       <div class="scroll-hint" aria-hidden="true">表格可左右或上下捲動查看 feature</div>
-      <div id="signal-feature-empty" class="feature-empty">請點選「所有訊號」中的一列，載入該筆完整 feature 資料。</div>
+      <div id="signal-feature-empty" class="feature-empty">選擇「特徵摘要」查看該模式的全市場輸入；個股研究由股票代號進入（需權限）。</div>
       <div id="signal-feature-body" class="feature-body"></div>
     </section>
 
@@ -228,13 +242,14 @@
       </div>
     </section>
   </main>
-  <script src="../dashboard-core.js?v=20" defer></script>
-  <script src="published-signals.js?v=343de29e2934" defer></script>
+  <script src="../dashboard-core.js?v=84a8109df549" defer></script>
+  <script src="execution-notifications.js?v=0171d58427a7" defer></script>
+  <script src="published-signals.js?v=5b96d479b7e5" defer></script>
   <script src="../vendor/uplot/uPlot.iife.min.js?v=1.6.32" defer></script>
-  <script src="presentation.js?v=6" defer></script>
-  <script src="detail-components.js?v=7d01a690bb4c" defer></script>
-  <script src="chart-renderer.js?v=8" defer></script>
-  <script src="app.js?v=e0eeeff1b520" defer></script>
-  <script src="live-snapshot.js?v=c807d6ed348d" defer></script>
+  <script src="presentation.js?v=afdd164606de" defer></script>
+  <script src="detail-components.js?v=87f6cb4c2dc2" defer></script>
+  <script src="chart-renderer.js?v=76ca96a06f8b" defer></script>
+  <script src="app.js?v=fd46bd270007" defer></script>
+  <script src="live-snapshot.js?v=50dca3249a80" defer></script>
 </body>
 </html>

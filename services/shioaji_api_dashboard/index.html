@@ -131,7 +131,7 @@
         <article class="kpi"><span>今天可歸因</span><strong id="traffic-attributed">—</strong><p>各功能 api.usage() 前後差</p></article>
         <article class="kpi"><span>今天尚未歸因</span><strong id="traffic-unattributed">—</strong><p>不以 0 假裝已量測</p></article>
       </div>
-      <details class="audit-details" open>
+      <details data-disclosure-key="cost-by-source" class="audit-details" open>
         <summary>逐項查看所有資料的費用與流量</summary>
         <div class="table-wrap" tabindex="0" role="region" aria-label="所有永豐資料費用與流量明細，可左右捲動">
           <table class="wide-table">
@@ -141,7 +141,7 @@
         </div>
       </details>
 
-      <details class="audit-details">
+      <details data-disclosure-key="recent-usage" class="audit-details">
         <summary>查看最近用量觀測</summary>
         <div class="table-wrap" tabindex="0" role="region" aria-label="最近用量觀測，可左右捲動">
           <table>
@@ -164,7 +164,7 @@
         <article class="kpi"><span>即時落盤</span><strong id="ledger-stream-storage">—</strong><p>包含本機衍生的一秒五檔</p></article>
         <article class="kpi"><span>即時丟失</span><strong id="ledger-stream-dropped">—</strong><p>應維持為 0</p></article>
       </div>
-      <details class="audit-details">
+      <details data-disclosure-key="usage-by-operation" class="audit-details">
         <summary>依功能查看今日流量</summary>
         <div class="table-wrap" tabindex="0" role="region" aria-label="今日永豐流量帳本，可左右捲動">
           <table>
@@ -207,7 +207,7 @@
           <div id="storage-bars" class="storage-bars"><p class="empty">讀取中</p></div>
         </section>
       </div>
-      <details class="audit-details" open>
+      <details data-disclosure-key="storage-by-source" class="audit-details" open>
         <summary>逐項查看容量與平均增量</summary>
         <div class="table-wrap" tabindex="0" role="region" aria-label="永豐資料儲存容量明細，可左右捲動">
           <table class="wide-table">
@@ -290,7 +290,7 @@
   </main>
   <footer>StockAgent · 永豐 Shioaji API 公開唯讀監控 · 每 60 秒隨資料週期更新</footer>
   <script src="../dashboard-core.js?v=20" defer></script>
-  <script src="../dashboard-acquisition.js?v=8" defer></script>
+  <script src="../dashboard-acquisition.js?v=a52578e1ea4f" defer></script>
   <script src="app.js?v=14" defer></script>
 </body>
 </html>

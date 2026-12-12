@@ -147,22 +147,26 @@ function renderStatus(data){
   $("tej-health").className=`status ${data.state==="running"?"updating":data.state==="needs_review"?"degraded":"waiting"}`;
   text("tej-freshness",`面板 ${time(data.observed_at_utc)} · 工作觀測 ${time(data.worker?.observed_at_utc)}（臺北）`);
   if(data.worker?.state==="batch_finished")text("tej-freshness",`面板 ${time(data.observed_at_utc)} · 批次結束 ${time(data.worker.observed_at_utc)} · 本批嘗試 ${count(data.worker.attempted_tasks)} 個工作；不代表全歷史完成（臺北）`);
-  text("tej-automation",scheduler.alive?`自動排程存活 · heartbeat ${time(scheduler.observed_at_utc)}${scheduler.next_check_at_utc?` · 下次檢查 ${time(scheduler.next_check_at_utc)}`:""}（臺北）；排程存活不等於正在下載。`:"自動排程未運行；已下載來源與收據保留。");
+  text("tej-automation",scheduler.alive?(scheduler.next_check_at_utc?`下次檢查 ${time(scheduler.next_check_at_utc)}（臺北）`:"自動排程已啟動"):"自動排程未運行");
+  const recoveryDetail=[];
+  if(scheduler.alive)recoveryDetail.push(`排程最近回報 ${time(scheduler.observed_at_utc)}（臺北）。`);
   const startup=data.desktop_startup||{};
   if(startup.enabled){
     const startupLabels={desktop_ready:startup.ready?(startup.recent_interface_check===false?"互動通道仍可用 · 查詢前重新核對桌面":"桌面已核對可用"):"桌面或互動通道尚待重新核對",interactive_session_required:"等待 Windows 使用者登入",interactive_windows_transport_unavailable:"等待互動 Windows 通道恢復",desktop_writer_active:"保留目前下載操作",owned_query_needs_reconciliation:"等待原查詢結果恢復",retired_addin_still_present:"舊外掛仍在，未另開查詢",startup_launcher_outcome_unresolved:"查詢視窗開啟結果待核對，未重複開啟",desktop_restart_cooldown:"短時間已恢復三次；保留原查詢，稍後再核對",tej_addin_not_ready:"等待 Excel／TEJ 外掛就緒",desktop_waiting_login_or_addin:"等待 TEJ 登入／外掛就緒"};
-    $("tej-automation").textContent+=` 開機恢復已設定：Windows 登入後每 ${count(startup.check_interval_seconds)} 秒核對 · ${startupLabels[startup.state]||"專用桌面恢復狀態待核對"} · 觀測 ${time(startup.observed_at_utc)}（臺北）。`;
+    recoveryDetail.push(`Windows 登入後每 ${count(startup.check_interval_seconds)} 秒核對 · ${startupLabels[startup.state]||"桌面恢復狀態待核對"} · ${time(startup.observed_at_utc)}（臺北）。`);
   }
   const replay=scheduler.authorized_unknown_replay||{};
   const metadata=scheduler.metadata_recovery||{};
   if(metadata.enabled){
     const recoveryLabels={waiting_metadata_interface:"介面仍待恢復",metadata_retry_scheduled:"已排定目錄重試，其他表可續抓",metadata_retry_ready:"目錄重試已到期，依資料價值順序執行",metadata_retry_running:"正在重新清點目錄，未送資料查詢",metadata_recovered:"此目錄已恢復，後續資料沿原排程下載"};
-    $("tej-automation").textContent+=` 目錄故障會依未送出證據自動核對、逐表退避重試；${recoveryLabels[metadata.state]||"先核對介面，不重送未知資料查詢"}${metadata.next_check_at_utc?` · 下次檢查 ${time(metadata.next_check_at_utc)}（臺北）`:""}。`;
+    recoveryDetail.push(`目錄恢復 · ${recoveryLabels[metadata.state]||"核對介面與原查詢"}${metadata.next_check_at_utc?` · 下次檢查 ${time(metadata.next_check_at_utc)}（臺北）`:""}。`);
   }
   if(replay.enabled){
     const reasons={authorized_replay_cooldown:"重排冷卻中",authorized_replay_task_budget:"此筆重排額度等待",authorized_replay_global_budget:"全域重排額度等待",authorized_replay_context_unverified:"介面／原範圍尚未可驗證",checking_authorized_replay:"核對授權重排條件"};
-    $("tej-automation").textContent+=` 已授權有界自動重排：每筆滾動一小時最多 ${count(replay.max_replays_per_task_hour)} 次、全域 ${count(replay.max_replays_per_hour)} 次（本機恢復上限，非官方配額）；${reasons[replay.state]||"先核對原結果"}${replay.next_check_at_utc?` · 重排條件下次到期 ${time(replay.next_check_at_utc)}（臺北）`:""}。`;
+    recoveryDetail.push(`本機重排每小時上限為單筆 ${count(replay.max_replays_per_task_hour)} 次、全域 ${count(replay.max_replays_per_hour)} 次。${reasons[replay.state]||"核對原結果"}${replay.next_check_at_utc?` · 下次檢查 ${time(replay.next_check_at_utc)}（臺北）`:""}。`);
   }
+  text("tej-recovery-detail",recoveryDetail.join(" "));
+  $("tej-recovery-detail").hidden=recoveryDetail.length===0;
   const observed=new Date(data.observed_at_utc||""),age=Date.now()-observed.getTime();
   if(!Number.isFinite(age)||age>30000){text("tej-health","觀測已過期 · 不代表目前正在下載");$("tej-health").className="status degraded";$("active-readback-card").hidden=true;}
   text("activity-sync",`每 5 秒原位更新 · 最新資料觀測 ${time(data.observed_at_utc)} · ${age>30000?"觀測已過期，等待新狀態":"切回此頁立即同步"}`);
@@ -186,7 +190,7 @@ function renderStatus(data){
   text("local-capacity",`本機批次：最多 ${count(planning.local_max_rows)} 列／${count(planning.local_max_cells)} 儲存格／${count(planning.local_max_companies)} 個代號，預覽最多 ${count(planning.preview_max_columns)} 欄；${planning.query_interval_contract==="minimum_query_start_interval_v1"?"查詢開始間距（包含工作耗時）":"完成後間距"} ${count(planning.minimum_query_interval_seconds)} 秒。這些是本機容量與限流設定，不是官方配額；已完成與隔離的舊批次保留原範圍。`);
   const interfaceBlocked=data.worker?.state==="desktop_interface_recovery_required";
   const alert=$("page-alert");alert.hidden=!(interfaceBlocked||w.blocked_tasks>0||["metadata_unavailable","paused_for_storage"].includes(data.state));
-  if(!alert.hidden){text("alert-title",interfaceBlocked?"桌面查詢介面需要恢復":data.state==="paused_for_storage"?"磁碟餘裕不足":`${count(w.blocked_tasks)} 個工作需檢查`);text("alert-copy",interfaceBlocked?"TEJ 查詢視窗不可用，排程未送新查詢。只在明確允許後重開指定查詢；Excel、工作簿、原始來源與失敗收據都保留，恢復後仍須核對來源介面與實際下載。":data.state==="paused_for_storage"?"保留至少 5 GiB 空間；沒有送新查詢，也不刪除既有來源與收據。":replay.enabled?"已取得的來源檔與收據保留。先收回原結果，再依授權有界重排；登入／配額／來源範圍不明仍暫停，不以重送掩蓋資料錯誤。":"已取得的來源檔與收據保留；失敗或未知操作結果不自動重送。原始資料問題與介面／本機處理問題分開。");}
+  if(!alert.hidden){text("alert-title",interfaceBlocked?"桌面查詢介面需要恢復":data.state==="paused_for_storage"?"磁碟餘裕不足":`${count(w.blocked_tasks)} 個工作需檢查`);text("alert-copy",interfaceBlocked?"排程正在等待互動桌面恢復。":data.state==="paused_for_storage"?"磁碟空間達到保留門檻後續跑。":replay.enabled?"先核對原查詢結果，再依授權重排。":"排程先核對原結果。接續細節見下載現況。");}
   const select=$("feature-table"),selected=select.value;
   const tableCatalogKey=(data.tables||[]).map(t=>t.table_id).join("|");
   if(state.tableCatalogKey!==tableCatalogKey){

@@ -23,6 +23,7 @@ from downloader.download_finmind_complement import (
     GLOBAL_HISTORY,
     FIXED_ID_HISTORY,
     WIDE_INSTITUTIONAL,
+    _capacity_probe_pending,
 )
 from downloader.download_finmind_sponsor import (
     SOURCES as SPONSOR_SOURCES, UNSCHEDULED as SPONSOR_UNSCHEDULED,
@@ -415,6 +416,7 @@ def build_finmind_public_status(repo_root: Path, *, now: datetime | None = None)
 
     sponsor = _read_json(root / "sponsor" / "status.json")
     sponsor_stamp = _stamp(sponsor.get("observed_at_utc"))
+    sponsor_standby = sponsor.get("state") == "not_entitled" and sponsor.get("tier") in {"Free", "Backer"}
     sponsor_age = max(0, (observed - sponsor_stamp).total_seconds()) if sponsor_stamp else None
     sponsor_series = sponsor.get("series") if isinstance(sponsor.get("series"), Mapping) else {}
     sponsor_total = sponsor_complete = sponsor_empty = sponsor_failed = sponsor_blocked = sponsor_exhausted = 0
@@ -440,6 +442,7 @@ def build_finmind_public_status(repo_root: Path, *, now: datetime | None = None)
             "id": f"{spec.dataset}:all_market", "label": f"{spec.dataset}（Sponsor 全市場）",
             "kind": "sponsor_" + spec.grain,
             "state": "delegated" if spec.dataset in PRODUCT_HISTORY_STARTS else
+                     "waiting_entitlement" if sponsor_standby else
                      "unavailable" if blocked and blocked == total else
                      "retry_exhausted" if exhausted and remaining == 0 else
                      "complete" if total and remaining == 0 else
@@ -469,6 +472,21 @@ def build_finmind_public_status(repo_root: Path, *, now: datetime | None = None)
             "excluded_observation_dates": _nonnegative_int(item.get("not_observation_date")) or 0,
             "calendar_wait_partitions": _nonnegative_int(item.get("calendar_wait")) or 0,
         })
+    files = sponsor.get('report_files')
+    if isinstance(files,Mapping):
+        counts=files.get('states') or {}
+        total=_nonnegative_int(files.get('candidate_files'))
+        complete=_nonnegative_int(counts.get('complete')) or 0
+        missing=_nonnegative_int(counts.get('source_missing')) or 0
+        remaining=_nonnegative_int(files.get('remaining_initial_lookup_requests'))
+        datasets.append({'id':'TaiwanStockFinancialReportFile:all_market',
+            'label':'財報與年報原檔（PDF／Word）','kind':'sponsor_report_binary',
+            'state':'backfilling' if remaining else 'checked_with_source_gaps' if missing else 'pending',
+            'target_partitions':total,'complete_partitions':complete,'checked_partitions':complete+missing,
+            'pending_partitions':remaining,'observed_missing_files':missing,'rows':None,'local_bytes':None,
+            'first_data_date':None,'last_data_date':None,'raw_source_publish':False,
+            'source_status':'private_original_files; source_missing_is_not_a_complete_report',
+            **_network_time_projection(remaining,limit)})
     for dataset, reason in SPONSOR_UNSCHEDULED.items():
         datasets.append({
             "id": f"{dataset}:sponsor_unallocated", "label": f"{dataset}（未排程）",
@@ -528,12 +546,14 @@ def build_finmind_public_status(repo_root: Path, *, now: datetime | None = None)
     fresh_base = (age is not None and age <= 180) or workers['free']['alive']
     fresh_complement = (complement_age is not None and complement_age <= 180) or workers['complement']['alive']
     fresh_sponsor = (sponsor_age is not None and sponsor_age <= 180) or workers['sponsor']['alive']
+    def waiting_for_sample(worker):
+        return worker.get("state") == "disk_guard" and _capacity_probe_pending(worker.get("capacity_admission") or {})
     health = (
         "unavailable" if age is None and complement_age is None and sponsor_age is None else
         "stale" if not fresh_base and not fresh_complement and not fresh_sponsor else
         "degraded" if (fresh_base and (state.startswith("calendar_") or state in {"not_entitled", "rate_limited"})) or
-                      (fresh_complement and complement.get("state") in {"rate_limited", "disk_guard", "invalid_token", "ip_banned"}) or
-                      (fresh_sponsor and sponsor.get("state") in {"rate_limited", "disk_guard", "invalid_token", "ip_banned", "account_unverified", "not_entitled"}) else
+                      (fresh_complement and not waiting_for_sample(complement) and complement.get("state") in {"rate_limited", "disk_guard", "invalid_token", "ip_banned", "account_unverified"}) or
+                      (fresh_sponsor and not sponsor_standby and not waiting_for_sample(sponsor) and sponsor.get("state") in {"rate_limited", "disk_guard", "invalid_token", "ip_banned", "account_unverified", "not_entitled"}) else
         "updating" if (fresh_base and state in {"running", "backfilling"}) or
                       (fresh_complement and complement.get("state") == "running") or
                       (fresh_sponsor and sponsor.get("state") == "running") else
@@ -589,6 +609,9 @@ def build_finmind_public_status(repo_root: Path, *, now: datetime | None = None)
             if age is not None or complement_age is not None or sponsor_age is not None else None,
         "acquisition": {
             "workers": workers,
+            "sponsor_entitlement_wait": sponsor_standby,
+            "capacity_probe_wait": [name for name, worker in (("complement", complement), ("sponsor", sponsor))
+                                    if waiting_for_sample(worker)],
             "history_order": history_order,
             "calendar_wait_tasks": sum(row.get('calendar_wait_partitions', 0) for row in datasets),
             "completion_estimate": public_completion_estimate(root, observed),

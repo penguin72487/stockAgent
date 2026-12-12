@@ -47,23 +47,81 @@ test("document loading cannot pass merely because the network is idle", async ()
 });
 
 const modeSource = fs.readFileSync(new URL("../scripts/benchmark_dashboard_browser.mjs", import.meta.url), "utf8");
+const deliveryHelper = modeSource.slice(modeSource.indexOf("function assessLiveDisplay("),
+  modeSource.indexOf("async function revealModeCardsForObservation("));
+function deliverySample(market, overrides = {}) {
+  return {receivedAtUnixMs:1794531600000, browserRecord:{correlation:{market,
+    sessionDate:"2026-11-13", signalKey:"a".repeat(32), engineGeneration:"b".repeat(32),
+    stateRevision:1, viewEvidence:"status_mode_snapshot", trigger:"poll",
+    updatePhase:"revision_change", ...overrides}}};
+}
+function deliveryEvidence(samples, modes = ["one", "two"], date = "2026-11-13") {
+  const context = {};
+  vm.runInNewContext(deliveryHelper, context);
+  return context.assessLiveDisplay(samples, modes, date);
+}
+
+test("current-session minute polls prove foreground delivery without requiring SSE", () => {
+  const evidence = deliveryEvidence([deliverySample("one"), deliverySample("two")]);
+  assert.equal(evidence.allModesState, "observed");
+  assert.equal(evidence.observedModeCount, 2);
+  assert.equal(evidence.pollRevisionSamples, 2);
+  assert.equal(evidence.sseRevisionSamples, 0);
+  assert.doesNotMatch(modeSource, /errors\.length \|\| !messages\.length/);
+});
+
+test("SSE, previous-session paint and detail-only rows cannot prove the missing current mode", () => {
+  for (const change of [{sessionDate:"2026-11-12"}, {viewEvidence:"detail_signal_identity_only"},
+    {signalKey:"invalid"}, {stateRevision:0}, {engineGeneration:"invalid"}, {market:"unconfigured"}]) {
+    const evidence = deliveryEvidence([deliverySample("one"), deliverySample("two", change)]);
+    assert.equal(evidence.allModesState, "unavailable");
+    assert.equal(evidence.observedModeCount, 1);
+    assert.equal(evidence.allModesObservedAtUnixMs, null);
+  }
+  const old = deliveryEvidence([deliverySample("one", {sessionDate:"2026-11-12", trigger:"sse"})]);
+  assert.equal(old.state, "unavailable");
+  assert.equal(old.firstModeObservedAtUnixMs, null);
+  assert.match(modeSource, /expectedSessionDate && liveDisplay\.allModesState !== "observed"/);
+});
+
+test("repeated paints do not inflate the roster or replace its first observation clock", () => {
+  const later = {...deliverySample("one"), receivedAtUnixMs:1794531601000};
+  const evidence = deliveryEvidence([later, deliverySample("one"), deliverySample("two")]);
+  assert.equal(evidence.expectedModeCount, 2);
+  assert.equal(evidence.observedModeCount, 2);
+  assert.equal(evidence.firstModeObservedAtUnixMs, 1794531600000);
+  assert.equal(evidence.allModesObservedAtUnixMs, 1794531600000);
+});
+
 const modeHelper = modeSource.slice(modeSource.indexOf("async function revealModeCardsForObservation("),
   modeSource.indexOf("\ntry {\n  for (const name"));
 function modeObservation({hidden = false, exists = true, disconnected = false, visible = true,
-    key = "a".repeat(32), loseOnFrame = null} = {}) {
+    key = "a".repeat(32), loseOnFrame = null, replaceOnFrame = null, visibleAfterFrame = 2,
+    replaceOnRender = false} = {}) {
   let frames = 0;
-  const calls = [], card = {isConnected:!disconnected, dataset:{publicSignalKey:key},
+  const calls = [];
+  let card = {isConnected:!disconnected, dataset:{publicSignalKey:key},
     scrollIntoView: options => calls.push({scroll:options}),
     getBoundingClientRect: () => ({toJSON: () => ({top:100, bottom:500})})};
   const context = {document:{hidden, querySelector:() => exists ? card : null},
     window:{scrollY:2500}, innerWidth:1366, innerHeight:768,
-    StockAgentDashboard:{isElementVisible:node => node === card && visible && frames >= 2},
+    StockAgentDashboard:{isElementVisible:node => node === card && visible && frames >= visibleAfterFrame},
     requestAnimationFrame: callback => {
       frames++;
       if (frames === loseOnFrame) card.isConnected = false;
+      if (frames === replaceOnFrame) {
+        card.isConnected = false;
+        card = {...card, isConnected:true, dataset:{publicSignalKey:"b".repeat(32)}};
+      }
       callback();
     },
-    performance:{now:() => frames * 16}, render:options => calls.push({render:options})};
+    performance:{now:() => frames * 16}, render:options => {
+      calls.push({render:options});
+      if (replaceOnRender) {
+        card.isConnected = false;
+        card = {...card, isConnected:true, dataset:{publicSignalKey:"b".repeat(32)}};
+      }
+    }};
   vm.runInNewContext(modeHelper, context);
   return {run:context.revealModeCardsForObservation, calls, getFrames:() => frames};
 }
@@ -71,6 +129,7 @@ function modeObservation({hidden = false, exists = true, disconnected = false, v
 test("mode paint probe observes an actually visible card in a separate instant-scroll phase", async () => {
   const {run, calls, getFrames} = modeObservation();
   const result = await run();
+  assert.equal(result.contract, "foreground_reacquired_mode_card_observation_v2");
   assert.equal(calls[0].scroll.behavior, "instant");
   assert.equal(calls[0].scroll.block, "center");
   assert.equal(calls.length, 2);
@@ -80,7 +139,7 @@ test("mode paint probe observes an actually visible card in a separate instant-s
   assert.equal(result.visibleAtMs, 32);
   assert.equal(result.completedAtMs, 64);
   assert.match(result.boundary, /not initial paint/);
-  assert.match(result.boundary, /full six-mode display/);
+  assert.match(result.boundary, /complete mode roster/);
 });
 
 test("hidden, missing, invalid, offscreen and disconnected cards cannot fabricate paint proof", async () => {
@@ -88,6 +147,27 @@ test("hidden, missing, invalid, offscreen and disconnected cards cannot fabricat
     {visible:false}, {disconnected:true}, {loseOnFrame:4}]) {
     await assert.rejects(modeObservation(options).run(), /foreground|identity|visible/);
   }
+});
+
+test("a real status rerender is observed with its new node and identity, never the stale handle", async () => {
+  const result = await modeObservation({replaceOnFrame:2}).run();
+  assert.equal(result.signalKey, "b".repeat(32));
+  assert.equal(result.attempts, 2);
+  assert.ok(result.visibleAtMs > 32);
+});
+
+test("layout movement waits for real visibility without declaring the initial viewport ready", async () => {
+  const result = await modeObservation({visibleAfterFrame:6}).run();
+  assert.ok(result.attempts > 1);
+  assert.ok(result.visibleAtMs >= 96);
+  assert.match(result.boundary, /not initial paint/);
+});
+
+test("light rearm may replace DOM but only the new visible identity receives paint proof", async () => {
+  const result = await modeObservation({replaceOnRender:true}).run();
+  assert.equal(result.signalKey, "b".repeat(32));
+  assert.equal(result.visibleAtMs, 64);
+  assert.equal(result.attempts, 1);
 });
 
 function scheduledModeObservation({appearAt = Infinity, key = "b".repeat(32), hidden = false} = {}) {

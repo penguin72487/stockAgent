@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#071019">
+  <title>個股研究 · STOCKAGENT</title>
+  <link rel="stylesheet" href="/tw-day-trade/styles.css?v=52ceba30a690">
+  <link rel="stylesheet" href="/dashboard-core.css?v=7">
+  <link rel="stylesheet" href="/dashboard-responsive.css?v=12">
+  <link rel="stylesheet" href="/tw-day-trade/research.css?v=0f5e5ffe897d">
+  <script src="/dashboard-core.js?v=3f3a9af539b0" defer></script>
+  <script data-owner-only src="/feature-page-constraints.js?v=1" defer></script>
+  <script data-owner-only src="/feature-page-contract.js?v=1" defer></script>
+  <script src="/tw-day-trade/score-attribution.js?v=230271e1b5af" defer></script>
+  <script data-personal-research src="/tw-day-trade/research-visuals.js?v=f73fd9a0e61f" defer></script>
+  <script data-personal-research src="/tw-day-trade/research-archive.js?v=1d9ac4ecffbc" defer></script>
+  <script data-personal-research src="/tw-day-trade/research-library.js?v=4ef0c71be741" defer></script>
+  <script src="/tw-day-trade/research.js?v=f276a492279c" defer></script>
+</head>
+<body class="research" data-research-page="stock">
+  <a class="skip-link" href="#main-content">跳到主要內容</a>
+  <header class="public-nav"><a class="public-brand" href="/">STOCKAGENT</a><nav data-dashboard-nav="tw-day-trade" aria-label="公開面板導覽"></nav></header>
+  <main id="main-content" class="research-main">
+    <nav class="research-nav" aria-label="研究導覽"><a href="/tw-day-trade/">台股當沖</a><a aria-current="page" href="/tw-day-trade/stock/">個股研究</a><a id="macro-link" href="/tw-day-trade/market/">總體觀察</a></nav>
+    <header class="research-header">
+      <div><p class="eyebrow">STOCKAGENT RESEARCH · 個股</p><h1 id="research-title">個股研究</h1><p id="research-caption" class="research-note" role="status" aria-live="polite">輸入代號，或從當沖訊號查看當時那一版。</p></div>
+      <form id="research-query" class="research-controls" role="search">
+        <label for="stock-code">股票代號<input id="stock-code" name="symbol" type="search" inputmode="search" maxlength="7" placeholder="例如 2330" required pattern="[0-9]{4,6}[A-Z]?" autocomplete="off"></label>
+        <label for="research-date">交易日<input id="research-date" name="date" type="date"></label>
+        <button type="submit" class="secondary">查詢</button>
+      </form>
+    </header>
+    <details open class="stock-picker" id="stock-examples"><summary>快速選股</summary><div class="research-examples"><a href="?symbol=2330">2330 台積電</a><a href="?symbol=0050&amp;topic=etf_composition#source-library">0050 ETF 持股</a><a href="?symbol=00980A&amp;topic=etf_composition#source-library">00980A 比較 ETF</a><a href="?symbol=6488">6488 環球晶</a></div></details>
+    <nav class="research-sections" aria-label="個股頁內導覽"><a href="#signals">訊號依據</a><a href="#identity">公司／ETF 檔案</a><a data-personal-research href="#stock-news">個股新聞</a><a href="#source-library">籌碼、治理與期貨</a><a href="#prices">官方價量</a><a href="#feature-research">全部來源</a><a href="#version-history">逐版發布</a></nav>
+    <div class="rs-toolbar" id="reading-controls" aria-label="閱讀設定"><span>連續閱讀</span><button type="button" data-read-all>全部展開</button><button type="button" data-read-none>全部收合</button><a href="#reading-records">跳至原始明細</a></div>
+    <div id="research-period" data-personal-research aria-label="歷史資料期間"></div>
+    <section class="panel research-panel" id="signals" aria-labelledby="decision-title">
+      <div class="research-panel-head"><div><p class="research-index">01 ／ 訊號解讀</p><h2 id="decision-title">哪些模型選了這檔？為什麼？</h2><p class="research-note">先看已發布的方向與分數；有合格原版證據就直接列出特徵排名。權重是模擬目標，不是成交。</p></div>
+        <label class="research-phase" for="decision-phase">優先閱讀的階段<select id="decision-phase"><option value="opening">09:00 現股開盤</option><option value="preopen">08:30 盤前參考</option><option value="futures_preopen">08:45 期貨參考</option><option value="close">盤後收盤參考</option><option value="ledger">已提交／回放</option></select></label></div>
+      <p id="decision-phase-meaning" class="research-note"></p>
+      <p id="decision-status" class="research-note" role="status" aria-live="polite">尚未選擇股票。</p>
+      <div id="mode-coverage"></div>
+      <div id="decision-models" class="research-models"></div>
+      <div id="decision-stages" data-personal-research></div>
+    </section>
+
+    <section class="panel research-panel" id="identity" aria-labelledby="identity-title">
+      <div class="research-panel-head"><div><p class="research-index">02 ／ 標的檔案</p><h2 id="identity-title">公司或 ETF 基本資料</h2><p class="research-note">公司看產業、股本與估值；ETF 看基金類型與追蹤標的。使用所選日期可核對的官方資料。</p></div></div>
+      <p id="native-status" class="research-note" role="status">選股後顯示官方檔案。</p><div id="native-facts"></div>
+      <details id="stock-news" class="rs-group" data-personal-research open>
+        <summary>個股歷史新聞</summary>
+        <div id="stock-news-timeline" class="rs-body">
+          <div class="time-range-control" role="group" aria-label="個股新聞範圍">
+            <button id="stock-news-today" type="button" aria-pressed="true">今天</button>
+            <button id="stock-news-history" type="button" aria-pressed="false">所有歷史</button>
+            <span id="stock-news-period">台北時間（UTC+8）</span>
+          </div>
+          <p class="research-note">往下捲接著讀，也可用上方的自訂觀測期間。來源未標明時區時，只列來源日期，不推定發稿時刻。</p>
+          <p id="stock-news-status" class="research-note" role="status">捲動至此會自動讀取。</p>
+          <div id="stock-news-items"></div>
+          <div id="stock-news-next"></div>
+        </div>
+      </details>
+    </section>
+    <section class="panel research-panel" id="prices" aria-labelledby="stock-profile-title">
+      <div class="research-panel-head"><div><p class="research-index">03 ／ 交易觀測</p><h2 id="stock-profile-title">官方價量</h2><p class="research-note">比較近期收盤與成交量。盤後日行情不是當時模型取得的開盤報價。</p></div></div>
+      <p id="stock-source-status" class="research-note" role="status" aria-live="polite">選股後可查看近期收盤與成交量。</p>
+      <div id="stock-summary" class="research-facts"></div>
+      <div id="stock-chart"></div>
+    </section>
+
+    <section data-personal-research class="panel research-panel" id="source-library" aria-labelledby="library-title">
+      <p class="research-index">04 ／ 籌碼、治理與衍生品</p><h2 id="library-title">這檔股票的歷史觀測</h2><p class="research-note">股票查分點、持股分級、治理與期貨部位；ETF 可查淨值、折溢價、成分權重與同日持股重疊。</p>
+      <div id="research-library" aria-live="off"></div>
+    </section>
+    <section class="panel research-panel" id="feature-research" aria-labelledby="feature-title">
+      <div class="research-panel-head"><div><p class="research-index">05 ／ 資料目錄</p><h2 id="feature-title">個股資料庫</h2><p class="research-note">查基本面、財務估值、籌碼、融資券、股務與交易條件。資料庫有這個欄位，不代表模型用過它。</p></div></div>
+      <div id="feature-browser" data-feature-scope="stock"></div>
+    </section>
+    <section data-personal-research class="panel research-panel" id="reading-records" aria-labelledby="records-heading"><h2 id="records-heading">各主題原始明細</h2><p class="research-note">按主題與來源排列。明細保留原始日期、單位與資料缺口。</p><div id="reading-observations"></div></section>
+    <section data-personal-research class="panel research-panel" id="version-history" aria-labelledby="versions-heading"><h2 id="versions-heading">依階段與模式的逐版發布</h2><p class="research-note">日盤保留已核對的每版；盤後只保留最新參考。選擇一版可對準當時的訊號。</p><div id="research-versions"></div></section>
+    <div id="reading-instruments" hidden></div>
+    <section data-personal-research class="panel research-panel" id="feature-timelines" aria-labelledby="timelines-heading"><h2 id="timelines-heading">各特徵歷史走勢</h2><div id="reading-feature-history"></div></section>
+    <section data-personal-research class="panel research-panel" id="research-raw-library" aria-labelledby="raw-heading">
+      <h2 id="raw-heading">原始資料庫與全部來源</h2>
+      <nav class="rs-links" aria-label="原始資料快速定位"><a href="#research-archive">來源目錄</a><a href="#raw-field-directory">全庫欄位</a><a href="#research-raw-stream">跳至逐表原值</a></nav>
+      <div id="research-archive"></div><div id="raw-field-directory"></div>
+    </section>
+    <footer class="research-footer">時間以臺北時間顯示。缺值不補零；盤前與回放不是實盤建議或成交紀錄。</footer>
+  </main>
+</body>
+</html>

@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
 import {readFileSync} from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
 const app = readFileSync(new URL("../services/tw_day_trade_dashboard/app.js", import.meta.url), "utf8");
 const html = readFileSync(new URL("../services/tw_day_trade_dashboard/index.html", import.meta.url), "utf8");
+test("immutable first-party script and style URLs identify their actual bytes", () => {
+  const members = [...html.matchAll(/(?:src|href)="([a-z0-9-]+\.(?:js|css))\?v=([^"]+)"/g)];
+  assert.ok(members.some(([, name]) => name === "app.js"));
+  for (const [, name, version] of members) {
+    const bytes = readFileSync(new URL("../services/tw_day_trade_dashboard/" + name, import.meta.url));
+    assert.equal(version, createHash("sha256").update(bytes).digest("hex").slice(0, 12), name);
+  }
+});
 function harness({overnight = false, latestOnly = true} = {}) {
   const nodes = new Map();
   const timers = new Map();
@@ -15,13 +24,17 @@ function harness({overnight = false, latestOnly = true} = {}) {
   };
   const context = vm.createContext({
     IS_OVERNIGHT: overnight, SIGNAL_PAGE_SIZE: 100, POSITION_PAGE_SIZE: 100,
+    DETAIL_PAGE_LIMIT: 250, DETAIL_REFRESH_WINDOW_LIMIT: 1000,
+    ARCHIVE_READ_TIMEOUT_MS: Number(app.match(/const ARCHIVE_READ_TIMEOUT_MS = (\d+);/)[1]),
     $, performance: {now: () => 0}, document: {hidden: false},
     window: {setTimeout: (fn, ms) => { timers.set(++timerId, {fn, ms}); return timerId; }, clearTimeout: (id) => timers.delete(id)},
     setHtml: () => {}, esc: String, strategyLabel: (row) => row.label,
     renderPriceSources: () => {},
     recoveryRequests: 0, scheduleStatusRecovery: () => { context.recoveryRequests++; },
+    detailRecoveryRequests: [], scheduleDetailRecovery: (view) => context.detailRecoveryRequests.push(view),
+    resetDetailRecovery() {},
     Dashboard: {},
-    Date, Map, Set, AbortController, console,
+    Date, Map, Set, URLSearchParams, AbortController, console,
   });
   function $(id) { return byId(id); }
   vm.runInContext(app.slice(app.indexOf("let snapshot = null;"), app.indexOf("try {\n  const storedHiddenSeries")), context);
@@ -30,11 +43,71 @@ function harness({overnight = false, latestOnly = true} = {}) {
   if (latestOnly === false) vm.runInContext("followLatestSession = false; followPerformanceRange = true", context);
   vm.runInContext(app.slice(app.indexOf("function selectedMode()"), app.indexOf("function chartWindowLabel()")), context);
   vm.runInContext(app.slice(app.indexOf("function validateDetailPage"), app.indexOf("function healthPresentation")), context);
+  vm.runInContext(app.slice(app.indexOf("async function fetchDetailPage("), app.indexOf("function prefetchInitialDaySignals(")), context);
+  vm.runInContext(app.slice(app.indexOf("function matchesStatusContent("), app.indexOf("async function refresh({")), context);
   vm.runInContext(app.slice(app.indexOf("function performanceYear(data)"), app.indexOf("function renderModes(data)")), context);
   const run = (code) => vm.runInContext(code, context);
   const data = (day) => ({session_date: day, available_session_dates: [day, "2026-09-08"], modes: []});
   return {context, run, byId, timers, data};
 }
+
+test("refreshed detail window uses one committed response, including a racing append", async () => {
+  const {context, run} = harness();
+  const seen = [], day = "2026-12-01";
+  Object.assign(context, {URLSearchParams, params:new URLSearchParams({start_date:day,end_date:day,offset:"0"}),
+    read:async p => {
+      const offset=Number(p.get("offset")), limit=Number(p.get("limit"));
+      seen.push([offset,limit,p.get("window")]);
+      return {start_date:day,end_date:day,offset,rows:Array.from({length:limit},(_,i)=>offset+i),
+        returned:limit,total:450,has_more:offset+limit<450,detail_read_revision:"b".repeat(64)};
+    }});
+  const fresh=await run("readDetailWindow(params,{kind:'訊號',size:300,read})");
+  assert.equal(fresh.rows.length,300);
+  assert.deepEqual(seen.splice(0),[[0,300,"1"]]);
+  context.params.set("offset","200");
+  const rebased=await run("readDetailWindow(params,{kind:'訊號',size:100,read,previous:{total:450,detail_read_revision:'a'.repeat(64)}})");
+  assert.equal(rebased.replacesWindow,true);
+  assert.equal(rebased.rows.length,300);
+  assert.deepEqual(seen,[[200,100,null],[0,300,"1"]]);
+});
+
+test("only an unsupported atomic window falls back; corrupt, retained or failed reads never replace rows", async () => {
+  for(const fault of ["unsupported","504","empty","short","no-proof","retained"]) {
+    const {context,run}=harness(),seen=[],day="2026-12-01";
+    Object.assign(context,{URLSearchParams,params:new URLSearchParams({start_date:day,end_date:day,offset:"0"}),
+      read:async p => {
+        const limit=Number(p.get("limit")),offset=Number(p.get("offset")),atomic=p.has("window");
+        seen.push([offset,limit,atomic]);
+        if(atomic && fault==="empty") return null;
+        if(atomic && (fault==="unsupported"||fault==="504")) throw Object.assign(new Error(fault),{httpStatus:fault==="unsupported"?400:504});
+        const returned=fault==="short"?10:limit;
+        return {start_date:day,end_date:day,offset,returned,total:380,has_more:true,rows:Array(returned).fill("ok"),
+          detail_read_revision:fault==="no-proof"?null:"a".repeat(64),retainedPaperView:fault==="retained"};
+      }});
+    const read=run("readDetailWindow(params,{kind:'持倉',size:300,read})");
+    if(fault==="unsupported") {
+      assert.equal((await read).rows.length,300);
+      assert.deepEqual(seen,[[0,300,true],[0,250,false],[250,50,false]]);
+    } else {
+      await assert.rejects(read);
+      assert.deepEqual(seen,[[0,300,true]]);
+    }
+  }
+});
+
+test("legacy origins never receive a window query; a regular verified response negotiates support", async()=>{
+  const {context,run}=harness(),day="2026-12-01",calls=[];
+  context.params=new URLSearchParams({start_date:day,end_date:day,offset:"0",limit:"300",window:"1"});
+  context.fetchWithTimeout=async(...args)=>{calls.push(args[0]);return new Response("{}",{headers:{"X-StockAgent-Detail-Window":"1000"}})};
+  context.Dashboard={readJsonResponse:async()=>({})};
+  await assert.rejects(run("fetchDetailPage('events', params)"), e=>e.unsupportedDetailWindow===true);
+  assert.equal(calls.length,0);
+  context.params.delete("window");
+  await run("fetchDetailPage('events', params)");
+  context.params.set("window","1");
+  await run("fetchDetailPage('events', params)");
+  assert.equal(calls.length,2);
+});
 
 test("initial accessible button state agrees with the latest-session default before data arrives", () => {
   assert.match(html, /id="performance-range"[^>]*aria-pressed="false"/);
@@ -47,6 +120,7 @@ test("day-trade page consumes the latest version once per minute without revisio
     const intervals = [], streams = [];
     const context = vm.createContext({IS_OVERNIGHT: overnight, PRICE_REFRESH_MS: 60000,
       TW_PUBLIC_STATUS_REFRESH_MS: 60000, SERVICE_REVISION_REFRESH_MS: 1000,
+      window: {},
       Dashboard: {scheduleRefresh: (_fn, options) => intervals.push(options.intervalMs),
         subscribeRevisions: (...args) => streams.push(args[0])},
       updateClock() {}, refresh() {}, loadTwPublicMonitor() {}, acceptServiceRevision() {},
@@ -195,7 +269,7 @@ test("year-to-date reuses full history but preserves requested boundaries and ob
     renderChart: () => {},
     chartRequestKey: () => run("detailRangeKey()"),
     chartHistoryMatchesSelection: () => false,
-    fetchMinuteHistory: async (url) => { requested.push(url); return {ok: true}; },
+    fetchMinuteHistory: async (url) => { requested.push(url); return new Response("{}"); },
     Dashboard: {readJsonResponse: async () => payload},
     decodeChartHistory: (value) => value,
     applyChartHistory: (value) => { context.observed = value; },
@@ -230,7 +304,7 @@ test("year-to-date never reuses an unbounded response containing an earlier year
   Object.assign(context, {HISTORY_CLIENT_CACHE_MAX_ENTRIES: 3, URLSearchParams,
     renderChart: () => {}, chartRequestKey: () => run("detailRangeKey()"),
     chartHistoryMatchesSelection: () => false,
-    fetchMinuteHistory: async (url) => { requested.push(url); return {ok: true}; },
+    fetchMinuteHistory: async (url) => { requested.push(url); return new Response("{}"); },
     Dashboard: {readJsonResponse: async () => payload}, decodeChartHistory: (value) => value,
     applyChartHistory: (value) => { context.observed = value; }});
   run(app.slice(app.indexOf("function validateMinuteHistory("), app.indexOf("function applyChartHistory(")));
@@ -348,6 +422,34 @@ test("a failed first status recovers without a new source revision or page reloa
     assert.equal(run("statusRecoveryTimer"), null);
     assert.equal(timers.size, 0);
   }
+});
+
+test("changing calendar scope cancels a slow status fetch without treating the cancel as an outage", async () => {
+  const {context, run, data, byId, timers} = harness();
+  const calls = [], oldDay = "2026-09-09", newDay = "2026-09-08";
+  let scope = oldDay, accepted;
+  Object.assign(context, {
+    selectedDate: () => scope,
+    fetchWithTimeout: async (url, {signal}) => {
+      calls.push({url, signal});
+      if (calls.length > 1) return {day: newDay};
+      return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), {once:true}));
+    },
+    Dashboard: {readJsonResponse: async response => data(response.day)},
+    revisionOf: value => value.session_date, render: () => {accepted = run("snapshot.session_date");},
+    loadSignals() {}, loadPositions() {}, loadEvents() {}, loadChartHistory() {},
+  });
+  run(app.slice(app.indexOf("async function refresh({"), app.indexOf("function activateTwPublicMonitor()")));
+  const pending = run("refresh()");
+  scope = newDay;
+  await run("refresh()");
+  assert.equal(calls[0].signal.aborted, true);
+  await pending;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls.map(item=>item.url), [`api/status?date=${oldDay}`, `api/status?date=${newDay}`]);
+  assert.equal(accepted, newDay);
+  assert.notEqual(byId("health").textContent, "UNAVAILABLE");
+  assert.equal(timers.size,0);
 });
 
 test("range changes still load details from the newer verified snapshot when a status cache has an older same-content commit", async () => {
@@ -503,11 +605,11 @@ test("position page replaces rows only after its scope and counts validate", asy
   context.initial = {...data("2026-09-16"), service_sync: {content_revision: 2}};
   run("snapshot = initial; syncFilters(snapshot); positionRows = [{symbol: 'old'}]; positionTotal = 95");
   let page = {start_date: "2026-09-16", end_date: "2026-09-16", offset: 0,
-    returned: 1, total: 95, has_more: true, rows: [{symbol: "2330"}]};
+    returned: 95, total: 95, has_more: false, rows: Array.from({length:95}, (_,i) => ({symbol:i ? String(2330+i) : "2330"}))};
   Object.assign(context, {
     POSITION_PAGE_SIZE: 100,
     URLSearchParams,
-    fetchWithTimeout: async () => ({}),
+    fetchWithTimeout: async () => new Response("{}"),
     Dashboard: {readJsonResponse: async () => page},
     beginSilentTableUpdate: () => {},
     renderPositions: () => {}, renderSignals: () => {}, renderSignalFeaturePanel: () => {},
@@ -519,7 +621,7 @@ test("position page replaces rows only after its scope and counts validate", asy
   assert.equal(run("positionDataRevision === detailDataRevision('positions')"), true);
   assert.equal(run("positionSelectionKey === detailSelectionKey('positions')"), true);
 
-  page = {...page, rows: [], returned: 0, total: 0};
+  page = {...page, rows: [], returned: 0, total: 95, has_more: true};
   await run("loadPositions({force: true})");
   assert.equal(run("positionRows[0].symbol"), "2330");
   assert.match(run("positionLoadError"), /持倉分頁範圍或筆數不完整/);
@@ -534,20 +636,21 @@ test("signal and event pages keep prior rows when an incomplete page arrives", a
       returned: 0, total: 0, has_more: false, rows: [], revision_scope: overnight ? "all" : "latest"};
     Object.assign(context, {
       SIGNAL_PAGE_SIZE: 100, EVENT_PAGE_SIZE: 100, URLSearchParams,
-      fetchWithTimeout: async () => ({}),
+      fetchWithTimeout: async () => new Response("{}"),
       Dashboard: {readJsonResponse: async () => page},
       beginSilentTableUpdate: () => {}, compareByAbsoluteWeight: () => 0,
       syncFeaturePanelSelection: () => {}, renderSignals: () => {},
       renderSignalFeaturePanel: () => {}, renderEvents: () => {},
     });
-    run(app.slice(app.indexOf("async function loadSignals({"), app.indexOf("async function loadPositions({")));
+    run(app.slice(app.indexOf("function signalPageParams("), app.indexOf("async function loadPositions({")));
     run(app.slice(app.indexOf("async function loadEvents({"), app.indexOf("async function refresh({")));
 
     page = {...page, rows: undefined};
     await run("loadSignals({force: true})");
     assert.equal(run("signalRows[0].symbol"), "old");
     assert.match(run("signalLoadError"), /訊號分頁範圍或筆數不完整/);
-    assert.equal(context.recoveryRequests, 1);
+    assert.deepEqual(context.detailRecoveryRequests, ["signals"]);
+    assert.equal(context.recoveryRequests, 0);
     page = {...page, rows: []};
     await run("loadSignals({force: true})");
     assert.equal(run("signalRows.length"), 0);
@@ -557,7 +660,8 @@ test("signal and event pages keep prior rows when an incomplete page arrives", a
     await run("loadEvents({force: true})");
     assert.equal(run("eventRows[0].symbol"), "old");
     assert.match(run("eventLoadError"), /事件分頁統計不完整/);
-    assert.equal(context.recoveryRequests, 2);
+    assert.deepEqual(context.detailRecoveryRequests, ["signals", "events"]);
+    assert.equal(context.recoveryRequests, 0);
     page = {...page, order_total: 0};
     await run("loadEvents({force: true})");
     assert.equal(run("eventRows.length"), 0);
@@ -565,30 +669,59 @@ test("signal and event pages keep prior rows when an incomplete page arrives", a
   }
 });
 
-test("signal range has a longer cold-read deadline without slowing the latest-day deadline", async () => {
-  for (const latestOnly of [true, false]) {
-    const {context, run, data} = harness({latestOnly});
+test("a single historical day uses archive deadlines without slowing live reads", async () => {
+  for (const overnight of [false, true]) {
+    const {context, run, data} = harness({latestOnly:true, overnight});
+    const seen=[];
+    Object.assign(context,{URLSearchParams,
+      fetchWithTimeout:async (_url,options)=>{seen.push(options.timeoutMs); return new Response("{}");},
+      Dashboard:{readJsonResponse:async()=>({})}});
+    // The user can have a historical snapshot selected while the official
+    // session clock still points at today's trading date.
+    context.view={...data("2026-10-15"),session_clock:{display_session_date:"2026-10-16"}};
+    run("snapshot=view");
+    run(app.slice(app.indexOf("async function fetchDetailPage("),app.indexOf("function ",app.indexOf("async function fetchDetailPage(")+20)));
+    for (const kind of ["signals","positions"]) {
+      for (const day of ["2026-10-15","2026-10-16"]) {
+        context.params=new URLSearchParams({start_date:day,end_date:day,revision_scope:"latest"});
+        await run(`fetchDetailPage('${kind}', params)`);
+      }
+    }
+    assert.deepEqual(seen,[context.ARCHIVE_READ_TIMEOUT_MS,15000,context.ARCHIVE_READ_TIMEOUT_MS,15000]);
+  }
+});
+
+test("only long ranges and complete intraday revisions need the archive deadline", async () => {
+  for (const [latestOnly, revision, overnight, archive] of [
+    [true, "latest", false, false],
+    [true, "all", false, true],
+    [false, "latest", false, true],
+    [true, "all", true, false],
+    [false, "all", true, true],
+  ]) {
+    const {context, run, byId, data} = harness({latestOnly, overnight});
     context.initial = {...data("2026-10-16"), service_sync: {content_revision: 2}};
     run("snapshot = initial; syncFilters(snapshot)");
+    byId("signal-revision-filter").value = revision;
     const start = latestOnly ? "2026-10-16" : "2026-01-01";
     const page = {start_date: start, end_date: "2026-10-16", offset: 0,
-      returned: 0, total: 0, has_more: false, rows: [], revision_scope: "latest"};
+      returned: 0, total: 0, has_more: false, rows: [], revision_scope: revision};
     const timeouts = [];
     Object.assign(context, {
       SIGNAL_PAGE_SIZE: 100, URLSearchParams,
-      fetchWithTimeout: async (_url, options) => { timeouts.push(options.timeoutMs); return {}; },
+      fetchWithTimeout: async (_url, options) => { timeouts.push(options.timeoutMs); return new Response("{}"); },
       Dashboard: {readJsonResponse: async () => page},
       beginSilentTableUpdate: () => {}, compareByAbsoluteWeight: () => 0,
       syncFeaturePanelSelection: () => {}, renderSignals: () => {}, renderSignalFeaturePanel: () => {},
     });
-    run(app.slice(app.indexOf("async function loadSignals({"), app.indexOf("async function loadPositions({")));
+    run(app.slice(app.indexOf("function signalPageParams("), app.indexOf("async function loadPositions({")));
     await run("loadSignals({force: true})");
-    assert.deepEqual(timeouts, [latestOnly ? 15000 : 30000]);
+    assert.deepEqual(timeouts, [archive ? context.ARCHIVE_READ_TIMEOUT_MS : 15000]);
     assert.equal(run("signalLoadError"), "");
   }
 });
 
-test("independent view failures coalesce a bounded retry of the current selection without a new revision", () => {
+test("status failures coalesce a bounded retry of the current selection without a new revision", () => {
   for (const overnight of [false, true]) {
     const {context, run, byId, timers} = harness({overnight});
     const refreshed = [];
@@ -609,6 +742,31 @@ test("independent view failures coalesce a bounded retry of the current selectio
     run("cancelStatusRecovery(); document.hidden = true; scheduleStatusRecovery()");
     assert.equal(timers.size, 0);
   }
+});
+
+test("detail retry is per view, does not refresh status, and drops an outdated date/owner", () => {
+  const {context, run, timers} = harness();
+  const reads = [];
+  context.refresh = () => reads.push("status");
+  context.retry = () => reads.push("signals");
+  context.scope = "old-owner";
+  run(app.slice(app.indexOf("function cancelStatusRecovery()"), app.indexOf("function activateTwPublicMonitor()")));
+  run("snapshot = {}; scheduleDetailRecovery('signals', () => scope, retry); scheduleDetailRecovery('signals', () => scope, retry)");
+  assert.equal(timers.size, 1);
+  assert.equal([...timers.values()][0].ms, 250);
+  const fire = () => {
+    const [id, timer] = [...timers][0];
+    timers.delete(id);
+    timer.fn();
+  };
+  fire();
+  assert.deepEqual(reads, ["signals"]);
+  run("scheduleDetailRecovery('signals', () => scope, retry)");
+  assert.equal([...timers.values()][0].ms, 500);
+  context.scope = "new-owner";
+  fire();
+  assert.deepEqual(reads, ["signals"]);
+  assert.equal(run("detailRecoveries.size"), 0);
 });
 
 test("changed filters hide old rows and reject a late response from the old scope", async () => {
@@ -636,7 +794,7 @@ test("changed filters hide old rows and reject a late response from the old scop
   run(app.slice(app.indexOf("async function loadPositions({"), app.indexOf("async function loadEvents({")));
   const pending = run("loadPositions({force: true})");
   byId("symbol-filter").value = "1101";
-  release({});
+  release(new Response("{}"));
   await pending;
   assert.equal(run("positionRows[0].symbol"), "2330");
   assert.notEqual(run("positionSelectionKey"), run("detailSelectionKey('positions')"));
@@ -668,9 +826,10 @@ test("all detail tables reject mixed page totals during append", () => {
     returned: 1, total: 3, has_more: true, rows: [{symbol: "2330"}],
     order_total: 2, fill_total: 1};
   context.page = page;
+  context.params = new URLSearchParams({offset:"1",limit:"100",start_date:"2026-09-16",end_date:"2026-09-16"});
   for (const kind of ["訊號", "持倉", "事件"]) {
     context.kind = kind;
-    assert.throws(() => run("validateDetailPage(page, {kind, offset: 1, limit: 100, expectedTotal: 2})"), /分頁範圍或筆數不完整/);
+    assert.throws(() => run("validateDetailPage(page, {kind, params, expectedTotal: 2})"), /分頁範圍或筆數不完整/);
   }
 });
 

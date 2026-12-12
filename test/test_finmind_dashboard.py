@@ -17,6 +17,25 @@ def _write(path: Path, value: dict) -> None:
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
+@pytest.mark.parametrize(("tier", "sponsor_state", "admission", "health"), [
+    ("Free", "not_entitled", {}, "updating"),
+    ("SponsorPro", "not_entitled", {}, "degraded"),
+    ("SponsorPro", "disk_guard", {"reason": "capacity_sample_expired", "probe_inflight": True}, "updating"),
+    ("SponsorPro", "disk_guard", {"reason": "physical_backing_reserve"}, "degraded"),
+])
+def test_subscription_and_capacity_wait_do_not_hide_genuine_worker_failures(tmp_path, tier, sponsor_state, admission, health):
+    now = datetime(2026, 12, 1, tzinfo=UTC)
+    root = tmp_path / "data_finmind"
+    _write(root / "status.json", {"state": "backfilling", "observed_at_utc": now.isoformat()})
+    _write(root / "sponsor/status.json", {"state": sponsor_state, "tier": tier, "capacity_admission": admission,
+                                          "observed_at_utc": now.isoformat()})
+    result = build_finmind_public_status(tmp_path, now=now)
+    assert result["health"] == health
+    assert result["acquisition"]["sponsor_entitlement_wait"] == (tier == "Free")
+    if tier == "Free":
+        assert any(row["state"] == "waiting_entitlement" for row in result["datasets"])
+
+
 def test_finmind_page_uses_receipts_and_worker_only_quota(tmp_path: Path, monkeypatch) -> None:
     now = datetime(2026, 9, 25, 8, 0, tzinfo=UTC)
     root = tmp_path / "data_finmind"
@@ -270,7 +289,7 @@ def test_finmind_ui_does_not_consume_legacy_partition_based_eta() -> None:
     assert "分割數不等於請求數" in javascript + html
     assert 'unbatched_task_projection' not in javascript
     assert 'id="download-global-eta-basis"' in html
-    assert 'app.js?v=24' in html
+    assert 'app.js?v=25' in html
 
 
 def test_finmind_ui_legacy_numeric_values_still_render_unknown() -> None:

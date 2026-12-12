@@ -1,4 +1,5 @@
 from contextlib import contextmanager, nullcontext
+from datetime import UTC, datetime
 from http.client import HTTPConnection
 from pathlib import Path
 import json
@@ -8,11 +9,12 @@ import pytest
 
 from stockagent.live.dashboard_access import access_description, permitted_path, project_html
 from stockagent.live.public_dashboards import sanitize_member_dashboard_payload, sanitize_tw_positions, sanitize_tw_status
+from stockagent.live import training_live, training_monitor, training_monitor_detail
 from scripts import serve_public_dashboards as gateway
 
 
 @contextmanager
-def listener(audience):
+def listener(audience, *, repo_root=None):
     root = Path(__file__).resolve().parents[1]
     server = gateway.PublicDashboardServer(
         ("127.0.0.1", 0), audience=audience,
@@ -22,7 +24,7 @@ def listener(audience):
         shioaji_static_root=root / "services/shioaji_api_dashboard",
         openbb_static_root=root / "services/openbb_archive_dashboard",
         data_monitor_static_root=root / "services/data_monitor_dashboard",
-        traffic_static_root=root / "services/traffic_dashboard", repo_root=root,
+        traffic_static_root=root / "services/traffic_dashboard", repo_root=repo_root or root,
         taifex_upstream="http://127.0.0.1:1", tw_upstream="http://127.0.0.1:1")
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -37,7 +39,12 @@ def listener(audience):
 
 
 @pytest.mark.parametrize("path", ["/tej/", "/finlab/api/status", "/traffic/api/history", "/data-monitor/api/features",
-                                  "/news/app.js", "/taifex/", "/shioaji", "/openbb/index.html"])
+                                  "/news/app.js", "/taifex/", "/shioaji", "/openbb/index.html",
+                                  "/training", "/training/", "/training/app.js", "/training/api/status", "/training/api/live",
+                                  "/training/experiment/?run=control-0845", "/training/experiment.js",
+                                  "/training/api/experiment?run=control-0845&fold=14", "/training/history/",
+                                  "/training/api/live-loss?node=penguin&job=aaaaaaaaaaaaaaaaaaaaaaaa",
+                                  "/training/api/history", "/training/history.js"])
 def test_public_denies_private_pages_assets_and_apis_even_with_forged_role(path):
     with listener("public") as (_, conn):
         conn.request("GET", path, headers={"X-WireGuard-Role": "owner", "X-WireGuard-Identity": "trusted-lan",
@@ -53,11 +60,11 @@ def test_html_projection_removes_private_cards_before_delivery_and_does_not_muta
     public = project_html(html, owner=False)
     owner = project_html(html, owner=True)
     assert b'content="public"' in public and b'content="owner"' in owner
-    for slug in [b'tej/', b'finlab/', b'traffic/', b'data-monitor/', b'news/']:
+    for slug in [b'tej/', b'finlab/', b'traffic/', b'data-monitor/', b'news/', b'training/']:
         assert b'href="' + slug + b'"' not in public
         assert b'href="' + slug + b'"' in owner
     assert public.count(b'class="dashboard-card ') == 2
-    assert owner.count(b'class="dashboard-card ') == 11
+    assert owner.count(b'class="dashboard-card ') == 12
     assert b'dashboard-core.js?v=20' in public
     assert b'access-v2' not in public
 
@@ -118,15 +125,16 @@ def test_member_sees_all_page_shells_without_claiming_owner_prices():
     html = (Path(__file__).resolve().parents[1] / "services/public_dashboards/index.html").read_bytes()
     member = project_html(html, audience="member")
     assert b'content="member"' in member
-    assert member.count(b'class="dashboard-card ') == 11
+    assert member.count(b'class="dashboard-card ') == 12
     assert access_description(audience="member") == {
         "schema_version": 1, "audience": "member", "pages": "all", "private_prices": False}
-    for path in ["/news/", "/tej/", "/finlab/api/status", "/traffic/app.js"]:
+    for path in ["/news/", "/tej/", "/finlab/api/status", "/traffic/app.js", "/training/api/status"]:
         assert permitted_path(path, audience="member")
 
 
 @pytest.mark.parametrize("path", ["/news/", "/tej/", "/finlab/", "/finmind/", "/traffic/",
-                                  "/data-monitor/", "/shioaji/", "/taifex/", "/openbb/"])
+                                  "/data-monitor/", "/shioaji/", "/taifex/", "/openbb/", "/training/",
+                                  "/training/experiment/?run=control-0845", "/training/history/"])
 def test_member_can_read_all_registered_page_shells(path):
     with listener("member") as (_, conn):
         conn.request("GET", path)
@@ -135,6 +143,135 @@ def test_member_can_read_all_registered_page_shells(path):
         assert response.getheader("X-StockAgent-Audience") == "member"
         assert response.getheader("Cache-Control") == "private, no-store"
         assert b'content="member"' in response.read()
+
+
+@pytest.mark.parametrize("audience", ["owner", "member"])
+def test_training_api_reads_current_snapshot_and_denies_modification(tmp_path, monkeypatch, audience):
+    path = tmp_path / "status.json"
+    stamp = datetime.now(UTC).isoformat()
+    view = {"controls": [{"clock": "08:45", "state": "complete"}], "queue": []}
+    path.write_text(json.dumps({"contract": training_monitor.SNAPSHOT_CONTRACT, "observed_at": stamp,
+                                "checked_at": stamp, "source_state": "ok", "view": view}), encoding="utf-8")
+    monkeypatch.setattr(training_monitor, "SNAPSHOT_PATH", path)
+    with listener(audience) as (_, conn):
+        conn.request("GET", "/training/api/status")
+        response = conn.getresponse()
+        assert response.status == 200
+        assert response.getheader("Cache-Control") == "private, no-store"
+        assert response.getheader("X-StockAgent-Audience") == audience
+        assert json.loads(response.read()) == {
+            "contract": training_monitor.SNAPSHOT_CONTRACT, "feed_state": "fresh", "view": view,
+            "observed_at": stamp, "checked_at": stamp, "refresh_seconds": 60,
+        }
+
+        conn.request("POST", "/training/api/status")
+        response = conn.getresponse()
+        assert response.status == 405
+        assert response.getheader("Allow") == "GET, HEAD"
+        response.read()
+
+
+@pytest.mark.parametrize("audience", ["owner", "member"])
+def test_training_live_api_keeps_idle_distinct_from_unreachable(monkeypatch, tmp_path, audience):
+    path = tmp_path / "live.json"
+    stamp = datetime.now(UTC).isoformat()
+    path.write_text(json.dumps({"contract": training_live.CONTRACT, "nodes": [
+        {"node": "penguin", "source_state": "ok", "observed_at": stamp, "jobs": []},
+        {"node": "vastai1T", "source_state": "unavailable", "observed_at": stamp, "jobs": [],
+         "ssh_target": "private"},
+    ]}), encoding="utf-8")
+    monkeypatch.setattr(training_live, "SNAPSHOT_PATH", path)
+    with listener(audience) as (_, conn):
+        conn.request("GET", "/training/api/live")
+        response = conn.getresponse()
+        assert response.status == 200 and response.getheader("Cache-Control") == "private, no-store"
+        result = response.read()
+        body = json.loads(result)
+        assert body["refresh_seconds"] == 10 and b"private" not in result
+        assert [node["state"] for node in body["nodes"]] == ["fresh", "unreachable"]
+        conn.request("GET", "/training/api/live?node=vasti1T")
+        response = conn.getresponse()
+        assert response.status == 400
+        response.read()
+
+
+def test_training_live_loss_serves_only_the_observed_curve(monkeypatch, tmp_path):
+    path = tmp_path / "live.json"
+    stamp = datetime.now(UTC).isoformat()
+    job_id, revision = "a" * 24, "c" * 64
+    path.write_text(json.dumps({"contract": training_live.CONTRACT, "nodes": [
+        {"node": "penguin", "source_state": "ok", "observed_at": stamp,
+         "jobs": [{"id": job_id, "state": "running", "curve_revision": revision}]},
+    ]}), encoding="utf-8")
+    curve = training_live.curve_file(path, "penguin", job_id, revision)
+    curve.parent.mkdir()
+    loss = [[1, 2], [0.3, 0.2], [0.35, 0.3], [0.4, None]]
+    curve.write_text(json.dumps({"revision": revision, "loss": loss}), encoding="utf-8")
+    monkeypatch.setattr(training_live, "SNAPSHOT_PATH", path)
+    with listener("member") as (_, conn):
+        for query, code in [(f"node=penguin&job={job_id}", 200), ("node=other&job=" + job_id, 404),
+                            (f"node=..&job={job_id}", 400), (f"node=penguin&job={job_id}&fold=42", 400)]:
+            conn.request("GET", f"/training/api/live-loss?{query}")
+            response = conn.getresponse()
+            assert response.status == code
+            body = response.read()
+            if code == 200:
+                data = json.loads(body)
+                assert data["loss"] == loss and data["revision"] == revision
+                assert "curve_revision" not in data["job"] and response.getheader("Cache-Control") == "private, no-store"
+
+
+@pytest.mark.parametrize("audience", ["owner", "member"])
+def test_training_experiment_api_bounds_scope_and_limits_artifact_locations(monkeypatch, tmp_path, audience):
+    from stockagent.live.training_backtest_day import write_day_projection
+
+    # The published roster can enroll a case newer than the gateway code.
+    run = "0845-published_new_variant"
+    path = "artifacts/markets/experiment/fold_14/model.pt"
+    stamp = datetime.now(UTC).isoformat()
+    revision = "a" * 64
+    marker = {"fold": 14, "revision": revision, "summary": {"fold": 14, "state": "complete",
+                                                          "scopes": {"full": {"rows": 1}}}}
+    index = {"contract": training_monitor_detail.CONTRACT, "observed_at": stamp, "checked_at": stamp,
+             "source_state": "ok", "runs": {run: {"name": "Unit MGDA", "clock": "08:45", "folds": [marker],
+                                                  "location": "artifacts/markets/experiment", "reports": []}}}
+    (tmp_path / "index.json").write_text(json.dumps(index), encoding="utf-8")
+    training_monitor_detail.record_file(tmp_path, run, 14).write_text(json.dumps({
+        "revision": revision, "loss": [[1], [0.1], [0.2]], "nav": [["2026-01-02"], [1.1], [1.01]],
+        "log_nav": [["2026-01-02"], [0.04139268515822507], [0.004321373782642578]],
+        "locations": {"model": path},
+    }), encoding="utf-8")
+    write_day_projection(tmp_path, run, 14, revision, {"2026-01-02": {"strategy": {"pnl": 100, "positions": [["ABC", 2, 0]]}}})
+    monkeypatch.setattr(training_monitor_detail, "detail_root", lambda: tmp_path)
+    with listener(audience) as (_, conn):
+        route = "/training/api/experiment"
+        conn.request("GET", f"{route}?run={run}&fold=14", headers={"X-WireGuard-Role": "owner"})
+        response = conn.getresponse()
+        assert response.status == 200 and response.getheader("Cache-Control") == "private, no-store"
+        body = json.loads(response.read())["view"]
+        assert body["loss"] == [[1], [0.1], [0.2]]
+        if audience == "owner":
+            assert body["locations"]["fold"]["model"] == path
+        else:
+            assert "locations" not in body and path not in json.dumps(body)
+        conn.request("GET", f"{route}?run={run}&fold=14&date=2026-01-02&revision={revision}")
+        response = conn.getresponse()
+        assert response.status == 200
+        day = json.loads(response.read())
+        assert day["strategy"]["positions"] == [["ABC", 2, 0]] and day["strategy"]["pnl"] == 100
+        assert day["strategy"]["simple_return"] == pytest.approx(0.1)
+        assert path not in json.dumps(day)
+        for selected, expected in [("2026-01-03", 404), ("2026-02-31", 400)]:
+            conn.request("GET", f"{route}?run={run}&fold=14&date={selected}&revision={revision}")
+            response = conn.getresponse()
+            assert response.status == expected
+            response.read()
+        for query in ("run=../../etc/passwd", f"run={run}&fold=1", f"run={run}&run={run}",
+                      f"run={run}&path=/tmp/model.pt", "", "run=control-0845&fold=15"):
+            conn.request("GET", f"{route}?{query}")
+            response = conn.getresponse()
+            assert response.status == 400
+            response.read()
 
 
 def test_member_provider_payload_keeps_metadata_but_drops_raw_quotes_and_secrets():
@@ -167,7 +304,7 @@ def test_private_quotes_require_server_argument_and_keep_credential_redaction_an
         sanitize_tw_positions({**raw, "production_order_possible": True}, private_prices=True)
 
 
-def test_both_http_audiences_separate_quotes_cache_validators_and_ignore_identity_headers(monkeypatch):
+def test_both_http_audiences_separate_quotes_cache_validators_and_ignore_identity_headers(monkeypatch, tmp_path):
     raw = {"simulation_only": True, "production_order_possible": False,
            "rows": [{"symbol": "2330", "market": "paper", "last_mark_price": 123.456789}],
            "offset": 0, "limit": 1, "returned": 1, "total": 1, "has_more": False}
@@ -175,7 +312,7 @@ def test_both_http_audiences_separate_quotes_cache_validators_and_ignore_identit
     # This synthetic page tests audience isolation, not the live trading
     # engine's changing commit. Fence behavior has its own integration tests.
     monkeypatch.setattr(gateway, 'committed_paper_read_guard', lambda _: nullcontext())
-    with listener('public') as (pub, pc), listener('owner') as (own, oc):
+    with listener('public', repo_root=tmp_path) as (pub, pc), listener('owner', repo_root=tmp_path) as (own, oc):
         pub.content_token = own.content_token = lambda *args, **kwargs: 'fixed-revision'
         path = '/tw-day-trade/api/positions?limit=1'
         pc.request('GET', path, headers={'X-WireGuard-Role': 'owner'})
@@ -195,13 +332,15 @@ def test_both_http_audiences_separate_quotes_cache_validators_and_ignore_identit
         assert pub._cache is not own._cache
 
 
-def test_member_quotes_match_public_policy_and_cannot_validate_owner_cache(monkeypatch):
+def test_member_quotes_match_public_policy_and_cannot_validate_owner_cache(monkeypatch, tmp_path):
     raw = {"simulation_only": True, "production_order_possible": False,
            "rows": [{"symbol": "2330", "market": "paper", "last_mark_price": 123.456789}],
            "offset": 0, "limit": 1, "returned": 1, "total": 1, "has_more": False}
     monkeypatch.setattr(gateway, "build_dashboard_position_page", lambda **kwargs: raw)
     monkeypatch.setattr(gateway, "committed_paper_read_guard", lambda _: nullcontext())
-    with listener("owner") as (owner, oc), listener("member") as (member, mc), listener("public") as (public, pc):
+    with (listener("owner", repo_root=tmp_path) as (owner, oc),
+          listener("member", repo_root=tmp_path) as (member, mc),
+          listener("public", repo_root=tmp_path) as (public, pc)):
         for server in (owner, member, public):
             server.content_token = lambda *args, **kwargs: "fixed-revision"
         path = "/tw-day-trade/api/positions?limit=1"

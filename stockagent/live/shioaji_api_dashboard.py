@@ -111,6 +111,8 @@ class ShioajiMonitorPaths:
     historical_market_inventory: Path | None = None
     futures_history_scheduler: Path | None = None
     historical_market_scheduler: Path | None = None
+    us_history_summary: Path | None = None
+    us_history_schedule: Path | None = None
 
     @classmethod
     def from_repo(cls, repo_root: Path) -> ShioajiMonitorPaths:
@@ -155,6 +157,8 @@ class ShioajiMonitorPaths:
             / "artifacts/data_repair/shioaji_futures_history/scheduler.json",
             historical_market_scheduler=root
             / "artifacts/data_repair/shioaji_historical_market_data/scheduler.json",
+            us_history_summary=root / "data_us_shioaji/summary.json",
+            us_history_schedule=root / "artifacts/data_repair/shioaji_us_history/scheduler.json",
         )
 
 
@@ -329,6 +333,8 @@ def _storage_view(payload: dict[str, Any] | None, *, now: datetime) -> dict[str,
 _PIPELINE_CONSUMERS: Final[dict[str, tuple[str, ...]]] = {
     "futures_history": ("futures_history_backfill",),
     "historical_market_data": ("historical_market_data_backfill",),
+    "us_stock_kbars": ("us_stock_kbars",),
+    "us_stock_ticks": ("us_stock_ticks",),
     "stock_minute": ("stock_minute_backfill", "stock_minute_gap_recovery"),
     "stock_daily": ("stock_daily_legacy_backfill", "stock_daily_materializer"),
     "fop_stream": ("taifex_fop_stream",),
@@ -2293,6 +2299,8 @@ def _build_pipelines(
             "latest_at_utc": hft_latest,
             "eta": _continuous_eta(
                 "每個新即時交易日落盤後持續產生衍生資料，不存在總完工日。"
+            ) if hft_ready else _eta(
+                "waiting_audit", confidence="none", basis="等待已落盤 Tick 與 BidAsk 衍生資料的稽核收據。",
             ),
             "fields": [
                 "價差",
@@ -2410,16 +2418,24 @@ def _build_pipelines(
             and int((historical_market_summary or {}).get("pending_queries") or 0)
             == 0
         )
-        if market_complete:
+        if market_wait_reason in {"live_connection_reservation", "history_login_slot_busy", "connection_capacity"}:
+            market_status, market_label = "waiting", "連線額度保留即時行情"
+        elif market_wait_reason == "verification_storage_headroom":
+            market_status, market_label = "waiting", "等待工作卷寫入空間"
+        elif market_wait_reason == "traffic_sample_unavailable":
+            market_status, market_label = "waiting", "等待有效流量觀測"
+        elif market_wait_reason == "next_safe_quota_window":
+            market_status, market_label = "waiting", "等待歷史流量"
+        elif market_wait_reason == "live_priority_window":
+            market_status, market_label = "waiting", "即時行情優先"
+        elif market_complete:
             market_status, market_label = "complete", "Receipt 全部完成"
+        elif market_schedule is not None:
+            market_status, market_label = "waiting", "等待下次排程"
         elif market_state == "waiting_traffic":
             market_status, market_label = "waiting", "等待歷史流量"
         elif market_state == "waiting_market":
             market_status, market_label = "waiting", "即時行情優先"
-        elif market_wait_reason in {"live_connection_reservation", "history_login_slot_busy", "connection_capacity"}:
-            market_status, market_label = "waiting", "連線額度保留即時行情"
-        elif market_schedule is not None:
-            market_status, market_label = "waiting", "等待下次排程"
         elif historical_market_service.get("active"):
             market_status, market_label = "active", "持續下載"
         elif historical_market_summary:
@@ -2455,7 +2471,7 @@ def _build_pipelines(
                 elapsed_seconds=(historical_market_progress or {}).get(
                     "elapsed_seconds"
                 ),
-                active=bool(historical_market_service.get("active")),
+                active=bool(historical_market_service.get("active")) and market_schedule is None,
                 complete=False,
                 complete_basis="所有歷史查詢 receipt 已完成。",
                 running_basis=(
@@ -2551,6 +2567,124 @@ def _build_pipelines(
     return pipelines
 
 
+def _us_history_pipelines(
+    paths: ShioajiMonitorPaths, *, service: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    if paths.us_history_summary is None or paths.us_history_schedule is None:
+        return []
+    report = _read_json(paths.us_history_summary) or {}
+    schedule = _read_json(paths.us_history_schedule) or {}
+    state = report.get("state") or "awaiting_catalog"
+    if schedule.get("observed_at_utc", "") > report.get("observed_at_utc", ""):
+        state = schedule.get("state", state)
+        if state == "deferred":
+            reason = schedule.get("reason")
+            if reason in {"production_marketdata_permission_rejected", "production_api_key_rejected",
+                          "production_ip_rejected", "filesystem_reserve", "physical_backing_reserve"}:
+                state = reason
+    if service is not None and not service.get("active") and state in ("running", "connecting_readonly"):
+        state = "interrupted"
+    labels = {
+        "us_regular_session": "美股正規盤中，盤外續抓",
+        "tw_opening_reservation": "台股開盤作業優先",
+        "live_connection_reservation": "保留盤中行情連線",
+        "history_login_slot_busy": "既有歷史下載使用連線中",
+        "higher_priority_history_waiting": "優先查詢等候連線",
+        "shared_traffic_reserve": "已達歷史流量門檻",
+        "us_source_unverified": "等待美股資料權限或來源實測",
+        "production_marketdata_permission_rejected": "永豐拒絕目前金鑰的正式環境行情權限",
+        "production_api_key_rejected": "目前金鑰未通過永豐正式環境驗證",
+        "production_ip_rejected": "永豐正式環境拒絕目前連線位址",
+        "filesystem_reserve": "工作卷寫入空間待恢復",
+        "physical_backing_reserve": "實體磁碟寫入空間待恢復",
+        "awaiting_catalog": "等待官方商品清單",
+        "running": "正在下載",
+        "connecting_readonly": "正在連接正式行情",
+        "batch_boundary": "等待下一批",
+        "no_due_queries": "已檢查本輪可派工作",
+        "failed": "下載失敗",
+        "deferred": "等待重新檢查",
+        "interrupted": "上輪中斷，等待續傳",
+    }
+    access = _read_json(paths.us_history_schedule.with_name("marketdata_access.json")) or {}
+    access_label = {
+        "production_marketdata_login_succeeded": "最近一輪正式唯讀登入成功",
+        **{key: labels[key] for key in ("production_marketdata_permission_rejected",
+            "production_api_key_rejected", "production_ip_rejected")},
+    }.get(access.get("state")) if isinstance(access.get("state"), str) else None
+    access_at = _parse_datetime(access.get("observed_at_utc"))
+    output = []
+    for name, title, kinds in (
+        ("us_stock_kbars", "美股全市場分鐘 K 與正規盤日 K", ("kbars", "regular", "extended")),
+        ("us_stock_ticks", "美股全市場逐筆成交", ("ticks",)),
+    ):
+        counts = [report.get("work", {}).get(kind, {}) for kind in kinds]
+        stores = [report.get("stored", {}).get(kind, {}) for kind in kinds]
+        total = sum(sum(row.values()) for row in counts)
+        complete = sum(row.get("complete", 0) for row in counts)
+        empty = sum(row.get("observed_empty", 0) for row in counts)
+        metrics = [
+            _metric("目錄商品", report.get("current_contracts")),
+            _metric("持有效資料的查詢", complete),
+            _metric("來源空回", empty),
+            _metric("已存列數", sum(r.get("rows", 0) for r in stores)),
+            _metric("下次排程檢查", schedule.get("next_check_at_utc"), value_format="datetime"),
+            _metric(
+                "下一個可回補時窗（仍須有連線與流量）",
+                schedule.get("next_eligible_timer_at_utc"),
+                value_format="datetime",
+            ),
+        ]
+        if name == "us_stock_kbars":
+            metrics.append(_metric("正規盤衍生日 K", sum(r.get("daily_rows", 0) for r in stores)))
+        if access.get("read_only") is True and access_label and access_at is not None:
+            metrics.extend((_metric("最近正式登入結果", access_label),
+                            _metric("正式登入觀測時間", access_at.isoformat(), value_format="datetime")))
+        times = []
+        for key, label, fn in (("first_ns", "最早來源時間", min), ("last_ns", "最新來源時間", max)):
+            seq = [s[key] for s in stores if s.get(key) is not None]
+            stamp = datetime.fromtimestamp(fn(seq) // 1_000_000_000, UTC).isoformat() if seq else None
+            times.append(stamp)
+            metrics.append(_metric(label, stamp, value_format="datetime"))
+        output.append(
+            {
+                "id": name,
+                "title": title,
+                "category": "historical",
+                "quota": "historical",
+                "api_surface": "api.ticks(full=True, offset=…)"
+                if name.endswith("ticks")
+                else "api.kbars(sessions=…)",
+                "status": "active"
+                if state == "running"
+                else "attention"
+                if state in ("failed", "interrupted", "consecutive_source_or_schema_errors",
+                             "production_marketdata_permission_rejected", "production_api_key_rejected",
+                             "production_ip_rejected")
+                else "waiting",
+                "status_label": labels.get(state, "等待來源或下次排程"),
+                "coverage": _coverage(
+                    complete + empty, total, unit="查詢分區", label="已查證分區（含來源空回）"
+                )
+                if total
+                else None,
+                "rows": sum(s.get("rows", 0) for s in stores) if report else None,
+                "latest_at_utc": report.get("observed_at_utc"),
+                "data_first": times[0],
+                "data_through": times[1],
+                "service": _service_view(service or {}),
+                "fields": ["UTC 奈秒", "美東交易時段", "成交量（股）"],
+                "metrics": metrics,
+                "warnings": [],
+                "detail": "優先保留即時行情、插隊查詢及台股回補所需額度。逐筆保留同時刻的不同成交。",
+                "eta": _eta(
+                    "estimating_targets", confidence="none", basis="逐筆頁數與可用歷史流量須依永豐實測。"
+                ),
+            }
+        )
+    return output
+
+
 def _monitor_evidence(
     paths: ShioajiMonitorPaths, units: Sequence[str], *, runner: CommandRunner,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
@@ -2609,6 +2743,8 @@ def build_shioaji_public_status(
     observed = observed.astimezone(UTC)
     selected_paths = paths or ShioajiMonitorPaths.from_repo(Path(repo_root))
     service_units = [HISTORY_UNIT, CAPTURE_UNIT]
+    if selected_paths.us_history_schedule is not None:
+        service_units.append("stockagent-shioaji-us-history.service")
     if selected_paths.historical_market_summary is not None:
         service_units.append(HISTORICAL_MARKET_UNIT)
     if selected_paths.minute_summary is not None:
@@ -2763,6 +2899,7 @@ def build_shioaji_public_status(
         traffic=traffic,
         timing_ms=pipeline_timing_ms if timing_ms is not None else None,
     )
+    pipelines.extend(_us_history_pipelines(selected_paths, service=service_states.get("stockagent-shioaji-us-history.service",{})))
     if timing_ms is not None:
         timing_ms.update({
             f"pipeline.{name}": elapsed

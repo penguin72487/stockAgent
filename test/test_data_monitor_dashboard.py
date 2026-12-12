@@ -19,6 +19,268 @@ from stockagent.live.data_monitor_dashboard import (
 )
 
 
+def test_fred_wave_persists_between_batches_and_accepts_zero_new_segments(tmp_path):
+    instant = datetime(2026, 12, 6, 15, tzinfo=UTC)
+    state = tmp_path / 'data_openBB/_state'
+    state.mkdir(parents=True)
+    path = state / 'l1_compaction_attempt_latest.json'
+    status = {'l1_compaction': {'generated_at_utc': instant.isoformat(), 'fred_query_published': True}}
+    def get_wave():
+        return next(r for r in dashboard._targeted_recovery_sources(tmp_path, now=instant, openbb=status)
+                    if r['id'] == 'openbb:fred-l1-wave')
+    path.write_text(json.dumps({'state': 'running', 'phase': 'manifest_open'}))
+    assert get_wave()['status'] == 'waiting'
+    path.write_text(json.dumps({'state': 'completed', 'publication_stage': 'status_published',
+        'concurrent_acquisition_endpoint': 'economy.fred_series', 'started_at_utc': instant.isoformat(),
+        'finished_at_utc': instant.isoformat(), 'new_segments': 0}))
+    row = get_wave()
+    assert (row['status'], row['eta']['state'], row['coverage']) == ('current', 'complete', None)
+
+
+def test_fred_request_eta_keeps_observed_pauses_and_a_separate_quota_floor(tmp_path):
+    now = datetime(2026,12,7,0,tzinfo=UTC)
+    directory=tmp_path/'data_openBB/_state'
+    directory.mkdir(parents=True)
+    (directory/'provider_scheduler.json').write_text(json.dumps({'providers':{'fred':{'requests_per_second':2}}}))
+    work={'mode':'fred_release_incremental_v1','observation_status':{'success':{'tasks':3600},'pending':{'tasks':7200}},
+          'catalog_page_status':{'success':1},'previous_observation_sample':{'at_utc':(now-timedelta(minutes=10)).isoformat(),'resolved':3550},
+          'observation_samples':[{'at_utc':(now-timedelta(hours=1)).isoformat(),'resolved':0}]}
+    def read():
+        (directory/'fred_incremental_plan.json').write_text(json.dumps({'updated_at_utc':now.isoformat(),'datasets':[work]}))
+        return next(r['eta'] for r in dashboard._targeted_recovery_sources(tmp_path,now=now,openbb={})
+                    if r['id']=='openbb:fred-incremental')
+    eta=read()
+    assert dashboard._parse_time(eta['estimated_complete_at_utc'])==now+timedelta(hours=2)
+    assert dashboard._parse_time(eta['earliest_complete_at_utc'])==now+timedelta(hours=1)
+    assert '每秒 0.08' in eta['basis']
+    work['observation_samples']=[]
+    work['previous_observation_sample']['resolved']=3600
+    assert read()['estimated_complete_at_utc'] is None
+
+
+def test_fred_backlog_uses_only_published_files_and_includes_time_between_publications(tmp_path):
+    instant = datetime(2026, 12, 6, 15, tzinfo=UTC)
+    catalog = {'generated_at_utc': instant.isoformat(), 'fred_query_published': True,
+        'fred_workload': {'compacted_files': 600, 'success_files': 1000, 'pending_files': 400, 'pending_rows': 2000},
+        'fred_previous_publication': {'at_utc': (instant-timedelta(minutes=10)).isoformat(), 'files': 500}}
+    def rows():
+        return {x['id']:x for x in dashboard._targeted_recovery_sources(tmp_path, now=instant, openbb={'l1_compaction':catalog})}
+    row = rows()['openbb:fred-l1-backlog']
+    assert dashboard._market_category(row) == 'macro'
+    assert row['coverage']['ratio'] == 0.6
+    assert row['eta']['remaining_seconds'] == 2400
+    assert '2,000' in row['status_label']
+    catalog['fred_workload']['success_files'] = 1600
+    assert 'openbb:fred-l1-backlog' not in rows()
+
+
+def test_binance_phase_requires_current_owner_and_matching_inventory(tmp_path):
+    instant = datetime(2026, 12, 6, 15, tzinfo=UTC)
+    directory = tmp_path / 'operations' / ('a'*16 + '-' + 'b'*32)
+    owner = {'state': 'processing', 'attempt_id': 'c'*32, 'started_at_utc': instant.isoformat()}
+    journal = {'datasets': {'binance': owner}, 'plan_sha256': 'e'*64,
+               'runtime_owner': {'active_dataset': 'finlab-research', 'active_attempt_id': 'd'*32}}
+    files = {tmp_path/'current.json': {'contract': 'all_catalog_incremental_migration_v1',
+             'operation_directory': str(directory), 'plan_sha256': 'e'*64}, directory/'progress.json': journal,
+             directory/'publication/binance.json': {'attempt_id': 'c'*32, 'dataset': 'binance',
+             'stage': 'routing_and_hashing', 'files_routed': 15, 'files_total': 80, 'observed_at_utc': instant.isoformat()}}
+    def row():
+        return dashboard._binance_publication_row(tmp_path, instant, lambda p: files.get(p, {}))
+    assert row()['status'] == 'waiting' and row()['coverage'] is None
+    files[directory/'publication/finlab-research.json'] = {'dataset': 'finlab-research', 'attempt_id': 'd'*32,
+        'stage': 'routing_and_hashing', 'files_routed': 50, 'files_total': 100, 'observed_at_utc': instant.isoformat()}
+    files[directory/'publication/finlab-research.phases.json'] = {'dataset': 'finlab-research', 'attempt_id': 'd'*32,
+        'phases': {'routing_and_hashing': {'first_observed_at_utc': (instant-timedelta(minutes=2)).isoformat()}}}
+    waiting = row()
+    assert 'FinLab' in waiting['status_label'] and waiting['eta']['estimated_complete_at_utc'] is None
+    assert dashboard._parse_time(waiting['eta']['predecessor_phase_complete_at_utc']) == instant + timedelta(minutes=2)
+    journal['runtime_owner'] = {'active_dataset': 'binance', 'active_attempt_id': 'c'*32}
+    assert row()['status'] == 'updating' and row()['coverage']['current'] == 15
+    owner.update(state='migration_committed', snapshot_id='fixed', manifest_sha256='f'*64)
+    proof = {'contract': 'stockagent.dataset_migration_commit.v1', 'dataset': 'binance', 'source_files': 80,
+             'encoded_members_present_at_expected_size': True, 'snapshot_id': 'fixed', 'manifest_sha256': 'f'*64}
+    files[directory/'migration-commits/binance.json'] = proof
+    assert row()['status'] == 'waiting'
+    proof.update(inventory_sha256='a'*64)
+    assert row()['status'] == 'current'
+
+
+def test_cold_install_keeps_measured_work_and_finmind_capacity_is_a_wait(tmp_path):
+    now = datetime(2026, 12, 7, tzinfo=UTC)
+    phase = {'stage':'installing_sealed_source_batch', 'small_pack_work':{'completed_bytes':250,'total_bytes':1000}}
+    label, done, total, unit = dashboard._cold_phase_measurement(phase)
+    assert '安裝冷庫物件' in label and (done,total,unit) == (250,1000,'bytes')
+    storage = tmp_path/'complement'
+    storage.mkdir()
+    path = storage/'status.json'
+    source = {'state':'disk_guard','observed_at_utc':now.isoformat(),'series':{'USStockPriceMinute':{
+        'target':100,'complete':61,'observed_empty':33}}}
+    path.write_text(json.dumps(source))
+    def row():
+        return next(r for r in dashboard._finmind_complement_sources(tmp_path,now=now,service={'active':True})
+                    if r['id']=='finmind:USStockPriceMinute')
+    assert row()['status']=='waiting' and '尚有 6 個分區' in row()['status_label']
+    source['series']['USStockPriceMinute']['not_entitled'] = 1
+    path.write_text(json.dumps(source))
+    assert row()['status']=='degraded'
+
+
+def test_accepted_fred_long_shows_historical_coverage_and_stale_receipt(tmp_path):
+    root = tmp_path / "data_openBB/compact_l1/economy/fred_series/long_v1"
+    root.mkdir(parents=True)
+    instant = datetime(2026, 11, 24, tzinfo=UTC)
+    contract = "openbb_l1_fred_long_v1"
+    (root / "progress.json").write_text(json.dumps({
+        "contract": contract, "state": "ready", "observed_at_utc": instant.isoformat(),
+        "source_rows_total": 100, "source_rows_complete": 100,
+        "source_segments_total": 2, "source_segments_complete": 2,
+    }))
+    head = {"contract": contract, "rows": 100, "source_segments": 2,
+            "first_date": "2000-01-01", "last_date": "2026-07-18"}
+    (root / "current.json").write_text(json.dumps(head))
+    openbb = {"l1_compaction": {"generated_at_utc": instant.isoformat(), "fred_query_published": True}}
+    rows = dashboard._targeted_recovery_sources(tmp_path, now=instant + timedelta(days=1), openbb=openbb)
+    fred = next(row for row in rows if row["id"] == "openbb:fred-long")
+    assert fred["status"] == "stale"
+    assert fred["data_through"] == "2026-07-18"
+    assert fred["record_stats"]["count"] == 100
+    assert fred["eta"]["estimated_complete_at_utc"] is None
+    assert dashboard._operation_state(fred, {
+        "automatic_update": True, "next_run_at_utc": (instant + timedelta(days=1, minutes=1)).isoformat(),
+    })[:2] == ("catching_up", "scheduled")
+
+    (root / "current.json").write_text(json.dumps({**head, "rows": 99}))
+    rows = dashboard._targeted_recovery_sources(tmp_path, now=instant, openbb=openbb)
+    assert next(row for row in rows if row["id"] == "openbb:fred-long")["status"] == "waiting"
+
+
+def test_tej_option_monitor_separates_scope_from_received_batches(tmp_path, monkeypatch):
+    from stockagent.live import tej_dashboard
+
+    instant = datetime(2026, 11, 26, 6, 24, tzinfo=UTC)
+    stage = tmp_path / "artifacts/markets/tej_options_20261124_v1"
+    stage.mkdir(parents=True)
+    (stage / "batch_progress.json").write_text(json.dumps({
+        "contract": "tej_finite_option_archive_batches_v1", "observed_at_utc": instant.isoformat(),
+        "days_registered": 3, "days_total": 20, "current_day": "2026-09-23",
+        "registered_requests": {"2026-09-24": "a" * 64},
+    }))
+    monkeypatch.setattr(tej_dashboard, "option_archive_queue_progress", lambda *_: {
+        "batches": 56, "accepted": 10, "empty": 2, "exported_rows": 993,
+        "running": False, "remaining_service_seconds": 13696.3,
+    })
+    rows = {row["id"]: row for row in dashboard._targeted_recovery_sources(tmp_path, now=instant, openbb={})}
+    scope, market = rows["tej:option-axis-verification"], rows["tej:option-market-batches"]
+    assert (scope["coverage"]["current"], scope["coverage"]["total"]) == (3, 20)
+    assert scope["eta"]["remaining_seconds"] is None
+    assert (market["coverage"]["current"], market["coverage"]["total"]) == (10, 56)
+    assert market["record_stats"]["count"] == 993 and "2 批為來源明示空回" in market["detail"]
+    assert market["eta"]["remaining_seconds"] == 13697
+    assert market["eta"]["estimated_complete_at_utc"] is None
+
+    raw = tmp_path / "data_tej/raw"
+    raw.mkdir(parents=True)
+    dates = {f"2026-09-{day}": "a" * 64 for day in (24, 29, 30)}
+    for number, (day, seconds) in enumerate(zip(dates, (500, 560, 530), strict=True)):
+        task = "b" * 24
+        attempt = f"{task}-{number:032x}"
+        (stage / f"tej_finite_option_axis_{day.replace('-', '')}_live_readback_v1.json").write_text(json.dumps({
+            "contract": "tej_finite_company_date_axis_independent_readback_v1", "date": day,
+            "date_menu_contains_day": True, "query_attempt_id": attempt,
+        }))
+        (raw / f"{attempt}.json.flow.json").write_text(json.dumps({
+            "contract": "tej_monotonic_windows_full_flow_v1", "action": "plan",
+            "task_id": task, "windows_bridge_seconds": seconds,
+        }))
+    measured = dashboard._tej_option_axis_eta(stage, {"registered_requests": dates, "days_total": 20},
+                                              raw, checking=False, complete=False)
+    assert measured["remaining_seconds"] == 17 * 530
+    assert measured["estimated_complete_at_utc"] is None
+    (raw.parent / "worker_status.json").write_text(json.dumps({"state": "running"}))
+    monkeypatch.setattr(tej_dashboard, "_worker_alive", lambda *_: True)
+    latest_data_receipt = instant - timedelta(minutes=4)
+    monkeypatch.setattr(tej_dashboard, "option_archive_queue_progress", lambda *_: {
+        "batches": 56, "accepted": 10, "active_batches": 46, "exported_rows": 993,
+        "running": True, "remaining_service_seconds": 13696.3,
+        "latest_data_receipt_at_utc": latest_data_receipt.isoformat(),
+        "recent_completion_times": [(instant - timedelta(minutes=n)).isoformat() for n in (20, 14, 8, 2)],
+    })
+    rows = {row["id"]: row for row in dashboard._targeted_recovery_sources(tmp_path, now=instant, openbb={})}
+    assert rows["tej:option-market-batches"]["eta"]["remaining_seconds"] == 46 * 360
+    assert dashboard._parse_time(rows["tej:option-market-batches"]["latest_at_utc"]) == latest_data_receipt
+
+
+def test_etf_history_uses_its_live_timer_and_reports_source_blocks_separately():
+    now = datetime(2026, 12, 6, 4, 19, tzinfo=UTC)
+    row = {"id": "tw-public:mops_etf_quarterly_filing_holdings", "category": "tw_research_platform",
+           "status": "partial", "eta": {"state": "phase_estimate"}}
+    sources = {
+        "tw_public_catalogs": {"timer_active": True, "next_run_at_utc": (now + timedelta(hours=12)).isoformat()},
+        "tw_public_etf_history": {"timer_active": True, "next_run_at_utc": (now + timedelta(seconds=15)).isoformat()},
+    }
+    scheduled = dashboard._automation_for_row(row, now=now, refresh_services=sources)
+    assert scheduled["service_keys"] == ["tw_public_etf_history"]
+    assert dashboard._parse_time(scheduled["next_run_at_utc"]) == now + timedelta(seconds=15)
+    assert dashboard._operation_state(row, scheduled)[:2] == ("catching_up", "scheduled")
+    sources["tw_public_etf_history"]["active"] = True
+    running = dashboard._automation_for_row(row, now=now, refresh_services=sources)
+    assert dashboard._operation_state(row, running)[:2] == ("catching_up", "running")
+    source_blocked = {**row, "eta": {"state": "blocked", "basis": "官方原件識別失敗"}}
+    assert dashboard._operation_state(source_blocked, running) == ("unable", "blocked", "官方原件識別失敗")
+    assert dashboard._operation_state(
+        {**row, "eta": {"state": "waiting_source_lock"}}, running)[:2] == ("catching_up", "waiting")
+
+
+@pytest.mark.parametrize("pdf", [True, False])
+def test_etf_backfill_uses_execution_eta_when_receipts_stop_advancing(pdf):
+    finished = datetime(2026, 11, 26, 5, 50, tzinfo=UTC)
+    work = {"recent_rounds": [
+        {"observed_at_utc": stamp.isoformat(), "advanced": 100, "attempted": 100, "elapsed_seconds": 60}
+        for stamp in (finished - timedelta(minutes=9), finished)
+    ]}
+    assert dashboard._etf_history_eta(work, 500, finished, pdf=pdf)["estimated_complete_at_utc"]
+    stalled = dashboard._etf_history_eta(work, 500, finished + timedelta(minutes=17), pdf=pdf)
+    assert stalled["remaining_seconds"] == 300
+    assert stalled["estimated_complete_at_utc"] is None
+    resumed = finished + timedelta(minutes=30)
+    work["recent_rounds"].append({"observed_at_utc": resumed.isoformat(), "advanced": 100,
+                                  "attempted": 100, "elapsed_seconds": 60})
+    estimate = dashboard._etf_history_eta(work, 500, resumed, pdf=pdf)
+    assert estimate["remaining_seconds"] == (2700 if pdf else 300)
+    assert bool(estimate["estimated_complete_at_utc"]) is pdf
+
+
+def test_yuanta_eta_uses_resumed_throughput_after_a_timeout_burst():
+    now = datetime(2026, 11, 27, 15, 30, tzinfo=UTC)
+    work = {"recent_rounds": [
+        {"observed_at_utc": (now - timedelta(minutes=i * 3)).isoformat(),
+         "advanced": good, "attempted": 100, "elapsed_seconds": 180}
+        for i, good in ((2, 10), (1, 85), (0, 95))
+    ]}
+    estimate = dashboard._etf_history_eta(work, 180, now, pdf=False)
+    assert estimate["remaining_seconds"] == 360
+    assert estimate["estimated_complete_at_utc"]
+
+
+def test_etf_pdf_eta_does_not_extrapolate_a_confirmed_missing_source():
+    now = datetime(2026, 11, 27, 15, 30, tzinfo=UTC)
+    work = {"source_not_found": 2, "recent_rounds": [
+        {"observed_at_utc": now.isoformat(), "advanced": 1, "attempted": 2, "elapsed_seconds": 60}
+    ]}
+    unavailable = dashboard._etf_history_eta(work, 2, now, pdf=True)
+    assert unavailable["state"] == "waiting_publication"
+    assert unavailable["estimated_complete_at_utc"] is None
+    assert dashboard._etf_history_eta(work, 3, now, pdf=True)["remaining_seconds"] == 540
+
+
+def test_etf_source_lock_wait_retains_its_reason_in_public_eta():
+    now = datetime(2026, 12, 1, 8, 0, tzinfo=UTC)
+    row = {"eta": {"state": "waiting_source_lock", "estimated_complete_at_utc": now.isoformat()}}
+    dashboard._normalize_eta(row, operation="waiting_publication", execution="scheduled", now=now)
+    assert row["eta"]["state"] == "waiting_source_lock"
+    assert row["eta"]["estimated_complete_at_utc"] is None
+
+
 def test_stock_stream_window_uses_official_closure_not_weekday(tmp_path: Path) -> None:
     pl.DataFrame({
         "Name": ["中秋節", "孔子誕辰紀念日/ 教師節"],
@@ -53,6 +315,7 @@ def test_tej_catalog_remains_listed_when_detailed_metadata_times_out(tmp_path, m
     assert all(r['status'] == 'degraded' and r['rows'] is None and r['coverage'] is None for r in rows)
     assert all(r['record_stats']['state'] == 'metadata_unavailable' and
                r['eta']['estimated_complete_at_utc'] is None for r in rows)
+    assert all(r['registry_alias'] for r in rows)
     assert next(r for r in rows if r['id'] == 'tej:a')['market_category'] == 'taiwan_derivatives'
 
 
@@ -64,6 +327,44 @@ def test_tej_catalog_fallback_does_not_invent_rows_if_catalog_is_unreadable(tmp_
                         lambda *_args, **_kwargs: {'state': 'metadata_unavailable', 'tables': []})
     monkeypatch.setattr(tej_dashboard, '_read', lambda *_args: (_ for _ in ()).throw(sqlite3.OperationalError('busy')))
     assert dashboard._tej_sources(tmp_path, now=datetime.now(UTC)) == []
+
+
+def test_tej_partial_catalog_retains_only_proven_outstanding_history(tmp_path, monkeypatch):
+    import sqlite3
+    from stockagent.live import tej_dashboard
+    root = tmp_path / 'data_tej'
+    root.mkdir()
+    cache = tmp_path / 'catalog.json'
+    path = root/'queue.sqlite3'
+    with sqlite3.connect(path) as con:
+        con.executescript('''
+            CREATE TABLE tables(table_id,smart_id,name,category,phase,frequency);
+            CREATE TABLE tasks(task_id,table_id,state,scope_contract);
+            CREATE TABLE meta(key,value);
+            CREATE TABLE tej_incremental_tasks(task_id);
+            INSERT INTO meta VALUES('editable_scope_contract','editable_source_scope_v1');
+            INSERT INTO tej_incremental_tasks VALUES('increment');
+            ALTER TABLE tables ADD COLUMN state;
+        ''')
+        con.executemany('INSERT INTO tables VALUES(?,?,?,?,?,?,?)', [(key,key,key,'stocks','P1','daily',
+                        'needs_review' if key == 'catalog' else 'ready') for key in ['open','increment','legacy','done','catalog']])
+        con.executemany('INSERT INTO tasks VALUES(?,?,?,?)', [
+            ('open','open','blocked','editable_source_scope_v1'), ('increment','increment','blocked','editable_source_scope_v1'),
+            ('legacy','legacy','blocked','old'), ('done','done','complete','editable_source_scope_v1')])
+    monkeypatch.setattr(tej_dashboard, 'build_tej_public_status', lambda *a, **kw: {'state':'metadata_unavailable'})
+    def rows():
+        return {r['id']:r for r in dashboard._tej_sources(tmp_path, now=datetime.now(UTC), catalog_snapshot=cache)}
+    assert {k for k,v in rows().items() if not v['registry_alias']} == {'tej:open', 'tej:catalog'}
+    with monkeypatch.context() as m:
+        def busy(*args):
+            raise sqlite3.OperationalError('busy')
+        m.setattr(tej_dashboard, '_read', busy)
+        row = rows()['tej:open']
+        assert not row['registry_alias'] and row['coverage'] is None and '上次核對' in row['status_label']
+    with sqlite3.connect(path) as con:
+        con.execute("UPDATE tasks SET state='complete' WHERE task_id='open'")
+        con.execute("UPDATE tables SET state='ready' WHERE table_id='catalog'")
+    assert all(row['registry_alias'] for row in rows().values())
 
 
 def test_stock_stream_window_unknown_calendar_does_not_invent_next_open(tmp_path: Path) -> None:
@@ -186,7 +487,7 @@ def test_runtime_progress_uses_latest_modified_log_not_filename(tmp_path: Path) 
     os.utime(old_name, ns=(3_000_000_000, 3_000_000_000))
     os.utime(new_name, ns=(2_000_000_000, 2_000_000_000))
 
-    progress = dashboard._runtime_progress(tmp_path)
+    progress = dashboard._runtime_progress(tmp_path, allow_legacy_scan=True)
 
     assert len(progress) == 1
     assert progress[0]["current"] == 2
@@ -304,6 +605,41 @@ def test_elapsed_intraday_timer_is_not_reported_as_healthy_automation() -> None:
     assert dashboard._operation_state(row, automation) == (
         "unable", "failed", "自動 timer 已啟用，但沒有下一次觸發"
     )
+
+
+@pytest.mark.parametrize("eta_state,execution", [
+    ("source_gaps", "source_quality_review"),
+    ("waiting_audit", "unverified"),
+    ("unknown", "failed"),
+])
+def test_degraded_status_preserves_native_source_and_audit_evidence(eta_state, execution):
+    row = {"status": "degraded", "status_label": "來源證據", "eta": {"state": eta_state}}
+    assert dashboard._operation_state(row, {"mode": "timer"}) == ("unable", execution, "來源證據")
+
+
+def test_tej_registry_survives_pressure_on_both_sqlite_reads(tmp_path, monkeypatch):
+    import sqlite3
+    from stockagent.live import tej_dashboard
+
+    row = {"table_id": "fixture", "smart_id": "TW1", "name": "選擇權", "category": "options",
+           "phase": "P1", "frequency": "daily", "state": "running", "fields": 4, "exported_rows": 200}
+    observation = {"state": "running", "tables": [row]}
+    monkeypatch.setattr(tej_dashboard, "build_tej_public_status", lambda *_args, **_kw: observation)
+    path = tmp_path / "tej_catalog_snapshot.json"
+    now = datetime(2026, 12, 5, tzinfo=UTC)
+    first = dashboard._tej_sources(tmp_path, now=now, catalog_snapshot=path)
+    assert first[0]["rows"] == 200 and first[0]["status"] == "updating"
+    assert "exported_rows" not in json.loads(path.read_text())["tables"][0]
+
+    def locked(_root):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(tej_dashboard, "_read", locked)
+    observation = {"state": "metadata_unavailable", "tables": []}
+    retained = dashboard._tej_sources(tmp_path, now=now, catalog_snapshot=path)
+    assert retained[0]["id"] == first[0]["id"] and retained[0]["registry_alias"]
+    assert retained[0]["rows"] is None and retained[0]["coverage"] is None
+    assert "沿用前次目錄" in retained[0]["status_label"]
 
 
 def test_dune_subscription_gate_is_not_reported_as_scheduled_catch_up(
@@ -781,6 +1117,34 @@ def test_refresh_services_use_fresh_sanitized_snapshot(
     assert states["registered_daily"]["evidence_source"] == "systemd_snapshot"
 
 
+def test_owner_probe_timeout_keeps_independent_jobs_and_never_refreshes_old_clock(tmp_path, monkeypatch):
+    from stockagent.data_sync import storage_automation
+    from scripts import snapshot_data_refresh_services as producer
+
+    at = datetime(2026, 12, 11, 3, tzinfo=UTC)
+    path = tmp_path/'refresh.json'
+    monkeypatch.setattr(dashboard, '_REFRESH_UNITS', {
+        'one': {'service': 'one.service', 'timer': 'one.timer'},
+        'two': {'service': 'two.service', 'timer': 'two.timer'},
+    })
+    partial = b'Id=one.service\nActiveState=failed\nResult=exit-code\n\nId=two.service\nActiveState=act'
+    def timeout(command, **kwargs):
+        assert kwargs['timeout'] == 10
+        raise storage_automation.subprocess.TimeoutExpired(command, 10, output=partial)
+    monkeypatch.setattr(storage_automation.subprocess, 'run', timeout)
+    rows = producer._sample_refresh_owners(path, at)
+    assert rows['one']['evidence_source'] == 'systemd_live' and rows['one']['state'] == 'failed'
+    assert rows['two']['evidence_source'] == 'cgroup_fallback'
+    fixed = path.read_bytes()
+    partial = b''
+    rows = producer._sample_refresh_owners(path, at+timedelta(seconds=60))
+    assert rows['one']['evidence_source'] == 'systemd_snapshot'
+    assert rows['two']['evidence_source'] == 'cgroup_snapshot'
+    assert rows['one']['evidence_generated_at_utc'] == at.isoformat() and path.read_bytes() == fixed
+    assert producer._sample_refresh_owners(path, at+timedelta(seconds=181)) == {}
+    assert path.read_bytes() == fixed
+
+
 def test_data_monitor_page_is_local_read_only_and_exposes_progress() -> None:
     root = Path(__file__).resolve().parents[1] / "services/data_monitor_dashboard"
     html = (root / "index.html").read_text(encoding="utf-8")
@@ -815,7 +1179,7 @@ def test_data_monitor_page_is_local_read_only_and_exposes_progress() -> None:
     assert "設定／憑證閘門" in html
     assert "清冊參照／不重複計算" in html
     assert "styles.css?v=21" in html
-    assert "app.js?v=53" in html
+    assert "app.js?v=54" in html
     assert 'id="tw-calendar-state"' in html
     assert "data.tw_stock_calendar" in javascript
     assert 'id="feature-rows"' in html
@@ -2316,6 +2680,31 @@ def test_product_storage_presence_is_not_a_completion_denominator(
     assert row["status"] == "waiting"
 
 
+def test_local_daily_projection_deferral_keeps_last_good_dates_and_uncertain_eta(tmp_path):
+    config = tmp_path / "configs"
+    config.mkdir()
+    (config / "data_product_granularities.json").write_text(json.dumps({"products": [{
+        "id": "fixture", "provider": "Bybit", "granularities": [{
+            "granularity": "daily", "implementation": "implemented_materialized", "parent_dataset": "bybit",
+            "summary_path": "summary.json", "progress_path": "progress.json",
+        }],
+    }]}))
+    now = datetime(2026, 12, 5, 15, tzinfo=UTC)
+    (tmp_path / "summary.json").write_text(json.dumps({
+        "output_contract": "logical_symbol_daily_v1", "last_data_date": "2026-12-03", "row_count": 50,
+        "ended_at_utc": "2026-12-05T08:00:00+00:00", "status_counts": {"failed": 1, "updated": 2},
+    }))
+    progress = tmp_path / "progress.json"
+    progress.write_text(json.dumps({
+        "state": "source_deferred", "updated_at_utc": "2026-12-05T12:00:00+00:00", "current": 1, "total": 3,
+    }))
+    row = dashboard._product_granularity_sources(tmp_path, now=now)[0]
+    assert row["status"] == "deferred" and row["data_through"] == "2026-12-03"
+    assert row["rows"] == 50 and row["eta"]["estimated_complete_at_utc"] is None
+    progress.write_text(json.dumps({"state": "source_deferred", "updated_at_utc": "2026-12-05T07:00:00+00:00"}))
+    assert dashboard._product_granularity_sources(tmp_path, now=now)[0]["status"] == "degraded"
+
+
 def test_storage_group_rollup_cannot_hide_unable_child() -> None:
     group = {
         "id": "group:fixture",
@@ -2386,7 +2775,7 @@ def test_fred_crypto_macro_is_registered_and_daily_scheduled() -> None:
     ] == ("registered_daily",)
 
 
-def test_real_product_registry_has_exact_three_granularities_per_product() -> None:
+def test_real_product_registry_keeps_active_granularities_and_retired_history() -> None:
     root = Path(__file__).resolve().parents[1]
     registry = json.loads(
         (root / "configs/data_product_granularities.json").read_text(encoding="utf-8")
@@ -2396,7 +2785,14 @@ def test_real_product_registry_has_exact_three_granularities_per_product() -> No
     assert registry["contract"]["crypto_active_intraday_granularity"] == "1m"
     assert len(registry["products"]) >= 16
     for product in registry["products"]:
-        assert [row["granularity"] for row in product["granularities"]] == [
+        rows = product["granularities"]
+        if product["id"] == "pepperstone_fx_cfd":
+            assert len(rows) == 1 and rows[0]["granularity"] == "daily"
+            assert rows[0]["implementation"] == "retired_archive"
+            assert rows[0]["acquisition_enabled"] is False
+            assert product["provider"] == "Yahoo Finance"
+            continue
+        assert [row["granularity"] for row in rows] == [
             "daily",
             "1m",
             "tick",

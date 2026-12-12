@@ -24,6 +24,7 @@
     Object.freeze({id: "tej", label: "TEJ", slug: "tej"}),
     Object.freeze({id: "openbb", label: "OpenBB", slug: "openbb"}),
     Object.freeze({id: "data-monitor", label: "全資料", slug: "data-monitor"}),
+    Object.freeze({id: "training", label: "訓練", slug: "training"}),
     Object.freeze({id: "traffic", label: "流量", slug: "traffic"}),
   ]);
   const HTML_ESCAPE = Object.freeze({
@@ -859,6 +860,199 @@
       || ["overview", "tw-day-trade", "tw-overnight"].includes(item.id));
   }
 
+  function stockResearchHref(symbol, {date, mode, key, view = "opening"} = {}) {
+    if (global.document?.querySelector?.('meta[name="stockagent-stock-research"]')?.getAttribute("content") !== "v1") return "";
+    const code = typeof symbol === "string" ? symbol.replace(/\.TW(?:O)?$/, "") : "";
+    if (!/^\d{4,6}[A-Z]?$/.test(code)) return "";
+    const query = new URLSearchParams({symbol: code});
+    const dated = typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date);
+    if (dated) query.set("date", date);
+    if (["close", "preopen", "futures_preopen", "ledger"].includes(view)) query.set("view", view);
+    if (dated && typeof mode === "string" && /^[\w-]{1,100}$/.test(mode)) {
+      query.set("mode", mode);
+      if (typeof key === "string" && /^[a-f0-9]{32}$/.test(key)) query.set("signal", key);
+    }
+    return `/tw-day-trade/stock/?${query}`;
+  }
+
+  // Disclosure preferences belong to a page, not to its most recent
+  // payload or to the DOM node it happened to render this time.
+  const disclosures = (() => {
+    const doc = global.document;
+    const scope = (global.location?.pathname || "/").replace(/\/index\.html$/, "/")
+      .replace(/^\/data-monitor\/providers\/[^/]+\/?$/, "/data-monitor/providers/")
+      .replace(/\/+$/, "") || "/";
+    const storageKey = "stockagent.disclosures.v1:" + scope;
+    const selector = "details[data-disclosure-key],details[id]";
+    const bound = new WeakMap();
+    const subscribers = new Map();
+    const maxEntries = 8192;
+    const maxText = 512 * 1024;
+    const validKey = key => typeof key === "string" && key.length > 0 && key.length <= 512 && !/[\u0000-\u001f\u007f]/.test(key);
+    const validValue = value => typeof value === "boolean"
+      || typeof value === "string" && /^[A-Za-z0-9_.:/=%+-]{1,192}$/.test(value);
+    function read() {
+      try {
+        const raw = global.localStorage?.getItem(storageKey);
+        if (!raw || raw.length > maxText) return new Map();
+        const body = JSON.parse(raw);
+        if (body?.version !== 1 || !Array.isArray(body.entries)) return new Map();
+        return new Map(body.entries.slice(-maxEntries).filter(row => Array.isArray(row) && row.length === 2
+          && validKey(row[0]) && validValue(row[1])));
+      } catch { return null; }
+    }
+    let values = read() || new Map();
+    let localFallback = false;
+    const get = (key, fallback = false, from = values) => {
+      const saved = from.get(key);
+      if (saved !== undefined) return saved;
+      const slash = key.indexOf("/");
+      return slash > 0 ? from.get("@" + key.slice(0, slash)) ?? fallback : fallback;
+    };
+    function visit(root, fn) {
+      if (root?.matches?.(selector)) fn(root);
+      for (const el of root?.querySelectorAll?.(selector) || []) fn(el);
+    }
+    function sync(before, force = false) {
+      visit(doc, el => {
+        const value = bound.get(el);
+        if (!value) return;
+        const open = get(value.key, value.fallback) === true;
+        if (force || open !== (get(value.key, value.fallback, before) === true)) el.open = open;
+      });
+      for (const [key, callbacks] of subscribers) {
+        if (force || get(key, null) !== get(key, null, before)) {
+          for (const fn of callbacks) fn(get(key, null));
+        }
+      }
+    }
+    function commit(change, synchronize = false) {
+      const before = values;
+      const next = (!localFallback && read()) || new Map(values);
+      change(next);
+      while (next.size > maxEntries) next.delete(next.keys().next().value);
+      let raw = JSON.stringify({version: 1, entries: [...next]});
+      // Prune in blocks only for unusually large local collections; don't
+      // grow synchronous storage writes with every data row rendered.
+      while (raw.length > maxText) {
+        for (let i = 0; i < 128 && next.size; i++) next.delete(next.keys().next().value);
+        raw = JSON.stringify({version: 1, entries: [...next]});
+      }
+      values = next;
+      try {
+        if (!global.localStorage) throw new Error("storage unavailable");
+        global.localStorage.setItem(storageKey, raw);
+        localFallback = false;
+      } catch { localFallback = true; }
+      if (synchronize) sync(before);
+    }
+    function set(key, value) {
+      if (!validKey(key) || key.startsWith("@") || (value !== null && !validValue(value))) return;
+      commit(next => {
+        next.delete(key);
+        if (value !== null) next.set(key, value);
+      });
+    }
+    function bind(el, key, fallback) {
+      if (el?.tagName !== "DETAILS") return el;
+      key ??= el.dataset.disclosureKey || el.id;
+      fallback ??= el.open;
+      if (!validKey(key) || key.startsWith("@")) return el;
+      const was = bound.get(el);
+      if (was?.key === key && was.fallback === fallback) return el;
+      el.dataset.disclosureKey = key;
+      bound.set(el, {key, fallback: fallback === true});
+      el.open = get(key, fallback) === true;
+      return el;
+    }
+    function restore(root = doc) {
+      visit(root, el => { if (!bound.has(el)) bind(el); });
+    }
+    function setGroup(group, open) {
+      if (!/^[a-z][a-z0-9-]{0,31}$/.test(group) || typeof open !== "boolean") return;
+      const prefix = group + "/";
+      commit(next => {
+        for (const key of next.keys()) if (key.startsWith(prefix)) next.delete(key);
+        next.set("@" + group, open);
+      }, true);
+      // Bulk is explicit: undo any temporary reveals even if the saved
+      // preferences already equalled the chosen group setting.
+      visit(doc, el => { if (bound.get(el)?.key.startsWith(prefix)) el.open = open; });
+    }
+    function migrateResearch(legacyKey) {
+      if ([...values.keys()].some(k => k === "@read" || k.startsWith("read/"))) return;
+      try {
+        const raw = global.sessionStorage?.getItem(legacyKey);
+        if (!raw || raw.length > maxText) return;
+        const old = JSON.parse(raw);
+        if (typeof old?.base !== "boolean" || !Array.isArray(old.exceptions)) return;
+        commit(next => {
+          if ([...next.keys()].some(k => k === "@read" || k.startsWith("read/"))) return;
+          next.set("@read", old.base);
+          for (const row of old.exceptions.slice(-maxEntries + 1)) {
+            const key = "read/" + (row?.[0] === "main/快速選股" ? "stock-examples" : row?.[0]);
+            if (Array.isArray(row) && typeof row[0] === "string" && validKey(key) && typeof row[1] === "boolean") next.set(key, row[1]);
+          }
+        }, true);
+      } catch { /* the new browser preference is independent of the old tab */ }
+    }
+    function reveal(target, {initial = false} = {}) {
+      const el = typeof target === "string" ? doc?.getElementById(target.replace(/^#/, "")) : target;
+      if (!el) return null;
+      const restoring = initial && global.performance?.getEntriesByType?.("navigation")[0]?.type === "reload";
+      const ancestors = [];
+      for (let node = el; node; node = node.parentElement) {
+        if (node.tagName === "DETAILS") {
+          if (!bound.has(node)) bind(node);
+          const record = bound.get(node);
+          if (restoring && record && get(record.key, null) === false) return null;
+          ancestors.push(node);
+        }
+      }
+      for (const node of ancestors) node.open = true;
+      return el;
+    }
+    function subscribe(key, callback) {
+      if (!subscribers.has(key)) subscribers.set(key, new Set());
+      const listeners = subscribers.get(key);
+      listeners.add(callback);
+      return () => {
+        listeners.delete(callback);
+        if (!listeners.size) subscribers.delete(key);
+      };
+    }
+    // The native summary generates the same trusted click for touch, mouse
+    // and keyboard activation. Save that choice synchronously: native "toggle"
+    // is deferred, also fires during restoration, and is not user intent.
+    doc?.addEventListener?.("click", event => {
+      if (!event.isTrusted || event.defaultPrevented || event.button !== 0) return;
+      const summary = event.target?.closest?.("summary");
+      const el = summary?.parentElement;
+      if (!el?.matches?.(selector) || el.querySelector(":scope > summary") !== summary) return;
+      const interactive = event.target.closest("a[href], button, input, select, textarea, label, [contenteditable], [role='button'], [role='link']");
+      if (interactive && interactive !== summary && summary.contains(interactive)) return;
+      if (!bound.has(el)) bind(el);
+      const key = bound.get(el)?.key;
+      if (!key) return;
+      event.preventDefault();
+      el.open = !el.open;
+      set(key, el.open);
+    });
+    function restoreExternal(force = false) {
+      if (localFallback) return;
+      const next = read();
+      if (!next) return;
+      const before = values;
+      values = next;
+      sync(before, force);
+    }
+    global.addEventListener?.("storage", event => {
+      if (event.key === storageKey || event.key === null) restoreExternal();
+    });
+    global.addEventListener?.("pageshow", event => { if (event.persisted) restoreExternal(true); });
+    return Object.freeze({bind, get, set, setGroup, restore, reveal, subscribe, migrateResearch});
+  })();
+
   function mountNavigation(target) {
     if (!target || target.dataset.dashboardNavMounted === "true") return target;
     const current = global.location?.pathname?.startsWith("/tw-overnight/")
@@ -877,7 +1071,8 @@
     }
     target.replaceChildren(fragment);
     target.dataset.dashboardNavMounted = "true";
-    target.dataset.expanded = "false";
+    const menuKey = "navigation/menu";
+    target.dataset.expanded = String(disclosures.get(menuKey) === true);
     if (global.document?.documentElement) {
       global.document.documentElement.dataset.dashboardPage = current;
     }
@@ -892,21 +1087,23 @@
         toggle.className = "dashboard-nav-toggle";
         toggle.textContent = "面板選單";
         toggle.setAttribute("aria-controls", target.id);
-        toggle.setAttribute("aria-expanded", "false");
+        toggle.setAttribute("aria-expanded", target.dataset.expanded);
         header.insertBefore(toggle, target);
-        const setExpanded = (expanded) => {
+        const setExpanded = (expanded, remember = false) => {
           target.dataset.expanded = String(Boolean(expanded));
           toggle.setAttribute("aria-expanded", String(Boolean(expanded)));
+          if (remember) disclosures.set(menuKey, Boolean(expanded));
         };
+        disclosures.subscribe(menuKey, value => setExpanded(value === true));
         toggle.addEventListener("click", () => {
-          setExpanded(target.dataset.expanded !== "true");
+          setExpanded(target.dataset.expanded !== "true", true);
         });
         target.addEventListener("click", (event) => {
           if (event.target?.closest?.("a")) setExpanded(false);
         });
         header.addEventListener("keydown", (event) => {
           if (event.key !== "Escape" || target.dataset.expanded !== "true") return;
-          setExpanded(false);
+          setExpanded(false, true);
           toggle.focus();
         });
       }
@@ -917,6 +1114,9 @@
   function mountNavigations(root = global.document) {
     if (!root?.querySelectorAll) return 0;
     const targets = [...root.querySelectorAll("nav[data-dashboard-nav]")];
+    if (stockResearchHref("2330") && !global.location?.pathname?.startsWith("/tw-overnight/")) {
+      for (const item of root.querySelectorAll("[data-stock-research-link]")) item.hidden = false;
+    }
     targets.forEach(mountNavigation);
     if (global.document?.documentElement) {
       global.document.documentElement.dataset.dashboardCore = "ready";
@@ -989,6 +1189,7 @@
         }
         for (const node of record.addedNodes || []) {
           if (node.nodeType !== 1) continue;
+          if (node.isConnected) disclosures.restore(node);
           if (node.matches?.("table")) queue(node);
           const closest = node.closest?.("table");
           if (closest) {
@@ -1070,13 +1271,16 @@
     });
   }
 
-  function subscribeRevisions(input, onRevision, fallback, {fallbackMs = 1000, reconcileMs = 15000, onStatus = null} = {}) {
+  function subscribeRevisions(input, onRevision, fallback, {
+    fallbackMs = 1000, reconcileMs = 15000, onStatus = null, reconcileOnDisconnect = false,
+  } = {}) {
     sameOriginUrl(input);
     let source = null;
     let opened = false;
     let disposed = false;
     let statusRequested = false;
     let lastReconcile = 0;
+    let scheduler = null;
     const disconnect = () => {
       source?.close();
       source = null;
@@ -1090,7 +1294,16 @@
         const active = new global.EventSource(statusRequested ? streamUrl.href : streamUrl);
         source = active;
         active.onopen = () => { if (source === active) opened = true; };
-        active.onerror = () => { if (source === active) opened = false; };
+        const unavailable = () => {
+          if (source !== active || disposed) return;
+          const wasOpen = opened;
+          opened = false;
+          // A real disconnect need not wait for the next interval. Only the
+          // transition triggers this; repeated errors retain the normal
+          // poll cadence and use its existing single in-flight owner.
+          if (reconcileOnDisconnect && wasOpen && !global.document?.hidden) scheduler?.run();
+        };
+        active.onerror = unavailable;
         active.addEventListener("revision", (event) => {
           if (source !== active || disposed) return;
           try {
@@ -1104,14 +1317,14 @@
               statusRequested = true;
               connect();
             }
-          } catch (_error) { opened = false; }
+          } catch (_error) { unavailable(); }
         });
         if (typeof onStatus === "function") active.addEventListener("status", (event) => {
           if (source !== active || disposed) return;
           try {
             const payload = validateJsonRoot(JSON.parse(event.data), "object");
             onStatus(payload, {transport: "sse", receivedAt: global.performance?.now?.()});
-          } catch (_error) { opened = false; }
+          } catch (_error) { unavailable(); }
         });
       } catch (_error) { disconnect(); }
     };
@@ -1129,7 +1342,7 @@
     global.addEventListener?.("pagehide", disconnect);
     global.addEventListener?.("pageshow", visibility);
     connect();
-    const scheduler = scheduleRefresh(poll, {intervalMs: fallbackMs});
+    scheduler = scheduleRefresh(poll, {intervalMs: fallbackMs});
     return Object.freeze({
       dispose() {
         disposed = true;
@@ -1187,8 +1400,10 @@
     isElementVisible,
     observeVisibility,
     createDeferredRenderer,
+    disclosures,
     svgElement,
     mountNavigation,
+    stockResearchHref,
     mountNavigations,
     enhanceResponsiveTable,
     enhanceResponsiveTables,
@@ -1203,6 +1418,7 @@
     writable: false,
   });
   mountNavigations();
+  disclosures.restore();
   enhanceResponsiveTables();
   observeResponsiveTables();
 })(globalThis);

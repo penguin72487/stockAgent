@@ -4,12 +4,16 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 restart_gateway=true
 gateway_only=false
+reader_recovery_only=false
+checkpoint_publisher_only=false
 for argument in "$@"; do
     case "$argument" in
         "--no-restart") restart_gateway=false ;;
         "--gateway-only") gateway_only=true ;;
+        "--reader-recovery-only") reader_recovery_only=true ;;
+        "--checkpoint-publisher-only") checkpoint_publisher_only=true ;;
         *)
-            echo "Usage: sudo bash scripts/install_public_dashboards_service.sh [--no-restart] [--gateway-only]" >&2
+            echo "Usage: sudo bash scripts/install_public_dashboards_service.sh [--no-restart] [--gateway-only | --reader-recovery-only | --checkpoint-publisher-only]" >&2
             exit 2
             ;;
     esac
@@ -20,8 +24,15 @@ trap 'rm -rf "$temporary_dir"' EXIT
 escaped_root="${repo_root//\\/\\\\}"
 escaped_root="${escaped_root//&/\\&}"
 units=(stockagent-public-dashboards.service)
-if [[ "$gateway_only" != "true" ]]; then
+if [[ "$checkpoint_publisher_only" == "true" ]]; then
+    if [[ "$gateway_only" == "true" || "$reader_recovery_only" == "true" ]]; then exit 2; fi
+    units=(stockagent-public-signal-shards.service stockagent-public-signal-shards.timer)
+elif [[ "$reader_recovery_only" == "true" ]]; then
+    units=(stockagent-public-signal-shards.service stockagent-public-signal-read-recovery.service)
+elif [[ "$gateway_only" != "true" ]]; then
     units+=(stockagent-data-refresh-status-snapshot.service stockagent-data-refresh-status-snapshot.timer)
+    units+=(stockagent-public-signal-shards.service stockagent-public-signal-shards.timer)
+    units+=(stockagent-public-nightly-acceptance.service stockagent-public-nightly-acceptance.timer)
 fi
 unit_paths=()
 for unit in "${units[@]}"; do
@@ -29,6 +40,21 @@ for unit in "${units[@]}"; do
     sed "s&__REPO_ROOT__&$escaped_root&g" "$template" > "$temporary_dir/$unit"
     unit_paths+=("$temporary_dir/$unit")
 done
+if [[ "$checkpoint_publisher_only" == "true" ]]; then
+    # Qualify the write-only-to-derived-state publisher independently. Do not
+    # restart the gateway or enroll a boot-wide restore as a side effect.
+    systemd-analyze verify "${unit_paths[@]}"
+    install -m 0644 "${unit_paths[@]}" /etc/systemd/system/
+    systemctl daemon-reload
+    systemctl enable --now stockagent-public-signal-shards.timer
+    exit 0
+elif [[ "$reader_recovery_only" == "true" ]]; then
+    systemd-analyze verify "${unit_paths[@]}"
+    install -m 0644 "${unit_paths[@]}" /etc/systemd/system/
+    systemctl daemon-reload
+    systemctl enable stockagent-public-signal-read-recovery.service
+    exit 0
+fi
 chmod 0755 "$repo_root/scripts/wait_public_dashboard_ready.sh"
 if [[ "$gateway_only" != "true" ]]; then
     mkdir -p "$repo_root/artifacts/live/data_monitor"
@@ -39,8 +65,12 @@ fi
 systemd-analyze verify "${unit_paths[@]}"
 install -m 0644 "${unit_paths[@]}" /etc/systemd/system/
 systemctl daemon-reload
+# Cold recovery has its own public acceptance/cutover; a general reinstall
+# must not silently enable an unqualified checkpoint on an existing gateway.
 if [[ "$gateway_only" != "true" ]]; then
     systemctl enable --now stockagent-data-refresh-status-snapshot.timer
+    systemctl enable --now stockagent-public-signal-shards.timer
+    systemctl enable --now stockagent-public-nightly-acceptance.timer
     systemctl start stockagent-data-refresh-status-snapshot.service
 fi
 systemctl enable stockagent-public-dashboards.service

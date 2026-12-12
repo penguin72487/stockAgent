@@ -6,8 +6,9 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from datetime import (
     date as datetime_date,
     datetime,
@@ -81,20 +82,41 @@ from stockagent.live.benchmark_history_projection import (
     load_benchmark_projection,
     projection_head_path as benchmark_projection_head_path,
 )
+from stockagent.live.tw_day_trade_cash_valuation import CASH_WAITING_MARK, CASH_WAITING_QUALITY_BIT
+from stockagent.live import carried_valuation_view
 from stockagent.live.tw_day_trade_service_sync import (
+    CapturedPaperUnsupported as _CapturedSnapshotUnsupported,
+    paper_commit_identity as _snapshot_commit_identity,
     DISCORD_SERVICE_STATUS_FILENAME,
     age_seconds,
     load_service_sync,
     paper_journal_generations,
+    scoped_paper_journal_generations,
+    record_captured_paper_dependency,
     read_json_object,
 )
 from stockagent.live.paper_mode_snapshot import CONTRACT as MODE_SNAPSHOT_CONTRACT, MANIFEST_KEY, expand_paper_state
-from stockagent.live.paper_journal import managed as _managed_journal, open_paper_journal, snapshot_of
+from stockagent.live.paper_journal import (
+    PaperJournalProjectionChanged,
+    head_for_source_generation,
+    managed as _managed_journal,
+    open_paper_journal,
+    open_paper_journal_from_parent,
+    open_paper_journal_range,
+    sealed_projection_bytes,
+    snapshot_of,
+)
+from stockagent.live.tw_day_trade_service_sync import (
+    capture_committed_journal_tail, accept_committed_journal_tail, captured_paper_source_stat,
+)
 
 
 DASHBOARD_SCHEMA_VERSION: Final[int] = 5
 DEFAULT_MAX_SOURCE_AGE_SECONDS: Final[float] = 30.0
 TAIPEI: Final[ZoneInfo] = ZoneInfo("Asia/Taipei")
+# This clock selects the public page's follow-latest date only. The
+# reference, opening, broker and overnight owners keep their own clocks.
+TW_DAY_TRADE_DASHBOARD_ROLLOVER: Final[datetime_time] = datetime_time(8)
 DEFAULT_CALENDAR_PARQUET_ROOT: Final[Path] = (
     Path(__file__).resolve().parents[2] / "data_tw_public/stocks"
 )
@@ -197,6 +219,7 @@ class _SignalPageCacheEntry:
     overlay_signature: str
     feature_checked_at: float
     record_count_extra: int = 0
+    position_sources: tuple[tuple[str, tuple[int, ...] | None], ...] = ()
 
 
 _SIGNAL_PAGE_CACHE: dict[tuple[Any, ...], _SignalPageCacheEntry] = {}
@@ -291,7 +314,7 @@ _DETAIL_SESSION_PROJECTION_VERSION: Final[int] = 2
 _DETAIL_SESSION_PROJECTION_MAX_BYTES: Final[int] = 128 * 1024 * 1024
 _DETAIL_SESSION_PROJECTION_INTERMEDIATE_MAX_BYTES: Final[int] = 256 * 1024 * 1024
 _DETAIL_SESSION_PROJECTION_ROW_GROUP_ROWS: Final[int] = 65_536
-_LATEST_SIGNAL_SESSION_CONTRACT: Final[str] = "latest_signal_per_session_mode_symbol_v1"
+_LATEST_SIGNAL_SESSION_CONTRACT: Final[str] = "latest_signal_per_session_mode_symbol_v2"
 _HISTORY_MARK_COLUMN_TYPES: Final[dict[str, str]] = {
     "session_date": "string", "market": "string", "benchmark_id": "string",
     "minute": "string", "recorded_at": "string", "initial_capital_twd": "float",
@@ -366,6 +389,7 @@ _SIGNAL_PAGE_REQUIRED_COLUMNS: Final[frozenset[str]] = frozenset({
     "status", "symbol", "target_weight",
 })
 _EVENT_PAGE_COLUMN_TYPES: Final[dict[str, str]] = {
+    "order_id": "string",
     "commission_rebate_accrued_twd": "float",
     "depth_assumption": "string",
     "fee_and_tax_twd": "float",
@@ -420,11 +444,36 @@ class _LedgerSessionIndex:
     # indices have no ctime proof; this does not invent one across restarts.
     facts_signature: tuple[int, int, int, int, int] | None = None
     journal_head: str | None = None
+    # Count complete LF records during the SAME verified byte-span pass.
+    # Old indexes remain readable; None requests the canonical count fallback.
+    line_count: int | None = None
 
 
 _LEDGER_SESSION_INDEX_CACHE: dict[tuple[Path, bool], _LedgerSessionIndex] = {}
 _LEDGER_SESSION_INDEX_SCHEMA_VERSION: Final[int] = 1
 _LEDGER_SESSION_INDEX_CACHE_ENV: Final[str] = "STOCKAGENT_DASHBOARD_INDEX_CACHE_DIR"
+
+
+def _accepted_reseal_predecessor(source, generation, head):
+    if source.name != "signals.jsonl" or not head:
+        return None
+    record = source.parent / "journal_heads/signals.jsonl.reseal-receipt.json"
+    try:
+        observed = metadata_signature(record.lstat())
+        if record.is_symlink() or not 0 < observed[2] <= 4096:
+            return None
+        value = json.loads(record.read_bytes())
+        prior = tuple(value["previous_generation"])
+        if (value.get("contract") != "accepted_same_head_signal_reseal_v1"
+                or tuple(value["generation"]) != generation or len(prior) != 5
+                or prior[:3] != generation[:3] or value["head"]["sha256"] != head
+                or value["sealed_prefix_bytes"] != generation[2]
+                or head_for_source_generation(source, generation) != head
+                or metadata_signature(record.lstat()) != observed):
+            return None
+        return prior
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
 
 
 def _persistent_ledger_index_path(
@@ -443,19 +492,36 @@ def _persistent_ledger_index_path(
     return root / f"ledger-session-index-v1-{digest}.json"
 
 
+def _can_probe_immutable_index_rebind(
+    source: Path, stat: os.stat_result, *, inode: int, observed_size: int,
+    scanned_offset: int, journal_head: str | None,
+) -> bool:
+    # A fully indexed, content-addressed generation can be a predecessor
+    # candidate after an accepted clone/exchange. A pathname or equal length
+    # is not a proof. The caller must still prove ancestry with the canonical
+    # journal reader before reusing any offset, date or derived lineage.
+    return (
+        inode != stat.st_ino
+        and 0 < scanned_offset == observed_size <= stat.st_size
+        and re.fullmatch(r"[0-9a-f]{64}", journal_head or "") is not None
+        and _managed_journal(source)
+    )
+
+
 def _load_persistent_ledger_index(
     source: Path,
     *,
     recorded_at_fallback: bool,
     stat: os.stat_result,
+    verified_payload: bytes | None = None,
 ) -> _LedgerSessionIndex | None:
-    cache_path = _persistent_ledger_index_path(
-        source, recorded_at_fallback=recorded_at_fallback
-    )
-    if cache_path is None or not cache_path.is_file():
-        return None
     try:
-        payload = json.loads(cache_path.read_bytes())
+        if verified_payload is None:
+            cache_path = _persistent_ledger_index_path(source, recorded_at_fallback=recorded_at_fallback)
+            if cache_path is None or not cache_path.is_file():
+                return None
+            verified_payload = cache_path.read_bytes()
+        payload = json.loads(verified_payload)
         if not isinstance(payload, Mapping):
             return None
         if int(payload.get("schema_version") or 0) != (
@@ -471,12 +537,29 @@ def _load_persistent_ledger_index(
         observed_size = int(payload.get("observed_size"))
         modified_ns = int(payload.get("modified_ns"))
         scanned_offset = int(payload.get("scanned_offset"))
-        if (device, inode) != (stat.st_dev, stat.st_ino):
+        journal_head = payload.get("journal_head")
+        if not isinstance(journal_head, str):
+            journal_head = None
+        rebound_candidate = _can_probe_immutable_index_rebind(
+            source, stat, inode=inode, observed_size=observed_size,
+            scanned_offset=scanned_offset, journal_head=journal_head,
+        )
+        if inode != stat.st_ino and not rebound_candidate:
+            return None
+        if device != stat.st_dev and not any(
+            re.fullmatch(r"[0-9a-f]{64}", str(payload.get(key)))
+            for key in ("prefix_sha256", "journal_head")
+        ):
+            # A boot-local device number may change on remount. Such a disk
+            # index is only a candidate: the caller MUST verify the complete
+            # retained prefix/immutable ancestry, never take its metadata hit.
             return None
         if not 0 <= scanned_offset <= observed_size <= stat.st_size:
             return None
-        if stat.st_size == observed_size and stat.st_mtime_ns != modified_ns:
-            return None
+        if not rebound_candidate and stat.st_size == observed_size and stat.st_mtime_ns != modified_ns:
+            if _accepted_reseal_predecessor(source, metadata_signature(stat), payload.get("journal_head")) != (
+                    device, inode, observed_size, modified_ns, payload.get("changed_ns")):
+                return None
         raw_spans = payload.get("spans")
         if not isinstance(raw_spans, Mapping):
             return None
@@ -495,6 +578,9 @@ def _load_persistent_ledger_index(
                     return None
                 validated.append((start, end))
             spans[session_date] = validated
+        line_count = payload.get("line_count")
+        if line_count is not None and (type(line_count) is not int or not 0 <= line_count <= scanned_offset):
+            return None
         return _LedgerSessionIndex(
             device=device,
             inode=inode,
@@ -509,23 +595,14 @@ def _load_persistent_ledger_index(
                      else uuid.uuid4().hex),
             journal_head=(str(payload["journal_head"]) if re.fullmatch(
                 r"[0-9a-f]{64}", str(payload.get("journal_head"))) else None),
+            line_count=line_count,
         )
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
         return None
 
 
-def _persist_ledger_index(
-    source: Path,
-    *,
-    recorded_at_fallback: bool,
-    index: _LedgerSessionIndex,
-) -> None:
-    cache_path = _persistent_ledger_index_path(
-        source, recorded_at_fallback=recorded_at_fallback
-    )
-    if cache_path is None:
-        return
-    payload = {
+def _ledger_index_payload(source, recorded_at_fallback, index):
+    return {
         "schema_version": _LEDGER_SESSION_INDEX_SCHEMA_VERSION,
         "source": str(source.resolve()),
         "recorded_at_fallback": bool(recorded_at_fallback),
@@ -538,11 +615,19 @@ def _persist_ledger_index(
         "changed_ns": index.changed_ns,
         "lineage": index.lineage,
         "journal_head": index.journal_head,
+        "line_count": index.line_count,
         "spans": {
             session_date: [[start, end] for start, end in ranges]
             for session_date, ranges in index.spans.items()
         },
     }
+
+
+def _persist_ledger_index(source: Path, *, recorded_at_fallback: bool, index: _LedgerSessionIndex) -> None:
+    cache_path = _persistent_ledger_index_path(source, recorded_at_fallback=recorded_at_fallback)
+    if cache_path is None:
+        return
+    payload = _ledger_index_payload(source, recorded_at_fallback, index)
     temporary = cache_path.with_name(
         f".{cache_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     )
@@ -561,6 +646,291 @@ def _persist_ledger_index(
             temporary.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+_EVENT_CATALOG_CONTRACT = b"verified-paper-event-session-spans-v1"
+_RAW_STATUS_CATALOG_CONTRACT = b"verified-paper-raw-status-session-spans-v1"
+_EVENT_CATALOG_LIMIT = 8 << 20
+_DURABLE_SESSION_POLICIES = {"orders.jsonl":False,"fills.jsonl":False,"marks.jsonl":True,
+                             "benchmark_marks.jsonl":True,"events.jsonl":True}
+_RAW_STATUS_JOURNALS = frozenset(("marks.jsonl", "benchmark_marks.jsonl", "events.jsonl"))
+
+
+def _event_catalog_path(source):
+    return source.parent.with_name(source.parent.name + "_event_session_indexes") / (source.name + ".v1")
+
+
+def _event_catalog_contract(source: Path) -> bytes | None:
+    if source.name not in _DURABLE_SESSION_POLICIES or source.is_symlink() or not source.is_file():
+        return None
+    if _managed_journal(source):
+        return _EVENT_CATALOG_CONTRACT
+    if source.name in _RAW_STATUS_JOURNALS:
+        return _RAW_STATUS_CATALOG_CONTRACT
+    return None
+
+
+def _event_catalog_seed(source, *, stat, recorded_at_fallback=False):
+    """Private producer output; raw growth still requires the original prefix SHA proof."""
+    contract = _event_catalog_contract(source)
+    if _DURABLE_SESSION_POLICIES.get(source.name) is not recorded_at_fallback or contract is None:
+        return None
+    path = _event_catalog_path(source)
+    try:
+        if path.parent.is_symlink():
+            return None
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
+            observed = os.fstat(stream.fileno())
+            if not stat_module.S_ISREG(observed.st_mode) or not 0 < observed.st_size <= _EVENT_CATALOG_LIMIT:
+                return None
+            data = stream.read(_EVENT_CATALOG_LIMIT + 1)
+            if len(data) != observed.st_size or metadata_signature(observed) != metadata_signature(path.lstat()):
+                return None
+        header, _, body = data.partition(b"\n")
+        if header != contract + b" " + hashlib.sha256(body).hexdigest().encode():
+            return None
+        index = _load_persistent_ledger_index(source, stat=stat, recorded_at_fallback=recorded_at_fallback, verified_payload=body)
+        if index is None or index.line_count is None or index.scanned_offset != index.observed_size:
+            return None
+        if contract == _EVENT_CATALOG_CONTRACT:
+            head = head_for_source_generation(source, metadata_signature(stat))
+            if (not head or not index.journal_head or index.prefix_sha256 is not None
+                    or (index.observed_size == stat.st_size and index.journal_head != head)):
+                return None
+        else:
+            if (index.journal_head is not None or index.prefix_sha256 is None or index.changed_ns is None
+                    or (index.device, index.inode) != (stat.st_dev, stat.st_ino)
+                    or (index.observed_size == stat.st_size and index.changed_ns != stat.st_ctime_ns)):
+                return None
+        # A shorter seed is only a candidate. The index reader still verifies
+        # either immutable ancestry or the complete old raw prefix before reuse.
+        previous_end = 0
+        for start, end in sorted(item for values in index.spans.values() for item in values):
+            if start < previous_end:
+                return None
+            previous_end = end
+        return index
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def maintain_event_session_index(source: Path) -> dict:
+    """Sole producer: never certify an HTTP/process cache. This writes outside the financial ledger."""
+    from downloader.artifact_io import atomic_write_bytes
+    import fcntl
+    contract = _event_catalog_contract(source)
+    if contract is None:
+        raise ValueError("source is not eligible for a scheduled session catalog")
+    fallback = _DURABLE_SESSION_POLICIES[source.name]
+    path = _event_catalog_path(source)
+    if path.parent.is_symlink():
+        raise ValueError("event catalog directory must not be a symlink")
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    with os.fdopen(os.open(path.with_suffix(".lock"), os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CREAT, 0o600), "rb") as lock:
+        if not stat_module.S_ISREG(os.fstat(lock.fileno()).st_mode):
+            raise ValueError("event catalog lock must be regular")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        stat = source.stat()
+        generation = metadata_signature(stat)
+        head = head_for_source_generation(source, generation)
+        immutable = contract == _EVENT_CATALOG_CONTRACT
+        if immutable != bool(head):
+            raise ValueError("event journal enrollment does not match its source generation")
+        method = "immutable_head" if immutable else "raw_prefix_sha256"
+        previous = _event_catalog_seed(source, stat=stat, recorded_at_fallback=fallback)
+        if (previous is not None and previous.journal_head == head and
+                (previous.device, previous.inode, previous.observed_size, previous.modified_ns, previous.changed_ns) == generation):
+            return {"status":"unchanged_verified", "head":head, "verification":method,
+                    "indexed_bytes":0, "rows":previous.line_count}
+        index = _ledger_session_index(source, recorded_at_fallback=fallback, observed_signature=generation,
+                                      producer_catalog_only=True)
+        if (index is None or index.journal_head != head or index.line_count is None or index.scanned_offset != stat.st_size
+                or (not immutable and index.prefix_sha256 is None) or metadata_signature(source.stat()) != generation
+                or _event_catalog_contract(source) != contract or head_for_source_generation(source, generation) != head):
+            raise OSError("event catalog generation incomplete or changed")
+        body = json.dumps(_ledger_index_payload(source, fallback, index),separators=(",", ":"), sort_keys=True).encode()
+        sealed = contract + b" " + hashlib.sha256(body).hexdigest().encode() + b"\n" + body
+        if len(sealed) > _EVENT_CATALOG_LIMIT:
+            raise ValueError("event catalog exceeds reader limit")
+        atomic_write_bytes(path, sealed, durable=True, mode=0o600)
+        accepted = _event_catalog_seed(source, stat=source.stat(), recorded_at_fallback=fallback)
+        if (accepted is None or accepted.journal_head != head or accepted.prefix_sha256 != index.prefix_sha256
+                or accepted.spans != index.spans):
+            raise OSError("event catalog independent readback failed")
+        reused = previous.observed_size if previous is not None and previous.lineage == index.lineage else 0
+        return {"status":"published", "head":head, "verification":method, "indexed_bytes":stat.st_size-reused, "rows":index.line_count,
+                "sessions":len(index.spans), "catalog_bytes":len(sealed)}
+
+
+_ORDERED_EVENTS_ABI = "paper_event_physical_order_parquet_v1:" + hashlib.sha256(
+    json.dumps(_EVENT_PAGE_COLUMN_TYPES, sort_keys=True).encode()).hexdigest()
+
+
+def _ordered_events_places(source):
+    base = _event_catalog_path(source).parent / "physical-event-frames"
+    if base.is_symlink() or base.parent.is_symlink():
+        raise ValueError("invalid private event projection root")
+    return base, base / (source.name + ".head")
+
+
+@lru_cache(maxsize=1024)
+def _verified_event_file(path, signature, expected):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        stat = os.fstat(stream.fileno())
+        if not stat_module.S_ISREG(stat.st_mode) or metadata_signature(stat) != signature:
+            return False
+        return (hashlib.file_digest(stream, "sha256").hexdigest() == expected
+                and metadata_signature(os.fstat(stream.fileno())) == signature)
+
+
+def _physical_event_manifest(source, *, pinned_head=None):
+    """Read all sealed fragments or none. A missing/corrupt optional projection is not an empty result."""
+    try:
+        base, path = _ordered_events_places(source)
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat_module.S_ISREG(info.st_mode) or not 0 < info.st_size <= 4 << 20:
+                return None
+            checksum, separator, body = stream.read((4 << 20)+1).partition(b"\n")
+            if (not separator or metadata_signature(info) != metadata_signature(path.lstat())
+                    or checksum != hashlib.sha256(body).hexdigest().encode()):
+                return None
+        value = json.loads(body)
+        if (value["abi"] != _ORDERED_EVENTS_ABI or value["source"] != str(source.resolve())
+                or not re.fullmatch("[0-9a-f]{64}",value["head"])
+                or (pinned_head is not None and pinned_head != value["head"])):
+            return None
+        cursor, files = 0, []
+        if not isinstance(value["segments"],list) or len(value["segments"]) > 10000:
+            return None
+        for part in value["segments"]:
+            begin,end,rows,size,digest = part
+            if (not all(type(n) is int for n in (begin,end,rows,size))
+                    or begin != cursor or end <= begin or rows < 0 or size <= 0
+                    or not re.fullmatch("[0-9a-f]{64}",digest)):
+                return None
+            member = base / (digest+".parquet")
+            signature = metadata_signature(member.lstat())
+            if signature[2] != size or not _verified_event_file(member,signature,digest):
+                return None
+            files.append((member,signature))
+            cursor = end
+        return (value,files) if cursor == value["source_bytes"] else None
+    except (OSError,KeyError,TypeError,ValueError):
+        return None
+
+
+def maintain_physical_event_projection(source):
+    """Compact each *new immutable source suffix* once, in native physical order, not sorted by date."""
+    import fcntl
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.json as paj
+    import pyarrow.parquet as pq
+    from downloader.artifact_io import atomic_write_bytes
+    source=Path(source)
+    if source.name not in ("orders.jsonl","fills.jsonl"):
+        raise ValueError("unsupported event projection")
+    base,path = _ordered_events_places(source)
+    base.mkdir(parents=True,exist_ok=True,mode=0o700)
+    generation = metadata_signature(source.stat())
+    head = head_for_source_generation(source,generation)
+    if not head:
+        raise ValueError("physical event projection requires the native immutable journal")
+    with os.fdopen(os.open(path.with_suffix(".lock"),os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK,0o600),"rb") as lock:
+        if not stat_module.S_ISREG(os.fstat(lock.fileno()).st_mode):
+            raise ValueError("invalid event writer lock")
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        previous = _physical_event_manifest(source)
+        old = previous[0] if previous is not None else {}
+        if old.get("head")==head and old["source_bytes"]==generation[2]:
+            if head_for_source_generation(source,generation)!=head:
+                raise OSError("event source changed")
+            return {"status":"unchanged_verified","new_bytes":0,"new_rows":0,"head":head}
+        if old.get("source_bytes",0) > generation[2]:
+            old = {}
+        parent_size = old.get("source_bytes",0)
+        with open_paper_journal_from_parent(source,parent_head=old.get("head"),parent_size=parent_size,
+                                            minimum_offset=max(0,parent_size-1)) as stream:
+            snapshot=snapshot_of(stream)
+            if snapshot is None or snapshot.head["sha256"]!=head or metadata_signature(os.fstat(stream.fileno()))!=generation:
+                raise OSError("source generation changed during event projection admission")
+            append=bool(old and snapshot.extends(old["head"],parent_size))
+            start=parent_size if append else 0
+            parts=list(old["segments"]) if append else []
+            rows=0
+            if generation[2]>start:
+                stream.seek(generation[2]-1)
+                if stream.read(1)!=b"\n":
+                    raise ValueError("uncommitted partial event line")
+                stream.seek(start)
+                schema=pa.schema([(name,{"bool":pa.bool_(),"string":pa.string(),"int":pa.int64(),"float":pa.float64()}[kind])
+                                  for name,kind in _EVENT_PAGE_COLUMN_TYPES.items()])
+                with tempfile.NamedTemporaryFile(dir=base,prefix=".event-",suffix=".partial") as temporary:
+                    with paj.open_json(stream,read_options=paj.ReadOptions(block_size=4<<20,use_threads=True),
+                            parse_options=paj.ParseOptions(explicit_schema=schema,unexpected_field_behavior="ignore")) as batches, \
+                            pq.ParquetWriter(temporary,schema,compression="zstd",write_statistics=True) as out:
+                        for batch in batches:
+                            days=batch.column(schema.get_field_index("session_date"))
+                            if days.null_count or not all(datetime_date.fromisoformat(day).isoformat()==day
+                                                          for day in pc.unique(days).to_pylist()):
+                                raise ValueError("noncanonical event day; retain original event reader")
+                            out.write_batch(batch)
+                            rows+=batch.num_rows
+                    temporary.flush()
+                    os.fsync(temporary.fileno())
+                    size=temporary.tell()
+                    temporary.seek(0)
+                    digest=hashlib.file_digest(temporary,"sha256").hexdigest()
+                    member=base/(digest+".parquet")
+                    try:
+                        os.link(temporary.name,member)
+                    except FileExistsError:
+                        if not _verified_event_file(member,metadata_signature(member.lstat()),digest):
+                            # The original financial source was independently reread and
+                            # reproduced this exact hash. Repair only the named private
+                            # derivative, keeping the damaged inode for investigation.
+                            damaged = member.lstat()
+                            if not stat_module.S_ISREG(damaged.st_mode):
+                                raise ValueError("nonregular event object; manual inspection required")
+                            quarantine = base / f".rejected-{digest}-{damaged.st_ino}-{damaged.st_ctime_ns}"
+                            os.link(member,quarantine,follow_symlinks=False)
+                            if not os.path.samestat(quarantine.lstat(),member.lstat()):
+                                raise OSError("event derivative changed while preserving failed bytes")
+                            replacement = base / (".verified-"+uuid.uuid4().hex)
+                            os.link(temporary.name,replacement)
+                            try:
+                                os.replace(replacement,member)
+                            finally:
+                                replacement.unlink(missing_ok=True)
+                    parts.append([start,generation[2],rows,size,digest])
+        if head_for_source_generation(source,generation)!=head:
+            raise OSError("event source changed before publication")
+        body=json.dumps({"abi":_ORDERED_EVENTS_ABI,"source":str(source.resolve()),"head":head,
+                         "source_bytes":generation[2],"segments":parts},separators=(",",":")).encode()
+        atomic_write_bytes(path,hashlib.sha256(body).hexdigest().encode()+b"\n"+body,durable=True,mode=0o600)
+        if _physical_event_manifest(source,pinned_head=head) is None:
+            raise OSError("event fragments failed sealed readback")
+        return {"status":"published","head":head,"new_bytes":generation[2]-start,"new_rows":rows,
+                "segments":len(parts),"compressed_bytes":sum(p[3] for p in parts)}
+
+
+def _physical_event_frames(source,index,days):
+    if source.name not in ("orders.jsonl","fills.jsonl") or not index.journal_head:
+        return None
+    generation=(index.device,index.inode,index.observed_size,index.modified_ns,index.changed_ns)
+    result=_physical_event_manifest(source,pinned_head=index.journal_head)
+    if result is None or result[0]["source_bytes"]!=generation[2]:
+        return None
+    import polars as pl
+    frames = []
+    for path,signature in result[1]:
+        frames.append(pl.scan_parquet(path).filter(pl.col("session_date").is_in(days)).collect())
+        if metadata_signature(path.lstat())!=signature:
+            raise OSError("verified physical event fragment changed")
+    if head_for_source_generation(source,generation)!=index.journal_head:
+        raise OSError("event source changed during read")
+    return frames
 
 
 @dataclass(frozen=True)
@@ -633,9 +1003,11 @@ class _PositionHistoryIndex:
     per_source_entries: tuple[tuple[_PositionHistoryEntry, ...], ...]
 
 
-_POSITION_HISTORY_INDEX_CACHE: dict[Path, _PositionHistoryIndex] = {}
-_POSITION_HISTORY_INDEX_LOCK = threading.Lock()
+_POSITION_HISTORY_INDEX_CACHE: dict[Path | tuple[Path, str], _PositionHistoryIndex] = {}
 _POSITION_HISTORY_INDEX_SCHEMA_VERSION: Final[int] = 3
+
+
+_SESSION_CLOCK_BUILD_LOCK = threading.Lock()
 
 
 @lru_cache(maxsize=32)
@@ -682,7 +1054,7 @@ def _session_clock_cached(
 def dashboard_session_clock(
     observed: datetime,
     *,
-    rollover_local_time: datetime_time = datetime_time(8, 30),
+    rollover_local_time: datetime_time = TW_DAY_TRADE_DASHBOARD_ROLLOVER,
 ) -> dict[str, Any]:
     parquet_root = DEFAULT_CALENDAR_PARQUET_ROOT
     path = _tw_holiday_schedule_path(parquet_root)
@@ -696,15 +1068,18 @@ def dashboard_session_clock(
     except OSError:
         signature = ()
     local = observed.astimezone(TAIPEI)
-    return dict(
-        _session_clock_cached(
-            local.date().isoformat(),
-            local.time() >= rollover_local_time,
-            parquet_root,
-            signature,
-            rollover_local_time,
+    # Concurrent cold notifications, status and details must not all verify
+    # the same calendar from disk before any of them populates the cache.
+    with _SESSION_CLOCK_BUILD_LOCK:
+        return dict(
+            _session_clock_cached(
+                local.date().isoformat(),
+                local.time() >= rollover_local_time,
+                parquet_root,
+                signature,
+                rollover_local_time,
+            )
         )
-    )
 
 
 def build_dashboard_revision(
@@ -788,7 +1163,7 @@ def build_dashboard_revision(
     session_rollover_time = (
         datetime_time(13, 0)
         if discord_markets_field == "overnight_markets"
-        else datetime_time(8, 30)
+        else TW_DAY_TRADE_DASHBOARD_ROLLOVER
     )
     session_clock = (
         dashboard_session_clock(
@@ -836,8 +1211,14 @@ def build_dashboard_revision(
 
 
 def _object(path: Path, *, use_cache: bool = True) -> dict[str, Any]:
+    from stockagent.live.tw_day_trade_service_sync import captured_paper_object
+    captured = captured_paper_object(path)
+    if captured is not None:
+        return captured
     cache_key = path.resolve()
     signature = metadata_signature(path.stat())
+    record_captured_paper_dependency(("json", str(cache_key)), signature,
+        lambda: metadata_signature(path.stat()))
     if use_cache:
         with _OBJECT_CACHE_LOCK:
             cached = _OBJECT_CACHE.get(cache_key)
@@ -1121,9 +1502,13 @@ def _lookup_signal_feature_drivers(
     rows: list[Mapping[str, Any]],
 ) -> dict[str, dict[str, Any]]:
     output: dict[str, dict[str, Any]] = {}
-    market_roots, fallback_roots = _signal_feature_roots(state, state_dir)
     if not rows:
         return output
+    market_roots, fallback_roots = _signal_feature_roots(state, state_dir)
+    # Cache both present and absent exact candidates for one response only.
+    # Many rows share a decision, but another row can name a different direct
+    # path for that decision, so a miss must never be cached by signal_id.
+    checked: dict[Path, dict[str, Any] | None] = {}
     for row in rows:
         signal_id = str(row.get("signal_id") or "")
         if not signal_id:
@@ -1148,9 +1533,12 @@ def _lookup_signal_feature_drivers(
                     candidate_root / session_date / signal_id / "summary.json"
                 )
         for candidate in candidates:
-            if not candidate.is_file() or candidate.name != "summary.json":
+            if candidate not in checked:
+                checked[candidate] = (_read_signal_feature_record(candidate)
+                    if candidate.name == "summary.json" and candidate.is_file() else None)
+            record = checked[candidate]
+            if record is None:
                 continue
-            record = _read_signal_feature_record(candidate)
             if record["drivers"] or record.get("feature_proxy_publication_allowed") is False:
                 output[signal_id] = record
                 if row_key:
@@ -1170,9 +1558,12 @@ def _signal_valuation_position(position: Mapping[str, Any]) -> dict[str, Any]:
         "realized_net_pnl_twd", "unrealized_net_pnl_twd", "total_net_pnl_twd",
         "reconciled_total_net_pnl_twd", "net_pnl_twd", "valuation_stale",
         "exit_price", "exit_at", "exit_exchange_at", "last_exit_price", "last_exit_at",
+        "exit_replay_contract", "exit_reconstructed_at", "exit_simulation_replay",
+        "recovery_original_entries_unchanged",
         "nontrade_settlement_contract", "nontrade_settlement_shares", "nontrade_accounting_at",
         "nontrade_reference_observed_at", "nontrade_reference_before_entry", "nontrade_reference_time_unknown",
         "nontrade_assumed_exit_fee_twd", "nontrade_settlement_net_pnl_twd", "execution_realized_net_pnl_twd",
+        "broker_first_execution",
     )
     return {"contract": "signal_ledger_valuation_v1",
             **{field: safe[field] for field in fields if field in safe}}
@@ -1180,9 +1571,13 @@ def _signal_valuation_position(position: Mapping[str, Any]) -> dict[str, Any]:
 
 def _signal_position_overlays(
     state: Mapping[str, Any],
+    *, rows: list[Mapping[str, Any]] | None = None,
 ) -> tuple[dict[tuple[str, str, str, str], Mapping[str, Any]], str]:
     """Fingerprint only position fields used to amend a cached signal page."""
 
+    selected = ({(str(row.get("session_date") or "")[:10], str(row.get("market") or ""),
+                  str(row.get("symbol") or ""), str(row.get("signal_id") or "")) for row in rows}
+                if rows is not None else None)
     overlays: dict[tuple[str, str, str, str], Mapping[str, Any]] = {}
     for raw_mode in (state.get("modes") or {}).values():
         if not isinstance(raw_mode, Mapping):
@@ -1196,6 +1591,8 @@ def _signal_position_overlays(
                 str(position.get("symbol") or ""),
                 str(position.get("signal_id") or ""),
             )
+            if selected is not None and identity not in selected:
+                continue
             overlays[identity] = position
         for order in (raw_mode.get("pending_entry_orders") or {}).values():
             if not isinstance(order, Mapping) or order.get("status") != "cancelled_entry_price_guard":
@@ -1209,6 +1606,8 @@ def _signal_position_overlays(
                 str(template.get("symbol") or ""),
                 str(template.get("signal_id") or ""),
             )
+            if selected is not None and identity not in selected:
+                continue
             # A cancelled zero-fill order is NOT a position. Overlay only its
             # non-price rejection metadata; keep private quote prices private.
             overlay = dict(overlays[identity]) if identity in overlays else {"_entry_rejection_only": True}
@@ -1230,6 +1629,8 @@ def _signal_position_overlays(
             for symbol, target in (raw_mode.get("signal_inventory_targets") or {}).items():
                 identity = (str(raw_mode.get("session_date") or ""), str(raw_mode.get("market") or ""),
                             symbol, str(raw_mode.get("signal_id") or ""))
+                if selected is not None and identity not in selected:
+                    continue
                 # This is current inventory, NOT a fill attributed to the
                 # latest signal. Original acquisition cohorts stay separate.
                 overlay = dict(overlays.get(identity) or {"_entry_rejection_only": True})
@@ -1262,6 +1663,107 @@ def _signal_position_overlays(
         ))
     encoded = json.dumps(material, separators=(",", ":")).encode("utf-8")
     return overlays, hashlib.sha256(encoded).hexdigest()
+
+
+def _signal_position_source_signature(path: Path) -> tuple[int, ...] | None:
+    try:
+        result = metadata_signature(path.stat())
+    except FileNotFoundError:
+        result = None
+    record_captured_paper_dependency(("signal_archive", str(path.resolve())), result,
+        lambda: _signal_position_source_signature(path))
+    return result
+
+
+def _signal_page_position_overlays(
+    root: Path, state: Mapping[str, Any], rows: list[Mapping[str, Any]],
+    current: Mapping[tuple[str, str, str, str], Mapping[str, Any]],
+) -> tuple[dict[tuple[str, str, str, str], Mapping[str, Any]], tuple]:
+    """Join only this signal page's exact archived acquisitions.
+
+    Current decisions use the in-memory state only. Historical pages read the
+    canonical per-session/mode archives, not the independently sorted first
+    page of positions and not the whole position-history index.
+    """
+    requested: dict[str, set[str]] = {}
+    identities = set()
+    for row in rows:
+        market, day = str(row.get("market") or ""), str(row.get("session_date") or "")[:10]
+        signal_id = str(row.get("signal_id") or "")
+        mode = (state.get("modes") or {}).get(market) or {}
+        current_day = str(mode.get("session_date") or "")[:10]
+        if not signal_id or not current_day or not day or day >= current_day:
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", market) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            raise ValueError("invalid archived signal identity")
+        requested.setdefault(day, set()).add(market)
+        identities.add((day, market, str(row.get("symbol") or ""), signal_id))
+    if not requested:
+        return dict(current), ()
+    paths = sorted(root / directory / day / f"{market}.json"
+                   for day, markets in requested.items() for market in markets
+                   for directory in ("position_history", OVERNIGHT_POSITION_HISTORY_DIRNAME))
+    sources = tuple((str(path), _signal_position_source_signature(path)) for path in paths)
+    matched: dict[tuple[str, str, str, str], list[Mapping[str, Any]]] = {}
+    for day, markets in requested.items():
+        for position in _historical_positions(root, day, markets=frozenset(markets)):
+            identity = (str(position.get("session_date") or "")[:10], str(position.get("market") or ""),
+                        str(position.get("symbol") or ""), str(position.get("signal_id") or ""))
+            if identity in identities:
+                matched.setdefault(identity, []).append(position)
+    # A carry can appear in later inventory-session archives under the same
+    # original acquisition date. Never mistake its earlier open snapshot for
+    # the final lifecycle. Use the existing canonical deduplicating locator
+    # reader only for unresolved filled/carry cohorts, not every historical
+    # page and never for current opening signals.
+    unresolved = set()
+    for row in rows:
+        identity = (str(row.get("session_date") or "")[:10], str(row.get("market") or ""),
+                    str(row.get("symbol") or ""), str(row.get("signal_id") or ""))
+        candidates = matched.get(identity) or []
+        if identity in identities and (any(int(item.get("signed_shares") or 0) for item in candidates)
+                or (int(row.get("filled_shares") or 0) > 0 and len(candidates) != 1)):
+            unresolved.add(identity)
+    if unresolved:
+        markets = {identity[1] for identity in unresolved}
+        index = (_position_history_index(root, market=next(iter(markets))) if len(markets) == 1
+                 else _position_history_index(root))
+        keys = {(identity[1], identity[2]) for identity in unresolved}
+        # Locator dates are INVENTORY dates; a later carry archive retains
+        # the acquisition's original session/signal only in its actual row.
+        entries = [entry for entry in index.entries if (entry.market, entry.symbol) in keys]
+        hydrated = _rehydrate_position_entries(index, entries)
+        for identity in unresolved:
+            matched.pop(identity, None)
+        for position in hydrated.values():
+            identity = (str(position.get("session_date") or "")[:10], str(position.get("market") or ""),
+                        str(position.get("symbol") or ""), str(position.get("signal_id") or ""))
+            if identity in unresolved:
+                matched.setdefault(identity, []).append(position)
+        extra = [(str(root / row[0]), tuple(row[1:])) for row in index.source_signature]
+        directories = {root / directory for directory in ("position_history", OVERNIGHT_POSITION_HISTORY_DIRNAME)}
+        directories.update(path.parent for path in index.sources)
+        extra.extend((str(path), _signal_position_source_signature(path)) for path in sorted(directories))
+        combined = dict(sources)
+        for path, signature in extra:
+            if path in combined and combined[path] != signature:
+                raise DashboardSnapshotChanged("archived valuation changed before carry lookup")
+            combined[path] = signature
+        sources = tuple(combined.items())
+    if any(_signal_position_source_signature(Path(path)) != signature for path, signature in sources):
+        raise DashboardSnapshotChanged("archived signal valuation changed during read")
+    overlays = dict(current)
+    for identity, positions in matched.items():
+        # Never choose an arbitrary cohort or invent an aggregate. Existing
+        # current-state overlays remain authoritative on a duplicate identity.
+        if len(positions) != 1:
+            continue
+        live = overlays.get(identity)
+        if live is None or live.get("_entry_rejection_only"):
+            merged = dict(positions[0]) | dict(live or {})
+            merged.pop("_entry_rejection_only", None)
+            overlays[identity] = merged
+    return overlays, sources
 
 
 def _overlay_signal_page_rows(
@@ -1325,6 +1827,18 @@ def _overlay_signal_page_rows(
             )
         page.append(row)
     return page
+
+
+def _overlay_broker_first_execution(page, state):
+    """Attach only the latest exact intent observation for selected page rows.
+
+    This is outside the cached immutable signal page so a late report does not
+    require reindexing history or reusing a stale response. Nothing from the
+    private broker book is copied without the public field allowlist.
+    """
+    from stockagent.live.tw_day_trade_broker_first import overlay_broker_first_execution
+
+    return overlay_broker_first_execution(page, state)
 
 
 class _VerifiedTailRows(list):
@@ -1439,12 +1953,15 @@ def _read_verified_jsonl_append(path, maximum_rows, signature, cached, row_proje
             or previous_signature[:2] != signature[:2]
             or signature[2] <= previous.source_size):
         return None
-    with open_paper_journal(path, "rb") as handle:
+    decode_start = previous.source_size
+    if not previous.terminated and previous.line_slots:
+        decode_start = previous.line_slots[-1][0]
+    with open_paper_journal_from_parent(
+        path, parent_head=previous.journal_head, parent_size=previous.source_size,
+        minimum_offset=max(0, decode_start - 1),
+    ) as handle:
         if _tail_file_signature(os.fstat(handle.fileno())) != signature:
             return None
-        decode_start = previous.source_size
-        if not previous.terminated and previous.line_slots:
-            decode_start = previous.line_slots[-1][0]
         # The old physical-line offsets already locate that part of the tail.
         # Scan only appended bytes (plus a previously unterminated final line),
         # not the same potentially-huge N-line window again.
@@ -1516,10 +2033,25 @@ def _load_opening_tail_projection(
                 return None
         if _tail_file_signature(before) != _tail_file_signature(cache_path.lstat()):
             return None
-        envelope = private_json.loads(body)
-        value = envelope["payload"]
-        if (envelope["sha256"] != hashlib.sha256(private_json.ledger_bytes(value)).hexdigest()
-                or value["contract"] != contract
+        prefix_marker, checksum_marker = b'{"payload":', b',"sha256":"'
+        boundary = body.rfind(checksum_marker)
+        checksum = body[boundary + len(checksum_marker):] if boundary >= 0 else b""
+        if (body.startswith(prefix_marker) and boundary >= len(prefix_marker)
+                and len(checksum) == 66 and checksum.endswith(b'"}')):
+            # Canonical writes already store exactly the bytes whose SHA was
+            # recorded. Check the bytes before parsing, instead of sorting and
+            # encoding all decoded diagnostics again on every process restart.
+            encoded = body[len(prefix_marker):boundary]
+            if hashlib.sha256(encoded).hexdigest().encode("ascii") != checksum[:64]:
+                return None
+            value = private_json.loads(encoded)
+        else:
+            # Older non-compact envelopes retain their semantic checksum check.
+            envelope = private_json.loads(body)
+            value = envelope["payload"]
+            if envelope["sha256"] != hashlib.sha256(private_json.ledger_bytes(value)).hexdigest():
+                return None
+        if (value["contract"] != contract
                 or value["source"] != str(path.resolve()) or value["maximum_rows"] != maximum_rows):
             return None
         generation, slots = value["generation"], value["line_slots"]
@@ -1554,8 +2086,9 @@ def _store_opening_tail_projection(cache_path: Path, path: Path, maximum_rows: i
                  "maximum_rows": maximum_rows, "generation": list(signature),
                  "prefix_sha256": rows.prefix_sha256, "terminated": rows.terminated,
                  "line_slots": rows.line_slots}
-        digest = hashlib.sha256(private_json.ledger_bytes(value)).hexdigest()
-        encoded = private_json.ledger_bytes({"sha256": digest, "payload": value})
+        payload = private_json.ledger_bytes(value)
+        digest = hashlib.sha256(payload).hexdigest().encode("ascii")
+        encoded = b'{"payload":' + payload + b',"sha256":"' + digest + b'"}'
         if len(encoded) <= _TAIL_PROJECTION_MAX_BYTES:
             _atomic_private_bytes(cache_path, encoded)
     except (OSError, TypeError, ValueError, RecursionError, OverflowError):
@@ -1607,7 +2140,26 @@ def _tail(
             kwargs = {"verified_append": True} if verified_append else {}
             result = _read_jsonl_tail(path, maximum_rows, stat.st_size, row_projection, row_decoder, **kwargs)
         final_stat = path.stat()
-        if _tail_file_signature(final_stat) == signature:
+        reusable = _tail_file_signature(final_stat) == signature
+        if (not reusable and verified_append and isinstance(result, _VerifiedTailRows)
+                and result.prefix_sha256 is not None and metadata_signature(final_stat)[:2] == signature[:2]
+                and final_stat.st_size > result.source_size):
+            # A continuously appended diagnostic must not force decoding the
+            # same 10,000 rows forever. Prove every byte in the captured prefix
+            # again before retaining its OLD generation; inode/size growth
+            # alone is never append ancestry. The next read still validates
+            # that prefix before consuming the suffix.
+            with open_paper_journal(path, "rb") as handle:
+                before = os.fstat(handle.fileno())
+                reusable = (metadata_signature(before)[:2] == signature[:2]
+                    and before.st_size >= result.source_size
+                    and _hash_jsonl_prefix(handle, result.source_size).hexdigest() == result.prefix_sha256)
+                after = os.fstat(handle.fileno())
+                current = path.stat()
+                reusable = (reusable and metadata_signature(after)[:2] == signature[:2]
+                    and metadata_signature(current)[:2] == signature[:2]
+                    and min(after.st_size, current.st_size) >= result.source_size)
+        if reusable:
             with _TAIL_CACHE_LOCK:
                 if cache_key not in _TAIL_CACHE and len(_TAIL_CACHE) >= _TAIL_CACHE_MAX_ENTRIES:
                     _TAIL_CACHE.pop(next(iter(_TAIL_CACHE)))
@@ -1650,27 +2202,63 @@ def _ledger_line_session_date(line: bytes, *, recorded_at_fallback: bool) -> str
     Requested spans are always decoded and validated again before publication.
     """
 
-    matches = {
-        match.group(1).decode("ascii")
-        for match in _SESSION_DATE_FIELD_PATTERN.finditer(line)
-    }
+    # Most canonical signal rows contain one date field and a large numeric
+    # payload. Locate the literal with the bytes implementation; still scan
+    # for a second literal and preserve the exact mixed/legacy JSON fallback.
+    date_key = b'"session_date"'
+    first = line.find(date_key)
+    match = _SESSION_DATE_FIELD_PATTERN.match(line, first) if first >= 0 else None
+    if match is not None and line.find(date_key, match.end()) < 0:
+        day = _ledger_matched_day(match.group(1))
+        if day:
+            return day
+    matches = {match.group(1) for match in _SESSION_DATE_FIELD_PATTERN.finditer(line)}
     if len(matches) == 1:
-        session_date = next(iter(matches))
-        try:
-            datetime_date.fromisoformat(session_date)
-        except ValueError:
-            pass
-        else:
-            return session_date
+        day = _ledger_matched_day(next(iter(matches)))
+        if day:
+            return day
     payload = json.loads(line)
     if not isinstance(payload, Mapping):
         return ""
     return _ledger_row_session_date(payload, recorded_at_fallback=recorded_at_fallback)
 
 
+@lru_cache(maxsize=512)
+def _ledger_matched_day(raw: bytes) -> str:
+    day = raw.decode("ascii")
+    try:
+        datetime_date.fromisoformat(day)
+    except ValueError:
+        return ""
+    return day
+
+
+def _ledger_index_blocks(handle: Any, *, length: int):
+    """Yield only newline-complete bytes from the requested physical range.
+
+    Partial legacy end-of-file records remain unindexed until the next
+    observation. A final metadata fence still proves the captured generation.
+    """
+    remaining, tail = length, b""
+    while remaining:
+        block = handle.read(min(8 << 20, remaining))
+        if not block:
+            break
+        remaining -= len(block)
+        if tail:
+            block = tail + block
+        end = block.rfind(b"\n") + 1
+        tail = block[end:]
+        if len(tail) > _MAX_LEDGER_LINE_BYTES:
+            raise ValueError("dashboard ledger line is too large")
+        if end:
+            yield block if end == len(block) else block[:end]
+
+
 def _ledger_session_index(
     path: Path, *, recorded_at_fallback: bool = True, force_refresh: bool = False,
     observed_signature: tuple[int, int, int, int, int] | None = None,
+    producer_catalog_only: bool = False,
 ) -> _LedgerSessionIndex | None:
     """Incrementally index append-only ledger byte spans by session date.
 
@@ -1709,16 +2297,30 @@ def _ledger_session_index(
                     ) == observed_signature[:4]:
                         rejected_index.facts_signature = observed_signature
                         _LEDGER_SESSION_INDEX_CACHE[cache_key] = rejected_index
-                raise OSError(f"dashboard ledger changed before index handoff: {source}")
-            cached = None if force_refresh else _LEDGER_SESSION_INDEX_CACHE.get(cache_key)
-            if cached is None and not force_refresh:
+                raise DashboardSnapshotChanged(f"dashboard ledger changed before index handoff: {source}")
+            cached = None if force_refresh or producer_catalog_only else _LEDGER_SESSION_INDEX_CACHE.get(cache_key)
+            if cached is None and not force_refresh and not producer_catalog_only:
                 cached = _load_persistent_ledger_index(
                     source,
                     recorded_at_fallback=recorded_at_fallback,
                     stat=stat,
                 )
-                if cached is not None:
+                if cached is None and source.name == "signals.jsonl" and not recorded_at_fallback:
+                    cached = _checkpoint_signal_index(source, stat)
+            if cached is None and not force_refresh:
+                cached = _event_catalog_seed(source, stat=stat, recorded_at_fallback=recorded_at_fallback)
+            if cached is not None:
+                _LEDGER_SESSION_INDEX_CACHE[cache_key] = cached
+            if cached is not None and cached.observed_size == stat.st_size and cached.changed_ns != stat.st_ctime_ns:
+                generation = metadata_signature(stat)
+                cached_generation = (cached.device, cached.inode, cached.observed_size,
+                                     cached.modified_ns, cached.changed_ns)
+                if _accepted_reseal_predecessor(source, generation, cached.journal_head) == cached_generation:
+                    cached = replace(cached, modified_ns=generation[3], changed_ns=generation[4],
+                                     facts_signature=observed_signature)
                     _LEDGER_SESSION_INDEX_CACHE[cache_key] = cached
+                    _persist_ledger_index(source, recorded_at_fallback=recorded_at_fallback, index=cached)
+                    return cached
             if (
                 observed_signature is not None and cached is not None
                 and cached.facts_signature is not None
@@ -1730,9 +2332,13 @@ def _ledger_session_index(
                 # silently reusing spans observed under the previous one.
                 cached = None
                 force_refresh = True
-            can_extend = bool(
+            rebound_candidate = cached is not None and _can_probe_immutable_index_rebind(
+                source, stat, inode=cached.inode, observed_size=cached.observed_size,
+                scanned_offset=cached.scanned_offset, journal_head=cached.journal_head,
+            )
+            can_extend = rebound_candidate or bool(
                 cached is not None
-                and (cached.device, cached.inode) == (stat.st_dev, stat.st_ino)
+                and cached.inode == stat.st_ino
                 and stat.st_size >= cached.observed_size
                 and not (
                     stat.st_size == cached.observed_size
@@ -1743,87 +2349,110 @@ def _ledger_session_index(
             if (
                 can_extend
                 and cached is not None
+                and cached.device == stat.st_dev
+                and cached.inode == stat.st_ino
                 and stat.st_size == cached.observed_size
                 and stat.st_mtime_ns == cached.modified_ns
+                and stat.st_ctime_ns == cached.changed_ns
             ):
-                if observed_signature is not None:
-                    # Initial stat above matched this read-before observation.
-                    # Keep it even if the second fence fails, so another reader
-                    # cannot adopt changed ctime with these same legacy spans.
-                    cached.facts_signature = observed_signature
-                    if metadata_signature(source.stat()) != observed_signature:
-                        raise OSError(f"dashboard ledger changed during index handoff: {source}")
-                return cached
+                current_head = head_for_source_generation(source, metadata_signature(stat))
+                if current_head == cached.journal_head:
+                    if observed_signature is not None:
+                        # Initial stat above matched this read-before observation.
+                        # Keep it even if the second fence fails, so another reader
+                        # cannot adopt changed ctime with these same legacy spans.
+                        cached.facts_signature = observed_signature
+                        if metadata_signature(source.stat()) != observed_signature:
+                            raise DashboardSnapshotChanged(f"dashboard ledger changed during index handoff: {source}")
+                    return cached
+                if cached.journal_head is not None:
+                    # A reseal without a raw change requires explicit refresh;
+                    # do not conceal a disappeared or unexpectedly moved head.
+                    raise OSError(f"journal head changed during index handoff: {source}")
 
             if can_extend and cached is not None:
                 scanned_offset = cached.scanned_offset
                 spans = {key: list(value) for key, value in cached.spans.items()}
+                line_count = cached.line_count
             else:
                 scanned_offset = 0
                 spans = {}
+                line_count = 0
 
-            with open_paper_journal(source, "rb") as handle:
+            # A valid immutable head lets an append-only index inspect just
+            # the new suffix. The default reader would walk every historical
+            # object merely to open the file, even though those objects were
+            # already accepted by the persisted index. If the old head is not
+            # an ancestor, fall back to the full reconstruction below.
+            parent = cached if can_extend else None
+            with open_paper_journal_from_parent(
+                source, parent_head=parent.journal_head if parent else None,
+                parent_size=parent.observed_size if parent else 0,
+                minimum_offset=max(scanned_offset - 1, 0),
+            ) as handle:
                 if metadata_signature(os.fstat(handle.fileno())) != metadata_signature(stat):
                     continue
                 snapshot = snapshot_of(handle)
                 prefix_digest = hashlib.sha256() if snapshot is None else None
                 if can_extend and cached is not None:
-                    immutable_extension = (snapshot is not None and snapshot.extends(
+                    prefix_proven = (snapshot is not None and snapshot.extends(
                         cached.journal_head, cached.observed_size))
-                    if not immutable_extension and prefix_digest is not None:
+                    if not prefix_proven and not rebound_candidate and cached.prefix_sha256 is not None:
+                        # One-time bridge when enrolling a legacy journal:
+                        # verify its exact retained bytes from the new head,
+                        # without re-parsing dates or rebuilding valid shards.
+                        validation_digest = prefix_digest if prefix_digest is not None else hashlib.sha256()
                         remaining = scanned_offset
+                        # Legacy indexes lack a count. Derive it for free
+                        # from bytes already read for mandatory prefix proof.
+                        count_prefix = line_count is None
+                        if count_prefix:
+                            line_count = 0
                         while remaining:
                             chunk = handle.read(min(1024 * 1024, remaining))
                             if not chunk:
                                 raise OSError(f"dashboard ledger prefix was truncated: {source}")
-                            prefix_digest.update(chunk)
+                            validation_digest.update(chunk)
+                            if count_prefix:
+                                line_count += chunk.count(b"\n")
                             remaining -= len(chunk)
-                    if not immutable_extension and (prefix_digest is None or prefix_digest.hexdigest() != cached.prefix_sha256):
-                        # Same inode + larger size can also be a repair and an
-                        # append. Reindex/re-digest rather than resurrecting
-                        # unchanged-span session shards from the old lineage.
+                        prefix_proven = validation_digest.hexdigest() == cached.prefix_sha256
+                    if not prefix_proven:
+                        # Growth / inode replacement can be a different
+                        # history. Never resurrect its predecessor's spans
+                        # without the exact retained-byte/ancestry proof.
                         can_extend, scanned_offset, spans = False, 0, {}
+                        line_count = 0
                         prefix_digest = hashlib.sha256() if snapshot is None else None
                 handle.seek(scanned_offset)
-                cursor = scanned_offset
-                while cursor < stat.st_size:
-                    line_start = cursor
-                    remaining = stat.st_size - cursor
-                    line = handle.readline(min(_MAX_LEDGER_LINE_BYTES + 1, remaining))
-                    cursor = handle.tell()
-                    if not line.endswith(b"\n"):
-                        if len(line) > _MAX_LEDGER_LINE_BYTES:
-                            raise ValueError(
-                                f"dashboard ledger line is too large: {source}"
-                            )
-                        cursor = line_start
-                        break
-                    if len(line) > _MAX_LEDGER_LINE_BYTES:
-                        raise ValueError(
-                            f"dashboard ledger line is too large: {source}"
-                        )
+                for block in _ledger_index_blocks(handle, length=stat.st_size - scanned_offset):
                     if prefix_digest is not None:
-                        prefix_digest.update(line)
-                    if not line.strip():
-                        scanned_offset = cursor
-                        continue
-                    session_date = _ledger_line_session_date(
-                        line,
-                        recorded_at_fallback=recorded_at_fallback,
-                    )
-                    if session_date:
-                        date_spans = spans.setdefault(session_date, [])
-                        if date_spans and date_spans[-1][1] == line_start:
-                            date_spans[-1] = (date_spans[-1][0], cursor)
-                        else:
-                            date_spans.append((line_start, cursor))
-                    scanned_offset = cursor
+                        prefix_digest.update(block)
+                    lines = block.split(b"\n")
+                    lines.pop()  # The final newline delimits, but isn't another record.
+                    if line_count is not None:
+                        line_count += len(lines)
+                    for line in lines:
+                        length = len(line) + 1
+                        if length > _MAX_LEDGER_LINE_BYTES:
+                            raise ValueError(f"dashboard ledger line is too large: {source}")
+                        line_start = scanned_offset
+                        scanned_offset += length
+                        if not line.strip():
+                            continue
+                        session_date = _ledger_line_session_date(line, recorded_at_fallback=recorded_at_fallback)
+                        if session_date:
+                            date_spans = spans.setdefault(session_date, [])
+                            if date_spans and date_spans[-1][1] == line_start:
+                                date_spans[-1] = (date_spans[-1][0], scanned_offset)
+                            else:
+                                date_spans.append((line_start, scanned_offset))
                 if metadata_signature(os.fstat(handle.fileno())) != metadata_signature(stat):
                     continue
 
             final_stat = source.stat()
             if observed_signature is not None and metadata_signature(final_stat) != observed_signature:
-                raise OSError(f"dashboard ledger changed during index build: {source}")
+                raise DashboardSnapshotChanged(f"dashboard ledger changed during index build: {source}")
             if metadata_signature(final_stat) != metadata_signature(stat):
                 continue
             result = _LedgerSessionIndex(
@@ -1838,6 +2467,7 @@ def _ledger_session_index(
                 changed_ns=stat.st_ctime_ns,
                 lineage=cached.lineage if can_extend and cached is not None else uuid.uuid4().hex,
                 facts_signature=observed_signature,
+                line_count=line_count,
             )
             _LEDGER_SESSION_INDEX_CACHE[cache_key] = result
             _persist_ledger_index(
@@ -1846,7 +2476,71 @@ def _ledger_session_index(
                 index=result,
             )
             return result
-    raise OSError(f"dashboard ledger changed repeatedly while indexing: {source}")
+    raise DashboardSnapshotChanged(f"dashboard ledger changed repeatedly while indexing: {source}")
+
+
+def _checkpoint_signal_index(source: Path, stat) -> _LedgerSessionIndex | None:
+    """Recover the verified span map without restoring a year's Parquets."""
+    path = _persistent_ledger_index_path(source, recorded_at_fallback=False)
+    if path is None:
+        return None
+    from scripts.maintain_public_signal_read_model import lookup_signal_members
+
+    found = lookup_signal_members(source, (path.name,), limits=(_EVENT_CATALOG_LIMIT,))
+    if found is None:
+        return None
+    fence, (payload,) = found
+    # Read admission is the same gate as complete recovery: a stale database
+    # does not prove this generation. The original index/fallback paths remain
+    # available and are never replaced with an empty result.
+    generation = metadata_signature(stat)
+    if (list(generation) != fence[1] or head_for_source_generation(source, generation) != fence[2]):
+        return None
+    index = _load_persistent_ledger_index(source, recorded_at_fallback=False, stat=stat,
+                                          verified_payload=payload)
+    if (index is None or index.scanned_offset != generation[2]
+            or index.journal_head != fence[2]
+            or (index.device,index.inode,index.observed_size,index.modified_ns,index.changed_ns) != generation
+            or metadata_signature(source.stat()) != generation):
+        return None
+    if index.line_count is None:
+        # Older, complete indexes predate the optional global LF count. They
+        # still prove date membership. Only derive the count when the verified
+        # session shards account for *every* source byte (no undated records).
+        folder = _detail_session_projection_root(source, _SIGNAL_PAGE_COLUMN_TYPES)
+        spans = sorted(span for ranges in index.spans.values() for span in ranges)
+        if (folder is not None and spans and spans[0][0] == 0 and spans[-1][1] == index.scanned_offset
+                and all(a[1] == b[0] for a, b in zip(spans, spans[1:]))):
+            days = tuple(index.spans)
+            parts = lookup_signal_members(source, tuple(f"{folder.name}/{day}.json" for day in days),
+                                          limits=(1 << 20,) * len(days), expected_fence=fence)
+            if parts:
+                try:
+                    count = 0
+                    for day, blob in zip(days, parts[1], strict=True):
+                        row = json.loads(blob)
+                        if (not isinstance(row, dict) or row.get("schema_version") != _DETAIL_SESSION_PROJECTION_VERSION
+                                or row.get("source") != fence[0] or row.get("source_lineage") != index.lineage
+                                or row.get("spans") != [list(pair) for pair in index.spans[day]]
+                                or type(row.get("rows")) is not int or not 0 < row["rows"] <= sum(b-a for a,b in index.spans[day])):
+                            break
+                        count += row["rows"]
+                    else:
+                        index.line_count = count
+                except (TypeError, ValueError):
+                    pass  # unavailable auxiliary count never invalidates the proven date index
+    return index
+
+
+def _open_selected_ledger_spans(
+    source: Path, selected_spans: list[tuple[int, int, str]],
+):
+    """Verify only the immutable lineage needed for these indexed bytes."""
+
+    earliest = min((start for start, _end, _day in selected_spans), default=0)
+    if earliest > 0 and _managed_journal(source):
+        return open_paper_journal_range(source, minimum_offset=earliest - 1)
+    return open_paper_journal(source, "rb")
 
 
 def _rows_for_sessions(
@@ -1884,7 +2578,25 @@ def _rows_for_sessions(
     source = Path(path)
     stat = source.stat()
     if (stat.st_dev, stat.st_ino) != (index.device, index.inode):
-        raise OSError(f"dashboard ledger changed before indexed read: {source}")
+        raise DashboardSnapshotChanged(f"dashboard ledger changed before indexed read: {source}")
+    if not selected_spans:
+        # The complete per-session index has already proven that this date has
+        # no rows. Reopening an enrolled journal would walk its entire historic
+        # node chain merely to return an empty result. Admit this shortcut only
+        # for the exact unchanged raw generation and immutable journal head.
+        if index.changed_ns != stat.st_ctime_ns or index.observed_size != stat.st_size:
+            raise DashboardSnapshotChanged(f"dashboard ledger changed before empty-session read: {source}")
+        if _managed_journal(source):
+            from stockagent.live.paper_journal import _pointer
+            pointer = _pointer(source)
+            generation = (stat.st_dev, stat.st_ino, stat.st_size,
+                          stat.st_mtime_ns, stat.st_ctime_ns)
+            if (pointer["head"]["sha256"] != index.journal_head
+                    or tuple(pointer["source_generation"]) != generation):
+                raise OSError(f"dashboard journal head changed before empty-session read: {source}")
+        if metadata_signature(source.stat()) != metadata_signature(stat):
+            raise DashboardSnapshotChanged(f"dashboard ledger changed during empty-session read: {source}")
+        return {}
     columnar = _columnar_ledger_frame(
         source,
         selected_spans=selected_spans,
@@ -1910,7 +2622,7 @@ def _rows_for_sessions(
     # their full scan and validation path below.
     if maximum_rows is not None:
         newest_first: list[tuple[str, dict[str, Any]]] = []
-        with open_paper_journal(source, "rb") as handle:
+        with _open_selected_ledger_spans(source, selected_spans) as handle:
             for start, end, indexed_date in reversed(selected_spans):
                 handle.seek(end - 1)
                 if handle.read(1) != b"\n":
@@ -1957,7 +2669,7 @@ def _rows_for_sessions(
     retained: deque[tuple[str, dict[str, Any]]] | list[tuple[str, dict[str, Any]]] = (
         deque(maxlen=maximum_rows) if maximum_rows is not None else []
     )
-    with open_paper_journal(source, "rb") as handle:
+    with _open_selected_ledger_spans(source, selected_spans) as handle:
         for start, end, indexed_date in selected_spans:
             handle.seek(start)
             while handle.tell() < end:
@@ -2012,7 +2724,7 @@ def _write_recent_ledger_lines(
             pending.clear()
             pending_bytes = 0
 
-    with open_paper_journal(Path(source), "rb") as handle:
+    with _open_selected_ledger_spans(Path(source), selected_spans) as handle:
         for start, end, _indexed_date in reversed(selected_spans):
             handle.seek(end - 1)
             if handle.read(1) != b"\n":
@@ -2153,7 +2865,7 @@ def _columnar_ledger_frame(
             # complete-line batches before retaining them, never the full raw
             # multi-GiB payload or a silently truncated tail.
             frames = []
-            with open_paper_journal(Path(source), "rb") as handle:
+            with _open_selected_ledger_spans(Path(source), selected_spans) as handle:
                 for start, end, _ in selected_spans:
                     for payload in _ledger_span_batches(handle, start, end):
                         frames.append(read_frame(io.BytesIO(payload)))
@@ -2183,11 +2895,11 @@ def _columnar_ledger_frame(
                     break
                 cursor = end
             covers_complete_file &= cursor == Path(source).stat().st_size
-            if covers_complete_file:
+            if covers_complete_file and not _managed_journal(Path(source)):
                 frame = read_frame(source)
             else:
                 chunks: list[bytes] = []
-                with open_paper_journal(Path(source), "rb") as handle:
+                with _open_selected_ledger_spans(Path(source), selected_spans) as handle:
                     for start, end, _ in selected_spans:
                         handle.seek(start)
                         chunk = handle.read(end - start)
@@ -2210,6 +2922,9 @@ def _columnar_ledger_frame(
     return pl, frame
 
 
+_SIGNAL_READ_SCRATCH = ContextVar("dashboard_signal_read_scratch", default=None)
+
+
 def _detail_session_projection_root(
     source: Path, projected_schema: Mapping[str, str]
 ) -> Path | None:
@@ -2221,7 +2936,39 @@ def _detail_session_projection_root(
         separators=(",", ":"),
     ).encode("utf-8")
     digest = hashlib.sha256(contract).hexdigest()
-    return Path(cache_name) / f"detail-session-projection-v{_DETAIL_SESSION_PROJECTION_VERSION}-{digest}"
+    folder = f"detail-session-projection-v{_DETAIL_SESSION_PROJECTION_VERSION}-{digest}"
+    private = _SIGNAL_READ_SCRATCH.get()
+    return (private[1].get(folder, Path(cache_name)) if private else Path(cache_name)) / folder
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedSessionProjection:
+    path: Path
+    body: bytes | None
+    rows: int
+    signature: tuple[int, int, int, int, int]
+    sha256: str
+
+
+@contextmanager
+def _open_session_projection(path: Path, signature: tuple[int, ...]):
+    """Pin the generation before reading and refuse a changed/rebound shard."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat_module.S_ISREG(info.st_mode) or metadata_signature(info) != signature:
+            raise OSError("session projection changed before read")
+        yield stream
+        if (metadata_signature(os.fstat(stream.fileno())) != signature
+                or metadata_signature(path.lstat()) != signature):
+            raise OSError("session projection changed during read")
+
+
+@lru_cache(maxsize=4096)
+def _session_projection_sha256(path: Path, signature: tuple[int, ...]) -> str:
+    """Cache only the digest, never the file contents or the ledger receipt."""
+    with _open_session_projection(path, signature) as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _validated_projected_ledger_session_file(
@@ -2230,7 +2977,8 @@ def _validated_projected_ledger_session_file(
     index: _LedgerSessionIndex,
     session_date: str,
     projected_schema: Mapping[str, str],
-) -> tuple[Path, bytes, int, tuple[int, int, int, int, int]] | None:
+    load_body: bool = True,
+) -> _VerifiedSessionProjection | None:
     """Verify one derived shard against its exact canonical ledger span."""
 
     spans = index.spans.get(session_date)
@@ -2253,17 +3001,29 @@ def _validated_projected_ledger_session_file(
             isinstance(receipt, Mapping)
             and receipt.get("schema_version") == _DETAIL_SESSION_PROJECTION_VERSION
             and receipt.get("source") == str(source.resolve())
-            and receipt.get("source_identity") == [index.device, index.inode]
+            and isinstance(receipt.get("source_identity"), list)
+            and len(receipt["source_identity"]) == 2
+            and all(type(value) is int for value in receipt["source_identity"])
+            # A preserved lineage proves the complete retained prefix (or
+            # immutable ancestry). Across inode changes, the index preserves
+            # lineage only after proving a managed journal clone/ancestor.
+            # Exact relative spans and the shard's own SHA remain mandatory.
             and receipt.get("source_lineage") == index.lineage
             and receipt.get("spans") == [list(span) for span in spans]
             and isinstance(receipt.get("source_observed_size"), int)
+            and 0 < receipt["source_observed_size"] <= stat.st_size
             and (
-                stat.st_size > receipt["source_observed_size"]
-                or (
-                    stat.st_size == receipt["source_observed_size"]
-                    and stat.st_mtime_ns == receipt.get("source_modified_ns")
-                    and stat.st_ctime_ns == receipt.get("source_changed_ns")
-                )
+                (receipt["source_identity"][1] != index.inode
+                 and index.journal_head is not None
+                 and head_for_source_generation(source, metadata_signature(stat)) == index.journal_head)
+                or (receipt["source_identity"][1] == index.inode and (
+                    stat.st_size > receipt["source_observed_size"]
+                    or (stat.st_mtime_ns, stat.st_ctime_ns) ==
+                        (receipt.get("source_modified_ns"), receipt.get("source_changed_ns"))
+                    or _accepted_reseal_predecessor(source, metadata_signature(stat), index.journal_head) == (
+                        *receipt["source_identity"], receipt["source_observed_size"],
+                        receipt.get("source_modified_ns"), receipt.get("source_changed_ns"))
+                ))
             )
             and 0 < shard_stat.st_size <= _DETAIL_SESSION_PROJECTION_MAX_BYTES
             and isinstance(receipt.get("rows"), int)
@@ -2274,16 +3034,23 @@ def _validated_projected_ledger_session_file(
             shard_stat.st_dev, shard_stat.st_ino, shard_stat.st_size,
             shard_stat.st_mtime_ns, shard_stat.st_ctime_ns,
         )
-        encoded = parquet_path.read_bytes()
-        current = parquet_path.stat()
-        if (
-            current.st_dev, current.st_ino, current.st_size,
-            current.st_mtime_ns, current.st_ctime_ns,
-        ) != signature or hashlib.sha256(encoded).hexdigest() != receipt.get(
-            "parquet_sha256"
-        ) or metadata_signature(source.stat()) != metadata_signature(stat):
+        encoded = None
+        if load_body:
+            with _open_session_projection(parquet_path, signature) as stream:
+                encoded = stream.read(signature[2] + 1)
+            if len(encoded) != signature[2]:
+                return None
+            digest = hashlib.sha256(encoded).hexdigest()
+        else:
+            # The receipt, selected spans and source generation are still
+            # checked every time. Only an unchanged shard avoids a new scan.
+            with _shared_query_lock(("session_projection_sha256", parquet_path)):
+                digest = _session_projection_sha256(parquet_path, signature)
+        if (metadata_signature(parquet_path.lstat()) != signature
+                or digest != receipt.get("parquet_sha256")
+                or metadata_signature(source.stat()) != metadata_signature(stat)):
             return None
-        return parquet_path, encoded, receipt["rows"], signature
+        return _VerifiedSessionProjection(parquet_path, encoded, receipt["rows"], signature, digest)
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
         return None
 
@@ -2329,10 +3096,9 @@ def _projected_ledger_session_frame(
         projected_schema=projected_schema,
     )
     try:
-        if validated is not None:
-            _, encoded, rows, _ = validated
-            frame = pl.read_parquet(io.BytesIO(encoded))
-            if frame.height == rows:
+        if validated is not None and validated.body is not None:
+            frame = pl.read_parquet(io.BytesIO(validated.body))
+            if frame.height == validated.rows:
                 return frame
     except (OSError, TypeError, ValueError, pl.exceptions.PolarsError):
         pass
@@ -2384,6 +3150,69 @@ def _projected_ledger_session_frame(
     return frame
 
 
+def _verified_session_projection_prefix(source, *, index, session_date, projected_schema):
+    """Bind a prior shard to the exact prefix of this accepted index lineage."""
+    root = _detail_session_projection_root(source, projected_schema)
+    if root is None or not index.journal_head or index.scanned_offset != index.observed_size:
+        return None
+    try:
+        receipt_path = root / f"{session_date}.json"
+        receipt_signature = _projected_file_signature(receipt_path)
+        if receipt_signature is None or not 0 < receipt_signature[2] < 1 << 20:
+            return None
+        with _open_session_projection(receipt_path, receipt_signature) as stream:
+            receipt = json.loads(stream.read(receipt_signature[2] + 1))
+        size = receipt.get("source_observed_size") if isinstance(receipt, dict) else None
+        if type(size) is not int or not 0 < size < index.observed_size:
+            return None
+        spans = index.spans.get(session_date, ())
+        prefix = [(start, min(end, size)) for start, end in spans if start < size]
+        suffix = [(max(start, size), end) for start, end in spans if end > size]
+        if not prefix or not suffix:
+            return None
+        # Do not pass a historical raw source generation as though it were the
+        # current one. The canonical validator checks the *current* raw
+        # generation, exact old coverage, same verified index lineage and SHA.
+        clipped = replace(index, spans={session_date: prefix})
+        valid = _validated_projected_ledger_session_file(
+            source, index=clipped, session_date=session_date, projected_schema=projected_schema)
+        if valid is not None and _projected_file_signature(receipt_path) == receipt_signature:
+            return valid, suffix
+    except (OSError, TypeError, ValueError):
+        pass
+    return None
+
+
+_PROJECTION_PREFETCH_LEASE = threading.Lock()
+
+
+@contextmanager
+def _prefetch_projection_batches(handle, spans):
+    """Overlap verification/decoding of the next block with columnar writes.
+
+    One reader owns the journal cursor. At most one extra block and worker
+    are admitted across concurrent requests. The caller still owns the
+    pinned handle and waits for that worker before inspecting or closing it.
+    """
+    blocks = (payload for start, end in spans
+              for payload in _ledger_span_batches(handle, start, end, batch_bytes=16 << 20))
+    if not _PROJECTION_PREFETCH_LEASE.acquire(blocking=False):
+        yield blocks
+        return
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="signal-projection-read") as executor:
+            def prefetched():
+                pending = executor.submit(next, blocks, None)
+                while (payload := pending.result()) is not None:
+                    pending = executor.submit(next, blocks, None)
+                    yield payload
+            yield prefetched()
+    finally:
+        _PROJECTION_PREFETCH_LEASE.release()
+
+
 def _materialize_projected_ledger_session_bounded(
     source: Path, *, index: _LedgerSessionIndex, session_date: str,
     projected_schema: Mapping[str, str], diagnostic: dict[str, Any] | None = None,
@@ -2422,6 +3251,7 @@ def _materialize_projected_ledger_session_bounded(
     with lock:
         if _validated_projected_ledger_session_file(
             source, index=index, session_date=session_date, projected_schema=projected_schema,
+            load_body=False,
         ) is not None:
             return True
         try:
@@ -2430,6 +3260,20 @@ def _materialize_projected_ledger_session_bounded(
             root.mkdir(parents=True, exist_ok=True)
             schema = _projected_ledger_schema(pl, projected_schema)
             populated: set[str] = set()
+            prefix = _verified_session_projection_prefix(
+                source, index=index, session_date=session_date, projected_schema=projected_schema)
+            prior_rows = 0
+            prior = None
+            read_spans = spans
+            if prefix is not None:
+                verified_prefix, delta = prefix
+                if verified_prefix.body is not None:
+                    prior = pq.ParquetFile(io.BytesIO(verified_prefix.body))
+                    if (prior.metadata.num_rows != verified_prefix.rows
+                            or not set(prior.schema_arrow.names) <= schema.keys()):
+                        return rejected("verified_prefix_parquet_schema_or_count")
+                    prior_rows, read_spans = verified_prefix.rows, delta
+                    populated.update(prior.schema_arrow.names)
             rows = 0
             with tempfile.TemporaryFile(dir=root) as temporary:
                 writer = None
@@ -2444,11 +3288,13 @@ def _materialize_projected_ledger_session_bounded(
                         pending_rows = 0
 
                 try:
-                    with open_paper_journal(source, "rb") as handle:
+                    # For an admitted append, open only the needed immutable
+                    # suffix and retain its existing generation/read fences.
+                    with open_paper_journal_range(source, minimum_offset=read_spans[0][0]) as handle:
                         if metadata_signature(os.fstat(handle.fileno())) != expected_generation:
                             return rejected("source_generation_changed_at_open")
-                        for start, end in spans:
-                            for payload in _ledger_span_batches(handle, start, end, batch_bytes=16 << 20):
+                        with _prefetch_projection_batches(handle, read_spans) as batches:
+                            for payload in batches:
                                 frame = pl.read_ndjson(
                                     io.BytesIO(payload), schema=schema, infer_schema_length=None,
                                     batch_size=4096, low_memory=True, rechunk=False,
@@ -2484,6 +3330,17 @@ def _materialize_projected_ledger_session_bounded(
                 selected_schema = pa.schema([original.schema_arrow.field(column) for column in columns])
                 result = io.BytesIO()
                 with pq.ParquetWriter(result, selected_schema, compression="zstd") as selected:
+                    if prior is not None:
+                        old_columns = set(prior.schema_arrow.names)
+                        for group in range(prior.num_row_groups):
+                            old = prior.read_row_group(group)
+                            aligned = pa.Table.from_arrays([
+                                old[field.name] if field.name in old_columns else pa.nulls(old.num_rows, type=field.type)
+                                for field in selected_schema
+                            ], schema=selected_schema)
+                            selected.write_table(aligned)
+                            if result.tell() > _DETAIL_SESSION_PROJECTION_MAX_BYTES:
+                                return rejected("final_projection_exceeds_limit", bytes=result.tell(), rows=rows+prior_rows)
                     for group in range(original.num_row_groups):
                         selected.write_table(original.read_row_group(group, columns=columns))
                         if result.tell() > _DETAIL_SESSION_PROJECTION_MAX_BYTES:
@@ -2507,19 +3364,23 @@ def _materialize_projected_ledger_session_bounded(
                 "source_lineage": index.lineage,
                 "spans": [list(span) for span in spans],
                 "parquet_sha256": hashlib.sha256(encoded).hexdigest(),
-                "rows": rows,
+                "rows": rows + prior_rows,
             }
             _atomic_private_bytes(root / f"{session_date}.json", json.dumps(
                 receipt, sort_keys=True, separators=(",", ":"),
             ).encode("utf-8"))
             verified = _validated_projected_ledger_session_file(
                 source, index=index, session_date=session_date, projected_schema=projected_schema,
+                load_body=False,
             ) is not None
             if not verified:
                 return rejected("published_projection_readback_failed")
             if diagnostic is not None:
-                diagnostic.update(reason="verified", bytes=len(encoded), rows=rows)
+                diagnostic.update(reason="verified", bytes=len(encoded), rows=rows + prior_rows,
+                    reused_rows=prior_rows, source_bytes_read=sum(end-start for start,end in read_spans))
             return True
+        except PaperJournalProjectionChanged:
+            raise
         except (OSError, TypeError, ValueError, pl.exceptions.PolarsError, pa.ArrowException) as exc:
             # Small sessions may use the exact fallback; no incomplete shard is published.
             return rejected("projection_exception", error_type=type(exc).__name__)
@@ -2533,6 +3394,16 @@ def _projected_file_signature(path: Path) -> tuple[int, int, int, int, int] | No
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+def _select_latest_signal_symbols(frame, pl):
+    """Last decision per session/mode, then last occurrence of each symbol."""
+    latest = frame.group_by(["session_date", "market"], maintain_order=True).agg(
+        pl.col("signal_id").last()
+    )
+    return frame.join(
+        latest, on=["session_date", "market", "signal_id"], how="inner", maintain_order="left",
+    ).unique(subset=["session_date", "market", "symbol"], keep="last", maintain_order=True)
+
+
 def _latest_signal_session_frame(
     source: Path, *, day: str, full_path: Path, full_signature: tuple[int, int, int, int, int],
     full_sha256: str, full_rows: int,
@@ -2543,7 +3414,7 @@ def _latest_signal_session_frame(
     root = _detail_session_projection_root(source, _SIGNAL_PAGE_COLUMN_TYPES)
     if root is None:
         return None
-    root = root / "latest-decisions-v1"
+    root = root / "latest-decisions-v2"
     parquet_path, receipt_path = root / f"{day}.parquet", root / f"{day}.json"
     schema_identity = hashlib.sha256(json.dumps(
         [_LATEST_SIGNAL_SESSION_CONTRACT, _SIGNAL_PAGE_NARROW_COLUMNS,
@@ -2553,12 +3424,13 @@ def _latest_signal_session_frame(
                 "source": str(source.resolve()), "full_sha256": full_sha256,
                 "full_rows": full_rows, "schema_sha256": schema_identity}
 
-    def load() -> Any | None:
+    def load(*, parent: bool = False) -> Any | None:
         try:
             if receipt_path.is_symlink() or parquet_path.is_symlink():
                 return None
             receipt = json.loads(receipt_path.read_bytes())
-            if not isinstance(receipt, dict) or any(receipt.get(key) != value for key, value in expected.items()):
+            identity = ("contract", "day", "source", "schema_sha256") if parent else tuple(expected)
+            if not isinstance(receipt, dict) or any(receipt.get(key) != expected[key] for key in identity):
                 return None
             before = _projected_file_signature(parquet_path)
             if before is None or not 0 < before[2] <= _DETAIL_SESSION_PROJECTION_MAX_BYTES:
@@ -2572,11 +3444,13 @@ def _latest_signal_session_frame(
             if (frame.height != receipt.get("rows") or not _SIGNAL_PAGE_REQUIRED_COLUMNS.issubset(frame.columns)
                     or "__projection_row" not in frame.columns):
                 return None
-            return frame
+            return (frame, receipt) if parent else frame
         except (OSError, TypeError, ValueError, pl.exceptions.PolarsError):
             return None
 
-    lock = _shared_query_lock(("latest_signal_session", source.resolve(), day, full_signature))
+    # Different generations of one day share ONE derived index writer. An old
+    # builder must not replace the new generation's parent while it appends.
+    lock = _shared_query_lock(("latest_signal_session", source.resolve(), day))
     with lock:
         cached = load()
         if cached is not None:
@@ -2595,13 +3469,67 @@ def _latest_signal_session_frame(
                 if column != "__projection_row" else pl.col(column)
                 for column in _SIGNAL_PAGE_NARROW_COLUMNS
             )
-            latest_ids = current.group_by(["session_date", "market"], maintain_order=True).agg(
-                pl.col("signal_id").last()
-            )
-            frame = current.join(
-                latest_ids, on=["session_date", "market", "signal_id"],
-                how="inner", maintain_order="left",
-            ).unique(subset=["session_date", "market", "symbol"], keep="last", maintain_order=True).collect()
+            # The canonical verified session receipt proves retained-prefix
+            # ancestry. File growth or a larger Parquet row count alone does
+            # NOT admit incremental reuse.
+            provenance = None
+            try:
+                full_receipt_path = full_path.with_suffix(".json")
+                full_receipt = json.loads(full_receipt_path.read_bytes())
+                if (isinstance(full_receipt, dict)
+                        and full_receipt.get("schema_version") == _DETAIL_SESSION_PROJECTION_VERSION
+                        and full_receipt.get("source") == expected["source"]
+                        and full_receipt.get("parquet_sha256") == full_sha256
+                        and full_receipt.get("rows") == full_rows
+                        and isinstance(full_receipt.get("source_lineage"), str)
+                        and full_receipt["source_lineage"]
+                        and isinstance(full_receipt.get("source_identity"), list)
+                        and isinstance(full_receipt.get("spans"), list)):
+                    provenance = {key: full_receipt[key] for key in ("source_lineage", "source_identity", "spans")}
+            except (OSError, ValueError, TypeError):
+                pass  # No proven parent: retain the full verified oracle.
+
+            def extends(previous, newer):
+                return (isinstance(previous, list) and bool(previous) and isinstance(newer, list)
+                    and len(newer) >= len(previous)
+                    and all(isinstance(pair, list) and len(pair) == 2
+                            and all(type(value) is int for value in pair) and 0 <= pair[0] < pair[1]
+                            for pair in [*previous, *newer])
+                    and previous[:-1] == newer[:len(previous) - 1]
+                    and previous[-1][0] == newer[len(previous) - 1][0]
+                    and previous[-1][1] <= newer[len(previous) - 1][1]
+                    and newer[-1][1] > previous[-1][1])
+
+            key_columns = ["session_date", "market", "signal_id"]
+            selected, seen, build_kind, delta_rows = current, None, "full_scan", full_rows
+            previous = load(parent=True) if provenance is not None else None
+            if previous is not None:
+                parent_frame, parent_receipt = previous
+                count, raw_seen = parent_receipt.get("full_rows"), parent_receipt.get("seen_decision_keys")
+                parent_provenance = parent_receipt.get("source_provenance")
+                if (type(count) is int and 0 < count < full_rows
+                        and isinstance(parent_provenance, dict)
+                        and all(parent_provenance.get(key) == provenance[key] for key in ("source_lineage", "source_identity"))
+                        and extends(parent_provenance.get("spans"), provenance["spans"])
+                        and isinstance(raw_seen, list)
+                        and all(isinstance(key, list) and len(key) == 3
+                            and all(isinstance(value, str) and value for value in key) for key in raw_seen)):
+                    delta = current.slice(count).collect()
+                    delta_keys = set(delta.select(key_columns).unique().iter_rows())
+                    old_keys = set(map(tuple, raw_seen))
+                    retained_keys = set(parent_frame.select(key_columns).unique().iter_rows())
+                    # A late repair can append rows for an older signal ID.
+                    # If that ID was discarded from the latest view, replay
+                    # the complete oracle; do not silently lose its old rows.
+                    if (delta.height == full_rows - count
+                            and all(all(isinstance(value, str) and value for value in key) for key in delta_keys)
+                            and not (delta_keys & (old_keys - retained_keys))):
+                        selected = pl.concat([parent_frame, delta], how="vertical").lazy()
+                        seen = old_keys | delta_keys
+                        build_kind, delta_rows = "verified_append_delta", delta.height
+            if seen is None:
+                seen = set(current.select(key_columns).unique().collect().iter_rows())
+            frame = _select_latest_signal_symbols(selected, pl).collect()
             if _projected_file_signature(full_path) != full_signature:
                 return None
             buffer = io.BytesIO()
@@ -2610,7 +3538,11 @@ def _latest_signal_session_frame(
             if not 0 < len(body) <= _DETAIL_SESSION_PROJECTION_MAX_BYTES:
                 return None
             _atomic_private_bytes(parquet_path, body)
-            receipt = {**expected, "rows": frame.height, "parquet_sha256": hashlib.sha256(body).hexdigest()}
+            safe_seen = (sorted(seen) if all(all(isinstance(value, str) and value for value in key) for key in seen)
+                         else None)
+            receipt = {**expected, "rows": frame.height, "parquet_sha256": hashlib.sha256(body).hexdigest(),
+                "source_provenance": provenance, "seen_decision_keys": safe_seen,
+                "build_kind": build_kind, "delta_rows_read": delta_rows}
             _atomic_private_bytes(receipt_path, json.dumps(
                 receipt, sort_keys=True, separators=(",", ":"),
             ).encode("utf-8"))
@@ -2645,14 +3577,14 @@ def _narrow_signal_page_projection(
                 index=index,
                 session_date=day,
                 projected_schema=_SIGNAL_PAGE_COLUMN_TYPES,
+                load_body=False,
             )
             if validated is None:
                 return None
-            path, encoded, rows, signature = validated
-            paths[day] = (path, signature)
-            rows_by_day[day] = rows
-            hashes_by_day[day] = hashlib.sha256(encoded).hexdigest()
-            expected_rows += rows
+            paths[day] = (validated.path, validated.signature)
+            rows_by_day[day] = validated.rows
+            hashes_by_day[day] = validated.sha256
+            expected_rows += validated.rows
         if not paths:
             return None
         lazy = pl.concat(
@@ -2717,11 +3649,74 @@ def _narrow_signal_page_projection(
         return None
 
 
+def _closed_default_signal_values(path, signature, head, keys, rows=None):
+    """One replaceable, source-bound raw page, shared across cold processes.
+
+    Only the default first page of the current sealed ledger uses this slot.
+    Position, feature and public-price enrichment stay outside it.
+    """
+    target = path.parent / "latest-closed-default-signal-values-v1"
+    maximum = 4 * 1024**2
+    expected = {"contract": "closed_signal_page_raw_values_v1", "closed_head": head,
+                "projection": path.name, "generation": list(signature),
+                "keys": [[str(key["session_date"])[:10], int(key["__projection_row"])] for key in keys]}
+    try:
+        if _projected_file_signature(path) != signature:
+            return None
+        if rows is not None:
+            # Reject non-JSON objects rather than converting an unexpected
+            # physical type into a different canonical value on restart.
+            raw = json.dumps({"source": expected, "rows": rows}, ensure_ascii=False,
+                             separators=(",", ":")).encode()
+            if len(raw) + 65 <= maximum:
+                _atomic_private_bytes(target, hashlib.sha256(raw).hexdigest().encode() + b"\n" + raw)
+            return None
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat_module.S_ISREG(info.st_mode) or not 0 < info.st_size <= maximum:
+                return None
+            header, separator, body = stream.read(maximum + 1).partition(b"\n")
+            if not separator or len(header) + 1 + len(body) != info.st_size:
+                return None
+            if metadata_signature(info) != metadata_signature(os.fstat(fd)):
+                return None
+        if header != hashlib.sha256(body).hexdigest().encode():
+            return None
+        value = json.loads(body)
+        selected = value["rows"]
+        if (value["source"] != expected or not isinstance(selected, list)
+                or len(selected) != len(keys) or not all(isinstance(item, dict) for item in selected)
+                or _projected_file_signature(path) != signature):
+            return None
+        return selected
+    except (OSError, KeyError, TypeError, ValueError):
+        return None  # A disposable read model miss must not change authority.
+
+
+def _physical_signal_page_rows(path, indices, pl):
+    """Push the page's physical row window into Parquet before adding the index."""
+    # Each row locator was produced by this same validated projected file.
+    # The absolute offset must survive slicing: later joins use the original
+    # physical row, not its position within this display page. Contiguous
+    # slices let Polars skip whole row groups, without decoding extra footers
+    # or fanning out file descriptors when selected offsets are dispersed.
+    if not indices:
+        raise ValueError("invalid physical signal page offsets")
+    first = min(indices)
+    if first < 0:
+        raise ValueError("invalid physical signal page offsets")
+    return (pl.scan_parquet(path).slice(first, max(indices) - first + 1)
+            .with_row_index("__projection_row", offset=first)
+            .filter(pl.col("__projection_row").is_in(indices)))
+
+
 def _rehydrate_narrow_signal_page(
     page_keys: list[dict[str, Any]],
     paths: Mapping[str, tuple[Path, tuple[int, int, int, int, int]]],
     full_schema: Any,
     memory_frames: Mapping[str, Any] | None = None,
+    *, sealed_default_head: str | None = None,
 ) -> list[dict[str, Any]] | None:
     """Read complete rows only for the selected top-K, preserving page order."""
 
@@ -2730,6 +3725,11 @@ def _rehydrate_narrow_signal_page(
             _projected_file_signature(path) == signature
             for path, signature in paths.values()
         ) else None
+    sealed_shard = next(iter(paths.values())) if sealed_default_head and len(paths) == 1 and not memory_frames else None
+    if sealed_shard:
+        cached = _closed_default_signal_values(*sealed_shard, sealed_default_head, page_keys)
+        if cached is not None:
+            return cached
     try:
         import polars as pl
 
@@ -2743,9 +3743,8 @@ def _rehydrate_narrow_signal_page(
             by_date.setdefault(day, []).append(index)
         selected = pl.concat(
             [
-                (pl.scan_parquet(paths[day][0]).with_row_index("__projection_row")
-                 if day in paths else memory_frames[day].lazy())
-                .filter(pl.col("__projection_row").is_in(indices))
+                (_physical_signal_page_rows(paths[day][0], indices, pl)
+                 if day in paths else memory_frames[day].lazy().filter(pl.col("__projection_row").is_in(indices)))
                 for day, indices in by_date.items()
             ],
             how="diagonal_relaxed",
@@ -2788,8 +3787,10 @@ def _rehydrate_narrow_signal_page(
                 # a separate categorical index and omits null page values.
                 complete_row.pop("signal_source_path", None)
             page.append(complete_row)
+        if sealed_shard:
+            _closed_default_signal_values(*sealed_shard, sealed_default_head, page_keys, page)
         return page
-    except (OSError, TypeError, ValueError, KeyError, pl.exceptions.PolarsError):
+    except (OSError, TypeError, ValueError, OverflowError, KeyError, pl.exceptions.PolarsError):
         return None
 
 
@@ -2909,7 +3910,7 @@ def _complete_session_rows(
         # new nested graph; callers cannot mutate facts retained by the cache.
         rows = pickle.loads(cached.payload)
         if metadata_signature(path.stat()) != signature:
-            raise OSError(f"dashboard ledger changed during cached read: {path}")
+            raise DashboardSnapshotChanged(f"dashboard ledger changed during cached read: {path}")
         return rows
 
     index_key = (path.resolve(), bool(recorded_at_fallback))
@@ -2939,7 +3940,7 @@ def _complete_session_rows(
         observed_signature=signature, **options,
     ).get(session_date, ()))
     if metadata_signature(path.stat()) != signature:
-        raise OSError(f"dashboard ledger changed during complete session read: {path}")
+        raise DashboardSnapshotChanged(f"dashboard ledger changed during complete session read: {path}")
     try:
         with _SessionRowsBuffer() as buffer:
             pickle.Pickler(buffer, protocol=5).dump(rows)
@@ -2949,7 +3950,7 @@ def _complete_session_rows(
         # and resource exhaustion are not cache misses and are never swallowed.
         encoded = None
     if metadata_signature(path.stat()) != signature:
-        raise OSError(f"dashboard ledger changed before session cache publication: {path}")
+        raise DashboardSnapshotChanged(f"dashboard ledger changed before session cache publication: {path}")
     if encoded is None:
         return rows
     if len(encoded) > _SESSION_FACTS_CACHE_MAX_BYTES or _TAIL_CACHE_MAX_ENTRIES <= 0:
@@ -3066,6 +4067,12 @@ def _tail_for_session(
                 _SESSION_TAIL_CACHE.pop(next(iter(_SESSION_TAIL_CACHE)))
             _SESSION_TAIL_CACHE[cache_key] = (*signature, result)
     return list(result)
+
+
+def dashboard_opening_attempt_rows(state_dir: Path) -> list[dict[str, Any]]:
+    """Observe the independent diagnostic journal before financial admission."""
+    return _tail(Path(state_dir) / "opening_signal_latency.jsonl", 10_000,
+        row_decoder=_decode_opening_latency_row_for_dashboard, verified_append=True)
 
 
 def _latest_contiguous_session_rows(
@@ -3220,7 +4227,7 @@ def _decode_opening_latency_row(line: bytes) -> Any:
                     name: value for name in _OPENING_FAILED_ATTEMPT_FIELDS
                     if (value := getattr(row, name)) is not _PROJECTION_UNSET
                 }
-    payload = json.loads(text)
+    payload = private_json.loads(text)
     return _opening_latency_row_projection(payload) if isinstance(payload, dict) else payload
 
 
@@ -3595,6 +4602,11 @@ def _opening_signal_latency_summary(
     return current
 
 
+def _line_count_source_identity(path: Path) -> tuple[tuple[int, ...], str | None]:
+    generation = _tail_file_signature(path.stat())
+    return generation, head_for_source_generation(path, generation)
+
+
 def _line_count(path: Path) -> int:
     if not path.is_file():
         if _managed_journal(path):
@@ -3614,6 +4626,21 @@ def _line_count(path: Path) -> int:
             persistent_path = Path(cache_root) / f"ledger-line-count-v2-{digest}.json"
         with _LINE_COUNT_LOCK:
             cached = _LINE_COUNT_CACHE.get(key)
+        if cached is None or cached.generation != generation:
+            # Session discovery has already read and verified these bytes.
+            # Reuse its count only at the EXACT complete source generation;
+            # old/partial/rewritten indexes keep the normal hash/count path.
+            for fallback in (False, True):
+                index = _LEDGER_SESSION_INDEX_CACHE.get((key, fallback))
+                if index is None:
+                    index = _load_persistent_ledger_index(path, recorded_at_fallback=fallback, stat=observed)
+                if (index is not None and index.line_count is not None
+                        and index.scanned_offset == index.observed_size
+                        and (index.device, index.inode, index.observed_size,
+                             index.modified_ns, index.changed_ns) == generation):
+                    cached = _LedgerLineCount(generation, index.line_count,
+                                              index.prefix_sha256, index.journal_head)
+                    break
         if cached is None and persistent_path is not None:
             try:
                 payload = json.loads(persistent_path.read_bytes())
@@ -3631,22 +4658,34 @@ def _line_count(path: Path) -> int:
                 cached = _LedgerLineCount(tuple(captured), count, prefix, head)
             except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
                 pass
-        with open_paper_journal(path, "rb") as handle:
+        if cached is not None and cached.generation == generation:
+            # This is an exact census, not a proposed append baseline. Verify
+            # its accepted head pointer and raw generation without reopening
+            # all parent manifests (or repeatedly rejecting a compacted seed).
+            # Any changed source still takes the byte/ancestry proof below.
+            if head_for_source_generation(path, generation) == cached.journal_head:
+                if _tail_file_signature(path.stat()) != generation:
+                    raise OSError("line-count source changed during cache admission")
+                record_captured_paper_dependency(
+                    ("ledger_line_count", str(key)), (generation, cached.journal_head),
+                    lambda: _line_count_source_identity(path),
+                )
+                with _LINE_COUNT_LOCK:
+                    _LINE_COUNT_CACHE[key] = cached
+                return cached.count
+        parent = cached if (cached is not None and cached.generation[:2] == generation[:2]
+                            and cached.generation[2] <= generation[2]) else None
+        parent_size = parent.generation[2] if parent else 0
+        with open_paper_journal_from_parent(
+            path, parent_head=parent.journal_head if parent else None,
+            parent_size=parent_size, minimum_offset=max(parent_size - 1, 0),
+        ) as handle:
             if _tail_file_signature(os.fstat(handle.fileno())) != generation:
                 raise OSError("line-count source changed before read")
             snapshot = snapshot_of(handle)
             digest = hashlib.sha256() if snapshot is None else None
             start, count = 0, 0
             if cached is not None:
-                if (cached.generation == generation
-                        and ((snapshot is None and cached.journal_head is None)
-                             or (snapshot is not None and cached.journal_head == snapshot.head["sha256"]))):
-                    if (_tail_file_signature(os.fstat(handle.fileno())) != generation
-                            or _tail_file_signature(path.stat()) != generation):
-                        raise OSError("line-count source changed during cache admission")
-                    with _LINE_COUNT_LOCK:
-                        _LINE_COUNT_CACHE[key] = cached
-                    return cached.count
                 if cached.generation[:2] == generation[:2] and cached.generation[2] <= generation[2]:
                     if snapshot is not None and snapshot.extends(cached.journal_head, cached.generation[2]):
                         start, count = cached.generation[2], cached.count
@@ -3718,14 +4757,21 @@ def _signal_page_record_count(path: Path) -> int | None:
     key = path.resolve()
     with _LINE_COUNT_LOCK:
         cached = _LINE_COUNT_CACHE.get(key)
-    if cached is not None and cached.generation == generation:
-        with open_paper_journal(path, "rb") as handle:
-            snapshot = snapshot_of(handle)
-            if (_tail_file_signature(os.fstat(handle.fileno())) == generation
-                    and _tail_file_signature(path.stat()) == generation
-                    and ((snapshot is None and cached.journal_head is None)
-                         or (snapshot is not None and cached.journal_head == snapshot.head["sha256"]))):
-                return cached.count
+    if cached is None or cached.generation != generation:
+        index = _LEDGER_SESSION_INDEX_CACHE.get((key, False))
+        if (index is not None and index.line_count is not None
+                and index.scanned_offset == index.observed_size
+                and (index.device, index.inode, index.observed_size, index.modified_ns, index.changed_ns) == generation):
+            cached = _LedgerLineCount(generation, index.line_count, index.prefix_sha256, index.journal_head)
+    if (cached is not None and cached.generation == generation
+            and _line_count_source_identity(path) == (generation, cached.journal_head)
+            and _tail_file_signature(path.stat()) == generation):
+        # The same full, generation-fenced scan counted all LFs. Reopening
+        # every immutable ancestor to validate an unchanged HEAD used to do
+        # costly work even on a cache *hit*. Preserve the captured dependency.
+        record_captured_paper_dependency(("ledger_line_count", str(key)), (generation, cached.journal_head),
+                                         lambda: _line_count_source_identity(path))
+        return cached.count
     with _LINE_COUNT_BACKGROUND_LOCK:
         if (key not in _LINE_COUNT_BACKGROUND_PENDING
                 and time.monotonic() >= _LINE_COUNT_BACKGROUND_RETRY_AFTER.get(key, 0.0)):
@@ -3999,7 +5045,7 @@ def _digest_ledger_sessions(
     with open_paper_journal(source, "rb") as handle:
         opened = os.fstat(handle.fileno())
         if (opened.st_dev, opened.st_ino) != (index.device, index.inode):
-            raise OSError(f"dashboard ledger changed before session digest: {source}")
+            raise DashboardSnapshotChanged(f"dashboard ledger changed before session digest: {source}")
         for session_date in sorted(index.spans):
             spans = [list(span) for span in index.spans[session_date]]
             prior = previous_sessions.get(session_date)
@@ -4034,7 +5080,7 @@ def _digest_ledger_sessions(
         index.observed_size,
         index.modified_ns,
     ):
-        raise OSError(f"dashboard ledger changed during session digest: {source}")
+        raise DashboardSnapshotChanged(f"dashboard ledger changed during session digest: {source}")
     return output, {"identity": identity, "lineage": index.lineage, "sessions": metadata}
 
 
@@ -4050,6 +5096,7 @@ def _history_session_source_context(
     live_benchmark_index: _LedgerSessionIndex | None,
     overnight_history_marks: tuple[Mapping[str, Any], ...],
     enabled_markets: tuple[str, ...] | None = None,
+    carried_views=None,
 ) -> tuple[dict[str, str], dict[str, Any], list[str]]:
     previous_head = _history_session_head(state_dir) or {}
     previous_sources = previous_head.get("sources")
@@ -4111,6 +5158,7 @@ def _history_session_source_context(
         | set(live_digests)
         | set(benchmark_digests)
         | set(overnight_digests)
+        | set(carried_views or {})
     )
     fingerprints = {
         session_date: _history_projection_source_fingerprint(
@@ -4123,6 +5171,7 @@ def _history_session_source_context(
                 "benchmark": benchmark_digests.get(session_date),
                 "live_benchmark": live_digests.get(session_date),
                 "overnight": overnight_digests.get(session_date),
+                **({"carried_valuation": carried_views[session_date]} if session_date in (carried_views or {}) else {}),
                 # Live benchmark marks are rebased through this origin. A
                 # changed origin therefore invalidates only projection shards,
                 # never the canonical ledgers themselves.
@@ -4212,6 +5261,7 @@ def _session_projection_payload(
                         int(int(row.get("missing_price_position_count") or 0) > 0)
                         << 2
                     )
+                    | (CASH_WAITING_QUALITY_BIT if row.get("valuation_source") == CASH_WAITING_MARK else 0)
                     for row in rows
                 ],
             }
@@ -4349,7 +5399,9 @@ def _load_history_session_shard(
         encoded = gzip.decompress(path.read_bytes())
         if hashlib.sha256(encoded).hexdigest() != digest:
             return None
-        payload = json.loads(encoded)
+        # This is a sealed private cache, not the source ledger or a change to
+        # public JSON. Keep the byte hash and the decoder's stdlib fallback.
+        payload = private_json.loads(encoded)
     except (EOFError, OSError, TypeError, ValueError, json.JSONDecodeError, gzip.BadGzipFile):
         return None
     if (
@@ -4368,7 +5420,7 @@ def _load_history_session_shard(
         for series in payload["minute_series"]
         if isinstance(series, Mapping)
     )
-    if observed_points != int(entry.get("point_count") or -1):
+    if type(entry.get("point_count")) is not int or observed_points != entry["point_count"]:
         return None
     return payload
 
@@ -5943,6 +6995,45 @@ def _operational_issues(
     return issues
 
 
+@lru_cache(maxsize=2048)
+def _session_directory_has_json(path_text: str, generation: tuple[int, ...]) -> bool:
+    """Cache membership, not file contents or financial completeness."""
+    path = Path(path_text)
+    result = next(path.glob("*.json"), None) is not None
+    if metadata_signature(path.stat()) != generation:
+        raise DashboardSnapshotChanged("session directory changed during date discovery")
+    return result
+
+
+def _archived_session_dates(directory: Path) -> tuple[str, ...]:
+    """Re-list only changed day directories; keep the complete date selector.
+
+    Child generations are checked every time: a file added/removed inside an
+    existing day need not alter its parent's mtime. No source JSON is decoded.
+    """
+    try:
+        before = metadata_signature(directory.stat())
+    except FileNotFoundError:
+        record_captured_paper_dependency(("position_catalog", str(directory)), (),
+            lambda: _archived_session_dates(directory))
+        return ()
+    dates = []
+    for child in directory.iterdir():
+        try:
+            info = child.stat()
+        except FileNotFoundError:
+            raise DashboardSnapshotChanged("session directory disappeared during date discovery")
+        if stat_module.S_ISDIR(info.st_mode) and _session_directory_has_json(
+                str(child), metadata_signature(info)):
+            dates.append(child.name)
+    if metadata_signature(directory.stat()) != before:
+        raise DashboardSnapshotChanged("archive membership changed during date discovery")
+    result = tuple(sorted(set(dates)))
+    record_captured_paper_dependency(("position_catalog", str(directory)), result,
+        lambda: _archived_session_dates(directory))
+    return result
+
+
 def _available_session_dates(
     *,
     root: Path,
@@ -5951,7 +7042,7 @@ def _available_session_dates(
     include_ledger_dates: bool = True,
     include_benchmark_history_dates: bool = True,
     include_preopen_session: bool = False,
-    session_rollover_time: datetime_time = datetime_time(8, 30),
+    session_rollover_time: datetime_time = TW_DAY_TRADE_DASHBOARD_ROLLOVER,
     ledger_filenames: tuple[str, ...] | None = None,
 ) -> list[str]:
     root = Path(root)
@@ -6000,19 +7091,8 @@ def _available_session_dates(
             return None
         return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
-    position_history_dates = tuple(
-        sorted(
-            {path.parent.name for path in (root / "position_history").glob("*/*.json")}
-        )
-    )
-    overnight_position_history_dates = tuple(
-        sorted(
-            {
-                path.parent.name
-                for path in (root / OVERNIGHT_POSITION_HISTORY_DIRNAME).glob("*/*.json")
-            }
-        )
-    )
+    position_history_dates = _archived_session_dates(root / "position_history")
+    overnight_position_history_dates = _archived_session_dates(root / OVERNIGHT_POSITION_HISTORY_DIRNAME)
     overnight_history_path = root / OVERNIGHT_HISTORY_FILENAME
     cache_signature: tuple[Any, ...] = (
         mode_dates,
@@ -6114,6 +7194,21 @@ def _available_session_dates(
 
 class DashboardSessionUnavailable(ValueError):
     """Valid date selection with no retained session, not a service failure."""
+
+
+def _qualified_chart_date(root: Path, day: str, *, today: datetime_date) -> bool:
+    """Date-picker admission only. A chart never certifies a signal, position or fill."""
+    try:
+        parsed = datetime_date.fromisoformat(day)
+    except (TypeError, ValueError):
+        return False
+    if parsed.isoformat() != day or parsed >= today:
+        return False
+    projected = load_benchmark_projection(state_dir=root, source_path=root / BENCHMARK_HISTORY_FILENAME,
+                                          selected_sessions=(day,))
+    if projected is not None and projected.marks_by_session.get(day):
+        return True
+    return bool(carried_valuation_view.accepted(root,start=day,end=day).get(day))
 
 
 def _select_session_date(requested: str | None, available: list[str]) -> str:
@@ -6334,6 +7429,8 @@ def build_dashboard_history_snapshot(
         if isinstance(configured_markets, list)
         else None
     )
+    carried_views = ({} if is_overnight else carried_valuation_view.accepted(root, start=selected_start,
+                     end=selected_end, markets=enabled_strategy_markets))
     session_projection_eligible = bool(
         use_session_projection
         and normalized_range == "all"
@@ -6445,6 +7542,7 @@ def build_dashboard_history_snapshot(
                 recorded_at_fallback=live_benchmark_recorded_at_fallback,
             )
     available_session_dates = {
+        *carried_views,
         *(marks_index.spans if marks_index is not None else ()),
         *benchmark_history.marks_by_session,
         *(live_benchmark_index.spans if live_benchmark_index is not None else ()),
@@ -6501,6 +7599,7 @@ def build_dashboard_history_snapshot(
         resolution,
         history_encoding,
         enabled_strategy_markets,
+        *((_history_projection_source_fingerprint(carried_views),) if carried_views else ()),
         selected_span_signature(marks_index, marks_path),
         (
             benchmark_history.device,
@@ -6523,6 +7622,7 @@ def build_dashboard_history_snapshot(
             "dashboard_schema_version": DASHBOARD_SCHEMA_VERSION,
             "product": str(state.get("product") or "tw_day_trade"),
             "enabled_markets": enabled_strategy_markets,
+            **({"carried_valuation": carried_views} if carried_views else {}),
             "marks": selected_span_signature(marks_index, marks_path),
             "benchmark_history": (
                 benchmark_history.device,
@@ -6577,6 +7677,7 @@ def build_dashboard_history_snapshot(
             live_benchmark_index=live_benchmark_index,
             overnight_history_marks=overnight_history_marks,
             enabled_markets=enabled_strategy_markets,
+            carried_views=carried_views,
         )
         sharded = _load_or_rebuild_history_session_projection(
             state_dir=root,
@@ -6867,6 +7968,16 @@ def build_dashboard_history_snapshot(
                 series_type="benchmark",
             )
 
+    if carried_views:
+        # A native mark supersedes the entire reconstructed market/day; do
+        # not splice incompatible native and estimated account trajectories.
+        native_days = {(row.session_date, row.market) for row in deduplicated.values()
+                       if row.series_type == "strategy"}
+        for day, entries in carried_views.items():
+            for market, sha in entries.items():
+                if (day, market) not in native_days:
+                    for retained in carried_valuation_view.read_rows(root, day, market, sha):
+                        add(retained, series_type="strategy")
     rows = sorted(
         deduplicated.values(),
         key=lambda row: (row.timestamp_seconds, row.series_id),
@@ -7129,7 +8240,8 @@ def build_dashboard_history_snapshot(
                         | (
                             int(int(row.missing_price_position_count or 0) > 0)
                             << 2
-                        ),
+                        )
+                        | (CASH_WAITING_QUALITY_BIT if row.valuation_source == CASH_WAITING_MARK else 0),
                     ]
                     for row in values
                 ],
@@ -7168,6 +8280,7 @@ def build_dashboard_history_snapshot(
                         )
                         << 2
                     )
+                    | (CASH_WAITING_QUALITY_BIT if row.valuation_source == CASH_WAITING_MARK else 0)
                     for row in values
                 ],
             }
@@ -7868,6 +8981,7 @@ def _safe_position(position: Mapping[str, Any]) -> dict[str, Any]:
         "entry_quote_at",
         "entry_price",
         "entry_price_source",
+        "entry_open_capacity_proxy_shares",
         "historical_open_fallback_fill",
         "recorded_at_basis",
         "replay_generated_at",
@@ -7934,6 +9048,36 @@ def _safe_position(position: Mapping[str, Any]) -> dict[str, Any]:
         "inventory_session_date",
     )
     row = {key: position.get(key) for key in allowed if key in position}
+    if "broker_first_execution" in position:
+        from stockagent.live.tw_day_trade_broker_first import public_broker_first_outcome
+
+        execution = public_broker_first_outcome(
+            position["broker_first_execution"], market=position.get("market"),
+            symbol=position.get("symbol"), session_date=position.get("session_date"))
+        if execution is not None:
+            row["broker_first_execution"] = execution
+    # Retained-inventory recovery does not turn the original entry into a
+    # replay. Publish its distinct exit/record clocks without internal IDs or
+    # source paths, including when the original entry's replay flag is false.
+    recovery = position.get("historical_execution_continuation")
+    if (isinstance(recovery, Mapping)
+            and recovery.get("contract") == "post_interruption_retained_inventory_minute_replay_v1"
+            and recovery.get("session_date") == position.get("session_date")
+            and recovery.get("simulation_only") is True
+            and recovery.get("broker_orders") is False
+            and recovery.get("original_entries_unchanged") is True):
+        try:
+            recorded = datetime.fromisoformat(str(recovery.get("reconstructed_at") or ""))
+            boundary = datetime.fromisoformat(str(recovery.get("completed_after") or ""))
+            exited = datetime.fromisoformat(str(position.get("exit_at") or position.get("last_exit_at") or ""))
+            valid_clock = (recorded.tzinfo is not None and boundary.tzinfo is not None
+                           and exited.tzinfo is not None and recorded >= exited > boundary)
+        except (ValueError, TypeError):
+            valid_clock = False
+        if valid_clock:
+            row.update(exit_replay_contract=recovery["contract"],
+                       exit_reconstructed_at=recovery["reconstructed_at"],
+                       exit_simulation_replay=True, recovery_original_entries_unchanged=True)
     nontrade = position.get("nontrade_settlement")
     if (isinstance(nontrade, Mapping)
             and nontrade.get("contract") == "last_observed_trade_nonexecution_book_settlement_v1"
@@ -7985,7 +9129,7 @@ def _safe_position(position: Mapping[str, Any]) -> dict[str, Any]:
     return row
 
 
-def _historical_positions(root: Path, session_date: str) -> list[dict[str, Any]]:
+def _historical_positions(root: Path, session_date: str, *, markets: frozenset[str] | None = None) -> list[dict[str, Any]]:
     """Load deterministic per-mode position snapshots for one prior session."""
 
     rows: list[dict[str, Any]] = []
@@ -7993,7 +9137,11 @@ def _historical_positions(root: Path, session_date: str) -> list[dict[str, Any]]
         session_root = root / directory / session_date
         if not session_root.is_dir():
             continue
-        for path in sorted(session_root.glob("*.json")):
+        paths = (sorted(session_root.glob("*.json")) if markets is None else
+                 [session_root / f"{market}.json" for market in sorted(markets)])
+        for path in paths:
+            if markets is not None and not path.is_file():
+                continue
             # A full date-range query can touch hundreds of immutable snapshots.
             # Retaining every decoded graph in the generic object cache turns a
             # 203 MiB source tree into multiple GiB of long-lived Python objects.
@@ -8012,22 +9160,31 @@ def _historical_positions(root: Path, session_date: str) -> list[dict[str, Any]]
     return rows
 
 
-def _persistent_position_history_index_path(root: Path) -> Path | None:
+def _persistent_position_history_index_path(root: Path, *, market: str = "", session_date: str = "") -> Path | None:
     cache_root = str(os.environ.get(_LEDGER_SESSION_INDEX_CACHE_ENV) or "").strip()
     if not cache_root or not Path(cache_root).is_dir():
         return None
-    digest = hashlib.sha256(str(Path(root).resolve()).encode("utf-8")).hexdigest()
+    identity = str(Path(root).resolve()) + ("\0market=" + market if market else "")
+    if session_date:
+        identity += "\0session=" + session_date
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     return Path(cache_root) / f"position-history-index-v1-{digest}.json.gz"
 
 
 def _position_history_source_signature(
     root: Path,
+    *, market: str = "", session_date: str = "", _record_dependency: bool = True,
 ) -> tuple[tuple[Path, tuple[str, int, int, int, int, int]], ...]:
+    if market and not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", market):
+        raise ValueError("invalid position archive market")
+    if session_date and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", session_date):
+        raise ValueError("invalid position archive session")
     prefix = str(root) + os.sep
     sources = sorted(
         path
         for directory in ("position_history", OVERNIGHT_POSITION_HISTORY_DIRNAME)
-        for path in (Path(root) / directory).glob("*/*.json")
+        for path in (Path(root) / directory).glob(
+            f"{session_date or '*'}/{market or '*'}.json")
     )
     output: list[tuple[Path, tuple[str, int, int, int, int, int]]] = []
     for path in sources:
@@ -8041,10 +9198,14 @@ def _position_history_source_signature(
                 (absolute[len(prefix):], *metadata_signature(stat)),
             )
         )
-    return tuple(output)
+    result = tuple(output)
+    if _record_dependency:
+        record_captured_paper_dependency(("position_inventory", str(root), market, session_date), result,
+            lambda: _position_history_source_signature(root, market=market, session_date=session_date))
+    return result
 
 
-def _position_history_index(root: Path) -> _PositionHistoryIndex:
+def _position_history_index(root: Path, *, market: str = "", session_date: str = "") -> _PositionHistoryIndex:
     """Return a compact, immutable locator index for archived positions.
 
     The UI sorts and filters on nine scalar fields; retaining all 45k wide
@@ -8054,14 +9215,19 @@ def _position_history_index(root: Path) -> _PositionHistoryIndex:
     """
 
     resolved_root = Path(root).resolve()
-    with _POSITION_HISTORY_INDEX_LOCK:
-        inventory = _position_history_source_signature(resolved_root)
+    cache_key = (resolved_root, market) if market else resolved_root
+    if session_date:
+        cache_key = (resolved_root, market, session_date)
+    # Cold all-mode history must not hold up an independent single-mode page.
+    # The same source/mode still has exactly one builder and cache publisher.
+    with _shared_query_lock(("position_history_index", cache_key)):
+        inventory = _position_history_source_signature(resolved_root, market=market, session_date=session_date)
         signature = tuple(item[1] for item in inventory)
-        cached = _POSITION_HISTORY_INDEX_CACHE.get(resolved_root)
+        cached = _POSITION_HISTORY_INDEX_CACHE.get(cache_key)
         if cached is not None and cached.source_signature == signature:
             return cached
 
-        cache_path = _persistent_position_history_index_path(resolved_root)
+        cache_path = _persistent_position_history_index_path(resolved_root, market=market, session_date=session_date)
         reusable: _PositionHistoryIndex | None = cached
         if reusable is None and cache_path is not None and cache_path.is_file():
             try:
@@ -8121,7 +9287,7 @@ def _position_history_index(root: Path) -> _PositionHistoryIndex:
                     tuple(per_source_entries),
                 )
                 if prior_signature == signature:
-                    _POSITION_HISTORY_INDEX_CACHE[resolved_root] = reusable
+                    _POSITION_HISTORY_INDEX_CACHE[cache_key] = reusable
                     return reusable
             except (
                 EOFError,
@@ -8199,7 +9365,7 @@ def _position_history_index(root: Path) -> _PositionHistoryIndex:
             tuple(deduplicated.values()),
             tuple(per_source_entries),
         )
-        _POSITION_HISTORY_INDEX_CACHE[resolved_root] = result
+        _POSITION_HISTORY_INDEX_CACHE[cache_key] = result
 
         if cache_path is not None:
             temporary = cache_path.with_name(
@@ -8369,25 +9535,12 @@ class DashboardSnapshotChanged(OSError):
     """A snapshot crossed an incomplete/replaced engine commit; retry a new view."""
 
 
-class _CapturedSnapshotUnsupported(Exception):
-    """Use the existing strict reader for a legacy or mode-object layout."""
-
-
-def _snapshot_commit_identity(payload: Mapping[str, Any] | None, *, state: bool = False) -> tuple:
-    payload = payload or {}
-    return (payload.get("engine_run_id"), payload.get("state_revision"),
-            payload.get("dashboard_content_revision" if state else "content_revision"))
-
-
 def _require_snapshot_commit(state, status, receipt) -> tuple:
-    identity = _snapshot_commit_identity(receipt)
-    run, revision, content = identity
-    if (not isinstance(run, str) or not run or type(revision) is not int or revision <= 0
-            or type(content) is not int or content < 0
-            or _snapshot_commit_identity(state, state=True) != identity
-            or _snapshot_commit_identity(status) != identity):
-        raise DashboardSnapshotChanged("dashboard commit is missing, incomplete or inconsistent")
-    return identity
+    from stockagent.live.tw_day_trade_service_sync import require_paper_commit_identity, PaperReadChanged
+    try:
+        return require_paper_commit_identity(state, status, receipt)
+    except PaperReadChanged as exc:
+        raise DashboardSnapshotChanged(str(exc)) from exc
 
 
 def _snapshot_input_generations(paths: tuple[Path, ...]) -> tuple:
@@ -8401,66 +9554,121 @@ def _snapshot_input_generations(paths: tuple[Path, ...]) -> tuple:
 
 
 def _capture_committed_snapshot_inputs_once(root: Path) -> tuple[dict, dict, dict]:
-    """Capture state/status from one durable receipt using pinned file handles.
-
-    A later atomic replacement cannot change a captured inode. Require the
-    receipt's full device/inode/size/mtime/ctime identities both before and
-    after reading; mutable or manifest-backed inputs still fail closed.
-    """
-    receipt = load_service_sync(root)
-    if not isinstance(receipt, dict):
-        raise DashboardSnapshotChanged("durable captured snapshot is unavailable")
-    if "durability_ack" not in receipt or receipt.get("state_storage_contract") == MODE_SNAPSHOT_CONTRACT:
-        raise _CapturedSnapshotUnsupported("use the strict reader for this storage layout")
-    if (not isinstance(receipt.get("durability_ack"), dict) or receipt.get("state_storage_contract") is not None
-            or receipt.get("simulation_only") is not True or receipt.get("production_order_possible") is not False
-            or not isinstance(receipt.get("projection_generations"), dict)
-            or not isinstance(receipt.get("journal_generations"), dict)):
-        raise DashboardSnapshotChanged("durable captured snapshot is unavailable")
-    opened = []
-    limits = {"state.json": 128 * 1024 * 1024, "status.json": 2 * 1024 * 1024}
+    from stockagent.live.tw_day_trade_service_sync import capture_committed_paper_inputs_once, PaperReadChanged
     try:
-        for name, maximum in limits.items():
-            fd = os.open(root / name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-            stream = os.fdopen(fd, "rb")
-            opened.append((name, stream))
-            info = os.fstat(stream.fileno())
-            if (not stat_module.S_ISREG(info.st_mode) or info.st_size > maximum
-                    or list(metadata_signature(info)) != receipt["projection_generations"].get(name)):
-                raise DashboardSnapshotChanged("projection differs from captured commit")
-        values = {}
-        for name, stream in opened:
-            signature = receipt["projection_generations"][name]
-            raw = stream.read(limits[name] + 1)
-            if len(raw) != signature[2] or list(metadata_signature(os.fstat(stream.fileno()))) != signature:
-                raise DashboardSnapshotChanged("captured projection changed while reading")
-            value = private_json.loads(raw)
-            if (not isinstance(value, dict) or MANIFEST_KEY in value
-                    or value.get("simulation_only") is not True
-                    or value.get("production_order_possible") is not False):
-                raise DashboardSnapshotChanged("captured projection has unsupported state storage")
-            values[name] = value
-        _require_snapshot_commit(values["state.json"], values["status.json"], receipt)
-        return receipt, values["state.json"], values["status.json"]
-    except (OSError, ValueError, TypeError, UnicodeError) as error:
-        if isinstance(error, DashboardSnapshotChanged):
-            raise
-        raise DashboardSnapshotChanged("captured projection could not be verified") from error
-    finally:
-        for _, stream in opened:
-            stream.close()
+        return capture_committed_paper_inputs_once(root)
+    except PaperReadChanged as exc:
+        raise DashboardSnapshotChanged(str(exc)) from exc
 
 
 def _capture_committed_snapshot_inputs(root: Path) -> tuple[dict, dict, dict]:
-    """Bounded retry while the writer replaces the receipt and projections."""
-    for attempt in range(16):
-        try:
-            return _capture_committed_snapshot_inputs_once(root)
-        except DashboardSnapshotChanged:
-            if attempt == 15:
-                raise
-            time.sleep(0.02)
-    raise AssertionError("bounded capture retry exhausted")  # pragma: no cover
+    from stockagent.live.tw_day_trade_service_sync import capture_committed_paper_inputs
+    return capture_committed_paper_inputs(root, capture_once=_capture_committed_snapshot_inputs_once)
+
+
+def _ordered_latest_minute_values(
+    latest: Mapping[tuple[str, str], Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Use the latest appended revision at each key, ordered by market clock."""
+    return [dict(row) for (_key, row) in sorted(
+        latest.items(), key=lambda item: (item[0][1], item[0][0]))]
+
+
+def _opening_latency_diagnostics(root, day, markets, opening_rows):
+    malformed = sum(row == {_OPENING_CORRUPT_LINE: True} for row in opening_rows)
+    attempts = [row for row in opening_rows if row != {_OPENING_CORRUPT_LINE: True}] if malformed else opening_rows
+    summary = _opening_signal_latency_summary(
+        [*attempts, *_tail(root / "latency.jsonl", 2_000)],
+        expected_markets=markets, session_date=day,
+    )
+    summary["integrity"] = {
+        "state": "partial_corrupt" if malformed else "window_readable",
+        "scope": "last_physical_lines", "maximum_lines": 10_000, "malformed_lines": malformed,
+    }
+    if malformed:
+        # Corrupt physical rows can invalidate extrema, mode coverage and
+        # the SLO. Keep individually decoded facts, but do not assert success.
+        for aggregate in [summary, *summary.get("trend", [])]:
+            aggregate.update(complete=False, ledger_complete=False,
+                final_ledger_ms=None, first_signal_goal_met=None,
+                all_modes_goal_met=None, all_ledgers_goal_met=None)
+        summary["change_vs_previous_ms"] = None
+    return summary
+
+
+def dashboard_opening_diagnostics(state_dir: Path, day: str, markets: list[str], *, publish_catalog=False):
+    """Observe exact diagnostic sources independently of the financial commit.
+
+    Retain one bounded latest-session summary; the physical journal and its
+    complete 10,000/2,000-line admission rules remain the fallback authority.
+    """
+    root = Path(state_dir).resolve()
+    files = (root / "opening_signal_latency.jsonl", root / "latency.jsonl")
+    contract = "dashboard_opening_diagnostics_v1"
+    slot = _opening_tail_projection_path(files[0], 10_000, contract=contract)
+    owner_slot = _event_catalog_path(root / "orders.jsonl").with_name("opening-diagnostics.v1")
+    if owner_slot.parent.is_symlink():
+        if publish_catalog:
+            raise ValueError("invalid diagnostic catalog parent")
+        owner_slot = None
+    roster = sorted(set(markets))
+    maximum = 4 * 1024**2
+    with _shared_query_lock((contract, root)):
+        signatures = _snapshot_input_generations(files)
+        key = [contract, str(root), day, roster, [list(value) if value else None for value in signatures]]
+        if publish_catalog and not all(sig is not None and sig[2] > 0 for sig in signatures):
+            return None  # absent inputs are not a verified closed-session window
+        for candidate in ((owner_slot,) if publish_catalog else (slot,owner_slot)):
+            if candidate is None:
+                continue
+            try:
+                fd = os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as stream:
+                    info = os.fstat(fd)
+                    if not stat_module.S_ISREG(info.st_mode) or not 0 < info.st_size <= maximum:
+                        raise ValueError("invalid diagnostic read model")
+                    checksum, _, body = stream.read(maximum + 1).partition(b"\n")
+                    if (len(checksum) + 1 + len(body) != info.st_size
+                            or _tail_file_signature(info) != _tail_file_signature(os.fstat(fd))
+                            or _tail_file_signature(info) != _tail_file_signature(candidate.lstat())
+                            or checksum != hashlib.sha256(body).hexdigest().encode("ascii")):
+                        raise ValueError("invalid diagnostic read-model checksum")
+                value, summary = private_json.loads(body)
+                if (value == key and isinstance(summary, dict)
+                        and type(summary["integrity"]["malformed_lines"]) is int
+                        and _snapshot_input_generations(files) == signatures):
+                    return day, roster, summary
+            except (OSError, KeyError, TypeError, ValueError, RecursionError):
+                pass
+        if publish_catalog:
+            # The producer is certifying a single observed window, NOT claiming
+            # append ancestry. Read its physical last 10,000 lines from source;
+            # unrelated older bytes and application caches cannot affect it.
+            opening = _read_jsonl_tail(files[0], 10_000, signatures[0][2], None,
+                                       _decode_opening_latency_row_for_dashboard)
+        else:
+            opening = dashboard_opening_attempt_rows(root)
+        summary = _opening_latency_diagnostics(root, day, roster, opening)
+        if _snapshot_input_generations(files) != signatures:
+            return None
+        target = owner_slot if publish_catalog else slot
+        if target is not None:
+            try:
+                body = json.dumps([key, summary], ensure_ascii=False,
+                                  separators=(",", ":")).encode("utf-8")
+                if len(body) + 65 <= maximum:
+                    packet = hashlib.sha256(body).hexdigest().encode("ascii") + b"\n" + body
+                    if publish_catalog:
+                        from downloader.artifact_io import atomic_write_bytes
+                        atomic_write_bytes(target, packet, durable=True, mode=0o600)
+                    else:
+                        _atomic_private_bytes(target,packet)
+                elif publish_catalog:
+                    raise ValueError("diagnostic source model exceeds readback limit")
+            except (OSError, TypeError, ValueError, RecursionError):
+                if publish_catalog:
+                    raise
+        return day, roster, summary
 
 
 def build_dashboard_snapshot(
@@ -8482,22 +9690,19 @@ def build_dashboard_snapshot(
     discord_engine_revision_field: str = "engine_state_revision",
     require_committed_revision: bool = False,
     captured_commit_as_of: bool = False,
+    _opening_attempt_rows: list[dict[str, Any]] | None = None,
+    _opening_diagnostics=None,
 ) -> dict[str, Any]:
     root = Path(state_dir)
-    def opening_attempts() -> list[dict[str, Any]]:
-        return _tail(
-            root / "opening_signal_latency.jsonl",
-            10_000,
-            row_decoder=_decode_opening_latency_row_for_dashboard,
-            verified_append=True,
-        )
 
     # Discord owns this diagnostic journal independently of the paper commit.
     # Snapshot it once before the financial consistency window: appends after
     # this observation must not trigger another full-prefix verification while
     # financial state is being assembled. The tail's generation-verified
     # cache never treats inode/size growth alone as proof of append ancestry.
-    opening_attempt_rows = opening_attempts()
+    opening_attempt_rows = _opening_attempt_rows
+    if _opening_diagnostics is None and opening_attempt_rows is None:
+        opening_attempt_rows = dashboard_opening_attempt_rows(root)
     # Interactive views must not stamp a committed revision onto a mixture of
     # individually atomic files. Legacy forensic/report readers may still ask
     # for the explicitly stale diagnostic view. This guard reads only compact
@@ -8526,8 +9731,18 @@ def build_dashboard_snapshot(
         if require_committed_revision else None)
     journal_generations = (commit_receipt.get("journal_generations")
                            if isinstance(commit_receipt, Mapping) else None)
+    compact_journal_names = (("marks.jsonl", "benchmark_marks.jsonl", "events.jsonl")
+        if captured and not include_ledger_session_dates and not include_order_fill_rows
+        and maximum_signal_rows == 0 else None)
+    if journal_generations is not None and compact_journal_names is not None:
+        journal_generations = scoped_paper_journal_generations(journal_generations, compact_journal_names)
+
+    def current_journal_generations():
+        return (paper_journal_generations(root, names=compact_journal_names)
+                if compact_journal_names is not None else paper_journal_generations(root))
+
     if (require_committed_revision and journal_generations is not None
-            and paper_journal_generations(root) != journal_generations):
+            and current_journal_generations() != journal_generations):
         raise DashboardSnapshotChanged("paper journals are ahead of the committed snapshot")
     observed = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     resolved_discord_status_path = (
@@ -8557,7 +9772,7 @@ def build_dashboard_snapshot(
     session_rollover_time = (
         datetime_time(13, 0)
         if discord_markets_field == "overnight_markets"
-        else datetime_time(8, 30)
+        else TW_DAY_TRADE_DASHBOARD_ROLLOVER
     )
     unattended_guardian = _unattended_guardian_status(
         path=Path(unattended_guardian_path), observed=observed
@@ -8572,6 +9787,11 @@ def build_dashboard_snapshot(
         in {"day_trade_markets", "overnight_markets"},
         session_rollover_time=session_rollover_time,
     )
+    if (not include_ledger_session_dates and session_date and session_date not in available_session_dates
+            and _qualified_chart_date(root, session_date, today=observed.astimezone(TAIPEI).date())):
+        # A valuation-only date need not have any execution/position archive.
+        # Validate just its source, not every journal since January.
+        available_session_dates = sorted([*available_session_dates,session_date],reverse=True)
     clock_session = service_sync.get("session_clock", {}).get("display_session_date")
     selected_session_date = _select_session_date(
         session_date
@@ -9044,7 +10264,11 @@ def build_dashboard_snapshot(
         row["return_fraction"] = return_fraction
         row["return_pct"] = return_pct
         marks_by_mode_minute[(str(row.get("market")), str(row.get("minute")))] = row
-    marks = list(marks_by_mode_minute.values())
+    # A replay may append corrected 09:01..13:30 rows after the original
+    # session. Updating an existing dict key does not move its insertion
+    # position: without a clock sort the final "latest" mark can regress to
+    # 11:41 even when a newer 13:30 mark exists.
+    marks = _ordered_latest_minute_values(marks_by_mode_minute)
     raw_benchmark_marks = session_facts("benchmark_marks.jsonl")
     benchmark_marks_by_id_minute: dict[tuple[str, str], dict[str, Any]] = {}
     for source_row in [*benchmark_history_marks, *raw_benchmark_marks]:
@@ -9061,16 +10285,8 @@ def build_dashboard_snapshot(
         benchmark_marks_by_id_minute[
             (str(row.get("benchmark_id")), str(row.get("minute")))
         ] = row
-    benchmark_marks = list(benchmark_marks_by_id_minute.values())
+    benchmark_marks = _ordered_latest_minute_values(benchmark_marks_by_id_minute)
     events = session_facts("events.jsonl")
-    all_latency_rows = _tail(root / "latency.jsonl", 2_000)
-    malformed_opening_attempt_rows = sum(
-        row == {_OPENING_CORRUPT_LINE: True} for row in opening_attempt_rows
-    )
-    if malformed_opening_attempt_rows:
-        opening_attempt_rows = [
-            row for row in opening_attempt_rows if row != {_OPENING_CORRUPT_LINE: True}
-        ]
     latency_rows = selected_session_rows(
         "latency.jsonl",
         min(maximum_event_rows, 2_000),
@@ -9092,27 +10308,15 @@ def build_dashboard_snapshot(
     )
     today_latency = _latency_summary(today_latency_rows)
     today_latency["session_date"] = today_session_date
-    opening_signal_latency = _opening_signal_latency_summary(
-        [*opening_attempt_rows, *all_latency_rows],
-        expected_markets=[str(row.get("market") or "") for row in modes],
-        session_date=selected_session_date,
-    )
-    opening_signal_latency["integrity"] = {
-        "state": "partial_corrupt" if malformed_opening_attempt_rows else "window_readable",
-        "scope": "last_physical_lines",
-        "maximum_lines": 10_000,
-        "malformed_lines": malformed_opening_attempt_rows,
-    }
-    if malformed_opening_attempt_rows:
-        # A missing record can invalidate a purported earliest/latest result,
-        # complete mode set, failure count or comparison. Retain individually
-        # decoded samples but never assert a complete or successful aggregate.
-        for aggregate in [opening_signal_latency, *opening_signal_latency.get("trend", [])]:
-            aggregate.update(complete=False, ledger_complete=False,
-                             final_ledger_ms=None,
-                             first_signal_goal_met=None, all_modes_goal_met=None,
-                             all_ledgers_goal_met=None)
-        opening_signal_latency["change_vs_previous_ms"] = None
+    latency_markets = sorted({str(row.get("market") or "") for row in modes} - {""})
+    if _opening_diagnostics is not None and _opening_diagnostics[:2] == (selected_session_date, latency_markets):
+        opening_signal_latency = dict(_opening_diagnostics[2])
+    else:
+        if opening_attempt_rows is None:
+            opening_attempt_rows = dashboard_opening_attempt_rows(root)
+        opening_signal_latency = _opening_latency_diagnostics(
+            root, selected_session_date, latency_markets, opening_attempt_rows)
+    malformed_opening_attempt_rows = opening_signal_latency["integrity"]["malformed_lines"]
 
     pending_session_markets = {
         str(mode.get("market"))
@@ -9151,6 +10355,22 @@ def build_dashboard_snapshot(
             market = str(mode.get("market") or "")
             if current_view and market not in pending_session_markets:
                 continue
+            ledger_date = mode.get("session_date")
+            ledger_status = mode.get("engine_status")
+            ledger_open = int(mode.get("open_position_count") or 0)
+            retained_inventory = (
+                current_view and isinstance(ledger_date, str)
+                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", ledger_date)
+                and ledger_date < selected_session_date and ledger_open > 0
+            )
+            if retained_inventory:
+                # Moving the display clock to today does not move existing
+                # inventory or erase the last committed operational state.
+                mode["retained_inventory"] = {
+                    "session_date": ledger_date,
+                    "engine_status": ledger_status,
+                    "open_position_count": ledger_open,
+                }
             market_events = events_by_market.get(market, [])
             signal_event = next(
                 (
@@ -9331,11 +10551,15 @@ def build_dashboard_snapshot(
                     else "historical_session_complete"
                 )
             elif current_view:
-                mode["engine_status"] = (
-                    "waiting_open"
-                    if local_observed.time() < datetime_time(9)
-                    else "waiting_signal"
-                )
+                if retained_inventory and isinstance(ledger_status, str) and (
+                    ledger_status.startswith(("critical_", "blocked_"))
+                    or ledger_status == "margin_carried_waiting_next_signal"
+                ):
+                    mode["engine_status"] = ledger_status
+                else:
+                    mode["engine_status"] = (
+                        "waiting_open" if local_observed.time() < datetime_time(9) else "waiting_signal"
+                    )
             else:
                 mode["engine_status"] = "historical_session_missed"
 
@@ -9350,6 +10574,26 @@ def build_dashboard_snapshot(
             )
             if historical is not None:
                 benchmark.update(historical)
+
+    # A ledger can legitimately carry positions from an earlier trading day.
+    # Today's valuation and the original execution are different facts.
+    session_valuations = {}
+    if discord_markets_field == "day_trade_markets":
+        from stockagent.live.benchmark_history_projection import session_terminal_valuations
+        from stockagent.live.carried_valuation_view import closed_mode_summaries
+
+        terminal_marks = session_terminal_valuations(root, selected_session_date, local_observed)
+        for index, benchmark in enumerate(benchmarks):
+            terminal = terminal_marks.get(benchmark.get("benchmark_id"))
+            if terminal is not None:
+                # Replace one whole observation: do not retain a previous
+                # contract's quote clock, reference close or roll warning.
+                benchmarks[index] = terminal
+        clock = dashboard_session_clock(local_observed, rollover_local_time=session_rollover_time)
+        if clock.get("calendar_verified") and clock.get("display_session_date") == selected_session_date:
+            session_valuations = closed_mode_summaries(
+                root, selected_session_date, (state.get("modes") or {}).values(), observed=local_observed,
+            )
 
     # Session-specific settlement warnings follow the selected position rows,
     # not a stale count left in the latest account after a day rollover.
@@ -9400,6 +10644,9 @@ def build_dashboard_snapshot(
             if same_session_state or carried_account_state else None,
         )
         mode["signal_product"] = "scheduled_execution"
+        if mode["market"] in session_valuations:
+            mode["session_valuation"] = session_valuations[mode["market"]]
+            mode["ledger_session_date"] = committed_mode.get("session_date")
     measured_opening_markets = set(opening_signal_latency.get("observed_markets") or [])
     opening_signal_latency["replay_without_live_measurement"] = None if malformed_opening_attempt_rows else [
         str(mode["market"]) for mode in modes
@@ -9566,7 +10813,7 @@ def build_dashboard_snapshot(
         else:
             owner_valid = latest_identity == commit_identity
         if (_snapshot_input_generations(checked_paths) != commit_generations or not owner_valid
-                or (journal_generations is not None and paper_journal_generations(root) != journal_generations)):
+                or (journal_generations is not None and current_journal_generations() != journal_generations)):
             raise DashboardSnapshotChanged("dashboard commit changed during snapshot projection")
 
     return {
@@ -9655,26 +10902,12 @@ def _summarize_columnar_signals(
     signal_frame: Any,
     filtered_frame: Any,
     capitals: Mapping[str, float | None],
+    *, latest_rows_proven: bool = False,
 ) -> tuple[dict[str, dict[str, float | int]], dict[str, dict[str, Any]]]:
     """Aggregate complete signal history without decoding every row to Python."""
 
     import polars as pl
 
-    signal_keys = signal_frame.select(
-        "session_date", "market", "signal_id"
-    ).with_columns(
-        pl.col("session_date").fill_null("").str.slice(0, 10).alias("__session_day"),
-        pl.col("market").fill_null("").alias("__market_key"),
-    )
-    current_ids = (
-        signal_keys.filter(
-            (pl.col("signal_id").fill_null("") != "")
-            & (pl.col("__session_day") != "")
-            & (pl.col("__market_key") != "")
-        )
-        .group_by("__session_day", "__market_key", maintain_order=True)
-        .agg(pl.col("signal_id").last().alias("__current_signal_id"))
-    )
     summary_fields = (
         "session_date", "market", "signal_id", "symbol", "target_weight",
         "filled_weight", "filled_shares", "inventory_weight_after",
@@ -9682,27 +10915,47 @@ def _summarize_columnar_signals(
         "execution_price", "requested_shares", "reason", "status",
         "__resolved_weight", "__absolute_weight",
     )
-    # Match the current signal on the three narrow identity fields first.
-    # Joining every projected signal column across the complete history can
-    # duplicate millions of wide rows and keep several GiB resident in the
-    # public gateway even after this request finishes.
-    matching_keys = filtered_frame.select(
-        "session_date", "market", "signal_id"
-    ).with_columns(
-        pl.col("session_date").fill_null("").str.slice(0, 10).alias("__session_day"),
-        pl.col("market").fill_null("").alias("__market_key"),
-    ).join(
-        current_ids,
-        on=["__session_day", "__market_key"],
-        how="left",
-        maintain_order="left",
-    ).select(
-        pl.col("__current_signal_id").is_null()
-        | (pl.col("signal_id").fill_null("") == pl.col("__current_signal_id"))
-    ).to_series()
-    rows = filtered_frame.select(
-        name for name in summary_fields if name in filtered_frame.columns
-    ).filter(matching_keys)
+    rows = filtered_frame.select(name for name in summary_fields if name in filtered_frame.columns)
+    # The canonical session shards have already selected the final decision. Only
+    # skip the full-range grouping when that selection also uses the exact same
+    # day grain as the summary; legacy timestamp-valued dates use the oracle.
+    if not latest_rows_proven or not signal_frame.select(
+        (pl.col("session_date").str.len_bytes() == 10).fill_null(False).all()
+    ).item():
+        signal_keys = signal_frame.select(
+            "session_date", "market", "signal_id"
+        ).with_columns(
+            pl.col("session_date").fill_null("").str.slice(0, 10).alias("__session_day"),
+            pl.col("market").fill_null("").alias("__market_key"),
+        )
+        current_ids = (
+            signal_keys.filter(
+                (pl.col("signal_id").fill_null("") != "")
+                & (pl.col("__session_day") != "")
+                & (pl.col("__market_key") != "")
+            )
+            .group_by("__session_day", "__market_key", maintain_order=True)
+            .agg(pl.col("signal_id").last().alias("__current_signal_id"))
+        )
+        # Match the current signal on the three narrow identity fields first.
+        # Joining every projected signal column across the complete history can
+        # duplicate millions of wide rows and keep several GiB resident in the
+        # public gateway even after this request finishes.
+        matching_keys = filtered_frame.select(
+            "session_date", "market", "signal_id"
+        ).with_columns(
+            pl.col("session_date").fill_null("").str.slice(0, 10).alias("__session_day"),
+            pl.col("market").fill_null("").alias("__market_key"),
+        ).join(
+            current_ids,
+            on=["__session_day", "__market_key"],
+            how="left",
+            maintain_order="left",
+        ).select(
+            pl.col("__current_signal_id").is_null()
+            | (pl.col("signal_id").fill_null("") == pl.col("__current_signal_id"))
+        ).to_series()
+        rows = rows.filter(matching_keys)
 
     def finite(name: str) -> Any:
         if name not in rows.columns:
@@ -9870,12 +11123,239 @@ def _singleflight_detail_page(builder):
                 timing["query_singleflight_wait"] = round((time.perf_counter() - started) * 1000, 3)
             # Re-enter with current source/state and the builder's existing
             # cache validation, rather than return a stale shared payload.
+            if builder.__name__ == "build_dashboard_signal_page":
+                with ExitStack() as cleanup:
+                    token = _SIGNAL_READ_SCRATCH.set((cleanup, {}))
+                    try:
+                        return builder(**arguments)
+                    finally:
+                        _SIGNAL_READ_SCRATCH.reset(token)
             return builder(**arguments)
     return wrapped
 
 
+@lru_cache(maxsize=1)
+def _latest_signal_narrow_decoder():
+    return (_ProjectionDecoder(_projection_struct("_LatestSignalPageProjection",
+        [(name, Any, _PROJECTION_UNSET) for name in _SIGNAL_PAGE_COLUMN_TYPES]))
+        if _NATIVE_HISTORY_POINTS else None)
+
+
+def _decode_committed_signal_batch(lines, needles, decoder):
+    """One native call per bounded block; retain exact single-line fallback.
+
+    A decoder accepting multiple documents on one line cannot weaken JSONL
+    validation. Malformed/extensions/oversized blocks use the original reader,
+    which may legitimately stop before an older irrelevant malformed record.
+    """
+    if decoder is None:
+        return None
+    selected = [(i, line) for i, line in enumerate(lines) if line.strip()
+        and not (line.startswith(b"{") and line.endswith(b"}") and b'"signal_id"' in line
+                 and b"\\" not in line and not any(value in line for value in needles))]
+    if (len(selected) < 2 or any(len(line) > _MAX_LEDGER_LINE_BYTES for line in lines)
+            or any(not line.startswith(b"{") or not line.rstrip().endswith(b"}") for _, line in selected)):
+        return None
+    try:
+        values = decoder.decode_lines(b"\n".join(line for _, line in selected))
+    except _ProjectionDecodeError:
+        return None
+    if len(values) != len(selected):
+        return None
+    return {i: value for (i, _), value in zip(selected, values, strict=True)}
+
+
+def _decode_latest_signal_append(data, *, day, targets):
+    """Narrow just one complete appended segment; preserve the journal order."""
+    decoder = _latest_signal_narrow_decoder()
+    needles = tuple(signal_id.encode() for signal_id, _ in targets.values())
+    result = []
+    cursor = 0
+    while cursor < len(data):
+        end = data.find(b"\n", min(cursor + (1 << 20), len(data) - 1)) + 1
+        if end <= cursor:
+            raise ValueError("appended signal segment has a partial row")
+        lines = data[cursor:end-1].split(b"\n")
+        cursor = end
+        selected = [line for line in lines if line.strip()
+                    and (b"\\" in line or b'"signal_id"' not in line
+                         or any(needle in line for needle in needles))]
+        if any(len(line) > _MAX_LEDGER_LINE_BYTES for line in lines):
+            raise ValueError("appended signal line exceeds limit")
+        batch = _decode_committed_signal_batch(selected, needles, decoder)
+        for index, line in enumerate(selected):
+            value = batch.get(index) if batch is not None else None
+            if value is None:
+                if decoder is not None:
+                    try:
+                        value = decoder.decode(line)
+                    except _ProjectionDecodeError:
+                        value = json.loads(line)
+                else:
+                    value = json.loads(line)
+            if isinstance(value, _HistoryPointStorage):
+                value = {name: field for name in _SIGNAL_PAGE_COLUMN_TYPES
+                         if (field := getattr(value, name)) is not _PROJECTION_UNSET}
+            if not isinstance(value, dict):
+                raise ValueError("appended signal record is not an object")
+            target = targets.get(value.get("market"))
+            if target and value.get("session_date") == day and value.get("signal_id") == target[0]:
+                result.append({key: item for key, item in value.items() if key in _SIGNAL_PAGE_COLUMN_TYPES})
+    return result
+
+
+def _managed_latest_signal_projection(path, day, targets, roster):
+    if not _managed_journal(path):
+        return None
+    cache = _detail_session_projection_root(path, _SIGNAL_PAGE_COLUMN_TYPES)
+    if cache is None:
+        return None
+    from stockagent.live.latest_signal_projection import LatestSignalProjection
+    try:
+        return LatestSignalProjection(path, cache, day=day, targets=targets,
+            generation=metadata_signature(captured_paper_source_stat(path)), fields=_SIGNAL_PAGE_COLUMN_TYPES, roster=roster,
+            schema=hashlib.sha256(json.dumps(sorted(_SIGNAL_PAGE_COLUMN_TYPES.items())).encode()).hexdigest())
+    except (OSError, ValueError):
+        return None  # Strict reader can revalidate after a concurrent append.
+
+
+def _bounded_latest_signal_read_model(path, *, day, targets, rows=None, source_generation=None,
+                                      source_readset=None):
+    """Persist only a complete latest decision, fenced by the exact read-set.
+
+    One replaceable derived slot per day/mode scope. Process-cold projection
+    reads do not parse wide journal aux again; a source append, rewrite, axis
+    count/ID or schema change still rejects it. This is never a ledger or an
+    upstream-completeness receipt, and an invalid cache keeps the strict reader.
+    """
+    cache = _detail_session_projection_root(path, _SIGNAL_PAGE_COLUMN_TYPES)
+    if cache is None:
+        return None
+    scope = sorted((market, signal_id, count) for market, (signal_id, count) in targets.items())
+    slot = hashlib.sha256(json.dumps([day, sorted(targets)], separators=(",", ":")).encode()).hexdigest()
+    target = cache / "bounded-latest-committed-v1" / f"{slot}.jsonl"
+    observed = list(source_generation if source_generation is not None
+                    else metadata_signature(captured_paper_source_stat(path)))
+    expected = {"contract": "exact_source_fenced_latest_signal_projection_v1",
+        "source": str(path.resolve()), "source_generation": observed, "day": day,
+        "targets": [list(item) for item in scope],
+        "schema": hashlib.sha256(json.dumps(sorted(_SIGNAL_PAGE_COLUMN_TYPES.items())).encode()).hexdigest(),
+        "source_readset_contract": "complete_decision_tail_bytes_v1"}
+    try:
+        if target.is_symlink():
+            return None
+        if rows is None:
+            before = _projected_file_signature(target)
+            if before is None or not 0 < before[2] <= _DETAIL_SESSION_PROJECTION_MAX_BYTES:
+                return None
+            raw = target.read_bytes()
+            if _projected_file_signature(target) != before:
+                return None
+            header, separator, body = raw.partition(b"\n")
+            receipt = json.loads(header)
+            if (not separator or not isinstance(receipt, dict)
+                    or any(receipt.get(key) != value for key, value in expected.items())
+                    or hashlib.sha256(body).hexdigest() != receipt.get("body_sha256")):
+                return None
+            if _NATIVE_HISTORY_POINTS:
+                try:
+                    value = _ProjectionDecoder().decode(body)
+                except _ProjectionDecodeError:
+                    value = json.loads(body)  # Retain canonical NaN/Infinity extensions.
+            else:
+                value = json.loads(body)
+            if not isinstance(value, list) or len(value) != sum(count for _, _, count in scope):
+                return None
+            counts, identities = {market: 0 for market in targets}, set()
+            for row in value:
+                if not isinstance(row, dict) or not row.keys() <= _SIGNAL_PAGE_COLUMN_TYPES.keys():
+                    return None
+                market, symbol = row.get("market"), row.get("symbol")
+                if (market not in targets or not isinstance(symbol, str) or not symbol
+                        or row.get("signal_id") != targets[market][0] or row.get("session_date") != day
+                        or (market, symbol) in identities):
+                    return None
+                identities.add((market, symbol))
+                counts[market] += 1
+            if (any(counts[market] != count for market, (_, count) in targets.items())
+                    or metadata_signature(captured_paper_source_stat(path)) != tuple(observed)):
+                return None
+            readset_bytes = receipt.get("source_readset_bytes")
+            if type(readset_bytes) is not int or not 0 < readset_bytes <= min(256 * 1024**2, observed[2]):
+                return None
+            copied = capture_committed_journal_tail(path, maximum_bytes=readset_bytes,
+                required_markers=tuple(signal_id.encode() for signal_id, _ in targets.values()))
+            if copied is not None:
+                # A durable read model is NOT an append proof. Enlist its
+                # original COMPLETE source range in the canonical captured
+                # read-set, so later append remains coherent and any consumed
+                # byte rewrite still rejects the response.
+                if (metadata_signature(copied["info"]) != tuple(observed)
+                        or len(copied["data"]) != readset_bytes
+                        or hashlib.sha256(copied["data"]).hexdigest() != receipt.get("source_readset_sha256")):
+                    return None
+                accept_committed_journal_tail(path, copied)
+            return value
+        # Source is already completely decoded/validated by the strict reader.
+        # Never write a partial tail or bless bytes from a different generation.
+        if metadata_signature(captured_paper_source_stat(path)) != tuple(observed):
+            return None
+        if not isinstance(source_readset, bytes) or not 0 < len(source_readset) <= 256 * 1024**2:
+            return None
+        body = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()
+        header = json.dumps(expected | {"body_sha256": hashlib.sha256(body).hexdigest(),
+            "source_readset_bytes":len(source_readset),
+            "source_readset_sha256":hashlib.sha256(source_readset).hexdigest()},
+                            ensure_ascii=False, separators=(",", ":")).encode()
+        if len(header) + len(body) + 1 <= _DETAIL_SESSION_PROJECTION_MAX_BYTES:
+            _atomic_private_bytes(target, header + b"\n" + body)
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+def _sealed_signal_tail_cannot_cover(path: Path, *, day: str, targets: Mapping[str, tuple[str, int]],
+                                    maximum_scan_rows: int) -> bool:
+    """Use an exact closed shard only to prove the bounded raw lookup cannot succeed.
+
+    The last N rows *of this date* are a superset of that date's rows in
+    the last N journal records. A missing target there cannot be found by
+    the bounded reverse reader. Presence is not a raw coverage proof.
+    """
+    try:
+        import polars as pl
+    except ImportError:
+        return False
+    try:
+        info = captured_paper_source_stat(path)
+        generation = metadata_signature(info)
+        if not info.st_size or sealed_projection_bytes(path) != info.st_size:
+            return False
+        index = _load_persistent_ledger_index(path, recorded_at_fallback=False, stat=info)
+        if (index is None or index.scanned_offset != info.st_size
+                or (index.device, index.inode, index.observed_size, index.modified_ns, index.changed_ns) != generation
+                or index.journal_head != head_for_source_generation(path, generation)):
+            return False
+        verified = _validated_projected_ledger_session_file(path, index=index, session_date=day,
+            projected_schema=_SIGNAL_PAGE_COLUMN_TYPES, load_body=False)
+        if verified is None:
+            return False
+        tail = pl.scan_parquet(verified.path).select("session_date", "market", "signal_id", "symbol").tail(maximum_scan_rows)
+        counts = {(market, signal_id): count for market, signal_id, count in (
+            tail.filter(pl.col("session_date") == day).group_by("market", "signal_id")
+            .agg(pl.col("symbol").n_unique().alias("symbol_count")).collect().iter_rows())}
+        return (any(counts.get((market, signal_id), 0) < count for market, (signal_id, count) in targets.items())
+                and _projected_file_signature(verified.path) == verified.signature
+                and metadata_signature(path.stat()) == generation
+                and head_for_source_generation(path, generation) == index.journal_head)
+    except (OSError, TypeError, ValueError, pl.exceptions.PolarsError):
+        return False  # Keep the original authority reader on an uncertain shortcut.
+
+
 def _latest_committed_signal_rows(root: Path, state: Mapping[str, Any], *, day: str,
-                                  mode: str, maximum_scan_rows: int) -> list[dict[str, Any]] | None:
+                                  mode: str, maximum_scan_rows: int, _batch_decode: bool = True,
+                                  _narrow_projection: bool = False, _reuse_verified: bool = True,
+                                  _hot_first: bool = True) -> list[dict[str, Any]] | None:
     """Read complete current decisions, not every superseded opening revision.
 
     Stop only after every selected committed mode's declared symbol count was
@@ -9883,50 +11363,152 @@ def _latest_committed_signal_rows(root: Path, state: Mapping[str, Any], *, day: 
     completeness: missing/invalid identities or counts retain the full reader.
     The caller's ordinary committed-paper guard remains mandatory at the API.
     """
+    from stockagent.live.tw_day_trade_service_sync import captured_paper_object
+
     targets = {}
     enabled = state.get("enabled_markets")
-    for market, item in (state.get("modes") or {}).items():
+    modes = state.get("modes") or {}
+    # This is the latest *committed decision* of each enabled strategy for
+    # today, not a history query. The pinned engine state is authoritative
+    # about when it advanced a strategy. Prior-session inventory is not an
+    # instruction to search the entire signal ledger for another decision.
+    current = datetime.now(TAIPEI).date().isoformat()
+    committed_current_scope = (
+        day == current and captured_paper_object(root / "state.json") is not None
+        and isinstance(enabled, list) and bool(enabled)
+        and set(enabled) <= modes.keys()
+        and any(isinstance(modes[m], Mapping) and modes[m].get("session_date") == day for m in enabled)
+    )
+    selected_prior = False
+    for market, item in modes.items():
         if (enabled is not None and market not in enabled) or (mode and mode != "all" and market != mode):
             continue
-        if not isinstance(item, Mapping) or str(item.get("session_date") or "") != day:
+        if not isinstance(item, Mapping):
             return None
+        mode_day = str(item.get("session_date") or "")
+        if mode_day != day:
+            if not (committed_current_scope and
+                    re.fullmatch(r"\d{4}-\d{2}-\d{2}", mode_day) and mode_day < day):
+                return None
+            selected_prior = True
+            continue
         signal_id, count = item.get("signal_id"), item.get("target_symbol_count")
         if not isinstance(signal_id, str) or not signal_id or type(count) is not int or count <= 0:
             return None
         targets[str(market)] = (signal_id, count)
-    if not targets or sum(count for _, count in targets.values()) > maximum_scan_rows:
+    if not targets:
+        return [] if selected_prior else None
+    if sum(count for _, count in targets.values()) > maximum_scan_rows:
         return None
+    try:
+        target_needles = tuple(signal_id.encode("utf-8") for signal_id, _ in targets.values())
+    except UnicodeEncodeError:
+        return None  # The full reader retains unusual escaped-identity semantics.
     path = root / "signals.jsonl"
-    before = metadata_signature(path.stat())
+    projection = (
+        _managed_latest_signal_projection(path, day, targets,
+            (mode,) if mode and mode != "all" else enabled if enabled is not None else (state.get("modes") or {}))
+        if _narrow_projection and _reuse_verified else None
+    )
+    if _narrow_projection and _reuse_verified:
+        if projection is not None:
+            delta_rows = projection.read(lambda suffix: _decode_latest_signal_append(suffix, day=day, targets=targets))
+            if delta_rows is not None:
+                return delta_rows
+        cached_rows = _bounded_latest_signal_read_model(path, day=day, targets=targets)
+        if cached_rows is not None:
+            if projection is not None:
+                projection.seed(cached_rows)
+            return cached_rows
+        if _sealed_signal_tail_cannot_cover(path, day=day, targets=targets, maximum_scan_rows=maximum_scan_rows):
+            return None
+    # Filtering a mode does not move its committed rows to the end of the
+    # shared journal: every other model may have appended a complete grid
+    # since then. Budget the whole enabled cohort, not only the selected mode.
+    # Completeness, never this estimate, still decides admission.
+    cohort_rows = sum(
+        item["target_symbol_count"]
+        for market, item in (state.get("modes") or {}).items()
+        if (enabled is None or market in enabled) and isinstance(item, Mapping)
+        and str(item.get("session_date") or "") == day
+        and type(item.get("target_symbol_count")) is int
+        and item["target_symbol_count"] > 0
+    )
+    copy_budget = min(256 * 1024**2, max(8 * 1024**2,
+        cohort_rows * 8192))
+    copied = capture_committed_journal_tail(path, maximum_bytes=copy_budget,
+        reuse_verified=_reuse_verified, required_markers=target_needles)
+    before = metadata_signature(copied["info"] if copied is not None else path.stat())
     rows: dict[tuple[str, str], dict[str, Any]] = {}
     counts = {market: 0 for market in targets}
     scanned = 0
-    decoder = _ProjectionDecoder() if _NATIVE_HISTORY_POINTS else None
-    with open_paper_journal(path, "rb") as handle:
-        if metadata_signature(os.fstat(handle.fileno())) != before:
+    decoder = (_latest_signal_narrow_decoder() if _narrow_projection else
+               _ProjectionDecoder() if _NATIVE_HISTORY_POINTS else None)
+    # Managed history may be hundreds of GB. Opening the entire chain to
+    # load one current decision is unnecessary. If this verified window is
+    # insufficient, keep the canonical indexed/full-detail fallback below.
+    lower = 0
+    hot_boundary = False
+    if copied is not None:
+        reader = nullcontext(io.BytesIO(copied["data"]))
+    elif _managed_journal(path):
+        lower = max(0, before[2] - copy_budget)
+        if _hot_first:
+            sealed = sealed_projection_bytes(path)
+            if lower < sealed < before[2]:
+                # Sparse install/reseal accepts only an actual complete-record
+                # boundary. New complete decisions usually fit in the C tail;
+                # don't decompress old chunks to look for rows we already got.
+                # A selected older mode (or short tail) still uses the exact
+                # original bounded scan and then the existing indexed fallback.
+                lower, hot_boundary = sealed, True
+        reader = open_paper_journal_range(path, minimum_offset=lower)
+    else:
+        reader = open_paper_journal(path, "rb")
+    with reader as handle:
+        if copied is None and metadata_signature(os.fstat(handle.fileno())) != before:
             raise DashboardSnapshotChanged("signal journal changed before latest-decision read")
-        cursor, remainder = before[2], b""
-        handle.seek(max(0, cursor - 1))
+        cursor, remainder = len(copied["data"]) if copied is not None else before[2], b""
+        handle.seek(max(lower, cursor - 1))
         if cursor and handle.read(1) != b"\n":
             return None
-        while cursor > 0 and scanned < maximum_scan_rows:
-            size = min(1 << 20, cursor)
+        while cursor > lower and scanned < maximum_scan_rows:
+            size = min(1 << 20, cursor - lower)
             cursor -= size
             handle.seek(cursor)
             chunk = handle.read(size)
             if len(chunk) != size:
                 raise DashboardSnapshotChanged("signal journal truncated during latest-decision read")
             lines = (chunk + remainder).split(b"\n")
-            remainder = lines[0] if cursor else b""
+            complete_start = (not cursor and (copied is None or copied["start"] == 0)
+                              or hot_boundary and cursor == lower)
+            remainder = b"" if complete_start else lines[0]
             if len(remainder) > _MAX_LEDGER_LINE_BYTES:
                 raise ValueError("dashboard ledger line is too large")
-            for line in reversed(lines[1:] if cursor else lines):
+            ordered = list(reversed(lines if complete_start else lines[1:]))
+            batch = _decode_committed_signal_batch(ordered, target_needles, decoder) if _batch_decode else None
+            for line_index, line in enumerate(ordered):
                 if not line.strip():
                     continue
                 if len(line) > _MAX_LEDGER_LINE_BYTES:
                     raise ValueError("dashboard ledger line is too large")
                 scanned += 1
-                if decoder is not None:
+                # This is a complete-committed-decision query, not a journal
+                # syntax audit. A different revision must not block it (or
+                # allocate its wide feature object). Without any JSON escapes,
+                # a selected string ID must occur literally in the bytes.
+                # Escaped/unknown headers retain strict decoding; a selected
+                # malformed row still raises, and missing counts still fall
+                # back to the full reader. Source/commit quarantine is intact.
+                if (line.startswith(b"{") and line.endswith(b"}")
+                        and b'"signal_id"' in line and b"\\" not in line
+                        and not any(needle in line for needle in target_needles)):
+                    if scanned >= maximum_scan_rows:
+                        break
+                    continue
+                if batch is not None:
+                    row = batch.get(line_index)
+                elif decoder is not None:
                     try:
                         row = decoder.decode(line)
                     except _ProjectionDecodeError:
@@ -9935,6 +11517,12 @@ def _latest_committed_signal_rows(root: Path, state: Mapping[str, Any], *, day: 
                         row = json.loads(line)
                 else:
                     row = json.loads(line)
+                if _narrow_projection:
+                    if isinstance(row, _HistoryPointStorage):
+                        row = {name: value for name in _SIGNAL_PAGE_COLUMN_TYPES
+                               if (value := getattr(row, name)) is not _PROJECTION_UNSET}
+                    elif isinstance(row, dict):
+                        row = {key: value for key, value in row.items() if key in _SIGNAL_PAGE_COLUMN_TYPES}
                 if isinstance(row, dict):
                     market = row.get("market")
                     target = targets.get(market)
@@ -9950,12 +11538,37 @@ def _latest_committed_signal_rows(root: Path, state: Mapping[str, Any], *, day: 
                             if counts[market] > target[1]:
                                 return None
                         if all(counts[m] == count for m, (_, count) in targets.items()):
-                            if (metadata_signature(os.fstat(handle.fileno())) != before
+                            if copied is not None:
+                                accept_committed_journal_tail(path, copied, relative_start=cursor)
+                            elif (metadata_signature(os.fstat(handle.fileno())) != before
                                     or metadata_signature(path.stat()) != before):
                                 raise DashboardSnapshotChanged("signal journal changed during latest-decision read")
-                            return list(reversed(rows.values()))
+                            result = list(reversed(rows.values()))
+                            if projection is not None:
+                                # Full oracle only on first use, repair or
+                                # incompatible publication; later descendants
+                                # read their exact delta and keep other modes.
+                                projection.seed(result)
+                            elif _narrow_projection:
+                                readset = copied["data"] if copied is not None else None
+                                if copied is None and before[2] - cursor <= 256 * 1024**2:
+                                    handle.seek(cursor)
+                                    readset = handle.read(before[2] - cursor)
+                                    if metadata_signature(path.stat()) != before:
+                                        raise DashboardSnapshotChanged("signal source changed before read model publication")
+                                _bounded_latest_signal_read_model(path, day=day, targets=targets,
+                                    rows=result, source_generation=before, source_readset=readset)
+                            return result
                 if scanned >= maximum_scan_rows:
                     break
+    if hot_boundary:
+        return _latest_committed_signal_rows(root, state, day=day, mode=mode,
+            maximum_scan_rows=maximum_scan_rows, _batch_decode=_batch_decode,
+            _narrow_projection=_narrow_projection, _reuse_verified=_reuse_verified, _hot_first=False)
+    if copied is not None and copied.get("reused"):
+        return _latest_committed_signal_rows(root, state, day=day, mode=mode,
+            maximum_scan_rows=maximum_scan_rows, _batch_decode=_batch_decode,
+            _narrow_projection=_narrow_projection, _reuse_verified=False, _hot_first=_hot_first)
     return None
 
 
@@ -10037,6 +11650,20 @@ def build_dashboard_signal_page(
         and latest_state_date
         and requested_single_date == latest_state_date
     )
+    # Capture the acknowledged signal bytes before calendar/archive discovery,
+    # overlays or catalog loading. Those independent operations can take
+    # seconds on a cold filesystem; copying afterwards needlessly requires
+    # the live journal to remain idle for all of that work.
+    attempted_latest = (use_latest_session_fast_path and _allow_narrow_projection
+                        and revision_scope == "latest" and not (root / OVERNIGHT_SIGNAL_HISTORY_FILENAME).is_file())
+    early_latest_rows = (
+        _latest_committed_signal_rows(root, state, day=latest_state_date,
+            mode=str(mode or "").strip(), maximum_scan_rows=maximum_scan_rows,
+            _narrow_projection=True)
+        if attempted_latest
+        else None
+    )
+    mark_stage("early_latest_signal_projection")
     observed = datetime.now(timezone.utc)
     requested_end = str(end_date or session_date or start_date or "").strip()
     try:
@@ -10075,7 +11702,7 @@ def build_dashboard_signal_page(
     normalized_symbol = str(symbol or "").strip().casefold()
     normalized_status = str(status or "all").strip().casefold()
     signal_path = root / "signals.jsonl"
-    signal_stat = signal_path.stat()
+    signal_stat = captured_paper_source_stat(signal_path)
     formal_signal_path = root / OVERNIGHT_SIGNAL_HISTORY_FILENAME
     try:
         formal_signal_stat = formal_signal_path.stat()
@@ -10089,7 +11716,6 @@ def build_dashboard_signal_page(
         if overnight_history.get("product") == "tw_overnight":
             formal_signal_record_count = int(overnight_history.get("signal_count") or 0)
     futures_catalog = load_stock_futures_catalog()
-    current_position_overlays, overlay_signature = _signal_position_overlays(state)
     cache_key = (
         root.resolve(),
         signal_stat.st_dev,
@@ -10123,17 +11749,22 @@ def build_dashboard_signal_page(
         cached_entry = _SIGNAL_PAGE_CACHE.get(cache_key)
     mark_stage("cache_lookup")
     if cached_entry is not None:
+        current_position_overlays, overlay_signature = _signal_position_overlays(
+            state, rows=list(cached_entry.source_rows))
         overlays_changed = overlay_signature != cached_entry.overlay_signature
+        archives_changed = any(_signal_position_source_signature(Path(path)) != signature
+                               for path, signature in cached_entry.position_sources)
         resolved_record_count = (
             _signal_page_record_count(signal_path)
             if cached_entry.payload.get("record_count_pending") else None
         )
-        rows = (
-            _overlay_signal_page_rows(
-                cached_entry.source_rows, current_position_overlays, futures_catalog
-            )
-            if overlays_changed else cached_entry.payload["rows"]
-        )
+        position_sources = cached_entry.position_sources
+        if overlays_changed or archives_changed:
+            overlays, position_sources = _signal_page_position_overlays(
+                root, state, list(cached_entry.source_rows), current_position_overlays)
+            rows = _overlay_signal_page_rows(cached_entry.source_rows, overlays, futures_catalog)
+        else:
+            rows = cached_entry.payload["rows"]
         # An independent completion can change positions without appending a
         # signal or incrementing the content revision. Reapply only the saved
         # page rows, never rescan the full canonical history for this update.
@@ -10142,9 +11773,9 @@ def build_dashboard_signal_page(
             or observed_monotonic - cached_entry.feature_checked_at
             >= _SIGNAL_FEATURE_PAGE_CHECK_INTERVAL_SECONDS
         )
-        if not overlays_changed and not check_features and resolved_record_count is None:
+        if not overlays_changed and not archives_changed and not check_features and resolved_record_count is None:
             mark_stage("cache_hit")
-            return dict(cached_entry.payload)
+            return _overlay_broker_first_execution(dict(cached_entry.payload), state)
         refreshed_drivers = (
             _lookup_signal_feature_drivers(state_dir=root, state=state, rows=rows)
             if check_features else cached_entry.payload["feature_drivers_by_signal"]
@@ -10166,12 +11797,13 @@ def build_dashboard_signal_page(
                 else cached_entry.feature_checked_at
             ),
             record_count_extra=cached_entry.record_count_extra,
+            position_sources=position_sources,
         )
         with _SIGNAL_PAGE_CACHE_LOCK:
             if _SIGNAL_PAGE_CACHE.get(cache_key) is cached_entry:
                 _SIGNAL_PAGE_CACHE[cache_key] = updated_entry
         mark_stage("cache_refresh")
-        return dict(updated_page)
+        return _overlay_broker_first_execution(dict(updated_page), state)
     signal_frame: Any | None = None
     signal_projection_complete = False
     signal_source_paths: dict[str, Any] = {}
@@ -10186,12 +11818,13 @@ def build_dashboard_signal_page(
     # revisions. Date selection is cheap above, but a capped raw-row read here
     # both loses revisions and allocates huge Python objects for a tiny page.
     # Latest and historical dates share the same complete session projections.
-    latest_rows = (
+    latest_rows = early_latest_rows if attempted_latest else (
         _latest_committed_signal_rows(root, state, day=latest_state_date,
-            mode=normalized_mode, maximum_scan_rows=maximum_scan_rows)
+            mode=normalized_mode, maximum_scan_rows=maximum_scan_rows, _narrow_projection=True)
         if _allow_narrow_projection and revision_scope == "latest" and latest_state_date in selected_session_dates
         and not formal_signal_path.is_file() else None)
     latest_session_only = latest_rows is not None and selected_session_dates == [latest_state_date]
+    latest_already_selected = False
     if latest_session_only:
         rows_by_session = {latest_state_date: latest_rows}
         import polars as pl
@@ -10202,12 +11835,18 @@ def build_dashboard_signal_page(
             signal_frame = signal_frame.drop(column for column, count in zip(
                 signal_frame.columns, signal_frame.null_count().row(0), strict=True)
                 if count == signal_frame.height)
-        if not _SIGNAL_PAGE_REQUIRED_COLUMNS.issubset(signal_frame.columns):
+        if not signal_frame.height or not _SIGNAL_PAGE_REQUIRED_COLUMNS.issubset(signal_frame.columns):
             # Legacy/incomplete rows keep the existing strict JSON semantics;
             # do not synthesize execution facts just to satisfy a vectorized
             # summary, and do not turn a verified latest decision into a 500.
             signal_frame = None
             polars_module = None
+            if latest_rows:
+                latest_rows = _latest_committed_signal_rows(root, state, day=latest_state_date,
+                    mode=normalized_mode, maximum_scan_rows=maximum_scan_rows)
+            if latest_rows is None:
+                raise DashboardSnapshotChanged("complete latest decisions changed during compatibility read")
+            rows_by_session = {latest_state_date: latest_rows}
         signal_projection_complete = True
     elif not selected_session_dates:
         rows_by_session = {}
@@ -10244,6 +11883,27 @@ def build_dashboard_signal_page(
                 [day for day in selected_session_dates if day != latest_state_date]
                 if latest_rows is not None else selected_session_dates
             )
+            if len(projection_dates) == 1 and signal_index.journal_head:
+                day = projection_dates[0]
+                spans = signal_index.spans.get(day)
+                folder = _detail_session_projection_root(signal_path, _SIGNAL_PAGE_COLUMN_TYPES) if spans else None
+                if (folder is not None and not ((folder / f"{day}.json").exists() and
+                                                (folder / f"{day}.parquet").exists())):
+                    from scripts.maintain_public_signal_read_model import restore_one_signal_day, signal_read_tmpfs
+                    destination = folder.parent
+                    scratch = _SIGNAL_READ_SCRATCH.get()
+                    if scratch is not None and signal_read_tmpfs(Path("/dev/shm")):
+                        # Volatile public read-through: a source-backed read
+                        # never needs permission to grow the Windows VHDX.
+                        destination = Path(scratch[0].enter_context(tempfile.TemporaryDirectory(
+                            prefix="closed-signal-day-", dir="/dev/shm")))
+                    available = restore_one_signal_day(signal_path, destination, folder.name, day,
+                        generation=(signal_index.device,signal_index.inode,signal_index.observed_size,
+                                    signal_index.modified_ns,signal_index.changed_ns),
+                        head=signal_index.journal_head, lineage=signal_index.lineage, spans=spans,
+                        maximum_bytes=_DETAIL_SESSION_PROJECTION_MAX_BYTES)
+                    if available and destination != folder.parent:
+                        scratch[1][folder.name] = destination
             narrow = _narrow_signal_page_projection(
                 signal_path,
                 index=signal_index,
@@ -10265,12 +11925,15 @@ def build_dashboard_signal_page(
                         continue
                     if _validated_projected_ledger_session_file(
                         signal_path, index=signal_index, session_date=day,
-                        projected_schema=_SIGNAL_PAGE_COLUMN_TYPES,
+                        projected_schema=_SIGNAL_PAGE_COLUMN_TYPES, load_body=False,
                     ) is None:
+                        proof = {}
                         if not _materialize_projected_ledger_session_bounded(
                             signal_path, index=signal_index, session_date=day,
-                            projected_schema=_SIGNAL_PAGE_COLUMN_TYPES,
+                            projected_schema=_SIGNAL_PAGE_COLUMN_TYPES, diagnostic=proof,
                         ):
+                            if str(proof.get("reason") or "").startswith("source_generation_changed_"):
+                                raise DashboardSnapshotChanged("signal source changed during bounded derivation")
                             break
                         rebuilt = True
                 else:
@@ -10289,6 +11952,10 @@ def build_dashboard_signal_page(
                 import polars as pl
 
                 polars_module = pl
+                # Only this branch has verified per-session latest views. Their
+                # session dates are disjoint. The separate in-memory current day
+                # (if any) must receive the identical reduction before union.
+                latest_already_selected = revision_scope == "latest" and _SIGNAL_PAGE_REQUIRED_COLUMNS.issubset(narrow_full_schema)
                 if latest_rows is not None:
                     latest_frame = pl.from_dicts(
                         latest_rows, schema=_projected_ledger_schema(pl, _SIGNAL_PAGE_COLUMN_TYPES),
@@ -10316,9 +11983,12 @@ def build_dashboard_signal_page(
                             column for column in _SIGNAL_PAGE_NARROW_COLUMNS
                             if column in latest_frame.columns
                         )
+                        if latest_already_selected:
+                            latest_narrow = _select_latest_signal_symbols(latest_narrow, pl)
                         signal_frame = pl.concat([signal_frame, latest_narrow], how="diagonal_relaxed")
                         narrow_source_rows += latest_frame.height
                 signal_projection_complete = signal_frame is not None
+                latest_already_selected = latest_already_selected and signal_projection_complete
         # The recent-row cap is not a history contract. Exact per-session
         # projections let range queries include every canonical signal while
         # an append to one day invalidates only that day's derived shard.
@@ -10394,7 +12064,7 @@ def build_dashboard_signal_page(
                 projected_schema=_SIGNAL_PAGE_COLUMN_TYPES,
             )
             if columnar is not None and columnar[1].estimated_size() <= 64 << 20:
-                final_signal_stat = signal_path.stat()
+                final_signal_stat = captured_paper_source_stat(signal_path)
                 if signal_index is not None and metadata_signature(final_signal_stat) == frame_cache_key[1]:
                     with _SIGNAL_LEDGER_FRAME_CACHE_LOCK:
                         if len(_SIGNAL_LEDGER_FRAME_CACHE) >= 2:
@@ -10455,18 +12125,15 @@ def build_dashboard_signal_page(
                 )
             )
             current_rows = current_rows[-maximum_scan_rows:]
-    if revision_scope == "latest" and not latest_session_only:
+    if revision_scope == "latest" and not latest_session_only and not (
+        latest_already_selected and signal_frame is not None and not formal_rows
+    ):
         # Historical views still use the complete, source-verified projection;
         # choose revisions BEFORE symbol/status filters, so a filter cannot
         # resurrect an old target that disappeared in a newer decision.
         if signal_frame is not None:
             pl = polars_module
-            latest_ids = signal_frame.group_by(["session_date", "market"], maintain_order=True).agg(
-                pl.col("signal_id").last())
-            signal_frame = signal_frame.join(latest_ids,
-                on=["session_date", "market", "signal_id"], how="inner", maintain_order="left")
-            signal_frame = signal_frame.unique(subset=["session_date", "market", "symbol"],
-                keep="last", maintain_order=True)
+            signal_frame = _select_latest_signal_symbols(signal_frame, pl)
         else:
             ids = {(row.get("session_date"), row.get("market")): row.get("signal_id") for row in current_rows}
             current = {}
@@ -10664,7 +12331,8 @@ def build_dashboard_signal_page(
             cached_summary = _SIGNAL_RANGE_SUMMARY_CACHE.get(summary_key)
         if cached_summary is None:
             computed_summary = _summarize_columnar_signals(
-                signal_frame, filtered_frame, capitals
+                signal_frame, filtered_frame, capitals,
+                latest_rows_proven=latest_already_selected and not formal_rows,
             )
             with _SIGNAL_RANGE_SUMMARY_CACHE_LOCK:
                 if len(_SIGNAL_RANGE_SUMMARY_CACHE) >= _SIGNAL_RANGE_SUMMARY_CACHE_MAX_ENTRIES:
@@ -10818,10 +12486,19 @@ def build_dashboard_signal_page(
         else filtered[offset : offset + limit]
     )
     if narrow_projection_paths:
-        complete_page = _rehydrate_narrow_signal_page(
-            source_page, narrow_projection_paths, narrow_full_schema, narrow_memory_frames
+        sealed_default_head = (
+            signal_index.journal_head
+            if offset == 0 and limit == 100 and revision_scope == "latest"
+            and hide_zero_targets and not symbol and status == "all" and normalized_mode in {"", "all"}
+            and selected_session_dates == [latest_state_date] and signal_index.journal_head
+            and sealed_projection_bytes(signal_path) == signal_index.observed_size
+            else None
         )
-        current_stat = signal_path.stat()
+        complete_page = _rehydrate_narrow_signal_page(
+            source_page, narrow_projection_paths, narrow_full_schema, narrow_memory_frames,
+            sealed_default_head=sealed_default_head,
+        )
+        current_stat = captured_paper_source_stat(signal_path)
         if complete_page is None or metadata_signature(current_stat) != (
             signal_index.device, signal_index.inode,
             signal_index.observed_size, signal_index.modified_ns, signal_index.changed_ns,
@@ -10863,9 +12540,9 @@ def build_dashboard_signal_page(
                 if source_path is not None:
                     row["signal_source_path"] = source_path
         base_rows.append(row)
-    page = _overlay_signal_page_rows(
-        base_rows, current_position_overlays, futures_catalog
-    )
+    current_position_overlays, overlay_signature = _signal_position_overlays(state, rows=base_rows)
+    overlays, position_sources = _signal_page_position_overlays(root, state, base_rows, current_position_overlays)
+    page = _overlay_signal_page_rows(base_rows, overlays, futures_catalog)
     feature_drivers_by_signal = _lookup_signal_feature_drivers(
         state_dir=root,
         state=state,
@@ -10918,9 +12595,10 @@ def build_dashboard_signal_page(
             overlay_signature=overlay_signature,
             feature_checked_at=time.monotonic(),
             record_count_extra=record_count_extra,
+            position_sources=position_sources,
         )
     mark_stage("payload_cache")
-    return dict(payload)
+    return _overlay_broker_first_execution(dict(payload), state)
 
 
 def build_dashboard_position_page(
@@ -10966,7 +12644,14 @@ def build_dashboard_position_page(
         )
     )
     selected_date_set = set(selected_session_dates)
-    history_index = _position_history_index(root)
+    normalized_mode = str(mode or "").strip()
+    # A latest-day query needs no older wide archive. Earlier dates retain the
+    # global index: a later carry archive may supersede the same position ID.
+    latest_only = (selected_session_dates[0] if len(selected_session_dates) == 1
+                   and available_session_dates and selected_session_dates[0] == max(available_session_dates) else "")
+    history_index = _position_history_index(root,
+        market=normalized_mode if normalized_mode and normalized_mode != "all" else "",
+        session_date=latest_only)
     deduplicated: dict[str, _PositionHistoryEntry | dict[str, Any]] = {
         entry.identity: entry
         for entry in history_index.entries
@@ -10985,7 +12670,6 @@ def build_dashboard_position_page(
                     or f"{safe.get('session_date')}:{safe.get('market')}:{safe.get('symbol')}"
                 )
                 deduplicated[identity] = safe
-    normalized_mode = str(mode or "").strip()
     normalized_symbol = str(symbol or "").strip().casefold()
     normalized_status = str(status or "all").strip().casefold()
 
@@ -11038,7 +12722,7 @@ def build_dashboard_position_page(
         for row in selected
     ]
     filtered_total = sum(included(row) for row in deduplicated.values())
-    return {
+    return _overlay_broker_first_execution({
         "schema_version": DASHBOARD_SCHEMA_VERSION,
         "simulation_only": True,
         "production_order_possible": False,
@@ -11054,7 +12738,7 @@ def build_dashboard_position_page(
         "has_more": offset + len(page) < filtered_total,
         "record_count": len(deduplicated),
         "rows": page,
-    }
+    }, state)
 
 
 @_singleflight_detail_page
@@ -11078,6 +12762,8 @@ def build_dashboard_event_page(
         raise ValueError("limit must be between 1 and 1000")
     root = Path(state_dir)
     state = _object(root / "state.json")
+    from stockagent.live.paper_mode_commit import recognized_rows, recognized_event, RECOGNIZED
+    recognition = recognized_rows(root, state=state)
     configured_markets = state.get("enabled_markets")
     enabled_markets = (
         frozenset(str(market) for market in configured_markets)
@@ -11126,6 +12812,8 @@ def build_dashboard_event_page(
         source_signature("orders.jsonl"),
         source_signature("fills.jsonl"),
         source_signature(OVERNIGHT_EVENT_HISTORY_FILENAME),
+        source_signature(RECOGNIZED),
+        tuple(sorted((name, tuple(sorted(values))) for name, values in recognition.items())),
     )
     with _EVENT_PAGE_CACHE_LOCK:
         cached_page = _EVENT_PAGE_CACHE.get(cache_key)
@@ -11238,6 +12926,8 @@ def build_dashboard_event_page(
     def consume(source_rows: Any, fixed_event_kind: str | None = None) -> None:
         for source in source_rows:
             event_kind = fixed_event_kind or str(source.get("event_kind") or "order")
+            if not recognized_event(recognition.get("fills.jsonl" if event_kind == "fill" else "orders.jsonl", {}), source):
+                continue
             consider(safe_event(source, event_kind), event_kind)
 
     def consume_batches(batches: Any, event_kind: str) -> None:
@@ -11245,6 +12935,7 @@ def build_dashboard_event_page(
 
         nonlocal sequence, total_rows, order_total, fill_total
         identity_names = (
+            "order_id",
             "recorded_at",
             "fill_at",
             "market",
@@ -11272,6 +12963,7 @@ def build_dashboard_event_page(
             ]
             for row_index, values in enumerate(zip(*identity_columns)):
                 (
+                    order_id_value,
                     recorded_at_value,
                     fill_at_value,
                     market_value,
@@ -11281,6 +12973,12 @@ def build_dashboard_event_page(
                     quantity_value,
                     price_value,
                 ) = values
+                if not recognized_event(recognition.get("fills.jsonl" if event_kind == "fill" else "orders.jsonl", {}), {
+                    "order_id": order_id_value, "recorded_at": recorded_at_value, "fill_at": fill_at_value,
+                    "market": market_value, "symbol": symbol_value, "purpose": purpose_value,
+                    "quantity": quantity_value, "price": price_value,
+                }):
+                    continue
                 if (
                     enabled_markets is not None
                     and str(market_value or "") not in enabled_markets
@@ -11359,6 +13057,16 @@ def build_dashboard_event_page(
         if not frames:
             return None
         frame = pl.concat(frames, how="diagonal_relaxed", rechunk=False).reverse()
+        if "order_id" in frame.columns and "recorded_at" in frame.columns:
+            accepted = recognition.get("fills.jsonl" if event_kind == "fill" else "orders.jsonl", {})
+            for key, approved in accepted.items():
+                duplicate = ((pl.col("order_id").fill_null("") == key)
+                             & pl.col("recorded_at").fill_null("").is_in(approved["_duplicate_clocks"]))
+                # The fast and row-wise paths must enforce the same economic
+                # identity before treating a repeated clock as a duplicate.
+                for row in frame.filter(duplicate).iter_rows(named=True):
+                    recognized_event(accepted, row)
+                frame = frame.filter(~duplicate)
         frame = frame.with_columns(
             pl.lit(None).cast(pl.String).alias(name)
             for name in ("market", "symbol") if name not in frame.columns
@@ -11418,83 +13126,56 @@ def build_dashboard_event_page(
             (pl.col("__source_sequence") + first_sequence).alias("__global_sequence"),
         )
 
-    # Only use columnar paging when *both* canonical sources are complete.
-    # Mixing a vectorized source with the bounded heap can silently lose rows.
-    fast_projection: dict[str, list[Any]] | None = None
-    if not normalized_symbol and not (root / OVERNIGHT_EVENT_HISTORY_FILENAME).is_file():
-        projected_sources: dict[str, list[Any]] = {}
-        for filename, event_kind in (("orders.jsonl", "order"), ("fills.jsonl", "fill")):
-            path = root / filename
-            index = _ledger_session_index(path, recorded_at_fallback=False)
-            if index is None:
-                break
-            projected_frames: list[tuple[int, Any]] = []
-            for selected_date in selected_session_dates:
-                spans = index.spans.get(selected_date, ())
-                if not spans:
-                    continue
-                if len(spans) != 1:
-                    break
-                frame = _projected_ledger_session_frame(
-                    path,
-                    index=index,
-                    session_date=selected_date,
-                    projected_schema=_EVENT_PAGE_COLUMN_TYPES,
-                )
-                if frame is None:
-                    break
-                projected_frames.append((spans[0][0], frame))
-            else:
-                projected_sources[event_kind] = [
-                    frame for _, frame in sorted(projected_frames, key=lambda item: item[0])
-                ]
-                continue
-            break
-        else:
-            fast_projection = projected_sources
-    vectorized_parts: list[Any] = []
+    physical_order_loaded = False
 
+    def load_projection(path: Path, index: _LedgerSessionIndex | None) -> list[Any] | None:
+        nonlocal physical_order_loaded
+        if index is None:
+            return None
+        plan = [(day, index.spans[day]) for day in selected_session_dates if day in index.spans]
+        # Check all metadata before opening one shard. A late backfill with
+        # disjoint spans requires the physical-order fallback for tie breaks.
+        if any(len(spans) != 1 for _, spans in plan):
+            # A single small session is already an inexpensive bounded range
+            # read. Reserve the annual physical-order projection for ranges.
+            frames = _physical_event_frames(path,index,selected_session_dates) if len(plan) > 1 else None
+            physical_order_loaded |= frames is not None
+            return frames
+        frames = []
+        for day, _spans in sorted(plan, key=lambda item: item[1][0][0]):
+            frame = _projected_ledger_session_frame(
+                path, index=index, session_date=day, projected_schema=_EVENT_PAGE_COLUMN_TYPES,
+            )
+            if frame is None:
+                return None
+            frames.append(frame)
+        return frames
+
+    indexed_sources = []
     for filename, event_kind in (("orders.jsonl", "order"), ("fills.jsonl", "fill")):
-        if fast_projection is not None:
-            projected = consume_projected_frames(fast_projection[event_kind], event_kind)
-            if projected is not None:
-                vectorized_parts.append(projected)
-            source_projection_complete["fills" if event_kind == "fill" else "orders"] = True
-            continue
         path = root / filename
         index = _ledger_session_index(path, recorded_at_fallback=False)
+        indexed_sources.append((event_kind, path, index, load_projection(path, index)))
+    # Only use vectorized paging when both authorities have complete shards.
+    # The fallback reuses a valid source instead of rereading its projections.
+    fast_projection = (not normalized_symbol
+                       and not (root / OVERNIGHT_EVENT_HISTORY_FILENAME).is_file()
+                       and all(frames is not None for _, _, _, frames in indexed_sources))
+    vectorized_parts: list[Any] = []
+
+    for event_kind, path, index, frames in indexed_sources:
         source_key = "fills" if event_kind == "fill" else "orders"
-        if index is not None:
-            projected_frames: list[tuple[int, Any]] = []
-            for selected_date in selected_session_dates:
-                if selected_date not in index.spans:
-                    continue
-                # A date can have several disjoint byte spans when old replay
-                # rows were appended late. Preserve source order via the
-                # existing bounded reader until the shard stores per-row
-                # offsets, rather than silently reordering equal timestamps.
-                if len(index.spans[selected_date]) != 1:
-                    break
-                frame = _projected_ledger_session_frame(
-                    path,
-                    index=index,
-                    session_date=selected_date,
-                    projected_schema=_EVENT_PAGE_COLUMN_TYPES,
-                )
-                if frame is None:
-                    break
-                projected_frames.append((index.spans[selected_date][0][0], frame))
-            else:
-                ordered_frames = [
-                    frame for _, frame in sorted(projected_frames, key=lambda item: item[0])
-                ]
-                for frame in reversed(ordered_frames):
-                    consume_batches(
-                        frame.reverse().to_arrow().to_batches(max_chunksize=8_192),
-                        event_kind,
-                    )
-                source_projection_complete[source_key] = True
-                continue
+        if fast_projection:
+            projected = consume_projected_frames(frames, event_kind)
+            if projected is not None:
+                vectorized_parts.append(projected)
+            source_projection_complete[source_key] = True
+            continue
+        if frames is not None:
+            for frame in reversed(frames):
+                consume_batches(frame.reverse().to_arrow().to_batches(max_chunksize=8_192), event_kind)
+            source_projection_complete[source_key] = True
+            continue
         selected_spans = (
             sorted(
                 (start, end, session_date)
@@ -11536,8 +13217,34 @@ def build_dashboard_event_page(
         maximum_rows=maximum_scan_rows,
     )
     consume(reversed(formal_rows))
-    if fast_projection is not None:
-        if vectorized_parts:
+    if fast_projection:
+        if vectorized_parts and physical_order_loaded:
+            # The source heap replaces only on a STRICTLY larger sort key.
+            # A simple top_k including sequence silently substitutes other
+            # same-clock orders when a tie straddles the requested boundary.
+            # Rows below the Kth key cannot win a place. Reapply the canonical
+            # source traversal/heap only to the possible winners (including ALL ties).
+            import polars as pl
+            full = pl.concat(vectorized_parts, how="diagonal_relaxed", rechunk=False)
+            keys = ["__event_time","__event_kind","__event_market","__event_symbol"]
+            if full.height > requested_prefix_size:
+                boundary = full.select(keys).top_k(requested_prefix_size, by=keys).sort(keys).row(0)
+                allowed = pl.lit(True)
+                for column, value in reversed(list(zip(keys,boundary))):
+                    allowed = (pl.col(column) > value) | ((pl.col(column) == value) & allowed)
+                full = full.filter(allowed)
+            for row in full.sort("__global_sequence").iter_rows(named=True):
+                key = tuple(row[name] for name in keys)
+                if len(retained) < requested_prefix_size or key > retained[0][0]:
+                    event = safe_event({k:v for k,v in row.items() if v is not None},row["__event_kind"])
+                    item = (key,row["__global_sequence"],event)
+                    if len(retained) < requested_prefix_size:
+                        heapq.heappush(retained,item)
+                    else:
+                        heapq.heapreplace(retained,item)
+            retained.sort(key=lambda item:(item[0],item[1]),reverse=True)
+            page = [item[2] for item in retained[offset:offset+limit]]
+        elif vectorized_parts:
             import polars as pl
 
             selected_events = (
@@ -11657,7 +13364,7 @@ def build_dashboard_summary(
     return {key: snapshot.get(key) for key in keys}
 
 
-def warm_dashboard_session_indexes(*, state_dir: Path) -> dict[str, int]:
+def warm_dashboard_session_indexes(*, state_dir: Path) -> dict[str, int | None]:
     """Persist compact byte indexes for reboot-fast historical date reads."""
 
     root = Path(state_dir)
@@ -11687,12 +13394,31 @@ def warm_dashboard_session_indexes(*, state_dir: Path) -> dict[str, int]:
         ("events.jsonl", True),
         ("latency.jsonl", True),
     )
-    indexed: dict[str, int] = {}
+    indexed: dict[str, int | None] = {}
     indexed[BENCHMARK_HISTORY_FILENAME] = benchmark_session_count
     indexed["position_history"] = len(_position_history_index(root).entries)
-    for filename, recorded_at_fallback in sources:
+    # Finish/persist cheap independent indexes before the largest cold source.
+    # A restart during one huge signal scan must not discard useful work for
+    # every other journal. No source or historical row is excluded.
+    def source_size(item):
+        try:
+            return (root / item[0]).stat().st_size
+        except FileNotFoundError:
+            return 0
+    for filename, recorded_at_fallback in sorted(sources, key=source_size):
+        path = root / filename
+        if (filename == "signals.jsonl" and path.is_file()
+                and path.stat().st_size >= 64 * 1024 * 1024
+                and not _managed_journal(path)):
+            # A legacy multi-gigabyte append has no immutable parent proof.
+            # Eagerly re-hashing its complete prefix on every service restart
+            # competes with the executor and can starve the status/history
+            # endpoints for minutes. Its date index remains an explicit
+            # on-demand read; do not mislabel it as warm or complete.
+            indexed[filename] = None
+            continue
         index = _ledger_session_index(
-            root / filename,
+            path,
             recorded_at_fallback=recorded_at_fallback,
         )
         if index is not None:
@@ -11708,7 +13434,28 @@ def warm_dashboard_session_indexes(*, state_dir: Path) -> dict[str, int]:
         "latency.jsonl",
         "opening_signal_latency.jsonl",
     }:
-        indexed[f"{filename}:line_count"] = _line_count(root / filename)
+        source = root / filename
+        try:
+            source_stat = source.stat()
+        except FileNotFoundError:
+            indexed[f"{filename}:line_count"] = 0
+            continue
+        # The session index pass already read the complete current generation.
+        # A legacy index without a stored line count must not immediately
+        # rescan a 140 GiB signal journal just to populate an optional startup
+        # diagnostic. The public status API deliberately reports counts as
+        # pending while any execution journal remains legacy.
+        source_key = source.resolve()
+        cached_count = next((index.line_count for fallback in (False, True)
+            if (index := _LEDGER_SESSION_INDEX_CACHE.get((source_key, fallback))) is not None
+            and index.line_count is not None
+            and index.scanned_offset == index.observed_size
+            and (index.device, index.inode, index.observed_size,
+                 index.modified_ns, index.changed_ns) == metadata_signature(source_stat)), None)
+        indexed[f"{filename}:line_count"] = (
+            cached_count if cached_count is not None else
+            None if source_stat.st_size >= 64 * 1024 * 1024 else _line_count(source)
+        )
     indexed["historical_positions"] = _historical_position_count(root)
     return indexed
 

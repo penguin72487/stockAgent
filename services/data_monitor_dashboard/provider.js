@@ -59,18 +59,23 @@ function sourceDate(value, stats) {
 }
 function eta(estimate) {
   const remaining = numeric(estimate?.remaining_seconds);
+  const finish = datetime(estimate?.estimated_complete_at_utc);
   if (remaining !== null && remaining > 0) {
-    if (remaining < 3600) return `約 ${Math.max(1, Math.round(remaining / 60))} 分鐘`;
-    if (remaining < 86400) return `約 ${(remaining / 3600).toFixed(1)} 小時`;
-    return `約 ${(remaining / 86400).toFixed(1)} 天`;
+    const duration = remaining < 3600 ? `約 ${Math.max(1, Math.round(remaining / 60))} 分鐘`
+      : remaining < 86400 ? `約 ${(remaining / 3600).toFixed(1)} 小時`
+      : `約 ${(remaining / 86400).toFixed(1)} 天`;
+    return finish ? `${finish}（台北，${duration}）`
+      : estimate.state === "phase_estimate" ? `作業時間 ${duration}` : duration;
   }
-  return {complete: "已到最新", continuous: "持續串流", deferred: "未啟用",
+  return {complete: "已到最新", batch_complete: "本批已完成", continuous: "持續串流", deferred: "未啟用",
     waiting_quota: "等待配額", waiting_schedule: "待排程", running_unmeasured: "仍在量測",
     warming_up: "重新量測中", blocked: "阻擋中", reference: "清冊參照",
     not_applicable: "不適用"}[estimate?.state] || "沒有可信 ETA";
 }
 function progress(container, value) {
-  if (["deferred", "reference", "blocked", "stale_complete_receipt", "not_applicable"].includes(value?.state)) {
+  const ratio = numeric(value?.ratio);
+  const blockedWithCoverage = value?.state === "blocked" && ratio !== null && numeric(value.total) > 0;
+  if (!blockedWithCoverage && ["deferred", "reference", "blocked", "stale_complete_receipt", "not_applicable"].includes(value?.state)) {
     container.append(make("span", "cell-note", value.label || "進度不適用"));
     const evidence = value.evidence_coverage;
     if (numeric(evidence?.current) !== null && numeric(evidence?.total) !== null) {
@@ -78,13 +83,13 @@ function progress(container, value) {
     }
     return;
   }
-  const ratio = numeric(value?.ratio);
   if (ratio !== null && numeric(value?.total) > 0) {
     const bar = make("progress");
     bar.max = 1;
     bar.value = Math.max(0, Math.min(1, ratio));
     bar.setAttribute("aria-label", value.label || "取得進度");
     container.append(bar, make("span", "cell-note", `${(ratio * 100).toFixed(1)}% · ${integer(value.current)}/${integer(value.total)} ${value.unit || ""}`));
+    if (blockedWithCoverage) container.append(make("span", "cell-note", value.label));
   } else {
     container.append(make("span", "cell-note", value?.label || "分母未核實；不顯示百分比"));
   }

@@ -242,7 +242,7 @@ def test_scheduled_late_start_persists_missed_evidence_without_launching_browser
     assert not Path(summary["receipt"]).exists()
 
 
-@pytest.mark.parametrize("suffix", ["", ".updates.jsonl", ".launch.json"])
+@pytest.mark.parametrize("suffix", ["", ".updates.jsonl", ".launch.json", ".start.json"])
 def test_owned_browser_probe_never_overwrites_existing_evidence(tmp_path, suffix):
     from scripts.benchmark_dashboard_browser import validate_probe
     output = tmp_path / "browser.json"
@@ -251,6 +251,24 @@ def test_owned_browser_probe_never_overwrites_existing_evidence(tmp_path, suffix
     with pytest.raises(FileExistsError):
         validate_probe("https://dashboard.example/tw-day-trade/", output, watch_ms=1000, port=9238)
     assert existing.read_bytes() == b"retained"
+
+
+def test_original_start_survives_browser_import_failure(tmp_path, monkeypatch, capsys):
+    import sys
+    import json
+    from pathlib import Path
+    from scripts import benchmark_dashboard_browser as probe
+    output = tmp_path / "original.json"
+    monkeypatch.setattr(sys, "argv", ["probe", "--output", str(output)])
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
+    assert probe.main() == 1
+    capsys.readouterr()
+    start = json.loads(Path(str(output) + ".start.json").read_bytes())
+    final = json.loads(Path(str(output) + ".launch.json").read_bytes())
+    assert start["status"] == "starting" and final["status"] == "failed"
+    assert start["started_at_utc"] == final["started_at_utc"]
+    assert start["native_opening_success_claim"] is False
+    assert not output.exists()
 
 
 @pytest.mark.parametrize("change", [

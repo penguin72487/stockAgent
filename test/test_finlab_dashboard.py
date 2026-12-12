@@ -4,6 +4,8 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import sqlite3
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +19,20 @@ from stockagent.live.finlab_dashboard import _public_quota_series, _volume_estim
 def _write(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def test_quota_sampling_does_not_wait_for_local_workload(tmp_path, monkeypatch):
+    from scripts import finlab_workload, snapshot_finlab_quota
+
+    monkeypatch.setitem(sys.modules, "finlab.auth", SimpleNamespace(
+        get_data_status=lambda: {"quota": 20, "limit_size": 5000},
+        get_status=lambda: {"plan": {"role": "vip_m"}},
+    ))
+    monkeypatch.setattr(finlab_workload, "snapshot_workload", lambda *_, **__: pytest.fail("quota depends on workload"))
+    assert snapshot_finlab_quota.main(["--output-root", str(tmp_path)]) == 0
+    samples = load_quota_history(tmp_path)
+    assert len(samples) == 1 and samples[0]["used_mb"] == 20
+    assert not (tmp_path / "workload_latest.json").exists()
 
 
 def test_public_minute_priority_separates_actionable_and_blocked_debt(tmp_path):

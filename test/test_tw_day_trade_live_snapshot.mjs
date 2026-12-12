@@ -4,6 +4,14 @@ import test from "node:test";
 import vm from "node:vm";
 
 const source = readFileSync(new URL("../services/tw_day_trade_dashboard/live-snapshot.js", import.meta.url), "utf8");
+test("only a different acknowledged UI suggests a user-initiated reload", () => {
+  const context=vm.createContext({});
+  vm.runInContext(source,context);
+  const compare=context.StockAgentTwLivePaper.newerInterface;
+  assert.equal(compare("a".repeat(64),"b".repeat(64)),true);
+  for(const served of [null,"pending","a".repeat(64)]) assert.equal(compare("a".repeat(64),served),false);
+  assert.equal(compare(null,"b".repeat(64)),false);
+});
 const sample = (overrides = {}) => ({schema_version: 1, simulation_only: true, production_order_possible: false,
   scope: "committed_open_positions_only", state_revision: 7, as_of: "2026-10-28T09:00:01+08:00",
   modes: [{market: "m", label: "模型", open_position_count: 1, engine_status: "active"}],
@@ -42,6 +50,30 @@ test("temporary commit conflicts get bounded retries, never a fabricated snapsho
   assert.equal((await retryTransientRead(async () => { calls++; return {status: 404}; },
     "api/live-events", options, async () => {})).status, 404);
   assert.equal(calls, 1);
+  const retained = {status: 200, headers: {get: name => name === "X-StockAgent-Paper-View" ? "retained" : null}};
+  const replacement = {status: 200, payload: sample({state_revision: 8})};
+  const frames = [retained, replacement];
+  assert.equal(await retryTransientRead(async () => frames.shift(), "api/live-snapshot", options, async () => {}), replacement);
+  calls = 0;
+  assert.equal(await retryTransientRead(async () => { calls++; return retained; }, "api/live-events", options, async () => {}), retained);
+  assert.equal(calls, 4);
+});
+
+test("a cold timeout and 502 retry without waiting for the minute, an aborted selection never retries", async () => {
+  const context=vm.createContext({Date});
+  vm.runInContext(source,context);
+  const read=context.StockAgentTwLivePaper.retryTransientRead;
+  for(const error of [Object.assign(new Error("deadline"),{name:"TimeoutError"}), new TypeError("Failed to fetch")]) {
+    const pauses=[]; let attempts=0;
+    const actual=await read(async()=>{
+      if(++attempts===1) throw error;
+      return {status:attempts===2?502:200};
+    }, "api/live-events",{},async ms=>pauses.push(ms));
+    assert.equal(actual.status,200);
+    assert.deepEqual(pauses,[250,750]);
+    await assert.rejects(read(async()=>{throw error},"api/live-events",{signal:{aborted:true}},()=>assert.fail("cancelled selection retried")));
+  }
+  await assert.rejects(read(async()=>{throw new TypeError("invalid contract")},"api/live-events",{},()=>assert.fail("invalid response retried")));
 });
 
 test("only complete, simulated committed open-position views are accepted", () => {

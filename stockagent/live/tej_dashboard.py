@@ -59,6 +59,67 @@ def _read(root: Path) -> sqlite3.Connection:
     return con
 
 
+def _history_filters(con, task_columns, meta, *, blocked_only=False):
+    current = (" AND scope_contract='editable_source_scope_v1'" if 'scope_contract' in task_columns
+               and meta.get('editable_scope_contract') == 'editable_source_scope_v1' else '')
+    # The history covering index carries rowids. Resolve only the incremental
+    # ledger through the task ID index, including on a lightweight status read.
+    history = ''
+    if con.execute("SELECT 1 FROM sqlite_master WHERE name='tej_incremental_tasks'").fetchone():
+        history = (" AND NOT EXISTS(SELECT 1 FROM tej_incremental_tasks i WHERE i.task_id=tasks.task_id)"
+                   if blocked_only else " AND tasks.rowid NOT IN(SELECT task.rowid FROM tej_incremental_tasks i "
+                   "CROSS JOIN tasks task ON task.task_id=i.task_id)")
+    return current, history
+
+
+def tables_needing_review(root: Path) -> set[str]:
+    with closing(_read(root)) as con:
+        con.execute('BEGIN')
+        meta = dict(con.execute('SELECT key,value FROM meta'))
+        columns = {row[1] for row in con.execute('PRAGMA table_info(tasks)')}
+        scope, history = _history_filters(con, columns, meta, blocked_only=True)
+        reviews = {row[0] for row in con.execute("SELECT DISTINCT table_id FROM tasks WHERE state='blocked'" + scope + history)}
+        if any(row[1] == 'state' for row in con.execute('PRAGMA table_info(tables)')):
+            reviews.update(row[0] for row in con.execute("SELECT table_id FROM tables WHERE state='needs_review'"))
+        return reviews
+
+
+def option_archive_queue_progress(root: Path, request_ids: list[str], discovery_task: str | None) -> dict:
+    """Read the native finite options queue without scanning unrelated work."""
+    requests = sorted({item for item in request_ids if re.fullmatch(r'[0-9a-f]{64}', item)})
+    try:
+        with closing(_read(root)) as con:
+            discovery = con.execute('SELECT next_attempt_at_utc FROM tasks WHERE task_id=? AND kind=\'discover\'',
+                                    (discovery_task,)).fetchone() if discovery_task else None
+            tasks = []
+            if requests:
+                placeholders = ','.join('?' for _ in requests)
+                tasks = con.execute(
+                    'SELECT DISTINCT t.task_id,t.state,t.expected_rows,t.actual_rows,t.receipt_path,t.seconds,'
+                    't.timing_basis,t.completed_at_utc '
+                    'FROM provider_query_intents i JOIN tasks t ON t.task_id=i.task_key '
+                    f'WHERE i.request_id IN ({placeholders}) AND t.kind=\'download\' '
+                    "AND t.state NOT LIKE 'superseded%'", requests).fetchall()
+    except (OSError, sqlite3.Error, ValueError):
+        return {}
+    accepted = [t for t in tasks if t['state'] == 'complete' and t['receipt_path'] and t['actual_rows'] is not None]
+    active = [t for t in tasks if t['state'] in {'pending', 'running'}]
+    rates = [t['expected_rows'] / t['seconds'] for t in accepted if t['timing_basis'] == 'fresh_end_to_end'
+             and t['actual_rows'] > 0 and t['seconds'] and t['seconds'] > 0 and t['expected_rows'] and t['expected_rows'] > 0]
+    remaining = (sum(t['expected_rows'] for t in active) / median(rates)
+                 if len(rates) >= 2 and active and all(t['expected_rows'] for t in active)
+                 and len(active) + len(accepted) == len(tasks) else None)
+    receipt_times = [(t, clock) for t in accepted if (clock := _stamp(t['completed_at_utc']))]
+    recent = sorted(clock for t, clock in receipt_times if t['timing_basis'] == 'fresh_end_to_end')
+    latest_data = max((clock for t, clock in receipt_times if t['actual_rows'] > 0), default=None)
+    return {'batches': len(tasks), 'accepted': len(accepted), 'empty': sum(t['actual_rows'] == 0 for t in accepted),
+            'exported_rows': sum(t['actual_rows'] for t in accepted),
+            'running': any(t['state'] == 'running' for t in active), 'remaining_service_seconds': remaining,
+            'active_batches': len(active), 'recent_completion_times': [stamp.isoformat() for stamp in recent[-8:]],
+            'latest_data_receipt_at_utc': latest_data.isoformat() if latest_data else None,
+            'discovery_retry_at_utc': discovery['next_attempt_at_utc'] if discovery else None}
+
+
 def _json(path: Path) -> dict:
     from stockagent.live.dashboard_updates import read_json_snapshot
     value = read_json_snapshot(path, max_bytes=65536)
@@ -271,14 +332,11 @@ def build_tej_public_status(repo_root: Path, *, now: datetime | None = None) -> 
             con.execute("BEGIN")
             meta = {r[0]: r[1] for r in con.execute("SELECT key,value FROM meta")}
             task_columns = {r[1] for r in con.execute("PRAGMA table_info(tasks)")}
-            current_scope = (" AND scope_contract='editable_source_scope_v1'" if
-                             'scope_contract' in task_columns and meta.get('editable_scope_contract') == 'editable_source_scope_v1' else "")
+            current_scope, history_scope = _history_filters(con, task_columns, meta)
             columns = {r[1] for r in con.execute("PRAGMA table_info(tables)")}
             work_rows='COALESCE(work_expected_rows,expected_rows)' if 'work_expected_rows' in task_columns else 'expected_rows'
             from downloader.tej_incremental import summary as incremental_summary
             incrementals = incremental_summary(con)
-            history_scope = (" AND NOT EXISTS(SELECT 1 FROM tej_incremental_tasks i WHERE i.task_id=tasks.task_id)"
-                             if con.execute("SELECT 1 FROM sqlite_master WHERE name='tej_incremental_tasks'").fetchone() else '')
             # A writer upgrades the catalog only at a safe acquisition boundary.
             # Older live writers remain readable; the monitor never migrates it.
             select = [key if key in columns else 'NULL AS '+key for key in TABLE_COLUMNS]

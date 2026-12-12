@@ -31,7 +31,7 @@
         metric("一般歷史已取得 → 追新", "history-incremental", "history-backfill"),
         metric("當日已用流量", "quota-used", "quota-limit"),
         metric("本輪待辦剩餘估時", "download-global-eta", "", "參考情境；未知歷史與 tick 另列"),
-        metric("Tick 近期回補完成 · 條件式", "market-eta", "tick-eta-summary"),
+        metric("近期盤中資料回補完成 · 條件式", "market-eta", "tick-eta-summary", "", "market-eta-label"),
       ],
       progress: ["volume-progress", "volume-progress-label", "一般表本輪追新查核進度 · 非全歷史完整率", "volume-basis"],
       next: ["download-next", "下次排程"],
@@ -164,7 +164,8 @@
   }
 
   // Also used by existing programmatic scroll controls, not just anchor clicks.
-  function reveal(target) {
+  function reveal(target, options) {
+    if (window.StockAgentDashboard?.disclosures) return window.StockAgentDashboard.disclosures.reveal(target, options);
     const element = typeof target === "string" ? document.getElementById(target.replace(/^#/, "")) : target;
     if (!element) return null;
     if (element.tagName === "DETAILS") element.open = true;
@@ -190,6 +191,7 @@
       // Existing lazy loaders may have no IntersectionObserver on older clients.
       if (details.open) document.dispatchEvent(new CustomEvent("acquisition:reveal", {detail: {id: details.id}}));
     });
+    window.StockAgentDashboard?.disclosures?.bind(details);
     return details;
   }
 
@@ -378,17 +380,17 @@
       try { return document.getElementById(decodeURIComponent(hash.slice(1))); }
       catch { return null; }
     };
-    const showTarget = (target) => {
-      if (target) reveal(target).scrollIntoView({block: "start", behavior: "instant"});
+    const showTarget = (target, initial = false) => {
+      if (target) reveal(target, {initial})?.scrollIntoView({block: "start", behavior: "instant"});
     };
     // A click is one navigation, not click + a later hash task + another frame.
     // Otherwise that stale task can reopen a disclosure the user just closed,
     // or move hit targets while the next pointer action is being dispatched.
     let activatedURL = "";
-    const activateHash = () => {
+    const activateHash = event => {
       if (activatedURL === window.location.href) return;
       activatedURL = window.location.href;
-      showTarget(hashTarget(window.location.hash));
+      showTarget(hashTarget(window.location.hash), !event);
     };
     document.addEventListener("click", (event) => {
       if (event.defaultPrevented || event.button !== 0

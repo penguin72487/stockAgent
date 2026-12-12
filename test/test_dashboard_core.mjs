@@ -59,6 +59,7 @@ function loadCore({current = "tw-day-trade", audience = "owner", fetchImpl, loca
     AbortController,
     DOMException,
     URL,
+    URLSearchParams,
     clearInterval,
     clearTimeout,
     document,
@@ -86,14 +87,29 @@ test("public and missing audience show only the three permitted navigation entri
   }
   const {core} = loadCore({audience: "owner"});
   assert.equal(core.isOwnerView(), true);
-  assert.equal(core.NAV_ITEMS.length, 12);
+  assert.equal(core.NAV_ITEMS.length, 13);
 });
 
 test("member navigation exposes all pages without owner quote capability", () => {
   const {core} = loadCore({audience: "member"});
   assert.equal(core.canViewAllPages(), true);
   assert.equal(core.isOwnerView(), false);
-  assert.equal(core.NAV_ITEMS.length, 12);
+  assert.equal(core.NAV_ITEMS.length, 13);
+  assert.ok(core.NAV_ITEMS.some((item) => item.id === "training"));
+});
+
+test("stock drilldown needs server capability and preserves only a verified-shaped exact link", () => {
+  assert.equal(loadCore().core.stockResearchHref("0050"), "");
+  const {core} = loadCore({beforeInstall: ({document}) => {
+    const query = document.querySelector.bind(document);
+    document.querySelector = selector => selector === 'meta[name="stockagent-stock-research"]'
+      ? {getAttribute: () => "v1"} : query(selector);
+  }});
+  const signalId = "0123456789abcdef".repeat(2);
+  assert.equal(core.stockResearchHref("0050.TW", {date: "2026-11-24", mode: "m1", key: signalId, view: "ledger"}),
+    `/tw-day-trade/stock/?symbol=0050&date=2026-11-24&view=ledger&mode=m1&signal=${signalId}`);
+  assert.equal(core.stockResearchHref("../../private"), "");
+  assert.equal(core.stockResearchHref("2330", {mode: "../x", key: signalId}), "/tw-day-trade/stock/?symbol=2330");
 });
 
 test("deferred rendering keeps only the latest hidden snapshot and flushes on reveal without fetching", async () => {
@@ -228,10 +244,10 @@ test("one broken disclosure callback cannot prevent other visibility consumers u
 
 test("shared navigation renders one canonical route list and current page", () => {
   const {core, nav} = loadCore({current: "tw-day-trade"});
-  assert.equal(core.NAV_ITEMS.length, 12);
-  assert.equal(nav.children.length, 12);
+  assert.equal(core.NAV_ITEMS.length, 13);
+  assert.equal(nav.children.length, 13);
   assert.deepEqual(nav.children.map((link) => link.textContent), [
-    "總覽", "TAIFEX", "台股當沖", "隔日沖", "永豐 API", "FinLab", "FinMind", "新聞爬蟲", "TEJ", "OpenBB", "全資料", "流量",
+    "總覽", "TAIFEX", "台股當沖", "隔日沖", "永豐 API", "FinLab", "FinMind", "新聞爬蟲", "TEJ", "OpenBB", "全資料", "訓練", "流量",
   ]);
   assert.equal(nav.children[0].href, "/");
   assert.equal(nav.children[2].href, "/tw-day-trade/");
@@ -239,6 +255,7 @@ test("shared navigation renders one canonical route list and current page", () =
   assert.equal(nav.children[6].href, "/finmind/");
   assert.equal(nav.children[7].href, "/news/");
   assert.equal(nav.children.find(link => link.href === "/data-monitor/").textContent, "全資料");
+  assert.equal(nav.children.find(link => link.href === "/training/").textContent, "訓練");
   assert.equal(nav.dataset.dashboardNavMounted, "true");
   assert.ok(Object.isFrozen(core));
   assert.ok(Object.isFrozen(core.NAV_ITEMS));
@@ -436,6 +453,27 @@ test("revision subscription keeps polling when EventSource is unavailable", () =
   const subscription = core.subscribeRevisions("api/updates", () => assert.fail("no stream"), () => { fallbacks++; });
   assert.equal(fallbacks, 1);
   subscription.dispose();
+});
+
+test("opted-in revision stream reconciles a real disconnect before the fallback interval", async () => {
+  const {core, sandbox} = loadCore();
+  let stream, reads = 0;
+  sandbox.EventSource = class {
+    constructor() { stream = this; }
+    addEventListener() {}
+    close() {}
+  };
+  const subscription = core.subscribeRevisions("api/updates", () => {}, () => { reads++; },
+    {fallbackMs: 60000, reconcileOnDisconnect: true});
+  assert.equal(reads, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  stream.onopen();
+  stream.onerror();
+  stream.onerror();
+  assert.equal(reads, 2);
+  subscription.dispose();
+  stream.onerror();
+  assert.equal(reads, 2);
 });
 
 test("status push shares the validated stream and ignores disconnected events", () => {

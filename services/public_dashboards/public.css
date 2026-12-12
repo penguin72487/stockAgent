@@ -80,6 +80,7 @@ h1 { margin: 0; max-width: 760px; overflow-wrap: anywhere; font-size: clamp(42px
 .dashboard-card.openbb::after { background: #ae8bff; }
 .dashboard-card.data::after { background: #ff8fc8; }
 .dashboard-card.traffic::after { background: #48d7ff; }
+.dashboard-card.training { grid-template-rows: 1fr auto; }
 .dashboard-card:hover, .dashboard-card:focus-visible { transform: translateY(-3px); border-color: var(--cyan); box-shadow: 0 28px 80px rgba(0, 0, 0, .34); outline: none; }
 .dashboard-card:focus-visible { box-shadow: 0 0 0 3px rgba(67, 215, 255, .2), 0 28px 80px rgba(0, 0, 0, .34); }
 .card-topline { display: flex; align-items: center; justify-content: space-between; gap: 12px; }

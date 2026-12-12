@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from http.client import HTTPConnection
+import hashlib
 import json
 import re
 from types import SimpleNamespace
@@ -39,6 +40,41 @@ from stockagent.live.public_dashboards import (
     sanitize_tw_status,
     public_paper_signal_key,
 )
+
+
+@pytest.fixture(autouse=True)
+def isolated_diagnostic_source(monkeypatch):
+    # Public server unit fixtures use the repository for static assets, not
+    # the operator's live 700-MB diagnostic journal. Real readback is separate.
+    monkeypatch.setattr("stockagent.live.tw_day_trade_dashboard.dashboard_opening_attempt_rows",lambda _root:[])
+
+
+def test_independent_diagnostic_is_observed_before_financial_revision_admission(monkeypatch):
+    server=_test_server()
+    events=[]
+    rows=[{"source":"independent_diagnostic"}]
+    monkeypatch.setattr("stockagent.live.tw_day_trade_dashboard.dashboard_opening_attempt_rows",
+                        lambda root:events.append("diagnostic") or rows)
+    def revision():
+        events.append("revision")
+        return server.cached_local_json(cache_key="revision-order",ttl_seconds=60,cache_control="no-store",
+            builder=lambda:{"revision_token":"1","engine_revision_token":"1"})
+    server.tw_revision=revision
+    def build(**kwargs):
+        events.append("financial")
+        assert kwargs["_opening_attempt_rows"] is rows
+        return {"simulation_only":True,"production_order_possible":False,"modes":[],
+                "service_sync":{"revision_token":"1"}}
+    monkeypatch.setattr("scripts.serve_public_dashboards.build_dashboard_snapshot",build)
+    try:
+        server.tw_status()
+        diagnostic=events.index("diagnostic")
+        assert events.index("financial")>diagnostic
+        assert "revision" in events[diagnostic+1:events.index("financial")]
+        assert events.count("diagnostic")==1
+        server.tw_status()
+        assert events.count("diagnostic")==1, "a fresh financial response must not rescan diagnostic history"
+    finally:server.server_close()
 
 
 def _keys(value: object) -> set[str]:
@@ -772,6 +808,17 @@ def test_public_signal_query_accepts_dashboard_date_contract() -> None:
         PublicDashboardHandler._event_query("date=2026-08-13&unknown=true")
 
 
+@pytest.mark.parametrize("normalize", [PublicDashboardHandler._signal_query, PublicDashboardHandler._event_query])
+def test_detail_refresh_window_is_single_bounded_prefix(normalize) -> None:
+    for size in (251, 300, 1000):
+        assert f"limit={size}" in normalize(f"offset=0&limit={size}&window=1")
+    assert "limit=250" in normalize("offset=0&limit=300")
+    for query in ("offset=1&limit=300&window=1", "limit=1001&window=1",
+                  "limit=250&window=1", "limit=300&window=0", "limit=300&window=1&window=1"):
+        with pytest.raises(ValueError):
+            normalize(query)
+
+
 def test_signal_display_filter_is_strict_and_not_a_position_filter() -> None:
     query = ("date=2026-08-13&start_date=2026-08-13&end_date=2026-08-14"
              "&mode=all&symbol=&status=all&offset=0&limit=250&hide_zero_targets=1")
@@ -1139,14 +1186,38 @@ def test_tw_price_source_disclosures_are_the_last_page_section_and_shared() -> N
     assert 'id="quote-display-notice"' not in main.split('<section id="price-sources"')[0]
     assert footer.rstrip().endswith("</section>")
     assert 'id="price-source-list"' in footer and 'id="price-reference-list"' in footer
-    assert 'data-reference-key' in javascript and 'details.open = true' in javascript
+    shared = (root.parent / "public_dashboards/dashboard-core.js").read_text(encoding="utf-8")
+    assert "detailComponents.priceSources(" in javascript
+    assert 'data-reference-key' in detail and 'data-disclosure-key="quote/' in detail
+    assert "disclosures.restore(node)" in shared
     renderers = detail.split('function positionRow(row)')[1]
     assert 'dailyReference(row)' not in renderers
     assert 'entry_price_source' not in renderers
     assert 'priceDistanceText' in renderers and 'renderPriceSources' in javascript
 
 
+def test_public_pages_keep_only_valid_broker_first_disclosure_fields():
+    from stockagent.live.tw_day_trade_broker_first import CONTRACT
+
+    counts = {"contract": CONTRACT, "status": "partial_broker_report_by_deadline", "phase": "entry",
+              "requested_shares": 3000, "broker_confirmed_shares": 1000, "late_broker_shares": 0,
+              "unknown_receipt_clock_shares": 0, "unresolved_broker_order_shares": 2000,
+              "unpriced_shares": 0, "paper_fallback_shares": 2000, "paper_fallback_basis": "local_paper"}
+    raw = counts | {"account_id": "private-account", "broker_average_price": "111.9",
+                    "receipt_ids": ["private-deal"], "source_path": "/private/close.parquet"}
+    row = {"market": "paper", "symbol": "2330", "session_date": "2026-11-19", "broker_first_execution": raw}
+    envelope = {"simulation_only": True, "production_order_possible": False,
+                "rows": [row | {"position": row}]}
+    signals = sanitize_tw_signals(envelope)["rows"][0]
+    assert signals["broker_first_execution"] == signals["position"]["broker_first_execution"] == counts
+    assert sanitize_tw_positions(envelope)["rows"][0]["broker_first_execution"] == counts
+    bad = row | {"broker_first_execution": raw | {"paper_fallback_shares": 3000}}
+    assert "broker_first_execution" not in sanitize_tw_positions(envelope | {"rows": [bad]})["rows"][0]
+
+
 def test_public_pages_share_visual_tokens() -> None:
+    from stockagent.live.dashboard_access import project_html
+
     root = Path(__file__).resolve().parents[1] / "services"
     shared = (root / "public_dashboards" / "dashboard-core.css").read_text(
         encoding="utf-8"
@@ -1171,17 +1242,25 @@ def test_public_pages_share_visual_tokens() -> None:
         "tej_dashboard/index.html": "tej",
         "openbb_archive_dashboard/index.html": "openbb",
         "data_monitor_dashboard/index.html": "data-monitor",
+        "training_dashboard/index.html": "training",
         "traffic_dashboard/index.html": "traffic",
     }
+    core_sha = hashlib.sha256((root / "public_dashboards" / "dashboard-core.js").read_bytes()).hexdigest()
     for relative, dashboard_id in pages.items():
         html = (root / relative).read_text(encoding="utf-8")
         core_version = 7 if "quote-display-notice" in html else 6
         assert f"dashboard-core.css?v={core_version}" in html
         assert "dashboard-responsive.css?v=12" in html
         assert f'data-dashboard-nav="{dashboard_id}"' in html
-        script_version = 20
-        assert f'dashboard-core.js?v={script_version}" defer' in html
-        assert html.index(f"dashboard-core.js?v={script_version}") < html.index(
+        core_scripts = list(re.finditer(r'<script src="(?:\.\./)?dashboard-core\.js\?v=([A-Za-z0-9_.-]+)" defer>', html))
+        assert len(core_scripts) == 1, relative
+        if dashboard_id == "tw-day-trade":
+            # The standalone engine also serves this shell without the gateway
+            # substitution. Its embedded content key must match on disk.
+            assert core_scripts[0].group(1) == core_sha[:12]
+        rendered = project_html(html.encode("utf-8"), core_version="core-" + core_sha).decode("utf-8")
+        assert f'dashboard-core.js?v=core-{core_sha}" defer' in rendered
+        assert core_scripts[0].start() < html.index(
             "app.js" if relative != "public_dashboards/index.html" else "public.js"
         )
         assert '<meta name="theme-color" content="#071019">' in html
@@ -1194,7 +1273,8 @@ def test_public_pages_share_visual_tokens() -> None:
         assert f'src="../time-axis.js?v={version}"' in html
     tw_html = (root / "tw_day_trade_dashboard/index.html").read_text(encoding="utf-8")
     assert 'src="../vendor/uplot/uPlot.iife.min.js?v=1.6.32"' in tw_html
-    assert 'src="chart-renderer.js?v=8"' in tw_html
+    chart_sha = hashlib.sha256((root / "tw_day_trade_dashboard" / "chart-renderer.js").read_bytes()).hexdigest()
+    assert f'src="chart-renderer.js?v={chart_sha[:12]}"' in tw_html
     assert "https://" not in tw_html and "http://" not in tw_html
 
     shared_javascript = (root / "public_dashboards" / "dashboard-core.js").read_text(
@@ -1417,6 +1497,13 @@ def test_paper_detail_retry_rebuilds_only_after_a_stable_fence(monkeypatch):
         yield
 
     monkeypatch.setattr(module, "committed_paper_read_guard", guard)
+    # Exercise the legacy/unsupported fallback explicitly. The host repository
+    # can now contain a valid durable commit eligible for the as-of reader.
+    from stockagent.live import tw_day_trade_service_sync as sync
+    @contextmanager
+    def legacy(_root, **_kwargs):
+        yield None
+    monkeypatch.setattr(sync, "captured_paper_read_guard", legacy)
     monkeypatch.setattr(server, "content_token", lambda *args, **kwargs: "one-source")
     monkeypatch.setattr(server, "_wait_for_paper_commit", lambda root: waits.append(root))
     def builder():
@@ -1427,6 +1514,114 @@ def test_paper_detail_retry_rebuilds_only_after_a_stable_fence(monkeypatch):
             cache_key="scope:one-source", ttl_seconds=1, cache_control="no-store")
         assert json.loads(response.body)["verified"] is True
         assert len(guards) == 2 and len(waits) == 1 and len(builds) == 1
+    finally:
+        server.server_close()
+
+
+def test_detail_page_read_revision_is_independent_of_offset_but_changes_with_source(monkeypatch):
+    from contextlib import contextmanager
+    from scripts import serve_public_dashboards as module
+    from stockagent.live import tw_day_trade_service_sync as sync
+
+    @contextmanager
+    def legacy(_root, **_kwargs):
+        yield None
+
+    @contextmanager
+    def stable(_root):
+        yield
+
+    source = "source-a"
+    monkeypatch.setattr(sync, "captured_paper_read_guard", legacy)
+    monkeypatch.setattr(module, "committed_paper_read_guard", stable)
+    server = _test_server()
+    monkeypatch.setattr(server, "content_token", lambda *_args, **_kwargs: source)
+
+    def page(offset):
+        response = server.cached_paper_json("tw", source_token=source, builder=lambda: {"rows": []},
+            cache_key=f"tw-events:offset={offset}:{source}", ttl_seconds=1, cache_control="no-store")
+        return json.loads(response.body)["detail_read_revision"]
+
+    try:
+        before = page(0)
+        assert len(before) == 64 and int(before, 16)
+        assert page(250) == before
+        source = "source-b"
+        assert page(250) != before
+    finally:
+        server.server_close()
+
+
+def test_event_pages_fence_financial_sources_instead_of_operational_heartbeat(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    from stockagent.live import paper_mode_commit, tw_day_trade_service_sync as sync
+
+    receipt = {"engine_run_id": "engine", "state_revision": 100, "content_revision": 19,
+               "journal_generations": {"orders.jsonl": [1, 2, 30, 4, 5], "fills.jsonl": None}}
+
+    @contextmanager
+    def captured(_root, **_kwargs):
+        yield receipt.copy()
+
+    monkeypatch.setattr(sync, "captured_paper_read_guard", captured)
+    monkeypatch.setattr(sync, "validate_captured_paper_read", lambda: None)
+    server = _test_server()
+    monkeypatch.setattr(server, "repo_root", tmp_path)
+    ledger = tmp_path / "artifacts/live/tw_day_trade_simulation"
+    ledger.mkdir(parents=True)
+
+    def page(offset):
+        return json.loads(server.cached_paper_json("tw", source_token="source",
+            builder=lambda: {"rows": [], "session_dates": ["2026-11-30"]},
+            journal_names=("orders.jsonl", "fills.jsonl"),
+            cache_key=f"tw-events:offset={offset}:source", ttl_seconds=1, cache_control="no-store").body)
+
+    try:
+        first = page(0)
+        receipt.update(state_revision=101, projection_generations={"state.json": [1, 3]}, durability_ack={"test": 101})
+        second = page(100)
+        assert first["paper_view"]["state_revision"] != second["paper_view"]["state_revision"]
+        assert first["detail_read_revision"] == second["detail_read_revision"]
+        receipt["journal_generations"] = {**receipt["journal_generations"], "fills.jsonl": [1, 2, 40, 4, 5]}
+        third = page(200)
+        assert third["detail_read_revision"] != second["detail_read_revision"]
+        (ledger / paper_mode_commit.RECOGNIZED).write_text("{}")
+        fourth = page(300)
+        assert fourth["detail_read_revision"] != third["detail_read_revision"]
+        receipt["content_revision"] += 1
+        assert page(400)["detail_read_revision"] != fourth["detail_read_revision"]
+    finally:
+        server.server_close()
+
+
+def test_paper_detail_recaptures_only_known_journal_projection_races(monkeypatch):
+    from contextlib import contextmanager
+    from scripts import serve_public_dashboards as module
+    from stockagent.live import tw_day_trade_service_sync as sync
+
+    server = _test_server()
+    captures, waits = [], []
+    @contextmanager
+    def captured(_root, **_kwargs):
+        captures.append(1)
+        if len(captures) == 1:
+            raise module.PaperJournalProjectionChanged("journal head changed during read")
+        yield None
+
+    @contextmanager
+    def stable(_root):
+        yield
+
+    monkeypatch.setattr(sync, "captured_paper_read_guard", captured)
+    monkeypatch.setattr(module, "committed_paper_read_guard", stable)
+    monkeypatch.setattr(server, "content_token", lambda *args, **kwargs: "same-scope")
+    monkeypatch.setattr(server, "_wait_for_paper_commit", lambda root: waits.append(root))
+    try:
+        response = server.cached_paper_json("tw", source_token="same-scope",
+            builder=lambda: {"verified": True}, cache_key="proof:same-scope",
+            ttl_seconds=1, cache_control="no-store")
+        assert json.loads(response.body)["verified"] is True
+        assert len(captures) == 2 and len(waits) == 1
     finally:
         server.server_close()
 
@@ -1780,6 +1975,7 @@ def test_finmind_browser_renders_and_filters_without_provider_calls(protocol_ser
 def test_finlab_browser_recovers_from_temporary_status_failure(protocol_server) -> None:
     playwright = pytest.importorskip("playwright.sync_api")
     from playwright.sync_api import Error as PlaywrightError
+    from scripts.probe_browser_runtime import browser_profile_launch_options
 
     payload = {
         "health": "active", "monitor_age_seconds": 4, "quota_age_seconds": 6,
@@ -1814,7 +2010,7 @@ def test_finlab_browser_recovers_from_temporary_status_failure(protocol_server) 
 
     try:
         with playwright.sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+            browser = p.chromium.launch(**browser_profile_launch_options("cpu-2d"))
             try:
                 page = browser.new_page()
                 page.route("**/finlab/api/status", status_route)
@@ -2377,6 +2573,45 @@ def test_data_monitor_storage_operations_are_sanitized_background_receipts(tmp_p
         server.server_close()
 
 
+def test_storage_poll_catches_one_late_minute_without_reloading_or_busy_polling(protocol_server):
+    from playwright.sync_api import sync_playwright
+    from scripts.probe_browser_runtime import browser_profile_launch_options
+    from stockagent.data_sync import storage_monitor
+    payload = storage_monitor.public_status({})
+    now = datetime.now(UTC)
+    payload['operations']['observed_at_utc'] = now.isoformat()
+    calls = []
+    def respond(route):
+        calls.append(True)
+        route.fulfill(content_type='application/json', body=json.dumps(payload))
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(**browser_profile_launch_options('cpu-2d'))
+        try:
+            page = browser.new_page()
+            page.clock.install(time=now)
+            navigations = []
+            page.on('framenavigated',lambda frame:navigations.append(frame.url) if frame==page.main_frame else None)
+            page.route('**/data-monitor/api/**', lambda route: route.fulfill(content_type='application/json',
+                body=json.dumps({'summary':{},'groups':[],'sources':[],'provider_summaries':[]})))
+            page.route('**/data-monitor/api/storage', respond)
+            with page.expect_response(lambda r:r.url.endswith('/api/storage')):
+                page.goto(f'http://127.0.0.1:{protocol_server.port}/data-monitor/#storage-operations',wait_until='domcontentloaded')
+            page.wait_for_timeout(200)
+            initial = len(calls)
+            with page.expect_response(lambda r:r.url.endswith('/api/storage')):
+                page.clock.fast_forward(60000)
+            page.wait_for_timeout(150)
+            with page.expect_response(lambda r:r.url.endswith('/api/storage')):
+                page.clock.fast_forward(12000)
+            page.wait_for_timeout(150)
+            page.clock.fast_forward(24000)
+            page.wait_for_timeout(150)
+            assert len(calls) == initial + 2
+            assert len(navigations) == 1
+        finally:
+            browser.close()
+
+
 def test_storage_long_operation_list_is_lazy_and_remains_accessible(protocol_server):
     from playwright.sync_api import expect, sync_playwright
     from scripts.probe_browser_runtime import browser_profile_launch_options
@@ -2388,6 +2623,10 @@ def test_storage_long_operation_list_is_lazy_and_remains_accessible(protocol_ser
              'phase_label': '等待執行', 'scope': '固定版本', 'observed_at_utc': now,
              'complete_evidence': False, 'progress': {}, 'eta': {'state': 'unknown'}, 'metrics': {}}
             for i in range(250)]
+    rows[0].update(kind='packed_archive_total',state='completed',complete_evidence=True,
+        label='D → E · 已交接封存累計 · 範例來源',
+        metrics={'archive_D_reclaimed_bytes':8192},progress={'completed_bytes':100,'total_bytes':100,
+        'completed_items':2,'total_items':2,'metric':'bytes','percent':100})
     payload['operations'] = {'contract': 'stockagent.storage_operations.v1', 'read_only': True,
         'state': 'available', 'observed_at_utc': now, 'summary': {}, 'tasks': rows,
         'overall_eta': {'state': 'unknown'}, 'flow': [], 'schedules': []}
@@ -2403,20 +2642,28 @@ def test_storage_long_operation_list_is_lazy_and_remains_accessible(protocol_ser
                 body=json.dumps(payload)))
             page.goto(f'http://127.0.0.1:{protocol_server.port}/data-monitor/', wait_until='domcontentloaded')
             expect(page.locator('#storage-operation-tasks > article')).to_have_count(6)
+            expect(page.locator('[data-storage-progress-badge]')).to_contain_text('8 KiB')
             expect(page.locator('#storage-operation-other-tasks > article')).to_have_count(0)
             page.locator('#acq-storage > summary').click()
             page.locator('#storage-operations-more > summary').click()
             expect(page.locator('#storage-operation-other-tasks > article')).to_have_count(100)
             page.locator('#storage-operation-other-tasks > button').click()
             expect(page.locator('#storage-operation-other-tasks > article')).to_have_count(200)
+            page.locator('#storage-operation-other-tasks > button').click()
+            expect(page.locator('#storage-operation-other-tasks > article')).to_have_count(244)
+            expect(page.locator('[data-operation="task-0"]')).to_contain_text('目前保存在 E 的封存')
             first = page.locator('#storage-operation-other-tasks [data-operation-detail]').first
             first.locator('summary').click()
             assert first.evaluate('(node) => node.open')
-            rows[6]['phase_label'] = '已更新的工作狀態'
+            first_id = page.locator('#storage-operation-other-tasks > article').first.get_attribute('data-operation')
+            rows[int(first_id.rsplit('-',1)[1])]['phase_label'] = '已更新的工作狀態'
+            rows[0]['progress'].update(completed_bytes=50,total_bytes=50,completed_items=1,total_items=1)
             page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
             expect(page.locator('#storage-operation-other-tasks > article').first).to_contain_text('已更新的工作狀態')
-            expect(page.locator('#storage-operation-other-tasks > article')).to_have_count(200)
+            expect(page.locator('#storage-operation-other-tasks > article')).to_have_count(244)
             expect(first).to_have_attribute('open', '')
+            expect(page.locator('[data-operation="task-0"]')).to_contain_text('50 B')
+            expect(page.locator('[data-storage-progress-badge]')).to_contain_text('8 KiB')
             page.locator('#storage-operations-more > summary').click()
             expect(page.locator('#storage-operation-other-tasks > article')).to_have_count(0)
             assert errors == []
@@ -2442,6 +2689,9 @@ def test_storage_stage_timeline_is_visible_scoped_and_expires_on_desktop_and_mob
     payload['operations'] = {'contract': 'stockagent.storage_operations.v1', 'read_only': True, 'state': 'available',
         'observed_at_utc': datetime.now(UTC).isoformat(), 'summary': {}, 'tasks': [],
         'overall_eta': {'state': 'unknown'}, 'flow': flow, 'schedules': []}
+    payload['d_pack_layout']={'observed_at_utc':datetime.now(UTC).isoformat(),'groups':[
+        {'label':'舊封裝','present_names':4,'present_name_bytes':100,'missing_names':3,'other_names':1}],
+        'incomplete_datasets':2,'stale':False}
     with sync_playwright() as runtime:
         browser = runtime.chromium.launch(**browser_profile_launch_options('cpu-2d'))
         try:
@@ -2460,10 +2710,14 @@ def test_storage_stage_timeline_is_visible_scoped_and_expires_on_desktop_and_mob
                 page.locator('#acq-storage > summary').click()
                 timeline.scroll_into_view_if_needed()
                 expect(timeline).to_be_visible()
-                assert page.locator('.storage-phase-table').evaluate('(node) => getComputedStyle(node).display') == 'table'
+                expect(page.locator('#storage-pack-layout')).to_contain_text('3 個參照名稱當時未定位')
+                expect(page.locator('#storage-pack-layout')).to_contain_text('不等於相同數量的原始資料遺失')
+                expect(page.locator('#storage-pack-layout')).to_contain_text('1 個名稱的狀態仍待核對')
+                phase_table = page.locator('table.storage-phase-table').filter(has=timeline)
+                assert phase_table.evaluate('(node) => getComputedStyle(node).display') == 'table'
                 assert timeline.evaluate('(node) => getComputedStyle(node).display') == 'table-row-group'
                 assert timeline.locator('tr').first.evaluate('(node) => getComputedStyle(node).display') == 'table-row'
-                expect(page.locator('.storage-phase-table thead')).to_be_visible()
+                expect(phase_table.locator('thead')).to_be_visible()
                 first_row = timeline.locator('tr').first
                 assert first_row.locator('td').last.bounding_box()['width'] > first_row.locator('th').bounding_box()['width']
                 assert not page.locator('#storage-operation-schedules').evaluate('(node) => node.open')
@@ -2700,6 +2954,62 @@ def test_data_monitor_features_preserves_validated_compact_source_bytes(tmp_path
         server.server_close()
 
 
+def test_factored_feature_gateway_pages_and_explicit_full_export(tmp_path, monkeypatch):
+    from stockagent.live.data_monitor_feature_projection import FeatureProjectionStore
+    from stockagent.live.data_monitor_dashboard import build_data_monitor_feature_inventory, _feature_source_metadata
+    from stockagent.live.data_monitor_inventory import FeatureDataset
+    server = _test_server()
+    server.repo_root = tmp_path
+    snapshot = tmp_path/'artifacts/live/data_monitor/feature_inventory.json'
+    status = {'generated_at_utc':'2026-11-14T12:00:00+08:00','sources':[
+        dict(id='owner',title='台股',provider='FinLab',market_category='taiwan_equity')]}
+    dataset = FeatureDataset('owner',1,1,'a'*32,{}, {},dict(first=None,last=None,bounds_state='unavailable'))
+    rows = dataset._render_rows({'close':dict(types={'double'},files_with_field=1,rows_with_field=2,
+                                            non_null_known_files=1,verified_non_null=1)})
+    expected = build_data_monitor_feature_inventory(tmp_path,monitor_status=status,inventory=dict(
+        rows=rows,datasets_total=1,datasets_with_schema=1,files_total=1,files_with_schema=1,state='verified',basis='test'))
+    context = dict(dataset_id='owner',fields=1,files_total=1,valid_files=1,source_observation_root='a'*32,
+                   first=None,last=None,bounds_state='unavailable',
+                   metadata=list(_feature_source_metadata({'owner':status['sources'][0]},'owner')))
+    try:
+        with FeatureProjectionStore(snapshot) as store:
+            store.publish({k:v for k,v in expected.items() if k!='rows'}, {'owner':context}, {'owner':(rows,[])},abi='test')
+        monkeypatch.setattr(server,'_feature_index',lambda:pytest.fail('legacy full feature index'))
+        page=json.loads(server.data_monitor_feature_page(limit=1,source='owner').body)
+        assert page['rows']==expected['rows'] and page['matching_total']==1
+        assert json.loads(server.data_monitor_features().body)==expected
+        assert snapshot.stat().st_size < 1024
+    finally:
+        server.server_close()
+
+
+def test_feature_response_cache_retires_obsolete_generations_and_rejects_late_completion(tmp_path):
+    from scripts.serve_public_dashboards import metadata_signature
+    server=_test_server();server.repo_root=tmp_path
+    snapshot=tmp_path/'artifacts/live/data_monitor/feature_inventory.json'
+    snapshot.parent.mkdir(parents=True)
+    def publish(n):
+        sibling=snapshot.with_suffix('.new')
+        sibling.write_text(json.dumps({'schema_version':1,'read_only':True,
+            'production_control_possible':False,'summary':{'fields':1},'rows':[{'value':n}]}))
+        sibling.replace(snapshot)
+    try:
+        publish(1);old_key=f'data-monitor-features:{metadata_signature(snapshot.stat())}'
+        old_response=server.data_monitor_features()
+        publish(2);new_response=server.data_monitor_features()
+        new_key=f'data-monitor-features:{metadata_signature(snapshot.stat())}'
+        assert [k for k in server._cache if k.startswith('data-monitor-features:')]==[new_key]
+        # An old in-flight caller keeps its coherent bytes, but its late store
+        # cannot evict the currently reachable generation or retain old bytes.
+        server._store_cached_response(old_key,old_response,45.)
+        assert [k for k in server._cache if k.startswith('data-monitor-features:')]==[new_key]
+        assert json.loads(old_response.body)['rows']==[{'value':1}]
+        assert server.data_monitor_features() is new_response
+        assert server.cache_residency()['resident_bytes']==sum(
+            row.response.resident_bytes for row in server._cache.values())
+    finally:server.server_close()
+
+
 def test_data_monitor_features_uses_matching_producer_receipt_without_full_parse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2871,6 +3181,39 @@ def test_only_newer_engine_commit_requires_every_independent_identity():
     assert not PublicDashboardServer._only_newer_engine_commit(before, {"content_revision": 11})
 
 
+@pytest.mark.parametrize("retryable", [True, False])
+def test_dated_status_retries_a_generation_race_but_not_a_real_io_failure(monkeypatch, retryable):
+    from stockagent.live.tw_day_trade_dashboard import DashboardSnapshotChanged
+
+    server = _test_server()
+    reads = []
+    server.tw_revision = lambda: server.cached_local_json(
+        cache_key="revision-fixture", ttl_seconds=60, cache_control="no-store",
+        builder=lambda: {"revision_token": "head-a"},
+    )
+    def build_snapshot(**opts):
+        reads.append(opts["session_date"])
+        if len(reads) == 1:
+            if retryable:
+                raise DashboardSnapshotChanged("dashboard ledger changed before index handoff")
+            raise PermissionError("ledger cannot be opened")
+        return {"simulation_only": True, "production_order_possible": False,
+                "modes": [], "session_date": opts["session_date"]}
+    monkeypatch.setattr("scripts.serve_public_dashboards.build_dashboard_snapshot", build_snapshot)
+    try:
+        if retryable:
+            payload = json.loads(server.tw_status("2026-11-30").body)
+            assert reads == ["2026-11-30", "2026-11-30"]
+            assert payload["session_date"] == "2026-11-30"
+        else:
+            with pytest.raises(PermissionError):
+                server.tw_status("2026-11-30")
+            assert reads == ["2026-11-30"]
+            assert not any(key.startswith("tw-status:") for key in server._cache)
+    finally:
+        server.server_close()
+
+
 def test_status_admits_only_proven_captured_as_of_snapshot_after_newer_commit():
     server = _test_server()
     before = {"engine_generation": "run", "history_revision": "history", "public_quote_revision": "quotes",
@@ -2900,6 +3243,43 @@ def test_status_admits_only_proven_captured_as_of_snapshot_after_newer_commit():
         assert result["service_sync"]["state_revision"] == 20
         assert result["service_sync"]["content_revision"] == 10
         assert result["service_sync"]["revision_token"] == before["revision_token"]
+    finally:
+        server.server_close()
+
+
+@pytest.mark.parametrize("independent_changed", [False, True])
+def test_status_rekeys_exact_newer_capture_without_rescanning_or_caching_old_key(independent_changed):
+    server = _test_server()
+    before = {"engine_generation": "run", "history_revision": "history", "public_quote_revision": "quotes",
+              "enabled_markets": ["a"], "session_clock": {"display_session_date": "2026-12-03"},
+              "content_revision": 10, "state_revision": 20, "engine_revision_token": "10:readiness:date",
+              "revision_token": "10:readiness:date:history:quotes"}
+    price_revision = "updated" if independent_changed else "quotes"
+    after = before | {"content_revision": 11, "state_revision": 21,
+                      "public_quote_revision": price_revision, "engine_revision_token": "11:readiness:date",
+                      "revision_token": f"11:readiness:date:history:{price_revision}"}
+    reads, builds = [], []
+
+    def reader():
+        reads.append(len(reads))
+        value = before if len(reads) == 1 else after
+        return server.cached_local_json(cache_key=f"revision-{value['state_revision']}", ttl_seconds=0,
+            cache_control="no-store", builder=lambda: value)
+
+    def builder():
+        builds.append(1)
+        return {"_verified_captured_commit": True, "modes": [], "service_sync": {
+            "revision_token": after["engine_revision_token"], "engine_generation": "run",
+            "state_revision": 21, "content_revision": 11}}
+
+    try:
+        result = json.loads(server._committed_status_response(revision_reader=reader,
+            cache_key=lambda r: "captured:" + r["revision_token"], builder=builder).body)
+        assert result["service_sync"]["revision_token"] == after["revision_token"]
+        assert result["service_sync"]["public_quote_revision"] == price_revision
+        assert len(builds) == (2 if independent_changed else 1)
+        assert "captured:" + before["revision_token"] not in server._cache
+        assert "captured:" + after["revision_token"] in server._cache
     finally:
         server.server_close()
 
@@ -3010,7 +3390,10 @@ def test_tw_history_revision_tracks_marks_without_engine_commit(
 ) -> None:
     server = _test_server()
     server.repo_root = tmp_path
-    sources = tuple(tmp_path / f"revision-source-{index}" for index in range(8))
+    folder = tmp_path / "artifacts/live/tw_day_trade_simulation"
+    folder.mkdir(parents=True)
+    sources = tuple(folder / name for name in ("service_sync.json", "service_sync_durable_ack.json",
+        "status.json", "diagnostic.json", "preopen_readiness.json", "marks.jsonl", "benchmark_marks.jsonl", "benchmark_history.json"))
     server.update_hub.paths["tw"] = sources
     monkeypatch.setattr(
         "scripts.serve_public_dashboards.build_dashboard_revision",
@@ -3034,6 +3417,10 @@ def test_tw_history_revision_tracks_marks_without_engine_commit(
         status = json.loads(server.tw_status().body)
         assert status["service_sync"]["history_revision"] == before["history_revision"]
         assert status["service_sync"]["revision_token"] == before["revision_token"]
+        sources[4].write_text("unrelated preopen diagnostics\n", encoding="utf-8")
+        server.update_hub.paths["tw"] = tuple(reversed(sources))
+        unrelated = json.loads(server.tw_revision().body)
+        assert unrelated["history_revision"] == before["history_revision"]
         sources[5].write_text("one minute\n", encoding="utf-8")
         after = json.loads(server.tw_revision().body)
         assert after["history_revision"] != before["history_revision"]
@@ -3436,6 +3823,9 @@ def test_public_gateway_protocol_is_read_only_fail_closed_and_hardened() -> None
         assert json.loads(response.read()) == {"health": "ok"}
         assert response.getheader("Content-Security-Policy") is not None
         assert "script-src-attr 'none'" in response.getheader("Content-Security-Policy")
+        policy = response.getheader("Content-Security-Policy")
+        nonce = re.search(r"'nonce-([A-Za-z0-9_-]{32})'", policy)
+        assert nonce and "'unsafe-inline'" not in policy
         assert response.getheader("Origin-Agent-Cluster") == "?1"
         assert response.getheader("X-Permitted-Cross-Domain-Policies") == "none"
 
@@ -3444,6 +3834,9 @@ def test_public_gateway_protocol_is_read_only_fail_closed_and_hardened() -> None
         assert response.status == 405
         assert response.getheader("Allow") == "GET, HEAD"
         assert json.loads(response.read()) == {"error": "method_not_allowed"}
+        second_policy = response.getheader("Content-Security-Policy")
+        second_nonce = re.search(r"'nonce-([A-Za-z0-9_-]{32})'", second_policy)
+        assert second_nonce and nonce.group(1) != second_nonce.group(1)
 
         connection.request("GET", "/.env")
         response = connection.getresponse()
@@ -3568,12 +3961,20 @@ def test_caddy_and_gateway_security_policy_stay_aligned() -> None:
     assert "TasksMax=4096" in unit
     assert "OOMScoreAdjust=-250" in unit
     assert "ExecStartPost=/usr/bin/bash \"__REPO_ROOT__/scripts/wait_public_dashboard_ready.sh\"" in unit
-    assert "TimeoutStartSec=70s" in unit
     readiness = (root / "scripts/wait_public_dashboard_ready.sh").read_text(
         encoding="utf-8"
     )
-    assert "http://127.0.0.1:8770/healthz" in readiness
-    assert "deadline=$((SECONDS + 60))" in readiness
+    unit_window = re.fullmatch(r"(\d+)s", dict(re.findall(r"^([A-Za-z]+)=(.*)$", unit, re.M))["TimeoutStartSec"])
+    wait_window = re.search(r'\$\{STOCKAGENT_PUBLIC_DASHBOARD_READY_TIMEOUT_SECONDS:-(\d+)\}', readiness)
+    request_window = re.search(r'--max-time (\d+)', readiness)
+    retry_delay = re.search(r'^\s+sleep (\d+)\s*$', readiness, re.M)
+    assert unit_window and wait_window and request_window and retry_delay
+    # The last HTTP health probe and its sleep may straddle the internal
+    # deadline. systemd must not kill the readiness check prematurely.
+    assert int(unit_window[1]) > int(wait_window[1]) + int(request_window[1]) + int(retry_delay[1])
+    assert 'STOCKAGENT_PUBLIC_DASHBOARD_PORT:-8770' in readiness
+    assert '"http://127.0.0.1:${ready_port}/healthz"' in readiness
+    assert "deadline=$((SECONDS + ready_seconds))" in readiness
     assert "systemctl restart stockagent-public-dashboards.service" in installer
     assert '"--no-restart"' in installer
     snapshot_unit = (
@@ -4077,36 +4478,35 @@ def test_overview_cache_matches_one_minute_client_refresh_contract() -> None:
     assert 'cache_key="public-overview"' in source
     assert "ttl_seconds=55.0" in source
     assert "ThreadPoolExecutor" in source
-    assert "prewarm_overview" in source
 
 
-def test_overview_prewarms_before_large_history_scans() -> None:
-    source = (
-        Path(__file__).resolve().parents[1] / "scripts/serve_public_dashboards.py"
-    ).read_text(encoding="utf-8")
-    method = source[source.index("    def prewarm_default_views") :]
-    overview_call = method.index("            self.prewarm_overview()")
-    tw_status_call = method.index("            warmed_tw_status = self.tw_status()")
-    tw_history_call = method.index("                self.tw_history(")
-    history_call = method.index("            taifex_history_builder()")
-    full_history_call = method.index("            self.tw_history(\n                \"all\",")
-    signal_call = method.index("                build_dashboard_signal_page(")
-    detail_pool = method.index("        builders: tuple[Callable[[], object], ...] = (")
-    assert (
-        overview_call
-        < tw_status_call
-        < tw_history_call
-        < signal_call
-        < history_call
-        < full_history_call
-        < detail_pool
-    )
-    assert "start_date=current_tw_session_date" in method
-    assert 'history_encoding="minute_columns_v2"' in method
-    assert "end_date=current_tw_session_date" in method
-    assert 'hide_zero_targets=True' in method
-    assert 'offset=0, limit=100' in method
-    assert method.split("\nclass PublicDashboardHandler", 1)[0].count("build_dashboard_signal_page(") == 1
+def test_startup_listens_for_every_audience_without_unrequested_history(monkeypatch):
+    from scripts import serve_public_dashboards as gateway
+
+    listen, workers = [], []
+
+    class Listener:
+        def __init__(self, address, *, audience="public", traffic_observer=None, **_):
+            self.audience, self.traffic_observer = audience, traffic_observer or object()
+
+        def serve_forever(self, **_):
+            listen.append(self.audience)
+
+        def shutdown(self):
+            pass
+
+        def server_close(self):
+            pass
+
+    def launch(*, target, name, daemon):
+        workers.append(name)
+        return type("Worker", (), {"start": staticmethod(target)})()
+
+    monkeypatch.setattr(gateway, "PublicDashboardServer", Listener)
+    monkeypatch.setattr(gateway.threading, "Thread", launch)
+    assert gateway.main(["--owner-port", "8771", "--member-port", "8772"]) == 0
+    assert listen == ["owner", "member", "public"]
+    assert workers == ["owner-dashboard-listener", "member-dashboard-listener"]
 
 
 def test_token_bucket_rate_limiter_refills_and_caps_client_table() -> None:

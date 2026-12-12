@@ -13,6 +13,7 @@ import select
 import stat as stat_module
 import sys
 import threading
+import time
 from typing import Collection, Mapping
 
 from stockagent import private_json
@@ -199,9 +200,11 @@ class DashboardUpdateHub:
         *,
         max_clients: int = 64,
         metadata_only_paths: Collection[Path] = (),
+        fast_reconcile_topics: Collection[str] = (),
     ):
         self.paths = dict(paths)
         self.metadata_only_paths = frozenset(metadata_only_paths)
+        self.fast_reconcile_topics = frozenset(fast_reconcile_topics)
         self.max_clients = max_clients
         self._condition = threading.Condition()
         self._versions = dict.fromkeys(paths, 0)
@@ -233,6 +236,16 @@ class DashboardUpdateHub:
             self._versions[topic] += 1
             self._condition.notify_all()
 
+    def set_paths(self, topic: str, paths: tuple[Path, ...]) -> None:
+        """Enroll changed notification sources on this same shared watcher."""
+        paths = tuple(paths)
+        with self._condition:
+            if self.paths.get(topic) == paths:
+                return
+            self.paths[topic] = paths
+            self._versions[topic] = self._versions.get(topic, 0) + 1
+            self._condition.notify_all()
+
     def signature(self, path: Path) -> tuple[object, ...] | None:
         if path in self.metadata_only_paths:
             return metadata_file_signature(path)
@@ -257,6 +270,8 @@ class DashboardUpdateHub:
         add_watch = None
         watched: dict[Path, tuple[int, int]] = {}
         signatures: dict[str, object] = {}
+        scan_all = True
+        next_full = 0.0
         try:
             try:
                 libc = ctypes.CDLL(None, use_errno=True)
@@ -269,21 +284,44 @@ class DashboardUpdateHub:
             except (AttributeError, OSError):
                 pass
             while not self.closed:
-                # Reattach if a producer creates or replaces its whole directory.
-                for directory in {p.parent for paths in self.paths.values() for p in paths}:
-                    signature = file_signature(directory)
-                    identity = signature[:2] if signature else None
-                    if fd >= 0 and add_watch is not None and identity and watched.get(directory) != identity:
-                        if add_watch(fd, os.fsencode(directory), 0x8 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800) >= 0:
-                            watched[directory] = identity
-                self.native = fd >= 0 and bool(watched)
-                for topic, paths in self.paths.items():
+                with self._condition:
+                    current_paths = dict(self.paths)
+                fast_paths = {topic: paths for topic, paths in current_paths.items()
+                              if topic in self.fast_reconcile_topics}
+                now = time.monotonic()
+                if scan_all or now >= next_full:
+                    # Reattach if a producer creates or replaces its whole directory.
+                    directories = set()
+                    for paths in current_paths.values():
+                        for path in paths:
+                            directory = path.parent
+                            while not directory.is_dir() and directory != directory.parent:
+                                directory = directory.parent
+                            directories.add(directory)
+                    for directory in directories:
+                        signature = file_signature(directory)
+                        identity = signature[:2] if signature else None
+                        if fd >= 0 and add_watch is not None and identity and watched.get(directory) != identity:
+                            if add_watch(fd, os.fsencode(directory), 0x8 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800) >= 0:
+                                watched[directory] = identity
+                    self.native = fd >= 0 and bool(watched)
+                    observations = current_paths
+                    next_full = now + (1.0 if self.native else 0.25)
+                else:
+                    observations = fast_paths
+                for topic, paths in observations.items():
                     signature = tuple(self.signature(path) for path in paths)
                     if signatures.get(topic) != signature:
                         signatures[topic] = signature
                         self.publish(topic)
+                # Silent/coalesced inotify deliveries must not consume the
+                # one-second browser budget. Reconcile only small opt-in
+                # publication pointers between full scans, not charts/marks.
+                interval = (min(0.125, max(0.0, next_full - time.monotonic())) if fast_paths
+                            else (1.0 if self.native else 0.25))
                 if self.native:
-                    ready, _, _ = select.select([fd], [], [], 1.0)
+                    ready, _, _ = select.select([fd], [], [], interval)
+                    scan_all = bool(ready) or not fast_paths
                     if ready:
                         # Bounded drain: continuous writes must not starve reads.
                         for _ in range(4):
@@ -293,7 +331,8 @@ class DashboardUpdateHub:
                             except BlockingIOError:
                                 break
                 else:
-                    self._stop.wait(0.25)
+                    self._stop.wait(interval)
+                    scan_all = not fast_paths
         finally:
             if fd >= 0:
                 os.close(fd)

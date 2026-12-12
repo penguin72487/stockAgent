@@ -328,6 +328,42 @@ def test_history_schedule_wait_requires_active_service_and_future_retry(tmp_path
     assert _current_schedule_wait(path, {"active": True}, now=now + timedelta(days=1)) is None
 
 
+def test_market_history_shows_current_connection_wait_over_previous_quota_result(tmp_path):
+    now = datetime(2026, 12, 7, 15, 30, tzinfo=UTC)
+    paths = ShioajiMonitorPaths.from_repo(tmp_path)
+    for path, value in (
+        (paths.historical_market_summary, {'state': 'waiting_traffic', 'pending_queries': 120}),
+        (paths.historical_market_scheduler, {'state': 'waiting', 'reason': 'live_connection_reservation',
+                                            'next_attempt_at_utc': '2026-12-07T21:00:10Z'}),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value))
+    pipelines = monitor._build_pipelines(paths, now=now, backfill={}, capture={}, history_service={},
+        capture_service={}, minute_service={}, top200_service={}, snapshot_service={},
+        historical_market_service={'active': True}, top200_entries=[], minute_entries=[], traffic={})
+    market = next(item for item in pipelines if item['id'] == 'historical_market_data')
+    assert market['status'] == 'waiting'
+    assert market['status_label'] == '連線額度保留即時行情'
+
+
+def test_us_market_open_keeps_last_verified_read_only_login_outcome(tmp_path):
+    paths = ShioajiMonitorPaths.from_repo(tmp_path)
+    schedule = paths.us_history_schedule
+    schedule.parent.mkdir(parents=True)
+    schedule.write_text(json.dumps({'state': 'us_regular_session', 'observed_at_utc': '2026-12-07T15:00:00Z'}))
+    access = schedule.with_name('marketdata_access.json')
+    access.write_text(json.dumps({'state': 'production_marketdata_permission_rejected',
+        'observed_at_utc': '2026-12-06T18:00:00Z', 'read_only': True, 'token': 'not-for-frontend'}))
+    result = monitor._us_history_pipelines(paths)
+    assert len(result) == 2
+    for row in result:
+        assert row['status_label'] == '美股正規盤中，盤外續抓'
+        clocks = {metric['label']: metric['value'] for metric in row['metrics']}
+        assert clocks['正式登入觀測時間'] == '2026-12-06T18:00:00+00:00'
+        assert '正式環境行情權限' in clocks['最近正式登入結果']
+    assert 'not-for-frontend' not in json.dumps(result, ensure_ascii=False)
+
+
 def test_minute_wait_uses_current_invocation_and_download_supersedes_wait() -> None:
     service = {"invocation_id": "current"}
     entries = [

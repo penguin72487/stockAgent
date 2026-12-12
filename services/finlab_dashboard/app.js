@@ -23,7 +23,7 @@ function text(id, value) { $(id).textContent = value; }
 function tickScenarioLabel(scenario) {
   if (scenario?.state === "complete") return "此候選工作已完成";
   if (scenario?.finish_at_utc) return timeLabel(scenario.finish_at_utc);
-  return ({unscheduled: "未啟用排程", bounded_source_discovery: "每日有界探查，未承諾日期", waiting_required_general_data: "等待一般資料可執行缺口清完", waiting_higher_priority_minutes: "先完成分鐘回補", insufficient_samples: "完整批次樣本不足", quota_unverified: "配額觀測待更新", general_budget_unmeasured: "待完整配額週期", transfer_unmeasured: "計費流量待量測", capacity_constrained: "一般追新用完額度", horizon_exceeded: "超過十年估算上限"}[scenario?.state] || "等待估時資料");
+  return ({unscheduled: "未啟用排程", bounded_source_discovery: "每日有界探查", awaiting_source_publication: "等待 FinLab 發布", waiting_required_general_data: "等待一般資料追新", waiting_higher_priority_minutes: "先完成分鐘回補", insufficient_samples: "完整批次樣本不足", quota_unverified: "配額觀測待更新", general_budget_unmeasured: "待完整配額週期", transfer_unmeasured: "計費流量待量測", capacity_constrained: "一般追新用完額度", horizon_exceeded: "超過十年估算上限"}[scenario?.state] || "等待估時資料");
 }
 
 function renderTickSummary(data) {
@@ -36,11 +36,17 @@ function renderTickSummary(data) {
     : worker.state === "source_rate_limited" ? `來源要求冷卻，${timeLabel(worker.source_backoff_until_utc)} 後再排；已取得資料保留，不重啟衝破來源限制。`
     : minuteFirst ? "分鐘優先；來源未上架保持等待，已存資料保留。Tick 不會搶分鐘回補或一般追新的預留配額。" : "等待分鐘優先排程的最新收據。");
   const info = (minuteFirst ? data.minute_progress : data.tick_progress) || {}, phases = info.phases || [];
+  text("market-eta-label", `近期${minuteFirst ? "分鐘" : "逐筆"}回補完成 · 條件式`);
   const recent = phases.find(row => row.id === "observed_history") || phases.find(row => row.id === "latest_session");
-  text("market-eta", tickScenarioLabel(recent?.scenarios?.reference));
-  text("tick-eta-summary", recent ? `${minuteFirst ? "分鐘優先" : "Tick"} · ${recent.start_date || "—"}–${recent.end_date || "—"}；若均已發布，剩約 ${durationLabel(recent.scenarios?.reference?.remaining_seconds)}。來源補檔等待另計。` : "等待分階段量測。");
+  const reference = recent?.scenarios?.reference;
+  text("market-eta", tickScenarioLabel(reference));
+  const generalWait = info.state === "waiting_required_general_data" && reference?.general_queue_finish_at_utc
+    ? `一般表預估 ${timeLabel(reference.general_queue_finish_at_utc)} 交棒。 ` : "";
+  text("tick-eta-summary", recent ? `${generalWait}${recent.start_date || "—"}–${recent.end_date || "—"}。${minuteFirst ? "已知未發布的分鐘分區另列。" : ""}估時假設待查候選均已可下載。` : "等待分階段量測。");
   const measured = info.measurement || {}, rate = n(measured.seconds_per_acquired_partition);
-  text("tick-estimation-basis", `${minuteFirst ? "直接分鐘" : "Tick"}下載樣本 ${count(measured.data_batches)} 個完整批次／${count(measured.data_partitions)} 個新取得股票日${rate > 0 ? `；約 ${decimal.format(3600 / rate)} 股票日／小時` : ""}。兩種粒度各自量測，不混用速度或計費。空回應探查樣本 ${count(measured.discovery_batches)} 批另計，不拿查無資料速度當下載速度。估時包含驗證、本機處理、批間等待，扣除 ${count(info.general_quota_cycles?.length)} 個完整每日週期的一般資料耗量；配額每天 08:00 重置。筆數與容量由已取得分區均值外推，未抓股票與年代可能不同。更早分鐘探索每天最多 16 個候選，不能沿用 Tick 的全速探索 ETA。清冊 ${timeLabel(info.inventory_at_utc)}${data.intraday_market?.fresh === false ? "（舊快照，等待更新）" : ""}；估計 ${timeLabel(info.generated_at_utc)}。`);
+  const measuredAt = measured.latest_data_batch_at_utc
+    ? `，最近實收 ${timeLabel(measured.latest_data_batch_at_utc)}${measured.uses_older_data_samples ? "（沿用相同下載設定的較早樣本）" : ""}` : "";
+  text("tick-estimation-basis", `${minuteFirst ? "直接分鐘" : "Tick"}實收樣本 ${count(measured.data_batches)} 批／${count(measured.data_partitions)} 股票日${rate > 0 ? `，約 ${decimal.format(3600 / rate)} 股票日／小時` : ""}${measuredAt}。估時包含驗證、寫入和批間等待，依 ${count(info.general_quota_cycles?.length)} 個每日配額週期估算一般表用量。空回應探查 ${count(measured.discovery_batches)} 批單獨計量。清冊 ${timeLabel(info.inventory_at_utc)}${data.intraday_market?.fresh === false ? "（舊快照，待更新）" : ""}，估計 ${timeLabel(info.generated_at_utc)}。`);
 }
 
 function renderQuota(data) {
@@ -49,6 +55,7 @@ function renderQuota(data) {
   const limit = n(quota.limit_mb);
   const ratio = n(quota.used_ratio);
   const reserve = n(data.acquisition?.quota_reserve_mb) ?? 50;
+  const planLabel = {paid: "付費帳號", free: "免費帳號"}[quota.plan_kind];
   text("quota-used", mb(used));
   text("quota-limit", mb(limit));
   text("quota-remaining", mb(quota.remaining_mb));
@@ -58,7 +65,9 @@ function renderQuota(data) {
     ? `歷史回補／整表保留 ${mb(reserve)}；已驗證 SDK 追新不受此本機門檻限制。帳號用量每分鐘取樣，官方實際限額仍有效。`
     : `歷史回補／整表保留 ${mb(reserve)}；追新規則待新鮮快照核實，官方帳號觀測另列。`);
   const intradayPolicy = data.intraday_quota_policy;
-  if (intradayPolicy?.state === "available" && n(intradayPolicy.minute?.effective_reserve_mb) !== null) {
+  if (quota.plan_kind === "free") {
+    text("quota-reserve-basis", "免費開放表依發布時間追新。盤中資料和已收錄的截止日受限歷史保留既有收據。");
+  } else if (intradayPolicy?.state === "available" && n(intradayPolicy.minute?.effective_reserve_mb) !== null) {
     const minute = intradayPolicy.minute;
     const minuteReserve = n(minute.effective_reserve_mb);
     text("quota-safe-remaining", n(quota.remaining_mb) === null ? "—" : mb(Math.max(0, n(quota.remaining_mb) - minuteReserve)));
@@ -70,7 +79,7 @@ function renderQuota(data) {
   text("quota-ratio", pct(ratio));
   text("quota-reset", timeLabel(quota.reset_at_utc));
   text("quota-observed", quota.observed_at_utc
-    ? `SDK 帳號觀測 ${timeLabel(quota.observed_at_utc)} · ${ageLabel(data.quota_age_seconds)}`
+    ? `${planLabel ? planLabel + " · " : ""}SDK 帳號觀測 ${timeLabel(quota.observed_at_utc)} · ${ageLabel(data.quota_age_seconds)}`
     : "尚無獨立帳號觀測；不以下載回執推算目前餘額");
   const progress = $("quota-progress");
   if (ratio === null) progress.removeAttribute("value");
@@ -190,8 +199,10 @@ function renderWorkload(info, tickProgress = {}, minuteProgress = {}) {
   const progress = $("volume-progress");
   if (ratio === null) progress.removeAttribute("value");
   else progress.value = Math.min(1, Math.max(0, ratio));
+  const measured = info.measured_queue || {};
+  const capacity = info.dispatch_capacity || {}, storageWait = capacity.state === "deferred";
   text("workload-freshness", info.generated_at_utc
-    ? `${timeLabel(info.generated_at_utc)} 觀測 · ${valid ? "每分鐘重算" : "快照過期或清冊未核實，暫停估時"} · 追新週期自 ${timeLabel(info.cycle_started_at_utc)}；已有歷史與本輪查新分開。`
+    ? `${timeLabel(info.generated_at_utc)} 觀測 · ${valid ? "每分鐘重算" : measured.priced_keys ? "使用最近一次來源清冊與本機收據估算" : "等待新快照"} · 追新週期自 ${timeLabel(info.cycle_started_at_utc)}。`
     : "尚無工作量快照；流量、筆數與完成時間不以目錄張數代替。");
   text("volume-basis", `${transfer.basis || "來源檔傳輸大小尚未量測。"} 未知大小 ${count(info.unknown_transfer_keys)} 鍵。`);
   const workTime = info.work_time || {}, timeRatio = valid ? n(workTime.ratio) : null;
@@ -214,18 +225,25 @@ function renderWorkload(info, tickProgress = {}, minuteProgress = {}) {
   }
   const scenarios = valid ? info.scenarios || {} : {}, reference = scenarios.reference || {};
   const eta = (scenario) => scenario?.state === "complete" ? "本次已查核" : scenario?.finish_at_utc ? timeLabel(scenario.finish_at_utc) : ({object_exceeds_daily_budget: "單表超過可用日額度", capacity_constrained: "新增追新排擠；容量受限", insufficient_samples: "耗時／流量樣本不足", scheduler_unverified: "排程未核實", quota_unverified: "額度觀測待更新", unscheduled_work: "有未排入的待辦", not_required: "目前沒有待辦", blocked: "來源條件未解決"}[scenario?.state] || "暫無可估時間");
-  text("download-global-eta", valid && info.actionable_complete && info.blocked_count > 0
-    ? `一般表本輪已查核；另有 ${count(info.blocked_count)} 個來源問題` : eta(reference));
-  text("workload-time-left", reference.finish_at_utc ? `距現在約 ${durationLabel(reference.remaining_seconds)}；包含插隊的高優先新到期，不是所有未來追新或來源問題的完成日。` : "保留未知，不顯示假倒數。");
-  text("workload-processing", durationLabel(reference.processing_seconds));
+  text("download-global-eta", storageWait ? "等待工作卷空間" : valid && info.actionable_complete && info.blocked_count > 0
+    ? `一般表本輪已查核，另有 ${count(info.blocked_count)} 個來源問題`
+    : reference.finish_at_utc ? eta(reference) : measured.finish_at_utc ? `約 ${timeLabel(measured.finish_at_utc)}` : eta(reference));
+  const capacityShortfall = n(capacity.required_bytes_including_reserve ?? capacity.required_bytes) - n(capacity.physical_free_bytes ?? capacity.available_bytes);
+  text("workload-time-left", storageWait ? `下載器暫緩派工。${capacityShortfall > 0 ? `工作卷還需 ${bytes(capacityShortfall)} 才達保留門檻。` : "等待工作卷重新通過容量檢查。"}`
+    : reference.finish_at_utc ? `距現在約 ${durationLabel(reference.remaining_seconds)}。`
+    : measured.timed_keys ? `可估流量及耗時的 ${count(measured.timed_keys)} 個已排工作。${measured.quota_reset_at_utc ? `額度 ${timeLabel(measured.quota_reset_at_utc)} 重置。` : ""}其餘待辦與插隊另計。` : "等待流量與耗時樣本。");
+  text("workload-processing", durationLabel(reference.processing_seconds ?? measured.processing_seconds));
   text("workload-wait", durationLabel(reference.total_wait_seconds ?? reference.quota_opening_wait_seconds));
   text("workload-reset-count", reference.quota_resets == null ? "配額與開盤保護待核實" : `跨 ${count(reference.quota_resets)} 次重置；加入 ${count(reference.newly_due_checks)} 次新到期檢查。${reference.finish_at_utc ? "" : "未完成情境的耗時只代表模擬至停止點。"}`);
   text("workload-fast", eta(scenarios.fast)); text("workload-slow", eta(scenarios.slow));
   text("workload-eta-basis", `${info.eta_basis || "待取得同鍵的完整下載加轉存耗時，以及新鮮帳號配額。"}${n(info.overhead_seconds_per_key_estimate) === null ? " 尚無鍵間開銷樣本，耗時可能低估。" : ` 已加入相鄰完成收據推估的鍵間開銷：每鍵約 ${decimal.format(info.overhead_seconds_per_key_estimate)} 秒（${count(info.overhead_samples)} 個間隔樣本）。`}`);
   const budget = n(info.daily_budget_bytes), size = n(transfer.total_bytes_estimate);
-  text("workload-budget", budget > 0 && size !== null
+  const plannedTraffic = measured.priced_keys
+    ? `本輪 ${count(measured.scheduled_keys)} 鍵待辦，已估 ${count(measured.priced_keys)} 鍵，預估傳輸 ${bytes(measured.estimated_payload_bytes)}。其中 ${count(measured.sdk_sample_keys)} 鍵有同鍵 SDK 流量樣本，另外 ${count(measured.unknown_payload_keys)} 鍵的流量待量測。`
+    : budget > 0 && size !== null
     ? `全量強制重抓約 ${bytes(size)}／每日保留額度後約 ${bytes(budget)}。${size > budget ? "一天配額不足以完整重抓一次；不能承諾所有表永遠在同一日內查新。" : "只代表容量能容納，不代表來源已發布或沒有其他消耗。"}`
-    : "每日可用額度或整體傳輸量尚未量測。");
+    : "每日可用額度或整體傳輸量尚未量測。";
+  text("workload-budget", [plannedTraffic, measured.basis].filter(Boolean).join(" "));
   const blocked = Array.isArray(info.blocked_keys) ? info.blocked_keys : [], validation = Array.isArray(info.validation_waiting_keys) ? info.validation_waiting_keys : [];
   text("workload-blockers", `無法承諾全資料完成日。${blocked.length ? `來源／權限阻塞：${blocked.join("、")}。` : ""}${validation.length ? `優先權等待：${validation.join("、")}。` : ""}全市場 Tick 另計且最低優先；已有 ${count(info.tick?.local_rows)} 筆（${timeLabel(info.tick?.observed_at_utc)} 快照）。近期回補條件完成日與舊候選首次探查 ETA 見下方逐筆表；來源供應等待另計。`);
   const stageContainer = $("workload-stages"); stageContainer.replaceChildren();
@@ -247,14 +265,17 @@ function renderWorkload(info, tickProgress = {}, minuteProgress = {}) {
     const records = (stage.records || []).map(r => `${count(r.count)} ${units[r.unit] || "待確認單位"}`).join("；");
     detail.textContent = tickRecent
       ? `近期已收 ${count(tickRecent.receipted_partitions)}/${count(tickRecent.candidate_partitions)} 個候選股票日（${pct(stageRatio)}）；預估剩餘 ${count(tickRecent.remaining_rows_estimate)} ${stage.id === "minute" ? "根K棒" : "成交列"}、下載 ${bytes(tickRecent.remaining_transfer_bytes_estimate)}。來源未上架等待另計，詳見下方 ${familyLabel} 進度表。`
-      : `待辦 ${count(stage.pending_keys)} 鍵 · 預估下載 ${bytes(stage.remaining_bytes_estimate)} · 工作 ${durationLabel(stage.remaining_work_seconds_estimate)}${records ? `；需查核 ${records}` : ""}。${stageRatio === null ? "工作量無可信百分比。" : `來源大小加權 ${pct(stageRatio)}，不是帳號累計流量。`}`;
+      : `待辦 ${count(stage.pending_keys)} 鍵 · 可估傳輸 ${bytes(stage.remaining_bytes_estimate)} · 可估工時 ${durationLabel(stage.remaining_work_seconds_estimate)}${records ? ` · 需查核 ${records}` : ""}。${stage.unknown_transfer_keys ? `${count(stage.unknown_transfer_keys)} 鍵流量待量測。` : ""}${stage.unknown_time_keys ? `${count(stage.unknown_time_keys)} 鍵耗時待量測。` : ""}`;
     times.className = "finlab-current-eta";
     for (const [name, label] of [["fast", "快速"], ["reference", "參考"], ["slow", "較慢"]]) {
       const dt = document.createElement("dt"), dd = document.createElement("dd");
-      dt.textContent = label; dd.textContent = tickRecent ? tickScenarioLabel(tickRecent.scenarios?.[name]) : stage.state === "unmeasured" ? "等待 Tick 批次量測" : !valid ? "快照待更新" : eta(stage.scenarios?.[name]);
+      dt.textContent = label; dd.textContent = storageWait && (tickRecent || stage.pending_keys > 0) && stage.id !== "source_issues" ? "等待工作卷空間"
+        : tickRecent ? tickScenarioLabel(tickRecent.scenarios?.[name]) : stage.state === "unmeasured" ? "等待 Tick 批次量測" : !valid ? "快照待更新" : eta(stage.scenarios?.[name]);
       times.append(dt, dd);
     }
     note.textContent = [stage.reason,
+      stage.measured_finish_at_utc && !stage.scenarios?.reference?.finish_at_utc
+        ? `可估 ${count(stage.measured_keys)}／${count(stage.pending_keys)} 鍵，參考完成 ${timeLabel(stage.measured_finish_at_utc)}。其他待辦另計。` : "",
       stage.next_retry_at_utc ? `下次重試 ${timeLabel(stage.next_retry_at_utc)}；冷卻 ${count(stage.cooldown_keys)} 鍵。` : "",
       stage.next_check_at_utc ? `下次來源檢查 ${timeLabel(stage.next_check_at_utc)}；不是發布證明。` : "",
       !stage.reason && !stage.next_check_at_utc ? `未知傳輸量 ${count(stage.unknown_transfer_keys)} 鍵、未知耗時 ${count(stage.unknown_time_keys)} 鍵。` : ""].filter(Boolean).join(" ");
@@ -413,9 +434,10 @@ function renderRows() {
   for (const row of matches.slice(0, state.visible)) {
     const tr = document.createElement("tr");
     const work = row.workload || {};
-    const rowState = row.active ? "正在抓取" : row.collection_mode?.startsWith("incremental") ? work.needs_refresh ? "追新 · 已到期" : "追新 · 等來源到期" : row.collection_mode === "history_backfill" ? "歷史回補" : row.collection_mode === "source_wait" ? "來源待修復" : stateLabels[row.state] || row.state || "待核實";
+    const planLimited = work.blocked_reason === "free_plan_scope_limited";
+    const rowState = row.active ? "正在抓取" : planLimited ? "免費方案受限" : row.collection_mode?.startsWith("incremental") ? work.needs_refresh ? "追新 · 已到期" : "追新 · 等來源到期" : row.collection_mode === "history_backfill" ? "歷史回補" : row.collection_mode === "source_wait" ? "來源待修復" : stateLabels[row.state] || row.state || "待核實";
     const low = n(row.estimated_fetch_seconds_low), high = n(row.estimated_fetch_seconds_high);
-    const blocked = ["vip_only", "provider_empty", "deferred_resource", "deferred_windowed"].includes(row.state);
+    const blocked = planLimited || ["vip_only", "provider_empty", "deferred_resource", "deferred_windowed"].includes(row.state);
     const estimate = blocked ? "無可完成估時" : low === null ? "樣本不足" : low === high ? `約 ${durationLabel(low)}` : `${durationLabel(low)}–${durationLabel(high)}`;
     const finish = work.estimated_finish_at_utc ? `情境 ${timeLabel(work.estimated_finish_at_utc)}` : work.needs_refresh ? "配額／條件待確認" : row.state === "downloaded" && work.next_source_check_at_utc ? `下次查核 ${timeLabel(work.next_source_check_at_utc)}` : row.state === "downloaded" ? row.latest_check_within_24h ? "已查核來源" : "發布未核實；無下載 ETA" : row.estimated_finish_at_utc ? `約 ${timeLabel(row.estimated_finish_at_utc)}` : row.active ? low === null ? `已跑 ${durationLabel(row.running_elapsed_seconds)}；估時未知` : "已超過實測範圍" : blocked ? "待來源／授權條件；無 ETA" : "排隊／配額時間未知";
     const deferredReasons = {
@@ -442,6 +464,7 @@ function renderRows() {
     if (row.state === "provider_empty" && n(row.provider_rows) !== null) reason += `；來源 ${count(row.provider_rows)} 列／${count(row.provider_fields)} 欄`;
     if (row.state === "downloaded" && !row.latest_check_within_24h && row.attempt_status === "timed_out") reason += "；最近重查逾時";
     if (row.next_retry_at_utc && row.state !== "downloaded") reason += `；最早重試 ${timeLabel(row.next_retry_at_utc)}`;
+    if (planLimited) reason = row.state === "downloaded" ? "已保存歷史；後續更新受免費方案範圍限制" : "免費方案未提供本排程所需資料範圍";
     const units = {wide_values: "非空資料格", event_rows: "事件／明細列", metadata_values: "來源標籤資料格"};
     const cells = [row.key, rowState, row.feature_group_label ? `${row.importance}. ${row.feature_group_label}` : "未分類", reason, row.first || "—", row.last || "—", count(work.record_count ?? row.rows), row.collection_mode === "windowed_backfill" ? row.key.startsWith("tw_tick:") ? "逐筆成交列" : "分鐘K棒" : work.record_count == null ? "原收據列（非資料格）" : units[work.record_unit] || "待核實", bytes(row.local_bytes), work.needs_refresh ? bytes(work.expected_payload_bytes) : work.downloaded ? "本輪已查新" : "未知", n(work.fetch_seconds) === null ? estimate : `約 ${durationLabel(work.fetch_seconds)}`, finish, timeLabel(row.last_attempt_at_utc), timeLabel(row.source_checked_at_utc)];
     cells.forEach((value, index) => {
@@ -549,8 +572,10 @@ function render(data) {
       || data.datasets.some(row => !row || typeof row !== "object" || Array.isArray(row)))) {
     throw new Error("Invalid FinLab dataset metadata");
   }
-  const health = data.health || "unavailable";
-  const labels = {active: "資料觀測正常", waiting: "執行中但暫無新收據", stale: "面板快照逾時", degraded: "觀測需注意", unavailable: "暫時無資料"};
+  const observedHealth = data.health || "unavailable";
+  const storageWaiting = data.workload?.dispatch_capacity?.state === "deferred" && !data.current_fetch?.key;
+  const health = storageWaiting && observedHealth === "active" ? "waiting" : observedHealth;
+  const labels = {active: "資料觀測正常", waiting: "等待新收據", stale: "面板快照逾時", degraded: "觀測需注意", unavailable: "暫時無資料"};
   renderQuota(data);
   renderDownloads(data.acquisition || {});
   renderTickSummary(data);
@@ -567,7 +592,9 @@ function render(data) {
   state.latest = data;
   const badge = $("finlab-health");
   badge.className = `status ${health}`;
-  badge.lastChild.textContent = labels[health] || "狀態待核實";
+  const statusLabel = labels[health] || "狀態待核實";
+  badge.lastChild.textContent = storageWaiting ? (health === "waiting" ? "等待工作卷寫入空間" :
+    `等待工作卷寫入空間 · ${statusLabel}`) : statusLabel;
   text("finlab-freshness", `目錄快照 ${ageLabel(data.monitor_age_seconds)} · 帳號流量 ${ageLabel(data.quota_age_seconds)}`);
 }
 

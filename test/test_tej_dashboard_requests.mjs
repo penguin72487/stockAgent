@@ -75,11 +75,13 @@ test("startup readiness and draining are visible without implying pre-logon GUI 
     desktop_startup:{enabled:true,state:"desktop_ready",ready:true,check_interval_seconds:60},
     scheduler:{alive:true,state:"waiting_desktop"}};
   vm.runInContext("renderStatus(data)",d.context);
-  assert.match(d.byId("tej-automation").textContent,/Windows 登入後每 60 秒核對.*桌面已核對可用/);
+  assert.equal(d.byId("tej-automation").textContent,"自動排程已啟動");
+  assert.equal(d.byId("tej-recovery-detail").hidden,false);
+  assert.match(d.byId("tej-recovery-detail").textContent,/Windows 登入後每 60 秒核對.*桌面已核對可用/);
   d.context.data.desktop_startup.ready=false;
   vm.runInContext("renderStatus(data)",d.context);
-  assert.match(d.byId("tej-automation").textContent,/桌面或互動通道尚待重新核對/);
-  assert.doesNotMatch(d.byId("tej-automation").textContent,/全歷史已完成|桌面已核對可用/);
+  assert.match(d.byId("tej-recovery-detail").textContent,/桌面或互動通道尚待重新核對/);
+  assert.doesNotMatch(d.byId("tej-recovery-detail").textContent,/全歷史已完成|桌面已核對可用/);
 });
 
 test("bundled stages retain nonzero dependency time and conditional dates, not completed or scheduled", () => {

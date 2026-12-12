@@ -25,7 +25,7 @@ from stockagent.live.public_quote_display import (
     public_quote_display_notice,
     public_quote_display_policy,
 )
-from stockagent.live.public_daily_quotes import DAILY_QUOTE_FIELD, OfficialDailyQuoteSource
+from stockagent.live.public_daily_quotes import DAILY_QUOTE_FIELD, OfficialDailyQuoteSource, _daily_receipt_may_exist
 from stockagent.live.public_price_metrics import public_entry_distances
 
 
@@ -33,17 +33,21 @@ PUBLIC_MAX_EVENT_ROWS: Final[int] = 250
 PUBLIC_INITIAL_POSITION_ROWS: Final[int] = 100
 PUBLIC_STATUS_FALLBACK_POINTS_PER_SERIES: Final[int] = 2
 _TW_PUBLIC_POSITION_FIELDS: Final[set[str]] = {
+    "broker_first_execution",
     "closing_auction_limit_price", "closing_auction_order_status", "closing_auction_order_submitted_at",
     "counterfactual_open_replay", "counterfactual_0901_price_fill",
     "historical_open_fallback_fill",
     "recorded_at_basis", "replay_generated_at",
     "entry_at", "entry_exchange_at", "entry_fee_twd", "entry_price",
     "entry_price_source", "entry_completion_broker_fill",
+    "entry_open_capacity_proxy_shares",
     "entry_completion_contract", "entry_completion_recorded_at",
     "inventory_basis_price", "odd_lot_execution_policy",
     "share_replacement_contract", "share_replacement_halted_until",
     "eod_limit_order_status", "eod_limit_price", "eod_limit_submitted_at",
     "exit_at", "exit_exchange_at", "exit_price", "exit_reason",
+    "exit_replay_contract", "exit_reconstructed_at", "exit_simulation_replay",
+    "recovery_original_entries_unchanged",
     "exit_session_date", "filled_shares", "last_complete_net_pnl_twd",
     "last_exit_at", "last_exit_price", "last_mark_price",
     "last_mark_quote_source", "last_quote_at", "market",
@@ -99,7 +103,7 @@ _PUBLIC_DROPPED_KEYS: Final[frozenset[str]] = frozenset({
     "checkpoint_fingerprint", "checkpoint_path", "config_fingerprint",
     "config_path", "daily_return_previous_close_source", "live_output_dir",
     "order_id", "path", "position_id", "previous_signal_id", "signal_id",
-    "source_file", "source_path", PROTECTED_OBSERVATIONS_KEY,
+    "source_file", "source_path", "entry_capacity_proxy_evidence", PROTECTED_OBSERVATIONS_KEY,
 })
 _PUBLIC_CREDENTIAL_KEYS: Final[frozenset[str]] = frozenset({
     "apikey", "apisecret", "secret", "secretkey", "password", "passwd",
@@ -154,6 +158,12 @@ def _public_replay_signal_origin(row: Mapping[str, Any]) -> str | None:
 
 def _public_projected_row(row: Mapping[str, Any], allowed_fields: set[str]) -> dict[str, Any]:
     output = {str(field): value for field, value in row.items() if str(field) in allowed_fields}
+    if "broker_first_execution" in output:
+        from stockagent.live.tw_day_trade_broker_first import sanitize_broker_first_projection
+
+        projection = sanitize_broker_first_projection(output.pop("broker_first_execution"))
+        if projection is not None:
+            output["broker_first_execution"] = projection
     if "price_limit_band_kind" in allowed_fields:
         output.pop("price_limit_band_kind", None)
         try:
@@ -444,7 +454,10 @@ def sanitize_tw_status(
         # no signals. It is not a position, fill, valuation or readiness proof.
         selected_session = str(payload.get("session_date") or "")
         reference_session = selected_session
-        if not quote_source.session(selected_session):
+        # Before close no current official daily receipt is admissible. After
+        # close the visible response's narrow quote view can prove a session
+        # exists; don't materialize the entire exchange just for bool(dict).
+        if not _daily_receipt_may_exist(selected_session):
             reference_session = quote_source.prior_completed_session(selected_session) or selected_session
         projected["official_price_reference"] = {
             "session_date": reference_session, "requested_session_date": selected_session,
@@ -493,6 +506,7 @@ def sanitize_tw_status(
             "entry_fee_twd",
             "entry_price",
             "entry_price_source",
+            "entry_open_capacity_proxy_shares",
             "inventory_basis_price",
             "odd_lot_execution_policy",
             "share_replacement_contract",
@@ -590,8 +604,24 @@ def sanitize_tw_status(
         "benchmark_marks",
         series_field="benchmark_id",
     )
-    output = _scrub_public_value(projected, quote_source=quote_source,
-                                 record_collections={"positions": "paper_position"}, private_prices=private_prices)
+    options = {"record_collections":{"positions":"paper_position"}, "private_prices":private_prices}
+    if quote_source is None:
+        output = _scrub_public_value_inner(projected, **options)
+    else:
+        with quote_source.read_view(projected) as view:
+            fallback = None
+            if (reference_session == selected_session and _daily_receipt_may_exist(selected_session)
+                    and not view.session(selected_session) and not quote_source.session(selected_session)):
+                # Missing visible symbols is not proof the entire session is
+                # missing. Only the canonical full reader may authorize fallback.
+                fallback = quote_source.prior_completed_session(selected_session)
+            if fallback and fallback != selected_session:
+                projected["official_price_reference"]["session_date"] = fallback
+                # The new reference day needn't be in the first view; use the
+                # canonical narrow reader for it, inside the original source fence.
+                output = _scrub_public_value(projected, quote_source=quote_source, **options)
+            else:
+                output = _scrub_public_value_inner(projected, quote_source=view, **options)
     if not isinstance(output, dict):  # pragma: no cover - defensive typing guard
         raise TypeError("sanitized status is not an object")
 
@@ -704,6 +734,7 @@ def sanitize_tw_history(payload: Mapping[str, Any], *, private_prices: bool = Fa
             "period_return_fraction",
             "period_return_pct",
             "point_count",
+            "delayed_auction_event_points",
             "session_point_counts",
             "expected_minute_points",
             "expected_points_per_session",
@@ -724,7 +755,7 @@ def sanitize_tw_history(payload: Mapping[str, Any], *, private_prices: bool = Fa
                            for value in point)
                     or int(point[0]) != point[0]
                     or int(point[3]) != point[3]
-                    or not 0 <= point[3] <= 7
+                    or not 0 <= point[3] <= 15
                 ):
                     raise UnsafePublicDashboardPayload("invalid minute point")
                 points.append(list(point))
@@ -806,7 +837,7 @@ def sanitize_tw_history(payload: Mapping[str, Any], *, private_prices: bool = Fa
                     type(raw_flag) not in (int, float)
                     or not math.isfinite(raw_flag)
                     or int(raw_flag) != raw_flag
-                    or not 0 <= raw_flag <= 7
+                    or not 0 <= raw_flag <= 15
                 ):
                     raise UnsafePublicDashboardPayload("invalid minute quality flag")
                 quality.append(int(raw_flag))
@@ -879,6 +910,7 @@ def sanitize_tw_signals(
             "action",
             "ask",
             "bid",
+            "broker_first_execution",
             "counterfactual_open_replay",
             "counterfactual_0901_price_fill",
             "historical_open_fallback_fill",

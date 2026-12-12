@@ -897,6 +897,84 @@ def isolated_notification(repeats):
     return {"boundary": "isolated atomic receipt replacement to loopback SSE client; no trading data or browser paint", "inotify": native, **summarize(samples)}
 
 
+def profile_latest_decision_reads(state_dir, repeats):
+    """Capture complete decisions, then replay three decoder arms ABCCBA.
+
+    All financial values are retained. JSON is re-encoded, not a source-byte
+    copy; this isolates local read/decoding and does not measure opening or WAN.
+    """
+    from stockagent.live import tw_day_trade_dashboard as dashboard
+    from stockagent.live.dashboard_updates import metadata_signature
+    from stockagent.live.paper_mode_snapshot import read_paper_state
+
+    root = Path(state_dir)
+    state_path = root / "state.json"
+    before = metadata_signature(state_path.stat())
+    state = read_paper_state(state_path)
+    day = max(str(value.get("session_date") or "") for value in state.get("modes", {}).values())
+    capture_started = time.perf_counter()
+    rows = dashboard._latest_committed_signal_rows(root, state, day=day, mode="all",
+        maximum_scan_rows=100000)
+    capture_ms = (time.perf_counter() - capture_started) * 1000
+    if rows is None or metadata_signature(state_path.stat()) != before:
+        raise RuntimeError("current decisions changed or were incomplete during capture")
+    encoded = b"".join(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode() + b"\n" for value in rows)
+    samples, digest = {"per_line": [], "batch": [], "typed_page_projection": []}, None
+    projected = [{key: value for key, value in row.items() if key in dashboard._SIGNAL_PAGE_COLUMN_TYPES}
+                 for row in rows]
+    with tempfile.TemporaryDirectory(prefix="latest-decision-read-") as private:
+        private_root = Path(private)
+        (private_root / "signals.jsonl").write_bytes(encoded)
+        for _ in range(repeats):
+            for arm in ("per_line", "batch", "typed_page_projection", "typed_page_projection", "batch", "per_line"):
+                started = time.perf_counter()
+                values = dashboard._latest_committed_signal_rows(private_root, state, day=day,
+                    mode="all", maximum_scan_rows=100000, _batch_decode=arm == "batch",
+                    _narrow_projection=arm == "typed_page_projection")
+                samples[arm].append((time.perf_counter() - started) * 1000)
+                if values != (projected if arm == "typed_page_projection" else rows):
+                    raise AssertionError("complete decisions differ from fixed source capture")
+                compared = [{key: value for key, value in row.items() if key in dashboard._SIGNAL_PAGE_COLUMN_TYPES}
+                            for row in values]
+                current_digest = hashlib.sha256(json.dumps(compared, ensure_ascii=False,
+                    separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+                if digest is not None and digest != current_digest:
+                    raise AssertionError("decoder changed complete decision hash")
+                digest = current_digest
+    membership = []
+    for directory in (root / "position_history", root / dashboard.OVERNIGHT_POSITION_HISTORY_DIRNAME):
+        if not directory.is_dir():
+            continue
+        started = time.perf_counter()
+        original = tuple(sorted({path.parent.name for path in directory.glob("*/*.json")}))
+        original_ms = (time.perf_counter() - started) * 1000
+        dashboard._session_directory_has_json.cache_clear()
+        started = time.perf_counter()
+        cold = dashboard._archived_session_dates(directory)
+        cold_ms = (time.perf_counter() - started) * 1000
+        warm = []
+        for _ in range(repeats):
+            started = time.perf_counter()
+            dates = dashboard._archived_session_dates(directory)
+            warm.append((time.perf_counter() - started) * 1000)
+            if dates != original:
+                raise AssertionError("directory membership changed during benchmark")
+        if cold != original:
+            raise AssertionError("cold directory membership differs from original")
+        membership.append({"directory": directory.name, "dates": len(original),
+            "full_glob_ms": round(original_ms, 3), "cold_membership_ms": round(cold_ms, 3),
+            "warm_membership": summarize(warm)})
+    return {"contract": "complete_latest_decisions_local_read_abccba_v2", "session_date": day,
+        "captured_rows": len(rows), "captured_json_bytes": len(encoded),
+        "capture_ms": round(capture_ms, 3), "source_state_generation": before,
+        "native_decoder": bool(dashboard._NATIVE_HISTORY_POINTS), "full_page_fields_sha256": digest,
+        "decoder": {key: summarize(value) for key, value in samples.items()},
+        "date_membership": membership, "raw_samples_ms": samples,
+        "caveats": ["Re-encoded complete real rows, not original JSON bytes or all historical revisions",
+                    "No broker/provider calls, ledger writes, service restart or OS cache flush",
+                    "Local replay is not live end-to-end or public display latency"]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:8770")
@@ -939,6 +1017,8 @@ def main():
                         help="State directory: fixed-source complete opening telemetry tail/summary decoder ABBA, without provider requests")
     parser.add_argument("--profile-opening-append", type=Path,
                         help="State directory: private copy + verbatim row append, full native versus prefix-verified refresh ABBA")
+    parser.add_argument("--profile-latest-decisions", type=Path,
+                        help="Complete current decisions: private exact decoder ABCCBA and date membership")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.output and args.output.exists():
@@ -946,7 +1026,8 @@ def main():
     if (args.profile_history_reference or args.profile_history_wire) and not args.profile_history:
         parser.error("history reference/wire requires --profile-history")
     if args.local_only and not (args.profile_history or args.profile_inventory or args.profile_shioaji_monitor
-                               or args.profile_tw_status_projection or args.profile_opening_tail or args.profile_opening_append):
+                               or args.profile_tw_status_projection or args.profile_opening_tail or args.profile_opening_append
+                               or args.profile_latest_decisions):
         parser.error("--local-only requires a local profile")
     if (args.profile_tw_status_projection_reference or args.profile_tw_status_input) and not args.profile_tw_status_projection:
         parser.error("status projection reference/input requires --profile-tw-status-projection")
@@ -1032,6 +1113,9 @@ def main():
             lambda: profile_opening_attempt_append(args.profile_opening_append, min(args.repeats, 3)))
     if args.profile_services:
         result["services_before"] = capture_measurement(service_snapshot)
+    if args.profile_latest_decisions:
+        result["local_latest_decisions"] = capture_measurement(
+            lambda: profile_latest_decision_reads(args.profile_latest_decisions, min(args.repeats, 5)))
     result["http"] = [] if args.local_only else measure_http(
         args.base_url, paths, repeats=args.repeats,
         concurrency=args.concurrency, timeout=args.timeout)

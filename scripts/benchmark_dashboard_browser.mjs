@@ -2,13 +2,20 @@
 // Read-only real-browser acceptance. Optional full-history selection changes
 // only this temporary tab, never the engine, receipts, or execution ledger.
 import fs from "node:fs";
+import {createReleaseCapture} from './observe_public_cdp_release.mjs';
 
 const port = Number(process.argv[2] || 9224);
 const url = process.argv[3] || "https://penguin72487.dpdns.org/tw-day-trade/";
 const output = process.argv[4];
 const watchOption = process.argv.slice(5).find(value => value.startsWith("--watch-ms="));
 const watchMs = watchOption ? Number(watchOption.split("=")[1]) : 0;
+const sessionOption = process.argv.slice(5).find(value => value.startsWith("--session-date="));
+const expectedSessionDate = sessionOption ? sessionOption.split("=")[1] : null;
+const releaseOption = process.argv.slice(5).find(v => v.startsWith('--observe-release-assets='));
+const releaseCapture = releaseOption ? createReleaseCapture(url, JSON.parse(releaseOption.slice('--observe-release-assets='.length)),
+  (method,params) => send(method,params)) : null;
 if (!Number.isSafeInteger(watchMs) || watchMs < 0 || watchMs > 900000) throw new Error("watch-ms must be 0-900000");
+if (expectedSessionDate !== null && !/^\d{4}-\d{2}-\d{2}$/.test(expectedSessionDate)) throw new Error("session-date must be YYYY-MM-DD");
 if (output && (fs.existsSync(output) || fs.existsSync(`${output}.updates.jsonl`))) throw new Error("benchmark receipts must be new");
 if (output) fs.writeFileSync(`${output}.updates.jsonl`, "", {flag:"wx"});
 const target = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, {method:"PUT"})).json();
@@ -21,6 +28,14 @@ const pageOrigin = new URL(url).origin;
 let droppedApiRequests = 0;
 let droppedPaintSamples = 0;
 let mainFrame = null, stage = "connect";
+let armedDocument = null, topDocumentChanges = 0;
+function documentEvidence(phase) {
+  if (!output || !watchMs) return;
+  const row = {contract:"public_opening_same_document_v1",phase,wallUnixMs:Date.now(),
+    documentId:mainFrame?.loaderId || null,topDocumentChanges,
+    samePublicUrl:mainFrame?.url===url};
+  fs.appendFileSync(`${output}.updates.jsonl`, JSON.stringify(row)+"\n");
+}
 // Node and the local paper engine use the same host wall clock. The paired
 // monotonic brackets expose clock steps; these samples do not assert that the
 // host clock is synchronized with the exchange or remote browser clients.
@@ -43,6 +58,7 @@ const clockTimer = output && watchMs ? setInterval(() => {
 clockTimer?.unref();
 socket.addEventListener("message", (event) => {
   const message = JSON.parse(event.data);
+  if (releaseCapture && message.method?.startsWith('Network.')) releaseCapture.network(message);
   droppedApiRequests += captureApiNetworkEvent(message, apiNetwork, pageOrigin);
   if (message.id) {
     pending.get(message.id)?.(message);
@@ -58,7 +74,10 @@ socket.addEventListener("message", (event) => {
       if (output) fs.appendFileSync(`${output}.updates.jsonl`, JSON.stringify(sample)+"\n");
     } catch (error) { errors.push({stage:"paint_binding",error:String(error)}); }
   }
-  else if (message.method === "Page.frameNavigated" && !message.params.frame.parentId) mainFrame = message.params.frame;
+  else if (message.method === "Page.frameNavigated" && !message.params.frame.parentId) {
+    mainFrame = message.params.frame;
+    if (armedDocument && (mainFrame.loaderId !== armedDocument || mainFrame.url !== url)) topDocumentChanges++;
+  }
   else if (message.method === "Network.responseReceived" && message.params.response.status >= 400) errors.push({url:message.params.response.url,status:message.params.response.status});
   else if (message.method === "Network.eventSourceMessageReceived") messages.push({receivedAt:Date.now(),data:JSON.parse(message.params.data)});
 });
@@ -122,37 +141,88 @@ function captureApiNetworkEvent(message, requests, origin, maximum = 4096) {
   return 0;
 }
 
-async function revealModeCardsForObservation() {
+function assessLiveDisplay(samples, expectedMarkets, sessionDate) {
+  // This observes real foreground identities, not whether the transport used
+  // SSE. A minute poll is an equally valid delivery mechanism. An old session,
+  // detail-only identity, or incomplete roster cannot prove today's full view.
+  const expected = new Set(expectedMarkets), first = new Map();
+  let pollUpdates = 0, sseUpdates = 0;
+  for (const sample of samples) {
+    const row = sample?.browserRecord?.correlation;
+    if (row?.viewEvidence !== "status_mode_snapshot" || !expected.has(row.market)
+        || (sessionDate && row.sessionDate !== sessionDate)
+        || !/^[a-f0-9]{32}$/.test(row.signalKey || "")
+        || !/^[a-f0-9]{32}$/.test(row.engineGeneration || "")
+        || !Number.isSafeInteger(row.stateRevision) || row.stateRevision <= 0
+        || !Number.isFinite(sample.receivedAtUnixMs)) continue;
+    const previous = first.get(row.market);
+    if (!previous || sample.receivedAtUnixMs < previous.receivedAtUnixMs) first.set(row.market, sample);
+    if (row.updatePhase === "revision_change" && row.trigger === "poll") pollUpdates++;
+    if (row.updatePhase === "revision_change" && row.trigger === "sse") sseUpdates++;
+  }
+  const times = [...first.values()].map(sample => sample.receivedAtUnixMs);
+  const missing = [...expected].filter(market => !first.has(market));
+  return {contract:"foreground_current_session_mode_observation_v1", sessionDate,
+    scopeBasis:"initial_public_status_mode_roster_not_native_deployment_proof",
+    expectedModeCount:expected.size, observedModeCount:first.size, missingMarkets:missing,
+    state:first.size ? "observed" : "unavailable",
+    allModesState:expected.size && !missing.length ? "observed" : "unavailable",
+    firstModeObservedAtUnixMs:times.length ? Math.min(...times) : null,
+    allModesObservedAtUnixMs:expected.size && !missing.length ? Math.max(...times) : null,
+    pollRevisionSamples:pollUpdates, sseRevisionSamples:sseUpdates,
+    boundary:"First observation of each foreground identity, not a simultaneous seven-mode readset, physical pixels, source arrival, or full-target fills. Missing modes remain unverified."};
+}
+
+async function revealModeCardsForObservation(timeoutMs = 5000) {
   // This is a separate, automated viewport action, NOT initial-page paint.
   // CSS smooth scrolling can outlive two rAFs and leave the cards offscreen.
   // Do not change the site's CSS or count an offscreen identity as displayed.
   const startedAt = performance.now();
+  const deadline = startedAt + timeoutMs;
   if (document.hidden) throw new Error("mode observation needs a foreground document");
   const firstCard = document.querySelector("#mode-cards [data-public-signal-key]");
   if (!firstCard || !/^[a-f0-9]{32}$/.test(firstCard.dataset.publicSignalKey || "")) {
     throw new Error("mode observation needs a real public signal identity");
   }
   const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
-  firstCard.scrollIntoView({block:"center", behavior:"instant"});
-  await frame();
-  await frame();
-  if (document.hidden || !firstCard.isConnected || !StockAgentDashboard.isElementVisible(firstCard)) {
-    throw new Error("mode observation card is not currently visible");
+  let attempts = 0, lastAttempt = null;
+  while (performance.now() < deadline) {
+    if (document.hidden) throw new Error("mode observation needs a foreground document");
+    // Status/detail completion can replace a card or shift its layout after
+    // initial readiness. Reacquire a REAL node, never certify a stale handle.
+    const card = document.querySelector("#mode-cards [data-public-signal-key]");
+    attempts++;
+    if (card?.isConnected && /^[a-f0-9]{32}$/.test(card.dataset.publicSignalKey || "")) {
+      card.scrollIntoView({block:"center", behavior:"instant"});
+      await frame();
+      await frame();
+      const current = node => !document.hidden && node?.isConnected
+        && /^[a-f0-9]{32}$/.test(node.dataset.publicSignalKey || "")
+        && node === document.querySelector("#mode-cards [data-public-signal-key]")
+        && StockAgentDashboard.isElementVisible(node);
+      if (current(card)) {
+        const visibleAt = performance.now();
+        // Rearm only the existing observer. No DOM rebuild, fetch, filter
+        // change or invented SSE notice is used to manufacture readiness.
+        render({heavy:false});
+        const displayed = document.querySelector("#mode-cards [data-public-signal-key]");
+        await frame();
+        await frame();
+        if (current(displayed)) return {contract:"foreground_reacquired_mode_card_observation_v2", startedAtMs:startedAt,
+          visibleAtMs:displayed === card ? visibleAt : performance.now(),
+          completedAtMs:performance.now(), attempts,
+          signalKey:displayed.dataset.publicSignalKey, scrollY:window.scrollY,
+          cardRect:displayed.getBoundingClientRect().toJSON(),
+          viewportWidth:innerWidth, viewportHeight:innerHeight,
+          boundary:"Separate instant viewport action and foreground double-rAF opportunity; not initial paint, a matched SSE update, or the complete mode roster"};
+      }
+      lastAttempt = {connected:card.isConnected,
+        sameNode:card === document.querySelector("#mode-cards [data-public-signal-key]"),
+        rect:card.getBoundingClientRect().toJSON()};
+    }
+    await frame();
   }
-  const visibleAt = performance.now();
-  // Rearm only the existing observer against the real, applied status. This
-  // does not rebuild DOM, change filters, fetch data, or invent an SSE notice.
-  render({heavy:false});
-  await frame();
-  await frame();
-  if (document.hidden || !firstCard.isConnected || !StockAgentDashboard.isElementVisible(firstCard)) {
-    throw new Error("mode observation lost its visible card");
-  }
-  return {startedAtMs:startedAt, visibleAtMs:visibleAt, completedAtMs:performance.now(),
-    signalKey:firstCard.dataset.publicSignalKey, scrollY:window.scrollY,
-    cardRect:firstCard.getBoundingClientRect().toJSON(),
-    viewportWidth:innerWidth, viewportHeight:innerHeight,
-    boundary:"Separate instant viewport action and foreground double-rAF opportunity; not initial paint, a matched SSE update, or full six-mode display"};
+  throw new Error(`mode observation card is not currently visible before deadline: ${JSON.stringify({attempts,lastAttempt})}`);
 }
 
 async function watchModeCardsForObservation(timeoutMs, reveal) {
@@ -165,16 +235,16 @@ async function watchModeCardsForObservation(timeoutMs, reveal) {
   }
   container.scrollIntoView({block:"center", behavior:"instant"});
   for (;;) {
-    const card = document.querySelector("#mode-cards [data-public-signal-key]");
-    if (card && /^[a-f0-9]{32}$/.test(card.dataset.publicSignalKey || "")) {
-      const observation = await reveal();
-      return {...observation, state:"observed", waitMs:performance.now() - started};
-    }
     const remaining = timeoutMs - (performance.now() - started);
     if (remaining <= 0) {
       return {state:"unavailable", reason:"no_public_signal_identity_during_watch",
         waitMs:performance.now() - started,
         boundary:"No signal paint or native opening success inferred from an armed viewport"};
+    }
+    const card = document.querySelector("#mode-cards [data-public-signal-key]");
+    if (card && /^[a-f0-9]{32}$/.test(card.dataset.publicSignalKey || "")) {
+      const observation = await reveal(Math.min(5000, remaining));
+      return {...observation, state:"observed", waitMs:performance.now() - started};
     }
     await new Promise(resolve => setTimeout(resolve, Math.min(100, remaining)));
   }
@@ -233,6 +303,8 @@ try {
   const navigation = await send("Page.navigate", {url});
   if (navigation.result?.errorText) throw new Error(navigation.result.errorText);
   await waitForDocument();
+  armedDocument = mainFrame?.loaderId || null;
+  documentEvidence("armed");
   stage = "initial_view";
   await evaluate(`new Promise((resolve, reject) => {
     const deadline = performance.now() + 60000;
@@ -307,6 +379,14 @@ try {
   await new Promise((resolve)=>setTimeout(resolve, remainingWatchMs));
   const final = await evaluate(`({signals:signalRows.length,signalLoading,signalError:signalLoadError,positions:positionRows.length,positionLoading,positionError:positionLoadError,revision:lastServiceRevision,sourceRevision:snapshot.service_sync.revision_token,hidden:document.hidden,overflow:document.documentElement.scrollWidth-document.documentElement.clientWidth,resources:performance.getEntriesByType('resource').filter(x=>x.name.includes('/api/')&&!x.name.endsWith('/revision')).map(x=>({path:x.name.replace(location.origin,''),startMs:x.startTime,endMs:x.responseEnd,durationMs:x.duration}))})`);
   const performanceRecords = await evaluate(`window.StockAgentDashboard?.performanceHistorySnapshot?.() || []`);
+  documentEvidence("finished");
+  if (releaseCapture && output) {
+    const meta = await evaluate(`document.querySelector('meta[name="stockagent-ui-version"]')?.content ?? null`);
+    const raw = await releaseCapture.finish(meta,mainFrame?.loaderId ?? null,topDocumentChanges);
+    fs.appendFileSync(`${output}.updates.jsonl`, JSON.stringify({contract:'observed_opening_cdp_release_v1',...raw})+'\n');
+  }
+  if (watchMs && (!armedDocument || mainFrame?.loaderId !== armedDocument || topDocumentChanges))
+    errors.push({stage:"scheduled_document_replaced", topDocumentChanges});
   if (droppedApiRequests) errors.push({stage:"api_trace_capacity", droppedRequests:droppedApiRequests});
   const initialKeys = new Set(initial.publicSignalKeys.filter(row=>row.signalKey).map(row=>row.signalKey));
   const initialMarkets = new Set(initial.publicSignalKeys.map(row=>row.market));
@@ -320,7 +400,11 @@ try {
   if (paintVerification.state!=='observed') errors.push({stage:'visible_revision_identity',
     error:'Current foreground data display was not measured; SSE and page reachability alone are insufficient',
     ...paintVerification});
+  const liveDisplay = assessLiveDisplay(revisionPaint, [...initialMarkets], expectedSessionDate);
+  if (expectedSessionDate && liveDisplay.allModesState !== "observed") errors.push({stage:"current_session_display",
+    error:"Not every configured mode has a foreground identity for the expected trading session", ...liveDisplay});
   const result = {contract:"read_only_dashboard_browser_timing_v1",url,initial,signalAndChartReadyMs,initialDetails,modeViewportObservation,fullHistory,rangeDetails,final,performanceRecords,sseMessages:messages.length,errors,
+    liveDisplay, updateTransportPolicy:"foreground_identity_accepts_poll_or_sse_not_message_count",
     apiNetwork:{requests:[...apiNetwork.values()],droppedRequests:droppedApiRequests,
       boundary:"CDP request/response/download/cancel clocks plus allowlisted response timing headers; no cookies, authorization headers or bodies"},
     revisionPaint:{samples:revisionPaint,droppedFromSummary:droppedPaintSamples,watchMs,verification:paintVerification,
@@ -332,7 +416,7 @@ try {
     networkTimingBoundary:"Browser Resource/Navigation Timing, not server compute or kernel packet traces. Zero phases may represent reused connections or cross-origin timing redaction, not zero real network cost."};
   console.log(JSON.stringify(result,null,2));
   if (output) fs.writeFileSync(output,JSON.stringify(result,null,2)+"\n");
-  if (errors.length || !messages.length || (!fullHistory.skipped && (!fullHistory.identicalCanvas || !fullHistory.points || !fullHistory.chartCanvases || !fullHistory.chartVisible || fullHistory.historyError)) || final.overflow) process.exitCode=1;
+  if (errors.length || (!fullHistory.skipped && (!fullHistory.identicalCanvas || !fullHistory.points || !fullHistory.chartCanvases || !fullHistory.chartVisible || fullHistory.historyError)) || final.overflow) process.exitCode=1;
 } catch (error) {
   let diagnostic = null;
   try {

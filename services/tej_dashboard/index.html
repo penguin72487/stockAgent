@@ -31,6 +31,7 @@
       </div>
       <div id="active-readback-card" class="progress-card" hidden><p id="active-readback-label">尚無來源讀回數</p><progress id="active-readback" class="progress-track" max="1" aria-label="目前資料格讀回進度；尚未驗證入庫"></progress></div>
       <details id="activity-blockers" class="tej-eta-details" hidden><summary id="blocker-summary">等待原因</summary><ul id="blocker-list"></ul></details>
+      <p id="tej-recovery-detail" class="data-note" hidden></p>
     </section>
     <section id="overview" class="section-block" aria-labelledby="overview-title">
       <header class="section-heading"><span>01</span><div><h2 id="overview-title">帳號可見完整清冊</h2><p>目錄可見不等於每張表已成功查詢；同名欄位在不同表、頻率、合併／個體版本中保留獨立身份。</p></div></header>
@@ -66,7 +67,7 @@
       </div>
       <p id="forecast-storage" class="data-note">本機容量餘裕待觀測。</p>
       <div class="table-scroll tej-stage-scroll" role="region" aria-label="分階段工作量與完成時間" tabindex="0"><table><thead><tr><th>階段／範圍</th><th>欄位／下載依賴</th><th>新增剩餘查詢</th><th>已匯出／預估總列</th><th>實際／預估總容量</th><th>完成依賴的剩餘工時</th><th>若現在連續執行的完成日 · 臺北</th><th>未解條件</th></tr></thead><tbody id="phase-rows"></tbody></table></div>
-      <details class="tej-eta-details"><summary>估算依據與限制</summary><p id="forecast-assumptions">等待本機中繼資料。</p></details>
+      <details data-disclosure-key="eta-method" class="tej-eta-details"><summary>估算依據與限制</summary><p id="forecast-assumptions">等待本機中繼資料。</p></details>
       <p class="data-note">P1：新增候選；P2：補歷史／口徑；P3：多源校驗候選。<a href="https://www.tej.com.tw/TEJPLUS/TEJE3_TCHINESE.pdf" target="_blank" rel="noopener noreferrer">官方 Preview 最多 30 欄</a>：單鍵目前快照最多 29 個特徵，兩鍵歷史最多 28 個，三鍵歷史最多 27 個。單鍵快照不乘歷史日期；第三鍵與同日多筆紀錄均保留，欄位片互不重複。工作格點含欄位分片，不當原生觀測筆數；請以「查詢範圍」查看排程進度。工作按需建立，附帶的低優先欄位不另抓；取得校驗候選不等於完成獨立校驗。</p>
     </section>
     <section id="quota" class="section-block" aria-labelledby="quota-title">
@@ -98,6 +99,6 @@
     </section>
   </main>
   <script src="../dashboard-core.js?v=20" defer></script>
-  <script src="../dashboard-acquisition.js?v=8" defer></script>
-  <script src="app.js?v=20" defer></script>
+  <script src="../dashboard-acquisition.js?v=a52578e1ea4f" defer></script>
+  <script src="app.js?v=21" defer></script>
 </body></html>

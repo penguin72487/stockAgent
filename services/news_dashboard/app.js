@@ -84,7 +84,7 @@ const outcomeLabels = Object.freeze({complete_state: "正文完成狀態", queue
   repair_required: "解析／時間／端點待修", nontext_representation: "圖片／嵌入／PDF 待文字驗證",
   nonarticle_response: "行情／測試／文件索引", source_currently_empty: "目前空模板",
   origin_absent: "原站撤下／不存在", unknown_outcome: "其他待查"});
-const state = {latest: null, filter: "all", query: "", sort: "state", page: 0, inFlight: false, retry: null, retryDelay: 3000, localWaitTimer: null, cnyesListOpen: false, outcomeOpen: new Set(), feedOpen: new Set(), discoveryErrorOpen: new Set()};
+const state = {latest: null, filter: "all", query: "", sort: "state", page: 0, inFlight: false, retry: null, retryDelay: 3000, localWaitTimer: null};
 const PAGE_SIZE = 24;
 const fetchJson = Dashboard.createJsonFetcher({expectedRoot: "object", cache: "no-store", timeoutMs: 15000});
 
@@ -168,7 +168,7 @@ function discoveryErrorDetails(source, data) {
     .map(([key, value]) => `${escape(names[key] || '其他')} ${count(value)} 頁`).join('、');
   const restrictedNote = errors.reasons.restricted_content
     ? '<p class="news-provider-note">含受限制文字的批次可能已登記允許的網址及後頁；須看各頁證據，不能只靠此原因判斷卡住。</p>' : '';
-  return `<details class="news-provider-list" data-news-discovery-provider="${escape(source.id)}"${state.discoveryErrorOpen.has(source.id) ? ' open' : ''}><summary>上次快照：清點異常 ${count(errors.active_errors)} 頁</summary><p class="news-provider-note">類型：${parts(errors.kinds, discoveryKinds)}。</p><p class="news-provider-note">最後記錄原因：${parts(errors.reasons, discoveryReasons)}。</p>${restrictedNote}<p class="news-provider-note">這是佇列頁面的最後觀測，可能包含已移除端點；不代表整個來源停擺或文章篇數。實際重試仍依原排程與來源限制。</p></details>`;
+  return `<details class="news-provider-list" data-news-discovery-provider="${escape(source.id)}" data-disclosure-key="discovery/${escape(source.id)}"><summary>上次快照：清點異常 ${count(errors.active_errors)} 頁</summary><p class="news-provider-note">類型：${parts(errors.kinds, discoveryKinds)}。</p><p class="news-provider-note">最後記錄原因：${parts(errors.reasons, discoveryReasons)}。</p>${restrictedNote}<p class="news-provider-note">這是佇列頁面的最後觀測，可能包含已移除端點；不代表整個來源停擺或文章篇數。實際重試仍依原排程與來源限制。</p></details>`;
 }
 
 function cnyesManifestPhase(phase) {
@@ -287,25 +287,11 @@ function cnyesListProgress(source, data) {
   const historyFacts = history
     ? `<dl class="news-provider-facts"><div><dt>紀錄為完成的分類清單範圍</dt><dd data-news-history-count="verified">${count(history.verified_list_scopes)}</dd></div><div><dt>分類範圍等待清單證據</dt><dd data-news-history-count="waiting">${count(history.waiting_list_scopes ?? scopes.waiting_page_evidence)}</dd></div><div><dt>來源清單矛盾，非完成</dt><dd data-news-history-count="inconsistent">${count(history.inconsistent_source_scopes)}</dd></div><div><dt>原頁收據待核對</dt><dd data-news-history-count="reference">${history.original_page_reference_scopes == null ? "未知" : count(history.original_page_reference_scopes)}</dd></div><div><dt>本機頁面證據損壞的範圍</dt><dd data-news-history-count="invalid_evidence">${count(history.invalid_page_evidence_scopes)}</dd></div><div><dt>本機範圍證明待修復</dt><dd data-news-history-count="invalid_scope">${history.invalid_scope_evidence_scopes == null ? "未知" : count(history.invalid_scope_evidence_scopes)}</dd></div><div><dt>頁面上限需分區</dt><dd data-news-history-count="page_cap">${count(history.page_cap_exceeded_scopes)}</dd></div><div><dt>未解分類查詢範圍</dt><dd data-news-history-count="gaps">${count(history.unresolved_category_scopes)}</dd></div><div><dt>已核對退場的缺口收據</dt><dd data-news-history-count="retired">${count(history.retired_gap_receipts)}</dd></div></dl><p class="news-provider-note">完成狀態依最後一次核驗記錄；尚未巡檢的範圍無法保證目前仍有效。分類查詢範圍可能包含父子窗口與重疊分類，不是唯一日期或缺失篇數。來源矛盾、本機證據損壞、原頁重查及子窗口待證分開保留，不算清單完成。公開清單補漏不會自動刪掉分類缺口，也不代表該日全文已齊。</p>`
     : '<p class="news-provider-note">分類歷史驗證尚無有效快照；缺口數未知，不視為已補齊。</p>';
-  return `<details class="news-provider-list" data-news-list-provider="cnyes" data-news-index-state="${indexState}"${state.cnyesListOpen ? " open" : ""}><summary>${summary}</summary>${cnyesManifestPhase(source.manifest_phase_progress)}${indexFacts}${indexRecoveryFacts}${historyFacts}${legacyFacts}${recoveryFacts}${acceptedFacts}${nonzeroFacts}${integrityFacts}${priorityFacts}${priorityAuditFacts}${originalFacts}<p class="news-provider-note" data-news-list-eta>全鉅亨歷史完成時間未知；清單階段估時不含全文，下方條件估時只涵蓋當前可回補正文網址，不包含尚未探索的清單或歷史缺口。</p></details>`;
+  return `<details class="news-provider-list" data-news-list-provider="cnyes" data-news-index-state="${indexState}" data-disclosure-key="source-index/cnyes"><summary>${summary}</summary>${cnyesManifestPhase(source.manifest_phase_progress)}${indexFacts}${indexRecoveryFacts}${historyFacts}${legacyFacts}${recoveryFacts}${acceptedFacts}${nonzeroFacts}${integrityFacts}${priorityFacts}${priorityAuditFacts}${originalFacts}<p class="news-provider-note" data-news-list-eta>全鉅亨歷史完成時間未知；清單階段估時不含全文，下方條件估時只涵蓋當前可回補正文網址，不包含尚未探索的清單或歷史缺口。</p></details>`;
 }
 
 function renderSources(data) {
   const grid = $("pipeline-grid");
-  // A native details toggle event can be queued after a fast search/filter
-  // input. Capture connected controls before replacing their DOM so the
-  // pending event cannot be lost with the old element.
-  const currentCnyesList = grid.querySelector('[data-news-list-provider="cnyes"]');
-  if (currentCnyesList) state.cnyesListOpen = currentCnyesList.open;
-  for (const [selector, key, open] of [
-    ['[data-news-feed-provider]', 'newsFeedProvider', state.feedOpen],
-    ['[data-news-discovery-provider]', 'newsDiscoveryProvider', state.discoveryErrorOpen],
-    ['[data-news-outcome-provider]', 'newsOutcomeProvider', state.outcomeOpen],
-  ]) {
-    grid.querySelectorAll(selector).forEach(node => {
-      if (node.open) open.add(node.dataset[key]); else open.delete(node.dataset[key]);
-    });
-  }
   const restoreListFocus = document.activeElement?.closest?.('[data-news-list-provider="cnyes"]') != null;
   const focusedDiscovery = document.activeElement?.closest?.('[data-news-discovery-provider]')?.dataset.newsDiscoveryProvider;
   const all = displaySources(data);
@@ -398,7 +384,7 @@ function renderSources(data) {
     const reference = source.publisher_reference_coverage;
     const referenceNote = !reference ? '' : `<div class="news-provider-work" data-news-publisher-references><dl class="news-provider-facts"><div><dt>已有正文的已驗別名</dt><dd data-news-verified-references>${count(reference.verified_reference_urls)}</dd></div><div><dt>未解析網址（扣除別名）</dt><dd data-news-unresolved-references>${count(reference.unresolved_url_heads)}</dd></div><div><dt>失效、待重驗對照</dt><dd data-news-inactive-references>${count(reference.inactive_reference_urls)}</dd></div><div><dt>正文或已驗對照／已知網址</dt><dd data-news-resolved-references>${count(reference.resolved_url_heads)} / ${count(source.known_urls)}</dd></div></dl><progress class="news-provider-progress mini-progress-track" data-news-reference-progress max="1"${reference.resolved_url_progress_ratio == null ? '' : ` value="${reference.resolved_url_progress_ratio}"`} aria-label="${escape(source.name)} 正文或已驗對照的網址解析比例"></progress><p class="news-provider-note">別名只連到已保存正文，不新增文章、不複製正文或原頁；各自的轉址與抓取時間保持分開。下方正文比例仍只計直接保存的 ${count(source.stored_body_urls)} 個網址；非全歷史完整率。</p></div>`;
     const coverageNote = coverage ? `<p class="news-provider-note" data-news-body-partition>待排缺文 <span data-news-queued-missing>${count(coverage.queued_missing_body_urls)}</span> · 已有正文待排重查 <span data-news-queued-retained>${count(coverage.queued_stored_body_recheck_urls)}</span>；已有正文、非完成狀態 <span data-news-retained-noncomplete>${count(coverage.retained_body_noncomplete_urls)}</span>，不算缺文。估時只計待排缺文。</p>` : '<p class="news-provider-note" data-news-body-partition-unknown>尚無可核對的正文／狀態交叉統計，不推測缺文與重查各有多少。</p>';
-    const dispositionNote = !disposition ? "" : `<details class="news-provider-list" data-news-outcome-provider="${escape(source.id)}"${state.outcomeOpen.has(source.id) ? " open" : ""}><summary>缺口分類與下一步</summary><div class="table-scroll"><table><caption>全部網址狀態，拆分尚缺正文與已有正文</caption><thead><tr><th scope="col">分類</th><th scope="col">全部</th><th scope="col">缺正文</th><th scope="col">已有正文</th></tr></thead><tbody>${outcomeRows(disposition, coverage, source.id)}</tbody></table></div><p class="news-provider-note">缺正文與已有正文互斥，相加為全部網址；無交叉統計時顯示未知。不覆寫正文、收據或重試期限。原站不存在不代表所有可用替代都已找過；尚無全途徑不可取得／結案比例的驗收。</p></details>`;
+    const dispositionNote = !disposition ? "" : `<details class="news-provider-list" data-news-outcome-provider="${escape(source.id)}" data-disclosure-key="outcome/${escape(source.id)}"><summary>缺口分類與下一步</summary><div class="table-scroll"><table><caption>全部網址狀態，拆分尚缺正文與已有正文</caption><thead><tr><th scope="col">分類</th><th scope="col">全部</th><th scope="col">缺正文</th><th scope="col">已有正文</th></tr></thead><tbody>${outcomeRows(disposition, coverage, source.id)}</tbody></table></div><p class="news-provider-note">缺正文與已有正文互斥，相加為全部網址；無交叉統計時顯示未知。不覆寫正文、收據或重試期限。原站不存在不代表所有可用替代都已找過；尚無全途徑不可取得／結案比例的驗收。</p></details>`;
     const apiNote = source.authorized_api_setup ? '<p class="news-provider-eta">已確認 API 授權；先設定 CNA_API_KEY 並核對實際工具、全文範圍與配額。目前未開始 API 全文下載，完成時間未知；舊網頁佇列保留，不算完成。</p>' : '';
     const work = source.body_work_progress;
     const scopeWork = source.body_request_scope_progress;
@@ -436,7 +422,7 @@ function fulltextFeedInventory(source) {
   const feed = source.fulltext_feed_inventory;
   if (!feed) return "";
   const months = feed.first_registered_month && feed.last_registered_month ? `；登記月份 ${escape(feed.first_registered_month)}～${escape(feed.last_registered_month)}` : "";
-  return `<details class="news-provider-list" data-news-feed-provider="${escape(source.id)}"${state.feedOpen.has(source.id) ? " open" : ""}><summary>RSS 正文端點與分頁</summary><dl class="news-provider-facts"><div><dt>追新根 feed</dt><dd data-news-feed-count="roots">${count(feed.registered_root_feeds)}</dd></div><div><dt>歷史月份 scope</dt><dd data-news-feed-count="months">${count(feed.registered_monthly_feeds)}</dd></div><div><dt>其他歷史 scope</dt><dd data-news-feed-count="other">${count(feed.registered_other_historical_feeds)}</dd></div><div><dt>本程序已結束 RSS 請求</dt><dd data-news-feed-count="requests">${count(feed.owner_terminal_requests)}</dd></div><div><dt>200 回應頁／304 未異動</dt><dd><span data-news-feed-count="pages">${count(feed.owner_200_pages)}</span> / <span data-news-feed-count="unchanged">${count(feed.owner_304_pages)}</span></dd></div><div><dt>RSS 已入庫新正文網址</dt><dd data-news-feed-count="new-bodies">${count(feed.owner_new_stored_url_heads)}</dd></div></dl><p class="news-provider-note">端點數是登記範圍，不代表歷史已抓齊${months}。請求包含根頁、歷史分頁與失敗；200 頁仍須驗證正文、作者與時間，不等於新增文章。只有已入庫新正文計入完成量，重疊文章、304 與既有正文不重複計入。缺少程序計數顯示未知，不補成零。</p></details>`;
+  return `<details class="news-provider-list" data-news-feed-provider="${escape(source.id)}" data-disclosure-key="feed/${escape(source.id)}"><summary>RSS 正文端點與分頁</summary><dl class="news-provider-facts"><div><dt>追新根 feed</dt><dd data-news-feed-count="roots">${count(feed.registered_root_feeds)}</dd></div><div><dt>歷史月份 scope</dt><dd data-news-feed-count="months">${count(feed.registered_monthly_feeds)}</dd></div><div><dt>其他歷史 scope</dt><dd data-news-feed-count="other">${count(feed.registered_other_historical_feeds)}</dd></div><div><dt>本程序已結束 RSS 請求</dt><dd data-news-feed-count="requests">${count(feed.owner_terminal_requests)}</dd></div><div><dt>200 回應頁／304 未異動</dt><dd><span data-news-feed-count="pages">${count(feed.owner_200_pages)}</span> / <span data-news-feed-count="unchanged">${count(feed.owner_304_pages)}</span></dd></div><div><dt>RSS 已入庫新正文網址</dt><dd data-news-feed-count="new-bodies">${count(feed.owner_new_stored_url_heads)}</dd></div></dl><p class="news-provider-note">端點數是登記範圍，不代表歷史已抓齊${months}。請求包含根頁、歷史分頁與失敗；200 頁仍須驗證正文、作者與時間，不等於新增文章。只有已入庫新正文計入完成量，重疊文章、304 與既有正文不重複計入。缺少程序計數顯示未知，不補成零。</p></details>`;
 }
 function renderTraffic(data) {
   const workloadLabels = { cnyes_bulk: "批次正文", wordpress_posts: "批次正文", rss_fulltext: "RSS 正文", article_pdf: "PDF", article_html: "單篇 HTML", mixed: "混合工作，不能當成同工作量測速", metadata: "目錄／索引", unclassified: "舊版未分類量測" };
@@ -756,24 +742,6 @@ $("source-search").addEventListener("input", event => {state.query = event.targe
 $("source-sort").addEventListener("change", event => {state.sort = event.target.value; state.page = 0; if (state.latest) renderSources(state.latest);});
 $("source-previous").addEventListener("click", () => {state.page = Math.max(0, state.page - 1); if (state.latest) renderSources(state.latest);});
 $("source-next").addEventListener("click", () => {state.page += 1; if (state.latest) renderSources(state.latest);});
-$("pipeline-grid").addEventListener("toggle", event => {
-  if (event.target.isConnected && event.target.matches?.('[data-news-list-provider="cnyes"]')) state.cnyesListOpen = event.target.open;
-  if (event.target.isConnected && event.target.matches?.('[data-news-feed-provider]')) {
-    const provider = event.target.dataset.newsFeedProvider;
-    if (event.target.open) state.feedOpen.add(provider);
-    else state.feedOpen.delete(provider);
-  }
-  if (event.target.isConnected && event.target.matches?.('[data-news-discovery-provider]')) {
-    const provider = event.target.dataset.newsDiscoveryProvider;
-    if (event.target.open) state.discoveryErrorOpen.add(provider);
-    else state.discoveryErrorOpen.delete(provider);
-  }
-  if (event.target.isConnected && event.target.matches?.('[data-news-outcome-provider]')) {
-    const provider = event.target.dataset.newsOutcomeProvider;
-    if (event.target.open) state.outcomeOpen.add(provider);
-    else state.outcomeOpen.delete(provider);
-  }
-}, true);
 renderSources = Dashboard.createDeferredRenderer("pipelines", renderSources);
 renderTraffic = Dashboard.createDeferredRenderer("traffic", renderTraffic);
 renderStages = Dashboard.createDeferredRenderer("capture", renderStages);

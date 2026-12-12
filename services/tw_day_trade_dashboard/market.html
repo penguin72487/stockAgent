@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#071019">
+  <title>總體觀察 · STOCKAGENT</title>
+  <link rel="stylesheet" href="/tw-day-trade/styles.css?v=52ceba30a690">
+  <link rel="stylesheet" href="/dashboard-core.css?v=7">
+  <link rel="stylesheet" href="/dashboard-responsive.css?v=12">
+  <link rel="stylesheet" href="/tw-day-trade/research.css?v=0f5e5ffe897d">
+  <script src="/dashboard-core.js?v=3f3a9af539b0" defer></script>
+  <script data-owner-only src="/feature-page-constraints.js?v=1" defer></script>
+  <script data-owner-only src="/feature-page-contract.js?v=1" defer></script>
+  <script data-personal-research src="/tw-day-trade/research-visuals.js?v=f73fd9a0e61f" defer></script>
+  <script data-personal-research src="/tw-day-trade/research-archive.js?v=1d9ac4ecffbc" defer></script>
+  <script data-personal-research src="/tw-day-trade/research-library.js?v=4ef0c71be741" defer></script>
+  <script src="/tw-day-trade/research.js?v=f276a492279c" defer></script>
+</head>
+<body class="research" data-research-page="market">
+  <a class="skip-link" href="#main-content">跳到主要內容</a>
+  <header class="public-nav"><a class="public-brand" href="/">STOCKAGENT</a><nav data-dashboard-nav="tw-day-trade" aria-label="公開面板導覽"></nav></header>
+  <main id="main-content" class="research-main">
+    <nav class="research-nav" aria-label="研究導覽"><a href="/tw-day-trade/">台股當沖</a><a href="/tw-day-trade/stock/">個股研究</a><a aria-current="page" href="/tw-day-trade/market/">總體觀察</a></nav>
+    <header class="research-header">
+      <div><p class="eyebrow">STOCKAGENT RESEARCH · 市場</p><h1 id="research-title">總體觀察</h1><p id="research-caption" class="research-note" role="status" aria-live="polite">從每日市場價格，對照不同週期的經濟活動與模型訊號。</p></div>
+      <form id="research-query" class="research-controls"><label for="research-date">觀察日期<input id="research-date" name="date" type="date"></label><button class="secondary" type="submit">套用日期</button></form>
+    </header>
+    <nav class="research-sections" aria-label="總體頁內導覽"><a href="#source-library">行事曆與市場觀察</a><a href="#markets">市場行情</a><a href="#economy">總經指標</a><a href="#model-breadth">模型觀察</a><a href="#feature-research">全部來源</a><a href="#instrument-library">其他商品與指數</a></nav>
+    <div class="rs-toolbar" id="reading-controls" aria-label="閱讀設定"><span>連續閱讀</span><button type="button" data-read-all>全部展開</button><button type="button" data-read-none>全部收合</button><a href="#reading-records">跳至原始明細</a></div>
+    <div id="research-period" data-personal-research aria-label="歷史資料期間"></div>
+    <section data-personal-research class="panel research-panel" id="source-library" aria-labelledby="library-title">
+      <p class="research-index">研究資料室</p><h2 id="library-title">市場觀察與歷史事件</h2><p class="research-note">先看上市、上櫃各有多少股票上漲。往下依次看類股輪動、法人、行事曆、新聞、總經、夜盤、海外指數與選擇權敏感度；原始欄位另有全期明細。</p>
+      <div id="research-library" aria-live="off"></div>
+    </section>
+    <section class="panel research-panel" id="markets" aria-labelledby="market-trends-title">
+      <div class="research-panel-head"><div><p class="research-index">01 ／ 每日市場</p><h2 id="market-trends-title">指數與匯率</h2><p class="research-note">逐序列顯示最後觀察日，不把不同單位疊在同一條軸上。</p></div></div>
+      <div id="market-trends" class="research-charts"></div>
+    </section>
+    <section class="panel research-panel" id="economy" aria-labelledby="economy-title">
+      <div class="research-panel-head"><div><p class="research-index">02 ／ 經濟觀測</p><h2 id="economy-title">總經指標</h2><p class="research-note">每項直接列出最近一期與歷史走勢。月份或季度是觀察期；取得時間另列，兩者不混用。</p></div></div>
+      <p id="native-status" class="research-note" role="status">讀取官方序列…</p><div id="native-facts"></div>
+    </section>
+    <section class="panel research-panel" id="model-breadth" aria-labelledby="consensus-title">
+      <div class="research-panel-head"><div><p class="research-index">03 ／ 訊號分布</p><h2 id="consensus-title">當沖模型觀察</h2><p class="research-note">同日已發布現股訊號的非零目標。每個股票按多、空、分歧計一次，不代表大盤漲跌家數。</p></div></div>
+      <div id="market-consensus"></div>
+      <form class="research-controls" id="consensus-controls" hidden>
+        <label for="consensus-filter">方向<select id="consensus-filter"><option value="all">所有訊號</option><option value="long">僅多</option><option value="short">僅空</option><option value="mixed">方向分歧</option></select></label>
+        <label for="consensus-search">查找標的<input id="consensus-search" type="search" placeholder="代號或名稱" maxlength="40"></label>
+      </form>
+      <div id="consensus-list"></div>
+    </section>
+    <section class="panel research-panel" id="feature-research" aria-labelledby="feature-title">
+      <div class="research-panel-head"><div><h2 id="feature-title">市場共用特徵</h2><p class="research-note">同一份市場資料供個股參照，包括市場、匯率、利率、貨幣、景氣與期權。</p></div></div>
+      <div id="feature-browser" data-feature-scope="market"></div>
+    </section>
+    <section data-personal-research class="panel research-panel" id="reading-records" aria-labelledby="records-heading"><h2 id="records-heading">各主題原始明細</h2><p class="research-note">按主題與來源排列。明細保留原始日期、單位與資料缺口。</p><div id="reading-observations"></div></section>
+    <section data-personal-research class="panel research-panel" id="instrument-library" aria-labelledby="instruments-heading"><h2 id="instruments-heading">其他期貨商品與海外指數</h2><div id="reading-instruments"></div></section>
+    <section data-personal-research class="panel research-panel" id="feature-timelines" aria-labelledby="timelines-heading"><h2 id="timelines-heading">各特徵歷史走勢</h2><div id="reading-feature-history"></div></section>
+    <section data-personal-research class="panel research-panel" id="research-raw-library" aria-labelledby="raw-heading">
+      <h2 id="raw-heading">原始資料庫與全部來源</h2>
+      <nav class="rs-links" aria-label="原始資料快速定位"><a href="#research-archive">來源目錄</a><a href="#raw-field-directory">全庫欄位</a><a href="#research-raw-stream">跳至逐表原值</a></nav>
+      <div id="research-archive"></div><div id="raw-field-directory"></div>
+    </section>
+    <footer class="research-footer">各序列保留原單位、觀察日與來源；歷史觀察不等於訊號當時已知的資料。</footer>
+  </main>
+</body>
+</html>

@@ -3,6 +3,21 @@
 /* Pure presentation contracts. Account keys are opaque ledger identities, not
  * strategy names. No model names, stock universes or deployment IDs live here. */
 (function installPresentation(global) {
+  function signalPositionKey(row = {}) {
+    const identity = row.public_signal_key || row.signal_id;
+    if (![row.session_date, row.market, row.symbol, identity].every(value => typeof value === "string" && value)) return "";
+    return JSON.stringify([row.session_date, row.market, row.symbol, row.public_signal_key ? "public" : "private", identity]);
+  }
+
+  function uniqueSignalPositionMap(rows = []) {
+    const result = new Map();
+    for (const row of rows) {
+      const key = signalPositionKey(row);
+      if (key) result.set(key, result.has(key) ? null : row);
+    }
+    return result;
+  }
+
   function strategyLabel(value, modes = []) {
     const market = typeof value === "object" ? value?.market : value;
     const mode = modes.find((item) => item.market === market);
@@ -89,6 +104,7 @@
   }
 
 const SIGNAL_REASON_LABELS = {
+  original_published_targets_recovered_unexecuted: "原始模型訊號已補回；未執行，不補造成交",
   below_one_board_lot: "資金不足一張（完整訊號已保留）",
   zero_target_weight: "零權重，不下單",
   model_tradable_mask_false: "模型交易遮罩不允許",
@@ -124,5 +140,11 @@ const SIGNAL_REASON_LABELS = {
 };
 const signalReasonLabel = (value) => SIGNAL_REASON_LABELS[String(value || "")] || String(value || "").replaceAll("_", " ") || "未提供原因";
 
-  global.StockAgentTwPresentation = Object.freeze({strategyLabel, modeOperationallyReady, accountAdjustments, futuresPresentation, entryPolicy, signalReasonLabel});
+  function sessionValuationText(value, day, money) {
+    if (!day || value?.session_date !== day || value.valuation_only !== true) return "";
+    if (value.state !== "verified") return `${day} 收盤估值待核，未發布當日損益`;
+    return `${day} 收盤估值（非成交）· 權益 ${money(value.total_equity_twd)} · 未實現 ${money(value.open_net_liquidation_pnl_twd)}`;
+  }
+  global.StockAgentTwPresentation = Object.freeze({strategyLabel, modeOperationallyReady, accountAdjustments, futuresPresentation, entryPolicy, signalReasonLabel, sessionValuationText,
+    signalPositionKey, uniqueSignalPositionMap});
 })(globalThis);

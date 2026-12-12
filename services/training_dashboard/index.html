@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#071019">
+  <meta name="robots" content="noindex,nofollow">
+  <title>訓練｜StockAgent</title>
+  <link rel="stylesheet" href="../dashboard-core.css?v=6">
+  <link rel="stylesheet" href="styles.css?v=1942e725461e">
+  <link rel="stylesheet" href="../dashboard-responsive.css?v=12">
+  <script src="../dashboard-core.js?v=20" defer></script>
+  <script src="app.js?v=43606ed89c0b" defer></script>
+  <script src="final-folds.js?v=2" defer></script>
+</head>
+<body class="training-dashboard">
+  <a class="skip-link" href="#main">跳到主要內容</a>
+  <header class="public-nav">
+    <a class="public-brand" href="../" aria-label="StockAgent 首頁">STOCKAGENT</a>
+    <nav data-dashboard-nav="training" aria-label="公開面板導覽"></nav>
+  </header>
+  <main id="main" class="shell">
+    <header class="training-header">
+      <div>
+        <h1>訓練</h1>
+        <nav class="training-subnav" aria-label="訓練導覽">
+          <a href="#live-training">即時訓練</a><a href="#futures-schedule">期貨排程</a>
+          <a href="#final-folds">末折回測</a><a href="history/">歷史紀錄</a>
+        </nav>
+      </div>
+      <div class="training-feed">
+        <div role="status" aria-live="polite">
+          <span id="live-status" class="training-pill" data-tone="waiting">讀取中</span>
+          <small>每 10 秒更新</small>
+        </div>
+        <button id="refresh-now" type="button">立即更新</button>
+      </div>
+    </header>
+    <section id="live-training" class="panel training-panel training-live" aria-labelledby="live-title">
+      <div class="training-section-head">
+        <div>
+          <h2 id="live-title">即時訓練</h2>
+          <p id="live-count" class="muted" aria-live="polite">正在確認各節點。</p>
+        </div>
+        <div id="live-nodes" class="training-nodes" aria-label="節點連線狀態"></div>
+      </div>
+      <div class="training-filters" role="group" aria-label="篩選訓練工作">
+        <label for="live-market">市場類別<select id="live-market"><option value="all">全部類別</option></select></label>
+        <label for="live-node">節點<select id="live-node"><option value="all">全部節點</option></select></label>
+        <label for="live-search">搜尋<input id="live-search" type="search" placeholder="實驗或模型名稱" maxlength="140"></label>
+      </div>
+      <div id="live-jobs" class="training-live-jobs"><p class="empty">正在讀取即時進度。</p></div>
+    </section>
+
+    <details id="futures-schedule" class="panel training-panel training-legacy" open>
+      <summary>台灣期貨研究排程</summary>
+      <div class="training-legacy-body">
+        <div class="training-section-head">
+          <span id="feed-status" class="training-pill" data-tone="waiting">等候讀取</span>
+          <p class="muted">排程最後同步（台北時間） <time id="observed-at">—</time></p>
+        </div>
+        <p id="feed-notice" class="training-notice" aria-live="polite" hidden></p>
+        <section aria-labelledby="queue-title">
+          <div class="training-section-head">
+            <div>
+              <h2 id="queue-title">實驗佇列</h2>
+              <p id="queue-counts" class="muted"></p>
+              <p id="queue-stage" class="muted">正在讀取排程。</p>
+              <p id="queue-delivery" class="muted" hidden></p>
+            </div>
+            <a id="queue-latest" class="training-experiment-link" hidden>最新實驗</a>
+          </div>
+          <div class="training-filters queue-filters" role="group" aria-label="篩選實驗佇列">
+            <label for="queue-search">搜尋實驗<input id="queue-search" type="search" placeholder="編號或策略名稱" maxlength="120"></label>
+            <label for="queue-filter">狀態
+              <select id="queue-filter">
+                <option value="open">進行中與待執行</option>
+                <option value="all">全部</option>
+                <option value="queued">待執行</option>
+                <option value="running">執行中</option>
+                <option value="finished">已結束</option>
+              </select>
+            </label>
+          </div>
+          <div id="queue-groups"></div>
+          <p id="queue-empty" class="empty" hidden></p>
+          <button id="queue-show-all" type="button" class="training-action" hidden>在全部狀態中搜尋</button>
+        </section>
+
+        <details class="training-reference" id="full-controls">
+          <summary>完整期間對照 · 08:45 與 09:00 各 14 折</summary>
+          <div id="control-runs" class="training-controls">
+            <p class="empty">正在讀取兩個決策時鐘。</p>
+          </div>
+        </details>
+
+        <section id="secondary-study" aria-labelledby="secondary-title" hidden>
+          <div class="training-section-head">
+            <h2 id="secondary-title">個股期貨標的研究</h2>
+            <span id="secondary-stage" class="training-pill" data-tone="waiting">—</span>
+          </div>
+          <p class="muted">最後回報 <time id="secondary-at">—</time></p>
+        </section>
+      </div>
+    </details>
+
+    <section id="final-folds" class="panel training-panel training-final-folds" aria-labelledby="final-folds-title">
+      <header class="training-section-head">
+        <div>
+          <h2 id="final-folds-title">最後一折的績效比較</h2>
+          <p id="final-folds-count" class="muted" aria-live="polite">正在讀取已完成的回測。</p>
+        </div>
+        <div>
+          <span id="final-folds-status" class="training-pill" data-tone="waiting" role="status">讀取中</span>
+          <p class="muted">每 15 秒更新 · 最後檢查 <time id="final-folds-checked">—</time></p>
+        </div>
+      </header>
+      <p id="final-folds-notice" class="training-notice" hidden></p>
+      <div id="final-folds-content" hidden>
+        <div class="training-filters training-final-filters" role="group" aria-label="末折回測比較">
+          <label for="final-folds-x">橫軸<select id="final-folds-x"></select></label>
+          <label for="final-folds-y">縱軸<select id="final-folds-y"></select></label>
+          <label for="final-folds-category">商品／策略<select id="final-folds-category"></select></label>
+          <label for="final-folds-window">測試期間<select id="final-folds-window"></select></label>
+          <label for="final-folds-run">實驗<select id="final-folds-run"></select></label>
+        </div>
+        <p id="final-folds-empty" class="empty" hidden></p>
+        <div id="final-folds-result" hidden>
+          <figure class="training-final-figure">
+            <svg id="final-folds-chart" role="img"></svg>
+            <figcaption id="final-folds-scale" class="muted" hidden></figcaption>
+          </figure>
+          <ul id="final-folds-legend" class="training-final-legend" aria-label="市場圖例"></ul>
+          <div class="backtest-day training-final-selection" aria-live="polite">
+            <div>
+              <h3 id="final-folds-name"></h3>
+              <p id="final-folds-period" class="muted"></p>
+              <p id="final-folds-identity" class="muted"></p>
+            </div>
+            <div>
+              <p id="final-folds-metrics"></p>
+              <a id="final-folds-open" class="training-experiment-link" href="history/">實驗明細 <span aria-hidden="true">→</span></a>
+            </div>
+          </div>
+        </div>
+      </div>
+      <p id="final-folds-sources" class="muted"></p>
+    </section>
+  </main>
+</body>
+</html>

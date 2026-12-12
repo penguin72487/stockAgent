@@ -335,6 +335,14 @@ def build_openbb_public_status(
     scheduler = _read_json_object(state_dir / "provider_scheduler.json")
     downloader_phase = _read_json_object(state_dir / "downloader_phase.json")
     l1_compaction = _read_json_object(state_dir / "l1_compaction_latest.json")
+    fred_status = next((row for row in (l1_compaction.get('endpoint_status') or [])
+                        if isinstance(row, Mapping) and row.get('endpoint') == 'economy.fred_series'
+                        and row.get('query_view_state') == 'published'), {})
+    fred_previous = l1_compaction.get('fred_previous_publication')
+    fred_previous = fred_previous if isinstance(fred_previous, Mapping) else {}
+    previous_publication = _datetime(fred_previous.get('at_utc'))
+    view_actions = l1_compaction.get("view_endpoint_actions")
+    fred_action = view_actions.get("economy.fred_series") if isinstance(view_actions, Mapping) else None
     raw_deferred_query_views = l1_compaction.get("deferred_query_views")
     deferred_query_views = (
         {
@@ -551,6 +559,15 @@ def build_openbb_public_status(
             "stale_segments": _integer(l1_compaction.get("stale_segments")),
             "deferred_query_view_count": len(deferred_query_views),
             "deferred_query_views": deferred_query_views,
+            "fred_query_published": (
+                isinstance(fred_action, str) and
+                (fred_action == "rebuilt" or fred_action.startswith("reused_")) and
+                "economy.fred_series" not in deferred_query_views
+            ),
+            'fred_workload': {key: value for key in ('compacted_files', 'success_files', 'pending_files', 'pending_rows')
+                              if type(value := fred_status.get(key)) is int and value >= 0},
+            'fred_previous_publication': {'at_utc': previous_publication.isoformat() if previous_publication else None,
+                                          'files': fred_previous.get('files') if type(fred_previous.get('files')) is int else None},
             "l0_deleted": bool(l1_compaction.get("l0_deleted")),
         },
         "categories": _category_rows(snapshot),

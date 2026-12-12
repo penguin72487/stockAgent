@@ -4,13 +4,19 @@
   const section = document.getElementById("storage-inventory");
   if (!section) return;
   const core = window.StockAgentDashboard;
+  const preferences = core.disclosures;
+  const volumePreference = "storage/selected-volume";
+  const rememberDetails = (element, key) => { preferences?.bind(element, key, false); };
   const fetchJson = core.createJsonFetcher({timeoutMs: 12000, cache: "no-store", expectedRoot: "object"});
   const requests = core.createLatestRequest();
   const $ = id => section.querySelector(`#${id}`);
-  function revealStorageAnchor() {
+  function revealStorageAnchor(event) {
     if (!["#storage-inventory", "#storage-operations", "#acq-storage"].includes(window.location.hash)) return;
     const details = section.closest("details");
-    if (details) details.open = true;
+    if (details) {
+      if (preferences) preferences.reveal(details, {initial: !event || event.type === "DOMContentLoaded"});
+      else details.open = true;
+    }
   }
   window.addEventListener("hashchange", revealStorageAnchor);
   document.addEventListener("DOMContentLoaded", revealStorageAnchor, {once: true});
@@ -35,11 +41,22 @@
     const d = new Date(value || "");
     return Number.isNaN(d.getTime()) ? "尚未量測" : clock.format(d);
   };
+  function priorPacking(metrics) {
+    if (!known(metrics?.previous_packing_started_epoch)) return "";
+    const details = [`上次開始封裝於 ${date(metrics.previous_packing_started_epoch * 1000)}`];
+    if (known(metrics.previous_routed_files)) details.push(`已比對 ${number(metrics.previous_routed_files)} 檔`);
+    if (known(metrics.previous_sealed_objects)) details.push(`已封存 ${number(metrics.previous_sealed_objects)} 個新物件`);
+    if (known(metrics.previous_inventory_rows) && known(metrics.previous_inventory_seconds))
+      details.push(`讀完 ${number(metrics.previous_inventory_rows)} 筆舊清冊，耗時 ${duration(metrics.previous_inventory_seconds)}`);
+    if (known(metrics.previous_small_pack_done) && known(metrics.previous_small_pack_total))
+      details.push(`該輪小檔封裝 ${number(metrics.previous_small_pack_done)}／${number(metrics.previous_small_pack_total)} 檔`);
+    return details.join("，");
+  }
   const states = {measured: "已實測", partial: "僅部分資訊", stale: "觀測已過期", unavailable: "本次無法讀取", unknown: "等待量測"};
   const kinds = {project: "專案", source: "來源資料", cache: "快取／工作副本", runtime: "執行服務",
     materialized: "還原副本", control: "控制與收據", cold: "封閉冷庫", results: "研究與訓練", other: "其他"};
-  const state = {data: null, selected: null, path: [], visible: 12, loaded: false, inFlight: false};
-  const operationList = {rows: [], open: new Set(), visible: 100};
+  const state = {data: null, selected: preferences?.get(volumePreference, null) || null, path: [], visible: 12, loaded: false, inFlight: false};
+  const operationList = {rows: [], visible: 100};
   const volumes = () => (state.data?.nodes || []).flatMap(node => node.volumes);
   const percentage = (a, b) => known(a) && known(b) && b > 0 ? Math.min(100, Math.max(0, a / b * 100)) : null;
   function bar(amount, total, label) {
@@ -100,6 +117,7 @@
     button.setAttribute("aria-expanded", String(state.selected === volume.id));
     button.addEventListener("click", () => {
       state.selected = state.selected === volume.id ? null : volume.id;
+      preferences?.set(volumePreference, state.selected);
       state.path = [];
       state.visible = 12;
       syncSelection();
@@ -124,6 +142,7 @@
       source_duplicate_bloat: "去重排程中", source_handoff_root_changed: "來源待固定",
       handoff_index_compared: "資料待合併", handoff_index_binance_union_required: "資料待合併",
       staged_cold_unresolved: "來源待辨識",
+      staged_source_lookup_pending: "等待 lab203 歷史來源查找",
       rescue_original_manifest_missing: "原始版本缺件", rescue_registered_manifest_missing: "原始版本缺件",
       receiver_readiness: "等待接收端", receiver_readiness_lock_diagnosis: "等待接收端",
     };
@@ -137,7 +156,6 @@
     const valid = value?.contract === "stockagent.storage_runtime.v1" && value.read_only === true;
     const rows = valid && Array.isArray(value.nodes) ? value.nodes : [
       {id: "penguin", label: "Penguin"}, {id: "lab203", label: "lab203／NAS"}, {id: "vastai1T", label: "Vast"}];
-    const open = new Set([...section.querySelectorAll("[data-runtime-detail][open]")].map(node => node.dataset.runtimeDetail));
     const focused = document.activeElement?.closest("[data-runtime-detail]")?.dataset.runtimeDetail;
     const percent = n => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 100 ? `${n.toFixed(1)}%` : "待回報";
     const cards = rows.map(row => {
@@ -157,7 +175,7 @@
       }
       const details = make("details", "storage-operation-receipt");
       details.dataset.runtimeDetail = row.id;
-      details.open = open.has(row.id);
+      rememberDetails(details, "storage/runtime/" + row.id);
       details.append(make("summary", "", row.id === "penguin" ? "服務與觀測範圍" : "觀測範圍"));
       for (const service of row.services || []) {
         const serviceLabels = {active: "執行中", activating: "啟動／本輪工作中", inactive: "本輪未執行", waiting: "暫緩；等待條件後重試", failed: "最近一輪失敗", deactivating: "停止中", unknown: "無法觀測"};
@@ -189,17 +207,26 @@
               : row.owner_state === "inactive" ? "等待原排程"
                 : row.progress_stale ? "等待新進度計數"
                   : operationStates[row.state] || operationStates.unknown;
-    const operationLabel = row.kind === "workspace_e_resize" ? "E 擴容與 C 整理的原維護作業" : row.label;
+    const oldSourcePacking = row.kind === "source_local_repack_queue" && row.reason_code === "source_head_advanced";
+    const operationLabel = row.kind === "packed_archive_total" ? row.label.replace("已交接封存累計", "目前保存在 E 的封存")
+        : oldSourcePacking ? `${row.label} · 舊來源封包` : row.label;
     heading.append(make("h4", "", operationLabel), make("span", `storage-state storage-operation-${row.state}`, label));
-    article.append(heading, make("p", "storage-operation-phase", row.phase_label));
+    article.append(heading, make("p", "storage-operation-phase", row.kind === "packed_archive_total"
+      ? "目前仍在 E 的已交接封包；舊副本回收後數量可下降，D 歷來回收量另列。" : row.phase_label));
+    if (oldSourcePacking) article.append(make("p", "storage-copy",
+      "本列追蹤較舊世代的封包整理；原始版本與 E 封包繼續保留，等待原排程比對及交接。此來源的新發布進度另列。"));
     if (row.kind === "workspace_source_handoff" && row.phase === "source_handoff_unenrolled") {
       article.append(make("p", "storage-copy", "所列資料量是固定 E 複本的歷史工作量，可能包含已分批處理的子資料集；不等於目前 C 槽佔用或待回收量。"));
     }
     if (row.kind === "workspace_e_resize") {
+      const limit = row.metrics?.guest_e_capacity_bytes;
+      const target = row.metrics?.guest_e_target_bytes;
+      if (known(limit)) article.append(make("p", "storage-copy",
+        `已核對資料卷上限 ${(limit / 1e12).toLocaleString("zh-TW", {maximumFractionDigits: 3})} TB（${bytes(limit)}）${known(target) ? `，計畫目標 ${(target / 1e12).toLocaleString("zh-TW", {maximumFractionDigits: 3})} TB` : ""}。`));
       const current = volumes().find(volume => volume.id === "penguin-workspace")?.capacity;
       if (current?.state === "measured" && known(current.total_bytes) && known(current.available_bytes)) {
         article.append(make("p", "storage-copy",
-          `目前 E 工作卷已掛載，檔案系統容量 ${bytes(current.total_bytes)}、可用 ${bytes(current.available_bytes)}；檔案系統容量與虛擬磁碟大小不同。這是 ${date(current.observed_at_utc)} 的獨立觀測。上次聯合維護的失敗收據仍保留，不代表目前工作卷未掛載。`));
+          `目前 E 工作卷已掛載，檔案系統容量 ${bytes(current.total_bytes)}、可用 ${bytes(current.available_bytes)}；檔案系統容量與虛擬磁碟大小不同。這是 ${date(current.observed_at_utc)} 的獨立觀測。`));
       }
     }
     const binanceAfterClose = !row.stale && row.kind === "workspace_source_handoff"
@@ -216,6 +243,8 @@
     }
     if (!row.complete_evidence && row.previous_source_failure?.message) {
       article.append(make("p", "storage-copy storage-operation-reason", row.previous_source_failure.message));
+      const previous = priorPacking(row.metrics);
+      if (previous) article.append(make("p", "storage-copy", previous));
     }
     if (row.diagnosis_at_utc && !row.complete_evidence) {
       const description = row.kind === "lake_relay"
@@ -225,6 +254,79 @@
     }
     const p = row.progress || {};
     const m = row.metrics || {};
+    if (row.phase === "waiting_catalog_retirement_turn" && known(m.archive_E_candidate_bytes))
+      article.append(make("p", "storage-copy", `等候原作業交接的 E 副本占 ${bytes(m.archive_E_candidate_bytes)}。實際回收量會在刪除完成後更新。`));
+    if (row.phase === "archive_return_sdk_finished") {
+      article.append(make("p", "storage-copy", `當時已回收 E 配置 ${bytes(m.archive_E_reclaimed_bytes)}。`));
+    } else if (row.phase === "closed_control_cohort" && m.archive_E_history_groups > 0) {
+      article.append(make("p", "storage-copy", `跨版本累計回收 ${number(m.archive_E_history_groups)} 批、${number(m.archive_E_history_files)} 個檔案，實際釋出 ${bytes(m.archive_E_history_allocated_bytes)}。`));
+    } else if (row.phase === "frozen_headroom_target" && known(m.archive_headroom_guest_available_bytes)) {
+      article.append(make("p", "storage-copy", `E 工作卷可用 ${bytes(m.archive_headroom_guest_available_bytes)}，Windows E 槽可用 ${bytes(m.archive_headroom_physical_available_bytes)}，共同目標 ${bytes(m.archive_headroom_required_bytes)}。`));
+    } else if (["frozen_preparation_retirement", "expired_build_restore"].includes(row.kind) && m.archive_E_reclaimed_bytes > 0) {
+      article.append(make("p", "storage-copy", `已核對 D 槽版本並回收 E 槽 ${bytes(m.archive_E_reclaimed_bytes)}。`));
+    } else if (row.kind === "archive_workspace_headroom" || row.kind === "archive_workspace_reclaim") {
+      if (known(m.archive_remaining_bytes)) {
+        const count = known(p.total_items) && known(p.completed_items) ? number(p.total_items - p.completed_items) : "待觀測";
+        article.append(make("p", "storage-copy",
+          `D 保存一份帶版本的冷封存。E 待回存 ${bytes(m.archive_remaining_bytes)}，登錄封包數為 ${count}。按需解壓與每日增量使用 E。`));
+      }
+      article.append(make("p", "storage-copy", `E 工作卷可用 ${bytes(m.archive_headroom_available_bytes)}，目標 ${bytes(m.archive_headroom_required_bytes)}。已回收 E 配置 ${bytes(m.archive_E_reclaimed_bytes)}。`));
+      if (known(m.archive_return_D_available_bytes)) article.append(make("p", "storage-copy",
+        `D 槽可用 ${bytes(m.archive_return_D_available_bytes)}，保留 ${bytes(m.archive_return_D_reserve_bytes)}。本次最多可再寫入 ${bytes(m.archive_return_D_writable_bytes)}。`));
+      if (m.archive_return_D_shortfall_bytes > 0) article.append(make("p", "storage-copy storage-operation-reason",
+        `剩餘封包全部回存還需騰出 ${bytes(m.archive_return_D_shortfall_bytes)}。排程逐包釋放 D 空間，可容納下一包時便接續回存。`));
+      if (known(m.archive_D_reclaimed_bytes)) article.append(make("p", "storage-copy",
+        `D 冷庫無損壓縮已核對並釋出 ${bytes(m.archive_D_reclaimed_bytes)}，回存會逐步用回這些空間。`));
+      if (known(m.archive_return_pack_bytes) && row.phase === "archive_return_copy") article.append(make("p", "storage-copy",
+        `本包已寫入 ${bytes(m.archive_return_pack_copied_bytes)}／${bytes(m.archive_return_pack_bytes)}。`));
+      const opensAt = Date.parse(row.continuation?.work_not_before_utc);
+      const remaining = m.archive_remaining_bytes ?? (m.archive_headroom_required_bytes - m.archive_headroom_available_bytes);
+      if (row.kind === "archive_workspace_reclaim" && row.state === "waiting" && !row.stale &&
+          m.archive_return_D_shortfall_bytes === 0 &&
+          Number.isFinite(opensAt) && Number.isFinite(m.archive_headroom_available_bytes) && remaining > 0 &&
+          m.archive_return_low_bytes_per_second > 0 &&
+          m.archive_return_high_bytes_per_second >= m.archive_return_low_bytes_per_second) {
+        const fastest = new Date(opensAt + 1000 * remaining / m.archive_return_high_bytes_per_second);
+        const slowest = new Date(opensAt + 1000 * remaining / m.archive_return_low_bytes_per_second);
+        article.append(make("p", "storage-clock", `若盤後順利開始，依前批實速預估 ${date(fastest.toISOString())}～${date(slowest.toISOString())} 完成。開跑後改用本批實測。`));
+      }
+    }
+    if (row.kind === "offline_sdk_acceptance") article.append(make("p", "storage-copy",
+      `D 固定封包 ${m.sdk_readback_D_done ? "已逐件核對" : "核對待完成"}。E 原路徑 ${m.sdk_readback_E_done ? `已讀取 ${m.sdk_readback_E_samples} 個樣本` : "讀取待完成"}。`));
+    if (row.kind === "offline_replay_pair" && m.candidate_window_override_active === 1) {
+      article.append(make("p", "storage-copy", "依本次指示，本機遷移暫時略過當沖時段暫停，可立即接續；容量、固定版本及服務讀者檢查持續生效。"));
+    }
+    if (row.kind === "minute_reader_cache") article.append(make("p", "storage-copy",
+      `SSD 工作快取影像 ${bytes(m.minute_SSD_image_bytes)}；D 保留正本，C 回收另列。`));
+    if (row.kind === "offline_replay_pair" && m.candidate_compressed_minute_planned === 1) {
+      article.append(make("p", "storage-copy", `分鐘快取使用壓縮讀取：不建立完整 E 原始副本，單批工作空間上界 ${bytes(m.candidate_image_maximum_growth_bytes)}（另保留原安全餘裕）。每批 D 發布並固定版本後回收 E 中介影像，後續寫入留在 E。`));
+      if (known(m.candidate_image_batches_total)) {
+        article.append(make("p", "storage-copy", `封裝交接 ${number(m.candidate_image_batches_completed || 0)}／${number(m.candidate_image_batches_total)} 批 · 獨立內容 ${bytes(m.candidate_image_unique_bytes)} · 硬連結別名 ${number(m.candidate_image_hardlink_aliases)} · 已發布壓縮量 ${bytes(m.candidate_image_encoded_bytes || 0)}。C 回收仍需原路徑 reader、完整 SHA 與服務引用檢查通過。`));
+      }
+    }
+    if (row.kind === "offline_replay_pair" && m.candidate_forecast_pause_seconds > 0) {
+      article.append(make("p", "storage-copy", "本階段完成預估已計入台股交易日的 08:00–13:30 維護暫停；鎖或容量等待及尚未量測的後續階段另計。"));
+    }
+    if (row.kind === "offline_replay_pair" && m.candidate_working_set === 1
+        && m.candidate_E_clean === 1 && m.candidate_C_retired !== 1) {
+      article.append(make("p", "storage-copy", "D 已接手封裝中介檔，先回收其 E 副本供後續工作使用；服務用 E 資料與未完成的 C 回收日誌繼續保留。"));
+    }
+    if (row.kind === "offline_replay_pair" && m.candidate_partial_source === 1) {
+      article.append(make("p", "storage-copy", `本列只處理獨立舊檔；${number(m.candidate_retained_shared_files)} 個與服務共用的檔名繼續保留。按需還原保留原相對路徑，範圍是本批選取的檔案；原獨立救援封包另行保留。`));
+    }
+    if (row.kind === "offline_replay_pair" && m.candidate_retained_control_bytes > 0) {
+      article.append(make("p", "storage-copy", `C 上保留 ${bytes(m.candidate_retained_control_bytes)} SDK 控制資訊；原資料路徑已交接，這些保留內容沒有計入已回收空間。`));
+    }
+    if (row.kind === "offline_replay_pair" && m.candidate_E_shortfall_bytes > 0) {
+      article.append(make("p", "storage-copy", `上次容量檢查的 E 門檻尚差 ${bytes(m.candidate_E_shortfall_bytes)}；當時可用 ${bytes(m.candidate_E_available_bytes)}。門檻包含在途保留與最低餘裕；即時容量另見磁碟卡。容量改善後由原排程重新檢查，尚無法確定完成時間。`));
+    }
+    if (row.kind === "offline_replay_pair" && !row.complete_evidence
+        && known(m.candidate_copy_remaining_files)) {
+      article.append(make("p", "storage-copy", `原複製索引尚有 ${number(m.candidate_copy_remaining_files)} 個檔案待處理，已完成的 E 副本會沿原索引接續。這是上次容量計算的剩餘量，不代表 D 已發布或 C 已回收。`));
+    }
+    if (row.kind === "offline_replay_pair" && m.candidate_saved_sdk_versions > 0) {
+      article.append(make("p", "storage-copy", `擷取期間變動的舊值已另存 ${number(m.candidate_saved_sdk_versions)} 批、${number(m.candidate_saved_sdk_beforeimages)} 個檔案，綁定私人 D 版本；這不代表完整 SDK 遷移完成。`));
+    }
     const parts = [];
     if (row.kind === "foreign_head_handoff" && known(m.foreign_head_candidates)) {
       parts.push(`本輪候選 ${number(m.foreign_head_candidates)} 個（非全系統總數） · 累計 ${number(m.foreign_head_completed)} 個指標交接完成 · ${number(m.foreign_head_pending)} 個等待確認或復原`);
@@ -234,6 +336,16 @@
     }
     if (row.kind === "edge_reader_recovery" && known(m.edge_reader_last_recovered_epoch)) {
       parts.push(`最近一次程式恢復：${date(m.edge_reader_last_recovered_epoch * 1000)}`);
+    }
+    if (row.kind === "remote_archive_format") {
+      parts.push(m.remote_format_policy_adopted === 1 ? "lab203 已回報採用同一政策；資料仍待逐批驗收" : "尚待 lab203 回報採用同一政策");
+      for (const [source, label] of [["public", "公開冷庫"], ["private", "私有冷庫"]]) {
+        const count = m[`remote_format_${source}_new_versions`];
+        const deferred = m[`remote_format_${source}_deferred_versions`];
+        const stamp = m[`remote_format_${source}_selection_epoch`];
+        if (known(count)) parts.push(`${label}：${number(count)} 個新格式候選版本${known(deferred) ? `，${number(deferred)} 個舊格式版本不再重排` : ""}${known(stamp) ? `（送件清冊量測 ${date(stamp * 1000)}）` : ""}；候選不代表已傳送或 NAS 驗收`);
+      }
+      parts.push("lab203 舊封裝完整遷移驗收後才回收；Penguin 邊遷移邊回收照常");
     }
     if (row.kind === "cold_scan_notification") {
       const waiting = known(m.cold_scan_pending) ? `${number(m.cold_scan_pending)} 個通知待處理` : "待處理數尚未量測";
@@ -259,7 +371,9 @@
     }
     if (row.kind === "staged_cold_attribution" && known(p.completed_items)) {
       if (known(p.total_items)) {
-        parts.push(`既有清冊引用 ${number(p.completed_items)}／${number(p.total_items)} 個物件 · 對應 ${bytes(p.completed_bytes)}／${bytes(p.total_bytes)}；不代表已還原或可刪除`);
+        parts.push(known(m.staged_lookup_requested_objects) && known(m.staged_source_unresolved_objects)
+          ? `本次待查 ${number(m.staged_lookup_requested_objects)} 個 · 已確認來源 ${number(m.staged_lookup_requested_objects - m.staged_source_unresolved_objects)} 個 · 尚待確認 ${number(m.staged_source_unresolved_objects)} 個（${bytes(m.staged_source_unresolved_bytes)}）`
+          : `來源清冊已辨識 ${number(p.completed_items)}／${number(p.total_items)} 個物件 · 對應 ${bytes(p.completed_bytes)}／${bytes(p.total_bytes)}；不代表已還原或可刪除`);
       } else {
         parts.push(`既有清冊引用 ${number(p.completed_items)} 個物件 · 對應 ${bytes(p.completed_bytes)}；總數待清點，不代表已還原或可刪除`);
       }
@@ -271,10 +385,14 @@
       if (known(p.completed_items) && known(p.total_items)) parts.push(`${number(p.completed_items)}／${number(p.total_items)} ${row.phase === "snapshotting_sqlite_state" ? "SQLite 頁" : row.phase === "source_local_dedup_packing" ? "份唯一內容" : ["cooperative", "retained_verification", "vast_spool"].includes(row.kind) ? "packs" : "項"}`);
     }
     if (!known(p.completed_items) && known(p.total_items)) parts.push(`共 ${number(p.total_items)} 項`);
+    if (row.phase === "small_pack_cycle" && known(m.source_pack_remaining_logical_bytes))
+      parts.push(`待封裝原始資料 ${bytes(m.source_pack_remaining_logical_bytes)}`);
     if (row.kind !== "staged_cold_attribution" && known(p.completed_items) && !known(p.total_items)) parts.push(`已處理 ${number(p.completed_items)} 項（總數待清點）`);
     if (known(m.namespace_pass) && known(m.namespace_passes_total)) parts.push(
       `第 ${number(m.namespace_pass)}／${number(m.namespace_passes_total)} 輪來源與副本清冊核對；估時僅含本輪`);
     if (known(m.sqlite_state_index) && known(m.sqlite_states_total)) parts.push(`SQLite 狀態 ${number(m.sqlite_state_index)}／${number(m.sqlite_states_total)}`);
+    if (row.kind === "migration" && known(m.catalog_daily_refreshes) && m.catalog_daily_refreshes > 0)
+      parts.push(`當期已提交 ${number(m.catalog_current_accepted)} 個來源，另有 ${number(m.catalog_daily_refreshes)} 個已封存基線正追新`);
     if (row.phase === "source_local_dedup_packing") parts.push("依固定清冊的 SHA 與長度，每份內容讀取一次；尚未發布 D 版本");
     if (m.dedup_native_fallbacks > 0) parts.push(`原生選取讀取曾退回既有方式 ${number(m.dedup_native_fallbacks)} 次；來源與已完成分包保留`);
     if (known(m.E_legacy_reclaimed_allocated_bytes)) parts.push(`已回收 E 舊封裝配置 ${bytes(m.E_legacy_reclaimed_allocated_bytes)}；與 WSL 或 D 槽回收分開計算`);
@@ -285,11 +403,30 @@
         && known(m.staged_index_new_objects) && known(m.staged_index_observed_epoch)) {
       parts.push(`${date(m.staged_index_observed_epoch * 1000)} 固定歷史傳輸索引比對：${number(m.staged_index_matched_objects)} 個物件相符，其中 ${number(m.staged_index_new_objects)} 個原本未由本機清冊引用；這是來源線索，不代表目前 NAS 讀回或可刪除${m.staged_index_unavailable === 1 ? "，最新索引檢查暫不可用" : ""}。`);
     }
+    if (row.kind === "staged_cold_attribution") {
+      if (m.staged_local_lookup_only === 1) parts.push("目前只處理本機來源查找；本機已確認的物件由原排程自動封裝、遷移與回收。");
+      if (known(m.staged_manifest_mapped_objects)) parts.push(`精確 manifest 歸屬 ${number(m.staged_manifest_mapped_objects)} 個，新增 ${number(m.staged_manifest_new_objects)} 個來源關聯；仍有 ${number(m.staged_source_unresolved_objects)} 個（${bytes(m.staged_source_unresolved_bytes)}）待追查。已讀 ${number(m.staged_manifest_checked)}／${number(m.staged_manifest_total)} 份來源 metadata；不代表 NAS 驗收。`);
+      if (known(m.staged_evidence_journals_checked)) parts.push(`本機封閉交易查找 ${number(m.staged_evidence_journals_checked)}／${number(m.staged_evidence_journals_total)}；重用 ${number(m.staged_evidence_cache_hits || 0)} 份未變結果，本輪重讀 ${bytes(m.staged_evidence_bytes_read)}，耗時 ${(m.staged_evidence_elapsed_ms / 1000).toFixed(2)} 秒${m.staged_evidence_errors ? `，${number(m.staged_evidence_errors)} 份證據仍待核對` : ""}。這是本次查找進度，尚未確認的物件繼續保留。`);
+      if (known(m.staged_local_scan_epoch)) parts.push(`本機 metadata 全查 ${date(m.staged_local_scan_epoch * 1000)}；每 10 分鐘重查無歸屬範圍。lab203 回執與封裝／回收狀態每分鐘重新核對。`);
+      if (known(m.staged_lineage_objects)) parts.push(`封閉原 owner 紀錄確認資料集歸屬 ${number(m.staged_lineage_objects)} 個（${bytes(m.staged_lineage_bytes)}）；原始 manifest／原路徑仍待補件。`);
+      if (m.staged_preserved_objects > 0) parts.push(`已按台股來源封裝並串流核對 ${number(m.staged_preserved_objects)} 個原件（${bytes(m.staged_preserved_bytes)}）；${number(m.staged_preservation_payload_objects)} 個新封包共 ${bytes(m.staged_preservation_stored_bytes)}，已回收 E 配置 ${bytes(m.staged_original_reclaimed_bytes)}。NAS 驗收另計。`);
+      if (m.staged_preservation_deferred === 1) parts.push("已確認原件的封裝／回收本次暫緩；原件保留，原排程每分鐘重試。");
+      if (m.staged_local_lookup_only !== 1 && m.staged_lookup_published === 1) parts.push(`已發布 ${number(m.staged_lookup_requested_objects)} 個物件的固定查找控制包；lab203 回執由原排程自動核對。外部查找尚無可靠完成時間。`);
+      if (m.staged_local_lookup_only !== 1 && m.staged_peer_replies > 0) parts.push(`已自動核對 ${number(m.staged_peer_replies)} 份 lab203 回覆${known(m.staged_peer_reply_epoch) ? `（來源回覆時間 ${date(m.staged_peer_reply_epoch * 1000)}）` : ""}；最近一次仍有 ${number(m.staged_peer_unresolved)} 個來源未查明，每分鐘接收後續補件。這不是 NAS 還原 ACK。`);
+      if (m.staged_local_lookup_only !== 1 && known(m.staged_peer_snapshot_candidates)) parts.push(`lab203 固定 snapshot 查找 ${number(m.staged_peer_snapshot_checked || 0)}／${number(m.staged_peer_snapshot_candidates)}；${m.staged_peer_retry_scheduled === 1 ? `下次遠端重試 ${date(m.staged_peer_next_retry_epoch * 1000)}` : "回執尚未提供遠端執行排程，完成時間待定"}${m.staged_peer_previous_lock_failure === 1 ? "。回執記錄先前 repository lock 預檢失敗，非本分鐘鎖觀測" : ""}。`);
+    }
+    if (m.history_anchor_rebuilt === 1) parts.push(`已用現行固定清冊重建逐成員 SHA、長度及屬性覆蓋證據；${number(m.history_unique_versions_retained || 0)} 個含不同值或獨有路徑的舊版本保留。未宣稱已恢復原來缺失的錨點。`);
+    if (row.kind === "historical_source_repack") {
+      if (known(m.history_old_only_files)) parts.push(`固定新版缺少的舊檔 ${number(m.history_old_only_files)} 個（${bytes(m.history_old_only_bytes)}）；同路徑內容不同 ${number(m.history_changed_payload)} 個、僅 metadata 不同 ${number(m.history_metadata_only)} 個。完整舊版保留於原資料集，現行主版本不變。`);
+      if (row.complete_evidence) parts.push(m.history_old_retired === 1 ? "歷史版本已保護，舊編碼已由原 owner 回收" : "歷史版本已保護，舊編碼等待原交接／回收流程");
+      if (known(m.history_shared_reused_files)) parts.push(`跨版本共用 ${number(m.history_shared_reused_files)} 個檔案（${bytes(m.history_shared_reused_bytes)} 邏輯資料）；獨有內容只新增 ${number(m.history_shared_new_files)} 個（${bytes(m.history_shared_new_bytes)}），新封裝與完整清冊 ${bytes(m.history_shared_new_stored_bytes)}。已串流核對 ${number(m.history_shared_verified_files)} 個原值，所有版本保留。`);
+    }
     if (known(m.source_equal_items) && known(m.source_conflict_items)) {
       const status = row.phase === "handoff_index_public_latest_selected"
-        ? "已選用較新來源；舊世代數值尚未逐筆比較"
+        ? "已選用較新來源，後續追新另行排程；舊世代數值尚未逐筆比較"
         : row.complete_evidence ? "公開世代已整合，本機限定來源另保留" : "差異尚未合併";
-      parts.push(`世代清冊：相同 ${number(m.source_equal_items)} 項、現行獨有 ${number(m.source_public_only_items || 0)} 項、舊來源獨有 ${number(m.source_private_only_items || 0)} 項、內容不同 ${number(m.source_conflict_items)} 項、本機限定 ${number(m.source_excluded_items || 0)} 項；${status}`);
+      const comparisonScope = row.phase === "handoff_index_public_integrated" && row.complete_evidence ? "合併前清冊" : "世代清冊";
+      parts.push(`${comparisonScope}：相同 ${number(m.source_equal_items)} 項、現行獨有 ${number(m.source_public_only_items || 0)} 項、舊來源獨有 ${number(m.source_private_only_items || 0)} 項、內容不同 ${number(m.source_conflict_items)} 項、本機限定 ${number(m.source_excluded_items || 0)} 項；${status}`);
     }
     if (known(m.uncompared_changed_members)) parts.push(`原世代有 ${number(m.uncompared_changed_members)} 個不同檔案尚未逐筆比較；舊資料的歷史值覆蓋範圍未知`);
     if (m.duplicate_encoded_bytes_pending > 0) parts.push(`另有 ${bytes(m.duplicate_encoded_bytes_pending)} 同內容封包仍是兩份實體檔，等待去重`);
@@ -328,12 +465,51 @@
       ? `C 槽 VHDX 實體配置減少 ${bytes(m.reclaimed_allocated_bytes)}`
       : `估計回收 WSL 配置 ${bytes(m.reclaimed_allocated_bytes)}；淨可用量仍受其他寫入影響`);
     if (known(m.estimated_reclaimed_allocated_bytes)) parts.push(`估計釋放 D ${bytes(m.estimated_reclaimed_allocated_bytes)}；仍有其他 hardlink 的物件不計入`);
+    if (known(m.drive_reclaimed_D_bytes) && known(m.drive_parked_versions))
+      parts.push(`${number(m.drive_parked_versions)} 個版本已暫存 Drive，實際回收 D 配置 ${bytes(m.drive_reclaimed_D_bytes)}`);
+    if (known(m.drive_verified_history_versions) && known(m.drive_reclaimable_history_bytes))
+      parts.push(`上次清點核對 ${number(m.drive_verified_history_versions)} 個已驗證歷史版本，可排入回收的 D 配置 ${bytes(m.drive_reclaimable_history_bytes)}`);
+    if (known(m.drive_review_count)) {
+      const counts = [[m.drive_review_parked, "已暫存"], [m.drive_review_enrolled, "待交接"],
+        [m.drive_review_verification_pending, "待原始檔案核對"], [m.drive_review_retained, "依引用保留"],
+        [m.drive_review_identity_unavailable, "待核對版本身分"]];
+      const breakdown = counts.filter(([value]) => value > 0).map(([value, label]) => `${number(value)} ${label}`);
+      parts.push(`${number(m.drive_review_count)} 個固定歷史版本已清點 · ${breakdown.join(" · ")}`);
+    }
+    if (known(m.drive_job_versions)) parts.push(`本包涵蓋 ${number(m.drive_job_versions)} 個固定版本`);
+    if (known(m.source_collector_check_epoch)) parts.push(`下載器下次檢查於 ${date(m.source_collector_check_epoch * 1000)}`);
+    if (known(m.source_collector_eligible_epoch)) parts.push(`依來源排程，下個可用時段為 ${date(m.source_collector_eligible_epoch * 1000)}`);
+    if (known(m.personal_copy_released_bytes)) {
+      parts.push(`Drive 已取得 ${number(m.personal_copy_cloud_files)} 檔、${bytes(m.personal_copy_cloud_bytes)}`);
+      parts.push(`D 槽已實際釋出 ${bytes(m.personal_copy_released_bytes)}`);
+      if (m.personal_copy_held > 0) parts.push(`${number(m.personal_copy_held)} 檔保留，待核對`);
+      if (m.personal_copy_retire_retries > 0) parts.push(`${number(m.personal_copy_retire_retries)} 檔已在雲端，本機回收待重試`);
+      if (m.personal_copy_upload_retries > 0) parts.push(`${number(m.personal_copy_upload_retries)} 檔待重新傳輸`);
+      if (known(m.personal_copy_last_closed_epoch)) parts.push(`最近確認回收於 ${date(m.personal_copy_last_closed_epoch * 1000)}`);
+      if (m.personal_copy_pending_classes > 0) parts.push(`還有 ${number(m.personal_copy_pending_classes)} 類工作在量測完成速度`);
+      if (m.personal_copy_uncounted > 0) parts.push(`${number(m.personal_copy_uncounted)} 檔於中斷後確認已移除，釋出量未計入`);
+    }
+    if (m.drive_provider_checksum === 1) parts.push("已核對 Drive 回報的 SHA-256、大小與檔案身分");
+    if (known(m.drive_direct_latest_total)) {
+      parts.push(`新版還原清冊 ${number(m.drive_direct_latest_completed)}／${number(m.drive_direct_latest_total)} 份已同步`);
+      if (known(m.drive_direct_verified_bytes)) parts.push(`Drive 已核對 ${bytes(m.drive_direct_verified_bytes)}`);
+      if (m.drive_direct_latest_pending > 0) parts.push(`${number(m.drive_direct_latest_pending)} 份新版待核對來源證據`);
+      if (m.drive_direct_history_total > 0)
+        parts.push(`固定歷史清冊 ${number(m.drive_direct_history_completed)}／${number(m.drive_direct_history_total)} 份已同步 · ${number(m.drive_direct_history_already_staged || 0)} 份原封包已暫存 · ${number(m.drive_direct_history_retired)} 份依原收據退役 · ${number(m.drive_direct_history_recovery_waived || 0)} 份舊缺件依既有處置保留紀錄 · ${number(m.drive_direct_history_identity_pending)} 份待核對`);
+      if (m.drive_direct_history_deduplicated_bytes > 0)
+        parts.push(`固定歷史清冊的共用內容為 ${bytes(m.drive_direct_history_deduplicated_bytes)}，依 SHA-256 一次上傳`);
+    }
+    if (known(m.catalog_seal_E_reclaimed_bytes)) parts.push(`E 槽封包已回收 ${bytes(m.catalog_seal_E_reclaimed_bytes)}`);
+    if (m.catalog_seal_unbound_packs > 0) parts.push(`E 槽還有 ${number(m.catalog_seal_unbound_packs)} 包／${bytes(m.catalog_seal_unbound_bytes)} 待核對來源收據`);
+    if (known(m.drive_oauth_verified_objects))
+      parts.push(`已核對 ${number(m.drive_oauth_verified_objects)} 個既有檔案，讀回 ${number(m.drive_oauth_verified_indexes || 0)} 份還原索引`);
     if (known(m.history_cumulative_reclaimed_bytes) && known(m.history_cumulative_versions))
       parts.push(`歷史回收已完成 ${number(m.history_cumulative_versions)} 個版本，累計估計釋放 D ${bytes(m.history_cumulative_reclaimed_bytes)}；這是已完成批次，非目前執行進度`);
     if (m.history_anchor_missing === 1)
       parts.push("舊回收工作的中繼版本已不存在；本次只確認現行清冊沒有其他歷史版本，未證明世代後繼或舊資料可還原");
     if (known(m.discarded_allocated_bytes) && row.kind === "local_testing_cleanup") parts.push(`已刪除本機測試副本，回收 WSL 配置 ${bytes(m.discarded_allocated_bytes)}`);
     if (known(m.discarded_allocated_bytes) && row.kind === "d_testing_cleanup") parts.push(`已刪除舊測試副本，回收 D 配置 ${bytes(m.discarded_allocated_bytes)}`);
+    if (known(m.discarded_allocated_bytes) && row.kind === "workspace_testing_cleanup") parts.push(`已回收 E 舊測試副本 ${bytes(m.discarded_allocated_bytes)}；小型驗收結果與原始資料保留`);
     if (known(m.discarded_allocated_bytes) && row.kind === "vast_testing_cleanup") parts.push(`已刪除指定舊測試副本，回收 Vast 配置 ${bytes(m.discarded_allocated_bytes)}；不代表 D 或 NAS 驗收`);
     if (row.kind === "training_rescue_capture" && known(m.D_observed_free_bytes) && known(m.D_reserve_bytes))
       parts.push(`上次保全排程觀察 D 可用 ${bytes(m.D_observed_free_bytes)}，保留門檻 ${bytes(m.D_reserve_bytes)}`);
@@ -388,6 +564,9 @@
     if (known(m.rejected_jobs) && m.rejected_jobs) parts.push(row.kind === "vast_spool"
       ? "前次暫存回收結果待對帳" : `未通過 ${number(m.rejected_jobs)} 筆`);
     article.append(make("p", "storage-operation-amount", parts.join(" · ") || "等待原程序提供工作量"));
+    if (m.candidate_inventory_total_estimated === 1) {
+      article.append(make("p", "storage-clock", "本階段分母採上次完整來源清冊估計；完成後會重核。此處是清冊檢查進度，尚未代表複製或回收完成。"));
+    }
     if (row.kind === "vast_spool" && row.phase === "verify_primary_sources") {
       article.append(make("p", "storage-copy", "Vast 空間不足：正逐批完整核對已還原 D 固定版本的原始封包，通過後才檢查並回收對應的遠端可重建暫存。這不是刪除 D 原件或 NAS 驗收。"));
     }
@@ -405,7 +584,7 @@
     }
     if (!row.complete_evidence && row.reason_code === "physical_capacity" && known(m.source_free_bytes) && known(m.source_reserve_bytes)) {
       article.append(make("p", "storage-copy storage-operation-capacity-wait",
-        `${row.kind === "vast_spool" ? "Vast 暫存磁碟" : "來源磁碟"}可用 ${bytes(m.source_free_bytes)}，此管線保留 ${bytes(m.source_reserve_bytes)}；原排程先對帳、回收，空間恢復後重新清點並派送。`));
+        `${row.kind === "vast_spool" ? "Vast 暫存磁碟" : row.kind === "migration_publication" ? "D 槽" : "來源磁碟"}可用 ${bytes(m.source_free_bytes)}，此管線保留 ${bytes(m.source_reserve_bytes)}。空間達標後原排程接續。`));
     }
     const lease = row.receiver_readiness;
     if (!row.complete_evidence && row.reason_code === "receiver_readiness" && lease?.observed_at_utc) {
@@ -415,9 +594,60 @@
     if (row.kind === "migration_publication" && row.phase === "packing_changed_small_files" && known(m.processed_source_files)) {
       article.append(make("p", "storage-clock", `來源檔已處理 ${number(m.processed_source_files)}${known(m.total_source_files) ? `／${number(m.total_source_files)}` : ""} 個${known(m.processed_source_bytes) ? ` · 原始內容 ${bytes(m.processed_source_bytes)}${known(m.total_source_bytes) ? `／${bytes(m.total_source_bytes)}` : ""}` : ""}；與上方階段計數重疊，不代表 NAS 傳輸或還原完成。`));
     }
+    if (row.kind === "migration_publication" && m.producer_seal_reused_files > 0) {
+      article.append(make("p", "storage-clock", `沿用下載時的 SHA-256 ${number(m.producer_seal_reused_files)} 個檔案 · ${bytes(m.producer_seal_reused_bytes)}`));
+    }
+    if (row.kind === "migration_publication" && m.prepared_control_reused_files > 0) {
+      article.append(make("p", "storage-clock", `沿用已核對的固定分片與控制檔 ${number(m.prepared_control_reused_files)} 個 · ${bytes(m.prepared_control_reused_bytes)}`));
+    }
+    if (row.kind === "migration_publication" && m.source_hash_reused_files > 0) {
+      article.append(make("p", "storage-clock", `沿用原檔的 SHA-256 ${number(m.source_hash_reused_files)} 個 · ${bytes(m.source_hash_reused_bytes)}`));
+    }
+    if (row.kind === "finmind_history_handoff" && known(m.finmind_history_E_preflight_files)) {
+      const afterCommit = ["checking_finmind_readers", "switching_finmind_readers", "verifying_finmind_readers",
+        "retiring_finmind_history_C", "C_history_retired"].includes(row.phase);
+      const liveReaders = row.phase === "retiring_finmind_history_C" || row.phase === "C_history_retired";
+      const finished = row.phase === "C_history_retired" && row.complete_evidence;
+      const schedule = make("details", "storage-operation-receipt");
+      rememberDetails(schedule, "storage/task/schedule/" + row.id);
+      schedule.append(make("summary", "", "FinMind 歷史讀取交接時程"));
+      schedule.append(make("p", "storage-copy", `新版 D 清冊 · ${afterCommit ? "已提交" : "等 FinMind 發布器提交，完成時間待估"}`));
+      schedule.append(make("p", "storage-copy", `下載器與網站改由 E 按需讀取 · ${liveReaders ? "已切換並核對" :
+        afterCommit ? "核對部署與掛載中" : "D 提交後接續"}`));
+      const end = liveReaders && row.eta?.state === "estimated" && row.eta.completion_at_utc
+        ? `預估 ${date(row.eta.completion_at_utc)}（台北）` : "取得回收速率後估時";
+      schedule.append(make("p", "storage-copy", `回收 C 副本 · ${finished ? "已完成" :
+        liveReaders ? `已回收 ${number(m.finmind_history_C_reclaimed || 0)} 檔，${end}` : "正式讀取核對後接續"}`));
+      article.append(schedule);
+    }
+    if (row.kind === "finmind_history_handoff" && known(m.finmind_history_D_verified_files)) {
+      const details = [`D 已逐檔讀回 ${number(m.finmind_history_D_verified_files)} 檔`];
+      if (known(m.finmind_history_D_verified_bytes)) details.push(bytes(m.finmind_history_D_verified_bytes));
+      if (known(m.finmind_history_C_verified_files)) details.push(`C 三棵目錄已核對 ${number(m.finmind_history_C_verified_files)} 檔`);
+      if (known(m.finmind_history_E_preflight_files)) details.push(`E 按需還原實測 ${number(m.finmind_history_E_preflight_files)} 檔`);
+      if (m.finmind_history_C_workers) details.push(`C 核對使用 ${number(m.finmind_history_C_workers)} 個程序`);
+      if (m.finmind_history_C_reused_files) details.push(`本次沿用已驗證檔案 ${number(m.finmind_history_C_reused_files)} 個`);
+      if (known(m.finmind_history_C_reclaimed)) details.push(`C 已回收 ${number(m.finmind_history_C_reclaimed)} 檔`);
+      article.append(make("p", "storage-clock", details.join(" · ")));
+    } else if (row.kind === "migration_publication" && row.subject === "finmind-free" && known(m.finmind_previous_inventory_completed_epoch)) {
+      article.append(make("p", "storage-clock", `上一版清冊實際讀完時間 ${date(new Date(m.finmind_previous_inventory_completed_epoch * 1000).toISOString())}`));
+    } else if (row.kind === "finmind_workspace_reclaim" && known(m.finmind_history_E_reclaimed_copy_bytes)) {
+      article.append(make("p", "storage-copy", `E 舊暫存已回收 ${bytes(m.finmind_history_E_reclaimed_copy_bytes)} · 保留未符合固定 D 清冊的成員或分區 ${number(m.finmind_history_E_unmatched_copies || 0)} 件。`));
+    } else if (row.kind === "finmind_history_handoff" && known(m.finmind_history_readback_samples)) {
+      const samples = m.finmind_history_readback_samples;
+      const reclaimed = m.finmind_history_C_reclaimed;
+      const staging = m.finmind_history_empty_staging;
+      article.append(make("p", "storage-clock",
+        `D 到 E 核對通過 ${number(samples)}／3 個子樹樣本 · C 已回收 ${number(reclaimed)} 檔` +
+        (staging > 0 ? ` · ${number(staging)} 個空暫存檔未列入封存` : "")));
+    }
     const amount = p.metric === "bytes" ? p.completed_bytes : p.completed_items;
     const total = p.metric === "bytes" ? p.total_bytes : p.total_items;
-    if (row.phase !== "waiting_accepted_transport") article.append(bar(amount, total,
+    const censusEstimate = row.eta?.scope === "finmind_source_census_estimate" && known(m.finmind_census_estimated_files);
+    if (censusEstimate) {
+      article.append(bar(p.completed_items, m.finmind_census_estimated_files, "已清點檔案占預估工作量"));
+      article.append(make("p", "storage-clock", `已清點 ${number(p.completed_items)} 檔／預估 ${number(m.finmind_census_estimated_files)} 檔。上輪 ${number(m.finmind_census_previous_files)} 檔中，本輪沿用固定歷史 ${number(m.finmind_census_excluded_files)} 檔。實際檔數隨增量變動。`));
+    } else if (row.phase !== "waiting_accepted_transport") article.append(bar(amount, total,
       row.phase === "workspace_seed_copy" && p.metric === "items" ? "rsync 清單檢查進度，尚未讀回驗收" : "本階段計量進度"));
     if (known(p.completed_bytes) && known(p.total_bytes) && p.total_bytes > 0
         && known(p.completed_items) && known(p.total_items) && p.total_items > 0) {
@@ -435,7 +665,7 @@
         `${row.phase === "waiting_new_sealed_packs" ? "目前候選" : "本階段"} ${p.percent.toFixed(2)}%${suffix}`));
     }
     const eta = row.eta || {};
-    let estimate = row.complete_evidence && ["local_testing_cleanup", "d_testing_cleanup"].includes(row.kind)
+    let estimate = row.complete_evidence && ["local_testing_cleanup", "d_testing_cleanup", "workspace_testing_cleanup"].includes(row.kind)
       ? `固定測試清單清理完成 ${date(row.observed_at_utc)}（台北）；這是直接刪除回執，並非冷庫或 NAS 還原證明。`
       : row.complete_evidence ? `本範圍完成 ${date(row.observed_at_utc)}（台北）；已通過原程序驗收。`
       : row.phase === "waiting_accepted_transport" ? "目前沒有待回收的已驗收副本；新批次驗收後由原排程接續。"
@@ -444,7 +674,8 @@
       estimate = "完成時間待估：盤後開始核對後，才有實際速度與進度可供估算。";
     }
     if (eta.state === "estimated" && known(eta.remaining_seconds) && eta.completion_at_utc) {
-      estimate = `${eta.scope === "remaining_source_content" ? "來源內容核對預估完成" : eta.scope === "rsync_filelist_estimate" ? "rsync 清單檢查粗估完成" : "本階段預估完成"} ${date(eta.completion_at_utc)}（台北；剩 ${duration(eta.remaining_seconds)}）`;
+      estimate = `${censusEstimate ? "FinMind 來源清點粗估完成" : eta.scope === "remaining_source_content" ? "來源內容核對預估完成" : eta.scope === "rsync_filelist_estimate" ? "rsync 清單檢查粗估完成" : "本階段預估完成"} ${date(eta.completion_at_utc)}（台北；剩 ${duration(eta.remaining_seconds)}）`;
+      if (censusEstimate) estimate += "。封裝、D 槽提交及讀取交接另計";
       if (known(eta.fastest_seconds)) estimate += ` · 最快 ${duration(eta.fastest_seconds)}`;
       if (known(eta.slowest_seconds)) estimate += `／較慢 ${duration(eta.slowest_seconds)}`;
       else if (known(eta.fastest_seconds)) estimate += "／較慢上界待估";
@@ -452,7 +683,71 @@
       if (eta.scope === "remaining_source_content") estimate += "；依組內逐檔進度估算，後續封存提交與還原另計。";
       if (eta.scope === "rsync_filelist_estimate") estimate += "；依近期檔案清單檢查速度粗估，不包含傳輸尾端、完整 SHA 讀回與路徑切換。";
     }
+    if (row.phase === "censusing_source" && known(eta.rate_per_second) && !eta.completion_at_utc)
+      estimate += ` · 近期每秒清點 ${number(Math.round(eta.rate_per_second))} 檔`;
+    if (row.kind === "archive_workspace_reclaim" && state.data?.archive_return) {
+      const live = state.data.archive_return;
+      estimate = live.forecast && !live.stale
+        ? `依已核對封包與 D 淨空間變化，整批預計 ${date(live.forecast.finish_at)} 完成（台北）。`
+        : "回存與核對的最新工時請見上方 E 工作卷回存 D 冷庫。";
+    }
     article.append(make("p", "storage-operation-estimate", estimate));
+    const lifecycle = row.kind === "offline_replay_pair" && row.subject === "offline-workset-shioaji-sdk"
+      ? row.lifecycle_forecast || {} : {};
+    const lifecycleCurrent = !row.stale && (!row.progress_stale || row.complete_evidence);
+    if (lifecycleCurrent && lifecycle.state === "estimated" && lifecycle.completion_at_utc) {
+      article.append(make("p", "storage-operation-estimate storage-operation-lifecycle",
+        `永豐 SDK 整體預估完成 ${date(lifecycle.completion_at_utc)}（台北；剩 ${duration(lifecycle.remaining_seconds)}）` +
+        ` · 較快情境 ${duration(lifecycle.fastest_seconds)}／較慢情境 ${duration(lifecycle.slowest_seconds)}` +
+        "。包含 D 發布、讀取交接及 C 副本回收；目前階段隨實際速度更新，後續階段依本機分段實測粗估，可信度低，會隨負載調整。"));
+    }
+    if (row.subject === "offline-workset-shioaji-sdk" && known(m.candidate_C_files_reclaimed)
+        && known(m.candidate_C_files_total) && m.candidate_C_files_total > 0) {
+      const reclaimed = m.candidate_C_files_reclaimed;
+      const total = m.candidate_C_files_total;
+      const allocation = known(m.candidate_C_allocated_bytes_reclaimed)
+        ? ` · 日誌估計已釋出 ${bytes(m.candidate_C_allocated_bytes_reclaimed)}` : "";
+      article.append(make("p", "storage-clock storage-operation-retirement-progress",
+        `C 槽已回收 ${number(reclaimed)}／${number(total)} 檔（${percentage(reclaimed, total).toFixed(2)}%）${allocation}`));
+    }
+    if (row.subject === "offline-workset-shioaji-sdk" && row.phase === "offline_replay_pack"
+        && m.candidate_sdk_cache_enabled === 1) {
+      article.append(make("p", "storage-copy",
+        `${number(m.candidate_sdk_read_workers)} 路預讀、單一循序封裝；本輪 E 內容核對命中 ${number(m.candidate_sdk_cache_hits)} 檔、回退 C 原件 ${number(m.candidate_sdk_cache_fallbacks)} 檔。每檔仍核對原始 SHA。`));
+    }
+    if (row.kind === "offline_replay_pair" && (row.subject?.startsWith("offline-candidate-") || m.candidate_working_set === 1)) {
+      const stages = [...(row.subject === "offline-workset-shioaji-sdk" ? [["candidate_sdk_writer_ready", "C／E 完整核對與 SDK 寫入交接 E；C 基底保留"]] : []),
+        ["candidate_source_indexed", "來源清冊與 SHA 核對"], ["candidate_E_sealed", "E 循序封裝"],
+        ["candidate_D_published", "D 發布"], ["candidate_reader_ready", "固定版本讀取交接"],
+        ...(m.candidate_working_set === 1 ? [["candidate_original_reader_ready", "E 工作副本、原路徑及執行命名空間交接"]] : []),
+        ...(row.subject === "offline-workset-shioaji-sdk"
+          ? [["candidate_E_clean", "E 暫存封包清理"], ["candidate_C_retired", "C 舊副本回收"]]
+          : [["candidate_C_retired", "C 舊副本回收"], ["candidate_E_clean", "E 暫存封包清理"]])];
+      const detail = make("details", "storage-operation-receipt");
+      rememberDetails(detail, "storage/task/phases/" + row.id);
+      detail.append(make("summary", "", `${stages.length} 階段排程與完成時間`));
+      const forecastIds = {candidate_sdk_writer_ready: "e_copy", candidate_source_indexed: "index",
+        candidate_E_sealed: "repack", candidate_D_published: "d_new", candidate_reader_ready: "reader",
+        candidate_original_reader_ready: "e_handoff", candidate_E_clean: "old_gc", candidate_C_retired: "retire"};
+      const forecasts = new Map(lifecycleCurrent && lifecycle.state === "estimated"
+        ? (lifecycle.stages || []).map(stage => [stage.id, stage]) : []);
+      const next = stages.findIndex(([key]) => m[key] !== 1);
+      stages.forEach(([key, name], i) => {
+        const state = m[key] === 1 ? "已完成" : i === next && row.state === "blocked" ? "等待條件解除"
+          : i === next && row.state === "running" ? "進行中" : "依序接續";
+        const projected = forecasts.get(forecastIds[key]);
+        const end = m[key] !== 1 && projected?.completion_at_utc
+          ? `；階段完成粗估 ${date(projected.completion_at_utc)}（台北）`
+          : i === next && eta.state === "estimated" && eta.completion_at_utc
+          ? `；本階段預估 ${date(eta.completion_at_utc)}（台北）`
+          : m[key] === 1 ? "" : "；完成時間待該階段吞吐量取樣";
+        detail.append(make("p", "storage-copy", `${i + 1}. ${name}：${state}${end}`));
+      });
+      detail.append(make("p", "storage-copy", "後續階段沿原排程自動接續；單階段預估不代表整份資料已遷移。按需還原使用 E，預設一天租約，使用中的檔案保留。"));
+      if (m.candidate_working_set === 1) detail.append(make("p", "storage-copy",
+        "原路徑保持可讀，執行命名空間交接沿用原掛載限制。SDK／研究工作副本位於 E；後續 E 新寫入不代表已進 D，工作副本不使用舊版不可變 READY 自動清除。"));
+      article.append(detail);
+    }
     if (row.owner_deadline_at_utc && row.reason_code === "handoff_archive_legacy_timeout") {
       const deadline = Date.parse(row.owner_deadline_at_utc);
       article.append(make("p", "storage-clock storage-operation-capacity-wait", Number.isFinite(deadline) && deadline <= Date.now()
@@ -487,6 +782,8 @@
       const headHandoffBlocked = row.state === "blocked" &&
         ["repack_foreign_head_wait", "retirement_current_head"].includes(row.reason_code);
       const text = row.stale ? "本次尚未取得新觀測，無法確認自動接續狀況"
+        : row.kind === "remote_archive_format"
+          ? "每分鐘核對政策採用回執；實際傳輸仍依原備份啟用狀態、接收條件及資料驗收接續"
         : headHandoffBlocked && follow.automatic
           ? row.reason_code === "retirement_current_head"
             ? "符合條件且已有新 D 版本的公開資料，需檢查遠端狀態與交接；交接排程狀態另行顯示，尚未完成的版本仍保留。"
@@ -511,6 +808,7 @@
     }
     const details = make("details", "storage-operation-receipt");
     details.dataset.operationDetail = row.id;
+    rememberDetails(details, "storage/task/receipt/" + row.id);
     const clockLabel = row.kind === "transport" && row.notification_observation === "retry"
       ? "通知重試觀測時間" : `原始${row.complete_evidence ? "驗收" : "進度"}時間`;
     details.append(make("summary", "", "量測時間與證據範圍"), make("p", "storage-copy", row.scope),
@@ -529,29 +827,14 @@
     article.append(details);
     return article;
   }
-  function rememberOpenOperations() {
-    for (const detail of section.querySelectorAll("[data-operation-detail]")) {
-      if (detail.open) operationList.open.add(detail.dataset.operationDetail);
-      else operationList.open.delete(detail.dataset.operationDetail);
-    }
-  }
-  function operationCards(rows) {
-    return rows.map(row => {
-      const card = operationCard(row);
-      const detail = card.querySelector("[data-operation-detail]");
-      if (detail) detail.open = operationList.open.has(detail.dataset.operationDetail);
-      return card;
-    });
-  }
   function renderOtherOperations() {
     const target = $("storage-operation-other-tasks");
     if (!$("storage-operations-more").open) { target.replaceChildren(); return; }
-    const cards = operationCards(operationList.rows.slice(0, operationList.visible));
+    const cards = operationList.rows.slice(0, operationList.visible).map(operationCard);
     if (operationList.rows.length > operationList.visible) {
       const button = make("button", "", `再顯示 100 項（還有 ${number(operationList.rows.length - operationList.visible)} 項）`);
       button.type = "button";
       button.addEventListener("click", () => {
-        rememberOpenOperations();
         operationList.visible += 100;
         renderOtherOperations();
       });
@@ -565,21 +848,27 @@
       target.replaceChildren(make("p", "storage-copy", "等待原觀測器提供儲存分工與增量設定。"));
       return;
     }
-    const roles = make("div", "storage-archive-roles");
-    for (const [label, text] of [
-      ["C／WSL · 服務", "程式、網站、下載器、現行帳本與服務必要工作集。"],
-      ["E · 增量與備份中轉", "下載、整理、解壓、舊包中轉；D 不足時保存已登錄封存。"],
-      ["D · 壓縮備份", "同資料夾／資料集集中封裝，穩定內容重用，盡量循序讀寫。"],
-    ]) {
-      const item = make("div", "storage-archive-role");
-      item.append(make("strong", "", label), make("p", "storage-copy", text));
-      roles.append(item);
-    }
     const window = policy.daily_merge_window;
     const period = `${String(window.start_hour).padStart(2, "0")}:00–${String(window.end_hour).padStart(2, "0")}:00`;
+    const mode = policy.migration_window?.mode;
     const schedule = observerStale ? "設定快照已過期，等待本次觀測。"
-      : `${policy.daily_window_open ? "目前在合併時段" : policy.next_daily_merge_start_at_utc ? `下一個允許開始時點 ${date(policy.next_daily_merge_start_at_utc)}（台北）` : "下次開始時點待確認"}；${policy.migration_catchup ? "此次遷移補整另由原排程持續輪轉。" : "日常合併依時段處理。"}`;
-    const packing = `按資料集封裝，目標每包約 ${bytes(policy.dataset_pack_target_bytes)} 原始成員；舊包交接每批最多 ${bytes(policy.maximum_transfer_wave_bytes)}。這是工作量上限，並非完成時間。`;
+      : mode === "continuous" ? "本機遷移全天執行，包含休市與開盤。各項交接驗收完成後，自動切回例行增量。"
+      : `${mode === "incremental_only" ? "本機遷移已驗收，已切回例行增量。" : ""}每日 ${period}（台北）整理增量。`
+        + (policy.daily_window_open ? "目前在例行合併時段。" : policy.next_daily_merge_start_at_utc
+          ? `下次例行合併 ${date(policy.next_daily_merge_start_at_utc)}（台北）。` : "");
+    const names = {catalog:"固定來源", D_residency:"D 回存", repacking:"封裝",
+      old_generations:"舊封包", C_retirement:"C 交接", daily_baseline:"例行基底"};
+    const pending = Object.entries(policy.migration_window?.pending || {}).filter(([key]) => names[key]);
+    const queue = pending.map(([key, count]) => `${names[key]} ${known(count) ? number(count) : "等候核對"}`).join(" · ");
+    const packingTarget = policy.dataset_pack_mode === "no_byte_split"
+      ? "按資料集聚合，不按固定容量切包；保留資料夾邊界與有界記憶體緩衝。"
+      : policy.dataset_pack_target_bytes > 0 ? `按資料集封裝，目標每包約 ${bytes(policy.dataset_pack_target_bytes)} 原始成員。`
+        : "封裝大小設定待確認。";
+    const transferTarget = policy.transfer_wave_mode === "available_capacity"
+      ? "舊包交接依 E 槽實體與檔案系統可用空間，扣除工作預留量及其他寫入工作後自動分批，無固定 GiB 上限。"
+      : policy.maximum_transfer_wave_bytes > 0 ? `舊包交接每批最多 ${bytes(policy.maximum_transfer_wave_bytes)}。`
+        : "舊包交接容量設定待確認。";
+    const packing = `${packingTarget}${transferTarget}`;
     const versioning = policy.ordinary_history_retention === "current-and-research-pins"
       && policy.physical_version === "reuse_immutable_parts_and_sha256_chunks"
       ? "冷庫完整清冊重用既有物件，新增或修訂內容才增加封存負載；研究固定版本共用未變內容。普通中間版本由原引用回收器清理，舊版獨有資料與服務依賴繼續保留。"
@@ -588,16 +877,460 @@
       ? "尚待完成：一般原始工作檔的自動回收未全面啟用；FinLab／FinMind／TEJ 等仍需逐來源接妥按需讀取。使用中的 raw 先保留，不把它標成遷移完成。"
       : policy.general_raw_retirement_enabled == null ? "原始工作檔回收設定尚未確認；各來源仍依自己的讀取能力與原回收條件處理。"
         : "已宣告一般來源回收設定；實際就緒與刪除仍依逐來源收據判定。";
-    target.replaceChildren(make("h4", "", "目標分工與目前設定"), roles,
+    target.replaceChildren(make("h4", "", "封裝、版本與增量設定"),
       make("p", "storage-copy", versioning), make("p", "storage-copy", packing),
-      make("p", "storage-clock", `每日 ${period}（台北）開始合併。${schedule}`),
+      make("p", "storage-copy", "來源合併：已登錄的資料按自然鍵採最新值，保留舊版獨有歷史與現行獨有路徑；尚未逐筆比較的來源另外標示，不把選用新版當成完整歷史驗收。"),
+      make("p", "storage-clock", schedule),
+      ...(!observerStale && mode === "continuous" && queue ? [make("p", "storage-copy", `待驗收 · ${queue}`)] : []),
       make("p", "storage-policy-gap", gap));
   }
 
-  function renderOperations(value) {
+  function renderLocalArchitecture(value, activity) {
+    const target = $("storage-local-architecture");
+    if (!target) return;
+    const previousCensus = target.querySelector("[data-c-wsl-inventory]");
+    const censusWasFocused = previousCensus?.querySelector("summary") === document.activeElement;
+    if (!value || value.contract !== "stockagent.local_storage_architecture.v1") {
+      target.replaceChildren(make("p", "storage-copy", "本機架構摘要等待量測。")); return;
+    }
+    const roles = make("div", "storage-archive-roles");
+    for (const row of value.roles || []) {
+      const item = make("div", "storage-archive-role");
+      item.append(make("strong", "", row.label), make("p", "storage-copy", row.purpose),
+        make("p", "storage-copy", `已用 ${bytes(row.used_bytes)} · 可新增量保守上限 ${bytes(row.available_bytes)}`),
+        make("p", "storage-clock", `${date(row.capacity_observed_at_utc)} · 尚未扣服務與封裝預留空間`),
+        make("p", "storage-clock", `已分類 ${row.classification_is_lower_bound ? "至少 " : ""}${bytes(row.classified_bytes)}${row.classification_state !== "complete" ? "，目錄清點尚未完整" : "（已登錄目錄）"}；${date(row.classification_observed_at_utc)}${row.classification_stale ? " · 舊觀測" : ""}`));
+      roles.append(item);
+    }
+    const queue = value.queued_work || {};
+    const progress = `本機遷移工作：${number(queue.running || 0)} 執行中、${number(queue.waiting || 0)} 排隊、${number(queue.blocked || 0)} 等待條件。不同來源與 E 整理可並行，D 提交及刪除依原引用鎖輪轉。`;
+    const hold = known(value.unknown_objects) ? `未確認來源 ${number(value.unknown_objects)} 個（${bytes(value.unknown_bytes)}）留在 E，證據確認後自動接續。` : "未確認來源清冊等待更新。";
+    const raw = value.general_raw_retirement_enabled ? "已登錄來源依各自交接收據回收。"
+      : "一般 raw 工作檔的按需讀取尚未全部接妥，因此不會全面刪除；現行服務、研究引用與獨有資料保留。";
+    const scratch = value.empty_metadata_maintenance || {};
+    target.replaceChildren(make("h4", "", "本機架構現況與下一步"), roles,
+      make("p", "storage-copy", progress), make("p", "storage-copy", hold), make("p", "storage-copy", raw),
+      make("p", "storage-clock", `WSL 與 C、E 工作卷與 E 實體碟是包含關係，容量不相加。整體完成時間仍待來源與引用交接確認；各階段時間見下方。${value.local_only_lookup ? " 本輪來源查找限本機。" : ""}`));
+    const latestFootprint = value.encoded_footprint;
+    const footprint = latestFootprint?.previous_complete || latestFootprint;
+    if (footprint?.contract === "stockagent.encoded_archive_footprint.v1") {
+      const detail = make("div", "storage-archive-role");
+      detail.dataset.encodedFootprint = "true";
+      if (latestFootprint.previous_complete) {
+        detail.append(make("p", "storage-clock", `顯示最近一次完整盤點。更新於 ${date(latestFootprint.observed_at_utc)} 的這一輪仍有 ${number(latestFootprint.incomplete_datasets)} 個命名空間待核對，已觀測部分共 ${bytes(latestFootprint.retained_encoded_bytes)}。`));
+      }
+      if (footprint.basis === "individual_namespace_receipts") {
+        detail.append(make("p", "storage-clock", `個別清冊量測期間 ${date(footprint.earliest_observation_utc)} 至 ${date(footprint.observed_at_utc)}。${footprint.stale ? "這批量測已超過十二小時。" : ""}等待整批磁碟盤點更新。`));
+      }
+      detail.append(make("strong", "", "冷封存需要多少空間"),
+        make("p", "storage-copy", `D 單份冷庫的編碼容量已依 SHA 去重。現行版本 ${bytes(footprint.current_encoded_bytes)}，另加歷史獨用 ${bytes(footprint.history_only_encoded_bytes)}，合計 ${bytes(footprint.retained_encoded_bytes)}。E 按需使用的空間另計。`),
+        make("p", "storage-copy", `近七個完整台北曆日，留存封包首次出現在清冊的日均 ${bytes(footprint.last_seven_full_days_first_reference_bytes / 7)}，單日最高 ${bytes(footprint.last_seven_full_days_peak_first_reference_bytes)}。包含回補及重封裝；來源每日新增須另計。`),
+        make("p", "storage-clock", `${date(footprint.observed_at_utc)} · ${number(footprint.namespace_count)} 個已觀測命名空間、${number(footprint.manifest_count)} 個版本。${footprint.incomplete_datasets ? `另有 ${number(footprint.incomplete_datasets)} 個命名空間待觀測。` : ""}容量含還原清冊，磁碟配置、熱工作集及可回收量另計。`));
+      const delta = footprint.since_last_complete_census;
+      const published = footprint.last_seven_full_days_observed_incremental;
+      if (published) detail.append(make("p", "storage-copy",
+        `近七日有新增計量的日常發布 ${number(published.publications)} 次，異動檔案 ${bytes(published.changed_file_logical_bytes)}，新增封存編碼 ${bytes(published.installed_encoded_bytes)}。`));
+      detail.append(make("p", "storage-clock", delta
+        ? `自 ${date(delta.from_utc)}，首次觀測到的新編碼 ${bytes(delta.first_observed_bytes)}；留存量淨變化 ${delta.net_retained_bytes < 0 ? "−" : "+"}${bytes(Math.abs(delta.net_retained_bytes))}。`
+        : "兩次完整盤點後顯示期間新增編碼與留存量淨變化。"));
+      target.append(detail);
+    }
+    if (scratch.state !== "unknown") target.append(make("p", "storage-copy",
+      `閒置空索引維護：本輪已釋放 ${bytes(scratch.allocated_bytes_reclaimed)}${known(scratch.cumulative_allocated_bytes_reclaimed) ? `；歷來 ${number(scratch.retired_indexes_total || 0)} 個索引共釋放 ${bytes(scratch.cumulative_allocated_bytes_reclaimed)}` : ""}；${date(scratch.observed_at_utc)}。每小時沿既有維護排程核對，原始資料與冷庫物件不在此清理範圍。`));
+    if (activity?.metrics) {
+      const group = make("div", "storage-archive-role");
+      group.append(make("strong", "", "每日資料量"), make("p", "storage-clock",
+        `截至 ${activity.as_of_day} 的完整曆日（台北）${activity.stale ? " · 舊觀測" : ""}。各列的計量方式不同。`));
+      for (const [id, label] of [
+        ["observed_daily_merge_encoded_bytes", "原排程有完成收據的日常增量封存"],
+        ["shioaji_last_modified_file_bytes", "永豐現存檔案修改量"],
+        ["finmind_complement_current_task_bytes", "FinMind 一般與補充任務帳列量"],
+        ["finmind_sponsor_current_task_bytes", "FinMind Sponsor 任務帳列量"],
+        ["finlab_quota_window_peak_sample_bytes", "FinLab 官方流量取樣（日最高）"],
+        ["C_WSL_net_volume_bytes", "C 上的 WSL 淨變化"], ["E_ext4_net_volume_bytes", "E 工作卷淨變化"],
+        ["D_net_volume_bytes", "D 實體卷淨變化"]]) {
+        const row = activity.metrics[id];
+        if (row) group.append(make("p", "storage-copy", `${label}　${row.mean_bytes < 0 ? "−" : ""}${bytes(Math.abs(row.mean_bytes))}／日 · 近 ${row.calendar_days} 日，${row.days_with_records} 日有紀錄`));
+      }
+      target.append(group);
+    }
+    const census = value.c_wsl_inventory;
+    if (census?.contract === "stockagent.c_wsl_inventory.v1") {
+      const details = make("details", "storage-operation-details");
+      details.dataset.cWslInventory = "true";
+      rememberDetails(details, "storage/c-wsl-inventory");
+      details.append(make("summary", "", "C／WSL 大份資料：用途、可移項目與保留原因"),
+        make("p", "storage-clock", `盤點紀錄 ${date(census.observed_at_utc)}${census.stale ? " · 舊觀測" : ""}；${census.full_scan_complete ? "已完成本輪登錄目錄掃描" : "尚有未涵蓋或掃描中變動的目錄"}。不同列可能有父子或共用 inode 關係，容量不相加。`));
+      if (census.source_roots?.rows?.length) {
+        details.append(make("h5", "", "C 的 10 個資料目錄"),
+          make("p", "storage-clock", `配置量取樣 ${date(census.source_roots.observed_at_utc)}${census.source_roots.stale ? " · 舊觀測" : ""}。工作狀態與工期每分鐘刷新。`));
+        for (const row of census.source_roots.rows) {
+          const line = make("div", "storage-archive-role");
+          const size = row.scan_state === "complete" ? bytes(row.allocated_bytes)
+            : known(row.allocated_bytes) ? `已量測至少 ${bytes(row.allocated_bytes)}` : "容量量測中";
+          const counted = known(row.parts_total) && row.scan_state !== "complete"
+            ? ` · 掃描 ${number(row.parts_measured || 0)}／${number(row.parts_total)} 部分` : "";
+          line.append(make("strong", "", row.id), make("p", "storage-copy", size + counted));
+          if (row.D_manifest_at_utc) line.append(make("p", "storage-clock", `D 已有封存清冊 ${date(row.D_manifest_at_utc)}`));
+          if (row.previous_E_handoffs) line.append(make("p", "storage-clock", `已有 ${number(row.previous_E_handoffs)} 個子範圍交接至 E。`));
+          if (row.retention_reason) line.append(make("p", "storage-copy", row.retention_reason));
+          if (row.task) {
+            const eta = row.task.eta?.completion_at_utc;
+            line.append(make("p", "storage-copy", `${row.task.phase_label || "等待原排程"}${row.task.reason ? ` · ${row.task.reason}` : ""}${eta ? ` · 本階段預估 ${date(eta)}` : " · 等待本階段工期取樣"}`));
+          }
+          details.append(line);
+        }
+      }
+      for (const row of census.rows || []) {
+        let progress = "";
+        if (known(row.enrolled_datasets)) progress = ` · ${number(row.completed_datasets)}／${number(row.enrolled_datasets)} 份完成，已回收 ${bytes(row.reclaimed_allocated_bytes)}${known(row.E_working_copies) ? `；E 工作副本 ${number(row.E_working_copies)} 份` : ""}`;
+        details.append(make("p", "storage-copy", `${row.label}：盤點 ${bytes(row.allocated_bytes)}${progress}。${row.reason}`));
+      }
+      target.append(details);
+      if (censusWasFocused) details.querySelector("summary")?.focus({preventScroll: true});
+    }
+  }
+  function renderReturnPipeline(value) {
+    const panel = $("storage-return-pipeline");
+    panel.hidden = value?.contract !== "stockagent.archive_return_progress.v1";
+    if (panel.hidden) return;
+    const ref = value.reference;
+    const summary = ref ? `自 ${date(ref.at)} 起，已完成 ${number(ref.returned_objects)}／${number(ref.objects)} 包，回存並回收 ${bytes(ref.returned_bytes)}／${bytes(ref.bytes)}。` : "";
+    const small = known(ref?.small_objects) && known(value.small_objects)
+      ? `小於 64 MiB 的封包已回收 ${number(ref.small_objects - value.small_objects)}／${number(ref.small_objects)} 包，尚餘 ${number(value.small_objects)} 包。`
+      : known(value.small_objects) && value.small_objects ? `其中 ${number(value.small_objects)} 包小於 64 MiB。` : "";
+    $("storage-return-summary").textContent = `${summary}尚餘 ${number(value.remaining_objects)} 包，共 ${bytes(value.remaining_bytes)}。` +
+      small;
+    const bar = $("storage-return-bar");
+    bar.hidden = !ref;
+    if (ref) { bar.max = ref.bytes || 1; bar.value = ref.returned_bytes; }
+    const fc = value.forecast;
+    const runway = value.migration_runway;
+    let runwayStatus = "";
+    if (runway) {
+      runwayStatus = `D 槽遷移目標 ${bytes(runway.target_bytes)}。`;
+      if (runway.shortfall_bytes === 0) {
+        runwayStatus += "已達目前目標。";
+      } else {
+        runwayStatus += `還差 ${bytes(runway.shortfall_bytes)}。`;
+        if (runway.finish_at) {
+          runwayStatus += `依 D 槽實際可用空間的淨增加速度，預估 ${date(runway.finish_at)} 達標（台北）。`;
+          if (runway.fast_at !== runway.slow_at) {
+            runwayStatus += `較快至較慢的估計為 ${date(runway.fast_at)}～${date(runway.slow_at)}。`;
+          }
+        } else {
+          runwayStatus += "正在量測可用空間的淨變化。";
+        }
+      }
+    }
+    const forecast = fc && fc.bytes_per_second > 0
+      ? `預計整批 ${date(fc.finish_at)} 完成（台北）。取樣${duration(fc.sample_seconds)}，已完成速度 ${(fc.bytes_per_second * 3600 / 1024 ** 3).toFixed(1)} GiB／小時。` +
+        (fc.fast_at !== fc.slow_at ? `較快與較慢觀測為 ${date(fc.fast_at)}～${date(fc.slow_at)}。` : "")
+      : value.remaining_objects === 0 && fc ? `已於 ${date(fc.finish_at)} 核對 E 槽回存佇列已清空。`
+      : value.stale ? "等待新的工作收據以更新工期。"
+      : value.forecast_waiting_for_D_release ? "回存等待 D 槽釋出空間，預估時間將在新收據確認後更新。"
+      : value.forecast_sampling_after_D_release ? "D 槽已釋出空間，正在用恢復後的收據重算完成時間。"
+      : "正在量測已完成封包與 D 淨空間的變化，再更新整批完成時間。";
+    let comparison = "";
+    if (ref?.compare_finish_at && value.remaining_objects) {
+      const goal = Date.parse(ref.compare_finish_at), observed = Date.parse(value.observed_at);
+      const hours = (goal-observed)/3600000;
+      if (hours <= 0) {
+        comparison = ` 上次預估 ${date(ref.compare_finish_at)}，已逾時。`;
+      } else if (fc?.finish_at) {
+        const pace = (value.remaining_bytes / 1024**3 / hours).toFixed(1);
+        comparison = ` 上次預估 ${date(ref.compare_finish_at)}，依本次估計${Date.parse(fc.finish_at) <= goal ? "可趕上" : "會延後"}，接下來至少需 ${pace} GiB／小時。`;
+      }
+    }
+    const recent = Number.isFinite(fc?.recent_bytes_per_second) && fc.recent_bytes_per_second >= 0 && fc.recent_sample_seconds > 0 ?
+      `最近 ${Math.round(fc.recent_sample_seconds/60)} 分鐘實際回收 ${(fc.recent_bytes_per_second*3600/1024**3).toFixed(1)} GiB／小時。` : "";
+    const measured = fc?.measured_work_fraction > 0 ?
+      `取樣期間，D 空間整理與封包回存的實測作業時間占 ${Math.round(fc.measured_work_fraction*100)}%。` : "";
+    $("storage-return-eta").textContent = [forecast + comparison + recent + measured, runwayStatus].filter(Boolean).join(" ");
+    const reasons = {D_capacity:"等待 D 可寫空間", E_reader:"等待 E 讀者釋放檔案", publication_lock:"等待發布鎖",
+      dataset_versions:"等待版本程序釋鎖", source_replication:"等待複寫鎖", catalog:"等待目錄鎖",
+      public_publisher:"等待公開庫釋鎖", private_publisher:"等待私有庫釋鎖",active_object_reader:"等待檔案讀者",
+      windows_transport:"等待 Windows 磁碟通道重試",native_readback:"等待完整讀回",return_retry:"原排程已安排重試",
+      stale_receipt:"等待原程序更新",capacity_wait:"等待暫存空間",no_candidate:"盤點可處理封包",
+      backup_stream:"等待既有備份工作",D_installer:"等待 D 提交程序",
+      retirement_intent:"等待 D 舊封包回收程序讓出下一批",retirement_turn:"等待 D 舊封包回收程序完成本批"};
+    const holder = {E_return:"E 回存程序",D_funding:"D 釋放空間程序",versions:"資料版本程序",research:"研究版本程序",install:"D 提交程序",backup:"既有備份程序",retirement:"舊封包回收程序"};
+    const held = key => holder[value[key]] ? `（${holder[value[key]]}持鎖）` : "";
+    const current = value.phase;
+    let next = (reasons[value.return_blocker] || "等待下一包") + held("return_blocker_holder");
+    if (value.return_blocker === "D_capacity" && [value.D_free,value.D_reserve,value.D_prepared].every(known)) {
+      const available = Math.max(0, value.D_free-value.D_reserve-value.D_prepared);
+      next += `。D 可用 ${bytes(value.D_free)}，其中保留 ${bytes(value.D_reserve)}、待提交預留 ${bytes(value.D_prepared)}，本批可寫 ${bytes(available)}。`;
+    }
+    const activeSize = bytes(value.active_bytes);
+    const details = {
+      fund: `原排程累計核對 ${number(value.D_verified)} 包，釋出 ${bytes(value.D_saved)}。目前${value.funding_state === "encoding" ? "正在壓縮" : reasons[value.blocker] || (value.D_gap === 0 ? "可供回存" : "由排程接續")}${held("blocker_holder")}`,
+      copy: current === "copy" ? `本包已寫入 ${bytes(value.active_copied_bytes)}／${activeSize}` : current ? "本包已寫入 D" : next,
+      verify: current === "verify" ? `逐位元組核對 ${activeSize}` : current === "retire" ? "本包已通過完整讀回" : "待 D 寫入完成",
+      retire: current === "retire" ? "核對 E 讀者與索引，回收本包" : `原排程累計已回收 ${bytes(value.E_reclaimed)}`
+    };
+    const titles = {fund:"D 釋出空間",copy:"E 寫入 D",verify:"D 獨立讀回",retire:"E 交接及回收"};
+    const body = $("storage-return-stages");
+    body.replaceChildren();
+    for (const key of Object.keys(titles)) {
+      const row = make("tr"), item = value.stages[key];
+      const label = make("th", "", titles[key]); label.scope = "row"; row.append(label);
+      const a = item.finish_from && date(item.finish_from), z = item.finish_to && date(item.finish_to);
+      const migrationFunding = key === "fund" && runway?.shortfall_bytes > 0;
+      const finish = migrationFunding ? (runway.finish_at ? date(runway.finish_at) : "量測 D 淨變化")
+        : z ? a && a !== z ? `${a}～${z}` : z : value.forecast_waiting_for_D_release ? "等待 D 槽釋出" : "取樣中";
+      row.append(make("td", "", details[key]), make("td", "", item.active_finish_at ? date(item.active_finish_at)
+        : value.stale ? "等待新收據" : current === key || key === "fund" && value.funding_state === "encoding" ? "取樣中" : "—"),
+        make("td", "", finish),
+        make("td", "", migrationFunding ? `還差 ${bytes(runway.shortfall_bytes)}`
+          : item.work_seconds === 0 ? "已足夠" : Number.isFinite(item.work_seconds) ? duration(item.work_seconds) : "取樣中"));
+      body.append(row);
+    }
+    $("storage-return-clock").textContent = `容量及排程取樣 ${date(value.observed_at)} · 回存程序 ${date(value.return_at)} · 最近回存進展 ${date(value.progress_at || value.return_at)} · 釋放空間收據 ${date(value.funding_at)}。各階段逐包交接，整批預估包含等待時間。`;
+  }
+  function renderSqlite(value, operations) {
+    const panel = $("storage-sqlite-delta");
+    panel.hidden = value?.contract !== "stockagent.sqlite_compaction_progress.v1";
+    if (panel.hidden) return;
+    const rows = value.members;
+    const old = rows.filter(r => r.old_verified).length, current = rows.filter(r => r.new_verified).length;
+    const written = rows.reduce((n,r) => n + (r.new_encoded_bytes || 0),0);
+    const measured = rows.filter(r => known(r.avoided_encoded_bytes));
+    const avoided = measured.reduce((n,r) => n + r.avoided_encoded_bytes,0);
+    const minute = seconds => `${number(Math.ceil(seconds / 60))} 分鐘`;
+    const at = seconds => date(new Date(seconds * 1000).toISOString());
+    $("storage-sqlite-bar").max = 2*rows.length;
+    $("storage-sqlite-bar").value = old+current;
+    $("storage-sqlite-progress").textContent = `原版本已還原 ${old}／${rows.length}，新版已提交且還原 ${current}／${rows.length}。取樣於 ${at(value.observed_at_epoch)}。`;
+    const audited = value.retention_checked_at_epoch ? `已核對回收，這批舊包在 D 釋出 ${bytes(value.D_reclaimed_bytes)}。` : "新舊版全數驗收後核對這批舊包可回收的空間。";
+    const savings = measured.length ? `${number(measured.length)} 個分塊增量版本比單獨編碼少寫 ${bytes(avoided)}。` : "";
+    $("storage-sqlite-space").textContent = `已提交的新編碼 ${bytes(written)}。${savings}${audited}原版本仍引用 ${number(value.D_reference_protected_objects)} 個舊包。`
+      + (known(value.D_all_measured_unlinks_bytes) ? `全冷庫自本輪起，經刪除最後硬連結實測共回收 ${bytes(value.D_all_measured_unlinks_bytes)}。` : "")
+      + (known(value.benchmark_reclaimed_bytes) ? `測試封存另釋出 ${bytes(value.benchmark_reclaimed_bytes)}。` : "");
+    const reasons = {D_capacity:"等 D 可寫空間",E_capacity:"等 E 工作空間",owner_busy:"等目前持鎖工作交接",reader_rollout:"等讀取端驗收",retry:"等原排程重試",source_identity:"等來源身分核對",protected:"原版本仍有引用",unobserved:"待取樣"};
+    const phases = {checking_original:"正在還原原版",waiting:"已排程",encoding:"正在封裝或驗證新版",checking_successor:"正在還原新版",complete:"新舊版皆已還原",unobserved:"待取樣"};
+    const writable = known(value.D_available) && known(value.D_reserve)
+      ? Math.max(0, value.D_available - value.D_reserve - (value.D_priority_reserved || 0)) : null;
+    const funded = known(writable) && known(value.E_remaining_bytes) && writable >= value.E_remaining_bytes;
+    const returns = operations?.tasks?.find(r => r.kind === "archive_workspace_reclaim");
+    const released = returns?.metrics?.archive_E_reclaimed_bytes;
+    const nextGap = value.pending_returns === 0 && value.smallest_E_object_bytes > 0 && known(writable)
+      ? Math.max(0, value.smallest_E_object_bytes - writable) : null;
+    $("storage-sqlite-return").textContent = `E 待回 D 共 ${number(value.E_remaining_objects)} 個封包、${bytes(value.E_remaining_bytes)}。`
+      + (known(writable) ? `D 可用 ${bytes(value.D_available)}，保留 ${bytes(value.D_reserve)}，本批可寫 ${bytes(writable)}。` : "")
+      + (nextGap > 0 ? `最小一包 ${bytes(value.smallest_E_object_bytes)}，再釋出 ${bytes(nextGap)} 即有空間回存一包。` : "")
+      + (known(released) ? `回存排程累計已釋出 E ${bytes(released)}（${date(returns.observed_at_utc)}）。` : "");
+    const census = $("storage-sqlite-census");
+    census.hidden = !Number.isFinite(value.D_census_epoch);
+    census.textContent = census.hidden ? "" : `${at(value.D_census_epoch)} 的 D 本機盤點中，${number(value.D_census_candidates)} 個物件（${bytes(value.D_census_candidate_bytes)}）未列入現存清冊。回收須另核對準備紀錄與可還原的副本。`;
+    const timeText = value.complete_eta_epoch ? `整體估計 ${at(value.complete_eta_epoch)}。`
+      : `整體完成時間待估，${funded ? "等待封裝與交接的實測速度" : "D 可寫空間仍不足以回存整批"}。`;
+    const transfer = known(value.E_transfer_min_seconds) && known(value.E_transfer_max_seconds)
+      ? `空間就緒後，按已量得的回存速度，純傳輸約 ${minute(value.E_transfer_min_seconds)}～${minute(value.E_transfer_max_seconds)}。` : "";
+    const verifyTime = current < rows.length && known(value.verification_work_seconds)
+      ? `依原版還原實測，待驗新版的逐檔讀回工作量約 ${minute(value.verification_work_seconds)}，另計封裝和等待。` : "";
+    $("storage-sqlite-eta").textContent = `${verifyTime}${timeText}${transfer}`;
+    $("storage-sqlite-members").replaceChildren(...rows.map(r => make("p","storage-copy",
+      `${r.label} · 原版${r.old_verified ? "已還原" : "待驗證"}，${phases[r.state]}`
+      + (r.new_verified ? (r.codec === 4 ? ` · 分塊增量，新增 ${bytes(r.new_encoded_bytes)}，少寫 ${bytes(r.avoided_encoded_bytes)}` : ` · 沿用現有資料物件，新增 ${bytes(r.new_encoded_bytes)}`) : "")
+      + (r.reason ? ` · ${reasons[r.reason]}` : "")
+      + (r.stage_eta_epoch ? ` · 此階段預計 ${at(r.stage_eta_epoch)} 完成` : "")
+      + (r.completed_at_epoch ? ` · 完成於 ${at(r.completed_at_epoch)}` : r.work_seconds > 0 ? ` · 原版還原實測 ${minute(r.work_seconds)}` : ""))));
+  }
+
+  function renderPreparedDispatch(plan, tasks, observerStale, funding, policy) {
+    const budget = $("storage-dispatch-budget"), target = $("storage-dispatch-rows");
+    const stale = observerStale || plan?.stale;
+    const dailyWindow = policy?.daily_merge_window;
+    const dailyHours = dailyWindow && [dailyWindow.start_hour, dailyWindow.end_hour]
+      .map(hour => `${String(hour).padStart(2, "0")}:00`).join("–");
+    $("storage-dispatch-sequence").textContent = "E 清點與封裝 → D 逐包寫入 → D 讀回核對 → E 回收。"
+      + (observerStale ? "" : policy?.migration_window?.mode === "continuous" ? "本機遷移全天執行，開盤照常接續。"
+        : dailyHours ? `例行增量整理 ${dailyHours}（台北）。` : "");
+    const available = known(plan?.D_available_bytes) && known(plan.D_floor_bytes)
+      ? Math.max(0, plan.D_available_bytes - plan.D_floor_bytes) : null;
+    budget.textContent = !plan ? "等待原排程的容量核對結果。" : stale
+      ? `上次派工觀測 ${date(plan.observed_at_utc)}，等待新一輪結果。`
+      : `派工核對 ${date(plan.observed_at_utc)} · 目前可派工 ${number(plan.ranked_count)} 批 · D 可供新寫入 ${bytes(available)}（預留 ${bytes(plan.D_floor_bytes)}） · E 工作卷可用 ${bytes(plan.E_available_bytes)}、實體可用 ${bytes(plan.E_host_available_bytes)} · 歷史暫存已驗收 ${number(plan.completed_history_count)} 批`
+        + (plan.next_check_at_utc ? ` · 下次排程檢查 ${date(plan.next_check_at_utc)}` : "");
+    const phases = {queued: "已排隊", read_D: "核對 D 固定歷史版本", unlink_E: "依日誌回收 E 暫存",
+      complete: "D 讀回及 E 回收完成", install_committed: "D 清冊已提交", install_cleaned: "D 已提交，E 工作副本已回收"};
+    const states = {waiting: "等待派工", waiting_relief: "等待 D 回收", running: "執行中", running_relief: "回收 D 空間",
+      waiting_capacity: "等待 D 寫入餘量", waiting_historical_proof: "等待舊版本或日誌核對", waiting_original_owner: "原程序執行中",
+      waiting_head_transition: "等待來源交接", waiting_dedup: "驗證可共用內容", waiting_v3_activation: "等待本機讀取驗收",
+      waiting_relief_head_owner: "等待原發布者交接", relief_completed: "舊封包已交接", completed: "已驗收", retrying: "待原排程重試"};
+    const errors = {capacity: "重新核對 D 餘量", workspace_capacity: "重新核對 E 實體和工作卷容量",
+      owner_busy: "原鎖使用中", retirement_turn: "等待原回收程序交棒", relief_reader_busy: "暫存有讀取引用",
+      foreign_head_wait: "等待來源交接", trading_priority: "交易保護時段"};
+    const dispatches = Array.isArray(plan?.rows) ? plan.rows : [];
+    const rows = dispatches.map(row => {
+      const entry = make("tr");
+      const title = make("th", "", `${known(row.rank) ? `${row.rank}. ` : ""}${row.label || "已登錄資料集"}`);
+      title.scope = "row";
+      const phase = row.phase !== "queued" ? phases[row.phase] : errors[row.error] || states[row.state];
+      let status = phase || "等待原程序";
+      if (row.E_only_priority && row.state !== "completed") status = `E 保有完整副本，優先回存 · ${status}`;
+      if (known(row.D_installed_objects) && known(row.D_install_total_objects))
+        status += ` · D 已寫入 ${row.D_installed_objects}／${row.D_install_total_objects} 個物件（${bytes(row.D_installed_bytes)}）`;
+      if (row.state !== "completed" && row.D_install_batch_bytes > 0) status += ` · 下一個物件需 ${bytes(row.D_install_batch_bytes)}`;
+      if (row.phase === "read_D" && known(row.D_read_bytes) && known(row.D_checked_bytes))
+        status += ` · ${bytes(row.D_checked_bytes)}／${bytes(row.D_read_bytes)}`;
+      if (row.D_gap_bytes > 0) status += ` · D 還差 ${bytes(row.D_gap_bytes)}`;
+      const time = row.completed_at_utc ? `完成 ${date(row.completed_at_utc)}`
+        : !stale && row.eta_at_utc ? `讀回估計 ${date(row.eta_at_utc)}`
+        : !stale && row.retry_at_utc ? `再查 ${date(row.retry_at_utc)}` : "等待可估時間";
+      const recovery = known(row.E_reclaimed_bytes) ? `已回收 ${bytes(row.E_reclaimed_bytes)}`
+        : known(row.E_removed_logical_bytes) ? `已移除檔案 ${bytes(row.E_removed_logical_bytes)}（邏輯大小）`
+        : known(row.E_reclaimable_bytes) ? `待驗收 ${bytes(row.E_reclaimable_bytes)}` : "—";
+      entry.append(title, make("td", "", status),
+        make("td", "", `${bytes(row.D_growth_bytes)}／${bytes(row.E_growth_bytes)}`),
+        make("td", "", recovery), make("td", "", time));
+      return entry;
+    });
+    const regular = tasks.filter(row => row.kind === "source_local_repack_queue");
+    const priority = {running: 0, waiting: 1, blocked: 2, completed: 3};
+    const waves = ["local-taifex-public-history", "local-bybit", "finmind-free"];
+    const waveTasks = waves.map(subject => tasks.find(row => row.subject === subject && !row.stale
+      && row.state === "running" && ["migration", "migration_publication"].includes(row.kind))
+      || tasks.find(row => row.subject === subject && row.kind === "migration_publication" && !row.stale)
+      || tasks.find(row => row.subject === subject && row.kind === "migration_dependency"
+        && !row.stale && known(row.metrics?.source_D_required_bytes))
+      || tasks.find(row => row.subject === subject && row.kind === "migration_dependency" && !row.stale
+        && row.reason_code !== "latest_successor_history_not_compared")
+      || tasks.find(row => row.subject === subject && row.phase === "source_wave_completed" && row.complete_evidence));
+    const scheduled = [...waveTasks.filter(Boolean), ...tasks.filter(row => row.kind === "private_subset_reuse"
+      && !waveTasks.some(wave => wave?.subject === row.subject))];
+    const dependencies = scheduled.sort((a, b) => (priority[a.state] ?? 2) - (priority[b.state] ?? 2)).map(task => {
+      const entry = make("tr"), label = make("th", "", task.label);
+      label.scope = "row";
+      const ordinary = regular.find(row => row.subject === task.subject && !row.stale);
+      const alternative = task.reason_code === "subset_not_covered" || ordinary?.complete_evidence ? ordinary : null;
+      const qualified = !observerStale && (!task.stale || task.complete_evidence);
+      const metrics = task.metrics || {};
+      const display = alternative || task;
+      let status = qualified ? (alternative || task.reason_code === "subset_not_covered"
+        ? (alternative ? `原資料集封裝 · ${alternative.phase_label}` : "採原資料集封裝，保留獨有資料")
+        : task.state === "running" ? task.phase_label : task.reason || task.phase_label) : "等待新一輪進度";
+      if (qualified && !alternative && task.state === "running" && known(task.progress?.completed_items)) {
+        status += known(task.progress.total_items)
+          ? ` · ${number(task.progress.completed_items)}／${number(task.progress.total_items)} 項`
+          : ` · 已處理 ${number(task.progress.completed_items)} 項`;
+      }
+      if (qualified && !alternative && task.state === "running" && known(task.progress?.completed_bytes) && known(task.progress?.total_bytes)
+          && (known(metrics.source_batch_D_encoded_bytes) || known(metrics.source_batch_E_growth_bytes)))
+        status += ` · ${bytes(task.progress.completed_bytes)}／${bytes(task.progress.total_bytes)}`;
+      if (qualified && known(metrics.control_files_examined)) status += ` · 已查 ${number(metrics.control_files_examined)} 個檔案，固定 ${number(metrics.controls_frozen)} 個控制檔`;
+      if (qualified && metrics.subset_D_gap_bytes > 0) status += ` · D 還差 ${bytes(metrics.subset_D_gap_bytes)}`;
+      if (qualified && known(metrics.source_D_required_bytes) && known(metrics.source_D_observed_bytes)) {
+        const gap = metrics.source_D_required_bytes - metrics.source_D_observed_bytes;
+        status += gap > 0 ? ` · D 尚需釋出 ${bytes(gap)}` : " · D 已達本批門檻";
+      }
+      if (qualified && known(metrics.source_E_required_bytes) && known(metrics.source_E_observed_bytes)) {
+        const gap = metrics.source_E_required_bytes - metrics.source_E_observed_bytes;
+        status += gap > 0 ? ` · E 尚需釋出 ${bytes(gap)}` : " · E 已達本批門檻";
+      }
+      if (qualified && metrics.previous_attempt_files > 0 && metrics.previous_attempt_total > 0)
+        status += ` · 上次核對 ${number(metrics.previous_attempt_files)}／${number(metrics.previous_attempt_total)} 檔（${bytes(metrics.previous_attempt_bytes)}）`;
+      if (qualified && task.previous_source_failure?.message) status += ` · ${task.previous_source_failure.message}`;
+      if (qualified && priorPacking(metrics)) status += ` · ${priorPacking(metrics)}`;
+      const expected = display.eta?.completion_at_utc;
+      const retry = display.next_attempt_at_utc || display.continuation?.next_check_at_utc;
+      const sourceFunding = task.reason_code === "physical_capacity" && funding && !funding.stale
+        && funding.source_publication?.dataset === task.subject ? funding.source_publication : null;
+      let timing = "等待可估時間";
+      if (qualified && known(metrics.subset_committed_epoch)) timing = `提交 ${date(new Date(metrics.subset_committed_epoch * 1000).toISOString())}`;
+      else if (qualified && expected && Date.parse(expected) > Date.now()) timing = `本階段估計 ${date(expected)}`;
+      else if (qualified && sourceFunding?.eta_at_utc && Date.parse(sourceFunding.eta_at_utc) > Date.now())
+        timing = `D 寫入空間估計 ${date(sourceFunding.eta_at_utc)}`;
+      else if (qualified && retry && Date.parse(retry) > Date.now()) timing = `再查 ${date(retry)}`;
+      else if (qualified && display.complete_evidence) timing = `核對 ${date(display.observed_at_utc)}`;
+      else if (qualified && task.phase === "censusing_source" && !known(task.progress?.total_items)) timing = "來源清單封閉後可估後續階段";
+      const D = known(metrics.source_D_planned_bytes)
+        ? `${bytes(metrics.source_D_planned_bytes)} ${metrics.source_D_exact_plan ? "封包實測" : "起始門檻"}（可用需 ${bytes(metrics.source_D_required_bytes)}）`
+        : bytes(metrics.source_batch_D_encoded_bytes ?? metrics.subset_D_growth_bytes);
+      const E = bytes(metrics.source_batch_E_growth_bytes ?? metrics.subset_E_peak_bytes);
+      const reclaimed = known(metrics.archive_E_reclaimed_bytes) ? `已回收 ${bytes(metrics.archive_E_reclaimed_bytes)}` : "—";
+      entry.append(label, make("td", "", status),
+        make("td", "", `${D}／${E}`), make("td", "", reclaimed), make("td", "", timing));
+      return entry;
+    });
+    const completed = dispatches.findIndex(row => row.state === "completed");
+    rows.splice(completed < 0 ? rows.length : completed, 0, ...dependencies);
+    if (!rows.length) {
+      const entry = make("tr"), cell = make("td", "storage-copy", "本輪沒有待派工的已封閉批次。");
+      cell.colSpan = 5;
+      entry.append(cell);
+      rows.push(entry);
+    }
+    target.replaceChildren(...rows);
+  }
+
+  function renderMigrationHealth(health) {
+    const summary = $("storage-migration-health-title");
+    const observed = $("storage-migration-health-observed");
+    const results = $("storage-migration-health-results");
+    const checks = Array.isArray(health?.checks) ? health.checks : [];
+    const services = Array.isArray(health?.services) ? health.services : [];
+    const available = health?.contract === "stockagent.storage_migration_health.v1" && checks.length > 0;
+    const priority = {failed: 0, blocked: 1, unknown: 2, waiting: 3, running: 4, ready: 5};
+    const labels = {failed: "失敗", blocked: "有阻礙", unknown: "待證據", waiting: "等待接續", running: "執行中", ready: "可用"};
+    const hostFailures = Number.isInteger(health?.host_failed_service_count)
+      ? ` · 全機 systemd 失敗 ${number(health.host_failed_service_count)} 個服務` : "";
+    summary.textContent = available
+      ? `遷移功能與服務檢查 · ${number(health.issues)} 項需處理 · ${number(health.waiting)} 項接續中${hostFailures}`
+      : "遷移功能與服務檢查 · 等待新樣本";
+    observed.textContent = available ? `最近檢查 ${date(health.observed_at_utc)}（台北） · 每 60 秒更新`
+      : health?.observed_at_utc ? `上次檢查 ${date(health.observed_at_utc)}（台北），等待更新。` : "等待儲存監控收據。";
+    const visible = [...checks, ...services.filter(row => row.state !== "ready")];
+    visible.sort((a, b) => (priority[a.state] ?? 6) - (priority[b.state] ?? 6));
+    results.replaceChildren(...visible.map(row => {
+      const owner = row.owner ? ` · ${row.owner}` : "";
+      const nextCheck = row.next_check_at_utc ? ` · 下次檢查 ${date(row.next_check_at_utc)}` : "";
+      const remaining = known(row.remaining) && row.remaining > 0 ? ` · 剩 ${number(row.remaining)} 項` : "";
+      let capacity = "";
+      if (row.id === "E-headroom" || row.id === "D-headroom") {
+        const volume = row.id[0];
+        const free = health[`${volume}_available_bytes`];
+        const reserve = health[`${volume}_target_bytes`];
+        const batch = health[`${volume}_next_batch_target_bytes`];
+        if (known(free) && known(reserve)) {
+          const target = known(batch) && batch > reserve ? batch : reserve;
+          capacity = ` · 可用 ${bytes(free)}，保留線 ${bytes(reserve)}`;
+          if (target > reserve) capacity += `，下一批需求 ${bytes(target)}`;
+          if (target > free) capacity += `，尚差 ${bytes(target - free)}`;
+          if (volume === "E" && known(health.E_migration_floor_bytes)) {
+            const floor = health.E_migration_floor_bytes;
+            capacity += ` · 遷移週轉可用 ${bytes(Math.max(0, free - floor))}，週轉下限 ${bytes(floor)}`;
+          }
+          if (volume === "D" && known(health.D_codec_max_object_bytes)) {
+            capacity += ` · 暫時壓縮單檔可處理 ${bytes(health.D_codec_max_object_bytes)}（含復原所需空間）`;
+          }
+          if (volume === "D" && known(health.D_benchmark_reclaimed_bytes)) {
+            capacity += ` · 舊測試報表壓縮已回收 ${bytes(health.D_benchmark_reclaimed_bytes)}`;
+          }
+          if (volume === "D" && target > free) {
+            const eta = health.D_next_batch_funding_epoch;
+            capacity += known(eta) && eta * 1000 > Date.now()
+              ? ` · 預估 ${date(new Date(eta * 1000).toISOString())} 備足下一批空間`
+              : " · 備足時間等候本批淨可用空間的連續量測";
+          }
+        }
+        if (volume === "D" && health.D_capacity_owner) capacity += ` · 等候${health.D_capacity_owner}交鎖`;
+        if (volume === "E" && known(health.E_last_reclaimed_bytes) && health.E_last_reclaimed_at_utc) {
+          capacity += ` · ${date(health.E_last_reclaimed_at_utc)} 回收 ${bytes(health.E_last_reclaimed_bytes)}`;
+        }
+      }
+      return make("li", "storage-copy", `${row.label || row.id} · ${labels[row.state]} · ${row.reason}${capacity}${remaining}${owner}${nextCheck}`);
+    }));
+  }
+
+  function renderOperations(value, funding) {
     const valid = value?.contract === "stockagent.storage_operations.v1" && value.read_only === true && !!value.observed_at_utc;
     const observerStale = !valid || value.state === "stale";
+    renderMigrationHealth(value?.migration_health);
     renderArchivePolicy(value?.archive_policy, observerStale);
+    renderPreparedDispatch(value?.prepared_dispatch, Array.isArray(value?.tasks) ? value.tasks : [], observerStale, funding,
+      value?.archive_policy);
     const summaryHeading = section.closest("details")?.querySelector(":scope > summary");
     if (summaryHeading) {
       let badge = summaryHeading.querySelector("[data-storage-progress-badge]");
@@ -606,13 +1339,13 @@
         badge.dataset.storageProgressBadge = "true";
         summaryHeading.append(badge);
       }
-      const reclaimed = valid && !observerStale && Array.isArray(value.tasks)
+      const reclaimed = valid && Array.isArray(value.tasks)
         ? value.tasks.filter(row => row.kind === "packed_archive_total")
           .reduce((sum, row) => sum + (row.metrics?.archive_D_reclaimed_bytes || 0), 0) : null;
-      badge.textContent = known(reclaimed) ? `D 已回收 ${bytes(reclaimed)}` : "等待本次儲存進度";
+      badge.textContent = known(reclaimed) ? `${observerStale ? "上次確認 " : ""}D 已回收 ${bytes(reclaimed)}` : "等待本次儲存進度";
     }
     $("storage-operations-observed").textContent = valid
-      ? `備份與驗證快照 ${date(value.observed_at_utc)}（台北）${value.state === "stale" ? " · 觀測已過期，保留上次收據" : " · 背景與頁面每 60 秒更新"}`
+      ? `備份與驗證收據核對 ${date(value.observed_at_utc)}（台北）${value.state === "stale" ? " · 觀測已過期，保留上次收據" : ""} · 頁面、容量及節點每 60 秒更新；較慢的收據核對保留各自原時間`
       : "備份與驗證進度尚未取得；磁碟容量仍獨立顯示。";
     const summary = valid ? value.summary || {} : {};
     const discarded = valid && Array.isArray(value.tasks) ? value.tasks
@@ -622,12 +1355,28 @@
     const dDiscarded = valid && Array.isArray(value.tasks) ? value.tasks
       .filter(row => row.kind === "d_testing_cleanup" && known(row.metrics?.discarded_allocated_bytes))
       .reduce((total, row) => total + row.metrics.discarded_allocated_bytes, 0) : 0;
+    const eDiscarded = valid && Array.isArray(value.tasks) ? value.tasks
+      .filter(row => row.kind === "workspace_testing_cleanup" && row.complete_evidence
+        && known(row.metrics?.discarded_allocated_bytes))
+      .reduce((total, row) => total + row.metrics.discarded_allocated_bytes, 0) : 0;
     const operationStats = [
       ["執行中", summary.running], ["等待／前置待處理", known(summary.waiting) && known(summary.blocked) ? summary.waiting + summary.blocked : null],
       ["本範圍已驗收", summary.completed], ["累計回收 WSL 配置", bytes(known(summary.penguin_reclaimed_allocated_bytes)
         ? summary.penguin_reclaimed_allocated_bytes + discarded : null)],
-      ["已釋放 D 舊測試", bytes(valid ? dDiscarded : null)]
+      ["已釋放 D 舊測試", bytes(valid ? dDiscarded : null)],
+      ["已釋放 E 舊測試", bytes(valid ? eDiscarded : null)]
     ];
+    const driveOverview = valid && Array.isArray(value.tasks)
+      ? value.tasks.find(row => row.kind === "drive_history") : null;
+    if (known(driveOverview?.metrics?.drive_reclaimed_D_bytes)) {
+      operationStats.push(["Drive 暫存已釋放 D", bytes(driveOverview.metrics.drive_reclaimed_D_bytes)]);
+    }
+    const candidateRows = valid && Array.isArray(value.tasks) ? value.tasks.filter(row =>
+      row.kind === "minute_reader_cache" || row.kind === "offline_replay_pair"
+        && (row.subject?.startsWith("offline-candidate-") || row.metrics?.candidate_working_set === 1)) : [];
+    if (candidateRows.length) operationStats.push(["C 舊候選與快取已回收", bytes(candidateRows
+      .filter(row => row.complete_evidence)
+      .reduce((sum, row) => sum + (row.metrics?.reclaimed_allocated_bytes || 0), 0))]);
     if (summary.historical_unresolved > 0) operationStats.push(["歷史紀錄待核對", summary.historical_unresolved]);
     $("storage-operations-summary").replaceChildren(...operationStats.map(([label, amount]) => {
       const card = make("div", "storage-operation-stat");
@@ -652,7 +1401,6 @@
     }));
     if (!attention.length) $("storage-operation-attention").append(make("p", "storage-copy",
       valid && value.state !== "stale" ? "本次沒有已回報的阻擋；未提供的遠端排程仍維持未知。" : "等待有效的阻擋與排程觀測。"));
-    rememberOpenOperations();
     const focused = document.activeElement?.closest("[data-operation-detail]")?.dataset.operationDetail;
     const priority = {running: 0, blocked: 1, waiting: 2, unknown: 3, completed: 5};
     const taskPriority = row => row.historical_only === true ? 4 : (priority[row.state] ?? 3);
@@ -663,22 +1411,70 @@
       || Number(b.kind === "provider_originals") - Number(a.kind === "provider_originals")) : [];
     const publication = !observerStale && rows.find(row => row.kind === "migration_publication"
       && row.state === "running" && !row.stale);
-    const source = publication?.metrics || {};
-    const sourceCount = known(source.processed_source_files) && known(source.total_source_files)
-      ? `；已處理 ${number(source.processed_source_files)}／${number(source.total_source_files)} 個來源檔`
-      : "";
-    const recoveryDeferred = rows.some(row => row.kind === "migration"
-      && row.reason_code === "recovery_deferred_user_migration" && row.state === "waiting");
-    $("storage-operations-focus").textContent = publication
-      ? `目前來源封存主線：${publication.label}，${publication.phase_label}${sourceCount}。${recoveryDeferred
-        ? "依目前遷移設定暫緩額外獨立還原；來源封裝及回收依各自的實際進度處理。"
-        : "封閉包由原執行者逐批接續；來源提交、工作副本回收與 NAS 備份各自記錄。"}`
-      : "各節點分工、目前階段與等待條件如下；預驗證完成量與可回收空間分開計算。";
+    const focus = [];
+    if (publication) {
+      focus.push(publication.label, publication.phase_label);
+      const p = publication.progress || {};
+      const units = {loading_sealed_pack_hints: "份續跑清冊", loading_previous_inventory: "筆清冊紀錄",
+        validating_frozen_controls: "個控制檔", routing_and_hashing: "個來源檔", censusing_source: "個來源檔"};
+      if (known(p.completed_items) && (units[publication.phase] || p.metric === "items")) {
+        const total = known(p.total_items) ? `／${number(p.total_items)}` : "";
+        focus.push(`${number(p.completed_items)}${total} ${units[publication.phase] || "項"}`);
+      } else if (known(p.completed_bytes)) {
+        focus.push(known(p.total_bytes) ? `${bytes(p.completed_bytes)}／${bytes(p.total_bytes)}` : bytes(p.completed_bytes));
+      }
+      if (publication.eta?.state === "estimated" && publication.eta.completion_at_utc) {
+        focus.push(`本階段預估 ${date(publication.eta.completion_at_utc)}（台北）完成`);
+      }
+    }
+    $("storage-operations-focus").textContent = focus.join(" · ");
     // Detailed source blockers belong after the six pipeline summaries.
-    const primary = rows.filter(row => row.kind !== "migration_dependency").slice(0, 6);
+    const activeCache = row => !row.complete_evidence && (row.metrics?.candidate_compressed_minute_planned === 1
+      || ["offline-workset-finlab-sdk", "offline-workset-shioaji-sdk"].includes(row.subject));
+    const primaryCache = row => row.kind === "offline_replay_pair"
+      && ["offline-workset-minute-parity", "offline-workset-finlab-sdk", "offline-workset-shioaji-sdk"].includes(row.subject);
+    const candidateFocus = candidateRows.some(row => !row.complete_evidence) ? [...candidateRows].sort((a, b) =>
+      Number(primaryCache(b)) - Number(primaryCache(a))
+      || Number(b.kind === "minute_reader_cache") - Number(a.kind === "minute_reader_cache")
+      || Number(activeCache(b)) - Number(activeCache(a))
+      || taskPriority(a) - taskPriority(b) || Number(a.complete_evidence) - Number(b.complete_evidence)) : [];
+    const reclaim = rows.find(row => row.kind === "archive_workspace_reclaim");
+    const preparationReclaim = rows.find(row => row.kind === "frozen_preparation_retirement");
+    const sdkCheck = rows.find(row => row.kind === "offline_sdk_acceptance");
+    const recentWork = row => row && (!row.complete_evidence || Date.now() - Date.parse(row.observed_at_utc) < 86400000);
+    const showSDK = recentWork(sdkCheck);
+    const driveJob = rows.filter(row => row.kind === "drive_history_job" && recentWork(row)
+      && (row.state === "running" || row.metrics?.drive_job_versions > 0))
+      .sort((a, b) => taskPriority(a) - taskPriority(b)
+        || Date.parse(b.observed_at_utc) - Date.parse(a.observed_at_utc))[0];
+    const currentDrive = driveJob && driveOverview
+      ? {...driveJob, metrics:{...driveOverview.metrics, ...driveJob.metrics}} : driveJob || driveOverview;
+    const directDrive = rows.find(row => row.kind === "drive_direct_packs");
+    const personalDrive = rows.find(row => row.kind === "personal_drive_offload" && recentWork(row));
+    const directVersion = rows.find(row => row.kind === "drive_direct_version" && recentWork(row));
+    const driveOAuth = rows.find(row => row.kind === "drive_oauth_cutover" && recentWork(row));
+    const sealedInstall = rows.find(row => row.kind === "migration_sealed_install" && recentWork(row));
+    const taifexPublication = rows.find(row => row.kind === "migration_publication"
+      && row.subject === "local-taifex-public-history" && recentWork(row));
+    const finmindHistory = rows.find(row => row.kind === "finmind_history_handoff" && recentWork(row));
+    const finmindPublication = rows.find(row => row.kind === "migration_publication"
+      && row.subject === "finmind-free" && recentWork(row));
+    const finmindWorkspace = rows.find(row => row.kind === "finmind_workspace_reclaim" && recentWork(row));
+    const currentStorage = [publication, finmindPublication?.id !== publication?.id ? finmindPublication : null,
+      personalDrive, finmindHistory, finmindWorkspace, recentWork(preparationReclaim) ? preparationReclaim : null,
+      directDrive, directVersion, driveOAuth, sealedInstall, taifexPublication, currentDrive,
+      recentWork(reclaim) ? reclaim : null,
+      showSDK ? sdkCheck : null,
+      showSDK ? rows.find(row => row.kind === "offline_replay_pair" && row.subject === "offline-workset-shioaji-sdk") : null]
+      .filter(Boolean);
+    const focusedIds = new Set(currentStorage.map(row => row.id));
+    const candidates = candidateFocus.filter(row => !focusedIds.has(row.id));
+    const candidateIds = new Set([...focusedIds, ...candidates.map(row => row.id)]);
+    const primary = [...currentStorage, ...candidates, ...rows.filter(row => row.kind !== "migration_dependency"
+      && !candidateIds.has(row.id))].slice(0, 6);
     const primaryIds = new Set(primary.map(row => row.id));
     operationList.rows = rows.filter(row => !primaryIds.has(row.id));
-    $("storage-operation-tasks").replaceChildren(...operationCards(primary));
+    $("storage-operation-tasks").replaceChildren(...primary.map(operationCard));
     renderOtherOperations();
     if (focused) [...section.querySelectorAll("[data-operation-detail]")].find(node => node.dataset.operationDetail === focused)
       ?.querySelector("summary")?.focus({preventScroll: true});
@@ -700,6 +1496,7 @@
         estimate = `${current}另有 ${number(row.unassessed_source_count)} 個來源待確認交接；整階段待估`;
       }
       else if (row.state === "completed") estimate = "已完成此階段的已登錄範圍";
+      else if (row.work_not_before_utc) estimate = `當沖優先，最早 ${date(row.work_not_before_utc)} 可再嘗試；完成時間待估`;
       else if (row.known_current_step_completion_at_utc) estimate = `目前可估步驟最晚 ${date(row.known_current_step_completion_at_utc)}；整階段及後續步驟待估`;
       else if (row.state === "blocked") estimate = "待解除阻擋；完成時間待估";
       else estimate = "等待本階段工作量與速度；完成時間待估";
@@ -710,8 +1507,6 @@
       return entry;
     }));
     const stageLabels = new Map(flow.map(row => [row.id, row.label]));
-    const coverageOpen = new Set([...section.querySelectorAll("details[data-stage-coverage][open]")]
-      .map(node => node.dataset.stageCoverage));
     const coverageFocused = document.activeElement?.closest("[data-stage-coverage]")?.dataset.stageCoverage;
     $("storage-operation-flow").replaceChildren(...flow.map(row => {
       const entry = make("div", "storage-operation-stage");
@@ -738,7 +1533,7 @@
         if (row.id === "e_handoff" && Array.isArray(row.unassessed_source_labels) && row.unassessed_source_labels.length) {
           const details = make("details", "storage-operation-details");
           details.dataset.stageCoverage = row.id;
-          details.open = coverageOpen.has(row.id);
+          rememberDetails(details, "storage/stage/coverage/" + row.id);
           details.append(make("summary", "", `查看未由此交接器列管的來源（${number(row.unassessed_source_labels.length)}）`),
             make("p", "storage-copy", "以下數量來自 E 已複製的固定世代；尚未確認服務交接，不代表 C 原件已可回收。"));
           const staging = Array.isArray(value.tasks) ? value.tasks.filter(item => item.kind === "workspace_source_staging") : [];
@@ -796,7 +1591,7 @@
     syncSelection();
     if (focused) [...section.querySelectorAll("[data-storage-select]")].find(b => b.dataset.storageSelect === focused)?.focus({preventScroll: true});
   }
-  function treeNode(row) {
+  function treeNode(row, parentKey) {
     const head = make("span", "storage-tree-line");
     head.append(make("span", "", `${row.label} · ${kinds[row.kind] || "其他"}`), make("strong", "", measuredBytes(row)));
     if (!row.children.length) {
@@ -806,13 +1601,15 @@
     }
     const details = make("details");
     details.dataset.storageNode = row.id;
+    const key = parentKey + "/" + encodeURIComponent(row.id);
     const summary = make("summary");
     summary.append(head);
     const children = make("div", "storage-tree-children");
     details.addEventListener("toggle", () => {
-      if (details.open && !children.childNodes.length) children.append(...row.children.map(treeNode));
+      if (details.open && !children.childNodes.length) children.append(...row.children.map(child => treeNode(child, key)));
     });
     details.append(summary, children);
+    rememberDetails(details, key);
     return details;
   }
   function renderExplorer() {
@@ -834,6 +1631,8 @@
       provider_workspace_owner_active: "目錄分類清點暫讓路給來源搬移與驗證，避免競爭 C／E 小檔 I/O；容量、節點及工作進度仍每分鐘更新。",
       provider_workspace_observation_unavailable: "來源搬移狀態暫不可讀，目錄分類清點稍後再試；容量與節點觀測照常。",
       tw_opening_guard_active: "目錄清點暫讓路給台股開盤準備。",
+      tw_trading_guard_active: "當沖優先，遞迴目錄清點暫停至交易保護時段結束；容量與工作進度仍每分鐘更新。",
+      tw_trading_guard_unknown: "交易時段日曆暫無法確認，遞迴目錄清點暫緩；容量與工作進度仍每分鐘更新。",
       tw_opening_guard_unknown: "開盤時段交易守護狀態無法確認，目錄清點暫緩。"};
     $("storage-classification-state").textContent = `${phases[group.state] || "等待清點"}。${basis}${group.stale ? "；此分類已過期" : ""}。${group.layout_changed ? "服務路徑已調整；以下為搬移前清冊，等待背景重新清點。" : ""}${deferred[group.deferred_reason] || ""}${coverage}${group.allocated_bytes_is_lower_bound ? "≥ 表示已完成子目錄的實測下限；比例僅比較已量測內容，尚未掃描不當作零。" : ""}只含已登錄專案目錄；總磁碟其餘用量包含系統及其他檔案。`;
     let rows = group.tree;
@@ -879,10 +1678,14 @@
     $("storage-direct").textContent = !group.tree.length
       ? "尚未取得目錄分類。NAS／lab203 需要接上觀測回執；Windows C 槽只量容量，不掃描個人檔案。"
       : known(direct) && direct > 0 ? `本層直接檔案、目錄本身或尚未展開：${bytes(direct)}。` : "空間以實際配置位元組計算；分類占用不等於可刪除空間。";
-    if ($("storage-tree").parentElement.open && $("storage-tree").dataset.revision !== group.observed_at_utc) {
-      $("storage-tree").replaceChildren(...group.tree.map(treeNode));
-      $("storage-tree").dataset.revision = group.observed_at_utc || "unknown";
-    }
+    if ($("storage-tree").parentElement.open) renderTree(volume);
+  }
+  function renderTree(volume) {
+    const group = volume.classification, tree = $("storage-tree");
+    const revision = JSON.stringify([volume.id, group.observed_at_utc ?? null]);
+    if (group.observed_at_utc && tree.dataset.revision === revision) return;
+    tree.replaceChildren(...group.tree.map(row => treeNode(row, "storage/tree/" + encodeURIComponent(volume.id))));
+    tree.dataset.revision = revision;
   }
   function validate(data) {
     if (data.contract !== "stockagent.storage_monitor.v1" || data.read_only !== true || data.production_control_possible !== false
@@ -901,6 +1704,8 @@
       const pct = scanning ? percentage(progress.processed_bytes, progress.total_bytes) : null;
       $("storage-d-backup-summary").textContent = scanning
         ? `正在分類既有清冊${pct === null ? "" : ` · ${pct.toFixed(1)}%`}${progress.completion_at_utc ? ` · 此步驟預估 ${date(progress.completion_at_utc)} 完成` : ""}；此估時只包含清冊分類。`
+        : progress?.state === "waiting_priority"
+          ? `當沖優先，清冊分類暫停${progress.work_not_before_utc ? `；最早 ${date(progress.work_not_before_utc)}（台北）可再嘗試` : ""}。`
         : progress?.state === "failed" || progress?.state === "stale"
           ? "清冊分類暫未完成，等待下次重試；磁碟容量與其他進度仍照常更新。"
           : "等待備份清冊分類；不會為顯示資訊重掃 D 槽原件。";
@@ -913,12 +1718,12 @@
     const stale = !Number.isFinite(sourceAge) || sourceAge > 12 * 60 * 60 * 1000 || sourceAge < -300000;
     const scanPct = progress?.state === "scanning" ? percentage(progress.processed_bytes, progress.total_bytes) : null;
     const pending = progress?.state === "scanning"
-      ? ` 新版本清冊分類中${scanPct === null ? "" : ` ${scanPct.toFixed(1)}%`}${progress.completion_at_utc ? `，此步驟預估 ${date(progress.completion_at_utc)} 完成` : ""}。` : "";
+      ? ` 新版本清冊分類中${scanPct === null ? "" : ` ${scanPct.toFixed(1)}%`}${progress.completion_at_utc ? `，此步驟預估 ${date(progress.completion_at_utc)} 完成` : ""}。`
+      : progress?.state === "waiting_priority" ? ` 當沖優先，清冊分類暫停${progress.work_not_before_utc ? `；最早 ${date(progress.work_not_before_utc)}（台北）可再嘗試` : ""}。` : "";
     const unreferenced = inventory.roles?.unreferenced_cold_object;
     $("storage-d-backup-summary").textContent = `已登錄 ${number(inventory.total_files)} 個封存物件／${bytes(inventory.total_bytes)}；清冊觀測 ${date(source)}（台北）${stale ? "，觀測已過期或未知" : ""}。${known(unreferenced?.files) ? `其中 ${number(unreferenced.files)} 個物件在此清冊未被版本引用（${bytes(unreferenced.bytes)}），不可據此判定可刪。` : ""}${pending}`;
     const container = $("storage-d-backup-groups");
     if (container.dataset.revision === inventory.observed_at_utc) return;
-    const previouslyOpen = new Set([...container.querySelectorAll("details[open]")].map(d => d.dataset.group));
     const groups = inventory.groups.filter(group => Array.isArray(group.datasets) && group.datasets.length).map(group => {
       const entry = make("details", "storage-tree-details");
       entry.dataset.group = group.id;
@@ -931,12 +1736,38 @@
       };
       entry.addEventListener("toggle", populate);
       entry.append(summary, list);
-      if (previouslyOpen.has(group.id)) { entry.open = true; populate(); }
+      rememberDetails(entry, "storage/d-backup/group/" + group.id);
+      if (entry.open) populate();
       return entry;
     });
     container.replaceChildren(...groups);
     container.dataset.revision = inventory.observed_at_utc || "unknown";
   }
+  function renderLayoutDatasets(layout) {
+    const detail = $("storage-pack-datasets");
+    const rows = Array.isArray(layout?.dataset_groups) ? layout.dataset_groups : [];
+    detail.hidden = !rows.length;
+    if (!rows.length) return;
+    const body = $("storage-pack-dataset-rows");
+    if (body.dataset.revision === layout.observed_at_utc) return;
+    const total = key => rows.reduce((sum, row) => sum + (row[key] || 0), 0);
+    $("storage-pack-datasets-summary").textContent = `依來源查看封裝：主版本新 ${number(total("current_new_datasets"))}、舊 ${number(total("current_old_datasets"))}、待確認 ${number(total("current_pending_datasets"))}；未盤點 ${number(total("unobserved_datasets"))}`;
+    body.replaceChildren(...rows.map(row => {
+      const tr = make("tr");
+      const name = make("th", "", `${row.label}（${number(row.datasets)}）`);
+      name.scope = "row";
+      const current = make("td", "", `${number(row.current_new_datasets)}／${number(row.current_old_datasets)}／${number(row.current_pending_datasets)}`);
+      if (row.unobserved_datasets) current.append(make("small", "storage-clock", `尚未盤點 ${number(row.unobserved_datasets)}`));
+      const retained = make("td", "", `${number(row.new_versions)}／${number(row.old_versions)}／${number(row.unconfirmed_versions)}`);
+      const placement = make("td", "", `D ${bytes(row.D_reference_bytes)} · E ${bytes(row.E_reference_bytes)}`);
+      if (row.missing_names || row.unavailable_names) placement.append(make("small", "storage-clock", `未定位 ${number(row.missing_names)}；狀態待核對 ${number(row.unavailable_names)}`));
+      if (row.current_missing_names) placement.append(make("small", "storage-policy-gap", `現行引用未定位 ${number(row.current_missing_names)}；需原 owner 核對`));
+      tr.append(name, current, retained, placement);
+      return tr;
+    }));
+    body.dataset.revision = layout.observed_at_utc;
+  }
+
   function renderDPackTrial(trial) {
     const first = trial?.files?.[0];
     if (!first || !Array.isArray(first.candidates) || !first.candidates.length) {
@@ -969,7 +1800,8 @@
       if (tiers) {
         const labels = {outside_daily_window: "等待每日冷區整理時段", waiting_d_capacity: "等待 D 槽容量",
           waiting_publication_window: "等待原發布鎖", waiting_migration_priority: "優先處理 D 空間回收與資料遷移；之後自動繼續冷區整理", bounded_cycle_complete: "本輪冷區整理完成",
-          partial_failures_preserved: "部分批次失敗，原檔保留", existing_tier_owner_busy: "冷區整理執行中"};
+          partial_failures_preserved: "部分批次失敗，原檔保留", existing_tier_owner_busy: "冷區整理執行中",
+          waiting_local_objects: "等待原封包出現在 D 槽，再接續整理"};
         const schedule = tiers.schedule;
         const window = schedule ? `；每日 ${String(schedule.start_hour).padStart(2, "0")}:00–${String(schedule.end_hour).padStart(2, "0")}:00（台北）處理穩定超過 ${schedule.stable_after_hours} 小時的增量` : "";
         const d = rows.find(row => row.id === "penguin-d")?.capacity;
@@ -983,20 +1815,72 @@
         const reserve = known(reserveBytes) && d?.state === "measured" && known(d.available_bytes)
           ? `。${directReserve ? "原程序回報" : "11 月 5 日 10:50 設定快照"}：此冷區整理流程保留 ${bytes(reserveBytes)}，D 可用 ${bytes(d.available_bytes)}${d.available_bytes < reserveBytes ? "，依該設定尚不足，恢復時刻待估" : ""}；其他備份流程各用自己的准入條件` : "";
         const work = tiers.last_work_cycle;
-        const last = work ? `。上次有工作 ${date(work.observed_at_utc)}：${known(work.objects_completed) ? work.objects_completed : "—"} 個物件、原值 ${bytes(work.logical_bytes_processed)}，配置空間減少 ${bytes(work.allocation_bytes_saved)}；此為單輪成果，非全庫壓縮率。` : "。尚無已登錄的正式整理成果。";
+        const missing = work?.deferred_missing_members > 0
+          ? `，${number(work.intents_with_missing_members)} 批中有 ${number(work.deferred_missing_members)} 筆待 D 槽原檔` : "";
+        const last = work ? `。上輪於 ${date(work.observed_at_utc)} 處理 ${known(work.objects_completed) ? work.objects_completed : "—"} 個物件，原始大小 ${bytes(work.logical_bytes_processed)}，釋出 ${bytes(work.allocation_bytes_saved)}${missing}。此為單輪成果，非全庫壓縮率。` : "。尚無整理收據。";
         $("storage-tiers").textContent = `D 增量→穩定冷區：${tiers.stale ? "觀測已過期 · " : ""}${labels[tiers.state] || "等待狀態"}${window}${reserve}${last}`;
+        const funding = tiers.return_capacity_recovery;
+        const prepared = funding?.prepared_install;
+        const source = funding?.source_publication;
+        if (funding && (!data.archive_return || prepared || source)) {
+          const phases = {inventory_scanning:"盤點可壓縮封包", awaiting_eligible_object:"等待符合條件的封包",
+            waiting_owner:"等待使用中的資料交接", encoding:"整包核對與壓縮中", verified:"整包核對完成",
+            retry_scheduled:"已排程重試", temporary_space_in_use:"等待暫存空間", queue_drained:"已完成回存",
+            runway_funded:"目前空間可供本批回存", waiting_return_observation:"等待原回存排程的新收據",
+            changed:"重新核對來源", excluded:"已保留使用中的物件", intent_reconciled:"已核對前次中斷狀態",
+            stable_skipped:"略過已壓縮封包，繼續找可釋出空間的封包"};
+          const owners = {dataset_versions:"資料集版本程序",source_replication:"來源複寫程序",catalog:"冷庫目錄程序",
+            public_publisher:"公開庫的發布或讀取程序",private_publisher:"私有庫的發布或讀取程序",
+            active_object_reader:"檔案仍有讀者",windows_transport:"Windows 磁碟通道",native_readback:"完整讀回",
+            prepared_writer:"D 寫入交接"};
+          const detail = Object.hasOwn(owners, funding.blocker) ? `（${owners[funding.blocker]}）` : "";
+          const eta = funding.stale ? "等待新的實測" : source && source.shortfall_bytes === 0 ? "已達本批門檻"
+            : source ? (source.eta_at_utc && Date.parse(source.eta_at_utc) > Date.now() ? date(source.eta_at_utc) : "等待連續的可用空間實測")
+            : prepared ? "待實測可用空間的淨增加速度"
+            : funding.state === "queue_drained" ? "已完成" : funding.eta
+            ? `${date(funding.eta.overlap_at_utc)}～${date(funding.eta.serial_at_utc)}（依釋出及回存實速）`
+            : "等待連續的空間釋出與回存實測";
+          const sourceLabels = {"finmind-free":"FinMind", "local-bybit":"Bybit", "local-taifex-public-history":"期交所"};
+          const fundingTitle = source ? `${sourceLabels[source.dataset]} · D 本批寫入空間` : prepared ? "D 新封包提交空間" : "D 回存空間";
+          const gap = source || prepared ? `下一批提交還差 ${bytes((source || prepared).shortfall_bytes)} 可用空間。` : "";
+          const skipped = funding.already_encoded_objects > 0 ? `已略過 ${number(funding.already_encoded_objects)} 個已有壓縮的封包。` : "";
+          $("storage-tiers").prepend(make("span", "storage-capacity-recovery",
+            `${fundingTitle} · ${funding.stale ? "上次觀測" : ""}${phases[funding.state] || "等待觀測"}${detail}。${gap}已核對 ${number(funding.verified_objects)} 包，實際釋出 ${bytes(funding.reclaimed_D_allocated_bytes)}。${skipped}預估完成時間 ${eta}。更新於 ${date(funding.observed_at_utc)}。`));
+        }
       }
       renderCards();
-      renderOperations(data.operations);
+      renderOperations(data.operations, data.cold_tiers?.return_capacity_recovery);
+      renderReturnPipeline(data.archive_return);
+      renderSqlite(data.frozen_sqlite, data.operations);
+      renderLocalArchitecture(data.local_architecture, data.source_daily_activity);
       renderRuntime(data.runtime);
       renderDBackup(data.d_backup_inventory, data.d_backup_inventory_progress);
       const layout = data.d_pack_layout;
+      renderLayoutDatasets(layout);
       $("storage-pack-layout").hidden = !layout;
+      const remaining = Array.isArray(layout?.remaining_summary) ? layout.remaining_summary : [];
+      $("storage-pack-remaining").hidden = !remaining.length;
+      $("storage-pack-remaining").replaceChildren(...remaining.map(row => {
+        const item = make("p", "storage-copy");
+        item.append(make("strong", "", `${row.label}：${number(row.datasets)} 個。`),
+          document.createTextNode(` ${row.next_action}。${row.eta_state === "not_applicable"
+            ? "這是保留紀錄，不列為等待下載的工作。" : "完成時間待前置條件解除後，由實際處理進度估算；下次檢查時間見對應排程。"}`));
+        return item;
+      }));
       if (layout) {
         const groups = layout.groups || [];
         const totals = groups.map(row => `${row.label} ${number(row.present_names)} 個、${bytes(row.present_name_bytes)}`).join("；");
         const placed = groups.reduce((sum, row) => sum + (row.placed_on_E_name_bytes || 0), 0);
-        $("storage-pack-layout").textContent = `${layout.stale ? "舊觀測 · " : ""}${date(layout.observed_at_utc)} 新舊格式清點：${totals}；另有 ${bytes(placed)} 已定位 E。${layout.incomplete_datasets ? `${number(layout.incomplete_datasets)} 個資料集當時未能納入。` : ""}名稱長度含共用別名，不能相加作磁碟用量；最多每 6 小時重盤，網站每分鐘讀快照。`;
+        const missing = groups.reduce((sum, row) => sum + (row.missing_names || 0), 0);
+        const uncertain = groups.reduce((sum, row) => sum + (row.other_names || 0), 0);
+        const anomalies = `${missing ? `另有 ${number(missing)} 個參照名稱當時未定位，不等於相同數量的原始資料遺失。` : ""}${uncertain ? `${number(uncertain)} 個名稱的狀態仍待核對。` : ""}`;
+        const observation = data.d_pack_layout_progress;
+        const stages = {metadata:"正在核對資料集清冊",presence:"正在查驗物件名稱",completed:"最近一輪格式盤點已提交",
+          waiting_priority:"當沖優先，盤點暫停",waiting_owner:"優先讓原回收執行者完成，盤點保留進度等待重試",waiting_retry:"等待原盤點排程接續",failed:"本輪盤點未完成，原結果保留",stale:"本輪盤點心跳未更新，等待原排程接續"};
+        const counts = observation && known(observation.completed_items) && known(observation.total_items)
+          ? ` ${number(observation.completed_items)}／${number(observation.total_items)}` : "";
+        const current = observation ? ` ${stages[observation.state] || "等待本輪盤點狀態"}${counts}${observation.work_not_before_utc ? `；最早 ${date(observation.work_not_before_utc)}（台北）可再嘗試` : ""}${observation.metadata_cache_hits ? `，已重用 ${number(observation.metadata_cache_hits)} 份未變清冊` : ""}。` : "";
+        $("storage-pack-layout").textContent = `${layout.stale ? "舊觀測 · " : ""}${date(layout.observed_at_utc)} 新舊格式清點：${totals}；另有 ${bytes(placed)} 已定位 E。${anomalies}${layout.incomplete_datasets ? `${number(layout.incomplete_datasets)} 個資料集當時未能納入。` : ""}名稱長度含共用別名，不能相加作磁碟用量；完整盤點約每 6 小時更新，未完成工作沿原排程重試，網站每分鐘讀快照。${current}`;
       }
       renderDPackTrial(data.d_pack_trial);
       renderExplorer();
@@ -1016,6 +1900,7 @@
   $("storage-close").addEventListener("click", () => {
     const previous = state.selected;
     state.selected = null;
+    preferences?.set(volumePreference, null);
     state.path = [];
     syncSelection();
     renderExplorer();
@@ -1023,17 +1908,36 @@
   });
   $("storage-more").addEventListener("click", () => { state.visible += 12; renderExplorer(); });
   $("storage-operations-more").addEventListener("toggle", () => {
-    rememberOpenOperations();
     renderOtherOperations();
   });
   $("storage-tree").parentElement.addEventListener("toggle", () => {
     if ($("storage-tree").parentElement.open) {
-      const group = volumes().find(v => v.id === state.selected)?.classification;
-      if (group) { $("storage-tree").replaceChildren(...group.tree.map(treeNode)); $("storage-tree").dataset.revision = group.observed_at_utc || "unknown"; }
+      const volume = volumes().find(v => v.id === state.selected);
+      if (volume) renderTree(volume);
     }
+  });
+  preferences?.subscribe(volumePreference, value => {
+    state.selected = typeof value === "string" ? value : null;
+    state.path = []; state.visible = 12;
+    syncSelection();
+    renderExplorer();
   });
   core.observeVisibility(section, visible => { if (visible) void refresh(); });
   document.addEventListener("visibilitychange", () => { if (!document.hidden) void refresh(); });
-  setInterval(() => { void refresh(); }, 60000);
+  async function pollStorage(allowCatchup = true) {
+    const started = performance.now();
+    const previous = state.data?.operations?.observed_at_utc;
+    const available = !document.hidden && !state.inFlight;
+    await refresh();
+    const current = state.data?.operations?.observed_at_utc;
+    const age = Date.now() - Date.parse(current);
+    // The observer and browser have independent minute clocks. If a regular
+    // poll just missed a publication, check once after the local API cache
+    // expires, then anchor the next minute to that later observation.
+    const catchup = allowCatchup && available && current && current === previous && age >= 60000 && age < 150000;
+    const delay = catchup ? 12000 : 60000;
+    setTimeout(() => { void pollStorage(!catchup); }, Math.max(1000, delay - (performance.now() - started)));
+  }
+  setTimeout(() => { void pollStorage(); }, 60000);
   void refresh();
 })();

@@ -1,4 +1,10 @@
 .storage-copy,.storage-clock {color:var(--muted,#9aaebe);font-size:.85rem;line-height:1.65;margin:.55rem 0;overflow-wrap:anywhere}
+.storage-capacity-recovery {display:block;margin-bottom:.5rem;color:var(--text,#dce6ed)}
+.storage-return-scroll {max-width:100%;overflow-x:auto}
+#storage-return-pipeline progress {display:block;width:100%;height:.55rem;accent-color:#52cdbb}
+#storage-return-pipeline td,#storage-return-pipeline th {padding:.42rem .6rem;text-align:left}
+#storage-return-pipeline td:nth-child(3) {font-variant-numeric:tabular-nums}
+@media(max-width:680px){#storage-return-pipeline table{min-width:32rem}}
 .storage-capacities {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1.1rem;margin-top:1rem}
 .storage-node {min-width:0}.storage-node>h3 {font-size:.95rem;color:#b8cddc;margin:0 0 .65rem}
 .storage-runtime {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.75rem;margin:1rem 0}

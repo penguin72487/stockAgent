@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import pickle
@@ -107,6 +108,102 @@ def test_normal_append_indexes_only_new_lines(tmp_path, monkeypatch):
         stream.write(json.dumps({"session_date": DAY, "value": 2}) + "\n")
     assert [row["value"] for row in _read(path)] == [1, 2]
     assert scanned == [2]
+
+
+def _simulate_remounted_persistent_index(path, *, fingerprint=None, inode_delta=0):
+    index = dashboard._ledger_session_index(path)
+    cache = dashboard._persistent_ledger_index_path(path, recorded_at_fallback=True)
+    payload = json.loads(cache.read_bytes())
+    payload["device"] += 256
+    payload["inode"] += inode_delta
+    if fingerprint is not None:
+        payload["prefix_sha256"] = fingerprint
+    cache.write_text(json.dumps(payload))
+    dashboard._LEDGER_SESSION_INDEX_CACHE.clear()
+    return index, cache
+
+
+def test_remount_verifies_every_old_byte_without_reparsing_unchanged_sessions(tmp_path, monkeypatch):
+    path = tmp_path / "signals.jsonl"
+    _write(path, [{"session_date": OTHER, "value": 1}, {"session_date": DAY, "value": 2}])
+    before, cache = _simulate_remounted_persistent_index(path)
+    original = dashboard.open_paper_journal
+    read_sizes = []
+
+    @contextmanager
+    def measured(*args, **kwargs):
+        with original(*args, **kwargs) as stream:
+            class Tracked:
+                def __getattr__(self, name):
+                    return getattr(stream, name)
+
+                def read(self, size=-1):
+                    body = stream.read(size)
+                    read_sizes.append(len(body))
+                    return body
+            yield Tracked()
+
+    monkeypatch.setattr(dashboard, "open_paper_journal", measured)
+    monkeypatch.setattr(dashboard, "_ledger_line_session_date", lambda *_a, **_k: pytest.fail("old rows must not be reparsed"))
+    restored = dashboard._ledger_session_index(path)
+    assert sum(read_sizes) == path.stat().st_size
+    assert restored.spans == before.spans
+    assert restored.lineage == before.lineage
+    assert restored.device == path.stat().st_dev
+    assert json.loads(cache.read_bytes())["device"] == path.stat().st_dev
+    # Only the process-cold remount admission pays for that prefix proof.
+    read_sizes.clear()
+    assert dashboard._ledger_session_index(path) is restored
+    assert read_sizes == []
+
+
+def test_remount_with_append_verifies_old_prefix_and_parses_only_delta(tmp_path, monkeypatch):
+    path = tmp_path / "signals.jsonl"
+    _write(path, [{"session_date": OTHER, "value": 1}])
+    before, _ = _simulate_remounted_persistent_index(path)
+    with path.open("a") as stream:
+        stream.write(json.dumps({"session_date": DAY, "value": 2}) + "\n")
+    scanned = []
+    original = dashboard._ledger_line_session_date
+
+    def track(line, **kwargs):
+        scanned.append(json.loads(line)["value"])
+        return original(line, **kwargs)
+
+    monkeypatch.setattr(dashboard, "_ledger_line_session_date", track)
+    restored = dashboard._ledger_session_index(path)
+    assert scanned == [2]
+    assert restored.lineage == before.lineage
+    assert set(restored.spans) == {OTHER, DAY}
+
+
+@pytest.mark.parametrize("change", ["bad_hash", "missing_hash", "foreign_inode", "changed_bytes"])
+def test_remount_never_reuses_unproven_or_changed_old_sessions(tmp_path, monkeypatch, change):
+    path = tmp_path / "signals.jsonl"
+    _write(path, [{"session_date": OTHER, "value": 1}])
+    before, cache = _simulate_remounted_persistent_index(path,
+        fingerprint="0" * 64 if change == "bad_hash" else None,
+        inode_delta=1 if change == "foreign_inode" else 0)
+    if change == "missing_hash":
+        payload = json.loads(cache.read_bytes())
+        payload["prefix_sha256"] = None
+        cache.write_text(json.dumps(payload))
+    if change == "changed_bytes":
+        _write(path, [{"session_date": DAY, "value": 3}])
+    with path.open("a") as stream:
+        stream.write(json.dumps({"session_date": DAY, "value": 2}) + "\n")
+    scanned = []
+    original = dashboard._ledger_line_session_date
+
+    def track(line, **kwargs):
+        scanned.append(json.loads(line)["value"])
+        return original(line, **kwargs)
+
+    monkeypatch.setattr(dashboard, "_ledger_line_session_date", track)
+    result = dashboard._ledger_session_index(path)
+    assert scanned == ([3, 2] if change == "changed_bytes" else [1, 2])
+    assert result.lineage != before.lineage
+    assert set(result.spans) == ({DAY} if change == "changed_bytes" else {OTHER, DAY})
 
 
 def test_slow_index_does_not_block_another_source_but_same_source_is_single_flight(tmp_path, monkeypatch):

@@ -14,6 +14,8 @@ assert.ok(boot > 0);
 function loadApp(cancelledBySelection) {
   let controller;
   const elements = new Map();
+  const timers = new Map();
+  let timerId = 0;
   const dashboard = {
     byId(id) {
       if (!elements.has(id)) elements.set(id, {
@@ -37,6 +39,11 @@ function loadApp(cancelledBySelection) {
       StockAgentTwPresentation: {},
       StockAgentTwDetailComponents: {create: () => ({})},
       StockAgentTwChart: {},
+      setTimeout(callback, delay) {
+        timers.set(++timerId, {callback, delay});
+        return timerId;
+      },
+      clearTimeout(id) { timers.delete(id); },
     },
     document: {hidden: false}, URLSearchParams,
     AbortController: class extends AbortController {
@@ -48,7 +55,7 @@ function loadApp(cancelledBySelection) {
     snapshot = {service_sync: {content_revision: 1}};
     renderSignals = renderPositions = renderEvents = renderSignalFeaturePanel = renderChart = () => {};
   `, context);
-  return context;
+  return {context, timers};
 }
 
 for (const [loader, errorField, loadingField] of [
@@ -59,10 +66,29 @@ for (const [loader, errorField, loadingField] of [
 ]) {
   for (const cancelled of [false, true]) {
     test(`${loader}: ${cancelled ? "superseded selection is silent" : "body timeout is not silent cancellation"}`, async () => {
-      const context = loadApp(cancelled);
+      const {context, timers} = loadApp(cancelled);
       await vm.runInContext(`${loader}()`, context);
       assert.equal(Boolean(vm.runInContext(errorField, context)), !cancelled);
       assert.equal(vm.runInContext(loadingField, context), false);
+      assert.deepEqual([...timers.values()].map(timer => timer.delay), cancelled ? [] : [250]);
     });
   }
 }
+
+test("detail recovery never retries a superseded selection", () => {
+  const {context, timers} = loadApp(false);
+  vm.runInContext(`
+    let fakeSelection = "original";
+    let retryCount = 0;
+    const queue = () => scheduleDetailRecovery("signals", () => fakeSelection, () => { retryCount += 1; });
+    queue();
+    queue();
+  `, context);
+  assert.equal(timers.size, 1);
+  vm.runInContext('fakeSelection = "updated"', context);
+  const [id, timer] = timers.entries().next().value;
+  timers.delete(id);
+  timer.callback();
+  assert.equal(vm.runInContext('retryCount', context), 0);
+  assert.equal(vm.runInContext('detailRecoveries.size', context), 0);
+});

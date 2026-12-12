@@ -109,7 +109,7 @@
         <article class="kpi"><span>逐鍵可歸因</span><strong>未量測</strong><p>帳號餘額可能含其他程式使用</p></article>
         <article class="kpi"><span>請求速率上限</span><strong id="request-limit">官方未公布</strong><p>不虛構 10 req/s</p></article>
       </div>
-      <details class="audit-details"><summary>查看最近帳號用量觀測</summary><div class="table-wrap" tabindex="0" role="region" aria-label="FinLab 用量觀測"><table><thead><tr><th>時間</th><th>已用</th><th>剩餘</th><th>使用率</th></tr></thead><tbody id="quota-history-body"><tr><td colspan="4">讀取中</td></tr></tbody></table></div></details>
+      <details data-disclosure-key="recent-quota" class="audit-details"><summary>查看最近帳號用量觀測</summary><div class="table-wrap" tabindex="0" role="region" aria-label="FinLab 用量觀測"><table><thead><tr><th>時間</th><th>已用</th><th>剩餘</th><th>使用率</th></tr></thead><tbody id="quota-history-body"><tr><td colspan="4">讀取中</td></tr></tbody></table></div></details>
     </section>
 
     <section id="storage" class="section-block" aria-labelledby="storage-title">
@@ -154,7 +154,7 @@
           <article class="kpi"><span>分鐘 · 直接＋合成去重／候選分區</span><strong id="market-minute">—</strong><progress id="market-minute-progress" class="progress-track" max="1" aria-label="分鐘的候選覆蓋，非供應商完整率"></progress><p id="market-minute-count">—</p></article>
           <article class="kpi"><span>逐筆 · 已收／候選分區</span><strong id="market-tick">—</strong><progress id="market-tick-progress" class="progress-track" max="1" aria-label="逐筆資料的候選覆蓋，非供應商完整率"></progress><p id="market-tick-count">—</p></article>
           <article class="kpi"><span>FinLab 日收盤價代號</span><strong id="market-daily">—</strong><p id="market-daily-gap">—</p></article>
-          <article class="kpi"><span>近期分鐘回補完成 · 條件式</span><strong id="market-eta">計算中</strong><p id="tick-eta-summary">—</p></article>
+          <article class="kpi"><span id="market-eta-label">近期盤中資料回補完成 · 條件式</span><strong id="market-eta">計算中</strong><p id="tick-eta-summary">—</p></article>
         </div>
         <p id="market-state" class="data-note" aria-live="polite">—</p>
         <h4>分鐘優先 · 進度與分階段完成時間</h4>
@@ -180,7 +180,7 @@
     </section>
   </main>
   <script src="../dashboard-core.js?v=20" defer></script>
-  <script src="../dashboard-acquisition.js?v=8" defer></script>
-  <script src="app.js?v=26" defer></script>
+  <script src="../dashboard-acquisition.js?v=finlab-market-eta-label" defer></script>
+  <script src="app.js?v=32" defer></script>
 </body>
 </html>

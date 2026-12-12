@@ -160,6 +160,7 @@ function futureLabel(value) {
 function etaLabel(eta) {
   const stateName = String(eta?.state || "unknown");
   if (stateName === "complete") return "已完成／已到最新";
+  if (stateName === "batch_complete") return "本批已完成";
   if (stateName === "deferred") return "未啟用，無完工倒數";
   if (stateName === "not_applicable") return "不適用";
   if (stateName === "reference") return "請見專用端點";
@@ -170,6 +171,7 @@ function etaLabel(eta) {
     on_demand: "按需查詢",
     waiting_quota: "等待配額，暫無 ETA",
     waiting_schedule: "待排程，暫無 ETA",
+    waiting_source_lock: "等待共用寫入鎖",
     running_unmeasured: "執行中，正在累積速率",
     warming_up: "執行中，重新量測 ETA",
     phase_estimate: "執行階段 ETA",
@@ -250,7 +252,9 @@ function progressBlock(progress, className = "mini-progress") {
     return wrap;
   }
   const progressState = String(progress.state || "");
-  if (["deferred", "not_applicable", "reference", "blocked", "stale_complete_receipt"].includes(progressState)) {
+  const ratioValue = number(progress.ratio);
+  const blockedWithCoverage = progressState === "blocked" && ratioValue !== null && number(progress.total) > 0;
+  if (!blockedWithCoverage && ["deferred", "not_applicable", "reference", "blocked", "stale_complete_receipt"].includes(progressState)) {
     wrap.append(make("span", `progress-state ${progress.state}`, progress.label || "進度不適用"));
     if (progress.basis) wrap.append(make("span", "progress-basis", progress.basis));
     const evidence = progress.evidence_coverage;
@@ -260,7 +264,6 @@ function progressBlock(progress, className = "mini-progress") {
     }
     return wrap;
   }
-  const ratioValue = number(progress.ratio);
   const bar = document.createElement("progress");
   bar.max = 1;
   bar.setAttribute("aria-label", String(progress.label || "取得進度"));
@@ -336,13 +339,22 @@ function renderSummary(data) {
   $("deferred-items").textContent = formatInteger(summary.deferred);
   $("control-items").textContent = formatInteger(summary.control_items);
   $("control-detail").textContent = `${formatInteger(summary.credential_ready)} 憑證就緒 · ${formatInteger(summary.credential_attention)} 待處理`;
-  $("verified-inventory").textContent = `${formatInteger(summary.physical_inventory_verified_items)}/${formatInteger(summary.physical_inventory_items)}`;
   const inventory = data.record_inventory_progress || {};
-  const unbound = number(inventory.identity_unbound_files);
-  const identityProgress = unbound === null
-    ? "檔案身分重驗尚無收據"
-    : `檔案身分與 footer 重驗剩餘 ${formatInteger(unbound)}/${formatInteger(inventory.cached_files)} 檔`;
-  $("inventory-detail").textContent = `${recordFiles({files_inspected: inventory.inspected_files, files_total: inventory.selected_files, invalid_files: inventory.invalid_files})}；${formatInteger(summary.physical_inventory_time_bounded_items)} 個資料集有首末時間，${formatInteger(summary.physical_inventory_invalid_items)} 個有異常；${identityProgress}（非歷史完整度）。`;
+  const retained = typeof inventory.state === "string" && inventory.state.startsWith("retained_");
+  if (retained) {
+    const lastVerified = timeLabel(inventory.last_verified_snapshot_at_utc);
+    $("verified-inventory").textContent = "待重驗";
+    $("inventory-detail").textContent = lastVerified
+      ? `資料清冊重驗中。最近一次通過驗證為 ${lastVerified}。`
+      : "資料清冊等待首次驗證。";
+  } else {
+    const unbound = number(inventory.identity_unbound_files);
+    const identityProgress = unbound === null
+      ? "檔案身分重驗尚無收據"
+      : `檔案身分與 footer 重驗剩餘 ${formatInteger(unbound)}/${formatInteger(inventory.cached_files)} 檔`;
+    $("verified-inventory").textContent = `${formatInteger(summary.physical_inventory_verified_items)}/${formatInteger(summary.physical_inventory_items)}`;
+    $("inventory-detail").textContent = `${recordFiles({files_inspected: inventory.inspected_files, files_total: inventory.selected_files, invalid_files: inventory.invalid_files})}；${formatInteger(summary.physical_inventory_time_bounded_items)} 個資料集有首末時間，${formatInteger(summary.physical_inventory_invalid_items)} 個有異常；${identityProgress}（非歷史完整度）。`;
+  }
   const calendar = data.tw_stock_calendar || {};
   const calendarLabels = {
     actual_open: "已確認交易日", scheduled_open: "預定交易日",

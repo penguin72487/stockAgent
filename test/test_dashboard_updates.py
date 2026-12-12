@@ -5,6 +5,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import json
 from pathlib import Path
 import threading
+import time
 import zlib
 
 import pytest
@@ -53,6 +54,35 @@ def test_update_hub_recovers_directory_created_after_subscription(tmp_path: Path
         directory.mkdir()
         (directory / "receipt.json").write_text("{}")
         assert hub.wait("tw", version, timeout=2) > version
+    finally:
+        hub.close()
+
+
+def test_signal_reconciles_a_missed_inotify_without_rehashing_other_topics(tmp_path, monkeypatch):
+    fast, ordinary = (tmp_path / "close-head.json", tmp_path / "marks.json")
+    fast.write_text("1")
+    ordinary.write_text("1")
+    waiting = threading.Event()
+    def missed_event(_r, _w, _x, seconds):
+        waiting.set()
+        time.sleep(seconds)
+        return [], [], []
+    monkeypatch.setattr("stockagent.live.dashboard_updates.select.select", missed_event)
+    hub = DashboardUpdateHub({"notices": (fast,), "history": (ordinary,)},
+                             fast_reconcile_topics={"notices"})
+    signatures = []
+    original = hub.signature
+    def observe(path):
+        signatures.append(path)
+        return original(path)
+    monkeypatch.setattr(hub, "signature", observe)
+    try:
+        assert hub.acquire("notices")
+        assert waiting.wait(1)
+        version = hub.wait("notices", 0, timeout=0)
+        fast.write_text("2")
+        assert hub.wait("notices", version, timeout=.6) > version
+        assert signatures.count(ordinary) == 1
     finally:
         hub.close()
 
@@ -331,7 +361,9 @@ def test_all_paper_views_reject_uncommitted_projection_without_caching(tmp_path,
         engine._persist()
         response = server.cached_paper_json(topic, source_token="source", cache_key=key,
             ttl_seconds=60, cache_control="no-store", builder=lambda: {"ready": True})
-        assert json.loads(response.body) == {"ready": True}
+        decoded = json.loads(response.body)
+        assert decoded['ready'] is True
+        assert decoded['paper_view']['as_of_committed_version'] is True
     finally:
         server.server_close()
 
@@ -529,7 +561,7 @@ def test_signals_are_requested_before_lossless_history_and_client_keys_include_r
     key = source[source.index("function detailDataRevision"):source.index("function chartHistoryMatchesSelection")]
     assert "service.content_revision" in key
     assert "history.generated_at" in key
-    assert "const sourceRevision = service.history_revision || null;" in key
+    assert "currentMinuteNotice()?.history_revision || service.history_revision || null" in key
     assert "sourceRevision || service.revision_token || service.content_revision || null" in key
     assert "detailRangeKey()" in key
     # A newer content revision must not cancel a same-selection request before

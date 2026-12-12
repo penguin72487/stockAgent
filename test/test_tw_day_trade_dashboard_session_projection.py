@@ -1,9 +1,11 @@
 """A backfilled account may append old dates after other accounts' newer rows."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 import json
 import os
 from pathlib import Path
+import shutil
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -13,6 +15,519 @@ from stockagent.live import tw_day_trade_dashboard as dashboard
 
 DAY = "2026-09-24"
 TAIPEI = ZoneInfo("Asia/Taipei")
+
+
+def test_day_trade_follows_verified_calendar_at_eight_without_changing_overnight(monkeypatch):
+    def verified(day, **_options):
+        holiday = day.isoformat() == "2026-12-07"
+        return day.weekday() < 5 and not holiday, "official_fixture"
+
+    monkeypatch.setattr(dashboard, "verified_tw_stock_session_day", verified)
+    dashboard._session_clock_cached.cache_clear()
+    try:
+        for stamp, display, next_, rollover in (
+            ("2026-12-04T07:59:59.999999", "2026-12-03", "2026-12-04", time(8)),
+            ("2026-12-04T08:00:00", "2026-12-04", "2026-12-08", time(8)),
+            ("2026-12-07T08:00:00", "2026-12-04", "2026-12-08", time(8)),
+            ("2026-12-04T08:00:00", "2026-12-03", "2026-12-04", time(13)),
+        ):
+            now = datetime.fromisoformat(stamp).replace(tzinfo=TAIPEI)
+            args = {"rollover_local_time": rollover} if rollover == time(13) else {}
+            clock = dashboard.dashboard_session_clock(now, **args)
+            assert clock["display_session_date"] == display
+            assert clock["next_rollover_at"] == f"{next_}T{rollover.isoformat()}+08:00"
+            assert clock["calendar_verified"] and clock["readiness_implied"] is False
+    finally:
+        dashboard._session_clock_cached.cache_clear()
+
+
+def test_complete_session_index_handoff_rejects_a_live_append_as_retryable(tmp_path, monkeypatch):
+    source = tmp_path / "marks.jsonl"
+    prior = {"session_date": DAY, "market": "m", "value": 1}
+    later = {"session_date": "2026-09-25", "market": "m", "value": 2}
+    source.write_text(json.dumps(prior)+"\n")
+    index = dashboard._ledger_session_index
+    def advance(path, **options):
+        with source.open("a") as stream:
+            stream.write(json.dumps(later)+"\n")
+        return index(path, **options)
+    monkeypatch.setattr(dashboard, "_ledger_session_index", advance)
+    with pytest.raises(dashboard.DashboardSnapshotChanged, match="before index handoff"):
+        dashboard._tail_for_session(source, None, DAY, recorded_at_fallback=True)
+    monkeypatch.setattr(dashboard, "_ledger_session_index", index)
+    assert dashboard._tail_for_session(source, None, DAY, recorded_at_fallback=True) == [prior]
+
+
+def test_reducing_disjoint_sessions_is_exactly_the_full_revision_oracle():
+    import polars as pl
+
+    rows = [(day, mode, sig, symbol, n) for day in (DAY, "2026-09-25")
+            for mode in ("a","b") for n, (sig,symbol) in enumerate((
+                ("old","removed"),("new","x"),("old","never-revive"),("new","y"),("new","x"),
+            ))]
+    rows.extend([("2026-09-25","b",None,"unaccepted",9)])
+    frame = pl.DataFrame(rows,schema=["session_date","market","signal_id","symbol","n"],orient="row")
+    # Independent oracle: it must remove dropped symbols and keep the *last*
+    # duplicate, including when a later repair mentioned an old decision.
+    ids={(r[0],r[1]):r[2] for r in rows}
+    last={(r[0],r[1],r[3]):i for i,r in enumerate(rows) if r[2] is not None and ids[r[:2]]==r[2]}
+    expected=[r for i,r in enumerate(rows) if last.get((r[0],r[1],r[3]))==i]
+    partial=[dashboard._select_latest_signal_symbols(part,pl) for part in frame.partition_by("session_date",maintain_order=True)]
+    assert pl.concat(partial).rows()==expected==dashboard._select_latest_signal_symbols(frame.lazy(),pl).collect().rows()
+
+
+def test_replay_latest_mark_is_chronological_after_overwriting_prior_minute():
+    # An original 13:30 mark can precede a later-appended full-session replay.
+    # Dict assignment keeps the old key position even when its value changes.
+    rows = [
+        {"market": "m", "minute": "2026-11-17T13:30+08:00", "open_position_count": 2},
+        {"market": "m", "minute": "2026-11-17T11:41+08:00", "open_position_count": 2},
+        {"market": "m", "minute": "2026-11-17T09:01+08:00", "open_position_count": 3},
+        {"market": "m", "minute": "2026-11-17T13:30+08:00", "open_position_count": 0},
+    ]
+    latest = {(row["market"], row["minute"]): row for row in rows}
+    ordered = dashboard._ordered_latest_minute_values(latest)
+    assert [row["minute"] for row in ordered] == [
+        "2026-11-17T09:01+08:00", "2026-11-17T11:41+08:00",
+        "2026-11-17T13:30+08:00"]
+    assert ordered[-1]["open_position_count"] == 0
+
+
+@pytest.mark.parametrize("legacy_day", [False,True])
+def test_latest_summary_without_repeated_grouping_preserves_complete_oracle(legacy_day):
+    import polars as pl
+    rows = [dict(session_date=(DAY+"T09:00" if legacy_day and i == 0 else DAY),
+                 market=market, signal_id=("before" if legacy_day and i==0 else "now"),
+                 symbol=str(i), target_weight=(i-1)*0.2, filled_shares=1000*i,
+                 requested_shares=1000, reason="ready", status="ready", filled_weight=0.1*i,
+                 __resolved_weight=(i-1)*0.2, __absolute_weight=abs((i-1)*0.2))
+            for market in ("a","b") for i in range(3)]
+    frame=pl.DataFrame(rows); selected=frame.filter(pl.col("symbol")!="1")
+    capitals={"a":100_000., "b":1_000_000.}
+    expected=dashboard._summarize_columnar_signals(frame,selected,capitals)
+    assert dashboard._summarize_columnar_signals(frame,selected,capitals,latest_rows_proven=True)==expected
+
+
+def test_bounded_signal_shard_reads_only_an_immutable_append_and_pads_new_columns(tmp_path, monkeypatch):
+    from stockagent.live import paper_journal
+    import polars as pl
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv(dashboard._LEDGER_SESSION_INDEX_CACHE_ENV, str(cache))
+    source = tmp_path / "signals.jsonl"
+    _write_rows(source, [{"session_date": DAY, "market": "m", "symbol": "2330"}])
+    paper_journal.publish_snapshot(source, operation="seed")
+    schema = {"session_date":"string","market":"string","symbol":"string","target_weight":"float"}
+    before = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    opts = dict(source=source, session_date=DAY, projected_schema=schema)
+    proof = {}
+    assert dashboard._materialize_projected_ledger_session_bounded(index=before, diagnostic=proof, **opts)
+    body = (json.dumps({"session_date": DAY, "market": "m", "symbol": "0050", "target_weight": .4})+"\n").encode()
+    paper_journal.append_paper_journal(source, body)
+    after = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    assert after.lineage == before.lineage and after.observed_size > before.observed_size
+    assert dashboard._materialize_projected_ledger_session_bounded(index=after, diagnostic=proof, **opts)
+    assert proof["rows"] == 2 and proof["reused_rows"] == 1 and proof["source_bytes_read"] == len(body)
+    validated = dashboard._validated_projected_ledger_session_file(index=after, **opts)
+    actual = pl.read_parquet(validated.path).to_dicts()
+    assert [r["symbol"] for r in actual] == ["2330","0050"]
+    assert [r["target_weight"] for r in actual] == [None,.4]
+    altered = dashboard.replace(after, lineage="different-ancestry")
+    assert dashboard._verified_session_projection_prefix(index=altered, **opts) is None
+
+
+def test_dashboard_warm_does_not_rescan_large_legacy_signal_count(tmp_path, monkeypatch):
+    source = tmp_path / "signals.jsonl"
+    with source.open("wb") as stream:
+        stream.truncate(64 * 1024 * 1024 + 1)
+    monkeypatch.setattr(dashboard, "load_benchmark_projection",
+                        lambda **_kwargs: SimpleNamespace(session_entries={}))
+    monkeypatch.setattr(dashboard, "_position_history_index",
+                        lambda _root: SimpleNamespace(entries={}))
+    def indexed(path, **_kwargs):
+        if Path(path).name == "signals.jsonl":
+            pytest.fail("large legacy signal index must stay on demand")
+        return None
+    monkeypatch.setattr(dashboard, "_ledger_session_index", indexed)
+    monkeypatch.setattr(dashboard, "_historical_position_count", lambda _root: 0)
+    monkeypatch.setattr(dashboard, "_line_count",
+                        lambda _path: pytest.fail("large legacy warm must not recount"))
+    result = dashboard.warm_dashboard_session_indexes(state_dir=tmp_path)
+    assert result["signals.jsonl"] is None
+    assert result["signals.jsonl:line_count"] is None
+
+
+def test_empty_session_uses_exact_immutable_head_without_full_journal_walk(tmp_path, monkeypatch):
+    from stockagent.live import paper_journal
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv(dashboard._LEDGER_SESSION_INDEX_CACHE_ENV, str(cache))
+    source = tmp_path / "fills.jsonl"
+    _write_rows(source, [{"session_date": DAY, "market": "m", "quantity": 1000}])
+    paper_journal.publish_snapshot(source, operation="seed")
+    index = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    assert index.journal_head
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("unchanged empty session must not scan the historic journal")
+    monkeypatch.setattr(dashboard, "open_paper_journal", forbidden)
+    assert dashboard._rows_for_sessions(source, ["2026-09-25"], None) == {}
+    index.journal_head = "0" * 64
+    with pytest.raises(OSError, match="journal head changed"):
+        dashboard._rows_for_sessions(source, ["2026-09-25"], None)
+
+
+def test_immutable_session_index_append_uses_bounded_lineage(tmp_path, monkeypatch):
+    from stockagent.live import paper_journal
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv(dashboard._LEDGER_SESSION_INDEX_CACHE_ENV, str(cache))
+    source = tmp_path / "fills.jsonl"
+    _write_rows(source, [{"session_date": DAY, "market": "m", "quantity": 1000}])
+    paper_journal.publish_snapshot(source, operation="seed")
+    first = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    next_day = "2026-09-25"
+    paper_journal.append_paper_journal(source, (json.dumps({
+        "session_date": next_day, "market": "m", "quantity": 2000,
+    }) + "\n").encode())
+    with monkeypatch.context() as patch:
+        patch.setattr(paper_journal, "open_paper_journal",
+                      lambda *_a, **_k: pytest.fail("append must not walk full lineage"))
+        second = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+        rows = dashboard._rows_for_sessions(source, [next_day], None)[next_day]
+    assert second.lineage == first.lineage
+    assert second.journal_head != first.journal_head
+    assert next_day in second.spans
+    assert rows[0]["quantity"] == 2000
+
+
+@pytest.mark.parametrize("disk_only", [False, True])
+@pytest.mark.parametrize("appended", [False, True])
+def test_verified_clone_exchange_keeps_immutable_index_and_only_parses_new_rows(
+    tmp_path, monkeypatch, disk_only, appended,
+):
+    from stockagent.live import paper_journal
+
+    cache, live, successor = (tmp_path / name for name in ("cache", "live", "successor"))
+    cache.mkdir()
+    live.mkdir()
+    source = live / "signals.jsonl"
+    monkeypatch.setenv(dashboard._LEDGER_SESSION_INDEX_CACHE_ENV, str(cache))
+    _write_rows(source, [{"session_date": DAY, "market": "m", "symbol": "1234"}])
+    paper_journal.publish_snapshot(source, operation="seed")
+    before = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    schema = dashboard._SIGNAL_PAGE_COLUMN_TYPES
+    assert dashboard._projected_ledger_session_frame(source, index=before, session_date=DAY, projected_schema=schema) is not None
+    shutil.copytree(live, successor)
+    incoming = successor / source.name
+    paper_journal.rebind_cloned_journals(live, successor)
+    next_day = "2026-09-25"
+    if appended:
+        paper_journal.append_paper_journal(
+            incoming, b'{"session_date":"2026-09-25","market":"m","symbol":"4321"}\n')
+    live.rename(tmp_path / "original_retained")
+    successor.rename(live)
+    if disk_only:
+        dashboard._LEDGER_SESSION_INDEX_CACHE.pop((source.resolve(), False))
+
+    parse = dashboard._ledger_line_session_date
+    parsed = []
+
+    def counted(line, **kwargs):
+        parsed.append(line)
+        return parse(line, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dashboard, "_ledger_line_session_date", counted)
+        patch.setattr(paper_journal, "open_paper_journal",
+                      lambda *_a, **_k: pytest.fail("verified clone must not scan old content"))
+        after = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    assert before.inode != after.inode
+    assert after.lineage == before.lineage and after.spans[DAY] == before.spans[DAY]
+    assert (after.line_count, len(parsed), next_day in after.spans) == (1 + int(appended), int(appended), appended)
+    with monkeypatch.context() as patch:
+        patch.setattr(dashboard, "_columnar_ledger_frame",
+                      lambda *_a, **_k: pytest.fail("verified clone must retain its old session shard"))
+        assert dashboard._projected_ledger_session_frame(
+            source, index=after, session_date=DAY, projected_schema=schema)["symbol"].to_list() == ["1234"]
+    assert dashboard._rows_for_sessions(source, [DAY], None)[DAY][0]["symbol"] == "1234"
+
+
+@pytest.mark.parametrize("managed_replacement", [False, True])
+def test_different_inode_different_history_requires_full_oracle(tmp_path, monkeypatch, managed_replacement):
+    from stockagent.live import paper_journal
+
+    cache, live, successor = (tmp_path / name for name in ("cache", "live", "successor"))
+    cache.mkdir()
+    live.mkdir()
+    successor.mkdir()
+    source = live / "signals.jsonl"
+    monkeypatch.setenv(dashboard._LEDGER_SESSION_INDEX_CACHE_ENV, str(cache))
+    _write_rows(source, [{"session_date": DAY, "market": "m", "symbol": "1234"}])
+    paper_journal.publish_snapshot(source, operation="seed")
+    before = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    incoming = successor / source.name
+    _write_rows(incoming, [{"session_date": "2026-09-25", "market": "m", "symbol": "4321"}])
+    if managed_replacement:
+        paper_journal.publish_snapshot(incoming, operation="seed")
+    live.rename(tmp_path / "original_retained")
+    successor.rename(live)
+    dashboard._LEDGER_SESSION_INDEX_CACHE.pop((source.resolve(), False))
+
+    after = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    assert before.inode != after.inode and before.observed_size == after.observed_size
+    assert after.lineage != before.lineage
+    assert sorted(after.spans) == ["2026-09-25"] and after.line_count == 1
+
+
+@pytest.mark.parametrize("grow", [False, True])
+def test_enrollment_reuses_a_byte_identical_legacy_index_and_closed_shard(tmp_path, monkeypatch, grow):
+    from stockagent.live import paper_journal
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv(dashboard._LEDGER_SESSION_INDEX_CACHE_ENV, str(cache))
+    source = tmp_path / "signals.jsonl"
+    _write_rows(source, [{"session_date": DAY, "market": "m", "signal_id": "a", "symbol": "1234"}])
+    original = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    schema = dashboard._SIGNAL_PAGE_COLUMN_TYPES
+    assert dashboard._materialize_projected_ledger_session_bounded(
+        source, index=original, session_date=DAY, projected_schema=schema)
+    proof = dashboard._validated_projected_ledger_session_file(
+        source, index=original, session_date=DAY, projected_schema=schema, load_body=False)
+    assert original.journal_head is None and proof is not None
+    if grow:
+        with source.open("ab") as stream:
+            stream.write(b'{"session_date":"2026-09-25","quantity":42}\n')
+    head = paper_journal.publish_snapshot(source, operation="seed")["head"]["sha256"]
+    # Force a disk-only index handoff rather than depending on shared process state.
+    dashboard._LEDGER_SESSION_INDEX_CACHE.clear()
+    parse = dashboard._ledger_line_session_date
+    parsed = []
+
+    def counted(line, **kwargs):
+        parsed.append(line)
+        return parse(line, **kwargs)
+
+    monkeypatch.setattr(dashboard, "_ledger_line_session_date", counted)
+    current = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    assert current.journal_head == head and current.prefix_sha256 is None
+    assert current.lineage == original.lineage and current.spans[DAY] == original.spans[DAY]
+    assert current.line_count == 1 + int(grow)
+    assert len(parsed) == int(grow)
+    assert dashboard._validated_projected_ledger_session_file(
+        source, index=current, session_date=DAY, projected_schema=schema, load_body=False) == proof
+    assert dashboard._ledger_session_index(source, recorded_at_fallback=False) is current
+
+
+def test_enrollment_rejects_rewritten_legacy_prefix_even_when_it_grows(tmp_path):
+    from stockagent.live import paper_journal
+
+    source = tmp_path / "signals.jsonl"
+    _write_rows(source, [{"session_date": DAY, "market": "m"}])
+    original = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    _write_rows(source, [{"session_date": "2026-09-25", "market": "m"},
+                         {"session_date": "2026-09-28", "market": "m"}])
+    paper_journal.publish_snapshot(source, operation="seed")
+    current = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    assert current.inode == original.inode and current.observed_size > original.observed_size
+    assert current.lineage != original.lineage
+    assert sorted(current.spans) == ["2026-09-25", "2026-09-28"] and current.line_count == 2
+    resealed = paper_journal.publish_snapshot(source, operation="replace")["head"]["sha256"]
+    with pytest.raises(OSError, match="journal head changed"):
+        dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    replaced = dashboard._ledger_session_index(source, recorded_at_fallback=False, force_refresh=True)
+    assert replaced.journal_head == resealed and replaced.lineage != current.lineage
+
+
+def test_unchanged_historical_shard_reuses_digest_but_fences_rewrite(tmp_path, monkeypatch):
+    import os
+    from stockagent.live import paper_journal
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv(dashboard._LEDGER_SESSION_INDEX_CACHE_ENV, str(cache))
+    source = tmp_path / "signals.jsonl"
+    _write_rows(source, [{"session_date": DAY, "market": "m", "quantity": 1000}])
+    paper_journal.publish_snapshot(source, operation="seed")
+    index = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    schema = dashboard._SIGNAL_PAGE_COLUMN_TYPES
+    assert dashboard._materialize_projected_ledger_session_bounded(
+        source, index=index, session_date=DAY, projected_schema=schema)
+    dashboard._session_projection_sha256.cache_clear()
+    read = dashboard._open_session_projection
+    reads = []
+
+    def counted(path, *args):
+        reads.append(path)
+        return read(path, *args)
+
+    monkeypatch.setattr(dashboard, "_open_session_projection", counted)
+
+    def validate(current):
+        return dashboard._validated_projected_ledger_session_file(
+            source, index=current, session_date=DAY, projected_schema=schema, load_body=False)
+
+    verified = validate(index)
+    assert verified is not None and verified.body is None and verified.rows == 1
+    assert validate(index) == verified
+    paper_journal.append_paper_journal(source, b'{"session_date":"2026-09-25","quantity":42}\n')
+    newer = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    assert validate(newer) == verified
+    assert reads == [verified.path]  # new session and visitor do not rehash the old shard
+
+    before = verified.path.stat()
+    with verified.path.open("r+b") as stream:
+        stream.write(b"bad!")
+    os.utime(verified.path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert verified.path.stat().st_ino == before.st_ino
+    assert verified.path.stat().st_size == before.st_size
+    assert validate(newer) is None
+    assert reads == [verified.path, verified.path]
+
+
+def test_delta_index_and_summary_verify_only_the_needed_chain_once(tmp_path, monkeypatch):
+    from stockagent.live import paper_journal
+
+    source = tmp_path / "orders.jsonl"
+    row = b'{"session_date":"2026-09-24","market":"m","quantity":1000}\n'
+    source.write_bytes(row)
+    paper_journal.publish_snapshot(source, operation="seed")
+    for _ in range(6):
+        paper_journal.append_paper_journal(source, row)
+    before = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    assert dashboard._line_count(source) == 7
+    paper_journal.append_paper_journal(source, row)
+
+    read = paper_journal._read_node
+    calls = []
+
+    def counted(directory, reference):
+        calls.append(reference["sha256"])
+        return read(directory, reference)
+
+    monkeypatch.setattr(paper_journal, "_read_node", counted)
+    after = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    assert calls == [after.journal_head, before.journal_head]
+    assert after.lineage == before.lineage
+    calls.clear()
+    assert dashboard._line_count(source) == 8
+    assert not calls  # the exact accepted head and full counted generation already match
+
+
+def test_closed_signal_shard_maintenance_rebuilds_only_unverified_days(tmp_path, monkeypatch):
+    from scripts import benchmark_tw_day_trade_signal_page as benchmark
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv(dashboard._LEDGER_SESSION_INDEX_CACHE_ENV, str(cache))
+    source = tmp_path / "signals.jsonl"
+    next_day = "2026-09-25"
+    _write_rows(source, [{"session_date": DAY, "market": "m", "symbol": "2330"},
+                         {"session_date": next_day, "market": "m", "symbol": "0050"}])
+    index = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    assert dashboard._materialize_projected_ledger_session_bounded(
+        source, index=index, session_date=DAY, projected_schema=dashboard._SIGNAL_PAGE_COLUMN_TYPES)
+    receipt = tmp_path / "receipt.json"
+    assert benchmark._verify_or_rebuild_closed_shards(
+        source, start_date=DAY, end_date=next_day, receipt=receipt)
+    result = json.loads(receipt.read_bytes())
+    assert result["status"] == "complete" and result["scope_current"] is True
+    assert result["expected"] == 2
+    assert [result["days"][day]["status"] for day in (DAY, next_day)] == ["reused_verified", "rebuilt_verified"]
+    assert all(item["rows"] == 1 for item in result["days"].values())
+
+
+def test_empty_session_cold_index_rejects_ctime_only_rewrite(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv(dashboard._LEDGER_SESSION_INDEX_CACHE_ENV, str(cache))
+    source = tmp_path / "fills.jsonl"
+    _write_rows(source, [{"session_date": DAY, "market": "m", "quantity": 1000}])
+    dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    before = source.stat()
+    source.write_bytes(source.read_bytes().replace(DAY.encode(), b"2026-09-25"))
+    os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+    dashboard._LEDGER_SESSION_INDEX_CACHE.pop((source.resolve(), False), None)
+    assert len(dashboard._rows_for_sessions(source, ["2026-09-25"], None)["2026-09-25"]) == 1
+
+
+def test_verified_remount_reuses_exact_derived_shard_without_source_reparse(tmp_path, monkeypatch):
+    cache=tmp_path/"cache"
+    cache.mkdir()
+    monkeypatch.setenv("STOCKAGENT_DASHBOARD_INDEX_CACHE_DIR",str(cache))
+    source=tmp_path/"signals.jsonl"
+    row={"session_date":DAY,"market":"m","symbol":"2330","signal_id":"original","target_weight":0.2}
+    _write_rows(source,[row])
+    index=dashboard._ledger_session_index(source,recorded_at_fallback=False)
+    schema=dashboard._SIGNAL_PAGE_COLUMN_TYPES
+    expected=dashboard._projected_ledger_session_frame(source,index=index,session_date=DAY,projected_schema=schema)
+    assert expected is not None
+    index_path=dashboard._persistent_ledger_index_path(source,recorded_at_fallback=False)
+    prior=json.loads(index_path.read_bytes())
+    prior["device"]+=256
+    index_path.write_text(json.dumps(prior))
+    receipt_path=dashboard._detail_session_projection_root(source,schema)/f"{DAY}.json"
+    receipt=json.loads(receipt_path.read_bytes())
+    receipt["source_identity"][0]=prior["device"]
+    receipt_path.write_text(json.dumps(receipt))
+    dashboard._LEDGER_SESSION_INDEX_CACHE.clear()
+    restored=dashboard._ledger_session_index(source,recorded_at_fallback=False)
+    assert restored.lineage==index.lineage and restored.device!=prior["device"]
+    monkeypatch.setattr(dashboard,"_columnar_ledger_frame",lambda *_a,**_k:pytest.fail("must not parse the proven old session again"))
+    actual=dashboard._projected_ledger_session_frame(source,index=restored,session_date=DAY,projected_schema=schema)
+    assert actual.equals(expected)
+    # Same inode is NOT proof when a correction forces a new source lineage.
+    _write_rows(source,[{**row,"target_weight":0.3}])
+    dashboard._LEDGER_SESSION_INDEX_CACHE.clear()
+    corrected=dashboard._ledger_session_index(source,recorded_at_fallback=False)
+    assert corrected.lineage!=index.lineage
+    assert dashboard._validated_projected_ledger_session_file(source,index=corrected,session_date=DAY,projected_schema=schema) is None
+
+
+def test_batched_index_keeps_byte_spans_and_waits_for_incomplete_tail(tmp_path, monkeypatch):
+    import hashlib
+
+    source = tmp_path / "signals.jsonl"
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv("STOCKAGENT_DASHBOARD_INDEX_CACHE_DIR", str(cache))
+    # A conflicting nested date, a blank CRLF, and a partially written SCAN
+    # tail must follow the same legacy date and byte-addressing semantics.
+    first = b'{"session_date": "2026-11-27", "nested":{"session_date":"2026-11-26"}}\n'
+    blank = b'\r\n'
+    second = b'{"session_date":"2026-11-30"}\n'
+    last = b'{"session_date":"2026-11-27"}\n'
+    prefix = first + blank + second
+    source.write_bytes(prefix + last[:-1])
+    cached = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    assert cached.scanned_offset == len(prefix)
+    assert cached.prefix_sha256 == hashlib.sha256(prefix).hexdigest()
+    assert cached.spans == {'2026-11-27': [(0, len(first))],
+                            '2026-11-30': [(len(first + blank), len(prefix))]}
+    with source.open('ab') as output:
+        output.write(b'\n')
+    complete = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    assert complete.scanned_offset == len(prefix + last)
+    assert complete.prefix_sha256 == hashlib.sha256(prefix + last).hexdigest()
+    assert complete.spans['2026-11-27'] == [(0, len(first)), (len(prefix), len(prefix + last))]
+
+
+def test_projection_prefetch_preserves_order_and_releases_lease_after_reader_failure(monkeypatch):
+    def batches(_handle, start, end, **kwargs):
+        if start == 4:
+            raise OSError('fenced source replaced')
+        yield bytes([start, end])
+
+    monkeypatch.setattr(dashboard, '_ledger_span_batches', batches)
+    with pytest.raises(OSError, match='fenced source replaced'):
+        with dashboard._prefetch_projection_batches(None, [(1, 2), (4, 5)]) as observed:
+            assert next(observed) == bytes([1, 2])
+            next(observed)
+    with dashboard._prefetch_projection_batches(None, [(3, 4), (1, 2)]) as observed:
+        assert list(observed) == [bytes([3, 4]), bytes([1, 2])]
 
 
 def test_nontrade_settlement_public_projection_has_no_source_path_or_fake_exit():
@@ -36,6 +551,55 @@ def test_nontrade_settlement_public_projection_has_no_source_path_or_fake_exit()
     assert row["nontrade_settlement_shares"] == 1000
     assert row["nontrade_reference_observed_at"] == f"{DAY}T12:59:20+08:00"
     assert "/private/source" not in str(public) and "999.0" not in str(public)
+
+
+def test_recovered_exit_disclosure_preserves_original_entry_and_scrubs_internal_context():
+    from stockagent.live.public_dashboards import sanitize_tw_positions, sanitize_tw_signals
+
+    position = {"market": "m", "symbol": "2330", "session_date": DAY,
+        "entry_at": f"{DAY}T09:00:11+08:00", "entry_price": 100.,
+        "exit_at": f"{DAY}T13:30:00+08:00", "exit_price": 101.,
+        "status": "closed", "signed_shares": 0, "simulation_replay": False,
+        "historical_execution_continuation": {
+            "contract": "post_interruption_retained_inventory_minute_replay_v1",
+            "session_date": DAY, "completed_after": f"{DAY}T10:01:40+08:00",
+            "reconstructed_at": f"{DAY}T23:00:01.123456+08:00",
+            "simulation_only": True, "broker_orders": False, "original_entries_unchanged": True,
+            "source_path": "/private/source", "original_signal_id": "secret-internal-id"}}
+    safe = dashboard._safe_position(position)
+    assert safe["simulation_replay"] is False
+    assert safe["entry_at"] == position["entry_at"] and safe["entry_price"] == 100.
+    assert safe["exit_at"] == position["exit_at"] and safe["exit_simulation_replay"] is True
+    assert safe["exit_reconstructed_at"] == f"{DAY}T23:00:01.123456+08:00"
+    valuation = dashboard._signal_valuation_position(position)
+    assert valuation["exit_simulation_replay"] is True
+    assert valuation["exit_reconstructed_at"] == safe["exit_reconstructed_at"]
+    # A recovery context inherited from the mode cannot relabel a cohort
+    # that had already closed before the retained-inventory boundary.
+    assert "exit_simulation_replay" not in dashboard._safe_position({**position,
+        "exit_at": f"{DAY}T09:30:00+08:00"})
+    envelope = {"simulation_only": True, "production_order_possible": False, "rows": [safe]}
+    public = sanitize_tw_positions(envelope)
+    nested = sanitize_tw_signals({**envelope, "rows": [{"market": "m", "symbol": "2330", "position": safe}]})
+    for result, row in ((public, public["rows"][0]), (nested, nested["rows"][0]["position"])):
+        assert row["exit_simulation_replay"] is True and row["simulation_replay"] is False
+        assert row["recovery_original_entries_unchanged"] is True
+        assert "/private/source" not in str(result) and "secret-internal-id" not in str(result)
+
+
+@pytest.mark.parametrize("change", [
+    {"session_date": "2026-09-23"}, {"broker_orders": True}, {"original_entries_unchanged": False},
+    {"reconstructed_at": "2026-09-24T23:00:01"}, {"reconstructed_at": "invalid"},
+    {"reconstructed_at": "2026-09-24T09:00:00+08:00"}, {"contract": "unknown"},
+])
+def test_recovery_disclosure_requires_matching_scoped_paper_context(change):
+    context = {"contract": "post_interruption_retained_inventory_minute_replay_v1",
+        "session_date": DAY, "completed_after": f"{DAY}T10:01:40+08:00",
+        "reconstructed_at": f"{DAY}T23:00:01+08:00", "simulation_only": True,
+        "broker_orders": False, "original_entries_unchanged": True, **change}
+    safe = dashboard._safe_position({"session_date": DAY, "exit_at": f"{DAY}T13:30:00+08:00",
+                                    "historical_execution_continuation": context})
+    assert "exit_simulation_replay" not in safe and "historical_execution_continuation" not in safe
 
 
 def test_history_uses_pinned_header_without_rereading_replaced_state(tmp_path, monkeypatch):
@@ -613,6 +1177,31 @@ def test_historical_costs_come_from_the_selected_mark(fragmented_accounts):
     account = snapshot["modes"][0]["account_performance"]
     assert account["cumulative_carry_cost_twd"] == 300
     assert account["cumulative_corporate_action_net_twd"] == 40
+
+
+@pytest.mark.parametrize("ledger_status", ["critical_prior_inventory_liquidation", "margin_carried_waiting_next_signal"])
+def test_today_preserves_previous_open_inventory_without_copying_todays_execution(fragmented_accounts, ledger_status):
+    root, _, (market, other) = fragmented_accounts
+    today = "2026-09-25"
+    state_path = root / "state.json"
+    state = json.loads(state_path.read_text())
+    state["modes"][market].update(engine_status=ledger_status, open_position_count=2,
+                                  signal_id="prior-signal", entry_filled_shares=2000)
+    state["modes"][other].update(session_date=today, open_position_count=0, engine_status="flat")
+    state_path.write_text(json.dumps(state))
+    now = datetime(2026, 9, 25, 9, 15, tzinfo=TAIPEI)
+
+    projected = dashboard.build_dashboard_snapshot(state_dir=root, now=now, session_date=today)
+    mode = next(m for m in projected["modes"] if m["market"] == market)
+    assert mode["session_date"] == today
+    assert mode["engine_status"] == ledger_status
+    assert mode["retained_inventory"] == {"session_date": DAY, "engine_status": ledger_status, "open_position_count": 2}
+    assert mode["signal_id"] is None and mode["entry_filled_shares"] == 0
+    assert "retained_inventory" not in next(m for m in projected["modes"] if m["market"] == other)
+
+    historical = dashboard.build_dashboard_snapshot(state_dir=root, now=now, session_date=DAY)
+    mode = next(m for m in historical["modes"] if m["market"] == market)
+    assert "retained_inventory" not in mode and mode["signal_id"] == market
 
 
 @pytest.mark.parametrize("has_historical_value", [False, True])
