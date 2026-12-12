@@ -130,6 +130,22 @@ def test_selected_lakehouse_runtime_gate_keeps_pending_coverage_separate(lake_re
     assert result['full_history_archive_verified'] is False
 
 
+@pytest.mark.parametrize('output', ['', 'null', '{"source_replication_workflow":[]}', 'timeout', 'valid'])
+def test_live_control_status_is_bounded_and_does_not_substitute_cached_success(lake_readiness, monkeypatch, output):
+    args, _, _, live = lake_readiness
+    args.pop('probe')
+    def run(command, *, timeout, **kwargs):
+        assert command[-1] == 'status' and 20 < timeout <= 60 and kwargs['check']
+        if output == 'timeout':
+            raise subprocess.TimeoutExpired(command, timeout)
+        return SimpleNamespace(stdout='diagnostic\n'+json.dumps(live)+'\n' if output == 'valid' else output)
+    monkeypatch.setattr(automation.subprocess, 'run', run)
+    evidence = automation.lakehouse_readiness(**args)
+    assert evidence['ready'] == (output == 'valid')
+    if output != 'valid':
+        assert evidence['error_type'] and not evidence.get('local_ready')
+
+
 @pytest.mark.parametrize('wrong_candidate', [False, True])
 def test_local_lakehouse_accepts_only_the_named_safe_worker_handoff(lake_readiness, monkeypatch, wrong_candidate):
     args, base, _receipts, live = lake_readiness

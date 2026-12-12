@@ -13,6 +13,10 @@ idle_full_monitor_interval="${OPENBB_IDLE_FULL_MONITOR_INTERVAL_SECONDS:-21600}"
 full_monitor_timeout="${OPENBB_FULL_MONITOR_TIMEOUT_SECONDS:-600}"
 restart_delay="${OPENBB_RESTART_DELAY_SECONDS:-60}"
 stall_timeout="${OPENBB_STALL_TIMEOUT_SECONDS:-3600}"
+# A cold final audit can outlast a periodic sample. The downloader has
+# already exited, so give that single read the normal supervised work
+# budget. Preserve any explicit audit timeout, including a shorter one.
+terminal_monitor_timeout="${OPENBB_FULL_MONITOR_TIMEOUT_SECONDS:-$stall_timeout}"
 terminate_grace="${OPENBB_TERMINATE_GRACE_SECONDS:-30}"
 max_downloader_fds="${OPENBB_MAX_DOWNLOADER_FDS:-4096}"
 max_downloader_rss_bytes="${OPENBB_MAX_DOWNLOADER_RSS_BYTES:-17179869184}"
@@ -122,7 +126,7 @@ log_path="$log_dir/supervisor.log"
 exec > >(exec 9>&-; exec tee -a "$log_path") 2>&1
 echo "$$" >"$state_dir/supervisor.pid"
 echo "[openbb-supervisor] pinned archive_end_date=$archive_end_date state=$archive_end_date_path"
-echo "[openbb-supervisor] watchdog_interval=${monitor_interval}s full_monitor_interval=${full_monitor_interval}s idle_full_monitor_interval=${idle_full_monitor_interval}s full_monitor_timeout=${full_monitor_timeout}s stall_timeout=${stall_timeout}s terminate_grace=${terminate_grace}s min_free_bytes=$min_free_bytes"
+echo "[openbb-supervisor] watchdog_interval=${monitor_interval}s full_monitor_interval=${full_monitor_interval}s idle_full_monitor_interval=${idle_full_monitor_interval}s full_monitor_timeout=${full_monitor_timeout}s terminal_monitor_timeout=${terminal_monitor_timeout}s stall_timeout=${stall_timeout}s terminate_grace=${terminate_grace}s min_free_bytes=$min_free_bytes"
 
 rotate_log_if_needed() {
   ((max_log_bytes > 0)) || return 0
@@ -167,10 +171,24 @@ process_tree_rss_kib() {
 
 monitor_pid=""
 snapshot_monitor_rc=0
+background_monitor_due() {
+  # A short repair may still show the last round's "stopped" state on
+  # its first watchdog tick. Starting a full audit then pins the old WAL
+  # and delays the mandatory post-exit audit for the same batch.
+  [[ -z "$monitor_pid" ]] || return 1
+  local elapsed=$((SECONDS - round_started_seconds))
+  if ((elapsed < effective_full_monitor_interval)); then
+    [[ "$scheduler_phase" != stopped && "$scheduler_phase" != missing ]] || return 1
+    ((elapsed >= 3 * monitor_interval)) || return 1
+  fi
+  ((last_full_monitor_epoch == 0 || now_epoch - last_full_monitor_epoch >= effective_full_monitor_interval))
+}
+
 start_snapshot_monitor() {
   # One bounded read-only audit at a time; never block the minute watchdog.
   [[ -z "$monitor_pid" ]] || return 1
-  timeout --signal=TERM --kill-after=30s "${full_monitor_timeout}s" \
+  local deadline="${1:-$full_monitor_timeout}"
+  timeout --signal=TERM --kill-after=30s "${deadline}s" \
     "$python_bin" scripts/monitor_openbb_archive.py \
     --output-dir "$output_dir" --write-snapshot --append-history --no-progress &
   monitor_pid=$!
@@ -193,7 +211,7 @@ run_snapshot_monitor() {
     wait "$monitor_pid" || true
     monitor_pid=""
   fi
-  start_snapshot_monitor
+  start_snapshot_monitor "${terminal_monitor_timeout:-$full_monitor_timeout}" || return 1
   local monitor_rc=0
   wait "$monitor_pid" || monitor_rc=$?
   monitor_pid=""
@@ -282,6 +300,7 @@ while true; do
     --batch-size "$download_batch_size" \
     "${download_progress_args[@]}" &
   download_pid=$!
+  round_started_seconds=$SECONDS
   echo "$download_pid" >"$state_dir/downloader.pid"
   last_progress_marker=""
   last_manifest_task_update=""
@@ -443,8 +462,7 @@ while true; do
           fi
         fi
       fi
-      if [[ -z "$monitor_pid" ]] && ((last_full_monitor_epoch == 0 \
-        || now_epoch - last_full_monitor_epoch >= effective_full_monitor_interval)); then
+      if background_monitor_due; then
         start_snapshot_monitor
         last_full_monitor_epoch="$now_epoch"
         echo "[openbb-supervisor] background full monitor started pid=$monitor_pid; lightweight watchdog remains active"

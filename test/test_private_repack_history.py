@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+import threading
 
 import pytest
 
@@ -63,9 +64,13 @@ def test_publication_during_census_is_rechecked_without_losing_new_references(tm
     before=direct._manifest_census(cold)
     real_read=history.r._read_manifest
     added=cold/'manifests/concurrent/concurrent-snapshot.json'
+    # All readers can trigger this hook, but it represents one publisher.
+    publisher = threading.Lock()
     def append_publication(root,relative):
         value=real_read(root,relative)
-        if not added.exists():
+        with publisher:
+            if added.exists():
+                return value
             current=packed.resolve_latest_packed(cold,'fixture')
             donor=first.manifest if shares_target else current.manifest
             manifest=copy.deepcopy(donor)
@@ -108,11 +113,13 @@ def test_new_source_link_dependency_during_census_still_vetoes_retirement(tmp_pa
     cold,stage,first,receipt,options=setup_history(tmp_path,monkeypatch)
     real_read=history.r._read_manifest
     added=[]
+    publisher = threading.Lock()
     def new_dependency(root,relative):
         value=real_read(root,relative)
-        if not added:
-            added.append(True)
-            _add_futures_dependency(cold,first,monkeypatch)
+        with publisher:
+            if not added:
+                added.append(True)
+                _add_futures_dependency(cold,first,monkeypatch)
         return value
     monkeypatch.setattr(history.r,'_read_manifest',new_dependency)
     with pytest.raises(SnapshotError,match='gained a head or research pin'):

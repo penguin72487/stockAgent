@@ -114,7 +114,7 @@ BYBIT_PUBLIC_CENSUS_RAM_BYTES = 8 * 1024**3
 # applying the existing E payload admission. The sealed census stays on E.
 LOCAL_MIGRATION_RAM_DATASETS = frozenset({
     'binance', 'bybit', 'okx', 'local-tw-index-derivatives-ticks', 'finlab-research', 'local-tw-public',
-    'local-tw-minute',
+    'local-tw-minute', 'local-openbb',
 })
 FINMIND_RETAINED_INVENTORY_RAM_BYTES = 8 * 1024**3
 BYBIT_CENSUS_RAM_BYTES = 5 * 1024**3
@@ -1760,6 +1760,27 @@ def _reusable_storage(hint, entry, objects):
     return None
 
 
+class _AdaptiveHashReader:
+    """Use the original reads to sample SSD stalls, without rereading any member."""
+
+    def __init__(self, pool):
+        self.pool = pool
+        self.parallel_batches = 0
+
+    def map(self, read, members):
+        if self.parallel_batches and len(members) > 1:
+            self.parallel_batches -= 1
+            return self.pool.map(read, members)
+        started, cpu = time.monotonic(), time.thread_time()
+        results = list(map(read, members))
+        wait = time.monotonic() - started - (time.thread_time() - cpu)
+        # Cached small files cost less to hash inline than to send to a
+        # thread pool. Periodically resample as the ordered source changes.
+        if len(members) >= 8 and wait > len(members) * 0.00015:
+            self.parallel_batches = 31
+        return results
+
+
 def _publication_file_routes(source, entries, previous_files, *, previous,
                              file_chunk_bytes, file_chunking, loose_file_threshold_bytes,
                              native_d_io, content_reuse_sizes=frozenset(), previous_hint_lookup=None,
@@ -2795,6 +2816,10 @@ def bybit_metadata_ram_ready() -> bool:
 
 
 def local_migration_metadata_plan(dataset: str) -> tuple[int, int]:
+    if dataset == 'local-openbb':
+        # The 8.47M member census grows as routes are assigned. Its previous
+        # inventory alone measured 5.17 GB, beyond the small-source budget.
+        return 12 * 1024**3, 8 * 1024**3
     census = BYBIT_PUBLIC_CENSUS_RAM_BYTES if dataset == 'bybit' else LOCAL_MIGRATION_INDEX_RAM_BYTES
     return census, LOCAL_MIGRATION_INDEX_RAM_BYTES
 
@@ -2980,10 +3005,14 @@ def publish_packed_snapshot(
             or not private_observation_cohort or not private_atomic_json_controls
             or repack_exact_manifest_sha256 is not None or retained_source_files is not None):
         raise SnapshotError('volatile source restart requires the enrolled FinLab observation cohort')
-    if census_checkpoint is not None and census_checkpoint.memory_checkpoint is not None and (
-            dataset != 'finmind-free' or source.name != 'data_finmind' or not private_partitioned_heads
-            or repack_exact_manifest_sha256 is not None or retained_source_files is not None):
-        raise SnapshotError('alternate census restart requires the enrolled FinMind observation cohort')
+    if census_checkpoint is not None and census_checkpoint.memory_checkpoint is not None:
+        finmind_cache = dataset == 'finmind-free' and source.name == 'data_finmind' and private_partitioned_heads
+        openbb_cache = (dataset == 'local-openbb' and source.name == 'data_openBB'
+                        and private_observation_cohort and volatile_migration_metadata
+                        and census_checkpoint.durable_census)
+        if (not (finmind_cache or openbb_cache) or repack_exact_manifest_sha256 is not None
+                or retained_source_files is not None):
+            raise SnapshotError('alternate census restart requires the enrolled FinMind or OpenBB observation cohort')
     cache_routed_hashes = census_checkpoint is not None and census_checkpoint.caches_routed_hashes
     if type(volatile_finmind_metadata) is not bool or (volatile_finmind_metadata and (
             dataset != 'finmind-free' or not private_partitioned_heads or local_census_turn is None)):
@@ -3795,6 +3824,11 @@ def publish_packed_snapshot(
             # still hash once in the pack writer, with no second payload pass.
             local_hash_pool = publication_locks.enter_context(
                 ThreadPoolExecutor(max_workers=4, thread_name_prefix="finmind-source-hash"))
+        elif (dataset == 'local-openbb' and source.name == 'data_openBB' and local_census_turn is not None
+              and private_observation_cohort and previous is not None and entries.large_publication
+              and repack_exact_manifest_sha256 is None and not d_primary_native_blob_reads):
+            local_hash_pool = _AdaptiveHashReader(publication_locks.enter_context(
+                ThreadPoolExecutor(max_workers=4, thread_name_prefix='openbb-source-hash')))
         retry_installs = set()
         ordered = entries.in_publication_order() if entries.large_publication else entries
         if before.get('resume_legacy_finmind_census'):

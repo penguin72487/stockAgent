@@ -263,15 +263,7 @@ def retire(cold: Path, stage: Path, receipt: dict, *, public_index: Path, materi
         targets = {ref for candidate in candidates for ref in candidate['refs']}
     else:
         candidates, targets = journal['plan']['versions'], set(journal['plan']['old_refs'])
-    references = {ref: set() for ref in targets}
-    for relative, before in census.items():
-        guard()
-        manifest = r._read_manifest(cold, relative)
-        private.check_dependency_metadata(manifest)
-        if s._signature(cold/relative) != before:
-            raise SnapshotError('private history manifest changed during reference census')
-        for ref in r._refs(manifest) & targets:
-            references[ref].add(relative)
+    references = private._manifest_references(cold, census, targets, guard=guard, history=True)
 
     # The reference and coverage passes are complete. Reuse their work across
     # a brief owner handoff, with no partial locks held while waiting.

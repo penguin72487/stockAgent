@@ -307,6 +307,19 @@ def reserve_write(growth_bytes, *, key, c=None, minimum_free_bytes=0, timeout_se
         yield lease
 
 
+def observed_reserved_growth(c, *, timeout_seconds=2.0):
+    """Read the existing E ledger without creating a namespace or reaping a lease."""
+    from stockagent.data_sync.completed_forward_capacity import capacity_status
+
+    workspace = Path(c['mount_point'])
+    controls = workspace / CAPACITY_LEASE_DIRECTORY
+    if (not workspace.is_absolute() or controls.resolve(strict=True) != controls
+            or controls.stat().st_dev != workspace.stat().st_dev
+            or not stat.S_ISREG((controls/'.namespace-capacity.lock').lstat().st_mode)):
+        raise SnapshotError('workspace reservation ledger unavailable')
+    return capacity_status(controls, timeout_seconds=timeout_seconds)['reserved_growth_bytes']
+
+
 def catalog_reclaim_target(minimum, *, datasets=None):
     """Fund the next measured historical batch above the ordinary E floor."""
     if datasets is None:

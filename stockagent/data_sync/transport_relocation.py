@@ -308,16 +308,24 @@ def finish_worker_handoff(evidence, *, restart_active_owner=False):
         return previous
     if not same_candidate:
         failures = 0
+    # A full-source publication can run for hours. After a real drained
+    # attempt has waited on that same candidate, stay in the existing lease
+    # queue across the gaps between timer firings. The rollout rechecks the
+    # code and reports the blocking lock at least every 30s while waiting.
+    queued = (same_candidate and previous.get('state') == 'waiting_for_original_owner'
+              and previous.get('original_active_owner_forced') is False and not restart_active_owner)
+    wait_seconds = 4 * 3600 if queued else 600
     output = evidence / ('worker-reload-' + uuid.uuid4().hex + '.json')
     atomic_write_json(path, {'contract': 'stockagent.workspace_worker_handoff.v1',
         'state': 'waiting_for_original_owner', 'failures': failures,
         'candidate_code_identity_sha256': candidate, 'observed_at_epoch': time.time(),
         'candidate_reader_code_identity_sha256': reader_candidate,
+        'owner_wait_budget_seconds': wait_seconds,
         'authorized_active_owner_restart': restart_active_owner,
         'publication_progress_renewed': False, 'original_active_owner_forced': False})
     command = ['bash', str(volume.ROOT / 'scripts/run_lakehouse_control.sh'), 'python',
                str(volume.ROOT / 'scripts/rollout_lakehouse_source_policy.py'),
-               '--reload-code-only', '--deadline-seconds', '600',
+               '--reload-code-only', '--deadline-seconds', str(wait_seconds),
                '--handoff-status', str(path), '--output', str(output)]
     if restart_active_owner:
         command.append('--restart-active-owner')

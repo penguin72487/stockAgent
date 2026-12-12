@@ -27,7 +27,11 @@ def test_e_writers_charge_inflight_bytes_to_both_filesystems(tmp_path, monkeypat
     monkeypatch.setattr(volume.os, 'statvfs', lambda _: SimpleNamespace(f_bavail=guest, f_frsize=1))
     monkeypatch.setattr(volume, 'native_identity', lambda c: {'registration': True, 'free_bytes': physical})
     controls = tmp_path / volume.CAPACITY_LEASE_DIRECTORY
+    with pytest.raises(FileNotFoundError):
+        volume.observed_reserved_growth(config)
+    assert not controls.exists()
     with volume.reserve_write(growth, key='a'*64, c=config):
+        assert volume.observed_reserved_growth(config) == growth + CONTROL_HEADROOM_BYTES
         guest = physical
         with pytest.raises(CapacityDeferred, match='filesystem_headroom_exhausted'):
             with volume.reserve_write(growth, key='b'*64, c=config):
@@ -41,6 +45,7 @@ def test_e_writers_charge_inflight_bytes_to_both_filesystems(tmp_path, monkeypat
     with volume.reserve_write(growth, key='b'*64, c=config):
         assert capacity_status(controls)['reserved_growth_bytes'] == growth + CONTROL_HEADROOM_BYTES
     assert capacity_status(controls)['reserved_growth_bytes'] == 0
+    assert volume.observed_reserved_growth(config) == 0
 
 
 def test_permanent_e_write_floor_outlives_migration_request(monkeypatch):

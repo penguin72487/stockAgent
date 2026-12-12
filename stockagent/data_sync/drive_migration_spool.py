@@ -318,7 +318,7 @@ def seal_carrier(cold, plan, stage, *, progress=lambda _event: None):
     return receipt
 
 
-def check_carrier(path, plan, *, consume=None, expected_sha256=None):
+def check_carrier(path, plan, *, consume=None, expected_sha256=None, progress=None):
     """Stream the exact closure. Restorers supply an already fenced member sink."""
     before = path.lstat()
     if not stat.S_ISREG(before.st_mode) or path.resolve() != path:
@@ -326,7 +326,7 @@ def check_carrier(path, plan, *, consume=None, expected_sha256=None):
     members = {item['relative']: item for item in plan['members']}
     seen = set()
     with path.open('rb') as stream:
-        carrier = _HashReader(stream)
+        carrier = _HashReader(stream, progress)
         with tarfile.open(fileobj=carrier, mode='r|', bufsize=BLOCK_BYTES) as tape:
             control = tape.next()
             if (control is None or control.name != 'stockagent-drive-plan.json' or not control.isfile()

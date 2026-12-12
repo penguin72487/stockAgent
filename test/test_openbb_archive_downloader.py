@@ -2843,6 +2843,152 @@ def test_manifest_finalizes_pending_when_all_provider_outcomes_are_terminal(
         manifest.close()
 
 
+def test_accepted_routes_skip_duplicate_groups_without_omitting_other_states(tmp_path):
+    context = _context(tmp_path)
+    manifest = Manifest(tmp_path / "archive.sqlite3")
+    try:
+        assert manifest.accepted_endpoints("current") == set()
+        routes = [("e.a", "success"), ("e.a", "empty"), ("e.a0", "empty"),
+                  ("e.é", "success"), ("e.skip", "pending"), ("e.inactive", "success")]
+        rows = [make_task(context, route, str(index), {"n":index}, ("imf",))
+                for index,(route, _) in enumerate(routes)]
+        manifest.upsert_tasks(rows, plan_token="current")
+        manifest.connection.executemany("UPDATE tasks SET status=?,active=? WHERE task_id=?",
+            [(status,int(route!="e.inactive"),task.task_id)
+             for (route,status),task in zip(routes, rows, strict=True)])
+        manifest.connection.commit()
+        assert manifest.accepted_endpoints("current") == {"e.a","e.a0","e.é"}
+        assert manifest.accepted_endpoints("next") == set()
+        manifest.connection.execute("UPDATE tasks SET plan_token='next' WHERE status='success'")
+        assert manifest.accepted_endpoints("current") == {"e.a","e.a0"}
+        assert manifest.accepted_endpoints("next") == {"e.a","e.é"}
+    finally:
+        manifest.close()
+
+
+def test_macro_adapter_repair_is_once_per_exact_task_and_keeps_old_diagnostics(tmp_path):
+    context = _context(tmp_path)
+    manifest = Manifest(tmp_path / 'manifest.sqlite3')
+    dates = {'start_date':'2025-01-01', 'end_date':'2025-06-30'}
+    gdp = dict(dates, country='all', units='level', price_base='current_prices', frequency='quarter')
+    targets = [('imf', 'economy.shipping.chokepoint_volume', dates, "Failed to fetch data for chokepoint1: 'features'"),
+               ('oecd', 'economy.gdp.nominal', gdp, 'Error with the OECD request: 404')]
+    try:
+        tasks = [make_task(context, endpoint, f'{provider}-{case}', dict(kwargs), (provider,))
+                 for provider, endpoint, kwargs, _ in targets
+                 for case in ('retry', 'success', 'other', 'denied')]
+        manifest.upsert_tasks(tasks, plan_token='current')
+        db = manifest.connection
+        for provider, _, _, error in targets:
+            for case in ('retry','success','other','denied'):
+                db.execute("UPDATE tasks SET plan_token=?,status=?,selected_provider=?,provider_outcomes_json=?,"
+                           "attempts=1,error=? WHERE scope_key=?",
+                           ('other' if case=='other' else 'current','success' if case=='success' else 'failed',
+                            provider,json.dumps({provider:'permanent'}),'HTTP 403' if case=='denied' else error,
+                            f'{provider}-{case}'))
+        db.commit()
+        before = db.total_changes
+        assert manifest.repair_macro_history_adapters(plan_token='current') == 2
+        assert db.total_changes == before
+        assert manifest.repair_macro_history_adapters(plan_token='current',apply=True) == 2
+        assert db.execute("SELECT count(*) FROM tasks WHERE status='pending'").fetchone()[0] == 2
+        for provider, _, _, error in targets:
+            row = db.execute("SELECT * FROM tasks WHERE scope_key=?", (provider+'-retry',)).fetchone()
+            assert row['status'] == 'pending' and row['error'] == error and row['attempts'] == 1
+            assert row['selected_provider'] is None and json.loads(row['provider_outcomes_json']) == {}
+            db.execute("UPDATE tasks SET status='failed',selected_provider=?,provider_outcomes_json=? WHERE task_id=?",
+                       (provider,json.dumps({provider:'permanent'}),row['task_id']))
+        db.commit()
+        assert manifest.repair_macro_history_adapters(plan_token='current',apply=True) == 0
+    finally:
+        manifest.close()
+
+
+def test_nominal_gdp_validates_units_and_duplicate_quarters():
+    import io
+    from downloader.openbb_macro_history import nominal_quarterly_usd
+    args = dict(start_date='2025-01-01', end_date='2025-06-30', country='all',
+                frequency='quarter', units='level', price_base='current_prices')
+    header = "STRUCTURE_ID,FREQ,SECTOR,TRANSACTION,PRICE_BASE,UNIT_MEASURE,UNIT_MULT,REF_AREA,TIME_PERIOD,OBS_VALUE,ADJUSTMENT\n"
+    row = "OECD.SDD.NAD:DSD_NAMAIN1@DF_QNA_EXPENDITURE_USD(1.1),Q,S1,B1GQ,V,USD_PPP,6,USA,2025-Q2,123.000001,Y\n"
+    def fetch(data):
+        return nominal_quarterly_usd(args, opener=lambda *a, **kw: io.BytesIO((header+data).encode()))
+    table = fetch(row)
+    assert table['date'].to_pylist()==['2025-04-01']
+    assert table['value'].to_pylist()==[123000001]
+    for invalid in (row+row, row.replace('USD_PPP,6','USD_PPP,3'), row.replace('123.000001','NaN')):
+        with pytest.raises(ValueError):
+            fetch(invalid)
+
+
+def test_portwatch_fetches_each_page_once_with_new_ids_and_rejects_partial_coverage():
+    import io
+    from urllib.parse import parse_qs, urlsplit
+    from downloader.openbb_macro_history import chokepoint_volume
+    args = dict(start_date='2026-06-17', end_date='2026-06-17')
+    def observation(n):
+        row = {'portid':f'chokepoint{n}', 'portname':f'port {n}', 'date':'2026-06-17',
+               'year':2026, 'month':6, 'day':17}
+        for kind in ('total','cargo','tanker','container','general_cargo','dry_bulk','roro'):
+            row['n_'+kind] = n
+            row['capacity' if kind=='total' else 'capacity_'+kind] = 4
+        return {'attributes':row}
+    first = {'features':[observation(1)],'exceededTransferLimit':True}
+    last = {'features':[observation(28)]}
+    def fetch(*pages):
+        it = iter([{'count':2}, *pages])
+        offsets = []
+        def opener(req, **kw):
+            query = parse_qs(urlsplit(req.full_url).query)
+            if 'resultOffset' in query:
+                offsets.append(int(query['resultOffset'][0]))
+            return io.BytesIO(json.dumps(next(it)).encode())
+        return chokepoint_volume(args,opener=opener), offsets
+    table, offsets = fetch(first,last)
+    assert offsets==[0,1] and table['vessels_total'].to_pylist()==[1,28]
+    assert table['capacity_total'].type == pa.float64()
+    for pages in ((last,), (first, first), (first, {'features':[]}), ({'error':{'code':400}},)):
+        with pytest.raises(ValueError):
+            fetch(*pages)
+
+
+def test_empty_imf_port_list_reopens_only_wrong_denials_even_after_previous_repair(tmp_path):
+    message = "imf: port504,port401,port429. Invalid port_code: port504. Available options: []"
+    assert classify_error(RuntimeError(message)) == "transient"
+    assert classify_error(RuntimeError("HTTP 403 forbidden: Invalid port_code: port504. Available options: []")) == "auth"
+    context = _context(tmp_path)
+    tasks = [make_task(context, "economy.shipping.port_volume", name, {"country": name},
+                       ("imf", "econdb")) for name in ("recover", "restricted", "good", "old")]
+    manifest = Manifest(tmp_path / "archive.sqlite3")
+    try:
+        manifest.upsert_tasks(tasks, plan_token="plan")
+        assert manifest.repair_unproven_provider_outcomes({}, {}, {}, plan_token="plan") == 0
+        for name, status, plan, diagnostic in (
+            ("recover", "unavailable", "plan", message),
+            ("restricted", "unavailable", "plan", "HTTP 402 Restricted Endpoint"),
+            ("good", "success", "plan", message),
+            ("old", "unavailable", "other", message),
+        ):
+            manifest.connection.execute(
+                "UPDATE tasks SET plan_token=?,status=?,attempts=2,error=?,provider_outcomes_json=?,"
+                "provider_evidence_json=? WHERE scope_key=?",
+                (plan, status, diagnostic, json.dumps({"imf": "unavailable", "econdb": "empty"}),
+                 json.dumps({"imf": diagnostic}), name))
+        manifest.connection.commit()
+        before = manifest.connection.total_changes
+        assert manifest.repair_empty_port_catalog(plan_token="plan") == 1
+        assert manifest.connection.total_changes == before
+        assert manifest.repair_unproven_provider_outcomes({}, {}, {}, plan_token="plan") == 1
+        assert manifest.repair_unproven_provider_outcomes({}, {}, {}, plan_token="plan") == 0
+        assert manifest.connection.total_changes == before + 1
+        row = manifest.connection.execute("SELECT * FROM tasks WHERE scope_key='recover'").fetchone()
+        assert row["status"] == "pending" and row["attempts"] == 1
+        assert json.loads(row["provider_outcomes_json"]) == {"econdb": "empty"}
+        assert json.loads(row["provider_evidence_json"]) == {"imf": message}
+    finally:
+        manifest.close()
+
+
 def test_manifest_requeues_unavailable_outcome_without_durable_evidence(
     tmp_path: Path,
 ) -> None:

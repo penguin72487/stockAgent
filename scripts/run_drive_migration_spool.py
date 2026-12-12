@@ -477,9 +477,11 @@ def return_parked(base, stage, drive):
         with workspace_volume.migration_scratch(migration_carrier_scratch(stage, stage.name)):
             carrier = restore(base, stage.name, drive)
         report(STATE, 'returning_D', pending_bytes=sealed['bytes'])
-        report_job(stage, plan, 'returning_D')
+        # Count the carrier stream once, including tar framing. Reaching EOF
+        # is not acceptance: only the signed group and E cleanup close the job.
+        progress = byte_progress(stage, plan, 'returning_D', sealed['bytes'])
         resolved = handoff.return_d(COLD, stage, carrier, plan, sealed, binding, extra_locks=handoff_locks(),
-                                    guard=cold_guard, available_budget=budget)
+                                    guard=cold_guard, available_budget=budget, progress=progress)
     else:
         resolved = packed.resolve_packed_snapshot_id(COLD,plan['dataset'],plan['releases'][0]['snapshot_id'])
         carrier = workspace_volume.path('verify')/'drive-archive-restores'/stage.name/(stage.name+'.tar')

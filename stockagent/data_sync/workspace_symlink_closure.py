@@ -126,11 +126,50 @@ def _active_futures_765_boundary(source: Path, destination: Path):
         return {key: value.get(key) for key in keys}
 
 
+def _indexed_links(db, index, expected):
+    """Memoize only indexed names. Reopen every row and every live link on each pass."""
+    from stockagent.data_sync.packed_object_placement import regular_document
+    if type(expected) is not int or expected < 0:
+        raise SnapshotError('invalid preserved symlink count')
+    before = relocation.signature(index)
+    hint = index.with_name('symlink-names-v1.json')
+    wal = index.with_name(index.name+'-wal')
+    if hint.is_symlink() or wal.is_symlink() or wal.exists() and wal.stat().st_size:
+        raise SnapshotError('fixed symlink index or hint is not stable')
+    def stable():
+        if (relocation.signature(index) != before or wal.is_symlink() or wal.exists() and wal.stat().st_size):
+            raise SnapshotError('fixed symlink index changed during lookup')
+    if hint.is_file():
+        try:
+            value = regular_document(hint)
+        except (OSError,ValueError,SnapshotError):
+            value = {}
+        names = value.get('names')
+        if (value.get('index') == before and isinstance(names,list) and len(names) == expected
+                and all(isinstance(name,str) for name in names) and len(set(names)) == expected):
+            rows = [db.execute("SELECT path,sig,sha,state FROM files WHERE path=? AND kind='symlink'",
+                               (name,)).fetchone() for name in names]
+            if all(rows):
+                stable()
+                return rows
+    rows = db.execute("SELECT path,sig,sha,state FROM files WHERE kind='symlink'").fetchall()
+    stable()
+    if len(rows)!=expected:
+        if expected==0:
+            raise SnapshotError('active source index contains a symbolic link')
+        raise SnapshotError('symlink count differs from the completed fixed copy')
+    value = {'index':before,'names':[row[0] for row in rows]}
+    if len(json.dumps(value)) < 60000:
+        atomic_write_json(hint,value,durable=False)
+    return rows
+
+
 def inspect_links(db, source: Path, destination: Path, *, source_device_mapping=None,
-                  exclude_prefixes=()) -> dict:
+                  exclude_prefixes=(), indexed=None) -> dict:
     counts = {'links': 0, 'internal_targets_verified': 0, 'unresolved_targets': 0}
-    for name, signature_text, text_sha, state in db.execute(
-            "SELECT path,sig,sha,state FROM files WHERE kind='symlink'"):
+    if indexed is None:
+        indexed = db.execute("SELECT path,sig,sha,state FROM files WHERE kind='symlink'")
+    for name, signature_text, text_sha, state in indexed:
         if any(name.startswith(prefix) for prefix in exclude_prefixes):
             continue
         relative = Path(name)
@@ -181,14 +220,17 @@ def inspect_links(db, source: Path, destination: Path, *, source_device_mapping=
     return counts
 
 
-def inspect_mounted_765_links(db, source: Path, destination: Path) -> dict:
+def inspect_mounted_765_links(db, source: Path, destination: Path, *, indexed=None) -> dict:
     """Recheck the indexed E link and target under the reviewed live bind."""
     from stockagent.data_sync.packed_snapshots import _validate_symlink_target
     prefix = FUTURES_765_PART+'/'
     counts = {'links': 0, 'internal_targets_verified': 0, 'unresolved_targets': 0}
-    for name, signature_text, text_sha, state in db.execute(
-            "SELECT path,sig,sha,state FROM files WHERE kind='symlink' AND path>=? AND path<?",
-            (prefix, FUTURES_765_PART+'0')):
+    if indexed is None:
+        indexed = db.execute("SELECT path,sig,sha,state FROM files WHERE kind='symlink' AND path>=? AND path<?",
+                             (prefix, FUTURES_765_PART+'0'))
+    for name, signature_text, text_sha, state in indexed:
+        if not name.startswith(prefix):
+            continue
         relative = Path(name)
         if (not name.startswith(prefix) or relative.is_absolute() or '..' in relative.parts
                 or relative.as_posix() != name or state != 'verified'):
@@ -263,7 +305,7 @@ def _active_taifex_without_links(item, workspace, source, destination, evidence,
         raise SnapshotError('active zero-link fixed index is unavailable')
     before = relocation.signature(index)
     with sqlite3.connect(f'file:{index}?mode=ro', uri=True) as db:
-        if db.execute("SELECT 1 FROM files WHERE kind='symlink' LIMIT 1").fetchone():
+        if _indexed_links(db,index,0):
             raise SnapshotError('active source index contains a symbolic link')
     if relocation.signature(index) != before:
         raise SnapshotError('active zero-link index changed during inspection')
@@ -335,15 +377,14 @@ def check_item(item, workspace: Path) -> dict:
     index_before = relocation.signature(index)
     source_before = relocation.signature(source)
     with sqlite3.connect(f'file:{index}?mode=ro', uri=True) as db:
-        if partial is not None and db.execute(
-                "SELECT 1 FROM files WHERE kind='symlink' AND path>=? AND path<? LIMIT 1",
-                ('tw_futures_universe725_20261025_v2/', 'tw_futures_universe725_20261025_v20')).fetchone():
+        indexed = _indexed_links(db,index,report.get('symlink_names_preserved'))
+        if partial is not None and any(row[0].startswith('tw_futures_universe725_20261025_v2/') for row in indexed):
             raise SnapshotError('moved child contains a link outside this closure scope')
         prefixes = (FUTURES_765_PART+'/',) if second_child is not None else ()
         counts = inspect_links(db, source, destination, source_device_mapping=device_mapping,
-                               exclude_prefixes=prefixes)
+                               exclude_prefixes=prefixes,indexed=indexed)
         if second_child is not None:
-            mounted = inspect_mounted_765_links(db, source, destination)
+            mounted = inspect_mounted_765_links(db, source, destination,indexed=indexed)
             for key in counts:
                 counts[key] += mounted[key]
     if (type(report.get('symlink_names_preserved')) is not int

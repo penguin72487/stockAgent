@@ -5,6 +5,7 @@ import hashlib
 import itertools
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 import time
@@ -57,6 +58,57 @@ def _manifest_census(cold: Path):
                     if len(result) > 100000:
                         raise SnapshotError('private D manifest census exceeds bound')
     return result
+
+
+def _manifest_references(cold, census, targets, *, guard, history=False):
+    """Read the frozen metadata in bounded batches, outside the publication lock.
+
+    Only the main thread touches the guard or the reference index. Every name
+    still has to match its full census signature and the caller still fences
+    the namespace, heads, pins and readers during the final owner turn.
+    """
+    refs = {ref: set() for ref in targets}
+
+    def read_checked(item):
+        relative, before = item
+        manifest = r._read_manifest(cold, relative)
+        check_dependency_metadata(manifest)
+        if stream_repack._signature(cold/relative) != before:
+            scope = 'history' if history else 'D'
+            raise SnapshotError(f'private {scope} manifest changed during reference census')
+        return relative, r._refs(manifest) & targets
+
+    with ThreadPoolExecutor(max_workers=r.MANIFEST_STAT_WORKERS, thread_name_prefix='private-manifest') as pool:
+        batch = []
+        size = 0
+
+        def flush():
+            nonlocal next_guard
+            if not batch:
+                return
+            # The owner guard probes Windows and runs the mount checker. This
+            # phase only reads metadata. Check it on entry and periodically,
+            # then unconditionally again under the final publication lock.
+            if time.monotonic() >= next_guard:
+                guard()
+                next_guard = time.monotonic() + 5
+            matches = map(read_checked, batch) if len(batch) < 2 else pool.map(read_checked, batch)
+            for relative, found in matches:
+                for ref in found:
+                    refs[ref].add(relative)
+            batch.clear()
+
+        next_guard = 0.0
+        for relative, signature in census.items():
+            # stream_repack signatures include mode before size. A large
+            # manifest is processed alone, never truncated or skipped.
+            if batch and (len(batch) >= r.MANIFEST_READ_BATCH or size + signature[3] > r.MANIFEST_READ_BYTES):
+                flush()
+                size = 0
+            batch.append((relative, signature))
+            size += signature[3]
+        flush()
+    return refs
 
 
 def _public_known(cache: Path):
@@ -159,11 +211,18 @@ def _source_link_protections(cold: Path, census: dict, dataset: str) -> dict[str
             states = json.loads(raw)
             if not isinstance(states, list) or len(states) > 100000:
                 raise SnapshotError('private SQLite dependency list is invalid')
+            # Publication folds redundant file exclusions into a parent
+            # directory. Use the publisher's component boundaries for each
+            # member and still pin the exact native snapshot and digest.
+            excluded = manifest['source'].get('excluded_subtrees', [])
+            if not isinstance(excluded, list) or not all(isinstance(item, str) for item in excluded):
+                raise SnapshotError('private SQLite exclusion list is invalid')
+            exclusions = tuple(excluded)
             for state in states:
                 source = state.get('source_relative') if isinstance(state, dict) else None
                 if (not isinstance(source, str) or p._safe_relative_path(source, 'SQLite source').as_posix() != source
                         or state.get('dataset') != parent+'-state-'+hashlib.sha256(source.encode()).hexdigest()[:12]
-                        or any(source+suffix not in manifest['source'].get('excluded_subtrees', [])
+                        or any(not p._is_excluded(source+suffix, exclusions)
                                for suffix in ('', '-wal', '-shm', '-journal'))):
                     raise SnapshotError('private SQLite dependency is invalid')
                 dependencies.append(state)
@@ -292,25 +351,29 @@ def retire(cold: Path, stage: Path, receipt: dict, *, public_index: Path, materi
             raise SnapshotError('private old D release belongs to an excluded source owner')
         old_refs = r._refs(old.manifest)
 
+    # Limit this early observation to a veto. A full reference census and
+    # a fresh protection check inside the final owner remain mandatory.
+    early, _, _ = packed_retention._local_protected_snapshot_ids(
+        materialized, {old_id}, research_pin_root=retention_state/'research-pins',
+        research_pin_marker=retention_state/packed_retention.RESEARCH_PIN_MARKER)
+    if old_id in early:
+        raise SnapshotError('old private D release is pinned')
     # Snapshot the small metadata namespace, then decode it outside the owner
     # lock; a final signature census below detects concurrent publication.
     with r._boundary(cold, extra_locks):
         guard()
         census = _manifest_census(cold)
     dependency_pins = _source_link_protections(cold, census, dataset)
-    references = {ref: set() for ref in old_refs}
-    for relative, signature in census.items():
-        manifest = r._read_manifest(cold, relative)
-        check_dependency_metadata(manifest)
-        if stream_repack._signature(cold/relative) != signature:
-            raise SnapshotError('private D manifest changed during reference census')
-        for ref in r._refs(manifest) & old_refs:
-            references[ref].add(relative)
+    if old_id in dependency_pins:
+        raise SnapshotError('old private D release is pinned by a source dependency')
+    references = _manifest_references(cold, census, old_refs, guard=guard)
     known = {Path(name).stem for name in census} | _public_known(public_index) | {old_id, new_id}
     known = r.include_other_authority_repack_pins(cold, materialized, known,
         research_pin_root=retention_state/'research-pins')
 
-    with r._boundary(cold, extra_locks):
+    # Keep an already checked reference set through a brief publisher handoff.
+    # _boundary releases partial acquisitions on each unsuccessful attempt.
+    with r._boundary(cold, extra_locks, attempts=60):
         guard()
         if _manifest_census(cold) != census:
             raise SnapshotError('private D manifest namespace changed during reference census')
@@ -331,8 +394,10 @@ def retire(cold: Path, stage: Path, receipt: dict, *, public_index: Path, materi
         protected, _, errors = packed_retention._local_protected_snapshot_ids(materialized, known,
             research_pin_root=retention_state/'research-pins',
             research_pin_marker=retention_state/packed_retention.RESEARCH_PIN_MARKER)
-        if errors or old_id in protected or old_id in dependency_pins:
-            raise SnapshotError('private D release is pinned or protection metadata is unknown')
+        if old_id in protected or old_id in dependency_pins:
+            raise SnapshotError('old private D release is pinned')
+        if errors:
+            raise SnapshotError('private D protection metadata is unknown')
         histories = r._histories(cold, dataset, old_sha, old_id)
         deletable = sorted(ref for ref, owners in references.items() if not (owners-{old_relative}))
         if journal is None:

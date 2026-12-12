@@ -132,7 +132,7 @@ def bind_reader(private: Path, dataset: str, manifest_sha: str, source: Path, *,
     return result
 
 
-def require_reader(private: Path, dataset: str, binding: dict, *, resolved=None) -> None:
+def require_reader(private: Path, dataset: str, binding: dict, *, resolved=None) -> packed.ResolvedSnapshot:
     if (binding.get('contract') != READER_CONTRACT or binding.get('state') != 'fixed_pin_ready'
             or binding.get('dataset') != dataset or binding.get('pin_path') != str(_pin_path(dataset))):
         raise SnapshotError('offline candidate fixed reader binding differs')
@@ -223,6 +223,21 @@ def _prune_interrupted_working_reader(private, workspace, dataset, binding, *, p
     return value
 
 
+def restore_growth_bytes(private: Path, binding: dict, fixed: packed.ResolvedSnapshot) -> int:
+    """Bound one cold reader's E tree. Decode scratch uses its own lease."""
+    if binding.get('representation') == 'compressed-minute-cache-v1':
+        raise SnapshotError('minute reader uses independent image admission')
+    if binding.get('representation') == 'offline_paper_source_parts_v1':
+        from stockagent.data_sync import paper_candidate_stream
+        # The outer catalog only measures the index, not the original tree.
+        logical = paper_candidate_stream.load_catalog(private, binding)['logical_bytes']
+    else:
+        logical = fixed.manifest['source']['logical_bytes']
+    if type(logical) is not int or logical < 0:
+        raise SnapshotError('invalid working tree size')
+    return logical + 64 * 1024**2
+
+
 def restore(private: Path, workspace: Path, dataset: str, binding: dict, *, ttl_days=1,
             verify_existing=False, progress=None, prune_interrupted=False, minimum_free_bytes=0) -> dict:
     """Demand-driven full E restore with existing capacity, lease and READY checks."""
@@ -233,7 +248,7 @@ def restore(private: Path, workspace: Path, dataset: str, binding: dict, *, ttl_
         raise SnapshotError('interrupted reader cleanup requires an explicit boolean')
     if workspace != Path(config['mount_point']):
         raise SnapshotError('offline candidate reader must use the enrolled E workspace')
-    require_reader(private, dataset, binding)
+    fixed = require_reader(private, dataset, binding)
     if binding.get('representation')=='compressed-minute-cache-v1':
         from stockagent.data_sync import archived_working_sets,minute_cache_archive
         state=archived_working_sets._state_root(dataset)
@@ -243,20 +258,13 @@ def restore(private: Path, workspace: Path, dataset: str, binding: dict, *, ttl_
     target = workspace/'restore/offline-candidates'
     if target.is_symlink() or target.resolve() != target:
         raise SnapshotError('offline candidate E reader path redirected')
-    fixed = packed.resolve_packed_pin(private, _pin_path(dataset), expected_dataset=dataset)
     if prune_interrupted:
         _prune_interrupted_working_reader(private, workspace, dataset, binding, progress=progress)
     # Use the same filesystem reservation pool as indexed packing. No raw
     # allocation is attempted before the entire requested dataset can fit.
     native_packs = private == Path('/srv/stockagent-packed/.local-state/private-history')
-    # Decode scratch has its own short lease and a read-only fallback. The
-    # restore lease only needs to reserve the resulting working tree.
-    budget = int(fixed.manifest['source']['logical_bytes']) + 64*1024**2
+    budget = restore_growth_bytes(private, binding, fixed)
     paper=binding.get('representation')=='offline_paper_source_parts_v1'
-    if paper:
-        from stockagent.data_sync import paper_candidate_stream
-        # The tiny outer catalog is not a safe size estimate for the original tree.
-        budget=paper_candidate_stream.load_catalog(private,binding)['logical_bytes']+64*1024**2
     key = hashlib.sha256(('offline-restore:'+binding['manifest_sha256']).encode()).hexdigest()
     result = materialized_cache.use_materialized_snapshot(private, target, dataset,
         snapshot_id=binding['snapshot_id'], ttl_days=ttl_days, verify_existing=verify_existing,

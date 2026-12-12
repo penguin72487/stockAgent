@@ -1420,6 +1420,21 @@ def _pressure_attempts(expired, foreign_binds, limit=4):
     return eligible, skipped
 
 
+def _research_runway(config, workspace):
+    """Measure both sides of the VHD. An existing reservation cannot be spent twice."""
+    checked = volume.check(c=config, physical=True)
+    if Path(checked['mount_point']) != workspace:
+        raise SnapshotError('research pressure workspace changed')
+    backing = checked['physical_free_bytes']
+    reserved = volume.observed_reserved_growth(config)
+    fs = os.statvfs(workspace)
+    guest = fs.f_bavail * fs.f_frsize
+    if any(type(n) is not int or n < 0 for n in (guest, backing, reserved)):
+        raise SnapshotError('research pressure capacity is unknown')
+    return {'guest_free_bytes': guest, 'backing_free_bytes': backing,
+            'reserved_growth_bytes': reserved, 'available_bytes': max(0, min(guest, backing) - reserved)}
+
+
 def reclaim_idle_research(*, apply, guard, progress, recently_blocked=()):
     """Use the existing pressure owner and wake original-path readers on demand."""
     from stockagent.data_sync import packed_archive_headroom, packed_object_placement
@@ -1440,18 +1455,23 @@ def reclaim_idle_research(*, apply, guard, progress, recently_blocked=()):
     private = cold / '.local-state/private-history'
     next_batch = volume.background_write_reserve(config)
     target_bytes = next_batch + config.get('reclaim_margin_bytes', 0)
-    def available():
-        fs = os.statvfs(workspace)
-        return fs.f_bavail * fs.f_frsize
+    def observe():
+        try:
+            return _research_runway(config, workspace)
+        except (OSError, ValueError, KeyError, SnapshotError, subprocess.SubprocessError) as error:
+            # Do not start new evictions using a stale sample. A published
+            # detach journal still has its own mount and recovery fences.
+            return {'available_bytes': None, 'capacity_error': type(error).__name__}
 
-    before = available()
+    capacity = observe()
+    before = capacity['available_bytes']
     results = {}
     reclaimed = 0
     def report(state, dataset=None):
-        return {'state': state, 'dataset': dataset, 'available_bytes': available(),
+        return {'state': state, 'dataset': dataset, **capacity,
                 'initial_available_bytes': before, 'target_bytes': target_bytes, 'results': dict(results)}
 
-    deficit = (next_batch if before < next_batch else target_bytes) - before
+    deficit = 0 if before is None else (next_batch if before < next_batch else target_bytes) - before
     foreign_binds = set()
     if deficit > 0:
         try:
@@ -1470,19 +1490,29 @@ def reclaim_idle_research(*, apply, guard, progress, recently_blocked=()):
             continue
         journal = _state_root(dataset) / 'pressure-retirement.json'
         interrupted = journal.exists() and _regular_json(journal)['state'] != 'retired'
-        if available() >= target_bytes and not interrupted:
+        # A VHD can retain physical allocations long after unlink. Never
+        # keep evicting caches in this pass to chase the Windows counter.
+        # A pending journal still takes precedence over a new selection.
+        if not interrupted and (capacity['available_bytes'] is None or capacity['available_bytes'] >= target_bytes
+                                or reclaimed >= deficit):
             continue
         try:
             guard()
+            if not interrupted:
+                capacity = observe()
+                if capacity['available_bytes'] is None or capacity['available_bytes'] >= target_bytes:
+                    continue
             results[dataset] = _retire_idle_research(workspace, private, dataset, apply=apply, guard=guard,
                 announce=lambda state, subject, detail=None: progress({**report(state, subject), **(detail or {})}))
             if results[dataset] == 'retired':
                 allocation = _regular_json(journal)['reclaimed_single_link_bytes']
                 reclaimed += allocation
+                capacity = observe()
                 progress({**report('retired', dataset), 'released_allocation_bytes': allocation})
         except (OSError, SnapshotError, subprocess.SubprocessError) as error:
             results[dataset] = str(error) if isinstance(error, BlockingIOError) else type(error).__name__
-    return {**report('target_met' if available() >= target_bytes else 'deferred'),
+    reached = capacity['available_bytes'] is not None and capacity['available_bytes'] >= target_bytes
+    return {**report('target_met' if reached else 'deferred'),
             'reclaimed_single_link_bytes': reclaimed, 'known_foreign_mount_blockers': len(skipped)}
 
 

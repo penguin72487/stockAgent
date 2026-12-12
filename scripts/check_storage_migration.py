@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the same minute-level storage evidence that the data monitor shows."""
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -45,9 +46,9 @@ def inspect_local_owners(failed):
     return failures, deferred
 
 
-def _capacity_row(available, floor, next_batch=None):
-    target = max(floor, next_batch) if type(next_batch) is int else floor
-    return {'state': 'ready' if available >= floor else 'blocked',
+def _capacity_row(available, floor, next_batch=None, *, reserved=0):
+    target = (max(floor, next_batch) if type(next_batch) is int else floor) + reserved
+    return {'state': 'ready' if available >= floor + reserved else 'blocked',
             'available_bytes': available, 'reserve_bytes': floor,
             'next_batch_state': 'ready' if available >= target else 'blocked',
             'next_batch_required_bytes': target,
@@ -55,16 +56,16 @@ def _capacity_row(available, floor, next_batch=None):
             'next_batch_target_basis': 'observed_batch' if type(next_batch) is int else 'reserve_only'}
 
 
-def _migration_capacity(available, ordinary_floor, scratch_floor, batch_required):
+def _migration_capacity(available, ordinary_floor, scratch_floor, batch_required, *, reserved=0):
     """Show the measured batch growth against the E migration allowance."""
     next_growth = max(0, batch_required - ordinary_floor)
-    required = scratch_floor + next_growth
+    required = scratch_floor + next_growth + reserved
     return {'migration_state': 'ready' if available >= required else 'blocked',
             'migration_floor_bytes': scratch_floor,
-            'migration_headroom_bytes': max(0, available - scratch_floor),
+            'migration_headroom_bytes': max(0, available - scratch_floor - reserved),
             'migration_next_batch_required_bytes': required,
             'migration_next_batch_shortfall_bytes': max(0, required - available),
-            'normal_reserve_shortfall_bytes': max(0, ordinary_floor - available)}
+            'normal_reserve_shortfall_bytes': max(0, ordinary_floor + reserved - available)}
 
 
 C_PHYSICAL_EARLY_WARNING_BYTES = 72 * 1024**3
@@ -116,7 +117,7 @@ def live_capacity(report, *, c_next_growth=None):
     from stockagent.data_sync import workspace_volume
     from stockagent.data_sync.cache_capacity import acquisition_dispatch_status
     from stockagent.data_sync.cold_primary import _check_d_primary_mount
-    from stockagent.data_sync.dataset_migration import _source_cold_minimum
+    from stockagent.data_sync.dataset_migration import _source_cold_minimum, source_pack_runway
     from stockagent.data_sync.desync_snapshots import SnapshotError
 
     config = workspace_volume.configuration()
@@ -146,12 +147,15 @@ def live_capacity(report, *, c_next_growth=None):
         backing = checked['physical_free_bytes']
         floor = workspace_volume.catalog_write_reserve(config)
         available = min(guest, backing)
-        result['E'] = {**_capacity_row(available, floor, report.get('E_next_batch_target_bytes')),
-                       'guest_available_bytes': guest, 'windows_available_bytes': backing}
+        reserved = workspace_volume.observed_reserved_growth(config)
+        target = report.get('E_next_batch_target_bytes')
+        batch = _capacity_row(available, floor, target, reserved=reserved)
+        result['E'] = {**batch, 'guest_available_bytes': guest, 'windows_available_bytes': backing,
+                       'reserved_growth_bytes': reserved}
         migration_floor = workspace_volume.scratch_write_reserve(config, migration=True)
         if migration_floor < floor:
             result['E'].update(_migration_capacity(available, floor, migration_floor,
-                                                   result['E']['next_batch_required_bytes']))
+                target if type(target) is int else floor, reserved=reserved))
     except (OSError, ValueError, KeyError, SnapshotError, subprocess.SubprocessError) as error:
         result['E'] = {'state': 'unknown', 'error_type': type(error).__name__}
     try:
@@ -159,6 +163,11 @@ def live_capacity(report, *, c_next_growth=None):
         _check_d_primary_mount(cold)
         available, floor = shutil.disk_usage(cold).free, _source_cold_minimum(cold)
         result['D'] = _capacity_row(available, floor, report.get('D_next_batch_target_bytes'))
+        if 'migration_floor_bytes' in result['E']:
+            e = result['E']
+            e['source_pack_estimate'] = source_pack_runway(e_free=e['available_bytes'],
+                e_floor=e['migration_floor_bytes'], reserved=e['reserved_growth_bytes'],
+                d_writable=max(0, available - floor))
         codec_floor, codec_max = report.get('D_codec_work_floor_bytes'), report.get('D_codec_max_object_bytes')
         if type(codec_floor) is int and 0 < codec_floor <= floor and type(codec_max) is int and codec_max >= 0:
             result['D'].update(codec_work_floor_bytes=codec_floor,
@@ -198,6 +207,18 @@ def _catalog_progress(version_state, cold):
         # leave its installed_D_seal on the same row.
         seal = row.get('installed_D_seal')
         attempt = row.get('attempt_id')
+        prior = row.get('last_failure')
+        interrupted = row.get('last_interruption') or {}
+        resuming = (row.get('state')=='processing' or row.get('state')=='waiting_retry'
+                    and isinstance(interrupted,dict) and attempt and interrupted.get('attempt_id')==attempt)
+        if (resuming and not row.get('pending_D_object_sha256')
+                and isinstance(prior,dict) and isinstance(seal,dict)
+                and prior.get('attempt_id') == seal.get('attempt_id')
+                and row.get('scheduled_D_seal_sha256') == seal.get('encoded_sha256')):
+            # A resumed attempt uses a checked predecessor. Do not
+            # attribute that predecessor's install to the new attempt.
+            attempt = prior.get('attempt_id')
+            diagnostic['install_phase'] = 'resuming_previous_install'
         if not isinstance(seal,dict) or not attempt or seal.get('attempt_id') != attempt:
             seal = None
         if row.get('pending_D_object_sha256'):
@@ -214,7 +235,7 @@ def _catalog_progress(version_state, cold):
         if seal is not None:
             authority = cold if row.get('domain') == 'shared' else cold/'.local-state/private-history'
             valid = bool(row.get('domain') in ('shared','host_private')
-                         and catalog_seal_evidence(operation, authority, name, row.get('attempt_id'),
+                         and catalog_seal_evidence(operation, authority, name, attempt,
                                                    seal.get('encoded_sha256'), seal.get('bytes')))
             diagnostic['installed_object_verified'] = valid
             if not valid:
@@ -257,6 +278,82 @@ def _check_turnover(capacity, receipt, now):
                 recovery_phase=receipt.get('state'), owner_wait=receipt.get('blocker'))
 
 
+def _reader_runway(workspace, capacity):
+    """One advisory sample for all cold readers, without triggering automounts."""
+    from stockagent.data_sync import workspace_volume
+    config = workspace_volume.configuration()
+    if Path(config['mount_point']) != workspace:
+        raise ValueError('workspace reservation ledger unavailable')
+    reserved = capacity.get('reserved_growth_bytes')
+    if reserved is None:
+        reserved = workspace_volume.observed_reserved_growth(config)
+    free = min(capacity['guest_available_bytes'], capacity['windows_available_bytes'])
+    floor = workspace_volume.background_write_reserve(config)
+    return {'available_bytes': free, 'reserved_growth_bytes': reserved, 'floor_bytes': floor,
+            'mountinfo': Path('/proc/1/mountinfo').read_text()}
+
+
+def _reader_demand(probe, source, growth):
+    from stockagent.data_sync import completed_forward_capacity as leases, working_set_policy
+    request = growth + leases.CONTROL_HEADROOM_BYTES
+    required = probe['floor_bytes'] + probe['reserved_growth_bytes'] + request
+    return {'systemd_automount_observed': working_set_policy.automount_device(source, probe['mountinfo']) is not None,
+            'E_requested_growth_bytes': request, 'E_required_free_bytes': required,
+            'E_shortfall_bytes': max(0, required - probe['available_bytes']),
+            'scope': 'single_restore_estimate_without_reservation'}
+
+
+def _lock_snapshot(paths, proc):
+    """One kernel observation. A pending request or an absent lock is never clearance to delete."""
+    from stockagent.data_sync.kernel_locks import whole_file_locks
+
+    def identity(path):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('not a regular owner lock')
+        return (os.major(info.st_dev), os.minor(info.st_dev)), info.st_ino
+
+    before = {name: identity(path) for name, path in paths.items()}
+    with (proc/'locks').open('rb') as source:
+        raw = source.read(4*1024**2 + 1)
+    if len(raw) > 4*1024**2:
+        raise ValueError('incomplete lock observation')
+    raw = raw.decode('ascii')
+    result = {}
+    for name, path in paths.items():
+        if before[name] != identity(path):
+            raise ValueError('lock inode changed')
+        result[name] = {'holders': [], 'waiters': []}
+        for kind, mode, pid, waiting in whole_file_locks(raw, *before[name]):
+            try:
+                cgroup = (proc/str(pid)/'cgroup').read_text()
+            except OSError:
+                cgroup = ''
+            unit = re.search(r'/(stockagent-[A-Za-z0-9_.@-]+\.service)(?:/|$)', cgroup, re.M)
+            result[name]['waiters' if waiting else 'holders'].append({
+                'pid': pid, 'service': unit[1] if unit else None, 'kind': kind, 'mode': mode})
+    return result
+
+
+def _retirement_probe(workspace, cold, *, proc=Path('/proc'), now=None,
+                      activity=Path('/var/lib/stockagent/lakehouse-control/activity-lease.lock')):
+    """Distinguish the last queue decision from who currently owns each scope."""
+    from stockagent.data_sync import local_migration_window as window
+    receipt = window._receipt_document(workspace/'migration/source-local-exact-repack/retirement-queue-status.json')
+    entries = window._observed_entries(receipt, 'stockagent.source_local_repack_queue.v1.retirement-status',
+                                        time.time() if now is None else now)
+    if entries is None:
+        return {'state': 'unknown', 'reason': 'retirement_snapshot_missing_or_stale'}
+    waiting = Counter(str(row.get('reason') or row.get('state') or 'unclassified')
+                      for row in entries if row.get('state') != 'completed')
+    relative = '.local-state/locks/publish-retention-global.lock'
+    locks = _lock_snapshot({'public': cold/relative, 'private': cold/'.local-state/private-history'/relative,
+                            'activity': activity}, proc)
+    return {'state': 'waiting' if waiting else 'ready', 'remaining_in_queue': sum(waiting.values()),
+            'recorded_wait_by_reason': dict(waiting), 'queue_observed_at_epoch': receipt['observed_at_epoch'],
+            'current_locks': locks}
+
+
 def inspect_automation(report):
     """Local read-only readiness. A previous rollout does not prove a current poller."""
     from stockagent.data_sync import local_migration_window as window, storage_automation, transport_relocation
@@ -274,10 +371,28 @@ def inspect_automation(report):
                  and receipt.get('workflow_chains_preserved') is True
                  and candidate == receipt.get('candidate_code_identity_sha256')
                  and transport_relocation._accepted_worker_still_running(receipt, candidate))
-        return {'state':'ready' if ready else 'waiting' if live.get('worker_update_pending') else 'unknown',
-                'workflow_running':live.get('dataset_version_workflow_ready'),
-                'verified_pid':receipt.get('current_pid') if ready else None,
-                'error_type':live.get('error_type')}
+        result = {'state':'ready' if ready else 'waiting' if live.get('worker_update_pending') else 'unknown',
+                  'workflow_running':live.get('dataset_version_workflow_ready'),
+                  'verified_pid':receipt.get('current_pid') if ready else None,
+                  'error_type':live.get('error_type')}
+        if ready:
+            result['polling_code_sha256'] = candidate
+        elif live.get('worker_update_pending') and receipt.get('state') == 'waiting_for_original_owner':
+            # The rollout receipt describes the next candidate. A long-lived
+            # activity may still be served by an earlier accepted generation.
+            # Check its process and boot clock independently without claiming
+            # a new rollout or reader acceptance.
+            installed = window._receipt_document(window.VERSION_STATE.parent/'worker-ready.json')
+            loaded = installed.get('code_identity_sha256')
+            queued = receipt.get('candidate_code_identity_sha256')
+            if (installed.get('state') == 'polling' and isinstance(loaded, str)
+                    and re.fullmatch('[a-f0-9]{64}',loaded) and isinstance(queued,str)
+                    and re.fullmatch('[a-f0-9]{64}',queued)):
+                result['queued_code_sha256'] = queued
+                current = transport_relocation._polling_worker_pid(loaded)
+                if current:
+                    result.update(polling_pid=current, polling_code_sha256=loaded)
+        return result
 
     def reader():
         rows = finmind_history_handoff_tasks(WORKSPACE)
@@ -287,10 +402,41 @@ def inspect_automation(report):
                 'phase':row.get('phase'), 'reason':row.get('reason'),
                 'C_reclaimed_files':(row.get('metrics') or {}).get('finmind_history_C_reclaimed')}
 
+    reader_runway = None
+
+    def cold_reader(dataset):
+        nonlocal reader_runway
+        from stockagent.data_sync import archived_working_sets, offline_candidate, working_set_policy
+        enrolled = working_set_policy.enrollments()
+        if dataset not in enrolled:
+            return {'state':'unknown','reason':'unregistered_reader'}
+        state = archived_working_sets._state_root(dataset)
+        binding = window._receipt_document(state/'reader.json')
+        private = AUTHORITY/'.local-state/private-history'
+        fixed = offline_candidate.require_reader(private, dataset, binding)
+        row = {'state':'waiting','reason':'fixed_pin_checked_restore_not_run',
+               'fixed_pin_verified':True,'restore_requested':False}
+        if ('E' in report.get('live_capacity', {}) and fixed is not None
+                and binding.get('representation') != 'compressed-minute-cache-v1'):
+            try:
+                if reader_runway is None:
+                    reader_runway = _reader_runway(WORKSPACE, report['live_capacity']['E'])
+                growth = offline_candidate.restore_growth_bytes(private, binding, fixed)
+                row.update(_reader_demand(reader_runway, enrolled[dataset]['source'], growth))
+            except (OSError, ValueError, KeyError, TypeError, SnapshotError, subprocess.SubprocessError):
+                row['estimate_unavailable'] = True
+        return row
+
     probes = {'local_worker':worker, 'baseline':lambda: _catalog_progress(window.VERSION_STATE, AUTHORITY),
               'finmind_handoff':reader,
               'D_turnover':lambda: _check_turnover(report['live_capacity']['D'],
                             window._receipt_document(D_CAPACITY_RECEIPT), time.time())}
+    if any(item.get('id') == 'old_generations' for item in report.get('checks', [])):
+        probes['retirement'] = lambda: _retirement_probe(WORKSPACE, AUTHORITY)
+    for name in report.get('live_systemd',{}).get('failed_services',[]):
+        match = re.fullmatch(r'stockagent-working-set-reader-(offline-workset-[a-z0-9-]{1,96})\.service',name)
+        if match:
+            probes[match[1]] = lambda dataset=match[1]: cold_reader(dataset)
     result = {}
     for name, probe in probes.items():
         try:
@@ -367,13 +513,21 @@ def main(argv=None):
             print(f"  {name}  {probe['state']}  {probe.get('reason') or probe.get('phase') or ''}")
             for source, item in probe.get('missing_baselines',{}).items():
                 print(f"    {source}  {item['state']}  {item.get('last_error_type') or ''}")
+            if name == 'retirement' and 'current_locks' in probe:
+                print(f"    上次回收排程尚餘 {probe['remaining_in_queue']} 筆  {probe['recorded_wait_by_reason']}")
+                for scope, lock in probe['current_locks'].items():
+                    for role, label in [('holders', '持鎖'), ('waiters', '排隊')]:
+                        for owner in lock[role]:
+                            print(f"    {scope} {label} {owner['mode']}  {owner['service'] or 'unknown'}  PID {owner['pid']}")
         for volume in ('E', 'D'):
             available = report.get(volume+'_available_bytes')
             floor = report.get(volume+'_target_bytes')
             if available is not None and floor is not None:
-                target = report.get(volume+'_next_batch_target_bytes', floor)
-                print(f'{volume} 槽可用 {available/2**30:.3f} GiB，保留 {floor/2**30:.3f} GiB，'
-                      f'下一批尚差 {max(0, target - available)/2**30:.3f} GiB')
+                target = report.get(volume+'_next_batch_target_bytes')
+                reserved = report.get('E_reserved_growth_bytes') if volume == 'E' else 0
+                gap = (f'下一批尚差 {max(0, max(target, floor) + reserved - available)/2**30:.3f} GiB'
+                       if type(target) is int and type(reserved) is int else '尚無完整的下一批用量估算')
+                print(f'{volume} 槽可用 {available/2**30:.3f} GiB，保留 {floor/2**30:.3f} GiB，{gap}')
         visible = report.get('checks', []) + [row for row in report.get('services', []) if row['state'] != 'ready']
         for row in visible:
             pending = f"，剩 {row['remaining']} 項" if row.get('remaining') else ''
@@ -387,8 +541,9 @@ def main(argv=None):
                     print(f"{volume} 槽即時量測  {observation.get('reason') or observation.get('error_type', 'unknown')}")
                 else:
                     shortfall = observation.get('next_batch_shortfall_bytes', 0)
+                    scope = '保留量' if observation.get('next_batch_target_basis') == 'reserve_only' else '下一批'
                     print(f"{volume} 槽即時量測  {available/2**30:.3f} GiB，保留 {reserve/2**30:.3f} GiB，"
-                          f"下一批尚差 {shortfall/2**30:.3f} GiB")
+                          f"{scope}尚差 {shortfall/2**30:.3f} GiB")
                     if warning := observation.get('early_warning'):
                         print(f"  C 容量預警（不影響放行） {warning['state']}；預警線 "
                               f"{warning['early_warning_required_bytes']/2**30:.3f} GiB")
@@ -396,6 +551,10 @@ def main(argv=None):
                         print(f"  E 遷移週轉可用 {observation['migration_headroom_bytes']/2**30:.3f} GiB，"
                               f"週轉下限 {observation['migration_floor_bytes']/2**30:.3f} GiB，"
                               f"遷移批次預估缺口 {observation['migration_next_batch_shortfall_bytes']/2**30:.3f} GiB")
+                        estimate = observation.get('source_pack_estimate')
+                        if estimate:
+                            print(f"  E 在途預約 {observation['reserved_growth_bytes']/2**30:.3f} GiB，"
+                                  f"本次 E 封裝與 D 提交共同可用上限估計 {estimate['funded_pack_bytes']/2**30:.3f} GiB")
             if live['state'] == 'unknown':
                 print('本機 systemd 探測未完成')
             else:

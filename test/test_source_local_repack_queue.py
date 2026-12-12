@@ -67,7 +67,8 @@ def test_completed_empty_history_wakes_on_new_manifest_journal_or_changed_proof(
     assert not queue.still_empty_repaired_history(root, item, {}, cold=cold)
 
 
-def test_only_the_current_committed_generation_can_close_an_empty_history_sweep(tmp_path,monkeypatch):
+@pytest.mark.parametrize('batch', [False,True])
+def test_only_the_current_committed_generation_can_close_an_empty_history_sweep(tmp_path,monkeypatch,batch):
     from stockagent.data_sync import packed_snapshots as packed, repack_retirement
     from stockagent.data_sync.stream_repack import _identity
     root=tmp_path/'workspace/migration/source-local-exact-repack'
@@ -86,16 +87,33 @@ def test_only_the_current_committed_generation_can_close_an_empty_history_sweep(
              'old_manifest_sha256':old,'new_manifest_sha256':latest.manifest_sha256,
              'plan':plan,'plan_sha256':_identity(plan),'removed':[plan['items'][0]['relative']]}
     repack_retirement.save_journal(stage/'retirement.json',journal)
+    verified = {} if batch else None
     def proof(prior=None):
-        return queue.completed_head_only_sweep(root,row,{},prior,cold=cold)
+        return queue.completed_head_only_sweep(root,row,{},prior,cold=cold,batch_heads=verified)
     token=proof()
     assert isinstance(token,str)
     with monkeypatch.context() as guard:
         guard.setattr(repack_retirement,'load_journal',lambda *_:pytest.fail('unchanged plan rehashed'))
+        if batch:
+            from stockagent.data_sync import superseded_repack_history
+            guard.setattr(superseded_repack_history, '_sole_current_head',
+                          lambda *_:pytest.fail('unchanged member parsed again'))
         assert proof(token)==token
     (stage/'history-retirement-pending.json').write_text('{"state":"removing"}')
     assert proof(token) is None
     (stage/'history-retirement-pending.json').unlink()
+    assert proof(token)==token
+    for member in (latest.head_path, latest.manifest_path):
+        original = member.read_bytes()
+        member.write_bytes(b'!' + original[1:])
+        assert proof(token) is None
+        member.write_bytes(original)
+        assert proof(token)==token
+        duplicate = member.with_name('second.json')
+        duplicate.write_bytes(original)
+        assert proof(token) is None
+        duplicate.unlink()
+        assert proof(token)==token
     (source/'rows.csv').write_text('new')
     packed.publish_packed_snapshot(cold,'market',source,node_id='native')
     assert proof(token) is None
@@ -1381,6 +1399,40 @@ def test_private_busy_owner_does_not_block_public_retirement_and_wakes_immediate
     assert called == ['public-fixture', 'private-fixture']
 
 
+def test_idle_queue_validation_precedes_expiry_and_preserves_earlier_retry():
+    assert queue.idle_queue_recheck(1000, []) == 1600
+    assert queue.idle_queue_recheck(1000, [4000]) == 1600
+    assert queue.idle_queue_recheck(1000, [1075, 1005]) == 1005
+
+
+def test_contended_retirement_skips_scan_only_for_recent_idle_queue(tmp_path, monkeypatch):
+    row = {'dataset':'busy','mode':'direct','old_manifest_sha256':'a'*64,
+           'state':'waiting_retry','reason':'d_e_owner_busy'}
+    path = tmp_path/'retirement-queue-status.json'
+    busy = {'public','private'}
+    def scan(_):
+        raise LookupError('full survey')
+    monkeypatch.setattr(queue, 'discover_latest_retirements', scan)
+    def check():
+        return queue.run_one_retirement(tmp_path, observe_publication_scopes=lambda: busy)
+    with pytest.raises(LookupError):
+        check()
+    receipt = {'contract':queue.CONTRACT+'.retirement-status',
+               'observed_at_epoch':time.time(),'entries':[row]}
+    path.write_text(json.dumps(receipt))
+    before = path.stat()
+    assert check() is False
+    assert path.stat().st_mtime_ns == before.st_mtime_ns and json.loads(path.read_text()) == receipt
+    busy.remove('public')
+    with pytest.raises(LookupError):
+        check()
+    busy.add('public')
+    for update in ({'observed_at_epoch':time.time()-301}, {'entries':[row, {'state':'running'}]}):
+        path.write_text(json.dumps({**receipt,**update}))
+        with pytest.raises(LookupError):
+            check()
+
+
 def test_semantic_retirement_precedes_other_work_and_is_not_repeated(tmp_path, monkeypatch):
     root = tmp_path/'migration/source-local-exact-repack'
     root.mkdir(parents=True)
@@ -1612,7 +1664,8 @@ def test_completed_handoff_wakes_a_pinned_retirement_only_once(tmp_path, monkeyp
     assert row['handoff_recheck_identity'] == identity[0]
 
 
-def test_fresh_positive_pin_hint_defers_only_exact_candidate_and_other_work_advances(tmp_path, monkeypatch):
+@pytest.mark.parametrize('prior_state', ['waiting_retry','waiting'])
+def test_fresh_positive_pin_hint_defers_only_exact_candidate_and_other_work_advances(tmp_path, monkeypatch, prior_state):
     old_a, old_b, new = 'a'*64, 'b'*64, 'c'*64
     for name, old in [('pinned', old_a), ('ready', old_b)]:
         directory = tmp_path/name
@@ -1625,7 +1678,8 @@ def test_fresh_positive_pin_hint_defers_only_exact_candidate_and_other_work_adva
     (tmp_path/'retirement-queue-status.json').write_text(json.dumps({
         'contract': queue.CONTRACT+'.retirement-status', 'entries': [
             {'dataset': 'pinned', 'old_manifest_sha256': old_a, 'mode': 'direct',
-             'state': 'waiting_retry', 'reason': 'retirement_pinned', 'retry_after_epoch': 999,
+             'state': prior_state, 'reason': 'retirement_pinned' if prior_state == 'waiting_retry' else None,
+             'retry_after_epoch': 999,
              'execution_sha256': queue.RETIRE_IMPLEMENTATION_SHA256}]}))
     clock, seen = [1000.0], []
     monkeypatch.setattr(queue.time, 'time', lambda: clock[0])
@@ -1636,7 +1690,12 @@ def test_fresh_positive_pin_hint_defers_only_exact_candidate_and_other_work_adva
             'dataset': name, 'state': 'completed', 'object_bytes': 1, 'object_count': 1}))
     monkeypatch.setattr(queue, 'run_observed', runner)
     hint = {'observed_at_epoch': 1000.0, 'keys': frozenset({('pinned', old_a)})}
-    assert queue.run_one_retirement(tmp_path, positive_pin_hints=hint)
+    def after_census(busy):
+        assert busy == {'private'}
+        return hint
+    assert queue.run_one_retirement(tmp_path, positive_pin_hints=None,
+                                    observe_publication_scopes=lambda: {'private'},
+                                    refresh_positive_pins=after_census)
     assert seen == ['ready']
     rows = json.loads((tmp_path/'retirement-queue-status.json').read_text())['entries']
     pinned = next(row for row in rows if row['dataset'] == 'pinned')
@@ -2996,6 +3055,33 @@ def test_retirement_records_shared_publication_contention(tmp_path, monkeypatch)
     status = json.loads((tmp_path/'retirement-queue-status.json').read_text())
     assert status['last_attempt']['owner_lock'] == 'publish_retention_global'
     assert status['last_attempt']['reason'] == 'd_e_owner_busy'
+
+
+def test_history_turns_rotate_between_datasets_and_resume_individual_anchors(tmp_path, monkeypatch):
+    observed = []
+    for name, i in [('recipes', 1), ('recipes', 2), ('recipes', 3), ('public', 4), ('minute', 5)]:
+        path = tmp_path/name/(str(i)*64+'.json')
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({'contract': 'stockagent.source_local_exact_repack.v1',
+            'state': 'new_D_head_committed_from_exact_E_source', 'source_mode': 'D_streamed_to_E_dataset_pack',
+            'dataset': name, 'old_manifest_sha256': format(i+5, 'x')*64, 'new_manifest_sha256': str(i)*64,
+            'logical_bytes': i*100, 'old_release_removed': True}))
+    def complete(command, **_kw):
+        name = command[command.index('--dataset')+1]
+        observed.append(name)
+        return SimpleNamespace(returncode=0, stderr='', stdout=json.dumps(
+            {'state': 'completed', 'dataset': name, 'object_bytes': 0, 'versions_removed': 0}))
+    monkeypatch.setattr(queue, 'run_observed', complete)
+    sizes = []
+    for _ in range(10):
+        assert queue.run_one_retirement(tmp_path)
+        state = json.loads((tmp_path/'retirement-queue-status.json').read_text())
+        sizes.append(state['last_history_sort_key'][0])
+    assert observed == ['recipes', 'public', 'minute']*3 + ['recipes']
+    assert sizes == [100, 400, 500, 200, 400, 500, 300, 400, 500, 100]
+    turns = queue._history_turns({'last_history_sort_key': [100, 'recipes', '6'*64],
+                                  'history_dataset_turns': [None, [-1, 'bad', 'x']]})
+    assert list(turns) == ['recipes']
 
 
 def test_history_retirement_rotates_past_recently_served_dataset(tmp_path, monkeypatch):

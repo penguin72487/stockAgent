@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import fcntl
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -122,17 +123,25 @@ def _read_reservation(descriptor: int, path: Path, root_info, *, stale_device_re
     if (len(raw) != before.st_size or _generation(os.fstat(descriptor)) != _generation(before)
             or _generation(path.lstat()) != _generation(before)):
         raise CapacityDeferred("reservation_changed", name=path.name)
+    # Re-read the descriptor and check the live flock on every census. Only
+    # decoding the exact same bytes in the same scope can be shared. Never
+    # cache the lease's liveness, allocated bytes or the admission decision.
+    return dict(_reservation_fields(raw, path.name, root_info.st_ino, root_info.st_dev, stale_device_renumbered))
+
+
+@lru_cache(maxsize=512)
+def _reservation_fields(raw, name, root_inode, root_device, stale_device_renumbered):
     try:
         record = json.loads(raw, object_pairs_hook=_unique)
-        match = _LEASE.fullmatch(path.name)
+        match = _LEASE.fullmatch(name)
         fields = {"contract", "key", "token", "capacity_bytes", "maximum_growth_bytes", "control_bytes",
                   "root_device", "root_inode"}
         if (not isinstance(record, dict) or set(record) != fields or match is None
                 or record["contract"] != CONTRACT or record["key"] != match[1]
                 or record["token"] != match[2]
                 or type(record["root_device"]) is not int or type(record["root_inode"]) is not int
-                or record["root_device"] < 0 or record["root_inode"] != root_info.st_ino
-                or (record["root_device"] != root_info.st_dev and not stale_device_renumbered)
+                or record["root_device"] < 0 or record["root_inode"] != root_inode
+                or (record["root_device"] != root_device and not stale_device_renumbered)
                 or type(record["control_bytes"]) is not int
                 or record["control_bytes"] != CONTROL_HEADROOM_BYTES):
             raise ValueError("reservation identity mismatch")
@@ -141,8 +150,8 @@ def _read_reservation(descriptor: int, path: Path, root_info, *, stale_device_re
         if record["maximum_growth_bytes"] + record["control_bytes"] > record["capacity_bytes"]:
             raise ValueError("reservation exceeds its admitted policy")
     except (ValueError, TypeError, RecursionError) as error:
-        raise CapacityDeferred("invalid_reservation", name=path.name) from error
-    return record
+        raise CapacityDeferred("invalid_reservation", name=name) from error
+    return tuple(record.items())
 
 
 def _unlink_own_record(root: Path, root_info, path: Path, descriptor: int, *, stale_device_renumbered=False) -> None:

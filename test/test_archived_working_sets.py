@@ -14,6 +14,56 @@ from stockagent.data_sync.desync_snapshots import SnapshotError
 from scripts import enroll_archived_working_sets as enrollment
 
 
+def test_research_pressure_compares_guest_backing_and_reservations(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(work.volume, 'check', lambda **_: {'mount_point': str(tmp_path),
+                                                            'physical_free_bytes': 125})
+    monkeypatch.setattr(work.volume, 'observed_reserved_growth', lambda _: 31)
+    guest = [190]
+    monkeypatch.setattr(os, 'statvfs', lambda _: SimpleNamespace(f_bavail=guest[0], f_frsize=1))
+    assert work._research_runway({}, tmp_path)['available_bytes'] == 94
+    guest[0] = 90
+    assert work._research_runway({}, tmp_path)['available_bytes'] == 59
+    with pytest.raises(SnapshotError, match='workspace changed'):
+        work._research_runway({}, tmp_path/'redirected')
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_research_pressure_bounds_eviction_and_reconciles_interrupted_work(tmp_path, monkeypatch, missing):
+    from stockagent.data_sync import packed_object_placement, packed_archive_headroom, cold_primary
+    monkeypatch.setattr(packed_object_placement, 'load_policy', lambda: {
+        'workspace_root':str(tmp_path), 'cold_root':str(tmp_path/'cold')})
+    monkeypatch.setattr(packed_archive_headroom, 'single_cold_volume', lambda _: True)
+    monkeypatch.setattr(packed_archive_headroom, 'workspace_request', lambda _: {})
+    monkeypatch.setattr(work.volume, 'configuration', lambda: {})
+    monkeypatch.setattr(work.volume, 'check', lambda: {'mount_point':str(tmp_path)})
+    monkeypatch.setattr(work.volume, 'background_write_reserve', lambda _: 96)
+    monkeypatch.setattr(cold_primary, '_check_d_primary_mount', lambda _: None)
+    monkeypatch.setattr(work, '_state_root', lambda name: tmp_path/name)
+    monkeypatch.setattr(work, '_research_foreign_binds', lambda _: set())
+    monkeypatch.setattr(work, '_futures_pressure_candidates', lambda *a,**kw: (['resume'], []))
+    monkeypatch.setattr(work, 'PRESSURE_RESEARCH', ('first','second'))
+    def observe(*_):
+        if missing:
+            raise SnapshotError('reservation ledger unavailable')
+        return {'available_bytes': 90}  # Host free space unchanged after deleting ten guest bytes.
+    monkeypatch.setattr(work, '_research_runway', observe)
+    for name in ('first', 'second', 'resume'):
+        (tmp_path/name).mkdir()
+    (tmp_path/'resume/pressure-retirement.json').write_text('{"state":"pending"}')
+    seen = []
+    def finish(_workspace, _private, name, **_kwargs):
+        seen.append(name)
+        (tmp_path/name/'pressure-retirement.json').write_text('{"state":"retired","reclaimed_single_link_bytes":10}')
+        return 'retired'
+    monkeypatch.setattr(work, '_retire_idle_research', finish)
+    result = work.reclaim_idle_research(apply=True, guard=lambda: None, progress=lambda _:None)
+    assert seen == (['resume'] if missing else ['first','resume'])
+    assert result['state'] == 'deferred'
+    assert result['reclaimed_single_link_bytes'] == len(seen)*10
+
+
 def test_reader_capacity_deferral_keeps_mount_unready_and_records_reason(tmp_path, monkeypatch, capsys):
     from scripts import prepare_archived_working_set as cli
     from stockagent.data_sync.completed_forward_capacity import CapacityDeferred

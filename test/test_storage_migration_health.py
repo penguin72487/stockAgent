@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +25,31 @@ def test_liquidation_failure_is_bound_to_its_finished_refresh_and_exposes_only_t
     receipt.update(receipt_age_seconds=1)
     receipt['values']['foi']['reason']='UnexpectedSensitiveDetail'
     assert health._liquidation_failure_reason(tmp_path,unit,NOW) is None
+
+
+def test_partial_judicial_coverage_survives_successful_service_exit(tmp_path, monkeypatch):
+    name = 'stockagent-tw-liquidation-index'
+    unit = {'LoadState':'loaded','ActiveState':'inactive','Result':'success','ExecMainStatus':'0',
+            'ExecMainExitTimestamp':datetime.fromtimestamp(NOW,timezone.utc).strftime('%a %Y-%m-%d %H:%M:%S UTC')}
+    receipt = {'read_state':'read','receipt_age_seconds':1,'values':{
+        'foi':{'status':'checked'},'judicial_delta':{'status':'credentials_rejected','detail':'private!'},
+        'judicial_archives':{'status':'credentials_rejected'}}}
+    monkeypatch.setattr(workspace_volume,'check',lambda **_: {'mount_point':str(tmp_path)})
+    monkeypatch.setattr(health,'bounded_receipt',lambda path,*a,**k:
+                        receipt if path.name=='status.json' else {})
+    units = {**observations(),name:{'service':unit}}
+    def reported():
+        data = health.collect(tmp_path,[],{},now=NOW,units=units)
+        public = health.public_status(data,now=NOW)
+        return [row for row in public['services'] if row['id']==name]
+    row, = reported()
+    assert row['state']=='blocked' and row['reason']==health.REASONS['judicial_credentials_rejected']
+    assert 'private!' not in str(row)
+    receipt['receipt_age_seconds']=20
+    assert reported()==[]
+    receipt['receipt_age_seconds']=1
+    receipt['values']['judicial_delta']['status']='checked'
+    assert reported()==[]
 
 
 def test_reader_failure_uses_only_the_capacity_receipt_for_that_exit(tmp_path, monkeypatch):
@@ -86,6 +112,7 @@ def test_minute_alias_separates_retryable_owner_contention_from_terminal_failure
 
 
 @pytest.mark.parametrize(('name', 'timer'), [
+    ('stockagent-openbb-public-priority', 'stockagent-openbb-public-priority'),
     ('stockagent-tw-signal-phase-observer@preopen', 'stockagent-tw-signal-phase-preopen'),
     ('stockagent-tw-signal-phase-observer@close', 'stockagent-tw-signal-phase-close'),
     ('stockagent-tw-overnight-history', 'stockagent-tw-overnight-history'),
@@ -120,6 +147,18 @@ def test_failed_service_shows_next_actual_timer_and_no_private_unit(tmp_path, mo
     units[name]['service']['ActiveState'] = 'inactive'
     collected = health.collect(tmp_path, [], {}, now=NOW)
     assert not any(row['id'] == name for row in collected['services'])
+
+
+def test_slow_service_properties_preserve_only_confirmed_registered_failures(tmp_path,monkeypatch):
+    name='stockagent-registered-data-crypto-daily'
+    monkeypatch.setattr(health,'failed_local_owners',lambda:[name+'.service','private.service'])
+    monkeypatch.setattr(health,'systemd_observations',lambda *a,**kw:{})
+    monkeypatch.setattr(workspace_volume,'configuration',lambda:{})
+    raw=health.collect(tmp_path,[],{},now=NOW)
+    public=health.public_status(raw,now=NOW)
+    item=next(item for item in public['services'] if item['id']==name)
+    assert item['state']=='failed' and 'next_check_at_utc' not in item
+    assert public['host_failed_service_count']==2 and 'private.service' not in str(public)
 
 
 def test_failure_count_includes_all_host_units_but_queries_only_failed_registered_readers(tmp_path, monkeypatch):
@@ -341,6 +380,31 @@ def test_live_E_migration_check_uses_growth_above_the_ordinary_reserve():
     blocked = cli._migration_capacity(30, 96, 16, 112)
     assert blocked['migration_state'] == 'blocked'
     assert blocked['migration_next_batch_shortfall_bytes'] == 2
+    leased = cli._migration_capacity(38, 96, 16, 112, reserved=7)
+    assert leased['migration_headroom_bytes'] == 15
+    assert leased['migration_next_batch_shortfall_bytes'] == 1
+    assert cli._capacity_row(98, 96, 97, reserved=3)['next_batch_shortfall_bytes'] == 2
+
+
+def test_observer_accounts_for_reserved_E_growth_and_existing_D_turn(tmp_path, monkeypatch):
+    from stockagent.data_sync import archive_schedule
+    monkeypatch.setattr(health, 'D_CAPACITY_RECEIPT', tmp_path/'missing.json')
+    gib = 1024**3
+    monkeypatch.setattr(archive_schedule, 'return_capacity_turn', lambda now, path: (0, 8*gib))
+    snapshot = {'contract': health.CONTRACT, 'observed_at_utc': STAMP,
+                'E_target_bytes': 96*gib, 'E_migration_floor_bytes': 16*gib,
+                'E_reserved_growth_bytes': 12*gib, 'checks':[{'id':'E-headroom'}]}
+    readings = {name:{'state':'measured', 'observed_at_utc': STAMP, 'available_bytes': free*gib}
+                for name, free in [('penguin-workspace',200),('penguin-e',100),('penguin-d',42)]}
+    measured = health.project_capacity(snapshot, readings, now=NOW)
+    assert measured['checks'][0]['reason'] == 'headroom_leased'
+    assert measured['E_available_bytes'] == 100*gib
+    assert gib < measured['funded_pack_bytes'] < 2*gib
+    missing = health.project_capacity(dict(snapshot, E_reserved_growth_bytes=None), readings, now=NOW)
+    assert missing['funded_pack_bytes'] is None
+    assert missing['checks'][0]['state'] == 'unknown'
+    readings['penguin-d']['state'] = 'unknown'
+    assert health.project_capacity(snapshot, readings, now=NOW)['funded_pack_bytes'] is None
 
 
 def test_C_runway_warns_before_its_unchanged_dispatch_floor():
@@ -406,9 +470,71 @@ def test_checker_correlates_pending_install_not_prior_attempt(tmp_path,monkeypat
     actual = check()
     assert actual['state']=='waiting' and actual['accepted']==0
     assert actual['missing_baselines'][name]['installed_object_bytes']==29
+    row.update(last_failure={'attempt_id':attempt},last_interruption={'attempt_id':'7'*32},
+               scheduled_D_seal_sha256=sha,attempt_id='7'*32,installed_D_seal={
+               'attempt_id':attempt,'encoded_sha256':sha,'bytes':29})
+    row.pop('pending_D_object_sha256')
+    row.pop('pending_D_object_bytes')
+    (operation/'progress.json').write_text(json.dumps(dict(contract='all_catalog_incremental_migration_v1',
+        datasets={name:row},source_count=1,plan_sha256=plan)))
+    assert check()['missing_baselines'][name]['installed_object_verified'] is True
     (tmp_path/'current.json').write_text(json.dumps(dict(operation_directory=str(operation),plan_sha256=sha)))
     with pytest.raises(ValueError):
         check()
+
+
+def test_reader_probe_accounts_for_other_leases_without_opening_sources(tmp_path):
+    from stockagent.data_sync import completed_forward_capacity as leases, offline_candidate
+    fixed = SimpleNamespace(manifest={'source':{'logical_bytes':123}})
+    growth = offline_candidate.restore_growth_bytes(tmp_path, {}, fixed)
+    assert growth == 123 + 64*1024**2
+    probe = {'available_bytes': growth + leases.CONTROL_HEADROOM_BYTES + 25,
+             'floor_bytes': 22, 'reserved_growth_bytes': 9,
+             'mountinfo':'20 1 0:19 / /offline rw,relatime - autofs systemd-1 rw,direct'}
+    row = cli._reader_demand(probe, '/offline', growth)
+    assert row['systemd_automount_observed'] is True
+    assert row['E_shortfall_bytes'] == 6
+    probe['available_bytes'] += 6
+    row = cli._reader_demand(probe, '/offline/other', growth)
+    assert not row['systemd_automount_observed'] and row['E_shortfall_bytes'] == 0
+    assert row['scope'] == 'single_restore_estimate_without_reservation'
+
+
+def test_retirement_probe_separates_recorded_reason_from_current_owner(tmp_path):
+    cold, proc, activity = tmp_path/'cold', tmp_path/'proc', tmp_path/'activity.lock'
+    queue = tmp_path/'migration/source-local-exact-repack/retirement-queue-status.json'
+    queue.parent.mkdir(parents=True)
+    queue.write_text(json.dumps(dict(contract='stockagent.source_local_repack_queue.v1.retirement-status',
+        observed_at_epoch=NOW, entries=[dict(state='completed'), dict(state='waiting_retry', reason='d_e_owner_busy')])))
+    relative = '.local-state/locks/publish-retention-global.lock'
+    public, private = cold/relative, cold/'.local-state/private-history'/relative
+    for lock in (public, private, activity):
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.touch()
+    def key(path):
+        st = path.stat()
+        return f'{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}'
+    (proc/'34').mkdir(parents=True)
+    (proc/'34/cgroup').write_text('0::/system.slice/stockagent-storage-lifecycle.service\n')
+    (proc/'locks').write_text(
+        f'1: POSIX ADVISORY READ 34 {key(private)} 0 EOF\n'
+        f'2: FLOCK ADVISORY READ 34 {key(activity)} 0 EOF\n'
+        f'2: -> FLOCK ADVISORY WRITE 41 {key(activity)} 0 EOF\n'
+        f'3: POSIX ADVISORY WRITE 9 {key(public)} 0 23\n')
+    def observe(now):
+        return cli._retirement_probe(tmp_path, cold, proc=proc, now=now, activity=activity)
+    report = observe(NOW)
+    assert report['state'] == 'waiting' and report['recorded_wait_by_reason'] == {'d_e_owner_busy': 1}
+    scopes = report['current_locks']
+    assert scopes['public'] == dict(holders=[], waiters=[])
+    assert scopes['private']['holders'][0]['service'] == 'stockagent-storage-lifecycle.service'
+    assert [row['pid'] for row in scopes['activity']['holders']] == [34]
+    assert [row['pid'] for row in scopes['activity']['waiters']] == [41]
+    assert observe(NOW+901)['state'] == 'unknown'
+    public.unlink()
+    public.symlink_to(private)
+    with pytest.raises(ValueError):
+        observe(NOW)
 
 
 def test_automation_requires_verified_live_poller_and_reader(monkeypatch):
@@ -428,6 +554,35 @@ def test_automation_requires_verified_live_poller_and_reader(monkeypatch):
     assert checked['finmind_handoff']['state']=='unknown'
     monkeypatch.setattr(transport_relocation,'_accepted_worker_still_running',lambda *_:True)
     assert cli.inspect_automation(report)['local_worker']['verified_pid']=='321'
+    from stockagent.data_sync import working_set_policy, offline_candidate
+    dataset='offline-workset-strategy-research'
+    report['live_systemd']={'failed_services':['stockagent-working-set-reader-'+dataset+'.service']}
+    monkeypatch.setattr(working_set_policy,'enrollments',lambda:{dataset:{}})
+    monkeypatch.setattr(offline_candidate,'require_reader',lambda *a: None)
+    assert cli.inspect_automation(report)[dataset] == dict(state='waiting',reason='fixed_pin_checked_restore_not_run',
+                                                         fixed_pin_verified=True,restore_requested=False)
+
+
+def test_rollout_wait_keeps_current_poller_separate_from_next_admission(monkeypatch):
+    from stockagent.data_sync import storage_automation as automation, transport_relocation, storage_progress
+    monkeypatch.setattr(cli,'_catalog_progress',lambda *_:{'state':'ready'})
+    monkeypatch.setattr(storage_progress,'finmind_history_handoff_tasks',lambda *_:[])
+    monkeypatch.setattr(automation,'lakehouse_readiness',lambda **_:dict(
+        local_ready=True,worker_update_pending=True,dataset_version_workflow_ready=True))
+    def read(path):
+        if path.name == 'worker-ready.json':
+            return dict(state='polling',code_identity_sha256='a'*64)
+        if path == automation.WORKER_ROLLOUT:
+            return dict(state='waiting_for_original_owner',candidate_code_identity_sha256='b'*64)
+        return {}
+    monkeypatch.setattr(health.migration,'_receipt_document',read)
+    monkeypatch.setattr(transport_relocation,'_polling_worker_pid',lambda code:'43' if code=='a'*64 else None)
+    report={'live_capacity':{'D':{'available_bytes':123,'next_batch_required_bytes':45}}}
+    worker=cli.inspect_automation(report)['local_worker']
+    assert worker['state']=='waiting' and worker['verified_pid'] is None and worker['polling_pid']=='43'
+    assert worker['polling_code_sha256']=='a'*64 and worker['queued_code_sha256']=='b'*64
+    monkeypatch.setattr(transport_relocation,'_polling_worker_pid',lambda _:None)
+    assert 'polling_pid' not in cli.inspect_automation(report)['local_worker']
 
 
 def test_service_namespace_delegates_only_live_check(monkeypatch):

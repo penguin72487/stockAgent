@@ -285,6 +285,36 @@ def test_empty_history_census_skips_catalog_without_deleting_anything(tmp_path, 
     assert packed.resolve_latest_packed(cold, 'fixture').manifest_sha256 == receipt['new_manifest_sha256']
 
 
+@pytest.mark.parametrize('damage', [None, 'extra_history', 'unfinished_journal', 'other_evidence'])
+def test_missing_intermediate_only_closes_a_zero_work_sweep(tmp_path, monkeypatch, damage):
+    cold, stage, older, receipt, kwargs, _, _ = _fixture(tmp_path, monkeypatch)
+    original = cold/'manifests/fixture'/(receipt['new_snapshot_id']+'.json')
+    (tmp_path/'source/a.txt').write_bytes(b'newer generation')
+    current = packed.publish_packed_snapshot(cold, 'fixture', tmp_path/'source', node_id='test',
+                                             loose_file_threshold_bytes=16, file_chunk_bytes=32)
+    original.unlink()
+    if damage != 'extra_history':
+        older.unlink()
+    if damage == 'unfinished_journal':
+        monkeypatch.setattr(superseded_repack_history, '_active_journal',
+                            lambda *_a, **_k: (stage/'pending.json', {'state': 'planned'}))
+    missing = (stage if damage == 'other_evidence' else original.parent)/'intermediate.json'
+    monkeypatch.setattr(superseded_repack_history, '_replacement_successor',
+                        lambda *_a: missing.read_bytes())
+    monkeypatch.setattr(superseded_repack_history, 'catalog_index',
+                        lambda *_a, **_k: pytest.fail('no scan or removal on a missing intermediate'))
+    if damage:
+        with pytest.raises(FileNotFoundError):
+            superseded_repack_history.retire(cold, stage, receipt, **kwargs, apply=True)
+    else:
+        result = superseded_repack_history.retire(cold, stage, receipt, **kwargs, apply=True)
+        assert result['state'] == 'no_unpinned_history'
+        assert result['original_anchor_missing_without_successor'] is True
+        assert result['observed_current_head']['manifest_sha256'] == current.manifest_sha256
+        assert result['versions_removed'] == result['object_bytes_removed'] == 0
+    assert current.manifest_path.exists()
+
+
 @pytest.mark.parametrize('damage', [None, 'extra_history', 'bad_head', 'unfinished_journal'])
 def test_missing_old_anchor_only_reports_empty_history_for_a_valid_sole_current_head(tmp_path, monkeypatch, damage):
     cold, stage, older, receipt, kwargs, refs, _ = _fixture(tmp_path, monkeypatch)

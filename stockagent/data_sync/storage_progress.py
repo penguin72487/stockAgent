@@ -580,6 +580,7 @@ PHASES = {
     "waiting_D_publication_turn": "E 清冊已準備，等待原 D 發布鎖",
     "waiting_D_source_capacity": "已保留本輪封包與核對進度，等待 D 槽騰出本包所需空間",
     "waiting_E_staging_turn": "本批放得下，等其他寫入者交還已預留的 E 槽空間",
+    "waiting_E_reservation_lock": "等候 E 槽容量登記鎖，保留本次清冊",
     "installing_sealed_source_batch": "將已封閉封包順序寫入 D",
     "source_wave_completed": "D 封存與原始內容驗證完成，本批 E 暫存已回收",
     "source_wave_retirement_wait": "D 原始內容已驗證，等待 E 暫存回收",
@@ -834,6 +835,7 @@ REASONS = {
     'retirement_pinned': '舊版本仍被研究或服務保留，暫不回收此版本',
     'retirement_workspace_capacity': 'E 可用空間不足以建立引用核對索引，原排程會重查，其餘已具回收條件的項目可接續',
     'retirement_metadata_retry': '舊版本引用或回收記錄尚無法核對，排程保留資料並稍後重試',
+    'retirement_drive_return': '共用物件已暫存 Google Drive，已請原排程回存 D 槽。回存後重新核對版本與引用。',
     'retirement_original_retained': '已重建現行內容比對；原版本仍有獨有內容或保護引用，保留並每小時重查，其他工作繼續',
     'history_anchor_missing': '原回收基準缺少可驗證的後繼版本；相關依賴有變動就重試，未變動最遲 15 分鐘完整重查，其他工作照常執行',
     'repack_timeout': '封裝超時，來源保留並等待重試',
@@ -904,6 +906,7 @@ REASONS = {
     "source_catalog_turn_in_progress": "原遷移工作者正在處理另一份資料集。到達交接點後，原排程會重新派工。",
     "upstream_publication": "目前已發現的封閉包已完成預驗證；新包封閉後由原排程自動接續，整份來源是否完成仍以原驗收為準",
     "original_owner": "由原程序執行；下次檢查時間不是開始時間",
+    "worker_activity_lease": "新版已排隊等候原封存工作交鎖。逐檔核對的估時只涵蓋該階段，交鎖後還要驗收新版與讀取器。",
     "tw_day_trade_priority_window": "大型來源核對配合當沖優先時段；盤後才開始，開始時間不是完成時間",
     "transport_placement_priority": "原傳輸路徑或工作者版本正在等待安全交接；先接收既有收據，交接後由原排程接續新批次，舊 D 副本回收另計",
     "retirement_identity": "固定清冊、冷庫版本或完成收據不符，保留原失敗證據等待修復",
@@ -927,6 +930,7 @@ REASONS = {
     "transport_namespace_unavailable": "無法完整檢查舊傳輸路徑或程序掛載，保留舊副本並等待下次檢查",
     "transport_consumer_alias": "Syncthing 的實際傳輸掛載尚未確認指向 E，保留 D 舊副本",
     "staging_capacity": "編碼／複製暫存空間不足，等待原暫存處理及回收",
+    "workspace_reservation_busy": "另一個寫入程序正在登記用量，原封裝程序會重試同一批",
     "physical_capacity": "實體磁碟寫入餘量不足，保留原服務及驗證空間",
     "capacity_recheck_due": "最新 D 槽可用空間已高於上次檢查門檻；等待原排程重新檢查其他條件。",
     "capacity_recheck_source_busy": "D 槽容量已達下一包門檻，原版本工作者正在處理另一個資料集，交接後會重新核對並續跑。",
@@ -1723,7 +1727,8 @@ def publication_counters(value: dict) -> dict:
                               'reading_cached_source_census', 'saving_cached_source_census', 'saving_cached_source_hashes',
                               'installing_sealed_source_batch'}:
         return {'done_bytes':value.get('completed_bytes'), 'total_bytes':value.get('total_bytes')}
-    if value.get('stage') in {'waiting_D_publication_turn', 'waiting_D_source_capacity','waiting_E_staging_turn'}:
+    if value.get('stage') in {'waiting_D_publication_turn', 'waiting_D_source_capacity',
+                             'waiting_E_staging_turn', 'waiting_E_reservation_lock'}:
         return {}
     if value.get('stage') == 'packing_changed_loose_files':
         work = value.get('loose_file_work')
@@ -2484,7 +2489,10 @@ def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace:
                             deadline=timestamp(upstream.get(field))
                             if deadline is not None and clock_now-60<=deadline<=clock_now+2*86400:
                                 metrics[metric]=int(deadline)
-                        if upstream.get('state') in ('tw_opening_reservation','live_connection_reservation','higher_priority_history_waiting'):
+                        if upstream.get('state') in (
+                            'tw_opening_reservation', 'live_connection_reservation',
+                            'higher_priority_history_waiting', 'history_login_slot_busy',
+                        ):
                             reason='source_broker_session_reserved'
                         elif login_deferred:
                             reason='source_broker_login_deferred'
@@ -2766,7 +2774,7 @@ def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace:
                     and owner.get('active_attempt_id') == data.get('attempt_id') and _process_identity_matches(owner))
                 waiting_for_writer = publication_stage == 'waiting_D_publication_turn'
                 waiting_for_space = publication_stage == 'waiting_D_source_capacity'
-                waiting_for_E = publication_stage == 'waiting_E_staging_turn'
+                waiting_for_E = publication_stage in {'waiting_E_staging_turn', 'waiting_E_reservation_lock'}
                 phase_state = 'waiting' if waiting_for_writer or waiting_for_space or waiting_for_E or no_heartbeat else 'running'
                 display_phase = publication_stage
                 if publication_stage == 'publishing_sqlite_state':
@@ -2774,6 +2782,7 @@ def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace:
                 publishing = task('migration_publication', name, state=phase_state, phase=display_phase,
                     observed=observed, reason=('source_publication_no_heartbeat' if no_heartbeat else
                         'source_publication_owner_busy' if waiting_for_writer else 'physical_capacity' if waiting_for_space
+                        else 'workspace_reservation_busy' if publication_stage == 'waiting_E_reservation_lock'
                         else 'staging_capacity' if waiting_for_E else None),
                     generation=(data.get('attempt_id'), 'source_phase_counters_v5',
                         publication.get('sqlite_state_identity'), publication.get('sqlite_substage'),
@@ -2792,6 +2801,8 @@ def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace:
                              'source_batch_E_growth_bytes':publication.get('batch_E_growth_bytes'),
                              'sqlite_state_index': publication.get('sqlite_state_index'),
                              'sqlite_states_total': publication.get('sqlite_states_total')}, **counters)
+                if type(data.get('attempts')) is int and data['attempts'] > 0:
+                    publishing['metrics']['attempt_number'] = data['attempts']
                 publishing['_whole_root_refresh_yields'] = bool(data.get('freshness_refresh'))
                 if name == 'finmind-free':
                     if publication_stage == 'censusing_source' and counters.get('total_items') is None:
@@ -6643,6 +6654,10 @@ def workspace_transport_tasks(root: Path) -> list[dict]:
                     and worker.get('publication_owner_boundary_verified') is True)
         failed = worker.get('state') == 'worker_reload_failed'
         waiting = worker.get('state') == 'waiting_for_original_owner'
+        queued = (waiting and worker.get('contract') == 'stockagent.workspace_worker_handoff.v1'
+                  and worker.get('waiting_owner_lock') == '/var/lib/stockagent/lakehouse-control/activity-lease.lock'
+                  and worker.get('candidate_polling') is False
+                  and worker.get('original_active_owner_forced') is False)
         phase = 'workspace_worker_ready' if accepted else 'workspace_worker_wait'
         if waiting and worker.get('candidate_polling') is True:
             phase = ('workspace_worker_readers_verified' if worker.get('polling_readers_verified') is True
@@ -6652,7 +6667,8 @@ def workspace_transport_tasks(root: Path) -> list[dict]:
             phase=phase,
             observed=clock(worker), generation=candidate, proof=accepted,
             reason=('owner_retry_limit' if (number(worker.get('failures')) or 0) >= 3
-                    else 'worker_reload_failed') if failed else 'original_owner' if waiting else None))
+                    else 'worker_reload_failed') if failed else 'worker_activity_lease' if queued
+                   else 'original_owner' if waiting else None))
     return rows
 
 
@@ -10006,7 +10022,7 @@ def source_repack_retirement_tasks(workspace: Path, *, workspace_checked=False) 
         # distinguish that retry from a pin, unknown metadata, or other
         # blocker that can require investigation. Never infer completion.
         transient_owner = item.get('reason') in {
-            'd_e_owner_busy', 'retirement_source_replication_busy',
+            'd_e_owner_busy', 'retirement_source_replication_busy', 'retirement_drive_return',
             'retirement_backup_cycle_busy', 'retirement_process_references',
         }
         public_state = ('completed' if state == 'completed' else 'running' if state == 'running'

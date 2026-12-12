@@ -6,6 +6,33 @@ from stockagent.data_sync import workspace_volume as volume,windows_cold_io as t
 from stockagent.data_sync.desync_snapshots import SnapshotError
 
 
+@pytest.mark.parametrize('outcome', ['success', 'timeout', 'bad_identity'])
+def test_one_source_cli_transport_preserves_errors_and_closes_after_each_run(monkeypatch, outcome):
+    from downloader.common import run_source_cli
+    from stockagent.data_sync import workspace_identity_session
+
+    events = []
+    monkeypatch.setattr(workspace_identity_session, 'enable', lambda: events.append('enable'))
+    monkeypatch.setattr(workspace_identity_session, 'disable', lambda: events.append('disable'))
+
+    def run():
+        events.append('once')
+        if outcome == 'timeout':
+            raise volume.WorkspaceMountProbeTimeout('identity', 60)
+        if outcome == 'bad_identity':
+            raise SnapshotError('wrong volume')
+        return 0
+
+    if outcome == 'bad_identity':
+        with pytest.raises(SnapshotError, match='wrong volume'):
+            run_source_cli(run, reuse_workspace_probe=True)
+    else:
+        assert run_source_cli(run, reuse_workspace_probe=True) == (75 if outcome == 'timeout' else 0)
+    assert events == ['enable', 'once', 'disable']
+    assert run_source_cli(lambda: 0) == 0
+    assert events == ['enable', 'once', 'disable']
+
+
 def test_readonly_identity_requalifies_bridge_after_known_startup_failures(monkeypatch):
     avoided = []
     def environment(*, retry_after=None):

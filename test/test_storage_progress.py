@@ -50,6 +50,33 @@ def test_missing_us_source_shows_the_broker_error_and_native_retry_time(tmp_path
     assert row['reason'] == 'source_broker_login_deferred' and row['next_attempt_at_utc'] == next_retry
 
 
+def test_busy_us_history_slot_shows_proven_owner_check_and_never_predicts_completion(tmp_path):
+    root = tmp_path / 'migration'
+    operation = root / 'operations' / ('a' * 16)
+    name = 'us-shioaji-history'
+    save(root / 'current.json', {'operation_directory': str(operation)})
+    save(operation / 'progress.json', {'contract': 'all_catalog_incremental_migration_v1',
+         'source_count': 1, 'datasets': {name: {'state': 'waiting_source_owner',
+          'publication': {'source_status': {'dataset': name, 'source_exists': False}}}}})
+    path = tmp_path / 'artifacts/data_repair/shioaji_us_history/scheduler.json'
+    upstream = {'source': 'shioaji_us_equity_all_sessions_v1',
+                'scheduler': 'stockagent-shioaji-us-history.timer', 'state': 'history_login_slot_busy',
+                'observed_at_utc': ops.iso(NOW - 2), 'next_check_at_utc': ops.iso(NOW + 58),
+                'next_eligible_timer_at_utc': ops.iso(NOW + 3000)}
+    for change in ({}, {'scheduler': 'foreign.timer'}, {'observed_at_utc': ops.iso(NOW - 7201)}):
+        save(path, {**upstream, **change})
+        row, = [item for item in ops.migration_tasks(root, repo=tmp_path, now=NOW)
+                if item.get('subject') == name]
+        if change:
+            assert row['reason'] == 'source_directory_pending'
+            assert 'source_collector_check_epoch' not in row['metrics']
+        else:
+            assert row['reason'] == 'source_broker_session_reserved'
+            assert row['next_attempt_at_utc'] == upstream['next_check_at_utc']
+            assert row['metrics']['source_collector_eligible_epoch'] == int(NOW + 3000)
+            assert ops.estimate(row, {}, now=NOW)[0]['completion_at_utc'] is None
+
+
 def test_finmind_C_stage_shows_only_a_matching_completed_D_reconstruction(tmp_path):
     from stockagent.data_sync.finmind_history_reader import STATE
 
@@ -497,6 +524,7 @@ def test_finmind_census_time_keeps_actual_total_unknown(tmp_path, damage, retry)
     row['eta'], _ = ops.estimate(row, history, now=NOW)
     shown = ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),'tasks':[row]},now=NOW)['tasks'][0]
     assert shown['progress']['total_items'] is None and shown['progress']['percent'] is None
+    assert shown['metrics']['attempt_number'] == 25
     assert not shown['complete_evidence']
     if damage:
         assert shown['eta']['completion_at_utc'] is None
@@ -3800,6 +3828,13 @@ def test_worker_handoff_observation_has_no_data_counter_or_acceptance_side_effec
     public = view(handoff)['tasks'][0]
     assert not public['complete_evidence'] and public['eta']['completion_at_utc'] is None
     assert '/private/' not in json.dumps(public) and candidate not in json.dumps(public)
+    save(tmp_path/'worker-reload.json', {**worker, 'candidate_polling':False,
+        'waiting_owner_lock':'/var/lib/stockagent/lakehouse-control/activity-lease.lock'})
+    queueing = ops.workspace_transport_tasks(tmp_path)[-1]
+    assert queueing['reason']=='worker_activity_lease'
+    observed = view(queueing)['tasks'][0]
+    assert '交鎖' in observed['reason'] and '/var/lib/' not in json.dumps(observed)
+    assert observed['eta']['completion_at_utc'] is None
     for verified, phase in [(False,'workspace_worker_polling'), (True,'workspace_worker_readers_verified')]:
         save(tmp_path/'worker-reload.json', {**worker,'candidate_polling':True,'polling_readers_verified':verified})
         running = ops.workspace_transport_tasks(tmp_path)[-1]
@@ -6542,6 +6577,22 @@ def test_publication_owner_busy_is_a_retry_not_a_permanent_block(tmp_path):
     assert row['state'] == 'waiting' and row['reason'] == 'source_publication_owner_busy'
     assert row['next_attempt_at_utc'] == ops.iso(NOW-10)
     assert 'private-lock-name' not in json.dumps(view(row))
+
+
+def test_waiting_for_lease_registry_is_not_capacity_exhaustion(tmp_path, monkeypatch):
+    operation = tmp_path / 'operations' / ('a' * 20)
+    save(tmp_path / 'current.json', {'operation_directory': str(operation)})
+    save(operation / 'progress.json', {'contract': 'all_catalog_incremental_migration_v1', 'source_count': 1,
+        'runtime_owner': {'active_dataset': 'finmind-free', 'active_attempt_id': 'current'},
+        'datasets': {'finmind-free': {'state': 'processing', 'attempt_id': 'current'}}})
+    save(operation / 'publication/finmind-free.json', {'attempt_id': 'current', 'stage': 'waiting_E_reservation_lock',
+        'observed_at_utc': ops.iso(NOW), 'files_total': 10, 'files_completed': 7, 'batch_E_growth_bytes': 17})
+    monkeypatch.setattr(ops, '_process_identity_matches', lambda _: True)
+    row = next(row for row in ops.migration_tasks(tmp_path, now=NOW) if row['kind'] == 'migration_publication')
+    assert row['state'] == 'waiting' and row['reason'] == 'workspace_reservation_busy'
+    assert row['completed_items'] is None
+    assert row['metrics']['source_batch_E_growth_bytes'] == 17
+    assert row['metrics'].get('source_E_required_bytes') is None
 
 
 def test_live_source_progress_with_old_heartbeat_keeps_routed_and_sha_counts_and_suppresses_eta(tmp_path, monkeypatch):

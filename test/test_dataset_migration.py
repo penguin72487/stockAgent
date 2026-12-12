@@ -254,6 +254,52 @@ def test_catalog_growth_keeps_e_target_during_pending_retries(monkeypatch):
     assert gib < migration._source_workspace_pack_budget() < 2*gib
     available[cold] = 31*gib
     assert migration._source_workspace_pack_budget() == 256*1024**2
+    def busy(*args, **kwargs):
+        raise migration.CapacityDeferred('namespace_lock_busy')
+    monkeypatch.setattr(completed_forward_capacity, 'capacity_status', busy)
+    # A brief ledger collision cannot cause an unbounded first batch.
+    assert migration._source_workspace_pack_budget() == 256*1024**2
+
+
+def test_joint_runway_does_not_count_unfunded_or_leased_bytes():
+    from stockagent.data_sync.completed_forward_capacity import CONTROL_HEADROOM_BYTES
+    gib = 1024**3
+    def query(free, reserved, writable):
+        return migration.source_pack_runway(e_free=free*gib, e_floor=16*gib, reserved=reserved*gib,
+                                             d_writable=writable*gib)
+    assert query(125, 0, 0)['funded_pack_bytes'] == 0
+    assert query(125, 109, 32)['funded_pack_bytes'] == 0
+    assert 37*gib < query(125, 0, 38)['funded_pack_bytes'] < 38*gib
+    small = query(20, 3, 38)
+    assert small['funded_pack_bytes'] == small['E_pack_staging_bytes']
+    for size, fits in [(small['funded_pack_bytes'], True), (small['funded_pack_bytes']+1, False)]:
+        assert (migration._source_workspace_growth(size) + CONTROL_HEADROOM_BYTES <= gib) == fits
+    with pytest.raises(ValueError):
+        query(125, -1, 32)
+
+
+def test_staging_retries_only_pre_write_ledger_contention(tmp_path, monkeypatch):
+    events, starts, sleeps = [], [], []
+    @contextmanager
+    def enter(directory, payload):
+        starts.append(payload)
+        if len(starts) <= 2:
+            raise migration.CapacityDeferred('namespace_lock_busy')
+        yield 17
+    monkeypatch.setattr(migration, '_source_workspace_write', enter)
+    monkeypatch.setattr(migration.time, 'sleep', sleeps.append)
+    with pytest.raises(migration.CapacityDeferred, match='namespace_lock_busy'):
+        with migration._catalog_staging_turn(tmp_path, 7, wait_seconds=30, stopped=lambda:False,
+                                              progress=events.append) as growth:
+            assert growth == 17
+            raise migration.CapacityDeferred('namespace_lock_busy')
+    assert starts == [7, 7, 7] and sleeps == [1, 2]
+    assert [e['stage'] for e in events] == ['waiting_E_reservation_lock']*2
+    starts.clear()
+    with pytest.raises(migration.CapacityDeferred):
+        with migration._catalog_staging_turn(tmp_path, 7, wait_seconds=0, stopped=lambda:False, progress=None):
+            pytest.fail('no lease')
+    assert starts == [7]
 
 
 @pytest.mark.parametrize('has_ram, expected_headroom_mib, failure, failed_budget_gib, allowed, keep_ram', [
@@ -1660,6 +1706,21 @@ def test_completed_reader_preflight_earns_one_source_turn_and_cannot_activate_re
     earned=migration._finmind_reader_turn(tmp_path,stopped,operation=operation)
     assert earned and earned!=sha
     assert migration._finmind_reader_turn(tmp_path,{**stopped,'reader_publication_turn_sha256':earned},operation=operation) is None
+    installed = {'attempt_id':'1'*32, 'bytes':15330206, 'encoded_sha256':seal}
+    reset = {**stopped, 'attempts':42,'installed_D_seal':installed}
+    proof_stop = {**json.loads(receipt.read_bytes()),'attempts':42,'state':'processing','domain':'host_private',
+                  'installed_D_seal':installed,'reader_publication_turn_sha256':sha}
+    census = {**sample,'stage':'censusing_source','files_completed':840599}
+    migration.atomic_write_json(operation/'publication/finmind-free.json',census)
+    assert migration._finmind_reader_turn(tmp_path,reset,operation=operation) is None
+    migration.atomic_write_json(receipt,proof_stop)
+    assert migration._finmind_reader_turn(tmp_path,reset,operation=operation) == earned
+    for delta in ({'attempts':43}, {'reader_publication_turn_sha256':earned},
+                  {'installed_D_seal':{**installed,'bytes':1}}):
+        assert migration._finmind_reader_turn(tmp_path,{**reset,**delta},operation=operation) is None
+    for delta in ({'files_completed':0}, {'acceptance':True}, {'stage':'failed'}):
+        migration.atomic_write_json(operation/'publication/finmind-free.json',{**census,**delta})
+        assert migration._finmind_reader_turn(tmp_path,reset,operation=operation) is None
     migration.atomic_write_json(operation/'publication/finmind-free.json',{**sample,'attempt_id':'e'*32})
     assert migration._finmind_reader_turn(tmp_path,stopped,operation=operation) is None
     rows={'local-bybit':{**row,'pending_D_object_bytes':100},'finmind-free':row}

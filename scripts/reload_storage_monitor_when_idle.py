@@ -104,8 +104,24 @@ def preempt_owned_local_census(expected_pid: int) -> list[dict]:
     return stopped
 
 
+def gateway_projection_matches(root=ROOT) -> bool:
+    """A restart cannot load new public reason codes over a pinned read-only tree."""
+    from stockagent.live.service_code_release import configured_release
+    receipt = configured_release(root, role='public')
+    if receipt is None:
+        return True
+    for name in ('storage_progress.py', 'storage_migration_health.py'):
+        relative = Path('stockagent/data_sync') / name
+        local, frozen = root/relative, receipt.parent/'source'/relative
+        if (local.is_symlink() or frozen.is_symlink()
+                or hashlib.sha256(local.read_bytes()).digest() != hashlib.sha256(frozen.read_bytes()).digest()):
+            return False
+    return True
+
+
 def attempt(expected_sha: str, expected_pids: dict[str, int], *, code: Path = CODE, lock: Path = LOCK,
-            get_pid=unit_pid, launch=submit, scan_running=census_running, monitor_only=False) -> dict:
+            get_pid=unit_pid, launch=submit, scan_running=census_running, monitor_only=False,
+            gateway_matches=gateway_projection_matches) -> dict:
     """Make at most one nonblocking locked submission; never manufacture readiness."""
     if not re.fullmatch('[a-f0-9]{64}', expected_sha) or set(expected_pids) != {MONITOR, GATEWAY}:
         raise ValueError('invalid observer rollout identity')
@@ -133,6 +149,9 @@ def attempt(expected_sha: str, expected_pids: dict[str, int], *, code: Path = CO
         # code's installation time. Do not restart it again or start a stopped unit.
         scope = (MONITOR,) if monitor_only else (MONITOR, GATEWAY)
         targets = [unit for unit in scope if get_pid(unit) == expected_pids[unit]]
+        if GATEWAY in targets and not gateway_matches():
+            return {'contract': CONTRACT, 'state': 'public_source_overlay_required',
+                    'submitted_units': [], 'readiness_confirmed': False}
         if targets:
             if code.is_symlink() or hashlib.sha256(code.read_bytes()).hexdigest() != expected_sha:
                 return {'contract': CONTRACT, 'state': 'code_changed', 'submitted_units': []}

@@ -41,6 +41,30 @@ def test_new_futures_research_directory_does_not_replace_an_indexed_one(tmp_path
     assert not closure._additional_futures_directories(source, index, expected, relocation.signature(source))
 
 
+def test_index_hint_reuses_only_names_and_cannot_hide_an_added_or_changed_link(tmp_path):
+    source = tmp_path/'source'
+    source.mkdir()
+    (source/'data').write_bytes(b'current')
+    (source/'alias').symlink_to('data')
+    index = tmp_path/'files.sqlite'
+    with sqlite3.connect(index) as db:
+        make_index(db,source)
+        db.commit()
+        cold = closure._indexed_links(db,index,1)
+        seen = []
+        db.set_trace_callback(seen.append)
+        assert closure._indexed_links(db,index,1)==cold
+        assert any('WHERE path=' in q for q in seen)
+        assert not any("WHERE kind='symlink'" in q for q in seen)
+        hint = tmp_path/'symlink-names-v1.json'
+        hint.write_text(json.dumps({'index':relocation.signature(index),'names':['data']}))
+        assert closure._indexed_links(db,index,1)==cold
+        db.execute("INSERT INTO files VALUES ('second','symlink','[]','bad','verified')")
+        db.commit()
+        with pytest.raises(SnapshotError,match='count differs'):
+            closure._indexed_links(db,index,1)
+
+
 def test_internal_target_is_mapped_to_fixed_destination(tmp_path):
     source = tmp_path / 'source'; source.mkdir()
     (source / 'data').mkdir(); (source / 'data' / 'part').write_bytes(b'data')

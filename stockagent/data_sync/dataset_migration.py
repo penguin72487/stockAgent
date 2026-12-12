@@ -260,10 +260,27 @@ def _historical_scratch_scope(dataset, row, cold):
             and not row.get('freshness_refresh') and not row.get('snapshot_id'))
 
 
+def source_pack_runway(*, e_free, e_floor, reserved, d_writable=None):
+    """Estimate one new pack, independently of any speculative E-only work."""
+    from stockagent.data_sync.completed_forward_capacity import CONTROL_HEADROOM_BYTES
+
+    if (any(type(n) is not int or n < 0 for n in (e_free, e_floor, reserved))
+            or d_writable is not None and (type(d_writable) is not int or d_writable < 0)):
+        raise ValueError('invalid source pack runway')
+    headroom = max(0, e_free - e_floor - reserved - CONTROL_HEADROOM_BYTES)
+    # Invert _source_workspace_growth, including the fixed scratch allocation.
+    staged = max(0, (headroom - _source_workspace_growth(0)) * 5 // 6)
+    rounded = None if d_writable is None else d_writable // 65536 * 65536
+    funded = None if rounded is None else min(staged, max(0, rounded - rounded // 2048 - 65536))
+    return {'E_pack_staging_bytes': staged, 'D_writable_bytes': rounded,
+            'funded_pack_bytes': funded}
+
+
 def _source_workspace_pack_budget():
     """Size the next contiguous pack before requesting its actual E lease."""
     from stockagent.data_sync import workspace_volume
-    from stockagent.data_sync.completed_forward_capacity import CONTROL_HEADROOM_BYTES, capacity_status
+    from stockagent.data_sync.completed_forward_capacity import capacity_status
+    from stockagent.data_sync.packed_snapshots import VOLATILE_SOURCE_PACK_BYTES
 
     config = workspace_volume.configuration()
     workspace, physical = Path(config['mount_point']), Path('/mnt/e')
@@ -273,26 +290,30 @@ def _source_workspace_pack_budget():
     try:
         reserved = capacity_status(control, timeout_seconds=0.25)['reserved_growth_bytes']
         available = min(shutil.disk_usage(workspace).free, shutil.disk_usage(physical).free)
+    except CapacityDeferred as exc:
+        if exc.details['reason'] != 'namespace_lock_busy':
+            raise
+        # A short ledger collision must not turn off batch sizing. The real
+        # reservation below is still mandatory for writes to the workspace.
+        return VOLATILE_SOURCE_PACK_BYTES
     except (OSError, SnapshotError):
         return None
-    headroom = available - workspace_volume.scratch_write_reserve(config) - reserved - CONTROL_HEADROOM_BYTES
-    e_budget = max(1, (headroom - _source_workspace_growth(0)) * 5 // 6)
+    floor = workspace_volume.scratch_write_reserve(config)
     cold = Path(config.get('cold_root', ''))
-    if cold != Path('/srv/stockagent-packed') or not cold.is_mount():
-        return e_budget
+    writable = None
+    if cold == Path('/srv/stockagent-packed') and cold.is_mount():
+        try:
+            writable = max(0, shutil.disk_usage(cold).free - _source_cold_minimum(cold))
+        except OSError:
+            pass  # Final publication rechecks the mounted D authority.
+    runway = source_pack_runway(e_free=available, e_floor=floor, reserved=reserved, d_writable=writable)
+    e_budget = max(1, runway['E_pack_staging_bytes'])
     # A permanently full disk can still receive a sealed E checkpoint later.
     # Bound speculative output to one sequential buffer until D has runway.
     # Keep whole members intact and let the native writer admit actual bytes.
-    from stockagent.data_sync.packed_snapshots import VOLATILE_SOURCE_PACK_BYTES
-    try:
-        writable = max(0, shutil.disk_usage(cold).free - _source_cold_minimum(cold))
-    except OSError:
-        return e_budget  # Final publication rechecks the mounted D authority.
-    rounded = writable // 65536 * 65536
-    # The file-level staging estimate includes ZIP headers. Leave room for
-    # deflate expansion and the final allocation unit before starting a wave.
-    d_budget = max(VOLATILE_SOURCE_PACK_BYTES, rounded - (rounded // 2048) - 65536)
-    return min(e_budget, d_budget)
+    if writable is None:
+        return e_budget
+    return min(e_budget, max(VOLATILE_SOURCE_PACK_BYTES, runway['funded_pack_bytes']))
 
 
 @contextmanager
@@ -350,6 +371,15 @@ def _catalog_staging_turn(directory, payload_bytes, *, wait_seconds, stopped, pr
                 free, floor, own, reserved = (details.get(key) for key in ('available_bytes','minimum_free_bytes',
                     'requested_growth_bytes','reserved_and_requested_growth_bytes'))
                 remaining = deadline - time.monotonic()
+                if remaining > 0 and details['reason'] == 'namespace_lock_busy':
+                    # No capacity was granted and no payload writer has run.
+                    # Retry this same cohort, never a partially executed body.
+                    if progress:
+                        progress({'stage': 'waiting_E_reservation_lock', 'acceptance': False,
+                                  'batch_E_growth_bytes': _source_workspace_growth(payload_bytes)})
+                    time.sleep(min(delay, remaining))
+                    delay = min(delay * 2, 5)
+                    continue
                 if (remaining <= 0 or details['reason'] not in
                         {'filesystem_headroom_exhausted','source_workspace_backing_headroom_exhausted'}
                         or any(type(n) is not int or n < 0 for n in (free,floor,own,reserved))):
@@ -2738,7 +2768,11 @@ def _volatile_source_census(stack, provider, scope):
     from stockagent.data_sync.packed_sqlite_delta import tmpfs_stage
     from stockagent.data_sync.packing_checkpoint import SourceCensusCheckpoint
 
-    if provider == 'finlab':
+    if provider == 'openbb':
+        from stockagent.data_sync.packed_snapshots import local_migration_metadata_plan
+        limit, _ = local_migration_metadata_plan('local-openbb')
+        ram = tmpfs_stage(limit) if local_migration_metadata_ram_ready('local-openbb') else None
+    elif provider == 'finlab':
         limit = LOCAL_MIGRATION_INDEX_RAM_BYTES
         ram = tmpfs_stage(limit) if local_migration_metadata_ram_ready('finlab-research') else None
     else:
@@ -2857,10 +2891,14 @@ def _private_publish(repo: Path, entry: dict, args, parent: Path, policy: dict, 
                 if entry['dataset'] == 'finmind-free' and getattr(args, 'volatile_finmind_metadata', False):
                     memory_checkpoint = _volatile_source_census(private_preparation, 'finmind', str(root))
                     args.finmind_control_proofs = memory_checkpoint
+                elif (entry['dataset'] == 'local-openbb' and source.name == 'data_openBB'
+                      and getattr(args, 'volatile_migration_metadata', False)):
+                    memory_checkpoint = _volatile_source_census(private_preparation, 'openbb', str(root))
                 checkpoint = private_preparation.enter_context(SourceCensusCheckpoint(
                     root, _source_workspace_write, memory_checkpoint=memory_checkpoint,
-                    durable_census=(memory_checkpoint is not None and entry['dataset'] == 'finmind-free'
-                                    and not getattr(args, 'expected_incremental_base', None))))
+                    durable_census=(memory_checkpoint is not None and (
+                        entry['dataset'] == 'local-openbb' or entry['dataset'] == 'finmind-free'
+                        and not getattr(args, 'expected_incremental_base', None)))))
             reporter = getattr(args, 'publication_progress', None)
             def reclaiming_census(completed, total, reclaimed):
                 if reporter is not None:
@@ -3469,12 +3507,27 @@ def _interrupted_finmind_preparation(operation, row, seal):
     proof = regular_document(path)
     event = regular_document(operation/'publication/finmind-free.json', limit=2*1024**2)
     stop = proof.get('shutdown_interruption')
-    return (proof.get('attempt_id') == attempt and proof.get('reason') == interrupted['reason']
+    if not (proof.get('attempt_id') == attempt and proof.get('reason') == interrupted['reason']
             and proof.get('source_retirement') is False and proof.get('scheduled_D_seal_sha256') == seal
             and isinstance(stop, dict) and stop.get('reason') == 'canonical_activity_stop_requested'
             and event.get('dataset') == 'finmind-free' and event.get('attempt_id') == attempt
-            and event.get('acceptance') is False and event.get('stage') in {
-                'reading_cached_source_census', 'loading_previous_inventory', 'routing_and_hashing'})
+            and event.get('acceptance') is False):
+        return False
+    phase = event.get('stage')
+    if phase == 'censusing_source':
+        # A stop during a fresh walk can happen before the durable census
+        # checkpoint exists. Restore only the scheduling turn for the same
+        # already installed D seal. A partial count is never a resume cursor.
+        installed = row.get('installed_D_seal')
+        return (type(event.get('files_completed')) is int and event['files_completed'] > 0
+                and proof.get('domain') == 'host_private' and proof.get('state') == 'processing'
+                and type(row.get('attempts')) is int and proof.get('attempts') == row['attempts']
+                and isinstance(installed, dict) and installed == proof.get('installed_D_seal')
+                and installed.get('encoded_sha256') == seal
+                and type(installed.get('bytes')) is int and installed['bytes'] > 0
+                and re.fullmatch(r'[a-f0-9]{32}', str(installed.get('attempt_id'))) is not None
+                and proof.get('reader_publication_turn_sha256') == row.get('reader_publication_turn_sha256'))
+    return phase in ('reading_cached_source_census', 'loading_previous_inventory', 'routing_and_hashing')
 
 
 def _finmind_reader_turn(state, row, *, operation=None):
@@ -4933,7 +4986,7 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                 run_args.volatile_migration_metadata = (
                     entry['dataset'] in LOCAL_MIGRATION_RAM_DATASETS and parent == Path('/srv/stockagent-packed')
                     and getattr(args, 'local_census_turn', None) is not None
-                    and ('E_metadata_ram_admission' in row or entry['dataset'] == 'finlab-research'
+                    and ('E_metadata_ram_admission' in row or entry['dataset'] in {'finlab-research', 'local-openbb'}
                          and not row.get('volatile_metadata_limit_reached')))
                 save()
                 try:

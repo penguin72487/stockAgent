@@ -313,7 +313,8 @@ def return_growth_bound(cold, plan, plan_identity):
     return needed
 
 
-def return_d(cold, stage, carrier, plan, sealed, binding, *, extra_locks, guard, available_budget):
+def return_d(cold, stage, carrier, plan, sealed, binding, *, extra_locks, guard, available_budget,
+             progress=None):
     """Reinstall the same encoded bytes and then expose historical metadata."""
     parked = retirement.load_journal(stage/'D-retirement.json')
     transaction = spool.document(stage/'D-handoff-plan.json')
@@ -382,7 +383,8 @@ def return_d(cold, stage, carrier, plan, sealed, binding, *, extra_locks, guard,
         if available_budget() < missing:
             raise SnapshotError('D return is waiting for the original physical write reserve')
         carrier_signature = list(spool._signature(carrier.lstat()))
-        spool.check_carrier(carrier, plan, consume=materialize, expected_sha256=sealed['sha256'])
+        spool.check_carrier(carrier, plan, consume=materialize, expected_sha256=sealed['sha256'],
+                            progress=progress)
         for relative, encoded in transaction['historical_heads_hex'].items():
             data = bytes.fromhex(encoded)
             if not relative.startswith(f"head-history/heads/{plan['dataset']}/") or hashlib.sha256(data).hexdigest() != Path(relative).stem:

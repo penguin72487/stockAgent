@@ -215,8 +215,12 @@ class DatasetVersionLifecycle:
     async def run(self, request: dict) -> None:
         retry = RetryPolicy(initial_interval=timedelta(seconds=10), maximum_interval=timedelta(minutes=2))
         for _ in range(60):
+            # A local PostgreSQL restart also restarts Temporal. The observed
+            # reconnect exceeded 60s including SDK heartbeat throttling.
+            # Continue beating every 10s and checking cancellation. Only a
+            # newly scheduled catalog turn gets the longer failure deadline.
             self.phase = await workflow.execute_activity(advance_dataset_versions,
-                start_to_close_timeout=timedelta(hours=24), heartbeat_timeout=timedelta(seconds=60),
+                start_to_close_timeout=timedelta(hours=24), heartbeat_timeout=timedelta(minutes=3),
                 retry_policy=retry)
             delay = dataset_version_poll_seconds(self.phase)
             if delay:

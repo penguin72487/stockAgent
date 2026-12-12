@@ -65,6 +65,33 @@ def _monitor_functions() -> str:
     return source[source.index('monitor_pid=""'):source.index("refresh_watchdog_state()")]
 
 
+def test_short_repair_keeps_minute_watchdog_and_avoids_a_redundant_manifest_scan() -> None:
+    command = _monitor_functions() + """
+monitor_interval=60
+effective_full_monitor_interval=900
+now_epoch=2000
+last_full_monitor_epoch=0
+round_started_seconds=$((SECONDS-61))
+scheduler_phase=stopped
+if background_monitor_due; then exit 11; fi
+scheduler_phase=running
+round_started_seconds=$((SECONDS-122))
+if background_monitor_due; then exit 12; fi
+round_started_seconds=$((SECONDS-181))
+background_monitor_due || exit 13
+last_full_monitor_epoch=1950
+if background_monitor_due; then exit 14; fi
+last_full_monitor_epoch=1000
+scheduler_phase=missing
+if background_monitor_due; then exit 15; fi
+round_started_seconds=$((SECONDS-901))
+background_monitor_due || exit 16
+monitor_pid=1
+if background_monitor_due; then exit 17; fi
+"""
+    subprocess.run(["bash", "-euc", command], check=True, timeout=5)
+
+
 def test_background_full_monitor_does_not_block_or_duplicate_watchdog(tmp_path) -> None:
     # Execute the maintained shell functions against a bounded local fixture;
     # no real downloader, API, archive or systemd owner is started.
@@ -88,6 +115,24 @@ poll_snapshot_monitor || exit 15
                             capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "watchdog-not-blocked" in result.stdout
+
+
+def test_cold_post_exit_audit_uses_its_own_bounded_window_and_respects_override(tmp_path) -> None:
+    source = SUPERVISOR.read_text()
+    config = source[source.index('full_monitor_timeout="'):source.index('terminate_grace="')]
+    command = config + _monitor_functions() + """
+timeout() { printf '%s\\n' "$3" >> deadlines; }
+start_snapshot_monitor
+run_snapshot_monitor
+[[ -z "$monitor_pid" ]]
+"""
+    env = os.environ | {"python_bin": sys.executable, "output_dir": str(tmp_path),
+                        "OPENBB_STALL_TIMEOUT_SECONDS": "1700"}
+    env.pop("OPENBB_FULL_MONITOR_TIMEOUT_SECONDS", None)
+    for override in ({}, {"OPENBB_FULL_MONITOR_TIMEOUT_SECONDS": "42"}):
+        subprocess.run(["bash", "-euc", command], cwd=tmp_path, env=env | override,
+                       check=True, timeout=5)
+    assert (tmp_path / "deadlines").read_text().splitlines() == ["600s", "1700s", "42s", "42s"]
 
 
 def test_background_monitor_timeout_is_reaped_and_terminal_check_is_fresh(tmp_path) -> None:

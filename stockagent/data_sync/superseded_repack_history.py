@@ -400,9 +400,26 @@ def retire(cold: Path, stage: Path, receipt: dict, *, catalog: Path, observation
         guard()
         expected_manifest = cold/'manifests'/dataset/(original_new_id+'.json')
         if not prepared_only and not os.path.lexists(expected_manifest):
-            successor_kind, successor = _replacement_successor(cold, stage, dataset, original_new_sha, original_new_id)
+            current = None
+            try:
+                successor_kind, successor = _replacement_successor(cold, stage, dataset, original_new_sha, original_new_id)
+            except FileNotFoundError as error:
+                # Both the original anchor and its promoted intermediate
+                # generation can already be absent. Close only a zero-work
+                # observation under the original locks. Never reinterpret a
+                # missing object, journal, comparison proof or second manifest.
+                missing = Path(error.filename) if isinstance(error.filename, str) else None
+                if (journal is not None or missing is None or missing.parent != expected_manifest.parent
+                        or missing.suffix != '.json' or os.path.lexists(missing)):
+                    raise
+                current = _sole_current_head(cold, dataset)
+                if current is None:
+                    raise
+                successor_kind, successor = None, None
             if successor is None:
-                if journal is None and (current := _sole_current_head(cold, dataset)) is not None:
+                if journal is None and current is None:
+                    current = _sole_current_head(cold, dataset)
+                if current is not None:
                     return {'contract': CONTRACT, 'state': 'no_unpinned_history', 'dataset': dataset,
                             'versions_removed': 0, 'object_bytes_removed': 0, 'protected_versions': 0,
                             'original_anchor_missing_without_successor': True,

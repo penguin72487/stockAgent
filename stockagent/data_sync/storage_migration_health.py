@@ -56,6 +56,8 @@ ADDITIONAL_FAILURES = {
     'stockagent-futures-clock-forward-close': '期貨研究收盤資料核對',
     'stockagent-public-nightly-acceptance': '公開面板夜間驗收',
     'stockagent-registered-data-daily': '登錄資料日更',
+    'stockagent-registered-data-crypto-daily': '加密貨幣分鐘資料合成日線',
+    'stockagent-openbb-public-priority': 'OpenBB 公開總經資料排程',
     'stockagent-registered-data-features': '登錄資料特徵回補',
     'stockagent-tw-day-trade-preopen-gate@futures': '台指期開盤資料門檻',
     'stockagent-tw-opening-browser': '台股開盤畫面驗收',
@@ -100,7 +102,9 @@ STATES = frozenset({'ready', 'running', 'waiting', 'blocked', 'failed', 'unknown
 REASONS = {
     'unit_unobserved': '無法讀取 systemd 服務狀態',
     'service_failed': '服務最近一次執行失敗',
+    'remote_post_delivery_failed': '期貨交付主程序已退出，後續回傳程序失敗，等原排程重試',
     'liquidation_sources_unavailable': '金融消費評議資料連線逾時，司法院來源拒絕目前憑證',
+    'judicial_credentials_rejected': '金融消費評議已核對，司法院增量與歷史資料仍需有效憑證',
     'reader_E_guest_capacity': '上次按需還原時，E 資料卷扣除預留及在途寫入後空間不足',
     'reader_E_backing_capacity': '上次按需還原時，Windows E 實體碟扣除預留及在途寫入後空間不足',
     'owner_inactive': '常駐服務目前未運行',
@@ -115,6 +119,8 @@ REASONS = {
     'provider_workspace': '已驗證下載器使用登錄的 E 槽工作路徑',
     'provider_workspace_unavailable': '下載器的 E 槽工作路徑或交接收據無法核對',
     'headroom_unknown': '等待 E 檔案系統與 Windows E 的新容量樣本',
+    'headroom_leases_unknown': '等待 E 槽寫入預約清冊，暫無法估計可用週轉額度',
+    'headroom_leased': '等待在途寫入結束並釋出預約空間',
     'headroom_shortfall': 'E 可用容量低於原遷移目標',
     'headroom_ready': 'E 可用容量達到原遷移目標',
     'headroom_next_batch': 'E 已達保留線，等待下一批暫存所需的空間',
@@ -185,20 +191,40 @@ def _available(capacities, name, now):
     return None
 
 
-def _workspace_headroom(capacities, now, minimum, batch_target, migration_floor=None):
+def _workspace_headroom(capacities, now, minimum, batch_target, migration_floor=None, reserved=0):
     guest, backing = (_available(capacities, name, now) for name in ('penguin-workspace', 'penguin-e'))
     available = min(guest, backing) if None not in (guest, backing) else None
     if available is None or minimum is None:
         state = ('unknown', 'headroom_unknown')
+    elif type(reserved) is not int or reserved < 0:
+        state = ('unknown', 'headroom_leases_unknown')
     elif available < minimum:
         state = (('waiting', 'headroom_migration_turnover')
-                 if type(migration_floor) is int and 0 < migration_floor <= available
+                 if type(migration_floor) is int and 0 < migration_floor <= available - reserved
+                 else ('waiting', 'headroom_leased') if type(migration_floor) is int and 0 < migration_floor <= available
                  else ('blocked', 'headroom_shortfall'))
-    elif batch_target is not None and available < batch_target:
+    elif available - reserved < minimum:
+        state = ('waiting', 'headroom_leased')
+    elif batch_target is not None and available - reserved < batch_target:
         state = ('waiting', 'headroom_next_batch')
     else:
         state = ('ready', 'headroom_ready')
     return state, available
+
+
+def _funded_pack(available, migration_floor, reserved, d_capacity, now):
+    """One proposed historical wave. Never credit future deletions or codec scratch."""
+    from stockagent.data_sync.archive_schedule import return_capacity_turn
+    from stockagent.data_sync.dataset_migration import source_pack_runway
+
+    d_free, d_floor = d_capacity.get('D_available_bytes'), d_capacity.get('D_target_bytes')
+    if (not all(type(n) is int and 0 <= n < 2**63
+                for n in (available, migration_floor, reserved, d_free, d_floor))
+            or not migration_floor or not d_floor):
+        return None
+    _, returning = return_capacity_turn(now, path=D_CAPACITY_RECEIPT)
+    return source_pack_runway(e_free=available, e_floor=migration_floor, reserved=reserved,
+                              d_writable=max(0, d_free - d_floor - returning))['funded_pack_bytes']
 
 
 def _cold_write_status(capacities, now):
@@ -270,9 +296,10 @@ def project_capacity(health, capacities, *, now=None):
         return health
     now = time.time() if now is None else now
     minimum, target = health.get('E_target_bytes'), health.get('E_next_batch_target_bytes')
+    reserved = health.get('E_reserved_growth_bytes', 0)
     e_status, e_available = _workspace_headroom(capacities, now,
         minimum if type(minimum) is int else None, target if type(target) is int else None,
-        health.get('E_migration_floor_bytes'))
+        health.get('E_migration_floor_bytes'), reserved)
     d_status, d_capacity = _cold_write_status(capacities, now)
     status_by_volume = {'E-headroom': e_status, 'D-headroom': d_status}
     checks = []
@@ -280,7 +307,9 @@ def project_capacity(health, capacities, *, now=None):
         if isinstance(row, dict) and (status := status_by_volume.get(row.get('id'))) is not None:
             row = {**row, 'state': status[0], 'reason': status[1]}
         checks.append(row)
-    return {**health, 'checks': checks, 'E_available_bytes': e_available, **d_capacity}
+    return {**health, 'checks': checks, 'E_available_bytes': e_available, **d_capacity,
+            'funded_pack_bytes': _funded_pack(e_available, health.get('E_migration_floor_bytes'),
+                                              health.get('E_reserved_growth_bytes'), d_capacity, now)}
 
 
 def _last_workspace_recovery(now):
@@ -329,6 +358,9 @@ def _unit_check(name, observation, *, remote_wait, backup_paused):
     if unit.get('ActiveState') == 'failed':
         if name == 'stockagent-remote-cold-artifact-ingress' and remote_wait:
             return 'waiting', 'remote_unavailable'
+        if (name == 'stockagent-futures-session-opportunity-delivery'
+                and unit.get('ExecMainStatus') == '0' and unit.get('Result') == 'exit-code'):
+            return 'failed', 'remote_post_delivery_failed'
         return 'failed', 'service_failed'
     running = unit.get('ActiveState') == 'activating' or unit.get('SubState') == 'running'
     return ('running', 'owner_running') if running else ('ready', 'scheduled')
@@ -347,17 +379,22 @@ def _service_exit_epoch(unit):
 
 def _liquidation_failure_reason(repo, unit, now):
     exited = _service_exit_epoch(unit)
-    if exited is None or unit.get('ExecMainStatus') != '1':
+    if exited is None or unit.get('ExecMainStatus') not in ('0', '1'):
         return None
     report = bounded_receipt(repo/'artifacts/data_quality/tw_liquidation_index/status.json',
                              ('foi','judicial_delta','judicial_archives'), now=now)
     age = report.get('receipt_age_seconds')
     value = report.get('values', {})
-    if (report.get('read_state') == 'read' and type(age) in (int,float) and abs(now-age-exited)<=5
-            and isinstance(value.get('foi'), dict) and value['foi'].get('status')=='error'
-            and value['foi'].get('reason')=='ConnectTimeout' and all(isinstance(value.get(key),dict)
+    if not (report.get('read_state') == 'read' and type(age) in (int,float) and abs(now-age-exited)<=5
+            and isinstance(value.get('foi'), dict) and all(isinstance(value.get(key),dict)
                 and value[key].get('status')=='credentials_rejected' for key in ('judicial_delta','judicial_archives'))):
+        return None
+    if (unit.get('ExecMainStatus') == '1' and value['foi'].get('status')=='error'
+            and value['foi'].get('reason')=='ConnectTimeout'):
         return 'liquidation_sources_unavailable'
+    if (unit.get('ExecMainStatus') == '0' and unit.get('Result') == 'success'
+            and unit.get('ActiveState') == 'inactive' and value['foi'].get('status')=='checked'):
+        return 'judicial_credentials_rejected'
     return None
 
 
@@ -407,10 +444,12 @@ def collect(repo, rows, capacities, *, now=None, window_policy=None, units=None)
     from stockagent.data_sync.desync_snapshots import SnapshotError
 
     failed_count = None
+    observed_failures = set()
     if units is None:
         try:
             failed = failed_local_owners()
             failed_count = len(failed)
+            observed_failures = {name.removesuffix('.service') for name in failed}
             optional = _on_demand_failure_labels(u.removesuffix('.service') for u in failed)
         except (OSError, ValueError, subprocess.SubprocessError):
             optional = {}
@@ -434,13 +473,27 @@ def collect(repo, rows, capacities, *, now=None, window_policy=None, units=None)
     services = []
     for name in names:
         observation = units.get(name, {})
-        if (name in ADDITIONAL_FAILURES or name in optional) and observation.get('service', {}).get('ActiveState') != 'failed':
+        if name in observed_failures and not observation.get('service',{}).get('ActiveState'):
+            # A slow systemctl show can time out after list-units already
+            # confirmed this registered failure. Keep that fact, without
+            # inventing an exit code, timer deadline or missing service.
+            services.append({'id':name,'state':'failed','reason':'service_failed'})
             continue
-        state, reason = _unit_check(name, observation, remote_wait=remote_wait, backup_paused=paused)
+        unit = observation.get('service', {})
+        liquidation = (_liquidation_failure_reason(repo, unit, unit_clock)
+                       if name == 'stockagent-tw-liquidation-index' else None)
+        if liquidation == 'judicial_credentials_rejected':
+            # The daily worker can exit successfully with partial coverage.
+            # Keep this dependency visible independently of systemd failures.
+            state, reason = 'blocked', liquidation
+        elif (name in ADDITIONAL_FAILURES or name in optional) and unit.get('ActiveState') != 'failed':
+            continue
+        else:
+            state, reason = _unit_check(name, observation, remote_wait=remote_wait, backup_paused=paused)
         if state == 'failed' and name.startswith('stockagent-working-set-reader-'):
             reason = _reader_capacity_reason(name, observation.get('service', {}), unit_clock) or reason
-        elif state == 'failed' and name == 'stockagent-tw-liquidation-index':
-            reason = _liquidation_failure_reason(repo, observation.get('service', {}), unit_clock) or reason
+        elif state == 'failed' and liquidation:
+            reason = liquidation
         service = {'id': name, 'state': state, 'reason': reason}
         if state in {'failed', 'blocked', 'waiting'} and (next_at := next_service_check(observation, unit_clock)):
             service['next_check_at_utc'] = next_at
@@ -473,6 +526,12 @@ def collect(repo, rows, capacities, *, now=None, window_policy=None, units=None)
                 checks['provider-'+name] = ('blocked', 'provider_workspace_unavailable')
     now = time.time() if now is None else now
     batch_target = migration_floor = None
+    reserved = 0
+    if workspace_minimum is not None and config.get('mount_point') == '/srv/stockagent-workspace':
+        try:
+            reserved = workspace_volume.observed_reserved_growth(config)
+        except (OSError, ValueError, KeyError, SnapshotError):
+            reserved = None
     if workspace_minimum is not None and (window_policy or {}).get('mode') == 'continuous':
         scratch = workspace_volume.scratch_write_reserve(config, migration=True)
         if scratch < workspace_minimum:
@@ -480,7 +539,8 @@ def collect(repo, rows, capacities, *, now=None, window_policy=None, units=None)
         required = workspace_volume.catalog_reclaim_target(workspace_minimum)
         if required > workspace_minimum:
             batch_target = required
-    checks['E-headroom'], available = _workspace_headroom(capacities, now, workspace_minimum, batch_target, migration_floor)
+    checks['E-headroom'], available = _workspace_headroom(capacities, now, workspace_minimum, batch_target,
+                                                         migration_floor, reserved)
     checks['D-headroom'], d_capacity = _cold_write_status(capacities, now)
 
     catalog = kinds.get('migration', {})
@@ -531,6 +591,8 @@ def collect(repo, rows, capacities, *, now=None, window_policy=None, units=None)
         'catalog_total': catalog.get('total_items'),
         'E_target_bytes': workspace_minimum, 'E_available_bytes': available,
         'E_next_batch_target_bytes': batch_target, 'E_migration_floor_bytes': migration_floor,
+        'E_reserved_growth_bytes': reserved,
+        'funded_pack_bytes': _funded_pack(available, migration_floor, reserved, d_capacity, now),
         **d_capacity, **_last_workspace_recovery(now),
         **({'host_failed_service_count':failed_count} if failed_count is not None else {}),
     }
@@ -559,7 +621,9 @@ def public_status(value, *, now=None):
                     continue
                 name, state, reason = (row.get(k) for k in ('id', 'state', 'reason'))
                 if all(isinstance(v, str) for v in (name, state, reason)) and name in allowed and state in STATES and reason in REASONS:
-                    if key == 'services' and name in optional and state != 'failed':
+                    if (key == 'services' and name in optional and state != 'failed'
+                            and (name, state, reason) != ('stockagent-tw-liquidation-index', 'blocked',
+                                                         'judicial_credentials_rejected')):
                         continue
                     result[name] = {'id': name, 'state': state, 'reason': REASONS[reason]}
                     remaining = row.get('remaining')
@@ -592,6 +656,7 @@ def public_status(value, *, now=None):
         'checks': checks, 'services': services, 'issues': issues, 'waiting': waiting,
         **{key: value.get(key) for key in ('catalog_completed', 'catalog_total', 'host_failed_service_count',
                                          'E_target_bytes', 'E_available_bytes', 'E_next_batch_target_bytes', 'E_migration_floor_bytes',
+                                         'E_reserved_growth_bytes', 'funded_pack_bytes',
                                          'D_target_bytes', 'D_available_bytes', 'D_next_batch_target_bytes',
                                          'D_codec_work_floor_bytes', 'D_codec_max_object_bytes', 'D_benchmark_reclaimed_bytes',
                                          'D_next_batch_funding_epoch',

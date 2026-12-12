@@ -21,6 +21,23 @@ def continue_request(request):
     raise Continued(request)
 
 
+def test_dataset_turn_tolerates_control_plane_restart_and_keeps_immediate_next_turn():
+    observed = []
+    async def execute(handler, **options):
+        assert handler is sw.advance_dataset_versions
+        assert options['heartbeat_timeout'] == timedelta(minutes=3)
+        assert options['start_to_close_timeout'] == timedelta(hours=24)
+        assert options['retry_policy'].initial_interval == timedelta(seconds=10)
+        observed.append(handler)
+        return {'state':'processing', 'next_poll_seconds':0}
+    with patch.object(sw.workflow, 'execute_activity', execute), \
+         patch.object(sw.workflow, 'sleep', side_effect=AssertionError('unnecessary poll delay')), \
+         patch.object(sw.workflow, 'continue_as_new', continue_request):
+        with pytest.raises(Continued):
+            asyncio.run(sw.DatasetVersionLifecycle().run({}))
+    assert len(observed)==60
+
+
 def test_catalog_ack_is_checkpointed_without_waiting_for_transport_gc(tmp_path):
     proof = {'state':'nas_archive_file_recovery_verified','delivery_identity_sha256':'a'*64}
     with patch.object(sw,'configuration',lambda:{'state_root':str(tmp_path)}), \

@@ -77,13 +77,32 @@ def test_idle_reload_submits_only_original_active_units(scope):
     current = {reload.MONITOR: 201, reload.GATEWAY: 102}
     launched = []
     value = reload.attempt(digest, pids, code=code, lock=lock, get_pid=current.get,
-                           launch=launched.append, scan_running=lambda: False)
+                           launch=launched.append, scan_running=lambda: False, gateway_matches=lambda: True)
     assert value['state'] == 'submitted' and launched == [[reload.GATEWAY]]
     assert value['readiness_confirmed'] is False
     current[reload.GATEWAY] = 0  # Never start a stopped service.
     value = reload.attempt(digest, pids, code=code, lock=lock, get_pid=current.get,
                            launch=launched.append, scan_running=lambda: False)
     assert value['state'] == 'already_restarted' and len(launched) == 1
+
+
+def test_pinned_projection_mismatch_does_not_restart_stale_code(scope, tmp_path, monkeypatch):
+    from stockagent.live import service_code_release
+    receipt = tmp_path/'frozen/release.json'
+    monkeypatch.setattr(service_code_release, 'configured_release', lambda root, role: receipt)
+    for base in (tmp_path, receipt.parent/'source'):
+        folder = base/'stockagent/data_sync'
+        folder.mkdir(parents=True)
+        for name in ('storage_progress.py','storage_migration_health.py'):
+            (folder/name).write_text('current')
+    assert reload.gateway_projection_matches(tmp_path)
+    (tmp_path/'stockagent/data_sync/storage_migration_health.py').write_text('new label')
+    code, lock, digest, pids = scope
+    launched = []
+    value = reload.attempt(digest, pids, code=code, lock=lock, get_pid=pids.get,
+                           launch=launched.append, scan_running=lambda: False,
+                           gateway_matches=lambda:reload.gateway_projection_matches(tmp_path))
+    assert value['state']=='public_source_overlay_required' and not launched
 
 
 def test_collection_only_reload_leaves_dashboard_gateway_running(scope):

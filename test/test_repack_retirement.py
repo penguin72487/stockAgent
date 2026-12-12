@@ -152,7 +152,7 @@ def test_stale_other_authority_index_resolves_only_a_valid_exact_training_pin(tm
         assert not known and not protected and errors
 
 
-@pytest.mark.parametrize('location', ['root', 'pins', 'research'])
+@pytest.mark.parametrize('location', ['root', 'pins', 'research', 'materialized-research'])
 @pytest.mark.parametrize('defect', [None, 'digest', 'manifest', 'missing_object', 'symlink', 'top_level_id'])
 def test_fixed_and_research_pins_resolve_across_authorities_without_removal(
         tmp_path, monkeypatch, location, defect):
@@ -168,6 +168,7 @@ def test_fixed_and_research_pins_resolve_across_authorities_without_removal(
                                  'schema_version': 1}))
     pin = (materialized/'source.pin.json' if location == 'root' else
            materialized/'pins/study/source.pin.json' if location == 'pins' else
+           materialized/'research-pins/stage-donor/source.pin.json' if location == 'materialized-research' else
            research/'study/source.pin.json')
     pin.parent.mkdir(parents=True, exist_ok=True)
     packed.write_packed_pin(pin, selected)
@@ -296,6 +297,50 @@ def test_original_E_publication_uses_exact_pair_and_existing_retirement_gates(tm
     if shared:assert all((cold/obj['relpath']).is_file() for obj in refs)
     new=packed.resolve_packed_snapshot_id(cold,'fixture',receipt['new_snapshot_id'])
     assert packed.verify_packed_snapshot(cold,new,reconstruct_all=True)['independently_reconstructed_files']==receipt['files']
+
+
+def test_completed_fixed_pair_does_not_consume_another_retirement_turn(tmp_path, monkeypatch):
+    from scripts import run_source_local_repack_queue as queue
+    from scripts.retire_stream_repacked_release import packing_evidence
+
+    cold, _, original, receipt, options, _ = _setup(tmp_path, monkeypatch, shared=True)
+    receipt.pop('source_mode')
+    receipt.update(old_snapshot_id=original.manifest['snapshot_id'], files=original.manifest['source']['files'],
+                   logical_bytes=original.manifest['source']['logical_bytes'], pack_layout='source-dataset-v1',
+                   old_release_removed=False)
+    old, new = original.manifest_sha256, receipt['new_manifest_sha256']
+    monkeypatch.setattr(repack_retirement, 'LEGACY_E_PAIRS', {'fixture': (old, new)})
+    root = tmp_path/'queue'
+    record = root/'fixture'/(new+'.json')
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps(receipt))
+    stage = tmp_path/'stream-source-repack-v1'/'fixture'/old
+    stage.mkdir(parents=True, mode=0o700)
+    row, = queue.discover_pending_retirements(root)
+    fixed_pair = queue._fixed_pair_retirement
+
+    def check():
+        return fixed_pair(root, row, cold=cold)
+    assert check() is None
+    journal = repack_retirement.retire(cold, stage, receipt, apply=True, **options)
+    assert check() is None  # The original owner has not yet saved its result.
+    receipt.update(old_release_removed=True, retirement={
+        'dataset': 'fixture', 'state': 'completed', 'apply': True,
+        'old_manifest_sha256': old, 'new_manifest_sha256': new, **packing_evidence(receipt)})
+    record.write_text(json.dumps(receipt))
+    done = check()
+    assert done['state'] == 'completed' and done['completed_legacy_plan'] == journal['plan_sha256']
+    assert done['deleted_bytes'] == done['deleted_objects'] == done['estimated_reclaimed_bytes'] == 0
+    monkeypatch.setattr(queue, '_fixed_pair_retirement', lambda *_: check())
+    monkeypatch.setattr(queue, 'run_observed', lambda *_a, **_kw: pytest.fail('unexpected apply'))
+    assert queue.run_one_retirement(root) is False
+    assert json.loads((root/'retirement-queue-status.json').read_bytes())['entries'] == [done]
+    original.manifest_path.write_text('{}')
+    assert check()['state'] == 'waiting_retry'
+    original.manifest_path.unlink()
+    receipt['retirement']['new_manifest_sha256'] = 'f'*64
+    record.write_text(json.dumps(receipt))
+    assert check()['state'] == 'waiting_retry'
 
 
 def test_legacy_E_proof_rejects_same_size_corruption_before_retiring(tmp_path,monkeypatch):
@@ -496,6 +541,32 @@ def test_unknown_pin_during_early_check_does_not_authorize_retirement(tmp_path, 
     with pytest.raises(SnapshotError, match='protection metadata is unknown'):
         repack_retirement.retire(cold, stage, receipt, apply=True, **options)
     assert old.manifest_path.exists() and not (stage/'retirement.json').exists()
+
+
+def test_parked_original_requests_the_bound_return_before_any_unlink(tmp_path, monkeypatch):
+    from stockagent.data_sync import drive_cold_handoff
+    cold, stage, old, receipt, options, refs = _setup(tmp_path, monkeypatch)
+    current = packed.resolve_latest_packed(cold, 'fixture')
+    new_refs = repack_retirement._refs(current.manifest)
+    rel = next(item['relpath'] for item in refs if item['relpath'] not in new_refs)
+    path = cold/rel
+    saved = path.read_bytes()
+    path.unlink()
+    calls = []
+    monkeypatch.setattr(drive_cold_handoff, 'request_return', lambda *args: calls.append(args) or True)
+    with pytest.raises(SnapshotError, match='missing or redirected'):
+        repack_retirement.retire(cold, stage, receipt, apply=False, **options)
+    assert not calls
+    with pytest.raises(SnapshotError, match='original D payload is parked'):
+        repack_retirement.retire(cold, stage, receipt, apply=True, **options)
+    assert calls == [(cold, 'fixture', old.manifest['snapshot_id'], old.manifest_sha256, rel)]
+    assert old.manifest_path.is_file() and not (stage/'retirement.json').exists()
+    monkeypatch.setattr(drive_cold_handoff, 'request_return', lambda *_: False)
+    with pytest.raises(SnapshotError, match='missing or redirected'):
+        repack_retirement.retire(cold, stage, receipt, apply=True, **options)
+    assert old.manifest_path.is_file() and not (stage/'retirement.json').exists()
+    path.write_bytes(saved)
+    assert repack_retirement.retire(cold, stage, receipt, apply=True, **options)['state'] == 'completed'
 
 
 def test_retirement_keeps_shared_object_and_current_release(tmp_path, monkeypatch):

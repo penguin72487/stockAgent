@@ -294,12 +294,18 @@ def _other_authority_pins(roots, cold, materialized, known, *, research_pin_root
     fixed_pins = list(materialized.glob('*.pin.json'))
     fixed_pins.extend(packed_retention._materialized_pin_paths(materialized/'pins'))
     fixed_pins.extend(materialized.glob('*/*.READY.json'))
+    # Older E-stage donor pins live below the materialized root. The final
+    # protection reader sees them even when the cached public census predates
+    # the donation. Resolve their fixed D manifests by the same rules as the
+    # retention registry. Never remove or retarget a donor.
+    research_roots = {materialized/'research-pins'}
     if research_pin_root is not None:
-        if (research_pin_root.is_symlink() or (research_pin_root.exists()
-                and (not research_pin_root.is_dir()
-                     or research_pin_root.resolve(strict=True) != research_pin_root))):
+        research_roots.add(research_pin_root)
+    for registry in sorted(research_roots):
+        if (registry.is_symlink() or (registry.exists()
+                and (not registry.is_dir() or registry.resolve(strict=True) != registry))):
             raise SnapshotError('research pin namespace redirected')
-        fixed_pins.extend(research_pin_root.glob('*/*.pin.json'))
+        fixed_pins.extend(registry.glob('*/*.pin.json'))
     if len(fixed_pins) > 4096:
         raise SnapshotError('fixed protection namespace exceeds bound')
     for pin in fixed_pins:
@@ -1024,7 +1030,20 @@ def retire(cold: Path, stage: Path, receipt: dict, *, catalog: Path, observation
                 if kind == 'object' and not os.path.lexists(cold/relative) and relative in pre_retired:
                     already_removed.append(relative)
                     continue
-                items.append(plan_member(cold, kind, relative))
+                try:
+                    items.append(plan_member(cold, kind, relative))
+                except SnapshotError:
+                    if (not apply or kind != 'object' or os.path.lexists(cold/relative)
+                            or os.path.lexists(p._read_object_path(cold, relative))):
+                        raise
+                    # An old object can belong to a shared Drive transaction
+                    # just as a replacement object can. Request its exact
+                    # return before sealing any unlink plan. The Drive owner
+                    # alone restores the group under its own space/lock gates.
+                    from stockagent.data_sync.drive_cold_handoff import request_return
+                    if request_return(cold, dataset, old_id, old_sha, relative):
+                        raise SnapshotError('original D payload is parked on Drive; exact return requested')
+                    raise
             plan = {'old_snapshot_id': old_id, 'new_snapshot_id': new_id, 'old_refs': sorted(old_refs),
                     'items': items, 'already_removed_by_E_first_relief': already_removed,
                     'catalog_identity_sha256': catalog_identity}

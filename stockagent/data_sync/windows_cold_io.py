@@ -1055,7 +1055,12 @@ class BinaryWriter:
                     retry_endpoint = getattr(self.process, 'stockagent_interop_endpoint', None)
                     time.sleep((0.2, 1.0)[attempt])
                     continue
-                exception = NativeWriterNotStarted if absent and (quiet_eof or interop) else SnapshotError
+                # A timed-out fresh child was reaped before any input.
+                # Let the existing guarded mounted installer take over.
+                # Never reopen a prefix, ambiguous response or partial file.
+                silent_timeout = (isinstance(error, _BatchNotReady)
+                                  and error.reason == 'writer-readiness-timeout' and not stderr)
+                exception = NativeWriterNotStarted if absent and (quiet_eof or interop or silent_timeout) else SnapshotError
                 detail = stderr.decode(errors='replace') or (
                     'empty startup EOF' if quiet_eof else 'readiness timeout' if isinstance(error, _BatchNotReady)
                     else 'invalid readiness record')

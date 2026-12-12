@@ -1088,7 +1088,7 @@ def discover_latest_shared_objects(root: Path) -> list[dict]:
 
 
 def run_one_retirement(root: Path, *, on_selected=None, positive_pin_hints=None,
-                       observe_publication_scopes=None) -> bool:
+                       observe_publication_scopes=None, batch_heads=None, refresh_positive_pins=None) -> bool:
     """Let either scheduler attempt one retirement under the same local owner."""
     root = Path(root).absolute()
     if root.is_symlink() or not root.is_dir() or root.resolve(strict=True) != root:
@@ -1102,7 +1102,9 @@ def run_one_retirement(root: Path, *, on_selected=None, positive_pin_hints=None,
             return False
         return _run_one_retirement_owned(root, on_selected=on_selected,
                                          positive_pin_hints=positive_pin_hints,
-                                         observe_publication_scopes=observe_publication_scopes)
+                                         observe_publication_scopes=observe_publication_scopes,
+                                         refresh_positive_pins=refresh_positive_pins,
+                                         batch_heads=batch_heads)
     finally:
         os.close(descriptor)
 
@@ -1235,15 +1237,121 @@ def prior_ordinary_retirement(root: Path, row: dict, *, cached=None):
         return None
 
 
-def _empty_history_namespace(stage, authority, name, expected, heads):
+def _fixed_pair_retirement(root, row, *, cold=Path('/srv/stockagent-packed')):
+    """Recognise the two pre-streaming D retirements without re-running apply.
+
+    These releases have legacy-pair.json instead of install.json. Recheck the
+    existing transaction and both manifest names on every queue observation.
+    This is scheduling evidence only and never credits additional freed bytes.
+    """
+    from stockagent.data_sync import packed_snapshots as packed, repack_retirement as retirement
+    from stockagent.data_sync.packed_object_placement import regular_document
+
+    name, old = row['dataset'], row['old_manifest_sha256']
+    pair = retirement.LEGACY_E_PAIRS.get(name)
+    if not pair or old != pair[0] or row.get('private') or row['mode'] != 'direct':
+        return None
+    stage = root.parent/'stream-source-repack-v1'/name/old
+    receipt_path = root/name/(pair[1]+'.json')
+    journal_path = stage/'retirement.json'
+    if not os.path.lexists(journal_path):
+        return None
+    try:
+        if stage.resolve(strict=True) != stage or receipt_path.resolve(strict=True) != receipt_path:
+            raise SnapshotError('fixed pair path redirected')
+        stamp = regular_document(journal_path)
+        if stamp.get('state') != 'completed':
+            return None  # Let the original owner resume its partial transaction.
+        digest = packed._validate_hash(stamp['plan_sha256'], 'retirement plan')
+        paths = (receipt_path, stage/'legacy-pair.json', journal_path, stage/f'retirement-plan-{digest}.json')
+        before = [stream_repack._signature(path) for path in paths]
+        receipt = regular_document(receipt_path)
+        if receipt.get('old_release_removed') is False:
+            # The child may have stopped between finishing its journal and
+            # publishing the receipt. Only that child may finish the handoff.
+            return None
+        binding = regular_document(paths[1])
+        journal = retirement.load_journal(journal_path)
+        plan = journal['plan']
+        result = receipt['retirement']
+        original = packed.validate_slug(receipt['old_snapshot_id'], 'old snapshot')
+        replacement = packed.validate_slug(receipt['new_snapshot_id'], 'new snapshot')
+        relative = f'manifests/{name}/{original}.json'
+        removed = [item['relative'] for item in plan['items']]
+        if (not retirement.legacy_e_pair(receipt) or receipt.get('old_release_removed') is not True
+                or result.get('apply') is not True or result.get('legacy_fixed_inventories_compared') is not True
+                or result.get('replacement_encoded_sha_checked') is not True
+                or any(value.get('dataset') != name or value.get('old_manifest_sha256') != old
+                       or value.get('new_manifest_sha256') != pair[1] for value in (binding, result, journal))
+                or binding.get('contract') != retirement.CONTRACT+'.legacy_fixed_pair.v1'
+                or binding.get('authority') != str(cold)
+                or binding['identity_sha256'] != stream_repack._identity(binding)
+                or binding['identity_sha256'] != journal.get('prepared_sha256')
+                or any(value.get('old_snapshot_id') != original or value.get('new_snapshot_id') != replacement
+                       for value in (binding, plan))
+                or result.get('state') != 'completed' or journal.get('state') != 'completed'
+                or journal.get('contract') != retirement.CONTRACT or journal.get('pending') is not None
+                or journal.get('plan_ref') != paths[3].name or digest != stream_repack._identity(plan)
+                or len(set(removed)) != len(removed) or journal['removed'] != removed or relative not in removed):
+            raise SnapshotError('fixed retirement completion differs')
+        fixed = packed.resolve_packed_snapshot_id(cold, name, replacement, require_objects=False)
+        old_path = cold/relative
+        if fixed.manifest_sha256 != pair[1] or old_path.parent.resolve(strict=True) != old_path.parent:
+            raise SnapshotError('fixed replacement changed')
+        try:
+            old_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise SnapshotError('retired manifest reappeared')
+        if before != [stream_repack._signature(path) for path in paths]:
+            raise SnapshotError('fixed retirement proof changed')
+        return {**row, 'state': 'completed', 'completed_legacy_plan': digest,
+                'deleted_bytes': 0, 'deleted_objects': 0, 'estimated_reclaimed_bytes': 0}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, SnapshotError):
+        return {**row, 'state': 'waiting_retry', 'reason': 'retirement_metadata_retry',
+                'retry_after_epoch': time.time()+60, 'execution_sha256': RETIRE_IMPLEMENTATION_SHA256}
+
+
+def _sole_member_generation(directories):
+    """Identify both sole files, including their names, without reading payloads."""
+    result = []
+    for directory in directories:
+        with os.scandir(directory) as children:
+            files = (child for child in children if child.name.endswith('.json'))
+            only = next(files, None)
+            if only is None or next(files, None) is not None:
+                return None
+            signature = stream_repack._signature(Path(only.path))
+            if not stat.S_ISREG(signature[2]) or signature[-1] != 1:
+                return None
+            result.append((only.name, signature))
+    return result
+
+
+def _empty_history_namespace(stage, authority, name, expected, heads, batch_heads=None):
     from stockagent.data_sync import superseded_repack_history
     from stockagent.data_sync.packed_object_placement import regular_document
     key = (authority,name)
     if key not in heads:
         directories = (authority/'heads'/name,authority/'manifests'/name)
         before = [stream_repack._signature(d) for d in directories]
-        sole = superseded_repack_history._sole_current_head(authority,name)
+        if not all(stat.S_ISDIR(info[2]) for info in before):
+            return False
+        # Only the validated singleton D head is reusable, inside this bounded
+        # batch. Every selection re-lists both namespaces, checks the two
+        # files and directories and independently walks the E journals below.
+        members = _sole_member_generation(directories) if batch_heads is not None else None
+        previous = batch_heads.pop(key, None) if batch_heads is not None else None
+        if previous and members and previous[:2] == (before, members):
+            sole = previous[2]
+        else:
+            sole = superseded_repack_history._sole_current_head(authority,name)
+            if sole and members and _sole_member_generation(directories) != members:
+                sole = None
         heads[key] = sole if before==[stream_repack._signature(d) for d in directories] else None
+        if members and heads[key] and len(batch_heads) < 4096:
+            batch_heads[key] = (before, members, sole)
     if heads[key] != expected or stage.resolve(strict=True) != stage:
         return False
     repairs = stage/'missing-anchor-repair'
@@ -1258,7 +1366,7 @@ def _empty_history_namespace(stage, authority, name, expected, heads):
     return True
 
 
-def completed_head_only_sweep(root,row,heads,prior,*,cold=Path('/srv/stockagent-packed')):
+def completed_head_only_sweep(root,row,heads,prior,*,cold=Path('/srv/stockagent-packed'),batch_heads=None):
     """Recheck the D namespace, reusing only a fully verified, unchanged direct retirement plan."""
     from stockagent.data_sync import repack_retirement
     from stockagent.data_sync.packed_object_placement import regular_document
@@ -1274,7 +1382,7 @@ def completed_head_only_sweep(root,row,heads,prior,*,cold=Path('/srv/stockagent-
             return None
         stage = root.parent/'stream-source-repack-v1'/name/old
         authority = cold/'.local-state/private-history' if row.get('private') is True else cold
-        if not _empty_history_namespace(stage,authority,name,head,heads):
+        if not _empty_history_namespace(stage,authority,name,head,heads,batch_heads):
             return None
         journal = stage/'retirement.json'
         stamp = regular_document(journal)
@@ -1302,7 +1410,7 @@ def completed_head_only_sweep(root,row,heads,prior,*,cold=Path('/srv/stockagent-
         return None
 
 
-def still_empty_repaired_history(root, row, heads, *, cold=Path('/srv/stockagent-packed')):
+def still_empty_repaired_history(root, row, heads, *, cold=Path('/srv/stockagent-packed'), batch_heads=None):
     """Reuse a completed empty sweep only while the single D generation still agrees."""
     from stockagent.data_sync import packed_snapshots
     from stockagent.data_sync.packed_object_placement import regular_document
@@ -1329,12 +1437,13 @@ def still_empty_repaired_history(root, row, heads, *, cold=Path('/srv/stockagent
         # A manifest may already be gone while a transaction still has object
         # unlinks to finish. Its original owner must drain that journal first.
         authority = cold/'.local-state/private-history' if row.get('private') is True else cold
-        return _empty_history_namespace(stage,authority,name,{'snapshot_id':snapshot,'manifest_sha256':expected},heads)
+        return _empty_history_namespace(stage,authority,name,{'snapshot_id':snapshot,'manifest_sha256':expected},
+                                        heads,batch_heads)
     except (OSError, ValueError, KeyError, TypeError, SnapshotError):
         return False
 
 
-def _reconcile_completed_retirements(root, pending, prior):
+def _reconcile_completed_retirements(root, pending, prior, *, batch_heads=None):
     """Check independent D namespaces concurrently before choosing one retirement."""
     groups = {}
     for index, row in enumerate(pending):
@@ -1347,13 +1456,18 @@ def _reconcile_completed_retirements(root, pending, prior):
         for index, row in entries:
             previous = prior.get((row['dataset'], row['old_manifest_sha256'], row['mode']), {})
             if row['mode'] == 'direct':
+                fixed = _fixed_pair_retirement(root, row)
+                if fixed is not None:
+                    complete[index] = fixed
+                    continue
                 cached = previous.get('prior_ordinary_retirement')
                 proof = prior_ordinary_retirement(root, row, cached=cached if isinstance(cached, dict) else None)
                 if proof is not None:
                     complete[index] = reconciled_retirement_state(row, proof)
                 continue
-            plan = completed_head_only_sweep(root, row, heads, previous.get('completed_direct_plan'))
-            if plan or still_empty_repaired_history(root, row, heads):
+            plan = completed_head_only_sweep(root, row, heads, previous.get('completed_direct_plan'),
+                                             batch_heads=batch_heads)
+            if plan or still_empty_repaired_history(root, row, heads, batch_heads=batch_heads):
                 complete[index] = {**row, 'state': 'completed', 'reason': 'no_unpinned_history',
                                    **({'completed_direct_plan': plan} if plan else {}),
                                    'deleted_bytes': 0, 'deleted_objects': 0, 'estimated_reclaimed_bytes': 0}
@@ -1470,19 +1584,58 @@ def history_dependency_generation(root: Path, row: dict, *, cold=Path('/srv/stoc
         return None
 
 
+def _history_turns(previous):
+    """Ordered scheduling cursors only. Neither a receipt nor a retirement approval."""
+    saved = previous.get('history_dataset_turns')
+    if not isinstance(saved, list) or len(saved) > 4096:
+        saved = []
+    turns = {}
+    for key in [*saved, previous.get('last_history_sort_key')]:
+        if (isinstance(key, list) and len(key) == 3 and type(key[0]) is int and key[0] >= 0
+                and valid_dataset_slug(key[1]) and isinstance(key[2], str)
+                and re.fullmatch('[a-f0-9]{64}', key[2])):
+            turns.pop(key[1], None)
+            turns[key[1]] = key
+    return turns
+
+
+def _next_history_turn(ready, turns):
+    """Alternate datasets before advancing another anchor in the same cold tree."""
+    # A large recipe family may have dozens of adjacent anchors of similar
+    # sizes. Each can re-examine the same set of unique versions for minutes.
+    # Rotate between eligible families and also within each family. A locked
+    # family retains its cursor and cannot block the rest of the rotation.
+    rank = {name: i for i, name in enumerate(turns)}
+    def priority(item):
+        name = item['dataset']
+        key = [item['logical_bytes'], name, item['old_manifest_sha256']]
+        return rank.get(name, -1), name in turns and key <= turns[name], key
+    return min(ready, key=priority)
+
+
 def _run_one_retirement_owned(root: Path, *, on_selected=None, positive_pin_hints=None,
-                              observe_publication_scopes=None) -> bool:
+                              observe_publication_scopes=None, batch_heads=None, refresh_positive_pins=None) -> bool:
     """Perform one exact retirement using the canonical storage owners."""
+    from stockagent.data_sync import local_migration_window as window
+
+    path = root/'retirement-queue-status.json'
+    previous = window._receipt_document(path)
+    if not isinstance(previous, dict) or previous.get('contract') != CONTRACT+'.retirement-status':
+        previous = {}
+    # A recent, already blocked queue cannot release anything while both
+    # publication domains are occupied. Avoid a full HDD namespace walk.
+    # Do not refresh the observation or any proof. A released lock wakes
+    # normal discovery immediately, and a new census is due within five minutes.
+    if observe_publication_scopes is not None:
+        observed = window._observed_entries(previous, CONTRACT+'.retirement-status', time.time(), freshness=300)
+        if (observed and not any(row.get('state') == 'running' for row in observed)
+                and any(row.get('state') == 'waiting_retry' and row.get('reason') == 'd_e_owner_busy'
+                        for row in observed)
+                and observe_publication_scopes() == {'public', 'private'}):
+            return False
     pending = (discover_latest_retirements(root) + discover_latest_shared_objects(root)
                + discover_semantic_retirements(root) + discover_pending_retirements(root)
                + discover_prepared_history_retirements(root))
-    path = root/'retirement-queue-status.json'
-    try:
-        previous = json.loads(path.read_text()) if not path.is_symlink() else {}
-    except (OSError, ValueError):
-        previous = {}
-    if not isinstance(previous, dict) or previous.get('contract') != CONTRACT+'.retirement-status':
-        previous = {}
     previous_entries = previous.get('entries', [])
     if not isinstance(previous_entries, list) or len(previous_entries) > 4096:
         previous_entries = []
@@ -1490,20 +1643,21 @@ def _run_one_retirement_owned(root: Path, *, on_selected=None, positive_pin_hint
              for row in previous_entries if isinstance(row, dict) and isinstance(row.get('dataset'), str)
              and isinstance(row.get('old_manifest_sha256'), str) and isinstance(row.get('mode', 'direct'), str)}
     states = []
-    last_history = previous.get('last_history_sort_key')
-    if (not isinstance(last_history, list) or len(last_history) != 3
-            or type(last_history[0]) is not int or last_history[0] < 0
-            or not all(isinstance(item, str) for item in last_history[1:])):
-        last_history = None
+    turns = _history_turns(previous)
+    last_history = next(reversed(turns.values()), None)
     direct_streak = previous.get('consecutive_direct_attempts', 0)
     if type(direct_streak) is not int or not 0 <= direct_streak <= MAX_CONSECUTIVE_DIRECT_RETIREMENTS:
         direct_streak = 0
-    completed_sweeps = _reconcile_completed_retirements(root, pending, prior)
+    completed_sweeps = _reconcile_completed_retirements(root, pending, prior, batch_heads=batch_heads)
     # The public or private writer may have changed during the D census.
     busy_publication_scopes = observe_publication_scopes() if observe_publication_scopes is not None else None
     if busy_publication_scopes is not None and (not isinstance(busy_publication_scopes, (set, frozenset))
             or not busy_publication_scopes.issubset({'public', 'private'})):
         raise SnapshotError('invalid retirement publication scheduling hint')
+    # An ordinary archive, a writer wait or the history census can outlive
+    # the initial pin sample. Refresh *after* those steps, before selection.
+    if refresh_positive_pins is not None and busy_publication_scopes is not None:
+        positive_pin_hints = refresh_positive_pins(busy_publication_scopes)
     now = time.time()
     for index, row in enumerate(pending):
         if index in completed_sweeps:
@@ -1538,13 +1692,14 @@ def _run_one_retirement_owned(root: Path, *, on_selected=None, positive_pin_hint
             identity = handoff_completed_identity(root.parent.parent, row['dataset'], row['old_manifest_sha256'])
             if identity and old.get('handoff_recheck_identity') != identity:
                 cooling = False
-        if (not cooling and old.get('reason') == 'retirement_pinned'
-                and positive_pin_hint_applies(positive_pin_hints, row, now)):
+        pinned = not cooling and positive_pin_hint_applies(positive_pin_hints, row, now)
+        if pinned:
             # The exact original release was observed pinned in this batch.
             # Recheck soon; no worker, lock, pin, or payload is changed here.
             cooling, retry = True, now + PIN_HINT_RETRY_SECONDS
         if cooling:
-            item = {**row, 'state': 'waiting_retry', 'reason': old.get('reason', 'repack_temporary_failure'),
+            item = {**row, 'state': 'waiting_retry',
+                    'reason': 'retirement_pinned' if pinned else old.get('reason', 'repack_temporary_failure'),
                     'retry_after_epoch': retry, 'execution_sha256': RETIRE_IMPLEMENTATION_SHA256}
             if isinstance(old.get('missing_anchor_repair'), dict):
                 item.update(missing_anchor_repair=old['missing_anchor_repair'],
@@ -1552,7 +1707,7 @@ def _run_one_retirement_owned(root: Path, *, on_selected=None, positive_pin_hint
                     protected_versions=old.get('protected_versions', 0))
             if isinstance(old.get('handoff_recheck_identity'), str):
                 item['handoff_recheck_identity'] = old['handoff_recheck_identity']
-            if old.get('owner_lock') in {'publish_retention_global', 'publication_scope_hint'}:
+            if not pinned and old.get('owner_lock') in {'publish_retention_global', 'publication_scope_hint'}:
                 item['owner_lock'] = old['owner_lock']
             if dependency is not None:
                 item.update(retirement_dependency_sha256=dependency, dependency_checked_at_epoch=now,
@@ -1596,14 +1751,12 @@ def _run_one_retirement_owned(root: Path, *, on_selected=None, positive_pin_hint
             chosen = next((item for item in history
                            if (item['dataset'], item['old_manifest_sha256']) in just_retired), None)
             if chosen is None:
-                index = next((i for i, item in enumerate(history) if last_history is not None
-                              and (item['logical_bytes'], item['dataset'], item['old_manifest_sha256'])
-                              > tuple(last_history)), 0)
-                chosen = history[index]
+                chosen = _next_history_turn(history, turns)
     last_attempt = None
     def save():
         atomic_write_json(path, {'contract': CONTRACT+'.retirement-status', 'entries': states,
                                  'last_history_sort_key': last_history,
+                                 'history_dataset_turns': list(turns.values())[-4096:],
                                  'consecutive_direct_attempts': direct_streak,
                                  **({'last_attempt': last_attempt} if last_attempt is not None else {}),
                                  'observed_at_epoch': time.time()}, durable=True)
@@ -1613,6 +1766,8 @@ def _run_one_retirement_owned(root: Path, *, on_selected=None, positive_pin_hint
     chosen['state'] = 'running'
     if chosen['mode'] == 'history':
         last_history = [chosen['logical_bytes'], chosen['dataset'], chosen['old_manifest_sha256']]
+        turns.pop(chosen['dataset'], None)
+        turns[chosen['dataset']] = last_history
         direct_streak = 0
     elif chosen['mode'] == 'direct':
         direct_streak = min(MAX_CONSECUTIVE_DIRECT_RETIREMENTS, direct_streak+1)
@@ -1688,6 +1843,7 @@ def _run_one_retirement_owned(root: Path, *, on_selected=None, positive_pin_hint
                       'retirement_backup_cycle_busy' if 'cycle.lock' in stderr else
                       'retirement_process_references' if 'running process' in stderr else
                       'retirement_current_head' if 'still a current head' in stderr else
+                      'retirement_drive_return' if 'parked on Drive; exact return requested' in stderr else
                       'history_anchor_missing' if chosen['mode'] == 'history'
                           and 'replacement release missing without a verified fixed successor' in stderr else
                       'prepared_history_head_changed' if 'prepared history current D head changed' in stderr else
@@ -1702,7 +1858,7 @@ def _run_one_retirement_owned(root: Path, *, on_selected=None, positive_pin_hint
             # shared-object transition every minute would win priority at
             # every tick and starve unrelated D retirement work.
             retry_delay = (180 if chosen['mode'] == 'dedup' and reason == 'd_e_owner_busy' else
-                           60 if reason in {'d_e_owner_busy',
+                           60 if reason in {'d_e_owner_busy', 'retirement_drive_return',
                               'retirement_source_replication_busy', 'retirement_backup_cycle_busy'} else 3600
                            if reason in {'retirement_pinned', 'retirement_current_head'} else 300)
             chosen.update(state='waiting_retry', reason=reason,
@@ -1745,6 +1901,15 @@ def retirement_has_ready_work(root: Path, free_bytes: int) -> bool:
                 and type(item.get('retry_after_epoch')) in (int, float)
                 and item['retry_after_epoch'] <= now+60)
                for item in status.get('entries', []) if isinstance(item, dict))
+
+
+def idle_queue_recheck(now: float, retries: list[float]) -> float:
+    """Leave time to validate the queue before the 900 s monitor expiry.
+
+    Only the small, registered queue is rechecked. The independent discovery
+    cursor and each generation's retry clock keep their original deadlines.
+    """
+    return min(now + 600, min(retries, default=now + 600))
 
 
 def next_discovery_scan(now: float, retries: list[float]) -> float:
@@ -2363,7 +2528,7 @@ def main(*, on_result=None) -> int:
                 atomic_write_json(discovery_path, current, durable=True)
                 save(next_scan_epoch=next_scan)
             else:
-                save(next_scan_epoch=min(retries, default=now+900))
+                save(next_scan_epoch=idle_queue_recheck(now, retries))
             return 0
         item = next(value for value in states if value['dataset'] == chosen['dataset']
                     and value['expected_manifest_sha256'] == chosen['expected_manifest_sha256'])

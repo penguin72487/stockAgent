@@ -469,8 +469,11 @@ def test_verified_old_history_can_leave_D_and_return_with_original_names(tmp_pat
     def unsupported(*_args):
         raise OSError(errno.EINVAL, 'Drive filesystem has no RENAME_NOREPLACE')
     monkeypatch.setattr(spool, 'rename_without_overwrite', unsupported)
+    progress = []
     restored = handoff.return_d(cold,stage,Path(sealed['carrier']),plan,sealed,binding,
-                               extra_locks=(),guard=lambda:None,available_budget=lambda:0)
+                               extra_locks=(),guard=lambda:None,available_budget=lambda:0,
+                               progress=progress.append)
+    assert progress == sorted(progress) and progress[-1] == sealed['bytes']
     assert restored.manifest_sha256==old.manifest_sha256
     assert target.stat().st_ino == original_inode and not partial.exists()
     assert all((cold/item['relative']).exists() for item in dry['items'])

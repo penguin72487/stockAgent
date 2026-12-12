@@ -288,11 +288,16 @@ def lakehouse_readiness(*, policy=Path('/etc/stockagent/lakehouse-control.json')
                           and all(relay_value.get(k) is True for k in ('nas_mount_guard_verified', 'single_owner_verified', 'runtime_lock_verified')))
         if probe is None:
             root = repo_root or Path(__file__).resolve().parents[2]
+            # This includes launching the role environment and querying the
+            # three live workflows. Do not replace a slow query with old data.
             command = subprocess.run(['bash', str(root / 'scripts/run_lakehouse_control.sh'), 'status'], text=True,
-                                     capture_output=True, timeout=20, check=True)
-            live = json.loads(command.stdout.splitlines()[-1])
+                                     capture_output=True, timeout=45, check=True)
+            live = json.loads(command.stdout.strip().rsplit('\n', 1)[-1])
         else:
             live = probe()
+        if (not isinstance(live, dict) or any(not isinstance(live.get(key, {}), dict)
+                for key in ('dataset_version_workflow', 'source_replication_workflow'))):
+            raise ValueError('invalid workflow probe')
         worker = bounded_receipt(base / 'worker-ready.json', ('state', 'code_identity_sha256'), now=now).get('values', {})
         loaded, candidate = worker.get('code_identity_sha256'), live.get('worker_code_identity_sha256')
         same_code = bool(loaded) and loaded == candidate
