@@ -1,5 +1,8 @@
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+import threading
+import time
 import json
 
 import pytest
@@ -11,6 +14,63 @@ from stockagent.live.opening_execution_latency import (
 
 
 GATE = datetime.fromisoformat("2026-10-14T09:00:00+08:00")
+
+
+def test_model_admission_initial_precedes_already_queued_revisions_fifo():
+    from stockagent.live.opening_execution_latency import ModelInferenceAdmission
+
+    lock = ModelInferenceAdmission()
+    order, entered = [], threading.Event()
+    lock.acquire(owner="currently_running", priority=2)
+
+    def run(label, priority):
+        if label == "revision1":
+            entered.set()
+        with lock.claim(owner=label, priority=priority):
+            order.append(label)
+
+    def wait_for(count):
+        deadline = time.monotonic() + 2
+        while sum(lock.snapshot()["queued_by_priority"].values()) < count:
+            assert time.monotonic() < deadline
+            threading.Event().wait(.001)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        one = pool.submit(run, "revision1", 2)
+        assert entered.wait(1)
+        wait_for(1)
+        two = pool.submit(run, "revision2", 2)
+        wait_for(2)
+        initial = pool.submit(run, "initial", 0)
+        wait_for(3)
+        assert order == []  # Never preempt the running owner.
+        assert lock.snapshot()["owner"]["owner"] == "currently_running"
+        lock.release()
+        for future in [one, two, initial]:
+            future.result(timeout=2)
+    assert order == ["initial", "revision1", "revision2"]
+    assert not lock.locked()
+
+
+def test_model_admission_timeout_exception_and_legacy_nonblocking_do_not_leak():
+    from stockagent.live.opening_execution_latency import ModelInferenceAdmission
+
+    lock = ModelInferenceAdmission()
+    with lock:
+        assert lock.locked()
+        assert not lock.acquire(blocking=False)
+        assert not lock.acquire(timeout=.001, owner="timed-out", priority=0)
+        assert lock.snapshot()["queued_by_priority"] == {}
+    timing = {}
+    with pytest.raises(RuntimeError, match="inference failed"):
+        with lock.claim(owner="scheduled:mode", priority=0, timing=timing):
+            raise RuntimeError("inference failed")
+    assert timing["model_admission_priority"] == 0
+    assert timing["model_admission_at_request"]["owner"] is None
+    assert lock.acquire(blocking=False)
+    lock.release()
+    with pytest.raises(RuntimeError, match="unlocked"):
+        lock.release()
 
 
 @pytest.mark.parametrize("value", [None, True, False, "broken", float("nan"), float("inf"), -0.01])

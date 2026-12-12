@@ -892,10 +892,46 @@ def test_dense_opening_cuda_overlay_reuses_only_owned_base_and_preserves_bits(mo
         assert signal_engine._live_dense_base(base, device, config) == (None, False)
         base = signal_engine._cached_normalized_model_window(panel, panel_idx=1, lookback=2)
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (0, 1))
+        monkeypatch.setattr(torch.cuda, "memory_stats", lambda _device: {})
         assert signal_engine._live_dense_base(base, device, config) == (None, False)
         assert not signal_engine._LIVE_DENSE_DEVICE_CACHE
     finally:
         signal_engine.clear_live_panel_memory_cache()
+
+
+def test_dense_allocator_admission_only_uses_whole_inactive_native_blocks(monkeypatch):
+    cuda = signal_engine.torch.cuda
+    facts = {"reserved_bytes.all.current": 1500, "active_bytes.all.current": 400,
+             "allocated_bytes.all.current": 300, "inactive_split_bytes.all.current": 100}
+    monkeypatch.setattr(cuda, "get_allocator_backend", lambda: "native")
+    monkeypatch.setattr(cuda, "memory_stats", lambda device: facts)
+    admit = signal_engine._dense_base_allocator_headroom
+    assert admit("cuda", free=10, required=1000) == (True, 1000)
+    assert admit("cuda", free=10, required=1100) == (False, 1000)
+    facts.pop("active_bytes.all.current")
+    assert admit("cuda", free=10, required=1000) == (False, 0)
+    monkeypatch.setattr(cuda, "get_allocator_backend", lambda: "cudaMallocAsync")
+    assert admit("cuda", free=10, required=1000) == (False, 0)
+
+
+def test_cuda_forward_trace_reports_only_completed_markers():
+    class Marker:
+        def __init__(self, stamp, ready=True):
+            self.stamp, self.ready = stamp, ready
+
+        def query(self):
+            return self.ready
+
+        def elapsed_time(self, other):
+            assert other.ready
+            return other.stamp - self.stamp
+
+    result = signal_engine._observe_cuda_forward([
+        (Marker(0), Marker(10), Marker(13), 1, 2, 3),
+        (Marker(0), Marker(10), Marker(13, False), 1, 2, 3)])
+    assert result["calls"][0]["input_stream_ms"] == 10
+    assert result["calls"][0]["forward_stream_ms"] == 3
+    assert "forward_stream_ms" not in result["calls"][1]
 
 
 def test_live_panel_cache_identity_ignores_worker_count(tmp_path) -> None:
@@ -1299,6 +1335,42 @@ def test_classify_rebalance_action_handles_hold_reduce_exit_and_direction() -> N
     assert classify_rebalance_action(0.0, -0.1) == "SELL"
 
 
+def test_scalar_action_classification_matches_numpy_oracle_at_all_boundaries():
+    values = [-float("inf"), -1e308, -1., -1e-6, -1e-9, -0.,
+              0., 1e-9, 1e-6, 1., 1e308, float("inf"), float("nan")]
+
+    def oracle(current, target, delta, position_eps, delta_eps):
+        current, target = float(current), float(target)
+        delta = float(target - current if delta is None else delta)
+        if abs(delta) <= float(delta_eps):
+            return "HOLD"
+        if abs(target) <= float(position_eps) and abs(current) > float(position_eps):
+            return "EXIT"
+        if abs(target) < abs(current) and np.sign(target) == np.sign(current):
+            return "REDUCE"
+        return "BUY" if delta > 0. else "SELL"
+
+    for current in values:
+        for target in values:
+            for delta in (None, -0., -1., 1., float("nan")):
+                for position_eps, delta_eps in ((1e-6, 1e-9), (0., 0.), (-1., -1.)):
+                    assert classify_rebalance_action(current, target, delta_weight=delta,
+                        position_eps=position_eps, delta_eps=delta_eps) == oracle(
+                            current, target, delta, position_eps, delta_eps)
+
+
+@pytest.mark.parametrize("value", [None, -0., 0., 1e-308, -1e308,
+    float("inf"), float("nan"), True, "甲|乙\n丙", "0.125", np.float64(-0.), np.int64(2)])
+def test_markdown_float_fast_path_preserves_original_bytes(value):
+    for pct in (False, True):
+        for digits in (0, 4, 6):
+            number = signal_engine._finite_float_or_none(value)
+            expected = ("" if value is None else str(value)) if number is None else (
+                f"{number * 100:.{digits}f}%" if pct else f"{number:.{digits}f}")
+            expected = expected.replace("|", "\\|").replace("\n", " ")
+            assert signal_engine._fmt_md_value(value, pct=pct, digits=digits) == expected
+
+
 def test_build_decision_rows_records_scores_constraints_and_reasons() -> None:
     rows = _build_decision_rows(
         symbols=["A", "B", "C"],
@@ -1369,7 +1441,7 @@ def test_position_return_projection_preserves_original_scalar_semantics():
 
 @pytest.mark.parametrize("has_score", (False, True))
 @pytest.mark.parametrize("has_raw_score", (False, True))
-def test_decision_row_reuse_is_same_inference_exact_output(has_score, has_raw_score):
+def test_decision_row_reuse_is_same_inference_exact_output(has_score, has_raw_score, monkeypatch):
     args = dict(symbols=["A", "B", "C", "D"], symbol_names={"A": "甲"},
         asof_date="2026-10-22", panel_date="2026-10-21",
         model_weights=np.array([.1, -.2, 0, .7], dtype=np.float32),
@@ -1387,6 +1459,9 @@ def test_decision_row_reuse_is_same_inference_exact_output(has_score, has_raw_sc
     # The production weights row has the identical per-inference values. It is
     # NOT a cross-request cache and cannot provide another session's prices.
     metadata = {row["symbol"]: dict(row) for row in expected}
+    def duplicate_classification(*_args, **_kwargs):
+        pytest.fail("same-inference action must not be classified a second time")
+    monkeypatch.setattr(signal_engine, "classify_rebalance_action", duplicate_classification)
     actual = _build_decision_rows(**args, weight_rows_by_symbol=metadata)
     assert json.dumps(actual, ensure_ascii=False, allow_nan=False) == json.dumps(expected, ensure_ascii=False, allow_nan=False)
     del metadata["B"]

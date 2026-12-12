@@ -1,0 +1,19 @@
+# Exact Vast output__projection_l1 fold_10 recovered from its fixed cold
+# successor. This overlay changes local input bindings, not model or costs.
+base_config: ../../artifacts/operations/tw-1118-repair-and-projection-l1.JSNiVp/deployment-checkpoint/artifact-auto-training-ba1994f2f8ab8a36/artifact-auto-training-ba1994f2f8ab8a36-20261108T064756757832224Z-l0-penguin-2ae4dd38435c57b5/generated_config_20261105_050652.yaml
+data:
+  panel_start_date: '2025-01-01'
+  parquet_root: /srv/stockagent-live/data_tw_public/stocks
+  tw_public_feature_path: /srv/stockagent-live/data_tw_public/features/tw_public_stock_daily.parquet
+  day_trade_inference_public_feature_path: /srv/stockagent-live/data_tw_public/features/tw_public_stock_daily.parquet
+  day_trade_minute_execution_root: data_tw_minute/research_dataset
+  factorized_feature_manifest: /root/stockAgent/artifacts/data_preparation/tw_factorized_scale_cash_live_v1/current/factorized_manifest.json
+  panel_cache_root: /root/stockAgent/artifacts/cache/tw_factorized_scale_cash_live_v1/base
+  day_trade_minute_execution_cache_dir: /root/stockAgent/artifacts/cache/tw_factorized_scale_cash_live_v1/physical-source
+  live_tail_panel_rows: 48
+  factorized_host_cache_bytes: 2147483648
+walk_forward:
+  expected_first_year: 2025
+  split_start_year: 2026
+runner:
+  mode: infer

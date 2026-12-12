@@ -2,6 +2,8 @@
 
 import json
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from stockagent.live import tw_day_trade_dashboard as dashboard
@@ -127,3 +129,38 @@ def test_archived_position_count_rejects_preserved_mtime(tmp_path, monkeypatch):
     os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert source.stat().st_size == before.st_size
     assert dashboard._historical_position_count(tmp_path) == 1
+
+
+@pytest.mark.parametrize("other_root", [False, True])
+def test_slow_position_index_does_not_block_another_mode_or_root(tmp_path, monkeypatch, other_root):
+    root=tmp_path/"paper"
+    fast_root=tmp_path/"other" if other_root else root
+    slow=root/"position_history/2026-08-13/a.json"
+    fast=fast_root/"position_history/2026-08-13/b.json"
+    _archive(slow,"2026-08-13",signed_shares=1000,identity="slow")
+    _archive(fast,"2026-08-13",signed_shares=2000,identity="fast")
+    dashboard._POSITION_HISTORY_INDEX_CACHE.clear()
+    entered,release=threading.Event(),threading.Event()
+    original=dashboard._object
+    reads=[]
+
+    def read(path,*args,**kwargs):
+        if path==slow:
+            reads.append(path)
+            entered.set()
+            if not release.wait(timeout=10):
+                raise TimeoutError("test did not release the slow reader")
+        return original(path,*args,**kwargs)
+
+    monkeypatch.setattr(dashboard,"_object",read)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first=pool.submit(dashboard._position_history_index,root)
+        try:
+            assert entered.wait(timeout=3)
+            follower=pool.submit(dashboard._position_history_index,root)
+            independent=pool.submit(dashboard._position_history_index,fast_root,market="b")
+            assert [r.identity for r in independent.result(timeout=3).entries]==["fast"]
+        finally:
+            release.set()
+        assert first.result(timeout=3) is follower.result(timeout=3)
+    assert reads==[slow]

@@ -164,6 +164,36 @@ def test_watcher_stale_once_receipts_record_transfer_without_claiming_ready(
     assert len(list((tmp_path / "runs").glob("*.json"))) == 1
 
 
+def test_verified_pair_reaches_priority_receipt_before_shared_writer_wait(tmp_path, monkeypatch):
+    live = tmp_path / "live"
+    live.mkdir()
+    receipt = tmp_path / "latest.json"
+    trading_day = date(2026, 12, 3)
+    monkeypatch.setattr(watcher, "parse_args", lambda: argparse.Namespace(
+        live_root=live, receipt=receipt, poll_interval_seconds=2., heartbeat_seconds=30.,
+        max_wait_seconds=0., request_timeout_seconds=1, once=True,
+    ))
+    monkeypatch.setattr(watcher, "_minimum_acceptable_rule_date", lambda _: trading_day)
+    monkeypatch.setattr(watcher, "_probe_twse", lambda **kw: {
+        "trading_date": trading_day, "http_status": 200, "body_bytes": 20,
+    })
+    monkeypatch.setattr(watcher, "_probe_tpex", lambda *args, **kw: {"trading_date": trading_day})
+
+    def ensure(root, day, **kwargs):
+        pending = json.loads(receipt.read_bytes())
+        assert (root, day) == (live, trading_day)
+        assert pending["status"] == "waiting_source"
+        assert pending["observed_rule_date"] == str(day)
+        assert all(pending[key] for key in ("first_twse_observed_at", "first_tpex_observed_at",
+                                            "both_sources_observed_at"))
+        assert not (tmp_path / "runs").exists()
+        return {"twse": {"covered": True}, "tpex": {"covered": True}}, False
+
+    monkeypatch.setattr(watcher, "_ensure_exact_session_coverage", ensure)
+    assert watcher.main() == 0
+    assert json.loads(receipt.read_bytes())["status"] == "ok"
+
+
 def test_download_command_is_exact_date_and_verifies_prior_open_calendar(
     tmp_path: Path,
 ) -> None:

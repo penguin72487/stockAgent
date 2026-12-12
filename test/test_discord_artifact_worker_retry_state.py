@@ -12,6 +12,29 @@ import pytest
 from scripts import run_discord_artifact_maintenance as runner
 from stockagent.live.tw_public_source_guard import TWPublicSourceUpdatePending
 
+
+@pytest.mark.parametrize('allowed,busy,expected',[ (True,False,'ok'), (False,False,'defer'), (True,True,'defer') ])
+def test_actual_writer_collision_retries_only_current_cache_mode_without_stealing_lock(tmp_path,monkeypatch,allowed,busy,expected):
+    cfg=SimpleNamespace(market='fixture')
+    calls=[];clock=[0.];budget=[1.]
+    collision=TWPublicSourceUpdatePending(tmp_path,tmp_path/'source.lock')
+    def original(value):
+        assert value is cfg
+        calls.append('original')
+        if len(calls)==1:raise collision
+        return 'verified by original reader'
+    monkeypatch.setattr(runner.time,'monotonic',lambda:clock[0])
+    monkeypatch.setattr(runner.time,'sleep',lambda n:clock.__setitem__(0,clock[0]+n))
+    monkeypatch.setattr(runner,'_verify_maintenance_gateway_generation',lambda:None)
+    bot=SimpleNamespace(_run_completed_session_signal_cache_sync=original,_tw_public_refresh_in_progress=lambda:busy)
+    if expected=='ok':
+        assert runner._read_postclose_cache_with_writer_retry(bot,cfg,budget,allow_wait=lambda:allowed)=='verified by original reader'
+        assert calls==['original','original'] and budget==[.5]
+    else:
+        with pytest.raises(TWPublicSourceUpdatePending):
+            runner._read_postclose_cache_with_writer_retry(bot,cfg,budget,allow_wait=lambda:allowed)
+        assert calls==['original']
+
 _REAL_WAIT_FOR_TW_PUBLIC_REFRESH = runner._wait_for_tw_public_refresh
 
 
@@ -467,6 +490,25 @@ def test_empty_cache_scope_is_not_a_successful_cache_build(isolated_worker):
     assert emissions[-1]["status"] == "signal_cache_not_applicable"
 
 
+def test_signal_cache_defers_a_long_source_writer_before_systemd_timeout(isolated_worker, monkeypatch):
+    status_path, emissions = isolated_worker
+    bot = runner._load_discord_bot()
+    monkeypatch.setenv("STOCKAGENT_ARTIFACT_SOURCE_WAIT_SECONDS", "900")
+    monkeypatch.setattr(runner, "_wait_for_tw_public_refresh", _REAL_WAIT_FOR_TW_PUBLIC_REFRESH)
+    monkeypatch.setattr(bot, "_tw_public_refresh_in_progress", lambda: True)
+    monkeypatch.setattr(runner, "_populate_postclose_signal_caches",
+                        lambda *_args, **_kwargs: pytest.fail("no ready sources"))
+    clock = [0.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(runner.time, "sleep", lambda n: clock.__setitem__(0, clock[0] + n))
+
+    assert runner.run_once(signal_cache_only=True) == 0
+    assert clock[0] == 15.0
+    receipt = json.loads(status_path.read_text())["signal_cache_maintenance_run"]
+    assert receipt["status"] == "waiting_source" and receipt["deferred"] == 1
+    assert emissions[-1]["retry_owner"] == "postclose_wakeup"
+
+
 def test_cache_failure_remains_visible_even_when_history_completed(isolated_worker, monkeypatch):
     status_path, _ = isolated_worker
     history = {"status": "complete", "run_id": "history-owner", "updated_at": "2026-10-29T15:47:03+08:00"}
@@ -599,6 +641,78 @@ def test_completed_session_retry_never_creates_or_relabels_a_job(
     now = datetime(2026, 10, 18, 15, tzinfo=ZoneInfo("Asia/Taipei"))
     assert runner._completed_session_retry_key(cfg, status, now=now) is None
     assert status_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("state", ["failed", "running", "waiting_source"])
+def test_closed_day_resumes_original_job_after_accepted_source_advances(
+    isolated_worker, monkeypatch, state,
+):
+    status_path, _ = isolated_worker
+    bot = runner.discord_bot
+    cfg = SimpleNamespace(market="market", day_trade_simulation_enabled=True)
+    status = SimpleNamespace(data=SimpleNamespace(fresh=True))
+    old_key = "2026-11-12:market:artifact_backfill"
+    job = dict(_pending_job(state), key=old_key)
+    status_path.write_text(json.dumps({"jobs": {old_key: job}}))
+    before = status_path.read_bytes()
+    monkeypatch.setattr(bot, "_completed_session_target_date", lambda _: "2026-11-13")
+    now = datetime(2026, 11, 14, 2, tzinfo=ZoneInfo("Asia/Taipei"))
+    assert runner._completed_session_retry_key(cfg, status, now=now) == old_key
+    assert status_path.read_bytes() == before
+
+
+def test_completed_session_retry_does_not_resurrect_superseded_failures(isolated_worker, monkeypatch):
+    status_path, _ = isolated_worker
+    bot = runner.discord_bot
+    cfg = SimpleNamespace(market="market", day_trade_simulation_enabled=True)
+    status = SimpleNamespace(data=SimpleNamespace(fresh=True))
+    old_key = "2026-11-05:market:artifact_backfill"
+    latest_key = "2026-11-12:market:artifact_backfill"
+    jobs = {old_key: dict(_pending_job("failed"), key=old_key),
+            latest_key: dict(_pending_job("ready"), key=latest_key)}
+    status_path.write_text(json.dumps({"jobs": jobs}))
+    monkeypatch.setattr(bot, "_completed_session_target_date", lambda _: "2026-11-13")
+    now = datetime(2026, 11, 14, 2, tzinfo=ZoneInfo("Asia/Taipei"))
+    assert runner._completed_session_retry_key(cfg, status, now=now) is None
+
+
+@pytest.mark.parametrize("case,expected",[
+    ("verified","2026-11-27:market:artifact_backfill"),("other_version",None),
+    ("already_complete",None),("unknown_fold",None),("older_failure",None),
+    ("already_queued",None),("no_committed_signal",None),("future_publication",None),
+    ("busy_source",None),("opening_runway",None),("stale_data",None),
+])
+def test_missing_job_uses_proved_original_close_not_weekend_or_prior_ready_row(isolated_worker,monkeypatch,case,expected):
+    from contextlib import nullcontext
+    from scripts import check_outside_tw_opening_resource_window as runway
+    from stockagent.live.tw_day_trade_daily_references import ReferenceGeneration
+    status_path,_=isolated_worker;bot=runner.discord_bot
+    now=datetime(2026,11,29,22,tzinfo=ZoneInfo("Asia/Taipei"));target="2026-11-27"
+    cfg=SimpleNamespace(market="market",config_path="cfg",day_trade_simulation_enabled=True)
+    status=SimpleNamespace(data=SimpleNamespace(fresh=case!="stale_data",expected_latest_date=target))
+    prior="2026-11-26:market:artifact_backfill";key=target+":market:artifact_backfill"
+    jobs={prior:dict(_pending_job("failed" if case=="older_failure" else "ready"),key=prior)}
+    if case=="already_queued":jobs[key]=dict(_pending_job("failed"),key=key)
+    status_path.write_text(json.dumps({"jobs":jobs}));saved=status_path.read_bytes()
+    gen=ReferenceGeneration("close",target,target,"a"*64,"2026-11-30T07:00:00+08:00" if case=="future_publication"
+                            else "2026-11-29T21:00:00+08:00")
+    monkeypatch.setattr(bot,"_completed_session_target_date",lambda _:target)
+    monkeypatch.setattr(bot,"_effective_market_config",lambda value:value)
+    monkeypatch.setattr(bot,"load_config_cached",lambda _:SimpleNamespace(data=SimpleNamespace(parquet_root="stocks")))
+    monkeypatch.setattr(bot,"_accepted_close_reference_generation",lambda _:gen)
+    def guard(_):
+        if case=="busy_source":raise runner.TWPublicSourceUpdatePending(status_path.parent,status_path.with_suffix(".lock"))
+        return nullcontext()
+    monkeypatch.setattr(bot,"live_tw_public_source_read_guard",guard)
+    monkeypatch.setattr(bot,"_committed_reference",lambda *_:
+        None if case=="no_committed_signal" else (object() if case=="other_version" else gen,))
+    monkeypatch.setattr(bot,"_formal_history_completed_date",lambda _:target if case=="already_complete"
+                        else None if case=="unknown_fold" else "2026-11-26")
+    monkeypatch.setattr(runway,"evaluate",lambda *a,**k:{"allowed":case!="opening_runway"})
+    monkeypatch.setattr(runner,"_current_history_year",lambda **_:2026)
+    hint=runner._verified_missing_history_job(bot,cfg,status,now)
+    assert (hint and hint["key"])==expected and saved==status_path.read_bytes()
+    if hint:assert hint["session_date"]==target and hint["actual_dispatch_check"]==now.isoformat()
 
 
 @pytest.mark.parametrize("gate", ["source_stale", "receipt_unaccepted", "opening", "interactive"])

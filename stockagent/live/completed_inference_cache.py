@@ -9,6 +9,8 @@ constructs a model, transfers to CUDA, or requires a working GPU.
 from __future__ import annotations
 
 import ast
+import ctypes
+from collections import OrderedDict
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from functools import lru_cache
@@ -20,6 +22,7 @@ import os
 from pathlib import Path
 import pickle
 import stat
+import sys
 import threading
 import time
 from typing import Any, Callable, Iterator
@@ -267,6 +270,127 @@ def _generation_from_stat(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+class _FeatureGenerationWatch:
+    """Exact local-kernel invalidation, not a time/directory-mtime cache."""
+    def __init__(self):
+        self.fd = -1
+        self.pid = os.getpid()
+        self.identity = None
+        self.facts = None
+
+    def close(self):
+        if self.fd >= 0:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+        self.fd, self.identity, self.facts = -1, None, None
+
+
+_FEATURE_WATCHES: OrderedDict[str, _FeatureGenerationWatch] = OrderedDict()
+_FEATURE_WATCH_LOCK = threading.RLock()
+
+
+def _reset_feature_generation_watches():
+    global _FEATURE_WATCH_LOCK
+    # Child descriptors reference the parent's kernel queue. Never drain it.
+    for watch in _FEATURE_WATCHES.values():
+        watch.close()
+    _FEATURE_WATCHES.clear()
+    _FEATURE_WATCH_LOCK = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_feature_generation_watches)
+
+
+def _watchable_local_directory(directory: Path) -> bool:
+    if sys.platform != "linux":
+        return False
+    try:
+        target = str(directory.resolve(strict=True))
+        matches = []
+        for line in Path("/proc/self/mountinfo").read_text().splitlines():
+            left, right = line.split(" - ", 1)
+            mount = left.split()[4].replace("\\040", " ").replace("\\134", "\\")
+            if target == mount or target.startswith(mount.rstrip("/") + "/"):
+                matches.append((len(mount), right.split()[0]))
+        return bool(matches and max(matches)[1] in {"ext4", "xfs", "btrfs", "tmpfs"})
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def _legacy_feature_generation_facts(directory: Path):
+    """Reuse only regular legacy files on a verified local watchable mount.
+
+    Manifest/member SHA acceptance stays with ParquetSource. Files outside a
+    watched directory, unknown filesystems and unavailable watches stay full-scan.
+    One lock coalesces scans and protects the nonblocking event queue's owner.
+    """
+    if os.getenv("STOCKAGENT_LIVE_FEATURE_GENERATION_WATCH", "1") == "0":
+        return None
+    from stockagent.data.partitioned_parquet import MANIFEST_SUFFIX
+    key = str(directory)
+    with _FEATURE_WATCH_LOCK:
+        watch = _FEATURE_WATCHES.get(key)
+        try:
+            generation = _generation_from_stat(directory.stat())
+            if watch is not None and watch.pid != os.getpid():
+                watch.close()
+                _FEATURE_WATCHES.pop(key)
+                watch = None
+            if watch is not None:
+                try:
+                    dirty = bool(os.read(watch.fd, 65536))
+                except BlockingIOError:
+                    dirty = False
+                if not dirty and watch.identity == generation and watch.facts is not None:
+                    _FEATURE_WATCHES.move_to_end(key)
+                    return watch.facts
+                watch.close()
+                _FEATURE_WATCHES.pop(key)
+                watch = None
+            if not _watchable_local_directory(directory):
+                return None
+            watch = _FeatureGenerationWatch()
+            native = ctypes.CDLL(None, use_errno=True)
+            init, add = native.inotify_init1, native.inotify_add_watch
+            init.argtypes, init.restype = [ctypes.c_int], ctypes.c_int
+            add.argtypes, add.restype = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32], ctypes.c_int
+            watch.fd = init(os.O_NONBLOCK | os.O_CLOEXEC)
+            if watch.fd < 0 or add(watch.fd, os.fsencode(directory), 0x00002FCE) < 0:
+                watch.close()
+                return None
+            # Install before scanning: a write during the scan cannot silently
+            # become an indefinitely reused generation, even if mtime is restored.
+            with os.scandir(directory) as entries:
+                selected = [entry for entry in entries if entry.name.endswith(
+                    ("_features.parquet", "_features.parquet" + MANIFEST_SUFFIX))]
+            if any(entry.is_symlink() or not entry.name.endswith("_features.parquet")
+                   or not entry.is_file() for entry in selected):
+                watch.close()
+                return None
+            facts = tuple(sorted((entry.path, _generation_from_stat(entry.stat())) for entry in selected))
+            try:
+                dirty = bool(os.read(watch.fd, 65536))
+            except BlockingIOError:
+                dirty = False
+            if dirty or _generation_from_stat(directory.stat()) != generation:
+                watch.close()
+                return None
+            watch.identity, watch.facts = generation, facts
+            _FEATURE_WATCHES[key] = watch
+            while len(_FEATURE_WATCHES) > 16:
+                _, old = _FEATURE_WATCHES.popitem(last=False)
+                old.close()
+            return facts
+        except (OSError, AttributeError, ValueError):
+            if watch is not None:
+                watch.close()
+            _FEATURE_WATCHES.pop(key, None)
+            return None
+
+
 def _parquet_source_generations(paths=(), *, feature_roots=()):
     """Generation-only cache key, with the canonical manifest proof intact.
 
@@ -289,6 +413,10 @@ def _parquet_source_generations(paths=(), *, feature_roots=()):
 
     for directory in feature_roots:
         directory = Path(directory).absolute()
+        legacy = _legacy_feature_generation_facts(directory)
+        if legacy is not None:
+            generations.update(legacy)
+            continue
         try:
             with os.scandir(directory) as entries:
                 selected = {entry.name: entry for entry in entries if entry.name.endswith(

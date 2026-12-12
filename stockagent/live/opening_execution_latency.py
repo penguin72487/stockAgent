@@ -6,6 +6,7 @@ unchanged minute marks do not generate another fsync or full-ledger scan.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime
 import json
 import math
@@ -17,6 +18,88 @@ from stockagent.live.market_config import SIGNAL_UPDATE_PROGRESSIVE
 
 
 _phase_thread_identity = threading.current_thread
+
+
+class ModelInferenceAdmission:
+    """One non-preemptive model owner; initial signals precede queued revisions.
+
+    Preserve serialized Torch/cache access. Equal-priority work is FIFO, while
+    an already-running forward is never interrupted or moved to another owner.
+    The ordinary Lock interface remains available for warmup/maintenance callers.
+    """
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._held = False
+        self._sequence = 0
+        self._waiters: dict[int, int] = {}
+        self._owner: dict[str, Any] | None = None
+
+    def acquire(self, blocking=True, timeout=-1, *, priority=1, owner=None):
+        if not blocking and timeout != -1:
+            raise ValueError("can't specify a timeout for a non-blocking call")
+        if timeout < 0 and timeout != -1:
+            raise ValueError("timeout value must be positive")
+        deadline = None if timeout == -1 else time.monotonic() + timeout
+        with self._condition:
+            if not blocking and (self._held or self._waiters):
+                return False
+            ticket = self._sequence
+            self._sequence += 1
+            self._waiters[ticket] = priority
+            try:
+                while self._held or min(self._waiters, key=lambda key: (self._waiters[key], key)) != ticket:
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0:
+                        return False
+                    self._condition.wait(timeout=remaining)
+                self._held = True
+                self._owner = {"owner": owner or threading.current_thread().name,
+                    "priority": priority, "acquired_monotonic": time.monotonic()}
+                return True
+            finally:
+                del self._waiters[ticket]
+                self._condition.notify_all()
+
+    def release(self):
+        with self._condition:
+            if not self._held:
+                raise RuntimeError("release unlocked model admission")
+            self._held = False
+            self._owner = None
+            self._condition.notify_all()
+
+    def locked(self):
+        with self._condition:
+            return self._held
+
+    def snapshot(self):
+        with self._condition:
+            current = dict(self._owner or {})
+            acquired = current.pop("acquired_monotonic", None)
+            return {"contract": "serialized_priority_fifo_model_admission_v1",
+                "owner": current or None,
+                "held_ms": round((time.monotonic() - acquired) * 1000, 3) if acquired is not None else None,
+                "queued_by_priority": {str(p): sum(value == p for value in self._waiters.values())
+                    for p in set(self._waiters.values())}}
+
+    @contextmanager
+    def claim(self, *, owner, priority, timing=None):
+        if timing is not None:
+            timing["model_admission_at_request"] = self.snapshot()
+            timing["model_admission_priority"] = priority
+        self.acquire(owner=owner, priority=priority)
+        try:
+            yield
+        finally:
+            self.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *_exc):
+        self.release()
 
 
 def nonnegative_duration_ms(value: Any) -> float | None:
@@ -182,6 +265,7 @@ def execution_quantities(mode: Mapping[str, Any]) -> dict[str, Any]:
     valid = all(isinstance(value, int) and not isinstance(value, bool) and value >= 0
                 for value in quantities.values())
     reasons = dict(mode.get("signal_reason_counts") or {})
+    capacity_proxies = mode.get("entry_open_capacity_proxy_fill_count") or 0
     unsized = unsized_target_count(mode)
     unsized_valid = isinstance(unsized, int) and not isinstance(unsized, bool) and unsized >= 0
     registered = signal_registration_committed(mode)
@@ -218,6 +302,7 @@ def execution_quantities(mode: Mapping[str, Any]) -> dict[str, Any]:
             "inventory_rebalance": inventory, "rebalance_reduction_fill_count": reductions}
     return {**quantities, "quantity_contract_valid": valid,
             **revision_progress,
+            **({"entry_open_capacity_proxy_fill_count": capacity_proxies} if capacity_proxies else {}),
             "known_sized_target_complete": bool(valid and requested > 0 and filled == requested),
             "all_target_complete": bool(complete), "no_execution_required": bool(no_order),
             "source_blocking_reason_counts": source_blockers,
@@ -231,7 +316,7 @@ def execution_quantities(mode: Mapping[str, Any]) -> dict[str, Any]:
                                       or str(mode.get("entry_fill_policy") or "").startswith("official_open")),
             "live_execution_eligible": mode.get("entry_fill_policy") in {
                 "causal_market_full_target_at_best_quote", "causal_best_quote"}
-                and not mode.get("entry_fill_is_synthetic"),
+                and not mode.get("entry_fill_is_synthetic") and not capacity_proxies,
             "ledger_state_divergence": bool(mode.get("ledger_state_divergence"))}
 
 

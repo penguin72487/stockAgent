@@ -30,7 +30,11 @@ def classify_rebalance_action(
         return "HOLD"
     if abs(target) <= float(position_eps) and abs(current) > float(position_eps):
         return "EXIT"
-    if abs(target) < abs(current) and np.sign(target) == np.sign(current):
+    # Inputs are Python float64 scalars. Zero and NaN cannot enter either
+    # same-sign branch; preserve their existing action semantics without two
+    # NumPy scalar dispatches for every reduction candidate.
+    if abs(target) < abs(current) and ((target > 0.0 and current > 0.0)
+                                      or (target < 0.0 and current < 0.0)):
         return "REDUCE"
     return "BUY" if delta > 0.0 else "SELL"
 

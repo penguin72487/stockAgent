@@ -8,15 +8,15 @@ position ledger used by the dashboard. Historical or missed-opening recovery
 is a distinct counterfactual contract: size/infer from the official 09:00 open,
 then value execution from a source-backed right-labelled 09:01 minute price.
 
-This module never calls a broker order API.  ``simulation_only`` and
-``production_order_possible`` are persisted in every status snapshot so a
-paper fill cannot be mistaken for a real exchange fill.
+Only an explicitly bound simulation session may route new live intentions.
+``simulation_only`` and ``production_order_possible`` remain part of every
+status snapshot; historical/research execution never enters that route.
 """
 
 from __future__ import annotations
 
 import csv
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from contextlib import contextmanager, nullcontext
@@ -148,6 +148,7 @@ ENTRY_FILL_POLICY_MARKET_AT_BEST_ELSE_OPEN_TICK: Final[str] = (
 ENTRY_FILL_POLICY_CAUSAL_MARKET_FULL_TARGET: Final[str] = (
     "causal_market_full_target_at_best_quote"
 )
+CAPACITY_OPEN_ENTRY_PROXY_CONTRACT: Final[str] = "paper_entry_observed_open_subscription_capacity_v1"
 ENTRY_FILL_POLICY_OFFICIAL_OPEN_AT_0901: Final[str] = "official_open_at_09_01"
 ENTRY_FILL_POLICY_0901_MINUTE_VWAP: Final[str] = (
     "official_open_signal_0900_execute_0901_vwap"
@@ -299,6 +300,12 @@ def _fresh_regular_execution_quote(
     return False
 
 
+INTERRUPTED_TARGETS_REPLAY_CONTRACT = "post_interruption_committed_targets_minute_replay_v1"
+INTERRUPTED_MINUTE_REPLAY_CONTRACTS = frozenset({
+    "post_interruption_retained_inventory_minute_replay_v1", INTERRUPTED_TARGETS_REPLAY_CONTRACT,
+})
+
+
 def _completed_minute_replay_quote(
     mode: Mapping[str, Any], quote: Mapping[str, Any], observed_at: datetime,
 ) -> bool:
@@ -307,13 +314,24 @@ def _completed_minute_replay_quote(
     stamp = _parse_timestamp(quote.get("quote_at"))
     low, high = _finite(quote.get("historical_bar_low")), _finite(quote.get("historical_bar_high"))
     opening, close = _finite(quote.get("historical_bar_open")), _finite(quote.get("valuation_price_0901"))
+    continuation = mode.get("historical_execution_continuation") or {}
+    continuation_after = _parse_timestamp(continuation.get("completed_after"))
+    retained_inventory_replay = bool(
+        continuation.get("contract") in INTERRUPTED_MINUTE_REPLAY_CONTRACTS
+        and continuation.get("simulation_only") is True
+        and continuation.get("broker_orders") is False
+        and continuation.get("original_entries_unchanged") is True
+        and continuation.get("session_date") == now.date().isoformat()
+        and continuation_after is not None and continuation_after < now
+        and now <= datetime.combine(now.date(), SESSION_CLOSE, tzinfo=TAIPEI)
+    )
     return bool(
         mode.get("simulation_replay") is True
-        and mode.get("counterfactual_open_replay") is True
+        and (mode.get("counterfactual_open_replay") is True or retained_inventory_replay)
         and mode.get("historical_minute_valuation") is True
-        and mode.get("entry_fill_contract") in (
+        and (retained_inventory_replay or mode.get("entry_fill_contract") in (
             REPLAY_FULL_COUNTERFACTUAL_CONTRACTS | {REPLAY_FILL_CONTRACT_0901_MINUTE_PRICE}
-        )
+        ))
         and mode.get("session_date") == now.date().isoformat()
         and quote.get("historical_minute_valuation") is True
         and quote.get("source") == "retained_right_labelled_1m_ohlcv_counterfactual"
@@ -1316,7 +1334,7 @@ def _prepare_entry_plan(
 
 
 def _atomic_json(
-    path: Path, payload: Mapping[str, Any], *, timings: dict[str, Any] | None = None,
+    path: Path, payload: Mapping[str, Any] | bytes, *, timings: dict[str, Any] | None = None,
     sync_directory: bool = True,
 ) -> None:
     started = perf_counter()
@@ -1326,7 +1344,7 @@ def _atomic_json(
         # Indentation sends the stdlib encoder through recursive Python code.
         # Machine-read state keeps every value/precision but uses the compact
         # C encoder; both durability barriers below are intentionally retained.
-        encoded = ledger_bytes(payload) + b"\n"
+        encoded = payload if isinstance(payload, bytes) else ledger_bytes(payload) + b"\n"
         encoded_at = perf_counter()
         with temporary.open("wb") as handle:
             handle.write(encoded)
@@ -1394,6 +1412,7 @@ def _publish_service_sync(
         "content_revision": receipt.get("content_revision"),
         "marker_generation": [stat.st_dev, stat.st_ino, stat.st_size,
                               stat.st_mtime_ns, stat.st_ctime_ns],
+        **({"recent_paper_events": receipt["recent_paper_events"]} if "recent_paper_events" in receipt else {}),
     }, timings=ack_timings, sync_directory=False)
 
 
@@ -1449,7 +1468,7 @@ def _append_jsonl_many(
     path.parent.mkdir(parents=True, exist_ok=True)
     encoded = ledger_lines_bytes(payloads)
     with (minute_curve_write_lock(path.parent) if path.name == "marks.jsonl" else nullcontext()):
-        append_paper_journal(path, encoded)
+        append_paper_journal(path, encoded, require_line_boundary=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1627,6 +1646,8 @@ def load_live_eligibility(
     """
 
     import polars as pl
+    from stockagent.data.partitioned_parquet import source_exists
+    from stockagent.data.polars_io import scan_parquet
 
     metadata = load_symbol_metadata(parquet_root)
     target_date = trading_date.isoformat()
@@ -1640,9 +1661,9 @@ def load_live_eligibility(
         venue_members: dict[str, bool] = {}
         latest_date: str | None = None
         error: str | None = None
-        if path.is_file():
+        if source_exists(path):
             try:
-                lazy = pl.scan_parquet(path)
+                lazy = scan_parquet(path)
                 latest_date = lazy.select(pl.col("date").max()).collect().item()
                 rows = (
                     lazy.filter(pl.col("date") == target_date)
@@ -1924,8 +1945,20 @@ class TwDayTradeSimulationEngine:
         publication_clock: Callable[[], datetime] | None = None,
         immutable_mode_snapshots: bool | None = None,
         allow_research_commit_repair: bool = False,
+        on_durable_progress: Callable[[str], None] | None = None,
+        publish_recent_events_projection: bool = False,
+        allow_capacity_open_entry_proxy: bool = False,
     ) -> None:
         self._publication_clock = publication_clock
+        self._allow_capacity_open_entry_proxy = allow_capacity_open_entry_proxy
+        self._broker_first_owner = None
+        self._broker_first_drafts = {}
+        self._on_durable_progress = on_durable_progress
+        self._recent_events_projection = None
+        if publish_recent_events_projection:
+            from stockagent.live.tw_day_trade_live_events import CommittedRecentEventsProjection
+            self._recent_events_projection = CommittedRecentEventsProjection()
+        self.last_financial_commit_metrics: dict[str, Any] | None = None
         # Only the native engine owner may opt in while holding its lease.
         # Readback and offline audit callers must never append a missing row.
         self._allow_research_commit_repair = allow_research_commit_repair
@@ -2065,6 +2098,16 @@ class TwDayTradeSimulationEngine:
             remaining = int(pending.get("remaining_shares") or 0)
             if quantity <= 0 or quantity > remaining or price is None:
                 return False
+            proxy = fill.get("fill_contract") == CAPACITY_OPEN_ENTRY_PROXY_CONTRACT
+            proof = (marker.get("opening_capacity_proxies") or {}).get(order_id) if isinstance(marker, Mapping) else None
+            if proxy != (proof is not None):
+                return False
+            if proxy and (fill.get("entry_capacity_proxy_evidence") != proof
+                          or proof.get("price") != price or proof.get("symbol") != symbol
+                          or order_row.get("order_type") != "PAPER_OPEN_CAPACITY_PROXY"
+                          or fill.get("quote_at") is not None or fill.get("broker_fill") is not False
+                          or fill.get("exchange_fill") is not False):
+                return False
             template = pending.get("position") or {}
             side = str(template.get("side") or "")
             if side not in {"long", "short"}:
@@ -2085,6 +2128,12 @@ class TwDayTradeSimulationEngine:
                 )
                 mode["positions"][position["position_id"]] = position
             previous_filled = int(position.get("filled_shares") or 0)
+            if proxy:
+                position["entry_price_source"] = CAPACITY_OPEN_ENTRY_PROXY_CONTRACT
+                position["entry_open_capacity_proxy_shares"] = int(
+                    position.get("entry_open_capacity_proxy_shares") or 0) + quantity
+            elif previous_filled == 0 and fill.get("quote_source"):
+                position["entry_price_source"] = fill["quote_source"]
             position["entry_price"] = (
                 previous_filled * float(position["entry_price"]) + quantity * price
             ) / (previous_filled + quantity)
@@ -2111,9 +2160,8 @@ class TwDayTradeSimulationEngine:
                 mode.get("cumulative_commission_rebate_accrued_twd") or 0.0
             ) + rebate
             mode["entry_fill_count"] = int(mode.get("entry_fill_count") or 0) + 1
-            mode["entry_best_quote_fill_count"] = int(
-                mode.get("entry_best_quote_fill_count") or 0
-            ) + 1
+            counter = "entry_open_capacity_proxy_fill_count" if proxy else "entry_best_quote_fill_count"
+            mode[counter] = int(mode.get(counter) or 0) + 1
             mode["entry_filled_shares"] = int(
                 mode.get("entry_filled_shares") or 0
             ) + quantity
@@ -2544,9 +2592,49 @@ class TwDayTradeSimulationEngine:
         finally:
             self._deferred_ledger_rows = None
 
+    @contextmanager
+    def _batched_order_intents(self):
+        """Group order-only work; never defer a fill's recovery boundary.
+
+        Preserve subclass row enrichment and an existing replay batch. The
+        canonical append owner still encodes the complete batch before writing
+        and fsyncs it before the caller can publish state or an event. An
+        interleaved fill flushes prior intents and uses its original write path.
+        """
+        owns_batch = self._deferred_ledger_rows is None
+        if owns_batch:
+            self.begin_deferred_ledger_writes()
+
+        def commit_immediately(operation, /, *args, **kwargs):
+            if not owns_batch:
+                return operation(*args, **kwargs)
+            self.flush_deferred_ledger_writes()
+            result = operation(*args, **kwargs)
+            self.begin_deferred_ledger_writes()
+            return result
+
+        try:
+            yield commit_immediately
+        except BaseException:
+            if owns_batch:
+                self._deferred_ledger_rows = None
+            raise
+        else:
+            if owns_batch:
+                self.flush_deferred_ledger_writes()
+
     def _append_ledger(self, path: Path, payload: Mapping[str, Any]) -> None:
         row = dict(payload)
         mode = (self.state.get("modes") or {}).get(str(row.get("market") or "")) or {}
+        context = mode.get("historical_execution_continuation") or {}
+        if (context.get("contract") == INTERRUPTED_TARGETS_REPLAY_CONTRACT
+                and row.get("session_date") == context.get("session_date")
+                and str(row.get("recorded_at") or "")[:10] == row["session_date"]):
+            # Keep minute/fill_at as the modeled market clock, not an assertion
+            # that the reconstruction had already been written on that day.
+            row.update(effective_at=row.get("effective_at") or row["recorded_at"],
+                       recorded_at=context["reconstructed_at"], simulation_replay=True,
+                       historical_execution_continuation=dict(context),broker_fill=False,exchange_fill=False)
         # Legacy readers use recorded_at as the replay's effective market
         # clock. Preserve it for the existing ABI but never imply that the
         # historical row was actually published at that clock.
@@ -2576,6 +2664,7 @@ class TwDayTradeSimulationEngine:
         latest_started: dict[str, tuple[tuple[str, str, int], str, str]] = {}
         latest_registered: dict[str, tuple[tuple[str, str, int], str, str]] = {}
         explicit_aborts: dict[tuple[str, str], dict[str, Any]] = {}
+        no_execution_recoveries: dict[tuple[str, str], dict[str, Any]] = {}
         with open_paper_journal(self.events_path, "r", encoding="utf-8") as handle:
             for sequence, line in enumerate(handle):
                 try:
@@ -2612,6 +2701,8 @@ class TwDayTradeSimulationEngine:
                         latest_registered[market] = ordered
                 elif event_name == "signal_commit_aborted_unwritten":
                     explicit_aborts[(market, signal_id)] = event
+                elif event_name == "signal_commit_reconciled_no_execution":
+                    no_execution_recoveries[(market, signal_id)] = event
 
         markets = set(latest_started) | set(latest_registered)
         for market in markets:
@@ -2619,6 +2710,19 @@ class TwDayTradeSimulationEngine:
             raw_registered = latest_registered.get(market)
             started = raw_started[1:] if raw_started is not None else None
             registered = raw_registered[1:] if raw_registered is not None else None
+            if started is not None and registered is not None:
+                recovery = no_execution_recoveries.get((market, started[0]))
+                mode = (self.state.get("modes") or {}).get(market) or {}
+                if recovery is not None:
+                    from stockagent.live.paper_signal_commit_recovery import accepted_no_execution
+                    previous = str(mode.get("signal_id") or "")
+                    if accepted_no_execution(self.state_dir, recovery, signal_id=started[0],
+                            previous_signal_id=previous, registered_signal_id=registered[0],
+                            market=market, session_date=started[1]):
+                        # A proven no-execution reconciliation preserves the
+                        # accepted inventory/signal and original publications.
+                        # It is neither a new signal registration nor a fill.
+                        started = registered = (previous, started[1])
             if started is not None and registered is not None and started != registered:
                 abort = explicit_aborts.get((market, started[0]))
                 if abort is not None:
@@ -2885,7 +2989,8 @@ class TwDayTradeSimulationEngine:
                 f"invalid_contract_delivery_month:{delivery_month}"
             )
             return None
-        if not self.final_settlement_path.is_file():
+        from stockagent.data.working_parquet import reference_path
+        if not self.final_settlement_path.is_file() and not reference_path(self.final_settlement_path).is_file():
             self._tx_final_settlement_error = (
                 f"missing_official_final_settlement_file:{self.final_settlement_path}"
             )
@@ -2893,27 +2998,18 @@ class TwDayTradeSimulationEngine:
         try:
             import polars as pl
 
-            frame = pl.read_parquet(self.final_settlement_path)
-            required = {"settlement_date", "final_settlement_price"}
-            if not required <= set(frame.columns):
-                raise ValueError(
-                    "official final-settlement file lacks settlement_date or price"
-                )
-            series_column = (
-                "option_series"
-                if "option_series" in frame.columns
-                else "contract_delivery_month"
-                if "contract_delivery_month" in frame.columns
-                else None
-            )
-            if series_column is None:
-                raise ValueError(
-                    "official final-settlement file lacks a contract month column"
-                )
-            matched = frame.filter(
-                (pl.col("settlement_date") == delivery_date)
-                & (pl.col(series_column).cast(pl.String) == month)
-            )
+            from stockagent.data.partitioned_parquet import ParquetSource
+            with ParquetSource(self.final_settlement_path) as source:
+                columns = source.schema.names
+                if not {"settlement_date","final_settlement_price"} <= set(columns):
+                    raise ValueError("official final-settlement file lacks settlement_date or price")
+                series_column = next((k for k in ("option_series","contract_delivery_month") if k in columns),None)
+                if series_column is None:
+                    raise ValueError("official final-settlement file lacks a contract month column")
+                matched = (source.scan().filter((pl.col("settlement_date")==delivery_date)
+                            & (pl.col(series_column).cast(pl.String)==month))
+                           .select([k for k in ("final_settlement_price","source_file","source_sha256","source_url")
+                                    if k in columns]).collect())
             if matched.height != 1:
                 self._tx_final_settlement_error = (
                     "missing_official_tx_final_settlement:"
@@ -2922,7 +3018,7 @@ class TwDayTradeSimulationEngine:
                 return None
             row = matched.row(0, named=True)
             price = _finite(row.get("final_settlement_price"))
-            if price is None:
+            if price is None or price <= 0:
                 raise ValueError("official TX final settlement is not positive finite")
         except Exception as exc:
             self._tx_final_settlement_error = (
@@ -3065,8 +3161,24 @@ class TwDayTradeSimulationEngine:
             / session_date
             / self._position_history_filename(mode.get("market"))
         )
+        correction = mode.get("manual_close_settlement")
+        manual_close_correction = (
+            isinstance(correction, Mapping)
+            and correction.get("contract") in {
+                "user_authorized_official_close_paper_settlement_v1",
+                "user_authorized_last_traded_price_paper_settlement_v1",
+            }
+            and correction.get("session_date") == session_date
+            and correction.get("broker_fill") is False
+            and type(correction.get("remaining_count")) is int
+            and correction["remaining_count"] == 0
+            and _parse_timestamp(correction.get("recorded_at")) == archived_at
+            and all(type(position.get("signed_shares")) is int and position["signed_shares"] == 0
+                    for position in positions)
+        )
         if (mode.get("margin_carry_contract") == MARGIN_CARRY_CONTRACT
-                and archived_at.date().isoformat() > session_date and destination.is_file()):
+                and archived_at.date().isoformat() > session_date and destination.is_file()
+                and not manual_close_correction):
             return  # freeze prior-close inventory before next-day interest/marks
         _atomic_json(
             destination,
@@ -3087,6 +3199,7 @@ class TwDayTradeSimulationEngine:
                 "simulation_only": True,
                 "production_order_possible": False,
                 "positions": positions,
+                **({"manual_close_settlement": dict(correction)} if manual_close_correction else {}),
             },
         )
 
@@ -3395,7 +3508,10 @@ class TwDayTradeSimulationEngine:
         path = Path(reference_path).expanduser().resolve()
         self._corporate_action_reference_path = path
         try:
-            stat = path.stat()
+            from stockagent.data.partitioned_parquet import ParquetSource, resolve_source
+            from stockagent.data.working_parquet import byte_object_receipt
+            selected = resolve_source(path)
+            stat = selected.stat()
             summary_path = path.with_suffix(".summary.json")
             summary_stat = summary_path.stat()
             signature = (
@@ -3403,36 +3519,44 @@ class TwDayTradeSimulationEngine:
                 stat.st_ino,
                 stat.st_size,
                 stat.st_mtime_ns,
+                stat.st_ctime_ns,
                 summary_stat.st_dev,
                 summary_stat.st_ino,
                 summary_stat.st_size,
                 summary_stat.st_mtime_ns,
+                summary_stat.st_ctime_ns,
             )
             if signature == self._corporate_action_cache_signature:
                 return
             summary = json.loads(summary_path.read_text(encoding="utf-8"))
             if (
                 not isinstance(summary, Mapping)
-                or not bool(summary.get("coverage_complete"))
+                or summary.get("coverage_complete") is not True
                 or int(summary.get("failure_count") or 0) != 0
             ):
                 raise ValueError("corporate-action completeness receipt failed")
             coverage_end = date.fromisoformat(str(summary.get("end_date") or ""))
             import polars as pl
 
-            frame = (
-                pl.scan_parquet(path)
-                .filter(pl.col("symbol").is_in([row[1] for row in STOCK_BENCHMARKS]))
-                .select(
-                    pl.col("date").cast(pl.Date),
-                    pl.col("symbol").cast(pl.String),
-                    pl.col("previous_close").cast(pl.Float64),
-                    pl.col("reference_price").cast(pl.Float64),
-                    pl.col("event_type").cast(pl.String),
+            with ParquetSource(path) as source:
+                if source.path != selected.resolve(strict=True):
+                    raise ValueError("corporate-action generation changed before read")
+                if source.manifest or int(summary.get("schema_version") or 0) >= 3 or "output_receipt" in summary:
+                    expected = summary.get("output_receipt")
+                    actual = byte_object_receipt(path)
+                    if (not isinstance(expected, Mapping) or not expected.get("sha256")
+                            or any(expected.get(k) != actual.get(k) for k in ("size","sha256","source_byte_lineage"))):
+                        raise ValueError("benchmark corporate-action receipt does not match its source")
+                frame = (source.scan()
+                    .filter(pl.col("symbol").is_in([row[1] for row in STOCK_BENCHMARKS]))
+                    .select(pl.col("date").cast(pl.Date), pl.col("symbol").cast(pl.String),
+                            pl.col("previous_close").cast(pl.Float64), pl.col("reference_price").cast(pl.Float64),
+                            pl.col("event_type").cast(pl.String))
+                    .sort(["symbol", "date"]).collect()
                 )
-                .sort(["symbol", "date"])
-                .collect()
-            )
+            after = summary_path.stat()
+            if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != signature[5:]:
+                raise ValueError("corporate-action summary changed during read")
             by_symbol: dict[str, list[dict[str, Any]]] = {}
             for item in frame.iter_rows(named=True):
                 by_symbol.setdefault(str(item["symbol"]), []).append(dict(item))
@@ -4648,6 +4772,13 @@ class TwDayTradeSimulationEngine:
         recorded_at: datetime | None = None,
         **payload: Any,
     ) -> None:
+        continuation = (self.state.get("modes", {}).get(payload.get("market"), {})
+                        .get("historical_execution_continuation") or {})
+        if (continuation.get("contract") in INTERRUPTED_MINUTE_REPLAY_CONTRACTS
+                and continuation.get("session_date") == _now_taipei(recorded_at).date().isoformat()):
+            payload = {**payload, "effective_at": _iso(recorded_at),
+                       "historical_execution_continuation": dict(continuation)}
+            recorded_at = (self._publication_clock() if self._publication_clock else _now_taipei())
         self._append_ledger(
             self.events_path,
             {"recorded_at": _iso(recorded_at), "event": event, **payload},
@@ -5489,6 +5620,9 @@ class TwDayTradeSimulationEngine:
         prior_session_date = str(mode.get("session_date") or "")
         if prior_session_date and prior_session_date != observed.date().isoformat():
             self._archive_mode_positions(mode, archived_at=observed)
+            # Retain the audited continuation on archived cohorts, never let
+            # yesterday's offline quote admission label today's live decisions.
+            mode.pop("historical_execution_continuation", None)
             if "nontrade_settlement_count" in mode:
                 # The prior session's paper book is archived; its assumed PnL
                 # remains cumulative but its execution warning is not today's.
@@ -5751,6 +5885,11 @@ class TwDayTradeSimulationEngine:
                     plan["filled_shares"] = int(quantity)
                     plan["status"] = "partial_depth" if quantity else "blocked"
                     plan["reason"] = "account_nav_budget_exhausted"
+        if self._broker_first_active(mode, observed) and not counterfactual_open_replay:
+            for plan in plans:
+                if int(plan["filled_shares"]) > 0:
+                    plan["broker_first_reserved_shares"] = int(plan["filled_shares"])
+                    plan.update(filled_shares=0, status="ready", reason="waiting_broker_simulation")
         for plan in plans:
             # Flags describe actual additions after inventory netting and
             # funding, not the now-superseded flat-account preview quantity.
@@ -5918,6 +6057,7 @@ class TwDayTradeSimulationEngine:
                     "account_nav_budget_exhausted",
                     "waiting_non_trial_quote",
                     "waiting_opposite_inventory_reduction",
+                    "waiting_broker_simulation",
                 }
             )
             historical_minute_retryable = (
@@ -6073,6 +6213,10 @@ class TwDayTradeSimulationEngine:
                     "sizing_pending": unsized_source_wait,
                     "last_wait_reason": row.get("opening_price_wait_reason") if unsized_source_wait else reason,
                 }
+                if "broker_first_reserved_shares" in plan:
+                    mode["pending_entry_orders"][symbol]["broker_first_reserved_shares"] = plan["broker_first_reserved_shares"]
+                if self._broker_first_active(mode, observed) and plan.get("target_signed_shares") is not None:
+                    mode["pending_entry_orders"][symbol]["broker_first_target_signed_shares"] = plan["target_signed_shares"]
             if filled_shares <= 0:
                 continue
             mode["positions"][position_id] = position
@@ -6334,6 +6478,7 @@ class TwDayTradeSimulationEngine:
                 and entry_filled_shares == entry_requested_shares):
             mode["entry_sweep_completed_at"] = observed.isoformat(timespec="seconds")
         mode["entry_best_quote_fill_count"] = entry_best_quote_fill_count
+        mode["entry_open_capacity_proxy_fill_count"] = 0
         mode["entry_synthetic_fallback_fill_count"] = (
             entry_synthetic_fallback_fill_count
         )
@@ -6578,6 +6723,10 @@ class TwDayTradeSimulationEngine:
             "entry_price_guard_contract": ENTRY_PRICE_GUARD_CONTRACT,
             "simulation_only": True,
         })
+        context = mode.get("historical_execution_continuation") or {}
+        if context.get("contract") == INTERRUPTED_TARGETS_REPLAY_CONTRACT and context.get("session_date")==now.date().isoformat():
+            rejection_records[-1].update(effective_at=now.isoformat(),recorded_at=context["reconstructed_at"],
+                historical_execution_continuation=dict(context),simulation_replay=True,broker_fill=False,exchange_fill=False)
         return True
 
     def _retry_historical_minute_entry_orders(
@@ -6790,6 +6939,12 @@ class TwDayTradeSimulationEngine:
                 "take_profit_price": template.get("take_profit_price"),
                 "stop_trigger_price": template.get("stop_trigger_price"),
             }
+            continuation = mode.get("historical_execution_continuation") or {}
+            if continuation.get("contract") == INTERRUPTED_TARGETS_REPLAY_CONTRACT:
+                common.update(effective_at=common["recorded_at"],
+                    recorded_at=_iso(self._publication_clock() if self._publication_clock else _now_taipei()),
+                    historical_execution_continuation=dict(continuation),
+                    simulation_replay=True, broker_fill=False, exchange_fill=False)
             self._order(
                 common
                 | {
@@ -7061,6 +7216,15 @@ class TwDayTradeSimulationEngine:
             mode["pending_reduction_shares"] = sum(int(o.get("remaining_shares") or 0)
                 for o in orders.values() if o.get("status") == "working")
             return
+        if self._broker_first_active(mode, now):
+            for symbol, order, lots, remaining, quote, price, sequence in candidates:
+                for position in lots:
+                    if remaining <= 0:
+                        break
+                    planned = self._close_position(position, mode, price=price, quote=quote, now=now,
+                        reason="next_signal_inventory_delta", order_type="MKT", quantity=remaining)
+                    remaining -= int(planned or 0)
+            return
         mode["entry_retry_pending_commit"] = {
             "contract": "progressive_fifo_reduction_batch_v1", "signal_id": mode["signal_id"],
             "order_ids": [f"{p['position_id']}:{mode['signal_id']}:reduction:{seq}"
@@ -7097,12 +7261,50 @@ class TwDayTradeSimulationEngine:
                 "signal_id": mode["signal_id"]}
             raise
 
+    def _capacity_open_entry_reference(self, mode, symbol, quote, signal_at, now):
+        """Allow a local paper price assumption without forging a Quote."""
+        if (not self._allow_capacity_open_entry_proxy
+                or mode.get("entry_fill_policy") != ENTRY_FILL_POLICY_CAUSAL_MARKET_FULL_TARGET
+                or mode.get("session_date") != now.date().isoformat()
+                or not LIVE_ENTRY_GATE <= now.time() < EXIT_LIMIT_TIME or signal_at > now
+                or any(mode.get(field) for field in (
+                    "simulation_replay", "counterfactual_open_replay", "historical_execution_continuation"))
+                or self._broker_first_active(mode, now)
+                or quote.get("source") != "shioaji_stock_quote_stream"
+                or quote.get("stream_capacity_limited") is not True
+                or quote.get("stream_subscribed") is not False
+                or quote.get("capacity_proxy_excluded") is not False
+                or quote.get("suspend") in (True, 1) or quote.get("simtrade") is True
+                or self._fresh_regular_quote(quote, now)):
+            return None
+        from stockagent.live.tw_day_trade_broker_first import LEDGER_FIELD
+        if (mode.get(LEDGER_FIELD) or {}).get("intents"):
+            # An inactive/restarting native owner is not evidence that no
+            # order was sent. Keep the existing durable intent authority.
+            return None
+        facts = quote.get("capacity_open_entry_reference")
+        if (not isinstance(facts, Mapping) or facts.get("symbol") != symbol
+                or facts.get("session_date") != mode["session_date"]):
+            return None
+        observed = _parse_timestamp(facts.get("source_open_observation_at"))
+        known = _parse_timestamp(facts.get("source_available_by"))
+        price = facts.get("price")
+        lower, upper = (_finite(facts.get(key)) for key in ("lower_limit", "upper_limit"))
+        if (observed is None or known is None or not observed <= known <= now
+                or observed.date() != now.date() or observed.time() < LIVE_ENTRY_GATE
+                or not facts.get("source") or not facts.get("receipt_sha256")
+                or not facts.get("official_universe_fingerprint")
+                or _finite(price) is None or lower is None or upper is None or not lower <= float(price) <= upper):
+            return None
+        return facts
+
     def _size_pending_opening_orders(self, mode, quotes, now):
         """Resolve only unsized names, retaining the published weights and NAV.
 
         A private zero-fill template is not inventory. Only a fresh, causal,
         non-trial source with today's real open and legal limits can turn it
-        into the existing market-order retry path. No inference or fake price.
+        into the existing market-order retry path. The opt-in paper capacity
+        assumption has its own same-session open/dated-limits proof.
         """
         orders = mode.get("pending_entry_orders") or {}
         if mode.get("session_date") != now.date().isoformat():
@@ -7115,9 +7317,15 @@ class TwDayTradeSimulationEngine:
                 order["status"] = "cancelled_exit_priority"
                 continue
             quote = dict(quotes.get(symbol) or {})
-            if signal_at is None or not self._fresh_regular_quote(quote, now) or not _quote_after_signal(quote, signal_at):
+            if signal_at is None:
                 continue
-            opening, upper, lower = (_finite(quote.get(key)) for key in ("open", "upper_limit", "lower_limit"))
+            if self._fresh_regular_quote(quote, now) and _quote_after_signal(quote, signal_at):
+                opening, upper, lower = (_finite(quote.get(key)) for key in ("open", "upper_limit", "lower_limit"))
+            else:
+                facts = self._capacity_open_entry_reference(mode, symbol, quote, signal_at, now)
+                if facts is None:
+                    continue
+                opening, upper, lower = (_finite(facts.get(key)) for key in ("price", "upper_limit", "lower_limit"))
             if opening is None or upper is None or lower is None or not lower <= opening <= upper:
                 continue
             template = order["position"]
@@ -7372,14 +7580,18 @@ class TwDayTradeSimulationEngine:
                 continue
             quote = dict(quotes.get(symbol) or {})
             quote_at = _parse_timestamp(quote.get("quote_at"))
+            proxy = None
             if not self._fresh_regular_quote(quote, now):
-                order["last_wait_reason"] = "waiting_fresh_regular_session_quote"
-                continue
-            if quote_at is None or not _quote_after_signal(quote, signal_at):
+                proxy = self._capacity_open_entry_reference(mode, symbol, quote, signal_at, now)
+                if proxy is None:
+                    order["last_wait_reason"] = "waiting_fresh_regular_session_quote"
+                    continue
+            elif quote_at is None or not _quote_after_signal(quote, signal_at):
                 order["last_wait_reason"] = "quote_not_after_signal"
                 continue
             side = str(template["side"])
-            price = _finite(quote.get("ask" if side == "long" else "bid"))
+            price = (_finite(proxy.get("price")) if proxy is not None else
+                     _finite(quote.get("ask" if side == "long" else "bid")))
             if price is None:
                 order["last_wait_reason"] = (
                     "no_executable_best_ask"
@@ -7388,7 +7600,9 @@ class TwDayTradeSimulationEngine:
                 )
                 order["last_quote_at"] = quote.get("quote_at")
                 continue
-            if not float(template["lower_limit"]) <= price <= float(template["upper_limit"]):
+            if (not float(template["lower_limit"]) <= price <= float(template["upper_limit"])
+                    or (proxy is not None and (proxy["lower_limit"] != template["lower_limit"]
+                                               or proxy["upper_limit"] != template["upper_limit"]))):
                 order["last_wait_reason"] = "execution_price_outside_daily_limits"
                 continue
             if not bool(
@@ -7404,6 +7618,10 @@ class TwDayTradeSimulationEngine:
                 continue
             order.pop("last_wait_reason", None)
             order["last_quote_at"] = quote.get("quote_at")
+            if proxy is not None:
+                # Internal accounting metadata only: do not mark this as a
+                # fresh best quote, synthesize an exchange clock or send it.
+                quote = {"entry_capacity_proxy_evidence": dict(proxy)}
             candidates.append((symbol, order, quote, price))
 
         _append_jsonl_many(self.events_path, rejection_records)
@@ -7418,6 +7636,10 @@ class TwDayTradeSimulationEngine:
             )
             return
 
+        if self._broker_first_active(mode, now):
+            self._stage_broker_first_entries(mode, candidates, now)
+            return
+
         marker = {
             "contract": "causal_full_target_quote_batch_v1",
             "started_at": now.isoformat(timespec="milliseconds"),
@@ -7429,6 +7651,11 @@ class TwDayTradeSimulationEngine:
                 for _symbol, order, _quote, _price in candidates
             ],
         }
+        proxies = {order_id: quote["entry_capacity_proxy_evidence"]
+                   for order_id, (_, _, quote, _) in zip(marker["order_ids"], candidates, strict=True)
+                   if "entry_capacity_proxy_evidence" in quote}
+        if proxies:
+            marker["opening_capacity_proxies"] = proxies
         mode["entry_retry_pending_commit"] = marker
         self._persist(now)
 
@@ -7448,6 +7675,7 @@ class TwDayTradeSimulationEngine:
         for symbol, order, quote, price in candidates:
             template = order["position"]
             side = str(template["side"])
+            proxy = quote.get("entry_capacity_proxy_evidence")
             lot = int(template["lot_size"])
             rate = float(
                 template["buy_fee_rate"] if side == "long" else template["sell_fee_rate"]
@@ -7487,6 +7715,12 @@ class TwDayTradeSimulationEngine:
                 )
                 mode["positions"][position["position_id"]] = position
             previous_filled = int(position["filled_shares"])
+            if proxy is not None:
+                position["entry_price_source"] = CAPACITY_OPEN_ENTRY_PROXY_CONTRACT
+                position["entry_open_capacity_proxy_shares"] = int(
+                    position.get("entry_open_capacity_proxy_shares") or 0) + quantity
+            elif not previous_filled:
+                position["entry_price_source"] = quote.get("source")
             position["entry_price"] = (
                 previous_filled * float(position["entry_price"]) + quantity * price
             ) / (previous_filled + quantity)
@@ -7526,7 +7760,7 @@ class TwDayTradeSimulationEngine:
             order_records.append(
                 common
                 | {
-                    "order_type": "MKT",
+                    "order_type": "PAPER_OPEN_CAPACITY_PROXY" if proxy is not None else "MKT",
                     "price": None,
                     "status": "filled",
                     "side": "buy" if side == "long" else "sell_short",
@@ -7546,14 +7780,21 @@ class TwDayTradeSimulationEngine:
                     "fee_and_tax_twd": fee,
                     "gross_fee_and_tax_twd": gross_fee,
                     "commission_rebate_accrued_twd": rebate_amount,
-                    "fill_contract": "paper_market_full_target_at_causal_shioaji_best_quote",
-                    "depth_assumption": "full_frozen_remainder_no_exchange_depth_or_fill_claim",
+                    "fill_contract": (CAPACITY_OPEN_ENTRY_PROXY_CONTRACT if proxy is not None
+                                      else "paper_market_full_target_at_causal_shioaji_best_quote"),
+                    "depth_assumption": ("opening_reference_no_book_no_exchange_fill_claim" if proxy is not None
+                                         else "full_frozen_remainder_no_exchange_depth_or_fill_claim"),
                     "paper_market_fill": True,
-                }
+                } | ({"entry_capacity_proxy_evidence": proxy, "broker_fill": False, "exchange_fill": False}
+                     if proxy is not None else {})
             )
             mode["cumulative_commission_rebate_accrued_twd"] += rebate_amount
             mode["entry_fill_count"] += 1
-            mode["entry_best_quote_fill_count"] += 1
+            if proxy is None:
+                mode["entry_best_quote_fill_count"] += 1
+            else:
+                mode["entry_open_capacity_proxy_fill_count"] = int(
+                    mode.get("entry_open_capacity_proxy_fill_count") or 0) + 1
             mode["entry_filled_shares"] += quantity
             mode["entry_unfilled_shares"] = max(
                 0, int(mode["entry_unfilled_shares"]) - quantity
@@ -7869,16 +8110,17 @@ class TwDayTradeSimulationEngine:
         now: datetime,
     ) -> None:
         mode["exit_limit_submitted_at"] = now.isoformat(timespec="seconds")
-        for position in (mode.get("positions") or {}).values():
-            quote = quotes.get(str(position.get("symbol"))) or {}
-            self._place_exit_limit(
-                market=market,
-                mode=mode,
-                position=position,
-                quote=quote,
-                now=now,
-                purpose="13_20_exit_limit",
-            )
+        with self._batched_order_intents():
+            for position in (mode.get("positions") or {}).values():
+                quote = quotes.get(str(position.get("symbol"))) or {}
+                self._place_exit_limit(
+                    market=market,
+                    mode=mode,
+                    position=position,
+                    quote=quote,
+                    now=now,
+                    purpose="13_20_exit_limit",
+                )
         self._event("exit_limits_submitted", recorded_at=now, market=market)
 
     def _place_exit_limit(
@@ -7903,6 +8145,14 @@ class TwDayTradeSimulationEngine:
         position["eod_limit_price"] = passive_price
         position["eod_limit_submitted_at"] = now.isoformat(timespec="seconds")
         position["eod_limit_order_status"] = "working"
+        if (EXIT_LIMIT_TIME <= now.time() < FORCE_EXIT_TIME and abs(signed) % 1000 == 0
+                and (lower := _finite(position.get("lower_limit"))) is not None
+                and (upper := _finite(position.get("upper_limit"))) is not None
+                and lower <= passive_price <= upper
+                and self._fresh_regular_quote(quote, now)
+                and self._stage_broker_first_order(mode, position, phase="passive_exit", quantity=abs(signed),
+                    now=now, reason="13_20_limit_filled", price_type="LMT", order_type="ROD", limit=passive_price)):
+            return True
         self._order(
             {
                 "recorded_at": now.isoformat(timespec="seconds"),
@@ -7928,6 +8178,20 @@ class TwDayTradeSimulationEngine:
         mode: dict[str, Any],
         quotes: Mapping[str, Mapping[str, Any]],
         now: datetime,
+    ) -> None:
+        # A late quote or a passive reprice changes only order intent. Writing
+        # each one separately fsyncs/advances the immutable orders HEAD once
+        # per position. Keep the original journal order and fill boundaries.
+        with self._batched_order_intents() as commit_fill:
+            self._process_exit_limits(mode, quotes, now, commit_fill=commit_fill)
+
+    def _process_exit_limits(
+        self,
+        mode: dict[str, Any],
+        quotes: Mapping[str, Mapping[str, Any]],
+        now: datetime,
+        *,
+        commit_fill,
     ) -> None:
         for position in (mode.get("positions") or {}).values():
             if int(position.get("signed_shares") or 0) == 0:
@@ -7981,7 +8245,8 @@ class TwDayTradeSimulationEngine:
                 if capacity <= 0:
                     position["eod_limit_liquidity_status"] = "no_displayed_volume"
                     continue
-                self._close_position(
+                commit_fill(
+                    self._close_position,
                     position,
                     mode,
                     price=execution_price,
@@ -8059,6 +8324,21 @@ class TwDayTradeSimulationEngine:
                 lot_size=int(position.get("lot_size") or 1_000),
                 now=now,
             )
+            remaining = abs(int(position.get("signed_shares") or 0))
+            if self._broker_first_active(mode, now) and remaining % 1000 == 0:
+                lower, upper = _finite(position.get("lower_limit")), _finite(position.get("upper_limit"))
+                local_ok = (capacity > 0 and executable is not None and lower is not None and upper is not None
+                    and lower <= executable <= upper and self._fresh_regular_quote(quote, now)
+                    and bool(price_on_tick_grid_numpy(np.array([executable]), np.array([now.date()]),
+                        security_types=position.get("security_type") or "stock")[0]))
+                if (str(position.get("share_replacement_halted_until") or "") <= now.date().isoformat()
+                        and self._stage_broker_first_order(mode, position, phase="force_exit", quantity=remaining,
+                            now=now, reason="13_24_market_force_exit", local_price=executable if local_ok else None,
+                            local_quantity=capacity if local_ok else 0,
+                            source=quote.get("source") or "validated_local_force_exit_quote")):
+                    failures += 1
+                    position["eod_limit_order_status"] = "waiting_broker_first_reconciliation"
+                    continue
             if executable is None or capacity <= 0:
                 failures += 1
                 position["status"] = "force_exit_unfilled_no_executable_depth"
@@ -8103,51 +8383,59 @@ class TwDayTradeSimulationEngine:
         already_submitted = _timestamp_is_for_session(
             mode.get("closing_auction_submitted_at"), session_date
         )
-        if already_submitted and mode.get("intraday_contract") != STRICT_INTRADAY_CONTRACT:
+        hybrid = self._broker_first_active(mode, now)
+        if hybrid and now.time() >= SESSION_CLOSE:
+            return
+        if already_submitted and not hybrid and mode.get("intraday_contract") != STRICT_INTRADAY_CONTRACT:
             return
         if not already_submitted:
             mode["closing_auction_submitted_at"] = now.isoformat(timespec="seconds")
         submitted = 0
-        for position in (mode.get("positions") or {}).values():
-            signed = int(position.get("signed_shares") or 0)
-            if signed == 0:
-                continue
-            if already_submitted and position.get("closing_auction_order_status") != "not_submitted_price_limit_unavailable":
-                continue
-            side = str(position.get("side"))
-            limit_price = _finite(
-                position.get("lower_limit" if side == "long" else "upper_limit")
-            )
-            position["eod_limit_order_status"] = "cancelled_replaced_at_13_25"
-            if limit_price is None:
-                position["closing_auction_order_status"] = (
-                    "not_submitted_price_limit_unavailable"
+        with self._batched_order_intents():
+            for position in (mode.get("positions") or {}).values():
+                signed = int(position.get("signed_shares") or 0)
+                if signed == 0:
+                    continue
+                if already_submitted and not hybrid and position.get("closing_auction_order_status") != "not_submitted_price_limit_unavailable":
+                    continue
+                side = str(position.get("side"))
+                limit_price = _finite(
+                    position.get("lower_limit" if side == "long" else "upper_limit")
                 )
-                continue
-            position["closing_auction_limit_price"] = limit_price
-            position["closing_auction_order_submitted_at"] = now.isoformat()
-            position["closing_auction_order_status"] = "working"
-            submitted += 1
-            self._order(
-                {
-                    "recorded_at": now.isoformat(timespec="seconds"),
-                    "session_date": mode.get("session_date"),
-                    "market": market,
-                    "position_id": position.get("position_id"),
-                    "symbol": position.get("symbol"),
-                    "order_id": f"{position.get('position_id')}:closing_auction",
-                    "purpose": "13_25_closing_auction_force_exit",
-                    "side": "sell" if side == "long" else "buy_to_cover",
-                    "order_type": "LMT_ROD",
-                    "price": limit_price,
-                    "quantity": abs(signed),
-                    "status": "working",
-                    "simulation_only": True,
-                    "pricing_rule": (
-                        "lower_limit_for_sell_upper_limit_for_buy_during_call_auction"
-                    ),
-                }
-            )
+                position["eod_limit_order_status"] = "cancelled_replaced_at_13_25"
+                if limit_price is None:
+                    position["closing_auction_order_status"] = (
+                        "not_submitted_price_limit_unavailable"
+                    )
+                    continue
+                position["closing_auction_limit_price"] = limit_price
+                position["closing_auction_order_submitted_at"] = now.isoformat()
+                position["closing_auction_order_status"] = "working"
+                if abs(signed) % 1000 == 0 and self._stage_broker_first_order(mode, position, phase="closing_auction",
+                        quantity=abs(signed), now=now, reason="13_30_closing_auction_fill",
+                        price_type="LMT", order_type="ROD", limit=limit_price):
+                    continue
+                submitted += 1
+                self._order(
+                    {
+                        "recorded_at": now.isoformat(timespec="seconds"),
+                        "session_date": mode.get("session_date"),
+                        "market": market,
+                        "position_id": position.get("position_id"),
+                        "symbol": position.get("symbol"),
+                        "order_id": f"{position.get('position_id')}:closing_auction",
+                        "purpose": "13_25_closing_auction_force_exit",
+                        "side": "sell" if side == "long" else "buy_to_cover",
+                        "order_type": "LMT_ROD",
+                        "price": limit_price,
+                        "quantity": abs(signed),
+                        "status": "working",
+                        "simulation_only": True,
+                        "pricing_rule": (
+                            "lower_limit_for_sell_upper_limit_for_buy_during_call_auction"
+                        ),
+                    }
+                )
         if submitted or not already_submitted:
             self._event(
                 "closing_auction_limits_submitted",
@@ -8293,7 +8581,766 @@ class TwDayTradeSimulationEngine:
             raise ValueError("research terminal source changed before paper commit")
         return expense
 
+    @staticmethod
+    def _replace_financial_mode(mode, value):
+        # Keep references held by the ordinary quote loop and callers valid.
+        positions = mode.get("positions")
+        restored = deepcopy(value)
+        if isinstance(positions, dict) and isinstance(restored.get("positions"), dict):
+            for key, position in restored["positions"].items():
+                if isinstance(positions.get(key), dict):
+                    positions[key].clear()
+                    positions[key].update(position)
+                else:
+                    positions[key] = position
+            for key in set(positions) - set(restored["positions"]):
+                del positions[key]
+            restored["positions"] = positions
+        mode.clear()
+        mode.update(restored)
+
+    def _financial_progress(self, phase):
+        if self._on_durable_progress is not None:
+            self._on_durable_progress(phase)
+
+    def recover_mode_financial_commit(self) -> bool:
+        """Native owner redo of an exact durable paper decision, not a trade.
+
+        Read-only constructors never invoke this. Unknown modes, journal tails
+        or checkpoint values are quarantined rather than guessed or replayed.
+        """
+        from stockagent.live import paper_mode_commit as commit
+        decision = commit.pending(self.state_dir)
+        if decision is None:
+            return False
+        if not self._allow_research_commit_repair:
+            raise PermissionError("only the leased native owner may recover a paper decision")
+        mode = (self.state.get("modes") or {}).get(decision["market"])
+        current = deepcopy(mode)
+        diagnostic = (current or {}).get("ledger_state_divergence") or {}
+        if (diagnostic.get("kind") == "mode_financial_commit_interrupted"
+                and diagnostic.get("commit_id") == decision["id"]):
+            current.pop("ledger_state_divergence", None)
+            for expected in (decision["before_mode"], decision["after_mode"]):
+                candidate = dict(current)
+                if "engine_status" in expected:
+                    candidate["engine_status"] = expected["engine_status"]
+                else:
+                    candidate.pop("engine_status", None)
+                if candidate == expected:
+                    current = candidate
+                    break
+        if current not in (decision["before_mode"], decision["after_mode"]):
+            raise ValueError("paper financial checkpoint differs from both recorded decision boundaries")
+        commit.materialize(self.state_dir, decision, progress=self._financial_progress)
+        self._replace_financial_mode(mode, decision["after_mode"])
+        observed = _now_taipei(self._publication_clock() if self._publication_clock else None)
+        self._persist(observed)
+        self._financial_progress("recovered_checkpoint")
+        commit.finish(self.state_dir, decision, state_revision=self.state["state_revision"],
+            engine_run_id=self._engine_run_id, published_at=observed.isoformat())
+        return True
+
+    def _broker_first_mode(self, market):
+        if not self._allow_research_commit_repair or self._deferred_ledger_rows is not None:
+            raise PermissionError("broker-first evidence requires the single native paper ledger owner")
+        mode = (self.state.get("modes") or {}).get(market)
+        if (not isinstance(mode, dict) or mode.get("market") != market
+                or market not in self.state.get("enabled_markets", self.state["modes"])
+                or mode.get("ledger_state_divergence")):
+            raise ValueError("broker-first mode is not currently admitted")
+        return mode
+
+    def configure_broker_first_execution(self, *, journal, session, session_date):
+        """Bind the leased native engine to the existing simulation quote owner."""
+        from stockagent.live.tw_stock_simulation_execution import ShioajiStockSimulationSession, BROKER_JOURNAL_NAME
+
+        if (not self._allow_research_commit_repair or not isinstance(session, ShioajiStockSimulationSession)
+                or session.journal is not journal or session._shared_token is None
+                or not journal.has_broker_first_session(session_date)
+                or journal.path.resolve() != (self.state_dir / BROKER_JOURNAL_NAME).resolve()):
+            raise ValueError("live broker-first requires its admitted simulation-only journal and owner")
+        if getattr(self, "_broker_first_owner", None) != (session_date, journal, session):
+            self._broker_first_receipt_cursor = 0
+        self._broker_first_owner = (session_date, journal, session)
+
+    def _broker_first_active(self, mode, now):
+        owner = getattr(self, "_broker_first_owner", None)
+        return bool(owner and owner[0] == now.date() and mode.get("session_date") == now.date().isoformat()
+                    and not any(mode.get(field) for field in (
+                        "simulation_replay", "counterfactual_open_replay", "historical_execution_continuation")))
+
+    def _stage_broker_first_order(self, mode, position, *, phase, quantity, now, reason, price_type="MKT",
+                                  order_type="IOC", limit=None, local_price=None, local_quantity=None, source=None):
+        from stockagent.live.tw_day_trade_broker_first import BrokerFirstDecision, LocalPaperResult, LEDGER_FIELD, _CLOSING
+        from stockagent.live.tw_stock_simulation_execution import StockSimulationIntent
+
+        if not self._broker_first_active(mode, now):
+            return False
+        paper_capacity = min(int(quantity), int(local_quantity) if local_quantity is not None else int(quantity))
+        # An unexpired provider result owns this intent key. New events may
+        # supply paper evidence, but cannot enlarge it or send a second wire.
+        opening = phase in {"entry", "rebalance_entry"}
+        position_id = position["position_id"]
+        market = mode["market"]
+        key = f"{market}:{position_id}:sim:{phase}" + ("" if opening else f":{abs(int(position['signed_shares']))}")
+        drafts, paper = self._broker_first_drafts.setdefault(market, ({}, {}))
+        records = (mode.get(LEDGER_FIELD) or {}).get("intents") or {}
+        record = records.get(key)
+        if not opening:
+            # Only one outstanding economic exit per cohort. Blocking a
+            # successor is safer than decrementing the same holdings twice.
+            for earlier, item in records.items():
+                if earlier == key or (item.get("booking") or {}).get("position_id") != position_id:
+                    continue
+                if (item.get("booking") or {}).get("opening"):
+                    continue
+                outcome = item.get("outcome") or {}
+                if not outcome or outcome.get("unresolved_broker_order_shares") or outcome.get("status") == "waiting_for_broker":
+                    if local_price is not None and paper_capacity and source and not item.get("local_paper") and phase in {"force_exit", "closing_auction"}:
+                        paper.setdefault(earlier, LocalPaperResult(earlier, min(paper_capacity, item["decision"]["intent"]["shares"]),
+                                                                  str(local_price), now, source))
+                    return True
+            if any(old_key != key and draft[3].get("position_id") == position_id and not draft[3]["opening"]
+                   for old_key, draft in drafts.items()):
+                return True
+        quantity = int(quantity)
+        if quantity <= 0 or quantity % 1000:
+            raise ValueError("live hybrid execution requires an exact board lot")
+        if record is not None:
+            if local_price is not None and paper_capacity and source and not record.get("local_paper"):
+                paper.setdefault(key, LocalPaperResult(key, min(paper_capacity, record["decision"]["intent"]["shares"]),
+                                                       str(local_price), now, source))
+            return True
+        if key in drafts:
+            return True
+        maximum = _CLOSING.get(phase, (ENTRY_GATE,
+            CLOSING_AUCTION_TIME if phase in {"take_profit", "stop_loss"} else EXIT_LIMIT_TIME))[1]
+        send_by = min(now + timedelta(seconds=4), datetime.combine(now.date(), maximum, tzinfo=TAIPEI))
+        if now >= send_by:
+            return True
+        report_by = (datetime.combine(now.date(), FORCE_EXIT_TIME, tzinfo=TAIPEI) if phase == "passive_exit" else
+                     datetime.combine(now.date(), AUCTION_OBSERVATION_DEADLINE, tzinfo=TAIPEI) if phase == "closing_auction" else
+                     send_by + timedelta(seconds=2))
+        action = "Buy" if (opening == (position["side"] == "long")) else "Sell"
+        plan = BrokerFirstDecision(StockSimulationIntent(key, market, position["symbol"], now, quantity, action,
+            security_type=position.get("security_type") or "stock", price_type=price_type,
+            price=str(limit) if limit is not None else "0", order_type=order_type,
+            daytrade_short=opening and action == "Sell"), phase, send_by, max(send_by, report_by))
+        plan.validate()
+        local = (LocalPaperResult(key, paper_capacity, str(local_price), now, source)
+                 if local_price is not None and paper_capacity and source else None)
+        terms = dict(position_id=position_id, opening=opening, reason=reason,
+                     order_type="LMT_ROD" if phase == "closing_auction" else price_type,
+                     requires_research_close_fallback_cost=bool(phase == "closing_auction" and position["side"] == "short"
+                                                               and mode.get("research_short_limit_up_close_penalty_rate")))
+        if opening:
+            terms["position"] = dict(position, entry_fee_twd=0.0, remaining_entry_fee_twd=0.0,
+                                     entry_gross_fee_and_tax_twd=0.0, entry_commission_rebate_accrued_twd=0.0)
+        drafts[key] = (plan, mode["signal_id"], local, terms)
+        return True
+
+    def _stage_broker_first_entries(self, mode, candidates, now):
+        from stockagent.live.tw_day_trade_broker_first import LEDGER_FIELD
+        from stockagent.live.tw_day_trade_hybrid_accounting import CURSORS
+
+        budget = _progressive_funding_headroom(mode)
+        busy_symbols = set()
+        booked = mode.get(CURSORS) or {}
+        for key, record in ((mode.get(LEDGER_FIELD) or {}).get("intents") or {}).items():
+            context = record.get("booking") or {}
+            order = record["decision"]["intent"]
+            if not context.get("opening") or order["session_date"] != now.date().isoformat():
+                continue
+            state = record.get("outcome") or {}
+            accounted = (booked.get(key) or {}).get("shares", 0)
+            confirmed = state.get("broker_confirmed_shares", 0)
+            paper = (state.get("paper_fallback") or {}).get("shares", 0)
+            reserve = (order["shares"] - accounted if not state or state.get("status") == "waiting_for_broker"
+                       else max(0, confirmed + max(paper, state.get("unresolved_broker_order_shares", 0)) - accounted))
+            if reserve:
+                busy_symbols.add(order["symbol"])
+                template = context["position"]
+                rate = float(template["buy_fee_rate" if template["side"] == "long" else "sell_fee_rate"])
+                budget -= reserve * float(template["upper_limit"]) * (1 + rate)
+        inventory = {}
+        for held in (mode.get("positions") or {}).values():
+            inventory[held["symbol"]] = inventory.get(held["symbol"], 0) + int(held.get("signed_shares") or 0)
+        for symbol, order, quote, price in candidates:
+            if symbol in busy_symbols:
+                order["last_wait_reason"] = "waiting_existing_broker_first_inventory"
+                continue
+            template = order["position"]
+            rate = float(template["buy_fee_rate" if template["side"] == "long" else "sell_fee_rate"])
+            rate -= float(template.get("commission_rebate_rate") or 0.0)
+            lot = int(template["lot_size"])
+            target = order.get("broker_first_target_signed_shares")
+            remaining = int(order["remaining_shares"])
+            if target is not None:
+                direction = 1 if template["side"] == "long" else -1
+                remaining = min(remaining, max(0, direction * (target - inventory.get(symbol, 0))))
+            quantity = min(int(order.get("broker_first_reserved_shares") or remaining), remaining,
+                           int(max(0.0, budget) / (price * (1 + rate)) / lot) * lot)
+            if quantity:
+                self._stage_broker_first_order(mode, template,
+                    phase="rebalance_entry" if int(mode.get("signal_revision_index") or 0) > 0 else "entry",
+                    quantity=quantity, now=now, reason="entry", local_price=price, source=quote.get("source"))
+                budget -= quantity * price * (1 + rate)
+
+    def drive_broker_first_execution(self, *, now, quotes=None):
+        """Submit from the official owner loop, only after its proposals are durable."""
+        from stockagent.live.tw_day_trade_broker_first import LEDGER_FIELD
+        from stockagent.live.tw_day_trade_hybrid_accounting import CURSORS, allocation_change
+        from stockagent.live.tw_stock_simulation_execution import ExecutionEvidenceError
+
+        now = _now_taipei(now)
+        owner = getattr(self, "_broker_first_owner", None)
+        if owner is None or owner[0] != now.date():
+            return 0
+        _, journal, session = owner
+        session.drain()
+        sequence, changed_receipts = journal.changed_receipt_keys(self._broker_first_receipt_cursor)
+        posted = 0
+        for market in self.state.get("enabled_markets", self.state["modes"]):
+            mode = self.state["modes"].get(market) or {}
+            if not self._broker_first_active(mode, now) or mode.get("ledger_state_divergence"):
+                continue
+            drafts, local = self._broker_first_drafts.pop(market, ({}, {}))
+            selected = [draft for draft in drafts.values() if draft[1] == mode.get("signal_id")]
+            if selected:
+                self.admit_broker_first_intents(market, candidates=selected, journal=journal, now=now)
+            records = (mode.get(LEDGER_FIELD) or {}).get("intents") or {}
+            watched = []
+            for key, item in records.items():
+                if not item.get("booking") or item["decision"]["intent"]["session_date"] != now.date().isoformat():
+                    continue
+                if (now.time() >= FORCE_EXIT_TIME and item["decision"]["phase"] == "passive_exit"
+                        and now.time() < SESSION_CLOSE):
+                    try:
+                        session.request_broker_first_cancel(key)
+                    except ExecutionEvidenceError:
+                        pass
+                result = item.get("outcome") or {}
+                if (not result or key in local or key in changed_receipts or result.get("unresolved_broker_order_shares")
+                        or result.get("status") == "waiting_for_broker"
+                        or ((result.get("broker_confirmed_shares") or (result.get("paper_fallback") or {}).get("shares"))
+                            and allocation_change(result).cursor() != (mode.get(CURSORS) or {}).get(key))):
+                    watched.append(key)
+            if watched:
+                self.reconcile_broker_first_intents(market, keys=watched, journal=journal, now=now,
+                    session=session, local_candidates=local)
+                posted += self.apply_broker_first_bookings(market, keys=watched,
+                    now=self._publication_clock() if self._publication_clock else now, quotes=quotes)
+        self._broker_first_receipt_cursor = sequence
+        return posted
+
+    def _publish_broker_first_transition(self, mode, after, rows, now, *, booking=False):
+        from stockagent.live import paper_mode_commit as commit
+
+        if commit.pending(self.state_dir) is not None:
+            raise ValueError("recover the decided paper transition before another broker-first update")
+        decision = commit.decide(self.state_dir, market=mode["market"], before=mode, after=after,
+            rows=rows, recorded_at=now.isoformat(), broker_first_execution=not booking, broker_first_booking=booking)
+        try:
+            self._financial_progress("broker_first_decided")
+            commit.materialize(self.state_dir, decision, progress=self._financial_progress)
+            self._replace_financial_mode(mode, after)
+            self._persist(now)
+            self._financial_progress("broker_first_checkpoint")
+            committed_at = _now_taipei(self._publication_clock() if self._publication_clock else now)
+            commit.finish(self.state_dir, decision, state_revision=self.state["state_revision"],
+                engine_run_id=self._engine_run_id, published_at=committed_at.isoformat())
+        except BaseException:
+            mode["ledger_state_divergence"] = {"kind": "mode_financial_commit_interrupted", "commit_id": decision["id"]}
+            mode["engine_status"] = "critical_ledger_state_divergence"
+            raise
+
+    def _commit_broker_first_evidence(self, mode, book, rows, now):
+        if not rows:
+            return
+        from stockagent.live.tw_day_trade_broker_first import LEDGER_FIELD
+
+        self._persist(now)
+        self._publish_broker_first_transition(mode, dict(mode, **{LEDGER_FIELD: book}), {"events.jsonl": rows}, now)
+
+    def admit_broker_first_intents(self, market, *, journal, candidates, now):
+        """Commit immutable routing intentions BEFORE any remote simulation call.
+
+        Candidates are (decision, signal_id, source-bound local fallback or
+        None[, frozen accounting terms]) from the native planner, never fills.
+        Merely admitting a paper intent cannot create an actual order or fill.
+        """
+        from stockagent.live.tw_day_trade_broker_first import execution_book, book_observation_event
+
+        mode = self._broker_first_mode(market)
+        now = _now_taipei(now)
+        if (mode.get("session_date") != now.date().isoformat() or mode.get("simulation_replay")
+                or mode.get("counterfactual_open_replay") or mode.get("historical_execution_continuation")):
+            raise ValueError("only a current-session native decision may request broker simulation")
+        book = execution_book(mode, journal)
+        records, rows = dict(book["intents"]), []
+        for decision, signal_id, local, *accounting in candidates:
+            key = decision.intent.key
+            payload = decision.ledger_payload()
+            if (decision.intent.market != market or payload["intent"]["session_date"] != now.date().isoformat()
+                    or decision.intent.signal_at > now or not signal_id or signal_id != mode.get("signal_id")):
+                raise ValueError("broker-first intent must belong to the current immutable mode decision")
+            record = {"decision": payload, "signal_id": signal_id,
+                      "local_paper": local.ledger_payload(decision, observed_at=now) if local else None,
+                      "outcome": None}
+            if accounting:
+                terms, = accounting
+                if (not isinstance(terms, dict) or not terms.get("position_id")
+                        or terms.get("opening") is not (decision.phase in {"entry", "rebalance_entry"})):
+                    raise ValueError("missing exact booking context for broker simulation")
+                record["booking"] = deepcopy(terms)
+            prior = records.get(key)
+            if prior is not None:
+                if dict(prior, outcome=None) != record:
+                    raise ValueError("broker-first intent identity changed on retry")
+                continue
+            records[key] = record
+            rows.append(book_observation_event(market, key, record, at=now, admitted=True))
+        self._commit_broker_first_evidence(mode, dict(book, intents=records), rows, now)
+        return len(rows)
+
+    def reconcile_broker_first_intents(self, market, *, journal, now, keys, session=None, official=None,
+                                       local_candidates=None):
+        """Advance only admitted keys; replace each result, never sum revisions.
+
+        A detached/restarted engine can reconcile its existing SQLite receipt
+        journal without enabling submissions. Reads of cutoff/official evidence
+        may change the disclosure, but do not append a duplicate financial fill.
+        """
+        from stockagent.live.tw_day_trade_broker_first import (
+            BrokerFirstDecision, LocalPaperResult, advance_broker_first_execution,
+            book_observation_event, execution_book, project_broker_first_outcome,
+            retained_official_reference, _FAULTS,
+        )
+        from stockagent.live.tw_stock_simulation_execution import ExecutionEvidenceError, ShioajiStockSimulationSession
+
+        mode = self._broker_first_mode(market)
+        book = execution_book(mode, journal)
+        now = _now_taipei(now)
+        records, rows = dict(book["intents"]), []
+        if session is not None and (not isinstance(session, ShioajiStockSimulationSession) or session.journal is not journal):
+            raise ExecutionEvidenceError("simulation session and committed evidence owner differ")
+        selected = tuple(dict.fromkeys(keys))
+        if set(selected) - records.keys():
+            raise ValueError("broker-first execution cannot run an uncommitted intent")
+        passive = {}
+        if session is not None:
+            for key, record in records.items():
+                decision = record["decision"]
+                if decision["phase"] == "passive_exit":
+                    intent = decision["intent"]
+                    if intent["session_date"] == now.date().isoformat():
+                        passive.setdefault(intent["symbol"], []).append(key)
+        for key in selected:
+            record = records[key]
+            plan = BrokerFirstDecision.from_ledger_payload(record["decision"])
+            original_order = journal.outcome_evidence(plan.intent)
+            if original_order["state"] != "not_sent" and original_order["route"] is None:
+                raise ExecutionEvidenceError("native order is not bound to this durable broker-first intent")
+            original = record.get("local_paper")
+            local = LocalPaperResult.from_ledger_payload(original, plan, observed_at=now) if original else (local_candidates or {}).get(key)
+            attachment = local.ledger_payload(plan, observed_at=now) if local else None
+            before = record.get("outcome") or {}
+            reference = retained_official_reference(before, plan) or (official or {}).get((
+                plan.intent.signal_at.date(), plan.intent.symbol))
+            superseded = (plan.phase in {"entry", "rebalance_entry", "rebalance_exit"}
+                          and record["signal_id"] != mode.get("signal_id"))
+            if superseded:
+                not_sent = original_order["state"] == "not_sent" and original_order["route"] is None
+                if not_sent and before.get("paper_fallback"):
+                    continue
+                after = project_broker_first_outcome(journal, plan, observed_at=now,
+                    routing_fault="decision_superseded_before_send" if not_sent else None,
+                    local=None if not_sent else local, official=None if not_sent else reference)
+            elif session is None:
+                # Read-only recovery is not proof that an unsent request was
+                # explicitly unavailable before its original cutoff. It also
+                # cannot erase a routing failure already durably observed.
+                status = before.get("status")
+                fault = status if status in _FAULTS and original_order["state"] in {"not_sent", "unknown"} else None
+                after = project_broker_first_outcome(journal, plan, observed_at=now, local=local,
+                    official=reference, routing_fault=fault)
+            else:
+                if plan.phase in {"force_exit", "closing_auction"} and now < plan.send_by:
+                    for older in passive.get(plan.intent.symbol, ()):
+                        try:
+                            session.request_broker_first_cancel(older)
+                        except ExecutionEvidenceError:
+                            # The original remains unresolved and owns the route.
+                            pass
+                after = advance_broker_first_execution(journal, plan, session=session, local=local, official=reference)
+            if attachment == original and before and {k: v for k, v in after.items() if k != "observed_at"} == {
+                    k: v for k, v in before.items() if k != "observed_at"}:
+                continue
+            updated = dict(record, outcome=after, local_paper=attachment)
+            records[key] = updated
+            observed = datetime.fromisoformat(after["observed_at"])
+            rows.append(book_observation_event(market, key, updated, at=observed, admitted=False))
+        committed_at = max((datetime.fromisoformat(row["recorded_at"]) for row in rows), default=now)
+        self._commit_broker_first_evidence(mode, dict(book, intents=records), rows, committed_at)
+        return len(rows)
+
+    def apply_broker_first_bookings(self, market, *, keys, now, quotes=None):
+        """Post newly covered shares once and late source replacements as deltas."""
+        from stockagent.live.tw_day_trade_broker_first import LEDGER_FIELD, _intent_digest
+        from stockagent.live.tw_day_trade_hybrid_accounting import (
+            CONTRACT, CURSORS, allocation_change, amount_digest, apply_source_replacement,
+        )
+
+        mode = self._broker_first_mode(market)
+        now = _now_taipei(now)
+        records = (mode.get(LEDGER_FIELD) or {}).get("intents") or {}
+        old = mode.get(CURSORS) or {}
+        work = []
+        for key in dict.fromkeys(keys):
+            record = records[key]
+            if not record.get("booking") or not record.get("outcome"):
+                continue
+            if record["outcome"].get("status") == "waiting_for_broker" and key not in old:
+                continue
+            value = allocation_change(record["outcome"], old.get(key))
+            if value.shares and value.cursor() != old.get(key):
+                work.append((key, record, value))
+        if not work:
+            return 0
+        self._persist(now)
+        shadow = deepcopy(mode)
+        cursors = shadow.setdefault(CURSORS, {})
+        positions = shadow.setdefault("positions", {})
+        orders, fills, events = [], [], []
+        for key, record, change in work:
+            terms = record["booking"]
+            plan = record["decision"]["intent"]
+            position_id, opening = terms["position_id"], terms["opening"]
+            position = positions.get(position_id)
+            if position is None and opening and key not in cursors:
+                position = dict(terms["position"], position_id=position_id, signed_shares=0, filled_shares=0)
+                positions[position_id] = position
+            if (not position or position.get("symbol") != plan["symbol"]
+                    or position.get("market") != market or position.get("position_id") != position_id):
+                raise ValueError("broker-first posting has no corresponding acquisition cohort")
+            side = position["side"]
+            direction = 1 if side == "long" else -1
+            expected_action = "Buy" if (opening == (side == "long")) else "Sell"
+            if plan["action"] != expected_action:
+                raise ValueError("broker-first posting action differs from its cohort side")
+            rate_prefix = "cash_" if not opening and position.get("margin_carry_contract") else ""
+            rate = float(position[rate_prefix + ("buy_fee_rate" if expected_action == "Buy" else "sell_fee_rate")])
+            rebate = float(position.get("commission_rebate_rate") or 0.0)
+            old_charge = (shadow.get("broker_first_research_charges") or {}).get(key)
+            research_delta = 0.0
+            if old_charge:
+                # Do not reallocate audited liquidity across older cohorts.
+                # Replace only the paper remainder of this specific close.
+                still_charged = max(0, change.paper_shares - old_charge["source_covered_shares"])
+                result = still_charged * old_charge["official_close"] * old_charge["rate"]
+                research_delta = result - old_charge["amount_twd"]
+                old_charge["amount_twd"] = result
+            correction = None
+            if change.replacement_notional or research_delta:
+                correction = apply_source_replacement(shadow, position, side=side, opening=opening, order_id=key,
+                    original_shares=cursors[key]["shares"], notional_delta=change.replacement_notional,
+                    fee_rate=rate, rebate_rate=rebate, research_fee_delta=research_delta)
+            first_row = len(orders)
+            if change.added_shares:
+                n = change.added_shares
+                price = float(change.added_notional / n)
+                stamp = now.isoformat(timespec="microseconds")
+                order_id = f"{key}:accounted:{change.shares}"
+                if opening:
+                    existing = int(position["filled_shares"])
+                    if abs(int(position["signed_shares"])) != existing or existing != (cursors.get(key) or {}).get("shares", 0):
+                        raise ValueError("new acquisition shares cannot reopen an already disposed cohort")
+                    gross_fee, rebate_amount = float(change.added_notional) * rate, float(change.added_notional) * rebate
+                    fee = gross_fee - rebate_amount
+                    position.update(entry_price=(float(position.get("entry_price") or 0) * existing + float(change.added_notional)) / (existing + n),
+                        entry_at=position.get("broker_first_entry_committed_at") or stamp,
+                        signed_shares=direction * (existing + n), filled_shares=existing + n,
+                        requested_shares=plan["shares"], target_unsubmitted_shares=plan["shares"] - change.shares,
+                        executable_order_shares=existing + n, status="open", entry_order_id=key)
+                    position.setdefault("broker_first_entry_committed_at", stamp)
+                    for field, amount in (("entry_fee_twd", fee), ("remaining_entry_fee_twd", fee),
+                            ("entry_gross_fee_and_tax_twd", gross_fee), ("entry_commission_rebate_accrued_twd", rebate_amount)):
+                        position[field] = float(position.get(field) or 0) + amount
+                    shadow["cumulative_commission_rebate_accrued_twd"] = float(shadow.get("cumulative_commission_rebate_accrued_twd") or 0) + rebate_amount
+                    common = dict(recorded_at=stamp, market=market, session_date=plan["session_date"],
+                        symbol=plan["symbol"], position_id=position_id, signal_id=record["signal_id"],
+                        order_id=order_id, purpose="entry", quantity=n, simulation_only=True,
+                        side="buy" if side == "long" else "sell_short")
+                    orders.append(dict(common, order_type="MKT", status="filled", filled_quantity=n))
+                    fills.append(dict(common, fill_at=stamp, price=price, fee_and_tax_twd=fee,
+                        gross_fee_and_tax_twd=gross_fee, commission_rebate_accrued_twd=rebate_amount))
+                    if record["signal_id"] == shadow.get("signal_id"):
+                        shadow["entry_filled_shares"] = int(shadow.get("entry_filled_shares") or 0) + n
+                        shadow["entry_fill_count"] = int(shadow.get("entry_fill_count") or 0) + 1
+                        shadow["entry_unfilled_shares"] = max(0, int(shadow.get("entry_unfilled_shares") or 0) - n)
+                        shadow["entry_fill_outcome"] = "partial" if shadow["entry_unfilled_shares"] else "filled"
+                        pending = (shadow.get("pending_entry_orders") or {}).get(plan["symbol"])
+                        if pending and pending.get("position", {}).get("position_id") == position_id:
+                            pending["remaining_shares"] = max(0, int(pending["remaining_shares"]) - n)
+                            if change.shares >= plan["shares"]:
+                                pending["status"] = "filled" if not pending["remaining_shares"] else "cancelled_account_nav_budget_exhausted"
+                else:
+                    terminal = (record.get("local_paper") or {}).get("terminal_receipt")
+                    if terms.get("requires_research_close_fallback_cost") and change.added_paper_shares and not terminal:
+                        raise ValueError("paper terminal close needs exact research fallback cost evidence")
+                    if terminal and change.added_paper_shares:
+                        self._book_broker_first_terminal(shadow, position, record, change, key=key, now=now,
+                                                        terminal=terminal, orders=orders, fills=fills)
+                    else:
+                        self._book_position_close(position, shadow, price=price, quote={}, now=now,
+                            reason=terms["reason"], order_type=terms["order_type"], quantity=n,
+                            ledger_order_id=order_id, ledger_session_date=plan["session_date"], ledger_rows=(orders, fills))
+                    position["broker_first_last_exit_order_id"] = key
+                    if terms["reason"] == "next_signal_inventory_delta" and record["signal_id"] == shadow.get("signal_id"):
+                        pending = (shadow.get("pending_reduction_orders") or {}).get(plan["symbol"])
+                        if pending:
+                            pending["remaining_shares"] = max(0, int(pending["remaining_shares"]) - n)
+                            pending["status"] = "working" if pending["remaining_shares"] else "filled"
+                            reduction = shadow.setdefault("signal_reductions", {}).setdefault(plan["symbol"],
+                                {"requested_shares": int(pending["requested_shares"]), "filled_shares": 0})
+                            reduction["filled_shares"] += n
+                for row in [*orders[first_row:], *fills[first_row:]]:
+                    row.update(broker_first_accounting_contract=CONTRACT,
+                        fill_contract=(row.get("fill_contract") if row.get("terminal_close_receipt") else CONTRACT),
+                        execution_intent_id=_intent_digest(key), broker_simulation_shares=change.broker_shares,
+                        paper_estimated_shares=change.paper_shares, source_counts_are_cumulative=True)
+            if not opening and position.get("broker_first_last_exit_order_id") == key:
+                position["last_exit_effective_average_price"] = float(change.total_notional / change.shares)
+            cursors[key] = change.cursor()
+            events.append(dict(recorded_at=now.isoformat(), market=market, session_date=plan["session_date"],
+                symbol=plan["symbol"], signal_id=record["signal_id"], intent_id=_intent_digest(key),
+                event="broker_first_allocation_posted", contract=CONTRACT, simulation_only=True,
+                production_order_possible=False, new_quantity=change.added_shares,
+                addition_orders=[dict(order_id=row["order_id"], quantity=row["quantity"]) for row in orders[first_row:]],
+                replacement_notional_sha256=amount_digest(change.replacement_notional),
+                private_financial_adjustment=correction))
+        from stockagent.live.opening_execution_latency import inventory_rebalance_quantities
+        draft = copy(self)
+        draft.state = dict(self.state, modes=dict(self.state.get("modes") or {}))
+        draft.state["modes"][market] = shadow
+        for kind in ("entry", "reduction"):
+            shadow[f"pending_{kind}_shares"] = sum(int(order.get("remaining_shares") or 0)
+                for order in (shadow.get(f"pending_{kind}_orders") or {}).values() if order.get("status") == "working")
+        draft._mark_mode(market, now, quotes or {}, append_history=False)
+        if shadow.get("day_trade_signal_update_policy") == SIGNAL_UPDATE_PROGRESSIVE:
+            shadow["inventory_rebalance"] = inventory_rebalance_quantities(shadow)
+        self._publish_broker_first_transition(mode, shadow,
+            {"orders.jsonl": orders, "fills.jsonl": fills, "events.jsonl": events}, now, booking=True)
+        return len(work)
+
+    def _book_broker_first_terminal(self, mode, position, record, change, *, key, now, terminal, orders, fills):
+        """Book separately: native fills have no paper-only research charge."""
+        from decimal import Decimal
+
+        plan = record["decision"]["intent"]
+        day = plan["session_date"]
+        paper_quantity = change.added_paper_shares
+        paper_price = Decimal(record["outcome"]["paper_fallback"]["price"])
+        native_quantity = change.added_shares - paper_quantity
+        if native_quantity:
+            self._book_position_close(position, mode,
+                price=float((change.added_notional - paper_price * paper_quantity) / native_quantity),
+                quote={}, now=now, reason=record["booking"]["reason"], order_type=record["booking"]["order_type"],
+                quantity=native_quantity, ledger_order_id=f"{key}:confirmed:{change.shares}",
+                ledger_session_date=day, ledger_rows=(orders, fills))
+        effective = datetime.fromisoformat(terminal["effective_at"])
+        receipt = {k: deepcopy(v) for k, v in terminal.items() if k != "research_quote"}
+        receipt["recorded_at"] = now.isoformat()
+        expense = None
+        rate = mode.get("research_short_limit_up_close_penalty_rate") or 0.0
+        if rate and position["side"] == "short":
+            if int(position["signed_shares"]) != -paper_quantity:
+                raise ValueError("paper research settlement must close the exact verified residual")
+            expense = self._research_terminal_expense(mode, position, price=float(paper_price),
+                proof=receipt["source_evidence"], quote=terminal.get("research_quote") or {}, effective_at=effective)
+            preview = self._research_terminal_preview(mode, position, price=float(paper_price),
+                effective_at=effective, recorded_at=now, receipt=receipt, expense=expense)
+            self._apply_research_terminal_preview(mode, position, preview)
+            orders.append(preview[2] | {"order_id": f"{key}:estimated:{change.shares}"})
+            fills.append(preview[3] | {"order_id": orders[-1]["order_id"]})
+            mode.setdefault("broker_first_research_charges", {})[key] = {
+                "source_covered_shares": expense["cost"]["source_covered_shares"],
+                "official_close": float(paper_price), "rate": rate, "amount_twd": expense["cost"]["amount_twd"],
+            }
+        else:
+            self._book_position_close(position, mode, price=float(paper_price),
+                quote={"fill_contract": TERMINAL_CLOSE_UNLIMITED_CONTRACT}, now=effective,
+                reason=("13_33_delayed_close_paper_settlement" if receipt.get("delayed_paper_auction") else
+                        "13_30_unlimited_close_paper_settlement"), order_type="PAPER_CLOSE_SETTLEMENT", quantity=paper_quantity,
+                ledger_order_id=f"{key}:estimated:{change.shares}", ledger_session_date=day, ledger_rows=(orders, fills))
+            for row in (orders[-1], fills[-1]):
+                row.update(recorded_at=now.isoformat(), terminal_close_receipt=receipt)
+        position["terminal_close_receipt"] = receipt
+        position["closing_auction_order_status"] = "paper_settled_not_exchange_fill"
+
+    def recover_retained_broker_first_receipts(self, *, now):
+        """Bridge the crash gap after the native receipt fsync, before paper publication.
+
+        Run under the native owner after exact financial redo, with no account
+        attachment. Missing databases or orders never authorize replacements.
+        """
+        from stockagent.live.tw_day_trade_broker_first import LEDGER_FIELD
+        from stockagent.live.tw_stock_simulation_execution import (
+            BROKER_JOURNAL_NAME, ExecutionEvidenceError, StockSimulationJournal,
+        )
+
+        scopes = []
+        modes = self.state.get("modes") or {}
+        for market in self.state.get("enabled_markets", modes):
+            mode = modes.get(market) or {}
+            if LEDGER_FIELD not in mode:
+                continue
+            mode = self._broker_first_mode(market)
+            book = mode[LEDGER_FIELD]
+            if not isinstance(book, dict) or not all(book.get(field) for field in ("account", "journal_id", "intents")):
+                raise ExecutionEvidenceError("invalid broker-first recovery book")
+            scopes.append((market, book))
+        if not scopes:
+            return 0
+        owners = {(book["account"], book["journal_id"]) for _, book in scopes}
+        if len(owners) != 1:
+            raise ExecutionEvidenceError("mode recovery has more than one simulation evidence authority")
+        account, journal_id = owners.pop()
+        journal = StockSimulationJournal.open_retained_evidence(self.state_dir / BROKER_JOURNAL_NAME,
+                                                                 account_key=account, journal_id=journal_id)
+        try:
+            recovered = 0
+            for market, book in scopes:
+                keys = tuple(book["intents"])
+                projected = self.reconcile_broker_first_intents(market, journal=journal, now=now, keys=keys)
+                posted = self.apply_broker_first_bookings(market, keys=keys, now=now)
+                recovered += max(projected, posted)
+            return recovered
+        finally:
+            journal.close()
+
+    def _hold_terminal_close_for_broker(self, mode, position, *, now, price=None, receipt=None, quote=None):
+        """Do not let the legacy close book the same shares as an active order."""
+        from stockagent.live.tw_day_trade_broker_first import LEDGER_FIELD, LocalPaperResult
+        from stockagent.live.tw_day_trade_hybrid_accounting import CURSORS, allocation_change
+
+        records = (mode.get(LEDGER_FIELD) or {}).get("intents") or {}
+        for key, item in reversed(tuple(records.items())):
+            terms = item.get("booking") or {}
+            intent = item["decision"]["intent"]
+            if terms.get("position_id") != position.get("position_id") or intent["session_date"] != now.date().isoformat():
+                continue
+            outcome = item.get("outcome")
+            if outcome:
+                booked = (mode.get(CURSORS) or {}).get(key)
+                projection = allocation_change(outcome)
+                unapplied = bool(projection.shares and projection.cursor() != booked)
+                # An unresolved receipt can only replace shares already
+                # covered by its own key, not book another disposal later.
+                outstanding = outcome.get("unresolved_broker_order_shares") or outcome.get("status") == "waiting_for_broker"
+                auction = item["decision"]["phase"] == "closing_auction"
+                if not unapplied and (outcome.get("unpriced_shares") == 0 or not (outstanding or auction)):
+                    continue
+            if (not terms.get("opening") and price is not None and receipt and not item.get("local_paper")
+                    and self._broker_first_active(mode, now)):
+                retained = dict(receipt)
+                if position.get("side") == "short" and mode.get("research_short_limit_up_close_penalty_rate"):
+                    from polars.exceptions import PolarsError
+                    retained["research_quote"] = {name: quote.get(name) for name in
+                        ("research_terminal_source_context", "research_closing_minute_evidence")}
+                    try:
+                        # Prevalidate the source against the current residual.
+                        # The commitment recalculates capacity only for the
+                        # remaining paper shares after native reports.
+                        self._research_terminal_expense(mode, position, price=price,
+                            proof=receipt["source_evidence"], quote=retained["research_quote"],
+                            effective_at=datetime.fromisoformat(retained["effective_at"]))
+                    except (ValueError, OSError, KeyError, TypeError, PolarsError) as exc:
+                        position["closing_auction_order_status"] = "waiting_research_close_source"
+                        position["research_close_pending_reason"] = type(exc).__name__
+                        return True
+                _, local = self._broker_first_drafts.setdefault(mode["market"], ({}, {}))
+                local.setdefault(key, LocalPaperResult(key, intent["shares"], str(price), now,
+                                                      receipt["source_evidence"]["source"], terminal_receipt=retained))
+            position["closing_auction_order_status"] = "waiting_broker_first_reconciliation"
+            return True
+        return False
+
     def _settle_unlimited_close(self, market, mode, quotes, now) -> None:
+        """Compute unchanged accounting privately, then commit one mode batch.
+
+        The write-ahead decision contains exact before/after mode objects and
+        exact rows. Each journal is traversed/appended once per mode, not once
+        per position. A restart can finish projections without a second close.
+        Historical replay's existing outer commit remains its owner.
+        """
+        if self._deferred_ledger_rows is not None:
+            self._settle_unlimited_close_rows(market, mode, quotes, now)
+            return
+        from stockagent.live import paper_mode_commit as commit
+        if commit.pending(self.state_dir) is not None:
+            raise ValueError("a durable paper financial decision requires native recovery")
+        started = perf_counter()
+        draft = copy(self)
+        shadow = deepcopy(mode)
+        draft.state = dict(self.state, modes=dict(self.state.get("modes") or {}))
+        draft.state["modes"][market] = shadow
+        draft._deferred_ledger_rows = {}
+        draft._settle_unlimited_close_rows(market, shadow, quotes, now)
+        rows = {path.name: values for path, values in draft._deferred_ledger_rows.items()}
+        if any(path.parent != self.state_dir or path.name not in commit.JOURNALS
+               for path in draft._deferred_ledger_rows):
+            raise ValueError("financial close staged an unexpected journal")
+        if not rows.get("fills.jsonl"):
+            if rows:
+                raise ValueError("financial close emitted rows without a paper settlement")
+            self._replace_financial_mode(mode, shadow)
+            return
+        draft._mark_mode(market, now, quotes, append_history=False)
+        # Publish preceding order-only work before recording this decision's
+        # exact starting checkpoint. This also normalizes derived quantities.
+        self._persist(now)
+        self._financial_progress("checkpoint_before")
+        from stockagent.live.opening_execution_latency import inventory_rebalance_quantities
+        if shadow.get("day_trade_signal_update_policy") == SIGNAL_UPDATE_PROGRESSIVE:
+            shadow["inventory_rebalance"] = inventory_rebalance_quantities(shadow)
+        decision = commit.decide(self.state_dir, market=market, before=mode, after=shadow,
+                                 rows=rows, recorded_at=now.isoformat())
+        decided = perf_counter()
+        self._financial_progress("financial_decision")
+        try:
+            commit.materialize(self.state_dir, decision, progress=self._financial_progress)
+            projected = perf_counter()
+            self._replace_financial_mode(mode, shadow)
+            self._persist(now)
+            self._financial_progress("checkpoint_after")
+            observed = _now_taipei(self._publication_clock() if self._publication_clock else now)
+            commit.finish(self.state_dir, decision, state_revision=self.state["state_revision"],
+                          engine_run_id=self._engine_run_id, published_at=observed.isoformat())
+            self.last_financial_commit_metrics = {
+                "contract": commit.CONTRACT, "market": market, "commit_id": decision["id"],
+                "fill_rows": len(rows["fills.jsonl"]), "journal_batches": len(rows),
+                "prepare_ms": (decided - started) * 1000,
+                "journal_ms": (projected - decided) * 1000,
+                "publish_ms": (perf_counter() - projected) * 1000,
+                "total_ms": (perf_counter() - started) * 1000,
+            }
+        except BaseException:
+            mode["ledger_state_divergence"] = {"kind": "mode_financial_commit_interrupted",
+                                               "commit_id": decision["id"]}
+            mode["engine_status"] = "critical_ledger_state_divergence"
+            raise
+        try:
+            _append_jsonl(self.latency_path, {"recorded_at": observed.isoformat(),
+                "event": "paper_mode_financial_commit", "simulation_only": True,
+                **self.last_financial_commit_metrics})
+            self._financial_progress("financial_metrics_fsynced")
+        except Exception as exc:
+            # A telemetry failure cannot turn a committed close into a retry.
+            self.last_financial_commit_metrics["telemetry_error"] = type(exc).__name__
+
+    def _settle_unlimited_close_rows(self, market, mode, quotes, now) -> None:
         """User-authorized paper liquidation, never a broker/queue fill.
 
         Only a same-session official close or an evidenced non-trial closing
@@ -8304,6 +9351,10 @@ class TwDayTradeSimulationEngine:
         session_date = str(mode.get("session_date") or "")
         if session_date != now.date().isoformat() or now.time() < SESSION_CLOSE:
             return
+        continuation = mode.get("historical_execution_continuation") or {}
+        recorded_at = ((self._publication_clock() if self._publication_clock else _now_taipei())
+            if continuation.get("contract") in INTERRUPTED_MINUTE_REPLAY_CONTRACTS
+               and continuation.get("session_date") == session_date else now)
         if _timestamp_is_for_session(mode.get("closing_auction_settled_at"), session_date):
             return
         research_rate = mode.get("research_short_limit_up_close_penalty_rate") or 0.0
@@ -8354,20 +9405,27 @@ class TwDayTradeSimulationEngine:
                     price = _finite(proof.get("price"))
                     evidence = dict(proof)
             if price is None:
-                auction = self._auction_execution_quote(quote)
+                retained = quote.get("shioaji_closing_print")
+                retained_trade = (quote.get("source") == "shioaji_stock_quote_stream"
+                    and isinstance(retained, Mapping)
+                    and retained.get("auction_volume_source") == "exchange_non_trial_quote_trade")
+                # A regular closing print, unlike an L1 book, remains a
+                # market fact. Only this terminal fallback can use it late.
+                auction = retained if retained_trade else self._auction_execution_quote(quote)
                 exchange_at = _parse_timestamp(auction.get("exchange_quote_at"))
                 received_at = _parse_timestamp(auction.get("quote_at"))
-                observed_trade_volume = _finite(quote.get("auction_volume_lots"))
-                if (quote.get("auction_volume_source") in {
+                observed_trade_volume = _finite(auction.get("auction_volume_lots"))
+                if (auction.get("auction_volume_source") in {
                             "exchange_non_trial_tick", "exchange_non_trial_quote_trade"}
                         and auction.get("simtrade") is False
                         and observed_trade_volume is not None and observed_trade_volume > 0
                         and exchange_at is not None and received_at is not None
                         and exchange_at.date() == received_at.date() == now.date()
                         and exchange_at <= received_at <= now
+                        and (not retained_trade or received_at.time() < AUCTION_OBSERVATION_DEADLINE)
                         and SESSION_CLOSE <= exchange_at.time() < time(13, 34)):
                     price = _finite(auction.get("last"))
-                    evidence = {"source": quote.get("auction_volume_source"),
+                    evidence = {"source": auction.get("auction_volume_source"),
                                 "session_date": session_date,
                                 "price_basis": "observed_regular_closing_auction",
                                 "observed_trade_volume_lots": observed_trade_volume,
@@ -8383,6 +9441,8 @@ class TwDayTradeSimulationEngine:
                     np.array([price]), np.array([now.date()]),
                     security_types=security_type)[0])
             if not valid:
+                if self._hold_terminal_close_for_broker(mode, p, now=now):
+                    continue
                 p["closing_auction_order_status"] = "waiting_valid_terminal_close_source"
                 continue
             effective_at = datetime.combine(now.date(), SESSION_CLOSE, tzinfo=TAIPEI)
@@ -8394,11 +9454,14 @@ class TwDayTradeSimulationEngine:
                     continue
                 effective_at = delayed[0]
             receipt = {"contract": TERMINAL_CLOSE_UNLIMITED_CONTRACT,
-                       "source_evidence": evidence, "recorded_at": now.isoformat(),
+                       "source_evidence": evidence, "recorded_at": recorded_at.isoformat(),
                        "effective_at": effective_at.isoformat(), "broker_fill": False,
                        "full_quantity_is_user_assumption": True}
             if delayed is not None:
                 receipt["delayed_paper_auction"] = delayed[1]
+            if self._hold_terminal_close_for_broker(mode, p, now=now, price=price, receipt=receipt, quote=quote):
+                research_pending += p.get("closing_auction_order_status") == "waiting_research_close_source"
+                continue
             if research_mode:
                 expense = None
                 if signed < 0:
@@ -8416,7 +9479,7 @@ class TwDayTradeSimulationEngine:
                         research_pending += 1
                         continue
                 self._commit_research_terminal_close(mode, p, price=price, effective_at=effective_at,
-                    recorded_at=now, receipt=receipt, expense=expense)
+                    recorded_at=recorded_at, receipt=receipt, expense=expense)
                 p.pop("research_close_pending_reason", None)
                 settled += 1
                 continue
@@ -8429,9 +9492,9 @@ class TwDayTradeSimulationEngine:
                 order_type="PAPER_CLOSE_SETTLEMENT", quantity=abs(signed),
                 ledger_rows=(orders, fills))
             for row in orders:
-                self._order(row | {"recorded_at": now.isoformat(), "terminal_close_receipt": receipt})
+                self._order(row | {"recorded_at": recorded_at.isoformat(), "terminal_close_receipt": receipt})
             for row in fills:
-                self._fill(row | {"recorded_at": now.isoformat(), "terminal_close_receipt": receipt,
+                self._fill(row | {"recorded_at": recorded_at.isoformat(), "terminal_close_receipt": receipt,
                                   "quote_at": None, "exchange_match_at": None})
             p["terminal_close_receipt"] = receipt
             p["closing_auction_order_status"] = "paper_settled_not_exchange_fill"
@@ -8894,6 +9957,11 @@ class TwDayTradeSimulationEngine:
                         actual = before - abs(int(p["signed_shares"]))
                         reduction_filled += actual
                         left -= actual
+                        if not actual and self._broker_first_active(mode, observed):
+                            # Pending broker reductions cannot release cash or
+                            # change the official target count in this signal.
+                            # The retry path owns their later FIFO admission.
+                            break
                 plan["reduction_block_reason"] = reducing["reason"] if reduction_filled < reduce else None
             remaining = held - (reduction_filled if held > 0 else -reduction_filled)
             reduction_remaining = max(0, reduce - reduction_filled)
@@ -9161,6 +10229,22 @@ class TwDayTradeSimulationEngine:
                 usage[key] = int(usage.get(key) or 0) + fill_quantity
         if fill_quantity <= 0:
             return
+        if self._broker_first_active(mode, now):
+            phase = ("rebalance_exit" if reason == "next_signal_inventory_delta" else
+                     "take_profit" if reason.startswith("take_profit") else
+                     "stop_loss" if reason.startswith("stop_loss") else
+                     "passive_exit" if reason == "13_20_limit_filled" else
+                     "force_exit" if reason == "13_24_market_force_exit" else
+                     "closing_auction" if reason == "13_30_closing_auction_fill" else None)
+            if phase is not None and fill_quantity % 1000 == 0:
+                is_limit = phase in {"take_profit", "passive_exit", "closing_auction"}
+                typ = "ROD" if phase in {"passive_exit", "closing_auction"} else "IOC"
+                limit = (position.get("closing_auction_limit_price") if phase == "closing_auction" else price) if is_limit else None
+                if (not is_limit or limit is not None) and self._stage_broker_first_order(mode, position, phase=phase,
+                        quantity=fill_quantity, now=now, reason=reason, price_type="LMT" if is_limit else "MKT",
+                        order_type=typ, limit=limit, local_price=price,
+                        source=quote.get("source") or "validated_local_exit_quote"):
+                    return fill_quantity
         self._book_position_close(
             position, mode, price=price, quote=quote, now=now, reason=reason,
             order_type=order_type, quantity=fill_quantity, ledger_order_id=ledger_order_id,
@@ -9322,6 +10406,12 @@ class TwDayTradeSimulationEngine:
             "odd_lot_execution_policy": (position.get("odd_lot_execution_policy")
                                          if fill_quantity % int(position.get("lot_size") or 1000) else None),
         }
+        continuation = mode.get("historical_execution_continuation") or {}
+        if (continuation.get("contract") in INTERRUPTED_MINUTE_REPLAY_CONTRACTS
+                and continuation.get("session_date") == now.date().isoformat()):
+            common.update(recorded_at=_iso(self._publication_clock() if self._publication_clock else _now_taipei()),
+                effective_at=ledger_stamp, historical_execution_continuation=dict(continuation),
+                simulation_replay=True, broker_fill=False, exchange_fill=False)
         append_order = self._order if ledger_rows is None else ledger_rows[0].append
         append_fill = self._fill if ledger_rows is None else ledger_rows[1].append
         append_order(
@@ -9367,7 +10457,7 @@ class TwDayTradeSimulationEngine:
                 ),
                 **({"bracket_cross_evidence": dict(quote["bracket_cross_evidence"])}
                    if quote.get("fill_contract") == HISTORICAL_BRACKET_FULL_CROSS_CONTRACT else {}),
-                "simulation_replay": bool(mode.get("simulation_replay")),
+                "simulation_replay": bool(mode.get("simulation_replay") or common.get("simulation_replay")),
                 "entry_fill_policy": quote.get("entry_fill_policy"),
                 "entry_price_method": quote.get("entry_price_method"),
                 "observed_minute_volume_lots": quote.get(
@@ -9625,6 +10715,7 @@ class TwDayTradeSimulationEngine:
         journal_generations = paper_journal_generations(self.state_dir)
         object_generations: dict[str, list[int]] = {}
         group_sync_ms = 0.0
+        recent_event_timing: dict[str, Any] = {}
 
         def publish(path: Path, payload: Mapping[str, Any]) -> None:
             nonlocal group_sync_ms, object_generations
@@ -9633,6 +10724,25 @@ class TwDayTradeSimulationEngine:
             if path.parent != self.state_dir:
                 raise ValueError("paper commit group must share its authoritative directory")
             if commit:
+                if self._recent_events_projection is not None:
+                    started = perf_counter()
+
+                    def write_event_view(target, data):
+                        timing = {}
+                        _atomic_json(target, data, timings=timing, sync_directory=False)
+                        writes.append(timing)
+                        recent_event_timing["member_written"] = True
+
+                    try:
+                        head = self._recent_events_projection.prepare(self.state_dir, dict(payload), self.state,
+                                                                      write=write_event_view)
+                        payload = dict(payload, recent_paper_events=head)
+                    except (OSError, ValueError, TypeError, KeyError) as exc:
+                        # This is a bounded derived view, never a second ledger.
+                        # A failed view may not block a correct trade commit or
+                        # be certified by its ACK.
+                        recent_event_timing["error_type"] = type(exc).__name__
+                    recent_event_timing["total_ms"] = round((perf_counter() - started) * 1000, 3)
                 if paper_journal_generations(self.state_dir) != journal_generations:
                     raise OSError("paper journals changed during commit publication")
                 if (self._mode_snapshot_writer is not None
@@ -9901,6 +11011,7 @@ class TwDayTradeSimulationEngine:
                             "entry_fill_is_synthetic",
                             "entry_fill_has_synthetic_fallback",
                             "entry_best_quote_fill_count",
+                            "entry_open_capacity_proxy_fill_count",
                             "entry_synthetic_fallback_fill_count",
                             "entry_paper_market_fill_count",
                             "entry_fill_contract",
@@ -10045,6 +11156,7 @@ class TwDayTradeSimulationEngine:
             "group_directory_fsync_ms": round(group_sync_ms, 3),
             "durability_contract": "file_fsync_group_directory_then_commit_marker_and_ack_v2",
             "files": writes,
+            **({"recent_events_projection": recent_event_timing} if recent_event_timing else {}),
             **({"mode_snapshot": dict(self._mode_snapshot_writer.last_metrics)}
                if self._mode_snapshot_writer is not None else {}),
         }

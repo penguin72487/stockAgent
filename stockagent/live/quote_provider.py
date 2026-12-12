@@ -12,10 +12,11 @@ from functools import lru_cache
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from typing import Any, Callable, Mapping
-from urllib.parse import quote
+from urllib.parse import quote, urlencode, urlsplit
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -24,6 +25,13 @@ import requests
 
 from stockagent import private_json
 from stockagent.live.opening_price_journal import NO_FIRST_PRINT_PROOF_TTL_SECONDS
+from stockagent.live.shioaji_schedule import (
+    HISTORICAL_MAX_TRAFFIC_FRACTION,
+    TrafficBudgetReached,
+    TrafficUsageUnavailable,
+    admit_historical_traffic,
+    validate_historical_traffic_fraction,
+)
 from stockagent.live.shioaji_traffic_ledger import (
     QUERY_OBSERVATION_CONTRACT,
     record_avoided_query,
@@ -61,6 +69,8 @@ _SHIOAJI_HISTORY_REQUEST_LOCK = threading.Lock()
 _SHIOAJI_HISTORY_REQUEST_TIMES: deque[float] = deque()
 _SHIOAJI_STREAM_LOCK = threading.RLock()
 _SHIOAJI_STREAM_API: object | None = None
+_SHIOAJI_STREAM_SESSION: date | None = None
+_SHIOAJI_FUTURES_PREVIEW_SLOTS: tuple[object, int] | None = None
 _SHIOAJI_STREAM_SUBSCRIPTIONS: set[tuple[str, str]] = set()
 _SHIOAJI_STREAM_ROWS: dict[str, dict[str, dict[str, Any]]] = {}
 _SHIOAJI_STREAM_ROTATION_AT = 0.0
@@ -86,6 +96,8 @@ _TW_MIS_BOOTSTRAP_LOCK = threading.Lock()
 _TW_MIS_PREWARM_LOCK = threading.Lock()
 _TW_MIS_BOOTSTRAP_COOKIES: dict[str, str] = {}
 _TW_MIS_BOOTSTRAP_AT = 0.0
+_TW_MIS_BOOTSTRAP_KEY: tuple[Any, ...] | None = None
+_TW_MIS_SERVER_RETRY_PROOF: tuple[tuple[Any, ...], float, dict[str, Any]] | None = None
 # A successful probe may hand its connection to ONE HTTP worker. Ownership
 # moves under the bootstrap lock; requests.Session is never shared concurrently.
 _TW_MIS_BOOTSTRAP_SESSION: tuple[Any, Any, int] | None = None
@@ -99,6 +111,7 @@ _TW_MIS_HTTP_POOL = ThreadPoolExecutor(
 # be waiting for its response and must not occupy every retry worker. This is
 # scoped to MIS transport, not a limit on other providers or model work.
 _TW_MIS_HEDGE_WORKERS = 8
+_TW_MIS_UNPROVEN_HEDGE_WORKERS = 2
 _TW_MIS_HEDGE_POOL = ThreadPoolExecutor(
     max_workers=_TW_MIS_HEDGE_WORKERS, thread_name_prefix="tw-mis-hedge"
 )
@@ -419,6 +432,67 @@ def _shioaji_stock_api() -> object:
         return api
 
 
+def prepare_shioaji_futures_preview_client(session: date, *, now) -> object | None:
+    """Advance the native owner's ordinary quote login; never create a second.
+
+    Called only during the verified 08:33–08:42 reserve window. Retire
+    only this client's expired cash subscriptions from an earlier session;
+    today's cash stream and the simulation order owner take precedence.
+    """
+    import shioaji as sj
+    from stockagent.live.tw_day_trade_futures_preview import SUBSCRIPTION_START, SUBSCRIPTION_LAST_START
+    global _SHIOAJI_STREAM_TARGET, _SHIOAJI_STREAM_TARGET_READY
+
+    def in_window():
+        at = now()
+        return at.date() == session and SUBSCRIPTION_START <= at.time() < SUBSCRIPTION_LAST_START
+
+    if not in_window() or not _SHIOAJI_STOCK_LOCK.acquire(blocking=False):
+        return None
+    try:
+        if _SHIOAJI_STOCK_ORDER_OWNER is not None:
+            return None
+        api = _shioaji_stock_api()
+    finally:
+        _SHIOAJI_STOCK_LOCK.release()
+    with _SHIOAJI_STREAM_LOCK:
+        if _SHIOAJI_FUTURES_PREVIEW_SLOTS is not None and _SHIOAJI_FUTURES_PREVIEW_SLOTS[0] is api:
+            return None
+        if _SHIOAJI_STREAM_API is not api or not _SHIOAJI_STREAM_SUBSCRIPTIONS:
+            return api
+        if _SHIOAJI_STREAM_SESSION is None or _SHIOAJI_STREAM_SESSION >= session:
+            return None
+        previous = sorted(_SHIOAJI_STREAM_SUBSCRIPTIONS)
+    kinds = {"tick": sj.QuoteType.Tick, "book": sj.QuoteType.BidAsk, "quote": sj.QuoteType.Quote}
+    for code, kind in previous:
+        if not in_window() or _SHIOAJI_STOCK_API is not api or _SHIOAJI_STREAM_SESSION >= session:
+            return None
+        contract = api.contracts.get(code)
+        if contract is None or kind not in kinds:
+            return None
+        api.unsubscribe(contract, quote_type=kinds[kind])
+        with _SHIOAJI_STREAM_LOCK:
+            _SHIOAJI_STREAM_SUBSCRIPTIONS.discard((code, kind))
+            _SHIOAJI_STREAM_TARGET = ()
+            _SHIOAJI_STREAM_TARGET_READY = False
+        time.sleep(0.04)
+    return api
+
+
+def reserve_shioaji_futures_preview_slots(api: object, count: int) -> None:
+    """Account for a temporary FOP lane even if provider cleanup is incomplete."""
+    global _SHIOAJI_FUTURES_PREVIEW_SLOTS
+    with _SHIOAJI_STREAM_LOCK:
+        if not 0 <= count <= _SHIOAJI_STOCK_STREAM_LIMIT:
+            raise ValueError("invalid futures preview subscription count")
+        if count and (_SHIOAJI_STOCK_API is not api or (
+                _SHIOAJI_STREAM_API is api and len(_SHIOAJI_STREAM_SUBSCRIPTIONS) + count >
+                _SHIOAJI_STOCK_STREAM_LIMIT)):
+            raise RuntimeError("futures preview no longer has its reserved subscription capacity")
+        if count or (_SHIOAJI_FUTURES_PREVIEW_SLOTS and _SHIOAJI_FUTURES_PREVIEW_SLOTS[0] is api):
+            _SHIOAJI_FUTURES_PREVIEW_SLOTS = (api, count) if count else None
+
+
 def _claim_existing_shioaji_simulation_order_owner() -> tuple[object, object]:
     """Claim the existing quote client without logging in or creating one.
 
@@ -568,7 +642,7 @@ def fetch_shioaji_historical_stock_entry_books(
     trading_date: date,
     time_start: datetime_time = datetime_time(9, 0),
     time_end: datetime_time = datetime_time(9, 0, 59),
-    max_traffic_fraction: float = 0.90,
+    max_traffic_fraction: float = HISTORICAL_MAX_TRAFFIC_FRACTION,
     timeout_ms: int = 30_000,
     progress_every: int = 50,
 ) -> tuple[dict[str, dict[str, float | int | str | None]], dict[str, Any]]:
@@ -585,44 +659,28 @@ def fetch_shioaji_historical_stock_entry_books(
     can make an explicit, separately labelled fallback decision.
     """
 
-    if not 0.0 < float(max_traffic_fraction) <= 1.0:
-        raise ValueError("max_traffic_fraction must be in (0, 1]")
+    traffic = _ReplayTraffic(max_traffic_fraction)
     if time_start > time_end:
         raise ValueError("time_start must not be after time_end")
-    requested = list(dict.fromkeys(str(symbol).strip() for symbol in symbols))
-    requested = [symbol for symbol in requested if symbol]
+    requested = list(dict.fromkeys(code for symbol in symbols if (code := str(symbol).strip())))
+    scope = {"source": "shioaji:historical_stock_tick_best_quote",
+             "trading_date": trading_date.isoformat(), "time_start": time_start.isoformat(),
+             "time_end": time_end.isoformat(), "requested_symbols": len(requested)}
+    deferred = bool(requested) and _defer_live_0901_history(trading_date)
+    if not requested or deferred:
+        return {}, {**scope, **traffic.receipt(), "queried_symbols": 0,
+                    "resolved_book_symbols": 0, "source_empty_symbols": 0,
+                    "contract_missing_symbols": 0, "unqueried_symbols": len(requested),
+                    "error_counts": {}, "deferred_for_live_session": deferred}
     api = _shioaji_stock_api()
     import shioaji as sj
 
-    def usage() -> dict[str, int | float] | None:
-        try:
-            current = api.usage()
-            used = int(current.bytes)
-            limit = int(current.limit_bytes)
-        except Exception:
-            return None
-        if used < 0 or limit <= 0:
-            return None
-        return {
-            "used_bytes": used,
-            "limit_bytes": limit,
-            "fraction": used / limit,
-        }
-
-    usage_before = usage()
     books: dict[str, dict[str, float | int | str | None]] = {}
     error_counts: dict[str, int] = {}
     source_empty = 0
     contract_missing = 0
     queried = 0
-    stopped_for_traffic = False
     for index, symbol in enumerate(requested, start=1):
-        current_usage = usage()
-        if current_usage is not None and float(current_usage["fraction"]) >= float(
-            max_traffic_fraction
-        ):
-            stopped_for_traffic = True
-            break
         with _SHIOAJI_STOCK_LOCK:
             if symbol not in _SHIOAJI_STOCK_CONTRACTS:
                 _SHIOAJI_STOCK_CONTRACTS[symbol] = api.contracts.get(symbol)
@@ -633,7 +691,7 @@ def fetch_shioaji_historical_stock_entry_books(
 
         _wait_stock_history_request_slot()
         try:
-            with shioaji_query(
+            with traffic.query(
                 api,
                 consumer="tw_day_trade_historical_entry_replay",
                 method="ticks",
@@ -748,6 +806,8 @@ def fetch_shioaji_historical_stock_entry_books(
                 ]
                 selected["quote_at"] = min(quote_times) if quote_times else None
                 books[symbol] = selected
+        except (TrafficBudgetReached, TrafficUsageUnavailable):
+            break
         except Exception as exc:
             key = type(exc).__name__
             error_counts[key] = error_counts.get(key, 0) + 1
@@ -761,23 +821,16 @@ def fetch_shioaji_historical_stock_entry_books(
                 flush=True,
             )
 
-    usage_after = usage()
     return books, {
-        "source": "shioaji:historical_stock_tick_best_quote",
-        "trading_date": trading_date.isoformat(),
-        "time_start": time_start.isoformat(),
-        "time_end": time_end.isoformat(),
-        "requested_symbols": len(requested),
+        **scope,
+        **traffic.receipt(),
         "queried_symbols": queried,
         "resolved_book_symbols": len(books),
         "source_empty_symbols": source_empty,
         "contract_missing_symbols": contract_missing,
         "unqueried_symbols": max(0, len(requested) - queried - contract_missing),
         "error_counts": error_counts,
-        "stopped_for_traffic": stopped_for_traffic,
-        "max_traffic_fraction": float(max_traffic_fraction),
-        "usage_before": usage_before,
-        "usage_after": usage_after,
+        "deferred_for_live_session": False,
     }
 
 
@@ -1187,11 +1240,57 @@ def _defer_live_0901_history(trading_date: date, *, observed: datetime | None = 
     return datetime_time(9, 0) <= local.time().replace(tzinfo=None) < datetime_time(13, 35)
 
 
+class _ReplayTraffic:
+    """One broker usage sample admits the historical request and accounts for it."""
+
+    def __init__(self, max_fraction: float):
+        self.fraction = validate_historical_traffic_fraction(max_fraction)
+        self.first = self.last = None
+        self.saw_sample = False
+        self.state = "not_queried"
+
+    def admit(self, sample):
+        if not self.saw_sample:
+            self.first = sample
+            self.saw_sample = True
+        self.last = sample
+        try:
+            admit_historical_traffic(sample, max_fraction=self.fraction)
+        except TrafficBudgetReached:
+            self.state = "live_reserve"
+            raise
+        except TrafficUsageUnavailable:
+            self.state = "usage_unverified"
+            raise
+        self.state = "admitted"
+
+    @contextmanager
+    def query(self, api, **options):
+        samples = {}
+        try:
+            with shioaji_query(api, admit_usage=self.admit, usage_samples=samples, **options) as record:
+                yield record
+        finally:
+            if "after" in samples:
+                self.last = samples["after"]
+
+    def receipt(self):
+        def view(sample):
+            if sample is None:
+                return None
+            return {**sample, "fraction": sample["used_bytes"] / sample["limit_bytes"]}
+
+        return {"traffic_budget_state": self.state, "stopped_for_traffic": self.state == "live_reserve",
+                "traffic_usage_unavailable": self.state == "usage_unverified",
+                "max_traffic_fraction": self.fraction, "usage_before": view(self.first),
+                "usage_after": view(self.last)}
+
+
 def fetch_shioaji_historical_stock_0901_vwaps(
     symbols: list[str],
     *,
     trading_date: date,
-    max_traffic_fraction: float = 0.90,
+    max_traffic_fraction: float = HISTORICAL_MAX_TRAFFIC_FRACTION,
     timeout_ms: int = 30_000,
     progress_every: int = 50,
     progress_callback: Callable[[int, int, int, int], None] | None = None,
@@ -1215,8 +1314,7 @@ def fetch_shioaji_historical_stock_0901_vwaps(
     shares. Consumers must use ``observed_0901_minute_volume_lots``.
     """
 
-    if not 0.0 < float(max_traffic_fraction) <= 1.0:
-        raise ValueError("max_traffic_fraction must be in (0, 1]")
+    traffic = _ReplayTraffic(max_traffic_fraction)
     fetch_started = time.monotonic()
     requested = list(dict.fromkeys(str(symbol).strip() for symbol in symbols))
     requested = [symbol for symbol in requested if symbol]
@@ -1238,58 +1336,47 @@ def fetch_shioaji_historical_stock_0901_vwaps(
             "resolved_symbols": 0,
             "unqueried_symbols": len(requested),
             "error_counts": {},
-            "stopped_for_traffic": False,
+            **traffic.receipt(),
             "provider_policy_deferred": True,
             "deferred_until_taipei": datetime.combine(
                 observed.date(), datetime_time(13, 35), tzinfo=ZoneInfo("Asia/Taipei")
             ).isoformat(timespec="seconds"),
         }
-    api = _shioaji_stock_api()
+    api = _shioaji_stock_api() if requested else None
     import shioaji as sj
 
     api_ready_ms = (time.monotonic() - fetch_started) * 1000.0
-    guard_usage_ms = 0.0
-    guard_usage_calls = 0
     contract_resolution_ms = 0.0
     history_admission_ms = 0.0
     resolved_callback_ms = 0.0
     resolved_callback_calls = 0
+    denied_admissions = 0
+    denied_admission_ms = 0.0
     query_phases = {name: 0.0 for name in (
         "usage_before_ms", "request_body_ms", "usage_after_ms", "pre_record_ms",
         "ledger_record_ms", "total_context_ms",
     )}
     measured_queries = unmeasured_queries = ledger_record_failures = 0
 
-    def usage() -> dict[str, int | float] | None:
-        nonlocal guard_usage_ms, guard_usage_calls
-        started = time.monotonic()
-        guard_usage_calls += 1
-        try:
-            current = api.usage()
-            used = int(current.bytes)
-            limit = int(current.limit_bytes)
-        except Exception:
-            return None
-        finally:
-            guard_usage_ms += (time.monotonic() - started) * 1000.0
-        if used < 0 or limit <= 0:
-            return None
-        return {
-            "used_bytes": used,
-            "limit_bytes": limit,
-            "fraction": used / limit,
-        }
-
     @contextmanager
     def history_query(*, consumer: str, method: str, details: dict[str, Any]):
         nonlocal measured_queries, unmeasured_queries, ledger_record_failures
+        nonlocal denied_admissions, denied_admission_ms
         timing: dict[str, Any] = {}
+        started = time.monotonic()
+        entered = False
         try:
-            with shioaji_query(
+            with traffic.query(
                 api, consumer=consumer, method=method, asset_class="stock",
                 details=details, timing=timing,
             ) as set_result:
+                entered = True
                 yield set_result
+        except (TrafficBudgetReached, TrafficUsageUnavailable):
+            if not entered:
+                denied_admissions += 1
+                denied_admission_ms += (time.monotonic() - started) * 1000.0
+            raise
         finally:
             try:
                 measured = (
@@ -1303,10 +1390,9 @@ def fetch_shioaji_historical_stock_0901_vwaps(
                 for name in query_phases:
                     query_phases[name] += measured[name]
                 ledger_record_failures += int(bool(timing.get("ledger_record_failed")))
-            else:
+            elif entered:
                 unmeasured_queries += 1
 
-    usage_before = usage()
     resolved: dict[str, dict[str, float | int | str]] = {}
     error_counts: dict[str, int] = {}
     queried = 0
@@ -1315,7 +1401,6 @@ def fetch_shioaji_historical_stock_0901_vwaps(
     kbar_fallback_resolved = 0
     price_method_counts: dict[str, int] = {}
     contract_missing = 0
-    stopped_for_traffic = False
     attempted_symbol_codes: list[str] = []
     failed_symbol_codes: list[str] = []
     deferred_kbar_symbol_codes: list[str] = []
@@ -1334,12 +1419,6 @@ def fetch_shioaji_historical_stock_0901_vwaps(
     for index, symbol in enumerate(requested, start=1):
         if progress_callback is not None:
             progress_callback(index - 1, len(requested), queried, len(resolved))
-        current_usage = usage()
-        if current_usage is not None and float(current_usage["fraction"]) >= float(
-            max_traffic_fraction
-        ):
-            stopped_for_traffic = True
-            break
         contract_started = time.monotonic()
         with _SHIOAJI_STOCK_LOCK:
             if symbol not in _SHIOAJI_STOCK_CONTRACTS:
@@ -1354,7 +1433,7 @@ def fetch_shioaji_historical_stock_0901_vwaps(
         admission_started = time.monotonic()
         _wait_stock_history_request_slot()
         history_admission_ms += (time.monotonic() - admission_started) * 1000.0
-        attempted_symbol_codes.append(symbol)
+        fallback_pending = False
         try:
             with history_query(
                 consumer="tw_day_trade_missed_open_0901_vwap",
@@ -1367,6 +1446,7 @@ def fetch_shioaji_historical_stock_0901_vwaps(
                     "right_label": "09:01:00",
                 },
             ) as set_ledger_result:
+                attempted_symbol_codes.append(symbol)
                 ticks = _stock_history_result(
                     api.ticks,
                     contract=contract,
@@ -1418,15 +1498,7 @@ def fetch_shioaji_historical_stock_0901_vwaps(
                 last_at = wall_clock
             vwap = notional / total_volume if total_volume > 0.0 else float("nan")
             if not np.isfinite(vwap) or vwap <= 0.0 or accepted <= 0:
-                current_usage = usage()
-                if current_usage is not None and float(
-                    current_usage["fraction"]
-                ) >= float(max_traffic_fraction):
-                    stopped_for_traffic = True
-                    # Empty ticks are not an authoritative missing minute bar:
-                    # its KBar fallback has not been requested at all.
-                    deferred_kbar_symbol_codes.append(symbol)
-                    continue
+                fallback_pending = True
                 admission_started = time.monotonic()
                 _wait_stock_history_request_slot()
                 history_admission_ms += (time.monotonic() - admission_started) * 1000.0
@@ -1542,6 +1614,14 @@ def fetch_shioaji_historical_stock_0901_vwaps(
                         "shioaji:historical_first_trade_session_open"
                     ),
                 }
+        except (TrafficBudgetReached, TrafficUsageUnavailable) as exc:
+            if fallback_pending:
+                # Empty ticks do not prove an absent KBar. Keep this symbol
+                # retryable if quota changed during the preceding request.
+                deferred_kbar_symbol_codes.append(symbol)
+            if isinstance(exc, TrafficUsageUnavailable):
+                error_counts[type(exc).__name__] = 1
+            break
         except Exception as exc:
             key = type(exc).__name__
             error_counts[key] = error_counts.get(key, 0) + 1
@@ -1565,11 +1645,10 @@ def fetch_shioaji_historical_stock_0901_vwaps(
             if progress_callback is not None:
                 progress_callback(index, len(requested), queried, len(resolved))
 
-    usage_after = usage()
     total_fetch_ms = (time.monotonic() - fetch_started) * 1000.0
     separately_measured_ms = (
-        api_ready_ms + guard_usage_ms + contract_resolution_ms + history_admission_ms
-        + resolved_callback_ms + query_phases["total_context_ms"]
+        api_ready_ms + contract_resolution_ms + history_admission_ms
+        + resolved_callback_ms + query_phases["total_context_ms"] + denied_admission_ms
     )
     return resolved, {
         "source": "shioaji:historical_0901_minute_price_ticks_then_kbar",
@@ -1592,10 +1671,7 @@ def fetch_shioaji_historical_stock_0901_vwaps(
         "contract_missing_symbols": contract_missing,
         "unqueried_symbols": max(0, len(requested) - len(attempted_symbol_codes) - contract_missing),
         "error_counts": error_counts,
-        "stopped_for_traffic": stopped_for_traffic,
-        "max_traffic_fraction": float(max_traffic_fraction),
-        "usage_before": usage_before,
-        "usage_after": usage_after,
+        **traffic.receipt(),
         "timing": {
             "contract": "historical-0901-fetch-phases-v1",
             "query_observation_contract": QUERY_OBSERVATION_CONTRACT,
@@ -1603,8 +1679,9 @@ def fetch_shioaji_historical_stock_0901_vwaps(
             "scope": "remote fetch including callbacks; excludes local scans, final outer receipt and NAV processing",
             "total_fetch_ms": round(total_fetch_ms, 3),
             "api_ready_ms": round(api_ready_ms, 3),
-            "guard_usage_calls": guard_usage_calls,
-            "guard_usage_ms": round(guard_usage_ms, 3),
+            "guard_usage_calls": denied_admissions,
+            "guard_usage_ms": round(denied_admission_ms, 3),
+            "traffic_observation": "reuse_query_ledger_admission_sample",
             "contract_resolution_ms": round(contract_resolution_ms, 3),
             "history_admission_ms": round(history_admission_ms, 3),
             "resolved_callback_calls": resolved_callback_calls,
@@ -1629,7 +1706,7 @@ def fetch_shioaji_current_stock_minute_bars(
     *,
     trading_date: date,
     completed_through: datetime,
-    max_traffic_fraction: float = 0.90,
+    max_traffic_fraction: float = HISTORICAL_MAX_TRAFFIC_FRACTION,
     timeout_ms: int = 30_000,
     progress_every: int = 50,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -1646,25 +1723,13 @@ def fetch_shioaji_current_stock_minute_bars(
     cutoff = completed_through.astimezone(ZoneInfo("Asia/Taipei"))
     if cutoff.date() != trading_date:
         raise ValueError("completed_through must belong to trading_date")
-    if not 0.0 < float(max_traffic_fraction) <= 1.0:
-        raise ValueError("max_traffic_fraction must be in (0, 1]")
+    traffic = _ReplayTraffic(max_traffic_fraction)
     requested = [
         symbol
         for symbol in dict.fromkeys(str(value).strip() for value in symbols)
         if symbol
     ]
-    api = _shioaji_stock_api()
-
-    def usage() -> dict[str, int | float] | None:
-        try:
-            current = api.usage()
-            used = int(current.bytes)
-            limit = int(current.limit_bytes)
-        except Exception:
-            return None
-        if used < 0 or limit <= 0:
-            return None
-        return {"used_bytes": used, "limit_bytes": limit, "fraction": used / limit}
+    api = _shioaji_stock_api() if requested else None
 
     rows: list[dict[str, Any]] = []
     attempted: list[str] = []
@@ -1672,15 +1737,7 @@ def fetch_shioaji_current_stock_minute_bars(
     source_empty = 0
     zero_volume_rows = 0
     contract_missing = 0
-    stopped_for_traffic = False
-    usage_before = usage()
     for index, symbol in enumerate(requested, start=1):
-        current_usage = usage()
-        if current_usage is not None and float(current_usage["fraction"]) >= float(
-            max_traffic_fraction
-        ):
-            stopped_for_traffic = True
-            break
         with _SHIOAJI_STOCK_LOCK:
             if symbol not in _SHIOAJI_STOCK_CONTRACTS:
                 _SHIOAJI_STOCK_CONTRACTS[symbol] = api.contracts.get(symbol)
@@ -1690,7 +1747,7 @@ def fetch_shioaji_current_stock_minute_bars(
             continue
         _wait_stock_history_request_slot()
         try:
-            with shioaji_query(
+            with traffic.query(
                 api,
                 consumer="tw_day_trade_current_minute_replay",
                 method="kbars",
@@ -1702,6 +1759,7 @@ def fetch_shioaji_current_stock_minute_bars(
                     "completed_through": cutoff.isoformat(timespec="minutes"),
                 },
             ) as set_ledger_result:
+                attempted.append(symbol)
                 payload = api.kbars(
                     contract=contract,
                     start=trading_date.isoformat(),
@@ -1709,7 +1767,6 @@ def fetch_shioaji_current_stock_minute_bars(
                     timeout=int(timeout_ms),
                 )
                 set_ledger_result(payload)
-            attempted.append(symbol)
             fields = {
                 name: list(getattr(payload, name, ()))
                 for name in (
@@ -1784,6 +1841,10 @@ def fetch_shioaji_current_stock_minute_bars(
                 accepted += 1
             if not accepted:
                 source_empty += 1
+        except (TrafficBudgetReached, TrafficUsageUnavailable) as exc:
+            if isinstance(exc, TrafficUsageUnavailable):
+                error_counts[type(exc).__name__] = 1
+            break
         except Exception as exc:
             key = type(exc).__name__
             error_counts[key] = error_counts.get(key, 0) + 1
@@ -1812,10 +1873,7 @@ def fetch_shioaji_current_stock_minute_bars(
             0, len(requested) - len(attempted) - contract_missing
         ),
         "error_counts": error_counts,
-        "stopped_for_traffic": stopped_for_traffic,
-        "max_traffic_fraction": float(max_traffic_fraction),
-        "usage_before": usage_before,
-        "usage_after": usage(),
+        **traffic.receipt(),
         "simulation_only": True,
         "production_order_possible": False,
     }
@@ -1900,6 +1958,45 @@ def set_shioaji_stock_quote_wakeup(wakeup: StockQuoteWakeup | None) -> None:
         previous.close()
 
 
+def _shioaji_retained_closing_print(row: Mapping[str, Any], *, trading_date: date):
+    """A received closing trade survives its book's freshness cutoff."""
+    if row.get("simtrade") is not False or row.get("suspend") not in (None, False):
+        return None
+    price, volume = row.get("close"), row.get("volume")
+    if price is None or price <= 0 or volume is None or volume <= 0:
+        return None
+    try:
+        exchange_at = datetime.fromisoformat(row["exchange_at"])
+        received_at = datetime.fromisoformat(row["received_at"])
+        if exchange_at.tzinfo is None or received_at.tzinfo is None:
+            return None
+        taipei = ZoneInfo("Asia/Taipei")
+        exchange_at, received_at = exchange_at.astimezone(taipei), received_at.astimezone(taipei)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if (exchange_at.date() != trading_date or received_at.date() != trading_date
+            or not datetime_time(13, 30) <= exchange_at.time() < datetime_time(13, 34)
+            or not exchange_at <= received_at
+            or received_at.time() >= datetime_time(13, 35)):
+        return None
+    return {
+        "last": price, "auction_volume_lots": volume,
+        "auction_volume_source": "exchange_non_trial_quote_trade", "simtrade": False,
+        "exchange_quote_at": exchange_at.isoformat(), "quote_at": received_at.isoformat(),
+    }
+
+
+def _retained_stock_stream_facts(rows, *, trading_date):
+    result = {}
+    opening = rows.get("opening", {})
+    if _shioaji_stream_opening_values(opening, session_date=trading_date.isoformat()) is not None:
+        result["opening"] = opening
+    closing = rows.get("closing_print")
+    if closing is not None and closing["exchange_quote_at"][:10] == trading_date.isoformat():
+        result["closing_print"] = closing
+    return result
+
+
 def _record_stock_stream_event(kind: str, event: object, *, received: datetime | None = None) -> None:
     """Retain exchange time and trial flags; never relabel a cache read as receipt."""
     global _SHIOAJI_OPENING_REVISION
@@ -1933,16 +2030,21 @@ def _record_stock_stream_event(kind: str, event: object, *, received: datetime |
     row["suspend"] = getattr(event, "suspend", None)
     opening_date = observed.astimezone(zone).date().isoformat()
     opening_values = _shioaji_stream_opening_values(row, session_date=opening_date) if kind == "quote" else None
+    auction_window = kind == "quote" and datetime_time(13, 30) <= exchange_at.time() < datetime_time(13, 34)
+    closing_print = (_shioaji_retained_closing_print(row, trading_date=exchange_at.date())
+                     if auction_window else None)
     with _SHIOAJI_STREAM_LOCK:
         previous = _SHIOAJI_STREAM_ROWS.get(code, {}).get(kind, {})
         rows = _SHIOAJI_STREAM_ROWS.setdefault(code, {})
         latest = previous.get("exchange_at", "") <= row["exchange_at"]
         if latest:
             rows[kind] = row
-        if (latest and kind == "quote" and row.get("simtrade") is False
-                and row.get("volume") is not None and row["volume"] > 0
-                and datetime_time(13, 30) <= exchange_at.time() < datetime_time(13, 34)):
+        if latest and auction_window and row.get("simtrade") is False and (row.get("volume") or 0) > 0:
             rows["auction"] = row
+        previous_print = rows.get("closing_print")
+        if (closing_print is not None and (previous_print is None or
+                previous_print["exchange_quote_at"] <= closing_print["exchange_quote_at"])):
+            rows["closing_print"] = closing_print
         # Latest book and a proven opening are different facts. Trial/missing
         # fields, rotation and reconnect must not erase a received formal open.
         # Keep its actual clocks; this does not make its old book executable.
@@ -1984,20 +2086,25 @@ def fetch_shioaji_stock_live_quotes(
     global _SHIOAJI_STREAM_API, _SHIOAJI_STREAM_ROTATION_AT, _SHIOAJI_STREAM_CURSOR
     global _SHIOAJI_STREAM_PENDING_CURSOR
     global _SHIOAJI_STREAM_TARGET, _SHIOAJI_STREAM_TARGET_READY
+    global _SHIOAJI_STREAM_SESSION
     api = _shioaji_stock_api()
     with _SHIOAJI_STREAM_LOCK:
+        _SHIOAJI_STREAM_SESSION = trading_date
+        fop = _SHIOAJI_FUTURES_PREVIEW_SLOTS
+        stock_limit = _SHIOAJI_STOCK_STREAM_LIMIT - (fop[1] if fop and fop[0] is api else 0)
+        if stock_limit <= 0:
+            return {}
         if _SHIOAJI_STREAM_API is not api:
             _SHIOAJI_STREAM_SUBSCRIPTIONS.clear()
-            # A new connection must receive new books. Opening facts already
-            # observed today are immutable input evidence, not live books.
-            retained_opens = {
-                code: {"opening": dict(rows["opening"])}
+            # Reconnect must obtain new books, not forget earlier observed
+            # trades or pass them off as a fresh executable quote.
+            retained_facts = {
+                code: facts
                 for code, rows in _SHIOAJI_STREAM_ROWS.items()
-                if _shioaji_stream_opening_values(rows.get("opening", {}),
-                    session_date=trading_date.isoformat()) is not None
+                if (facts := _retained_stock_stream_facts(rows, trading_date=trading_date))
             }
             _SHIOAJI_STREAM_ROWS.clear()
-            _SHIOAJI_STREAM_ROWS.update(retained_opens)
+            _SHIOAJI_STREAM_ROWS.update(retained_facts)
             _SHIOAJI_STREAM_CURSOR = 0
             _SHIOAJI_STREAM_PENDING_CURSOR = 0
             _SHIOAJI_STREAM_ROTATION_AT = 0.0
@@ -2011,7 +2118,9 @@ def fetch_shioaji_stock_live_quotes(
     pending_set = set(pending)
     priority = sorted((set(map(str, priority_symbols)) & requested_set) - pending_set)
     priority_set = set(priority)
-    if len(requested) <= _SHIOAJI_STOCK_STREAM_LIMIT:
+    if not stock_limit:
+        selected = []
+    elif len(requested) <= stock_limit:
         selected = pending + priority + [
             code for code in requested if code not in priority_set and code not in pending_set
         ]
@@ -2025,14 +2134,14 @@ def fetch_shioaji_stock_live_quotes(
         # can never receive a quote. The remaining slots protect held risk;
         # both oversubscribed classes rotate independently.
         pending_slots = min(len(pending), max(
-            _SHIOAJI_STOCK_STREAM_LIMIT - len(priority),
-            max(1, _SHIOAJI_STOCK_STREAM_LIMIT // 10) if pending else 0,
+            stock_limit - len(priority),
+            max(1, stock_limit // 10) if pending else 0,
         ))
-        priority_slots = min(len(priority), _SHIOAJI_STOCK_STREAM_LIMIT - pending_slots)
+        priority_slots = min(len(priority), stock_limit - pending_slots)
         pending_satisfied = len(previous & pending_set) == pending_slots
         priority_satisfied = len(previous & priority_set) == priority_slots
         if (_SHIOAJI_STREAM_TARGET
-                and len(previous) == _SHIOAJI_STOCK_STREAM_LIMIT
+                and len(previous) == stock_limit
                 and previous <= requested_set and priority_satisfied and pending_satisfied
                 and (not allow_rotation or not _SHIOAJI_STREAM_TARGET_READY
                      or now < _SHIOAJI_STREAM_ROTATION_AT)):
@@ -2052,7 +2161,7 @@ def fetch_shioaji_stock_live_quotes(
                 pinned = selected_pending + priority
                 rotation_pool = [code for code in requested
                                  if code not in priority_set and code not in pending_set]
-            count = min(_SHIOAJI_STOCK_STREAM_LIMIT - len(pinned), len(rotation_pool))
+            count = min(stock_limit - len(pinned), len(rotation_pool))
             start = _SHIOAJI_STREAM_CURSOR % len(rotation_pool) if rotation_pool else 0
             selected = pinned + [rotation_pool[(start + idx) % len(rotation_pool)] for idx in range(count)]
             if rotation_pool:
@@ -2070,7 +2179,7 @@ def fetch_shioaji_stock_live_quotes(
         if contract is not None:
             api.unsubscribe(contract, quote_type=kinds[kind])
         _SHIOAJI_STREAM_SUBSCRIPTIONS.discard((code, kind))
-    free_slots = max(0, _SHIOAJI_STOCK_STREAM_LIMIT - len(_SHIOAJI_STREAM_SUBSCRIPTIONS))
+    free_slots = max(0, stock_limit - len(_SHIOAJI_STREAM_SUBSCRIPTIONS))
     missing_in_priority_order = [(code, "quote") for code in selected
                                  if (code, "quote") not in _SHIOAJI_STREAM_SUBSCRIPTIONS]
     for code, kind in missing_in_priority_order[:min(_SHIOAJI_STOCK_STREAM_BATCH_LIMIT, free_slots)]:
@@ -2092,9 +2201,9 @@ def fetch_shioaji_stock_live_quotes(
     with _SHIOAJI_STREAM_LOCK:
         for code in list(_SHIOAJI_STREAM_ROWS):
             if code not in requested_set:
-                opening = _SHIOAJI_STREAM_ROWS[code].get("opening", {})
-                if _shioaji_stream_opening_values(opening, session_date=trading_date.isoformat()) is not None:
-                    _SHIOAJI_STREAM_ROWS[code] = {"opening": opening}
+                facts = _retained_stock_stream_facts(_SHIOAJI_STREAM_ROWS[code], trading_date=trading_date)
+                if facts:
+                    _SHIOAJI_STREAM_ROWS[code] = facts
                 else:
                     _SHIOAJI_STREAM_ROWS.pop(code, None)
     observed = datetime.now(ZoneInfo("Asia/Taipei"))
@@ -2103,11 +2212,18 @@ def fetch_shioaji_stock_live_quotes(
             stored = _SHIOAJI_STREAM_ROWS.get(code, {})
             row = dict(stored.get("quote", {}))
             auction = dict(stored.get("auction", {}))
+            close_print = stored.get("closing_print")
         received = row.get("received_at")
         try:
             age_seconds = (observed - datetime.fromisoformat(received)).total_seconds()
         except (TypeError, ValueError):
             age_seconds = float("inf")
+        current_exchange_row = str(row.get("exchange_at") or "").startswith(trading_date.isoformat())
+        # Preserve a contrary on-session observation even when the usable
+        # book below is dropped. It must not authorize an opening-price proxy.
+        capacity_proxy_excluded = not stock_limit or current_exchange_row and (
+            row.get("suspend") is True or (age_seconds <= 10 and row.get("simtrade") is True)
+        )
         if (not row.get("exchange_at", "").startswith(trading_date.isoformat())
                 or row.get("suspend") is True or not 0 <= age_seconds <= 10):
             row = {}
@@ -2128,6 +2244,7 @@ def fetch_shioaji_stock_live_quotes(
              "stream_reconciliation_pending": not _SHIOAJI_STREAM_TARGET_READY,
              "stream_subscribed": code in selected_set and (code, "quote") in _SHIOAJI_STREAM_SUBSCRIPTIONS,
              "stream_capacity_limited": code not in selected_set,
+             "capacity_proxy_excluded": capacity_proxy_excluded,
              "last": row.get("close"), "open": row.get("open"),
              "high": row.get("high"), "low": row.get("low"),
              "bid": row.get("bid"), "ask": row.get("ask"),
@@ -2144,6 +2261,8 @@ def fetch_shioaji_stock_live_quotes(
             q["trade_simtrade"] = auction.get("simtrade")
             q["trade_quote_at"] = auction.get("received_at")
             q["exchange_quote_at"] = auction.get("exchange_at")
+        if close_print is not None and close_print["exchange_quote_at"][:10] == trading_date.isoformat():
+            q["shioaji_closing_print"] = dict(close_print)
         quotes[code] = q
     return quotes
 
@@ -2379,7 +2498,7 @@ def _prepare_tw_price_limit_snapshot_locked(
     }
     requested = set(map(str, symbols))
     missing = [symbol for symbol in dict.fromkeys(map(str, symbols)) if symbol not in existing]
-    added = False
+    added_symbols: set[str] = set()
     if missing:
         fallback = np.asarray(
             [fallback_by_symbol.get(symbol, 1.0) for symbol in missing],
@@ -2409,11 +2528,11 @@ def _prepare_tw_price_limit_snapshot_locked(
             )
             if upper is not None and lower is not None and upper >= lower:
                 existing[symbol] = (reference, upper, lower)
-                added = True
+                added_symbols.add(symbol)
     if not existing:
         raise RuntimeError("TWSE/TPEx returned no daily price-limit metadata")
 
-    if not added:
+    if not added_symbols:
         # A complete cache, or an unsuccessful retry, must not rewrite and
         # invalidate an otherwise identical daily snapshot. Count only the
         # requested symbols: unrelated cached symbols cannot cover a gap.
@@ -2428,6 +2547,28 @@ def _prepare_tw_price_limit_snapshot_locked(
     import polars as pl
 
     prepared_at = datetime.now(ZoneInfo("Asia/Taipei")).isoformat(timespec="seconds")
+    prior_metadata: dict[str, tuple[str, str]] = {}
+    if path.is_file():
+        try:
+            old = pl.read_parquet(path)
+        except (OSError, pl.exceptions.PolarsError):
+            if set(existing) - added_symbols:
+                raise RuntimeError("previous valid price-limit rows became unreadable")
+            old = None
+        if old is not None:
+            for row in old.iter_rows(named=True):
+                symbol = str(row.get("symbol") or "")
+                if symbol in prior_metadata:
+                    raise ValueError("duplicate cached price-limit symbol")
+                if symbol in existing and symbol not in added_symbols:
+                    old_values = tuple(_float_or_none(row.get(key)) for key in (
+                        "reference_price", "upper_limit_price", "lower_limit_price"))
+                    if old_values != existing[symbol]:
+                        raise RuntimeError("cached price-limit values changed during extension")
+                    prior_metadata[symbol] = (
+                        str(row.get("prepared_at") or prepared_at),
+                        str(row.get("source") or "twse_tpex:mis_static_limits"),
+                    )
     rows = [
         {
             "trading_date": date_text,
@@ -2435,8 +2576,8 @@ def _prepare_tw_price_limit_snapshot_locked(
             "reference_price": values[0],
             "upper_limit_price": values[1],
             "lower_limit_price": values[2],
-            "prepared_at": prepared_at,
-            "source": "twse_tpex:mis_static_limits",
+            "prepared_at": prior_metadata.get(symbol, (prepared_at, ""))[0],
+            "source": prior_metadata.get(symbol, ("", "twse_tpex:mis_static_limits"))[1],
         }
         for symbol, values in sorted(existing.items())
     ]
@@ -3795,22 +3936,36 @@ def load_symbol_yahoo_map(parquet_root: str | Path) -> dict[str, str]:
         return {}
 
 
+@lru_cache(maxsize=16)
+def _load_symbol_name_map_generation(path: str, generation: tuple[int, ...]) -> dict[str, str]:
+    """Reuse catalog parsing, not quote freshness or official membership."""
+    import csv
+
+    source = Path(path)
+    with source.open("r", encoding="utf-8", newline="") as handle:
+        if _symbol_map_generation(os.fstat(handle.fileno())) != generation:
+            raise OSError("symbol names changed before read")
+        result = {
+            str(row.get("code", "")).strip(): str(row.get("name", "")).strip()
+            for row in csv.DictReader(handle)
+            if str(row.get("code", "")).strip() and str(row.get("name", "")).strip()
+        }
+        if (_symbol_map_generation(os.fstat(handle.fileno())) != generation
+                or _symbol_map_generation(source.stat()) != generation):
+            raise OSError("symbol names changed during read")
+    return result
+
+
 def load_symbol_name_map(parquet_root: str | Path) -> dict[str, str]:
     path = Path(parquet_root) / "symbols.csv"
-    if not path.exists():
-        return {}
     try:
-        import csv
-
-        with path.open("r", encoding="utf-8", newline="") as handle:
-            rows = csv.DictReader(handle)
-            return {
-                str(row.get("code", "")).strip(): str(row.get("name", "")).strip()
-                for row in rows
-                if str(row.get("code", "")).strip() and str(row.get("name", "")).strip()
-            }
+        generation = _symbol_map_generation(path.stat())
+        result = _load_symbol_name_map_generation(str(path.absolute()), generation)
+        if _symbol_map_generation(path.stat()) != generation:
+            return {}
+        return result.copy()  # A caller must not mutate another model's names.
     except Exception:
-        return {}
+        return {}  # Missing/changing/unreadable sources are never cached ready.
 
 
 def load_prices_csv(
@@ -4049,7 +4204,10 @@ def _first_book_price(value: object) -> float | None:
 
 def _tw_mis_candidates(symbol: str, yahoo_symbol: str | None) -> list[str]:
     code = str(symbol).strip()
-    if not code:
+    # Symbols are channel tokens, never query syntax. Retain all ordinary
+    # alphanumeric IDs (including leading zeros), without injecting a second
+    # channel, path or control character into an otherwise valid batch.
+    if re.fullmatch(r"[A-Za-z0-9]{1,12}", code) is None:
         return []
     raw_yahoo = str(yahoo_symbol or "").strip()
     markets: list[str] = []
@@ -4162,6 +4320,90 @@ def _opening_row_has_open(row: Mapping[str, Any], session_date: str) -> bool:
     # v2 receipts were written after the source router's exchange-time check.
     stamp = int(row.get("open_timestamp_ms") or row.get("timestamp_ms") or 0)
     return price is not None and price > 0.0 and _same_taipei_open_timestamp(stamp, session_date)
+
+
+@lru_cache(maxsize=4)
+def _capacity_open_reference_generation(path: Path, generation: tuple[int, ...]):
+    """Read one bounded, already-published generation; no provider work."""
+    def identity(info):
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    limit = 16 * 1024 * 1024
+    if generation[2] > limit:
+        return None, None
+    with path.open("rb") as handle:
+        body = handle.read(limit + 1)
+        if (len(body) != generation[2] or identity(os.fstat(handle.fileno())) != generation
+                or identity(path.stat()) != generation):
+            return None, None
+    return private_json.loads(body), hashlib.sha256(body).hexdigest()
+
+
+def read_stock_open_capacity_references(
+    symbols: set[str], *, observed: datetime, parquet_root: str | Path,
+) -> dict[str, dict[str, Any]]:
+    """Immutable opening facts for an explicitly labelled paper-only proxy.
+
+    No bid/ask, synthetic volume or copied prior price is returned. Check the
+    receipt against the current approved universe and its original clocks.
+    """
+    if not symbols or observed.utcoffset() is None:
+        return {}
+    from stockagent.data.tw_current_trading_universe import TWTradingUniversePending, load_current_universe
+
+    taipei = ZoneInfo("Asia/Taipei")
+    observed = observed.astimezone(taipei)
+    day = observed.date().isoformat()
+    path = _tw_mis_opening_receipt_path(day)
+    try:
+        official = load_current_universe(day)
+        info = path.stat()
+        payload, digest = _capacity_open_reference_generation(path, (
+            info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        if not isinstance(payload, dict):
+            return {}
+        scope = payload.get("official_trading_universe") or {}
+        if (payload.get("schema_version") != 4 or payload.get("session_date") != day
+                or payload.get("parquet_root") != str(Path(parquet_root).resolve())
+                or not official.get("fingerprint") or scope.get("fingerprint") != official["fingerprint"]
+                or scope.get("session_date") != day):
+            return {}
+        rows = payload["rows"]
+        if not isinstance(rows, dict):
+            return {}
+        recorded = datetime.fromisoformat(payload["captured_at_taipei"])
+        if recorded.utcoffset() is None or recorded.astimezone(taipei).date() != observed.date() or recorded > observed:
+            return {}
+        permitted = {record["symbol"] for record in official["records"]
+                     if record["trading_status"] == "listed_for_regular_trading"}
+        allowed = symbols & permitted & set(payload["requested_symbols"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, TWTradingUniversePending):
+        return {}
+
+    cutoff_ms = int(observed.timestamp() * 1000)
+    references = {}
+    for symbol in allowed:
+        row = rows.get(symbol)
+        if not isinstance(row, dict):
+            continue
+        source = str(row.get("open_source") or "")
+        stamp, received = row.get("open_timestamp_ms"), row.get("timestamp_ms")
+        price, volume = _float_or_none(row.get("open_prices")), _float_or_none(row.get("volumes"))
+        if (row.get("available") is not True or row.get("opening_conflicts")
+                or row.get("simtrade") in (True, 1) or row.get("suspend") in (True, 1)
+                or not (source in {"twse_tpex:mis", "finmind:stock_tick_snapshot"}
+                        or source == "shioaji:stock_quote_stream" or source.startswith("shioaji:stock_snapshot"))
+                or type(stamp) is not int or type(received) is not int
+                or not _same_taipei_open_timestamp(stamp, day) or not stamp <= received <= cutoff_ms
+                or price is None or price <= 0 or volume is None or volume <= 0):
+            continue
+        references[symbol] = {
+            "symbol": symbol, "session_date": day, "price": price, "source": source,
+            "source_open_observation_at": datetime.fromtimestamp(stamp / 1000, taipei).isoformat(),
+            "source_available_by": datetime.fromtimestamp(received / 1000, taipei).isoformat(),
+            "receipt_sha256": digest, "official_universe_fingerprint": official["fingerprint"],
+        }
+    return references
 
 
 class _NormalizedOpeningRow(dict):
@@ -4956,7 +5198,10 @@ def repair_tw_opening_snapshot_receipt(
         seed_tw_opening_snapshot_cache(requested, PriceSnapshot(
             prices=np.full(len(requested), np.nan), source="opening_request_scope",
             available_mask=np.zeros(len(requested), dtype=bool)),
-            parquet_root=root, session_date=session_date)
+            # The fetch/accepted-input owner retains its durable barrier. Do
+            # not put an empty scope fsync BEFORE dispatching every provider.
+            # A scope-only correction with no missing prices still commits.
+            parquet_root=root, session_date=session_date, persist=not bool(missing))
     started = time.perf_counter()
     source_timing = {}
     if missing:
@@ -4997,9 +5242,39 @@ def repair_tw_opening_snapshot_receipt(
     }
 
 
+def _tw_mis_server_retry_proof() -> dict[str, Any] | None:
+    """Reuse only an actual server Retry-After, not an invented rate ceiling."""
+    global _TW_MIS_SERVER_RETRY_PROOF
+    key = (os.getpid(),)
+    with _TW_MIS_BOOTSTRAP_LOCK:
+        retained = _TW_MIS_SERVER_RETRY_PROOF
+        if retained is None:
+            return None
+        identity, deadline, failure = retained
+        remaining = deadline - time.monotonic()
+        if identity != key or remaining <= 0:
+            _TW_MIS_SERVER_RETRY_PROOF = None
+            return None
+        return {**failure, "http_retry_after_seconds": remaining, "failure_reused": True}
+
+
+def _tw_mis_retain_server_retry(failure: dict[str, Any]) -> None:
+    global _TW_MIS_SERVER_RETRY_PROOF
+    delay = failure.get("http_retry_after_seconds", 0.)
+    status = failure.get("http_status")
+    if status is None or not 400 <= status <= 599 or not math.isfinite(delay) or delay <= 0:
+        return
+    key = (os.getpid(),)
+    deadline = time.monotonic() + delay
+    with _TW_MIS_BOOTSTRAP_LOCK:
+        previous = _TW_MIS_SERVER_RETRY_PROOF
+        if previous is None or previous[0] != key or previous[1] < deadline:
+            _TW_MIS_SERVER_RETRY_PROOF = (key, deadline, dict(failure))
+
+
 def warm_tw_mis_quote_client(
     *, force: bool = False
-) -> dict[str, float | int | bool | str | None]:
+) -> dict[str, Any]:
     """Warm and prove the actual TWSE MIS quote API before the critical path.
 
     ``stock/index.jsp`` is only a browser front end.  It has returned 404/502
@@ -5013,15 +5288,27 @@ def warm_tw_mis_quote_client(
     global _TW_MIS_BOOTSTRAP_AT
     global _TW_MIS_BOOTSTRAP_COOKIES
     global _TW_MIS_BOOTSTRAP_SESSION
+    global _TW_MIS_BOOTSTRAP_KEY
     started = time.perf_counter()
     now_monotonic = time.monotonic()
     api_http_status: int | None = None
     api_http_ms: float | None = None
     api_validation_ms: float | None = None
+    api_response_evidence = {}
     with _TW_MIS_PREWARM_LOCK:
+        retained = _tw_mis_server_retry_proof()
+        if retained is not None:
+            error = RuntimeError("MIS transport is waiting for the server Retry-After deadline")
+            error.opening_transport_timing = {"mis_prewarm_http_status": retained["http_status"],
+                "mis_http_retry_after_seconds": retained["http_retry_after_seconds"],
+                "mis_prewarm_error_chain_types": retained["error_chain_types"],
+                "mis_prewarm_failure_reused": True,
+                "mis_prewarm_source_call_id": retained.get("source_call_id")}
+            raise error
         with _TW_MIS_BOOTSTRAP_LOCK:
             cache_hit = bool(
                 not force
+                and _TW_MIS_BOOTSTRAP_KEY == (os.getpid(), requests.Session)
                 and _TW_MIS_BOOTSTRAP_AT > 0.0
                 and now_monotonic - _TW_MIS_BOOTSTRAP_AT <= 7200.0
             )
@@ -5030,6 +5317,7 @@ def warm_tw_mis_quote_client(
             # Empty HTTP-200 responses cannot renew two hours of readiness.
             with _TW_MIS_BOOTSTRAP_LOCK:
                 _TW_MIS_BOOTSTRAP_AT = 0.0
+                _TW_MIS_BOOTSTRAP_KEY = None
                 _TW_MIS_BOOTSTRAP_COOKIES = {}
                 previous_session, _TW_MIS_BOOTSTRAP_SESSION = _TW_MIS_BOOTSTRAP_SESSION, None
             if previous_session is not None:
@@ -5038,6 +5326,7 @@ def warm_tw_mis_quote_client(
             session.headers.update(_YAHOO_HEADERS)
             response = None
             handed_off = False
+            probe_id = uuid.uuid4().hex
             try:
                 api_started = time.perf_counter()
                 response = session.get(
@@ -5056,6 +5345,7 @@ def warm_tw_mis_quote_client(
                 )
                 api_http_ms = round((time.perf_counter() - api_started) * 1000, 3)
                 api_http_status = int(response.status_code)
+                api_response_evidence = _tw_mis_response_evidence(response)
                 response.raise_for_status()
                 validation_started = time.perf_counter()
                 payload = response.json()
@@ -5063,6 +5353,8 @@ def warm_tw_mis_quote_client(
                     payload.get("msgArray"), list
                 ):
                     raise RuntimeError("TWSE MIS quote API returned an invalid payload")
+                if payload.get("rtcode") not in (None, "0000"):
+                    raise RuntimeError("TWSE MIS quote API returned a source error")
                 if not any(isinstance(row, dict) and str(row.get("c")) == "2330"
                            for row in payload["msgArray"]):
                     raise RuntimeError("TWSE MIS quote API returned no requested probe row")
@@ -5075,8 +5367,30 @@ def warm_tw_mis_quote_client(
                 with _TW_MIS_BOOTSTRAP_LOCK:
                     _TW_MIS_BOOTSTRAP_COOKIES = cookies
                     _TW_MIS_BOOTSTRAP_AT = time.monotonic()
+                    _TW_MIS_BOOTSTRAP_KEY = (os.getpid(), requests.Session)
                     _TW_MIS_BOOTSTRAP_SESSION = (session, requests.Session, os.getpid())
                     handed_off = True
+            except Exception as error:
+                from downloader.http_retry import parse_retry_after_seconds
+                failed_response = getattr(error, "response", None)
+                if failed_response is None:
+                    failed_response = response
+                retry_after = parse_retry_after_seconds((getattr(failed_response, "headers", None) or {}).get("Retry-After"))
+                error.opening_transport_timing = {"mis_prewarm_http_status": (
+                        api_http_status if api_http_status is not None else getattr(failed_response, "status_code", None)),
+                    "mis_prewarm_http_ms": api_http_ms or round((time.perf_counter() - api_started) * 1000, 3),
+                    "mis_prewarm_error_chain_types": _tw_mis_transport_error_types(error),
+                    "mis_http_retry_after_seconds": retry_after or 0.,
+                    "mis_prewarm_source_call_id": probe_id,
+                    "request_channels": ["tse_2330.tw"],
+                    **_tw_mis_response_evidence(failed_response)}
+                _tw_mis_retain_server_retry({"source_call_id": probe_id,
+                    "http_status": error.opening_transport_timing["mis_prewarm_http_status"],
+                    "http_retry_after_seconds": retry_after or 0., "error_type": type(error).__name__,
+                    "error_chain_types": _tw_mis_transport_error_types(error), "failure_phase": "transport_prewarm",
+                    "request_channels": ["tse_2330.tw"],
+                    **_tw_mis_response_evidence(failed_response)})
+                raise
             finally:
                 close = getattr(response, "close", None)
                 if close is not None:
@@ -5096,10 +5410,55 @@ def warm_tw_mis_quote_client(
         "connection_policy": "exclusive_session_handoff_v1",
         "connection_retained": connection_retained,
         "api_http_status": api_http_status,
+        "api_source_call_id": None if cache_hit else probe_id,
+        "api_request_count": 0 if cache_hit else 1,
         "api_http_total_ms": api_http_ms,
         "api_validation_ms": api_validation_ms,
+        "api_response_evidence": api_response_evidence,
         "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 3),
     }
+
+
+def _tw_mis_shared_transport(snapshots, symbols) -> dict[str, Any]:
+    """Project prices, not away source failure/cooldown or physical identity."""
+    sources, seen = [], set()
+    for snapshot in snapshots:
+        timing = snapshot.transport_timing or {}
+        identity = timing.get("mis_source_call_id")
+        key = ("call", identity) if identity else ("snapshot", id(snapshot))
+        if key not in seen:
+            seen.add(key)
+            sources.append(timing)
+    result = {"mis_shared_failure_contract": "physical_source_failure_and_retry_after_preserved_v1",
+        "mis_source_call_ids": [t["mis_source_call_id"] for t in sources if t.get("mis_source_call_id")],
+        "mis_source_identity_complete": all(t.get("mis_source_call_id") for t in sources),
+        "mis_unique_source_job_count": len(sources)}
+    if len(sources) == 1 and sources[0].get("mis_source_call_id"):
+        result["mis_source_call_id"] = sources[0]["mis_source_call_id"]
+    for field in ("mis_http_error_statuses", "mis_response_statuses_on_failure",
+                  "mis_failure_types", "mis_error_chain_types"):
+        result[field] = sorted({value for t in sources for value in t.get(field, ())})
+    for field in ("mis_failed_request_count", "mis_request_count", "mis_cached_failure_count", "mis_retry_rounds", "mis_soft_retry_requests", "mis_connection_retry_requests", "mis_gateway_retry_requests"):
+        if all(field in t for t in sources):
+            result[field] = sum(t[field] for t in sources)
+    for field in ("mis_failure_phase_counts", "mis_cached_failure_phase_counts"):
+        phases = {phase for t in sources for phase in t.get(field, {})}
+        result[field] = {phase: sum(t.get(field, {}).get(phase, 0) for t in sources) for phase in sorted(phases)}
+    result["mis_http_retry_after_seconds"] = max((t.get("mis_http_retry_after_seconds", 0.) for t in sources), default=0.)
+    result["mis_dispatch_stopped"] = any(t.get("mis_dispatch_stopped") for t in sources)
+    reasons = sorted({t["mis_dispatch_stop_reason"] for t in sources if t.get("mis_dispatch_stop_reason")})
+    result["mis_dispatch_stop_reasons"] = reasons
+    result["mis_dispatch_stop_reason"] = (reasons[0] if len(reasons) == 1 else "coalesced_source_failures" if reasons else None)
+    unsubmitted = {symbol for t in sources for symbol in t.get("mis_unsubmitted_symbols", ())}
+    result["mis_unsubmitted_symbols"] = [symbol for symbol in symbols if symbol in unsubmitted]
+    result["mis_requests"] = [{**request, "source_call_id": t.get("mis_source_call_id")}
+        for t in sources for request in t.get("mis_requests", ())]
+    # Source wall spans overlap; retain per-job clocks, never sum them as the
+    # caller's latency. IDs let observers dedupe the same request in N modes.
+    result["mis_shared_source_jobs"] = [{key: t[key] for key in (
+        "mis_source_call_id", "mis_total_ms", "mis_request_count", "mis_failed_request_count") if key in t}
+        for t in sources]
+    return result
 
 
 def fetch_tw_mis_last_prices(
@@ -5200,6 +5559,7 @@ def fetch_tw_mis_last_prices(
         timestamp=datetime.fromtimestamp(latest_ms / 1000.0, tz=timezone.utc).isoformat() if latest_ms else None,
         requested_count=size, available_count=int(available.sum()), available_mask=available,
         transport_timing={
+            **_tw_mis_shared_transport([snapshot for _values, snapshot, _common in groups], requested),
             "mis_inflight_shared_symbols": size - len(own_symbols),
             "mis_newly_requested_symbols": len(own_symbols),
             "mis_total_ms": round((time.perf_counter() - started) * 1000.0, 3),
@@ -5224,6 +5584,38 @@ def _tw_mis_transport_error_types(exc: BaseException) -> list[str]:
             error.__cause__, error.__context__, getattr(error, "reason", None),
         ) if isinstance(value, BaseException))
     return sorted(names)
+
+
+def _tw_mis_response_evidence(response) -> dict[str, Any]:
+    """Bounded transport facts, never cookies, raw URLs, bodies or error text."""
+    if response is None:
+        return {}
+    headers = getattr(response, "headers", None) or {}
+    server = str(headers.get("Server", "")).lower()
+    known_server = next((name for name in ("nginx", "cloudflare", "envoy", "apache",
+        "microsoft-iis", "akamaighost", "awselb") if server.startswith(name)), "other" if server else None)
+    content_type = str(headers.get("Content-Type", "")).split(";", 1)[0].strip().lower()
+    if content_type not in {"application/json", "text/html", "text/plain", "application/problem+json"}:
+        content_type = "other" if content_type else None
+    protocol = getattr(getattr(response, "raw", None), "version", None)
+    target = getattr(getattr(response, "request", None), "path_url", None)
+    evidence = {"http_server_family": known_server, "http_content_type": content_type,
+        "http_via_present": bool(headers.get("Via")),
+        "http_protocol": protocol if type(protocol) is int else None}
+    if isinstance(target, str):
+        evidence["request_target_bytes"] = len(target.encode("utf-8"))
+    history = getattr(response, "history", None)
+    if isinstance(history, (list, tuple)):
+        evidence["http_redirect_count"] = len(history)
+    final_url = getattr(response, "url", None)
+    if isinstance(final_url, str):
+        try:
+            final = urlsplit(final_url)
+            evidence["http_expected_origin"] = (final.scheme == "https" and final.hostname == "mis.twse.com.tw"
+                and final.path == "/stock/api/getStockInfo.jsp")
+        except ValueError:
+            evidence["http_expected_origin"] = False
+    return evidence
 
 
 def _tw_mis_batch_geometry(requested: int, timeout: float) -> tuple[tuple[Any, ...], int]:
@@ -5309,6 +5701,7 @@ def _fetch_tw_mis_last_prices(
 ) -> PriceSnapshot:
     """Fetch Taiwan intraday prices from TWSE MIS and align them to panel symbols."""
     fetch_started = time.perf_counter()
+    source_call_id = uuid.uuid4().hex
     request_timeout = max(
         0.25,
         float(request_timeout_seconds)
@@ -5355,11 +5748,18 @@ def _fetch_tw_mis_last_prices(
     chunk_failure_lock = threading.Lock()
     request_observations: list[dict[str, Any]] = []
     successful_families: set[int] = set()
+    validated_response_seen = threading.Event()
     soft_retry_requests = 0
+    connection_retry_requests = 0
+    connection_retry_indices: set[int] = set()
+    gateway_retry_indices: set[int] = set()
+    queued_request_handoffs = 0
+    max_unproven_hedges = 0
     stop_dispatch = threading.Event()
     consecutive_endpoint_failures = 0
     dispatch_stop_reason: str | None = None
     submitted_indices: set[int] = set()
+    http_started_indices: set[int] = set()
     max_parallel = (
         int(max_parallel_requests)
         if max_parallel_requests is not None
@@ -5384,26 +5784,59 @@ def _fetch_tw_mis_last_prices(
             os.getenv("STOCKAGENT_TW_MIS_RETRY_DELAY_SECONDS", "0.35") or "0.35"
         ),
     )
-    if on_progress is None:
+    prewarm_failure = _tw_mis_server_retry_proof()
+    if prewarm_failure is None and on_progress is None:
         try:
             warm_tw_mis_quote_client()
-        except Exception:
-            pass
+        except Exception as error:
+            proof = getattr(error, "opening_transport_timing", {})
+            status = proof.get("mis_prewarm_http_status")
+            types = sorted(set(_tw_mis_transport_error_types(error)) | set(proof.get("mis_prewarm_error_chain_types", ())))
+            prewarm_failure = {"source_call_id": source_call_id, "request_role": "prewarm_probe",
+                "error_type": type(error).__name__, "error_chain_types": types, "failure_phase": "transport_prewarm",
+                "http_status": status, "http_retry_after_seconds": proof.get("mis_http_retry_after_seconds", 0.),
+                "failed_offset_ms": round((time.perf_counter() - fetch_started) * 1000, 3),
+                "failure_reused": bool(proof.get("mis_prewarm_failure_reused")),
+                "original_source_call_id": proof.get("mis_prewarm_source_call_id"),
+                **{key: value for key, value in proof.items() if key.startswith("http_")
+                    or key in {"request_target_bytes", "request_channels", "request_channel_sha256"}}}
+            if status is None:
+                prewarm_failure.pop("http_status")
+    if prewarm_failure is not None:
+        status = prewarm_failure.get("http_status")
+        unavailable = prewarm_failure.get("failure_reused") or status in {401, 402, 403, 429} or (
+            status is not None and 500 <= int(status) <= 599) or bool(
+                {"ConnectionError", "ConnectTimeout", "ReadTimeout", "Timeout", "ReadTimeoutError",
+                 "RemoteDisconnected", "NameResolutionError", "SSLError"}.intersection(prewarm_failure["error_chain_types"]))
+        if unavailable:
+            stop_dispatch.set()
+            dispatch_stop_reason = "server_retry_after" if prewarm_failure.get("failure_reused") else "failed_single_symbol_transport_probe"
+            chunk_failures.append(prewarm_failure)
+            if not prewarm_failure.get("failure_reused"):
+                request_observations.append({"channel_count": 1, "response_row_count": 0,
+                    **prewarm_failure})
     # Opening fan-in has an independent pre-open transport owner. Do not
     # serially repeat an optional 8s API probe before its bounded
     # real quote sweep; each actual API response still validates its schema.
 
-    def session() -> requests.Session:
+    def session(*, fresh: bool = False) -> requests.Session:
         global _TW_MIS_BOOTSTRAP_SESSION
         sess = getattr(_TW_MIS_HTTP_LOCAL, "session", None)
+        spare = None
+        with _TW_MIS_BOOTSTRAP_LOCK:
+            candidate = _TW_MIS_BOOTSTRAP_SESSION
+            if (not fresh and candidate is not None and candidate[1] is requests.Session and candidate[2] == os.getpid()
+                    and _TW_MIS_BOOTSTRAP_AT != getattr(_TW_MIS_HTTP_LOCAL, "bootstrap_at", None)):
+                spare, _TW_MIS_BOOTSTRAP_SESSION = candidate, None
         if (sess is None or getattr(_TW_MIS_HTTP_LOCAL, "factory", None) is not requests.Session
-                or getattr(_TW_MIS_HTTP_LOCAL, "pid", None) != os.getpid()):
-            if sess is not None:
+                or getattr(_TW_MIS_HTTP_LOCAL, "pid", None) != os.getpid() or spare is not None or fresh):
+            if sess is not None and (spare is None or sess is not spare[0]):
                 close = getattr(sess, "close", None)
                 if close is not None:
                     close()
-            with _TW_MIS_BOOTSTRAP_LOCK:
-                spare, _TW_MIS_BOOTSTRAP_SESSION = _TW_MIS_BOOTSTRAP_SESSION, None
+            if spare is None and not fresh:
+                with _TW_MIS_BOOTSTRAP_LOCK:
+                    spare, _TW_MIS_BOOTSTRAP_SESSION = _TW_MIS_BOOTSTRAP_SESSION, None
             if spare is not None and spare[1] is requests.Session and spare[2] == os.getpid():
                 sess = spare[0]
                 _TW_MIS_HTTP_LOCAL.session_origin = "validated_prewarm_exclusive_handoff"
@@ -5412,7 +5845,7 @@ def _fetch_tw_mis_last_prices(
                     getattr(spare[0], "close", lambda: None)()
                 sess = requests.Session()
                 sess.headers.update(_YAHOO_HEADERS)
-                _TW_MIS_HTTP_LOCAL.session_origin = "new_worker_connection"
+                _TW_MIS_HTTP_LOCAL.session_origin = "fresh_connection_rescue" if fresh else "new_worker_connection"
             _TW_MIS_HTTP_LOCAL.session = sess
             _TW_MIS_HTTP_LOCAL.factory = requests.Session
             _TW_MIS_HTTP_LOCAL.pid = os.getpid()
@@ -5436,6 +5869,7 @@ def _fetch_tw_mis_last_prices(
         request_index: int | None = None,
         family_index: int | None = None,
         soft_retry_request: bool = False,
+        http_started_future: Future | None = None,
     ) -> list[
         tuple[
             int,
@@ -5455,6 +5889,13 @@ def _fetch_tw_mis_last_prices(
         ]
     ]:
         nonlocal consecutive_endpoint_failures, dispatch_stop_reason
+        retained = _tw_mis_server_retry_proof()
+        if retained is not None:
+            with chunk_failure_lock:
+                chunk_failures.append(retained)
+                stop_dispatch.set()
+                dispatch_stop_reason = "server_retry_after"
+            return []
         if not items:
             return []
         ex_ch = "|".join(ex for _, ex in items)
@@ -5466,26 +5907,36 @@ def _fetch_tw_mis_last_prices(
         phase = "session_prepare"
         spans = {"worker_queue_ms": round((request_started - enqueued_at) * 1000, 3)
                  if enqueued_at is not None else None,
+                 "source_call_id": source_call_id,
+                 "request_channel_sha256": hashlib.sha256(ex_ch.encode("utf-8")).hexdigest(),
                  "request_index": request_index,
-                 "request_role": "soft_retry" if soft_retry_request else "original",
+                 "request_role": ("connection_retry" if request_index in connection_retry_indices
+                                  else "soft_retry" if soft_retry_request else "original"),
                  "request_family_index": family_index,
                  "enqueued_offset_ms": round((enqueued_at - fetch_started) * 1000, 3)
                  if enqueued_at is not None else None,
                  "request_started_offset_ms": round((request_started - fetch_started) * 1000, 3)}
+        if request_index in connection_retry_indices:
+            spans["fast_retry_reason"] = ("transient_gateway_502" if request_index in gateway_retry_indices
+                                           else "pre_response_peer_close")
         try:
-            client = session()
+            client = session(fresh=request_index in connection_retry_indices)
             http_started = time.perf_counter()
             spans["session_prepare_ms"] = round((http_started - request_started) * 1000, 3)
             spans["http_session_origin"] = _TW_MIS_HTTP_LOCAL.session_origin
             phase = "connect_tls_or_response_headers"
+            request_params = {"ex_ch": ex_ch, "json": "1", "delay": "0",
+                              "_": str(int(datetime.now().timestamp() * 1000))}
+            spans["request_target_bytes"] = len(("/stock/api/getStockInfo.jsp?" + urlencode(request_params)).encode("utf-8"))
+            spans["http_started_offset_ms"] = round((http_started - fetch_started) * 1000, 3)
+            if http_started_future is not None:
+                http_started_future.set_result(http_started)
+            if request_index is not None:
+                with chunk_failure_lock:
+                    http_started_indices.add(request_index)
             response = client.get(
                 "https://mis.twse.com.tw/stock/api/getStockInfo.jsp",
-                params={
-                    "ex_ch": ex_ch,
-                    "json": "1",
-                    "delay": "0",
-                    "_": str(int(datetime.now().timestamp() * 1000)),
-                },
+                params=request_params,
                 headers={
                     "Referer": "https://mis.twse.com.tw/stock/index.jsp",
                     **_YAHOO_HEADERS,
@@ -5526,18 +5977,28 @@ def _fetch_tw_mis_last_prices(
             error_types = _tw_mis_transport_error_types(exc)
             failure = {"error_type": type(exc).__name__, "error_chain_types": error_types,
                        "failure_phase": phase, **spans,
+                       "request_channels": [channel for _index, channel in items],
                        "failed_offset_ms": round((time.perf_counter() - fetch_started) * 1000, 3)}
             status = getattr(getattr(exc, "response", None), "status_code", None)
             if status is None:
                 status = getattr(response, "status_code", None)
             if status is not None:
                 failure["http_status"] = int(status)
+            from downloader.http_retry import parse_retry_after_seconds
+            error_response = getattr(exc, "response", None)
+            if error_response is None:
+                error_response = response
+            failure.update(_tw_mis_response_evidence(error_response))
+            retry_after = parse_retry_after_seconds((getattr(error_response, "headers", None) or {}).get("Retry-After"))
+            if retry_after is not None:
+                failure["http_retry_after_seconds"] = retry_after
+            _tw_mis_retain_server_retry(failure)
             with chunk_failure_lock:
                 chunk_failures.append(failure)
                 endpoint_unavailable = bool(
                     {"RemoteDisconnected", "NameResolutionError", "SSLError", "ConnectTimeout",
                      "ReadTimeout", "ReadTimeoutError"}
-                    .intersection(error_types) or status in {502, 503}
+                    .intersection(error_types) or (status is not None and 500 <= int(status) <= 599)
                 )
                 # An original can time out after its sibling already obtained
                 # a valid response. Keep its failure evidence, but do not open
@@ -5546,13 +6007,14 @@ def _fetch_tw_mis_last_prices(
                     consecutive_endpoint_failures = (
                         consecutive_endpoint_failures + 1 if endpoint_unavailable else 0
                     )
-                if status in {401, 402, 403, 429} or consecutive_endpoint_failures >= 4:
+                if status in {401, 402, 403, 429} or (retry_after is not None and retry_after > 0) or consecutive_endpoint_failures >= 4:
                     # Drain already-running requests and preserve their results.
                     # Do not dispatch the rest of a sweep into a refused source;
                     # the existing source owner retries its unresolved delta.
                     stop_dispatch.set()
                     if dispatch_stop_reason is None:
-                        dispatch_stop_reason = ("source_http_refusal" if status in {401, 402, 403, 429}
+                        dispatch_stop_reason = ("server_retry_after" if retry_after is not None and retry_after > 0
+                            else "source_http_refusal" if status in {401, 402, 403, 429}
                             else "consecutive_transport_failures")
                 request_observations.append({
                     "channel_count": len(items),
@@ -5579,6 +6041,7 @@ def _fetch_tw_mis_last_prices(
             "elapsed_ms": round((time.perf_counter() - request_started) * 1000, 3),
             "headers_ms": headers_ms,
             "http_status": getattr(response, "status_code", None),
+            **_tw_mis_response_evidence(response),
             **spans,
         }
         with chunk_failure_lock:
@@ -5649,8 +6112,16 @@ def _fetch_tw_mis_last_prices(
                     )
                 )
         observation["row_decode_ms"] = round((time.perf_counter() - row_decode_started) * 1000, 3)
+        returned_indices = {row[0] for row in rows}
+        observation["decoded_row_count"] = len(rows)
+        observation["placeholder_row_count"] = sum(isinstance(item, dict) and not str(item.get("c") or "").strip()
+            for item in payload["msgArray"])
+        observation["missing_response_symbols"] = list(dict.fromkeys(
+            symbols[index] for index, _channel in items if index not in returned_indices))
         observation["request_to_decoded_rows_ms"] = round((time.perf_counter() - request_started) * 1000, 3)
         observation["decoded_rows_ready_offset_ms"] = round((time.perf_counter() - fetch_started) * 1000, 3)
+        if rows:
+            validated_response_seen.set()
         return rows
 
     chunk_results: list[
@@ -5727,17 +6198,32 @@ def _fetch_tw_mis_last_prices(
         failures = []
 
         def pump() -> None:
-            nonlocal soft_retry_requests
+            nonlocal soft_retry_requests, connection_retry_requests, max_unproven_hedges, queued_request_handoffs
             remaining = deque(indices)
-            pending = {}  # future -> (chunk index, is soft retry, deadline)
+            pending = {}  # future -> (chunk index, is hedge, family index or original enqueue clock)
             hedge_queue = deque()
             hedged = set()
             hedge_children_remaining = {}
             released_original_slots = set()
+            started_clocks = {}
+            handoff_attempted = set()
+
+            def deadline(index):
+                started = started_clocks.get(index)
+                return started.result() + soft_retry if started is not None and started.done() else None
+
             try:
                 while remaining or pending or hedge_queue:
                     with chunk_failure_lock:
                         budget = 1 if consecutive_endpoint_failures else workers
+                        if consecutive_endpoint_failures and (
+                                any(index in connection_retry_indices for index, _hedge, _family in pending.values())
+                                or any(index in connection_retry_indices for index, _family in hedge_queue)):
+                            # The one rescue has priority over NEW batches, not
+                            # over already admitted originals. Otherwise quick
+                            # repeated closes can fill the normal pool and open
+                            # the circuit before the rescue even gets CPU time.
+                            budget = 0
                     # Once both split replies finish, allow the next priority
                     # batch to start while the original still waits. Retain
                     # its future and accept any later response or failure.
@@ -5748,29 +6234,86 @@ def _fetch_tw_mis_last_prices(
                         index = remaining.popleft()
                         submitted_indices.add(index)
                         enqueued = time.perf_counter()
-                        pending[_TW_MIS_HTTP_POOL.submit(fetch_chunk, chunks[index], enqueued, index, index)] = (
-                            index, False, enqueued + soft_retry if soft_retry is not None else None)
+                        started = Future() if soft_retry is not None else None
+                        if started is not None:
+                            started_clocks[index] = started
+                        pending[_TW_MIS_HTTP_POOL.submit(fetch_chunk, chunks[index], enqueued, index, index, False, started)] = (
+                            index, False, enqueued)
                         normal_pending += 1
                     hedge_pending = sum(item[1] for item in pending.values())
-                    while (hedge_queue and hedge_pending < _TW_MIS_HEDGE_WORKERS
+                    hedge_budget = (_TW_MIS_HEDGE_WORKERS if validated_response_seen.is_set()
+                                    else min(_TW_MIS_UNPROVEN_HEDGE_WORKERS, _TW_MIS_HEDGE_WORKERS))
+                    while (hedge_queue and hedge_pending < hedge_budget
                            and not stop_dispatch.is_set() and not cancelled.is_set()):
+                        if not validated_response_seen.is_set():
+                            active_families = {item[2] for item in pending.values() if item[1]}
+                            if active_families and hedge_queue[0][1] not in active_families:
+                                break
                         index, family = hedge_queue.popleft()
                         submitted_indices.add(index)
                         enqueued = time.perf_counter()
                         pending[_TW_MIS_HEDGE_POOL.submit(fetch_chunk, chunks[index], enqueued, index, family, True)] = (
                             index, True, family)
-                        soft_retry_requests += 1
+                        if index in connection_retry_indices:
+                            connection_retry_requests += 1
+                        else:
+                            soft_retry_requests += 1
                         hedge_pending += 1
+                        if not validated_response_seen.is_set():
+                            max_unproven_hedges = max(max_unproven_hedges, hedge_pending)
                     if not pending:
                         break
-                    deadlines = [due for index, is_hedge, due in pending.values()
-                                 if not is_hedge and due is not None and index not in hedged]
+                    deadlines = [due for index, is_hedge, _ in pending.values()
+                                 if not is_hedge and index not in hedged and (due := deadline(index)) is not None]
+                    if soft_retry is not None:
+                        deadlines.extend(enqueued + soft_retry
+                            for future, (index, is_hedge, enqueued) in pending.items()
+                            if not is_hedge and index not in handoff_attempted and not future.running()
+                            and not started_clocks[index].done())
                     timeout = max(0., min(deadlines) - time.perf_counter()) if deadlines else None
-                    completed, _ = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
+                    # Wake immediately on the real HTTP start, even if the
+                    # pool was queued for seconds. No busy poll or extra HTTP.
+                    wakeups = {started_clocks[index] for index, is_hedge, _ in pending.values()
+                               if not is_hedge and index in started_clocks and not started_clocks[index].done()}
+                    completed, _ = wait(set(pending) | wakeups, timeout=timeout, return_when=FIRST_COMPLETED)
                     arrived = []
                     for future in completed:
+                        if future not in pending:
+                            continue  # HTTP-start clock, not a data response.
                         index, is_hedge, family = pending.pop(future)
                         rows = future.result()
+                        # A peer can close a keep-alive connection immediately
+                        # while the other originals still wait for headers. A
+                        # single fresh-connection GET must not wait for those
+                        # unrelated hard deadlines. Keep the failed invocation
+                        # and all in-flight peers, and never rescue an HTTP
+                        # refusal, timeout, body/schema failure or a rescue.
+                        # A received 502 is a distinct, idempotent-GET gateway
+                        # failure. It shares this ONE rescue budget, rather than
+                        # opening another retry pool or replaying healthy chunks.
+                        if (not rows and not is_hedge and soft_retry is not None
+                                and connection_retry_requests == 0 and not connection_retry_indices
+                                and index not in hedged and not stop_dispatch.is_set()):
+                            with chunk_failure_lock:
+                                failure = next((item for item in reversed(request_observations)
+                                                if item.get("request_index") == index), {})
+                            peer_closed = (failure.get("failure_phase") == "connect_tls_or_response_headers"
+                                    and failure.get("http_status") is None
+                                    and "RemoteDisconnected" in failure.get("error_chain_types", ()))
+                            gateway_failed = (failure.get("failure_phase") == "http_status"
+                                              and failure.get("http_status") == 502)
+                            if ((peer_closed or gateway_failed)
+                                    and not failure.get("http_retry_after_seconds")):
+                                child = len(chunks)
+                                chunks.append(chunks[index])
+                                chunk_results.append([])
+                                chunk_received_ms.append(0)
+                                connection_retry_indices.add(child)
+                                if gateway_failed:
+                                    gateway_retry_indices.add(child)
+                                hedged.add(index)
+                                hedge_children_remaining[index] = 1
+                                hedge_queue.appendleft((child, index))
                         if is_hedge:
                             hedge_children_remaining[family] -= 1
                             if hedge_children_remaining[family] == 0:
@@ -5784,7 +6327,22 @@ def _fetch_tw_mis_last_prices(
                         arrivals.put(arrived)
                     if not stop_dispatch.is_set() and not cancelled.is_set():
                         clock = time.perf_counter()
-                        for index, is_hedge, due in list(pending.values()):
+                        if soft_retry is not None:
+                            for future, (index, is_hedge, enqueued) in list(pending.items()):
+                                if (is_hedge or index in handoff_attempted or started_clocks[index].done()
+                                        or clock < enqueued + soft_retry):
+                                    continue
+                                handoff_attempted.add(index)
+                                # A successful cancel proves that HTTP never
+                                # started. Transfer that one original query to
+                                # the existing spare pool; never duplicate it.
+                                if future.cancel():
+                                    pending.pop(future)
+                                    pending[_TW_MIS_HEDGE_POOL.submit(fetch_chunk, chunks[index],
+                                        enqueued, index, index, False, started_clocks[index])] = (index, False, enqueued)
+                                    queued_request_handoffs += 1
+                        for index, is_hedge, _ in list(pending.values()):
+                            due = None if is_hedge else deadline(index)
                             if is_hedge or due is None or index in hedged or clock < due:
                                 continue
                             hedged.add(index)
@@ -5882,13 +6440,13 @@ def _fetch_tw_mis_last_prices(
         fetch_indices(missing_indices)
 
     exchange_timestamps_ms = np.zeros(len(symbols), dtype=np.int64)
-    submitted_destinations = {index for submitted in submitted_indices
-                              for index, _ in chunks[submitted]} if len(submitted_indices) < len(chunks) else None
+    submitted_destinations = {index for submitted in http_started_indices
+                              for index, _ in chunks[submitted]} if len(http_started_indices) < len(chunks) else None
     unsubmitted_symbols = list(dict.fromkeys(
         symbols[index] for items in chunks for index, _ in items if index not in submitted_destinations
     )) if submitted_destinations is not None else []
     final_chunks = list(range(len(chunk_results)))
-    if soft_retry_requests:
+    if soft_retry_requests or connection_retry_requests:
         # Late originals and split retries overlap: preserve actual receipt
         # order rather than treating append order as market/receipt time.
         final_chunks.sort(key=lambda index: (chunk_received_ms[index], index))
@@ -5918,21 +6476,41 @@ def _fetch_tw_mis_last_prices(
             "mis_first_pass_ms": round(first_pass_ms, 3),
             "mis_total_ms": round((time.perf_counter() - fetch_started) * 1000.0, 3),
             "mis_source_prepare_ms": round(preparation_ms, 3),
+            "mis_source_call_id": source_call_id,
+            "mis_prewarm_failure": prewarm_failure,
             "mis_timing_boundary": "source_entry_including_venue_map_and_arrays_v2",
             "mis_retry_rounds": retry_rounds,
-            "mis_failed_request_count": len(chunk_failures),
-            "mis_failure_phase_counts": {phase: sum(item["failure_phase"] == phase for item in chunk_failures)
-                                         for phase in sorted({item["failure_phase"] for item in chunk_failures})},
+            "mis_failed_request_count": sum(not item.get("failure_reused") for item in chunk_failures),
+            "mis_cached_failure_count": sum(bool(item.get("failure_reused")) for item in chunk_failures),
+            "mis_failure_counter_policy": "wire_attempts_exclude_cached_refusal_v1",
+            "mis_failure_phase_counts": {phase: sum(item["failure_phase"] == phase and not item.get("failure_reused")
+                for item in chunk_failures) for phase in sorted({item["failure_phase"] for item in chunk_failures
+                    if not item.get("failure_reused")})},
+            "mis_cached_failure_phase_counts": {phase: sum(item["failure_phase"] == phase and bool(item.get("failure_reused"))
+                for item in chunk_failures) for phase in sorted({item["failure_phase"] for item in chunk_failures
+                    if item.get("failure_reused")})},
             "mis_failure_types": sorted({item["error_type"] for item in chunk_failures}),
-            "mis_http_error_statuses": sorted({item["http_status"] for item in chunk_failures if "http_status" in item}),
+            "mis_http_error_statuses": sorted({item["http_status"] for item in chunk_failures
+                                               if item.get("http_status", 0) >= 400}),
+            "mis_response_statuses_on_failure": sorted({item["http_status"] for item in chunk_failures if "http_status" in item}),
+            "mis_failure_telemetry_contract": "http_status_vs_transport_schema_failure_v2",
+            "mis_http_retry_after_seconds": max((item.get("http_retry_after_seconds", 0.)
+                                                  for item in chunk_failures), default=0.),
             "mis_http_workers": workers,
             "mis_keep_alive_pool": True,
             "mis_minimum_response_coverage": minimum_coverage,
             "mis_request_timeout_seconds": request_timeout,
             "mis_soft_retry_seconds": soft_retry,
             "mis_soft_retry_requests": soft_retry_requests,
+            "mis_connection_retry_requests": connection_retry_requests,
+            "mis_gateway_retry_requests": sum(item.get("request_index") in gateway_retry_indices
+                                               for item in request_observations),
+            "mis_connection_retry_policy": "one_fresh_get_shared_peer_close_or_gateway_502_v2" if soft_retry is not None else "disabled",
+            "mis_queued_request_handoffs": queued_request_handoffs,
             "mis_soft_retry_policy": "split_once_keep_original_running_v1" if soft_retry is not None else "disabled",
-            "mis_soft_retry_clock": "logical_enqueue_including_worker_queue_not_socket_timeout_v1",
+            "mis_soft_retry_clock": "http_start_excludes_worker_queue_v2",
+            "mis_hedge_admission_policy": "one_unproven_family_then_validated_parallel_v1",
+            "mis_unproven_hedge_peak": max_unproven_hedges,
             "mis_requested_chunk_size": int(chunk_size),
             "mis_effective_chunk_size": chunk_len,
             "mis_batch_policy": "deadline_compatible_channels_v1",
@@ -5952,7 +6530,7 @@ def _fetch_tw_mis_last_prices(
             "mis_column_assembly_policy": "unique_destination_bulk_copy_ordered_conflict_fallback_v1",
             "mis_dispatch_stop_reason": dispatch_stop_reason,
             "mis_deferred_channel_count": sum(len(items) for i, items in enumerate(chunks)
-                                              if i not in submitted_indices),
+                                              if i not in http_started_indices),
             "mis_unsubmitted_symbols": unsubmitted_symbols,
             "mis_error_chain_types": sorted({name for item in chunk_failures
                                             for name in item["error_chain_types"]}),

@@ -30,6 +30,16 @@ TW_HOLIDAY_SOURCE = "TWSE OpenAPI"
 TW_ACTUAL_SESSION_NAME = "twse_taiex_ohlc.parquet"
 
 
+def _read_verified_single_parquet_file(path: Path, *, columns: list[str]):
+    """Read one already selected file without dataset discovery/import work.
+
+    The callers retain their receipt SHA, exact file generation and row-level
+    validation before a calendar decision can use this table.
+    """
+    with pq.ParquetFile(path) as source:
+        return source.read(columns=columns)
+
+
 @dataclass(slots=True)
 class CheckpointInfo:
     fold_id: int | None
@@ -527,7 +537,7 @@ def _verified_tw_exchange_schedule_cached(
             schema = set(pq.read_schema(path).names)
             if not required.issubset(schema):
                 raise ValueError("official holiday schedule provenance columns are missing")
-            table = pq.read_table(path, columns=sorted(required))
+            table = _read_verified_single_parquet_file(path, columns=sorted(required))
             rows = table.to_pylist()
         except Exception as exc:
             raise ValueError(f"official holiday schedule is unreadable: {exc}") from exc
@@ -552,17 +562,21 @@ def _verified_tw_exchange_schedule_cached(
             date.fromisoformat(as_of)
         except ValueError as exc:
             raise ValueError("official holiday schedule has invalid as-of dates") from exc
-        as_of_dates.add(as_of)
         day = _parse_roc_calendar_date(row.get("Date"))
-        if day is None or day.year != int(year):
+        if day is None:
+            raise ValueError("official holiday schedule has an invalid event date")
+        if day.year != int(year):
             continue
+        as_of_dates.add(as_of)
         name = str(row.get("Name") or "").strip()
         if not name:
             raise ValueError("official holiday schedule has an empty event name")
         snapshots.setdefault(as_of, {}).setdefault(day, set()).add(name)
 
-    # This parquet is append-only: older daily snapshots must not resurrect a
-    # holiday/open marker removed or corrected by a later official snapshot.
+    # The append-only feed rolls to the following year before December ends.
+    # Select the latest snapshot of the requested event year; a newly published
+    # next-year calendar cannot remove this year's still-authoritative schedule.
+    # Within that year, later corrections still replace older event markers.
     as_of = max(as_of_dates) if as_of_dates else ""
     names_by_day = snapshots.get(as_of, {})
     if not names_by_day:
@@ -599,7 +613,7 @@ def tw_actual_session_receipt_inputs(summary: Any) -> dict[str, Any]:
     receipt = summary.get("output_receipt") or {}
     if not isinstance(receipt, dict):
         raise ValueError("TAIEX actual-session output receipt is not an object")
-    return {
+    projected = {
         **{name: summary.get(name) for name in (
             "dataset", "source", "source_product", "coverage_complete",
             "replacement_promoted", "failed_count", "unresolved_month_count",
@@ -607,6 +621,9 @@ def tw_actual_session_receipt_inputs(summary: Any) -> dict[str, Any]:
         )},
         "output_receipt": {name: receipt.get(name) for name in ("size", "sha256")},
     }
+    if "source_byte_lineage" in receipt:
+        projected["output_receipt"]["source_byte_lineage"] = receipt["source_byte_lineage"]
+    return projected
 
 
 @lru_cache(maxsize=8)
@@ -623,7 +640,7 @@ def _verified_tw_actual_sessions_cached(
     summary_device: int,
     summary_inode: int,
     summary_ctime_ns: int,
-) -> tuple[frozenset[date], date, date]:
+) -> tuple[frozenset[date], date, date, date]:
     """Verify the immutable byte receipt before using absence as closure proof."""
 
     path = Path(path_text)
@@ -656,7 +673,13 @@ def _verified_tw_actual_sessions_cached(
     if pq is None:
         raise ValueError("pyarrow is required to verify TAIEX actual sessions")
     columns = ["date", "opening_index", "highest_index", "lowest_index", "closing_index"]
-    rows = pq.read_table(path, columns=columns).to_pylist()
+    from stockagent.data.parquet_lineage import ParquetLineage
+    from stockagent.data.partitioned_parquet import is_partition_manifest
+    lineage = ParquetLineage(path) if is_partition_manifest(path) or "source_byte_lineage" in receipt else None
+    if lineage is not None and receipt.get("source_byte_lineage") != lineage.identity:
+        raise ValueError("TAIEX actual-session partition lineage disagrees with its receipt")
+    rows = (lineage.source.read(columns=columns) if lineage is not None
+            else _read_verified_single_parquet_file(path, columns=columns)).to_pylist()
     sessions: set[date] = set()
     for row in rows:
         day = row["date"]
@@ -672,10 +695,12 @@ def _verified_tw_actual_sessions_cached(
         sessions.add(day)
     start = date.fromisoformat(str(summary["effective_start_date"])[:10])
     end = date.fromisoformat(str(summary["effective_end_date"])[:10])
+    last_observed = max(sessions, default=date.min)
     if (
-        len(sessions) != int(summary.get("output_rows", -1))
+        not sessions
+        or len(sessions) != int(summary.get("output_rows", -1))
         or min(sessions) != start
-        or max(sessions) > end
+        or last_observed > end
     ):
         raise ValueError("TAIEX actual-session range or row count is invalid")
     path_stat = path.stat()
@@ -687,7 +712,9 @@ def _verified_tw_actual_sessions_cached(
         != (summary_size, summary_mtime_ns, summary_device, summary_inode, summary_ctime_ns)
     ):
         raise ValueError("TAIEX actual-session files changed during verification")
-    return frozenset(sessions), start, end
+    if lineage is not None:
+        lineage.verify()
+    return frozenset(sessions), start, end, last_observed
 
 
 def tw_stock_day_decision(
@@ -708,27 +735,45 @@ def tw_stock_day_decision(
         return TwStockDayDecision("closed", f"{day.isoformat()} is a configured market holiday")
     local_now = observed.astimezone(ZoneInfo("Asia/Taipei")) if observed else datetime.now(ZoneInfo("Asia/Taipei"))
     public_root = _tw_public_root(parquet_root)
+    unobserved_archive_tail = False
     if public_root is not None:
-        path = public_root / TW_ACTUAL_SESSION_NAME
-        summary_path = path.with_suffix(".summary.json")
-        if path.is_file() and summary_path.is_file():
+        logical_path = public_root / TW_ACTUAL_SESSION_NAME
+        summary_path = logical_path.with_suffix(".summary.json")
+        if summary_path.is_file():
             try:
-                path_stat = path.stat()
-                summary_stat = summary_path.stat()
-                sessions, start, end = _verified_tw_actual_sessions_cached(
-                    str(path.resolve()), path_stat.st_size, path_stat.st_mtime_ns,
-                    path_stat.st_dev, path_stat.st_ino, path_stat.st_ctime_ns,
-                    str(summary_path.resolve()), summary_stat.st_size, summary_stat.st_mtime_ns,
-                    summary_stat.st_dev, summary_stat.st_ino, summary_stat.st_ctime_ns,
-                )
+                from stockagent.data.partitioned_parquet import resolve_source, is_partition_manifest
+                from stockagent.data.parquet_lineage import ParquetLineage
+                path = resolve_source(logical_path)
+                actual = None
+                if path.is_file():
+                    # Verify current member generations on cache hits too. An
+                    # unchanged manifest cannot conceal changed/missing parts.
+                    if is_partition_manifest(path):
+                        ParquetLineage(path).verify()
+                    path_stat = path.stat()
+                    summary_stat = summary_path.stat()
+                    actual = _verified_tw_actual_sessions_cached(
+                        str(path.resolve()), path_stat.st_size, path_stat.st_mtime_ns,
+                        path_stat.st_dev, path_stat.st_ino, path_stat.st_ctime_ns,
+                        str(summary_path.resolve()), summary_stat.st_size, summary_stat.st_mtime_ns,
+                        summary_stat.st_dev, summary_stat.st_ino, summary_stat.st_ctime_ns,
+                    )
             except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
                 if day < local_now.date():
                     return TwStockDayDecision("unknown", f"TAIEX actual-session calendar is unverified: {exc}")
             else:
-                if day in sessions and day <= local_now.date():
-                    return TwStockDayDecision("actual_open", "receipt-verified TWSE TAIEX actual session")
-                if start <= day <= end and day < local_now.date():
-                    return TwStockDayDecision("closed", "receipt-verified TWSE TAIEX historical non-session")
+                if actual is not None:
+                    sessions, start, end, last_observed = actual
+                    if day in sessions and day <= local_now.date():
+                        return TwStockDayDecision("actual_open", "receipt-verified TWSE TAIEX actual session")
+                    if start <= day <= end and day < local_now.date():
+                        if day <= last_observed:
+                            return TwStockDayDecision("closed", "receipt-verified TWSE TAIEX historical non-session")
+                        # The requested end is not the last actual observation.
+                        # At the tail, an incomplete but valid month can still
+                        # contain yesterday's last print. Only the official
+                        # schedule may independently prove closure here.
+                        unobserved_archive_tail = True
 
     path = _tw_holiday_schedule_path(parquet_root)
     if path is None:
@@ -751,13 +796,37 @@ def tw_stock_day_decision(
     markers = [name for name in names if any(marker in name for marker in TW_TRADING_DAY_MARKERS)]
     if markers and len(markers) != len(names):
         return TwStockDayDecision("unknown", "official TWSE holiday schedule has conflicting open/closed events")
-    if markers:
-        return TwStockDayDecision("scheduled_open", f"official TWSE schedule as-of {as_of}: {', '.join(markers)}")
-    if names:
+    if names and not markers:
         return TwStockDayDecision("closed", f"official TWSE schedule as-of {as_of}: {', '.join(names)}")
-    if day.weekday() >= 5:
+    if day.weekday() >= 5 and not markers:
         return TwStockDayDecision("closed", f"official TWSE schedule as-of {as_of}: {day.isoformat()} is a weekend")
-    return TwStockDayDecision("scheduled_open", f"official TWSE schedule as-of {as_of}: ordinary weekday session")
+    scheduled = ', '.join(markers) if markers else 'ordinary weekday session'
+    detail = f"official TWSE schedule as-of {as_of}: {scheduled}"
+    if unobserved_archive_tail:
+        return TwStockDayDecision("unknown", f"scheduled session missing from TAIEX archive tail; {detail}")
+    return TwStockDayDecision("scheduled_open", detail)
+
+
+def tw_stock_clearing_day_closed(day: date, *, parquet_root: Path) -> bool:
+    """Require calendar evidence before closing a settlement-report date."""
+    if tw_stock_day_decision(day, parquet_root=parquet_root).status != "closed":
+        return False
+    path = _tw_holiday_schedule_path(parquet_root)
+    if path is None:
+        return False
+    try:
+        stat = path.stat()
+        rows, as_of = _verified_tw_exchange_schedule_cached(
+            str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino, day.year,
+        )
+    except (OSError, ValueError):
+        return False
+    if date.fromisoformat(as_of) > datetime.now(ZoneInfo("Asia/Taipei")).date():
+        return False
+    events = dict(rows).get(day, ())
+    if any("僅辦理" in name and any(word in name for word in ("結算", "交割")) for name in events):
+        return False
+    return bool(events) or day.weekday() >= 5
 
 
 def verified_tw_stock_session_day(
@@ -769,6 +838,29 @@ def verified_tw_stock_session_day(
     """Return a fail-closed TWSE/TPEx stock-session decision with evidence."""
     decision = tw_stock_day_decision(day, holidays, parquet_root=parquet_root)
     return decision.is_session, decision.reason
+
+
+def tw_stock_preopen_session_pair(
+    observed: datetime, *, parquet_root: Path,
+) -> tuple[date, date] | None:
+    """Verify the upcoming cash session and its last completed cash session.
+
+    A missing historical receipt is not a holiday. Stop at the first date
+    that isn't proved closed; never silently fall back to an older anchor.
+    This is a market-calendar decision, independent of the UI's rollover.
+    """
+    local = observed.astimezone(ZoneInfo("Asia/Taipei"))
+    session = local.date()
+    if not tw_stock_day_decision(session, parquet_root=parquet_root, observed=local).is_session:
+        return None
+    for offset in range(1, 41):
+        candidate = session - timedelta(days=offset)
+        prior = tw_stock_day_decision(candidate, parquet_root=parquet_root, observed=local)
+        if prior.status == "actual_open":
+            return session, candidate
+        if prior.status != "closed":
+            return None
+    return None
 
 
 def is_trading_day(

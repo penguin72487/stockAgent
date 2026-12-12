@@ -439,6 +439,8 @@ def shioaji_query(
     request_count: int = 1,
     timing: dict[str, Any] | None = None,
     observe_usage: bool = True,
+    admit_usage: Callable[[dict[str, Any] | None], None] | None = None,
+    usage_samples: dict[str, Any] | None = None,
 ) -> Iterator[Callable[[Any], None]]:
     """Record one or more billed requests without changing error behavior.
 
@@ -462,6 +464,10 @@ def shioaji_query(
 
     context_started = time.monotonic()
     before = _usage(api) if observe_usage else None
+    if admit_usage is not None:
+        # The same observed sample admits the request and accounts for it.
+        # A refused operation never reaches the broker or increments request_count.
+        admit_usage(before)
     started = time.monotonic()
     rows = 0
     billed_requests = max(1, int(request_count))
@@ -486,6 +492,8 @@ def shioaji_query(
         body_finished = time.monotonic()
         after = _usage(api) if observe_usage else None
         usage_finished = time.monotonic()
+        if usage_samples is not None:
+            usage_samples.update(before=before, after=after)
         phases = {
             "contract": QUERY_OBSERVATION_CONTRACT,
             "usage_before_ms": round((started - context_started) * 1000.0, 3),

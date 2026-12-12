@@ -44,9 +44,21 @@ def test_progressive_revision_telemetry_cannot_hold_the_model_owner(monkeypatch,
 
     def generate(**kwargs):
         assert discord_bot._MODEL_INFERENCE_LOCK.locked()
+        assert kwargs["_defer_cpu_projection"] is True
         assert kwargs["_prefetched_quote"] is snapshot
         assert kwargs["_previous_opening_signal"]["day_trade_signal_update_policy"] == SIGNAL_UPDATE_PROGRESSIVE
-        return expected
+        def finish():
+            # Same mode's publication is still in-flight while another worker
+            # is already free to acquire the exclusive model owner.
+            def other_mode():
+                acquired = discord_bot._MODEL_INFERENCE_LOCK.acquire(blocking=False)
+                if acquired:
+                    discord_bot._MODEL_INFERENCE_LOCK.release()
+                return acquired
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                assert pool.submit(other_mode).result(timeout=3)
+            return expected
+        return SimpleNamespace(finish=finish)
 
     def record(row):
         # A slow filesystem/logger must not prevent the next mode's forward.
@@ -71,7 +83,8 @@ def test_progressive_revision_telemetry_cannot_hold_the_model_owner(monkeypatch,
     assert records[0]["signal_id"] == expected.summary["signal_id"]
     assert records[0]["revision"] == expected.summary["opening_signal_revision"]
     assert records[0]["model_queue_ms"] >= 0
-    assert records[0]["locked_refresh_compute_publish_ms"] >= 0
+    assert records[0]["locked_refresh_compute_ms"] >= 0
+    assert records[0]["cpu_projection_and_publish_ms"] >= 0
 
 
 def test_changed_loaded_code_rejects_before_uncancellable_prewarm_source_builder(monkeypatch):
@@ -110,6 +123,7 @@ def test_opening_record_retains_existing_input_transport_spans_without_fake_zero
         "post_quote_prepare_steps_ms": {"normalized_base_window": 7.25},
         "factorized_input_transport": {"host_to_device_bytes": 128},
         "dense_input_transport": {"base_cache_hit": True, "host_to_device_bytes": 0},
+        "cuda_forward_stages": {"calls": [{"input_stream_ms": 1.5, "forward_stream_ms": 7.5}]},
     }
     result = SimpleNamespace(summary={"live_latency": spans if measured else {}})
     record = discord_bot._opening_signal_latency_record(
@@ -409,11 +423,81 @@ def test_source_transport_renews_once_before_gate_not_as_a_late_opening_dependen
     monkeypatch.setattr(discord_bot, "_opening_source_repair_root", lambda *a: str(tmp_path))
     monkeypatch.setattr(discord_bot, "_set_scheduler_poll_seconds", lambda *a: None)
     monkeypatch.setattr(discord_bot.bot, "_opening_source_repair_retry_at", {})
+    monkeypatch.setattr(discord_bot.bot, "_opening_source_dispatch_plan", None)
+    monkeypatch.setattr(discord_bot, "STATE_PATH", tmp_path / "state.json")
+    monkeypatch.setattr(discord_bot, "load_config", lambda *_a, **_kw: SimpleNamespace(
+        data=SimpleNamespace(parquet_root=tmp_path)))
     monkeypatch.setattr(discord_bot, "_opening_source_transport_prewarm_sync", lambda *a: calls.append(a))
     monkeypatch.setattr(discord_bot, "_opening_source_repair_sync", lambda *a: pytest.fail("no source acquisition before 09:00"))
     asyncio.run(discord_bot.opening_source_repair.coro())
     asyncio.run(discord_bot.opening_source_repair.coro())
     assert len(calls) == expected
+
+
+@pytest.mark.parametrize("changed", [None, "inherited", "routing", "calendar", "enabled_state"])
+def test_first_opening_dispatch_uses_prearmed_route_only_while_exact(monkeypatch, tmp_path, changed):
+    now = datetime.fromisoformat("2026-11-19T08:59:31+08:00")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz or now.tzinfo)
+
+    config, inherited, state = (tmp_path / p for p in ("mode.yaml", "base.yaml", "state.json"))
+    for path in (config, inherited, state):
+        path.write_text("initial")
+    stable, new, alias = (tmp_path / p for p in ("stocks-original", "stocks-new", "stocks"))
+    stable.mkdir()
+    new.mkdir()
+    alias.symlink_to(stable, target_is_directory=True)
+    cfg = SimpleNamespace(config_path=str(config), day_trade_simulation_enabled=True,
+                          market_type="tw", day_trade_rule_data_dir="official")
+    calls = []
+    from stockagent.config import _config_source_identity
+
+    def load(path, *, source_signatures):
+        source_signatures[inherited] = _config_source_identity(inherited)
+        calls.append(("prepare", str(path)))
+        return SimpleNamespace(data=SimpleNamespace(parquet_root=alias))
+
+    def dispatch(root, _session, _attempt, timing, _clock):
+        calls.append((timing["routing_basis"], root))
+        return {"status": "waiting_source"}
+
+    monkeypatch.setattr(discord_bot, "datetime", Clock)
+    monkeypatch.setattr(discord_bot, "STATE_PATH", state)
+    monkeypatch.setattr(discord_bot, "_market_configs", lambda: {"a": cfg, "b": cfg})
+    monkeypatch.setattr(discord_bot, "_market_enabled", lambda *_: state.read_text() == "initial")
+    monkeypatch.setattr(discord_bot, "_scheduled_market_session_day", lambda *_: (
+        changed != "calendar" or now.hour < 9, "fixture"))
+    monkeypatch.setattr(discord_bot, "_set_scheduler_poll_seconds", lambda *a: None)
+    monkeypatch.setattr(discord_bot, "_opening_source_repair_sync", dispatch)
+    monkeypatch.setattr(discord_bot, "_opening_source_transport_prewarm_sync", lambda *_: None)
+    monkeypatch.setattr(discord_bot, "_opening_source_repair_roots", lambda *_: {str(new)})
+    monkeypatch.setattr(discord_bot, "load_config", load)
+    monkeypatch.setattr(discord_bot.bot, "_opening_source_repair_retry_at", {})
+    monkeypatch.setattr(discord_bot.bot, "_opening_source_repair_attempts", {})
+    monkeypatch.setattr(discord_bot.bot, "_opening_source_dispatch_plan", None)
+
+    asyncio.run(discord_bot.opening_source_repair.coro())
+    asyncio.run(discord_bot.opening_source_repair.coro())
+    assert calls == [("prepare", str(config))]
+    if changed == "inherited":
+        inherited.write_text("replaced deployment")
+    elif changed == "routing":
+        alias.unlink()
+        alias.symlink_to(new, target_is_directory=True)
+    elif changed == "enabled_state":
+        state.write_text("disabled")
+    now = now.replace(hour=9, minute=0, second=0)
+    asyncio.run(discord_bot.opening_source_repair.coro())
+    expected = {
+        None: [("prearmed_verified", str(stable))],
+        "inherited": [("current_config_resolution", str(new))],
+        "routing": [("current_config_resolution", str(new))],
+        "calendar": [], "enabled_state": [],
+    }[changed]
+    assert calls[1:] == expected
 
 
 def test_overlapping_commands_share_work_cancel_independently_and_next_call_is_fresh(monkeypatch):
@@ -828,6 +912,77 @@ def test_scheduled_prefetched_quote_is_revalidated_by_canonical_model_owner(monk
     ) == "same-canonical-validation"
 
 
+def test_ready_inputs_do_not_jump_an_earlier_completed_mode_after_model_yield(monkeypatch):
+    monkeypatch.setattr(discord_bot.bot, "_opening_input_stages", {})
+    async def exercise():
+        gate = asyncio.Event()
+        due = [(SimpleNamespace(market=name), None, name, False) for name in ("first", "later", "earlier")]
+        async def prepare(name):
+            if name != "first":
+                await gate.wait()
+            return (None, None, 0., None, {"_input_result_ready_monotonic":
+                {"first": 1., "earlier": 2., "later": 3.}[name]})
+        tasks = {row[0].market: asyncio.create_task(prepare(row[0].market)) for row in due}
+        iterator = discord_bot._scheduled_inputs_ready_order(due, tasks)
+        row, _ = await anext(iterator)
+        assert row[0].market == "first"
+        gate.set()
+        await asyncio.gather(*tasks.values())
+        return [row[0].market async for row, _ in iterator]
+    assert asyncio.run(exercise()) == ["earlier", "later"]
+
+
+def test_ready_opening_cohort_shares_one_verified_scan_without_pinning_idle_sources(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    import fcntl
+    from stockagent.live.tw_public_source_guard import live_tw_public_source_read_guard
+
+    root = tmp_path / "public" / "stocks"
+    root.mkdir(parents=True)
+    (root.parent / "twse_daily_ohlcv.parquet").touch()
+    fence = tmp_path / ".locks" / "tw-public-refresh.lock"
+    fence.parent.mkdir()
+    src = root / "2330_features.parquet"
+    src.write_bytes(b"one")
+    observed = datetime.now(timezone.utc)
+    monkeypatch.setattr(discord_bot, "_opening_gate_at", lambda *_: observed)
+    monkeypatch.setattr(discord_bot.bot, "_opening_input_stages", {})
+    capsule = discord_bot.PreparedLiveInputCapsule(panel=None, configuration="fixture",
+        checkpoint_key="fixture", panel_end_date=None, axes="fixture", epoch=0,
+        base_cache_key="fixture", panel_kwargs={}, tail_rows=1, factorized_members=None)
+    quote = SimpleNamespace(prepared_input=capsule, request_template={"parquet_root": root,
+        "opening_model_reference_policy": discord_bot.OPENING_PROVISIONAL_REFERENCE_POLICY,
+        "require_official_tw_session_open": True, "force_fresh": False})
+
+    async def collect():
+        result, scans = [], []
+        due = [(SimpleNamespace(market=f"m{i}", day_trade_simulation_enabled=True), observed, i, False)
+               for i in range(8)]
+        tasks = {}
+        for cfg, _, i, _ in due:
+            task = asyncio.get_running_loop().create_future()
+            task.set_result((None, None, 0., quote, {"_input_result_ready_monotonic": i}))
+            tasks[cfg.market] = task
+        async for row, _ in discord_bot._scheduled_inputs_ready_order(due, tasks):
+            with live_tw_public_source_read_guard(root, share_generation=True) as generation:
+                result.append((row[0].market, generation.get("feature-generation", lambda: scans.append(1) or src.read_bytes())))
+        return result, len(scans)
+
+    with monkeypatch.context() as baseline:
+        baseline.setattr(discord_bot, "_ready_opening_source_root", lambda *_: None)
+        reference, reference_scans = asyncio.run(collect())
+    candidate, candidate_scans = asyncio.run(collect())
+    assert candidate == reference == [(f"m{i}", b"one") for i in range(8)]
+    assert (reference_scans, candidate_scans) == (8, 1)
+    # No read ownership leaked past the ready cohort. A subsequent exact
+    # input transaction observes the producer's genuinely changed generation.
+    with fence.open("a+") as writer:
+        fcntl.flock(writer.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        src.write_bytes(b"two")
+    updated, scans = asyncio.run(collect())
+    assert updated == [(f"m{i}", b"two") for i in range(8)] and scans == 1
+
+
 @pytest.mark.parametrize("factorized", [False, True])
 def test_session_open_prefetch_uses_the_same_validated_request(monkeypatch, tmp_path, factorized):
     import threading
@@ -881,6 +1036,47 @@ def _provisional_refresh_fixture():
         quote_provider.PriceSnapshot(prices=np.array([100.]), source="old"),
         1., clock, 2., 3., clock, clock, request_template=request)
     return previous
+
+
+@pytest.mark.parametrize("provisional", [True, False])
+def test_initial_model_admission_refreshes_only_provisional_received_facts(monkeypatch, provisional):
+    from dataclasses import replace
+    previous = _provisional_refresh_fixture()
+    if not provisional:
+        previous = replace(previous, request_template={})
+    refreshed = replace(previous, cache_only_refresh_ms=0.125)
+    calls = []
+    monkeypatch.setenv("STOCKAGENT_BOT_PROGRESS", "0")
+    monkeypatch.setattr(discord_bot, "_signal_kwargs", lambda **kwargs: kwargs)
+    monkeypatch.setattr(discord_bot, "prefetch_live_signal_prices",
+        lambda **kw: pytest.fail("no duplicate preparation or provider calls"))
+    monkeypatch.setattr(discord_bot, "refresh_provisional_opening_prefetch",
+        lambda quote: calls.append(quote) or refreshed)
+    monkeypatch.setattr(discord_bot, "generate_live_signal", lambda **kw: kw["_prefetched_quote"])
+    timing = {}
+    result = discord_bot._run_market_signal_sync(market="test", _prefetch_prices=True,
+        _prefetched_quote=previous, _timing_sink=timing)
+    assert result is (refreshed if provisional else previous)
+    assert calls == ([previous] if provisional else [])
+    if provisional:
+        assert timing["prefetch_cache_only_refresh_ms"] == 0.125
+        assert timing["prefetch_age_at_model_admission_ms"] > 50
+    else:
+        assert "prefetch_cache_only_refresh_ms" not in timing
+
+
+def test_initial_cache_refresh_failure_does_not_enter_inference_or_retain_lock(monkeypatch):
+    monkeypatch.setenv("STOCKAGENT_BOT_PROGRESS", "0")
+    monkeypatch.setattr(discord_bot, "_signal_kwargs", lambda **kwargs: kwargs)
+    monkeypatch.setattr(discord_bot, "generate_live_signal",
+        lambda **kw: pytest.fail("refresh failure must not infer on ambiguous facts"))
+    def fail(_quote):
+        raise RuntimeError("cache changed")
+    monkeypatch.setattr(discord_bot, "refresh_provisional_opening_prefetch", fail)
+    with pytest.raises(RuntimeError, match="cache changed"):
+        discord_bot._run_market_signal_sync(market="test", _prefetch_prices=True,
+            _prefetched_quote=_provisional_refresh_fixture())
+    assert discord_bot._MODEL_INFERENCE_LOCK.snapshot()["owner"] is None
 
 
 def test_queued_revision_refreshes_only_facts_and_retains_original_workflow_clock(monkeypatch):

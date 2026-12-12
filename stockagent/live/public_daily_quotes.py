@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping
+from bisect import bisect_left
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta
 import hashlib
@@ -41,6 +42,7 @@ _OPTIONAL_MEASURES = {
     "TWSE": {"volume_shares": "成交股數", "turnover": "成交金額", "trade_count": "成交筆數"},
     "TPEX": {"volume_shares": "成交股數", "turnover": "成交金額(元)", "trade_count": "成交筆數"},
 }
+_SECURITY_NAME = {"TWSE": "證券名稱", "TPEX": "名稱"}
 
 
 def _day(value: Any) -> str | None:
@@ -113,6 +115,108 @@ def _projected_daily_quote_rows(
             .collect().to_dicts())
 
 
+def _date_row_group_bounds(metadata) -> list[tuple[str, str]] | None:
+    """Only trust a complete ISO-date envelope; unknown statistics never prune."""
+    try:
+        column = metadata.schema.names.index("date")
+        bounds = []
+        for idx in range(metadata.num_row_groups):
+            group = metadata.row_group(idx)
+            if not group.num_rows:
+                continue
+            stats = group.column(column).statistics
+            if stats is None or not stats.has_min_max:
+                return None
+            low, high = _day(stats.min), _day(stats.max)
+            if low is None or high is None or low > high:
+                return None
+            bounds.append((low, high))
+        return bounds
+    except (IndexError, ValueError, TypeError):
+        return None
+
+
+def read_verified_date_projection(source, *, start: str, end: str, columns: list[str],
+                                  symbol_column: str | None = None, symbols: set[str] | None = None,
+                                  prefiltered_symbol: bool = False, exact_sessions=None):
+    """Read a narrow observation slice inside an existing ParquetSource fence.
+
+    The caller opens the canonical snapshot once, including all member proofs.
+    Date footer statistics prune decoding only. One Dataset scanner serves the
+    whole projection; unrelated members do not each start an Arrow scanner.
+    """
+    import pyarrow as pa
+
+    dtype = source.schema.field("date").type
+    if pa.types.is_date(dtype):
+        lower, upper = date.fromisoformat(start), date.fromisoformat(end)
+    elif pa.types.is_string(dtype) or pa.types.is_large_string(dtype):
+        lower, upper = start, end
+    else:
+        raise ValueError("unsupported observation clock")
+    # A retained book may need a few discrete dates several weeks apart.
+    # Verify all source members, but do not decode intervening sessions.
+    days = sorted(exact_sessions or ())
+    def relevant(low, high):
+        if days:
+            index = bisect_left(days,low)
+            return index < len(days) and days[index] <= high
+        return low <= end and high >= start
+    members = []
+    for path, footer in zip(source.members, source.member_footers, strict=True):
+        bounds = _date_row_group_bounds(footer)
+        if bounds is None or any(relevant(low, high) for low, high in bounds):
+            members.append(str(path))
+    schema = pa.schema([source.schema.field(key) for key in columns], metadata=source.schema.metadata)
+    if not members:
+        return pa.Table.from_batches([], schema=schema)
+    if not days and prefiltered_symbol and symbol_column is not None and symbols is not None and len(symbols) == 1:
+        # Stock-profile facts read one security from broad issuer tables. Apply
+        # the predicate in the native Parquet decoder before materializing the
+        # permitted value columns. Preserve the normal Arrow path for other
+        # consumers and non-string symbol schemas. No thread-pool setting here.
+        symbol_type = source.schema.field(symbol_column).type
+        if pa.types.is_string(symbol_type) or pa.types.is_large_string(symbol_type):
+            try:
+                import polars as pl
+            except ImportError:
+                pl = None  # the same Arrow read remains available on a minimal runtime
+        else:
+            pl = None
+        if pl is not None:
+            try:
+                matches = pl.col(symbol_column) == pl.lit(next(iter(symbols)))
+                scan = pl.scan_parquet(members, glob=False, hive_partitioning=False, parallel="prefiltered")
+                found = (scan.filter(matches & pl.col("date").is_between(pl.lit(lower), pl.lit(upper)))
+                         .select(columns).collect().to_arrow())
+                return found.cast(schema)  # original dtypes, field order and metadata
+            except pl.exceptions.PolarsError as exc:
+                raise ValueError("cannot project verified security source") from exc
+    import pyarrow.dataset as ds
+    clock = ds.field("date")
+    filters = (clock >= lower) & (clock <= upper)
+    if days:
+        filters &= clock.isin([date.fromisoformat(d) for d in days] if pa.types.is_date(dtype) else days)
+    if symbol_column is not None and symbols is not None:
+        if len(symbols) == 1:
+            filters &= ds.field(symbol_column) == next(iter(symbols))
+        else:
+            filters &= ds.field(symbol_column).isin(sorted(symbols))
+    return ds.dataset(members, schema=source.schema, format="parquet", partitioning=None).to_table(
+        columns=columns, filter=filters, fragment_readahead=4, batch_readahead=4)
+
+
+def _quote_columns(available, *, venue, symbol_column, columns, working):
+    optional = {key: col for key, col in _OPTIONAL_PRICES[venue].items() if col in available}
+    measures = {key: col for key, col in _OPTIONAL_MEASURES[venue].items() if col in available}
+    profile = (_SECURITY_NAME[venue] if working and _SECURITY_NAME[venue] in available else None)
+    selected = ["date", symbol_column, *columns.values(), "_dataset", "_source",
+                "_downloaded_at_utc", "_url", *optional.values(), *measures.values()]
+    if profile:
+        selected.append(profile)
+    return optional, measures, profile, selected
+
+
 class OfficialDailyQuoteSource:
     """Bounded per-session cache; atomic canonical replacement invalidates it.
 
@@ -130,17 +234,50 @@ class OfficialDailyQuoteSource:
         self._signature: tuple[Any, ...] = ()
         self._sessions: OrderedDict[str, dict[str, dict[str, Any]]] = OrderedDict()
         self._prior_sessions: OrderedDict[str, str | None] = OrderedDict()
+        self._verified_sources = {}
+        self._venue_locks = {path: threading.Lock() for path in self.paths}
+        self._inventory_lock = threading.Lock()
+        self._live_projection = None
+        self._failed_source_reads = 0
+
+    @contextmanager
+    def _source_view(self, path):
+        """Reuse only a still-valid canonical source proof, never just the filename."""
+        from stockagent.data.partitioned_parquet import ParquetSource
+        lock = self._venue_locks[path]
+        with lock:
+            snapshot = self._verified_sources.get(path)
+            if snapshot is not None:
+                try:
+                    snapshot.verify()
+                except (OSError, ValueError):
+                    self._verified_sources.pop(path,None)
+                    snapshot = None
+            if snapshot is None:
+                snapshot = ParquetSource(path)
+                self._verified_sources[path] = snapshot
+        try:
+            with snapshot:
+                yield snapshot
+        except (OSError,ValueError):
+            with lock:
+                if self._verified_sources.get(path) is snapshot:
+                    self._verified_sources.pop(path,None)
+            raise
 
     def signature(self) -> tuple[Any, ...]:
-        values = []
-        for dataset, *_ in _SPECS:
+        # The retained flat file need not move when the downloader publishes
+        # a new immutable generation. Fence both selectors, including their
+        # creation/removal, before reusing a per-session positive/negative.
+        def identity(path):
             try:
-                stat = (self.public_root / f"{dataset}.parquet").stat()
-                values.append((stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
-                               stat.st_ctime_ns))
-            except OSError:
-                values.append(None)
-        return tuple(values)
+                s = path.stat()
+                return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+            except FileNotFoundError:
+                return None
+        return tuple(tuple(identity(member) for member in
+                           (p, p.with_name(p.name+".source.json"), p.with_name(p.name+".manifest.json")))
+                     for p in self.paths)
 
     def revision(self) -> str:
         return hashlib.sha256(repr(self.signature()).encode()).hexdigest()[:16]
@@ -149,7 +286,9 @@ class OfficialDailyQuoteSource:
         return self._load_sessions({session})[session]
 
     def _load_sessions(
-        self, sessions: set[str], *, symbols: set[str] | None = None,
+        self, sessions: set[str], *, symbols: set[str] | None = None, working: bool = False,
+        observed_range: tuple[str,str] | None = None,
+        include_verified_nontrade: bool = False,
     ) -> dict[str, dict[str, dict[str, Any]]]:
         """Read each venue once for one exact public response's quote needs.
 
@@ -158,32 +297,55 @@ class OfficialDailyQuoteSource:
         """
         import pyarrow.parquet as pq
         from polars.exceptions import PolarsError
-
         result: dict[str, dict[str, dict[str, Any]]] = {day: {} for day in sessions}
         now = datetime.now(TAIPEI)
         sessions = {day for day in sessions if _daily_receipt_may_exist(day, observed=now)}
-        if not sessions:
+        if observed_range is not None:
+            lower,upper=observed_range
+            if not working or not symbols or len(symbols)!=1 or sessions or _day(lower)!=lower or _day(upper)!=upper or lower>upper:
+                raise ValueError("an observed range requires one security and two valid date bounds")
+        elif not sessions:
             return result
         ambiguous: set[tuple[str, str]] = set()
         for dataset, venue, symbol_column, source, domains, columns in _SPECS:
             path = self.public_root / f"{dataset}.parquet"
             try:
-                available = set(pq.read_schema(path).names)
-                optional_prices = {key: col for key, col in _OPTIONAL_PRICES[venue].items() if col in available}
-                measures = {key: col for key, col in _OPTIONAL_MEASURES[venue].items() if col in available}
-                rows = _projected_daily_quote_rows(path, sessions=sessions, symbols=symbols,
-                    symbol_column=symbol_column, columns=[
-                    "date", symbol_column, *columns.values(), "_dataset", "_source",
-                    "_downloaded_at_utc", "_url", *optional_prices.values(), *measures.values(),
-                ])
+                from stockagent.data.partitioned_parquet import resolve_source
+                if working or resolve_source(path) != path:
+                    with self._source_view(path) as snapshot:
+                        optional_prices, measures, profile, selected = _quote_columns(
+                            set(snapshot.schema.names), venue=venue, symbol_column=symbol_column,
+                            columns=columns, working=True)
+                        bounds=observed_range or (min(sessions),max(sessions))
+                        rows = read_verified_date_projection(snapshot, start=bounds[0], end=bounds[1],
+                            columns=selected, symbol_column=symbol_column, symbols=symbols,
+                            prefiltered_symbol=bool(symbols and len(symbols)==1),
+                            **({"exact_sessions":sessions} if not observed_range and len(sessions)>1 else {})).to_pylist()
+                else:
+                    with pq.ParquetFile(path) as parquet:
+                        optional_prices, measures, profile, selected = _quote_columns(
+                            set(parquet.schema_arrow.names), venue=venue, symbol_column=symbol_column,
+                            columns=columns, working=False)
+                        bounds = _date_row_group_bounds(parquet.metadata)
+                    selected_sessions = (sessions if bounds is None else
+                        {day for day in sessions if any(low <= day <= high for low, high in bounds)})
+                    if not selected_sessions:
+                        continue
+                    rows = _projected_daily_quote_rows(path, sessions=selected_sessions, symbols=symbols,
+                                                       symbol_column=symbol_column, columns=selected)
             except (OSError, ValueError, KeyError, PolarsError):
                 # A broken source cannot manufacture prices or stop the other venue.
+                self._failed_source_reads += 1
                 continue
             for row in rows:
                 session = str(row.get("date") or "")
                 symbol = str(row.get(symbol_column) or "").strip()
-                if not symbol or session not in sessions:
+                if not symbol or (observed_range is None and session not in sessions):
                     continue
+                if observed_range is not None:
+                    if not lower<=session<=upper or not _daily_receipt_may_exist(session,observed=now):
+                        continue
+                    result.setdefault(session,{})
                 clock = row.get("_downloaded_at_utc")
                 host = urlparse(str(row.get("_url") or "")).hostname or ""
                 verified = (
@@ -200,19 +362,26 @@ class OfficialDailyQuoteSource:
                     ambiguous.add((session, symbol))
                     continue
                 prices = {field: _price(row.get(column)) for field, column in {**columns, **optional_prices}.items()}
-                if not any(value is not None for value in prices.values()):
+                if not any(value is not None for value in prices.values()) and not (
+                        include_verified_nontrade
+                        and _measure(row.get(measures.get("volume_shares"))) == 0
+                        and _measure(row.get(measures.get("trade_count"))) == 0):
                     continue  # Official no-trade markers are not zero prices.
                 item = {"symbol": symbol, "session_date": session, "venue": venue,
                         "dataset_id": dataset, "grain": "daily", "received_at": clock,
                         "projection_contract": DAILY_PROJECTION_CONTRACT,
                         "quote_context": "official_after_close_not_realtime",
                         **prices, **{key: _measure(row.get(col)) for key, col in measures.items()}}
+                if profile and isinstance(row.get(profile), str):
+                    item["official_name"] = row[profile].strip()[:128]
                 if "next_upper_limit" in prices or "next_lower_limit" in prices:
                     # Retain official no-limit sentinels verbatim. Do not call
                     # these today's prices or infer a universal +/-10% rule.
                     item["limit_scope"] = "next_exchange_session_published_bounds"
                 prior = result[session].get(symbol)
-                if prior and (prior["venue"] != venue or any(prior[k] != item[k] for k in prices)):
+                if prior and (prior["venue"] != venue or any(prior[k] != item[k] for k in prices)
+                              or include_verified_nontrade and any(
+                                  prior.get(key) != item.get(key) for key in ("volume_shares", "trade_count"))):
                     ambiguous.add((session, symbol))
                 elif prior is None or str(clock) > str(prior["received_at"]):
                     result[session][symbol] = item
@@ -220,8 +389,19 @@ class OfficialDailyQuoteSource:
             result[session].pop(symbol, None)
         return result
 
+    def verified_nontrade(self, session: str, symbols: set[str]) -> dict[str, dict[str, Any]]:
+        """Receipt-backed zero share and trade counts, separate from quotes."""
+        if not symbols:
+            return {}
+        result = self._load_sessions({session}, symbols=symbols, working=True, include_verified_nontrade=True)[session]
+        return {symbol: {key: row[key] for key in
+                         ("symbol", "session_date", "venue", "dataset_id", "received_at", "volume_shares", "trade_count")}
+                for symbol, row in result.items()
+                if row.get("volume_shares") == 0 and row.get("trade_count") == 0}
+
     @contextmanager
-    def read_view(self, payload: Any, *, session_date: str | None = None):
+    def read_view(self, payload: Any, *, session_date: str | None = None, live_close_day: str | None = None,
+                  live_inventory: bool = False):
         """Pin the same official generation across all nested public records.
 
         A historical page can touch more dates than the process LRU holds.
@@ -253,6 +433,40 @@ class OfficialDailyQuoteSource:
                     collect(child, inherited)
 
         collect(payload, session_date)
+        if symbols and live_close_day:
+            sessions.add(live_close_day)
+        if live_inventory:
+            # The full-session/history reader may be building many unrelated
+            # sessions. Only a second inventory request needs to wait here.
+            with self._inventory_lock:
+                signature = self.signature()
+                key = (signature, frozenset(sessions), frozenset(symbols))
+                reusable = (bool(sessions) and len(sessions) * len(symbols) <= 8192
+                            and all(_daily_receipt_may_exist(day) for day in sessions))
+                previous = self._live_projection if reusable else None
+                if previous and previous[0] == key:
+                    for path in self.paths:
+                        with self._venue_locks[path]:
+                            snap = self._verified_sources.get(path)
+                            if snap is not None:
+                                try:
+                                    snap.verify()
+                                except (OSError, ValueError):
+                                    previous = self._live_projection = None
+                                    break
+                if previous and previous[0] == key:
+                    projected = previous[1]
+                else:
+                    failures = self._failed_source_reads
+                    projected = self._load_sessions(sessions, symbols=symbols) if sessions else {}
+                    if self.signature() != signature:
+                        raise OSError("official daily source changed during inventory construction")
+                    if reusable and failures == self._failed_source_reads:
+                        self._live_projection = (key, projected)
+            yield _OfficialDailyQuoteReadView(self, projected.copy())
+            if self.signature() != signature:
+                raise OSError("official daily source changed during public projection")
+            return
         with self._lock:
             signature = self.signature()
             if signature != self._signature:
@@ -309,16 +523,57 @@ class OfficialDailyQuoteSource:
                 self._signature = signature
             if session not in self._prior_sessions:
                 start = (datetime.fromisoformat(session) - timedelta(days=45)).date().isoformat()
-                days: set[str] = set()
+                # Never search the retained November file for the previous
+                # session while reading December quotes from a working head.
+                selectors = any(ref is not None or parts is not None for _,ref,parts in signature)
+                if selectors:
+                    latest_day = (date.fromisoformat(session) - timedelta(days=1)).isoformat()
+                    found = set()
+                    for path in self.paths:
+                        try:
+                            with self._source_view(path) as snapshot:
+                                dates = read_verified_date_projection(snapshot, start=start, end=latest_day,
+                                                                      columns=["date"]).column("date").unique()
+                                found.update(str(d) for d in dates.to_pylist() if _day(d))
+                        except (OSError, ValueError, KeyError):
+                            continue
+                    latest = next((d for d in sorted(found, reverse=True) if self.session(d)), None)
+                    if self.signature() != signature:
+                        return None
+                    self._prior_sessions[session] = latest
+                    while len(self._prior_sessions) > self.maximum_sessions:
+                        self._prior_sessions.popitem(last=False)
+                    return latest
+                # The maximum of an entirely earlier row group is a real date,
+                # not a guess about published prices. Validate that date through
+                # the same complete per-day provenance reader as before.
+                known_maxima, complete = [], True
                 for path in self.paths:
                     try:
-                        values = pq.read_table(path, columns=["date"], filters=[
-                            ("date", ">=", start), ("date", "<", session),
-                        ]).column("date").unique().to_pylist()
-                        days.update(str(value) for value in values if _day(value))
+                        with pq.ParquetFile(path) as parquet:
+                            bounds = _date_row_group_bounds(parquet.metadata)
                     except (OSError, ValueError, KeyError):
-                        continue
-                latest = next((day for day in sorted(days, reverse=True) if self.session(day)), None)
+                        bounds = None
+                    if bounds is None or any(low < session <= high for low, high in bounds):
+                        complete = False
+                        break
+                    known_maxima.extend(high for _, high in bounds if start <= high < session)
+                newest = max(known_maxima, default=None) if complete else None
+                if complete and (newest is None or self.session(newest)):
+                    latest = newest
+                else:
+                    # A footer date that has no eligible receipt must not hide
+                    # an earlier valid record inside its same row group.
+                    days: set[str] = set()
+                    for path in self.paths:
+                        try:
+                            values = pq.read_table(path, columns=["date"], filters=[
+                                ("date", ">=", start), ("date", "<", session),
+                            ]).column("date").unique().to_pylist()
+                            days.update(str(value) for value in values if _day(value))
+                        except (OSError, ValueError, KeyError):
+                            continue
+                    latest = next((day for day in sorted(days, reverse=True) if self.session(day)), None)
                 if self.signature() != signature:
                     return None  # Never retain a date from mixed file generations.
                 self._prior_sessions[session] = latest
@@ -428,6 +683,7 @@ class _OfficialDailyQuoteReadView:
     def __init__(self, source: OfficialDailyQuoteSource,
                  sessions: dict[str, dict[str, dict[str, Any]]]) -> None:
         self.source, self.sessions = source, sessions
+        self._prior: dict[str, str | None] = {}
 
     def session(self, session: str) -> dict[str, dict[str, Any]]:
         if session in self.sessions:
@@ -438,8 +694,31 @@ class _OfficialDailyQuoteReadView:
         self.sessions[session] = result
         return result
 
+    @contextmanager
+    def read_view(self, payload, *, session_date=None):
+        # The live reader has already enumerated the enclosing positions and
+        # close reference day. The outer context retains the generation fence.
+        yield self
+
+    def published_closes(self, day, symbols, policy):
+        """Exactly the public 'close' field; no prior-day lookup and no fake position."""
+        result = {}
+        facts = self.session(day)
+        for symbol in symbols:
+            fact = facts.get(symbol)
+            if not fact or fact.get("session_date") != day or fact.get("close") is None:
+                continue
+            proof = OfficialDailyQuoteSource._observation(fact,"close","close")
+            record = {**fact, PROTECTED_OBSERVATIONS_KEY:{"close":proof}}
+            permitted = policy.observation(record,"close",fact["close"])
+            if permitted is not None:
+                result[symbol] = permitted[0]
+        return result
+
     def prior_completed_session(self, session: str) -> str | None:
-        return self.source.prior_completed_session(session)
+        if session not in self._prior:
+            self._prior[session] = self.source.prior_completed_session(session)
+        return self._prior[session]
 
     def enrich(self, record: Mapping[str, Any], *, session_date: str | None = None):
         return OfficialDailyQuoteSource.enrich(self, record, session_date=session_date)

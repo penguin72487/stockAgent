@@ -355,6 +355,43 @@ def test_pre_signal_python_sentinel_uses_running_interpreter() -> None:
     assert command == [sys.executable, "downloader/example.py", "--mode", "incremental"]
 
 
+def test_pre_signal_canonical_python_runs_from_a_readonly_release_without_chmod(tmp_path):
+    import subprocess
+
+    directory = tmp_path / "scripts"
+    directory.mkdir()
+    probe = directory / "activate_tw_public_opening_data.py"
+    probe.write_text("import sys; print(sys.argv[1:])")
+    probe.chmod(0o444)
+    cmd = _resolve_pre_signal_command(["scripts/activate_tw_public_opening_data.py", "--link", "data_tw_public"])
+    assert cmd == [sys.executable, "scripts/activate_tw_public_opening_data.py", "--link", "data_tw_public"]
+    result = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == "['--link', 'data_tw_public']"
+    assert probe.stat().st_mode & 0o777 == 0o444
+    for explicit in [["bash", "scripts/ship.sh"], ["/usr/bin/custom.py"], ["scripts/../custom.py"]]:
+        assert _resolve_pre_signal_command(explicit) == explicit
+
+
+@pytest.mark.parametrize("error",[PermissionError(13,"denied"),FileNotFoundError(2,"missing")])
+def test_pre_signal_exec_failure_is_single_flight_across_markets(monkeypatch,error):
+    from services.discord_bot import bot as service
+
+    monkeypatch.setattr(service,"_PRE_SIGNAL_FAILURE_AT",{})
+    monkeypatch.setattr(service,"_PRE_SIGNAL_SUCCESS_AT",{})
+    monkeypatch.setattr(service,"_recent_pre_signal_artifact_failure",lambda *_:None)
+    monkeypatch.setattr(service,"_wait_for_existing_tw_data_update",lambda *_,**__:False)
+    calls=[]
+    def fail(*args,**kwargs):
+        calls.append(1)
+        raise error
+    monkeypatch.setattr(service.subprocess,"Popen",fail)
+    for name in ("one","two"):
+        cfg=SimpleNamespace(market=name,pre_signal_command=["unavailable-updater"],pre_signal_timeout_seconds=5)
+        with pytest.raises(service.BotUserError,match=type(error).__name__):
+            service._run_pre_signal_command(cfg)
+    assert calls==[1]
+
+
 def test_scheduled_markets_defaults_to_all_configured_markets(monkeypatch) -> None:
     monkeypatch.delenv("STOCKAGENT_SCHEDULED_MARKETS", raising=False)
     monkeypatch.setattr(
@@ -1849,13 +1886,14 @@ def test_day_trade_artifact_current_requires_latest_close_signal(monkeypatch) ->
     assert _artifact_backfill_is_current(cfg, status, "tw_day_trade")
 
 
-def test_completed_session_cache_runs_before_formal_history(monkeypatch) -> None:
+def test_completed_session_cache_runs_before_formal_history(monkeypatch, tmp_path) -> None:
     from services.discord_bot import bot as discord_bot
 
     calls: list[object] = []
     cfg = SimpleNamespace(
         market="tw_day_trade_multi_basis",
         day_trade_simulation_enabled=True,
+        config_path=tmp_path / "market.yaml",
         signal_kwargs=lambda **kwargs: kwargs,
     )
     status = SimpleNamespace(
@@ -1869,39 +1907,45 @@ def test_completed_session_cache_runs_before_formal_history(monkeypatch) -> None
     )
     result = SimpleNamespace(
         summary={"signal_id": "close-cache"},
-        output_dir="cache-dir",
+        output_dir=str(tmp_path / "candidate"),
+        capture_committed_reference=lambda pointer: calls.append(("capture_committed_reference", pointer)),
     )
+    generation = discord_bot.ReferenceGeneration("close", "2026-09-07", "2026-09-07",
+                                                    "a" * 64, "2026-09-07T14:00:00+08:00")
     monkeypatch.setattr(discord_bot, "_effective_market_config", lambda value: value)
     monkeypatch.setattr(discord_bot, "_ensure_signal_ready", lambda _cfg: status)
-    monkeypatch.setattr(discord_bot, "_completed_session_receipt_ready", lambda _status: True)
-    monkeypatch.setattr(discord_bot, "_latest_market_signal", lambda _: None)
+    monkeypatch.setattr(discord_bot, "_accepted_close_reference_generation", lambda _status: generation)
+    monkeypatch.setattr(discord_bot, "load_config_cached", lambda _: SimpleNamespace(
+        data=SimpleNamespace(parquet_root=tmp_path / "stocks")))
+    monkeypatch.setattr(discord_bot, "_reference_root", lambda _: tmp_path)
+    monkeypatch.setattr(discord_bot, "_committed_reference", lambda *_: None)
+    monkeypatch.setattr(discord_bot, "_can_reuse_latest_signal_now", lambda *a, **kw: (True, None))
     monkeypatch.setattr(discord_bot, "_offhours_gpu_cache_release_allowed", lambda: False)
-    monkeypatch.setattr(
-        discord_bot,
-        "_market_has_panel_close_signal_for_date",
-        lambda _cfg, _target: False,
-    )
     monkeypatch.setattr(discord_bot, "_market_notice", lambda _status: None)
     monkeypatch.setattr(discord_bot, "_env_bool", lambda *_args: False)
     monkeypatch.setattr(
         discord_bot,
         "generate_live_signal",
         lambda **kwargs: calls.append(("signal", kwargs["price_source"],
-            kwargs["ensure_previous_signal"], kwargs["previous_signal_backfill_limit"])) or result,
+            kwargs["ensure_previous_signal"], kwargs["previous_signal_backfill_limit"],
+            kwargs["publish_latest"], kwargs["_defer_cpu_projection"])) or SimpleNamespace(
+                finish=lambda: result),
     )
     monkeypatch.setattr(
         discord_bot,
-        "_enrich_signal_performance_for_discord",
-        lambda _cfg, value, **_kwargs: calls.append("presentation") or value,
+        "finalize_live_signal_artifacts",
+        lambda value: calls.append("durable_artifact"),
     )
-    monkeypatch.setattr(
-        discord_bot,
-        "_sync_latest_live_weights_to_market_artifact",
-        lambda _cfg: calls.append("sync"),
-    )
+    def publish_reference_test(root, **kwargs):
+        calls.append(("close_head", kwargs["generation"]))
+        kwargs["after_commit"]({"committed": True})
+
+    monkeypatch.setattr(discord_bot, "publish_reference", publish_reference_test)
 
     assert discord_bot._run_completed_session_signal_cache_sync(cfg) is result
-    assert calls == [("signal", "panel", False, 0), "presentation", "sync"]
+    assert calls == [("signal", "panel", False, 0, False, True),
+                     "durable_artifact", ("close_head", generation),
+                     ("capture_committed_reference", {"committed": True})]
 
 
 def test_latest_signal_artifact_result_prepares_summary_only_once(
@@ -2841,9 +2885,11 @@ def test_completed_session_receipt_accepts_event_driven_close(
     assert _completed_session_receipt_ready(status)
 
 
-def test_completed_session_publication_rejects_stale_core_close(
+@pytest.mark.parametrize("logical_close_ready", [False, True])
+def test_completed_session_publication_checks_current_core_close(
     monkeypatch,
     tmp_path,
+    logical_close_ready,
 ) -> None:
     receipt_path = tmp_path / "completed.json"
     publication_root = tmp_path / "publications"
@@ -2872,6 +2918,13 @@ def test_completed_session_publication_rejects_stale_core_close(
     pl.DataFrame({"date": ["2026-09-04"]}).write_parquet(
         tmp_path / "tpex_daily_ohlcv.parquet"
     )
+    if logical_close_ready:
+        from stockagent.data.working_parquet import store_table
+
+        path = tmp_path / "tpex_daily_ohlcv.parquet"
+        store_table(path, pl.DataFrame({"date": ["2026-09-04", "2026-09-07"]}).to_arrow(),
+                    source_identity={"contract": "provider_native_working_table_v1",
+                                     "root": "data_tw_public", "logical_name": path.name})
     monkeypatch.setenv("STOCKAGENT_TW_COMPLETED_SESSION_RECEIPT", str(receipt_path))
     monkeypatch.setenv(
         "STOCKAGENT_TW_PUBLICATION_RECEIPT_ROOT",
@@ -2885,7 +2938,7 @@ def test_completed_session_publication_rejects_stale_core_close(
         ),
     )
 
-    assert not _completed_session_publication_ready(status)
+    assert _completed_session_publication_ready(status) is logical_close_ready
 
 
 def test_signal_now_rejects_retired_market_before_data_work(monkeypatch) -> None:

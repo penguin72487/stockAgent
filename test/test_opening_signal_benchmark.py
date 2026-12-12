@@ -184,13 +184,15 @@ def test_preopen_preparation_uses_canonical_private_transport_admission():
 def test_historical_receipt_registry_reuses_full_validation_at_original_clock(monkeypatch):
     from stockagent.data import tw_current_trading_universe as registry
     original_clock, observed = registry.datetime, []
-    def validate(day):
-        observed.append((day, registry.datetime.now(registry.TAIPEI).isoformat()))
+    def validate(day, *, expected_fingerprint):
+        observed.append((day, registry.datetime.now(registry.TAIPEI).isoformat(), expected_fingerprint))
         return {"canonical_validation_not_bypassed": True}
-    monkeypatch.setattr(registry, "load_current_universe", validate)
-    result = _receipt_universe({"session_date": "2026-10-22", "captured_at_taipei": "2026-10-22T09:00:59+08:00"})
+    monkeypatch.setattr(registry, "load_current_universe", lambda *a, **k: pytest.fail("never borrow a newer head"))
+    monkeypatch.setattr(registry, "load_recorded_universe", validate)
+    result = _receipt_universe({"session_date": "2026-10-22", "captured_at_taipei": "2026-10-22T09:00:59+08:00",
+        "official_trading_universe": {"fingerprint": "a" * 64}})
     assert result == {"canonical_validation_not_bypassed": True}
-    assert observed == [("2026-10-22", "2026-10-22T09:00:59+08:00")]
+    assert observed == [("2026-10-22", "2026-10-22T09:00:59+08:00", "a" * 64)]
     assert registry.datetime is original_clock
 
 

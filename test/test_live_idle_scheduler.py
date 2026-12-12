@@ -19,6 +19,25 @@ def config(**kwargs):
                            overnight_simulation_enabled=False, **kwargs)
 
 
+@pytest.mark.parametrize(("when","phase","open_session","expected"),[
+    ("2026-12-06T13:30:00+08:00","cache",False,False),
+    ("2026-12-06T13:29:00+08:00","arm",False,False),
+    ("2026-12-07T13:30:00+08:00","cache",False,False),  # special closure
+    ("2026-12-04T13:30:00+08:00","cache",True,True),
+])
+def test_postclose_receipt_requires_actual_session(monkeypatch,when,phase,open_session,expected):
+    cfg=config()
+    monkeypatch.setattr(module,"_scheduled_market_session_day",lambda *_:(open_session,"calendar"))
+    key=module._postclose_fast_clock_key(cfg,datetime.fromisoformat(when),phase=phase)
+    assert bool(key) is expected
+
+
+def test_idle_postclose_does_not_poll_the_calendar(monkeypatch):
+    cfg=config()
+    monkeypatch.setattr(module,"_scheduled_market_session_day",lambda *_:pytest.fail("idle calendar I/O"))
+    assert module._postclose_fast_clock_key(cfg,datetime.fromisoformat("2026-12-07T08:00:00+08:00"),phase="cache") is None
+
+
 def clock(monkeypatch, value):
     instant = datetime.fromisoformat(value)
 

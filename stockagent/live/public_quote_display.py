@@ -216,6 +216,15 @@ class PublicQuoteDisplayPolicy:
         current_clock = now or datetime.now(TAIPEI)
         if current_clock.tzinfo is None:
             return None
+        # An opening reference can be assigned to a paper position without a
+        # book. It is not a user transaction price and must not provide a new
+        # redistribution path. An independently licensed observation can
+        # still disclose it through observation().
+        capacity_proxy = "paper_entry_observed_open_subscription_capacity_v1"
+        if (record_kind == "paper_event" and record.get("fill_contract") == capacity_proxy
+                or record_kind == "paper_position" and field in {"entry_price", "inventory_basis_price"}
+                and record.get("entry_price_source") == capacity_proxy):
+            return None
         clock_value = None
         if record_kind == "paper_position":
             if field not in {"entry_price", "inventory_basis_price", "exit_price", "last_exit_price"}:

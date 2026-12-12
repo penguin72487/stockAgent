@@ -1,0 +1,13 @@
+{
+  "contract": "dated_paper_recovery_rights_holds_v1",
+  "holds": [
+    {
+      "market": "tw_day_trade_100m",
+      "symbol": "2646",
+      "entry_session_date": "2026-11-27",
+      "signed_shares": 1000,
+      "rights_session_date": "2026-12-07",
+      "reason": "subscription_election_unresolved"
+    }
+  ]
+}

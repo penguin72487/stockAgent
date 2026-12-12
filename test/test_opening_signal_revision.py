@@ -62,6 +62,44 @@ def ledger(path):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
+def test_native_execution_appends_after_closed_prefix_and_restarts_without_changing_modes(tmp_path):
+    from stockagent.live import paper_journal as journal
+    from stockagent.live.tw_day_trade_service_sync import load_service_sync, paper_journal_generations
+
+    live, staging = tmp_path / "live", tmp_path / "closed"
+    staging.mkdir(mode=0o700)
+    spec = revision_spec(tmp_path)
+    engine = TwDayTradeSimulationEngine(live)
+    previous = register(engine, spec, 0, .2)
+    path = engine.signals_path
+    prior = path.read_bytes()
+    compressed = staging / path.name
+    journal.stage_sparse_signal_journal(path, compressed, sealed_prefix_bytes=len(prior),
+                                        expected_generation=journal._generation(path.stat()))
+    pointer = journal.JournalSnapshot(compressed).pointer
+    path.rename(staging / "retained.jsonl")
+    compressed.rename(path)
+    (staging / journal.DIRECTORY).rename(live / journal.DIRECTORY)
+    (live / journal.HEADS).mkdir(exist_ok=True)
+    journal._write_projection_head(path, {**pointer, "source_generation": list(journal._generation(path.stat()))})
+    assert journal.recover_pending_journal_heads(live) == []
+    engine = TwDayTradeSimulationEngine(live)
+    register(engine, spec, 1, .4, previous)
+    assert (staging / "retained.jsonl").read_bytes() == prior
+    assert journal.JournalSnapshot(path).extends(pointer["head"]["sha256"], len(prior))
+    with journal.open_paper_journal(path) as stream:
+        complete = stream.read()
+    assert complete.startswith(prior) and json.loads(complete.splitlines()[-1])["signal_id"] == "revision-1"
+    modes_before = engine.state["modes"].copy()
+    assert journal.recover_pending_journal_heads(live) == []
+    restarted = TwDayTradeSimulationEngine(live)
+    assert restarted.state["modes"] == modes_before
+    restarted._persist(_now(9, 1, 2))
+    assert load_service_sync(live)["journal_generations"] == paper_journal_generations(live)
+    with journal.open_paper_journal(path) as stream:
+        assert stream.read() == complete
+
+
 def test_new_session_live_signal_does_not_inherit_previous_replay_proof(tmp_path):
     spec = revision_spec(tmp_path)
     engine = TwDayTradeSimulationEngine(tmp_path / "state")

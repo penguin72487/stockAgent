@@ -10,7 +10,7 @@ import pytest
 from stockagent.live import paper_journal as journal
 from stockagent.live import tw_day_trade_simulation as simulation
 from stockagent.live.tw_day_trade_service_sync import PaperReadChanged, committed_paper_read_guard
-from test_paper_journal import seed
+from paper_journal_fixtures import seed
 from test_paper_mode_snapshot import CLOCK, state
 
 
@@ -232,6 +232,82 @@ def test_startup_reestablishes_already_visible_head_directory_barrier(tmp_path, 
     monkeypatch.setattr(os, "fsync", counted)
     assert journal.recover_pending_journal_heads(tmp_path) == []
     assert str(tmp_path / journal.HEADS) in synced
+
+
+def remounted_pointer(path):
+    pointer = journal._pointer(path)
+    pointer["source_generation"][0] += 4096
+    journal.atomic_write_json(journal._head_path(path), pointer, durable=True)
+    return pointer
+
+
+@pytest.mark.parametrize("appended", [False, True])
+def test_startup_remount_verifies_complete_content_and_rebinds_only_metadata(tmp_path, appended):
+    path, _ = seed(tmp_path, name="orders.jsonl")
+    if appended:
+        journal.append_paper_journal(path, b'{"quantity":2000,"price":-0.0}\n')
+    old = remounted_pointer(path)
+    raw, generation = path.read_bytes(), journal._generation(path.stat())
+    intent = journal._intent_path(path)
+    intent_bytes = intent.read_bytes() if intent.exists() else None
+    with pytest.raises(OSError, match="outside accepted lineage"):
+        journal.open_paper_journal(path)
+    receipts = journal.recover_pending_journal_heads(tmp_path)
+    assert len(receipts) == 1 and receipts[0]["contract"] == "paper_journal_verified_device_rebind_v1"
+    assert receipts[0]["verified_bytes"] == len(raw) and receipts[0]["projection_bytes_written"] == 0
+    assert receipts[0]["financial_commit_acknowledged"] is False
+    new = journal._pointer(path)
+    assert new["head"] == old["head"] and new["source_generation"] == list(generation)
+    assert path.read_bytes() == raw and journal._generation(path.stat()) == generation
+    assert (intent.read_bytes() if intent.exists() else None) == intent_bytes
+    assert not (tmp_path / "service_sync_durable_ack.json").exists()
+    with journal.open_paper_journal(path) as stream:
+        assert stream.read() == raw
+    assert journal.recover_pending_journal_heads(tmp_path) == []
+    journal.append_paper_journal(path, b'{"next":true}\n')
+    with journal.open_paper_journal(path) as stream:
+        assert stream.read() == raw + b'{"next":true}\n'
+
+
+@pytest.mark.parametrize("field", [1, 2, 3, 4])
+def test_device_rebind_rejects_inode_size_or_timestamp_changes(tmp_path, field):
+    path, _ = seed(tmp_path)
+    pointer = remounted_pointer(path)
+    pointer["source_generation"][field] += 1
+    journal.atomic_write_json(journal._head_path(path), pointer, durable=True)
+    raw, head = path.read_bytes(), journal._head_path(path).read_bytes()
+    with pytest.raises(OSError, match="identical metadata"):
+        journal.rebind_paper_journal_device(path)
+    assert path.read_bytes() == raw and journal._head_path(path).read_bytes() == head
+
+
+@pytest.mark.parametrize("corrupt", ["raw", "object", "race"])
+def test_device_rebind_does_not_launder_corruption_or_concurrent_writes(tmp_path, monkeypatch, corrupt):
+    path, _ = seed(tmp_path)
+    remounted_pointer(path)
+    if corrupt == "raw":
+        data = path.read_bytes()
+        path.write_bytes(b"!" + data[1:])
+        pointer = journal._pointer(path)
+        pointer["source_generation"] = list(journal._generation(path.stat()))
+        pointer["source_generation"][0] += 4096
+        journal.atomic_write_json(journal._head_path(path), pointer, durable=True)
+    elif corrupt == "object":
+        item = journal.JournalSnapshot(path).chunks[0]
+        obj = tmp_path / journal.DIRECTORY / (item["sha256"] + ".zst")
+        obj.chmod(0o600)
+        obj.write_bytes(b"x" * obj.stat().st_size)
+    else:
+        original = journal._decode_chunk
+        def moving(*args):
+            raw = original(*args)
+            with path.open("ab") as handle:handle.write(b'{"race":true}\n')
+            return raw
+        monkeypatch.setattr(journal, "_decode_chunk", moving)
+    head = journal._head_path(path).read_bytes()
+    with pytest.raises((OSError, ValueError)):
+        journal.rebind_paper_journal_device(path)
+    assert journal._head_path(path).read_bytes() == head
 
 
 def test_benchmark_charges_complete_six_journal_commit_readback_and_restore(tmp_path, monkeypatch):

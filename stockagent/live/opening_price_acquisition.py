@@ -30,6 +30,34 @@ Provider = Callable[[list[str], np.ndarray, Progress], quotes.PriceSnapshot]
 TAIPEI = ZoneInfo("Asia/Taipei")
 _TELEMETRY_LOCK = threading.Lock()
 _TELEMETRY_START_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tw-opening-start-log")
+_FUGLE_PERMISSION_LOCK = threading.Lock()
+_FUGLE_PERMISSION_REFUSALS: dict[tuple[str, str, str], int] = {}
+
+
+class _FugleSnapshotEntitlementDenied(PermissionError):
+    def __init__(self, status: int, *, reused: bool):
+        super().__init__("Fugle market snapshot was explicitly denied for this credential and session")
+        self.http_status = status
+        self.opening_transport_timing = {"provider_entitlement_refused": True,
+                                         "provider_failure_reused": reused}
+
+
+def _fugle_permission_key(market: str, token: str):
+    return datetime.now(TAIPEI).date().isoformat(), market, hashlib.sha256(token.encode()).hexdigest()
+
+
+def _is_fugle_json_permission_refusal(response) -> bool:
+    status = getattr(response, "status_code", None)
+    if status not in {401, 402, 403}:
+        return False
+    if not (getattr(response, "headers", None) or {}).get("Content-Type", "").startswith("application/json"):
+        return False  # A proxy/WAF HTML error is not a provider entitlement decision.
+    try:
+        error = response.json()
+    except (TypeError, ValueError):
+        return False
+    return (isinstance(error, dict) and error.get("statusCode") == status
+            and isinstance(error.get("message"), str))
 
 
 def _snapshot_poll_interval(name: str, observed: datetime) -> float | None:
@@ -52,13 +80,24 @@ def _snapshot_poll_interval(name: str, observed: datetime) -> float | None:
 
 def _source_failure_retry(metric: dict, *, status: int | None = None,
                           endpoint_unavailable: bool = False,
-                          allow_transport_probe: bool = False) -> None:
+                          allow_transport_probe: bool = False,
+                          retry_after_seconds: float | None = None) -> None:
     """Provider-local failure isolation; accepted rows and other sources continue."""
     failures = int(metric.get("consecutive_source_failures", 0)) + 1
     metric["consecutive_source_failures"] = failures
     delay = 60.0 if status in {401, 402, 403, 429} else min(
         15.0, 0.5 * 2 ** min(failures - 1, 5)
     )
+    try:
+        server_delay = float(retry_after_seconds or 0.)
+    except (TypeError, ValueError, OverflowError):
+        server_delay = 0.
+    if not math.isfinite(server_delay) or server_delay < 0:
+        server_delay = 0.
+    delay = max(delay, server_delay)
+    metric["failure_class"] = ("permission_required" if status in {401, 402, 403}
+        else "provider_quota" if status == 429 else "transport_or_upstream")
+    metric["server_retry_after_seconds"] = server_delay
     if endpoint_unavailable:
         delay = max(delay, 15.0)
     metric["retry_delay_seconds"] = delay
@@ -72,7 +111,7 @@ def _source_failure_retry(metric: dict, *, status: int | None = None,
         # 15-second outage. Keep the full-sweep circuit open, but admit ONE
         # real requested symbol at an exponentially backed-off half-open clock.
         # This is not another quote owner/session or a full-market retry burst.
-        probe_delay = min(15.0, 0.5 * 2 ** min(failures - 1, 5))
+        probe_delay = max(server_delay, min(15.0, 0.5 * 2 ** min(failures - 1, 5)))
         metric["transport_probe_after_monotonic"] = time.monotonic() + probe_delay
         metric["transport_probe_delay_seconds"] = probe_delay
 
@@ -85,6 +124,8 @@ def _source_no_progress_retry(metric: dict) -> None:
     """
     attempts = int(metric.get("consecutive_source_no_progress", 0)) + 1
     metric["consecutive_source_failures"] = 0
+    metric.pop("failure_class", None)
+    metric.pop("server_retry_after_seconds", None)
     metric.pop("transport_probe_after_monotonic", None)
     metric.pop("transport_probe_delay_seconds", None)
     metric.pop("transport_recovery_resume", None)
@@ -169,6 +210,9 @@ class _Session:
     durable_completed_jobs: dict[str, str] = field(default_factory=dict)
     jobs: set[Future] = field(default_factory=set)
     deferred_priority_symbols: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    snapshot_poll_contexts: dict[frozenset[str], Callable] = field(default_factory=dict)
+    snapshot_poll_until: float = 0.0
+    snapshot_poll_thread: threading.Thread | None = None
 
 
 class OpeningPriceFanIn:
@@ -195,6 +239,8 @@ class OpeningPriceFanIn:
                 with session.condition:
                     session.generation += 1
                     session.condition.notify_all()
+        # The wake owner never performs HTTP or waits for a provider itself.
+        # Fence it before shutting down the pool so it cannot submit late work.
         self._pool.shutdown(wait=True, cancel_futures=True)
 
     def wait_idle(self, *, timeout_seconds: float = 8) -> bool:
@@ -209,12 +255,56 @@ class OpeningPriceFanIn:
             sessions = list(self._sessions.values())
         for session in sessions:
             with session.condition:
-                while session.jobs or any(session.inflight.values()):
+                while session.jobs or any(session.inflight.values()) or session.snapshot_poll_thread is not None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return False
                     session.condition.wait(timeout=remaining)
         return True
+
+    def _poll_opening_snapshots(self, session, generation, key):
+        """Keep request-start retry clocks independent of consumer/fsync waits.
+
+        One bounded wake owner per root/session, no extra HTTP client or SDK
+        login. Existing dispatch still owns single-flight, cadence and backoff.
+        Only FinMind's already-admitted full-market snapshot is polled here;
+        MIS/broker retries retain their canonical observer and quote policies.
+        """
+        with session.condition:
+            try:
+                while (not self._closed and session.generation == generation
+                       and datetime.now(TAIPEI).date().isoformat() == key[1]):
+                    observed = datetime.now(TAIPEI)
+                    gate = observed.replace(hour=9, minute=0, second=0, microsecond=0)
+                    if not 0 <= (observed - gate).total_seconds() < 11:
+                        break  # Also stop after a forward wall-clock correction.
+                    remaining = session.snapshot_poll_until - time.monotonic()
+                    if remaining <= 0 or not session.snapshot_poll_contexts:
+                        break
+                    for scope, dispatch in list(session.snapshot_poll_contexts.items()):
+                        if not dispatch():
+                            session.snapshot_poll_contexts.pop(scope, None)
+                    if not session.snapshot_poll_contexts:
+                        break
+                    names = [name for name in session.metrics if name.startswith("finmind")]
+                    clock = time.monotonic()
+                    due = [session.metrics[name].get("retry_after_monotonic", clock)
+                           for name in names if not session.inflight.get(name)]
+                    if (due and min(due) >= session.snapshot_poll_until
+                            and not any(session.inflight.get(name) for name in names)):
+                        break  # A quota/permission cooldown outlives this window.
+                    wake = max(.001, min(due) - clock) if due else remaining
+                    session.condition.wait(timeout=min(remaining, wake))
+            except Exception as exc:
+                # A cache/dispatch failure is visible, never ready evidence.
+                # The ordinary consumer/observer remains free to retry.
+                for name in session.metrics:
+                    if name.startswith("finmind"):
+                        session.metrics[name]["snapshot_poll_error_type"] = type(exc).__name__
+            finally:
+                session.snapshot_poll_thread = None
+                session.snapshot_poll_contexts.clear()
+                session.condition.notify_all()
 
     @staticmethod
     def _job_finished(session: _Session, job: Future) -> None:
@@ -349,6 +439,9 @@ class OpeningPriceFanIn:
                 if names is not None and name not in names:
                     continue
                 previous = session.metrics.get(name, {})
+                if (previous.get("terminal_entitlement_refusal")
+                        and getattr(provider, "is_entitlement_refused", lambda: False)()):
+                    continue
                 clock = time.monotonic()
                 cooling_down = clock < previous.get("retry_after_monotonic", 0)
                 recovery_probe = bool(name == "official_mis" and cooling_down
@@ -401,9 +494,28 @@ class OpeningPriceFanIn:
                     requested, values, started, job_id, time.perf_counter(), recovery_probe, priority)
                 session.jobs.add(job)
                 job.add_done_callback(lambda completed, state=session: self._job_finished(state, completed))
+            return bool(np.any(~resolved))
         with session.condition:
             generation = session.generation
             dispatch(cache_reader(), now)
+            if poll_opening_snapshots and polling_remaining > 0 and any(name.startswith("finmind") for name in providers):
+                # Keep maximal requested axes: shrinking consumer deltas must
+                # not discard the original universe or create N retry timers.
+                if not any(requested_set <= scope for scope in session.snapshot_poll_contexts):
+                    for scope in list(session.snapshot_poll_contexts):
+                        if scope < requested_set:
+                            del session.snapshot_poll_contexts[scope]
+                    session.snapshot_poll_contexts[requested_set] = lambda: dispatch(
+                        cache_reader(), datetime.now(TAIPEI),
+                        names={name for name in providers if name.startswith("finmind")})
+                # Later calls and wall-clock corrections cannot slide the
+                # original monotonic deadline beyond this opening window.
+                session.snapshot_poll_until = min(session.snapshot_poll_until, polling_until) if session.snapshot_poll_until else polling_until
+                if session.snapshot_poll_thread is None:
+                    session.snapshot_poll_thread = threading.Thread(
+                        target=self._poll_opening_snapshots, args=(session, generation, key),
+                        name="tw-opening-snapshot-wakeup", daemon=True)
+                    session.snapshot_poll_thread.start()
         deadline = time.monotonic() + max(0.01, timeout_seconds)
         snapshot_poll_names = {name for name in providers if name.startswith("finmind")}
         while True:
@@ -450,7 +562,7 @@ class OpeningPriceFanIn:
             "opening_valid_before": int(before.sum()), "opening_valid_after": int(opens.sum()),
             "opening_resolved_count": int(resolved.sum()), "opening_required_count": required,
             "opening_quorum_ready": ready, "opening_background_pending": pending,
-            "opening_snapshot_poll_owner": "bounded_shared_fan_in" if poll_opening_snapshots else "caller",
+            "opening_snapshot_poll_owner": "independent_bounded_shared_fan_in_v2" if poll_opening_snapshots else "caller",
             "opening_quote_priority": priority_evidence,
             "opening_durable_flush": flush_timing,
             "opening_providers": metrics,
@@ -654,8 +766,11 @@ class OpeningPriceFanIn:
                     limited = next((code for code in statuses if code in {401, 402, 403, 429}), None)
                     _source_failure_retry(aggregate, status=limited,
                                           endpoint_unavailable=endpoint_unavailable,
-                                          allow_transport_probe=name == "official_mis" and endpoint_unavailable)
+                                          allow_transport_probe=name == "official_mis" and endpoint_unavailable,
+                                          retry_after_seconds=transport.get("mis_http_retry_after_seconds"))
                 elif valid_opens or no_prints or (recovery_probe and responses):
+                    aggregate.pop("failure_class", None)
+                    aggregate.pop("server_retry_after_seconds", None)
                     aggregate["consecutive_source_failures"] = 0
                     aggregate["consecutive_source_no_progress"] = 0
                     aggregate.pop("retry_after_monotonic", None)
@@ -670,6 +785,8 @@ class OpeningPriceFanIn:
                         metric["transport_health_recovered"] = True
                         aggregate["transport_recovery_resume"] = True
                 elif poll_interval is not None:
+                    aggregate.pop("failure_class", None)
+                    aggregate.pop("server_retry_after_seconds", None)
                     # A valid HTTP/schema response with only yesterday's rows
                     # is a data wait, not an accumulating transport outage.
                     aggregate["consecutive_source_failures"] = 0
@@ -683,6 +800,9 @@ class OpeningPriceFanIn:
             # Never write provider exception text/HTTP headers/tokens to receipts.
             with session.condition:
                 status = getattr(getattr(exc, "response", None), "status_code", None)
+                if isinstance(exc, _FugleSnapshotEntitlementDenied):
+                    status = exc.http_status
+                    metric["terminal_entitlement_refusal"] = aggregate["terminal_entitlement_refusal"] = True
                 metric.update(state="failed", error_type=type(exc).__name__)
                 failure_timing = getattr(exc, "opening_transport_timing", None)
                 if isinstance(failure_timing, dict):
@@ -692,7 +812,10 @@ class OpeningPriceFanIn:
                 aggregate.update(state="failed", error_type=type(exc).__name__)
                 if status is not None:
                     aggregate["http_status"] = int(status)
-                _source_failure_retry(aggregate, status=403 if isinstance(exc, PermissionError) else status)
+                from downloader.http_retry import parse_retry_after_seconds
+                retry_after = parse_retry_after_seconds((getattr(getattr(exc, "response", None), "headers", None) or {}).get("Retry-After"))
+                _source_failure_retry(aggregate, status=403 if isinstance(exc, PermissionError) else status,
+                                      retry_after_seconds=retry_after)
         finally:
             # An exception or empty response still retains the started event
             # and its failure result. Do not leave writes running after the
@@ -780,7 +903,7 @@ def _decode_finmind_opening_payload(payload, *, received_ms, session_date):
         if payload.get("status") in {400, 401, 403, 402, 429}:
             raise PermissionError("FinMind snapshot permission/quota unavailable")
         raise RuntimeError("FinMind snapshot unavailable or not entitled")
-    rows, states, quality_records = {}, {}, []
+    rows, states, quality_records, conflicts = {}, {}, [], set()
     malformed_without_symbol = 0
     midnight, end = quotes._taipei_session_bounds(session_date)
     opening_gate = midnight + 9 * 60 * 60 * 1000
@@ -807,8 +930,8 @@ def _decode_finmind_opening_payload(payload, *, received_ms, session_date):
                     elif market_ms > received_ms + 1000:
                         state = "future_timestamp_rows"
                     else:
-                        rows[symbol] = (opening, market_ms)
-                        state = "accepted_rows"
+                        state = ("accepted_rows" if _assign_provider_open(
+                            rows, conflicts, symbol, opening, market_ms) else "conflicting_open_rows")
         except (KeyError, TypeError, ValueError, OverflowError):
             state = "malformed_rows"
         if symbol is None:
@@ -816,10 +939,27 @@ def _decode_finmind_opening_payload(payload, *, received_ms, session_date):
         else:
             quality_records.append((symbol, state))
             # A later malformed duplicate cannot erase an accepted source fact.
-            states[symbol] = "accepted_rows" if symbol in rows else state
+            states[symbol] = ("conflicting_open_rows" if symbol in conflicts
+                              else "accepted_rows" if symbol in rows else state)
     return {"rows": rows, "states": states, "quality_records": quality_records,
             "malformed_without_symbol": malformed_without_symbol,
             "provider_payload_rows": len(payload["data"])}
+
+
+def _assign_provider_open(rows, conflicts, symbol, opening, market_ms) -> bool:
+    """A duplicate agreeing on price is not another symbol; disagreeing is unknown."""
+    if symbol in conflicts:
+        return False
+    prior = rows.get(symbol)
+    if prior is not None and prior[0] != opening:
+        del rows[symbol]
+        conflicts.add(symbol)
+        return False
+    # The price of the qualifying event is fixed, not whichever duplicate
+    # happened to occur last in the provider's response.
+    if prior is None or market_ms < prior[1]:
+        rows[symbol] = opening, market_ms
+    return True
 
 
 class _FinMindSnapshotOwner:
@@ -952,6 +1092,9 @@ def fetch_finmind_opening_prices(symbols, fallback, progress, *, force_network=F
     counts = Counter(reason for symbol, reason in value["quality_records"] if symbol in requested)
     quality = {key: counts[key] for key in ("malformed_rows", "trial_rows", "no_positive_volume_rows",
         "invalid_open_rows", "other_session_rows", "future_timestamp_rows", "accepted_rows")}
+    conflicts = sum(value["states"].get(symbol) == "conflicting_open_rows" for symbol in requested)
+    if conflicts:
+        quality["conflicting_open_symbols"] = conflicts
     quality["requested_rows"] = sum(counts.values())
     quality["malformed_rows"] += value["malformed_without_symbol"]
     result = _opening_only_snapshot(symbols, fallback, value["rows"], source="finmind:stock_tick_snapshot",
@@ -968,18 +1111,35 @@ def fugle_market_provider(market: str) -> Provider:
     if market not in {"TSE", "OTC", "TIB"}:
         raise ValueError("unsupported official opening market")
 
+    def is_entitlement_refused():
+        key = _fugle_permission_key(market, os.getenv("FUGLE_API_KEY", ""))
+        with _FUGLE_PERMISSION_LOCK:
+            return key in _FUGLE_PERMISSION_REFUSALS
+
     def fetch(symbols, fallback, progress):
         started, response, phase = time.perf_counter(), None, "connection_or_headers"
         timing = {"provider_update_interval_seconds": 5, "provider_response_reused": False,
                   "provider_market": market, "provider_scope_type": "ALLBUT0999"}
         try:
+            token = os.environ["FUGLE_API_KEY"]
+            permission_key = _fugle_permission_key(market, token)
+            with _FUGLE_PERMISSION_LOCK:
+                refusal = _FUGLE_PERMISSION_REFUSALS.get(permission_key)
+            if refusal is not None:
+                raise _FugleSnapshotEntitlementDenied(refusal, reused=True)
             response = _http_session().get(
                 "https://api.fugle.tw/marketdata/v1.0/stock/snapshot/quotes/" + market,
-                params={"type": "ALLBUT0999"}, headers={"X-API-KEY": os.environ["FUGLE_API_KEY"]},
+                params={"type": "ALLBUT0999"}, headers={"X-API-KEY": token},
                 timeout=(1.5, 2.0), stream=True)
             headers_at = time.perf_counter()
             timing["http_headers_ms"] = round((headers_at - started) * 1000, 3)
             phase = "http_status"
+            if _is_fugle_json_permission_refusal(response):
+                with _FUGLE_PERMISSION_LOCK:
+                    if len(_FUGLE_PERMISSION_REFUSALS) >= 32:
+                        del _FUGLE_PERMISSION_REFUSALS[next(iter(_FUGLE_PERMISSION_REFUSALS))]
+                    _FUGLE_PERMISSION_REFUSALS[permission_key] = response.status_code
+                raise _FugleSnapshotEntitlementDenied(response.status_code, reused=False)
             response.raise_for_status()
             phase = "body_read"
             body = getattr(response, "content", None)
@@ -996,18 +1156,28 @@ def fugle_market_provider(market: str) -> Provider:
             if (not isinstance(payload, dict) or payload.get("date") != date_text
                     or payload.get("market") != market or not isinstance(payload.get("data"), list)):
                 raise ValueError("Fugle snapshot date/market/schema mismatch")
-            rows = {}
+            rows, conflicts = {}, set()
+            midnight, end = quotes._taipei_session_bounds(date_text)
+            cash_open = midnight + 9 * 60 * 60 * 1000
             for row in payload["data"]:
                 try:
-                    if row.get("type") != "EQUITY" or float(row.get("tradeVolume", 0)) <= 0:
+                    volume = float(row.get("tradeVolume", 0))
+                    if (row.get("type") != "EQUITY" or row.get("isTrial", False) is not False
+                            or not math.isfinite(volume) or volume <= 0):
                         continue
-                    rows[str(row["symbol"])] = (float(row["openPrice"]), int(row["lastUpdated"]) // 1000)
+                    opening = float(row["openPrice"])
+                    market_ms = int(row["lastUpdated"]) // 1000
+                    if (math.isfinite(opening) and opening > 0 and cash_open <= market_ms < end
+                            and market_ms <= received_ms + 1000):
+                        _assign_provider_open(rows, conflicts, str(row["symbol"]),
+                                              opening, market_ms)
                 except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
                     continue
             phase = "row_validation_projection"
             result = _opening_only_snapshot(symbols, fallback, rows, source="fugle:market_snapshot:" + market,
                 session_date=date_text, received_ms=received_ms)
             timing.update(response_schema_valid=True, provider_payload_rows=len(payload["data"]),
+                conflicting_open_symbols=len(conflicts),
                 row_validation_projection_ms=round((time.perf_counter() - decoded_at) * 1000, 3),
                 http_request_to_validated_ms=round((time.perf_counter() - started) * 1000, 3))
             result.transport_timing = timing
@@ -1016,12 +1186,14 @@ def fugle_market_provider(market: str) -> Provider:
         except Exception as exc:
             # Only safe stage metadata reaches the shared journal. A valid
             # single-symbol key is NOT proof of a snapshot entitlement.
-            exc.opening_transport_timing = {**timing, "http_failure_phase": phase,
+            exc.opening_transport_timing = {**timing, **getattr(exc, "opening_transport_timing", {}),
+                "http_failure_phase": phase,
                 "http_request_to_failure_ms": round((time.perf_counter() - started) * 1000, 3)}
             raise
         finally:
             if response is not None:
                 getattr(response, "close", lambda: None)()
+    fetch.is_entitlement_refused = is_entitlement_refused
     return fetch
 
 

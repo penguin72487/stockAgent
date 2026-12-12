@@ -13,6 +13,10 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import gzip
 import hashlib
+from datetime import datetime, time
+from functools import lru_cache
+import math
+from zoneinfo import ZoneInfo
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -27,6 +31,37 @@ PROJECTION_HEAD_FILENAME: Final[str] = "head.json"
 PROJECTION_DELTA_FILENAME: Final[str] = "delta.jsonl"
 MAX_HEAD_BYTES: Final[int] = 4 * 1024 * 1024
 MAX_SHARD_COMPRESSED_BYTES: Final[int] = 16 * 1024 * 1024
+MAX_HISTORY_SOURCE_BYTES: Final[int] = 2 * 1024**3
+
+
+def read_benchmark_history_payload(path: Path) -> dict[str, Any]:
+    """Maintenance-only full raw read, distinct from bounded account state.
+
+    Compact chart shards intentionally omit interior audit fields; never use
+    those shards to replace the original complete benchmark history. Interactive
+    consumers keep their selected-session projection reader.
+    """
+    import stat
+    from stockagent.private_json import loads
+
+    path = Path(path)
+    if path.name != "benchmark_history.json":
+        raise ValueError("benchmark source reader requires its canonical filename")
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_HISTORY_SOURCE_BYTES:
+            raise ValueError("benchmark history requires a bounded regular source")
+        body = stream.read(MAX_HISTORY_SOURCE_BYTES + 1)
+        after = os.fstat(stream.fileno())
+        current = path.stat()
+        identity = lambda value: (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+        if len(body) != before.st_size or identity(before) != identity(after) or identity(after) != identity(current):
+            raise OSError("benchmark source changed during complete read")
+    payload = loads(body)
+    if not isinstance(payload, dict) or not isinstance(payload.get("marks"), list) or not isinstance(payload.get("origins"), dict):
+        raise ValueError("benchmark history requires complete origins and mark rows")
+    return payload
 
 # Interior minute rows need only fields consumed by chart projection and
 # historical valuation/status checks.  The last row for each benchmark/session
@@ -81,6 +116,78 @@ def projection_head_path(state_dir: Path) -> Path:
 
 def projection_delta_path(state_dir: Path) -> Path:
     return Path(state_dir) / PROJECTION_DIRECTORY / PROJECTION_DELTA_FILENAME
+
+
+def _file_clock(path):
+    s = path.stat()
+    return (s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+
+
+@lru_cache(maxsize=20)
+def _session_terminals(root, day, source_clock, head_clock, shard_clock):
+    source = root / "benchmark_history.json"
+    projection = load_benchmark_projection(state_dir=root, source_path=source, selected_sessions=[day])
+    if not projection:
+        return {}
+    result = {}
+    for row in projection.marks_by_session.get(day, ()):
+        bid, minute = row.get("benchmark_id"), row.get("minute")
+        if not isinstance(minute,str) or row.get("session_date") != day or not minute.startswith(day+"T"):
+            continue
+        # Compact interior points retain a price, but not the complete
+        # return/contract provenance needed for a *card*. Only consider full
+        # end-of-day records; do not inherit stray fields from the old engine.
+        if (row.get("benchmark_origin_rebased") is not True or row.get("valuation_stale") is not False
+                or not row.get("last_mark_at") or not row.get("last_quote_at")
+                or not all(type(row.get(k)) in (float,int) and math.isfinite(row[k]) for k in
+                           ("daily_return_pct","total_equity_twd","last_mark_price","initial_capital_twd"))
+                or min(row["last_mark_price"],row["total_equity_twd"],row["initial_capital_twd"])<=0):
+            continue
+        if bid in {"benchmark_0050","benchmark_2330"}:
+            if (row.get("instrument_type")!="stock_buy_and_hold" or row.get("source")!="official_daily_session_close"
+                    or row.get("corporate_action_status")!="official_reference_complete"):
+                continue
+        elif bid=="benchmark_tx_continuous":
+            if (row.get("instrument_type")!="continuous_long_future" or not row.get("contract_code")
+                    or row.get("maximum_leverage")!=1 or not row.get("source")):
+                continue
+        else:
+            continue
+        try:
+            cut=datetime.fromisoformat(minute)
+            quote=datetime.fromisoformat(row["last_quote_at"])
+            if (cut.tzinfo is None or quote.tzinfo is None or cut.utcoffset()!=quote.utcoffset()
+                    or quote.date()!=cut.date() or cut.astimezone(ZoneInfo("Asia/Taipei")).time()<time(13,30)):
+                continue
+        except (TypeError,ValueError):
+            continue
+        if bid not in result or minute>result[bid]["minute"]:
+            result[bid]=dict(row)
+    if _file_clock(source)!=source_clock or _file_clock(projection_head_path(root))!=head_clock:
+        raise OSError("benchmark generation advanced while reading the card")
+    return result
+
+
+def session_terminal_valuations(root, day, observed):
+    """Only the selected stock session; no prior-session or intraday look-ahead."""
+    from stockagent.live.carried_valuation_view import closed_for_display
+    root=Path(root)
+    if not closed_for_display(day, observed):
+        return {}
+    try:
+        h = projection_head_path(root)
+        head_clock = _file_clock(h)
+        head = _load_head(root)
+        entry=(head or {}).get("sessions",{}).get(day) or {}
+        rel=PurePosixPath(entry.get("path",""))
+        if rel.is_absolute() or ".." in rel.parts or rel.parts[:2]!=("shards",day):
+            return {}
+        shard = h.parent / str(rel)
+        rows = _session_terminals(root,day,_file_clock(root/"benchmark_history.json"),head_clock,_file_clock(shard))
+        return {k:dict(v, valuation_read_model="verified_session_benchmark", valuation_only=True)
+                for k,v in rows.items() if max(datetime.fromisoformat(v["minute"]),datetime.fromisoformat(v["last_quote_at"]))<=observed}
+    except (OSError,ValueError,TypeError):
+        return {}
 
 
 def _canonical_json(payload: object) -> bytes:

@@ -87,6 +87,7 @@ def test_formal_history_command_passes_year_only_to_day_trade(year_policy, monke
     monkeypatch.setattr(bot, "_formal_history_train_command", lambda: ["python", "train.py"])
     monkeypatch.setattr(bot, "_formal_history_timeout_seconds", lambda _: 600)
     monkeypatch.setattr(bot, "_market_execution_mode", lambda _: mode)
+    monkeypatch.setattr(bot, "_market_formal_history_target", lambda _: None)
     monkeypatch.setattr(bot.subprocess, "run", lambda command, **kw:
         (calls.append(command) or SimpleNamespace(returncode=0)))
     assert bot._run_formal_history_backfill(cfg, status)

@@ -60,6 +60,72 @@ from stockagent.live.tw_day_trade_monitor_projection import validated_shioaji_mo
 TAIPEI = ZoneInfo("Asia/Taipei")
 
 
+def test_native_ack_projects_recent_events_for_a_cold_gateway_during_commit(tmp_path, monkeypatch):
+    """Writer durability boundary, not cached HTTP or an inferred journal prefix."""
+    from stockagent.live import tw_day_trade_simulation as simulation
+    from stockagent.live.tw_day_trade_service_sync import PaperReadChanged, load_service_sync
+    from test_public_dashboards import _test_server
+
+    root = tmp_path / "artifacts/live/tw_day_trade_simulation"
+    engine = simulation.TwDayTradeSimulationEngine(root, publish_recent_events_projection=True)
+    spec = _spec(tmp_path)
+    engine.update_readiness([spec], now=_now(9, 1))
+
+    def append(code, minute):
+        with (root / "events.jsonl").open("a") as handle:
+            handle.write(json.dumps({"market": spec.market, "recorded_at": _now(9, minute).isoformat(),
+                                     "event": code, "private_field": "not public"}) + "\n")
+
+    append("old_committed_event", 1)
+    engine._persist(_now(9, 1))
+    previous = load_service_sync(root)
+    old_head = previous["recent_paper_events"]
+    old_slot = (root / old_head["file"]).stat().st_ino
+    engine._persist(_now(9, 2))
+    assert load_service_sync(root)["recent_paper_events"] == old_head
+    assert (root / old_head["file"]).stat().st_ino == old_slot
+    assert not engine.last_persist_metrics["recent_events_projection"].get("member_written")
+
+    server = _test_server(audience="public")
+    server.repo_root = tmp_path
+    original = simulation._atomic_json
+    during = []
+    def commit_gap(path, payload, **options):
+        if path.name == "service_sync_durable_ack.json":
+            assert load_service_sync(root) is None, "marker must have advanced but not the ACK"
+            during.append(json.loads(server.tw_live_events().body))
+        original(path, payload, **options)
+
+    try:
+        # This server has not built any prior HTTP response. No journal access
+        # is needed on the read arm even when the writer has unacknowledged rows.
+        monkeypatch.setattr("scripts.serve_public_dashboards.build_live_paper_events",
+                             lambda **_: pytest.fail("unnecessary journal reread"))
+        monkeypatch.setattr(simulation, "_atomic_json", commit_gap)
+        append("new_committed_event", 3)
+        engine._persist(_now(9, 3))
+        assert len(during) == 1
+        assert during[0]["state_revision"] == old_head["state_revision"]
+        assert {row["purpose"] for row in during[0]["rows"]} == {"old_committed_event"}
+        successor = json.loads(server.tw_live_events().body)
+        published = load_service_sync(root)
+        assert published["recent_paper_events"]["file"] != old_head["file"]
+        assert successor["state_revision"] == published["state_revision"]
+        assert {row["purpose"] for row in successor["rows"]} == {"old_committed_event", "new_committed_event"}
+        assert "not public" not in json.dumps(successor)
+        assert not any(name.startswith(".recent-paper-events") for name in successor)
+        # A cold process must prove the acknowledged slot's exact content.
+        slot = root / published["recent_paper_events"]["file"]
+        slot.write_bytes(slot.read_bytes().replace(b"new_committed_event", b"bad_committed_event"))
+        server.server_close()
+        server = _test_server(audience="public")
+        server.repo_root = tmp_path
+        with pytest.raises(PaperReadChanged, match="projection unavailable"):
+            server.tw_live_events()
+    finally:
+        server.server_close()
+
+
 @pytest.mark.parametrize("progressive", [True, False])
 def test_close_ledger_uses_one_consistent_clock_without_changing_economics(progressive):
     from stockagent.live.tw_day_trade_simulation import SIGNAL_UPDATE_PROGRESSIVE
@@ -2048,7 +2114,8 @@ def test_runner_loads_all_configured_day_trade_modes() -> None:
 
     repo_root = Path(__file__).resolve().parents[1]
     specs, live_configs, errors = _mode_specs(
-        repo_root / "services/discord_bot/markets"
+        repo_root / "services/discord_bot/markets",
+        promoted_research_state_dir=repo_root / "artifacts/live/tw_day_trade_simulation",
     )
     by_market = {spec.market: spec for spec in specs}
     active_baseline = {
@@ -2078,6 +2145,7 @@ def test_runner_loads_all_configured_day_trade_modes() -> None:
     specs, live_configs, errors = _mode_specs(
         repo_root / "services/discord_bot/markets",
         include_disabled=True,
+        promoted_research_state_dir=repo_root / "artifacts/live/tw_day_trade_simulation",
     )
     all_configs = load_market_configs(repo_root / "services/discord_bot/markets")
     all_configured = {name for name, config in all_configs.items() if config.day_trade_simulation_enabled}
@@ -2128,7 +2196,8 @@ def test_runner_blocks_weekend_before_quote_or_eligibility_work(tmp_path: Path) 
 
     repo_root = Path(__file__).resolve().parents[1]
     specs, live_configs, errors = _mode_specs(
-        repo_root / "services/discord_bot/markets"
+        repo_root / "services/discord_bot/markets",
+        promoted_research_state_dir=repo_root / "artifacts/live/tw_day_trade_simulation",
     )
     assert errors == {}
     public_root = tmp_path / "data_tw_public"
@@ -3162,6 +3231,42 @@ def test_missed_opening_replay_sweeps_remainder_across_completed_minutes(
     )
 
 
+def test_missed_opening_replay_waits_for_first_positive_bar_without_backdating(tmp_path):
+    from scripts.rebuild_tw_day_trade_open_price_replay import _historical_pending_order_quotes
+    from scripts.repair_tw_day_trade_flat_opening import _opening_minute_coverage
+
+    spec = replace(_spec(tmp_path), entry_fill_policy=ENTRY_FILL_POLICY_0901_MINUTE_PRICE)
+    engine = TwDayTradeSimulationEngine(tmp_path / "state")
+    # The official daily Open can size the replay, but cannot fill 09:01.
+    assert engine.register_signal(
+        spec=spec,
+        summary={**_summary(), "simulation_replay": True,
+                 "entry_fill_contract": REPLAY_FILL_CONTRACT_0901_MINUTE_PRICE},
+        signal_rows=[{**_row(0.1), "open_price": 1_000.0}],
+        quotes={"2330": {"open": 1_000.0, "upper_limit": 1_100.0, "lower_limit": 900.0}},
+        eligibility=_eligibility(), eligibility_coverage={}, now=_now(9, 1),
+        counterfactual_open_replay=True,
+    ) == "registered"
+    mode = engine.state["modes"][spec.market]
+    assert mode["entry_filled_shares"] == 0
+    bar = {"open": 1_003.0, "high": 1_006.0, "low": 1_003.0, "close": 1_006.0,
+           "vwap": 1_004.0, "volume_shares": 4_000}
+    bars = {"2330": {_now(9, 2).isoformat(timespec="minutes"): bar | {"volume_shares": 0},
+                    _now(9, 3).isoformat(timespec="minutes"): bar}}
+    assert _opening_minute_coverage(_now(9, 1).date(), bars)["first_positive_minute_after_0901"] == {
+        "2330": _now(9, 3).isoformat()
+    }
+    for minute in (2, 3):
+        at = _now(9, minute)
+        quotes = _historical_pending_order_quotes(mode, bars, observed=at)
+        assert bool(quotes) is (minute == 3)
+        engine._retry_historical_minute_entry_orders(mode, quotes, at)
+    fills = [json.loads(line) for line in engine.fills_path.read_text().splitlines()]
+    assert len(fills) == 1 and fills[0]["price"] == 1_004.0
+    assert fills[0]["fill_at"] == fills[0]["quote_at"] == _now(9, 3).isoformat()
+    assert fills[0]["simulation_replay"] is fills[0]["counterfactual_minute_sweep_fill"] is True
+
+
 def test_missed_opening_replay_executes_from_0901_kbar_close_without_tick(
     tmp_path: Path,
 ) -> None:
@@ -3513,6 +3618,79 @@ def test_interrupted_entry_retry_recovers_from_matching_durable_ledgers(
     assert mode["entry_retry_recovery"]["ledger_replayed_order_ids"] == [
         fill["order_id"]
     ]
+
+
+@pytest.mark.parametrize("case", ["proxy", "disabled", "fresh_book", "subscribed", "halt", "future_price",
+                                  "stop_boundary", "trial", "native_intent", "replay", "unknown_book"])
+def test_live_open_capacity_proxy_uses_only_explicit_paper_scope(tmp_path, case):
+    from stockagent.live.opening_execution_latency import execution_quantities
+    from stockagent.live.tw_day_trade_broker_first import LEDGER_FIELD
+    from stockagent.live.tw_day_trade_simulation import CAPACITY_OPEN_ENTRY_PROXY_CONTRACT
+
+    engine = TwDayTradeSimulationEngine(tmp_path / "state", allow_capacity_open_entry_proxy=case != "disabled")
+    spec = replace(_spec(tmp_path), entry_fill_policy=ENTRY_FILL_POLICY_CAUSAL_MARKET_FULL_TARGET)
+    missing = _quote(open_price=1_000.0)
+    missing.update(ask=None, quote_at=None, simtrade=False)
+    assert engine.register_signal(spec=spec, summary=_summary(), signal_rows=[_row(0.5)],
+        quotes={"2330": missing}, eligibility=_eligibility(), eligibility_coverage={},
+        now=_now(9, 0, 7)) == "registered"
+    mode = engine.state["modes"][spec.market]
+    order = mode["pending_entry_orders"]["2330"]
+    template = order["position"]
+    quantity = order["remaining_shares"]
+    assert quantity > 0
+    facts = {"symbol": "2330", "session_date": mode["session_date"], "price": 1000.0,
+        "source": "twse_tpex:mis", "receipt_sha256": "pinned",
+        "source_open_observation_at": _now(9, 0, 1).isoformat(),
+        "source_available_by": _now(9, 0, 2).isoformat(), "official_universe_fingerprint": "universe",
+        "upper_limit": template["upper_limit"], "lower_limit": template["lower_limit"]}
+    quote = {"source": "shioaji_stock_quote_stream", "stream_subscribed": False,
+        "stream_capacity_limited": True, "capacity_proxy_excluded": False,
+        "capacity_open_entry_reference": facts}
+    if case == "fresh_book":
+        quote.update(quote_at=_now(9, 0, 8).isoformat(), book_exchange_at=_now(9, 0, 8).isoformat(),
+                     ask=1005.0, simtrade=False)
+    elif case == "subscribed":
+        quote.update(stream_subscribed=True)
+    elif case == "halt":
+        quote.update(capacity_proxy_excluded=True)
+    elif case == "future_price":
+        facts["source_available_by"] = _now(9, 0, 10).isoformat()
+    elif case == "stop_boundary":
+        facts["price"] = template["stop_trigger_price"]
+    elif case == "trial":
+        quote.update(simtrade=True)
+    elif case == "native_intent":
+        mode[LEDGER_FIELD] = {"intents": {"prior": {"known": True}}}
+    elif case == "replay":
+        mode["counterfactual_open_replay"] = True
+    elif case == "unknown_book":
+        quote.update(stream_capacity_limited=False)
+    engine._retry_full_target_entry_orders(mode, {"2330": quote}, _now(9, 0, 9))
+    if case not in {"proxy", "fresh_book"}:
+        assert not mode["positions"]
+        return
+    position = next(iter(mode["positions"].values()))
+    fills = [json.loads(line) for line in engine.fills_path.read_text().splitlines()]
+    assert position["filled_shares"] == quantity
+    assert mode["pending_entry_shares"] == 0
+    if case == "proxy":
+        assert position["entry_price"] == 1000
+        assert position["entry_open_capacity_proxy_shares"] == quantity
+        assert mode["entry_best_quote_fill_count"] == 0
+        assert mode["entry_open_capacity_proxy_fill_count"] == 1
+        assert execution_quantities(mode)["live_execution_eligible"] is False
+        assert len(fills) == 1
+        assert fills[0]["fill_contract"] == CAPACITY_OPEN_ENTRY_PROXY_CONTRACT
+        assert fills[0]["fill_at"] == _now(9, 0, 9).isoformat()
+        assert fills[0]["quote_at"] is None and fills[0]["broker_fill"] is False
+        assert fills[0]["entry_capacity_proxy_evidence"] == facts
+    else:
+        assert position["entry_price"] == 1005
+        assert mode["entry_best_quote_fill_count"] == 1
+        assert not position.get("entry_open_capacity_proxy_shares")
+    engine._retry_full_target_entry_orders(mode, {"2330": quote}, _now(9, 0, 9))
+    assert len(engine.fills_path.read_text().splitlines()) == len(fills)
 
 
 @pytest.mark.parametrize("policy", [
@@ -4661,6 +4839,64 @@ def test_1320_passive_limit_then_1324_market_force_exit(tmp_path: Path) -> None:
     assert position["exit_reason"] == "13_24_market_force_exit"
 
 
+@pytest.mark.parametrize("fail_prior_batch", [False, True])
+def test_1320_batches_late_limits_and_reprices_without_deferring_fills(
+    tmp_path, monkeypatch, fail_prior_batch
+):
+    import stockagent.live.tw_day_trade_simulation as module
+    from stockagent.live.paper_journal import open_paper_journal, publish_snapshot
+
+    engine = TwDayTradeSimulationEngine(tmp_path / "state")
+    engine._order({"purpose": "retained"})
+    publish_snapshot(engine.orders_path, operation="seed")
+    at = _now(13, 21)
+    position_ids = [f"lot-{idx}" for idx in range(738)]
+    positions = {key: {
+        "position_id": key, "market": "test", "symbol": key, "signed_shares": 1_000,
+        "side": "long", "entry_price": 1_000.0, "sell_fee_rate": 0.002,
+        "lot_size": 1_000, "eod_limit_order_status": "working", "eod_limit_price": 1_008.0,
+    } for key in position_ids}
+    mode = {"market": "test", "session_date": at.date().isoformat(), "positions": positions}
+    fill = position_ids[400]
+    positions[fill]["eod_limit_price"] = 1_005.0
+    for key in position_ids[::4]:
+        if key != fill:
+            positions[key]["eod_limit_order_status"] = "not_submitted_no_quote"
+    quotes = {key: _quote(bid=1005.0, ask=1007.0, last=1006.0) for key in positions}
+    original = module._append_jsonl_many
+    calls = []
+
+    def append(path, rows):
+        calls.append((path.name, len(rows)))
+        if fail_prior_batch and len(calls) == 1:
+            raise OSError("prior intent batch did not commit")
+        original(path, rows)
+
+    monkeypatch.setattr(module, "_append_jsonl_many", append)
+    if fail_prior_batch:
+        with pytest.raises(OSError, match="prior intent batch"):
+            engine._fill_crossed_exit_limits(mode, quotes, at)
+        assert calls == [("orders.jsonl", 400)]
+        assert engine._deferred_ledger_rows is None
+        assert positions[fill]["signed_shares"] == 1_000
+        assert not engine.fills_path.exists()
+        return
+
+    engine._fill_crossed_exit_limits(mode, quotes, at)
+    assert calls == [("orders.jsonl", 400), ("orders.jsonl", 1),
+                     ("fills.jsonl", 1), ("orders.jsonl", 337)]
+    with open_paper_journal(engine.orders_path, "r") as handle:
+        rows = [json.loads(line) for line in handle]
+    assert [row["position_id"] for row in rows[1:]] == position_ids
+    assert rows[1]["purpose"] == "13_20_exit_limit_late_quote"
+    assert rows[2]["purpose"] == "13_20_exit_limit_reprice"
+    assert rows[401]["purpose"] == "13_20_limit_filled"
+    assert len(rows) == 739
+    assert positions[fill]["signed_shares"] == 0
+    assert json.loads(engine.fills_path.read_text())["net_pnl_twd"] == pytest.approx(2990.0)
+    assert positions[position_ids[-1]]["signed_shares"] == 1_000
+
+
 def test_1320_missing_quote_places_limit_on_first_later_quote(tmp_path: Path) -> None:
     spec = _spec(tmp_path)
     engine = TwDayTradeSimulationEngine(tmp_path / "state")
@@ -5079,6 +5315,31 @@ def test_exact_session_eligibility_missing_fails_closed(tmp_path: Path) -> None:
         trading_date=date(2026, 8, 13),
     )
     assert all(row["covered"] for row in coverage.values())
+
+
+def test_exact_session_eligibility_reads_selected_partition_not_stale_physical_file(tmp_path: Path) -> None:
+    from stockagent.data.working_parquet import store_table
+
+    spec = _spec(tmp_path)
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    for venue, symbol in (("twse", "2330"), ("tpex", "8069")):
+        path = rules / f"{venue}_day_trade_eligibility.parquet"
+        stale = pl.DataFrame({"證券代號": [symbol],
+            "暫停現股賣出後現款買進當沖註記": [""], "date": ["2026-08-12"]})
+        stale.write_parquet(path)
+        current = pl.concat([stale, stale.with_columns(pl.lit("2026-08-13").alias("date"))])
+        store_table(path, current.to_arrow(), source_identity={"provider": "test"}, partition_rows=1)
+
+    resolved, coverage = load_live_eligibility(
+        rule_data_dir=rules, parquet_root=spec.parquet_root,
+        symbols=["2330"], trading_date=date(2026, 8, 13),
+    )
+    assert resolved["2330"].covered and resolved["2330"].eligible
+    assert {venue: row["latest_date"] for venue, row in coverage.items()} == {
+        "twse": "2026-08-13", "tpex": "2026-08-13"}
+    assert {venue: row["member_count"] for venue, row in coverage.items()} == {
+        "twse": 1, "tpex": 1}
 
 
 def test_quote_snapshot_exposes_bid_ask_and_computes_limits(tmp_path: Path) -> None:
@@ -5662,6 +5923,34 @@ def test_stock_benchmark_reinvests_official_actions_once(tmp_path: Path) -> None
     assert row["corporate_action_count"] == 2
     assert row["corporate_action_factor"] == pytest.approx(100.0 / 47.5)
     assert row["total_equity_twd"] == pytest.approx(first_total)
+
+
+def test_benchmark_actions_follow_daily_manifest_not_preserved_flat_file_or_stale_receipt(tmp_path):
+    import polars as pl
+    from stockagent.data.working_parquet import store_table, byte_object_receipt
+    p=tmp_path/"tw_corporate_action_reference.parquet"
+    day=date(2026,12,11)
+    original=pl.DataFrame({"date":[day],"symbol":["0050"],"previous_close":[50.],
+                           "reference_price":[49.],"event_type":["息"]})
+    original.write_parquet(p)
+    changed=original.with_columns(pl.lit(48.).alias("reference_price"))
+    store_table(p,changed,source_identity={"contract":"test"})
+    summary=p.with_suffix(".summary.json")
+    def write(receipt):
+        summary.write_text(json.dumps({"end_date":str(day),"schema_version":4,"coverage_complete":True,
+                                       "failure_count":0,"output_receipt":receipt}))
+    proof=byte_object_receipt(p)
+    write(proof)
+    engine=TwDayTradeSimulationEngine(tmp_path/"private")
+    engine._load_corporate_actions(p)
+    assert engine._corporate_action_coverage_end==day
+    assert engine._corporate_actions_by_symbol["0050"][0]["reference_price"]==48.
+    store_table(p,original,source_identity={"contract":"test"})
+    engine._load_corporate_actions(p)
+    assert engine._corporate_action_coverage_end is None and "receipt" in engine._corporate_action_load_error
+    write(byte_object_receipt(p))
+    engine._load_corporate_actions(p)
+    assert engine._corporate_actions_by_symbol["0050"][0]["reference_price"]==49.
 
 
 def test_stock_benchmark_bridges_one_live_session_with_official_reference(
@@ -6877,7 +7166,7 @@ def test_dashboard_html_is_local_and_refreshes_api() -> None:
         "refreshServiceRevision"
     ) in javascript
     assert "服務同步" in javascript
-    assert "fetchWithTimeout(`api/signals?${params.toString()}`" in javascript
+    assert "fetchWithTimeout(`api/signals?${params}`" in javascript
     assert "fetchWithTimeout(`api/positions?${params.toString()}`" in javascript
     assert "fetchWithTimeout(`api/events?${params.toString()}`" in javascript
     assert "function renderOperations(data)" in javascript
@@ -7030,7 +7319,9 @@ def test_dashboard_html_is_local_and_refreshes_api() -> None:
     assert re.search(r'src="app\.js\?v=[0-9a-f]{12}"', html)
     app_fingerprint = hashlib.sha256((root / "app.js").read_bytes()).hexdigest()[:12]
     assert f'app.js?v={app_fingerprint}' in html
-    assert re.search(r'src="chart-renderer\.js\?v=[1-9][0-9]*"', html)
+    for name in ("chart-renderer.js", "detail-components.js"):
+        digest = hashlib.sha256((root / name).read_bytes()).hexdigest()[:12]
+        assert f'{name}?v={digest}' in html
     assert 'src="../vendor/uplot/uPlot.iife.min.js?v=1.6.32"' in html
     assert "decodedMinuteHistory" not in javascript
     assert "function decodeChartHistory(payload)" in javascript
@@ -7041,10 +7332,13 @@ def test_dashboard_html_is_local_and_refreshes_api() -> None:
     assert "function matchesMode(" not in javascript
     assert "function matchesSymbol(" not in javascript
     assert "Dashboard.scheduleRefresh(updateClock, {intervalMs: 1000});" in javascript
-    assert re.search(r'src="presentation\.js\?v=[1-9][0-9]*"', html)
-    assert re.search(r'src="detail-components\.js\?v=[0-9a-f]{12}"', html)
-    detail_fingerprint = hashlib.sha256((root / "detail-components.js").read_bytes()).hexdigest()[:12]
-    assert f'detail-components.js?v={detail_fingerprint}' in html
+    # Existing explicitly named releases and numeric versions are valid local
+    # cache keys too. Only a content-addressed key claims a matching SHA.
+    for asset in ("presentation.js", "detail-components.js"):
+        version = re.search(r'src="' + re.escape(asset) + r'\?v=([A-Za-z0-9_.-]+)"', html)
+        assert version and (root / asset).is_file()
+        if re.fullmatch(r'[0-9a-f]{12}', version[1]):
+            assert version[1] == hashlib.sha256((root / asset).read_bytes()).hexdigest()[:12]
     # Details default to the latest session; YTD remains an explicit action.
     assert "let followLatestSession = true;" in javascript
     assert "let followPerformanceRange = false;" in javascript
@@ -7055,13 +7349,14 @@ def test_dashboard_html_is_local_and_refreshes_api() -> None:
     assert "不以最新即時點代替歷史曲線" in javascript
     assert "historyRows || data.marks" not in javascript
     assert "historyRows || data.benchmark_marks" not in javascript
-    assert re.search(r'href="styles\.css\?v=[1-9][0-9]*"', html)
+    styles_fingerprint = hashlib.sha256((root / "styles.css").read_bytes()).hexdigest()[:12]
+    assert f'href="styles.css?v={styles_fingerprint}"' in html
     assert 'class="compact-table event-table"' in html
-    assert "分鐘來源未齊" in javascript
+    assert "分鐘資料可能不完整" in javascript
     assert "response.status === 429" not in javascript
     assert "秒後自動重試" not in javascript
     assert "button[data-series-id]" in javascript
-    assert 'button.setAttribute("aria-pressed", String(!hidden))' in javascript
+    assert 'button.setAttribute("aria-pressed", String(!hidden && !button.disabled))' in javascript
     assert "refreshSummary" not in javascript
 
 
@@ -8295,6 +8590,72 @@ def test_latest_signal_view_matches_full_projection_and_never_drops_revisions(tm
     assert incomplete["opening_execution_audit"]["mode_a"]["model_signal_rows_complete"] is False
 
 
+def test_latest_signal_fast_path_accepts_committed_current_modes_while_others_lag(tmp_path, monkeypatch):
+    from stockagent.live import tw_day_trade_service_sync as sync
+
+    root = tmp_path / "state"
+    root.mkdir()
+    today = datetime.now(TAIPEI).date()
+    day, prior = today.isoformat(), (today - timedelta(days=3)).isoformat()
+    state = {"enabled_markets": ["current", "waiting"], "modes": {
+        "current": {"session_date": day, "signal_id": "current-new", "target_symbol_count": 1,
+                    "initial_capital_twd": 10_000_000},
+        "waiting": {"session_date": prior, "signal_id": "waiting-old",
+                    "target_symbol_count": 1, "initial_capital_twd": 10_000_000},
+    }}
+    (root / "state.json").write_text(json.dumps(state))
+    (root / "signals.jsonl").write_text("".join(json.dumps(row) + "\n" for row in (
+        {"session_date": prior, "market": "waiting", "signal_id": "waiting-old",
+         "symbol": "2330", "target_weight": 0.1, "status": "ready"},
+        {"session_date": day, "market": "current", "signal_id": "current-new",
+         "symbol": "2317", "target_weight": -0.2, "status": "ready"},
+    )))
+    monkeypatch.setattr(dashboard_module, "_ledger_session_index",
+                        lambda *_args, **_kwargs: pytest.fail("current committed rows must not index the full journal"))
+
+    # A bare state.json is *not* an admitted request-local commit. Keep the
+    # negative control and exercise the fast path only after the outer reader
+    # has supplied that exact state, just as the public API requires.
+    assert dashboard_module._latest_committed_signal_rows(
+        root, state, day=day, mode="all", maximum_scan_rows=10,
+    ) is None
+    monkeypatch.setattr(sync, "captured_paper_object",
+                        lambda path: dict(state) if Path(path).resolve() == (root / "state.json").resolve() else None)
+    rows = dashboard_module._latest_committed_signal_rows(
+        root, state, day=day, mode="all", maximum_scan_rows=10,
+    )
+    assert [(row["market"], row["symbol"]) for row in rows] == [("current", "2317")]
+    page = build_dashboard_signal_page(state_dir=root, start_date=day, end_date=day,
+                                       revision_scope="latest")
+    assert [(row["market"], row["symbol"]) for row in page["rows"]] == [("current", "2317")]
+
+
+def test_signal_revision_scope_latest_keeps_only_last_source_revision(tmp_path):
+    root = tmp_path / "state"
+    root.mkdir()
+    day = "2026-11-16"
+    state = {"enabled_markets": ["mode_a"], "modes": {
+        "mode_a": {"session_date": day, "signal_id": "new", "target_symbol_count": 1,
+                   "initial_capital_twd": 10_000_000},
+    }}
+    (root / "state.json").write_text(json.dumps(state))
+    (root / "signals.jsonl").write_text("".join(json.dumps(row) + "\n" for row in (
+        {"session_date": day, "market": "mode_a", "signal_id": "old",
+         "symbol": "2330", "target_weight": 0.3, "status": "ready"},
+        {"session_date": day, "market": "mode_a", "signal_id": "new",
+         "symbol": "2330", "target_weight": -0.2, "status": "ready"},
+    )))
+
+    latest = build_dashboard_signal_page(state_dir=root, start_date=day, end_date=day,
+                                         revision_scope="latest")
+    all_revisions = build_dashboard_signal_page(state_dir=root, start_date=day, end_date=day,
+                                                revision_scope="all")
+    assert latest["revision_scope"] == "latest"
+    assert latest["total"] == 1
+    assert latest["rows"][0]["signal_id"] == "new"
+    assert all_revisions["total"] == 2
+
+
 def test_latest_range_reuses_verified_current_decisions_without_building_full_current_shard(tmp_path, monkeypatch):
     root, cache = tmp_path / "state", tmp_path / "cache"
     root.mkdir()
@@ -8345,7 +8706,7 @@ def test_latest_range_reuses_verified_current_decisions_without_building_full_cu
         actual = build_dashboard_signal_page(**base, **option)
         for key in ("rows", "total", "returned", "has_more", "direction_summary", "opening_execution_audit"):
             assert actual[key] == oracle[key], (option, key)
-    latest_cache = projection / "latest-decisions-v1" / f"{day_old}.parquet"
+    latest_cache = projection / "latest-decisions-v2" / f"{day_old}.parquet"
     assert latest_cache.is_file()
     saved = latest_cache.read_bytes()
     unchanged = latest_cache.stat().st_mtime_ns
@@ -8495,8 +8856,8 @@ def test_bounded_complete_session_projection_matches_canonical_reader(tmp_path, 
     validated = dashboard_module._validated_projected_ledger_session_file(
         source, index=index, session_date=day, projected_schema=dashboard_module._SIGNAL_PAGE_COLUMN_TYPES,
     )
-    assert validated is not None and validated[2] == len(rows)
-    actual = pl.read_parquet(validated[0])
+    assert validated is not None and validated.rows == len(rows)
+    actual = pl.read_parquet(validated.path)
     _, oracle = dashboard_module._columnar_ledger_frame(
         source, selected_spans=[(start, end, day) for start, end in index.spans[day]],
         maximum_rows=None, projected_schema=dashboard_module._SIGNAL_PAGE_COLUMN_TYPES, minimum_bytes=0,
@@ -8648,6 +9009,7 @@ def test_columnar_signal_range_matches_strict_json_path(
     assert set(timing_ms) == {
         "date_selection", "cache_lookup", "source_projection", "filter",
         "summary", "page", "payload_cache", "query_singleflight_wait",
+        "early_latest_signal_projection",
     }
     assert all(value >= 0 for value in timing_ms.values())
     assert complete["rows"] == strict["rows"]
@@ -8927,14 +9289,14 @@ def test_narrow_signal_page_matches_complete_history_and_falls_back_safely(
 
     dashboard_module._SIGNAL_PAGE_CACHE.clear()
     with monkeypatch.context() as patcher:
-        patcher.setattr(dashboard_module, "_rehydrate_narrow_signal_page", lambda *_: None)
+        patcher.setattr(dashboard_module, "_rehydrate_narrow_signal_page", lambda *_, **__: None)
         fallback = build_dashboard_signal_page(**base, limit=2)
     assert fallback == repaired
 
     dashboard_module._SIGNAL_PAGE_CACHE.clear()
     with monkeypatch.context() as patcher:
         patcher.setattr(dashboard_module, "_COLUMNAR_LEDGER_MAX_BYTES", 1)
-        patcher.setattr(dashboard_module, "_rehydrate_narrow_signal_page", lambda *_: None)
+        patcher.setattr(dashboard_module, "_rehydrate_narrow_signal_page", lambda *_, **__: None)
         with pytest.raises(dashboard_module.DashboardSnapshotChanged, match="signal projection changed"):
             build_dashboard_signal_page(**base, limit=2)
 
@@ -9426,6 +9788,60 @@ def test_detail_pages_hide_retired_paper_modes_after_config_change(
         page = page_builder(state_dir=root, session_date=day, limit=10)
         assert page["total"] == 1
         assert [row["market"] for row in page["rows"]] == ["active"]
+
+
+def test_event_cold_reader_preflights_disjoint_spans_before_opening_projections(tmp_path, monkeypatch):
+    from stockagent.live import tw_day_trade_dashboard as dashboard
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    root = tmp_path / "state"
+    root.mkdir()
+    monkeypatch.setenv("STOCKAGENT_DASHBOARD_INDEX_CACHE_DIR", str(cache))
+    day, later = "2026-08-13", "2026-08-14"
+    (root / "state.json").write_text(json.dumps({"enabled_markets": ["model"]}))
+
+    def event(date, clock):
+        return {"session_date": date, "recorded_at": f"{date}T{clock}+08:00",
+                "market": "model", "symbol": "2330", "quantity": 1000, "price": 100.0, "purpose": "entry"}
+
+    def write(name, rows):
+        (root / name).write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    write("orders.jsonl", [event(day, "09:01:00"), event(later, "09:01:00"), event(day, "10:00:00")])
+    write("fills.jsonl", [event(day, "09:01:00"), event(later, "09:01:00")])
+    called = []
+    original = dashboard._projected_ledger_session_frame
+
+    def tracked(source, **kwargs):
+        called.append((source.name, kwargs["session_date"]))
+        return original(source, **kwargs)
+
+    monkeypatch.setattr(dashboard, "_projected_ledger_session_frame", tracked)
+    page = dashboard.build_dashboard_event_page(state_dir=root, start_date=day, end_date=later, limit=10)
+    assert page["order_total"] == 3 and page["fill_total"] == 2
+    assert called == [("fills.jsonl", day), ("fills.jsonl", later)]
+    assert page["source_projection_complete"] == {"orders": False, "fills": True}
+
+
+def test_event_vector_projection_does_not_hide_conflicting_duplicate_economics(tmp_path, monkeypatch):
+    from stockagent.live import paper_mode_commit, tw_day_trade_dashboard as dashboard
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    root = tmp_path / "state"
+    root.mkdir()
+    monkeypatch.setenv("STOCKAGENT_DASHBOARD_INDEX_CACHE_DIR", str(cache))
+    day = "2026-08-13"
+    (root / "state.json").write_text(json.dumps({"enabled_markets": ["model"]}))
+    row = {"session_date": day, "recorded_at": f"{day}T09:01:00+08:00", "order_id": "fixture",
+           "market": "model", "symbol": "2330", "quantity": 1000, "price": 101.0, "purpose": "exit"}
+    (root / "orders.jsonl").write_text(json.dumps(row) + "\n")
+    (root / "fills.jsonl").write_text(json.dumps({**row, "order_id": "other"}) + "\n")
+    approval = {**row, "price": 100.0, "_duplicate_clocks": [row["recorded_at"]]}
+    monkeypatch.setattr(paper_mode_commit, "recognized_rows", lambda *a, **kw: {"orders.jsonl": {"fixture": approval}})
+    with pytest.raises(ValueError, match="conflicting financial values"):
+        dashboard.build_dashboard_event_page(state_dir=root, session_date=day, limit=10)
 
 
 def test_event_session_projections_remove_recent_row_limit_without_stale_cache(

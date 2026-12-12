@@ -1,5 +1,6 @@
 import asyncio
 import fcntl
+import json
 import threading
 from datetime import datetime
 from types import SimpleNamespace
@@ -8,6 +9,110 @@ import pytest
 
 from services.discord_bot import bot as discord_bot
 from stockagent.live.tw_public_source_guard import TWPublicSourceUpdatePending, live_tw_public_source_read_guard
+
+
+def test_opening_negative_cache_waits_without_dispatch_and_releases_on_real_generation(tmp_path, monkeypatch):
+    svc = discord_bot
+    command = ("python", "scripts/activate_tw_public_opening_data.py", "--link", "data_tw_public")
+    c = SimpleNamespace(market="native_a", pre_signal_command=command)
+    path = tmp_path / "artifacts/data_refresh/tw_public/events/latest.json"
+    path.parent.mkdir(parents=True)
+    def write(stamp, version):
+        path.write_text(json.dumps({"updated_at_taipei":stamp,"status":"degraded","datasets":{
+            "mof_customs_trade":{"applied_version":version,"observed_version":version}}}))
+    write("first", "v1")
+    monkeypatch.setattr(svc, "ROOT", tmp_path)
+    for name in ("_PRE_SIGNAL_SOURCE_EPOCH", "_PRE_SIGNAL_FAILURE_AT", "_PRE_SIGNAL_SUCCESS_AT"):
+        monkeypatch.setattr(svc, name, {})
+    monkeypatch.setattr(svc.bot, "_scheduled_activation_waits", {c.market: ("d", command)})
+    monkeypatch.setattr(svc.bot, "_scheduled_retry_after", {"d":float("inf")})
+    monkeypatch.setattr(svc.bot, "_scheduled_failure_counts", {"d":19})
+    first = svc._opening_source_epoch(tmp_path, command)
+    svc._remember_pre_signal_failure(command, "no accepted generation", epoch=first)
+    assert svc._opening_activation_waiting(c, "d")
+    assert not svc._opening_activation_waiting(SimpleNamespace(market="other"), "otherday")
+    write("heartbeat", "v1")
+    assert svc._opening_activation_waiting(c, "d")
+    write("revision", "v2")
+    assert not svc._opening_activation_waiting(c, "d")
+    assert not svc.bot._scheduled_retry_after and not svc.bot._scheduled_failure_counts
+    # A result for an input which changed while the child ran cannot poison the new cut.
+    svc._remember_pre_signal_failure(command, "old in-flight rejection", epoch=first)
+    assert svc._recent_pre_signal_failure(command) is None
+    svc._remember_pre_signal_success(command, epoch=first)
+    assert not svc._recent_pre_signal_success(command)
+    assert svc._opening_source_epoch(tmp_path, ("python","other.py")) is None
+
+
+def test_activation_negative_untracked_change_has_bounded_retry(monkeypatch, tmp_path):
+    svc = discord_bot
+    monkeypatch.setattr(svc, "ROOT", tmp_path)
+    monkeypatch.setattr(svc, "_PRE_SIGNAL_FAILURE_AT", {})
+    monkeypatch.setattr(svc, "_PRE_SIGNAL_SOURCE_EPOCH", {})
+    clock = [100.]
+    monkeypatch.setattr(svc.time, "monotonic", lambda: clock[0])
+    cmd = ("python", "scripts/update_tw_day_trade_factorized_live.py", "--phase", "preopen")
+    svc._remember_pre_signal_failure(cmd,"unavailable")
+    clock[0] += 59.
+    assert svc._recent_pre_signal_failure(cmd) == "unavailable"
+    clock[0] += 1.
+    assert svc._recent_pre_signal_failure(cmd) is None
+
+
+def test_opening_lease_released_without_new_files_immediately_rechecks_only_affected_scope(tmp_path, monkeypatch):
+    svc = discord_bot
+    monkeypatch.setattr(svc, "ROOT", tmp_path)
+    monkeypatch.setattr(svc, "_PRE_SIGNAL_FAILURE_AT", {})
+    monkeypatch.setattr(svc, "_PRE_SIGNAL_SOURCE_EPOCH", {})
+    stock = ("python", "scripts/activate_tw_public_opening_data.py")
+    proj = ("python", "scripts/update_tw_day_trade_factorized_live.py", "--phase", "preopen")
+    lease = tmp_path / "artifacts/data_preparation/tw_factorized_scale_cash_live_v1/prepare.lock"
+    lease.parent.mkdir(parents=True); lease.touch(); before = svc._opening_source_epoch(tmp_path, stock)
+    with lease.open("rb") as h:
+        fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        svc._remember_pre_signal_failure(proj, "source in use")
+        assert svc._recent_pre_signal_failure(proj) and svc._opening_source_epoch(tmp_path, stock) == before
+    assert svc._recent_pre_signal_failure(proj) is None and svc._opening_source_epoch(tmp_path, stock) == before
+
+
+def test_actual_prefetch_writer_wait_wakes_first_tick_without_an_extra_scheduled_attempt(tmp_path, monkeypatch):
+    svc = discord_bot
+    lease = tmp_path / "tw-public-refresh.lock"; lease.touch()
+    monkeypatch.setattr(svc.bot,"_scheduled_writer_waits",{"a":("today",lease)})
+    monkeypatch.setattr(svc.bot,"_scheduled_activation_waits",{})
+    monkeypatch.setattr(svc.bot,"_scheduled_retry_after",{"today":float("inf")})
+    monkeypatch.setattr(svc.bot,"_scheduled_failure_counts",{"today":2})
+    with lease.open("rb") as h:
+        fcntl.flock(h,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        assert svc._opening_activation_waiting(SimpleNamespace(market="a"),"today")
+        assert not svc._opening_activation_waiting(SimpleNamespace(market="b"),"another")
+    assert not svc._opening_activation_waiting(SimpleNamespace(market="a"),"today")
+    assert not svc.bot._scheduled_retry_after and not svc.bot._scheduled_writer_waits
+
+
+def test_one_proven_cuda_fault_blocks_only_same_device_and_is_retryable(monkeypatch):
+    svc = discord_bot
+    clock = [100.]
+    guard = svc.DeviceRetry(lambda: clock[0])
+    monkeypatch.setattr(svc, "_NATIVE_CUDA_RETRY", guard)
+    devices = {"a":"cuda", "b":"cuda", "c":"cuda:1", "d":"cpu"}
+    monkeypatch.setattr(svc,"_resolve_market",lambda m:SimpleNamespace(device=devices[m]))
+    monkeypatch.setattr(svc,"_signal_kwargs",lambda **kw: {"config_path":kw["market"]})
+    monkeypatch.setattr(svc,"_write_startup_inference_warmup_status",lambda **kw:None)
+    monkeypatch.setattr(svc,"_log_exception",lambda *_a:None)
+    calls=[]
+    def infer(**kw):
+        name=kw["config_path"]; calls.append(name)
+        if name=="a": raise RuntimeError("CUDA error: unknown error")
+        return SimpleNamespace(summary={})
+    monkeypatch.setattr(svc,"generate_live_signal",infer)
+    rows=[]; svc._warm_startup_markets(devices, rows, "stamp", lambda path:True)
+    assert calls==["a","c","d"] and [r["status"] for r in rows]==["failed","waiting_device","ready","ready"]
+    assert not rows[1]["model_executed"] and rows[1]["origin_market"]=="a"
+    clock[0]+=3; svc._warm_startup_markets(["b"],rows,"stamp",lambda path:True)
+    assert rows[-1]["status"]=="ready" and calls[-1]=="b"
+    for error in (RuntimeError("CUDA out of memory"), ValueError("CUDA error: unknown error")):
+        guard.failed("cuda",error,"x"); assert guard.waiting("cuda") is None
 
 
 def _source_fixture(tmp_path, name):

@@ -3,11 +3,134 @@ from decimal import Decimal
 import json
 import os
 import stat
+import subprocess
+import sys
 
 import pytest
 
 from scripts.benchmark_day_trade_persistence import benchmark, benchmark_journal
 from stockagent.live import tw_day_trade_simulation as simulation
+
+
+def test_engine_enables_fatal_stack_capture_before_opening_a_ledger(tmp_path):
+    # No crash, systemd notification or broker login is induced. Invalid input
+    # exits before engine construction; capture diagnostics only in this child.
+    program = '''
+import faulthandler, sys
+from scripts.run_tw_day_trade_simulation import main
+faulthandler.disable()
+try:
+    main(["--poll-seconds", "0", "--state-dir", sys.argv[1]])
+except ValueError as error:
+    assert "poll-seconds" in str(error)
+else:
+    raise AssertionError("invalid polling input unexpectedly ran an engine")
+assert faulthandler.is_enabled()
+faulthandler.dump_traceback(all_threads=True)
+'''
+    target = tmp_path / "must-not-be-created"
+    result = subprocess.run([sys.executable, "-B", "-c", program, str(target)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert "most recent call first" in result.stderr
+    assert not target.exists()
+
+
+def _closing_mode():
+    return {"market": "mode", "session_date": "2026-11-12", "initial_capital_twd": 2_000_000.0,
+            "positions": {str(i): {"position_id": str(i), "symbol": str(i), "side": side,
+                "signed_shares": signed, "lower_limit": 90.0, "upper_limit": 110.0}
+                for i, (side, signed) in enumerate((("long", 1000), ("short", -2000), ("long", 0)))}}
+
+
+@pytest.mark.parametrize("existing_batch", [False, True])
+def test_closing_intents_keep_rows_enrichment_and_outer_replay_batch(tmp_path, monkeypatch, existing_batch):
+    class EnrichedEngine(simulation.TwDayTradeSimulationEngine):
+        def _append_ledger(self, path, payload):
+            super()._append_ledger(path, {**payload, "subclass_provenance": "retained"})
+    engine = EnrichedEngine(tmp_path)
+    mode = engine.state["modes"]["mode"] = _closing_mode()
+    now = datetime.fromisoformat("2026-11-12T13:25:00+08:00")
+    batches, append = [], simulation._append_jsonl_many
+    def measured(path, rows):
+        rows = list(rows)
+        batches.append((path.name, len(rows)))
+        append(path, rows)
+    monkeypatch.setattr(simulation, "_append_jsonl_many", measured)
+    if existing_batch:
+        engine.begin_deferred_ledger_writes()
+    engine._submit_closing_auction_limits("mode", mode, now)
+    if existing_batch:
+        assert batches == [] and not engine.orders_path.exists()
+        assert engine._deferred_ledger_rows is not None
+        engine.flush_deferred_ledger_writes()
+    assert batches == [("orders.jsonl", 2), ("events.jsonl", 1)]
+    rows = [json.loads(line) for line in engine.orders_path.read_bytes().splitlines()]
+    assert [row["price"] for row in rows] == [90.0, 110.0]
+    assert [row["quantity"] for row in rows] == [1000, 2000]
+    assert all(row["subclass_provenance"] == "retained" and row["simulation_only"] for row in rows)
+    assert [p["signed_shares"] for p in mode["positions"].values()] == [1000, -2000, 0]
+    assert not engine.fills_path.exists() and not engine.state_path.exists()
+    engine._submit_closing_auction_limits("mode", mode, now)
+    assert batches == [("orders.jsonl", 2), ("events.jsonl", 1)]
+
+
+def test_closing_batch_failure_never_publishes_success_or_state(tmp_path, monkeypatch):
+    engine = simulation.TwDayTradeSimulationEngine(tmp_path)
+    mode = engine.state["modes"]["mode"] = _closing_mode()
+    def failed_append(path, rows):
+        raise OSError("durability failure")
+    monkeypatch.setattr(simulation, "_append_jsonl_many", failed_append)
+    with pytest.raises(OSError, match="durability failure"):
+        engine._submit_closing_auction_limits("mode", mode, datetime.fromisoformat("2026-11-12T13:25:00+08:00"))
+    assert engine._deferred_ledger_rows is None
+    assert not engine.events_path.exists() and not engine.state_path.exists()
+
+
+def test_order_batch_discard_on_exception_keeps_existing_replay_owner(tmp_path):
+    engine = simulation.TwDayTradeSimulationEngine(tmp_path)
+    for outer in (False, True):
+        if outer:
+            engine.begin_deferred_ledger_writes()
+        with pytest.raises(ValueError, match="not a successful stage"):
+            with engine._batched_order_intents():
+                engine._order({"order_id": "pending"})
+                raise ValueError("not a successful stage")
+        assert not engine.orders_path.exists()
+        assert (engine._deferred_ledger_rows is not None) is outer
+
+
+def test_closing_batch_preserves_enrolled_journal_prefix_and_verified_head(tmp_path):
+    from stockagent.live import paper_journal
+    engine = simulation.TwDayTradeSimulationEngine(tmp_path)
+    prefix = b'{"retained_prefix":true}\n'
+    engine.orders_path.write_bytes(prefix)
+    paper_journal.publish_snapshot(engine.orders_path, operation="seed")
+    previous = paper_journal.JournalSnapshot(engine.orders_path)
+    mode = engine.state["modes"]["mode"] = _closing_mode()
+    engine._submit_closing_auction_limits("mode", mode, datetime.fromisoformat("2026-11-12T13:25:00+08:00"))
+    current = paper_journal.JournalSnapshot(engine.orders_path)
+    assert current.extends(previous.head["sha256"], previous.size)
+    with paper_journal.open_paper_journal(engine.orders_path, "rb") as stream:
+        body = stream.read()
+    assert body.startswith(prefix) and body.count(b"\n") == 3
+    assert not engine.fills_path.exists()
+
+
+def test_closing_intent_benchmark_keeps_full_rows_commit_ack_and_source(tmp_path):
+    from scripts.benchmark_day_trade_persistence import benchmark_closing_intents
+    engine = simulation.TwDayTradeSimulationEngine(tmp_path / "source")
+    engine.state["modes"]["mode"] = _closing_mode()
+    engine._persist(datetime.fromisoformat("2026-11-12T13:25:00+08:00"))
+    before = engine.state_path.read_bytes()
+    report = benchmark_closing_intents(engine.state_path, repeats=2, output=tmp_path / "result.json")
+    assert report["complete_order_and_event_bytes_equal"]
+    assert report["complete_financial_publication_equal"] and report["post_fsync_ack_verified_each_sample"]
+    assert all(row["order_rows"] == 2 for row in report["samples"])
+    assert all(row["verified_workflow_ms"] >= row["elapsed_ms"] and row["verification_ms"] >= 0
+               for row in report["samples"])
+    assert len({row["contract_sha256"] for row in report["samples"]}) == 1
+    assert report["samples"][0]["fsync_count"] == report["samples"][1]["fsync_count"] + 1
+    assert engine.state_path.read_bytes() == before and not engine.orders_path.exists()
 
 
 def test_complete_publication_codec_comparison_preserves_values_ack_and_source(tmp_path):

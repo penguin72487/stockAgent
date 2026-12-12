@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from collections.abc import Mapping
-from datetime import date, datetime
+from datetime import date, datetime, time
 import fcntl
 import hashlib
 import json
@@ -17,7 +17,7 @@ import os
 from pathlib import Path
 import shutil
 
-from downloader.artifact_io import atomic_write_json
+from downloader.artifact_io import atomic_write_bytes, atomic_write_json
 from stockagent.live.paper_journal import (
     journal_write_transaction, managed, open_paper_journal, rebind_cloned_journals,
 )
@@ -30,20 +30,8 @@ CURVE_RECOVERY = "retained_paper_cash_and_scoped_opening_valuation_recovery_v1"
 
 
 def sha(path: Path, count: int | None = None, *, offset: int = 0) -> str:
-    digest = hashlib.sha256()
-    with open_paper_journal(path) as stream:
-        stream.seek(offset)
-        remaining = count
-        while remaining is None or remaining > 0:
-            block = stream.read(1024**2 if remaining is None else min(1024**2, remaining))
-            if not block:
-                if remaining:
-                    raise ValueError(f"truncated retained ledger: {path}")
-                break
-            digest.update(block)
-            if remaining is not None:
-                remaining -= len(block)
-    return digest.hexdigest()
+    from stockagent.live.paper_validation_hash import paper_input_sha256
+    return paper_input_sha256(path, count, offset=offset)
 
 
 def _object(path):
@@ -54,7 +42,7 @@ def _object(path):
     return value
 
 
-def _journal_rows(path: Path, count: int | None = None):
+def _journal_rows(path: Path, count: int | None = None, *, date_tokens=()):
     """Read a complete accepted prefix without including a later mode's tail."""
     with open_paper_journal(path) as stream:
         remaining = count
@@ -68,7 +56,7 @@ def _journal_rows(path: Path, count: int | None = None):
                 remaining -= len(line)
             if not line.endswith(b"\n"):
                 raise ValueError("incomplete curve-recovery journal row")
-            if line.strip():
+            if line.strip() and (not date_tokens or any(token in line for token in date_tokens)):
                 row = json.loads(line)
                 if not isinstance(row, dict):
                     raise ValueError("curve recovery requires journal objects")
@@ -99,9 +87,10 @@ def inspect_retained_curve_recovery(
             raise ValueError("missing exact retained journal prefix")
         return proof["bytes"]
     source = list(_journal_rows(path))
-    fills = list(_journal_rows(root / "fills.jsonl", limit("fills.jsonl")))
-    positions = curves.load_positions(root, start=date.fromisoformat(sessions[0]),
-        end=date.fromisoformat(sessions[-1]), fill_rows=fills)
+    first, last = date.fromisoformat(sessions[0]), date.fromisoformat(sessions[-1])
+    fills, committed_fill_projection = curves.project_committed_minute_fills(
+        root, list(_journal_rows(root / "fills.jsonl", limit("fills.jsonl"))), state=state, start=first, end=last)
+    positions = curves.load_positions(root, start=first, end=last, fill_rows=fills)
     at = reconstructed_at or datetime.now(curves.TAIPEI)
     derived, cash = curves.recover_proven_cash_session_marks(source, positions,
         state=state, fill_rows=fills,
@@ -134,10 +123,181 @@ def inspect_retained_curve_recovery(
     if before_generations != [generation(item) for item in source_paths]:
         raise RuntimeError("retained journal changed during recovery planning")
     proof = {"contract": CURVE_RECOVERY, "cash_account_gap_recovery": cash,
+        "committed_minute_fill_projection": committed_fill_projection,
         "opening_projection_repairs": [f"{market}:{day}" for market, day in sorted(targets)],
         "endpoint_accounting": endpoints, "financial_journals_changed": False,
         "missing_signal_execution_replayed": False}
     return proof, derived[len(source):]
+
+
+def inspect_retained_flat_gap_projection(root: Path, *, sessions, markets, reconstructed_at,
+                                        marks_path=None, prior_state=None, prefixes=None):
+    """Re-derive only deficient retained marks from exact journal prefixes."""
+    from scripts import rebuild_tw_day_trade_minute_curves as curves
+    from stockagent.live.paper_journal import layout_generations
+
+    root = root.resolve(strict=True)
+    state = prior_state or _object(root / "state.json")
+    if set(state["modes"]) != set(markets):
+        raise ValueError("retained flat-gap market scope differs")
+    names = ("marks.jsonl", "fills.jsonl", "orders.jsonl", "events.jsonl")
+    before = layout_generations(root, names=names)
+    source, targets = curves.retained_flat_gap_scope(_journal_rows(marks_path or root / "marks.jsonl"),
+        sessions=sessions, markets=markets)
+    if not targets:
+        raise ValueError("no retained minute gaps require repair")
+    first, last = map(date.fromisoformat, (targets[0][0], targets[-1][0]))
+    date_tokens = tuple(day.encode() for day in sessions if str(first) <= day <= str(last))
+    presence_tokens = tuple(day.encode() for day in sorted({day for day, _market in targets}))
+    def rows(name, tokens):
+        count = prefixes[name]["bytes"] if prefixes is not None else None
+        yield from _journal_rows(root / name, count, date_tokens=tokens)
+    fills = [row for row in rows("fills.jsonl", date_tokens) if row.get("market") in markets
+             and str(first) <= str(row.get("session_date") or "") <= str(last)]
+    fill_before = list(fills)
+    fills, committed = curves.project_committed_minute_fills(root, fills, state=state, start=first, end=last)
+    positions = curves.load_positions(root, start=first, end=last, fill_rows=fills)
+    from itertools import chain
+    store = curves.MinutePriceStore(curves.DEFAULT_LOCAL_MINUTE_ROOTS, curves.DEFAULT_LOCAL_MINUTE_CACHE_ROOTS,
+        require_receipts=True, finmind_root=Path("data_finmind/complement"), complete_opening_prices=True)
+    patched, repair = curves.rebuild_retained_flat_gaps(source, targets, sessions=sessions, state=state,
+        positions=positions, fills=fills, activity=chain(fill_before, rows("orders.jsonl", presence_tokens),
+            rows("events.jsonl", presence_tokens)), store=store, reconstructed_at=reconstructed_at)
+    if before != layout_generations(root, names=names):
+        raise RuntimeError("retained financial or mark journals advanced during the scoped repair")
+    if prior_state is None and not retained_accounts_match(state["modes"], _object(root / "state.json")["modes"]):
+        raise RuntimeError("retained account advanced during scoped repair")
+    repair.update(reconstructed_at=reconstructed_at.isoformat(), committed_fill_projection=committed)
+    return source, patched, repair
+
+
+def _merge_verified_benchmark_tail(prior, component, sessions):
+    """Extend the accepted common benchmark without revising the retained rows."""
+    ids = {"benchmark_0050", "benchmark_2330", "benchmark_tx_continuous"}
+    coverage = {key: {r["session_date"] for r in prior["marks"] if r["benchmark_id"] == key} for key in ids}
+    prefix = sorted(set.intersection(*coverage.values()))
+    if not prefix or prefix != sessions[:len(prefix)] or any(value != set(prefix) for value in coverage.values()):
+        raise ValueError("benchmark history is not a complete shared calendar prefix")
+    tail = set(sessions[len(prefix):])
+    if not tail:
+        return prior, {"retained_sessions": len(prefix), "added_rows": 0, "added_sessions": []}
+    ref = {(r["benchmark_id"], r["minute"]): r for r in component["marks"]
+           if r["session_date"] == prefix[-1]}
+    close = {"benchmark_0050": "13:30", "benchmark_2330": "13:30", "benchmark_tx_continuous": "13:44"}
+    for key in ids:
+        minute = f"{prefix[-1]}T{close[key]}+08:00"
+        anchors = [r for r in prior["marks"] if r["benchmark_id"] == key and r["minute"] == minute]
+        other = ref.get((key, minute)) or {}
+        if (len(anchors) != 1 or any(anchors[0].get(field) != other.get(field)
+                for field in ("last_mark_price", "total_equity_twd", "entry_price", "realized_net_pnl_twd"))):
+            raise ValueError(f"benchmark cannot continue from the retained boundary: {key}")
+    extension = [r for r in component["marks"] if r["session_date"] in tail and r["benchmark_id"] in ids]
+    from collections import Counter
+    if (Counter((r["session_date"], r["benchmark_id"]) for r in extension) !=
+            {(day, key): 300 if key == "benchmark_tx_continuous" else 271 for day in tail for key in ids}):
+        raise ValueError("benchmark source does not have the exact extension calendar")
+    output = dict(prior)
+    output["marks"] = sorted([*prior["marks"], *extension], key=lambda r: (r["minute"], r["benchmark_id"]))
+    output["counts"] = {**(prior.get("counts") or {}), "marks": len(output["marks"]),
+        "stock_marks": sum(r["benchmark_id"] != "benchmark_tx_continuous" for r in output["marks"]),
+        "tx_minute_marks": sum(r["benchmark_id"] == "benchmark_tx_continuous" for r in output["marks"])}
+    if "end_date" in output:
+        output["end_date"] = sessions[-1]
+    return output, {"retained_sessions": len(prefix), "added_rows": len(extension), "added_sessions": sorted(tail)}
+
+
+def prepare_retained_flat_gap_curves(candidate, output, *, reconstructed_at):
+    """Stage full-scope derived files; the canonical promoter rederives the repair."""
+    from scripts import rebuild_tw_day_trade_minute_curves as curves
+    from scripts.promote_tw_day_trade_replay import _validate_benchmarks
+    from stockagent.live.benchmark_history_projection import read_benchmark_history_payload, write_benchmark_projection
+
+    receipt = _object(candidate / "rebuild_receipt.json")
+    if (receipt.get("contract") != CONTRACT or receipt.get("production_order_possible") is not False
+            or not output.resolve().is_relative_to(candidate.resolve()) or output.exists()):
+        raise ValueError("scoped mark reconstruction requires a new private additive output")
+    sessions = [item["session_date"] for item in receipt["sessions"]]
+    markets = set(receipt["retained_markets"])
+    added = receipt["added_market"]
+    prior = _object(evidence_path(candidate, receipt["prior_state"]))
+    source_hashes = {name: sha(candidate / name) for name in (
+        "marks.jsonl", "fills.jsonl", "orders.jsonl", "events.jsonl", "state.json", "benchmark_history.json")}
+    source, _, repair = inspect_retained_flat_gap_projection(candidate, sessions=sessions,
+        markets=markets, reconstructed_at=reconstructed_at, prior_state=prior, prefixes=receipt["retained_execution_prefixes"])
+    if sum(len(source[day, market]) for day in sessions for market in markets) != len(sessions)*len(markets)*270:
+        raise ValueError("retained curve union does not match its exact calendar")
+    component = evidence_path(candidate, receipt["new_mode_component"])
+    _validate_benchmarks(component, completed_session_dates=sessions)
+    _, component_rows, component_proof = curves.accepted_addition_curve_component(
+        candidate, list(_journal_rows(candidate / "marks.jsonl")),
+        start=date.fromisoformat(sessions[0]), end=date.fromisoformat(sessions[-1]))
+    # Retain old authorizations and add only first bars independently tied to
+    # a missing 09:01 observation and the original held position.
+    prior_rebuild = _object(evidence_path(candidate, receipt["prior_rebuild_receipt"]))
+    prior_recovery = prior_rebuild.get("retained_curve_recovery") or {}
+    additions = repair["retained_first_bar_assumptions"]
+    if additions and prior_recovery.get("provisional_opening_cost_valuation_targets"):
+        raise ValueError("cannot mix first-bar and prior opening cost valuation policies")
+    first_bar = bool(additions or prior_recovery.get("provisional_opening_first_bar_valuation_targets"))
+    policy = curves.opening_assumption_policy(first_bar)
+    prior_curve = _object(evidence_path(candidate, prior_recovery["curve_receipt"])) if prior_recovery else {}
+    authorization = (prior_curve.get("strategy") or {}).get(policy["key"])
+    inherited = {tuple(value) for value in (authorization or {}).get("authorized_targets", [])}
+    new = {(row["market"], row["session_date"], cohort["symbol"]) for row in additions for cohort in row["cohorts"]}
+    if inherited & new:
+        raise ValueError("scoped first-bar reconstruction overlapped a prior authorization")
+    approved = inherited | new
+    retained = [row for day in sessions for market in sorted(markets) for row in source[day, market].values()]
+    seen = {(row["market"], row["session_date"], cohort["symbol"]) for row in retained
+            for cohort in (row.get(policy["key"]) or {}).get("cohorts", [])}
+    if approved != seen or any(row.get(curves.opening_assumption_policy(not first_bar)["key"]) for row in retained):
+        raise ValueError("retained first-bar authorizations differ from the actual preserved marks")
+    marks = sorted([*retained, *component_rows], key=lambda row: (row["minute"], row["market"]))
+    prior_benchmark = candidate / "benchmark_history.json"
+    source_benchmark = component / "benchmark_history.json"
+    benchmark, continuity = _merge_verified_benchmark_tail(read_benchmark_history_payload(prior_benchmark),
+        read_benchmark_history_payload(source_benchmark), sessions)
+    if any(sha(candidate / name) != digest for name, digest in source_hashes.items()):
+        raise RuntimeError("candidate inputs changed during derived valuation")
+    output.mkdir(mode=0o700)
+    shutil.copyfile(candidate / "marks.jsonl", output / "marks.before.jsonl")
+    benchmark_before = output / "before" / "benchmark_history.json"
+    benchmark_before.parent.mkdir()
+    shutil.copyfile(prior_benchmark, benchmark_before)
+    if (sha(output / "marks.before.jsonl") != source_hashes["marks.jsonl"]
+            or sha(benchmark_before) != source_hashes["benchmark_history.json"]):
+        raise ValueError("retained projection before-image differs")
+    curves._atomic_jsonl(output / "marks.jsonl", marks)
+    curves._atomic_json(output / "benchmark_history.json", benchmark, compact=True)
+    benchmark_sha = sha(output / "benchmark_history.json")
+    projection = write_benchmark_projection(state_dir=output, marks=benchmark["marks"],
+        source_path=output / "benchmark_history.json", source_sha256=benchmark_sha,
+        created_at=reconstructed_at.isoformat(), origins=benchmark.get("origins") or {})
+    strategy_stats = {"session_dates": sessions, "markets": sorted(markets | {added}),
+                      "generated_rows": len(marks)}
+    if approved:
+        applied = [*((authorization or {}).get("applied") or []), *additions]
+        strategy_stats[policy["key"]] = {"contract": policy["contract"],
+            "authorized_targets": [list(item) for item in sorted(approved)], "applied": applied,
+            "financial_journals_changed": False, "source_gaps_may_change_results": True}
+        strategy_stats[policy["readback"]] = {**((prior_curve.get("strategy") or {}).get(policy["readback"]) or {}),
+            "contract": policy["contract"], "market_observation_verified": False,
+            "financial_journals_changed": False, "verified_symbol_points": len(approved),
+            **({"later_bar_source_verified": True} if first_bar else {})}
+    curves._atomic_json(output / "minute_curve_receipt.json", {
+        "simulation_only": True, "production_order_possible": False, "minute_contract": curves.MINUTE_CONTRACT,
+        "linear_interpolation_used": False, "start_date": sessions[0], "end_date": sessions[-1],
+        "accepted_13_30_endpoints_preserved": True, "opening_marks_revalued_at_completed_minute": not approved,
+        policy["flag"]: bool(approved), "source_ledger_hashes": source_hashes,
+        "unchanged_fills_sha256": source_hashes["fills.jsonl"], "coverage_after_fetch": repair["source_coverage"],
+        "strategy": strategy_stats, "expected_scope": {"completed_session_dates": sessions,
+            "expected_markets": sorted(markets | {added})},
+        "retained_flat_gap_repair": repair, "retained_benchmark_extension": continuity,
+        "independently_preserved_addition_component": component_proof,
+        "outputs": {"marks": {"sha256": sha(output / "marks.jsonl"), "rows": len(marks)},
+                    "benchmark_history": {"sha256": benchmark_sha, "rows": len(benchmark["marks"]), **projection}}})
+    return {"repair": repair, "benchmark": continuity, "first_bar": approved if first_bar else set(),
+            "cost": approved if not first_bar else set()}
 
 
 def _stable_regular_sha(path: Path) -> str:
@@ -191,6 +351,51 @@ def _pin_research_model(mode: Mapping) -> dict:
             "research_cost_rate": float(rate)}
 
 
+def _research_promotion_pair(live, market):
+    """Find the requested admission in the exact retained promotion lineage."""
+    promotion_path, rebuild_path = live / "promotion_receipt.json", live / "rebuild_receipt.json"
+    witnesses = {}
+    parent_markets = None
+    while True:
+        if promotion_path in witnesses or rebuild_path in witnesses:
+            raise ValueError("cyclic research promotion lineage")
+        witnesses.update({path: _stable_regular_sha(path) for path in (promotion_path, rebuild_path)})
+        promotion, rebuild = _object(promotion_path), _object(rebuild_path)
+        acceptance = promotion.get("acceptance") or {}
+        modes = acceptance.get("mode_set") or []
+        added = acceptance.get("added_market")
+        if (promotion.get("simulation_only") is not True or promotion.get("production_order_possible") is not False
+                or promotion.get("promotion_method") != "same_filesystem_atomic_directory_exchange"
+                or Path(str(promotion.get("live_directory") or "")).resolve() != live
+                or acceptance.get("contract") != CONTRACT or rebuild.get("contract") != CONTRACT
+                or acceptance.get("rebuild_receipt_sha256") != witnesses[rebuild_path]
+                or not isinstance(modes, list) or len(modes) != len(set(modes)) or market not in modes
+                or not added or added not in modes or added != rebuild.get("added_market")
+                or parent_markets is not None and set(modes) != parent_markets):
+            raise ValueError("promoted research accounting acceptance is absent or incomplete")
+        if added == market:
+            return promotion, rebuild, witnesses
+        retained = set(modes) - {added}
+        previous = rebuild.get("retained_prior_promotion") or {}
+        dates = acceptance.get("session_count")
+        minute = acceptance.get("minute_curve_validation") or {}
+        if (set(rebuild.get("retained_markets") or []) != retained
+                or set(acceptance.get("retained_markets") or []) != retained
+                or acceptance.get("old_signal_pins_and_executions_unchanged") is not True
+                or type(dates) is not int or dates < 1
+                or minute.get("validated_rows") != dates * len(modes) * 270
+                or minute.get("duplicate_minute_rows") != 0
+                or minute.get("unverified_historical_interior_rows") != 0
+                or previous.get("contract") != "retained_atomic_promotion_lineage_v1"):
+            raise ValueError("retained research promotion lineage is absent or incomplete")
+        promotion_path = evidence_path(live, previous["receipt"])
+        rebuild_path = evidence_path(live, rebuild["prior_rebuild_receipt"])
+        if (_stable_regular_sha(promotion_path) != previous["receipt_sha256"]
+                or _stable_regular_sha(rebuild_path) != previous["rebuild_sha256"]):
+            raise ValueError("retained research promotion evidence changed")
+        parent_markets = retained
+
+
 def verify_promoted_research_admission(live: Path, *, market: str, initial_capital: float,
                                       checkpoint: Path, config: Path, rate: float) -> dict:
     """Admit the selected research-cost ABI only from a real promoted addition.
@@ -202,9 +407,7 @@ def verify_promoted_research_admission(live: Path, *, market: str, initial_capit
     from stockagent.live.paper_journal import layout_generations
 
     live = Path(live).resolve(strict=True)
-    promotion_path, rebuild_path = live / "promotion_receipt.json", live / "rebuild_receipt.json"
-    promotion_sha, rebuild_sha = _stable_regular_sha(promotion_path), _stable_regular_sha(rebuild_path)
-    promotion, rebuild = _object(promotion_path), _object(rebuild_path)
+    promotion, rebuild, witnesses = _research_promotion_pair(live, market)
     acceptance = promotion.get("acceptance") or {}
     component_acceptance = acceptance.get("new_component_acceptance") or {}
     authorization = rebuild.get("provisional_research_publication") or {}
@@ -218,7 +421,6 @@ def verify_promoted_research_admission(live: Path, *, market: str, initial_capit
             or promotion.get("promotion_method") != "same_filesystem_atomic_directory_exchange"
             or Path(str(promotion.get("live_directory") or "")).resolve() != live
             or acceptance.get("contract") != CONTRACT or acceptance.get("added_market") != market
-            or acceptance.get("rebuild_receipt_sha256") != rebuild_sha
             or rebuild.get("contract") != CONTRACT or rebuild.get("added_market") != market
             or rebuild.get("simulation_only") is not True or rebuild.get("production_order_possible") is not False
             or authorization.get("contract") != PROVISIONAL_PUBLICATION
@@ -258,7 +460,7 @@ def verify_promoted_research_admission(live: Path, *, market: str, initial_capit
     if not all(managed(path) for path in paths):
         raise ValueError("promoted research needs both managed execution journals")
     layout_generations(live, names=("orders.jsonl", "fills.jsonl"))
-    if _stable_regular_sha(promotion_path) != promotion_sha or _stable_regular_sha(rebuild_path) != rebuild_sha:
+    if any(_stable_regular_sha(path) != digest for path, digest in witnesses.items()):
         raise RuntimeError("promotion acceptance changed during research admission")
     return {"contract": "promoted_research_paper_accounting_admission_v1", "market": market,
             "checkpoint_sha256": pin["checkpoint_sha256"], "research_cost_rate": pin["research_cost_rate"],
@@ -448,6 +650,95 @@ def retained_accounts_match(prior_modes: dict, current_modes: dict) -> bool:
     return True
 
 
+def retained_quiescent_readiness_proof(
+    prior_modes: dict, current_modes: dict, *, observed_at: datetime,
+) -> dict | None:
+    """Prove only the native engine's flat, next-day preopen projection.
+
+    This does not relax candidate-versus-before-image equality. Eligibility
+    used by a decision, financial values, pending orders, and signal identities
+    remain exact. Only the live source's two recomputed readiness fields may
+    differ after midnight, and they are disclosed rather than called healthy.
+    The restarted engine must recompute them before runtime acceptance.
+    """
+    from stockagent.live.tw_day_trade_simulation import LIVE_ENTRY_GATE, TAIPEI
+
+    if (not isinstance(observed_at, datetime) or observed_at.tzinfo is None
+            or observed_at.utcoffset() is None):
+        return None
+    observed = observed_at.astimezone(TAIPEI)
+    if observed.time() >= LIVE_ENTRY_GATE:
+        return None
+    if (not isinstance(prior_modes, dict) or not isinstance(current_modes, dict)
+            or set(prior_modes) != set(current_modes)):
+        return None
+    expected_status = "waiting_trading_day" if observed.weekday() >= 5 else "waiting_09_00_signal"
+    normalized_before, normalized_after, changes = {}, {}, {}
+    fields = {"engine_status", "current_eligibility_coverage"}
+    coverage_keys = {"covered", "dataset", "error", "latest_date", "member_count", "path", "target_date"}
+    try:
+        for market, before in prior_modes.items():
+            after = current_modes[market]
+            changed = {key for key in fields if before.get(key) != after.get(key)}
+            if not changed:
+                normalized_before[market], normalized_after[market] = before, after
+                continue
+            if changed != fields:
+                return None
+            session = date.fromisoformat(before["session_date"])
+            if (session.isoformat() != before["session_date"] or session >= observed.date()
+                    or before.get("engine_status") not in {
+                        "session_flat_after_exit", "flat_no_executable_signal", "session_complete"}
+                    or after.get("engine_status") != expected_status
+                    or before.get("readiness_error") not in (None, "")
+                    or after.get("readiness_error") not in (None, "")
+                    or before.get("session_valid") is False
+                    or before.get("configured_enabled") is False):
+                return None
+            old_coverage, new_coverage = before["current_eligibility_coverage"], after["current_eligibility_coverage"]
+            if (not isinstance(old_coverage, dict) or not isinstance(new_coverage, dict)
+                    or set(old_coverage) != {"twse", "tpex"} or set(new_coverage) != {"twse", "tpex"}):
+                return None
+            for venue in ("twse", "tpex"):
+                old, new = old_coverage[venue], new_coverage[venue]
+                if not isinstance(old, dict) or not isinstance(new, dict) or set(old) != coverage_keys or set(new) != coverage_keys:
+                    return None
+                if (old["target_date"] != session.isoformat()
+                        or new["target_date"] != observed.date().isoformat()
+                        or old["dataset"] != f"{venue}_day_trade_eligibility"
+                        or new["dataset"] != old["dataset"]
+                        or not isinstance(old["path"], str) or not old["path"]
+                        or new["path"] != old["path"]):
+                    return None
+                latest = []
+                for row in (old, new):
+                    latest_day = date.fromisoformat(row["latest_date"])
+                    if (latest_day.isoformat() != row["latest_date"] or latest_day > observed.date()
+                            or row["error"] is not None or type(row["covered"]) is not bool
+                            or type(row["member_count"]) is not int or row["member_count"] < 0
+                            or row["covered"] != (row["member_count"] > 0)
+                            or (row["covered"] and latest_day < date.fromisoformat(row["target_date"]))):
+                        return None
+                    latest.append(latest_day)
+                if latest[1] < latest[0]:
+                    return None
+            normalized_before[market] = {key: value for key, value in before.items() if key not in fields}
+            normalized_after[market] = {key: value for key, value in after.items() if key not in fields}
+            changes[market] = {"fields": sorted(fields), "before_status": before["engine_status"],
+                "current_status": after["engine_status"], "before_coverage": old_coverage,
+                "current_coverage": new_coverage}
+        if not changes or not retained_accounts_match(normalized_before, normalized_after):
+            return None
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
+    return {"contract": "flat_next_day_preopen_readiness_projection_v1",
+            "observed_at": observed.isoformat(), "markets": changes,
+            "account_values_and_execution_intent_unchanged": True,
+            "candidate_before_image_equality_relaxed": False,
+            "current_eligibility_readiness_not_asserted": True,
+            "native_engine_must_recompute_before_acceptance": True}
+
+
 def _unfunded_activation(state: dict, *, added: str, retained: set[str], capital: float):
     """Only an aborted, disabled, zero-execution account can be superseded."""
     modes = state["modes"]
@@ -616,19 +907,30 @@ def finalize_completed_replay_entries(component: Path, *, live: Path, market: st
 
 def _finalize_completed_replay_entries(component: Path, *, market: str,
                                        completed_day: date, recorded_at: datetime) -> dict | None:
-    from stockagent.live.tw_day_trade_simulation import expire_replay_entry_remainders
+    from stockagent.live.tw_day_trade_simulation import TAIPEI, expire_replay_entry_remainders
     if _object(component / "rebuild_receipt.json").get("completed_entry_deadline_finalization"):
         return validate_completed_replay_entry_finalization(component)
     state = _object(component / "state.json")
     if (state.get("simulation_only") is not True or state.get("production_order_possible") is not False
             or set(state.get("modes") or {}) != {market}
-            or recorded_at.tzinfo is None or completed_day >= recorded_at.date()):
+            or recorded_at.tzinfo is None or recorded_at.utcoffset() is None):
+        raise ValueError("entry finalization requires one completed replay session")
+    observed = recorded_at.astimezone(TAIPEI)
+    if completed_day > observed.date():
         raise ValueError("entry finalization requires one completed replay session")
     mode = state["modes"][market]
     if (mode.get("session_date") != completed_day.isoformat()
             or mode.get("open_position_count") != 0
             or any(p.get("signed_shares") for p in (mode.get("positions") or {}).values())):
         raise ValueError("entry finalization cannot close any inventory")
+    if completed_day == observed.date():
+        from datetime import time
+        if observed.time() < time(13, 30):
+            raise ValueError("same-session replay is not complete before the close")
+        # An already closed current-day import does not need a new expiry
+        # receipt. Never create a same-day deadline event or change state here.
+        _flat(state)
+        return None
     before = deepcopy(state)
     expired = expire_replay_entry_remainders(mode, as_of=recorded_at)
     _flat(state)
@@ -693,6 +995,137 @@ def validate_completed_replay_entry_finalization(component: Path) -> dict | None
         raise ValueError("entry finalization changed inventory, economics or execution evidence")
     _flat(expected)
     return proof
+
+
+def promoted_completed_replay_orders_proof(
+    live: Path, mode: dict, *, now: datetime, allow_after_close_reload: bool = False,
+) -> dict | None:
+    """Recognize an accepted replay's terminal intentions, not complete data.
+
+    Ordinary live cancellations still require settlement/event evidence. An
+    explicitly provisional, already-promoted component has a different proof:
+    its pinned original close, or its reproducible later expiry. Admit either
+    only while the native account is still exactly that completed account,
+    apart from the enumerated readiness projections. An off-session reload
+    may also recognize the exact prior account after a cash-only mark clock
+    advances. This never enables a new trading session.
+    """
+    from stockagent.live.tw_day_trade_simulation import (
+        ENTRY_FILL_POLICY_CAUSAL_MARKET_FULL_TARGET, LIVE_ENTRY_GATE, TAIPEI,
+        SIGNAL_UPDATE_PROGRESSIVE,
+    )
+
+    if not isinstance(mode, dict) or now.tzinfo is None or now.utcoffset() is None:
+        return None
+    observed = now.astimezone(TAIPEI)
+    after_close_reload = allow_after_close_reload and observed.time() >= time(13, 40)
+    if observed.time() >= LIVE_ENTRY_GATE and not after_close_reload:
+        return None
+    try:
+        live = Path(live).resolve(strict=True)
+        market = mode["market"]
+        session = date.fromisoformat(mode["session_date"])
+        if session >= observed.date():
+            return None
+        rebuild = _object(live / "rebuild_receipt.json")
+        if rebuild.get("added_market") != market:
+            return None
+        component = evidence_path(live, rebuild["new_mode_component"])
+        accepted = _object(component / "state.json")["modes"][market]
+        admission = verify_promoted_research_admission(live, market=market,
+            initial_capital=accepted["initial_capital_twd"], checkpoint=Path(accepted["checkpoint_path"]),
+            config=Path(accepted["config_path"]), rate=accepted["research_short_limit_up_close_penalty_rate"])
+        expiry = validate_completed_replay_entry_finalization(component)
+        if expiry is None:
+            # A completed same-day import may already be terminal. Its
+            # independently audited, hash-pinned close is the witness; do not
+            # create a synthetic expiry simply to let consumers read it back.
+            last = _object(component / "rebuild_receipt.json")["sessions"][-1]
+            closing_modes = last["modes"]
+            if (last["session_date"] != session.isoformat()
+                    or last["close"]["status"] not in {
+                        "settled_official_close", "session_flat_no_broker_fill_claim",
+                        "session_flat_with_nontrade_book_assumptions"}
+                    or len(closing_modes) != 1 or closing_modes[0]["market"] != market
+                    or type(closing_modes[0]["after_close"]["open_position_rows"]) is not int
+                    or closing_modes[0]["after_close"]["open_position_rows"] != 0
+                    or type(accepted.get("closing_auction_pending_count")) is not int
+                    or accepted["closing_auction_pending_count"] != 0):
+                return None
+            _flat({"modes": {market: accepted}})
+            proof_kind, expired_orders = "accepted_original_close", []
+        else:
+            if (expiry["market"] != market or expiry["session_date"] != session.isoformat()
+                    or datetime.fromisoformat(expiry["recorded_at"]) > observed):
+                return None
+            proof_kind, expired_orders = "verified_later_expiry", expiry["expired_orders"]
+        _flat({"modes": {market: mode}})
+        # These are populated by _mode/update_readiness after native startup;
+        # none is an input or execution policy of the committed replay itself.
+        projections = {"checkpoint_ready", "configured_enabled", "configured_entry_fill_policy",
+            "configured_signal_update_policy", "current_eligibility_coverage", "engine_status",
+            "executed_positions_path", "live_output_dir", "readiness_error"}
+        if accepted.get("readiness_error") is not None or mode.get("readiness_error") is not None:
+            return None
+        if after_close_reload and accepted.get("last_mark_at") != mode.get("last_mark_at"):
+            original_mark = datetime.fromisoformat(accepted["last_mark_at"])
+            original_close = datetime.fromisoformat(accepted["closing_auction_settled_at"])
+            refreshed_mark = datetime.fromisoformat(mode["last_mark_at"])
+            if (any(stamp.utcoffset() is None for stamp in (original_mark, original_close, refreshed_mark))
+                    or original_mark != original_close
+                    or original_close.astimezone(TAIPEI).date() != session
+                    or original_close.astimezone(TAIPEI).time() < time(13, 30)
+                    or refreshed_mark.astimezone(TAIPEI).date() != observed.date()
+                    or refreshed_mark.astimezone(TAIPEI).time() < time(13, 30)
+                    or not original_mark < refreshed_mark <= observed):
+                return None
+            projections.add("last_mark_at")
+        if ({k: v for k, v in accepted.items() if k not in projections}
+                != {k: v for k, v in mode.items() if k not in projections}):
+            return None
+        if mode != accepted:
+            from stockagent.live.market_config import load_market_config, resolved_live_output_dir
+            root = Path(__file__).resolve().parents[2]
+            config = load_market_config(root / "services/discord_bot/markets" / f"{market}.yaml")
+            output = resolved_live_output_dir(config)
+            output = output if output.is_absolute() else root / output
+            status = ("waiting_trading_day" if observed.weekday() >= 5 else
+                      "session_complete" if after_close_reload else "waiting_09_00_signal")
+            if (config.market != market or config.enabled is not True
+                    or mode.get("checkpoint_ready") is not True or mode.get("configured_enabled") is not True
+                    or mode.get("configured_entry_fill_policy") != ENTRY_FILL_POLICY_CAUSAL_MARKET_FULL_TARGET
+                    or mode.get("configured_signal_update_policy") != SIGNAL_UPDATE_PROGRESSIVE
+                    or config.day_trade_signal_update_policy != SIGNAL_UPDATE_PROGRESSIVE
+                    or mode.get("engine_status") != status
+                    or Path(mode["executed_positions_path"]).resolve() != live / "positions.json"
+                    or Path(mode["live_output_dir"]).resolve() != output.resolve()):
+                return None
+            coverage = mode["current_eligibility_coverage"]
+            if not isinstance(coverage, dict) or set(coverage) != {"twse", "tpex"}:
+                return None
+            keys = {"covered", "dataset", "error", "latest_date", "member_count", "path", "target_date"}
+            for venue, row in coverage.items():
+                if (not isinstance(row, dict) or set(row) != keys
+                        or row["target_date"] != observed.date().isoformat()
+                        or row["dataset"] != f"{venue}_day_trade_eligibility"
+                        or row["error"] is not None or type(row["covered"]) is not bool
+                        or type(row["member_count"]) is not int or row["member_count"] < 0
+                        or row["covered"] != (row["member_count"] > 0)
+                        or not isinstance(row["path"], str) or not row["path"]):
+                    return None
+                latest = date.fromisoformat(row["latest_date"])
+                if latest > observed.date() or (row["covered"] and latest < observed.date()):
+                    return None
+        return {"contract": "promoted_completed_replay_terminal_orders_v1", "market": market,
+            "session_date": session.isoformat(), "expired_orders": expired_orders,
+            "terminal_order_evidence": proof_kind,
+            "admission_scope": "off_session_reload_only" if after_close_reload else "preopen_only",
+            "account_and_execution_intentions_unchanged": True,
+            "historical_source_gaps_disclosed": admission["historical_source_gaps_disclosed"],
+            "execution_evidence_complete": mode.get("execution_evidence_complete"),
+            "source_or_runtime_readiness_claimed": False, "broker_fill_claimed": False}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+        return None
 
 
 def merge_addition(live: Path, new_replay: Path, candidate: Path, *, added_market: str,
@@ -760,7 +1193,17 @@ def merge_addition(live: Path, new_replay: Path, candidate: Path, *, added_marke
         evidence = evidence_root
         evidence.mkdir()
     atomic_write_json(evidence / "prior_state.json", old_state)
-    atomic_write_json(evidence / "prior_rebuild_receipt.json", _object(live / "rebuild_receipt.json"))
+    previous_rebuild = live / "rebuild_receipt.json"
+    atomic_write_bytes(evidence / "prior_rebuild_receipt.json", previous_rebuild.read_bytes(), durable=True)
+    previous_promotion = live / "promotion_receipt.json"
+    retained_promotion = None
+    if previous_promotion.is_file():
+        archived = evidence / "prior_promotion_receipt.json"
+        atomic_write_bytes(archived, previous_promotion.read_bytes(), durable=True)
+        retained_promotion = {"contract": "retained_atomic_promotion_lineage_v1",
+                              "receipt": str(archived.relative_to(candidate)),
+                              "receipt_sha256": _stable_regular_sha(archived),
+                              "rebuild_sha256": _stable_regular_sha(evidence / "prior_rebuild_receipt.json")}
     # Keep the independently accepted new replay as a component with its own
     # source/price contracts; never relabel old executions as the new policy.
     component = evidence / "new_mode"
@@ -836,6 +1279,8 @@ def merge_addition(live: Path, new_replay: Path, candidate: Path, *, added_marke
                "old_signal_pins_and_executions_unchanged": True,
                "retained_live_comparison": "exact_flat_accounts_except_monotonic_same_day_last_mark_at_v1",
                "sessions": _object(new_replay / "rebuild_receipt.json")["sessions"]}
+    if retained_promotion is not None:
+        receipt["retained_prior_promotion"] = retained_promotion
     if allow_provisional_research_market is not None:
         receipt["provisional_research_publication"] = {
             "contract": PROVISIONAL_PUBLICATION,
@@ -975,6 +1420,58 @@ def validate_retained_curve_recovery(candidate: Path, receipt: dict) -> dict | N
     if sha(curve_path) != proof["curve_receipt_sha256"] or sha(before_path) != proof["marks_before_sha256"]:
         raise ValueError("retained curve recovery evidence changed")
     curves = _object(curve_path)
+    scoped = curves.get("retained_flat_gap_repair")
+    if scoped is not None:
+        from scripts.rebuild_tw_day_trade_minute_curves import RETAINED_FLAT_GAP_CONTRACT
+        from stockagent.live.benchmark_history_projection import read_benchmark_history_payload
+        if (scoped.get("contract") != RETAINED_FLAT_GAP_CONTRACT
+                or curves.get("source_ledger_hashes", {}).get("marks.jsonl") != proof["marks_before_sha256"]):
+            raise ValueError("scoped retained curve lineage differs")
+        sessions = [row["session_date"] for row in receipt["sessions"]]
+        markets = set(receipt["retained_markets"])
+        source, patched, reconstructed = inspect_retained_flat_gap_projection(candidate, sessions=sessions,
+            markets=markets, reconstructed_at=datetime.fromisoformat(scoped["reconstructed_at"]),
+            marks_path=before_path, prior_state=_object(evidence_path(candidate, receipt["prior_state"])),
+            prefixes=receipt["retained_execution_prefixes"])
+        if reconstructed != scoped:
+            raise ValueError("scoped retained curve proof differs from committed input readback")
+        wanted = {(market, row["minute"]): row for day in sessions for market in markets
+                  for row in source[day, market].values()}
+        for row in _journal_rows(candidate / "marks.jsonl"):
+            if row.get("market") not in markets:
+                continue
+            if wanted.pop((row["market"], row["minute"]), None) != row:
+                raise ValueError("retained curve value differs from its preserved or reconstructed source")
+        if wanted:
+            raise ValueError("missing retained reconstruction rows")
+        prior_benchmark = curve_path.parent / "before" / "benchmark_history.json"
+        if sha(prior_benchmark) != curves["source_ledger_hashes"]["benchmark_history.json"]:
+            raise ValueError("retained benchmark before-image changed")
+        component = evidence_path(candidate, receipt["new_mode_component"])
+        expected, extension = _merge_verified_benchmark_tail(read_benchmark_history_payload(prior_benchmark),
+            read_benchmark_history_payload(component / "benchmark_history.json"), sessions)
+        if (extension != curves.get("retained_benchmark_extension")
+                or expected != read_benchmark_history_payload(candidate / "benchmark_history.json")):
+            raise ValueError("retained benchmark continuity differs from its accepted source")
+        policy = curves.get("strategy") or {}
+        source_recovery = _object(evidence_path(candidate, receipt["prior_rebuild_receipt"])).get("retained_curve_recovery")
+        if source_recovery:
+            old_curve_path = evidence_path(candidate, source_recovery["curve_receipt"])
+            if sha(old_curve_path) != source_recovery["curve_receipt_sha256"]:
+                raise ValueError("retained prior opening assumption receipt changed")
+            old_strategy = _object(old_curve_path).get("strategy") or {}
+            for key in ("provisional_opening_first_bar_valuation", "provisional_opening_cost_valuation"):
+                old = old_strategy.get(key)
+                resulting = policy.get(key)
+                if old and (not resulting or any(item not in resulting["applied"] for item in old["applied"])):
+                    raise ValueError("scoped repair changed prior opening assumption authorization")
+        new_assumptions = reconstructed["retained_first_bar_assumptions"]
+        if any(item not in (policy.get("provisional_opening_first_bar_valuation") or {}).get("applied", [])
+               for item in new_assumptions):
+            raise ValueError("new scoped first-bar observations are missing their disclosure")
+        return {"contract": CURVE_RECOVERY, "reconstructed_market_sessions": len(patched),
+                "flat_gap_repair": reconstructed, "benchmark_extension": extension,
+                "financial_journals_changed": False, "missing_signal_execution_replayed": False}
     cash = curves.get("cash_account_gap_recovery") or {}
     if curves.get("source_ledger_hashes", {}).get("marks.jsonl") != proof["marks_before_sha256"]:
         raise ValueError("cash valuation before-image has a different lineage")
@@ -985,6 +1482,8 @@ def validate_retained_curve_recovery(candidate: Path, receipt: dict) -> dict | N
         reconstructed_at=datetime.fromisoformat(cash["reconstructed_at"]))
     if inspected["cash_account_gap_recovery"] != cash:
         raise ValueError("cash recovery proof differs from independent retained-journal readback")
+    if inspected.get("committed_minute_fill_projection") != curves.get("committed_minute_fill_projection"):
+        raise ValueError("retained financial projection differs from independent committed-journal readback")
     actual = {}
     from scripts.rebuild_tw_day_trade_minute_curves import CASH_GAP_RECOVERY_CONTRACT
     for row in _journal_rows(candidate / "marks.jsonl"):
@@ -1007,13 +1506,21 @@ def validate_retained_curve_recovery(candidate: Path, receipt: dict) -> dict | N
     from scripts import rebuild_tw_day_trade_minute_curves as curve_builder
     sessions = [row["session_date"] for row in receipt["sessions"]]
     first, last = date.fromisoformat(sessions[0]), date.fromisoformat(sessions[-1])
-    fills = list(_journal_rows(candidate / "fills.jsonl",
-        receipt["retained_execution_prefixes"]["fills.jsonl"]["bytes"]))
+    fills, committed_fill_projection = curve_builder.project_committed_minute_fills(
+        candidate, list(_journal_rows(candidate / "fills.jsonl",
+            receipt["retained_execution_prefixes"]["fills.jsonl"]["bytes"])), state=prior, start=first, end=last)
+    if committed_fill_projection != inspected.get("committed_minute_fill_projection"):
+        raise ValueError("retained financial projection changed during validation")
     positions = curve_builder.load_positions(candidate, start=first, end=last, fill_rows=fills)
     retained = [row for row in _journal_rows(candidate / "marks.jsonl")
                 if row.get("market") in receipt["retained_markets"]]
+    source_endpoints = {(row["market"], row["minute"]): row
+        for row in _journal_rows(before_path)
+        if row.get("market") in receipt["retained_markets"]
+        and str(row.get("minute") or "")[11:16] in {"09:01", "13:30"}}
     endpoints = curve_builder.validate_carried_endpoint_accounting(retained, positions,
-        state=prior, fill_rows=fills, start=first, end=last, collect_failures=True)
+        state=prior, fill_rows=fills, start=first, end=last, collect_failures=True,
+        recorded_endpoint_sources=source_endpoints)
     if endpoints.get("failures"):
         raise ValueError("adopted retained endpoint accounting differs from original fill prefix")
     first_bar = bool(proof.get("provisional_opening_first_bar_valuation_targets"))
@@ -1040,6 +1547,7 @@ def validate_retained_curve_recovery(candidate: Path, receipt: dict) -> dict | N
             if proof.get("provisional_opening_first_bar_references") != expected_references:
                 raise ValueError("public first-bar source clocks differ from independently verified references")
     return {"contract": CURVE_RECOVERY, "cash_rows": len(expected_rows),
+            "committed_minute_fill_projection": committed_fill_projection,
             "opening_projection_repairs": inspected["opening_projection_repairs"],
             "adopted_endpoint_accounting": endpoints,
             **({policy["key"]: cost_acceptance} if cost_acceptance else {}),
@@ -1050,6 +1558,10 @@ def validate_addition(candidate: Path, *, expected_markets: set[str]) -> dict:
     """Validate both evidence chains plus the complete combined minute grid."""
     from scripts.promote_tw_day_trade_replay import _validate_rebuild, _validate_minute_curve_coverage, _promotion_input_hashes
     receipt = _object(candidate / "rebuild_receipt.json")
+    from stockagent.live.paper_validation_hash import register_validation_prefix
+    for name, proof in (receipt.get("retained_execution_prefixes") or {}).items():
+        if name in LEDGERS and isinstance(proof, dict):
+            register_validation_prefix(candidate / name, proof.get("bytes"))
     input_hashes = _promotion_input_hashes(candidate)
     if receipt.get("contract") != CONTRACT or receipt.get("simulation_only") is not True or receipt.get("production_order_possible") is not False:
         raise ValueError("invalid additive paper contract")

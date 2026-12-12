@@ -1,8 +1,8 @@
-"""Bounded, replaceable website projection shards; never source publications.
+"""Replaceable owner projections with transactional incremental field math.
 
-The canonical identity scan and row math remain in data_monitor_inventory.
-Only owners proven unchanged against the exact preceding cache generation may
-reuse encoded rows. The complete legacy JSON stays the public authority.
+Fresh canonical source observations bind reuse; cache adjacency and identical
+path membership are not mathematical requirements. Public v1 export remains
+available while readers migrate to factored publication.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -21,8 +22,10 @@ from typing import Any, Mapping
 from uuid import uuid4
 
 from downloader.artifact_io import atomic_write_bytes, durable_replace
+from stockagent import private_json
 from stockagent.live import data_monitor_dashboard as dashboard
 from stockagent.live import data_monitor_inventory as inventory
+from stockagent.live.data_monitor_feature_math import FeatureMathStore, MATH_ABI
 from stockagent.live.dashboard_updates import metadata_signature
 from stockagent.live.data_monitor_feature_pages import (
     FEATURE_PREVIEW_LIMIT, FEATURE_SOURCE_PAGE_MAX_ROWS,
@@ -36,9 +39,64 @@ MAX_MANIFEST_BYTES = 2 * 1024 * 1024
 OBJECT_NAME = re.compile(r"^[0-9a-f]{64}\.(?:rows|preview)$")
 MARKER = b'{"format":"data-monitor-projection-shards-v1","source_data":false}\n'
 
+try:
+    import msgspec as _native
+except ImportError:
+    _native = None
+
+if _native is not None:
+    class _CountRow(_native.Struct, gc=False):
+        dataset_id: str
+        field: str
+        non_null_known_files: int
+        verified_partial_non_null: int | None
+
+    _count_decoder = _native.json.Decoder(type=list[_CountRow])
+
+
+def _count_rows(body):
+    """Read only scalar math inputs from a fully SHA-checked prior object."""
+    if _native is not None:
+        try:
+            values = _count_decoder.decode(b'[' + body + b']')
+            return ((row.dataset_id, row.field, row.non_null_known_files,
+                     row.verified_partial_non_null) for row in values)
+        except (ValueError, TypeError, OverflowError):
+            pass  # Legacy/unbounded integers retain the general Python decoder.
+    values = private_json.loads(b'[' + body + b']')
+    return ((row.get('dataset_id'), row.get('field'), row.get('non_null_known_files'),
+             row.get('verified_partial_non_null')) for row in values)
+
+
+def _feature_count_delta(store, dataset, snapshot, previous, old):
+    before = snapshot.previous_payload
+    if (not isinstance(old, dict) or not isinstance(before, inventory._RUNTIME_MAPPING_TYPES)
+            or before.get('source_observation_matches_cache') is not True
+            or previous.get('source_observation_root') != before.get('source_observation_root')
+            or previous.get('verified_summary', {}).get('source_observation_matches_cache') is not True
+            or snapshot.changed_paths is None or snapshot.verified_features is None):
+        return None
+    paths = snapshot.selected.get(dataset.dataset_id) if snapshot.selected is not None else None
+    if paths is None:
+        return None
+    # Object integrity and the original cache/ABI/source binding precede reuse.
+    # Final types, bounds, row totals and every public row remain fresh.
+    try:
+        return inventory.feature_non_null_delta(dataset, paths, snapshot, _count_rows(store.read_object(old)))
+    except (KeyError, TypeError, ValueError):
+        return None
+
 
 class ProjectionObjectError(ValueError):
     """A known cache object needs reconstruction, not source repair."""
+
+    def __init__(self, message, *, dataset_id=None):
+        super().__init__(message)
+        self.dataset_id = dataset_id
+
+
+class FeatureProjectionUnavailable(RuntimeError):
+    """Keep the previous public generation; never silently compute everything."""
 
 
 class _UnchangedScan:
@@ -55,8 +113,9 @@ class _UnchangedScan:
     def __iter__(self):
         for owner, paths in self.selected.items():
             old = self.items[owner]
+            bounds = old.get('bounds') or [old.get('first'),old.get('last'),old.get('bounds_state','unavailable')]
             yield inventory.FeatureDataset(owner, len(paths), old['valid_files'],
-                old['source_observation_root'], {}, {}, {})
+                old['source_observation_root'], {}, {}, dict(zip(('first','last','bounds_state'),bounds)))
         self.finished = True
 
     def summary(self, *, datasets_with_schema):
@@ -86,6 +145,7 @@ def _unchanged_scan(root, snapshot, previous, source_rows, timing_ms):
                 or type(old.get('fields')) is not int or not 0 <= old['fields'] <= 10_000_000
                 or type(old.get('valid_files')) is not int or not 0 <= old['valid_files'] <= len(paths)
                 or old.get('files_total') != len(paths)
+                or type(old.get('facts_root')) is not str or len(old['facts_root']) != 64
                 or not isinstance(old.get('source_observation_root'), str)
                 or len(old['source_observation_root']) != 32):
             return None
@@ -99,8 +159,12 @@ def _unchanged_scan(root, snapshot, previous, source_rows, timing_ms):
     started = time.perf_counter()
     # This fresh full probe includes partition member identities. The earlier
     # record probe is not a freshness exemption at feature publication time.
-    with inventory._partition_snapshot_scope():
-        fingerprint = inventory._selection_fingerprint(selected)
+    if (snapshot.source_frame is not None
+            and inventory.source_frame_binding(snapshot.source_frame) == proof.get('source_event_frame')):
+        fingerprint = proof.get('fingerprint')
+    else:
+        with inventory._partition_snapshot_scope():
+            fingerprint = inventory._selection_fingerprint(selected)
     timing_ms['verify_file_signatures'] = (time.perf_counter()-started)*1_000
     if (fingerprint is None or fingerprint != proof.get('fingerprint')
             or inventory._cache_signature(cache_path) != snapshot.cache_signature):
@@ -116,11 +180,10 @@ def _encode(value: Any) -> bytes:
 
 def projection_abi() -> str:
     digest = hashlib.sha256()
-    for module in (inventory, dashboard):
-        digest.update(Path(module.__file__).read_bytes())
-    digest.update(Path(__file__).read_bytes())
-    from stockagent.live import data_monitor_feature_pages
-    digest.update(Path(data_monitor_feature_pages.__file__).read_bytes())
+    digest.update(MATH_ABI.encode())
+    for function in (inventory.FeatureDataset._render_rows,
+                     dashboard.build_data_monitor_feature_inventory, _encode):
+        digest.update(inspect.getsource(function).encode())
     return digest.hexdigest()
 
 
@@ -159,6 +222,7 @@ class ShardedFeaturePublication:
     rebuilt_datasets: int
     reused_datasets: int
     timing_ms: Mapping[str, float]
+    reuse_observation: Mapping[str, Any]
 
 
 class ProjectionStore:
@@ -209,9 +273,11 @@ class ProjectionStore:
                 or len(payload["datasets"]) > 10_000
                 or checksum != hashlib.sha256(_encode(payload)).hexdigest()
             ):
-                return None
+                raise ValueError('invalid projection manifest')
             return payload
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            if name == 'current.json':
+                return self.manifest('recovery.json') or self.manifest('previous.json')
             return None
 
     def prune(self) -> None:
@@ -221,7 +287,7 @@ class ProjectionStore:
         Readers/writers of these private objects all hold the same writer lock.
         """
         retained: set[str] = set()
-        for name in ("current.json", "previous.json"):
+        for name in ("current.json", "previous.json", "recovery.json"):
             manifest = self.manifest(name)
             if manifest is None:
                 if (self.root / name).exists():
@@ -280,9 +346,9 @@ class ProjectionStore:
         try:
             body = _read_private(self.objects / f"{digest}.{'preview' if preview else 'rows'}", max_bytes=size)
         except (OSError, ValueError) as exc:
-            raise ProjectionObjectError("projection object unavailable") from exc
+            raise ProjectionObjectError("projection object unavailable", dataset_id=item.get('dataset_id')) from exc
         if len(body) != size or hashlib.sha256(body).hexdigest() != digest:
-            raise ProjectionObjectError("corrupt projection object")
+            raise ProjectionObjectError("corrupt projection object", dataset_id=item.get('dataset_id'))
         return body
 
     def publish(self, header: Mapping[str, Any], ordered: list[Mapping[str, Any]]) -> None:
@@ -315,61 +381,80 @@ class ProjectionStore:
         if len(body) > MAX_MANIFEST_BYTES:
             raise ValueError("projection manifest exceeds bound")
         atomic_write_bytes(self.root / "current.json", body, durable=True)
+        # Independent atomic copy protects one torn/deleted metadata file.
+        # Older valid copies remain safe because reuse compares fresh roots.
+        atomic_write_bytes(self.root / "recovery.json", body, durable=True)
 
 
 def _publish_feature_shards(
     repo_root: Path, output: Path, *, snapshot: inventory.InventorySnapshot,
     monitor_status: Mapping[str, Any], max_cache_bytes: int = MAX_CACHE_BYTES,
-    allow_reuse: bool = True,
+    repair_owners: frozenset[str] = frozenset(),
     expected_source_observation_root: str | None = None,
 ) -> ShardedFeaturePublication:
-    """Scan every source, rebuild changed owners, atomically publish all rows.
-
-    Caller retains the canonical full-build fallback if this optional cache is
-    unavailable. A failed/torn object never replaces the authoritative JSON.
-    """
+    """Verify sources, update owner deltas and atomically publish the result."""
     started = time.perf_counter()
     store = ProjectionStore(output, max_bytes=max_cache_bytes)
     timing_ms: dict[str, float] = {}
-    with store.locked():
+    with store.locked(), FeatureMathStore(store.root / 'math.sqlite3') as math:
         abi = projection_abi()
         previous = store.manifest()
+        reuse_observation = {
+            "manifest_valid": previous is not None,
+            "abi_matches": bool(previous and previous.get("abi") == abi),
+            "previous_signature_valid": _valid_signature(snapshot.previous_cache_signature),
+            "previous_signature_matches": bool(previous and previous.get("cache_signature") == snapshot.previous_cache_signature),
+            "delta_known": snapshot.changed_dataset_ids is not None,
+            "same_owner_roots": 0,
+            "same_owner_metadata": 0,
+            "count_delta_datasets": 0,
+            "math": {},
+        }
         reusable = bool(
-            allow_reuse and previous and previous.get("abi") == abi
-            and _valid_signature(snapshot.previous_cache_signature)
-            and previous.get("cache_signature") == snapshot.previous_cache_signature
-            and snapshot.changed_dataset_ids is not None
+            previous and previous.get("abi") == abi
         )
         store.prune()
         source_rows = dashboard._feature_source_rows(monitor_status)
         scan = (_unchanged_scan(repo_root, snapshot, previous, source_rows, timing_ms)
-                if reusable else None)
+                if reusable and not repair_owners else None)
         if scan is None:
             scan = inventory.FeatureInventoryScan(repo_root, snapshot=snapshot, timing_ms=timing_ms)
-            # The complete reader may discover that a quick-index generation
-            # moved before decode and revoke its formerly empty delta.
-            reusable = bool(reusable and snapshot.changed_dataset_ids is not None
-                            and previous['cache_signature'] == snapshot.previous_cache_signature)
         category_order = {name: index for index, name in enumerate(dashboard._MARKET_CATEGORY_LABELS)}
         items: dict[str, dict[str, Any]] = {}
         rebuilt = reused = 0
         for dataset in scan:
             owner = dataset.dataset_id
             metadata = list(dashboard._feature_source_metadata(source_rows, owner))
+            prior_owner = previous["datasets"].get(owner) if previous else None
+            if isinstance(prior_owner, dict):
+                reuse_observation["same_owner_roots"] += prior_owner.get("source_observation_root") == dataset.source_observation_root
+                reuse_observation["same_owner_metadata"] += prior_owner.get("metadata") == metadata
             old = previous["datasets"].get(owner) if reusable else None
+            proof_started=time.perf_counter()
+            prepared = None if isinstance(scan,_UnchangedScan) else math.prepare(dataset)
+            timing_ms['feature_input_proofs']=timing_ms.get('feature_input_proofs',0.)+(time.perf_counter()-proof_started)*1000
+            facts_root = old['facts_root'] if prepared is None else prepared.facts_root
+            bounds = [dataset.dataset_info.get('first'),dataset.dataset_info.get('last'),
+                      dataset.dataset_info.get('bounds_state','unavailable')]
             if (
                 isinstance(old, dict) and old.get("dataset_id") == owner
-                and owner not in snapshot.changed_dataset_ids
+                and owner not in repair_owners
                 and old.get("source_observation_root") == dataset.source_observation_root
                 and old.get("metadata") == metadata
                 and old.get("valid_files") == dataset.valid_files
                 and old.get("files_total") == dataset.files_total
+                and old.get('facts_root') == facts_root and old.get('bounds') == bounds
                 and type(old.get("fields")) is int and 0 <= old["fields"] <= 10_000_000
             ):
                 items[owner] = old
                 reused += 1
                 continue
-            raw_rows = dataset.rows(timing_ms=timing_ms)
+            math_started = time.perf_counter()
+            raw_rows, math_evidence = math.rows(dataset,prepared=prepared)
+            math_evidence.pop('deleted_fields', None)
+            timing_ms['incremental_field_math'] = timing_ms.get('incremental_field_math', 0.) + (time.perf_counter()-math_started)*1000
+            reuse_observation['math'][owner] = math_evidence
+            reuse_observation["count_delta_datasets"] += math_evidence['state'] == 'incremental'
             raw = {"rows": raw_rows, "datasets_with_schema": bool(raw_rows),
                    "datasets_total": 1, "files_with_schema": dataset.valid_files,
                    "files_total": dataset.files_total, "state": "partial", "basis": ""}
@@ -387,6 +472,7 @@ def _publish_feature_shards(
                 "dataset_id": owner, "metadata": metadata, "fields": len(raw_rows),
                 "valid_files": dataset.valid_files, "files_total": dataset.files_total,
                 "source_observation_root": dataset.source_observation_root,
+                'facts_root':facts_root,'bounds':bounds,
                 "sha256": digest, "bytes": size,
                 "preview_sha256": preview_digest, "preview_bytes": preview_size,
             }
@@ -398,6 +484,7 @@ def _publish_feature_shards(
         fields = sum(item["fields"] for item in ordered)
         raw_summary = scan.summary(datasets_with_schema=sum(bool(item["fields"]) for item in ordered))
         inventory.require_coherent_feature_source(raw_summary, expected_source_observation_root)
+        reuse_observation['retired_owners'] = math.retire(items)
         public = dashboard.build_data_monitor_feature_inventory(
             repo_root, monitor_status=monitor_status, inventory={"rows": [], **raw_summary},
         )
@@ -440,24 +527,137 @@ def _publish_feature_shards(
         })
         timing_ms["total"] = (time.perf_counter() - started) * 1_000
         return ShardedFeaturePublication(fields, raw_summary["source_observation_root"], preview, pages,
-                                         rebuilt, reused, {k: round(v, 3) for k, v in timing_ms.items()})
+                                         rebuilt, reused, {k: round(v, 3) for k, v in timing_ms.items()},
+                                         reuse_observation)
 
 
 def publish_feature_shards(
     repo_root: Path, output: Path, *, snapshot: inventory.InventorySnapshot,
     monitor_status: Mapping[str, Any], max_cache_bytes: int = MAX_CACHE_BYTES,
     expected_source_observation_root: str | None = None,
+    factored: bool = False,
 ) -> ShardedFeaturePublication:
-    """Reconstruct a lost/corrupt private object once; never weaken source checks."""
+    """Repair only owners named by damaged objects; never rebuild all owners."""
     started = time.perf_counter()
-    try:
-        return _publish_feature_shards(repo_root, output, snapshot=snapshot,
-                                       monitor_status=monitor_status, max_cache_bytes=max_cache_bytes,
-                                       expected_source_observation_root=expected_source_observation_root)
-    except ProjectionObjectError:
-        result = _publish_feature_shards(repo_root, output, snapshot=snapshot,
-                                        monitor_status=monitor_status, max_cache_bytes=max_cache_bytes,
-                                        allow_reuse=False,
-                                        expected_source_observation_root=expected_source_observation_root)
-        result.timing_ms["object_recovery_total"] = round((time.perf_counter() - started) * 1_000, 3)
-        return result
+    if factored:
+        return _publish_factored_features(repo_root, output, snapshot=snapshot,
+            monitor_status=monitor_status, expected_source_observation_root=expected_source_observation_root)
+    repair_owners = set()
+    while True:
+        try:
+            result = _publish_feature_shards(repo_root, output, snapshot=snapshot,
+                monitor_status=monitor_status, max_cache_bytes=max_cache_bytes,
+                repair_owners=frozenset(repair_owners),
+                expected_source_observation_root=expected_source_observation_root)
+            if repair_owners:
+                result.timing_ms['object_recovery_total'] = round((time.perf_counter()-started)*1000, 3)
+                result.reuse_observation['repaired_owners'] = sorted(repair_owners)
+            return result
+        except ProjectionObjectError as error:
+            if not error.dataset_id or error.dataset_id in repair_owners:
+                raise
+            repair_owners.add(error.dataset_id)
+
+
+def _publish_factored_features(repo_root, output, *, snapshot, monitor_status,
+                               expected_source_observation_root):
+    from stockagent.live.data_monitor_feature_projection import FeatureProjectionStore, FactoredFeatureIndex
+    started = time.perf_counter()
+    store = ProjectionStore(output)
+    timing = {}
+    evidence = {'math': {}, 'count_delta_datasets': 0, 'format': 'factored_v2'}
+    with store.locked(), FeatureMathStore(store.root/'math.sqlite3') as math, FeatureProjectionStore(output) as public:
+        previous = public.current()
+        proof = (previous or {}).get('proof', {})
+        prior_owners = (previous or {}).get('owners', {})
+        source_rows = dashboard._feature_source_rows(monitor_status)
+        legacy_proof = {**proof, 'datasets':prior_owners}
+        scan = (_unchanged_scan(repo_root, snapshot, legacy_proof, source_rows, timing)
+                if previous and proof.get('math_abi') == MATH_ABI else None)
+        if scan is None:
+            scan = inventory.FeatureInventoryScan(repo_root, snapshot=snapshot, timing_ms=timing)
+        evidence['source_events_consumed'] = (snapshot.source_frame is not None
+            and snapshot.verified_features is not None and not isinstance(scan, _UnchangedScan))
+        owners, updates, repair_owners = {}, {}, set()
+        rebuilt = reused = 0
+        for dataset in scan:
+            owner = dataset.dataset_id
+            old = prior_owners.get(owner)
+            metadata = list(dashboard._feature_source_metadata(source_rows, owner))
+            if isinstance(scan, _UnchangedScan):
+                owners[owner] = old
+                reused += 1
+                continue
+            item = dict(dataset_id=owner, files_total=dataset.files_total, valid_files=dataset.valid_files,
+                source_observation_root=dataset.source_observation_root, metadata=metadata,
+                first=dataset.dataset_info.get('first'), last=dataset.dataset_info.get('last'),
+                bounds_state=dataset.dataset_info.get('bounds_state', 'unavailable'))
+            proof_started=time.perf_counter()
+            if snapshot.source_frame is not None and snapshot.verified_features is not None:
+                rows,audit = math.rows_event(dataset,snapshot,
+                    changed_only=old is not None and old.get('facts_root') is not None,
+                    publication_root=old.get('facts_root') if old is not None else None)
+                item['facts_root'] = audit['facts_root']
+                timing['feature_input_proofs']=timing.get('feature_input_proofs',0.)+(time.perf_counter()-proof_started)*1000
+                if (old is not None and old.get('facts_root') == audit['facts_root']
+                        and not audit['pending_fields'] and not audit['projection_recovery']
+                        and proof.get('math_abi') == MATH_ABI):
+                    item['fields'] = old['fields']
+                    owners[owner] = item
+                    reused += 1
+                    continue
+            else:
+                prepared = math.prepare(dataset)
+                timing['feature_input_proofs']=timing.get('feature_input_proofs',0.)+(time.perf_counter()-proof_started)*1000
+                item['facts_root'] = prepared.facts_root
+                if (old is not None and old.get('facts_root') == prepared.facts_root
+                        and proof.get('math_abi') == MATH_ABI):
+                    item['fields'] = old['fields']
+                    owners[owner] = item
+                    reused += 1
+                    continue
+                math_started = time.perf_counter()
+                rows,audit = math.rows(dataset,prepared=prepared,
+                    changed_only=old is not None and old.get('facts_root') is not None,
+                    publication_root=old.get('facts_root') if old is not None else None)
+                timing['incremental_field_math'] = timing.get('incremental_field_math', 0.) + (time.perf_counter()-math_started)*1000
+            deleted = audit.pop('deleted_fields')
+            if old is not None and (audit['state'] != 'incremental' or audit['projection_recovery'] or old.get('facts_root') is None):
+                repair_owners.add(owner)
+            item['fields'] = audit['fields_total']
+            owners[owner], updates[owner] = item, (rows, deleted)
+            evidence['math'][owner] = audit
+            evidence['count_delta_datasets'] += audit['state'] == 'incremental'
+            rebuilt += 1
+        fields = sum(item['fields'] for item in owners.values())
+        summary = scan.summary(datasets_with_schema=sum(bool(item['fields']) for item in owners.values()))
+        inventory.require_coherent_feature_source(summary, expected_source_observation_root)
+        evidence['retired_owners'] = math.retire(owners)
+        header = dashboard.build_data_monitor_feature_inventory(repo_root, monitor_status=monitor_status,
+                                                               inventory={'rows':[], **summary})
+        del header['rows']
+        header['summary']['fields'] = fields
+        published = time.perf_counter()
+        revision = ((snapshot.unchanged_selection or {}).get('feature_revision') if snapshot.payload is None
+                    else snapshot.payload.get('feature_revision'))
+        receipt = public.publish(header, owners, updates, abi=projection_abi(), activate=False,
+            replace_owners=repair_owners, proof=dict(
+            math_abi=MATH_ABI,cache_signature=snapshot.cache_signature,feature_revision=revision,
+            source_observation_root=summary['source_observation_root'],verified_summary=summary))
+        math.acknowledge({owner:item['facts_root'] for owner,item in owners.items()})
+        if evidence['source_events_consumed'] and snapshot.record_frame is not None:
+            snapshot.record_frame.events.acknowledge(snapshot.record_frame.events.head['sequence'])
+        evidence['publication'] = receipt
+        # The same database serves every source page. Retain just the small
+        # preview for old gateway fast paths; no complete source-page JSON.
+        page = FactoredFeatureIndex(output, receipt['descriptor'], (0,0,0,0,0)).page(offset=0, limit=FEATURE_PREVIEW_LIMIT)
+        preview = dict(schema_version=1,read_only=True,production_control_possible=False,
+            generated_at_utc=header.get('generated_at_utc'),summary=header['summary'],
+            filters={k:list(v) for k,v in page['filters'].items()},rows=page['rows'])
+        if not valid_feature_page_preview(preview, fields=fields):
+            raise ValueError('invalid factored feature preview')
+        public.activate(receipt)
+        timing['atomic_publication']=(time.perf_counter()-published)*1000
+        timing['total'] = (time.perf_counter()-started)*1000
+        return ShardedFeaturePublication(fields, summary['source_observation_root'], preview, {},
+                                         rebuilt, reused, timing, evidence)

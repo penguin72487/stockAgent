@@ -20,6 +20,7 @@ import sqlite3
 import stat
 import time
 from types import MappingProxyType
+from collections.abc import Mapping
 from uuid import uuid4
 
 from stockagent import private_json
@@ -338,6 +339,209 @@ def read_record_cache(path: Path, *, share_stats=False, compact_schemas=False, i
             body.extend(value)
         body.extend(b"}}")
         return private_json.loads(body)
+
+
+class _SparseFiles(Mapping):
+    def __init__(self,owner):self.owner=owner;self.loaded={};self.missing=set()
+    def __getitem__(self,key):
+        if key not in self.loaded and key not in self.missing:self.owner.prefetch([key])
+        if key in self.missing:raise KeyError(key)
+        return self.loaded[key]
+    def __len__(self):
+        if self.owner.file_count is None:
+            self.owner.file_count=self.owner.connection.execute('SELECT COUNT(*) FROM files').fetchone()[0]
+        return self.owner.file_count
+    def __iter__(self):
+        self.owner.metrics['complete_file_key_reads']+=1
+        return iter([r[0] for r in self.owner.connection.execute('SELECT path FROM files ORDER BY rowid')])
+
+
+class _SparseSchemas(Mapping):
+    def __init__(self,owner):self.owner=owner;self.loaded={};self.missing=set();self.fields={}
+    def __getitem__(self,key):
+        if key in self.loaded:return self.loaded[key]
+        if key in self.missing:raise KeyError(key)
+        owner=self.owner;owner.check_generation()
+        row=owner.connection.execute("SELECT body,codec,name FROM sections WHERE section='schemas' AND key=?",(key,)).fetchone()
+        if row is None:self.missing.add(key);raise KeyError(key)
+        if type(row[0]) is not bytes or type(row[1]) is not int or row[1] not in (0,1) or row[2]!=private_json.dumps(key)+b':':
+            raise ValueError('invalid sparse schema encoding')
+        owner.metrics['schema_rows_read']+=1
+        values,typed=decode_schema_references(b'{'+private_json.dumps(key)+b':'+row[0]+b'}',{key:row[1]})
+        value=values[key]
+        if row[1]==1:
+            if type(value) is not list or (not typed and any(type(i) is not int for i in value)) or min(value,default=1)<1:
+                raise ValueError('invalid sparse schema field reference')
+            needed=list(set(value)-self.fields.keys())
+            for start in range(0,len(needed),400):
+                batch=needed[start:start+400]
+                for i,name,dtype in owner.connection.execute('SELECT id,name,dtype FROM schema_fields WHERE id IN ('+
+                        ','.join('?' for _ in batch)+')',batch):
+                    if type(name) is not str or type(dtype) is not str:raise ValueError('invalid sparse schema field')
+                    self.fields[i]=[name,dtype];owner.metrics['schema_fields_read']+=1
+            if any(i not in self.fields for i in value):raise ValueError('missing sparse schema field')
+            value=SharedSchema(value,self.fields)
+        if owner.schema_validator is not None:owner.schema_validator(key,value)
+        owner.check_generation();self.loaded[key]=value
+        return value
+    def __len__(self):return self.owner.connection.execute("SELECT COUNT(*) FROM sections WHERE section='schemas'").fetchone()[0]
+    def __iter__(self):
+        self.owner.metrics['complete_schema_key_reads']+=1
+        return iter([r[0] for r in self.owner.connection.execute("SELECT key FROM sections WHERE section='schemas'")])
+
+
+class _SparseFieldIDs(dict):
+    def __init__(self,connection):self.connection=connection
+    def get(self,pair,default=None):
+        if pair not in self:
+            row=self.connection.execute('SELECT id FROM schema_fields WHERE name=? AND dtype=?',pair).fetchone()
+            if row:self[pair]=row[0]
+        return super().get(pair,default)
+
+
+class SparseRecordCache:
+    """Canonical v4 rows with keyed reads and an explicit caller transaction.
+
+    No long-lived read transaction is retained after publication. A later lazy
+    read must still see the sealed database identity, or reject that frame.
+    Explicit complete exports continue through read_record_cache().
+    """
+    def __init__(self,path):
+        self.path=Path(path);self.target,version=_cache_location(self.path)
+        if version!=INTERNED_STORAGE_VERSION:raise ValueError('sparse record cache requires v4 enrollment')
+        self.connection=sqlite3.connect(self.target,timeout=30.,isolation_level=None)
+        try:
+            _check_database(self.connection,version);self.connection.execute('PRAGMA synchronous=FULL')
+            self.signature=_identity(self.target);self.file_count=None
+            self.file_validator=self.schema_validator=None
+            self.files=_SparseFiles(self);self.schemas=_SparseSchemas(self)
+            self.stats={};self.bodies={};self.references={};self.encoded_headers={}
+            self.metrics=dict(file_rows_read=0,stats_rows_read=0,schema_rows_read=0,schema_fields_read=0,
+                complete_file_key_reads=0,complete_schema_key_reads=0,rows_written=0,rows_deleted=0,
+                stats_rows_written=0,stats_rows_deleted=0,metadata_rows_written=0,metadata_rows_deleted=0)
+            row=self.connection.execute("SELECT body FROM metadata WHERE key='payload'").fetchone()
+            if row is None:raise ValueError('missing sparse record metadata')
+            self.metadata=private_json.loads(row[0]);self.sections={}
+            for name in ('datasets','dataset_memberships'):
+                rows=self.connection.execute('SELECT key,body FROM sections WHERE section=?',(name,)).fetchall()
+                self.sections[name]={key:body for key,body in rows}
+                self.metadata[name]={key:private_json.loads(body) for key,body in rows}
+            self.metadata['files']=self.files;self.metadata['schemas']=self.schemas
+        except BaseException:self.connection.close();raise
+
+    def __enter__(self):return self
+    def __exit__(self,*args):self.close()
+    def close(self):self.connection.close()
+    def __del__(self):
+        try:self.connection.close()
+        except Exception:pass
+
+    def seal(self):self.signature=_identity(self.target)
+    def check_generation(self):
+        if not self.connection.in_transaction and _identity(self.target)!=self.signature:
+            raise ValueError('sparse record generation moved')
+
+    def prefetch(self,paths):
+        self.check_generation()
+        needed=list(dict.fromkeys(p for p in paths if p not in self.files.loaded and p not in self.files.missing))
+        for start in range(0,len(needed),400):
+            batch=needed[start:start+400];self.files.missing.update(batch);blocks=set();entries={};encoded={}
+            for key,body,stats_key,name in self.connection.execute('SELECT path,body,stats_key,name FROM files WHERE path IN ('+
+                    ','.join('?' for _ in batch)+')',batch):
+                value=private_json.loads(body)
+                if type(value) is not dict or 'stats' in value or name!=private_json.dumps(key)+b':':raise ValueError('invalid sparse record header')
+                entries[key]=value;self.references[key]=stats_key;self.files.missing.discard(key)
+                encoded[key]=(body,stats_key);self.encoded_headers[key]=(body,stats_key)
+                self.metrics['file_rows_read']+=1
+                if stats_key is not None and stats_key not in self.stats:blocks.add(stats_key)
+            if self.file_validator is not None:
+                self.file_validator(batch,encoded)
+            members=[];codecs={}
+            for key,body,codec in self.connection.execute('SELECT key,body,codec FROM footer_stats WHERE key IN ('+
+                    ','.join('?' for _ in blocks)+')',list(blocks)) if blocks else ():
+                if type(body) is not bytes or hashlib.sha256(body).hexdigest()!=key or type(codec) is not int or codec not in (0,1):raise ValueError('invalid sparse stats identity')
+                self.bodies[key]=body;codecs[key]=codec;members.append(b'"'+key.encode()+b'":'+body)
+                self.metrics['stats_rows_read']+=1
+            decoded=decode_footer_stats_pool(b'{'+b','.join(members)+b'}',codecs,typed_decode=True) if members else {}
+            frame=_FooterFrame(str(self.target.absolute()),tuple(self.signature),
+                MappingProxyType({key:self.references[key] for key in entries}),
+                MappingProxyType({key:self.bodies[key] for key in decoded}))
+            for key,value in decoded.items():
+                self.stats[key]=_FooterStats(value,(key,self.bodies[key],1),frame) if codecs[key]==1 else value
+            for key,value in entries.items():
+                reference=self.references[key]
+                if reference is not None:
+                    if reference not in self.stats:raise ValueError('missing sparse footer stats block')
+                    value['stats']=self.stats[reference]
+                self.files.loaded[key]=value
+        self.check_generation()
+
+    def write_files(self,changes):
+        if not self.connection.in_transaction:raise ValueError('sparse writes require an explicit transaction')
+        self.prefetch(changes);old_blocks=set();seen={};pool={}
+        for key,value in changes.items():
+            old=self.references.get(key)
+            if value is None:
+                existed=key not in self.files.missing
+                self.connection.execute('DELETE FROM files WHERE path=?',(key,))
+                self.files.loaded.pop(key,None);self.files.missing.add(key);self.references.pop(key,None)
+                self.encoded_headers.pop(key,None)
+                self.metrics['rows_deleted']+=int(existed)
+                if self.file_count is not None:self.file_count-=int(existed)
+                if old:old_blocks.add(old)
+                continue
+            new=key in self.files.missing
+            body,block=_split_file(value,stats_pool=pool);block_key=block[0] if block else None
+            if block is not None:
+                self.metrics['stats_rows_written']+=_ensure_stats(self.connection,block,seen,
+                    proven_blocks=self.bodies if block[0] in self.bodies else None)
+                self.bodies[block[0]]=block[1]
+            self.connection.execute('INSERT INTO files(path,body,name,stats_key) VALUES(?,?,?,?) '
+                'ON CONFLICT(path) DO UPDATE SET body=excluded.body,name=excluded.name,stats_key=excluded.stats_key',
+                (key,body,private_json.dumps(key)+b':',block_key))
+            self.metrics['rows_written']+=1
+            if self.file_count is not None:self.file_count+=int(new)
+            self.references[key]=block_key;self.files.loaded[key]=value;self.files.missing.discard(key)
+            self.encoded_headers[key]=(body,block_key)
+            if block is not None and block[2]==1 and type(value.get('stats')) is not _FooterStats:
+                frame=_FooterFrame(str(self.target.absolute()),tuple(self.signature),
+                    MappingProxyType({key:block_key}),MappingProxyType({block_key:block[1]}))
+                value['stats']=_FooterStats(value['stats'],block,frame)
+            if old and old!=block_key:old_blocks.add(old)
+        before=self.connection.total_changes
+        self.connection.executemany('DELETE FROM footer_stats WHERE key=? AND NOT EXISTS (SELECT 1 FROM files WHERE stats_key=?)',
+                                    ((key,key) for key in old_blocks))
+        self.metrics['stats_rows_deleted']+=self.connection.total_changes-before
+
+    def write_schemas(self,changes):
+        writer=_SchemaWriter.__new__(_SchemaWriter);writer.connection=self.connection;writer.fields=_SparseFieldIDs(self.connection)
+        for key,value in changes.items():
+            if value is None:
+                self.connection.execute("DELETE FROM sections WHERE section='schemas' AND key=?",(key,))
+                self.schemas.loaded.pop(key,None);self.schemas.missing.add(key)
+            else:
+                body,codec=writer.encode(value)
+                self.connection.execute("INSERT INTO sections(section,key,body,name,codec) VALUES('schemas',?,?,?,?) "
+                    'ON CONFLICT(section,key) DO UPDATE SET body=excluded.body,name=excluded.name,codec=excluded.codec',
+                    (key,body,private_json.dumps(key)+b':',codec))
+                self.schemas.loaded[key]=value;self.schemas.missing.discard(key)
+
+    def write_metadata(self,payload):
+        names=['schemas','datasets','dataset_memberships']
+        root={key:value for key,value in payload.items() if key!='files' and key not in names}
+        for name in ('datasets','dataset_memberships'):
+            previous=self.sections.get(name,{})
+            for key in previous.keys()-payload.get(name,{}).keys():
+                self.connection.execute('DELETE FROM sections WHERE section=? AND key=?',(name,key));self.metrics['metadata_rows_deleted']+=1
+            for key,value in payload.get(name,{}).items():
+                body=private_json.dumps(value)
+                if previous.get(key)==body:continue
+                self.connection.execute('INSERT INTO sections(section,key,body,name,codec) VALUES(?,?,?,?,0) '
+                    'ON CONFLICT(section,key) DO UPDATE SET body=excluded.body,name=excluded.name,codec=excluded.codec',
+                    (name,key,body,private_json.dumps(key)+b':'));self.metrics['metadata_rows_written']+=1
+        self.connection.executemany('INSERT INTO metadata(key,body) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body',
+            [('payload',private_json.dumps(root)),('sections',private_json.dumps(names))])
+        self.metrics['metadata_rows_written']+=2
 
 
 def stable_record_cache_bytes(path: Path) -> bytes:

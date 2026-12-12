@@ -3,20 +3,97 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 import math
 from pathlib import Path
+from typing import Mapping
 from zoneinfo import ZoneInfo
 
 from stockagent.live.market_status import is_trading_day, tw_stock_day_decision
 
 
 TAIPEI = ZoneInfo("Asia/Taipei")
+NEW_YORK = ZoneInfo("America/New_York")
 HISTORICAL_QUERY_CUTOFF = time(7, 45)
 HISTORICAL_QUERY_RESUME = time(14, 31)
 MINUTE_PRE_NIGHT_YIELD = time(14, 45)
 HISTORICAL_MAX_TRAFFIC_FRACTION = 0.90
 SHIOAJI_PERSON_CONNECTION_LIMIT = 5
 DEFAULT_TW_PUBLIC_ROOT = Path(__file__).resolve().parents[2] / "data_tw_public"
+
+
+class TrafficBudgetReached(RuntimeError):
+    def __init__(self, used: int, limit: int, ceiling: int):
+        super().__init__(f"Shioaji daily traffic fraction reached: used={used} limit={limit} ceiling={ceiling}")
+        self.usage = (used, limit)
+        self.ceiling = ceiling
+
+
+class TrafficUsageUnavailable(RuntimeError):
+    """A historical request cannot run without an authoritative usage sample."""
+
+
+def validate_historical_traffic_fraction(value: float) -> float:
+    """Allow stricter background plans, never spend the live trading reserve."""
+    fraction = float(value)
+    if isinstance(value, bool) or not 0 < fraction <= HISTORICAL_MAX_TRAFFIC_FRACTION:
+        raise ValueError(f"max traffic fraction for historical queries must be in (0, {HISTORICAL_MAX_TRAFFIC_FRACTION}]")
+    return fraction
+
+
+def admit_historical_traffic(
+    usage: tuple[int, int] | Mapping[str, object] | None,
+    *, max_fraction: float = HISTORICAL_MAX_TRAFFIC_FRACTION,
+) -> tuple[int, int]:
+    """Check the sample immediately before a *historical* market-data request.
+
+    The stock streaming and bounded live quote paths are not callers. The
+    broker's quota and query limits still apply to every authorized caller.
+    """
+    fraction = validate_historical_traffic_fraction(max_fraction)
+    pair = ((usage.get("used_bytes"), usage.get("limit_bytes"))
+            if isinstance(usage, Mapping) else usage)
+    if (not isinstance(pair, tuple) or len(pair) != 2 or type(pair[0]) is not int
+            or type(pair[1]) is not int or pair[0] < 0 or pair[1] <= 0):
+        raise TrafficUsageUnavailable("Shioaji traffic sample unavailable or invalid")
+    used, limit = pair
+    ceiling = int(Decimal(limit) * Decimal(str(fraction)))
+    if used >= ceiling:
+        raise TrafficBudgetReached(used, limit, ceiling)
+    return used, limit
+
+
+def us_equity_close_candidate(day: date) -> tuple[time | None, str]:
+    from downloader.finmind_us_calendar import cash_session_close
+    try:
+        return cash_session_close(day), "official_published_us_cash_calendar"
+    except (OSError, ValueError):
+        # Continue pre-existing history and retain every possible weekday
+        # outside the published calendar. Only source replies establish data.
+        return (time(16) if day.weekday() < 5 else None), "unverified_weekday_candidate"
+
+
+def us_cash_market_open(value: datetime) -> bool:
+    if value.tzinfo is None:
+        raise ValueError("market clock must be timezone-aware")
+    local = value.astimezone(NEW_YORK)
+    close, _ = us_equity_close_candidate(local.date())
+    return close is not None and time(9, 30) <= local.time() < close
+
+
+def sdk_market_active(value: datetime) -> bool:
+    """Protect TW stock/FOP capture and the US regular market during scheduled SDK work."""
+    from stockagent.data.taifex_sessions import taifex_session_kind
+    if us_cash_market_open(value):
+        return True
+    local = value.astimezone(TAIPEI)
+    session = taifex_session_kind(local, include_preopen=True)
+    # On a TW cash holiday a version lookup is harmless. Native promotion
+    # independently retains its night-capture and preopen runway guards.
+    origin = local.date() - timedelta(days=int(session == "night" and local.time() < time(5)))
+    if session != "closed":
+        return tw_stock_day_decision(origin, parquet_root=DEFAULT_TW_PUBLIC_ROOT, observed=local).status != "closed"
+    return False
 
 
 def _taipei_datetime(value: datetime | None) -> datetime:
@@ -36,14 +113,14 @@ def historical_query_pause_seconds(value: datetime | None = None) -> int:
     """
 
     local = _taipei_datetime(value)
+    if not HISTORICAL_QUERY_CUTOFF <= local.time() < HISTORICAL_QUERY_RESUME:
+        return 0
     decision = tw_stock_day_decision(
         local.date(), parquet_root=DEFAULT_TW_PUBLIC_ROOT, observed=local,
     )
     # A verified stock-market closure releases the stock-opening reservation.
     # Unknown evidence remains protected; TAIFEX reservations are independent.
     if decision.status == "closed":
-        return 0
-    if not HISTORICAL_QUERY_CUTOFF <= local.time() < HISTORICAL_QUERY_RESUME:
         return 0
     resume = datetime.combine(local.date(), HISTORICAL_QUERY_RESUME, tzinfo=TAIPEI)
     return max(1, math.ceil((resume - local).total_seconds()))
@@ -232,12 +309,26 @@ def latest_completed_tw_stock_session(
     return previous_tw_stock_session(local, parquet_root=parquet_root)
 
 
+def completed_tw_stock_recovery_session(value: datetime, *, parquet_root: Path | None = None) -> date | None:
+    """Keep the completed session eligible across midnight outside stock live priority."""
+    if value.utcoffset() is None:
+        raise ValueError("automatic recovery requires an aware local clock")
+    local = _taipei_datetime(value)
+    if historical_query_is_protected(local):
+        return None
+    return latest_completed_tw_stock_session(local, parquet_root=parquet_root)
+
+
 __all__ = [
     "HISTORICAL_MAX_TRAFFIC_FRACTION",
     "HISTORICAL_QUERY_CUTOFF",
     "HISTORICAL_QUERY_RESUME",
     "MINUTE_PRE_NIGHT_YIELD",
     "SHIOAJI_PERSON_CONNECTION_LIMIT",
+    "TrafficBudgetReached",
+    "TrafficUsageUnavailable",
+    "admit_historical_traffic",
+    "validate_historical_traffic_fraction",
     "historical_login_pause_seconds",
     "minute_connection_plan",
     "minute_pre_night_deadline",
@@ -245,6 +336,7 @@ __all__ = [
     "reserved_fop_connection_slots",
     "historical_query_is_protected",
     "historical_query_pause_seconds",
+    "completed_tw_stock_recovery_session",
     "latest_completed_tw_stock_session",
     "previous_tw_stock_session",
 ]

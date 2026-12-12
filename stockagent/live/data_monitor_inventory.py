@@ -41,6 +41,35 @@ DATASET_MEMBERSHIP_VERSION = 1
 FAST_INDEX_VERSION = 5
 _PARTITION_SUFFIX = ".manifest.json"
 _PARTITION_SNAPSHOTS = ContextVar("inventory_partition_snapshots", default=None)
+_SOURCE_EVENT_FRAME = ContextVar("inventory_source_event_frame", default=None)
+
+
+def source_frame_binding(frame):
+    if frame is None:
+        return None
+    return {key: frame.head[key] for key in ("policy", "implementation", "epoch", "owners", "rules")}
+
+
+@contextmanager
+def source_frame_scope(frame):
+    token = _SOURCE_EVENT_FRAME.set(frame)
+    try:
+        yield
+    finally:
+        _SOURCE_EVENT_FRAME.reset(token)
+
+
+def _observed_stat(path):
+    frame = _SOURCE_EVENT_FRAME.get()
+    if frame is None:
+        return path.stat()
+    from types import SimpleNamespace
+    try:
+        identity = frame.identity(path)
+    except KeyError as error:
+        raise FileNotFoundError(str(path)) from error
+    return SimpleNamespace(st_dev=identity[0], st_ino=identity[1], st_size=identity[2],
+                           st_mtime_ns=identity[3], st_ctime_ns=identity[4], _source_identity=identity)
 
 # Native JSON produces ordinary dicts. Avoid the Python ABC instance-check on
 # that common path, retaining exactly the original Mapping fallback otherwise.
@@ -82,6 +111,12 @@ class InventorySnapshot:
     changed_dataset_ids: frozenset[str] | None = None
     verified_features: _VerifiedFeatures | None = None
     unchanged_selection: dict[str, str] | None = None
+    previous_payload: Mapping[str, Any] | None = None
+    changed_paths: frozenset[str] | None = None
+    source_frame: Any = None
+    record_frame: Any = None
+    incremental_headers: bool = False
+    finlab_receipts: Any = None
 
     def check_root(self, root: Path) -> None:
         if self.root.resolve() != root.resolve():
@@ -164,7 +199,8 @@ def _feature_paths(directory: Path, *, files_only: bool = False) -> list[Path]:
         with os.scandir(directory) as entries:
             names = [
                 entry.name for entry in entries
-                if entry.name.endswith(("_features.parquet", "_features.parquet" + _PARTITION_SUFFIX))
+                if entry.name.endswith(("_features.parquet", "_features.parquet" + _PARTITION_SUFFIX,
+                                        '_features.parquet.source.json'))
                 and (not files_only or entry.is_file())
             ]
     except OSError:
@@ -178,10 +214,20 @@ def _flat_logical_sources(directory: Path, names) -> list[Path]:
     # Path.parts sort and str(Path) conversion add no membership information.
     chosen = {}
     for name in names:
-        logical = name.removesuffix(_PARTITION_SUFFIX)
-        if logical not in chosen or name.endswith(_PARTITION_SUFFIX):
+        logical = name.removesuffix('.source.json').removesuffix(_PARTITION_SUFFIX)
+        if (logical not in chosen or name.endswith('.source.json')
+                or name.endswith(_PARTITION_SUFFIX) and not chosen[logical].endswith('.source.json')):
             chosen[logical] = name
-    return [directory / name for name in sorted(chosen.values())]
+    return [_working_monitor_source(directory/name) for name in sorted(chosen.values())]
+
+
+def _working_monitor_source(path):
+    return path
+
+
+def _is_partition_source(path):
+    from stockagent.data.partitioned_parquet import is_partition_manifest
+    return path.name.endswith('.parquet.source.json') or is_partition_manifest(path)
 
 
 def _logical_sources(paths):
@@ -189,16 +235,20 @@ def _logical_sources(paths):
     # two independently counted files. ParquetSource rejects both ABIs present.
     chosen = {}
     for path in paths:
-        logical = str(path).removesuffix(_PARTITION_SUFFIX)
-        if logical not in chosen or path.name.endswith(_PARTITION_SUFFIX):
+        if any(part == '_working_incremental_v1' or part.endswith('.manifest.json.parts') for part in path.parts):
+            continue
+        logical = str(path).removesuffix('.source.json').removesuffix(_PARTITION_SUFFIX)
+        if (logical not in chosen or path.name.endswith('.source.json')
+                or path.name.endswith(_PARTITION_SUFFIX) and not chosen[logical].name.endswith('.source.json')):
             chosen[logical] = path
-    return _sorted_paths(chosen.values())
+    return _sorted_paths(_working_monitor_source(path) for path in chosen.values())
 
 
 def _pattern_sources(root, pattern):
     if not any(marker in pattern for marker in ("*", "?", "[")):
         path = root / pattern
-        return _logical_sources(candidate for candidate in (path, Path(str(path) + _PARTITION_SUFFIX))
+        return _logical_sources(candidate for candidate in (path, Path(str(path) + _PARTITION_SUFFIX),
+                                                            Path(str(path)+'.source.json'))
                                 if candidate.is_file())
     parent = Path(pattern).parent
     if not Path(pattern).is_absolute() and not any(marker in str(parent) for marker in ("*", "?", "[")):
@@ -210,7 +260,7 @@ def _pattern_sources(root, pattern):
         try:
             with os.scandir(directory) as entries:
                 names = [entry.name for entry in entries
-                         if entry.name.endswith((".parquet", ".parquet" + _PARTITION_SUFFIX))
+                         if entry.name.endswith((".parquet", ".parquet" + _PARTITION_SUFFIX,'.parquet.source.json'))
                          and matches(entry.name) and entry.is_file()]
         except OSError:
             # Keep the original glob/error behavior on unusual filesystems.
@@ -220,7 +270,7 @@ def _pattern_sources(root, pattern):
     # One directory traversal, not one legacy scan plus another manifest scan.
     # Exact suffix filtering excludes temp files, summaries and parts directories.
     return _logical_sources(path for path in root.glob(pattern + "*")
-                            if path.name.endswith((".parquet", ".parquet" + _PARTITION_SUFFIX)) and path.is_file())
+                            if path.name.endswith((".parquet", ".parquet" + _PARTITION_SUFFIX,'.parquet.source.json')) and path.is_file())
 
 
 @contextmanager
@@ -238,30 +288,37 @@ def _partition_snapshot_scope():
         _PARTITION_SNAPSHOTS.reset(token)
 
 
-def _partition_snapshot(path):
+def _partition_snapshot(path, *, witness=None):
     from stockagent.data.partitioned_parquet import ParquetSource, resolve_source
-    resolve_source(path)  # A stale legacy file appearing during a scan is invalid.
+    logical = path.with_name(path.name.removesuffix('.source.json')) if path.name.endswith('.parquet.source.json') else path
+    resolve_source(logical)  # A stale legacy file appearing during a scan is invalid.
     snapshots = _PARTITION_SNAPSHOTS.get()
     key = str(path)
     if snapshots is not None and key in snapshots:
         source = snapshots[key]
         source.verify()
         return source
-    source = ParquetSource(path)
+    source = ParquetSource(logical, _member_witness=witness)
     if snapshots is not None:
         snapshots[key] = source
     return source
 
 
-def _source_file_identity(path, metadata):
+def partition_fingerprint(source):
+    proof = [source.byte_sha256, source.signatures]
+    return hashlib.sha256(json.dumps(proof, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def _source_file_identity(path, metadata, *, witness=None):
+    captured = getattr(metadata, "_source_identity", None)
+    if captured is not None:
+        return captured
     identity = _file_identity(metadata)
-    if not path.name.endswith(_PARTITION_SUFFIX):
+    if not _is_partition_source(path):
         return identity
     try:
-        source = _partition_snapshot(path)
-        proof = [source.byte_sha256, source.signatures]
-        return [*identity, hashlib.sha256(json.dumps(proof, sort_keys=True,
-            separators=(",", ":")).encode()).hexdigest()]
+        source = _partition_snapshot(path, witness=witness)
+        return [*identity, partition_fingerprint(source)]
     except (OSError, ValueError, RuntimeError, ImportError, KeyError, TypeError):
         return [*identity, "invalid_partition"]
 
@@ -397,7 +454,7 @@ def _selection_fingerprint(
         for path in paths:
             if cache is None:
                 try:
-                    identity = _source_file_identity(path, path.stat())
+                    identity = _source_file_identity(path, _observed_stat(path))
                 except OSError:
                     return None
             else:
@@ -462,7 +519,7 @@ def _bound_dataset_memberships(payload: Mapping[str, Any]) -> Mapping[str, str] 
 def inventory_dataset_delta(
     before: Mapping[str, Any], after: Mapping[str, Any],
     selected: Mapping[str, list[Path]],
-    *, memberships: Mapping[str, str] | None = None,
+    *, memberships: Mapping[str, str] | None = None, details: dict[str, Any] | None = None,
 ) -> set[str] | None:
     """Find affected and retired datasets; this is NOT a freshness exemption.
 
@@ -523,6 +580,8 @@ def inventory_dataset_delta(
             or any(str(path) in changed_paths for path in paths)
         ):
             changed.add(dataset)
+    if details is not None:
+        details["changed_paths"] = frozenset(changed_paths)
     return changed
 
 
@@ -586,6 +645,37 @@ def _read_quick_index(
     except (TypeError, ValueError):
         probe["outcome"] = "index_checksum_invalid"
         return None
+    frame = _SOURCE_EVENT_FRAME.get()
+    if frame is not None:
+        binding = source_frame_binding(frame)
+        probe.update(policy="continuous-source-events-v1", full_signature_probe=False)
+        if payload.get("source_event_frame") != binding:
+            probe["outcome"] = "source_event_root_changed"
+            if discovered_on_miss is not None:
+                discovered_on_miss.append(frame.selected)
+            return None
+        if _cache_signature(cache_path) != cache_signature:
+            probe["outcome"] = "cache_moved_during_probe"
+            return None
+        probe["outcome"] = "unchanged_source_event_proof"
+        if snapshot is not None:
+            snapshot.check_root(root)
+            snapshot.payload = snapshot.previous_payload = snapshot.changed_paths = snapshot.verified_features = None
+            snapshot.selected = frame.selected
+            snapshot.previous_cache_signature = snapshot.cache_signature = cache_signature
+            snapshot.changed_dataset_ids = frozenset()
+            snapshot.unchanged_selection = {
+                'fingerprint': payload['selection_fingerprint'],
+                'source_observation_root': payload['source_observation_root'],
+                'feature_revision': payload['feature_revision'], 'source_event_frame': binding,
+            }
+        return dict(datasets=dict(payload["datasets"]), refreshed_files=0, identity_rechecked_files=0,
+            cached_files=payload["cached_files"], identity_unbound_files=0,
+            feature_revision=payload["feature_revision"], source_observation_root=payload["source_observation_root"],
+            source_observation_matches_cache=True, fast_index_hit=True, changed_dataset_ids=[],
+            source_event_sequence=frame.head['sequence'],
+            record_event_policy=payload.get('record_event_policy'),
+            timing_ms=dict(cache_decode=cache_decode_ms, discover=0., signature_scan=0., aggregate_and_persist=0.))
     # A changed hint can only force the already-existing complete slow path.
     # Passing hints never replaces the full membership/file-identity scan.
     preflight_hints = payload.get("preflight_file_hints", [])
@@ -634,6 +724,9 @@ def _read_quick_index(
     if snapshot is not None:
         snapshot.check_root(root)
         snapshot.payload = None
+        snapshot.previous_payload = None
+        snapshot.changed_paths = None
+        snapshot.verified_features = None
         snapshot.selected = selected
         snapshot.previous_cache_signature = cache_signature
         snapshot.cache_signature = cache_signature
@@ -711,6 +804,7 @@ def _write_quick_index(
         "feature_revision": feature_revision,
         "source_observation_root": source_observation_root,
         "source_observation_matches_cache": True,
+        "source_event_frame": source_frame_binding(_SOURCE_EVENT_FRAME.get()),
         "preflight_policy": "refreshed-priority-uniform-v1",
         "preflight_file_hints": [
             [key, cache[key]["file_identity"]]
@@ -768,6 +862,8 @@ def _date_text(value: Any, *, column: str) -> str | None:
         return value.isoformat()
     if isinstance(value, bytes):
         value = value.decode("utf-8", errors="replace")
+    if column == "report_month" and isinstance(value, str) and re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", value):
+        return value
     if isinstance(value, str) and _DATE_PREFIX.match(value):
         stamp = value.strip().replace(" ", "T", 1)
         if "T" in stamp and (stamp.endswith("Z") or re.search(r"[+-]\d{2}:\d{2}$", stamp)):
@@ -781,7 +877,7 @@ def _date_text(value: Any, *, column: str) -> str | None:
 
 def parquet_footer_count(path: Path) -> int | None:
     """Exact row count without decoding unused schemas/null/time statistics."""
-    if path.name.endswith(_PARTITION_SUFFIX):
+    if _is_partition_source(path):
         stats = parquet_footer_stats(path)
         return stats["count"] if stats is not None else None
     try:
@@ -794,30 +890,12 @@ def parquet_footer_count(path: Path) -> int | None:
 
 def parquet_footer_stats(path: Path) -> dict[str, Any] | None:
     """One logical table, with every immutable member's complete byte proof."""
-    if not path.name.endswith(_PARTITION_SUFFIX):
+    if not _is_partition_source(path):
         return _legacy_parquet_footer_stats(path)
     try:
         source = _partition_snapshot(path)
-        parts = [_legacy_parquet_footer_stats(member) for member in source.members]
-        if any(part is None for part in parts):
-            return None
-        if not parts:
-            fields = [(field.name, str(field.type)) for field in source.schema]
-            return {"count": 0, "first": None, "last": None, "time_column": None,
-                "schema_id": hashlib.sha256(json.dumps(fields, ensure_ascii=False,
-                    separators=(",", ":")).encode()).hexdigest(),
-                "fields": fields, "non_null": [0] * len(fields)}
-        if any(part["schema_id"] != parts[0]["schema_id"] for part in parts):
-            return None
-        complete = all(not part["count"] or part["first"] and part["last"] for part in parts)
-        lows = [part["first"] for part in parts if part["first"]]
-        highs = [part["last"] for part in parts if part["last"]]
-        counts = list(zip(*(part["non_null"] for part in parts), strict=True))
-        result = {**parts[0], "count": sum(part["count"] for part in parts),
-                  "first": min(lows) if complete and lows else None,
-                  "last": max(highs) if complete and highs else None,
-                  "non_null": [sum(values) if all(type(value) is int for value in values) else None
-                               for values in counts]}
+        # ParquetSource authenticated every member and decoded its footer once.
+        result = _parquet_metadata_stats(source.member_footers, source.schema)
         source.verify()
         return result
     except (OSError, ValueError, RuntimeError, ImportError, KeyError, TypeError):
@@ -830,95 +908,99 @@ def _legacy_parquet_footer_stats(path: Path) -> dict[str, Any] | None:
     try:
         import pyarrow.parquet as pq
 
-        parquet = pq.ParquetFile(path)
-        metadata = parquet.metadata
-        fields = [(field.name, str(field.type)) for field in parquet.schema_arrow]
-        columns = [name for name, _ in fields]
-        # A row-group wrapper and its row count belong to the decoded footer,
-        # not to each column. Keep the original early mismatch behavior while
-        # avoiding their repeated C/Python materialization for wide tables.
-        groups = []
-        flat_schema = True
-        for group_index in range(metadata.num_row_groups):
-            group = metadata.row_group(group_index)
-            if group.num_columns != len(fields):
-                flat_schema = False
-                break
-            groups.append((group, group.num_rows))
-        non_null: list[int | None] = []
-        for column_index in range(len(fields)):
-            known = flat_schema
-            count = 0
-            for group, group_rows in groups if flat_schema else ():
-                stat = group.column(column_index).statistics
-                null_count = stat.null_count if stat is not None else None
-                if null_count is None:
-                    known = False
-                    break
-                count += group_rows - null_count
-            non_null.append(count if known else None)
-        schema_id = hashlib.sha256(
-            json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
-        date_column = next((name for name in _DATE_COLUMNS if name in columns), None) if flat_schema else None
-        if date_column is None:
-            return {"count": metadata.num_rows, "first": None, "last": None, "time_column": None,
-                    "schema_id": schema_id, "fields": fields, "non_null": non_null}
-        column_index = columns.index(date_column)
-        lows: list[str] = []
-        highs: list[str] = []
-        complete_bounds = metadata.num_row_groups > 0
-        for group, group_rows in groups:
-            if group_rows == 0:
-                continue
-            stat = group.column(column_index).statistics
-            low = _date_text(stat.min, column=date_column) if stat is not None and stat.has_min_max else None
-            high = _date_text(stat.max, column=date_column) if stat is not None and stat.has_min_max else None
-            if low is None or high is None:
-                complete_bounds = False
-            else:
-                lows.append(low)
-                highs.append(high)
-        return {
-            "count": metadata.num_rows,
-            "first": min(lows) if complete_bounds and lows else None,
-            "last": max(highs) if complete_bounds and highs else None,
-            "time_column": date_column,
-            "schema_id": schema_id,
-            "fields": fields,
-            "non_null": non_null,
-        }
+        with pq.ParquetFile(path) as parquet:
+            return _parquet_metadata_stats((parquet.metadata,), parquet.schema_arrow)
     except (OSError, ValueError, RuntimeError, ImportError):
         return None
 
 
+def _parquet_metadata_stats(footers, schema) -> dict[str, Any]:
+    fields = [(field.name, str(field.type)) for field in schema]
+    columns = [name for name, _ in fields]
+    rows = sum(footer.num_rows for footer in footers)
+    groups = [footer.row_group(index) for footer in footers for index in range(footer.num_row_groups)]
+    flat = all(group.num_columns == len(fields) for group in groups)
+    day_column = next((name for name in _DATE_COLUMNS if name in columns), None) if flat and footers else None
+    if flat and {"report_month", "instrument_type", "trading_accounts", "_dataset"}.issubset(columns) and footers:
+        day_column = "report_month"
+    day_index = columns.index(day_column) if day_column is not None else None
+    groups_with_rows = [(group, group.num_rows) for group in groups]
+    counts: list[int | None] = []
+    first = last = None
+    for index in range(len(fields)):
+        count = 0
+        complete_nulls = flat
+        lows: list[str] = []
+        highs: list[str] = []
+        complete_bounds = True
+        for group, size in groups_with_rows if flat else ():
+            stats = group.column(index).statistics
+            nulls = stats.null_count if stats is not None else None
+            if nulls is None:
+                complete_nulls = False
+                if index != day_index:
+                    break
+            else:
+                count += size - nulls
+            if index == day_index and size:
+                low = _date_text(stats.min, column=day_column) if stats is not None and stats.has_min_max else None
+                high = _date_text(stats.max, column=day_column) if stats is not None and stats.has_min_max else None
+                if low is None or high is None:
+                    complete_bounds = False
+                else:
+                    lows.append(low)
+                    highs.append(high)
+        counts.append(count if complete_nulls else None)
+        if index == day_index and complete_bounds and lows:
+            first, last = min(lows), max(highs)
+    return {
+        "count": rows, "first": first, "last": last, "time_column": day_column,
+        "schema_id": hashlib.sha256(json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest(),
+        "fields": fields, "non_null": counts,
+    }
+
+
 def _selected_files(root: Path) -> dict[str, list[Path]]:
+    frame = _SOURCE_EVENT_FRAME.get()
+    return frame.selected if frame is not None else _enumerate_selected_files(root)
+
+
+def tw_public_inventory_manifests(root: Path) -> tuple[Path, ...]:
+    return (root / "data_tw_public/dataset_manifest.json",
+            root / "artifacts/data_refresh/tw_public/research-platforms/latest/dataset_manifest.json",
+            root / "artifacts/data_refresh/tw_public/official-research-reports/latest/dataset_manifest.json",
+            *(root / "artifacts/data_refresh/tw_public/etf-filings" / stage / "dataset_manifest.json"
+              for stage in ("indexes", "holdings", "issuer-holdings")))
+
+
+def tw_public_inventory_names(root: Path) -> list[str]:
+    names = {"dgbas_release_vintages", "cbc_fx_reserve_release_vintages",
+             "cbc_money_release_vintages", "gcis_open_data_catalog", "fsc_open_data_catalog"}
+    for path in tw_public_inventory_manifests(root):
+        manifest = _read_json(path)
+        if isinstance(manifest, list):
+            names.update(row["name"] for row in manifest if isinstance(row, _RUNTIME_MAPPING_TYPES)
+                         and isinstance(row.get("name"), str) and _SAFE_NAME.fullmatch(row["name"]))
+    return sorted(names)
+
+
+def _enumerate_selected_files(root: Path) -> dict[str, list[Path]]:
     selected: dict[str, list[Path]] = {}
     base = root / "data_tw_public"
-    manifest = _read_json(base / "dataset_manifest.json")
-    names = {
-        str(row.get("name"))
-        for row in manifest
-        if isinstance(row, _RUNTIME_MAPPING_TYPES) and _SAFE_NAME.fullmatch(str(row.get("name") or ""))
-    } if isinstance(manifest, list) else set()
-    names.update(("dgbas_release_vintages", "cbc_fx_reserve_release_vintages",
-                  "cbc_money_release_vintages", "gcis_open_data_catalog",
-                  "fsc_open_data_catalog"))
-    for name in sorted(names):
-        path = base / f"{name}.parquet"
-        selected[f"tw-public:{name}"] = [path] if path.is_file() else []
+    for name in tw_public_inventory_names(root):
+        selected[f"tw-public:{name}"] = _pattern_sources(base,f'{name}.parquet')
     overnight_path = base / "supplemental/cbc_overnight_official_pages.parquet"
-    selected["tw-public:cbc_overnight_official_pages"] = [overnight_path] if overnight_path.is_file() else []
+    selected["tw-public:cbc_overnight_official_pages"] = _pattern_sources(base,'supplemental/cbc_overnight_official_pages.parquet')
     annual_path = base / "supplemental/cbc_usdtwd_annual_pages.parquet"
-    selected["tw-public:cbc_usdtwd_annual_pages"] = [annual_path] if annual_path.is_file() else []
+    selected["tw-public:cbc_usdtwd_annual_pages"] = _pattern_sources(base,'supplemental/cbc_usdtwd_annual_pages.parquet')
     mof_dates_path = base / "supplemental/mof_macro_release_dates.parquet"
-    selected["tw-public:mof_macro_release_dates"] = [mof_dates_path] if mof_dates_path.is_file() else []
+    selected["tw-public:mof_macro_release_dates"] = _pattern_sources(base,'supplemental/mof_macro_release_dates.parquet')
     trade_pdf_path = base / "supplemental/mof_trade_release_values.parquet"
-    selected["tw-public:mof_trade_release_values"] = [trade_pdf_path] if trade_pdf_path.is_file() else []
+    selected["tw-public:mof_trade_release_values"] = _pattern_sources(base,'supplemental/mof_trade_release_values.parquet')
     original_mof_path = base / "supplemental/mof_original_release_archive.parquet"
-    selected["tw-public:mof_original_release_archive"] = [original_mof_path] if original_mof_path.is_file() else []
+    selected["tw-public:mof_original_release_archive"] = _pattern_sources(base,'supplemental/mof_original_release_archive.parquet')
     provisional_path = root / "artifacts/data_quality/tw_public_provisional_macro/events.parquet"
-    selected["tw-public:provisional_macro_feature_events"] = [provisional_path] if provisional_path.is_file() else []
+    selected["tw-public:provisional_macro_feature_events"] = _pattern_sources(root,'artifacts/data_quality/tw_public_provisional_macro/events.parquet')
     selected["tw-public:mops_xbrl_quarterly"] = _sorted_paths(
         base.glob("mops_xbrl/normalized/*/*/*/facts.parquet")
     )
@@ -962,7 +1044,7 @@ def _selected_files(root: Path) -> dict[str, list[Path]]:
 
 def _aggregate(paths: list[Path], cache: Mapping[str, Any], *,
                observation: _SourceObservation | None = None, dataset: str = "",
-               refresh_entry=None) -> dict[str, Any]:
+               refresh_entry=None, feature_groups=None, feature_schemas=None) -> dict[str, Any]:
     total = len(paths)
     inspected = 0
     invalid = 0
@@ -978,7 +1060,7 @@ def _aggregate(paths: list[Path], cache: Mapping[str, Any], *,
                 observation.observe(dataset, path, None, entry=None)
             continue
         try:
-            stat = path.stat()
+            stat = _observed_stat(path)
         except OSError:
             if observation is not None:
                 observation.observe(dataset, path, None, entry=entry)
@@ -990,6 +1072,10 @@ def _aggregate(paths: list[Path], cache: Mapping[str, Any], *,
             continue
         if not _entry_matches_stat(entry, stat, path=path, observed_identity=observed_identity):
             continue
+        if feature_groups is not None:
+            info = _feature_stats(entry, feature_schemas)
+            if info is not None:
+                feature_groups.setdefault(info['schema_id'], []).append(info)
         if entry.get("error") == "invalid_parquet":
             invalid += 1
             continue
@@ -1081,6 +1167,23 @@ def _read_footer_entry(path, source_stat, schemas, refreshed_schemas):
             "file_identity": source_identity, "stats": stats}, after_stat
 
 
+def _record_rollups(output):
+    tw_parts=[v for k,v in output.items() if k.startswith('tw-public:') and k!='tw-public:mops_xbrl_quarterly']
+    output['group:tw-public']=_combine(tw_parts)
+    output['group:yahoo-market']=_combine([output[f'yahoo:{asset}'] for asset in _YAHOO_CLASSES])
+    output['yahoo:equities']=_combine([output['yahoo:tw_stocks'],output['yahoo:us_stocks']])
+    by_group={}
+    for family,(group,_,_,primary) in PHYSICAL_FAMILIES.items():
+        if primary:by_group.setdefault(group,[]).append(output[f'physical:{family}'])
+    for group,parts in by_group.items():
+        present=[p for p in parts if p['files_total']];missing=len(parts)-len(present)
+        output[f'group:{group}']=_combine(present)
+        output[f'group:{group}']['missing_families']=missing
+        output[f'group:{group}']['basis']=(
+            '僅合計清冊明列的主表 Parquet 儲存列；衍生視圖另列，不重複加總。不同表的列數不是唯一市場事件，亦非 PIT 可用性。'
+            +(f' {missing} 項預期主表尚無實存檔案。' if missing else ''))
+
+
 def _build_record_inventory_unlocked(
     repo_root: Path, *, refresh: bool = False, max_refresh_files: int = DEFAULT_REFRESH_FILES,
     snapshot: InventorySnapshot | None = None,
@@ -1113,6 +1216,8 @@ def _build_record_inventory_unlocked(
         snapshot.changed_dataset_ids = None
         snapshot.verified_features = None
         snapshot.unchanged_selection = None
+        snapshot.previous_payload = None
+        snapshot.changed_paths = None
     if not refresh and isinstance(payload, _RUNTIME_MAPPING_TYPES) and payload.get("version") == INVENTORY_VERSION:
         datasets = payload.get("datasets")
         files = payload.get("files")
@@ -1173,7 +1278,7 @@ def _build_record_inventory_unlocked(
     if refresh:
         for key, path in all_paths.items():
             try:
-                stat = path.stat()
+                stat = _observed_stat(path)
             except OSError:
                 unavailable_during_refresh = True
                 all_entries_unchanged = False
@@ -1273,7 +1378,6 @@ def _build_record_inventory_unlocked(
     signature_scan_ms = round((time.perf_counter() - stage_start) * 1_000, 3)
     stage_start = time.perf_counter()
     observation = _SourceObservation()
-    feature_observation = _SourceObservation()
     feature_datasets = []
     feature_verification_ms = 0.0
     aggregated_paths: set[str] = set()
@@ -1298,16 +1402,24 @@ def _build_record_inventory_unlocked(
         return updated, after_stat
     output = {}
     for name, paths in selected.items():
+        groups = {} if capture_features and snapshot is not None else None
+        verified_at = time.perf_counter()
         observation.start(name)
         output[name] = _aggregate(paths, cache, observation=observation, dataset=name,
-                                  refresh_entry=reconcile_entry if capture_features and refresh else None)
-        if capture_features and snapshot is not None:
-            verified_at = time.perf_counter()
-            feature_observation.start(name)
-            feature_datasets.append(_scan_feature_dataset(name, paths, cache, schemas, output, feature_observation))
+                                  refresh_entry=reconcile_entry if capture_features and refresh else None,
+                                  feature_groups=groups, feature_schemas=schemas)
+        if groups is not None:
+            # The record pass already bound each accepted footer to an actual
+            # file identity. Capture those same immutable inputs, rather than
+            # observing mutable files again and starving publication forever.
+            feature_datasets.append(FeatureDataset(name,len(paths),sum(map(len,groups.values())),
+                observation.dataset_root(name),groups,schemas,output[name]))
             feature_verification_ms += (time.perf_counter() - verified_at) * 1_000
         aggregated_paths.update(str(path) for path in paths)
-    feature_verified_at_utc = datetime.now(UTC).isoformat() if feature_datasets else None
+    event_frame = _SOURCE_EVENT_FRAME.get()
+    feature_verified_at_utc = (datetime.fromtimestamp(event_frame.head['observed_at_ns'] / 1e9, UTC).isoformat()
+                              if feature_datasets and event_frame is not None else
+                              datetime.now(UTC).isoformat() if feature_datasets else None)
     source_observation_root = observation.root()
     if not recently_refreshed and isinstance(payload, _RUNTIME_MAPPING_TYPES):
         previous_recent = payload.get("recently_refreshed_files")
@@ -1348,8 +1460,10 @@ def _build_record_inventory_unlocked(
         "source_observation_matches_cache": observation.matches_cache,
         "recently_refreshed_files": recently_refreshed,
     }
+    delta_details: dict[str, Any] = {}
     delta = (
-        inventory_dataset_delta(payload, current_payload, selected, memberships=dataset_memberships)
+        inventory_dataset_delta(payload, current_payload, selected, memberships=dataset_memberships,
+                                details=delta_details)
         if isinstance(payload, _RUNTIME_MAPPING_TYPES) else None
     )
     changed_dataset_ids = sorted(delta) if delta is not None else None
@@ -1420,8 +1534,10 @@ def _build_record_inventory_unlocked(
         snapshot.changed_dataset_ids = (
             frozenset(changed_dataset_ids) if changed_dataset_ids is not None else None
         )
-        if (feature_datasets and observation.matches_cache and feature_observation.matches_cache
-                and feature_observation.root() == source_observation_root):
+        if capture_features and delta is not None and previous_cache_signature is not None:
+            snapshot.previous_payload = payload
+            snapshot.changed_paths = delta_details["changed_paths"]
+        if feature_datasets and observation.matches_cache:
             snapshot.verified_features = _VerifiedFeatures(
                 current_payload, selected, snapshot.cache_signature, feature_revision,
                 source_observation_root, True, tuple(feature_datasets),
@@ -1466,18 +1582,49 @@ def build_record_inventory(
     incremental_stats: bool = False,
     incremental_schemas: bool = False,
     capture_features: bool = False,
+    incremental_headers: bool = False,
+    observer_deadline_seconds: float | None = None,
+    max_footer_refresh_seconds: float | None = None,
 ) -> dict[str, Any]:
-    with _partition_snapshot_scope():
-        return _build_record_inventory(repo_root, refresh=refresh,
+    frame = snapshot.source_frame if snapshot is not None else None
+    if snapshot is not None:snapshot.incremental_headers=incremental_headers
+    socket_path = os.environ.get("STOCKAGENT_MONITOR_SOURCE_EVENTS_SOCKET")
+    owned_frame = False
+    if refresh and socket_path:
+        from stockagent.live.source_event_index import SourceFrame, SourceProofUnavailable, SourceSnapshotTimeout
+        if frame is not None:
+            frame.close()
+        try:
+            if observer_deadline_seconds is None:
+                frame = SourceFrame.live(repo_root, socket_path)
+            else:
+                frame = SourceFrame.live(repo_root, socket_path, deadline_seconds=observer_deadline_seconds)
+        except SourceSnapshotTimeout as exc:
+            raise SourceProofUnavailable(str(exc)) from exc
+        except OSError as exc:
+            if observer_deadline_seconds is None:
+                raise
+            raise SourceProofUnavailable("source observer socket unavailable within the snapshot budget") from exc
+        if snapshot is not None:
+            snapshot.source_frame = frame
+        else:
+            owned_frame = True
+    try:
+        with source_frame_scope(frame), _partition_snapshot_scope():
+            return _build_record_inventory(repo_root, refresh=refresh,
                                        max_refresh_files=max_refresh_files, snapshot=snapshot,
                                        incremental_store=incremental_store, incremental_metadata=incremental_metadata,
                                        incremental_stats=incremental_stats, incremental_schemas=incremental_schemas,
-                                       capture_features=capture_features)
+                                       capture_features=capture_features,incremental_headers=incremental_headers,
+                                       max_footer_refresh_seconds=max_footer_refresh_seconds)
+    finally:
+        if owned_frame:
+            frame.close()
 
 
 def _build_record_inventory(repo_root, *, refresh, max_refresh_files, snapshot, incremental_store=False,
                             incremental_metadata=False, incremental_stats=False, incremental_schemas=False,
-                            capture_features=False):
+                            capture_features=False,incremental_headers=False,max_footer_refresh_seconds=None):
     """Read the inventory, serializing refreshes across snapshot processes."""
 
     if not refresh:
@@ -1499,13 +1646,20 @@ def _build_record_inventory(repo_root, *, refresh, max_refresh_files, snapshot, 
                 observation=preflight_observation,
             )
             preflight_observation["wall_ms"] = round((time.perf_counter() - probe_started) * 1_000, 3)
-            if quick is not None:
+            if quick is not None and (not incremental_headers or quick.get('record_event_policy')):
                 quick["preflight_observation"] = preflight_observation
                 if not (incremental_store and record_store_needs_migration(
                         Path(repo_root) / "artifacts/live/data_monitor/record_inventory_cache.json",
                         quick["cached_files"], partitioned_metadata=incremental_metadata, factored_stats=incremental_stats,
                         interned_schemas=incremental_schemas)):
                     return _runtime_validation_observation(quick)
+            if incremental_headers:
+                from stockagent.live.data_monitor_record_events import build_record_events
+                result=build_record_events(repo_root,snapshot=snapshot,max_refresh_files=max_refresh_files,
+                                           capture_features=capture_features,
+                                           max_footer_refresh_seconds=max_footer_refresh_seconds)
+                result['preflight_observation']=preflight_observation
+                return _runtime_validation_observation(result)
             result = _build_record_inventory_unlocked(
                 repo_root, refresh=True, max_refresh_files=max_refresh_files,
                 snapshot=snapshot, fast_index_miss=True,
@@ -1534,8 +1688,10 @@ class FeatureDataset:
     by_schema: Mapping[str, list[Mapping[str, Any]]]
     schemas: Mapping[str, Any]
     dataset_info: Mapping[str, Any]
+    record_facts_root: str | None = None
 
-    def rows(self, *, timing_ms: dict[str, float] | None = None) -> list[dict[str, Any]]:
+    def rows(self, *, timing_ms: dict[str, float] | None = None,
+             _counts: Mapping[str, tuple[int, int]] | None = None) -> list[dict[str, Any]]:
         started = time.perf_counter()
         by_field: dict[str, dict[str, Any]] = {}
         by_schema = self.by_schema
@@ -1544,8 +1700,9 @@ class FeatureDataset:
             # A schema's field names/types and row totals are shared by all
             # members. Sum Python integers by column (no float/uint overflow).
             row_count = sum(int(info.get("count") or 0) for info in members)
-            columns = zip(*(info["non_null"] for info in members), strict=True)
-            for (name, dtype), counts in zip(schemas[schema_id], columns, strict=True):
+            columns = (zip(schemas[schema_id], zip(*(info["non_null"] for info in members), strict=True), strict=True)
+                       if _counts is None else ((pair, None) for pair in schemas[schema_id]))
+            for (name, dtype), counts in columns:
                 field = by_field.get(name)
                 if field is None:
                     field = {
@@ -1557,6 +1714,8 @@ class FeatureDataset:
                 field["types"].add(dtype)
                 field["files_with_field"] += len(members)
                 field["rows_with_field"] += row_count
+                if _counts is not None:
+                    continue
                 # JSON cache values are normally all integers. Let the C
                 # accumulator handle that common case instead of creating a
                 # Python list and type-checking millions of cells each cycle.
@@ -1572,7 +1731,23 @@ class FeatureDataset:
                     known = [value for value in counts if isinstance(value, int)]
                     field["non_null_known_files"] += len(known)
                     field["verified_non_null"] += sum(known)
+        if _counts is not None:
+            for name, field in by_field.items():
+                known, total = _counts.get(name, (0, 0))
+                if (type(known) is not int or type(total) is not int
+                        or not 0 <= known <= field["files_with_field"] or total < 0):
+                    # An optional projection proof is never a data-error gate.
+                    return self.rows(timing_ms=timing_ms)
+                field["non_null_known_files"], field["verified_non_null"] = known, total
         aggregated_at = time.perf_counter()
+        rows = self._render_rows(by_field)
+        if timing_ms is not None:
+            timing_ms["aggregate_fields"] = timing_ms.get("aggregate_fields", 0.0) + (aggregated_at - started) * 1_000
+            timing_ms["emit_rows"] = timing_ms.get("emit_rows", 0.0) + (time.perf_counter() - aggregated_at) * 1_000
+        return rows
+
+    def _render_rows(self, by_field) -> list[dict[str, Any]]:
+        """Canonical public facts for independently validated sufficient stats."""
         rows: list[dict[str, Any]] = []
         for name, field in by_field.items():
             complete = self.valid_files == self.files_total and field["non_null_known_files"] == field["files_with_field"]
@@ -1592,9 +1767,6 @@ class FeatureDataset:
                 "dataset_last": self.dataset_info.get("last"),
                 "dataset_bounds_state": self.dataset_info.get("bounds_state", "unavailable"),
             })
-        if timing_ms is not None:
-            timing_ms["aggregate_fields"] = timing_ms.get("aggregate_fields", 0.0) + (aggregated_at - started) * 1_000
-            timing_ms["emit_rows"] = timing_ms.get("emit_rows", 0.0) + (time.perf_counter() - aggregated_at) * 1_000
         return rows
 
 
@@ -1619,6 +1791,17 @@ class _VerifiedFeatures:
     verification_ms: float
 
 
+def _feature_stats(entry, schemas):
+    """Canonical feature acceptance, after the caller's identity proof."""
+    info = entry.get('stats')
+    if not isinstance(info, _RUNTIME_MAPPING_TYPES):
+        return None
+    fields,non_null = schemas.get(info.get('schema_id')),info.get('non_null')
+    if not isinstance(fields,(list,SharedSchema)) or not isinstance(non_null,_COUNT_VECTOR_TYPE) or len(fields)!=len(non_null):
+        return None
+    return info
+
+
 def _scan_feature_dataset(dataset, paths, cache, schemas, datasets, observation):
     by_schema: dict[str, list[Mapping[str, Any]]] = {}
     valid_files = 0
@@ -1628,25 +1811,90 @@ def _scan_feature_dataset(dataset, paths, cache, schemas, datasets, observation)
             observation.observe(dataset, path, None, entry=None)
             continue
         try:
-            source_stat = path.stat()
+            source_stat = _observed_stat(path)
         except OSError:
             observation.observe(dataset, path, None, entry=entry)
             continue
         observed_identity = observation.observe(dataset, path, source_stat, entry=entry)
         if not _entry_matches_stat(entry, source_stat, path=path, observed_identity=observed_identity):
             continue
-        info = entry.get("stats")
-        if not isinstance(info, _RUNTIME_MAPPING_TYPES):
-            continue
-        fields = schemas.get(info.get("schema_id"))
-        non_null = info.get("non_null")
-        if not isinstance(fields, (list, SharedSchema)) or not isinstance(non_null, _COUNT_VECTOR_TYPE) or len(fields) != len(non_null):
+        info = _feature_stats(entry, schemas)
+        if info is None:
             continue
         valid_files += 1
         by_schema.setdefault(info["schema_id"], []).append(info)
     dataset_info = datasets.get(dataset, {}) if isinstance(datasets, _RUNTIME_MAPPING_TYPES) else {}
     return FeatureDataset(dataset, len(paths), valid_files, observation.dataset_root(dataset),
                           by_schema, schemas, dataset_info if isinstance(dataset_info, _RUNTIME_MAPPING_TYPES) else {})
+
+
+def feature_non_null_delta(dataset, paths, snapshot, previous_rows):
+    """Update integer/null sums from the exact preceding read-only frame.
+
+    The caller first binds the encoded prior rows to the preceding DB identity,
+    ABI and source root. Prior membership must match its bound hash, including
+    additions/removals; an ambiguous reassignment requires full reduction.
+    Every current file is still checked by the scan.
+    Schema shape, types, row totals, bounds and final rows are rebuilt fresh.
+    """
+    before, after, prepared = snapshot.previous_payload, snapshot.payload, snapshot.verified_features
+    if (not isinstance(before, _RUNTIME_MAPPING_TYPES) or not isinstance(after, _RUNTIME_MAPPING_TYPES)
+            or snapshot.changed_paths is None or prepared is None
+            or prepared.payload is not after or prepared.selected is not snapshot.selected
+            or prepared.cache_signature != snapshot.cache_signature
+            or not any(item is dataset for item in prepared.datasets)):
+        return None
+    old_members, new_members = _bound_dataset_memberships(before), _bound_dataset_memberships(after)
+    if old_members is None or new_members is None:
+        return None
+    owner = dataset.dataset_id
+    current_paths = [str(path) for path in paths]
+    old_files, new_files = before.get("files"), after.get("files")
+    if not isinstance(old_files, _RUNTIME_MAPPING_TYPES) or not isinstance(new_files, _RUNTIME_MAPPING_TYPES):
+        return None
+    if old_members.get(owner) == new_members.get(owner):
+        prior_paths = current_paths
+    else:
+        # A candidate is usable only if it reproduces the exact prior owner's
+        # order-sensitive hash. Globally new/removed files are enough for the
+        # common append/delete case; moves between owners remain conservative.
+        prior_paths = [path for path in current_paths if path in old_files]
+        def bound(candidate):
+            return _dataset_memberships({owner: candidate})[owner] == old_members.get(owner)
+        if not bound(prior_paths):
+            prior_paths = sorted(set(prior_paths) | (old_files.keys() - new_files.keys()))
+            if not bound(prior_paths):
+                return None
+    counts = {}
+    for owner, name, known, total in previous_rows:
+        if (owner != dataset.dataset_id or type(name) is not str or name in counts
+                or type(known) is not int):
+            return None
+        if total is None and known == 0:
+            total = 0
+        if type(total) is not int or total < 0 or known < 0:
+            return None
+        counts[name] = [known, total]
+    prior_set, current_set = set(prior_paths), set(current_paths)
+    changed = (snapshot.changed_paths & (prior_set | current_set)) | (prior_set ^ current_set)
+    for payload, sign, members in ((before, -1, prior_set), (after, 1, current_set)):
+        files, schemas = payload.get("files"), payload.get("schemas")
+        if not isinstance(files, _RUNTIME_MAPPING_TYPES) or not isinstance(schemas, _RUNTIME_MAPPING_TYPES):
+            return None
+        for path in changed & members:
+            entry = files.get(path)
+            info = entry.get("stats") if isinstance(entry, _RUNTIME_MAPPING_TYPES) else None
+            if not isinstance(info, _RUNTIME_MAPPING_TYPES):
+                continue
+            fields, values = schemas.get(info.get("schema_id")), info.get("non_null")
+            if not isinstance(fields, (list, SharedSchema)) or not isinstance(values, _COUNT_VECTOR_TYPE) or len(fields) != len(values):
+                continue  # Same invalid-footer classification as the canonical scan.
+            for (name, _dtype), value in zip(fields, values, strict=True):
+                if isinstance(value, int):  # Retain legacy bool/int and missing-count semantics.
+                    state = counts.setdefault(name, [0, 0])
+                    state[0] += sign
+                    state[1] += sign * value
+    return {name: tuple(value) for name, value in counts.items()}
 
 
 class FeatureInventoryScan:
@@ -1661,8 +1909,12 @@ class FeatureInventoryScan:
                  timing_ms: dict[str, float] | None = None) -> None:
         started = time.perf_counter()
         root = Path(repo_root)
+        self.source_frame = snapshot.source_frame if snapshot is not None else None
         if snapshot is not None:
             snapshot.check_root(root)
+            if snapshot.incremental_headers and snapshot.payload is None:
+                from stockagent.live.data_monitor_record_events import prepare_snapshot
+                prepare_snapshot(root,snapshot)
         if snapshot is not None and snapshot.payload is not None:
             payload = snapshot.payload
         else:
@@ -1678,6 +1930,8 @@ class FeatureInventoryScan:
                 snapshot.previous_cache_signature = None
                 snapshot.cache_signature = None
                 snapshot.changed_dataset_ids = None
+                snapshot.previous_payload = None
+                snapshot.changed_paths = None
         if not isinstance(payload, _RUNTIME_MAPPING_TYPES) or payload.get("version") != INVENTORY_VERSION:
             raise ValueError("waiting_inventory")
         self.cache = payload.get("files", {})
@@ -1706,7 +1960,7 @@ class FeatureInventoryScan:
                               "emit_rows": 0.0})
 
     def __iter__(self):
-        with _partition_snapshot_scope():
+        with source_frame_scope(self.source_frame), _partition_snapshot_scope():
             yield from self._iterate()
 
     def _iterate(self):

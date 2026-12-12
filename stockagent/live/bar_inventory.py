@@ -18,6 +18,7 @@ from pathlib import Path
 import time
 import zlib
 
+from stockagent import private_json
 from stockagent.live.data_monitor_inventory import PHYSICAL_FAMILIES, _pattern_sources
 from stockagent.live.tick_inventory import (
     HISTORY, KINDS, MARKETS, _Sources, _database, _db_paths, _json, _page_row, _signature,
@@ -269,9 +270,12 @@ def _project_dates(path, *, previous=None, chunks=None):
             nulls += facts[2]
         if rows != source.rows:
             raise ValueError("date projection row accounting mismatch")
+        source_identity = before if source.manifest is None else [*before, hashlib.sha256(json.dumps(
+            [source.byte_sha256, source.signatures], sort_keys=True, separators=(",", ":")).encode()).hexdigest()]
     if _signature(path) != before:
         raise ValueError("source changed during date projection")
-    result = {"bitmap": _encode(bits), "count": rows, "null_dates": nulls, "members": members}
+    result = {"bitmap": _encode(bits), "count": rows, "null_dates": nulls, "members": members,
+              "source_identity": source_identity}
     if policy is not None:
         result.update(member_dates=member_dates, member_date_policy=policy)
     if chunk_keys:
@@ -280,20 +284,29 @@ def _project_dates(path, *, previous=None, chunks=None):
 
 
 class _DateCensus:
-    def __init__(self, previous, seconds):
+    def __init__(self, previous, seconds, *, source_frame=None, advance_groups=True):
+        self.source_frame = source_frame
+        self.advance_groups = advance_groups
         self.previous = previous.get("dates", {})
-        self.current = {}
-        self.chunks = dict(previous.get("date_chunks", {})) if type(previous.get("date_chunks", {})) is dict else {}
+        self.current = self.previous.fork() if hasattr(self.previous, "fork") else {}
+        saved_chunks = previous.get("date_chunks", {})
+        self.chunks = (saved_chunks.fork() if hasattr(saved_chunks, "fork") else
+                       dict(saved_chunks) if type(saved_chunks) is dict else {})
         self.used_chunks = set()
         self.remaining_seconds = seconds
         self.cold_seconds = 0.
-        self.groups = dict(previous.get("date_groups", {}))
+        saved_groups = previous.get("date_groups", {})
+        self.groups = saved_groups.fork() if hasattr(saved_groups, "fork") else dict(saved_groups)
+        self.index = None
+        if hasattr(self.current, "store"):
+            from stockagent.live.incremental_date_groups import DateGroupIndex
+            self.index = DateGroupIndex(self.current.store.connection)
         self.generation = previous.get("cycle", 0)
         self.reads = self.pending = self.invalid = self.hits = 0
         # Many independent partitions contain exactly the same date set. The
         # bitmap string determines only its integer; every path/member identity
         # is still checked below. Bound retention to this census, not the daemon.
-        repeated = Counter(entry["bitmap"] for entry in self.previous.values()
+        repeated = Counter(entry["bitmap"] for entry in (() if self.index else self.previous.values())
                            if isinstance(entry, dict) and isinstance(entry.get("bitmap"), str))
         decoded = {}
         fallback = lru_cache(maxsize=256)(_decode)
@@ -305,11 +318,33 @@ class _DateCensus:
             return decoded[value]
         self.decode_bitmap = decode_bitmap
 
-    def collect(self, paths):
+    def collect(self, paths, *, group=None):
+        if self.index is not None and group is not None and self.source_frame is not None:
+            result = self._event_collect(paths, group)
+            if result is not None:
+                return result
         bits = known = pending = invalid = nulls = 0
+        # A FinLab receipt always names one logical source. Its already guarded
+        # bitmap is the union itself; allocating a per-day reference table for
+        # every receipt would multiply storage without reducing any work.
+        indexed = (self.advance_groups and self.index is not None and group is not None
+                   and not (group.startswith("finlab:") and len(paths) == 1))
+        contributions = {} if indexed else None
+        source_digest = hashlib.sha256(b"date-source-members-v1\0") if indexed else None
+        # These policies describe loaded code, not an individual source. Read
+        # them once per group while retaining every path/member identity check.
+        member_policy, chunk_policy = _date_member_policy(), _date_chunk_policy()
         for path in paths:
             key = str(path)
-            signature = _signature(path)
+            captured = None
+            if self.source_frame is not None:
+                try:
+                    captured = self.source_frame.identity(path)
+                except KeyError:
+                    pass
+            signature = captured[:5] if captured is not None else _signature(path)
+            if indexed:
+                source_digest.update(private_json.compact_sorted_bytes([key, signature]))
             # A shared physical file can appear in several labelled groups.
             # Recheck its identity below, but reuse this census's completed
             # projection before consulting the previous generation.
@@ -318,19 +353,29 @@ class _DateCensus:
             # BOTH the pointer and all verified member identities are stable.
             manifest = key.endswith(".manifest.json")
             reusable = signature is not None and entry.get("signature") == signature and (
-                not manifest or "error" not in entry and "members" in entry
-                and entry.get("member_date_policy", _date_member_policy()) == _date_member_policy()
+                not manifest or captured is not None and entry.get("source_identity") == captured
+                or "error" not in entry and "members" in entry
+                and entry.get("member_date_policy", member_policy) == member_policy
                 and all(_signature(member) == identity for member, identity in entry["members"]))
             if "error" in entry and entry.get("audit_version") != _DATE_AUDIT_VERSION:
                 reusable = False
-            if "date_chunk_policy" in entry and entry["date_chunk_policy"] != _date_chunk_policy():
+            if "date_chunk_policy" in entry and entry["date_chunk_policy"] != chunk_policy:
                 reusable = False
             if reusable:
                 self.hits += 1
             elif self.remaining_seconds <= 0:
                 pending += 1
+                if indexed:
+                    n, _ = contributions.get(key, (0, None))
+                    contributions[key] = (n + 1, None)
                 continue
             else:
+                if captured is not None and signature != _signature(path):
+                    pending += 1
+                    if indexed:
+                        n, _ = contributions.get(key, (0, None))
+                        contributions[key] = (n + 1, None)
+                    continue
                 self.reads += 1
                 started = time.monotonic()
                 try:
@@ -345,17 +390,34 @@ class _DateCensus:
                     self.remaining_seconds -= elapsed
                     self.cold_seconds += elapsed
             self.current[key] = entry
+            if indexed:
+                n, _ = contributions.get(key, (0, None))
+                contributions[key] = (n + 1, entry)
             references = entry.get("date_chunk_keys", [])
             if type(references) is list:
                 self.used_chunks.update(key for key in references if type(key) is str)
             if "error" in entry:
                 invalid += 1
             else:
-                bits |= self.decode_bitmap(entry["bitmap"])
+                if not indexed:
+                    bits |= self.decode_bitmap(entry["bitmap"])
                 known += entry["count"]
                 nulls += entry["null_dates"]
         self.pending += pending
         self.invalid += invalid
+        if indexed:
+            from stockagent.live.incremental_date_groups import DateProofUnavailable
+            policy = hashlib.sha256(private_json.compact_sorted_bytes(
+                [_DATE_AUDIT_VERSION, member_policy, chunk_policy])).hexdigest()
+            # Until an event frame supplies an authenticated membership delta,
+            # the existing caller explicitly reconciles this affected group.
+            # Cache values and shared bitmaps are still reduced only once.
+            try:
+                return self.index.update(group, contributions, input_root=source_digest.hexdigest(),
+                                         policy=policy, complete=True)
+            except DateProofUnavailable:
+                return self.index.update(group, contributions, input_root=source_digest.hexdigest(),
+                                         policy=policy, complete=True, repair=True)
         return {"days": bits.bit_count() if not (pending or invalid or nulls) and paths else None,
                 "known_days": bits.bit_count() if paths else None,
                 "known_earliest_date": date.fromordinal(_EPOCH + (bits & -bits).bit_length() - 1).isoformat() if bits else None,
@@ -363,6 +425,95 @@ class _DateCensus:
                 "known_count": known, "date_files_pending": pending,
                 "invalid_date_files": invalid, "null_date_rows": nulls,
                 "day_statistics_state": "verified" if paths and not (pending or invalid or nulls) else "partial"}
+
+    def _event_collect(self, paths, group):
+        """Use exact source membership/FID deltas; no per-file warm walk."""
+        from stockagent.live.incremental_date_groups import DateProofUnavailable
+        frame = self.source_frame
+        owner = group if group in frame.selected and paths is frame.selected[group] else None
+        singleton = None
+        if owner is None:
+            if len(paths) != 1:
+                return None
+            try:
+                singleton = frame.identity(paths[0])
+            except KeyError:
+                return None
+            return self.collect(paths)
+        proof = frame.owner(owner) if owner else None
+        root = hashlib.sha256(private_json.compact_sorted_bytes(
+            [owner, proof.root, proof.size] if owner else [str(paths[0]), singleton])).hexdigest()
+        policy = hashlib.sha256(private_json.compact_sorted_bytes(
+            [_DATE_AUDIT_VERSION, _date_member_policy(), _date_chunk_policy()])).hexdigest()
+        cursor = [frame.head['epoch'], frame.head['sequence']]
+        head = self.index.head(group)
+        ready = self.index.lookup(group, root, policy, allow_pending=self.remaining_seconds <= 0)
+        if ready is not None:
+            self.hits += head['files']
+            self.pending += ready['date_files_pending']
+            self.invalid += ready['invalid_date_files']
+            if self.advance_groups:
+                self.index.advance(group, cursor)
+            return ready
+        previous_cursor = head.get('cursor') if head else None
+        complete = (head is None or head['policy'] != policy or not isinstance(previous_cursor, list)
+                    or len(previous_cursor) != 2 or previous_cursor[0] != cursor[0])
+        if complete or owner is None:
+            selected = list(paths)
+            complete = True
+            membership = None  # Loading the full frame selection already authenticates membership.
+            changed = None
+        else:
+            changed = frame.delta(head['cursor'][0], head['cursor'][1], owner=owner).get(owner, set())
+            pending = set(self.index.pending_paths(group)) if self.remaining_seconds > 0 and head['pending'] else set()
+            selected = sorted(changed | pending)
+            membership = proof.get_many(selected)
+        contributions = {}
+        previous_pending, previous_invalid = self.pending, self.invalid
+        for path in selected:
+            key = str(path)
+            if membership is not None and membership[key] is None:
+                contributions[key] = None
+                continue
+            # Unchanged pending members already have a counted contribution.
+            # Stop retrying those when this iteration's cold read budget is spent.
+            if changed is not None and key not in changed and self.remaining_seconds <= 0:
+                continue
+            # The canonical reader still fences all new date-column work with
+            # actual before/after source signatures. Only reuse uses the frame.
+            observed_pending = self.pending
+            self.collect([path])
+            entry = self.current.get(key)
+            if self.pending != observed_pending:
+                entry = None
+            contributions[key] = (1, entry)
+        connection = self.index.connection
+        if not self.advance_groups:
+            connection.execute('SAVEPOINT date_group_preview')
+        try:
+            try:
+                result = self.index.update(group, contributions, input_root=root, policy=policy,
+                                           complete=complete, cursor=cursor)
+            except DateProofUnavailable:
+                if os.environ.get('STOCKAGENT_MONITOR_RECORD_EVENTS')=='1':
+                    raise  # Preserve the last publication; explicit repair owns missing proofs.
+                contributions = {}
+                for path in paths:
+                    before = self.pending
+                    self.collect([path])
+                    contributions[str(path)] = (1, self.current.get(str(path)) if self.pending == before else None)
+                result = self.index.update(group, contributions, input_root=root, policy=policy,
+                                           complete=True, cursor=cursor, repair=True)
+        finally:
+            if not self.advance_groups:
+                # Maintenance may warm file/chunk dates ahead of the publisher,
+                # but must not move the publisher's group/cursor backwards on
+                # its next frozen record frame. CacheMap writes are still staged.
+                connection.execute('ROLLBACK TO date_group_preview')
+                connection.execute('RELEASE date_group_preview')
+        self.pending = previous_pending + result['date_files_pending']
+        self.invalid = previous_invalid + result['invalid_date_files']
+        return result
 
 
 def _physical(root, records, census, *, selected=None, registry=None):
@@ -431,7 +582,7 @@ def _physical(root, records, census, *, selected=None, registry=None):
             pattern = PHYSICAL_FAMILIES[key.removeprefix("physical:")][2]
         paths = selected[key] if selected is not None and key in selected else _pattern_sources(root, pattern) if pattern else []
         before_reads = census.reads
-        dates = census.collect(paths)
+        dates = census.collect(paths, group=key)
         old_group = census.groups.get(key, {})
         census.groups[key] = {"pending": dates["date_files_pending"],
             "served": census.generation if census.reads > before_reads else old_group.get("served", -1)}
@@ -453,7 +604,8 @@ def _physical(root, records, census, *, selected=None, registry=None):
     return rows
 
 
-def _finlab(root, sources, census):
+def _finlab(root, sources, census, *, receipt_projection=None):
+    from stockagent.live.finlab_receipt_projection import PREFIX,project
     rows = []
     index = root / "data_finlab/intraday/market_index.sqlite3"
     for kind, title, role, status in (
@@ -477,18 +629,17 @@ def _finlab(root, sources, census):
     daily = {"price", "price_earning_ratio", "after_market_fixed_price", "after_market_odd_lot_trade",
              "futures_price", "institutional_investors_trading_summary", "margin_transactions",
              "futures_institutional_investors_trading_summary", "futures_institutional_investors_trading_summary_after_hours"}
-    receipt_keys = {"dataset", "status", "rows", "rows_with_values", "non_null_values", "parquet_path",
-                    "source_index_dtype", "first_non_null_source_index", "last_non_null_source_index",
-                    "event_time_column", "first_event_at", "last_event_at"}
     for path in sorted((root / "data_finlab/receipts").glob("*.json")):
-        key = "finlab-receipt-v2:" + str(path)
-        receipt = sources.read(key, [path], lambda path=path: {k: v for k, v in _json(path).items() if k in receipt_keys})
+        key = PREFIX + str(path)
+        receipt = sources.read(key, [path], lambda path=path: project(_json(path)))
+        if key in sources.current:
+            # Only the stable source-cache entry can qualify the later public
+            # read. A racing loader result is deliberately not shared.
+            if receipt_projection is not None:receipt_projection.remember(path,sources.current[key])
+            old_key='finlab-receipt-v2:'+str(path)
+            if old_key in sources.current:del sources.current[old_key]
         if not receipt or not isinstance(receipt.get("dataset"), str):
             continue
-        if key in sources.current:
-            # Compact older warm entries as well, without re-reading source
-            # JSON or retaining unused wide schemas/request metadata forever.
-            sources.current[key] = {**sources.current[key], "value": {k: v for k, v in receipt.items() if k in receipt_keys}}
         key = receipt["dataset"]
         prefix, _, field = key.partition(":")
         grain = "daily" if prefix in daily or "daily" in prefix.split("_") or key in {"etl:adj_close", "etl:adj_open", "etl:adj_high", "etl:adj_low"} else "native"
@@ -503,7 +654,7 @@ def _finlab(root, sources, census):
         event_dated = bool(receipt.get("event_time_column") and receipt.get("first_event_at"))
         index_dated = not dtype or dtype.startswith("datetime64") or dtype.startswith("date")
         dated = event_dated or index_dated
-        dates = census.collect([target]) if stored and safe and dated and receipt.get("rows_with_values") == receipt.get("rows") else {}
+        dates = census.collect([target], group="finlab:" + key) if stored and safe and dated and receipt.get("rows_with_values") == receipt.get("rows") else {}
         first = receipt.get("first_event_at") if event_dated else receipt.get("first_non_null_source_index") if index_dated else None
         last = receipt.get("last_event_at") if event_dated else receipt.get("last_non_null_source_index") if index_dated else None
         row_unit = "資料列（原始長表）" if event_dated else "日期／期間列（寬表）" if index_dated else "資料列（索引非日期）"
@@ -520,7 +671,7 @@ def _finlab(root, sources, census):
     return rows
 
 
-def _finmind(root, sources, *, include_date_receipts=False):
+def _finmind_profile():
     from downloader.finmind_catalog import ALL_DATASETS, GLOBAL_EQUITY_HISTORY, SNAPSHOTS
     from downloader.finmind_scheduling import SESSION_DAY_DATASETS, SOURCES
     minute = {"TaiwanStockKBar", "TaiwanFuturesKBar", "USStockPriceMinute"}
@@ -537,6 +688,11 @@ def _finmind(root, sources, *, include_date_receipts=False):
     event_ticks = {"TaiwanStockPriceTick", "TaiwanFuturesTick", "TaiwanOptionTick", "TaiwanFuturesSpreadTick", "TaiwanStockNews"}
     allowed = (set(ALL_DATASETS) | {s.dataset for s in SOURCES}) - set(SNAPSHOTS) - event_ticks - excluded
     price = {"TaiwanStockPrice", "TaiwanStockPriceAdj", "TaiwanFuturesDaily", "TaiwanOptionDaily", *GLOBAL_EQUITY_HISTORY, *minute}
+    return allowed,daily,minute,price,GLOBAL_EQUITY_HISTORY
+
+
+def _finmind(root, sources, *, include_date_receipts=False, incremental=None):
+    allowed,daily,minute,price,GLOBAL_EQUITY_HISTORY=_finmind_profile()
     rows = []
     for owner in ("sponsor", "complement"):
         path = root / f"data_finmind/{owner}/queue.sqlite3"
@@ -557,7 +713,8 @@ def _finmind(root, sources, *, include_date_receipts=False):
                         + ",".join("?" for _ in multi) + ") AND state='complete' AND rows>0", multi, timeout_seconds=8.):
                     receipts.setdefault(key, []).append(receipt)
             return {"facts": facts, "receipts": receipts}
-        value = sources.read("finmind-bars-v3:" + owner + str(include_date_receipts), _db_paths(path), read)
+        value = (incremental.get(owner) if incremental is not None else
+                 sources.read("finmind-bars-v3:" + owner + str(include_date_receipts), _db_paths(path), read))
         facts = value.get("facts") if value is not None else None
         if facts is None:
             rows.append(_row("finmind:" + owner + ":unavailable", owner + " 來源統計暫不可讀", "FinMind", "taiwan_equity", "native"))
@@ -576,6 +733,46 @@ def _finmind(root, sources, *, include_date_receipts=False):
                 known_days=info["distinct_starts"],
                 _date_receipts=(owner, value["receipts"][key]) if key in value["receipts"] else None,
                 basis="原任務佇列非空成功列數；symbol-day 分區與天數分開。跨多日查詢收據只有起訖時，天數保持待核實，已知天數僅計各分區起日；未重驗所有來源檔 SHA。"))
+    return rows
+
+
+def _finmind_incremental(root,sources,census,frame,*,queue_acks,metrics):
+    from downloader.finmind_monitor_contributions import FINMIND_QUEUE_OWNERS,QueueContributions
+    from stockagent.live.source_event_index import SourceFrame
+    from stockagent.live.finmind_date_events import FinMindDateEvents
+    import sqlite3
+    allowed,daily,*_=_finmind_profile();values={};dates={}
+    for owner in FINMIND_QUEUE_OWNERS:
+        connection=census.index.connection;connection.execute('SAVEPOINT finmind_provider')
+        previous_maps=(sources.current,census.current,census.chunks)
+        sources.current=sources.current.fork();census.current=census.current.fork();census.chunks=census.chunks.fork()
+        try:
+            queue=QueueContributions(connection,owner,root/'data_finmind'/owner/'queue.sqlite3',allowed=allowed,daily=daily,root=root)
+            def prime():
+                queue.metrics['wal_coordination_requests']=1
+                return SourceFrame.request(root,frame.socket_path,
+                    {'op':'finmind_queue_coordination','owner':owner},timeout=2.)['identity']
+            facts=queue.update(prime=prime);index=FinMindDateEvents(queue,census,sources,frame)
+            dates[owner]=index.update();values[owner]={'facts':facts,'receipts':{}}
+            metrics[owner]={'state':'incremental','tasks':queue.metrics,'dates':index.metrics}
+            queue_acks.append({'owner':owner,'source':queue.head['source']})
+            connection.execute('RELEASE finmind_provider')
+        except (OSError,ValueError,KeyError,RuntimeError,sqlite3.Error) as error:
+            connection.execute('ROLLBACK TO finmind_provider');connection.execute('RELEASE finmind_provider')
+            sources.current,census.current,census.chunks=previous_maps
+            sources.errors+=1;sources.failures['finmind-incremental:'+owner]={'type':type(error).__name__,'reason':str(error)[:200]}
+            metrics[owner]={'state':'unavailable','reason':str(error)}
+    rows=_finmind(root,sources,incremental=values)
+    for row in rows:
+        owner,dataset=row['id'].split(':')[1:]
+        row.pop('_date_receipts',None)
+        if dataset not in dates.get(owner,{}):continue
+        facts=dict(dates[owner][dataset]);projected_count=facts.pop('known_count')
+        if facts['days'] is not None and projected_count!=row['count']:
+            facts.update(days=None,day_statistics_state='partial',row_count_mismatch=True)
+        facts['known_days']=max(row.get('known_days') or 0,facts['known_days'] or 0)
+        row.update(facts)
+        row['basis']+=' 跨日檔案的天數另以原收據選取實存日期欄位核實；分區與起訖不代替實際日期。'
     return rows
 
 
@@ -623,7 +820,7 @@ def _finmind_dates(root, rows, sources, census):
                 paths.append(os.path.normpath(os.path.join(base, value["path"])))
         # Match PosixPath's component ordering, including nested directories;
         # raw string sorting could change the cold-audit admission order.
-        facts = census.collect(sorted(set(paths), key=lambda path: path.split("/")))
+        facts = census.collect(sorted(set(paths), key=lambda path: path.split("/")), group=row.get("id"))
         if unresolved:
             facts.update(days=None, day_statistics_state="partial")
             facts["date_files_pending"] += unresolved
@@ -652,14 +849,20 @@ def _history(root, sources):
     return rows
 
 
-def build_bar_inventory(root, *, record_inventory, inventory_snapshot=None, previous=None, now=None, audit_seconds=2.):
+def build_bar_inventory(root, *, record_inventory, inventory_snapshot=None, previous=None, now=None, audit_seconds=2.,
+                        advance_date_groups=True,queue_acks=None):
     if not 0 < audit_seconds <= 30:
         raise ValueError("invalid date audit budget")
     previous = previous or {}
     if previous.get("version") != VERSION:
         previous = {}
     sources = _Sources(previous)
-    census = _DateCensus(previous, audit_seconds)
+    from stockagent.live.finlab_receipt_projection import ReceiptProjection
+    receipt_projection=ReceiptProjection()
+    if inventory_snapshot is not None:inventory_snapshot.finlab_receipts=receipt_projection
+    census = _DateCensus(previous, audit_seconds,
+                         source_frame=getattr(inventory_snapshot, "source_frame", None),
+                         advance_groups=advance_date_groups)
     registry_path = root / "configs/data_product_granularities.json"
     registry = sources.read("bar-products", [registry_path], lambda: _json(registry_path)) if registry_path.exists() else {}
     selected = None
@@ -668,16 +871,22 @@ def build_bar_inventory(root, *, record_inventory, inventory_snapshot=None, prev
         selected = inventory_snapshot.selected
     # Receipt indexes first; the budget applies only to optional date-column
     # work, and cannot keep the already known source statistics off the page.
-    rows = _finmind(root, sources, include_date_receipts=True) + _history(root, sources)
+    event_frame=getattr(inventory_snapshot,'source_frame',None)
+    incremental_finmind=(census.index is not None and event_frame is not None and getattr(event_frame,'socket_path',None)
+                         and os.environ.get('STOCKAGENT_FINMIND_MONITOR_EVENTS')=='1')
+    finmind_metrics={};queue_acks=queue_acks if queue_acks is not None else []
+    rows = ([] if incremental_finmind else _finmind(root, sources, include_date_receipts=True)) + _history(root, sources)
     cycle = previous.get("cycle", 0)
     if type(cycle) is not int or cycle < 0:
         cycle = 0
     def physical():
         rows.extend(_physical(root, record_inventory.get("datasets", {}), census, selected=selected, registry=registry))
     def finlab():
-        rows.extend(_finlab(root, sources, census))
+        rows.extend(_finlab(root, sources, census,receipt_projection=receipt_projection))
     def finmind():
-        _finmind_dates(root, rows, sources, census)
+        if incremental_finmind:
+            rows.extend(_finmind_incremental(root,sources,census,event_frame,queue_acks=queue_acks,metrics=finmind_metrics))
+        else:_finmind_dates(root, rows, sources, census)
     # Rotate cold-work admission between providers. A large crypto file or a
     # frequently changing hot tail cannot permanently starve FinLab/FinMind.
     stages = (physical, finlab, finmind)
@@ -690,10 +899,12 @@ def build_bar_inventory(root, *, record_inventory, inventory_snapshot=None, prev
             "cold_work_seconds": round(census.cold_seconds, 3),
             "pending_date_files": census.pending, "invalid_date_files": census.invalid,
             "source_errors": sources.errors}}
+    if incremental_finmind:inventory['collection']['finmind_events']=finmind_metrics
     inventory["revision"] = hashlib.sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:24]
     return inventory, {"version": VERSION, "cycle": cycle + 1 if census.pending else cycle, "sources": sources.current,
                        "dates": census.current, "date_groups": census.groups, "errors": sources.failures,
-                       "date_chunks": {key: census.chunks[key] for key in sorted(census.used_chunks) if key in census.chunks}}
+                       "date_chunks": census.chunks if census.index else {
+                           key: census.chunks[key] for key in sorted(census.used_chunks) if key in census.chunks}}
 
 
 def series_page(bars, ticks, *, grain="all", provider="all", market="all", kind="all", search="", detail=False, offset=0, limit=30):

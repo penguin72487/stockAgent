@@ -153,7 +153,9 @@ def test_real_source_process_group_is_stopped_including_descendants():
         assert proc.poll() is not None
         try:
             child_state = Path(f"/proc/{child_pid}/stat").read_text().split()[2]
-        except FileNotFoundError:
+        # Linux may reap the child after the procfs file opened but before
+        # the read: ESRCH is the same absent process, not a live descendant.
+        except (FileNotFoundError, ProcessLookupError):
             child_state = None
         assert child_state in (None, "Z")
     finally:

@@ -16,13 +16,7 @@ from stockagent.live.tw_day_trade_service_sync import (
     PaperReadChanged, committed_paper_read_guard, committed_paper_history_read_guard, paper_journal_generations,
 )
 from test_paper_mode_snapshot import CLOCK, state
-
-
-def seed(root, raw=b'{"session_date":"2026-10-06","quantity":1000}\n', name="signals.jsonl"):
-    path = root / name
-    path.write_bytes(raw)
-    pointer = journal.publish_snapshot(path, operation="seed")
-    return path, pointer
+from paper_journal_fixtures import seed
 
 
 @pytest.mark.parametrize("raw", [b"", b"\r\n", b'{"value":-0.0}\r\n[1,2]\nnull', "台積電\n".encode()])
@@ -59,6 +53,293 @@ def test_incompressible_large_chunks_and_cross_chunk_seeks(tmp_path):
         assert stream.read(75) == raw[journal.CHUNK_BYTES - 19:journal.CHUNK_BYTES + 56]
         stream.seek(0)
         assert hashlib.file_digest(stream, "sha256").digest() == hashlib.sha256(raw).digest()
+
+
+def test_bounded_restart_hash_keeps_byte_order_truncation_and_object_validation(tmp_path):
+    from scripts.audit_tw_day_trade_restart import prefix_sha256
+    raw = b"".join(bytes([index]) * journal.CHUNK_BYTES for index in range(9)) + b"final"
+    path, _ = seed(tmp_path, raw)
+    for size in (0, len(raw) - 212, len(raw)):
+        assert prefix_sha256(path, size) == hashlib.sha256(raw[:size]).hexdigest()
+    with pytest.raises(RuntimeError, match="truncated"):
+        prefix_sha256(path, len(raw) + 1)
+    chunk = journal.JournalSnapshot(path).chunks[1]
+    obj = tmp_path / journal.DIRECTORY / (chunk["sha256"] + ".zst")
+    obj.chmod(0o600)
+    obj.write_bytes(b"?" * obj.stat().st_size)
+    with pytest.raises(ValueError, match="hash mismatch"):
+        prefix_sha256(path, len(raw))
+
+
+def test_cutover_prefix_accepts_proven_append_during_hashing(tmp_path, monkeypatch):
+    raw = b'{"first":1}\n'
+    path, _ = seed(tmp_path, raw)
+    read = journal.JournalSnapshot.read_chunk
+
+    def append_while_reading(snapshot, index):
+        monkeypatch.setattr(journal.JournalSnapshot, "read_chunk", read)
+        journal.append_paper_journal(path, b'{"next":2}\n', require_line_boundary=True)
+        return read(snapshot, index)
+
+    monkeypatch.setattr(journal.JournalSnapshot, "read_chunk", append_while_reading)
+    before = journal.audit_append_only_prefix(path)
+    assert before["sha256"] == hashlib.sha256(raw).hexdigest()
+    assert before["current_size_bytes"] > before["size_bytes"]
+    assert journal.audit_append_only_prefix(path, before)["verified_prefix_bytes"] == len(raw)
+    path.write_bytes(raw)
+    journal.publish_snapshot(path, operation="replace")
+    with pytest.raises(OSError, match="accepted append-only prefix"):
+        journal.audit_append_only_prefix(path, before)
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_segmented_snapshot_is_one_lossless_seed_or_replacement(tmp_path, monkeypatch, replace):
+    monkeypatch.setattr(journal, "CHUNK_BYTES", 96)
+    monkeypatch.setattr(journal, "_SNAPSHOT_CHUNKS_PER_NODE", 2)
+    path = tmp_path / "signals.jsonl"
+    prior = None
+    if replace:
+        path.write_bytes(b'{"session_date":"2026-10-05","weight":0}\n')
+        prior = journal.publish_snapshot(path, operation="seed")
+    raw = b'{"session_date":"2026-10-06","weight":-0.0}\r\n' * 20
+    path.write_bytes(raw)
+    pointer = journal.publish_snapshot(
+        path, operation="replace" if replace else "seed",
+        expected_parent=prior["head"]["sha256"] if prior else None,
+    )
+    view = journal.JournalSnapshot(path)
+    assert view.covered_start == 0 and view.size == len(raw)
+    assert len(view.ancestors) == (len(view.chunks) + 1) // 2 > 1
+    with journal.open_paper_journal(path) as reader:
+        assert reader.read() == raw
+    if prior:
+        assert prior["head"]["sha256"] not in view.ancestors
+    # An ordinary writer extends the segmented seed with the same old ABI.
+    delta = b'{"session_date":"2026-10-07","weight":0.4}\n'
+    journal.append_paper_journal(path, delta, require_line_boundary=True)
+    assert journal.JournalSnapshot(path).extends(pointer["head"]["sha256"], len(raw))
+    with journal.open_paper_journal(path) as reader:
+        assert reader.read() == raw + delta
+    assert path.read_bytes() == raw + delta
+
+
+def test_segmented_seed_failure_does_not_enroll_a_partial_archive(tmp_path, monkeypatch):
+    monkeypatch.setattr(journal, "CHUNK_BYTES", 64)
+    monkeypatch.setattr(journal, "_SNAPSHOT_CHUNKS_PER_NODE", 2)
+    path = tmp_path / "signals.jsonl"
+    raw = b'{"session_date":"2026-10-06","weight":1}\n' * 20
+    path.write_bytes(raw)
+    install = journal._put_object
+    published_nodes = []
+
+    def fail_late(directory, body, *, suffix=".json"):
+        if suffix == ".json":
+            published_nodes.append(json.loads(body)["size_bytes"])
+            if len(published_nodes) > 1:
+                raise OSError("injected late seal failure")
+        return install(directory, body, suffix=suffix)
+
+    monkeypatch.setattr(journal, "_put_object", fail_late)
+    with pytest.raises(OSError, match="late seal"):
+        journal.publish_snapshot(path, operation="seed")
+    assert published_nodes == [128, 256]
+    assert not journal.managed(path)
+    assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("hot_tail", [False, True])
+def test_private_sparse_signal_candidate_preserves_exact_rows_and_appends(tmp_path, hot_tail):
+    folder = tmp_path / "candidate"
+    folder.mkdir()
+    source, target = tmp_path / "signals.jsonl", folder / "signals.jsonl"
+    history = b'{"session_date":"2026-11-18","target_weight":-0.0}\n' * 4400
+    hot = b'{"session_date":"2026-11-19","target_weight":null}\n' if hot_tail else b""
+    source.write_bytes(history + hot)
+    before = journal._generation(source.stat())
+    proof = journal.stage_sparse_signal_journal(source, target, sealed_prefix_bytes=len(history),
+                                                expected_generation=before)
+    assert proof["logical_sha256"] == hashlib.sha256(history + hot).hexdigest()
+    assert proof["sealed_prefix_sha256"] == hashlib.sha256(history).hexdigest()
+    assert proof["raw_allocated_bytes"] < len(history) // 8
+    assert target.stat().st_size == len(history) + len(hot)
+    assert proof["line_count"] == 4400 + int(hot_tail)
+    with target.open("rb") as physical:
+        assert physical.read(1) == b"\0"
+        physical.seek(len(history))
+        assert physical.read() == hot
+    with journal.open_paper_journal(target) as logical:
+        logical.seek(len(history) - 4)
+        assert logical.read(10) == (history + hot)[len(history) - 4:len(history) + 6]
+        logical.seek(0)
+        assert logical.read() == history + hot
+    with pytest.raises(ValueError, match="streaming logical reader"):
+        with journal.verified_journal_projection(target):
+            pytest.fail("file-only reader must not see the sparse projection")
+    with pytest.raises(ValueError, match="dense private projection"):
+        with journal.journal_write_transaction(target, operation="replace"):
+            pytest.fail("raw replace must not truncate archived history")
+    delta = b'{"session_date":"2026-11-19","target_weight":0.5}\n'
+    journal.append_paper_journal(target, delta, require_line_boundary=True)
+    assert journal.JournalSnapshot(target).sealed_prefix_bytes == len(history)
+    with journal.open_paper_journal(target) as reader:
+        assert reader.read() == history + hot + delta
+    assert source.read_bytes() == history + hot and journal._generation(source.stat()) == before
+
+
+def test_sparse_signal_candidate_rejects_unaccepted_or_mid_record_boundary(tmp_path):
+    folder = tmp_path / "candidate"
+    folder.mkdir()
+    source, target = tmp_path / "signals.jsonl", folder / "signals.jsonl"
+    source.write_bytes(b'{"weight":0}\n')
+    generation = journal._generation(source.stat())
+    with pytest.raises(ValueError, match="complete JSONL record"):
+        journal.stage_sparse_signal_journal(source, target, sealed_prefix_bytes=3,
+                                            expected_generation=generation)
+    source.write_bytes(b'{"weight":1}\n')
+    with pytest.raises(OSError, match="admitted generation"):
+        journal.stage_sparse_signal_journal(source, target, sealed_prefix_bytes=generation[2],
+                                            expected_generation=generation)
+    assert not target.exists() and not journal.managed(target)
+
+
+def test_sparse_signal_recovers_completed_hot_append_only_from_exact_intent(tmp_path, monkeypatch):
+    folder = tmp_path / "candidate"
+    folder.mkdir()
+    source, target = tmp_path / "signals.jsonl", folder / "signals.jsonl"
+    history = b'{"symbol":"0050"}\n' * 2000
+    source.write_bytes(history)
+    journal.stage_sparse_signal_journal(source, target, sealed_prefix_bytes=len(history),
+                                        expected_generation=journal._generation(source.stat()))
+    delta = b'{"symbol":"2330"}\n'
+    head = journal._pointer(target)
+    write = journal.atomic_write_json
+
+    def interrupted(path, body, **kwargs):
+        if path == journal._head_path(target):
+            raise OSError("injected head interruption")
+        return write(path, body, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "atomic_write_json", interrupted)
+        with pytest.raises(OSError, match="injected head interruption"):
+            journal.append_paper_journal(target, delta, require_line_boundary=True)
+    assert journal._pointer(target) == head
+    with pytest.raises(OSError, match="outside accepted lineage"):
+        with journal.open_paper_journal(target):
+            pytest.fail("an unaccepted physical tail cannot be read")
+    result = journal.recover_paper_journal_append(target)
+    assert not result["financial_commit_acknowledged"]
+    assert journal._pointer(target)["sealed_prefix_bytes"] == len(history)
+    with journal.open_paper_journal(target) as stream:
+        assert stream.read() == history + delta
+
+
+def test_daily_rotation_only_reads_previous_raw_tail_and_reuses_archive(tmp_path, monkeypatch):
+    monkeypatch.setattr(journal, "CHUNK_BYTES", 4096)
+    monkeypatch.setattr(journal, "_SNAPSHOT_CHUNKS_PER_NODE", 2)
+    folder = tmp_path / "candidate"
+    folder.mkdir()
+    source, target = tmp_path / "signals.jsonl", folder / "signals.jsonl"
+    history = b'{"session_date":"2026-11-18","target_weight":-0.0}\n' * 4000
+    close = b'{"session_date":"2026-11-19","target_weight":1}\n' * 100
+    next_open = b'{"session_date":"2026-11-20","target_weight":null}\n'
+    source.write_bytes(history + close + next_open)
+    journal.stage_sparse_signal_journal(source, target, sealed_prefix_bytes=len(history),
+                                        expected_generation=journal._generation(source.stat()))
+    old = journal.JournalSnapshot(target)
+    good = journal._decode_chunk
+    decoded: list[str] = []
+
+    def traced(directory, item):
+        decoded.append(item["sha256"])
+        return good(directory, item)
+
+    new = target.parent / ".signals-projection-current"
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "_decode_chunk", traced)
+        patch.setattr(journal, "_put_object", lambda *_a, **_k: pytest.fail("already sealed bytes were re-encoded"))
+        proof = journal.stage_signal_projection_rotation(target, new, sealed_prefix_bytes=len(history + close),
+                                                          expected_generation=old.generation)
+    assert set(decoded).isdisjoint(chunk["sha256"] for chunk, start in zip(old.chunks, old.starts)
+                                    if start + chunk["raw_size_bytes"] <= len(history))
+    assert proof["head_reused"] and proof["candidate_pointer"]["head"] == old.head
+    assert proof["checked_hot_bytes"] == len(close + next_open)
+    assert proof["newly_sealed_sha256"] == hashlib.sha256(close).hexdigest()
+    assert proof["raw_tail_sha256"] == hashlib.sha256(next_open).hexdigest()
+    with new.open("rb") as stream:
+        stream.seek(len(history + close))
+        assert stream.read() == next_open
+    assert journal._pointer(target) == old.pointer
+
+
+def test_verified_legacy_successor_reuses_closed_prefix_and_reads_back_only_new_bytes(tmp_path, monkeypatch):
+    monkeypatch.setattr(journal, "CHUNK_BYTES", 4096)
+    monkeypatch.setattr(journal, "_SNAPSHOT_CHUNKS_PER_NODE", 2)
+    for name in ("base", "next"):
+        (tmp_path / name).mkdir(mode=0o700)
+    source, base, target = (folder / "signals.jsonl" for folder in [tmp_path, tmp_path / "base", tmp_path / "next"])
+    history = b'{"session_date":"2026-11-18","weight":-0.0}\n' * 2000
+    close = b'{"session_date":"2026-11-19","weight":1}\n' * 400
+    today = b'{"session_date":"2026-11-20","weight":null}\n' * 70
+    source.write_bytes(history)
+    parent_receipt = journal.stage_sparse_signal_journal(source, base, sealed_prefix_bytes=len(history),
+                                                        expected_generation=journal._generation(source.stat()))
+    old = journal.JournalSnapshot(base)
+    with source.open("ab") as stream:
+        stream.write(close + today)
+    witness = journal.verify_raw_signal_prefix(source, prefix_bytes=len(history),
+                                               expected_generation=journal._generation(source.stat()))
+    original_decode = journal._decode_chunk
+    prefix_chunks = {chunk["sha256"] for chunk in old.chunks}
+
+    def decode_new_only(directory, chunk):
+        assert chunk["sha256"] not in prefix_chunks
+        return original_decode(directory, chunk)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "_decode_chunk", decode_new_only)
+        proof = journal.stage_signal_journal_successor(source, base, target, sealed_prefix_bytes=len(history + close),
+                                                       parent_readback=parent_receipt, source_prefix=witness)
+    assert proof["candidate_delta_readback"] is True
+    assert proof["promotion_authorized"] is proof["independent_backup_verified"] is False
+    assert proof["delta_sha256"] == hashlib.sha256(close + today).hexdigest()
+    assert proof["delta_lines"] == 470
+    assert proof["raw_tail_bytes"] == len(today)
+    assert journal._pointer(base) == old.pointer
+    assert journal.JournalSnapshot(target).extends(old.head["sha256"], len(history))
+    member = Path(journal.DIRECTORY) / (old.head["sha256"] + ".json")
+    assert (base.parent / member).stat().st_ino == (target.parent / member).stat().st_ino
+    with journal.open_paper_journal(target) as stream:
+        assert stream.read() == source.read_bytes() == history + close + today
+    with target.open("rb") as stream:
+        assert stream.read(4096) == bytes(4096)
+        stream.seek(len(history + close))
+        assert stream.read() == today
+
+
+def test_legacy_successor_does_not_infer_an_unchanged_prefix_from_the_inode(tmp_path):
+    (tmp_path / "base").mkdir(mode=0o700)
+    (tmp_path / "next").mkdir(mode=0o700)
+    source, base, target = (folder / "signals.jsonl" for folder in [tmp_path, tmp_path / "base", tmp_path / "next"])
+    history = b'{"weight":1}\n' * 600
+    source.write_bytes(history)
+    old_generation = journal._generation(source.stat())
+    parent = journal.stage_sparse_signal_journal(source, base, sealed_prefix_bytes=len(history),
+                                                expected_generation=old_generation)
+    with source.open("r+b") as stream:
+        stream.write(b" ")
+        stream.seek(0, 2)
+        stream.write(b'{"weight":2}\n')
+    generation = journal._generation(source.stat())
+    assert generation[:2] == old_generation[:2] and generation[2] > old_generation[2]
+    witness = journal.verify_raw_signal_prefix(source, prefix_bytes=len(history), expected_generation=generation)
+    with pytest.raises(ValueError, match="exact verified prefix"):
+        journal.stage_signal_journal_successor(source, base, target, sealed_prefix_bytes=len(history),
+                                               parent_readback=parent, source_prefix=witness)
+    stale = {**witness, "source_generation": list(old_generation)}
+    with pytest.raises(OSError, match="verified generation"):
+        journal.verify_raw_signal_prefix(source, prefix_bytes=stale["prefix_bytes"], expected_generation=old_generation)
+    assert list(target.parent.iterdir()) == []
 
 
 def test_file_only_projection_bridge_collects_exact_managed_columns(tmp_path):
@@ -519,6 +800,21 @@ def test_legacy_clone_remains_unenrolled_and_in_place_rebind_is_rejected(tmp_pat
         journal.rebind_cloned_journals(source, source)
 
 
+@pytest.mark.parametrize("fault", ["range", "hash"])
+def test_clone_rebind_rejects_wrong_copy_proof_before_binding(tmp_path, fault):
+    source, target = tmp_path / "source", tmp_path / "clone"
+    source.mkdir()
+    original, _ = seed(source)
+    shutil.copytree(source, target)
+    pointer = journal._head_path(target / original.name)
+    before = pointer.read_bytes()
+    correct = hashlib.sha256(original.read_bytes()).hexdigest()
+    proof = (1, correct) if fault == "range" else (0, "0" * 64)
+    with pytest.raises(ValueError, match="clone copy digest|source copy digest"):
+        journal.rebind_cloned_journals(source, target, expected_stored_hashes={original.name: proof})
+    assert pointer.read_bytes() == before
+
+
 @pytest.mark.parametrize("persistent", [False, True])
 def test_line_count_never_treats_same_inode_rewrite_and_growth_as_append(tmp_path, monkeypatch, persistent):
     path = tmp_path / "signals.jsonl"
@@ -543,7 +839,9 @@ def test_line_count_uses_immutable_ancestry_and_rejects_head_corruption(tmp_path
     path, _ = seed(tmp_path, raw=b"first\r\nsecond\nlast")
     assert dashboard._line_count(path) == 2
     monkeypatch.setattr(dashboard, "_hash_jsonl_prefix", lambda *_: pytest.fail("immutable old bytes rehashed"))
-    simulation._append_jsonl(path, {"next": True})
+    # This fixture is a lossless byte view, deliberately not valid JSONL.
+    # Financial JSONL writers must now reject its unterminated final record.
+    journal.append_paper_journal(path, b'{"next":true}\n')
     assert dashboard._line_count(path) == 3
     # Replacing content is a new epoch, even when it grows in place.
     with journal.journal_write_transaction(path, operation="replace"):
@@ -552,3 +850,78 @@ def test_line_count_uses_immutable_ancestry_and_rejects_head_corruption(tmp_path
     journal._head_path(path).unlink()
     with pytest.raises(FileNotFoundError):
         dashboard._line_count(path)
+
+
+def test_line_count_reuses_a_newer_verified_index_instead_of_rehashing_legacy_prefix(tmp_path, monkeypatch):
+    path = tmp_path / "signals.jsonl"
+    raw = b'{"session_date":"2026-10-06","sizing_open_price":null}\n'
+    path.write_bytes(raw)
+    assert dashboard._line_count(path) == 1
+    with path.open("ab") as stream:
+        stream.write(raw)
+    index = dashboard._ledger_session_index(path, recorded_at_fallback=False)
+    assert index.line_count == 2
+    monkeypatch.setattr(dashboard, "_hash_jsonl_prefix",
+                        lambda *_: pytest.fail("recount must reuse the exact current index"))
+    assert dashboard._line_count(path) == 2
+
+
+def test_bounded_range_verifies_only_selected_ancestors_and_never_serves_earlier_bytes(tmp_path, monkeypatch):
+    path = tmp_path / "fills.jsonl"
+    body = b'{"source":"base"}\n' * 200
+    path.write_bytes(body)
+    journal.publish_snapshot(path, operation="seed")
+    for i in range(40):
+        block = ('{"sequence":'+str(i)+',"data":"'+'x'*4000+'"}\n').encode()
+        journal.append_paper_journal(path, block)
+        body += block
+    original = journal._read_node
+    calls = []
+    def read_node(*args):
+        calls.append(True)
+        return original(*args)
+    monkeypatch.setattr(journal, "_read_node", read_node)
+    start = len(body) - 512
+    with journal.open_paper_journal_range(path, minimum_offset=start) as stream:
+        assert stream.read() == body[start:]
+        assert journal.snapshot_of(stream).covered_start > 0
+        with pytest.raises(ValueError, match="precedes"):
+            stream.seek(0)
+    assert len(calls) == 1
+    calls.clear()
+    with journal.open_paper_journal(path, "rb") as stream:
+        assert stream.read() == body
+    assert len(calls) == 41
+
+
+def test_live_append_cost_does_not_walk_closed_history(tmp_path, monkeypatch):
+    path = tmp_path / "signals.jsonl"
+    path.write_bytes(b'{"source":"base"}\n' * 400)
+    journal.publish_snapshot(path, operation="seed")
+    for index in range(24):
+        journal.append_paper_journal(path, f'{{"index":{index}}}\n'.encode(), require_line_boundary=True)
+    before = path.read_bytes()
+    original = journal._read_node
+    calls = []
+
+    def traced(*args):
+        calls.append(args[-1]["sha256"])
+        return original(*args)
+
+    monkeypatch.setattr(journal, "_read_node", traced)
+    suffix = b'{"index":24}\n'
+    journal.append_paper_journal(path, suffix, require_line_boundary=True)
+    assert 1 <= len(calls) <= 3  # prior intent parent and head, then current tip
+    calls.clear()
+    with journal.open_paper_journal(path) as stream:
+        assert stream.read() == before + suffix
+    assert len(calls) == 26
+
+
+@pytest.mark.parametrize("offset", [-1, True, 2**50])
+def test_bounded_range_rejects_invalid_offsets(tmp_path, offset):
+    path = tmp_path / "fills.jsonl"
+    path.write_bytes(b"x\n")
+    journal.publish_snapshot(path, operation="seed")
+    with pytest.raises(ValueError):
+        journal.open_paper_journal_range(path, minimum_offset=offset)

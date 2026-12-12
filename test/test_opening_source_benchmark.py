@@ -70,6 +70,42 @@ def test_configured_fugle_routes_match_regular_stock_etf_scope(monkeypatch):
     assert callable(benchmark.acquisition.fugle_market_provider("TIB"))
 
 
+def test_mis_prevention_comparison_is_network_isolated_full_axis_and_balanced(tmp_path, monkeypatch):
+    baseline = tmp_path / "before.py"
+    shutil.copyfile(quotes.__file__, baseline)
+    monkeypatch.setattr(quotes, "_SHIOAJI_STOCK_API", None)
+    monkeypatch.setattr(quotes, "_shioaji_stock_api", lambda: pytest.fail("offline comparison cannot login"))
+    report = benchmark.compare_mis_prevention([str(1000 + i) for i in range(16)], baseline,
+        rounds=2, soft_retry_seconds=.03)
+    assert report["requested_count"] == 16 and report["network_requests"] == 0
+    assert report["financial_and_exchange_clock_parity"] and not report["opening_slo_claim"]
+    assert not report["production_ledger_modified"] and not report["broker_order_submitted"]
+    assert len(report["samples"]) == 12
+    assert report["fixture_parameters"]["soft_retry_ms"] == 30
+    for scenario in ("healthy", "local_worker_queue", "cold_source_pressure"):
+        rows = [row for row in report["samples"] if row["scenario"] == scenario]
+        assert [row["variant"] for row in rows] == ["before", "after", "after", "before"]
+        assert all(row["available_count"] == 16 and "100" in row["coverage_milestone_ms"] for row in rows)
+        assert all(row["failed_request_count"] == 0 for row in rows)
+
+
+def test_mis_fast_disconnect_comparison_keeps_complete_scope_and_measures_all_percentages(tmp_path, monkeypatch):
+    baseline = tmp_path / "before.py"
+    shutil.copyfile(quotes.__file__, baseline)
+    monkeypatch.setattr(quotes, "_SHIOAJI_STOCK_API", None)
+    report = benchmark.compare_mis_prevention([str(1000 + i) for i in range(32)], baseline,
+        rounds=2, soft_retry_seconds=.1, scenarios=("fast_peer_close",))
+    assert report["network_requests"] == 0 and not report["opening_slo_claim"]
+    assert report["financial_and_exchange_clock_parity"]
+    assert [row["variant"] for row in report["samples"]] == ["before", "after", "after", "before"]
+    for sample in report["samples"]:
+        assert sample["available_count"] == 32
+        assert sample["failed_request_count"] == sample["connection_retry_requests"] == 1
+        assert set(sample["coverage_milestone_ms"]) == {"0", "1", "10", "25", "50", "75", "90", "95", "99", "100"}
+        assert any(row.get("failure") == "RemoteDisconnected" and row["http_status"] is None
+                   for row in sample["requests"])
+
+
 def test_mis_recovery_comparison_keeps_full_axis_rows_and_original_clock(tmp_path, monkeypatch):
     baseline = tmp_path / "before.py"
     shutil.copyfile(benchmark.acquisition.__file__, baseline)
@@ -714,6 +750,50 @@ def test_after_hours_failed_single_symbol_mis_probe_never_fans_out(monkeypatch, 
     row = result["rounds"][0]["providers"]["official_mis"]
     assert row["state"] == "failed" and row["failure_timing"]["network_sweep_skipped"] == "failed_single_symbol_transport_probe"
     assert all(v is None for v in row["completion_ms"]["raw_response_count"].values())
+
+
+def test_after_hours_selection_never_dispatches_unselected_providers(monkeypatch, tmp_path):
+    _after_hours_calendar(monkeypatch)
+    fixed = datetime.fromisoformat("2026-10-24T01:00:00+08:00")
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed.astimezone(tz) if tz else fixed.replace(tzinfo=None)
+    monkeypatch.setattr(benchmark, "datetime", Clock)
+    monkeypatch.setattr(benchmark, "load_dotenv", lambda *a, **k: None)
+    called = []
+    def chosen(*args):
+        called.append("chosen")
+        raise PermissionError("retained failure, not a successful source")
+    def unselected(*args):
+        pytest.fail("unselected source must receive no request")
+    providers = {"chosen": chosen, "denied": unselected, "shioaji_shared": unselected}
+    result = benchmark.after_hours_probe(_after_hours_scope(tmp_path), tmp_path / "selected.json",
+        providers=providers, provider_names=("chosen",))
+    assert called == ["chosen"] and result["provider_selection"] == "explicit"
+    assert result["providers"] == ["chosen"]
+    assert set(result["rounds"][0]["providers"]) == {"chosen"}
+    assert result["rounds"][0]["providers"]["chosen"]["state"] == "failed"
+    assert set(providers) == {"chosen", "denied", "shioaji_shared"}
+    assert result["production_ledger_modified"] is False
+
+
+@pytest.mark.parametrize("names", [(), ("one", "one"), ("",), ("unconfigured",)])
+def test_after_hours_selection_rejects_invalid_members_before_dispatch(monkeypatch, tmp_path, names):
+    monkeypatch.setattr(benchmark, "after_hours_context", lambda *a: {})
+    monkeypatch.setattr(benchmark, "load_dotenv", lambda *a, **k: None)
+    with pytest.raises(ValueError, match="providers|unconfigured"):
+        benchmark.after_hours_probe(_after_hours_scope(tmp_path), tmp_path / "invalid.json",
+            providers={"one": lambda *a: pytest.fail("invalid selection cannot dispatch")},
+            provider_names=names)
+    assert not (tmp_path / "invalid.json").exists()
+
+
+def test_after_hours_provider_selection_cannot_leak_into_daytime_cli(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["probe", "--after-hours-providers", "official_mis"])
+    with pytest.raises(SystemExit) as exc:
+        benchmark.main()
+    assert exc.value.code == 2
 
 
 @pytest.mark.parametrize("extra", [["--no-connection-prewarm"], ["--mis-parallel-requests", "8"],

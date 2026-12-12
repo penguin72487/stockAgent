@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -249,6 +250,131 @@ def test_baseline_hashes_exact_source_pinned_journals_without_replacing_them(tmp
         assert result["journals"][name]["sha256"] == hashlib.sha256(b"keep exact\n").hexdigest()
 
 
+def test_baseline_reuse_requires_same_unchanged_ledger_and_target_sources(tmp_path):
+    live = tmp_path / "live"
+    live.mkdir()
+    names = ("signals.jsonl", "orders.jsonl", "fills.jsonl", "marks.jsonl", "events.jsonl")
+    for name in names:
+        (live / name).write_bytes(b"original\n")
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir(); target.mkdir()
+    pin = tmp_path / "source-input"
+    pin.write_bytes(b"pinned")
+    source_pin = {"path": str(pin), "sha256": hashlib.sha256(pin.read_bytes()).hexdigest()}
+    for root, market in ((source, "first"), (target, "second")):
+        (root / "ledger_repair_manifest.json").write_text(json.dumps({
+            "status": "candidate_validated_not_applied", "market": market,
+            "live_dir": str(live), "source_pins": [source_pin]}))
+    original = verify.baseline(source)
+    reused = verify.reuse_baseline(source, target)
+    assert reused["market"] == "second"
+    assert reused["journals"] == original["journals"]
+    assert reused["reused_from_sha256"] == hashlib.sha256(
+        (source / "journal_prefix_baseline.json").read_bytes()).hexdigest()
+    with pytest.raises(RuntimeError, match="already exists"):
+        verify.reuse_baseline(source, target)
+    (target / "journal_prefix_baseline.json").unlink()
+    (live / "signals.jsonl").write_bytes(b"original\nappended\n")
+    with pytest.raises(RuntimeError, match="ledger changed"):
+        verify.reuse_baseline(source, target)
+    (live / "signals.jsonl").write_bytes(b"original\n")
+    pin.write_bytes(b"changed")
+    with pytest.raises(RuntimeError, match="repair source changed"):
+        verify.reuse_baseline(source, target)
+
+
+def test_daily_reference_refresh_accepts_same_session_values_not_changed_price(tmp_path):
+    from stockagent.data.working_parquet import store_table
+
+    path = tmp_path / "twse_daily_ohlcv.parquet"
+    identity = {"contract": "provider_native_working_table_v1", "root": "data_tw_public",
+                "logical_name": path.name}
+    original = pl.DataFrame({"date": ["2026-11-16", "2026-11-17"],
+                             "證券代號": ["2330", "2330"], "開盤價": ["100", "101"],
+                             "_downloaded_at_utc": ["old", "old"]})
+    original.write_parquet(path)
+    store_table(path, original.to_arrow(), source_identity=identity, partition_rows=1)
+    lineages, pins = verify.repair._pin_official_daily_sources((path,))
+    sidecar = Path(str(path) + ".source.json").resolve()
+    pin = next(row for row in pins if row["path"] == str(sidecar))
+    manifest = {"sessions": [{"session_date": "2026-11-16",
+                              "official_daily_lineages": lineages}], "source_pins": pins}
+    refreshed = original.with_columns(pl.Series("_downloaded_at_utc", ["new", "new"]))
+    store_table(path, refreshed.to_arrow(), source_identity=identity, partition_rows=1)
+    proof = verify._verify_refreshed_daily_reference(manifest, pin)
+    assert proof["sessions"][0]["session_date"] == "2026-11-16"
+    assert proof["sessions"][0]["rows"] == 1
+    assert proof["sessions"][0]["all_columns_except_download_receipt_identical"] is True
+    assert proof["sessions"][0]["monotone_turnover_change_rows"] == 0
+    changed = refreshed.with_columns(pl.Series("開盤價", ["102", "101"]))
+    store_table(path, changed.to_arrow(), source_identity=identity, partition_rows=1)
+    with pytest.raises(RuntimeError, match="values changed"):
+        verify._verify_refreshed_daily_reference(manifest, pin)
+
+
+def test_daily_reference_refresh_accepts_only_monotone_same_class_turnover(tmp_path):
+    from stockagent.data.working_parquet import store_table
+
+    path = tmp_path / "twse_daily_ohlcv.parquet"
+    identity = {"contract": "provider_native_working_table_v1", "root": "data_tw_public",
+                "logical_name": path.name}
+    original = pl.DataFrame({"date": ["2026-11-17", "2026-11-17"],
+        "證券代號": ["2330", "2468"], "開盤價": ["100", "80"], "收盤價": ["101", "79"],
+        "成交股數": ["1,000", "0"], "成交筆數": ["10", "0"],
+        "成交金額": ["100,000", "0"], "_downloaded_at_utc": ["old", "old"]})
+    store_table(path, original.to_arrow(), source_identity=identity, partition_rows=1)
+    lineages, pins = verify.repair._pin_official_daily_sources((path,))
+    sidecar = Path(str(path) + ".source.json").resolve()
+    pin = next(row for row in pins if row["path"] == str(sidecar))
+    manifest = {"sessions": [{"session_date": "2026-11-17",
+                              "official_daily_lineages": lineages}], "source_pins": pins}
+    revised = original.with_columns(
+        pl.Series("成交股數", ["1,100", "0"]), pl.Series("成交筆數", ["11", "0"]),
+        pl.Series("成交金額", ["110,000", "0"]))
+    store_table(path, revised.to_arrow(), source_identity=identity, partition_rows=1)
+    proof = verify._verify_refreshed_daily_reference(manifest, pin)
+    assert proof["sessions"][0]["all_columns_except_download_receipt_identical"] is False
+    assert proof["sessions"][0]["monotone_turnover_change_rows"] == 1
+    decreased = revised.with_columns(pl.Series("成交股數", ["900", "0"]))
+    store_table(path, decreased.to_arrow(), source_identity=identity, partition_rows=1)
+    with pytest.raises(RuntimeError, match="turnover classification changed"):
+        verify._verify_refreshed_daily_reference(manifest, pin)
+    new_trade = revised.with_columns(pl.Series("成交股數", ["1,100", "1"]))
+    store_table(path, new_trade.to_arrow(), source_identity=identity, partition_rows=1)
+    with pytest.raises(RuntimeError, match="turnover classification changed"):
+        verify._verify_refreshed_daily_reference(manifest, pin)
+
+
+def test_extended_price_limits_preserve_every_original_row(tmp_path):
+    day = "2026-11-17"
+    live = tmp_path / "tw_price_limits"
+    live.mkdir()
+    path = live / f"{day}.parquet"
+    old = pl.DataFrame([{"trading_date": day, "symbol": "2330",
+        "reference_price": 100.0, "upper_limit_price": 110.0,
+        "lower_limit_price": 90.0, "prepared_at": "2026-11-17T08:00:00+08:00",
+        "source": "twse_tpex:mis_static_limits"}])
+    old.write_parquet(path)
+    pin = {"path": str(path), "sha256": verify.repair._sha256(path)}
+    root = tmp_path / "operation"
+    archive = root / "accepted_source_snapshots_20261117" / path.name
+    archive.parent.mkdir(parents=True)
+    old.write_parquet(archive)
+    manifest = {"operation_root": str(root), "sessions": [{"session_date": day}]}
+    addition = pl.DataFrame([{"trading_date": day, "symbol": "9960",
+        "reference_price": 40.1, "upper_limit_price": 44.1,
+        "lower_limit_price": 36.1, "prepared_at": "2026-11-17T18:16:45+08:00",
+        "source": "twse_tpex:mis_static_limits"}])
+    pl.concat([old, addition]).write_parquet(path)
+    proof = verify._verify_extended_price_limit_snapshot(manifest, pin)
+    assert proof["original_rows_preserved_exactly"] == 1
+    assert proof["added_symbols"] == ["9960"]
+    changed = pl.concat([old.with_columns(pl.lit("later").alias("prepared_at")), addition])
+    changed.write_parquet(path)
+    with pytest.raises(RuntimeError, match="original price-limit rows changed"):
+        verify._verify_extended_price_limit_snapshot(manifest, pin)
+
+
 @pytest.mark.parametrize("symbols,missing,accepted", [({"3406"}, 0, True), (set(), 0, False), ({"3406"}, 1, False)])
 def test_carried_minutes_need_explicit_no_trade_evidence_not_fabricated_freshness(symbols, missing, accepted):
     row = {"historical_minute_replay": True, "minute_valuation_contract": "right_labelled_historical_last_trade_mark_v1",
@@ -288,6 +414,22 @@ def test_provisional_coverage_requires_opt_in_marker_and_prior_observed_bar():
     with pytest.raises(RuntimeError, match="observed bars"):
         verify.verify_minute_source_coverage(mode, marks, allow_unverified_gaps=True,
             bars={"3406": {**bars["3406"], "2026-10-29T09:02+08:00": {"close": 10.}}}, **args)
+
+
+def test_certified_sparse_tape_does_not_discard_observed_execution_minutes(tmp_path):
+    import polars as pl
+
+    day = "2026-11-20"
+    path = tmp_path / "minute.parquet"
+    pl.DataFrame({"symbol": ["7703"], "ts": [datetime.fromisoformat(day + "T09:01")],
+                  "volume_shares": [2000], "Amount": [None]}).write_parquet(path)
+    source = {"path": str(path), "symbols": ["7703"]}
+    assert verify.source_no_trade_minutes([source], day) == {}
+    result = verify.source_no_trade_minutes([{**source, "reconciled_no_trade_symbols": ["7703"]}], day)
+    assert len(result) == 269 and day + "T09:01" not in result
+    assert result[day + "T09:02"] == {"7703"}
+    with pytest.raises(RuntimeError, match="outside the selected tape"):
+        verify.source_no_trade_minutes([{**source, "reconciled_no_trade_symbols": ["2330"]}], day)
 
 
 def _position():

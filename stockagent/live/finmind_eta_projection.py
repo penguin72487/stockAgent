@@ -89,8 +89,8 @@ def _public_estimate(payload: dict[str, Any], now: datetime) -> dict[str, Any]:
     fresh = bool(observed and expiry and -60 <= (now - observed).total_seconds() <= 300
                  and observed <= expiry <= observed + timedelta(minutes=5) and now <= expiry)
     state = payload.get('state')
-    if state not in {'estimated', 'conditional', 'current', 'warming_up', 'unavailable', 'stale',
-                     'waiting_admission', 'waiting_quota', 'waiting_retry'}:
+    waiting_states = {'waiting_admission', 'waiting_quota', 'waiting_retry', 'waiting_storage'}
+    if state not in {'estimated', 'conditional', 'current', 'warming_up', 'unavailable', 'stale', *waiting_states}:
         state = 'unavailable'
     if payload and not fresh:
         state = 'stale'
@@ -122,7 +122,7 @@ def _public_estimate(payload: dict[str, Any], now: datetime) -> dict[str, Any]:
         raw = scenarios.get(key) if isinstance(scenarios, dict) else None
         raw = raw if isinstance(raw, dict) else {}
         finish, seconds = _stamp(raw.get('estimated_complete_at_utc')), _number(raw.get('remaining_seconds'))
-        waiting = usable and state in {'waiting_admission', 'waiting_quota', 'waiting_retry'}
+        waiting = usable and state in waiting_states
         valid = bool(usable and not waiting and raw.get('state') == 'estimated' and seconds is not None
                      and finish and observed and finish >= observed
                      and abs((finish-observed).total_seconds() - seconds) <= 2)
@@ -214,7 +214,8 @@ def _public_estimate(payload: dict[str, Any], now: datetime) -> dict[str, Any]:
             {'code': item['code'], 'count': _number(item.get('count')), 'reason': item['reason'][:400]}
             for item in blockers[:10] if isinstance(item, dict) and isinstance(item.get('reason'), str)
             and item.get('code') in {'blocked_tasks', 'unscheduled_datasets', 'unknown_datasets',
-                                     'secondary_admission', 'unmeasured_tail', 'quota_pause', 'retry_tasks', 'retry_exhausted_tasks'}]
+                                     'secondary_admission', 'unmeasured_tail', 'quota_pause', 'retry_tasks',
+                                     'retry_exhausted_tasks', 'shared_download_storage_hold'}]
     condition = payload.get('retry_condition')
     if (usable and (_ordered(payload) or payload.get('schema_version') in RETRY_SNAPSHOT_VERSIONS) and isinstance(condition, dict)
             and condition.get('schema_version') == 1

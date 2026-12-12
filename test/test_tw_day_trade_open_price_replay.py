@@ -16,6 +16,7 @@ from scripts import rebuild_tw_day_trade_open_price_replay as replay
 from scripts import rebuild_tw_day_trade_benchmark_history as benchmark_replay
 from scripts import backfill_tw_day_trade_open_signals as signal_backfill
 from scripts import run_tw_day_trade_simulation as live_runner
+from stockagent.data.working_parquet import store_table
 from stockagent.live.tw_day_trade_simulation import (
     ENTRY_FILL_POLICY_0901_MINUTE_VWAP,
     ENTRY_FILL_POLICY_CAUSAL_BOOK,
@@ -25,6 +26,33 @@ from stockagent.live.tw_day_trade_simulation import (
 
 
 TAIPEI = ZoneInfo("Asia/Taipei")
+
+
+def test_official_open_reader_uses_selected_working_generation(tmp_path):
+    twse = tmp_path / "twse_daily_ohlcv.parquet"
+    tpex = tmp_path / "tpex_daily_ohlcv.parquet"
+    old = pl.DataFrame({
+        "date": [date(2026, 11, 13)], "證券代號": ["2330"],
+        "開盤價": ["100"], "最高價": ["101"], "最低價": ["99"],
+        "收盤價": ["100"], "成交股數": ["1000"],
+    })
+    old.write_parquet(twse)
+    pl.DataFrame({
+        "date": [date(2026, 11, 13)], "代號": ["1815"],
+        "開盤": ["50"], "最高": ["51"], "最低": ["49"],
+        "收盤": ["50"], "成交股數": ["1000"],
+    }).write_parquet(tpex)
+    current = pl.concat([old, old.with_columns(
+        pl.lit(date(2026, 11, 16)).alias("date"),
+        pl.lit("105").alias("開盤價"),
+    )])
+    store_table(twse, current.to_arrow(), source_identity={"provider": "test"},
+                partition_rows=1)
+
+    rows = replay._official_aggregate_daily_rows(twse, tpex, date(2026, 11, 16))
+    assert rows["2330"]["open"] == 105.0
+    assert rows["2330"]["_official_source"] == "twse_daily_ohlcv"
+    assert pl.read_parquet(twse).height == 1  # retained legacy bytes are not current
 
 
 def test_retained_0901_books_preserve_volume_and_price_provenance(tmp_path):
@@ -701,6 +729,7 @@ def test_hybrid_entry_quotes_use_required_book_side_and_label_missing_side() -> 
         {
             "market": "tw_day_trade",
             "entry_fill_policy": ENTRY_FILL_POLICY_CAUSAL_BOOK_ELSE_OPEN_TICK,
+            "historical_open_price_fallback": False,
             "initial_capital_twd": 10_000_000.0,
             "lot_size": 1_000,
         },
@@ -759,6 +788,7 @@ def test_official_open_entry_quotes_do_not_require_or_fabricate_book() -> None:
         {
             "market": "tw_day_trade",
             "entry_fill_policy": ENTRY_FILL_POLICY_OFFICIAL_OPEN_AT_0901,
+            "historical_open_price_fallback": False,
             "initial_capital_twd": 10_000_000.0,
             "lot_size": 1_000,
         },
@@ -792,6 +822,7 @@ def test_0901_vwap_entry_quotes_keep_open_and_execution_prices_separate() -> Non
         {
             "market": "tw_day_trade",
             "entry_fill_policy": ENTRY_FILL_POLICY_0901_MINUTE_VWAP,
+            "historical_open_price_fallback": False,
             "initial_capital_twd": 10_000_000.0,
             "lot_size": 1_000,
         },
@@ -838,6 +869,7 @@ def test_0901_entry_quotes_carry_verified_no_trade_without_fabricated_fill() -> 
         {
             "market": "tw_day_trade",
             "entry_fill_policy": ENTRY_FILL_POLICY_0901_MINUTE_VWAP,
+            "historical_open_price_fallback": False,
             "initial_capital_twd": 10_000_000.0,
             "lot_size": 1_000,
         },
@@ -2435,10 +2467,27 @@ def test_benchmark_stock_row_uses_same_official_aggregate_fallback(
 
     assert row == {
         "date": date(2026, 8, 20),
-        "adjclose": 1_210.0,
+        "adjclose": None,
+        "data_source": "twse_daily_ohlcv",
         "open": 1_200.0,
         "close": 1_210.0,
     }
+
+
+def test_benchmark_uses_incremental_source_and_does_not_mix_adjustment_scales(tmp_path):
+    from stockagent.data.working_parquet import write_working_parquet
+    twse,tpex = _write_official_aggregate_fixtures(tmp_path)
+    old = pl.read_parquet(twse)
+    changed = old.with_columns(pl.lit("2026-08-21").alias("date"),pl.lit("1,220.00").alias("收盤價"))
+    write_working_parquet(twse, pl.concat([old,changed]).to_arrow())
+    stock = tmp_path/"2330_features.parquet"
+    pl.DataFrame({"date":[date(2026,8,20)],"open":[1200.],"close":[1210.],"adjclose":[500.]}).write_parquet(stock)
+    options = dict(symbol="2330",twse_daily_ohlcv_path=twse,tpex_daily_ohlcv_path=tpex)
+    current = benchmark_replay._stock_daily_row(stock,date(2026,8,21),**options)
+    previous = benchmark_replay._stock_previous_daily_row(stock,date(2026,8,21),**options)
+    assert current["close"]==1220 and current["adjclose"] is None
+    assert benchmark_replay._stock_daily_reference_price(previous,current)==1210
+    assert benchmark_replay._stock_previous_daily_row(stock,date(2026,8,24),**options)==current
 
 
 def test_benchmark_sessions_follow_own_official_sources_not_strategy_receipt(

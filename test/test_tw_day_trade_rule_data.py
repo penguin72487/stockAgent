@@ -65,6 +65,31 @@ def test_same_session_calendar_end_skips_only_weekends() -> None:
     ) == date(2026, 8, 17)
 
 
+@pytest.mark.parametrize("dataset", ["twse_day_trade_eligibility", "tpex_day_trade_eligibility"])
+def test_exact_rule_scope_does_not_wait_for_previous_session_calendar(monkeypatch, tmp_path, dataset):
+    day = date(2026, 12, 3)
+    (tmp_path / f"{dataset}.parquet").touch()
+    monkeypatch.setattr(downloader, "_existing_date_counts", lambda _: ({date(2026, 12, 2): 1}, []))
+    monkeypatch.setattr(downloader, "_load_coverage_state", lambda *_: {
+        "baseline_established": True, "checked_through": "2026-12-02", "failed_dates": {},
+    })
+    monkeypatch.setattr(downloader, "_suspicious_ohlcv_dates", lambda *_: (set(), []))
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("single exact official eligibility day has no prior-range obligation")
+
+    for name in ("_calendar_end_before_same_session", "_validated_taiex_session_dates",
+                 "_validated_tpex_session_dates"):
+        monkeypatch.setattr(downloader, name, unexpected)
+    plan = downloader._plan_historical_download(downloader.DEFAULT_DATASETS[dataset], argparse.Namespace(
+        mode="daily", start_date=str(day), end_date=str(day), same_session_rule_date=str(day),
+        require_taiex_session_calendar=True, refresh=False, daily_overlap_days=1,
+    ), tmp_path)
+    assert plan.dates == [day] and plan.all_weekdays == {day}
+    assert plan.state["same_session_official_closed_bridge"] == []
+    assert plan.state["same_session_rule_date"] == str(day)
+
+
 @pytest.mark.parametrize(
     ("dataset", "strict"), [
         ("twse_day_trade_eligibility", False),

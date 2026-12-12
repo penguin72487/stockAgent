@@ -15,6 +15,52 @@ from stockagent.backtest.tw_execution import TaiwanFeeSchedule
 from stockagent.live.tw_day_trade_simulation import LiveEligibility, ModeSpec, TwDayTradeSimulationEngine
 
 
+def test_repair_uses_native_promoted_accounting_admission(monkeypatch, tmp_path):
+    seen = {}
+    def mode_specs(markets_dir, **kwargs):
+        seen.update(markets_dir=markets_dir, **kwargs)
+        return [SimpleNamespace(market="research")], {"research": "live-config"}, {}
+    monkeypatch.setattr(repair, "_mode_specs", mode_specs)
+    monkeypatch.setattr(repair, "replace", lambda spec, **changes: SimpleNamespace(**vars(spec), **changes))
+    markets_dir, live_dir = tmp_path / "markets", tmp_path / "live"
+    spec, live = repair._spec("research", markets_dir, live_dir, True)
+    assert seen == {"markets_dir": markets_dir, "promoted_research_state_dir": live_dir}
+    assert spec.historical_progressive_revision_replay is True
+    assert live == "live-config"
+
+
+def test_repair_pins_current_official_partition_not_legacy_bytes(tmp_path):
+    import polars as pl
+    from stockagent.data.working_parquet import reference_path, store_table
+
+    path = tmp_path / "twse_daily_ohlcv.parquet"
+    pl.DataFrame({"date": ["2026-11-13"], "open": [100.0]}).write_parquet(path)
+    retained_sha = repair._sha256(path)
+    store_table(
+        path, pl.DataFrame({"date": ["2026-11-13", "2026-11-16"],
+                            "open": [100.0, 105.0]}).to_arrow(),
+        source_identity={"provider": "test"}, partition_rows=1,
+    )
+
+    lineages, pins = repair._pin_official_daily_sources((path,))
+    assert lineages[str(path)]["kind"] == "partitioned"
+    assert repair._sha256(path) == retained_sha
+    assert str(path) not in {pin["path"] for pin in pins}
+    assert str(reference_path(path)) in {pin["path"] for pin in pins}
+    assert len(pins) == 4  # manifest, two members, exact mutable reference
+    repair._assert_source_pins(pins)
+
+    store_table(
+        path, pl.DataFrame({"date": ["2026-11-13", "2026-11-16"],
+                            "open": [100.0, 106.0]}).to_arrow(),
+        source_identity={"provider": "test-revision"}, partition_rows=1,
+    )
+    changed, _ = repair._pin_official_daily_sources((path,))
+    assert changed != lineages
+    with pytest.raises(RuntimeError, match="repair source changed"):
+        repair._assert_source_pins(pins)
+
+
 def _flat() -> dict:
     return {"engine_status": "flat_no_executable_signal", "positions": {},
             "pending_entry_orders": {}, "pending_reduction_orders": {},
@@ -44,6 +90,250 @@ def test_missing_session_append_retains_prior_closed_history_without_rearming():
     assert mode["positions"] == {"closed": {"signed_shares": 0}}
     with pytest.raises(RuntimeError):
         repair._require_empty_target(mode)
+
+
+@pytest.mark.parametrize("fault", [None, "wrong_market", "wrong_session", "unbound",
+                                   "broker_claim", "live_window"])
+def test_missing_session_accepts_only_exact_promoted_terminal_replay(tmp_path, monkeypatch, fault):
+    mode = {**_flat(), "market": "m", "execution_evidence_complete": False,
+            "pending_entry_orders": {"2330": {"status": "cancelled_exit_priority"}}}
+    before = deepcopy(mode)
+    evidence = {"contract": "promoted_completed_replay_terminal_orders_v1", "market": "m",
+                "session_date": mode["session_date"], "account_and_execution_intentions_unchanged": True,
+                "source_or_runtime_readiness_claimed": False, "broker_fill_claimed": False,
+                "admission_scope": "off_session_reload_only"}
+    for change, values in {
+        "wrong_market": {"market": "other"},
+        "wrong_session": {"session_date": "2026-10-06"},
+        "unbound": {"account_and_execution_intentions_unchanged": False},
+        "broker_claim": {"broker_fill_claimed": True},
+    }.items():
+        if fault == change:
+            evidence.update(values)
+    now = datetime(2026, 10, 9, 10 if fault == "live_window" else 14, tzinfo=repair.TAIPEI)
+
+    def read_bound_evidence(root, candidate, *, now, allow_after_close_reload):
+        assert root == tmp_path and candidate == before and allow_after_close_reload is True
+        return evidence
+
+    monkeypatch.setattr("stockagent.live.day_trade_addition.promoted_completed_replay_orders_proof",
+                        read_bound_evidence)
+    kwargs = {"events_path": tmp_path / "events.jsonl", "observed": now}
+    if fault:
+        with pytest.raises(RuntimeError, match="active or unknown pending orders"):
+            repair._require_missing_session_target(mode, date(2026, 10, 8), **kwargs)
+    else:
+        proof = repair._require_missing_session_target(mode, date(2026, 10, 8), **kwargs)
+        assert proof == {key: value for key, value in evidence.items() if key != "admission_scope"}
+        assert mode == before
+
+
+def test_isolated_prior_account_only_normalizes_positions_path(tmp_path):
+    original = {**_flat(), "executed_positions_path": "/canonical/positions.json"}
+    candidate_path = tmp_path / "positions.json"
+    candidate = {**original, "executed_positions_path": str(candidate_path)}
+    assert repair._isolated_prior_mode(candidate, original, candidate_positions_path=candidate_path) == original
+    candidate["cumulative_realized_net_pnl_twd"] += 1
+    with pytest.raises(RuntimeError, match="does not retain"):
+        repair._isolated_prior_mode(candidate, original, candidate_positions_path=candidate_path)
+
+
+def test_current_source_blocked_repair_requires_consumed_empty_session():
+    mode = {**_flat(), "session_date": "2026-11-17",
+            "signal_reason_counts": {"exact_session_eligibility_missing": 4,
+                                     "zero_target_weight": 100}}
+    repair._require_current_source_blocked_target(mode, date(2026, 11, 17))
+    with pytest.raises(RuntimeError, match="strictly later session"):
+        repair._require_missing_session_target(mode, date(2026, 11, 17))
+    for change in (
+        {"session_date": "2026-11-16"}, {"entry_completed_at": None},
+        {"positions": {"old": {"signed_shares": 0}}},
+        {"pending_entry_orders": {"old": {"status": "cancelled"}}},
+        {"pending_reduction_orders": {"old": {"status": "working"}}},
+        {"entry_requested_shares": 1000}, {"entry_filled_shares": 1000},
+        {"entry_fill_count": 1}, {"open_position_count": 1},
+        {"pending_entry_shares": 1000}, {"pending_reduction_shares": 1000},
+        {"ledger_state_divergence": {"kind": "unknown"}},
+        {"signal_reason_counts": {"exact_session_eligibility_missing": 0}},
+        {"signal_reason_counts": {"exact_session_eligibility_missing": 1,
+                                  "quote_not_after_signal": 1}},
+    ):
+        with pytest.raises(RuntimeError):
+            repair._require_current_source_blocked_target({**mode, **change}, date(2026, 11, 17))
+
+
+def test_published_repair_distinguishes_consumed_source_from_new_repair_identity():
+    source = {"repair_signal_id": "original:published-minute-repair:nonce"}
+    summary = {"signal_id": "original"}
+    repair._require_unconsumed_repair_identity(
+        source, summary, {"processed_signal_ids": ["original"]}, published=True)
+    with pytest.raises(RuntimeError, match="already consumed"):
+        repair._require_unconsumed_repair_identity(
+            source, summary, {"processed_signal_ids": [source["repair_signal_id"]]},
+            published=True)
+    with pytest.raises(RuntimeError, match="differs"):
+        repair._require_unconsumed_repair_identity(
+            {"repair_signal_id": "another:published-minute-repair:nonce"}, summary,
+            {"processed_signal_ids": ["original"]}, published=True)
+    with pytest.raises(RuntimeError, match="already consumed"):
+        repair._require_unconsumed_repair_identity(
+            {"repair_signal_id": "original:minute-repair:nonce"}, summary,
+            {"processed_signal_ids": ["original"]}, published=False)
+
+
+def test_published_repair_accepts_only_completed_explicit_session_date():
+    now = datetime(2026, 11, 17, 12, 0, tzinfo=repair.TAIPEI)
+    assert repair._requested_completed_day(SimpleNamespace(session_date="2026-11-16"), now=now) == date(2026, 11, 16)
+    for requested in (None, "2026-11-18"):
+        with pytest.raises(RuntimeError, match="completed session"):
+            repair._requested_completed_day(SimpleNamespace(session_date=requested), now=now)
+    assert repair._requested_completed_day(SimpleNamespace(session_date=None),
+        now=datetime(2026, 11, 17, 13, 31, tzinfo=repair.TAIPEI)) == date(2026, 11, 17)
+
+
+def test_published_repair_rejects_unknown_open_before_any_minute_replay(monkeypatch, tmp_path):
+    import polars as pl
+
+    summary = tmp_path / "summary.json"
+    weights = tmp_path / "target_weights.parquet"
+    summary.write_text(json.dumps({"signal_id": "published", "config_fingerprint": "config",
+        "checkpoint_fingerprint": "checkpoint"}))
+    pl.DataFrame({"symbol": ["priced", "no_trade", "unknown"],
+        "open_price": [100, None, None], "target_weight": [0.1, 0.2, 0.3]}).write_parquet(weights)
+    version = {"summary_path": str(summary), "weights_path": str(weights),
+        "summary_sha256": repair._sha256(summary), "weights_sha256": repair._sha256(weights),
+        "effective_entry_at": "2026-11-18T09:01:00+08:00",
+        "publication_upper_bound": "2026-11-18T09:00:00+08:00"}
+    original = {**version, "config_fingerprint": "config", "checkpoint_fingerprint": "checkpoint"}
+    session = {"session_date": "2026-11-18", "summary_path": str(summary), "original": original}
+    manifest = {"published_revisions": True, "minute_roots": [], "sessions": [session],
+        "anchor": {}, "published_revision_plan": {"versions": [version]}}
+    monkeypatch.setattr(repair, "_require_unconsumed_repair_identity", lambda *_, **__: None)
+    monkeypatch.setattr(repair, "_pin_official_daily_sources", lambda paths: ({}, []))
+    monkeypatch.setattr(repair, "_official_open_map",
+        lambda *_, **__: ({"priced": 100.}, {"official": 1}, {"no_trade"}))
+    monkeypatch.setattr(repair, "_load_price_limits", lambda *_: pytest.fail("unknown prices reached replay"))
+    with pytest.raises(RuntimeError, match=r"official open unresolved for 1.*unknown"):
+        repair._prepared_sessions(manifest, SimpleNamespace(market="test"), None, fetch_current=True)
+    assert session["official_open_unavailable_symbols"] == ["no_trade", "unknown"]
+    assert session["official_no_trade_symbols"] == ["no_trade"]
+    assert session["unverified_official_open_symbols"] == ["unknown"]
+
+
+def test_historical_apply_cutoff_comes_from_pinned_completed_session_not_live_capture():
+    session = {"day": date(2026, 11, 16), "end_at": time(13, 30)}
+    expected = datetime(2026, 11, 16, 13, 30, tzinfo=repair.TAIPEI)
+    assert repair._apply_cutoff({"append_missing_session": True}, [session]) == expected
+    with pytest.raises(RuntimeError, match="differs"):
+        repair._apply_cutoff({"append_missing_session": True,
+            "current_capture": {"completed_through": "2026-11-16T13:29:00+08:00"}}, [session])
+    with pytest.raises(RuntimeError, match="complete 13:30"):
+        repair._apply_cutoff({"append_missing_session": True},
+                             [{**session, "end_at": time(13, 29)}])
+    with pytest.raises(RuntimeError, match="lacks a pinned capture"):
+        repair._apply_cutoff({"repair_current_session": True}, [session])
+    assert repair._apply_cutoff({"repair_current_session": True,
+        "current_capture": {"completed_through": expected.isoformat()}}, [session]) == expected
+
+
+def test_consumed_session_repair_obeys_the_scheduler_frontier_after_midnight(monkeypatch):
+    from stockagent.live import shioaji_schedule
+
+    friday, monday = date(2026, 11, 20), date(2026, 11, 23)
+    monkeypatch.setattr(shioaji_schedule, "historical_query_is_protected", lambda value:
+                        value.date() == monday and value.hour < 14)
+    monkeypatch.setattr(shioaji_schedule, "latest_completed_tw_stock_session", lambda value, **kw:
+                        monday if value.date() == monday else friday)
+    args = SimpleNamespace(session_date=str(friday), repair_current_session=True)
+    now = datetime(2026, 11, 21, 0, 15, tzinfo=repair.TAIPEI)
+    with pytest.raises(RuntimeError, match="manual current-session"):
+        repair._requested_completed_day(args, now=now)
+    args.scheduled_completed_session_recovery = True
+    assert repair._requested_completed_day(args, now=now) == friday
+    for hour in (9, 16):  # protected live window, then wrong completed-session date
+        with pytest.raises(RuntimeError, match="latest completed session outside live priority"):
+            repair._requested_completed_day(args, now=datetime(2026, 11, 23, hour, tzinfo=repair.TAIPEI))
+
+
+@pytest.mark.parametrize("unknown_calendar,high,accepted", [(False, "40.05", True), (False, "45.00", False), (True, "40.05", False)])
+def test_tpex_next_session_bounds_require_receipts_and_exact_calendar(tmp_path, monkeypatch, unknown_calendar, high, accepted):
+    import polars as pl
+    from stockagent.data import tw_minute_unit_evidence
+    from stockagent.live import market_status
+
+    day, previous = date(2026, 11, 23), date(2026, 11, 20)
+    monkeypatch.setattr(market_status, "tw_stock_day_decision", lambda d, **_: SimpleNamespace(
+        status=("actual_open" if d in {day, previous} else "unknown" if unknown_calendar else "closed")))
+    monkeypatch.setattr(tw_minute_unit_evidence, "pin_official_market_inputs", lambda root, dates: [
+        {"day": str(d), "venue": "tpex", "path": str(root / f"{d}.json"), "sha256": "proof"}
+        for d in (previous, day) if str(d) in dates])
+    monkeypatch.setattr(tw_minute_unit_evidence, "read_official_dated_report", lambda r: pl.DataFrame(
+        {"代號": ["4305"], "次日漲停價": ["44.65"], "次日跌停價": ["36.55"]}
+        if r["day"] == str(previous) else {"代號": ["4305"], "最高": [high], "最低": ["39.90"]}))
+    limits, proof, pins = repair._official_tpex_next_session_limits(tmp_path, day, {"4305", "00681R"})
+    if accepted:
+        assert limits["4305"] == {"symbol": "4305", "upper_limit_price": 44.65,
+                                 "lower_limit_price": 36.55, "reference_price": None}
+        assert proof["symbols"] == ["4305"] and proof["report_session"] == str(previous) and len(pins) == 2
+    else:
+        assert not limits and not proof and not pins
+
+
+@pytest.mark.parametrize("defect", [None, "regular_open", "different_amount", "no_observation", "wrong_date", "bad_footer"])
+def test_official_nontrade_requires_exact_oddlot_volume_prints_and_amount(tmp_path, defect):
+    from downloader.download_tw_public_data import TWSE_ODDLOT_REPORTS, HistoricalResponseError, _select_specs
+
+    day = date(2026, 11, 20)
+    symbol = "00681R"
+    fields = ["證券代號", "證券名稱", "成交股數", "成交筆數", "成交金額"]
+    twse_root = tmp_path / "twse_daily_ohlcv"
+    twse_root.mkdir()
+    (twse_root / f"{day}.json").write_text(json.dumps({"date": "20261120", "stat": "OK", "tables": [{
+        "fields": [*fields, "開盤價", "最高價", "最低價", "收盤價"],
+        "data": [[symbol, "Example", "1,390", "3", "30,745", "22" if defect == "regular_open" else "--",
+                  "--", "--", "--"]],
+    }]}))
+    assert not {spec.name for spec in _select_specs(["all"])} & TWSE_ODDLOT_REPORTS.keys()
+    for name, (_, title, _) in TWSE_ODDLOT_REPORTS.items():
+        report_root = tmp_path / name
+        report_root.mkdir()
+        assert _select_specs([name])[0].name == name
+        if defect == "no_observation" and name.endswith("after_hours_oddlot"):
+            continue
+        shares, prints, amount = ("1,390", "3", "30,744" if defect == "different_amount" else "30,745") \
+            if name.endswith("intraday_oddlot") else ("0", "0", "0")
+        (report_root / f"{day}.json").write_text(json.dumps({"stat": "OK", "title": f"115年11月20日 {title}",
+            "date": "20261119" if defect == "wrong_date" else "20261120", "total": 2, "fields": fields,
+            "data": [[symbol, "Example", shares, prints, amount],
+                     ["　", "合計", shares, prints, "10" if defect == "bad_footer" else amount]]}))
+    if defect in {"wrong_date", "bad_footer"}:
+        with pytest.raises(HistoricalResponseError):
+            repair._official_twse_oddlot_only_symbols(tmp_path, day, {symbol})
+    else:
+        admitted, pins = repair._official_twse_oddlot_only_symbols(tmp_path, day, {symbol})
+        assert admitted == ({symbol} if defect is None else set())
+        assert len(pins) == (3 if defect is None else 0)
+
+
+def test_scoped_fill_guard_reads_exact_day_and_market(tmp_path):
+    state = tmp_path / "live"
+    state.mkdir()
+    fills = state / "fills.jsonl"
+    fills.write_text(json.dumps({"session_date": "2026-11-16", "market": "other", "quantity": 1000}) + "\n")
+    assert not repair._has_live_fill(state, "target", "2026-11-16")
+    assert not repair._has_live_fill(state, "target", "2026-11-17")
+    with fills.open("a") as stream:
+        stream.write(json.dumps({"session_date": "2026-11-16", "market": "target", "quantity": 1000}) + "\n")
+    assert repair._has_live_fill(state, "target", "2026-11-16")
+    assert not repair._has_live_fill(state, "target", "2026-11-17")
+
+
+def test_scoped_fill_guard_rejects_missing_managed_projection(tmp_path):
+    state = tmp_path / "live"
+    (state / "journal_heads").mkdir(parents=True)
+    (state / "journal_heads" / "fills.jsonl.enrolled").write_text("retained")
+    with pytest.raises(RuntimeError, match="projection is missing"):
+        repair._has_live_fill(state, "target", "2026-11-17")
 
 
 @pytest.mark.parametrize("change", [
@@ -84,8 +374,41 @@ def _settled_terminal_orders():
     return mode, event
 
 
+@pytest.mark.parametrize("contract", ["user_authorized_official_close_paper_settlement_v1",
+                                      "retained_prior_session_research_paper_close_v1"])
+@pytest.mark.parametrize("damage", [None, "no_event", "wrong_operation", "production",
+    "remaining", "wrong_count", "wrong_clock", "no_cancellation", "nonflat", "unknown_order"])
+def test_manual_close_proves_terminal_orders_without_faking_auction(tmp_path, damage, contract):
+    mode, cancellation = _settled_terminal_orders()
+    stamp = "2026-10-08T02:40:56.388850+08:00"
+    op = {"operation_id": "2026-10-07:verified", "recorded_at": stamp,
+          "contract": contract,
+          "session_date": "2026-10-07", "settled_count": 2, "broker_fill": False}
+    mode["closing_auction_settled_at"] = None
+    mode["manual_close_settlement"] = {**op, "remaining_count": 0, "operations": [op]}
+    event = {**op, "event": "manual_paper_close_settlement_completed", "remaining_count": 0,
+             "recorded_at": "2026-10-08T02:40:56+08:00", "settled_count": 880,
+             "production_order_possible": False, "simulation_only": True}
+    if damage == "wrong_operation": event["operation_id"] = "other"
+    if damage == "production": event["production_order_possible"] = True
+    if damage == "remaining": event["remaining_count"] = 1
+    if damage == "wrong_count": event["settled_count"] = 1
+    if damage == "wrong_clock": event["recorded_at"] = "2026-10-08T02:41:56+08:00"
+    if damage == "nonflat": mode["positions"] = {"p": {"signed_shares": 1000}}
+    if damage == "unknown_order": mode["pending_entry_orders"]["2330"]["status"] = "unknown"
+    rows = ([] if damage == "no_cancellation" else [cancellation]) + ([] if damage == "no_event" else [event])
+    events = tmp_path / "events.jsonl"
+    events.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    before = deepcopy(mode)
+    now = datetime(2026, 10, 8, 10, tzinfo=repair.TAIPEI)
+    assert repair._previous_terminal_orders_proven(mode, now.date(), events,
+        completed_same_day_at=now) is (damage is None)
+    assert mode == before
+    assert mode["closing_auction_settled_at"] is None
+
+
 @pytest.mark.parametrize("status", ["waiting_signal", "waiting_09_00_signal",
-                                    "session_flat_after_exit", "session_complete"])
+                                    "session_flat_after_exit", "session_complete", "waiting_trading_day"])
 def test_missing_session_accepts_only_evidenced_prior_terminal_orders_without_erasing_them(tmp_path, status):
     mode, event = _settled_terminal_orders()
     mode["engine_status"] = status
@@ -93,6 +416,48 @@ def test_missing_session_accepts_only_evidenced_prior_terminal_orders_without_er
     events = tmp_path / "events.jsonl"
     events.write_text(json.dumps(event) + "\n")
     repair._require_missing_session_target(mode, date(2026, 10, 8), events_path=events)
+    assert mode == before
+
+
+def test_prior_terminal_orders_remain_proven_when_model_path_becomes_unavailable(tmp_path):
+    mode, event = _settled_terminal_orders()
+    mode["engine_status"] = "blocked_mode_configuration"
+    before = deepcopy(mode)
+    events = tmp_path / "events.jsonl"
+    events.write_text(json.dumps(event) + "\n")
+    repair._require_missing_session_target(mode, date(2026, 10, 8), events_path=events)
+    assert mode == before
+    assert not repair._previous_terminal_orders_proven(
+        mode, date(2026, 10, 7), events,
+        completed_same_day_at=datetime(2026, 10, 7, 13, 40, tzinfo=repair.TAIPEI))
+
+
+@pytest.mark.parametrize("wrong", [None, "price", "clock", "signal"])
+def test_prior_price_guard_cancellation_reuses_exact_native_proof(tmp_path, wrong):
+    from stockagent.live.tw_day_trade_simulation import ENTRY_PRICE_GUARD_CONTRACT
+
+    mode, event = _settled_terminal_orders()
+    order = mode["pending_entry_orders"]["2330"]
+    order.update(status="cancelled_entry_price_guard", sizing_pending=False, remaining_shares=1000,
+                 entry_price_guard_contract=ENTRY_PRICE_GUARD_CONTRACT, rejected_entry_price=110,
+                 last_wait_reason="entry_price_at_or_beyond_take_profit",
+                 last_quote_at="2026-10-07T13:19:15+08:00", cancelled_at="2026-10-07T13:19:16+08:00")
+    order["position"].update(side="long", take_profit_price=109, stop_trigger_price=95)
+    if wrong == "price":
+        order["rejected_entry_price"] = 100
+    if wrong == "clock":
+        order["last_quote_at"] = "2026-10-07T13:19:20+08:00"
+    if wrong == "signal":
+        order["position"]["signal_id"] = "unconsumed"
+    events = tmp_path / "events.jsonl"
+    events.write_text(json.dumps(event) + "\n")
+    before = deepcopy(mode)
+    now = datetime(2026, 10, 8, 13, 40, tzinfo=repair.TAIPEI)
+    if wrong:
+        with pytest.raises(RuntimeError, match="active or unknown pending orders"):
+            repair._require_missing_session_target(mode, now.date(), events_path=events, observed=now)
+    else:
+        assert repair._require_missing_session_target(mode, now.date(), events_path=events, observed=now) is None
     assert mode == before
 
 
@@ -416,6 +781,8 @@ def test_curves_require_all_270_right_labelled_minutes(tmp_path):
     path = tmp_path / "marks.jsonl"
     path.write_text("\n".join(json.dumps(row) for row in [*rows, rows[0]])+"\n")
     assert repair._curve_proof(path, "m", [item])[0]["unique_minute_points"] == 270
+    with pytest.raises(RuntimeError, match="duplicate completed replay minute"):
+        repair._curve_proof(path, "m", [item], require_unique=True)
     path.write_text("\n".join(json.dumps(row) for row in rows[1:])+"\n")
     with pytest.raises(RuntimeError, match="269/270"):
         repair._curve_proof(path, "m", [item])
@@ -477,7 +844,7 @@ def test_interrupted_recovery_exchanges_only_after_candidate_validation_and_reta
         repair._atomic_json(engine.path / "state.json", engine.state)
         return [{"signal_id": "new", "session_date": "2026-10-08"}]
 
-    monkeypatch.setattr(repair, "TwDayTradeSimulationEngine", Engine)
+    monkeypatch.setattr(repair, "_ScopedRepairEngine", Engine)
     monkeypatch.setattr(repair, "_execute", execute)
     result = repair.recover_interrupted(SimpleNamespace(operation_root=operation, live_dir=live,
                                                        market="m", markets_dir=tmp_path))
@@ -675,13 +1042,14 @@ def test_apply_failure_restarts_owner_and_preserves_audit_receipt(tmp_path, monk
                 "current_capture": {"completed_through": (datetime.now(repair.TAIPEI)-timedelta(minutes=1)).isoformat()}}
     repair._atomic_json(tmp_path / "ledger_repair_manifest.json", manifest)
     monkeypatch.setattr(repair, "_spec", lambda *args: (SimpleNamespace(market="m"), None))
-    monkeypatch.setattr(repair, "_prepared_sessions", lambda *args, **kw: ([], []))
+    monkeypatch.setattr(repair, "_prepared_sessions", lambda *args, **kw: ([
+        {"day": datetime.now(repair.TAIPEI).date(), "end_at": time(13, 30)}], []))
     class FakeEngine:
         def __init__(self, *args, **kwargs):
             self.state = deepcopy(state)
         def _session_has_fill(self, *args):
             return False
-    monkeypatch.setattr(repair, "TwDayTradeSimulationEngine", FakeEngine)
+    monkeypatch.setattr(repair, "_ScopedRepairEngine", FakeEngine)
     lock = SimpleNamespace(close=lambda: None)
     monkeypatch.setattr(repair, "_acquire_engine_lock", lambda *args: lock)
     def fail(*args, **kwargs):

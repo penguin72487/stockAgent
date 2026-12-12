@@ -205,6 +205,76 @@ def test_cash_gap_recovery_derives_cash_not_unobserved_market_trades():
     assert result[:len(rows)] == rows
 
 
+def test_missing_flat_opening_keeps_the_rest_of_the_session_and_today_untouched():
+    function, rows, kwargs = _cash_gap_fixture()
+    prev, missing, today = kwargs["completed_sessions"]
+    close = {**rows[-1], "session_date": missing, "minute": f"{missing}T13:30+08:00",
+             "recorded_at": f"{missing}T23:46:00+08:00"}
+    rows.append(close)
+    kwargs["reconstructed_at"] = datetime.fromisoformat(f"{today}T20:00:00+08:00")
+    kwargs["activity_rows"] = [{"market": "mode", "session_date": missing, "purpose": "cancelled"}]
+    recovered, proof = function(rows, {}, **kwargs)
+    assert recovered[:-1] == rows
+    assert recovered[-1]["minute"] == f"{missing}T09:01+08:00"
+    assert proof["sessions"][0]["same_session_close"] == close
+    assert proof["sessions"][0]["prior_close"]["session_date"] == prev
+    close["total_equity_twd"] += 1
+    with pytest.raises(RuntimeError, match="retained fill book"):
+        function(rows, {}, **kwargs)
+
+
+def test_aborted_passive_exit_needs_exact_before_after_book_and_does_not_change_raw_fills():
+    from scripts.rebuild_tw_day_trade_minute_curves import _accepted_preterminal_rows
+    day = "2026-11-13"
+    entry = {"purpose": "entry", "quantity": 4000, "fee_and_tax_twd": 12., "fill_at": f"{day}T10:00:00+08:00"}
+    partial = {"purpose": "next_signal_inventory_delta", "quantity": 1000, "price": 8.,
+               "entry_fee_allocated_twd": 3., "net_pnl_twd": 7., "fill_at": f"{day}T12:00:00+08:00"}
+    aborted = {"purpose": "13_20_limit_filled", "quantity": 3000, "order_id": "interrupted",
+               "simulation_only": True, "simulation_replay": False,
+               "fill_contract": "best_bid_for_sell_best_ask_for_buy",
+               "fill_at": f"{day}T13:23:00+08:00", "recorded_at": f"{day}T13:23:00+08:00"}
+    terminal = {"quantity": 3000, "entry_fee_allocated_twd": 9., "net_pnl_twd": 25.,
+                "fill_at": f"{day}T13:30:00+08:00", "terminal_close_receipt": {"id": "accepted"}}
+    before = {"filled_shares": 4000, "signed_shares": -3000, "remaining_entry_fee_twd": 9.,
+              "last_exit_at": partial["fill_at"], "last_exit_quantity": 1000, "last_exit_price": 8.,
+              "realized_net_pnl_twd": 7.}
+    after = {"filled_shares": 4000, "signed_shares": 0, "realized_net_pnl_twd": 32.,
+             "terminal_close_receipt": terminal["terminal_close_receipt"]}
+    raw = [entry, partial, aborted, terminal]
+    assert _accepted_preterminal_rows(raw, terminal, before, after) == [aborted]
+    assert raw[2] == aborted
+    with pytest.raises(ValueError, match="published before/after"):
+        _accepted_preterminal_rows(raw, terminal, before, {**after, "realized_net_pnl_twd": 32.01})
+    with pytest.raises(ValueError, match="unexpected preterminal"):
+        _accepted_preterminal_rows([entry, partial, {**aborted, "purpose": "unknown"}, terminal], terminal, before, after)
+
+
+def test_scoped_retained_cash_gap_preserves_other_sessions_and_refuses_activity():
+    from scripts.rebuild_tw_day_trade_minute_curves import rebuild_retained_flat_gaps
+
+    _, rows, args = _cash_gap_fixture()
+    first, day, last = args["completed_sessions"]
+    source = {(key, "mode"): {r["minute"]: r for r in rows if r["session_date"] == key}
+              for key in (first, day, last)}
+    store = SimpleNamespace(coverage=lambda _: {"missing_pairs": 0}, assert_sources_unchanged=lambda: None)
+    common = dict(sessions=args["completed_sessions"], state=args["state"], positions={}, fills=[],
+                  store=store, reconstructed_at=args["reconstructed_at"])
+    patches, proof = rebuild_retained_flat_gaps(source.copy(), [(day, "mode")], activity=[], **common)
+    assert set(patches) == {(day, "mode")}
+    assert len(patches[day, "mode"]) == 270
+    assert {r["total_equity_twd"] for r in patches[day, "mode"].values()} == {1000.}
+    assert proof["scopes"][0]["recovery_kind"] == "cash_session"
+    late = {"market": "mode", "session_date": first, "accounting_at": f"{first}T13:30:00+08:00",
+            "recorded_at": f"{day}T02:15:00+08:00", "event": "nontrade_last_observed_accounting_settlement",
+            "contract": "last_observed_trade_nonexecution_book_settlement_v1", "simulation_only": True,
+            "simulated_order": False, "simulated_fill": False, "broker_fill": False, "exchange_fill": False,
+            "official_close_evidence": {"session_date": first}}
+    _, proof = rebuild_retained_flat_gaps(source.copy(), [(day, "mode")], activity=[late], **common)
+    assert proof["scopes"][0]["past_nontrade_records_not_new_activity"] == 1
+    with pytest.raises(ValueError, match="has recorded activity"):
+        rebuild_retained_flat_gaps(source.copy(), [(day, "mode")], activity=[{**late, "exchange_fill": True}], **common)
+
+
 def test_cash_gap_recovery_does_not_require_future_session_positions():
     function, rows, kwargs = _cash_gap_fixture()
     kwargs["fill_rows"] = [{"market": "mode", "session_date": "2026-11-03",
@@ -607,6 +677,26 @@ def test_replay_and_independent_curve_use_identical_minute_source_priority() -> 
     assert DEFAULT_LOCAL_MINUTE_ROOTS == DEFAULT_MINUTE_DATA_ROOTS
 
 
+def test_tx_comparison_grid_detects_duplicates_independently_of_strategy_mark_files(tmp_path, monkeypatch):
+    from scripts import maintain_tw_day_trade_minute_curves as maintenance
+    from stockagent.live import benchmark_history_projection
+    from stockagent.live.tw_day_trade_simulation import TAIPEI, TX_CONTINUOUS_BENCHMARK_ID
+
+    day = "2026-11-30"
+    start = datetime(2026, 11, 30, 8, 45, tzinfo=TAIPEI)
+    rows = [{"benchmark_id": TX_CONTINUOUS_BENCHMARK_ID,
+             "minute": (start + timedelta(minutes=index)).isoformat(timespec="minutes")}
+            for index in range(300)]
+    monkeypatch.setattr(benchmark_history_projection, "load_benchmark_projection",
+                       lambda **kwargs: SimpleNamespace(marks_by_session={day: rows}))
+    assert maintenance._tx_comparison_grid_state(tmp_path, day)["observed_points"] == 270
+    assert maintenance._tx_comparison_grid_state(tmp_path, day)["status"] == "verified_grid"
+    rows[17] = rows[16]  # all days/clocks sets alone are not a cardinality proof
+    measured = maintenance._tx_comparison_grid_state(tmp_path, day)
+    assert measured["status"] == "waiting_tx_comparison_publication"
+    assert measured["unique_points"] == 269 and measured["observed_points"] == 270
+
+
 def test_tx_benchmark_preflight_rejects_missing_or_source_empty_receipt(
     tmp_path: Path,
 ) -> None:
@@ -684,6 +774,56 @@ def test_tx_benchmark_preflight_rejects_invalid_capture_without_history_fallback
     assert state["ready"] is False
     assert state["status"] == "invalid_capture"
     assert "invalid manifest" in state["reason"]
+
+
+@pytest.mark.parametrize("history_contract,claimed_contract,expected", [
+    ("TXFL6", "TXFL6", "complete"),
+    ("TXFA7", "TXFL6", "invalid_history"),
+    ("TXFL6", "TXFA7", "invalid_history"),
+    ("TXFL6", "TXFL6", "source_empty"),
+])
+def test_tx_closed_session_fallback_uses_independent_contract_and_downloader_receipt(
+    tmp_path: Path, monkeypatch, history_contract, claimed_contract, expected,
+) -> None:
+    from downloader import download_shioaji_tx_futures_ticks as downloader
+    from scripts import rebuild_tw_day_trade_benchmark_history as builder
+
+    day = date(2026, 12, 8)
+    capture_root = tmp_path / "fop"
+    manifest = capture_root / "manifests" / f"trade_date={day}" / "worker=00.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"status": "failed_bidask_stale", "contract_metadata": [{
+        "logical_code": "TXFR1", "code": claimed_contract,
+        "delivery_month": "202612" if claimed_contract == "TXFL6" else "202701",
+        "last_trading_date": "2026-12-16" if claimed_contract == "TXFL6" else "2027-01-20",
+    }]}))
+    history_root = tmp_path / "TXFR1"
+    quote_path = history_root / "ticks" / f"trading_date={day}" / "data.parquet"
+    quote_path.parent.mkdir(parents=True)
+    opening = datetime(2026, 12, 8, 8, 45, tzinfo=ZoneInfo("Asia/Taipei"))
+    pl.DataFrame({
+        "event_ts": [opening - timedelta(days=1), opening],
+        "bid_price": [100, 102], "ask_price": [101, 103],
+    }).write_parquet(quote_path)
+    receipt = history_root / "receipts" / f"trading_date={day}.json"
+    receipt.parent.mkdir()
+    receipt.write_text(json.dumps({
+        "status": "source_empty" if expected == "source_empty" else "complete",
+        "session_finalized": True, "schema_version": downloader.RECEIPT_SCHEMA_VERSION,
+        "source": downloader.SOURCE, "contract": "TXFR1", "trading_date": str(day),
+        "path": str(quote_path), "sha256": builder._sha256(quote_path), "rows": 2,
+        "resolved_target_code_at_query": history_contract,
+    }))
+    independent = {"code": "TXFL6", "delivery_month": "202612", "last_trading_date": "2026-12-16"}
+    monkeypatch.setattr(builder, "_tx_historical_contract_metadata", lambda **_: independent)
+    state = _tx_benchmark_source_state(history_root, str(day), capture_root)
+    assert state["status"] == expected
+    assert state["ready"] is (expected == "complete")
+    assert "incomplete FOP capture" in state["capture_open_error"]
+    if state["ready"]:
+        assert state["contract_code"] == "TXFL6"
+        assert (state["minutes"], state["fresh_minutes"]) == (300, 1)
+        assert state["source"] == "receipt_backed_shioaji_txfr1_historical_tick_l1"
 
 
 def test_stock_calendar_preflight_requires_verified_selected_session(
@@ -974,7 +1114,7 @@ def test_scoped_replayed_opening_repair_cannot_publish_directly(
         rebuilder.main()
 
 
-def test_endpoint_preflight_reuses_only_unchanged_complete_marks(tmp_path: Path) -> None:
+def test_endpoint_preflight_reuses_only_unchanged_marks_and_scope(tmp_path: Path) -> None:
     day = "2026-09-03"
     marks = tmp_path / "marks.jsonl"
     marks.write_text("".join(
@@ -1004,6 +1144,16 @@ def test_endpoint_preflight_reuses_only_unchanged_complete_marks(tmp_path: Path)
     )
     assert missing == [{"session_date": day, "market": "absent", "missing_clocks": ["09:01", "13:30"]}]
     assert expanded["reused"] is False
+    retained, same_debt = _missing_endpoints_with_cache(
+        marks, completed=[day], markets={"test", "absent"},
+        previous_status={"accepted_endpoint_preflight": expanded},
+    )
+    assert retained == missing and same_debt["reused"] is True
+    retained, invalid_debt = _missing_endpoints_with_cache(
+        marks, completed=[day], markets={"test", "absent"},
+        previous_status={"accepted_endpoint_preflight": {**expanded, "missing_endpoints": [{"market": {}}]}},
+    )
+    assert retained == missing and invalid_debt["reused"] is False
 
     marks.write_text(json.dumps({"session_date": day, "market": "test", "minute": f"{day}T09:01+08:00"}) + "\n", encoding="utf-8")
     missing, _ = _missing_endpoints_with_cache(
@@ -1710,9 +1860,20 @@ def test_fetch_missing_kbars_delegates_only_true_gap_to_canonical_collector(
     store = MinutePriceStore([tmp_path / "local", fetched], tmp_path / "ticks")
     store.prepare(required)
 
-    def fake_run(command: list[str], *, cwd: Path, check: bool) -> SimpleNamespace:
+    env_file = tmp_path / "application.env"
+    env_file.write_text("UNRELATED value with spaces\nSHIOAJI_API_KEY=fake-key\n"
+                        "SHIOAJI_SECRET_KEY=fake-secret\nIGNORED_SETTING=not-forwarded\n")
+    monkeypatch.setenv("SHIOAJI_ENV_FILE", str(env_file))
+    monkeypatch.setenv("SHIOAJI_API_KEY", "process-key")
+    monkeypatch.delenv("SHIOAJI_SECRET_KEY", raising=False)
+    monkeypatch.delenv("IGNORED_SETTING", raising=False)
+
+    def fake_run(command: list[str], *, cwd: Path, check: bool, env: dict) -> SimpleNamespace:
         assert cwd == Path(__file__).resolve().parents[1]
         assert check is False
+        assert env["SHIOAJI_API_KEY"] == "process-key"
+        assert env["SHIOAJI_SECRET_KEY"] == "fake-secret"
+        assert "IGNORED_SETTING" not in env
         assert command[1].endswith("download_shioaji_tw_minute_kbars.py")
         assert command[command.index("--symbols") + 1] == "2330"
         _minute_file(
@@ -1761,7 +1922,9 @@ def test_fetch_missing_kbars_failure_names_the_remaining_pairs(
     store = MinutePriceStore([tmp_path / "local", fetched], tmp_path / "ticks")
     store.prepare(required)
 
-    def fake_run(command: list[str], *, cwd: Path, check: bool) -> SimpleNamespace:
+    monkeypatch.setenv("SHIOAJI_ENV_FILE", str(tmp_path / "missing.env"))
+
+    def fake_run(command: list[str], *, cwd: Path, check: bool, env: dict) -> SimpleNamespace:
         fetched.mkdir(parents=True, exist_ok=True)
         (fetched / "download_summary.json").write_text(
             json.dumps(
@@ -1790,6 +1953,72 @@ def test_fetch_missing_kbars_failure_names_the_remaining_pairs(
         )
 
     assert '"session_date": "2026-09-11"' in str(caught.value)
+
+
+def test_passive_carried_curve_values_prior_last_trade_without_making_execution():
+    from datetime import date
+    from scripts import rebuild_tw_day_trade_minute_curves as curves
+
+    symbol, market = "2330", "example"
+    previous, day = date(2026, 11, 27), date(2026, 11, 30)
+    mode = {"market": market, "session_date": str(previous), "initial_capital_twd": 10_000.0,
+            "cumulative_realized_net_pnl_twd": -3.0,
+            "cumulative_carry_cost_twd": 2.0, "cumulative_corporate_action_net_twd": 1.0,
+            "positions": {"a": {"market": market, "session_date": str(previous), "symbol": symbol,
+                "side": "long", "signed_shares": 10, "entry_price": 98.0,
+                "remaining_entry_fee_twd": 1.0, "sell_fee_rate": 0.001}}}
+    prices = {str(previous): {f"{previous}T13:30+08:00": 100.0},
+              str(day): {f"{day}T09:02+08:00": 101.0, f"{day}T13:30+08:00": 99.0}}
+    store = SimpleNamespace(require_receipts=True, prices=lambda _, session: prices[session])
+    opts = dict(day=day, preceding_session=previous, store=store,
+                reconstructed_at=datetime.fromisoformat("2026-12-01T07:00:00+08:00"))
+    marks = curves.value_retained_carry_day(mode, **opts)
+    assert len(marks) == len({r["minute"] for r in marks}) == 270
+    assert (marks[0]["minute"], marks[-1]["minute"]) == (f"{day}T09:01+08:00", f"{day}T13:30+08:00")
+    assert marks[0]["valuation_stale"] and not marks[1]["valuation_stale"] and marks[2]["valuation_stale"]
+    assert marks[0]["open_net_liquidation_pnl_twd"] == pytest.approx(18.0)
+    assert marks[0]["total_equity_twd"] == pytest.approx(10_014.0)
+    assert marks[2]["total_equity_twd"] == marks[1]["total_equity_twd"]
+    assert all(r["open_position_count"] == 1 and r["valuation_only"] and not r["broker_fill"]
+               and not r["valuation_executable"] and not r["execution_evidence_complete"] for r in marks)
+    assert curves.missing_accepted_endpoints(marks, start=day, end=day) == [
+        {"session_date": str(day), "market": market, "missing_clocks": ["09:01", "13:30"]}]
+    assert all(r["recorded_at"].startswith("2026-12-01") for r in marks)
+    prior_tape = prices.pop(str(previous))
+    prices[str(previous)] = {}
+    with pytest.raises(curves.CarryMinuteEvidenceMissing) as missing_anchor:
+        curves.value_retained_carry_day(mode, **opts)
+    assert missing_anchor.value.source_gaps == ((symbol, previous),)
+    prices[str(previous)] = prior_tape
+    prices[str(day)].clear()
+    with pytest.raises(curves.CarryMinuteEvidenceMissing, match="minute evidence missing: 2330") as missing_day:
+        curves.value_retained_carry_day(mode, **opts)
+    assert missing_day.value.source_gaps == ((symbol, day),)
+    nontrade = curves.value_retained_carry_day(mode, **opts, official_nontrade_symbols=frozenset({symbol}))
+    assert len(nontrade) == 270 and all(row["valuation_stale"] for row in nontrade)
+    assert all(row["official_no_trade_symbols"] == [symbol] for row in nontrade)
+    assert all(row["total_equity_twd"] == marks[0]["total_equity_twd"] for row in nontrade)
+    halted = curves.value_retained_carry_day(mode, **opts, official_suspension_closes={symbol:100.0})
+    assert len(halted) == 270 and all(r["valuation_stale"] and r["valuation_only"] and not r["exchange_fill"]
+                                     and r["official_suspended_symbols"] == [symbol]
+                                     and not r["official_no_trade_symbols"] for r in halted)
+    assert all(r["total_equity_twd"] == marks[0]["total_equity_twd"] for r in halted)
+    with pytest.raises(ValueError, match="does not reconcile"):
+        curves.value_retained_carry_day(mode, **opts, official_suspension_closes={symbol:101.0})
+    odd = curves.value_retained_carry_day(mode, **opts, official_oddlot_only_symbols=frozenset({symbol}))
+    assert len(odd) == 270 and all(r["valuation_stale"] and r["valuation_only"] and not r["broker_fill"]
+                                  and r["official_oddlot_only_symbols"] == [symbol]
+                                  and not r["official_no_trade_symbols"] for r in odd)
+    with pytest.raises(ValueError, match="cannot also be classified"):
+        curves.value_retained_carry_day(mode, **opts, official_oddlot_only_symbols=frozenset({symbol}),
+                                        official_nontrade_symbols=frozenset({symbol}))
+    prices[str(day)][f"{day}T09:02+08:00"] = 102
+    with pytest.raises(ValueError, match="contradicts official no-trade"):
+        curves.value_retained_carry_day(mode, **opts, official_oddlot_only_symbols=frozenset({symbol}))
+    with pytest.raises(ValueError, match="contradicts official no-trade"):
+        curves.value_retained_carry_day(mode, **opts, official_nontrade_symbols=frozenset({symbol}))
+    with pytest.raises(ValueError, match="contradicts official no-trade"):
+        curves.value_retained_carry_day(mode, **opts, official_suspension_closes={symbol:100.0})
 
 
 def test_strategy_minute_rebuild_preserves_endpoints_and_discloses_carry(
@@ -1996,6 +2225,42 @@ def test_flat_minutes_replay_late_and_partial_entries_without_future_basis(clock
             201.0, signed_shares=1000, remaining_entry_fee_twd=5.0))
     assert rows[-1] == endpoints[-1]
     assert (endpoints, positions, fills) == original
+
+
+def test_retained_gap_rebuilds_missing_open_from_clocked_book_and_preserves_close(clocked_flat_book):
+    from copy import deepcopy
+    from scripts.rebuild_tw_day_trade_minute_curves import rebuild_retained_flat_gaps
+
+    (opening, closing), positions, recorded_store, fills = clocked_flat_book
+    day, market = opening["session_date"], opening["market"]
+    prior_day = "2026-08-12"
+    prior = {**closing, "session_date": prior_day, "minute": f"{prior_day}T13:30+08:00",
+             "total_equity_twd": 10_000_050.0, "cumulative_realized_net_pnl_twd": 50.0}
+    source = {(prior_day, market): {prior["minute"]: prior}, (day, market): {closing["minute"]: closing}}
+    before = deepcopy((source, positions, fills))
+    store = SimpleNamespace(prices=recorded_store.prices, coverage=lambda _: {"missing_pairs": 0},
+                            assert_sources_unchanged=lambda: None)
+    common = dict(sessions=[prior_day, day], state={"modes": {market: {"initial_capital_twd": 10_000_000.0}}},
+                  positions=positions, fills=fills, activity=fills, store=store,
+                  reconstructed_at=datetime.fromisoformat("2026-08-14T18:00:00+08:00"))
+    result, proof = rebuild_retained_flat_gaps(source.copy(), [(day, market)], **common)
+    rows = result[day, market]
+    assert len(rows) == 270
+    repaired = rows[opening["minute"]]
+    assert repaired["open_position_count"] == 1  # excludes the 09:03 completion and 09:09 entry
+    assert repaired["open_net_liquidation_pnl_twd"] == pytest.approx(position_net_liquidation_pnl(
+        {**positions[day][market][0], "inventory_basis_price": 100.0}, 102.0,
+        signed_shares=1000, remaining_entry_fee_twd=10.0))
+    assert repaired["valuation_executable"] is False
+    assert repaired["reconstructed_at"] == "2026-08-14T18:00:00.000000+08:00"
+    assert rows[closing["minute"]] == closing
+    assert proof["scopes"][0]["recovery_kind"] == "retained_fill_opening"
+    assert (source, positions, fills) == before
+
+    bad_close = {**closing, "total_equity_twd": 10_001_191.0, "cumulative_realized_net_pnl_twd": 1191.0}
+    with pytest.raises(RuntimeError, match="closing fill-book accounting disagrees"):
+        rebuild_retained_flat_gaps({**source, (day, market): {closing["minute"]: bad_close}},
+                                   [(day, market)], **common)
 
 
 def test_flat_opening_counts_fill_with_zero_fractional_seconds(clocked_flat_book):
@@ -2430,7 +2695,7 @@ def test_stock_benchmark_minute_rebuild_preserves_tx_marks(tmp_path: Path) -> No
         _minute_file(
             kbar_root,
             symbol,
-            [(datetime(2026, 8, 13, 9, 1), price)],
+            [(datetime(2026, 8, 13, 9, 3 if symbol=="0050" else 1), price)],
         )
     store = MinutePriceStore(kbar_root, tmp_path / "ticks")
 
@@ -2446,6 +2711,9 @@ def test_stock_benchmark_minute_rebuild_preserves_tx_marks(tmp_path: Path) -> No
             "recorded_at": f"2026-08-13T{clock}:00+08:00",
             "entry_price": price,
             "last_mark_price": price,
+            "daily_return_previous_close": price - 2.,
+            "daily_return_previous_close_date":"2026-08-12",
+            "applied_corporate_actions":[],
             "adjusted_quantity": 1_000.0,
             "quantity": 1_000,
             "initial_capital_twd": initial,
@@ -2480,6 +2748,10 @@ def test_stock_benchmark_minute_rebuild_preserves_tx_marks(tmp_path: Path) -> No
         end=date(2026, 8, 13),
     )
     assert len(rebuilt["marks"]) == 543
+    equity = {r["minute"][11:16]:r for r in rebuilt["marks"] if r["benchmark_id"]=="benchmark_0050"}
+    assert all(equity[k]["last_mark_price"]==98. and equity[k]["valuation_stale"]
+               for k in ("09:00","09:01","09:02"))
+    assert equity["09:03"]["last_mark_price"]==101. and not equity["09:03"]["valuation_stale"]
     assert tx in rebuilt["marks"]
     assert rebuilt["counts"] == {
         "marks": 543,
@@ -2487,6 +2759,20 @@ def test_stock_benchmark_minute_rebuild_preserves_tx_marks(tmp_path: Path) -> No
         "tx_minute_marks": 1,
     }
     assert stats["generated_stock_rows"] == 542
+
+
+def test_benchmark_preprint_uses_dated_ex_date_reference_not_future_open():
+    from scripts.rebuild_tw_day_trade_minute_curves import _prior_causal_stock_reference
+    at = date(2026,12,2)
+    anchor = {"daily_return_previous_close":100., "daily_return_previous_close_date":"2026-12-01",
+              "last_mark_price":300., "applied_corporate_actions":[
+                  {"date":"2026-12-02","previous_close":100.,"reference_price":98.}]}
+    assert _prior_causal_stock_reference(anchor,at)[0] == pytest.approx(98.)
+    anchor["last_mark_price"] = 200.
+    assert _prior_causal_stock_reference(anchor,at)[0] == pytest.approx(98.)
+    anchor["daily_return_previous_close_date"] = "2026-12-02"
+    with pytest.raises(ValueError):
+        _prior_causal_stock_reference(anchor,at)
 
 
 def test_history_rows_keep_minute_data_quality_fields(tmp_path: Path) -> None:

@@ -103,6 +103,40 @@ def test_worker_readback_not_dispatch_acceptance_suppresses_future_wakeups(scope
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize(("formal_wait", "cache_wait", "allow_formal", "owner"), [
+    (True, True, True, runner.ARTIFACT_OWNER_UNIT),
+    (True, True, False, wakeup.OWNER_UNIT),
+    (False, True, True, wakeup.OWNER_UNIT),
+    (True, False, False, None),
+    (False, False, True, None),
+])
+def test_unchanged_artifacts_do_not_hide_an_exact_worker_deferral(
+        scope, monkeypatch, formal_wait, cache_wait, allow_formal, owner):
+    from scripts import check_outside_tw_opening_resource_window as window
+
+    root, *_ = scope
+    calls = permit(monkeypatch)
+    monkeypatch.setattr(window, "evaluate", lambda *_a, minimum_runway_minutes, **_kw:
+                        {"allowed": allow_formal or minimum_runway_minutes == wakeup.RUNWAY_MINUTES})
+    accepted = wakeup.accepted_path(root)
+    accepted.parent.mkdir(parents=True)
+    accepted.write_text(json.dumps({**wakeup.observe(root), "status": "canonical_artifacts_reusable",
+                                    "artifact_generations": wakeup._generations([str(root / "model.yaml")])}))
+    saved_acceptance = accepted.read_bytes()
+    formal = ({"status": "deferred", "reason": "tw_public_refresh_wait_timeout"}
+              if formal_wait else {"status": "waiting_source", "reason": "real_model_input_missing"})
+    cache = ({"status": "waiting_source", "reason": "tw_public_refresh_in_progress"}
+             if cache_wait else {"status": "degraded", "reason": "real_model_failure"})
+    (root / "jobs.json").write_text(json.dumps({"maintenance_run": formal, "signal_cache_maintenance_run": cache}))
+    with (root / "source.lock").open("a+") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert runner.request_due_postclose_cache() == 0 and not calls
+    assert runner.request_due_postclose_cache() == 0
+    assert runner.request_due_postclose_cache() == 0  # bounded repeat on the same owner and source
+    assert [call[0][0][-1] for call in calls] == ([owner] if owner else [])
+    assert accepted.read_bytes() == saved_acceptance  # dispatch cannot fabricate readiness
+
+
 @pytest.mark.parametrize("age", [301, -10])
 def test_failed_or_interrupted_dispatch_recovers_and_clock_rollback_cannot_stall(scope, monkeypatch, age):
     root, _close, _stocks, _markets = scope

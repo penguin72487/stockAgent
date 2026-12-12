@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from copy import deepcopy
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from concurrent.futures import Future
 import hashlib
 import json
@@ -15,7 +15,7 @@ import uuid
 import weakref
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
-from functools import lru_cache
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any, Callable, TYPE_CHECKING
 from zoneinfo import ZoneInfo
@@ -113,7 +113,115 @@ class LiveSignalResult:
     message: str
     output_dir: str | None = None
     _complete_artifacts: Callable[[], None] | None = field(default=None, repr=False)
+    _reference_score_handoff: Callable[[dict], None] | None = field(default=None, repr=False)
     _opening_priority_rows: list[dict[str, Any]] | None = field(default=None, repr=False)
+
+    def capture_committed_reference(self, pointer: dict) -> None:
+        """Consume the in-memory evidence once, after the canonical head commit."""
+        handoff, self._reference_score_handoff = self._reference_score_handoff, None
+        if handoff is not None:
+            handoff(pointer)
+
+
+class LiveSignalProjection:
+    """Single-use CPU continuation; the producing owner has finished all CUDA work.
+
+    The generator owns this inference's arrays, configuration and source proof.
+    It may move to a CPU worker, never resume a model or accept newer inputs.
+    A failed continuation is not retryable by resuming its exhausted frame.
+    """
+
+    def __init__(self, iterator, *, source_lease=None):
+        self._iterator = iterator
+        self._claim = threading.Lock()
+        self._started = False
+        self._release_owner = None
+        self._source_lease = source_lease
+
+    def retain_owner(self, release):
+        """Transfer only a per-mode CPU/publication lease, never the GPU lock."""
+        with self._claim:
+            if self._started or self._release_owner is not None:
+                raise RuntimeError("signal CPU projection owner already assigned or consumed")
+            self._release_owner = release
+        return self
+
+    def finish(self) -> LiveSignalResult:
+        with self._claim:
+            if self._started:
+                raise RuntimeError("signal CPU projection already consumed")
+            self._started = True
+        try:
+            next(self._iterator)
+        except StopIteration as complete:
+            return complete.value
+        finally:
+            try:
+                self._iterator.close()
+            finally:
+                try:
+                    if self._source_lease is not None:
+                        self._source_lease.close()
+                finally:
+                    if self._release_owner is not None:
+                        self._release_owner()
+        raise RuntimeError("signal CPU projection yielded a second GPU boundary")
+
+
+def _cpu_projection_boundary(function):
+    """Keep the ordinary synchronous API; only the serialized owner opts out."""
+    @wraps(function)
+    def run(*args, _defer_cpu_projection=False, **kwargs):
+        sources = ExitStack()
+        quote = kwargs.get("_prefetched_quote")
+        capsule = getattr(quote, "prepared_input", None)
+        template = getattr(quote, "request_template", None)
+        if (_defer_cpu_projection and isinstance(capsule, PreparedLiveInputCapsule)
+                and isinstance(template, dict)
+                and template.get("opening_model_reference_policy") == OPENING_PROVISIONAL_REFERENCE_POLICY):
+            # Acquired only by the admitted GPU owner AFTER input preparation;
+            # no queued GPU claimant or unresolved input producer holds it.
+            # Retain exactly this accepted generation through its CPU publish.
+            # Overlapping next-mode readers may share the OS-fenced member
+            # scan, while external sentinels still receive fresh checks.
+            sources.enter_context(live_tw_public_source_read_guard(
+                template["parquet_root"], share_generation=True))
+        try:
+            iterator = function(*args, **kwargs)
+            boundary = next(iterator)
+        except StopIteration as complete:
+            sources.close()
+            return complete.value
+        except BaseException:
+            sources.close()
+            raise
+        if boundary != "cpu_projection_ready_v1":
+            iterator.close()
+            sources.close()
+            raise RuntimeError("invalid signal CPU projection boundary")
+        projection = LiveSignalProjection(iterator, source_lease=sources)
+        return projection if _defer_cpu_projection else projection.finish()
+    return run
+
+
+def _materialize_live_output_cpu(value):
+    """Detach every output/aux before another mode can own the GPU runtime.
+
+    Preserve dtype, ordered containers and scalar metadata. No rounding,
+    dropped aux, reduced symbol axis, or reuse of a mutable GPU buffer.
+    """
+    if isinstance(value, torch.Tensor):
+        return value.detach().to(device="cpu", copy=True)
+    if isinstance(value, dict):
+        return {key: _materialize_live_output_cpu(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        items = [_materialize_live_output_cpu(item) for item in value]
+        return type(value)(*items) if hasattr(value, "_fields") else tuple(items)
+    if isinstance(value, list):
+        return [_materialize_live_output_cpu(item) for item in value]
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    raise TypeError(f"unsupported live output at CPU boundary: {type(value).__name__}")
 
 
 def finalize_live_signal_artifacts(result: LiveSignalResult) -> None:
@@ -130,7 +238,8 @@ def finalize_live_signal_artifacts(result: LiveSignalResult) -> None:
 
 def _complete_latest_signal_pointer(path: Path, pointer: dict[str, Any]) -> bool:
     """Do not resurrect an unpublished signal or roll back a newer publication."""
-    with _LIVE_PUBLICATION_LOCK:
+    from stockagent.live.signal_artifacts import signal_publication_lease
+    with signal_publication_lease(path.parent):
         try:
             current = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -139,6 +248,151 @@ def _complete_latest_signal_pointer(path: Path, pointer: dict[str, Any]) -> bool
             return False
         _atomic_write_json(path, {**pointer, "artifact_complete": True})
         return True
+
+
+def _publish_signal_pointer(root: Path, summary: dict[str, Any], pointer: dict[str, Any],
+                            timings: dict[str, Any] | None = None) -> Path:
+    from stockagent.live.signal_artifacts import (OpeningSignalParentChanged,
+        signal_publication_pointer, signal_publication_lease)
+    path = root / signal_publication_pointer(summary)
+    requested = time.perf_counter()
+    # flock is held by an independent open descriptor for this root; it
+    # serializes threads AND processes for this head, not all seven modes.
+    with signal_publication_lease(root):
+        if timings is not None:
+            timings["head_lease_wait_ms"] = round((time.perf_counter() - requested) * 1000, 3)
+        revision = summary.get("opening_signal_revision")
+        versioned = (path.name == "latest_signal.json" and summary.get("execution_mode") == "tw_day_trade"
+                     and summary.get("execution_preview_only") is True and
+                     str(summary.get("market") or "").startswith("tw_day_trade") and
+                     all(pointer.get(field) for field in ("market","signal_id","summary_path","execution_weights_path",
+                                                          "artifact_published_at")) and summary.get("asof_date"))
+        current = None
+        if path.name == "latest_signal.json" and isinstance(revision, dict) and revision.get("parent_signal_id"):
+            # The CPU projection may finish after a different publisher has
+            # advanced this mode. Keep its private artifact but never move
+            # the execution head back or fork an existing paper cohort.
+            try:
+                current = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError as exc:
+                raise OpeningSignalParentChanged("opening execution head disappeared") from exc
+            if (not isinstance(current, dict) or current.get("market") != pointer["market"]
+                    or current.get("signal_id") != revision["parent_signal_id"]):
+                raise OpeningSignalParentChanged("new opening head no longer matches the admitted parent")
+        if versioned:
+            from .tw_signal_versions import publication_receipt, recover_committed_opening
+            # Preserve the previous native head before it can be replaced. This
+            # only writes if the post-commit index was interrupted last time.
+            if current is None:
+                try:
+                    current = json.loads(path.read_bytes())
+                except (OSError, ValueError, TypeError):
+                    pass
+            try:
+                if isinstance(current, dict) and "publication_version" in current:
+                    recover_committed_opening(Path(__file__).resolve().parents[2], root, current)
+            except (OSError, TypeError, KeyError, ValueError):
+                import logging
+                logging.getLogger(__name__).exception("previous opening version index recovery deferred: market=%s",
+                                                       summary.get("market"))
+            pointer["publication_clock_at"] = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+            try:
+                pointer["publication_version"] = publication_receipt(
+                    summary, Path(pointer["summary_path"]), "opening", pointer)
+            except (OSError, TypeError, KeyError, ValueError):
+                import logging
+                logging.getLogger(__name__).exception("opening version identity unavailable: market=%s",
+                                                       summary.get("market"))
+        _atomic_write_json(path, pointer, timings=timings)
+    return path
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedLiveInputCapsule:
+    """Accepted panel attachment, not a claim that every upstream source is ready.
+
+    Only exact fresh source/config/checkpoint/axis fences permit reuse. No OS
+    lease survives preparation or waits for GPU admission/provider I/O.
+    """
+    panel: PanelData = field(repr=False, compare=False)
+    configuration: str
+    checkpoint_key: str
+    panel_end_date: str | None
+    axes: str
+    epoch: int
+    base_cache_key: str
+    panel_kwargs: dict[str, Any] = field(repr=False, compare=False)
+    tail_rows: int
+    factorized_members: str | None
+    observation: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+
+
+_LIVE_PREPARED_INPUTS: OrderedDict[tuple, PreparedLiveInputCapsule] = OrderedDict()
+
+
+def _prepared_input_key(config_path, checkpoint_key, panel_end_date):
+    return str(Path(config_path).resolve()), checkpoint_key, panel_end_date
+
+
+def _remember_prepared_live_input(panel, *, config, config_path, checkpoint_key,
+                                  panel_end_date, observation, source_spec):
+    """Called only after canonical panel AND model-contract acceptance."""
+    from stockagent.live.completed_inference_cache import configuration_identity
+
+    if source_spec is None:
+        return None
+    capsule = PreparedLiveInputCapsule(panel=panel, configuration=configuration_identity(config),
+        checkpoint_key=checkpoint_key, panel_end_date=panel_end_date,
+        axes=_live_input_axes(panel), epoch=live_panel_cache_epoch(),
+        base_cache_key=observation["base_cache_key"], panel_kwargs=source_spec[0],
+        tail_rows=source_spec[1], factorized_members=observation.get("factorized_members_fingerprint"),
+        observation=deepcopy(observation))
+    if _reuse_prepared_live_input(capsule, config=config, checkpoint_key=checkpoint_key,
+                                  panel_end_date=panel_end_date) is None:
+        raise RuntimeError("live input generation changed during capsule preparation; retry")
+    key = _prepared_input_key(config_path, checkpoint_key, panel_end_date)
+    with _LIVE_PANEL_CACHE_LOCK:
+        _LIVE_PREPARED_INPUTS[key] = capsule
+        _LIVE_PREPARED_INPUTS.move_to_end(key)
+        while len(_LIVE_PREPARED_INPUTS) > _LIVE_MODEL_INPUT_CACHE_MAX_ENTRIES:
+            _LIVE_PREPARED_INPUTS.popitem(last=False)
+    return capsule
+
+
+def _live_input_axes(panel):
+    digest = hashlib.sha256()
+    for axis in (panel.symbols, panel.feature_names):
+        # JSON framing preserves empty names and embedded separators too.
+        digest.update(json.dumps(list(axis), ensure_ascii=False, separators=(",", ":")).encode())
+        digest.update(b"\0")
+    dates = np.asarray(panel.dates)
+    digest.update(str((dates.dtype, dates.shape)).encode())
+    digest.update(dates.tobytes())
+    return digest.hexdigest()
+
+
+def _reuse_prepared_live_input(capsule, *, config, checkpoint_key, panel_end_date):
+    from stockagent.live.completed_inference_cache import configuration_identity
+
+    if not isinstance(capsule, PreparedLiveInputCapsule):
+        return None
+    if (capsule.configuration != configuration_identity(config)
+            or capsule.checkpoint_key != checkpoint_key
+            or capsule.panel_end_date != panel_end_date
+            or capsule.epoch != live_panel_cache_epoch()
+            or capsule.axes != _live_input_axes(capsule.panel)):
+        return None
+    with live_tw_public_source_read_guard(config.data.parquet_root, share_generation=True) as generation:
+        current_key = _live_panel_cache_key(config, live_tail_rows=capsule.tail_rows,
+            panel_kwargs=capsule.panel_kwargs, source_read_generation=generation)
+        if current_key != capsule.base_cache_key:
+            return None
+        members = (hashlib.sha256(repr(_factorized_member_signatures(
+            Path(config.data.factorized_feature_manifest).resolve(strict=True))).encode()).hexdigest()
+            if config.data.factorized_feature_manifest else None)
+        if members != capsule.factorized_members:
+            return None
+        return capsule.panel
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,6 +409,7 @@ class PrefetchedLiveQuote:
     request_template: dict[str, Any] | None = field(default=None, repr=False, compare=False)
     cache_only_refresh_ms: float | None = None
     input_cache_observation: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+    prepared_input: PreparedLiveInputCapsule | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,7 +442,6 @@ _LIVE_QUOTE_INFLIGHT_LOCK = threading.Lock()
 # source calls, quorum waits and provider workers never hold that guard.
 # The two-slot experiment did not establish a stable full-flow/tail benefit.
 _LIVE_QUOTE_PREPARATION_SLOTS = nullcontext()
-_LIVE_PUBLICATION_LOCK = threading.Lock()
 
 
 LIVE_SIGNAL_WEIGHTS_NAME = "live_signal_weights.parquet"
@@ -357,6 +611,7 @@ def clear_live_panel_memory_cache() -> None:
     global _LIVE_PANEL_CACHE_EPOCH, _LIVE_CUDA_CACHE_RELEASE_PENDING
     from stockagent.data.factorized_panel import FactorizedDateView
     with _LIVE_PANEL_CACHE_LOCK:
+        _LIVE_PREPARED_INPUTS.clear()
         had_factorized_device_inputs = False
         for entry in _LIVE_FACTORIZED_PANEL_CACHE.values():
             # Attachment entries retain (base owner, attached view), unlike
@@ -696,6 +951,16 @@ def _cached_live_model(
         return model, False
 
 
+def _hash_panel_source_members(digest, members) -> str:
+    for path, generation in members:
+        digest.update(str(path).encode("utf-8"))
+        if generation is None:
+            digest.update(b":missing")
+            continue
+        digest.update(repr(generation).encode("ascii"))
+    return digest.hexdigest()
+
+
 def _live_panel_cache_key(
     config: ExperimentConfig,
     *,
@@ -726,14 +991,14 @@ def _live_panel_cache_key(
     external_path = panel_kwargs.get("external_feature_path")
     if external_path:
         resolved_external = Path(str(external_path))
-        logical = resolved_external.with_name(partitioned_parquet.logical_name(resolved_external))
+        logical = partitioned_parquet.logical_origin(resolved_external)
         sentinel_paths.extend(
             [
                 resolved_external,
                 logical.with_suffix(".summary.json"),
             ]
         )
-        for directory in (resolved_external.parent, resolved_external.parent.parent):
+        for directory in (logical.parent, logical.parent.parent):
             sentinel_paths.extend(
                 [
                     directory / "tw_corporate_action_reference.parquet",
@@ -743,27 +1008,26 @@ def _live_panel_cache_key(
                 ]
             )
     if source_read_generation is None:
-        members = _parquet_source_generations(
-            sentinel_paths, feature_roots=(root, root / "_hot_tail"))
-    else:
-        # Only stock members covered by this canonical OS read lease may be
-        # shared. External feature/sentinel paths still get fresh per-call
-        # checks; a source outside the locked tree is not part of its epoch.
-        features = source_read_generation.get(
-            ("stock_feature_generations_v1", str(root)),
-            lambda: tuple(_parquet_source_generations(
-                (), feature_roots=(root, root / "_hot_tail"))),
-        )
+        return _hash_panel_source_members(digest, _parquet_source_generations(
+            sentinel_paths, feature_roots=(root, root / "_hot_tail")))
+    # Share only work covered by this exact OS read transaction. External
+    # sentinels still receive the same fresh per-call generation checks.
+    features = source_read_generation.get(
+        ("stock_feature_generations_v1", str(root)),
+        lambda: tuple(_parquet_source_generations(
+            (), feature_roots=(root, root / "_hot_tail"))),
+    )
+    sentinels = tuple(_parquet_source_generations(sentinel_paths))
+
+    def finish():
         generations = dict(features)
-        generations.update(_parquet_source_generations(sentinel_paths))
-        members = sorted(generations.items())
-    for path, generation in members:
-        digest.update(str(path).encode("utf-8"))
-        if generation is None:
-            digest.update(b":missing")
-            continue
-        digest.update(repr(generation).encode("ascii"))
-    return digest.hexdigest()
+        generations.update(sentinels)
+        return _hash_panel_source_members(digest, sorted(generations.items()))
+
+    # Same digest bytes as before: avoid sorting/serializing the entire
+    # symbol generation separately for each mode with the same panel ABI.
+    return source_read_generation.get(
+        ("live_panel_source_digest_v1", digest.digest(), sentinels), finish)
 
 
 def _live_panel_disk_backend_key(
@@ -1252,6 +1516,7 @@ def _build_panel_from_stable_source(
                     base_cache_key=cache_key, panel_cache_epoch=_LIVE_PANEL_CACHE_EPOCH,
                     resident_before=cache_key in _LIVE_PANEL_CACHE,
                     resident_base_keys=list(_LIVE_PANEL_CACHE))
+                cache_observation["_capsule_source_spec"] = (deepcopy(panel_kwargs), live_tail_rows)
         panel, hit, tier = _shared_live_panel_build(
             cache_key,
             lambda progress: _load_live_tail_panel(
@@ -2488,7 +2753,8 @@ def _write_outputs_to_dir(result: LiveSignalResult, output_dir: str | Path) -> s
 
     path = Path(output_dir)
     path.mkdir(parents=True, exist_ok=True)
-    _atomic_write_json(path / "summary.json", result.summary)
+    # summary.json is already committed with the immutable execution target.
+    # Only the caller writes the final summary after these rich payloads finish.
     (path / "discord_message.md").write_text(result.message, encoding="utf-8")
     # Optional prices/explanation fields can be null throughout the first 100
     # rows. Infer over the complete bounded universe, not a sampled prefix;
@@ -2500,18 +2766,18 @@ def _write_outputs_to_dir(result: LiveSignalResult, output_dir: str | Path) -> s
     return str(path)
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+def _atomic_write_json(path: Path, payload: dict[str, Any], *, timings=None) -> None:
     """Publish the complete JSON contract; whitespace is not execution data."""
-    _atomic_publish_json(path, payload, allow_nan=True)
+    _atomic_publish_json(path, payload, allow_nan=True, timings=timings)
 
 
-def _atomic_write_compact_json(path: Path, payload: dict[str, Any]) -> None:
+def _atomic_write_compact_json(path: Path, payload: dict[str, Any], *, timings=None) -> None:
     """Durably publish strict, latency-sensitive local IPC JSON."""
-    _atomic_publish_json(path, payload, allow_nan=False)
+    _atomic_publish_json(path, payload, allow_nan=False, timings=timings)
 
 
 def _atomic_publish_json(path: Path, payload: dict[str, Any], *, allow_nan: bool,
-                         indent: int | None = None) -> None:
+                         indent: int | None = None, timings=None) -> None:
     """One encoder/writer for signal artifacts and their execution pointer.
 
     Keep the previous NaN policy of each caller, every field and float value.
@@ -2519,23 +2785,53 @@ def _atomic_publish_json(path: Path, payload: dict[str, Any], *, allow_nan: bool
     on Linux. A unique owned temporary cannot collide with another publisher.
     """
 
+    from stockagent.private_json import compact_plain_bytes
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    encoded = json.dumps(payload, ensure_ascii=False, indent=indent,
-                         separators=(",", ":") if indent is None else None,
-                         allow_nan=allow_nan) + "\n"
+    started = time.perf_counter()
+    encoded = ((compact_plain_bytes(payload, allow_nan=allow_nan) if indent is None else
+                json.dumps(payload, ensure_ascii=False, indent=indent,
+                           allow_nan=allow_nan).encode("utf-8")) + b"\n")
+    encoded_at = time.perf_counter()
     temporary = path.with_suffix(path.suffix + f".{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
-        with temporary.open("x", encoding="utf-8") as handle:
+        with temporary.open("xb") as handle:
             handle.write(encoded)
             handle.flush()
+            flushed_at = time.perf_counter()
             os.fsync(handle.fileno())
+            synced_at = time.perf_counter()
         os.replace(temporary, path)
+        if (path.name == "latest_signal.json" and payload.get("artifact_complete") is not True
+                and isinstance(payload.get("publication_version"), dict)):
+            # Both names are in this exact directory. The same already-fsynced
+            # payload and the normal directory fsync below commit the head AND
+            # its version, without an attribution queue or a second file flush.
+            try:
+                from .tw_signal_versions import link_published_opening
+                link_published_opening(path, payload)
+                if timings is not None:
+                    timings["opening_version_retained"] = True
+            except (OSError, ValueError, TypeError, KeyError):
+                import logging
+                logging.getLogger(__name__).exception("opening version link deferred; committed head retained")
+                if timings is not None:
+                    timings["opening_version_retained"] = False
+        renamed_at = time.perf_counter()
         if hasattr(os, "O_DIRECTORY"):
             descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
+        if timings is not None:
+            timings.update(encoded_bytes=len(encoded),
+                encode_ms=round((encoded_at - started) * 1000, 3),
+                write_flush_ms=round((flushed_at - encoded_at) * 1000, 3),
+                file_sync_ms=round((synced_at - flushed_at) * 1000, 3),
+                rename_ms=round((renamed_at - synced_at) * 1000, 3),
+                directory_sync_ms=(round((time.perf_counter() - renamed_at) * 1000, 3)
+                                   if hasattr(os, "O_DIRECTORY") else None))
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -3061,6 +3357,38 @@ def _day_trade_live_model_window(
     return window, feature_cutoff, decision_time, True, observed_open
 
 
+def _apply_futures_preview_feature(window, panel: PanelData, mask: np.ndarray, cut):
+    """Replace only the last-row gap on the existing normalized preview axis."""
+    from stockagent.live.tw_day_trade_daily_references import PreparedReferencePending
+    from stockagent.live.tw_day_trade_futures_preview import CONTRACT
+
+    if DAY_TRADE_OPEN_GAP_FEATURE not in panel.feature_names:
+        raise PreparedReferencePending("checkpoint does not use the opening-gap feature")
+    feature = panel.feature_names.index(DAY_TRADE_OPEN_GAP_FEATURE)
+    gaps = {row.subscription.symbol: row.gap for row in cut.prints}
+    indices, values = [], []
+    for index, symbol in enumerate(panel.symbols):
+        symbol = str(symbol).upper().removesuffix(".TW").removesuffix(".TWO")
+        gap = gaps.get(symbol)
+        if mask[index] and gap is not None and abs(gap) <= TW_MAX_ABS_DAILY_PRICE_LOG_RETURN:
+            indices.append(index)
+            values.append(gap)
+    if not indices:
+        raise PreparedReferencePending("no accepted futures ticks on this checkpoint's usable axis")
+    factorized = getattr(window, "_stockagent_factorized_live_window", False)
+    # Read one contiguous last-row feature slice. Both the immutable base and
+    # the engine's true cash-opening tensor remain completely untouched.
+    column = np.array(window[-1][:, feature], dtype=np.float32, copy=True)
+    column[indices] = values
+    column.flags.writeable = False
+    result = (window.with_last_feature(feature, column) if factorized
+              else DenseOpeningWindow(window, feature, column))
+    return result, {
+        "contract": CONTRACT, "input_generation": cut.generation, "used_count": len(indices),
+        "observed_count": len(cut.prints), "subscription_count": cut.subscribed_count,
+    }
+
+
 def _session_rule_source_identity(rule_root: str, parquet_root: str) -> tuple:
     paths = [Path(rule_root) / f"{v}_day_trade_eligibility.parquet" for v in ("twse", "tpex")]
     paths.append(Path(parquet_root) / "symbols.csv")
@@ -3256,7 +3584,10 @@ def _position_returns_for_finite_price(
 
 
 def _fmt_md_value(value: Any, *, pct: bool = False, digits: int = 4) -> str:
-    number = _finite_float_or_none(value)
+    # Rows already contain Python float scalars in the usual reporting path.
+    # Keep the general conversion fallback for other callers and the exact
+    # non-finite/text escaping contract; do not re-convert each scalar.
+    number = (value if math.isfinite(value) else None) if type(value) is float else _finite_float_or_none(value)
     if number is None:
         text = "" if value is None else str(value)
     elif pct:
@@ -3404,18 +3735,35 @@ def _build_decision_rows(
     gate = _aux_scalar_by_symbol(aux, "stock_market_gate", symbol_count, reduction="mean")
     market_delta_norm = _aux_scalar_by_symbol(aux, "z_market_delta", symbol_count, reduction="norm")
 
+    # Convert immutable one-dimensional output views once, rather than create
+    # NumPy scalar objects repeatedly in the Python row loop. These are not
+    # model inputs or reduced values; float64 and signed zero remain unchanged.
+    current_column = np.asarray(current_weights, dtype=np.float64).tolist()
+    target_column = np.asarray(target_weights, dtype=np.float64).tolist()
+    model_column = np.asarray(model_weights, dtype=np.float64).tolist()
+    tradable_column = np.asarray(tradable_mask, dtype=bool).tolist()
+    buy_column = np.asarray(can_buy_mask, dtype=bool).tolist()
+    sell_column = np.asarray(can_sell_mask, dtype=bool).tolist()
+    gate_column = _finite_float_column(gate) if gate is not None else None
+    market_delta_column = _finite_float_column(market_delta_norm) if market_delta_norm is not None else None
+    score_ranks, raw_score_ranks, target_ranks = (
+        ranks.tolist() for ranks in (score_ranks, raw_score_ranks, target_ranks))
+
     rows: list[dict[str, Any]] = []
     for idx, symbol in enumerate(symbols):
         meta = weight_rows_by_symbol[str(symbol)] if weight_rows_by_symbol is not None else None
-        current_weight = float(current_weights[idx])
-        target_weight = float(target_weights[idx])
-        model_weight = float(model_weights[idx])
+        current_weight = current_column[idx]
+        target_weight = target_column[idx]
+        model_weight = model_column[idx]
         current_price = meta["current_price"] if meta is not None else _finite_float_or_none(current_prices[idx])
-        tradable = bool(tradable_mask[idx])
-        can_buy = bool(can_buy_mask[idx])
-        can_sell = bool(can_sell_mask[idx])
+        tradable = tradable_column[idx]
+        can_buy = buy_column[idx]
+        can_sell = sell_column[idx]
         delta_weight = float(target_weight - current_weight)
-        action = classify_rebalance_action(current_weight, target_weight, delta_weight=delta_weight)
+        # The metadata is produced from these same weights in this inference.
+        # Do not classify an identical symbol/action again for its second view.
+        action = meta["action"] if meta is not None else classify_rebalance_action(
+            current_weight, target_weight, delta_weight=delta_weight)
         score = (meta["score"] if meta is not None else _finite_float_or_none(score_arr[idx])) if score_arr is not None else None
         raw_score = (
             (meta["raw_score"] if meta is not None else _finite_float_or_none(raw_score_arr[idx]))
@@ -3441,14 +3789,14 @@ def _build_decision_rows(
                 "constraint": constraint,
                 "score": score,
                 "raw_score": raw_score,
-                "abs_score_rank": int(score_ranks[idx]),
-                "abs_raw_score_rank": int(raw_score_ranks[idx]),
+                "abs_score_rank": score_ranks[idx],
+                "abs_raw_score_rank": raw_score_ranks[idx],
                 "model_weight": model_weight,
                 "current_weight": current_weight,
                 "target_weight": target_weight,
                 "delta_weight": delta_weight,
                 "abs_delta_weight": abs(delta_weight),
-                "abs_target_rank": int(target_ranks[idx]),
+                "abs_target_rank": target_ranks[idx],
                 "trade_price": current_price,
                 "current_price": current_price,
                 "base_price": meta["base_price"] if meta is not None else _finite_float_or_none(base_prices[idx]),
@@ -3464,8 +3812,8 @@ def _build_decision_rows(
                     target_weight=target_weight,
                     model_weight=model_weight,
                 ),
-                "stock_market_gate": _finite_float_or_none(gate[idx]) if gate is not None else None,
-                "market_delta_norm": _finite_float_or_none(market_delta_norm[idx]) if market_delta_norm is not None else None,
+                "stock_market_gate": gate_column[idx] if gate_column is not None else None,
+                "market_delta_norm": market_delta_column[idx] if market_delta_column is not None else None,
             }
         )
     rows.sort(
@@ -3911,6 +4259,70 @@ def _live_quote_request_key(request: dict[str, Any]) -> str:
     return digest.hexdigest()
 
 
+def _prepare_live_signal_inputs(config, *, config_path, output_dir, fold_id,
+                                checkpoint_path, panel_date, report):
+    """Prepare the source-fenced CPU attachment shared by quotes and references."""
+    root = Path(output_dir if output_dir is not None else config.runner.output_dir)
+    resolved_fold, checkpoint = _resolve_checkpoint(root, fold_id, checkpoint_path)
+    report("checkpoint_load", 0)
+    payload, checkpoint_key, _hit = _cached_checkpoint(checkpoint)
+    report("panel_fingerprint", 0)
+    input_cache_observation: dict[str, Any] = {}
+    capsule_end = panel_date if config.data.factorized_feature_manifest else None
+    with _LIVE_PANEL_CACHE_LOCK:
+        capsule = _LIVE_PREPARED_INPUTS.get(_prepared_input_key(config_path, checkpoint_key, capsule_end))
+    panel = _reuse_prepared_live_input(capsule, config=config, checkpoint_key=checkpoint_key,
+                                        panel_end_date=capsule_end)
+    prepared_reused = panel is not None
+    if prepared_reused:
+        input_cache_observation = dict(capsule.observation, preopen_source_fenced_capsule_reused=True)
+    else:
+        capsule = None
+        panel, _hit, _tier = _build_panel(
+            config, live_tail=True, panel_end_date=capsule_end,
+            progress_callback=report, cache_observation=input_cache_observation,
+        )
+    report("panel_alignment", 0)
+    if not prepared_reused:
+        panel, _hit = _cached_aligned_panel(
+            panel, checkpoint_key=checkpoint_key, checkpoint_payload=payload,
+            state_dict=payload["model_state_dict"], fold_dir=root / f"fold_{resolved_fold:02d}",
+            context="live input preparation", progress_callback=report,
+        )
+    source_spec = input_cache_observation.pop("_capsule_source_spec", None)
+    if source_spec is not None:
+        expected_manifest, _ = _cached_inference_checkpoint_manifest(panel, config, checkpoint=payload)
+        validate_checkpoint_manifest(payload, expected_manifest, checkpoint_path=checkpoint, scope="model")
+        capsule = _remember_prepared_live_input(panel, config=config, config_path=config_path,
+            checkpoint_key=checkpoint_key, panel_end_date=capsule_end,
+            observation=input_cache_observation, source_spec=source_spec)
+    return panel, capsule, input_cache_observation
+
+
+def prepare_preopen_reference_inputs(
+    *, config_path: str | Path, panel_date: str, output_dir: str | Path | None = None,
+    fold_id: int | None = None, checkpoint_path: str | Path | None = None, **_unused: Any,
+) -> None:
+    """Repair an invalidated reference attachment without quote or GPU work."""
+    from stockagent.live.tw_day_trade_daily_references import PreparedReferencePending, preopen_window
+
+    loaded_implementation_identity()
+    with _LIVE_QUOTE_PREPARATION_SLOTS:
+        if not preopen_window(datetime.now(timezone.utc)):
+            raise PreparedReferencePending("preopen reference input admission is closed")
+        config = load_config(config_path)
+        require_live_feature_source(config.data)
+        if _require_supported_live_execution(config.trading.execution_mode) != "tw_day_trade":
+            raise ValueError("preopen reference inputs require TW day trade")
+        panel, capsule, _observation = _prepare_live_signal_inputs(
+            config, config_path=config_path, output_dir=output_dir, fold_id=fold_id,
+            checkpoint_path=checkpoint_path, panel_date=panel_date, report=lambda *_: None,
+        )
+        index, _notice = _resolve_usable_panel_index(panel, panel_date, config.training.lookback)
+        if capsule is None or _date_string(panel.dates[index])[:10] != panel_date:
+            raise PreparedReferencePending("accepted price date is not in the prepared native inputs")
+
+
 def prefetch_live_signal_prices(
     *, config_path: str | Path, output_dir: str | Path | None = None,
     fold_id: int | None = None, checkpoint_path: str | Path | None = None,
@@ -3946,22 +4358,9 @@ def prefetch_live_signal_prices(
         execution_mode = _require_supported_live_execution(config.trading.execution_mode)
         if execution_mode != "tw_day_trade" or day_trade_model_observation not in {"session_open", "latest_quote"}:
             raise ValueError("quote prefetch is restricted to TW day-trade opening/quote inputs")
-        root = Path(output_dir if output_dir is not None else config.runner.output_dir)
-        resolved_fold, checkpoint = _resolve_checkpoint(root, fold_id, checkpoint_path)
-        report("checkpoint_load", 0)
-        payload, checkpoint_key, _hit = _cached_checkpoint(checkpoint)
-        report("panel_fingerprint", 0)
-        input_cache_observation: dict[str, Any] = {}
-        panel, _hit, _tier = _build_panel(
-            config, live_tail=True,
-            panel_end_date=panel_date if config.data.factorized_feature_manifest else None,
-            progress_callback=report, cache_observation=input_cache_observation)
-        report("panel_alignment", 0)
-        panel, _hit = _cached_aligned_panel(
-            panel, checkpoint_key=checkpoint_key, checkpoint_payload=payload,
-            state_dict=payload["model_state_dict"],
-            fold_dir=root / f"fold_{resolved_fold:02d}", context="quote prefetch",
-            progress_callback=report,
+        panel, capsule, input_cache_observation = _prepare_live_signal_inputs(
+            config, config_path=config_path, output_dir=output_dir, fold_id=fold_id,
+            checkpoint_path=checkpoint_path, panel_date=panel_date, report=report,
         )
         index, _notice = _resolve_usable_panel_index(panel, panel_date, config.training.lookback)
         report("quote_request_prepare", 0)
@@ -3982,7 +4381,9 @@ def prefetch_live_signal_prices(
             _LIVE_QUOTE_INFLIGHT[key] = future
     if not owner:
         report("quote_join_wait", 0)
-        return future.result()
+        from dataclasses import replace
+        return replace(future.result(), prepared_input=capsule,
+                       input_cache_observation=input_cache_observation)
     try:
         report("quote_transport", 0)
         quote_started, requested = time.perf_counter(), datetime.now(timezone.utc)
@@ -4001,6 +4402,7 @@ def prefetch_live_signal_prices(
             preparation_queue_ms=preparation_queue_ms,
             request_template=request,
             input_cache_observation=input_cache_observation,
+            prepared_input=capsule,
         )
         future.set_result(result)
         return result
@@ -4141,8 +4543,163 @@ def _completed_signal_projection_result(
     return value["output"], {**receipt, "output_projection": metadata}
 
 
+def _resident_forward_runtime_identity(model, device, amp_dtype):
+    if any(module.training for module in model.modules()):
+        return None
+    try:
+        # State is fixed by the resident model owner; version counters also
+        # fence an unexpected in-place update outside the ordinary owner path.
+        state = tuple((name, tensor.data_ptr(), tensor._version, tensor.dtype, tensor.device,
+                       tuple(tensor.shape), tuple(tensor.stride()))
+                      for group in (model.named_parameters(), model.named_buffers())
+                      for name, tensor in group)
+    except RuntimeError:
+        return None  # inference tensors without version counters aren't cacheable
+    device_index = torch.cuda.current_device() if device.type == "cuda" and device.index is None else device.index
+    return (state, device, device_index, amp_dtype,
+            torch.get_num_threads(), torch.get_float32_matmul_precision(),
+            torch.are_deterministic_algorithms_enabled(), torch.backends.cuda.matmul.allow_tf32,
+            torch.backends.cudnn.allow_tf32, torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark)
+
+
+def _resident_forward_inputs(model, window, mask, device, amp_dtype):
+    """Identify model math, not the source, time or depth of a newer execution quote."""
+    from stockagent.live.completed_inference_cache import array_identity, window_identity
+
+    if getattr(window, "_stockagent_factorized_live_window", False):
+        from stockagent.data.factorized_panel import (
+            FactorizedDateView, FactorizedLiveWindow, _live_host_packets_reusable,
+        )
+        if (not isinstance(window, FactorizedLiveWindow)
+                or not isinstance(window.features, FactorizedDateView)
+                or window.features.rows.flags.writeable
+                or not _live_host_packets_reusable(window.features.source)
+                or (window.overlay is not None and window.overlay[1].flags.writeable)):
+            return None
+        input_kind = "factorized"
+        material = (window_identity(window), os.environ.get("STOCKAGENT_LIVE_FACTORIZED_STREAM", "1"))
+        base = None
+    else:
+        overlay = window if isinstance(window, DenseOpeningWindow) else None
+        base = overlay.base if overlay is not None else window
+        if (type(base) is not np.ndarray or base.dtype != np.float32
+                or base.flags.writeable or not base.flags.owndata or not base.flags.c_contiguous
+                or (overlay is not None and overlay.values.flags.writeable)):
+            return None
+        with _LIVE_MODEL_INPUT_CACHE_LOCK:
+            if not any(entry[1] is base and entry[0]() is not None
+                       for entry in _LIVE_MODEL_INPUT_CACHE.values()):
+                return None
+            epoch = _LIVE_PANEL_CACHE_EPOCH
+        input_kind = "dense"
+        # This is the canonical privately owned normalized base. Full window
+        # hashing would pay hundreds of MiB per quote. Match its live weak
+        # identity separately, and hash every value of the mutable input axis.
+        material = (epoch, base.shape, base.strides,
+                    None if overlay is None else (overlay.column, array_identity(overlay.values)))
+    runtime = _resident_forward_runtime_identity(model, device, amp_dtype)
+    if runtime is not None:
+        return (input_kind, material, array_identity(mask), runtime), base
+    return None
+
+
+def _reuse_resident_forward(model, window, mask, device, amp_dtype, forward, telemetry):
+    """One exact CPU projection per resident model; a new feature always runs forward."""
+    inputs = _resident_forward_inputs(model, window, mask, device, amp_dtype)
+    if inputs is None:
+        return forward(mask)
+    identity, base = inputs
+    previous = getattr(model, "_stockagent_live_exact_forward", None)
+    if (previous is not None and previous[0] == identity
+            and (previous[1]() if previous[1] is not None else None) is base):
+        retained = previous[2]
+        telemetry.update(contract=_COMPLETED_SIGNAL_PROJECTION, hit=True, input_kind=identity[0],
+                         source_aux_fields=retained["source_aux_fields"].copy())
+        _record_opening_feature_pair_input(model, identity, base, telemetry)
+        return _materialize_live_output_cpu(retained["output"])
+    output = forward(mask)
+    after = _resident_forward_inputs(model, window, mask, device, amp_dtype)
+    if after is None or after[0] != identity or after[1] is not base:
+        return output
+    retained = _completed_signal_projection(output)
+    weights, aux = extract_weights_and_aux(retained["output"])
+    # The output ABI is weights plus the small exact vectors the live consumer
+    # actually reads. Decline novel large/non-scalar diagnostics, not the signal.
+    values = (weights, *(aux or {}).values())
+    if isinstance(retained["output"], tuple):
+        values += (retained["output"][1],)
+    if (any(value is not None and not isinstance(value, torch.Tensor) for value in values)
+            or sum(value.nbytes for value in values if value is not None) > 1024**2):
+        return output
+    retained["output"] = _materialize_live_output_cpu(retained["output"])
+    model._stockagent_live_exact_forward = (identity, weakref.ref(base) if base is not None else None, retained)
+    telemetry.update(contract=_COMPLETED_SIGNAL_PROJECTION, hit=False, input_kind=identity[0],
+                     source_aux_fields=retained["source_aux_fields"].copy())
+    _record_opening_feature_pair_input(model, identity, base, telemetry)
+    return _materialize_live_output_cpu(retained["output"])
+
+
+def _record_opening_feature_pair_input(model, identity, base, telemetry):
+    """Bind actual adjacent forwards without copying a window or re-running GPU.
+
+    Reuse the exact resident-forward identities already measured above. A dense
+    array is immutable and owned by the same live cache; a weak reference and a
+    random generation guard against reuse of a Python address after eviction.
+    A resident owner restart deliberately breaks comparison eligibility.
+    """
+    from secrets import token_hex
+
+    kind, material, mask, runtime = identity
+    if kind == "dense":
+        if material[-1] is None or base is None:
+            return
+        column, overlay = material[-1]
+        fixed = material[:-1]
+    elif kind == "factorized":
+        frozen, transport = material
+        if frozen["overlay"] is None:
+            return
+        column, overlay = frozen["overlay"]["column"], frozen["overlay"]["values"]
+        fixed = {k: v for k, v in frozen.items() if k != "overlay"}, transport
+    else:
+        return
+    ticket = getattr(model, "_stockagent_opening_pair_owner", None)
+    if ticket is None or (ticket[0]() if ticket[0] is not None else None) is not base:
+        ticket = (weakref.ref(base) if base is not None else None, token_hex(16))
+        model._stockagent_opening_pair_owner = ticket
+    invariants_key = ticket[1], kind, fixed, mask, runtime, column
+    saved = getattr(model, "_stockagent_opening_pair_proof", None)
+    if saved is None or saved[0] != invariants_key:
+        saved = invariants_key, hashlib.sha256(repr(invariants_key).encode()).hexdigest()
+        model._stockagent_opening_pair_proof = saved
+    telemetry["opening_pair_input"] = {"schema_version": 1, "column": column,
+                                      "fixed_inputs": saved[1], "overlay": overlay["sha256"]}
+
+
+def _dense_base_allocator_headroom(device, *, free, required):
+    """Consider only wholly inactive native allocator blocks of this owner.
+
+    CUDA device free memory excludes this process's reusable reserved blocks.
+    Active blocks and inactive splits do not prove usable capacity. Memory
+    statistics are optional evidence, not permission to evict another owner.
+    """
+    if free >= required:
+        return True, 0
+    if torch.cuda.get_allocator_backend() != "native":
+        return False, 0
+    facts = torch.cuda.memory_stats(device)
+    keys = ("reserved_bytes.all.current", "active_bytes.all.current",
+            "allocated_bytes.all.current", "inactive_split_bytes.all.current")
+    if any(type(facts.get(key)) is not int or facts[key] < 0 for key in keys):
+        return False, 0
+    resident, active, allocated, split = (facts[key] for key in keys)
+    idle = max(0, resident - max(active, allocated) - split)
+    return free + idle >= required, idle
+
+
 def _live_dense_base(
     base: np.ndarray, runtime_device: torch.device, config: ExperimentConfig,
+    *, telemetry: dict | None = None,
 ) -> tuple[torch.Tensor | None, bool]:
     """Reuse a generation-fenced immutable FP32 base on the same CUDA device.
 
@@ -4150,13 +4707,19 @@ def _live_dense_base(
     clones it before applying a quote overlay or letting a model see it.
     A capacity miss uses the ordinary same-device transport, not CPU inference.
     """
+    def observe(**fields):
+        if telemetry is not None:
+            telemetry.update(fields)
+
     if (runtime_device.type != "cuda" or type(base) is not np.ndarray
             or base.dtype != np.float32 or base.flags.writeable
             or not base.flags.c_contiguous
             or base.nbytes > _LIVE_DENSE_DEVICE_CACHE_MAX_BYTES):
+        observe(base_admission="ineligible_source_or_device")
         return None, False
     with _LIVE_MODEL_INPUT_CACHE_LOCK:
         if not any(entry[1] is base for entry in _LIVE_MODEL_INPUT_CACHE.values()):
+            observe(base_admission="base_not_owned_by_current_panel_cache")
             return None, False
         epoch = _LIVE_PANEL_CACHE_EPOCH
     index = runtime_device.index
@@ -4169,6 +4732,7 @@ def _live_dense_base(
         if entry is not None and entry[0]() is base:
             _LIVE_DENSE_DEVICE_CACHE.move_to_end(key)
             entry[1].record_stream(torch.cuda.current_stream(device))
+            observe(base_admission="resident")
             return entry[1], True
         _LIVE_DENSE_DEVICE_CACHE.pop(key, None)
         while (_LIVE_DENSE_DEVICE_CACHE
@@ -4178,12 +4742,19 @@ def _live_dense_base(
             _LIVE_DENSE_DEVICE_CACHE.popitem(last=False)
         free, _total = torch.cuda.mem_get_info(device)
         reserve = max(0.5, float(getattr(config.training, "vram_safety_margin_gb", 1.0))) * 1024**3
-        if free < 2 * base.nbytes + reserve:
+        admitted, idle = _dense_base_allocator_headroom(device, free=free, required=2 * base.nbytes + reserve)
+        observe(base_allocator_device_free_bytes=free, base_allocator_reusable_bytes=idle,
+                base_admission="available" if admitted else "not_enough_allocator_headroom")
+        if not admitted:
             return None, False
         # Complete the initial copy before any other stream can reuse it.
         # torch.tensor owns a copy; from_numpy would expose read-only storage
         # as a writable tensor (and is rejected by strict-warning validation).
-        tensor = torch.tensor(base, device=device).unsqueeze(0)
+        try:
+            tensor = torch.tensor(base, device=device).unsqueeze(0)
+        except torch.OutOfMemoryError:
+            observe(base_admission="optional_base_allocation_failed")
+            return None, False
         if epoch == _LIVE_PANEL_CACHE_EPOCH:
             _LIVE_DENSE_DEVICE_CACHE[key] = (weakref.ref(base), tensor)
         return tensor, False
@@ -4195,7 +4766,8 @@ def _live_input_tensor(
 ) -> torch.Tensor:
     overlay = isinstance(value, DenseOpeningWindow)
     base = value.base if overlay else value
-    cached, hit = (_live_dense_base(base, runtime_device, config)
+    cached, hit = (_live_dense_base(base, runtime_device, config,
+                    telemetry=value.transport_stats if overlay else None)
                    if retain_base else (None, False))
     if cached is None:
         array = value.materialize() if overlay else value
@@ -4219,6 +4791,22 @@ def _live_input_tensor(
     return tensor
 
 
+def _observe_cuda_forward(events):
+    """Read already completed stream markers; never synchronize to get metrics."""
+    clocks = []
+    for start, prepared, finished, owner_ms, input_ms, call_ms in events:
+        row = {"resident_model_wall_ms": owner_ms, "input_enqueue_wall_ms": input_ms,
+               "model_call_wall_ms": call_ms}
+        try:
+            if finished.query():
+                row.update(input_stream_ms=round(start.elapsed_time(prepared), 3),
+                           forward_stream_ms=round(prepared.elapsed_time(finished), 3))
+        except RuntimeError:
+            pass
+        clocks.append(row)
+    return {"contract": "actual_forward_stream_intervals_not_kernel_busy_v1", "calls": clocks}
+
+
 def _live_forward_outputs(
     *, config: ExperimentConfig, config_path: str | Path, checkpoint: Path,
     checkpoint_key: str, state_dict: dict[str, Any], panel: PanelData,
@@ -4229,14 +4817,16 @@ def _live_forward_outputs(
     loaded_config_identity: dict[str, Any] | None = None,
     loaded_checkpoint_identity: dict[str, Any] | None = None,
     retain_dense_base: bool = False,
+    factorized_reuse_telemetry: dict[str, Any] | None = None,
+    cuda_forward_events: list | None = None,
 ) -> tuple[Any, Any, bool, dict[str, Any] | None]:
     """One canonical forward; completed sessions cache only consumed signal values."""
     model_cache_hit = False
     model = None
     x = None
 
-    def forward(mask_values: np.ndarray) -> Any:
-        nonlocal model_cache_hit, model, x
+    def load_resident_model() -> None:
+        nonlocal model_cache_hit, model
         # Only a real cache miss needs CUDA readiness or a resident GPU model.
         if model is None:
             device = resolve_device(config)
@@ -4244,6 +4834,20 @@ def _live_forward_outputs(
                 config=config, checkpoint_key=checkpoint_key, state_dict=state_dict,
                 panel=panel, runtime_device=device,
             )
+
+    def forward(mask_values: np.ndarray) -> Any:
+        nonlocal x
+        requested = time.perf_counter()
+        load_resident_model()
+        resident_at = time.perf_counter()
+        events = None
+        if cuda_forward_events is not None:
+            try:
+                stream = torch.cuda.current_stream(runtime_device)
+                events = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
+                events[0].record(stream)
+            except RuntimeError:
+                events = None
         with torch.inference_mode():
             if x is None:
                 x = (x_np if getattr(x_np, "_stockagent_factorized_live_window", False) else
@@ -4252,17 +4856,42 @@ def _live_forward_outputs(
                                         retain_base=retain_dense_base))
             mask = torch.from_numpy(mask_values).unsqueeze(0).to(
                 device=runtime_device, non_blocking=non_blocking)
+            if events is not None:
+                try:
+                    events[1].record(stream)
+                except RuntimeError:
+                    events = None
+            prepared_at = time.perf_counter()
             with autocast_context(runtime_device, amp_dtype):
+                # The paper-signal consumer needs scores/gates, not allocated
+                # candle/input-basis diagnostic tensors. Preserve their field
+                # inventory/None metadata and the full original math route.
+                # Ordinary non-day-trade live callers keep their full ABI.
                 output = call_model(model, x, mask, return_aux=True,
-                                    materialize_candle_aux=False if completed_cache else None)
+                    materialize_candle_aux=False if (completed_cache
+                        or config.trading.execution_mode == "tw_day_trade") else None)
                 weights, _aux = extract_weights_and_aux(output)
                 _require_single_target_live_weights(weights,
                     execution_mode=config.trading.execution_mode,
                     expected_symbols=panel.num_symbols)
+            if events is not None:
+                try:
+                    finished_at = time.perf_counter()
+                    events[2].record(stream)
+                    cuda_forward_events.append((*events, round((resident_at-requested)*1000, 3),
+                        round((prepared_at-resident_at)*1000, 3), round((finished_at-prepared_at)*1000, 3)))
+                except RuntimeError:
+                    pass
             return _completed_signal_projection(output) if completed_cache else output
 
     if not completed_cache:
-        output = forward(mask_np)
+        if factorized_reuse_telemetry is not None and not include_unconstrained:
+            load_resident_model()
+            with torch.inference_mode():
+                output = _reuse_resident_forward(model, x_np, mask_np, runtime_device,
+                    amp_dtype, forward, factorized_reuse_telemetry)
+        else:
+            output = forward(mask_np)
         raw = forward(np.ones_like(mask_np, dtype=bool)) if include_unconstrained else None
         return output, raw, model_cache_hit, None
 
@@ -4338,6 +4967,7 @@ def _post_quote_prepare_timing(*, quote_finished: float, local_input_started: fl
     }
 
 
+@_cpu_projection_boundary
 def generate_live_signal(
     *,
     market: str | None = None,
@@ -4386,6 +5016,9 @@ def generate_live_signal(
     _prefetched_quote: PrefetchedLiveQuote | None = None,
     _timing_sink: dict[str, Any] | None = None,
     _prepare_progressive_opening_input: bool = False,
+    _prepared_preopen_reference: bool = False,
+    _futures_preopen_cut: Any = None,
+    _capture_close_reference: bool = False,
     _counterfactual_official_open_session: str | None = None,
     _counterfactual_completed_source_evidence: dict[str, Any] | None = None,
 ) -> LiveSignalResult:
@@ -4402,7 +5035,7 @@ def generate_live_signal(
     partial_summary = telemetry["signal_summary"]
     partial_latency = partial_summary["live_latency"]
     telemetry["signal_stage"] = "prepare"
-    loaded_implementation_identity()
+    source_code_for_score = loaded_implementation_identity()
     quote_latency_ms = 0.0
     inference_latency_ms = 0.0
     progress_total = 17
@@ -4418,6 +5051,33 @@ def generate_live_signal(
               if preopen_quote_priority else load_config(config_path))
     require_live_feature_source(config.data)
     execution_mode = _require_supported_live_execution(config.trading.execution_mode)
+    preopen_check = None
+    if _futures_preopen_cut is not None and not _prepared_preopen_reference:
+        raise ValueError("futures opening data may only enter the private preopen model preview")
+    if _prepared_preopen_reference:
+        from stockagent.live.tw_day_trade_daily_references import (
+            PreparedReferenceInputPending, PreparedReferencePending, preopen_window,
+        )
+
+        if (execution_mode != "tw_day_trade" or str(price_source).lower() != "panel"
+                or day_trade_model_observation != "session_open" or not panel_date
+                or asof_date is not None or publish_latest or use_completed_session_cache):
+            raise ValueError("preopen reference requires a private prepared panel-close forward")
+        preopen_check = preopen_window
+        if _futures_preopen_cut is not None:
+            from stockagent.live.tw_day_trade_futures_preview import (
+                FuturesOpeningCut, TAIPEI as FUTURES_TZ, futures_preview_window,
+            )
+            cut = _futures_preopen_cut
+            if (not isinstance(cut, FuturesOpeningCut) or not cut.prints or preopen_quote_priority
+                    or _prefetched_quote is not None or _panel_override is not None
+                    or cut.session != signal_started_wall_utc.astimezone(FUTURES_TZ).date()
+                    or cut.previous.isoformat() != str(panel_date)
+                    or cut.cut_at > signal_started_wall_utc):
+                raise ValueError("futures preview requires the already observed session cut and accepted panel")
+            preopen_check = futures_preview_window
+        if not preopen_check(datetime.now(timezone.utc)):
+            raise PreparedReferencePending("preopen reference admission is closed")
     if _prepare_progressive_opening_input and (write or str(price_source).lower() != "panel"
             or execution_mode != "tw_day_trade" or day_trade_model_observation != "session_open"):
         raise ValueError("progressive dense input preparation requires a private panel-only day-trade preview")
@@ -4513,6 +5173,10 @@ def generate_live_signal(
 
     completed_checkpoint_identity = (
         file_identity(checkpoint) if use_completed_session_cache else None)
+    if _prepared_preopen_reference:
+        with _LIVE_CHECKPOINT_CACHE_LOCK:
+            if _checkpoint_cache_key(checkpoint) not in _LIVE_CHECKPOINT_CACHE:
+                raise PreparedReferenceInputPending("waiting for the native checkpoint cache")
     checkpoint_payload, checkpoint_cache_key, checkpoint_cache_hit = _cached_checkpoint(checkpoint)
     checkpoint_prepared = time.perf_counter()
     _emit_progress(
@@ -4536,10 +5200,34 @@ def generate_live_signal(
         _observe_completed_panel_identity(config_path, completed_source_fingerprint)
 
     input_cache_observation: dict[str, Any] = {}
+    prepared_panel = _reuse_prepared_live_input(
+        getattr(_prefetched_quote, "prepared_input", None), config=config,
+        checkpoint_key=checkpoint_cache_key,
+        panel_end_date=panel_date if config.data.factorized_feature_manifest else None,
+    ) if _panel_override is None else None
+    if _prepared_preopen_reference:
+        # The native warmup normally prepares the latest (unbounded) panel.
+        # Its ordered axes and current source generation must still match.
+        ends = (panel_date, None) if config.data.factorized_feature_manifest else (None,)
+        for capsule_end in ends:
+            with _LIVE_PANEL_CACHE_LOCK:
+                capsule = _LIVE_PREPARED_INPUTS.get(
+                    _prepared_input_key(config_path, checkpoint_cache_key, capsule_end))
+            prepared_panel = _reuse_prepared_live_input(
+                capsule, config=config, checkpoint_key=checkpoint_cache_key, panel_end_date=capsule_end)
+            if prepared_panel is not None:
+                input_cache_observation = dict(capsule.observation)
+                break
+        else:
+            raise PreparedReferenceInputPending("waiting for an exact native input capsule")
     if _panel_override is not None:
         panel = _panel_override
         panel_cache_hit = True
         panel_cache_tier = "override"
+    elif prepared_panel is not None:
+        panel, panel_cache_hit, panel_cache_tier = prepared_panel, True, "source_fenced_capsule"
+        if not _prepared_preopen_reference:
+            input_cache_observation = dict(_prefetched_quote.input_cache_observation or {})
     else:
         panel, panel_cache_hit, panel_cache_tier = _build_panel(
             config,
@@ -4557,21 +5245,25 @@ def generate_live_signal(
                 if progress_callback is not None else None
             ),
         )
+    capsule_source_spec = input_cache_observation.pop("_capsule_source_spec", None)
     _emit_progress(progress_callback, label=progress_name, step=4, total=progress_total, message="panel ready")
-    panel, alignment_cache_hit = _cached_aligned_panel(
-        panel,
-        checkpoint_key=checkpoint_cache_key,
-        checkpoint_payload=checkpoint_payload,
-        state_dict=state_dict,
-        fold_dir=resolved_output_dir / f"fold_{resolved_fold_id:02d}",
-        context=f"live signal {market_id or resolved_fold_id}",
-        progress_callback=(
-            (lambda phase, done, total: _emit_progress(
-                progress_callback, label=progress_name, step=4,
-                total=progress_total, message=f"{phase} {done}/{total}",
-            )) if progress_callback is not None else None
-        ),
-    )
+    if prepared_panel is not None:
+        alignment_cache_hit = True
+    else:
+        panel, alignment_cache_hit = _cached_aligned_panel(
+            panel,
+            checkpoint_key=checkpoint_cache_key,
+            checkpoint_payload=checkpoint_payload,
+            state_dict=state_dict,
+            fold_dir=resolved_output_dir / f"fold_{resolved_fold_id:02d}",
+            context=f"live signal {market_id or resolved_fold_id}",
+            progress_callback=(
+                (lambda phase, done, total: _emit_progress(
+                    progress_callback, label=progress_name, step=4,
+                    total=progress_total, message=f"{phase} {done}/{total}",
+                )) if progress_callback is not None else None
+            ),
+        )
     saved_fold_id = checkpoint_payload.get("fold_id")
     if saved_fold_id is not None and int(saved_fold_id) != int(resolved_fold_id):
         raise RuntimeError(
@@ -4591,11 +5283,18 @@ def generate_live_signal(
         scope="model",
     )
     checkpoint_contract_validate_ms = (time.perf_counter() - checkpoint_validation_started) * 1000.0
+    if execution_mode == "tw_day_trade" and capsule_source_spec is not None:
+        _remember_prepared_live_input(panel, config=config, config_path=config_path,
+            checkpoint_key=checkpoint_cache_key,
+            panel_end_date=panel_date if config.data.factorized_feature_manifest else None,
+            observation=input_cache_observation, source_spec=capsule_source_spec)
     manifest_prepared = time.perf_counter()
     _emit_progress(progress_callback, label=progress_name, step=5, total=progress_total, message="universe aligned")
     symbol_names = load_symbol_name_map(config.data.parquet_root)
     panel_idx, panel_fallback_notice = _resolve_usable_panel_index(panel, panel_date, config.training.lookback)
     panel_date_str = _date_string(panel.dates[panel_idx])
+    if _prepared_preopen_reference and panel_date_str[:10] != str(panel_date)[:10]:
+        raise PreparedReferencePending("latest accepted price date is not in the native inputs")
     panel_display_date = panel_date_str if intraday_frequency else _daily_bar_timestamp(panel_date_str, daily_bar_time)
     if panel_fallback_notice:
         market_notice = (
@@ -5012,6 +5711,11 @@ def generate_live_signal(
         )
     )
     mask_np = np.asarray(panel.tradable_mask[panel_idx], dtype=bool)
+    futures_preview = None
+    if _futures_preopen_cut is not None:
+        if str(price_snapshot.source) != "panel_close" or day_trade_live_session:
+            raise ValueError("futures preview must not use live execution prices")
+        x_np, futures_preview = _apply_futures_preview_feature(x_np, panel, mask_np, _futures_preopen_cut)
     can_buy_np = np.asarray(panel.can_buy_mask[panel_idx] if panel.can_buy_mask is not None else mask_np, dtype=bool)
     can_sell_np = np.asarray(panel.can_sell_mask[panel_idx] if panel.can_sell_mask is not None else mask_np, dtype=bool)
     can_short_open_np = np.asarray(
@@ -5133,9 +5837,16 @@ def generate_live_signal(
         "execution_constraint_projection": round((inference_started - account_ready) * 1000.0, 3),
     }
     partial_latency.update(prepare_clock_summary, post_quote_prepare_steps_ms=local_prepare_steps)
+    factorized_reuse = {} if (execution_preview_only and day_trade_live_session
+        and day_trade_signal_update_policy == SIGNAL_UPDATE_PROGRESSIVE
+        and isinstance(getattr(_prefetched_quote, "prepared_input", None), PreparedLiveInputCapsule)) else None
+    cuda_forward_events = [] if execution_mode == "tw_day_trade" and runtime_device.type == "cuda" else None
     guard = (live_tw_public_source_read_guard(config.data.parquet_root)
              if use_completed_session_cache else nullcontext())
     with guard:
+        if preopen_check is not None and not preopen_check(
+                datetime.now(timezone.utc), admit=_futures_preopen_cut is not None):
+            raise PreparedReferencePending("preopen reference yielded before model forward")
         if use_completed_session_cache:
             if day_trade_live_session or not str(price_snapshot.source).startswith("panel"):
                 raise ValueError("completed inference cache refuses live observations")
@@ -5153,6 +5864,8 @@ def generate_live_signal(
             loaded_checkpoint_identity=completed_checkpoint_identity,
             retain_dense_base=(day_trade_signal_update_policy == SIGNAL_UPDATE_PROGRESSIVE
                                or _prepare_progressive_opening_input),
+            factorized_reuse_telemetry=factorized_reuse,
+            cuda_forward_events=cuda_forward_events,
         )
     _emit_progress(progress_callback, label=progress_name, step=11, total=progress_total,
                    message=f"model result ready cache_hit={model_cache_hit}")
@@ -5263,16 +5976,24 @@ def generate_live_signal(
             target_weights = backtest.final_weights.detach().float().cpu().numpy().astype(np.float64)
             turnover = float(backtest.turnovers[0].detach().float().cpu().item())
             estimated_trade_cost = -float(backtest.strategy_returns[0].detach().float().cpu().item())
-    if runtime_device.type == "cuda" and not use_completed_session_cache:
+    reused_forward = bool(factorized_reuse and factorized_reuse["hit"])
+    if runtime_device.type == "cuda" and not (use_completed_session_cache or reused_forward):
         torch.cuda.synchronize(runtime_device)
     inference_finished = time.perf_counter()
     inference_latency_ms = (inference_finished - inference_started) * 1000.0
     partial_latency["model_inference_ms"] = round(inference_latency_ms, 3)
+    if cuda_forward_events is not None:
+        partial_latency["cuda_forward_stages"] = _observe_cuda_forward(cuda_forward_events)
     if getattr(x_np, "_stockagent_factorized_live_window", False):
-        x_np.finish_reconstruction_timing()
-        partial_latency["factorized_input_transport"] = dict(x_np.transport_stats)
+        if reused_forward:
+            partial_latency["factorized_input_transport"] = {"exact_forward_reused": True,
+                "input_reconstruct_device_timing_complete": False}
+        else:
+            x_np.finish_reconstruction_timing()
+            partial_latency["factorized_input_transport"] = dict(x_np.transport_stats)
     elif isinstance(x_np, DenseOpeningWindow):
-        partial_latency["dense_input_transport"] = dict(x_np.transport_stats)
+        partial_latency["dense_input_transport"] = ({"exact_forward_reused": True} if reused_forward
+                                                     else dict(x_np.transport_stats))
     telemetry["signal_stage"] = "format_and_publish"
     _emit_progress(progress_callback, label=progress_name, step=13, total=progress_total, message="trading constraints applied")
 
@@ -5299,6 +6020,7 @@ def generate_live_signal(
     score_values: np.ndarray | None = None
     raw_score_values: np.ndarray | None = None
     raw_score_source: str | None = None
+    published_score_field = None
     if include_unconstrained_raw_scores:
         raw_score_tensor = unconstrained_raw_score_tensor
         raw_score_source = unconstrained_raw_score_source
@@ -5315,11 +6037,8 @@ def generate_live_signal(
         masked_raw_score_tensor = aux.get("score_logits")
         if masked_raw_score_tensor is None:
             masked_raw_score_tensor = aux.get("rank_logits")
-        score_tensor = aux.get("centered_score_logits")
-        if score_tensor is None:
-            score_tensor = masked_raw_score_tensor
-        if score_tensor is None:
-            score_tensor = aux.get("rank_logits")
+        from .score_attribution_store import select_score_head
+        published_score_field, score_tensor = select_score_head(aux)
         if score_tensor is not None:
             score_values = score_tensor[0].detach().float().cpu().numpy().astype(np.float64)
         if (
@@ -5329,6 +6048,47 @@ def generate_live_signal(
         ):
             raw_score_values = score_values.copy()
             raw_score_source = "centered_score_logits"
+
+    # Materialize every CONSUMED auxiliary value, not historical token/candle
+    # diagnostics that this API never reads. Reuse the canonical signal-value
+    # inventory; preserve all source field names in explanation metadata.
+    # Non-day-trade synchronous callers retain the same ownership boundary.
+    materialize_started = time.perf_counter()
+    source_aux_fields = (factorized_reuse["source_aux_fields"] if factorized_reuse
+                         else sorted(str(key) for key in aux) if aux is not None else [])
+    aux = _materialize_live_output_cpu({key: value for key, value in aux.items()
+        if key in _COMPLETED_SIGNAL_AUX_KEYS}) if aux is not None else None
+    model_output = None
+    unconstrained_output = None
+    model_weights_t = None
+    raw_score_tensor = None
+    if include_unconstrained_raw_scores:
+        unconstrained_aux = None
+        unconstrained_raw_score_tensor = None
+    if aux is not None:
+        masked_raw_score_tensor = None
+        score_tensor = None
+    if runtime_device.type == "cuda" and not reused_forward:
+        torch.cuda.synchronize(runtime_device)
+    partial_latency["gpu_output_materialized_at"] = datetime.now(display_tz).isoformat(timespec="microseconds")
+    partial_latency["aux_cpu_materialization_ms"] = round((time.perf_counter() - materialize_started) * 1000, 3)
+    score_runtime = None
+    if (write and execution_mode == "tw_day_trade" and execution_preview_only and published_score_field
+            and not _counterfactual_official_open_session and os.getenv("STOCKAGENT_TW_SCORE_CAPTURE") == "1"
+            and (publish_latest or _prepared_preopen_reference or _capture_close_reference)):
+        # Capture model/runtime state while this call still owns the model.
+        # The following CPU continuation can overlap another mode changing
+        # TF32, thread counts, and global inference settings.
+        score_runtime = {"device": str(runtime_device), "torch": str(torch.__version__),
+                         "cuda": torch.version.cuda, "amp_dtype": str(amp_dtype),
+                         "environment_device": str(config.environment.device),
+                         "tf32": bool(torch.backends.cuda.matmul.allow_tf32),
+                         "cudnn_tf32": bool(torch.backends.cudnn.allow_tf32),
+                         "matmul_precision": torch.get_float32_matmul_precision(),
+                         "threads": torch.get_num_threads()}
+    projection_ready = time.perf_counter()
+    yield "cpu_projection_ready_v1"
+    partial_latency["cpu_projection_queue_ms"] = round((time.perf_counter() - projection_ready) * 1000, 3)
 
     format_scores_finished = time.perf_counter()
 
@@ -5748,6 +6508,12 @@ def generate_live_signal(
             "checkpoint_cache_hit": bool(checkpoint_cache_hit),
             "model_cache_hit": bool(model_cache_hit),
             "completed_forward_cache": completed_forward_cache,
+            "factorized_exact_forward_cache": (
+                {"contract": factorized_reuse["contract"], "hit": reused_forward}
+                if factorized_reuse and factorized_reuse["input_kind"] == "factorized" else None),
+            "dense_exact_forward_cache": (
+                {"contract": factorized_reuse["contract"], "hit": reused_forward}
+                if factorized_reuse and factorized_reuse["input_kind"] == "dense" else None),
             "alignment_cache_hit": bool(alignment_cache_hit),
             "checkpoint_contract_cache_hit": bool(checkpoint_contract_cache_hit),
             "checkpoint_contract_build_ms": round(checkpoint_contract_build_ms, 3),
@@ -5763,6 +6529,7 @@ def generate_live_signal(
             "post_quote_prepare_steps_ms": local_prepare_steps,
             "pre_quote_local_prepare_steps_ms": pre_quote_local_prepare_steps,
             "model_inference_ms": round(float(inference_latency_ms), 3),
+            "cuda_forward_stages": partial_latency.get("cuda_forward_stages"),
             "factorized_input_transport": partial_latency.get("factorized_input_transport"),
             "dense_input_transport": partial_latency.get("dense_input_transport"),
             "post_inference_format_ms": round(
@@ -5817,11 +6584,7 @@ def generate_live_signal(
                 else "unavailable"
             ),
             "raw_score_filters_applied": False,
-            "score": (
-                "centered_score_logits"
-                if isinstance(aux, dict) and aux.get("centered_score_logits") is not None
-                else raw_score_source or "unavailable"
-            ),
+            "score": published_score_field or "unavailable",
         },
         "market_notice": str(market_notice) if market_notice else None,
         "recent_performance": recent_performance,
@@ -5842,13 +6605,15 @@ def generate_live_signal(
             "aux_fields": (
                 completed_forward_cache["output_projection"]["source_aux_fields"]
                 if completed_forward_cache is not None else
-                sorted(str(key) for key in aux.keys()) if isinstance(aux, dict) else []
+                source_aux_fields
             ),
         },
         "top_positions": top_positions,
         "rebalance": rebalance_rows[: max(0, int(top_n))],
         "decision_explanations": actionable_decisions[: max(0, int(top_n))],
     }
+    summary["live_latency"].update({key: partial_latency[key] for key in (
+        "gpu_output_materialized_at", "aux_cpu_materialization_ms", "cpu_projection_queue_ms") if key in partial_latency})
     if source_contract.get("required"):
         summary["source_publication_contract"] = {
             "contract": "model_derived_paper_signals_only_v1",
@@ -5891,6 +6656,10 @@ def generate_live_signal(
             input_fingerprint=opening_input_fingerprint(_live_quote_request_key(quote_request),
                 price_snapshot, session_date=day_trade_decision_time[:10]),
             previous=_previous_opening_signal))
+        sealed = (factorized_reuse or {}).get("opening_pair_input")
+        if (sealed is not None and 0 <= sealed["column"] < len(panel.feature_names)
+                and panel.feature_names[sealed["column"]] == DAY_TRADE_OPEN_GAP_FEATURE):
+            summary["opening_feature_pair_input"] = sealed
     elif _previous_opening_signal is not None:
         raise ValueError("frozen opening signals cannot consume a revision parent")
     if write:
@@ -5925,6 +6694,8 @@ def generate_live_signal(
         message=message,
         output_dir=None,
     )
+    if futures_preview is not None:
+        result.summary["futures_preview"] = futures_preview
     if preopen_quote_priority:
         from stockagent.live.opening_price_priority import build_priority_rows
         result._opening_priority_rows = build_priority_rows(panel, panel_idx, weights_rows,
@@ -5954,18 +6725,20 @@ def generate_live_signal(
             "open_price",
             "current_price",
         )
+        weight_projection_started = time.perf_counter()
+        execution_rows = [{key: row.get(key) for key in execution_fields} for row in result.weights_rows]
+        weight_write = {"row_projection_ms": round((time.perf_counter() - weight_projection_started) * 1000, 3)}
         _atomic_write_compact_json(
             result_path / "execution_weights.json",
             {
                 "schema_version": 1,
                 "market": market_id,
                 "signal_id": resolved_signal_id,
-                "rows": [
-                    {key: row.get(key) for key in execution_fields}
-                    for row in result.weights_rows
-                ],
+                "rows": execution_rows,
             },
+            timings=weight_write,
         )
+        del execution_rows
         published_at = datetime.now(display_tz).isoformat(timespec="microseconds")
         result.summary["artifact_published_at"] = published_at
         result.summary["live_latency"]["artifact_publish_ms"] = round(
@@ -5975,7 +6748,11 @@ def generate_live_signal(
             float((time.perf_counter() - signal_started) * 1000.0), 3
         )
         summary_path = result_path / "summary.json"
-        _atomic_write_json(summary_path, result.summary)
+        write_spans = {"contract": "signal_fsync_and_head_nested_wall_time_v1", "weights": weight_write}
+        result.summary["live_latency"]["artifact_write_spans"] = write_spans
+        summary_write = {}
+        _atomic_write_json(summary_path, result.summary, timings=summary_write)
+        write_spans["summary"] = summary_write
         pointer_payload = {
             "schema_version": 2,
             "market": market_id,
@@ -5990,16 +6767,81 @@ def generate_live_signal(
                 result_path / "execution_weights.json"
             ),
         }
+        publication_path = None
         if publish_latest:
-            with _LIVE_PUBLICATION_LOCK:
-                _atomic_write_json(
-                    output_root / "latest_signal.json",
-                    pointer_payload,
-                )
-            result.summary["execution_pointer_written_at"] = datetime.now(display_tz).isoformat(timespec="microseconds")
-            result.summary["live_latency"]["input_to_execution_pointer_ms"] = round(
+            head_write = {}
+            publication_path = _publish_signal_pointer(output_root, result.summary, pointer_payload, timings=head_write)
+            write_spans["head"] = head_write
+            pointer_kind = 'reference' if publication_path.name == 'latest_reference.json' else 'execution'
+            result.summary[f"{pointer_kind}_pointer_written_at"] = datetime.now(display_tz).isoformat(timespec="microseconds")
+            result.summary["live_latency"][f"input_to_{pointer_kind}_pointer_ms"] = round(
                 (time.perf_counter() - signal_started) * 1000.0, 3
             )
+        # The pointer is already durable. Attribute scores as a best-effort
+        # side effect; even admission failures must not retry that publication.
+        if publication_path is not None:
+            telemetry["signal_summary"] = result.summary
+            telemetry["signal_stage"] = "post_publication"
+        score_summary = result.summary
+        def hand_off_publication(phase, reference_commit=None):
+            # The version belongs to the already-published head. A flat signal,
+            # missing score head, disabled/full/blocked capture, or late worker
+            # must never cause that version to disappear from the UI.
+            version_started = time.perf_counter()
+            try:
+                from .tw_signal_versions import index_committed_signal
+                repo = Path(__file__).resolve().parents[2]
+                if phase == "opening":
+                    retained = write_spans["head"].get("opening_version_retained", False)
+                    state = {"same_commit_retained": retained}
+                    if not retained:  # Cross-filesystem/unsupported filesystem fallback, never fabricate a publication.
+                        state["indexed"] = index_committed_signal(repo,score_summary,
+                            result_path / "summary.json",phase,pointer_payload)
+                else:
+                    state = {"indexed":index_committed_signal(repo,score_summary,
+                        result_path / "summary.json",phase, reference_commit)}
+                score_summary["live_latency"]["version_index"] = {**state, "phase": phase,
+                    "post_head_ms": round((time.perf_counter() - version_started) * 1000., 3)}
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).exception("version index failed after commit: market=%s phase=%s",
+                                                       market_id, phase)
+                score_summary["live_latency"]["version_index"] = {
+                    "indexed": False, "phase": phase, "error_type": type(exc).__name__}
+
+        def hand_off_score(phase, reference_commit=None):
+            hand_off_publication(phase, reference_commit)
+            if score_runtime is None:
+                return
+            score_capture_started = time.perf_counter()
+            try:
+                from .score_attribution_capture import schedule_score_capture
+                score_capture_admitted = schedule_score_capture(
+                    repo=Path(__file__).resolve().parents[2], artifact_dir=result_path.absolute(),
+                    summary=score_summary, score_field=published_score_field, window=x_np, mask=mask_np,
+                    symbols=panel.symbols, features=panel.feature_names,
+                    dates=panel.dates[panel_idx-int(config.training.lookback)+1:panel_idx+1],
+                    code=source_code_for_score, config_path=Path(config_path).absolute(),
+                    config=config, checkpoint=checkpoint, checkpoint_key=checkpoint_cache_key,
+                    published_head=publication_path.name if publication_path is not None else None,
+                    phase=phase, reference_commit=reference_commit, runtime=score_runtime)
+                score_summary["live_latency"]["score_capture_enqueue"] = {
+                    "admitted": score_capture_admitted, "phase": phase,
+                    "post_pointer_wall_ms": round((time.perf_counter() - score_capture_started) * 1000., 3)}
+            except Exception as exc:
+                score_summary["live_latency"]["score_capture_enqueue"] = {
+                    "admitted": False, "phase": phase, "error_type": type(exc).__name__}
+        if (execution_mode == "tw_day_trade" and execution_preview_only and not any(score_summary.get(k) for k in
+                ("counterfactual_signal_regeneration", "counterfactual_official_open_session", "simulation_replay"))):
+            if day_trade_live_session and publication_path is not None and publication_path.name == "latest_signal.json":
+                hand_off_score("opening")
+            elif not publish_latest and (_prepared_preopen_reference or _capture_close_reference):
+                phase = ("futures_preopen" if _futures_preopen_cut is not None else
+                         "preopen" if _prepared_preopen_reference else "close")
+                # If capture is off, do not retain the model, CPU tensor or
+                # feature axes just to remember the compact publication.
+                transfer = hand_off_score if score_runtime is not None else hand_off_publication
+                result._reference_score_handoff = lambda pointer: transfer(phase, pointer)
         # The execution contract is now visible to the separate simulation
         # process. Rich Parquet/Markdown/Discord artifacts are completed after
         # that causal handoff and may not delay the order-simulation ledger.
@@ -6029,7 +6871,7 @@ def generate_live_signal(
             if publish_latest:
                 # Delayed reporting must never roll back a newer signal.
                 _complete_latest_signal_pointer(
-                    output_root / "latest_signal.json", pointer_payload,
+                    publication_path, pointer_payload,
                 )
 
         result._complete_artifacts = complete_artifacts

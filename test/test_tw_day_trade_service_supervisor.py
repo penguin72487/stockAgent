@@ -22,6 +22,7 @@ def _fixture(
     scripts.mkdir()
     launcher = scripts / LAUNCHER.name
     launcher.write_bytes(LAUNCHER.read_bytes())
+    (scripts/"service_env_data.sh").write_bytes((LAUNCHER.parent/"service_env_data.sh").read_bytes())
     runtime = scripts / "runtime_env.sh"
     runtime.write_text('resolve_fintech_python() { printf "%s\\n" "$FAKE_PYTHON"; }\n')
     fake_python = scripts / "fake_python.sh"
@@ -47,7 +48,7 @@ def _fixture(
     )
     fake_python.chmod(0o755)
     (tmp_path / ".env").write_text(
-        "SHIOAJI_API_KEY=fixture\nSHIOAJI_SECRET_KEY=fixture\n"
+        "UNRELATED_DOWNLOADER_USER = not shell\nSHIOAJI_API_KEY=fixture\nSHIOAJI_SECRET_KEY=fixture\n"
     )
     events = tmp_path / "events"
     events.mkdir()
@@ -159,3 +160,25 @@ def test_repeated_dashboard_crashes_have_bounded_backoff(tmp_path: Path) -> None
         assert process.poll() is None
     finally:
         _terminate_owned_group(process)
+def test_installed_env_view_never_passes_shared_dotenv_to_legacy_shell(tmp_path):
+    import os, subprocess
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    repo=tmp_path/"project"; (repo/"scripts").mkdir(parents=True)
+    runtime=tmp_path/"private"; runtime.mkdir(mode=0o700)
+    library=tmp_path/"lib"; library.mkdir()
+    for name in ("tw_day_trade_legacy_env_bridge.sh","service_env_data.sh"):
+        (library/name).write_bytes((root/"scripts"/name).read_bytes())
+    src=repo/"scripts/run_tw_day_trade_services.sh"
+    src.write_text('  source "$SHIOAJI_ENV_FILE"\n')
+    secret=repo/".env"
+    secret.write_text('unrelated = value\nSHIOAJI_API_KEY=sample\nSHIOAJI_SECRET_KEY=literal-dollar\n')
+    program=root/"scripts/prepare_tw_day_trade_env_view.sh"
+    launch=["bash",str(program),str(repo),str(runtime),str(library)]
+    assert subprocess.run(launch,capture_output=True).returncode != 0
+    assert not (runtime/"engine.env").exists()
+    src.write_text('  stockagent_service_env "$SHIOAJI_ENV_FILE" quotes\n  stockagent_service_env "$SHIOAJI_ENV_FILE" engine\n')
+    subprocess.run(launch,check=True)
+    assert os.readlink(runtime/"engine.env")==str(secret)
+    runtime.chmod(0o755)
+    assert subprocess.run(launch,capture_output=True).returncode != 0

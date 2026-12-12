@@ -188,11 +188,16 @@ def observe(root: Path, *, previous: dict | list[dict] | None = None) -> dict:
         paths.update((data_root, data_root / "symbols.csv", data_root / "_hot_tail"))
         paths.update(data_root.glob("*_features.parquet"))
         paths.update((data_root / "_hot_tail").glob("*_features.parquet"))
+        paths.update(data_root.glob("*_features.parquet.source.json"))
+        paths.update((data_root / "_hot_tail").glob("*_features.parquet.source.json"))
         rule_root = absolute(root, cfg.day_trade_rule_data_dir) if cfg.day_trade_rule_data_dir else data_root.parent
         paths.update(rule_root / f"{venue}_day_trade_eligibility.parquet" for venue in ("twse", "tpex"))
+        paths.update(rule_root / f"{venue}_day_trade_eligibility.parquet.source.json"
+                     for venue in ("twse", "tpex"))
         if external := external_panel_data_kwargs(config.data).get("external_feature_path"):
             target = absolute(root, external).resolve()
             paths.update((target, target.with_suffix(".summary.json")))
+            paths.add(target.with_name(target.name + ".source.json"))
             for directory_root in (target.parent, target.parent.parent):
                 for stem in ("tw_corporate_action_reference", "tw_corporate_action_entitlements"):
                     paths.update((directory_root / f"{stem}.parquet", directory_root / f"{stem}.summary.json"))
@@ -234,7 +239,19 @@ def acknowledge(root: Path, before: dict, bot) -> bool:
             if (not bot._completed_session_signal_path(cfg, status)
                     or not bot._completed_session_receipt_ready(status) or not status.data.fresh):
                 return False
-            latest = bot._latest_market_signal(cfg)
+            if (getattr(cfg, "day_trade_simulation_enabled", False)
+                    and hasattr(bot, "_accepted_close_reference_generation")):
+                from stockagent.live.tw_day_trade_daily_references import REFERENCE_HEADS
+
+                close = bot._committed_reference(cfg, "close")
+                if close is None or close[0] != bot._accepted_close_reference_generation(status):
+                    return False
+                _, summary_path, compact_weights, summary = close
+                artifacts.update((bot._reference_root(cfg) / REFERENCE_HEADS["close"],
+                                  summary_path, compact_weights))
+                latest = (summary_path, summary)
+            else:
+                latest = bot._latest_market_signal(cfg)
             if latest is None:
                 return False
             path, summary = latest
@@ -244,7 +261,9 @@ def acknowledge(root: Path, before: dict, bot) -> bool:
             if not reusable or summary.get("postclose_fast_preview") or weights is None or not weights.is_file():
                 return False
             artifacts.update((path, weights))
-            if live_root := getattr(cfg, "live_output_dir", None):
+            if (live_root := getattr(cfg, "live_output_dir", None)) and not (
+                    getattr(cfg, "day_trade_simulation_enabled", False)
+                    and hasattr(bot, "_accepted_close_reference_generation")):
                 pointer = absolute(root, live_root) / "latest_signal.json"
                 if pointer.is_file():
                     artifacts.add(pointer)

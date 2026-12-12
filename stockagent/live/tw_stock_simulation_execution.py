@@ -10,7 +10,7 @@ submissions survive restart and cannot be sent again, even under a new key.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
 import fcntl
@@ -29,19 +29,83 @@ from zoneinfo import ZoneInfo
 
 from stockagent.backtest.tw_day_trade_contract import BOARD_LOT_SHARES
 from stockagent.data.tw_price_rules import price_on_tick_grid_numpy
+from stockagent.service_layout import service_path
 
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 BROKER_FILL = "shioaji_simulation_stock_deal_v1"
 LOCAL_ODD_FILL = "local_odd_lot_assumption"
+BROKER_JOURNAL_NAME = "shioaji_simulation_execution.sqlite3"
 
 
 class ExecutionEvidenceError(RuntimeError):
     """An unresolved evidence boundary; never authorizes a synthetic fill."""
 
 
+class BrokerFirstReconciliationError(ExecutionEvidenceError):
+    """Stable, non-account-bearing reason for a rejected broker admission."""
+
+    def __init__(self, reason: str, *, readiness: Mapping[str, Any] | None = None,
+                 broker_position_rows: int | None = None, working_order_count: int | None = None):
+        super().__init__(reason)
+        self.diagnostics: dict[str, Any] = {"reason_code": reason}
+        if readiness is not None:
+            state = readiness["report_cache_state"]
+            self.diagnostics["report_cache_state"] = state if state in {"Healthy", "Unknown", "Degraded"} else "Unknown"
+            # Retain the documented enum codes, not vendor error messages or
+            # any account/order identity.
+            event_types = {"SORDER", "SDEAL", "StockOrder", "StockDeal"}
+            reason_codes = {"NotSubscribed", "NoBaseline", "SequenceGap", "PendingReport",
+                            "UntrackableEventId", "ProjectionFailed"}
+            self.diagnostics["report_cache_reasons"] = [
+                {"event_type": item["event_type"] if item["event_type"] in event_types else "Other",
+                 "reason": item["reason"] if item["reason"] in reason_codes else "Other"}
+                for item in readiness["report_cache_reasons"][:16]
+            ]
+            self.diagnostics.update({key: readiness[key] for key in (
+                "unresolved_order_count", "blocking_problem_count", "pending_durable_event_count",
+                "callbacks_awaiting_drain", "report_callback_failed",
+            )})
+        if broker_position_rows is not None:
+            self.diagnostics["broker_position_rows"] = broker_position_rows
+        if working_order_count is not None:
+            self.diagnostics["working_order_count"] = working_order_count
+
+
+class BrokerInventoryUnverified(ExecutionEvidenceError):
+    """No attributable same-mode inventory was available for the request."""
+
+
+class BrokerRouteWaiting(ExecutionEvidenceError):
+    """Wait until an older same-symbol order is actually terminal."""
+
+
 def _enum(value: Any) -> str:
     return str(getattr(value, "value", value))
+
+
+def _account_identity(account: Any) -> tuple[str, str, str]:
+    kind = _enum(getattr(account, "account_type", ""))
+    branch, number = (getattr(account, field, None) for field in ("broker_id", "account_id"))
+    if kind not in {"S", "F", "H"} or not all(isinstance(value, str) and value for value in (branch, number)):
+        raise BrokerFirstReconciliationError("broker_order_account_unverified")
+    return kind, branch, number
+
+
+def _reconciled_account_trades(trades: Any, account: Any) -> list[Any]:
+    """The SDK caches all accounts; only provably foreign rows may be ignored."""
+    if not isinstance(trades, (list, tuple)):
+        raise BrokerFirstReconciliationError("broker_order_snapshot_unavailable")
+    owner = _account_identity(account)
+    result = []
+    for view in trades:
+        # Shioaji trade handles are live views. Copy before reading identity,
+        # status and quantities more than once.
+        copy = getattr(view, "copy", None)
+        trade = copy() if callable(copy) else view
+        if _account_identity(getattr(getattr(trade, "order", None), "account", None)) == owner:
+            result.append(trade)
+    return result
 
 
 def _json(value: Any) -> str:
@@ -134,8 +198,17 @@ def _acquire_account_writer(journal: StockSimulationJournal):
         raise ExecutionEvidenceError("simulation account fingerprint is invalid")
     # Keep the 0700 owner registry below the journal tree: opening a journal
     # first may create its parent using the process's ordinary umask.
-    default = Path(__file__).resolve().parents[2] / "artifacts/live/shioaji_stock_simulation/owner_registry"
-    root = Path(os.environ.get("STOCKAGENT_SHIOAJI_SIMULATION_OWNER_DIR", str(default))).absolute()
+    configured = os.environ.get("STOCKAGENT_SHIOAJI_SIMULATION_OWNER_DIR")
+    try:
+        root = (Path(configured).absolute() if configured is not None else
+                service_path("shioaji_stock_simulation/owner_registry",
+                             root=Path(__file__).resolve().parents[2]))
+    except (OSError, ValueError) as exc:
+        raise ExecutionEvidenceError("simulation account service path is not canonical") from exc
+    # Resolve only the registered service alias above. Even a private
+    # symlink below that boundary could split the only account binding.
+    if root.resolve() != root:
+        raise ExecutionEvidenceError("simulation account registry must be a private owned directory")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = root.lstat()
     if (root.resolve() != root or not stat.S_ISDIR(info.st_mode)
@@ -337,13 +410,20 @@ class StockSimulationJournal:
           CREATE TABLE IF NOT EXISTS intents (
             key TEXT PRIMARY KEY, tag TEXT NOT NULL UNIQUE, payload TEXT NOT NULL,
             state TEXT NOT NULL, trade_id TEXT, filled_shares INTEGER NOT NULL DEFAULT 0,
-            cancelled_shares INTEGER NOT NULL DEFAULT 0);
+            cancelled_shares INTEGER NOT NULL DEFAULT 0, pre_send_failure INTEGER NOT NULL DEFAULT 0);
           CREATE UNIQUE INDEX IF NOT EXISTS trade_identity ON intents(trade_id)
             WHERE trade_id IS NOT NULL;
           CREATE INDEX IF NOT EXISTS intents_state ON intents(state);
           CREATE TABLE IF NOT EXISTS fills (
             sequence INTEGER PRIMARY KEY, receipt_id TEXT NOT NULL UNIQUE,
-            intent_key TEXT NOT NULL, payload TEXT NOT NULL);
+            intent_key TEXT NOT NULL, payload TEXT NOT NULL, first_received_at TEXT);
+          CREATE INDEX IF NOT EXISTS fills_by_intent ON fills(intent_key,sequence);
+          CREATE TABLE IF NOT EXISTS broker_first_routes (
+            key TEXT PRIMARY KEY, market TEXT NOT NULL, symbol TEXT NOT NULL,
+            definition TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS broker_first_routes_symbol ON broker_first_routes(symbol,market);
+          CREATE TABLE IF NOT EXISTS broker_first_cancels (
+            key TEXT PRIMARY KEY, trade_id TEXT NOT NULL, requested_at TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS problems (
             id INTEGER PRIMARY KEY, code TEXT NOT NULL, detail TEXT NOT NULL,
             blocks INTEGER NOT NULL, UNIQUE(code, detail));
@@ -353,6 +433,12 @@ class StockSimulationJournal:
           CREATE INDEX IF NOT EXISTS events_unprocessed ON events(processed);
         """)
         with self._transaction():
+            if "pre_send_failure" not in {column[1] for column in self.db.execute("PRAGMA table_info(intents)")}:
+                self.db.execute("ALTER TABLE intents ADD COLUMN pre_send_failure INTEGER NOT NULL DEFAULT 0")
+            if "first_received_at" not in {column[1] for column in self.db.execute("PRAGMA table_info(fills)")}:
+                # Older receipts have no attributable first receipt clock.
+                # Keep it unknown; a replay or duplicate must not invent it.
+                self.db.execute("ALTER TABLE fills ADD COLUMN first_received_at TEXT")
             self.db.execute("INSERT OR IGNORE INTO meta VALUES ('schema', '1')")
             self.db.execute("INSERT OR IGNORE INTO meta VALUES ('account', ?)", (account_key,))
             self.db.execute("INSERT OR IGNORE INTO meta VALUES ('journal_id', ?)", (uuid.uuid4().hex,))
@@ -363,6 +449,33 @@ class StockSimulationJournal:
             if (len(self.journal_id) != 32
                     or any(ch not in "0123456789abcdef" for ch in self.journal_id)):
                 raise ExecutionEvidenceError("journal identity is invalid")
+
+    @classmethod
+    def open_retained_evidence(cls, path: Path, *, account_key: str, journal_id: str) -> StockSimulationJournal:
+        """Recover already-fsynced reports without a login or a new database."""
+        path = Path(path).absolute()
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_uid != os.geteuid():
+            raise ExecutionEvidenceError("retained simulation evidence is not a private regular file")
+        self = cls.__new__(cls)
+        self.path, self.account_key, self.journal_id = path, account_key, journal_id
+        self._lock = threading.RLock()
+        self._savepoint_sequence = 0
+        self.db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
+                                  timeout=2, check_same_thread=False, isolation_level=None)
+        try:
+            self.db.row_factory = sqlite3.Row
+            self.db.execute("PRAGMA query_only=ON")
+            meta = dict(self.db.execute("SELECT key,value FROM meta"))
+            after = path.lstat()
+            if (after.st_dev, after.st_ino) != (st.st_dev, st.st_ino) or not (
+                    meta.get("schema") == "1" and meta.get("account") == account_key
+                    and meta.get("journal_id") == journal_id):
+                raise ExecutionEvidenceError("retained simulation evidence owner changed")
+        except BaseException:
+            self.db.close()
+            raise
+        return self
 
     @contextmanager
     def _transaction(self) -> Iterator[None]:
@@ -438,10 +551,10 @@ class StockSimulationJournal:
             return self.claim(intent.key, in_flight=in_flight)
 
     def reject_before_send(self, key: str) -> None:
-        """Only for an SDK order-construction error BEFORE place_order is called."""
+        """Record a confirmed local failure BEFORE place_order is called."""
         with self._transaction():
-            self.db.execute("UPDATE intents SET state='rejected' WHERE key=? AND state='submitting' "
-                            "AND trade_id IS NULL AND filled_shares=0", (key,))
+            self.db.execute("UPDATE intents SET state='rejected',pre_send_failure=1 WHERE key=? "
+                            "AND state='submitting' AND trade_id IS NULL AND filled_shares=0", (key,))
 
     def order_rejected(self, *, tag: str, symbol: str, action: str) -> None:
         with self._transaction():
@@ -450,7 +563,7 @@ class StockSimulationJournal:
                 return
             payload = json.loads(row["payload"])
             if (payload["symbol"] != symbol or payload["action"] != action
-                    or row["state"] == "prepared" or row["filled_shares"]):
+                    or row["state"] == "prepared" or row["pre_send_failure"] or row["filled_shares"]):
                 raise ExecutionEvidenceError("new-order rejection conflicts with order/fill evidence")
             self.db.execute("UPDATE intents SET state='rejected' WHERE tag=?", (tag,))
 
@@ -468,6 +581,12 @@ class StockSimulationJournal:
         with self._lock:
             return self.db.execute("SELECT 1 FROM intents WHERE tag=? OR trade_id=?",
                                    (tag, trade_id)).fetchone() is not None
+
+    def owns_broker_first(self, tag: str, trade_id: str) -> bool:
+        with self._lock:
+            return self.db.execute(
+                "SELECT 1 FROM broker_first_routes b JOIN intents i ON b.key=i.key "
+                "WHERE i.tag=? OR i.trade_id=? LIMIT 1", (tag, trade_id)).fetchone() is not None
 
     def require_restart_reconciliation(self) -> None:
         with self._transaction():
@@ -511,7 +630,7 @@ class StockSimulationJournal:
             if row is None or account_key != self.account_key:
                 return False  # Another strategy/account's callback is not ours.
             payload = json.loads(row["payload"])
-            if (row["state"] == "prepared" or not trade_id
+            if (row["state"] == "prepared" or row["pre_send_failure"] or not trade_id
                     or payload["symbol"] != symbol or payload["action"] != action
                     or row["trade_id"] not in (None, trade_id)):
                 raise ExecutionEvidenceError("order acknowledgement identity mismatch")
@@ -534,7 +653,7 @@ class StockSimulationJournal:
             if row is None:
                 return False
             payload = json.loads(row["payload"])
-            if (row["state"] == "prepared" or not trade_id
+            if (row["state"] == "prepared" or row["pre_send_failure"] or not trade_id
                     or (tag and tag != row["tag"]) or row["trade_id"] not in (None, trade_id)
                     or str(message.get("code")) != payload["symbol"]
                     or _enum(message.get("action")) != payload["action"]
@@ -573,8 +692,8 @@ class StockSimulationJournal:
             total = row["filled_shares"] + shares
             if total + row["cancelled_shares"] > payload["shares"]:
                 raise ExecutionEvidenceError("deal quantity exceeds submitted intent")
-            self.db.execute("INSERT INTO fills(receipt_id,intent_key,payload) VALUES (?,?,?)",
-                            (receipt_id, row["key"], encoded))
+            self.db.execute("INSERT INTO fills(receipt_id,intent_key,payload,first_received_at) VALUES (?,?,?,?)",
+                            (receipt_id, row["key"], encoded, received.isoformat()))
             state = ("filled" if total == payload["shares"] else "cancelled"
                      if total + row["cancelled_shares"] == payload["shares"] else "partially_filled")
             self.db.execute("UPDATE intents SET trade_id=?,filled_shares=?,state=? WHERE key=?",
@@ -586,6 +705,204 @@ class StockSimulationJournal:
             return [json.loads(row["payload"]) | {"sequence": row["sequence"]}
                     for row in self.db.execute("SELECT * FROM fills WHERE sequence>? ORDER BY sequence",
                                                (after_sequence,))]
+
+    def changed_receipt_keys(self, after_sequence: int) -> tuple[int, set[str]]:
+        """A bounded cursor over new durable deal identities, not market prices."""
+        with self._lock:
+            rows = self.db.execute("SELECT sequence,intent_key FROM fills WHERE sequence>? ORDER BY sequence",
+                                   (after_sequence,)).fetchall()
+        return (rows[-1]["sequence"] if rows else after_sequence, {row["intent_key"] for row in rows})
+
+    def outcome_evidence(self, intent: StockSimulationIntent) -> dict[str, Any]:
+        """Read one intent and all attributed deals in one indexed SQLite snapshot.
+
+        A receipt timestamp is first receipt, not exchange time. Public callers
+        must use a redacted projection; this private evidence includes order IDs.
+        """
+        with self._lock:
+            rows = self.db.execute(
+                "WITH requested(key) AS (VALUES (?)) "
+                "SELECT i.payload,i.state,i.filled_shares,i.cancelled_shares,i.pre_send_failure,"
+                "f.payload AS deal,f.first_received_at,b.definition FROM requested r "
+                "LEFT JOIN intents i ON i.key=r.key LEFT JOIN fills f ON f.intent_key=i.key "
+                "LEFT JOIN broker_first_routes b ON b.key=r.key ORDER BY f.sequence",
+                (intent.key,)).fetchall()
+        head = rows[0]
+        route = json.loads(head["definition"]) if head["definition"] else None
+        requested = intent.payload()
+        if route is not None and route.get("intent") != requested:
+            raise ExecutionEvidenceError("broker outcome route identity changed")
+        wire = self._wire_request(route) if route is not None else requested
+        if head["payload"] is None:
+            return {"state": "not_sent", "fills": (), "cancelled_shares": 0, "route": route,
+                    "native_order_shares": 0}
+        if head["payload"] != _json(wire):
+            raise ExecutionEvidenceError("broker outcome intent identity changed")
+        fills = tuple(json.loads(row["deal"]) | {"first_received_at": row["first_received_at"]}
+                      for row in rows if row["deal"] is not None)
+        if (sum(fill["shares"] for fill in fills) != head["filled_shares"]
+                or head["filled_shares"] + head["cancelled_shares"] > wire["shares"]):
+            raise ExecutionEvidenceError("broker outcome quantities disagree with its journal")
+        state = "send_failed" if head["pre_send_failure"] else head["state"]
+        return {"state": state, "fills": fills, "cancelled_shares": head["cancelled_shares"],
+                "route": route, "native_order_shares": 0 if state in {"send_failed", "prepared"} else wire["shares"]}
+
+    def broker_first_inventory(self, symbol: str | None = None) -> dict[tuple[str, str], int]:
+        """Only this contract's attributed StockDeal receipt quantities."""
+        selection = "WHERE b.symbol=?" if symbol is not None else ""
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT b.market,b.symbol,i.payload,i.filled_shares FROM broker_first_routes b "
+                "JOIN intents i ON i.key=b.key " + selection,
+                (symbol,) if symbol is not None else ()).fetchall()
+        inventory: dict[tuple[str, str], int] = {}
+        for row in rows:
+            action = json.loads(row["payload"])["action"]
+            if action not in {"Buy", "Sell"}:
+                raise ExecutionEvidenceError("invalid broker inventory side")
+            key = (row["market"], row["symbol"])
+            inventory[key] = inventory.get(key, 0) + row["filled_shares"] * (1 if action == "Buy" else -1)
+        return {key: shares for key, shares in inventory.items() if shares}
+
+    def reserve_broker_first_route(
+        self, intent: StockSimulationIntent, *, phase: str, send_by: datetime, report_by: datetime,
+    ) -> StockSimulationIntent | None:
+        """Fence one phase/intent and its owned inventory before touching the wire.
+
+        A route reservation is never a fill. After interruption its same key
+        cannot send again. Same-side holdings can share the native account,
+        but each mode can reduce only its attributable inventory. Conflicting
+        directions cannot turn another mode's position into a cross trade.
+        """
+        from stockagent.live.tw_day_trade_broker_first import BrokerFirstDecision, _ENTRY
+
+        BrokerFirstDecision(intent, phase, send_by, report_by).validate()
+        definition = {"intent": intent.payload(), "phase": phase,
+                      "send_by": _dated_timestamp(send_by).isoformat(),
+                      "report_by": _dated_timestamp(report_by).isoformat()}
+        with self._transaction():
+            old = self.db.execute("SELECT definition FROM broker_first_routes WHERE key=?",
+                                  (intent.key,)).fetchone()
+            if old is not None:
+                persisted = json.loads(old[0])
+                self._wire_request(persisted)
+                if any(persisted.get(field) != value for field, value in definition.items()):
+                    raise ExecutionEvidenceError("broker-first intent key changed across retries")
+                return None
+            if self.db.execute("SELECT 1 FROM intents WHERE key=?", (intent.key,)).fetchone():
+                raise ExecutionEvidenceError("cannot reuse an unmanaged simulation order identity")
+            pending = self.db.execute("SELECT b.market,b.definition,i.state FROM broker_first_routes b "
+                "JOIN intents i ON b.key=i.key WHERE b.symbol=? "
+                "AND i.state IN ('prepared','submitting','submitted','partially_filled','unknown')",
+                (intent.symbol,)).fetchall()
+            for other in pending:
+                earlier = json.loads(other["definition"])
+                # Independently attributed, same-direction reductions in
+                # different modes cannot consume each other's shares. This
+                # matters especially for 13:25 ROD orders: they stay open
+                # together until the auction, so serializing by symbol would
+                # silence seven modes without gaining any inventory safety.
+                if ((phase in _ENTRY) != (earlier.get("phase") in _ENTRY)
+                        or other["state"] in {"unknown", "prepared"} or other["market"] == intent.market
+                        or self._wire_request(earlier)["action"] != intent.action):
+                    raise BrokerRouteWaiting("an earlier broker order still owns this symbol")
+            inventory = self.broker_first_inventory(intent.symbol)
+            key = (intent.market, intent.symbol)
+            owned = inventory.get(key, 0)
+            direction = 1 if intent.action == "Buy" else -1
+            wire = intent
+            if phase in _ENTRY:
+                if (any(shares * direction < 0 for shares in inventory.values())
+                        or (intent.action == "Sell" and not intent.daytrade_short)):
+                    raise BrokerInventoryUnverified("entry cannot consume opposite inventory or open an unproved short")
+            else:
+                if owned * direction >= 0:
+                    raise BrokerInventoryUnverified("no confirmed broker inventory for this mode's reduction")
+                wire = replace(intent, shares=min(intent.shares, abs(owned)))
+            definition["wire_shares"] = wire.shares
+            self._wire_request(definition)
+            self.db.execute("INSERT INTO broker_first_routes VALUES (?,?,?,?)",
+                            (intent.key, intent.market, intent.symbol, _json(definition)))
+            return wire
+
+    @staticmethod
+    def _wire_request(definition: Mapping[str, Any]) -> dict[str, Any]:
+        from stockagent.live.tw_day_trade_broker_first import _ENTRY
+
+        requested = definition["intent"]
+        original = requested["shares"]
+        native = definition.get("wire_shares", original)
+        if (type(native) is not int or not 0 < native <= original or native % BOARD_LOT_SHARES
+                or (definition.get("phase") in _ENTRY and native != original)):
+            raise ExecutionEvidenceError("broker-first reserved wire quantity changed")
+        return requested | {"shares": native}
+
+    def require_broker_first_send_reservation(self, intent: StockSimulationIntent, deadline: datetime) -> None:
+        """A private submit call cannot replace the reserved id, size or clock."""
+        with self._lock:
+            row = self.db.execute("SELECT definition FROM broker_first_routes WHERE key=?",
+                                  (intent.key,)).fetchone()
+        definition = json.loads(row[0]) if row else None
+        if (definition is None or self._wire_request(definition) != intent.payload()
+                or definition.get("send_by") != _dated_timestamp(deadline).isoformat()):
+            raise ExecutionEvidenceError("broker-first send lacks an exact durable route reservation")
+
+    def broker_first_cancellable(self, key: str) -> dict | None:
+        """A broker order acknowledgement, not a paper order or guessed ID."""
+        with self._lock:
+            row = self.db.execute(
+                "SELECT i.tag,i.trade_id,i.state,b.definition FROM broker_first_routes b JOIN intents i ON i.key=b.key "
+                "WHERE b.key=? AND i.trade_id IS NOT NULL AND i.state IN ('submitted','partially_filled','unknown') "
+                "AND NOT EXISTS (SELECT 1 FROM broker_first_cancels c WHERE c.key=b.key)", (key,)).fetchone()
+        if row is None:
+            return None
+        raw = json.loads(row["definition"])
+        wire = self._wire_request(raw)
+        if raw.get("phase") != "passive_exit" or wire.get("order_type") != "ROD":
+            return None
+        return {"tag": row["tag"], "trade_id": row["trade_id"], "symbol": wire["symbol"],
+                "action": wire["action"], "session_date": wire["session_date"]}
+
+    def reserve_broker_first_cancel(self, key: str, expected: Mapping[str, str], *, now: datetime) -> bool:
+        """Only once across process restarts, even if the wire result is unknown."""
+        with self._transaction():
+            if self.broker_first_cancellable(key) != expected:
+                return False
+            self.db.execute("INSERT INTO broker_first_cancels VALUES (?,?,?)",
+                            (key, expected["trade_id"], _dated_timestamp(now).isoformat()))
+            return True
+
+    def seal_broker_first_session(self, day: date) -> None:
+        with self._transaction():
+            self.db.execute("INSERT INTO meta VALUES ('broker_first_session', ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value < excluded.value",
+                            (day.isoformat(),))
+            if not self.has_broker_first_session(day):
+                raise ExecutionEvidenceError("cannot move broker simulation admission backwards")
+
+    def has_broker_first_session(self, day: date) -> bool:
+        with self._lock:
+            row = self.db.execute("SELECT value FROM meta WHERE key='broker_first_session'").fetchone()
+            return row is not None and row[0] == day.isoformat()
+
+    def broker_first_terminal_orders(self, day: date) -> dict[str, tuple]:
+        """Only original acknowledged orders with complete durable quantities."""
+        result = {}
+        states = {"filled": "Filled", "cancelled": "Cancelled", "rejected": "Failed"}
+        with self._lock:
+            rows = self.db.execute("SELECT i.tag,i.payload,i.trade_id,i.state,i.filled_shares,i.cancelled_shares "
+                                   "FROM broker_first_routes b JOIN intents i ON i.key=b.key "
+                                   "WHERE i.trade_id IS NOT NULL").fetchall()
+        for row in rows:
+            payload = json.loads(row["payload"])
+            if payload["session_date"] != day.isoformat():
+                continue
+            if (row["state"] not in states
+                    or row["filled_shares"] % BOARD_LOT_SHARES or row["cancelled_shares"] % BOARD_LOT_SHARES):
+                raise ExecutionEvidenceError("an acknowledged simulation order is still unresolved")
+            result[row["trade_id"]] = (row["tag"], payload["symbol"], payload["action"], states[row["state"]],
+                row["filled_shares"] // BOARD_LOT_SHARES, row["cancelled_shares"] // BOARD_LOT_SHARES)
+        return result
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -644,6 +961,8 @@ class ShioajiStockSimulationSession:
         self._events: queue.SimpleQueue[tuple[str, dict[str, Any], datetime]] = queue.SimpleQueue()
         self._callback_failed = threading.Event()
         self._submit_deadlines: dict[str, float] = {}
+        self._broker_first_day: date | None = None
+        self._broker_first_lock = threading.Lock()
         try:
             journal.require_restart_reconciliation()
         except BaseException:
@@ -768,6 +1087,212 @@ class ShioajiStockSimulationSession:
         # A disconnected/replaced generation must never inherit this result.
         return self.shared_readiness()
 
+    def attest_broker_first_flat_session(self, *, public_root: Path) -> dict[str, Any]:
+        """Preopen, account-scoped readiness; never establishes a fill.
+
+        Reuse the existing authenticated simulation client. A restart after the
+        preopen window, a nonflat account, or missing cache evidence leaves the
+        new route inactive. Paper holdings cannot help this check pass.
+        """
+        from stockagent.live.market_status import tw_stock_day_decision
+
+        with self._broker_first_lock:
+            self._broker_first_day = None
+            now = _now()
+            if not time(8, 30) <= now.time() < time(8, 59):
+                raise BrokerFirstReconciliationError("preopen_window_closed")
+            if not tw_stock_day_decision(now.date(), parquet_root=public_root, observed=now).is_session:
+                raise BrokerFirstReconciliationError("stock_session_unverified")
+            self.drain()
+            if self.journal.broker_first_inventory():
+                raise BrokerFirstReconciliationError("durable_broker_inventory_not_flat")
+            try:
+                baseline = self.refresh_shared_report_baseline()
+            except Exception:
+                raise BrokerFirstReconciliationError("broker_report_baseline_query_failed") from None
+            if not baseline["preflight_ready"]:
+                raise BrokerFirstReconciliationError("broker_report_baseline_not_ready", readiness=baseline)
+            try:
+                with self._submission_generation():
+                    pass
+                positions = self._api.list_positions(account=self._account, unit=self._sj.Unit.Share, timeout=5000)
+            except Exception:
+                raise BrokerFirstReconciliationError("broker_position_query_failed") from None
+            if not isinstance(positions, (list, tuple)):
+                raise BrokerFirstReconciliationError("broker_position_snapshot_unavailable")
+            if positions:
+                raise BrokerFirstReconciliationError("broker_position_not_flat", broker_position_rows=len(positions))
+            try:
+                trades = _reconciled_account_trades(self._api.list_trades(), self._account)
+            except BrokerFirstReconciliationError:
+                raise
+            except Exception:
+                raise BrokerFirstReconciliationError("broker_order_query_failed") from None
+            working = sum(_enum(getattr(getattr(trade, "status", None), "status", None))
+                          not in {"Cancelled", "Filled", "Failed"} for trade in trades)
+            if working:
+                raise BrokerFirstReconciliationError("broker_orders_not_terminal", working_order_count=working)
+            self.drain()
+            recheck = self.shared_readiness()
+            if not recheck["preflight_ready"]:
+                raise BrokerFirstReconciliationError("broker_report_baseline_changed", readiness=recheck)
+            if self.journal.broker_first_inventory():
+                raise BrokerFirstReconciliationError("durable_broker_inventory_not_flat")
+            finished = _now()
+            if finished.date() != now.date() or finished.time() >= time(8, 59):
+                raise BrokerFirstReconciliationError("preopen_window_closed")
+            with self._submission_generation():
+                self.journal.seal_broker_first_session(now.date())
+                self._broker_first_day = now.date()
+            return {"session_date": now.date().isoformat(), "simulation_only": True,
+                    "broker_flat_attested": True, "broker_fill_verified": False,
+                    "order_scope": "selected_stock_account", "reconciled_order_count": len(trades)}
+
+    def resume_broker_first_session(self, *, public_root: Path) -> dict[str, Any]:
+        """Re-arm only if today's durable receipt proof agrees with native state.
+
+        A refreshed terminal status/aggregate never creates missing StockDeal
+        receipts. A provider gap, unknown order or new exposure stays unresolved
+        and keeps the engine in its labelled paper-fallback path.
+        """
+        from stockagent.live.market_status import tw_stock_day_decision
+
+        with self._broker_first_lock:
+            self._broker_first_day = None
+            now = _now()
+            _outside_protected_opening()
+            if (self._shared_token is None or not time(9, 1) <= now.time() < time(13, 30)
+                    or not self.journal.has_broker_first_session(now.date())
+                    or not tw_stock_day_decision(now.date(), parquet_root=public_root, observed=now).is_session):
+                raise ExecutionEvidenceError("intraday resume requires the original admitted simulation session")
+            self.drain()
+            try:
+                readiness = self.refresh_shared_report_baseline()
+                positions = self._api.list_positions(account=self._account, unit=self._sj.Unit.Share, timeout=5000)
+                trades = _reconciled_account_trades(self._api.list_trades(), self._account)
+            except BrokerFirstReconciliationError:
+                raise
+            except Exception:
+                raise ExecutionEvidenceError("simulation account snapshots could not be reconciled") from None
+            self.drain()
+            if not readiness["preflight_ready"] or not self.shared_readiness()["preflight_ready"]:
+                raise ExecutionEvidenceError("unresolved simulated orders remain after restart")
+
+            actual_inventory, expected_inventory = {}, {}
+            for (_, symbol), shares in self.journal.broker_first_inventory().items():
+                expected_inventory[symbol] = expected_inventory.get(symbol, 0) + shares
+            if not isinstance(positions, (list, tuple)):
+                raise ExecutionEvidenceError("simulation share inventory is not available")
+            for p in positions:
+                symbol, action = str(getattr(p, "code", "")), _enum(getattr(p, "direction", None))
+                if not symbol.isalnum() or action not in {"Buy", "Sell"} or symbol in actual_inventory:
+                    raise ExecutionEvidenceError("simulation share inventory has ambiguous ownership")
+                actual_inventory[symbol] = _positive_integer(p.quantity) * (1 if action == "Buy" else -1)
+            if actual_inventory != expected_inventory:
+                raise ExecutionEvidenceError("simulation portfolio differs from durable receipts")
+
+            expected_trades, actual_trades = self.journal.broker_first_terminal_orders(now.date()), {}
+            for trade in trades:
+                order, status = trade.order, trade.status
+                trade_id = str(order.id)
+                if not trade_id or trade_id in actual_trades:
+                    raise ExecutionEvidenceError("simulation trade snapshot has ambiguous order identity")
+                actual_trades[trade_id] = (str(order.custom_field), str(trade.contract.code), _enum(order.action),
+                    _enum(status.status), status.deal_quantity, status.cancel_quantity)
+            if actual_trades != expected_trades:
+                raise ExecutionEvidenceError("simulation trade snapshot differs from durable receipts")
+            with self._submission_generation():
+                if not self._events.empty() or _now().date() != now.date() or _now().time() >= time(13, 30):
+                    raise ExecutionEvidenceError("simulation account changed during restart reconciliation")
+                self._broker_first_day = now.date()
+            return {"session_date": now.date().isoformat(), "simulation_only": True,
+                    "resume_native_inventory_match": True, "resume_order_identity_match": True,
+                    "new_receipt_count_from_snapshot": 0}
+
+    def submit_broker_first(self, decision) -> bool:
+        """Attempt one already-sized strategy intent via the existing client.
+
+        False means this exact reservation already exists. An exception never
+        authorizes a retry under another key, and never creates a paper fill.
+        """
+        from stockagent.live.tw_day_trade_broker_first import BrokerFirstDecision
+
+        if not isinstance(decision, BrokerFirstDecision):
+            raise TypeError("validated day-trade decision required")
+        decision.validate()
+        with self._broker_first_lock:
+            now = _now()
+            deadline = _dated_timestamp(decision.send_by)
+            self.drain()
+            if (self._shared_token is None or self._broker_first_day != now.date()
+                    or not _dated_timestamp(decision.intent.signal_at) <= now < deadline):
+                raise ExecutionEvidenceError("broker-first session or send window is not admitted")
+            wire = self.journal.reserve_broker_first_route(decision.intent, phase=decision.phase,
+                    send_by=deadline, report_by=decision.report_by)
+            if wire is None:
+                return False
+            self.submit(wire, _broker_first_deadline=deadline)
+            return True
+
+    def request_broker_first_cancel(self, key: str) -> bool:
+        """Cancel an attributable native passive order; never infer a terminal state.
+
+        This risk-reducing request can run after a reconnect if the exact
+        shared simulation account, journal reservation and active order handle
+        agree. The caller still waits for a real cancel or deal callback before
+        any replacement, including after a timeout or process crash.
+        """
+        with self._broker_first_lock:
+            observed = _now()
+            if self._shared_token is None or self._account is None or not time(13, 20) <= observed.time() < time(13, 30):
+                raise ExecutionEvidenceError("passive cancellation requires the shared simulation owner in session")
+            self.drain()
+            original = self.journal.broker_first_cancellable(key)
+            if original is None:
+                return False
+            if original["session_date"] != observed.date().isoformat():
+                raise ExecutionEvidenceError("cannot cancel another session's orders")
+            with self._submission_generation():
+                try:
+                    trades = self._api.list_trades()
+                except Exception:
+                    raise ExecutionEvidenceError("active simulated order handle unavailable") from None
+                matches = []
+                for trade in trades:
+                    order = getattr(trade, "order", None)
+                    if (str(getattr(order, "id", "")) != original["trade_id"]
+                            or str(getattr(order, "custom_field", "")) != original["tag"]
+                            or _enum(getattr(order, "action", None)) != original["action"]
+                            or str(getattr(getattr(trade, "contract", None), "code", "")) != original["symbol"]):
+                        continue
+                    account = getattr(order, "account", None)
+                    if (str(getattr(account, "broker_id", "")) != str(self._account.broker_id)
+                            or str(getattr(account, "account_id", "")) != str(self._account.account_id)
+                            or _enum(getattr(getattr(trade, "status", None), "status", None))
+                            not in {"Submitted", "PreSubmitted", "PartFilled"}):
+                        continue
+                    matches.append(trade)
+                if len(matches) != 1:
+                    raise ExecutionEvidenceError("no unique active simulated order for cancellation")
+                canceled_at = _now()
+                if (canceled_at.date() != observed.date() or canceled_at.time() >= time(13, 30)
+                        or self._callback_failed.is_set() or not self._events.empty()):
+                    raise ExecutionEvidenceError("passive cancellation clock or report changed")
+                if not self.journal.reserve_broker_first_cancel(key, original, now=canceled_at):
+                    return False
+                if (_now().date() != observed.date() or _now().time() >= time(13, 30)
+                        or self._callback_failed.is_set() or not self._events.empty()):
+                    raise ExecutionEvidenceError("passive cancellation changed before the SDK call; nothing sent")
+                try:
+                    self._api.cancel_order(matches[0], timeout=0)
+                except Exception:
+                    # The original remains working/unresolved; this record does
+                    # not grant a second cancel attempt or a replacement order.
+                    self.journal.problem("broker_first_cancel_unconfirmed", "simulated cancellation outcome unknown", blocks=False)
+                    raise ExecutionEvidenceError("simulated cancel outcome unknown; await original report") from None
+            self.drain()
+            return True
+
     def _callback(self, state: Any, message: Any) -> None:
         try:
             state_name = _enum(state)
@@ -815,13 +1340,19 @@ class ShioajiStockSimulationSession:
                     self._private_logged_in = False
             raise
 
-    def submit(self, intent: StockSimulationIntent) -> None:
+    def submit(self, intent: StockSimulationIntent, *, _broker_first_deadline: datetime | None = None) -> None:
         # Do not accept a caller-supplied historical clock on a network writer.
         observed = _now()
         payload = intent.payload()
         signal_at = datetime.fromisoformat(payload["signal_at"])
         if self._account is None:
             raise ExecutionEvidenceError("simulation login required")
+        if self._broker_first_day is not None and _broker_first_deadline is None:
+            raise ExecutionEvidenceError("armed broker-first account requires an attributed route")
+        if _broker_first_deadline is not None:
+            if self._shared_token is None or self._broker_first_day != observed.date():
+                raise ExecutionEvidenceError("broker-first send requires the admitted shared simulation owner")
+            self.journal.require_broker_first_send_reservation(intent, _broker_first_deadline)
         # Fail before making an intent durable when the quote owner has already
         # been replaced. A second fence immediately before send handles races.
         with self._submission_generation():
@@ -834,14 +1365,32 @@ class ShioajiStockSimulationSession:
         self.drain()
         if self._callback_failed.is_set():
             raise ExecutionEvidenceError("callback failure requires reconciliation")
-        if self._shared_token is not None and not self.shared_readiness()["preflight_ready"]:
-            raise ExecutionEvidenceError("shared simulation report/journal preflight is not ready")
-        contract = self._api.contracts.get(intent.symbol)
+        if self._shared_token is not None:
+            readiness = self.shared_readiness()
+            ready = readiness["preflight_ready"]
+            if _broker_first_deadline is not None:
+                # A known, attributed working order on a different symbol
+                # is not a missing report. The journal claim still blocks
+                # unknown sends, corrupt callbacks and the original key.
+                ready = (self._broker_first_day == observed.date()
+                    and readiness["report_cache_state"] == "Healthy"
+                    and not any(readiness[k] for k in ("report_cache_reasons",
+                        "blocking_problem_count", "pending_durable_event_count",
+                        "callbacks_awaiting_drain", "report_callback_failed")))
+            if not ready:
+                raise ExecutionEvidenceError("shared simulation report/journal preflight is not ready")
+        try:
+            contract = self._api.contracts.get(intent.symbol)
+        except Exception:
+            raise ExecutionEvidenceError("SDK contract lookup failed before any submission") from None
         if (contract is None or str(getattr(contract, "code", "")) != intent.symbol
                 or _enum(getattr(contract, "security_type", "")) != "STK"
                 or _enum(getattr(contract, "exchange", "")) not in {"TSE", "OTC"}):
             raise ExecutionEvidenceError("unsupported or mismatched stock contract")
-        info = self._api.contracts.info(contract)
+        try:
+            info = self._api.contracts.info(contract)
+        except Exception:
+            raise ExecutionEvidenceError("SDK contract rules unavailable before any submission") from None
         if (info is None or _enum(getattr(info, "currency", "")) != "TWD"
                 or getattr(info, "unit", None) != BOARD_LOT_SHARES
                 or str(getattr(info, "update_date", "")) != observed.date().isoformat()
@@ -849,12 +1398,18 @@ class ShioajiStockSimulationSession:
             raise ExecutionEvidenceError("fresh regular-board TWD contract rules required")
         if intent.price_type == "LMT":
             for field, is_upper in (("limit_up", True), ("limit_down", False)):
-                limit = getattr(info, field, None)
-                if intent.security_type == "stock" and (limit is None or Decimal(str(limit)) <= 0):
+                raw_limit = getattr(info, field, None)
+                try:
+                    limit = Decimal(str(raw_limit)) if raw_limit is not None else None
+                    if limit is not None and not limit.is_finite():
+                        raise InvalidOperation
+                except InvalidOperation:
+                    raise ExecutionEvidenceError("SDK contract price boundary is invalid") from None
+                if intent.security_type == "stock" and (limit is None or limit <= 0):
                     raise ExecutionEvidenceError("ordinary stock price limits are missing")
-                if limit is not None and Decimal(str(limit)) > 0:
-                    if (Decimal(payload["price"]) > Decimal(str(limit))) if is_upper else (
-                        Decimal(payload["price"]) < Decimal(str(limit))
+                if limit is not None and limit > 0:
+                    if (Decimal(payload["price"]) > limit) if is_upper else (
+                        Decimal(payload["price"]) < limit
                     ):
                         raise ExecutionEvidenceError("limit order outside current contract bounds")
         row = self.journal.prepare_and_claim(intent, in_flight=frozenset(self._submit_deadlines))
@@ -875,6 +1430,10 @@ class ShioajiStockSimulationSession:
             # A returned Trade (even Filled) is not consumed as a StockDeal.
             # Native callbacks, including ones racing this return, own fills.
             with self._submission_generation():
+                if _broker_first_deadline is not None and not (
+                    self._broker_first_day == observed.date() and _now() < _broker_first_deadline
+                ):
+                    raise ExecutionEvidenceError("broker-first send cutoff reached before calling SDK")
                 if self._shared_token is not None:
                     health = self._api.trade_cache_health(self._account)
                     if (_enum(getattr(health, "state", "Unknown")) != "Healthy"
@@ -910,6 +1469,7 @@ class ShioajiStockSimulationSession:
             received_at = datetime.fromisoformat(event["received_at"])
             try:
                 if state in {"StockDeal", "SDEAL"}:
+                    self._detect_unmanaged_broker_event(message, message.get("custom_field"), message.get("trade_id"))
                     count += int(self.journal.stock_deal(message, received_at=received_at))
                 elif state in {"StockOrder", "SORDER"}:
                     order = message.get("order") or {}
@@ -920,6 +1480,7 @@ class ShioajiStockSimulationSession:
                         self.journal.finish_event(event["id"])
                         continue
                     tag, trade_id = str(order.get("custom_field") or ""), str(order.get("id") or "")
+                    self._detect_unmanaged_broker_event(account, tag, trade_id)
                     if not self.journal.owns(tag, trade_id):
                         self.journal.finish_event(event["id"])
                         continue
@@ -950,6 +1511,15 @@ class ShioajiStockSimulationSession:
                 self.journal.unknown(key)
                 del self._submit_deadlines[key]
         return count
+
+    def _detect_unmanaged_broker_event(self, account, tag, trade_id) -> None:
+        if self._broker_first_day is None:
+            return
+        identity = account_fingerprint(str(account.get("broker_id") or ""), str(account.get("account_id") or ""))
+        if (identity == self.journal.account_key
+                and not self.journal.owns_broker_first(str(tag or ""), str(trade_id or ""))):
+            self._broker_first_day = None
+            self.journal.problem("unmanaged_broker_activity", "shared account changed outside its attributed route")
 
     def logout(self) -> None:
         if self._closed:

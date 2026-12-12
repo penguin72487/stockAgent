@@ -57,7 +57,7 @@ class _Sources:
         self.previous = previous.get("sources", {}) if previous.get("version") == VERSION else {}
         if not isinstance(self.previous, dict):
             self.previous = {}
-        self.current = {}
+        self.current = self.previous.fork() if hasattr(self.previous, "fork") else {}
         self.errors = 0
         self.failures = {}
         self.hits = 0

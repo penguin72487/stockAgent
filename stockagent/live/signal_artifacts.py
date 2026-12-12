@@ -2,10 +2,51 @@
 
 from __future__ import annotations
 
-import json
 import math
 from pathlib import Path
 from typing import Any
+from contextlib import contextmanager
+
+from stockagent import private_json
+
+
+class OpeningSignalParentChanged(RuntimeError):
+    """An in-flight projection's exact parent is no longer the execution head."""
+
+
+def signal_publication_pointer(summary: dict[str, Any]) -> str:
+    """Execution targets and non-executable TW references have separate heads.
+
+    execution_preview_only describes paper targets even during the open; it is
+    NOT a phase discriminator. Preserve the existing opening-price contract.
+    Other products keep their existing publisher/consumer path.
+    """
+    if summary.get('execution_mode') != 'tw_day_trade':
+        return 'latest_signal.json'
+    contract = summary.get('signal_price_contract')
+    opening = (isinstance(contract, dict)
+        and contract.get('opening_execution_eligible') is True
+        and contract.get('model_observation') == 'session_open'
+        and summary.get('day_trade_model_observation') == 'session_open'
+        and summary.get('live_session_open_feature_applied') is True
+        and summary.get('price_source') != 'panel_close'
+        and not summary.get('counterfactual_signal_regeneration')
+        and not summary.get('simulation_replay'))
+    return 'latest_signal.json' if opening else 'latest_reference.json'
+
+
+@contextmanager
+def signal_publication_lease(root: Path):
+    """Short cross-process head commit/recovery lease, never a model/GPU lock."""
+    import fcntl
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    with (root/'.publication.lock').open('a+b') as stream:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
 def read_execution_weight_rows(
@@ -17,7 +58,7 @@ def read_execution_weight_rows(
     preview. Keep the same identity/schema checks in live and replay readers;
     replay callers separately pin and recheck the original file bytes.
     """
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = private_json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError(f"execution weights must be an object: {path}")
     rows = payload.get("rows")
@@ -44,4 +85,6 @@ def read_execution_weight_rows(
         if not finite:
             raise ValueError(f"invalid execution target row: {path}")
         seen.add(symbol)
-    return [dict(row) for row in rows]
+    # These dictionaries already belong exclusively to this decode. No
+    # mutable cache or shared object needs a second copy of every target.
+    return rows

@@ -15,10 +15,14 @@ from pathlib import Path
 from typing import Any, Mapping
 from uuid import uuid4
 
+from stockagent.data.working_parquet import source_exists
+
 
 ADDED_DATASETS = (
     ("sitca_domestic_fund_monthly_report_index", "境內基金月報索引"),
     ("sitca_domestic_fund_basic", "境內基金基本資料"),
+    ("sitca_domestic_fund_nav", "境內投信基金每日淨值"),
+    ("tdcc_offshore_fund_market_by_category", "境外基金月度申贖與持有金額"),
     ("twse_etf_fund_basic", "ETF 基本資料"),
 )
 
@@ -93,7 +97,7 @@ def _verified_inventory_membership(
     wanted = {
         path
         for name, _ in ADDED_DATASETS
-        for path in (f"{name}.parquet", f"metadata/{name}.json")
+        for path in (f"{name}.parquet", f"{name}.parquet.source.json", f"metadata/{name}.json")
     }
     found: set[str] = set()
     catalog_raw_files = {"gcis_open_data_catalog": 0, "fsc_open_data_catalog": 0}
@@ -127,7 +131,7 @@ def _cached_inventory_membership(
     cache_name = os.environ.get("STOCKAGENT_COLD_INVENTORY_CACHE_PATH")
     cache_path = Path(cache_name) if cache_name else None
     key = {
-        "schema_version": 1,
+        "schema_version": 2,
         "inventory_path": str(inventory_path),
         "sha256": expected_sha256,
         "file_identity": list(file_identity),
@@ -141,7 +145,7 @@ def _cached_inventory_membership(
             allowed = {
                 path
                 for name, _ in ADDED_DATASETS
-                for path in (f"{name}.parquet", f"metadata/{name}.json")
+                for path in (f"{name}.parquet", f"{name}.parquet.source.json", f"metadata/{name}.json")
             }
             expected_names = {"gcis_open_data_catalog", "fsc_open_data_catalog"}
             if (
@@ -229,7 +233,8 @@ def _latest_cold_inventory(cold_root: Path) -> dict[str, Any]:
             "freshness_receipt_sha256": metadata.get("freshness_receipt_sha256"),
             "included_datasets": [
                 name for name, _ in ADDED_DATASETS
-                if f"{name}.parquet" in found and f"metadata/{name}.json" in found
+                if (f"{name}.parquet" in found or f"{name}.parquet.source.json" in found)
+                and f"metadata/{name}.json" in found
             ],
             "background_catalog_raw_files": dict(raw_file_counts),
         }
@@ -452,8 +457,11 @@ def build_tw_public_acquisition_progress(
         )
         raw_dir = live / "raw" / name
         raw_present = raw_dir.is_dir() and any(item.is_file() for item in raw_dir.iterdir())
-        local = bool(applied and (live / f"{name}.parquet").is_file()
-                     and (live / "metadata" / f"{name}.json").is_file() and raw_present)
+        try:
+            local = bool(applied and source_exists(live / f"{name}.parquet")
+                         and (live / "metadata" / f"{name}.json").is_file() and raw_present)
+        except (ImportError, OSError, ValueError):
+            local = False
         audit = report_rows.get(name, {})
         audited = (
             formal_ok and str(audit.get("status") or "").lower()

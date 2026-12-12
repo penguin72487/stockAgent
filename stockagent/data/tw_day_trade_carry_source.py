@@ -634,6 +634,7 @@ PHYSICAL_PUBLIC_RELATIVE_MEMBERS = (
     "tw_corporate_action_entitlements.summary.json",
     "tw_share_replacement_reference.parquet", "tw_share_replacement_reference.summary.json",
 )
+_SHARE_REPLACEMENT_TABLE = "tw_share_replacement_reference.parquet"
 
 
 def _public_root(public_feature_path: str | Path) -> Path:
@@ -643,8 +644,11 @@ def _public_root(public_feature_path: str | Path) -> Path:
             "physical day-trade source requires the canonical public feature path"
         )
     root = path.parent.parent
-    required = tuple(root / member for member in PHYSICAL_PUBLIC_RELATIVE_MEMBERS)
-    missing = [str(item) for item in required if not item.is_file()]
+    from stockagent.data.working_parquet import source_is_file
+
+    missing = [str(root / name) for name in PHYSICAL_PUBLIC_RELATIVE_MEMBERS
+               if not (source_is_file(root / name) if name == _SHARE_REPLACEMENT_TABLE
+                       else (root / name).is_file())]
     if missing:
         raise FileNotFoundError(
             "physical day-trade source is missing public inputs: " + ", ".join(missing)
@@ -662,6 +666,7 @@ def _source_identity(
     exact_stock_delivery_day: np.ndarray,
     no_regular_execution: np.ndarray,
     unresolved_replacement_block: np.ndarray,
+    replacement_receipts: dict[str, dict[str, Any]],
     materialization_year: int | None = None,
 ) -> tuple[
     str,
@@ -766,13 +771,12 @@ def _source_identity(
         "corporate_reference": public_root / "tw_corporate_action_reference.parquet",
         "corporate_entitlements": public_root / "tw_corporate_action_entitlements.parquet",
         "corporate_entitlements_receipt": public_root / "tw_corporate_action_entitlements.summary.json",
-        "share_replacement": public_root / "tw_share_replacement_reference.parquet",
-        "share_replacement_receipt": public_root / "tw_share_replacement_reference.summary.json",
     }
     receipts = {
         name: {"path": str(path), "bytes": path.stat().st_size, "sha256": _sha256(path)}
         for name, path in source_paths.items()
     }
+    receipts.update(replacement_receipts)
     digest = _source_content_digest(
         source_cache_abi=PHYSICAL_SOURCE_CACHE_ABI,
         receipts=receipts,
@@ -1128,10 +1132,11 @@ def _share_replacement_arrays(
     """
     import polars as pl
 
-    parquet = public_root / "tw_share_replacement_reference.parquet"
+    parquet = public_root / _SHARE_REPLACEMENT_TABLE
     receipt_path = parquet.with_suffix(".summary.json")
     try:
-        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt_bytes = receipt_path.read_bytes()
+        receipt = json.loads(receipt_bytes)
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError("invalid share-replacement lifecycle receipt") from exc
     output_receipt = receipt.get("output_receipt") or {}
@@ -1143,8 +1148,6 @@ def _share_replacement_arrays(
         or receipt.get("complete_all_markets") is not True
         or receipt.get("lifecycle_catalog_complete") is not True
         or set(receipt.get("covered_markets") or ()) != {"twse", "tpex"}
-        or output_receipt.get("sha256") != _sha256(parquet)
-        or expected_size != parquet.stat().st_size
     ):
         raise ValueError("share-replacement lifecycle source is not accepted")
     try:
@@ -1171,16 +1174,50 @@ def _share_replacement_arrays(
         "subscription_shares_per_1000", "subscription_terms_present",
         "historical_halt_evidence", "executable_price", "contract",
     }
-    schema = pl.scan_parquet(parquet).collect_schema()
-    missing = required - set(schema.names())
-    if missing:
-        raise ValueError(
-            "share-replacement lifecycle schema is incomplete: "
-            f"{sorted(missing)}"
-        )
-    frame = pl.read_parquet(parquet, columns=sorted(required)).sort(
-        ["resume_date", "symbol"]
-    )
+    def require_columns(names):
+        if missing := required.difference(names):
+            raise ValueError(f"share-replacement lifecycle schema is incomplete: {sorted(missing)}")
+
+    input_receipts = {"share_replacement_receipt": {
+        "path": str(receipt_path), "bytes": len(receipt_bytes),
+        "sha256": hashlib.sha256(receipt_bytes).hexdigest(),
+    }}
+    declared = output_receipt.get("source_byte_lineage")
+    if declared is None:
+        # Preserve the legacy fingerprint only for an actually verified file.
+        if not parquet.is_file() or expected_size != parquet.stat().st_size:
+            raise ValueError("share-replacement lifecycle source is not accepted")
+        digest = _sha256(parquet)
+        if digest != output_receipt.get("sha256"):
+            raise ValueError("share-replacement lifecycle source is not accepted")
+        require_columns(pl.read_parquet_schema(parquet))
+        frame = pl.read_parquet(parquet, columns=sorted(required))
+        if expected_size != parquet.stat().st_size or _sha256(parquet) != digest:
+            raise ValueError("share-replacement legacy source changed during read")
+        input_receipts["share_replacement"] = {
+            "path": str(parquet), "bytes": expected_size, "sha256": digest,
+        }
+    else:
+        from stockagent.data.parquet_lineage import ParquetLineage
+
+        with ParquetLineage(parquet) as lineage:
+            if lineage.identity != declared:
+                raise ValueError("share-replacement lifecycle lineage differs from receipt")
+            members = (declared["files"] if declared["kind"] == "partitioned" else [{
+                "path": parquet.name, "bytes": declared["bytes"], "sha256": declared["sha256"],
+            }])
+            first = members[0]
+            if ((public_root / first["path"]).resolve() != Path(output_receipt["path"]).resolve()
+                    or first["bytes"] != expected_size or first["sha256"] != output_receipt.get("sha256")):
+                raise ValueError("share-replacement lifecycle output differs from pinned generation")
+            require_columns(lineage.source.schema.names)
+            frame = pl.from_arrow(lineage.source.read(columns=sorted(required)))
+            for index, member in enumerate(members):
+                name = "share_replacement" if index == 0 else f"share_replacement_member_{index:04d}"
+                input_receipts[name] = {**member, "path": str(public_root / member["path"])}
+    if receipt_path.read_bytes() != receipt_bytes:
+        raise ValueError("share-replacement lifecycle receipt changed during read")
+    frame = frame.sort(["resume_date", "symbol"])
     if frame.height != receipt.get("rows"):
         raise ValueError("share-replacement lifecycle row count mismatch")
 
@@ -1195,6 +1232,7 @@ def _share_replacement_arrays(
     symbol_index = {symbol: index for index, symbol in enumerate(symbols)}
     seen: set[tuple[str, np.datetime64]] = set()
     counts: dict[str, Any] = {
+        "_source_receipts": input_receipts,
         "catalog_events": int(frame.height),
         "mapped_exact_events": 0,
         "mapped_exact_cash_events": 0,
@@ -1854,6 +1892,7 @@ def build_prepared_day_trade_carry_source(
     ) = _share_replacement_arrays(
         public_root=public_path, dates=dates, symbols=symbols
     )
+    replacement_receipts = replacement_counts.pop("_source_receipts")
     overlap = exact_action & replacement_action
     if overlap.any():
         row, column = np.argwhere(overlap)[0]
@@ -1897,6 +1936,7 @@ def build_prepared_day_trade_carry_source(
         exact_stock_delivery_day=exact_stock_delivery_day,
         no_regular_execution=no_regular_execution,
         unresolved_replacement_block=unresolved_replacement_block,
+        replacement_receipts=replacement_receipts,
         **({"materialization_year": materialization_year} if materialization_year is not None else {}),
     )
     if materialization_year is not None:

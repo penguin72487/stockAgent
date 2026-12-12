@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
+from copy import deepcopy
+from functools import lru_cache
 import os
 from pathlib import Path
 from typing import Any
@@ -12,6 +14,35 @@ OPENING_OBSERVED_REFERENCE_POLICY = "observed_session_or_no_first_v1"
 OPENING_PROVISIONAL_REFERENCE_POLICY = "known_prior_trade_provisional_v1"
 SIGNAL_UPDATE_ONCE = "opening_once_v1"
 SIGNAL_UPDATE_PROGRESSIVE = "progressive_open_reference_rebalance_v1"
+
+
+def _yaml_generation(path: Path) -> tuple[int, int, int, int, int]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=128)
+def _parsed_market_yaml(path_text: str, generation: tuple[int, ...]) -> Any:
+    """Reuse parsing only for the same observed file, including selectors."""
+    path = Path(path_text)
+    if _yaml_generation(path) != generation:
+        raise OSError(f"Market config changed before read: {path}")
+    with path.open("r", encoding="utf-8") as handle:
+        value = yaml.safe_load(handle) or {}
+    if _yaml_generation(path) != generation:
+        raise OSError(f"Market config changed during read: {path}")
+    return value
+
+
+def _read_market_yaml(path: Path) -> Any:
+    path = path.absolute()
+    generation = _yaml_generation(path)
+    value = _parsed_market_yaml(str(path), generation)
+    if _yaml_generation(path) != generation:
+        raise OSError(f"Market config changed after read: {path}")
+    # The selector consumes 'mode'; callers can also modify resolved configs.
+    # Never expose the cached mapping or cache a whole cross-file catalog.
+    return deepcopy(value)
 
 
 def live_panel_disk_cache_root(*, repo_root: Path | None = None) -> Path:
@@ -245,8 +276,7 @@ def _apply_model_selection(raw: dict[str, Any], *, market_config_path: Path) -> 
     selection_path = Path(selection_value)
     if not selection_path.is_absolute():
         selection_path = market_config_path.parent / selection_path
-    with selection_path.open("r", encoding="utf-8") as handle:
-        selection = yaml.safe_load(handle) or {}
+    selection = _read_market_yaml(selection_path)
     if not isinstance(selection, dict):
         raise ValueError(f"Model selection config must be a YAML mapping: {selection_path}")
     unknown = sorted(str(key) for key in selection if key not in _MODEL_SELECTION_KEYS)
@@ -294,8 +324,7 @@ def _validate_market_config_keys(raw: dict[str, Any], *, path: Path) -> None:
 
 def load_market_config(path: str | Path) -> LiveMarketConfig:
     path = Path(path)
-    with path.open("r", encoding="utf-8") as handle:
-        raw = yaml.safe_load(handle) or {}
+    raw = _read_market_yaml(path)
     if not isinstance(raw, dict):
         raise ValueError(f"Market config must be a YAML mapping: {path}")
     raw = _apply_model_selection(raw, market_config_path=path)

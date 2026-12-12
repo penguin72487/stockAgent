@@ -1,0 +1,10 @@
+# Requested origin: tw_day_trade_unit_mgda_10m_ofat_20261104_v1/output__projection_l1
+# SHA256(checkpoint_best.pt): 88d5ab2c2a1580339d4be05116545128c9c00299699b08cef4b2e529f3c3ba87
+mode: manual
+config_path: configs/deployments/tw_day_trade_unit_mgda_projection_l1_fold10_candidate.yaml
+output_dir: artifacts/operations/tw-1118-repair-and-projection-l1.JSNiVp/deployment-checkpoint/artifact-auto-training-ba1994f2f8ab8a36/artifact-auto-training-ba1994f2f8ab8a36-20261108T064756757832224Z-l0-penguin-2ae4dd38435c57b5
+fold_id: 10
+checkpoint_path: artifacts/operations/tw-1118-repair-and-projection-l1.JSNiVp/deployment-checkpoint/artifact-auto-training-ba1994f2f8ab8a36/artifact-auto-training-ba1994f2f8ab8a36-20261108T064756757832224Z-l0-penguin-2ae4dd38435c57b5/fold_10/checkpoint_best.pt
+weights_path: artifacts/operations/tw-1118-repair-and-projection-l1.JSNiVp/deployment-checkpoint/artifact-auto-training-ba1994f2f8ab8a36/artifact-auto-training-ba1994f2f8ab8a36-20261108T064756757832224Z-l0-penguin-2ae4dd38435c57b5/fold_10/daily_weights.parquet
+model_scoped_live_output: true
+model_deployment_manifest: artifacts/discord_bot/deployments/tw_day_trade_unit_mgda_projection_l1.json

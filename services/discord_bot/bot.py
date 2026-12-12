@@ -17,7 +17,8 @@ import threading
 import time
 import traceback
 from contextlib import ExitStack, contextmanager
-from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time as datetime_time, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -29,6 +30,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 FORMAL_HISTORY_SCOPE_CONTRACT = "tw_current_year_formal_history_v1"
+FORMAL_HISTORY_OUTPUT_CONTRACT = "model_bound_isolated_formal_history_v1"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -36,6 +38,14 @@ if str(ROOT) not in sys.path:
 def _load_env_file(path: Path) -> None:
     if not path.exists():
         return
+    # One non-secret, release-bound, expiring request may have been supplied
+    # by the native supervisor. A second dotenv read in this process must not
+    # undo it. Leave every credential and ordinary config precedence unchanged.
+    pin = os.environ.get("STOCKAGENT_SERVICE_CODE_RELEASE", "")
+    expiry = os.environ.get("STOCKAGENT_DEPLOYMENT_WARMUP_UNTIL", "")
+    scoped = (pin.startswith("/") and pin.endswith("/release.json")
+              and os.environ.get("STOCKAGENT_SCOPED_WARMUP_RELEASE") == pin
+              and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:[+-]\d\d:\d\d|Z)", expiry))
     for raw_line in path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -45,6 +55,8 @@ def _load_env_file(path: Path) -> None:
         value = value.strip().strip('"').strip("'")
         if key:
             os.environ[key] = value
+    if scoped and os.environ.get("STOCKAGENT_SERVICE_CODE_RELEASE") == pin and os.environ.get("STOCKAGENT_SCOPED_WARMUP_RELEASE") == pin:
+        os.environ["STOCKAGENT_DEPLOYMENT_WARMUP_UNTIL"] = expiry
 
 
 _load_env_file(Path(__file__).resolve().with_name(".env"))
@@ -79,6 +91,7 @@ _LIVE_IMPLEMENTATION_ADMISSION = {
 from downloader.status import command_asset, command_option, first_download_failure
 from stockagent.live.market_config import (
     LiveMarketConfig,
+    OPENING_PROVISIONAL_REFERENCE_POLICY,
     load_market_configs,
     resolved_live_output_dir,
 )
@@ -99,7 +112,14 @@ from stockagent.live.tw_day_trade_service_sync import (
     load_service_sync,
     mode_from_service_sync,
 )
+from stockagent.live.tw_day_trade_daily_references import (
+    REFERENCE_HEADS, TAIPEI as REFERENCE_TZ, PreparedReferenceInputPending, PreparedReferencePending,
+    ReferenceGeneration, generation_digest, preopen_window,
+    publish_reference, read_committed_reference,
+)
 from stockagent.live.paper_mode_snapshot import read_paper_state
+from stockagent.live.opening_repair_journal import append_attempt as _append_opening_repair_attempt
+from stockagent.live.opening_execution_latency import ModelInferenceAdmission
 from stockagent.live.model_deployment import (
     ModelDeployment,
     attempt_model_deployment,
@@ -122,7 +142,9 @@ from stockagent.live.report_formatter import (
     is_display_position_row,
 )
 from stockagent.live.signal_engine import (
+    LiveSignalProjection,
     LiveSignalResult,
+    PreparedLiveInputCapsule,
     TWOpeningInputCoveragePending,
     clear_live_panel_memory_cache,
     completed_panel_source_fingerprint,
@@ -146,6 +168,7 @@ from stockagent.data.tw_current_trading_universe import TWTradingUniversePending
 from stockagent.live.stock_history import StockHistoryResult, load_stock_history
 from stockagent.live.time_display import DEFAULT_DISPLAY_TIMEZONE, display_timezone_label, format_display_time
 from services.discord_bot.source_watchdog import SourceOperationRegistry
+from services.discord_bot.opening_source_retry import DeviceRetry, lane as _opening_retry_lane, source_epoch as _opening_source_epoch, writer_active as _opening_writer_active
 from stockagent.service_layout import service_path
 
 
@@ -163,7 +186,9 @@ POSTCLOSE_FAST_CACHE_STATUS_PATH = (
     ROOT / "artifacts" / "discord_bot" / "postclose_fast_cache.json"
 )
 PYTHON_EXECUTABLE_SENTINEL = "{python}"
-_MODEL_INFERENCE_LOCK = threading.Lock()
+_MODEL_INFERENCE_LOCK = ModelInferenceAdmission()
+_SIGNAL_MODE_LOCKS: dict[str, threading.Lock] = {}
+_SIGNAL_CPU_PROJECTIONS = ThreadPoolExecutor(max_workers=1, thread_name_prefix="opening-projection")
 _OPENING_SIGNAL_LATENCY_LOCK = threading.Lock()
 _PRE_SIGNAL_SUCCESS_LOCK = threading.Lock()
 _PRE_SIGNAL_RUN_LOCKS_LOCK = threading.Lock()
@@ -179,6 +204,9 @@ _LATEST_SIGNAL_CACHE_LOCK = threading.Lock()
 _ARTIFACT_ROWS_CACHE_LOCK = threading.Lock()
 _PRE_SIGNAL_SUCCESS_AT: dict[tuple[str, ...], float] = {}
 _PRE_SIGNAL_FAILURE_AT: dict[tuple[str, ...], tuple[float, str]] = {}
+_PRE_SIGNAL_SOURCE_EPOCH: dict[tuple[str, ...], tuple] = {}
+_SAMPLE_OPENING_EPOCH = object()
+_NATIVE_CUDA_RETRY = DeviceRetry()
 _PRE_SIGNAL_RUN_LOCKS: dict[tuple[str, ...], threading.Lock] = {}
 _PRE_SIGNAL_SOURCE_OPERATIONS = SourceOperationRegistry()
 _PREWARM_RUN_LOCKS: dict[tuple[str, str], threading.Lock] = {}
@@ -334,6 +362,8 @@ def _opening_signal_latency_record(
             "pre_inference_prepare_ms"
         ),
         "model_inference_ms": live_latency.get("model_inference_ms"),
+        "aux_cpu_materialization_ms": live_latency.get("aux_cpu_materialization_ms"),
+        "cpu_projection_queue_ms": live_latency.get("cpu_projection_queue_ms"),
         "signal_post_inference_format_ms": live_latency.get(
             "post_inference_format_ms"
         ),
@@ -389,6 +419,11 @@ def _opening_signal_latency_record(
         "last_progress": timing.get("last_progress"),
         "model_lock_requested_at": timing.get("model_lock_requested_at"),
         "model_lock_acquired_at": timing.get("model_lock_acquired_at"),
+        "gpu_output_materialized_at": live_latency.get("gpu_output_materialized_at"),
+        "model_admission_at_request": timing.get("model_admission_at_request"),
+        "model_admission_priority": timing.get("model_admission_priority"),
+        "prefetch_age_at_model_admission_ms": timing.get("prefetch_age_at_model_admission_ms"),
+        "prefetch_cache_only_refresh_ms": timing.get("prefetch_cache_only_refresh_ms"),
         "signal_started_at": signal_started_at,
         "signal_ready_at": signal_ready_at,
         "artifact_published_at": artifact_published_at,
@@ -419,7 +454,10 @@ def _opening_signal_latency_record(
         "pre_quote_local_prepare_steps_ms": live_latency.get("pre_quote_local_prepare_steps_ms"),
         "post_quote_prepare_steps_ms": live_latency.get("post_quote_prepare_steps_ms"),
         "factorized_input_transport": live_latency.get("factorized_input_transport"),
+        "factorized_exact_forward_cache": live_latency.get("factorized_exact_forward_cache"),
+        "artifact_write_spans": live_latency.get("artifact_write_spans"),
         "dense_input_transport": live_latency.get("dense_input_transport"),
+        "cuda_forward_stages": live_latency.get("cuda_forward_stages"),
         "price_receipt_timing": receipt or None,
         "quote_transport": quote_transport,
         "input_preparation_stages_ms": timing.get("input_preparation_stages_ms"),
@@ -1037,7 +1075,30 @@ def _market_fold_dir(cfg: LiveMarketConfig) -> Path:
     checkpoint = _market_model_checkpoint(cfg)
     if checkpoint is None:
         raise MarketUnsupportedError(cfg)
+    target = _market_formal_history_target(cfg)
+    if target is not None:
+        from stockagent.live.formal_history_artifacts import completed_history_target
+        if completed_history_target(*target):
+            return target[0]
     return checkpoint.parent
+
+
+def _market_formal_history_target(cfg: LiveMarketConfig):
+    """Resolve reports separately from the selected immutable checkpoint."""
+    if _market_execution_mode(cfg) != "tw_day_trade":
+        return None
+    from stockagent.live.completed_inference_cache import configuration_identity
+    from stockagent.live.formal_history_artifacts import history_target
+    from stockagent.service_layout import service_path
+
+    checkpoint = _market_model_checkpoint(cfg)
+    if checkpoint is None:
+        raise MarketUnsupportedError(cfg)
+    config_path = _resolve_repo_path(cfg.config_path) or Path(cfg.config_path)
+    config = _load_experiment_config_cached(str(config_path))
+    root = service_path("formal_history", area="discord_bot", root=ROOT)
+    return history_target(root, market=cfg.market, checkpoint=checkpoint,
+                          configuration_sha256=configuration_identity(config))
 
 
 def _market_has_model(cfg: LiveMarketConfig) -> bool:
@@ -1560,13 +1621,12 @@ def _warm_or_reuse_tw_mis_opening_receipt(
 def _warm_tw_opening_sources(*, parquet_root, session_date, force_probe=False):
     """Prove a responding source, not a price or executable book before 09:00."""
     from stockagent.live.opening_price_acquisition import OPENING_FAN_IN, configured_transport_probes
-    from stockagent.data.tw_current_trading_universe import official_scope_required, refresh_current_universe
+    from stockagent.data.tw_current_trading_universe import official_scope_required, load_preopen_universe
     universe = None
     if official_scope_required(parquet_root):
-        # Daily official membership belongs in preopen preparation, never the
-        # 09:00 quote/model mutex path. Final-arm probes reuse a fresh daily
-        # registry; single-flight refresh rejects incomplete source responses.
-        universe = refresh_current_universe(session_date, max_age_seconds=900 if force_probe else None, parquet_root=parquet_root)
+        # The calendar-aware collector owns HTTP and the writer lease. Never
+        # serialize eight warmups behind an independent registry update.
+        universe = load_preopen_universe(session_date, final_arm=force_probe)
     probes = configured_transport_probes(mis_probe=lambda: _warm_or_reuse_tw_mis_opening_receipt(parquet_root=parquet_root, session_date=session_date, force_probe=force_probe), force=force_probe)
     result = OPENING_FAN_IN.warm_transports(parquet_root=parquet_root, session_date=session_date, probes=probes, force=force_probe)
     if universe is not None:
@@ -2447,7 +2507,25 @@ def _resolve_pre_signal_command(command: tuple[str, ...] | list[str]) -> list[st
     resolved = [str(item) for item in command]
     if resolved and resolved[0] == PYTHON_EXECUTABLE_SENTINEL:
         resolved[0] = sys.executable
+    elif resolved:
+        # Frozen code is deliberately read-only and some Python sources have
+        # no execute bit. A repository Python entrypoint needs the running
+        # interpreter, never chmod on a verified release or a PATH interpreter.
+        script = Path(resolved[0])
+        if script.suffix == ".py" and script.parts[:1] == ("scripts",) and ".." not in script.parts:
+            resolved.insert(0, sys.executable)
     return resolved
+
+
+def _mode_pre_signal_command(cfg):
+    # Markets are live-mounted even in a frozen release. Bind the new CLI in
+    # the same code generation as its implementation, not in a shared YAML
+    # file that an older process would immediately consume.
+    command = _resolve_pre_signal_command(getattr(cfg, "pre_signal_command", ()))
+    if (getattr(cfg, "market", None) == "tw_day_trade_multi_basis_22" and "--market" not in command
+            and "scripts/activate_tw_public_opening_data.py" in command):
+        return [*command, "--market", cfg.market]
+    return command
 
 
 def _pre_signal_success_ttl_seconds() -> float:
@@ -2464,24 +2542,63 @@ def _pre_signal_failure_ttl_seconds() -> float:
     return max(0.0, _env_float("STOCKAGENT_PRE_SIGNAL_FAILURE_TTL_SECONDS", 900.0))
 
 
-def _recent_pre_signal_success(command: list[str]) -> bool:
+def _epoch_at_read(command, epoch):
+    return _opening_source_epoch(ROOT, command) if epoch is _SAMPLE_OPENING_EPOCH else epoch
+
+
+class _OpeningActivationRetry(BotUserError):
+    """The activation failed; the negative cache can suspend redundant dispatch only."""
+    def __init__(self, message, command):
+        super().__init__(message)
+        self.command = tuple(command)
+
+
+def _updater_error(command, reason):
+    return _OpeningActivationRetry(reason, command) if _opening_retry_lane(command) else BotUserError(reason)
+
+
+def _opening_activation_waiting(cfg, key):
+    writer = bot._scheduled_writer_waits.get(cfg.market)
+    if writer is not None:
+        if writer[0] == key and _opening_writer_active(writer[1]) is True:
+            return True
+        bot._scheduled_writer_waits.pop(cfg.market, None)
+        if writer[0] == key:
+            _clear_signal_retry(bot._scheduled_retry_after, bot._scheduled_failure_counts, key)
+    wait = bot._scheduled_activation_waits.get(cfg.market)
+    if wait is None:
+        return False
+    command = tuple(_mode_pre_signal_command(cfg))
+    if wait == (key, command) and _recent_pre_signal_failure(command) is not None:
+        return True
+    bot._scheduled_activation_waits.pop(cfg.market, None)
+    if wait[0] == key:
+        _clear_signal_retry(bot._scheduled_retry_after, bot._scheduled_failure_counts, key)
+    return False
+
+
+def _recent_pre_signal_success(command: list[str], *, epoch=_SAMPLE_OPENING_EPOCH) -> bool:
     ttl = _pre_signal_success_ttl_seconds()
     if ttl <= 0:
         return False
     key = tuple(command)
     now = time.monotonic()
+    epoch = _epoch_at_read(command, epoch)
     with _PRE_SIGNAL_SUCCESS_LOCK:
         completed_at = _PRE_SIGNAL_SUCCESS_AT.get(key)
-        if completed_at is None or now - completed_at > ttl:
+        if completed_at is None or now - completed_at > ttl or _PRE_SIGNAL_SOURCE_EPOCH.get(key) != epoch:
             _PRE_SIGNAL_SUCCESS_AT.pop(key, None)
             return False
         return True
 
 
-def _remember_pre_signal_success(command: list[str]) -> None:
+def _remember_pre_signal_success(command: list[str], *, epoch=_SAMPLE_OPENING_EPOCH) -> None:
     key = tuple(command)
     now = time.monotonic()
+    epoch = _epoch_at_read(command, epoch)
     with _PRE_SIGNAL_SUCCESS_LOCK:
+        if epoch is not None:
+            _PRE_SIGNAL_SOURCE_EPOCH[key] = epoch
         _PRE_SIGNAL_SUCCESS_AT[key] = now
         _PRE_SIGNAL_FAILURE_AT.pop(key, None)
         stale_before = now - max(60.0, _pre_signal_success_ttl_seconds() * 4.0)
@@ -2490,27 +2607,36 @@ def _remember_pre_signal_success(command: list[str]) -> None:
                 _PRE_SIGNAL_SUCCESS_AT.pop(cached_key, None)
 
 
-def _recent_pre_signal_failure(command: list[str]) -> str | None:
+def _recent_pre_signal_failure(command: list[str], *, epoch=_SAMPLE_OPENING_EPOCH) -> str | None:
     ttl = _pre_signal_failure_ttl_seconds()
+    if ttl > 0 and _opening_retry_lane(command):
+        # The general updater's five-second negative TTL predates native
+        # generation wakeups. Only unchanged opening inputs wait a minute;
+        # real source updates retry on the next existing scheduler tick.
+        ttl = 60.0
     if ttl <= 0:
         return None
     key = tuple(command)
     now = time.monotonic()
+    epoch = _epoch_at_read(command, epoch)
     with _PRE_SIGNAL_SUCCESS_LOCK:
         cached = _PRE_SIGNAL_FAILURE_AT.get(key)
         if cached is None:
             return None
         completed_at, message = cached
-        if now - completed_at > ttl:
+        if now - completed_at >= ttl or _PRE_SIGNAL_SOURCE_EPOCH.get(key) != epoch:
             _PRE_SIGNAL_FAILURE_AT.pop(key, None)
             return None
         return message
 
 
-def _remember_pre_signal_failure(command: list[str], message: str) -> None:
+def _remember_pre_signal_failure(command: list[str], message: str, *, epoch=_SAMPLE_OPENING_EPOCH) -> None:
     key = tuple(command)
     now = time.monotonic()
+    epoch = _epoch_at_read(command, epoch)
     with _PRE_SIGNAL_SUCCESS_LOCK:
+        if epoch is not None:
+            _PRE_SIGNAL_SOURCE_EPOCH[key] = epoch
         _PRE_SIGNAL_FAILURE_AT[key] = (now, str(message))
         _PRE_SIGNAL_SUCCESS_AT.pop(key, None)
         stale_before = now - max(60.0, _pre_signal_failure_ttl_seconds() * 4.0)
@@ -2606,6 +2732,9 @@ def _wait_for_existing_tw_data_update(command: list[str], *, timeout_seconds: in
                     time.sleep(1.0)
                     continue
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                if "activate_tw_public_opening_data.py" in {Path(str(x)).name for x in command}:
+                    # Releasing a writer is not a scoped (or global) activation ACK.
+                    return False
                 print("[pre-signal] existing TW data update completed; reusing its outputs", flush=True)
                 return True
     finally:
@@ -2631,7 +2760,7 @@ def _run_pre_signal_command(
 
     if not cfg.pre_signal_command:
         return
-    command = _resolve_pre_signal_command(cfg.pre_signal_command)
+    command = _mode_pre_signal_command(cfg)
     with _pre_signal_run_lock(command):
         _run_pre_signal_command_serialized(cfg, bypass_cache=bypass_cache)
 
@@ -2643,36 +2772,40 @@ def _run_pre_signal_command_serialized(
 ) -> None:
     if not cfg.pre_signal_command:
         return
-    command = _resolve_pre_signal_command(cfg.pre_signal_command)
+    command = _mode_pre_signal_command(cfg)
     started = datetime.now().astimezone().isoformat(timespec="seconds")
     timeout_seconds = max(1, int(cfg.pre_signal_timeout_seconds))
-    if not bypass_cache and _recent_pre_signal_success(command):
+    epoch = _opening_source_epoch(ROOT, command)
+    sample = {"epoch": epoch} if epoch is not None else {}
+    if not bypass_cache and _recent_pre_signal_success(command, **sample):
         print(
             f"[pre-signal:{cfg.market}] reuse recent shared data update "
             f"ttl={_pre_signal_success_ttl_seconds():.0f}s",
             flush=True,
         )
         return
-    recent_failure = None if bypass_cache else _recent_pre_signal_failure(command)
-    if recent_failure is None and not bypass_cache:
+    recent_failure = None if bypass_cache else _recent_pre_signal_failure(command, **sample)
+    # Legacy download errors have no input-generation identity. A new opening
+    # generation must run its native validator rather than reimport the old error.
+    if recent_failure is None and not bypass_cache and epoch is None:
         recent_failure = _recent_pre_signal_artifact_failure(cfg, command)
         if recent_failure is not None:
-            _remember_pre_signal_failure(command, recent_failure)
+            _remember_pre_signal_failure(command, recent_failure, **sample)
     if recent_failure is not None:
         print(
             f"[pre-signal:{cfg.market}] reuse recent shared data failure "
             f"ttl={_pre_signal_failure_ttl_seconds():.0f}s",
             flush=True,
         )
-        raise BotUserError(recent_failure)
+        raise _updater_error(command, recent_failure)
     if _wait_for_existing_tw_data_update(command, timeout_seconds=timeout_seconds):
         log_path = ROOT / "artifacts" / "discord_bot" / "pre_signal_commands.log"
         try:
             _validate_pre_signal_download_artifacts(cfg, command, log_path)
         except BotUserError as exc:
-            _remember_pre_signal_failure(command, str(exc))
-            raise
-        _remember_pre_signal_success(command)
+            _remember_pre_signal_failure(command, str(exc), **sample)
+            raise _updater_error(command, str(exc)) from exc
+        _remember_pre_signal_success(command, **sample)
         clear_live_panel_memory_cache()
         return
     env = os.environ.copy()
@@ -2685,14 +2818,17 @@ def _run_pre_signal_command_serialized(
             stdout_tail_chunks.pop(0)
 
     print(f"[pre-signal:{cfg.market}] start command={' '.join(command)} timeout={timeout_seconds}s", flush=True)
-    proc = subprocess.Popen(
-        command,
-        cwd=ROOT,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        bufsize=0,
-    )
+    try:
+        proc = subprocess.Popen(
+            command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
+        )
+    except (PermissionError, FileNotFoundError) as exc:
+        # A deterministic failure to exec happens before the child monitor
+        # exists. Share the same short negative cache as a nonzero child exit;
+        # otherwise every dependent market retries the identical broken binary.
+        message = f"shared pre-signal updater could not start: {type(exc).__name__} (errno={exc.errno})"
+        _remember_pre_signal_failure(command, message, **sample)
+        raise _updater_error(command, message) from exc
 
     def stream_output() -> None:
         assert proc.stdout is not None
@@ -2722,8 +2858,8 @@ def _run_pre_signal_command_serialized(
             f"`{cfg.market}` pre-signal data update timed out after "
             f"{cfg.pre_signal_timeout_seconds}s"
         )
-        _remember_pre_signal_failure(command, message)
-        raise BotUserError(message)
+        _remember_pre_signal_failure(command, message, **sample)
+        raise _updater_error(command, message)
     stream_thread.join(timeout=5)
     stdout_tail = b"".join(stdout_tail_chunks)[-4000:].decode("utf-8", errors="replace")
     log_path = ROOT / "artifacts" / "discord_bot" / "pre_signal_commands.log"
@@ -2750,14 +2886,14 @@ def _run_pre_signal_command_serialized(
             f"`{cfg.market}` pre-signal data update failed rc={returncode}; "
             f"{detail} log=`{_display_path(log_path)}`"
         )
-        _remember_pre_signal_failure(command, message)
-        raise BotUserError(message)
+        _remember_pre_signal_failure(command, message, **sample)
+        raise _updater_error(command, message)
     try:
         _validate_pre_signal_download_artifacts(cfg, command, log_path)
     except BotUserError as exc:
-        _remember_pre_signal_failure(command, str(exc))
-        raise
-    _remember_pre_signal_success(command)
+        _remember_pre_signal_failure(command, str(exc), **sample)
+        raise _updater_error(command, str(exc)) from exc
+    _remember_pre_signal_success(command, **sample)
     clear_live_panel_memory_cache()
 
 
@@ -2947,14 +3083,16 @@ def _completed_session_publication_ready(status: MarketRuntimeStatus) -> bool:
         return False
     cfg = getattr(status, "cfg", None)
     rule_root = getattr(cfg, "day_trade_rule_data_dir", None)
+    live_root = None
     if rule_root:
         live_root = _resolve_repo_path(rule_root) or Path(str(rule_root))
         try:
             import polars as pl
+            from stockagent.data.polars_io import scan_parquet
 
             close_dates = {
                 name: (
-                    pl.scan_parquet(live_root / f"{name}.parquet")
+                    scan_parquet(live_root / f"{name}.parquet")
                     .select(pl.col("date").cast(pl.Date, strict=False).max())
                     .collect()
                     .item()
@@ -2991,7 +3129,12 @@ def _completed_session_publication_ready(status: MarketRuntimeStatus) -> bool:
             and int(summary.get("incomplete_count") or 0) == 0
         ):
             return True
-    return False
+    # A failed aggregate (for example TAIFEX) does not negate independently
+    # accepted TWSE and TPEx stock closes. Never bypass the two source ACKs.
+    from stockagent.live.tw_completed_session_source import qualified_stock_close_events
+    return live_root is not None and qualified_stock_close_events(
+        publication_root, expected_date=expected, live_root=live_root, dates_checked=True,
+    ) is not None
 
 
 def _completed_session_receipt_ready(status: MarketRuntimeStatus) -> bool:
@@ -3032,6 +3175,25 @@ def _completed_session_receipt_ready(status: MarketRuntimeStatus) -> bool:
             newest_phase = phase
             newest_completed_at = str(publication.get("completed_at_taipei") or "")
             break
+    if newest_phase is None and receipt.get("source_publication_phase") == "close_event":
+        from stockagent.live.tw_completed_session_source import qualified_stock_close_events
+
+        rule_root = getattr(getattr(status, "cfg", None), "day_trade_rule_data_dir", None)
+        declared = receipt.get("source_publication_evidence")
+        if not rule_root or not isinstance(declared, dict) or not isinstance(receipt.get("live_root"), str):
+            return False
+        live_root = _resolve_repo_path(rule_root) or Path(str(rule_root))
+        try:
+            if not live_root.samefile(receipt["live_root"]):
+                return False
+        except (OSError, ValueError):
+            return False
+        current = qualified_stock_close_events(publication_root, expected_date=expected, live_root=live_root)
+        if current is None or any(declared.get(key) != current[key] for key in (
+                "contract", "source_event_receipt", "source_versions", "completed_at_taipei")):
+            return False
+        newest_phase = "close_event"
+        newest_completed_at = current["completed_at_taipei"]
     after = receipt.get("after")
     dates = after.get("dates") if isinstance(after, dict) else None
     return bool(
@@ -3371,6 +3533,8 @@ class StockAgentBot(discord.Client):
         self._last_artifact_backfill_keys: set[str] = set()
         self._scheduled_retry_after: dict[str, float] = {}
         self._scheduled_failure_counts: dict[str, int] = {}
+        self._scheduled_activation_waits: dict[str, tuple[str, tuple[str, ...]]] = {}
+        self._scheduled_writer_waits: dict[str, tuple[str, Path]] = {}
         self._opening_first_observed_at: dict[str, datetime] = {}
         self._opening_restored_clock_keys: set[str] = set()
         self._scheduled_error_notice_keys: set[str] = set()
@@ -3410,9 +3574,11 @@ class StockAgentBot(discord.Client):
         self._intraday_signal_inflight: dict[str, asyncio.Task[Any]] = {}
         self._opening_source_repair_retry_at: dict[str, float] = {}
         self._opening_source_repair_attempts: dict[str, int] = {}
+        self._opening_source_dispatch_plan: _OpeningSourceDispatchPlan | None = None
         self._opening_revision_jobs: dict[str, asyncio.Task[Any]] = {}
         self._opening_revision_seen: dict[str, tuple] = {}
         self._opening_revision_retry: dict[str, float] = {}
+        self._futures_preview_next_attempt = 0.0
 
     async def setup_hook(self) -> None:
         # Market-deadline work starts before Discord REST synchronization.
@@ -3461,6 +3627,9 @@ class StockAgentBot(discord.Client):
         offhours_gpu_cache_release.start()
         signal_now_job_resumer.start()
         preopen_prepare.start()
+        preopen_reference_signal.start()
+        intraday_research_preview.start()
+        futures_preopen_reference_signal.start()
         opening_source_repair.start()
         progressive_opening_signal.start()
         daily_summary.start()
@@ -3509,9 +3678,17 @@ async def _on_app_command_error(
         _log_exception("app_command_dispatch:error_response_exhausted", send_exc)
 
 
-def _touch_opening_attempt_progress(message: str) -> None:
+def _touch_opening_attempt_progress(message: str, *, market: str | None = None) -> None:
     """Refresh the no-progress watchdog without extending a genuinely idle task."""
 
+    if market is not None:
+        stage = bot._opening_input_stages.get(market)
+        if stage is not None and stage.get("phase") == "cpu_projection":
+            stage.update(last_progress=str(message or "progress"),
+                         last_progress_monotonic=time.monotonic())
+            return
+        if bot._opening_attempt_market != market:
+            return
     if bot._opening_attempt_started_monotonic is None:
         return
     bot._opening_attempt_last_progress_monotonic = time.monotonic()
@@ -3591,7 +3768,7 @@ def _opening_source_operation(now_monotonic: float, *, input_stage=None) -> dict
         command = input_stage["source_command"]
     else:
         cfg = _resolve_market(market)
-        command = _resolve_pre_signal_command(cfg.pre_signal_command)
+        command = _mode_pre_signal_command(cfg)
     return _PRE_SIGNAL_SOURCE_OPERATIONS.snapshot(command, now=now_monotonic)
 
 
@@ -3601,15 +3778,17 @@ class _ConsoleProgress:
         *,
         prefix: str = "discord",
         event_callback: Any | None = None,
+        market: str | None = None,
     ) -> None:
         self.prefix = str(prefix or "discord")
         self.started_at = time.perf_counter()
         self.event_callback = event_callback
+        self.market = market
 
     def __call__(self, event: dict[str, Any]) -> None:
         label = str(event.get("label") or self.prefix)
         message = str(event.get("message") or "")
-        _touch_opening_attempt_progress(f"{label}: {message}")
+        _touch_opening_attempt_progress(f"{label}: {message}", market=self.market)
         try:
             step = int(event.get("step") or 0)
             total = max(1, int(event.get("total") or 1))
@@ -3639,17 +3818,38 @@ class _ConsoleProgress:
 
 
 def _run_market_signal_sync(**kwargs):
+    # A later revision/interactive request for this mode cannot publish ahead
+    # of its earlier CPU continuation. Other modes may own the GPU meanwhile.
+    key = str(kwargs.get("market") or _default_market()).strip() or _default_market()
+    owner = _SIGNAL_MODE_LOCKS.setdefault(key, threading.Lock())
+    owner.acquire()
+    transferred = False
+    try:
+        result = _run_market_signal_model_owned(**kwargs)
+        if isinstance(result, LiveSignalProjection):
+            result.retain_owner(owner.release)
+            transferred = True
+        return result
+    finally:
+        if not transferred:
+            owner.release()
+
+
+def _run_market_signal_model_owned(**kwargs):
     timing_sink = kwargs.pop("_timing_sink", None)
     defer_reports = bool(kwargs.pop("_defer_rich_artifacts", False))
     prefetch_prices = bool(kwargs.pop("_prefetch_prices", False))
     prefetched_quote = kwargs.pop("_prefetched_quote", None)
+    defer_cpu_projection = bool(kwargs.pop("_defer_cpu_projection", False))
     worker_started = time.perf_counter()
     if _env_bool("STOCKAGENT_BOT_PROGRESS", True) and kwargs.get("progress_callback") is None:
         market = str(kwargs.get("market") or _default_market()).strip() or _default_market()
         label = str(kwargs.get("progress_label") or f"discord:{market}").strip()
-        kwargs["progress_callback"] = _ConsoleProgress(prefix=label)
+        kwargs["progress_callback"] = _ConsoleProgress(prefix=label, market=market)
         kwargs["progress_label"] = label
     resolved_kwargs = _signal_kwargs(**kwargs)
+    if defer_cpu_projection:
+        resolved_kwargs["_defer_cpu_projection"] = True
     if defer_reports:
         resolved_kwargs["defer_rich_artifacts"] = True
     if isinstance(timing_sink, dict):
@@ -3684,7 +3884,9 @@ def _run_market_signal_sync(**kwargs):
         timing_sink["model_lock_requested_at"] = (
             datetime.now().astimezone().isoformat(timespec="microseconds")
         )
-    with _MODEL_INFERENCE_LOCK:
+    with _MODEL_INFERENCE_LOCK.claim(
+            owner=("scheduled:" if kwargs.get("scheduled") else "interactive:") + str(kwargs.get("market") or "default"),
+            priority=0 if kwargs.get("scheduled") else 1, timing=timing_sink):
         lock_acquired = time.perf_counter()
         if isinstance(timing_sink, dict):
             timing_sink["model_lock_acquired_at"] = (
@@ -3695,6 +3897,24 @@ def _run_market_signal_sync(**kwargs):
                 3,
             )
         try:
+            # Input preparation is concurrent but initial model dispatch is
+            # serialized. Refresh accepted facts after queuing so an initial
+            # publication does not immediately need obsolete-input reinference.
+            # Provisional generation was already network-free; reuse the same
+            # cache-only boundary as revisions, without claiming saved API I/O.
+            # the generator still validates the entire current request key.
+            quote = resolved_kwargs.get("_prefetched_quote")
+            template = getattr(quote, "request_template", None)
+            if (prefetch_prices and isinstance(template, dict)
+                    and template.get("opening_model_reference_policy") == OPENING_PROVISIONAL_REFERENCE_POLICY):
+                age = time.perf_counter() - quote.quote_finished
+                if isinstance(timing_sink, dict):
+                    timing_sink["prefetch_age_at_model_admission_ms"] = round(age * 1000, 3)
+                if age > .05:
+                    refreshed = refresh_provisional_opening_prefetch(quote)
+                    resolved_kwargs["_prefetched_quote"] = refreshed
+                    if isinstance(timing_sink, dict):
+                        timing_sink["prefetch_cache_only_refresh_ms"] = refreshed.cache_only_refresh_ms
             return generate_live_signal(**resolved_kwargs)
         finally:
             if resolved_kwargs.get("use_completed_session_cache"):
@@ -3941,9 +4161,11 @@ def _load_startup_inference_warmup_status() -> dict[str, Any]:
             _startup_inference_warmup_status_path().read_text(encoding="utf-8")
         )
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
-        return {"status": "pending", "run_id": _BOT_RUN_ID, "markets": []}
+        payload = None
     if not isinstance(payload, dict) or payload.get("run_id") != _BOT_RUN_ID:
-        return {"status": "pending", "run_id": _BOT_RUN_ID, "markets": []}
+        return {"status": "pending", "run_id": _BOT_RUN_ID, "markets": [],
+                "reason": "no_warmup_receipt_from_current_process", "model_cache_resident_ready": False,
+                "admission": "native_session_preparation_or_bounded_recovery_window"}
     return {**payload, "model_cache_resident_ready": bool(bot._startup_inference_warmup_complete)}
 
 
@@ -4384,6 +4606,12 @@ def _warm_startup_markets(markets, rows, started_at, admit_source) -> None:
     for market in markets:
         market_started = time.perf_counter()
         try:
+            device = getattr(_resolve_market(market), "device", None)
+            delayed = _NATIVE_CUDA_RETRY.waiting(device)
+            if delayed:
+                rows.append({"market": market, "status": "waiting_device", "model_executed": False,
+                             "retryable": True, **delayed})
+                continue
             kwargs = _signal_kwargs(
                 market=market,
                 price_source="panel",
@@ -4396,8 +4624,12 @@ def _warm_startup_markets(markets, rows, started_at, admit_source) -> None:
                 previous_signal_backfill_limit=0,
             )
             source_epoch_reused = admit_source(kwargs["config_path"])
-            with _MODEL_INFERENCE_LOCK:
-                result = generate_live_signal(**kwargs)
+            with _MODEL_INFERENCE_LOCK.claim(owner="startup-warm:" + market, priority=3):
+                try:
+                    result = generate_live_signal(**kwargs)
+                except RuntimeError as exc:
+                    _NATIVE_CUDA_RETRY.failed(device, exc, market)
+                    raise
             latency = dict(result.summary.get("live_latency") or {})
             rows.append(
                 {
@@ -4456,14 +4688,14 @@ def _preopen_background_yields_to_open(cfg: LiveMarketConfig, now: datetime) -> 
 def _preopen_model_lock(cfg: LiveMarketConfig):
     """Do not queue background warmups ahead of live opening inference."""
     if not getattr(_PREOPEN_BACKGROUND_CONTEXT, "active", False):
-        with _MODEL_INFERENCE_LOCK:
+        with _MODEL_INFERENCE_LOCK.claim(owner="input-prewarm:" + cfg.market, priority=1):
             yield
         return
     zone = ZoneInfo(cfg.timezone or "Asia/Taipei")
     while True:
         if _preopen_background_yields_to_open(cfg, datetime.now(zone)):
             raise _PreopenBackgroundOpeningPriority("background preopen yielded to scheduled opening")
-        if not _MODEL_INFERENCE_LOCK.acquire(timeout=0.1):
+        if not _MODEL_INFERENCE_LOCK.acquire(timeout=0.1, owner="background-prewarm:" + cfg.market, priority=3):
             continue
         try:
             # The gate may have passed while acquiring an uncontended lock.
@@ -6152,6 +6384,26 @@ def _latest_market_signal(cfg: LiveMarketConfig) -> tuple[Path, dict[str, Any]] 
     if root is None or not root.exists():
         return None
     pointer_path = root / "latest_signal.json"
+    # Commands/postclose maintenance still need the latest calculation, while
+    # the paper executor must only see the independent opening head. Compare
+    # original publication clocks, never rich-report completion mtimes.
+    if getattr(cfg, 'day_trade_simulation_enabled', False):
+        candidates = []
+        for name in ('latest_signal.json', 'latest_reference.json', REFERENCE_HEADS["close"]):
+            path = root / name
+            try:
+                before = _path_revision(path)
+                if path.stat().st_size > 64 * 1024:
+                    continue
+                pointer = json.loads(path.read_bytes())
+                stamp = datetime.fromisoformat(str(pointer.get('artifact_published_at', '')).replace('Z','+00:00'))
+                if (pointer.get('schema_version') == 2 and pointer.get('market') == cfg.market
+                        and stamp.utcoffset() is not None and before == _path_revision(path)):
+                    candidates.append((stamp, path))
+            except (OSError, ValueError, TypeError):
+                continue
+        if candidates:
+            pointer_path = max(candidates, key=lambda item:item[0])[1]
     pointer_revision = _path_revision(pointer_path)
     if pointer_revision is not None:
         with _LATEST_SIGNAL_CACHE_LOCK:
@@ -7249,7 +7501,9 @@ def _sync_latest_live_weights_to_market_artifact(cfg: LiveMarketConfig) -> str |
         return None
     try:
         rows = _read_parquet_rows(weights_path)
-        return write_live_weights_history(_market_fold_dir(cfg), summary, rows)
+        target = _market_formal_history_target(cfg)
+        fold = target[0] if target is not None else _market_fold_dir(cfg)
+        return write_live_weights_history(fold, summary, rows)
     except Exception as exc:
         _log_exception(f"sync_live_weights:{cfg.market}", exc)
         return None
@@ -7626,6 +7880,11 @@ def _run_formal_history_backfill(cfg: LiveMarketConfig, status: MarketRuntimeSta
 
     config_path = _resolve_repo_path(cfg.config_path) or Path(cfg.config_path)
     output_dir = _resolve_repo_path(cfg.output_dir) if cfg.output_dir else None
+    target = _market_formal_history_target(cfg)
+    if target is not None:
+        _validate_formal_history_research_contract(cfg)
+        from stockagent.live.formal_history_artifacts import prepare_history_target
+        output_dir = prepare_history_target(*target, checkpoint=_market_model_checkpoint(cfg))
     command = [
         *train_command,
         "--config",
@@ -7722,7 +7981,108 @@ def _run_formal_history_backfill(cfg: LiveMarketConfig, status: MarketRuntimeSta
 
 
 # Compatibility name for focused callers/tests that predate Naive formal backfill.
+def _validate_formal_history_research_contract(cfg: LiveMarketConfig) -> None:
+    """A reporting runner must implement the selected research-cost ABI too."""
+    checkpoint = _market_model_checkpoint(cfg)
+    if checkpoint is None:
+        raise MarketUnsupportedError(cfg)
+    source = checkpoint.parent / "mode_artifact_contract.json"
+    if not source.is_file():
+        return
+    with source.open("rb") as stream:
+        body = stream.read(64 * 1024 + 1)
+    if len(body) > 64 * 1024:
+        raise BotUserError("selected model contract exceeds the bounded reader")
+    expected = (json.loads(body).get("mode_details") or {}).get("short_limit_up_close_penalty")
+    if expected is None:
+        return
+    from stockagent.training.trainer import _mode_artifact_contract_for_config
+    path = _resolve_repo_path(cfg.config_path) or Path(cfg.config_path)
+    actual = _mode_artifact_contract_for_config(_load_experiment_config_cached(str(path)))
+    if (actual.get("mode_details") or {}).get("short_limit_up_close_penalty") != expected:
+        raise BotUserError("formal-history runner does not implement the selected research cost contract; original model preserved")
+
+
 _run_day_trade_settlement_backfill = _run_formal_history_backfill
+
+
+def _reference_root(cfg: LiveMarketConfig) -> Path:
+    root = resolved_live_output_dir(cfg)
+    return root if root.is_absolute() else ROOT / root
+
+
+def _accepted_close_reference_generation(status: MarketRuntimeStatus) -> ReferenceGeneration | None:
+    """Bind a close result to the actual accepted close publication, not today()."""
+    if not _completed_session_receipt_ready(status) or not status.data.fresh:
+        return None
+    receipt_path, _ = _completed_session_receipt_paths()
+    receipt = json.loads(receipt_path.read_bytes())
+    day = _completed_session_target_date(status)
+    if (receipt.get("status") != "ok" or receipt.get("expected_date") != day
+            or receipt.get("price_anchor") != "official_session_close"
+            or receipt.get("after", {}).get("current") is not True):
+        return None
+    phase = receipt["source_publication_phase"]
+    published = receipt["source_publication_completed_at_taipei"]
+    return ReferenceGeneration("close", day, day,
+        generation_digest([day, phase, published]), published)
+
+
+def _committed_reference(cfg: LiveMarketConfig, phase: str):
+    try:
+        return read_committed_reference(_reference_root(cfg), market=cfg.market, phase=phase)
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _run_tw_close_reference_sync(cfg: LiveMarketConfig, status: MarketRuntimeStatus, *,
+                                 reconcile_gateway_cache_status: bool) -> LiveSignalResult | None:
+    experiment = load_config_cached(cfg.config_path)
+    with live_tw_public_source_read_guard(experiment.data.parquet_root):
+        generation = _accepted_close_reference_generation(status)
+        if generation is None:
+            return None
+        prior = _committed_reference(cfg, "close")
+        if prior is not None and prior[0] == generation:
+            reusable, _ = _can_reuse_latest_signal_now(cfg, status, prior[3], requested_price_source="panel")
+            if reusable:
+                if reconcile_gateway_cache_status:
+                    _record_official_postclose_cache_ready(cfg, prior[3], reused=True)
+                return None
+    label = f"postclose-cache:{cfg.market}"
+    with _MODEL_INFERENCE_LOCK.claim(owner=label, priority=3):
+        try:
+            projection = generate_live_signal(
+                **cfg.signal_kwargs(price_source="panel", panel_date=generation.price_date,
+                    live_output_dir=_reference_root(cfg) / "daily_references" / "rolling_close",
+                    market_notice=_market_notice(status), publish_latest=False,
+                    progress_callback=_ConsoleProgress(prefix=label)
+                        if _env_bool("STOCKAGENT_BOT_PROGRESS", True) else None,
+                    progress_label=label, ensure_previous_signal=False,
+                    previous_signal_backfill_limit=0, use_completed_session_cache=True,
+                    defer_rich_artifacts=True),
+                _defer_cpu_projection=True,
+                _capture_close_reference=True,
+            )
+        finally:
+            _release_completed_inference_cache_owned()
+    result = projection.finish()
+    finalize_live_signal_artifacts(result)
+    with live_tw_public_source_read_guard(experiment.data.parquet_root):
+        reusable, _ = _can_reuse_latest_signal_now(cfg, status, result.summary, requested_price_source="panel")
+        if not reusable or _accepted_close_reference_generation(status) != generation:
+            raise TWReferenceRevisionChanged("close source changed before reference publication")
+        publish_reference(_reference_root(cfg), market=cfg.market, generation=generation,
+                          summary_path=Path(result.output_dir) / "summary.json",
+                          observed_at=datetime.now(REFERENCE_TZ),
+                          after_commit=result.capture_committed_reference)
+    if reconcile_gateway_cache_status:
+        _record_official_postclose_cache_ready(cfg, result.summary, reused=False)
+    return result
+
+
+class TWReferenceRevisionChanged(RuntimeError):
+    """An observation changed after admission; keep the previous reference."""
 
 
 def _run_completed_session_signal_cache_sync(
@@ -7740,6 +8100,9 @@ def _run_completed_session_signal_cache_sync(
     status = _ensure_signal_ready(cfg)
     if not _completed_session_signal_path(cfg, status):
         return None
+    if getattr(cfg, "day_trade_simulation_enabled", False):
+        return _run_tw_close_reference_sync(cfg, status,
+            reconcile_gateway_cache_status=reconcile_gateway_cache_status)
     if not _completed_session_receipt_ready(status) or not status.data.fresh:
         return None
     target_date = _date_key(
@@ -7769,7 +8132,7 @@ def _run_completed_session_signal_cache_sync(
         if _env_bool("STOCKAGENT_BOT_PROGRESS", True)
         else None
     )
-    with _MODEL_INFERENCE_LOCK:
+    with _MODEL_INFERENCE_LOCK.claim(owner="postclose-cache:" + cfg.market, priority=3):
         try:
             result = generate_live_signal(
                 **cfg.signal_kwargs(
@@ -11576,6 +11939,12 @@ def _postclose_fast_clock_key(
             return None
     else:
         raise ValueError(f"unknown postclose fast phase: {phase}")
+    # A wall-clock close on a Sunday (or a suspended trading date) is not a
+    # closed session. Do the calendar read only inside the short clock window;
+    # keep Friday's receipt rather than replacing it with eight Sunday no-ops.
+    session_open, _ = _scheduled_market_session_day(cfg, now)
+    if not session_open:
+        return None
     return f"{now.date().isoformat()}:{cfg.market}:postclose-fast-{phase}"
 
 
@@ -11979,7 +12348,7 @@ def _auto_deploy_smoke_test(
         checkpoint_path=deployment.checkpoint_path,
         weights_path=deployment.weights_path,
     )
-    with _MODEL_INFERENCE_LOCK:
+    with _MODEL_INFERENCE_LOCK.claim(owner="model-fit:" + cfg.market, priority=3):
         result = generate_live_signal(
             **candidate_cfg.signal_kwargs(
                 write=False,
@@ -12092,7 +12461,8 @@ async def startup_inference_warmup() -> None:
             for row in receipt.get("markets", [])
             if isinstance(row, dict) and row.get("status") == "failed"
         ]
-        if failures and not any(bool(row.get("retryable")) for row in failures):
+        waiting_device = [r for r in receipt.get("markets", []) if isinstance(r, dict) and r.get("status") == "waiting_device"]
+        if failures and not waiting_device and not any(bool(row.get("retryable")) for row in failures):
             bot._startup_inference_warmup_terminal = True
             print(
                 "[startup-warm] status=degraded terminal=true "
@@ -12104,6 +12474,8 @@ async def startup_inference_warmup() -> None:
             delay = _startup_warmup_receipt_retry_delay_seconds(
                 receipt, bot._startup_inference_warmup_failure_count
             )
+            if waiting_device:
+                delay = min(delay, max(float(r.get("retry_in_seconds") or 1.) for r in waiting_device))
             bot._startup_inference_warmup_retry_after = time.monotonic() + delay
             print(
                 "[startup-warm] status=degraded "
@@ -12316,6 +12688,343 @@ async def preopen_prepare() -> None:
         job.add_done_callback(release_unstarted)
 
 
+def _preopen_reference_mode_generation(cfg: LiveMarketConfig, experiment, source: ReferenceGeneration):
+    """Bind a same-day retry to the selected deployment as well as the gate."""
+    checkpoint = _market_model_checkpoint(cfg)
+    if checkpoint is None:
+        raise PreparedReferencePending("selected checkpoint is unavailable")
+    manifest = experiment.data.factorized_feature_manifest
+    members = [_resolve_repo_path(cfg.config_path), checkpoint]
+    if manifest:
+        members.append(_resolve_repo_path(manifest))
+    signatures = [_path_revision(path.resolve()) for path in members]
+    if any(item is None for item in signatures):
+        raise PreparedReferencePending("selected model inputs are unavailable")
+    return replace(source, source_generation=generation_digest(
+        [source.source_generation, cfg.fold_id, cfg.device, signatures]))
+
+
+def _reference_session_pair(observed):
+    from stockagent.live.market_status import tw_stock_preopen_session_pair
+
+    pair = tw_stock_preopen_session_pair(observed, parquet_root=ROOT / "data_tw_public")
+    return (pair[0].isoformat(), pair[1].isoformat()) if pair is not None else None
+
+
+def _run_preopen_reference_signals_sync(*, futures_cut=None) -> float | None:
+    """Publish ready modes first, then repair stale CPU inputs outside the GPU owner."""
+    from scripts.run_tw_public_0830_check import accepted_preopen_reference
+    from stockagent.live.completed_inference_cache import LoadedImplementationChanged
+    from stockagent.live.signal_engine import prepare_preopen_reference_inputs
+    from stockagent.live.tw_day_trade_futures_preview import FUTURES_PHASE, futures_preview_window
+    from stockagent.live.tw_day_trade_daily_references import PREOPEN_LAST_START, clock, record_preopen_progress
+
+    phase = "preopen" if futures_cut is None else FUTURES_PHASE
+    within_window = preopen_window if futures_cut is None else futures_preview_window
+    observed = datetime.now(REFERENCE_TZ)
+    if not within_window(observed):
+        return
+    modes = {}
+    queue_budget = 2.0  # per sweep, not per mode; never hold a data read lease while queued
+
+    def note(market, state, **detail):
+        if futures_cut is None:
+            modes[market] = {"state": state, "at": datetime.now(REFERENCE_TZ).isoformat(), **detail}
+
+    def save(stage):
+        if futures_cut is None:
+            record_preopen_progress(ROOT, started=observed, observed=datetime.now(REFERENCE_TZ),
+                                    modes=modes, owner_run_id=_BOT_RUN_ID, stage=stage)
+
+    # Preserve the planned roster even if one cold input or an implementation
+    # change exhausts the window before a later mode starts. Do not conflate
+    # those skipped attempts with an empty universe or zero-weight signal.
+    configs = {}
+    for market in _scheduled_markets():
+        try:
+            cfg = _effective_market_config(_resolve_market(market))
+            if cfg.day_trade_simulation_enabled:
+                configs[market] = cfg
+                note(market, "not_attempted")
+        except Exception as exc:
+            note(market, "configuration_unavailable", error_type=type(exc).__name__)
+            _log_exception(f"preopen_reference_config:{market}", exc)
+
+    pair = _reference_session_pair(observed)
+    if pair is None:
+        if futures_cut is None:
+            for market in configs:
+                note(market, "calendar_unverified")
+            save("waiting_for_verified_calendar")
+            return 4.0
+        return
+    session, expected = pair
+    if futures_cut is not None and (
+            futures_cut.session.isoformat() != session or futures_cut.previous.isoformat() != expected):
+        return
+
+    def admission(parquet_root, cfg, experiment):
+        accepted = accepted_preopen_reference(repo_root=ROOT, parquet_root=Path(parquet_root),
+            session_date=session, expected_latest=expected, observed=datetime.now(REFERENCE_TZ))
+        if accepted is None:
+            from scripts.activate_tw_public_opening_data import mode_reference_source
+            accepted = mode_reference_source(repo=ROOT, cfg=cfg, experiment=experiment, session=session,
+                                             expected=expected, observed=datetime.now(REFERENCE_TZ))
+        if accepted is None or futures_cut is None:
+            return accepted
+        return ReferenceGeneration(
+            FUTURES_PHASE, session, expected, generation_digest(
+                [accepted.source_generation, futures_cut.generation]),
+            max(clock(accepted.source_ready_at), futures_cut.cut_at).isoformat(),
+            futures_cut.generation,
+        )
+
+    source_cache = {}
+
+    def try_publish(market, *, required_generation=None):
+        nonlocal queue_budget
+        cfg = configs[market]
+        experiment = load_config_cached(cfg.config_path)
+        parquet_root = experiment.data.parquet_root
+        # Never let "no full-roster receipt" memoize failure for other models
+        # on the same parquet root. The four factorized modes use one pointer.
+        manifest = getattr(experiment.data, "factorized_feature_manifest", None)
+        scope_key = (parquet_root, manifest or ("price_only" if market == "tw_day_trade_multi_basis_22" else "full"))
+        with ExitStack() as leases:
+            leases.enter_context(live_tw_public_source_read_guard(parquet_root, share_generation=True))
+            if required_generation is not None or scope_key not in source_cache:
+                source_cache[scope_key] = admission(parquet_root, cfg, experiment)
+            source = source_cache[scope_key]
+            if source is None:
+                note(market, "source_not_accepted")
+                return
+            generation = _preopen_reference_mode_generation(cfg, experiment, source)
+            if required_generation is not None and generation != required_generation:
+                note(market, "source_or_model_changed")
+                return
+            prior = _committed_reference(cfg, phase)
+            if prior is not None and prior[0] == generation:
+                note(market, "already_committed", source_generation=generation.source_generation)
+                return
+            label = f"{phase}-reference:{market}"
+            queued_at = time.perf_counter()
+            waited = not _MODEL_INFERENCE_LOCK.acquire(blocking=False, owner=label, priority=3)
+            if waited:
+                note(market, "model_owner_busy")
+                if futures_cut is not None or queue_budget <= 0:
+                    return
+                leases.close()  # let the source owner advance; bind it again after admission
+                now = datetime.now(REFERENCE_TZ)
+                remaining = (datetime.combine(observed.date(), PREOPEN_LAST_START, REFERENCE_TZ) - now).total_seconds()
+                timeout = min(queue_budget, max(0., remaining))
+                before_queue = time.monotonic()
+                if timeout <= 0:
+                    return
+                acquired = _MODEL_INFERENCE_LOCK.acquire(timeout=timeout, owner=label, priority=3)
+                queue_budget = max(0., queue_budget - (time.monotonic() - before_queue))
+                if not acquired:
+                    return
+            started = time.perf_counter()
+            try:
+                if waited:
+                    if not within_window(datetime.now(REFERENCE_TZ)):
+                        note(market, "start_window_closed")
+                        return
+                    leases.enter_context(live_tw_public_source_read_guard(parquet_root, share_generation=True))
+                    if (admission(parquet_root, cfg, experiment) != source or _preopen_reference_mode_generation(
+                            cfg, load_config_cached(cfg.config_path), source) != generation):
+                        source_cache.pop(scope_key, None)
+                        note(market, "source_or_model_changed")
+                        return
+                kwargs = cfg.signal_kwargs(price_source="panel", panel_date=expected,
+                    live_output_dir=_reference_root(cfg) / "daily_references" / phase,
+                    publish_latest=False, ensure_previous_signal=False,
+                    previous_signal_backfill_limit=0, defer_rich_artifacts=True)
+                if futures_cut is not None:
+                    kwargs["_futures_preopen_cut"] = futures_cut
+                projection = generate_live_signal(
+                    **kwargs, _prepared_preopen_reference=True, _defer_cpu_projection=True,
+                )
+                projected_at = time.perf_counter()
+            except PreparedReferenceInputPending:
+                note(market, "input_capsule_pending")
+                if futures_cut is not None:
+                    return  # No cold repair on the 08:45 final-arm runway.
+                if required_generation is not None:
+                    raise
+                return (bool(getattr(experiment.data, "factorized_feature_manifest", None)),
+                        market, cfg, parquet_root, source, generation, kwargs)
+            finally:
+                _MODEL_INFERENCE_LOCK.release()
+            result = projection.finish()
+            formatted_at = time.perf_counter()
+            now = datetime.now(REFERENCE_TZ)
+            if not within_window(now, admit=False):
+                note(market, "publish_window_closed")
+                return
+            if (admission(parquet_root, cfg, experiment) != source
+                    or _preopen_reference_mode_generation(cfg, experiment, source) != generation):
+                source_cache.pop(scope_key, None)
+                note(market, "source_or_model_changed")
+                return
+            if publish_reference(_reference_root(cfg), market=market, generation=generation,
+                    summary_path=Path(result.output_dir) / "summary.json",
+                    observed_at=datetime.now(REFERENCE_TZ),
+                    after_commit=result.capture_committed_reference):
+                committed_at = time.perf_counter()
+                stages = {key: round((end - start) * 1000.0, 1) for key, start, end in (
+                    ("owner_wait", queued_at, started),
+                    ("owner_after_admission", started, projected_at),
+                    ("cpu_finalize", projected_at, formatted_at),
+                    ("source_fence_and_publish", formatted_at, committed_at),
+                )}
+                note(market, "published", source_generation=generation.source_generation, timing_ms=stages)
+                print(f"[preopen-reference] phase={phase} market={market} session={session} price_date={expected} "
+                      f"status=published elapsed_ms={(committed_at - started) * 1000:.1f} "
+                      f"timing_ms={json.dumps(stages, separators=(',', ':'))}",
+                      flush=True)
+            else:
+                note(market, "publication_superseded")
+
+    repairs = []
+    for market in configs:
+        if not within_window(datetime.now(REFERENCE_TZ)):
+            break
+        try:
+            repair = try_publish(market)
+            if repair is not None:
+                repairs.append(repair)
+        except TWPublicSourceUpdatePending:
+            note(market, "source_writer_busy")
+        except PreparedReferencePending as exc:
+            note(market, "model_inputs_pending", error_type=type(exc).__name__)
+        except LoadedImplementationChanged as exc:
+            note(market, "implementation_changed")
+            save("implementation_blocked")
+            _log_exception("preopen_reference_implementation", exc)
+            return
+        except Exception as exc:
+            note(market, "producer_error", error_type=type(exc).__name__)
+            _log_exception(f"preopen_reference:{market}", exc)
+
+    # With the warm pass complete, a cold factorized attachment/forward has a
+    # larger working set. It must not head-of-line block independent scalar
+    # repairs. Keep registration order stable inside each class.
+    for _, market, cfg, parquet_root, source, generation, kwargs in sorted(repairs, key=lambda item: item[0]):
+        if not preopen_window(datetime.now(REFERENCE_TZ)):
+            break
+        try:
+            # A mode can miss after the 08:30 updater legitimately invalidates
+            # the early capsule. Only the accepted generation may request a
+            # repair; let the canonical panel owner acquire its own read lease.
+            with live_tw_public_source_read_guard(parquet_root, share_generation=True):
+                if (admission(parquet_root, cfg, load_config_cached(cfg.config_path)) != source
+                        or _preopen_reference_mode_generation(
+                            cfg, load_config_cached(cfg.config_path), source) != generation):
+                    note(market, "source_or_model_changed")
+                    continue
+            started = time.perf_counter()
+            note(market, "rebuilding_input")
+            save("rebuilding_input")
+            prepare_preopen_reference_inputs(**kwargs)
+            print(f"[preopen-reference] market={market} session={session} "
+                  f"status=input_reprepared elapsed_ms={(time.perf_counter() - started) * 1000:.1f}",
+                  flush=True)
+            if preopen_window(datetime.now(REFERENCE_TZ)):
+                try_publish(market, required_generation=generation)
+            else:
+                note(market, "start_window_closed")
+        except (PreparedReferencePending, TWPublicSourceUpdatePending) as exc:
+            note(market, "source_writer_busy" if isinstance(exc, TWPublicSourceUpdatePending)
+                 else "input_capsule_pending", error_type=type(exc).__name__)
+            print(f"[preopen-reference] market={market} session={session} status=input_pending "
+                  f"reason={type(exc).__name__}: {exc}", flush=True)
+        except LoadedImplementationChanged as exc:
+            note(market, "implementation_changed")
+            save("implementation_blocked")
+            _log_exception("preopen_reference_implementation", exc)
+            return
+        except Exception as exc:
+            note(market, "producer_error", error_type=type(exc).__name__)
+            _log_exception(f"preopen_reference_input:{market}", exc)
+    save("round_finished")
+    states = {item["state"] for item in modes.values()}
+    # A complete stable cut needs only the ordinary 20s check. A transient
+    # writer, busy model or late acceptance should not miss the whole next turn.
+    if states.intersection({"model_owner_busy", "source_writer_busy", "source_or_model_changed"}):
+        return 1.0
+    if "source_not_accepted" in states:
+        return 4.0
+    return None
+
+
+@tasks.loop(seconds=60)
+async def intraday_research_preview() -> None:
+    """Separate actual-time model output; the trading scheduler and ledger never consume it."""
+    import sys
+    from stockagent.live.tw_intraday_research_preview import (
+        dispatch_research_tasks, least_recent_first, registered_markets, run_with_source_retry,
+    )
+    now = datetime.now(ZoneInfo("Asia/Taipei"))
+    if not datetime_time(9, 0, 30) <= now.time() < datetime_time(13, 20):
+        return
+    async def one(market):
+        try:
+            await asyncio.to_thread(run_with_source_retry, sys.modules[__name__], _resolve_market(market))
+        except Exception as exc:
+            _log_exception(f"non_executable_intraday_preview:{market}", exc)
+    pending = getattr(bot, "_intraday_research_jobs", None)
+    if pending is None:
+        pending = bot._intraday_research_jobs = {}
+    markets = registered_markets(_market_configs())
+    dispatch_research_tasks(pending, least_recent_first(ROOT, now.date().isoformat(), markets),
+                            lambda market: asyncio.create_task(one(market),name="nonexec:"+market))
+
+
+@tasks.loop(seconds=20)
+async def preopen_reference_signal() -> None:
+    # The loop is relative to process startup. Arm its last pre-window tick
+    # to the Taipei boundary instead of donating up to 20s of a short window.
+    from stockagent.live.tw_day_trade_daily_references import PREOPEN_START
+    now = datetime.now(REFERENCE_TZ)
+    before_open = (datetime.combine(now.date(), PREOPEN_START, REFERENCE_TZ) - now).total_seconds()
+    if 0 < before_open <= 20:
+        await asyncio.sleep(before_open)
+    while preopen_window(datetime.now(REFERENCE_TZ)):
+        try:
+            retry = await asyncio.to_thread(_run_preopen_reference_signals_sync)
+        except Exception as exc:
+            _log_exception("preopen_reference_scheduler", exc)
+            return
+        if retry is None:
+            return
+        await asyncio.sleep(retry)
+
+
+@tasks.loop(seconds=2)
+async def futures_preopen_reference_signal() -> None:
+    """The native quote owner writes receipts; Discord is a read-only consumer."""
+    from stockagent.live.tw_day_trade_futures_preview import (
+        OBSERVATION_END, futures_preview_window, read_opening_cut,
+    )
+
+    observed = datetime.now(REFERENCE_TZ)
+    if (observed.time() < OBSERVATION_END or not futures_preview_window(observed)
+            or not _env_bool("STOCKAGENT_TW_FUTURES_PREVIEW", True)
+            or time.monotonic() < bot._futures_preview_next_attempt):
+        return
+    try:
+        # Recheck cheap generation metadata so a later, independently sealed
+        # witness can extend the cut. Same revisions reuse parsed receipts.
+        cut = await asyncio.to_thread(read_opening_cut, _day_trade_state_dir(), observed.date())
+        if cut is not None and cut.prints:
+            bot._futures_preview_next_attempt = time.monotonic() + 15
+            await asyncio.to_thread(_run_preopen_reference_signals_sync, futures_cut=cut)
+    except Exception as exc:
+        bot._futures_preview_next_attempt = time.monotonic() + 15
+        _log_exception("futures_preopen_reference_scheduler", exc)
+
+
 async def _prepare_scheduled_signal(cfg: LiveMarketConfig) -> tuple[Any, Exception | None, float]:
     """Overlap independent freshness checks, without inference or quote I/O.
 
@@ -12392,6 +13101,35 @@ async def _prepare_scheduled_inputs(cfg: LiveMarketConfig):
     return prepared, error, prepare_ms, prefetched, timing
 
 
+def _ready_opening_source_root(ready):
+    """Share a source read transaction only across already-ready 09:00 work."""
+    if len(ready) < 2:
+        return None
+    selected = set()
+    for (cfg, observed, _key, catch_up), task in ready:
+        if (observed is None or catch_up or not cfg.day_trade_simulation_enabled
+                or task.cancelled() or task.exception() is not None):
+            return None
+        value = task.result()
+        if not isinstance(value, tuple) or len(value) < 4 or value[1] is not None:
+            return None
+        quote = value[3]
+        template = getattr(quote, "request_template", None)
+        capsule = getattr(quote, "prepared_input", None)
+        if (not isinstance(template, dict) or not isinstance(capsule, PreparedLiveInputCapsule)
+                or template.get("opening_model_reference_policy") != OPENING_PROVISIONAL_REFERENCE_POLICY
+                or template.get("require_official_tw_session_open") is not True
+                or template.get("force_fresh") is not False):
+            return None
+        gate = _opening_gate_at(cfg, observed.date().isoformat())
+        age = (datetime.now(gate.tzinfo) - gate).total_seconds()
+        root = template.get("parquet_root")
+        if not isinstance(root, (str, Path)) or not 0 <= age < 30.0:
+            return None
+        selected.add(Path(root).resolve())
+    return next(iter(selected)) if len(selected) == 1 else None
+
+
 async def _scheduled_inputs_ready_order(due, preparations, *, poll_timeout=None,
                                         cancel_pending=True):
     """Release each ready mode immediately; slow inputs have no head-of-line gate."""
@@ -12405,10 +13143,36 @@ async def _scheduled_inputs_ready_order(due, preparations, *, poll_timeout=None,
             )
             if not completed:
                 break
-            # Preserve the original priority among simultaneously ready modes.
-            for row in due:
+            # A yield can run one full model while additional inputs finish.
+            # Do not then let later-ready modes jump an earlier completed
+            # input merely because they appeared first in the original roster.
+            # Unknown/legacy producer clocks retain the original order.
+            def ready_key(item):
+                index, row = item
                 task = preparations.get(row[0].market)
-                if task in completed and task in remaining:
+                ready = None
+                if task in completed and not task.cancelled() and task.exception() is None:
+                    value = task.result()
+                    if isinstance(value, tuple) and len(value) >= 5 and isinstance(value[4], dict):
+                        ready = value[4].get("_input_result_ready_monotonic")
+                valid = (isinstance(ready, (int, float)) and not isinstance(ready, bool)
+                         and math.isfinite(ready) and ready >= 0.)
+                return (ready if valid else float("-inf"), index)
+            ready = [(row, task) for _index, row in sorted(enumerate(due), key=ready_key)
+                     if (task := preparations.get(row[0].market)) in completed and task in remaining]
+            with ExitStack() as ownership:
+                root = _ready_opening_source_root(ready)
+                expires = time.monotonic() + 2.0
+                if root is not None:
+                    try:
+                        ownership.enter_context(live_tw_public_source_read_guard(root, share_generation=True))
+                    except (TWPublicSourceUpdatePending, OSError, ValueError):
+                        # Let the original per-mode gate produce its canonical
+                        # failure/retry receipt; this reuse is optional.
+                        pass
+                for row, task in ready:
+                    if time.monotonic() >= expires:
+                        ownership.close()
                     del remaining[task]
                     bot._opening_input_stages.pop(row[0].market, None)
                     yield row, task.result()
@@ -12515,7 +13279,7 @@ def _scheduled_input_poll_jobs(due):
         if job is None:
             stage = {"market": cfg.market, "started_monotonic": time.monotonic(),
                      "phase": "preopen_catch_up" if catch_up else "realtime_prepare",
-                     "source_command": _resolve_pre_signal_command(getattr(cfg, "pre_signal_command", ())),
+                     "source_command": _mode_pre_signal_command(cfg),
                      "hot": _preopen_market_final_armed_for_session(cfg, now.date().isoformat())}
             if cfg.day_trade_simulation_enabled:
                 bot._opening_first_observed_at.setdefault(key, now)
@@ -12529,10 +13293,9 @@ def _scheduled_input_poll_jobs(due):
     return rows, tasks_by_market
 
 
-@lru_cache(maxsize=32)
 def _opening_source_repair_root(config_path: str, mtime_ns: int, size: int) -> str:
     del mtime_ns, size
-    return str(Path(load_config(config_path).data.parquet_root).resolve())
+    return str(Path(load_config_cached(config_path).data.parquet_root).resolve())
 
 
 def _opening_source_repair_roots(configs) -> set[str]:
@@ -12555,6 +13318,76 @@ def _opening_source_repair_roots(configs) -> set[str]:
         except Exception as exc:
             _log_exception("opening_source_repair:config", exc)
     return roots
+
+
+@dataclass(frozen=True)
+class _OpeningSourceDispatchPlan:
+    session_date: str
+    state_revision: tuple | None
+    configs: tuple
+    config_sources: dict[Path, tuple[int, ...]]
+    root_aliases: tuple[tuple[Path, Path], ...]
+
+    @property
+    def roots(self) -> set[str]:
+        return {str(canonical) for _alias, canonical in self.root_aliases}
+
+    def usable(self, now: datetime) -> bool:
+        from stockagent.config import _config_sources_unchanged
+
+        if (self.session_date != now.date().isoformat()
+                or self.state_revision != _path_revision(STATE_PATH)
+                or not _config_sources_unchanged(self.config_sources)):
+            return False
+        try:
+            if not all(alias.samefile(canonical) for alias, canonical in self.root_aliases):
+                return False
+        except OSError:
+            return False
+        # Calendar proof still happens at the gate (a correction may have
+        # landed while transports warmed). Share only equivalent policies.
+        calendars = {}
+        for cfg in self.configs:
+            venue = str(getattr(cfg, "market_type", "") or "").lower()
+            rule_root = getattr(cfg, "day_trade_rule_data_dir", None)
+            key = (venue or getattr(cfg, "market", ""), rule_root or cfg.config_path,
+                   tuple(getattr(cfg, "holidays", ()) or ()))
+            if key not in calendars:
+                calendars[key] = _scheduled_market_session_day(cfg, now)[0]
+            if not calendars[key]:
+                return False
+        return True
+
+
+def _opening_source_dispatch_plan(configs, session_date, state_revision) -> _OpeningSourceDispatchPlan:
+    from stockagent.config import _config_source_identity, _config_sources_unchanged
+
+    signatures: dict[Path, tuple[int, ...]] = {}
+    routes: dict[Path, Path] = {}
+    seen = set()
+    for cfg in configs:
+        path = _resolve_repo_path(cfg.config_path)
+        if path is None:
+            raise ValueError("opening source route lacks a configuration")
+        if path in seen:
+            continue
+        inputs: dict[Path, tuple[int, ...]] = {}
+        before = _config_source_identity(path)
+        experiment = load_config(path, source_signatures=inputs)
+        if inputs.get(path, before) != before:
+            raise ValueError("opening source config changed during route preparation")
+        inputs[path] = before
+        for member, identity in inputs.items():
+            if member in signatures and signatures[member] != identity:
+                raise ValueError("opening source configs selected different inherited versions")
+        signatures.update(inputs)
+        alias = Path(experiment.data.parquet_root)
+        routes[alias] = alias.resolve(strict=True)
+        seen.add(path)
+    if not _config_sources_unchanged(signatures):
+        raise ValueError("opening source route changed during preparation")
+    return _OpeningSourceDispatchPlan(session_date, state_revision, tuple(configs),
+                                      signatures, tuple(routes.items()))
 
 
 def _opening_source_repair_sync(root: str, session_date: str, attempt: int,
@@ -12590,10 +13423,7 @@ def _opening_source_repair_sync(root: str, session_date: str, attempt: int,
     path = _day_trade_state_dir() / "opening_source_repair.json"
     _write_durable_json(path, result)
     # Retain each attempt, not just the latest successful timing.
-    with path.with_name("opening_source_repair_latency.jsonl").open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+    _append_opening_repair_attempt(path.with_name("opening_source_repair_latency.jsonl"), result)
     return result
 
 
@@ -12679,9 +13509,19 @@ async def opening_source_repair() -> None:
     transport_warm_window = 8 * 3600 + 59 * 60 + 30 <= opening_clock < 8 * 3600 + 59 * 60 + 50
     if not transport_warm_window and (not (9 <= now.hour < 14) or (now.hour == 13 and now.minute >= 30)):
         return
-    configs = [cfg for cfg in _market_configs().values()
-               if getattr(cfg, "day_trade_simulation_enabled", False)
-               and _market_enabled(cfg) and _scheduled_market_session_day(cfg, now)[0]]
+    session = now.date().isoformat()
+    plan = bot._opening_source_dispatch_plan
+    # Renew transports once, without repeating config walks during the last
+    # seconds before the bell. The fast path below still verifies the route.
+    if transport_warm_window and plan is not None and plan.session_date == session:
+        return
+    inside_first_print_window = 9 * 3600 <= opening_clock < 9 * 3600 + 11
+    use_plan = bool(inside_first_print_window and plan is not None and plan.usable(now))
+    state_revision = _path_revision(STATE_PATH) if transport_warm_window else None
+    configs = plan.configs if use_plan else [
+        cfg for cfg in _market_configs().values()
+        if getattr(cfg, "day_trade_simulation_enabled", False)
+        and _market_enabled(cfg) and _scheduled_market_session_day(cfg, now)[0]]
     # A pending retry is exactly when source repair is needed. Deferring until
     # every signal succeeds creates a circular dependency and can starve the
     # repair owner for the whole session. Source construction and realtime
@@ -12695,10 +13535,24 @@ async def opening_source_repair() -> None:
     # Six serialized thread round trips delayed provider dispatch before the
     # first request. Resolve the unique version-fenced configs together off
     # the event loop; the shared fan-in still owns provider single-flight.
-    roots = await asyncio.to_thread(_opening_source_repair_roots, configs)
+    if use_plan:
+        roots = plan.roots
+    elif transport_warm_window:
+        try:
+            plan = await asyncio.to_thread(_opening_source_dispatch_plan, configs, session, state_revision)
+            if plan.usable(datetime.now(ZoneInfo("Asia/Taipei"))):
+                bot._opening_source_dispatch_plan = plan
+                roots = plan.roots
+            else:
+                return
+        except (OSError, ValueError) as exc:
+            _log_exception("opening_source_repair:prepare_dispatch", exc)
+            return
+    else:
+        roots = await asyncio.to_thread(_opening_source_repair_roots, configs)
     roots_ready = time.perf_counter()
     for root in sorted(roots):
-        key = now.date().isoformat() + ":" + root
+        key = session + ":" + root
         if transport_warm_window:
             warm_key = "transport:" + key
             if time.monotonic() < bot._opening_source_repair_retry_at.get(warm_key, 0.0):
@@ -12708,7 +13562,8 @@ async def opening_source_repair() -> None:
             # 08:59:59 probe that could consume the opening worker window.
             bot._opening_source_repair_retry_at[warm_key] = time.monotonic() + 60.
             try:
-                await asyncio.to_thread(_opening_source_transport_prewarm_sync, root, now.date().isoformat())
+                if datetime.now(ZoneInfo("Asia/Taipei")).time() < datetime_time(8, 59, 50):
+                    await asyncio.to_thread(_opening_source_transport_prewarm_sync, root, session)
             except Exception as exc:
                 _log_exception("opening_source_repair:transport_prewarm", exc)
             continue
@@ -12727,8 +13582,9 @@ async def opening_source_repair() -> None:
                 "root_resolution_ms": round((roots_ready - configs_ready) * 1000.0, 3),
                 "cycle_to_dispatch_ms": round((dispatched_at - cycle_started) * 1000.0, 3),
                 "config_count": len(configs), "root_count": len(roots),
+                "routing_basis": "prearmed_verified" if use_plan else "current_config_resolution",
             }
-            result = await asyncio.to_thread(_opening_source_repair_sync, root, now.date().isoformat(),
+            result = await asyncio.to_thread(_opening_source_repair_sync, root, session,
                                              attempt, dispatch_timing, dispatched_at)
             # Recalculate after durable receipt I/O. Reusing its earlier delay
             # would add fsync time on top of an absolute provider deadline.
@@ -12749,6 +13605,7 @@ def _refresh_opening_revision_sync(cfg: LiveMarketConfig) -> LiveSignalResult | 
     """
     from stockagent.live.market_config import SIGNAL_UPDATE_PROGRESSIVE
     from stockagent.live.opening_signal_revision import opening_input_fingerprint
+    from stockagent.live.signal_artifacts import OpeningSignalParentChanged
 
     worker_started = time.perf_counter()
     if cfg.day_trade_signal_update_policy != SIGNAL_UPDATE_PROGRESSIVE:
@@ -12767,7 +13624,8 @@ def _refresh_opening_revision_sync(cfg: LiveMarketConfig) -> LiveSignalResult | 
     # CPU-only preparation/source reads stay outside the serialized model lock.
     prefetched = prefetch_live_signal_prices(**kwargs)
     requested = time.perf_counter()
-    with _MODEL_INFERENCE_LOCK:
+    admission_timing = {}
+    with _MODEL_INFERENCE_LOCK.claim(owner="revision:" + cfg.market, priority=2, timing=admission_timing):
         acquired = time.perf_counter()
         latest = _latest_market_signal(cfg)
         if latest is None:
@@ -12792,11 +13650,17 @@ def _refresh_opening_revision_sync(cfg: LiveMarketConfig) -> LiveSignalResult | 
             return None
         kwargs.update(asof_date=observed.isoformat(timespec="microseconds"),
             _prefetched_quote=prefetched, _previous_opening_signal=previous)
-        result = generate_live_signal(**kwargs)
-        # Capture this immutable decision and the lock boundary before another
-        # model can run. The existing logger owns its own append lock; filesystem
-        # I/O is not GPU runtime state and must not serialize the next forward.
-        latency_record = {"event": "opening_signal_revision",
+        projection = generate_live_signal(**kwargs, _defer_cpu_projection=True)
+        gpu_released = time.perf_counter()
+    # Carry the accepted source generation to the publication boundary via
+    # LiveSignalProjection, but no longer make other modes wait for formatting,
+    # file fsync or the per-market head CAS. This worker stays single-flight.
+    try:
+        result = projection.finish()
+    except OpeningSignalParentChanged:
+        return None  # another qualified publisher went first; never rewind it
+    finished = time.perf_counter()
+    latency_record = {"event": "opening_signal_revision",
             "measurement_boundary": "revision_worker_to_immutable_signal_publication_not_fill_or_paint",
             "goal_ms": 1000.0,
             "market": cfg.market, "session_date": now.date().isoformat(),
@@ -12804,11 +13668,17 @@ def _refresh_opening_revision_sync(cfg: LiveMarketConfig) -> LiveSignalResult | 
             "revision": result.summary.get("opening_signal_revision"),
             "worker_started_at": now.isoformat(timespec="microseconds"),
             "signal_ready_at": result.summary.get("signal_ready_at"),
-            "artifact_published_at": result.summary.get("artifact_published_at"),
+            "artifact_published_at": (result.summary.get("execution_pointer_written_at")
+                                     or result.summary.get("artifact_published_at")),
+            "price_receipt_timing": result.summary.get("price_receipt_timing"),
+            "price_response_received_at": result.summary.get("price_response_received_at"),
             "input_prepare_ms": round((requested - worker_started) * 1000, 3),
             "model_queue_ms": round((acquired - requested) * 1000, 3),
-            "locked_refresh_compute_publish_ms": round((time.perf_counter() - acquired) * 1000, 3),
-            "worker_to_publication_ms": round((time.perf_counter() - worker_started) * 1000, 3),
+            **admission_timing,
+            "timing_contract": "revision_gpu_lease_then_cpu_publication_v1",
+            "locked_refresh_compute_ms": round((gpu_released - acquired) * 1000, 3),
+            "cpu_projection_and_publish_ms": round((finished - gpu_released) * 1000, 3),
+            "worker_to_publication_ms": round((finished - worker_started) * 1000, 3),
             "opening_input_coverage": {key: result.summary.get(key) for key in (
                 "opening_price_active_symbol_count", "opening_price_active_count",
                 "opening_no_print_active_count", "opening_provisional_reference_active_count",
@@ -12926,6 +13796,7 @@ async def scheduled_signal() -> None:
     deliveries: list[tuple[LiveMarketConfig, LiveSignalResult, str]] = []
     error_messages: list[str] = []
     due: list[tuple[LiveMarketConfig, datetime, str, bool]] = []
+    projections = []
     scheduled_markets = list(_scheduled_markets())
     readiness = _preopen_readiness_payload() if scheduled_markets else {}
     scheduled_configs: list[LiveMarketConfig] = []
@@ -12983,6 +13854,8 @@ async def scheduled_signal() -> None:
             )
         if execution_state == "completed":
             bot._last_scheduled_keys.add(key)
+            bot._scheduled_activation_waits.pop(market, None)
+            bot._scheduled_writer_waits.pop(market, None)
             _clear_signal_retry(
                 bot._scheduled_retry_after,
                 bot._scheduled_failure_counts,
@@ -12994,6 +13867,10 @@ async def scheduled_signal() -> None:
                 f"session={now.date().isoformat()}",
                 flush=True,
             )
+            continue
+        if day_trade_simulation and _opening_activation_waiting(cfg, key):
+            continue
+        if day_trade_simulation and _NATIVE_CUDA_RETRY.waiting(getattr(cfg, "device", None)):
             continue
         if not _scheduled_retry_allowed(bot._scheduled_retry_after, key):
             continue
@@ -13013,6 +13890,7 @@ async def scheduled_signal() -> None:
         attempt_timing: dict[str, Any] = {}
         result: LiveSignalResult | None = None
         attempt_error: BaseException | None = None
+        projection_pending = False
         if day_trade_simulation:
             attempt_started = time.monotonic()
             dispatched_at = datetime.now(ZoneInfo(cfg.timezone or bot.tz.key))
@@ -13102,9 +13980,23 @@ async def scheduled_signal() -> None:
                 # slow source never holds the global inference mutex.
                 _prefetch_prices=day_trade_simulation,
                 _prefetched_quote=prefetched_quote,
+                _defer_cpu_projection=day_trade_simulation,
             )
+            if isinstance(result, LiveSignalProjection):
+                stage = {"market": market, "phase": "cpu_projection",
+                    "started_monotonic": attempt_started,
+                    "last_progress_monotonic": time.monotonic(),
+                    "last_progress": "GPU outputs materialized; CPU projection",
+                    "hot": bot._opening_attempt_hot}
+                bot._opening_input_stages[market] = stage
+                task = asyncio.create_task(_finish_scheduled_cpu_projection(
+                    cfg, now, key, result, attempt_timing, stage, error_messages))
+                projections.append((cfg, key, task))
+                projection_pending, result = True, None
         except (TWPublicSourceUpdatePending, TWOpeningInputCoveragePending, TWTradingUniversePending) as exc:
             attempt_error = exc
+            if day_trade_simulation and isinstance(exc, TWPublicSourceUpdatePending):
+                bot._scheduled_writer_waits[market] = (key, exc.lock_path)
             retry_delay = _mark_signal_retry(
                 bot._scheduled_retry_after,
                 bot._scheduled_failure_counts,
@@ -13122,6 +14014,8 @@ async def scheduled_signal() -> None:
         except BotUserError as exc:
             attempt_error = exc
             if not isinstance(exc, MarketClosedError):
+                if day_trade_simulation and isinstance(exc, _OpeningActivationRetry):
+                    bot._scheduled_activation_waits[market] = (key, exc.command)
                 retry_delay = _mark_signal_retry(
                     bot._scheduled_retry_after,
                     bot._scheduled_failure_counts,
@@ -13139,6 +14033,8 @@ async def scheduled_signal() -> None:
             continue
         except Exception as exc:
             attempt_error = exc
+            if day_trade_simulation:
+                _NATIVE_CUDA_RETRY.failed(getattr(cfg, "device", None), exc, market)
             _log_exception(f"scheduled_signal:{market}", exc)
             retry_delay = _mark_signal_retry(
                 bot._scheduled_retry_after,
@@ -13158,7 +14054,7 @@ async def scheduled_signal() -> None:
             )
             continue
         finally:
-            if day_trade_simulation:
+            if day_trade_simulation and not projection_pending:
                 attempt_timing["attempt_finished_at"] = datetime.now(ZoneInfo(cfg.timezone or bot.tz.key)).isoformat(timespec="microseconds")
                 attempt_timing["attempt_elapsed_ms"] = round((time.monotonic() - attempt_started) * 1000.0, 3)
                 attempt_timing["last_progress"] = bot._opening_attempt_progress_message
@@ -13172,6 +14068,7 @@ async def scheduled_signal() -> None:
                         error=attempt_error,
                     )
                 )
+            if day_trade_simulation:
                 bot._opening_attempt_started_monotonic = None
                 bot._opening_attempt_last_progress_monotonic = None
                 bot._opening_attempt_progress_message = None
@@ -13179,6 +14076,8 @@ async def scheduled_signal() -> None:
                 bot._opening_attempt_hot = False
                 bot._opening_attempt_stage = None
                 bot._opening_attempt_source_operation_id = None
+        if projection_pending:
+            continue
         if result is None:
             # Both exception branches continue above.  Keep this assertion as
             # a fail-closed guard if that control flow is changed later.
@@ -13202,9 +14101,48 @@ async def scheduled_signal() -> None:
         bot._scheduled_error_notice_keys.discard(key)
         deliveries.append((cfg, result, key))
 
+    # Futures start as soon as a forward leaves its single GPU owner. Await in
+    # dispatch order for chat/error delivery only; each native signal pointer
+    # is already durable independently. The next revision cannot overtake this
+    # scheduled batch (including a slow/failed CPU projection).
+    for cfg, key, task in projections:
+        result = await asyncio.shield(task)
+        if result is not None:
+            deliveries.append((cfg, result, key))
+
     if not deliveries and not error_messages:
         return
     _enqueue_scheduled_results(deliveries, error_messages)
+
+
+async def _finish_scheduled_cpu_projection(cfg, now, key, projection, timing, stage, error_messages):
+    """Own this mode's CPU work/watchdog/receipt, not another mode's progress."""
+    result, error = None, None
+    try:
+        result = await asyncio.shield(asyncio.wrap_future(_SIGNAL_CPU_PROJECTIONS.submit(projection.finish)))
+        bot._scheduled_retry_after[key] = time.monotonic() + _day_trade_confirmation_delay_seconds()
+        bot._scheduled_error_notice_keys.discard(key)
+        return result
+    except Exception as exc:
+        error = exc
+        _mark_signal_retry(bot._scheduled_retry_after, bot._scheduled_failure_counts,
+                           key, day_trade=True)
+        if key not in bot._scheduled_error_notice_keys:
+            error_messages.append(f"`{cfg.market}` scheduled signal failed: `{type(exc).__name__}`")
+            bot._scheduled_error_notice_keys.add(key)
+        _log_exception(f"scheduled_signal:cpu_projection:{cfg.market}", exc)
+        return None
+    finally:
+        timing["attempt_finished_at"] = datetime.now(ZoneInfo(cfg.timezone or bot.tz.key)).isoformat(timespec="microseconds")
+        timing["attempt_elapsed_ms"] = round((time.monotonic() - stage["started_monotonic"]) * 1000, 3)
+        timing["last_progress"] = stage.get("last_progress")
+        try:
+            _record_opening_signal_latency(_opening_signal_latency_record(
+                cfg=cfg, session_date=now.date().isoformat(), schedule_key=key,
+                timing=timing, result=result, error=error))
+        finally:
+            if bot._opening_input_stages.get(cfg.market) is stage:
+                bot._opening_input_stages.pop(cfg.market, None)
 
 
 def _enqueue_scheduled_results(deliveries, error_messages):
