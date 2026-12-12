@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Inventory a checkout, untrack committed local outputs, and publish audited commits."""
+"""Organize StockAgent changes into tested commits and fast-forward twRule."""
 from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,14 +14,19 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-import audit_git_content as content
+if __package__:
+    from . import audit_git_content as content
+    from .git_daily_checks import verify_candidate
+else:
+    import audit_git_content as content
+    from git_daily_checks import verify_candidate
 
 
 REF = "refs/heads/twRule"
 TRACKING_REF = "refs/remotes/origin/twRule"
 GITHUB_URL = "https://github.com/penguin72487/stockAgent.git"
 GIT_OPERATION_MARKERS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply",
-                         "rebase-merge", "sequencer", "index.lock")
+                         "rebase-merge", "sequencer", "index.lock", "BISECT_START")
 
 
 class Deferred(RuntimeError):
@@ -103,6 +109,161 @@ def check_secrets(repo: Path, base: str, head: str) -> None:
     scanner.check_returncode()
 
 
+SUBJECTS = {
+    "git": "Maintain repository hygiene and verified daily publication",
+    "runtime": "Update runtime, dependencies and engineering tools",
+    "storage": "Update storage, archive and recovery workflows",
+    "acquisition": "Update provider acquisition and source contracts",
+    "research": "Update research data, accounting and training",
+    "live": "Update live signal, paper execution and recovery services",
+    "web": "Update dashboards and browser contracts",
+    "deployment": "Update deployment templates and scheduled services",
+    "tests": "Extend regression coverage and test fixtures",
+    "docs": "Record operating contracts and research findings",
+}
+
+
+def topic(path: str) -> str:
+    name = Path(path).name.removeprefix("test_")
+    if path in {".gitignore", "docs/agents/git.md"} or name.startswith(
+            ("audit_git_content", "maintain_git_daily", "git_daily_", "stockagent-daily-git.")):
+        return "git"
+    if path.startswith(("docs/", ".agents/")) or path == "README.md":
+        return "docs"
+    if path.startswith("deploy/"):
+        return "deployment"
+    if path.startswith("downloader/"):
+        return "acquisition"
+    if path.startswith("services/discord_bot/"):
+        return "live"
+    if path.startswith("services/") or "dashboard" in name or name.endswith((".mjs", ".cjs")):
+        return "web"
+    if path.startswith(("stockagent/data_sync/", "configs/data_sync/")) or any(
+            part in name for part in ("archive", "migration", "storage", "backup", "packed_", "repack", "workspace")):
+        return "storage"
+    if path.startswith("stockagent/live/") or name.startswith(
+            ("tw_day_trade", "paper_", "signal_", "live_", "discord_", "opening_", "score_")):
+        return "live"
+    if any(part in name for part in ("finmind", "finlab", "openbb", "tej_", "shioaji", "download", "tw_public")):
+        return "acquisition"
+    if path.startswith(("stockagent/data/", "stockagent/backtest/", "stockagent/training/",
+                        "stockagent/models/", "configs/tw_", "configs/calendars/")) or any(
+            part in name for part in ("train", "futures", "option_", "backtest", "loss", "research", "explain")):
+        return "research"
+    return "tests" if path.startswith("test/") else "runtime"
+
+
+def propose(repo: Path, head: str, audit: dict, result: dict) -> tuple[dict, set[str], list[str], dict]:
+    """Keep uncertain paths visible for review. Never infer a deletion from an absent source."""
+    tracked = {row["path"]: row for row in audit["tracked"]}
+    changed = paths(git(repo, "diff", "--no-renames", "--name-only", "-z", head))
+    candidates = changed | {row["path"] for row in audit["untracked"]}
+    candidates.update(result["tracked_exclusions"])
+    groups = {key: [] for key in SUBJECTS}
+    ignored, cleanup, review, approved = [], set(), [], {}
+    locally_ignored = paths(git(repo, "ls-files", "-ci", "-z", "--exclude-standard"))
+    for path in sorted(candidates):
+        file = repo / path
+        if not path.isprintable() or "\\" in path or path != path.strip():
+            review.append({"path": path, "reason": "unusual path"})
+            continue
+        if file.is_symlink() or not file.is_file() or file.resolve() != file:
+            review.append({"path": path, "reason": "missing, redirected or non-regular file"})
+            continue
+        info = file.stat()
+        role = content.daily_decision(path, info.st_size, tracked=path in tracked)
+        if role["decision"] == "exclude":
+            if path in tracked:
+                cleanup.add(path)
+            ignored.append(path)
+        elif role["decision"] == "review":
+            review.append({"path": path, "reason": role["reason"]})
+        elif path in locally_ignored:
+            review.append({"path": path, "reason": "tracked source matches local ignore rules"})
+        else:
+            try:
+                body = file.read_bytes()
+                if b"\0" in body:
+                    raise ValueError("binary")
+                body.decode("utf-8")
+            except ValueError:
+                review.append({"path": path, "reason": "binary or non-UTF-8 input"})
+                continue
+            if len(body) != info.st_size:
+                raise Deferred("source_changed_during_review")
+            # Compare the reviewed Git blob identity with the eventual staged
+            # object, including changes during the scan and Git clean filters.
+            digest = hashlib.sha1() if len(head) == 40 else hashlib.sha256()
+            digest.update(f"blob {len(body)}\0".encode())
+            digest.update(body)
+            approved[path] = (digest.hexdigest(), "100755" if info.st_mode & 0o100 else "100644")
+            groups[topic(path)].append(path)
+
+    # check-ignore reads local/global rules too. An already tracked output
+    # needs a committed rule, so confirm matches against the root file alone.
+    existing = paths(git(repo, "ls-files", "-ci", "-z", "--exclude-from=.gitignore"))
+    additions = sorted(set(ignored) - existing)
+    if additions and ".gitignore" not in groups["git"]:
+        groups["git"].append(".gitignore")
+    result.update(cleanup_paths=sorted(cleanup), ignore_additions=additions, review=review,
+                  groups={key: members for key, members in groups.items() if members})
+    return result["groups"], cleanup, additions, approved
+
+
+def ignore_suffix(original: bytes, additions: list[str]) -> bytes:
+    """Append literal, root-anchored file rules. Keep wildcards in names literal."""
+    if not additions:
+        return b""
+    lines = ["/" + re.sub(r"([*?\[\]])", r"\\\1", name) for name in additions]
+    separator = "" if not original or original.endswith(b"\n") else "\n"
+    return (separator + "\n".join(lines) + "\n").encode()
+
+
+def commit_groups(repo: Path, head: str, work: Path, groups: dict, cleanup: set[str],
+                  original: bytes, suffix: bytes, approved: dict, result: dict) -> str:
+    """Build unreachable commits with an independent index until the checks pass."""
+    env = {"GIT_INDEX_FILE": str(work / "candidate-index")}
+    git(repo, "read-tree", head, env=env)
+    tip = head
+    result["commits"] = []
+    for key in SUBJECTS:
+        members = groups.get(key, [])
+        if not members and not (key == "git" and cleanup):
+            continue
+        if key == "git" and cleanup:
+            remove_tracking(repo, cleanup, env=env)
+        if members:
+            data = b"".join(os.fsencode(name) + b"\0" for name in members)
+            git(repo, "add", "--pathspec-from-file=-", "--pathspec-file-nul", data=data, env=env)
+        if key == "git" and suffix:
+            oid = git(repo, "hash-object", "-w", "--stdin", data=original + suffix).decode().strip()
+            git(repo, "update-index", "--add", "--cacheinfo", f"100644,{oid},.gitignore", env=env)
+            approved[".gitignore"] = (oid, "100644")
+        staged = {}
+        for entry in git(repo, "ls-files", "--stage", "-z", env=env).split(b"\0"):
+            if entry:
+                meta, name = entry.split(b"\t", 1)
+                mode, oid, _ = meta.decode().split()
+                staged[os.fsdecode(name)] = (oid, mode)
+        if any(staged.get(name) != approved[name] for name in members):
+            raise Deferred("source_changed_during_snapshot")
+        actual = paths(git(repo, "diff", "--cached", "--name-only", "-z", "--no-renames", tip, env=env))
+        expected = set(members) | (cleanup if key == "git" else set())
+        if actual != expected:
+            raise Deferred("source_changed_during_snapshot")
+        command(repo, sys.executable, str(Path(content.__file__).resolve()), "--repo", str(repo),
+                "--staged", "--check", env=env)
+        if command(repo, "git", "diff", "--cached", "--check", tip, env=env, check=False).returncode:
+            result["check_group"] = key
+            raise Deferred("git_diff_check_failed")
+        tree = git(repo, "write-tree", env=env).decode().strip()
+        unit = "file" if len(actual) == 1 else "files"
+        message = f"{SUBJECTS[key]} ({len(actual)} {unit})"
+        tip = git(repo, "commit-tree", tree, "-p", tip, "-m", message).decode().strip()
+        result["commits"].append({"group": key, "sha": tip, "count": len(actual)})
+    return tip
+
+
 def is_cleanup_stage(repo: Path, head: str, cleanup: set[str]) -> bool:
     staged = paths(git(repo, "diff", "--cached", "--name-only", "-z", "--no-renames", head))
     deletions = paths(git(repo, "diff", "--cached", "--name-only", "-z", "--no-renames",
@@ -116,11 +277,10 @@ def remove_tracking(repo: Path, cleanup: set[str], **kwargs) -> None:
         "--pathspec-file-nul", data=encoded, **kwargs)
 
 
-def advance_cleanup(repo: Path, head: str, candidate: str, cleanup: set[str]) -> None:
-    # Prepare Git's ref transaction before touching the real index. It locks
-    # twRule and its HEAD reflog while only the selected paths are untracked.
-    # If interrupted after rm --cached, the next run accepts those same staged
-    # deletions and builds the exact cleanup commit again from the branch tip.
+def advance(repo: Path, head: str, candidate: str, cleanup: set[str],
+            original: bytes, suffix: bytes) -> None:
+    # Compare-and-swap the branch while Git merges the index only. Any edits
+    # made during verification stay in the worktree for the following run.
     with subprocess.Popen(["git", "update-ref", "-m", "daily Git hygiene", "--stdin"],
                           cwd=repo, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, text=True) as transaction:
@@ -132,7 +292,13 @@ def advance_cleanup(repo: Path, head: str, candidate: str, cleanup: set[str]) ->
                 raise Deferred("local_ref_changed")
             if check_checkout(repo) != head or not is_cleanup_stage(repo, head, cleanup):
                 raise Deferred("local_index_or_head_changed")
-            remove_tracking(repo, cleanup)
+            if suffix:
+                ignore = repo / ".gitignore"
+                if ignore.is_symlink() or ignore.read_bytes() != original:
+                    raise Deferred("ignore_changed_during_tests")
+                with ignore.open("ab") as stream:
+                    stream.write(suffix)
+            git(repo, "read-tree", "-i", "-m", head, candidate)
             transaction.stdin.write("commit\n")
             transaction.stdin.flush()
             if transaction.stdout.readline() != "commit: ok\n":
@@ -168,12 +334,12 @@ def cleanup_commit(repo: Path, head: str, work: Path, result: dict, *, apply: bo
     candidate_tree = git(repo, "write-tree", env=env).decode().strip()
     candidate = git(repo, "commit-tree", candidate_tree, "-p", head,
                     "-m", "Stop tracking ignored local runtime and data outputs").decode().strip()
-    advance_cleanup(repo, head, candidate, cleanup)
     result["cleanup_commit"] = candidate
     return candidate
 
 
-def maintain(repo: Path, target: str, work: Path, result: dict, *, apply: bool) -> None:
+def maintain(repo: Path, target: str, work: Path, result: dict, *, apply: bool,
+             organize: bool = False) -> None:
     head = check_checkout(repo)
     verify_origin(repo, target)
     audit = content.audit(repo)
@@ -192,25 +358,60 @@ def maintain(repo: Path, target: str, work: Path, result: dict, *, apply: bool) 
     if ancestor.returncode:
         raise Deferred("remote_not_local_ancestor")
 
-    if head != upstream:
-        result["outgoing_exclusions_or_review"] = content.outgoing_exclusions(repo, upstream, head)
+    original, suffix = b"", b""
+    if organize:
+        if not is_cleanup_stage(repo, head, set()):
+            raise Deferred("user_staging_in_progress")
+        if not (repo / ".gitignore").is_file() or (repo / ".gitignore").is_symlink():
+            raise Deferred("missing_or_linked_ignore")
+        original = (repo / ".gitignore").read_bytes()
+        groups, cleanup, additions, approved = propose(repo, head, audit, result)
+        if any(item["path"] == ".gitignore" for item in result["review"]):
+            raise Deferred("ignore_requires_review")
+        suffix = ignore_suffix(original, additions)
+        candidate = head
+        if apply:
+            candidate = commit_groups(repo, head, work, groups, cleanup, original, suffix, approved, result)
+    else:
+        candidate = cleanup_commit(repo, head, work, result, apply=apply)
+        cleanup = set(result["cleanup_paths"])
+    result["candidate"] = candidate
+    if candidate != upstream:
+        result["outgoing_exclusions_or_review"] = content.outgoing_exclusions(repo, upstream, candidate)
         if result["outgoing_exclusions_or_review"]:
             raise Deferred("outgoing_paths_need_review")
-        check_secrets(repo, upstream, head)
+        check_secrets(repo, upstream, candidate)
         result["secret_scan_passed"] = True
-
-    candidate = cleanup_commit(repo, head, work, result, apply=apply)
-    result["local_after"] = candidate
     if not apply:
         result["state"] = "planned"
         return
     if candidate == upstream:
-        result.update(state="up_to_date", remote_after=upstream)
+        result.update(state="review_pending" if result.get("review") else "up_to_date",
+                      local_after=head, remote_after=upstream)
         refresh_tracking(repo, target, upstream)
         return
+    if organize or target == GITHUB_URL:
+        checkout = work / "verified"
+        git(work, "init", "--quiet", "--initial-branch=verification", str(checkout))
+        git(checkout, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
+            str(repo), f"{candidate}:refs/heads/candidate")
+        git(checkout, "checkout", "--quiet", "--detach", candidate)
+        changed = paths(git(repo, "diff", "--name-only", "-z", "--no-renames", upstream, candidate))
+        report_dir = work.parent / work.name.replace("run-", "checks-", 1)
+        report_dir.mkdir(mode=0o700)
+        result["checks"] = {}
+        if not verify_candidate(checkout, changed, {topic(name) for name in changed},
+                                report_dir, result["checks"]):
+            raise Deferred("candidate_tests_failed")
+        result["tested_sha"] = candidate
     verify_origin(repo, target)
-    if check_checkout(repo) != candidate or remote_head(repo, target) != upstream:
+    if check_checkout(repo) != head or remote_head(repo, target) != upstream:
         raise Deferred("ref_changed_before_push")
+    if candidate != head:
+        advance(repo, head, candidate, cleanup, original, suffix)
+    if check_checkout(repo) != candidate:
+        raise Deferred("local_ref_changed")
+    result["local_after"] = candidate
     transport(repo, target, "push", "--porcelain", "--no-follow-tags", "--no-recurse-submodules",
               target, f"{candidate}:{REF}")
     result["push_accepted"] = True
@@ -228,6 +429,8 @@ def main() -> int:
     parser.add_argument("--expected-url", default=GITHUB_URL)
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--apply", action="store_true", help="Commit eligible cleanup and push")
+    parser.add_argument("--organize", action="store_true",
+                        help="Classify local edits and test the exact candidate before pushing")
     args = parser.parse_args()
     os.umask(0o077)
     os.environ["GIT_OPTIONAL_LOCKS"] = "0"
@@ -243,23 +446,30 @@ def main() -> int:
         except BlockingIOError:
             print(json.dumps({"state": "deferred", "reason": "run_already_active"}))
             return 75
-        result = {"contract": "stockagent_daily_git_v1", "started_at": datetime.now(timezone.utc).isoformat(),
-                  "branch": REF, "apply": args.apply}
+        result = {"contract": "stockagent_daily_git_v2", "started_at": datetime.now(timezone.utc).isoformat(),
+                  "branch": REF, "apply": args.apply, "organize": args.organize}
         exit_code = 0
         with TemporaryDirectory(prefix="run-", dir=state) as temp:
             work = Path(temp)
             try:
-                maintain(repo, args.expected_url, work, result, apply=args.apply)
+                maintain(repo, args.expected_url, work, result, apply=args.apply, organize=args.organize)
             except Deferred as exc:
                 result.update(state="deferred", reason=str(exc))
                 exit_code = 75
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 # Git and scanner diagnostics can contain private inputs.
                 result.update(state="failed", reason=type(exc).__name__)
+                if isinstance(exc, subprocess.CalledProcessError):
+                    result["exit_code"] = exc.returncode
+                    result["program"] = Path(exc.cmd[0]).name
                 exit_code = 1
             result["finished_at"] = datetime.now(timezone.utc).isoformat()
             temporary = work / "receipt.json"
             temporary.write_text(json.dumps(result, ensure_ascii=True, indent=2) + "\n")
+            if args.apply:
+                history = state / "history"
+                history.mkdir(exist_ok=True, mode=0o700)
+                os.link(temporary, history / f"{result['started_at']}.json")
             os.replace(temporary, state / "latest.json")
         print(json.dumps({key: result[key] for key in ("state", "reason", "local_after", "remote_after")
                           if key in result}))

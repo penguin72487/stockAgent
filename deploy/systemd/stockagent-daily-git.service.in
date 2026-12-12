@@ -1,5 +1,5 @@
 [Unit]
-Description=Audit StockAgent Git content and push completed twRule commits
+Description=Organize StockAgent changes and push tested twRule commits
 Wants=network-online.target
 After=network-online.target
 
@@ -12,6 +12,6 @@ UMask=0077
 Environment="GH_CONFIG_DIR=__GH_CONFIG_DIR__"
 Environment="XDG_STATE_HOME=/var/lib/stockagent/daily-git/github-state"
 Environment=GIT_TERMINAL_PROMPT=0
-ExecStart=/usr/bin/bash -ec 'source "__PROGRAM_DIR__/runtime_env.sh" && exec_fintech_python "__PROGRAM_DIR__/maintain_git_daily.py" --repo "__REPO_ROOT__" --state-dir /var/lib/stockagent/daily-git --apply'
-TimeoutStartSec=300
+ExecStart=/usr/bin/bash -ec 'source "__PROGRAM_DIR__/runtime_env.sh" && exec_fintech_python "__PROGRAM_DIR__/maintain_git_daily.py" --repo "__REPO_ROOT__" --state-dir /var/lib/stockagent/daily-git --organize --apply'
+TimeoutStartSec=2h
 SuccessExitStatus=75

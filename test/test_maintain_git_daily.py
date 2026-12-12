@@ -9,6 +9,8 @@ import sys
 import pytest
 
 from scripts.audit_git_content import git
+from scripts import git_daily_checks as gates
+from scripts import maintain_git_daily as daily
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -131,3 +133,112 @@ def test_remote_ahead_defers_and_does_not_untrack(checkout, tmp_path):
     assert code == 75 and result["reason"] == "remote_not_local_ancestor"
     assert git(origin, "rev-parse", "twRule") == ahead
     assert git(repo, "ls-files", "--", STATE_PATH)
+
+
+def organize(checkout, monkeypatch, verifier):
+    repo, origin, state = checkout
+    state.mkdir(exist_ok=True)
+    monkeypatch.setattr(daily, "verify_candidate", verifier)
+    # Secret detection is covered by the real scanner test above. Exercise
+    # the promotion transaction even on developers' machines without Gitleaks.
+    monkeypatch.setattr(daily, "check_secrets", lambda *_: None)
+    result = {}
+    with daily.TemporaryDirectory(prefix="run-", dir=state) as temp:
+        daily.maintain(repo, str(origin), Path(temp), result, apply=True, organize=True)
+    return result
+
+
+def test_organize_exact_candidate_and_preserve_edits_after_freeze(checkout, monkeypatch):
+    repo, origin, _ = checkout
+    (repo / "scripts").mkdir()
+    (repo / "scripts/example.py").write_text("example = 1\n")
+    (repo / "README.md").write_text("confirmed documentation\n")
+    (repo / "local[1].db").write_bytes(b"private")
+    (repo / "unknown.csv").write_text("unknown\n")
+    (repo / "credentials.json").write_text("{}\n")
+    tested = []
+
+    def verify(candidate, changed, topics, logs, checks):
+        assert (candidate / "scripts/example.py").read_text() == "example = 1\n"
+        assert not (candidate / "local[1].db").exists()
+        assert not (candidate / "credentials.json").exists()
+        assert not (candidate / "unknown.csv").exists()
+        assert not (candidate / STATE_PATH).exists()
+        tested.append(git(candidate, "rev-parse", "HEAD").decode().strip())
+        (repo / "scripts/example.py").write_text("example = 2\n")
+        return True
+
+    result = organize(checkout, monkeypatch, verify)
+    assert result["state"] == "pushed"
+    assert tested == [result["remote_after"]] == [result["tested_sha"]]
+    assert len(result["commits"]) == 3
+    assert result["review"][0]["path"] == "unknown.csv"
+    assert git(repo, "diff", "--cached", "--name-only") == b""
+    assert git(repo, "diff", "--name-only") == b"scripts/example.py\n"
+    assert git(origin, "show", "twRule:scripts/example.py") == b"example = 1\n"
+    assert (repo / "scripts/example.py").read_text() == "example = 2\n"
+    assert (repo / STATE_PATH).read_text() == "runtime\n"
+    assert git(repo, "check-ignore", "--", "local[1].db", "local1.db") == b"local[1].db\n"
+    assert (repo / "local[1].db").read_bytes() == b"private"
+
+
+@pytest.mark.parametrize("block", ["tests", "staged", "ignore", "new_tip"])
+def test_organize_defers_without_workspace_overwrite(checkout, monkeypatch, block):
+    repo, origin, _ = checkout
+    before = git(repo, "rev-parse", "HEAD")
+    index = git(repo, "ls-files", "--stage")
+    (repo / "README.md").write_text("changed\n")
+    (repo / "local.db").write_bytes(b"private")
+
+    def verify(*args):
+        if block == "staged":
+            git(repo, "add", "--", "README.md")
+        if block == "ignore":
+            (repo / ".gitignore").write_text("# other writer\n")
+        if block == "new_tip":
+            git(repo, "commit", "--allow-empty", "-m", "concurrent tip")
+        return block != "tests"
+
+    with pytest.raises(daily.Deferred):
+        organize(checkout, monkeypatch, verify)
+    assert git(origin, "rev-parse", "twRule") == before
+    if block != "new_tip":
+        assert git(repo, "rev-parse", "HEAD") == before
+    if block == "staged":
+        assert git(repo, "diff", "--cached", "--name-only") == b"README.md\n"
+    else:
+        assert git(repo, "ls-files", "--stage") == index
+    if block == "ignore":
+        assert (repo / ".gitignore").read_text() == "# other writer\n"
+    assert (repo / "local.db").read_bytes() == b"private"
+
+
+def test_source_gate_parses_shell_without_running_it(tmp_path):
+    marker = tmp_path / "must-not-exist"
+    script = tmp_path / "source.sh"
+    script.write_text(f"touch '{marker}'\n")
+    gates.check_sources([str(script)])
+    assert not marker.exists()
+    script.write_text("if true; then\n")
+    with pytest.raises(subprocess.CalledProcessError):
+        gates.check_sources([str(script)])
+
+
+@pytest.mark.parametrize("suffix", ["py", "toml", "json", "yaml", "yml"])
+def test_source_gate_rejects_incomplete_documents(tmp_path, suffix):
+    import yaml
+
+    source = tmp_path / f"file.{suffix}"
+    source.write_text("[")
+    with pytest.raises((SyntaxError, ValueError, yaml.YAMLError)):
+        gates.check_sources([str(source)])
+
+
+def test_missing_node_passes_cannot_publish(tmp_path, monkeypatch):
+    def simulate(checkout, argv, log):
+        return {"exit_code": 0, "passed": 0 if log.stem == "node" else 1}
+
+    monkeypatch.setattr(gates, "run_check", simulate)
+    checks = {}
+    assert not gates.verify_candidate(tmp_path, set(), {"web"}, tmp_path, checks)
+    assert checks["node"]["passed"] == 0

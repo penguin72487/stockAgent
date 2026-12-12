@@ -13,13 +13,17 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 PAYLOAD_SUFFIXES = {".pt", ".pth", ".ckpt", ".onnx", ".parquet", ".feather",
                     ".npy", ".npz", ".pkl", ".joblib", ".sqlite", ".sqlite3",
-                    ".sqlite-wal", ".sqlite-shm", ".log", ".pid", ".7z", ".zip", ".gz", ".zst"}
+                    ".sqlite-wal", ".sqlite-shm", ".sqlite3-wal", ".sqlite3-shm",
+                    ".db", ".db-wal", ".db-shm", ".duckdb", ".safetensors", ".log", ".pid",
+                    ".7z", ".zip", ".gz", ".zst", ".tar", ".tgz", ".xz", ".bak", ".pyc"}
 FIXTURE_SUFFIXES = {".pt", ".parquet", ".npy", ".npz", ".zip"}
 CACHE_PARTS = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
                ".venv", "node_modules", ".skill-sync-backups", ".ipynb_checkpoints"}
 SOURCE_ROOTS = {"stockagent", "scripts", "test", "configs", "docs", "deploy",
                 "services", "downloader", "schemas", ".agents", ".vscode"}
 PRIVATE_SUFFIXES = {".pem", ".key", ".pfx", ".p12"}
+PRIVATE_NAMES = {"credentials.json", "secrets.json", "secrets.yaml", "secrets.yml",
+                 ".netrc", ".pypirc", "id_rsa", "id_ed25519", "service-account.json"}
 
 
 def git(repo: Path, *args: str, data: bytes | None = None) -> bytes:
@@ -41,9 +45,11 @@ def decision(path: str, size: int = 0, *, large_bytes: int = 5 * 1024**2) -> dic
                     and (first in {"service_data", ".stversions", ".codex_remote_perf"}
                          or first.startswith(("stockagent-rate-limits-", "opening-source-probe-"))))
     gh_state = len(parts) > 3 and parts[:3] == (".local", "state", "gh")
-    private = (name.startswith(".env") and not name.endswith((".example", ".sample", ".template"))
+    private = (name.lower().startswith(".env") and not name.endswith((".example", ".sample", ".template"))
+               or (name.lower().endswith(".env")
+                   and path != "configs/deployments/tw_day_trade_unit_mgda_fold10_runtime.env")
                or p.suffix.lower() in PRIVATE_SUFFIXES
-               or name in {"id_rsa", "id_ed25519"} or ".ssh" in parts)
+               or name.lower() in PRIVATE_NAMES or ".ssh" in parts)
     if private:
         category, reason = "exclude", "private credentials or machine environment"
     elif set(parts) & CACHE_PARTS:
@@ -68,6 +74,47 @@ def decision(path: str, size: int = 0, *, large_bytes: int = 5 * 1024**2) -> dic
     if category == "keep" and size > large_bytes:
         category, reason = "review", "large source/fixture; size alone never authorizes deletion"
     return {"decision": category, "reason": reason}
+
+
+def daily_decision(path: str, size: int, *, tracked: bool) -> dict:
+    """Narrow the inventory's source candidates for unattended publication."""
+    role = decision(path, size)
+    if role["decision"] != "keep":
+        return role
+    p = PurePosixPath(path)
+    root, suffix = p.parts[0], p.suffix.lower()
+    if p.parts[:2] == ("test", "fixtures") and suffix in FIXTURE_SUFFIXES:
+        return {"decision": "review", "reason": "binary fixture needs explicit review"}
+    if path == "configs/deployments/tw_day_trade_unit_mgda_fold10_runtime.env":
+        return {"decision": "review", "reason": "review changes to the deployed environment profile"}
+    if p.name.startswith(".env") or p.name.endswith(".env.example"):
+        if tracked and p.name.endswith(".example"):
+            return role
+        return {"decision": "review", "reason": "new environment template"}
+    if len(p.parts) == 1:
+        if path in {".gitignore", "AGENTS.md", "README.md", "pyproject.toml", "uv.lock",
+                    "package.json", "package-lock.json", "fintech_environment.yml"}:
+            return role
+        if p.match("requirements*.txt") or (tracked and suffix in {".py", ".sh", ".ps1"}):
+            return role
+    elif root in SOURCE_ROOTS:
+        if suffix in {".py", ".sh", ".ps1", ".js", ".mjs", ".cjs", ".ts", ".cs",
+                      ".cpp", ".cu", ".h", ".css", ".html", ".md"}:
+            return role
+        if root == "deploy" and suffix in {".in", ".service", ".timer", ".path", ".conf",
+                                           ".windows", ".json", ".stignore"}:
+            return role
+        if root in {"configs", "schemas", ".agents", ".vscode"} and suffix in {".json", ".yaml", ".yml", ".toml"}:
+            return role
+        if root == "services" and suffix in {".yaml", ".yml", ".json"}:
+            return role
+        if p.parts[:3] == ("configs", "environments", "locks") and suffix == ".txt":
+            return role
+        if root == "configs" and suffix == ".csv" and (tracked or p.match("tw_etf_*_financial_positions.csv")
+                or p.name in {"tw_etf_offshore_ocr_name_review.csv", "tw_etf_cathay_00770_2022q4_equity_scan.csv",
+                              "tw_etf_fubon_00652_2019q3_scan_review.csv"}):
+            return role
+    return {"decision": "review", "reason": "unrecognized unattended source role"}
 
 
 def index_entries(repo: Path) -> list[dict]:

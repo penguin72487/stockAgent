@@ -310,3 +310,17 @@ Thumbs.db
 /.codex_remote_perf/
 /opening-source-probe-*/
 /.local/state/gh/
+
+# Local database sidecars, model exports and machine credentials.
+*.sqlite3-wal
+*.sqlite3-shm
+*.db-wal
+*.db-shm
+*.duckdb
+*.safetensors
+/.ssh/
+/.netrc
+/credentials.json
+/secrets.json
+/secrets.yaml
+/secrets.yml
