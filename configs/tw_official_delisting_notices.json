@@ -1,0 +1,10 @@
+{
+  "contract": "twse_dated_terminal_listing_notices_v1",
+  "notices": [
+    {
+      "symbol": "1589",
+      "effective_date": "2026-11-18",
+      "url": "https://twmonthly.twse.com.tw/backEpaper/contentDemo/8a81b981a147702501a15d6092fa0008"
+    }
+  ]
+}

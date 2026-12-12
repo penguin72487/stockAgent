@@ -1086,6 +1086,22 @@ def test_corporate_split_table_requires_named_immediate_continuation():
     assert not corporate_native_table_candidates(pages)
 
 
+@pytest.mark.parametrize("separate_right", [True, False])
+def test_named_subscription_contract_grid_can_end_with_a_whole_field_on_next_page(separate_right):
+    cells=[['契約乘數','SE1契約乘數不調整（仍為100）']]
+    if separate_right:
+        cells.insert(0,['優先參與現金增資相當價值計算方式註1','以指定收盤價與認購價之差額計算。'])
+    pages=[dict(page=2,native_text='調整生效日：115年12月4日',tables=[dict(caption='',cells=[
+        ['契約代號','SEF調整為SE1'],['調整契約月份','115年12月'],
+        ['約定標的物','SE1約定標的物為100股標的證券及其可獲優先參與現金增資之相當價值。']])]),
+        dict(page=3,native_text='',tables=[dict(caption='',cells=cells)])]
+    row,=corporate_native_table_candidates(pages)
+    assert row['product']=='SE1' and row['contract_months']==['202612']
+    assert row['table_segments']==[[2,0],[3,0]] and row['subscription_rights_at_final_settlement']
+    cells[-1][1]='OP1契約乘數不調整（仍為2,000）'
+    assert not corporate_native_table_candidates(pages)
+
+
 def test_corporate_month_scope_uses_only_its_table_or_caption():
     grid=[['契約代號','JWF調整為JW1'],['契約乘數','調整為2,100'],
           ['約定標的物','調整為2,100股標的證券']]

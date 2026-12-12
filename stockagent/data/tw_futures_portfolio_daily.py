@@ -26,13 +26,13 @@ from stockagent.data.panel import PanelData
 from stockagent.data.tw_price_rules import price_on_tick_grid_numpy
 
 try:
-    import polars as pl
+    from stockagent.data import polars_io as pl
 except Exception:  # pragma: no cover - validated at the public entry points
     pl = None
 
 try:
     import pyarrow as pa
-    import pyarrow.parquet as pq
+    from stockagent.data import parquet_io as pq
 except Exception:  # pragma: no cover - validated at the public entry points
     pa = None
     pq = None
@@ -182,6 +182,30 @@ _SINOPAC_LARGE_FEE_INDEX_ROOTS: Final[frozenset[str]] = frozenset(
 _SINOPAC_MICRO_FEE_INDEX_ROOTS: Final[frozenset[str]] = frozenset(
     {"TMF", "M1F"}
 )
+SINOPAC_NETWORK_ORDER_COMMISSION_CONTRACT: Final[str] = "sinopac_network_order_by_product_v1"
+_SINOPAC_MICRO_FEE_ETF_ROOTS: Final[frozenset[str]] = frozenset({"SR", "SS", "US"})
+
+
+def dated_futures_network_fee_groups(frame):
+    """Classify official TWD product families, including adjusted codes."""
+    _require_dependencies()
+    product, asset = pl.col("product"), pl.col("asset_class")
+    index_group = (pl.when(product.is_in(sorted(_SINOPAC_LARGE_FEE_INDEX_ROOTS))).then(pl.lit("large"))
+                   .when(product.is_in(sorted(_SINOPAC_MICRO_FEE_INDEX_ROOTS))).then(pl.lit("micro"))
+                   .when(product.is_in(list(TAIFEX_INDEX_FUTURES_MULTIPLIERS_TWD))).then(pl.lit("standard")))
+    groups = frame.select(
+        pl.when(asset == "stock_future").then(pl.lit("stock"))
+        .when(asset == "etf_future").then(pl.when(product.str.slice(0, 2).is_in(sorted(_SINOPAC_MICRO_FEE_ETF_ROOTS)))
+            .then(pl.lit("micro")).otherwise(pl.lit("standard")))
+        .when(asset == "index_future").then(index_group)
+        .when((asset == "commodity_future") & product.is_in(["TGF", "BRF"])).then(pl.lit("standard"))
+        .when((asset == "interest_rate_future") & product.is_in(["CPF", "GBF"])).then(pl.lit("historical_interest"))
+        .alias("network_fee_group"), product.alias("product"),
+    )
+    if groups["network_fee_group"].null_count():
+        missing = groups.filter(pl.col("network_fee_group").is_null())["product"].unique().sort().to_list()
+        raise ValueError(f"missing explicit TWD network commission classification: {missing}")
+    return groups["network_fee_group"]
 
 # Shioaji roots and the official TAIFEX daily-report product identifiers are
 # not identical for the original four index futures.  MX2 is the current
@@ -215,6 +239,7 @@ _UNDERLYING_OVERRIDES: Final[dict[str, str]] = {
     "LGF": "3705",  # 永信；price-ratio audited
     "LG1": "3705",  # TAIFEX 3705_20150828.pdf: LGF -> LG1, effective 2015-08-28
     "PS1": "3706",
+    "PS2": "3706",  # TAIFEX sSFAdjustedInfo and 3706_20261127.pdf identify this adjusted contract.
     "PSF": "3706",  # 2020+ 新神達
 }
 
@@ -764,10 +789,13 @@ def build_continuous_daily(
     product_master_path: str | Path = DEFAULT_PRODUCT_MASTER_PATH,
     stock_master_path: str | Path = DEFAULT_STOCK_MASTER_PATH,
     official_product_code_path: str | Path = DEFAULT_OFFICIAL_PRODUCT_CODE_PATH,
+    *,
+    fixed_slot_count: int = TAIFEX_FUTURES_PORTFOLIO_FIXED_SLOT_COUNT,
 ) -> tuple[Any, Any]:
     """Build the physical-contract-safe delivery-month-slot daily table."""
 
     _require_dependencies()
+    futures_slot_layout_version(fixed_slot_count)
     source_path = Path(source_path)
     source = pl.scan_parquet(source_path)
     source_products = (
@@ -846,6 +874,7 @@ def build_continuous_daily(
     portfolio_slot_map = _fixed_portfolio_slot_map(
         contract_meta,
         observed["date"].unique().sort().to_list(),
+        fixed_slot_count=fixed_slot_count,
     )
     frame = frame.join(
         portfolio_slot_map,
@@ -1070,7 +1099,7 @@ def add_futures_daily_market_features(frame: Any) -> Any:
         ((pl.col("asset_class") == "index_future") & (pl.col("region") == "foreign"))
         .cast(pl.Float64).alias("taifex_is_foreign_index_future"),
     )
-def _write_symbol_parquets(frame: Any, output_dir: Path) -> int:
+def _write_symbol_parquets(frame: Any, output_dir: Path, *, incremental=False, sources=None) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
     columns = {
         "high": "max",
@@ -1097,17 +1126,19 @@ def _write_symbol_parquets(frame: Any, output_dir: Path) -> int:
             .with_columns(pl.col("close").alias("adjclose"))
             .sort("date")
         )
-        model_frame.write_parquet(
-            output_dir / output_name,
-            compression="zstd",
-            statistics=True,
-        )
+        if incremental:
+            from stockagent.data.working_parquet import write_working_parquet
+            published = write_working_parquet(output_dir/output_name,model_frame)
+            if sources is not None:
+                sources[output_name] = published.relative_to(output_dir.absolute()).as_posix()
+        else:
+            model_frame.write_parquet(output_dir/output_name,compression='zstd',statistics=True)
         written_names.add(output_name)
         count += 1
     # A contract-version rebuild may change the standardized universe.  Remove
     # only stale generated symbol parquets after every replacement has been
     # written successfully, so an old Rn universe cannot contaminate v2.
-    for path in output_dir.glob("*_features.parquet"):
+    for path in (() if incremental else output_dir.glob("*_features.parquet")):
         if path.name not in written_names:
             path.unlink()
     return count
@@ -1167,17 +1198,51 @@ def _build_model_features(
     ).sort("date", "symbol").collect(engine="streaming")
 
 
-def _write_parquet_with_metadata(frame: Any, path: Path, *, dataset: str) -> None:
+_PORTFOLIO_REPO_ROOT = Path(__file__).resolve().parents[2]
+_V5_CANONICAL_ELASTIC_TABLES = {
+    "taifex_futures_portfolio_continuous_daily": "continuous_daily.parquet",
+    "taifex_futures_portfolio_public_model_features": "model_features.parquet",
+}
+
+
+def _native_v5_elastic_output(path: Path, *, dataset: str, contract_version: int,
+                              incremental: bool) -> bool:
+    """Limit this fix to the original v5 native/VHDX owner and two canonical tables."""
+    if not incremental or contract_version != 5 or _V5_CANONICAL_ELASTIC_TABLES.get(dataset) != path.name:
+        return False
+    from stockagent.data_sync.packed_object_placement import WORKSPACE
+    folder = path.parent.resolve(strict=True)
+    target = (_PORTFOLIO_REPO_ROOT / "data_tw_futures" / "taifex_portfolio_daily_v5")
+    if folder != target.resolve() or folder.stat().st_dev != _PORTFOLIO_REPO_ROOT.stat().st_dev:
+        return False
+    return not (WORKSPACE.is_mount() and WORKSPACE.stat().st_dev == folder.stat().st_dev)
+
+
+def _write_parquet_with_metadata(frame: Any, path: Path, *, dataset: str,
+                                 contract_version: int = TAIFEX_FUTURES_PORTFOLIO_DATA_CONTRACT_VERSION,
+                                 incremental=False) -> Path:
+    native_elastic_stream = _native_v5_elastic_output(path, dataset=dataset,
+        contract_version=contract_version, incremental=incremental)
+    if native_elastic_stream:
+        # Start the existing registered sampler in this process and its same
+        # owner scope. An early result is not an admission: the stream will
+        # require a fresh result before writing, after constructing Arrow.
+        from stockagent.data.working_parquet import admit_registered_source
+        admit_registered_source(path.parent, wait_for_sample=False)
     table = frame.to_arrow()
     metadata = dict(table.schema.metadata or {})
     metadata.update(
         {
             b"stockagent.dataset": dataset.encode("utf-8"),
             b"stockagent.contract_version": str(
-                TAIFEX_FUTURES_PORTFOLIO_DATA_CONTRACT_VERSION
+                contract_version
             ).encode("ascii"),
         }
     )
+    if incremental:
+        from stockagent.data.working_parquet import write_working_parquet
+        return write_working_parquet(path, table.replace_schema_metadata(metadata),
+            **({"reserve_as_written": True, "retry_pending_capacity": True} if native_elastic_stream else {}))
     pq.write_table(
         table.replace_schema_metadata(metadata),
         path,
@@ -1185,6 +1250,7 @@ def _write_parquet_with_metadata(frame: Any, path: Path, *, dataset: str) -> Non
         use_dictionary=True,
         write_statistics=True,
     )
+    return path
 
 
 def _validate_supported_outright_quotes(frame: Any) -> None:
@@ -1225,15 +1291,21 @@ def build_dataset(
     official_product_code_path: str | Path = DEFAULT_OFFICIAL_PRODUCT_CODE_PATH,
     public_feature_path: str | Path = DEFAULT_PUBLIC_FEATURE_PATH,
     output_root: str | Path = DEFAULT_OUTPUT_ROOT,
+    fixed_slot_count: int = TAIFEX_FUTURES_PORTFOLIO_FIXED_SLOT_COUNT,
 ) -> dict[str, Any]:
     """Materialize the audited long table and generic panel inputs."""
 
     _require_dependencies()
-    source_path = Path(source_path)
+    contract_version = futures_slot_layout_version(fixed_slot_count)
+    incremental = contract_version != 4
+    if contract_version != TAIFEX_FUTURES_PORTFOLIO_DATA_CONTRACT_VERSION and Path(output_root).resolve() == Path(DEFAULT_OUTPUT_ROOT).resolve():
+        raise ValueError('a wider futures layout requires its own output root; v4 is preserved')
+    from stockagent.data.partitioned_parquet import resolve_source
+    source_path = resolve_source(source_path)
     product_master_path = Path(product_master_path)
     stock_master_path = Path(stock_master_path)
     official_product_code_path = Path(official_product_code_path)
-    public_feature_path = Path(public_feature_path)
+    public_feature_path = resolve_source(public_feature_path)
     output_root = Path(output_root)
     for required in (
         source_path,
@@ -1252,34 +1324,42 @@ def build_dataset(
         product_master_path,
         stock_master_path,
         official_product_code_path,
+        fixed_slot_count=fixed_slot_count,
     )
     _validate_supported_outright_quotes(continuous)
     continuous_path = output_root / "continuous_daily.parquet"
     product_output_path = output_root / "product_master.parquet"
     feature_path = output_root / "model_features.parquet"
-    _write_parquet_with_metadata(
+    continuous_path = _write_parquet_with_metadata(
         continuous,
         continuous_path,
         dataset="taifex_futures_portfolio_continuous_daily",
+        contract_version=contract_version,
+        incremental=incremental,
     )
-    _write_parquet_with_metadata(
+    product_output_path = _write_parquet_with_metadata(
         product_master,
         product_output_path,
         dataset="taifex_futures_portfolio_product_master",
+        contract_version=contract_version,
+        incremental=incremental,
     )
-    symbol_count = _write_symbol_parquets(continuous, symbols_dir)
-    if int(symbol_count) != TAIFEX_FUTURES_PORTFOLIO_FIXED_SLOT_COUNT:
+    symbol_sources = {}
+    symbol_count = _write_symbol_parquets(continuous,symbols_dir,incremental=incremental,sources=symbol_sources)
+    if int(symbol_count) > fixed_slot_count or (contract_version == 4 and int(symbol_count) != fixed_slot_count):
         raise RuntimeError(
             "TAIFEX production dataset no longer fills its audited fixed-slot "
             f"universe: generated={symbol_count} expected="
-            f"{TAIFEX_FUTURES_PORTFOLIO_FIXED_SLOT_COUNT}; create a new data and "
+            f"{fixed_slot_count}; create a new data and "
             "checkpoint contract instead of silently changing model width"
         )
     model_features = _build_model_features(continuous, public_feature_path)
-    _write_parquet_with_metadata(
+    feature_path = _write_parquet_with_metadata(
         model_features,
         feature_path,
         dataset="taifex_futures_portfolio_public_model_features",
+        contract_version=contract_version,
+        incremental=incremental,
     )
 
     counts = {
@@ -1321,7 +1401,7 @@ def build_dataset(
     ]
     manifest: dict[str, Any] = {
         "dataset": "taifex_futures_portfolio_daily",
-        "contract_version": TAIFEX_FUTURES_PORTFOLIO_DATA_CONTRACT_VERSION,
+        "contract_version": contract_version,
         "feature_contract_version": TAIFEX_FUTURES_PORTFOLIO_FEATURE_CONTRACT_VERSION,
         "fixed_unit_admission_policy": "v2_all_adjusted_suffixes_require_dated_deliverable_contract",
         "unit_policy_source_sha256": _sha256_file(Path(__file__)),
@@ -1331,7 +1411,7 @@ def build_dataset(
             "positive_settlement_then_next_open_else_liquidate_own_close"
         ),
         "symbol_contract": (
-            "fixed_1936_global_slots_lifetime_stable_physical_contract_"
+            f"fixed_{fixed_slot_count}_global_slots_lifetime_stable_physical_contract_"
             "31_session_reuse_quarantine"
         ),
         "session": "一般",
@@ -1376,8 +1456,10 @@ def build_dataset(
         ),
         "logical_symbols": int(symbol_count),
         "fixed_model_output_slots": int(
-            TAIFEX_FUTURES_PORTFOLIO_FIXED_SLOT_COUNT
+            fixed_slot_count
         ),
+        "unused_capacity_slots": int(fixed_slot_count - symbol_count),
+        "active_v4_checkpoint_compatible": contract_version == 4,
         "slot_reuse_cooldown_sessions": int(
             TAIFEX_FUTURES_PORTFOLIO_SLOT_REUSE_COOLDOWN_SESSIONS
         ),
@@ -1443,11 +1525,24 @@ def build_dataset(
         "path": str(symbols_dir),
         "files": int(symbol_count),
     }
+    if incremental:
+        manifest['working_storage_contract'] = 'provider_working_parquet_reference_v1'
+        manifest['working_table_membership_contract'] = 'sealed_table_membership_v1'
+        manifest['table_memberships'] = {'symbols':symbol_sources}
+        for entry in manifest['outputs'].values():
+            if entry.get('path') and Path(entry['path']).is_file():
+                entry['path'] = Path(entry['path']).relative_to(output_root.absolute()).as_posix()
     manifest_path = output_root / "manifest.json"
-    manifest_path.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    from downloader.artifact_io import atomic_write_bytes, atomic_write_json
+    if manifest_path.is_file():
+        previous = manifest_path.read_bytes()
+        archived = output_root/'versions'/('manifest_'+hashlib.sha256(previous).hexdigest()+'.json')
+        if not archived.exists():
+            atomic_write_bytes(archived,previous,durable=True)
+    atomic_write_json(manifest_path,manifest,durable=True)
+    if incremental:
+        atomic_write_json(symbols_dir/'.source_membership.json',{
+            'contract':'sealed_table_membership_v1','manifest':'../manifest.json'},durable=True)
     return manifest
 
 

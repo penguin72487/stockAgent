@@ -17,10 +17,11 @@ from stockagent.models.futures_account_policy import (
     FUTURES_ACCOUNT_PACKET_WIDTH, FUTURES_ACCOUNT_STATE_COLUMNS,
     FUTURES_NET_EXPOSURE_PACKET_WIDTH, futures_account_policy_version,
     FUTURES_BETA_EXPOSURE_PACKET_WIDTH, ACCOUNT_TX_BETA,
+    FUTURES_PROJECTION_L1_PACKET_WIDTH,
     futures_account_policy_width,
     pack_futures_account_policy, resolve_futures_account_policy, project_prior_net_notional,
 )
-from stockagent.models.normalization import masked_score_entmax_log_cash_weights
+from stockagent.models.normalization import masked_l1_projection_weights, masked_score_entmax_log_cash_weights
 from stockagent.training.checkpoint_contract import (
     _project_temporal_basis_model_config, _validate_checkpoint_manifest, build_checkpoint_manifest,
 )
@@ -62,6 +63,64 @@ def test_zero_residual_reproduces_exact_legacy_account_without_cash_initializati
                   'margin_audit_history', 'final_equity_scale', 'final_alive'):
         torch.testing.assert_close(getattr(a, field), getattr(b, field), rtol=0, atol=0)
     torch.testing.assert_close(b.requested_weights_history, p[..., 0], rtol=0, atol=0)
+
+
+def test_projection_l1_packet_carries_exact_signed_margin_requests_and_replay():
+    logits = torch.tensor([[.4, -.2], [.9, -.7], [.2, -.3]], requires_grad=True)
+    mask = torch.tensor([[True, True], [True, True], [False, True]])
+    amount = torch.ones_like(logits)
+    base = masked_l1_projection_weights(logits, mask)
+    packet = pack_futures_account_policy(
+        base, logits, logits.new_zeros((*logits.shape, len(FUTURES_ACCOUNT_STATE_COLUMNS))),
+        mask, 1000 * amount, 100 * amount, 75 * amount, 2 * amount, .02 * amount, amount,
+        output_mode="projection_l1",
+    )
+    assert packet.size(-1) == FUTURES_PROJECTION_L1_PACKET_WIDTH
+    assert futures_account_policy_version(packet.size(-1)) == 4
+    assert base[0].abs().sum() < 1
+    execution = tape(3, 2)
+    execution[0, 0, 4] += 40
+    execution[1, :, margin.PREVIOUS_MARK] = execution[0, :, 4]
+    legacy = account(base, execution)
+    replay = account(packet, execution, recoverable_backward=True)
+    for field in ("strategy_returns", "contract_quantities_history", "margin_audit_history",
+                  "final_weights", "final_alive"):
+        torch.testing.assert_close(getattr(replay, field), getattr(legacy, field), rtol=0, atol=0)
+    torch.testing.assert_close(replay.requested_weights_history, base, rtol=0, atol=0)
+    gradient, = torch.autograd.grad(replay.strategy_returns.sum(), logits)
+    assert torch.isfinite(gradient).all() and gradient.abs().sum() > 0
+    assert gradient[-1, 0] == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA Graph capture")
+def test_projection_l1_cuda_graph_matches_eager_forward_and_backward():
+    logits = torch.tensor([[.4, -.2], [.9, -.7], [.2, -.3]], device="cuda", requires_grad=True)
+    mask = torch.tensor([[True, True], [True, True], [False, True]], device=logits.device)
+    payoff = logits.new_full(logits.shape, -.25)
+    payoff[:, 0] = 1.
+
+    def project(values):
+        return masked_l1_projection_weights(values, mask, radius=.75)
+
+    stream = torch.cuda.Stream(device=logits.device)
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        static_logits = logits.detach().clone().requires_grad_()
+        for _ in range(2):
+            torch.autograd.grad(project(static_logits), static_logits, payoff)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            replay = project(static_logits)
+            replay_gradient, = torch.autograd.grad(replay, static_logits, payoff)
+
+        replay_logits = (logits.detach() * 1.25).requires_grad_()
+        with torch.no_grad():
+            static_logits.copy_(replay_logits)
+        graph.replay()
+        eager = project(replay_logits)
+        eager_gradient, = torch.autograd.grad(eager, replay_logits, payoff)
+        torch.testing.assert_close(replay, eager, rtol=0, atol=0)
+        torch.testing.assert_close(replay_gradient, eager_gradient, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('cap', [0., .4, 100.])
@@ -269,6 +328,38 @@ def test_current_and_future_execution_cannot_change_the_current_request():
     torch.testing.assert_close(a.equity_scale_history[:2], c.equity_scale_history[:2], rtol=0, atol=0)
 
 
+def test_saved_entmax_selector_preserves_account_and_differentiates_feedback(monkeypatch):
+    policy, execution = packet(feedback=.3), tape(3, 2)
+    execution[1, 0, 4] += 70
+    execution[2, :, margin.PREVIOUS_MARK] = execution[1, :, 4]
+    control = account(policy.clone().requires_grad_(), execution, recoverable_backward=True)
+    monkeypatch.setenv("STOCKAGENT_FUTURES_POLICY_IMPLICIT_ENTMAX", "1")
+    candidate = policy.clone().requires_grad_()
+    actual = account(candidate, execution, recoverable_backward=True)
+    for field in ("strategy_returns", "turnovers", "contract_quantities_history",
+                  "margin_audit_history", "final_equity_scale", "default_reason_history",
+                  "requested_weights_history"):
+        torch.testing.assert_close(getattr(actual, field), getattr(control, field), rtol=0, atol=0)
+    actual.strategy_returns.sum().backward()
+    assert torch.isfinite(candidate.grad).all()
+    assert candidate.grad[..., ACCOUNT_COEFFICIENT_START].count_nonzero()
+
+    quantities = torch.tensor([3., -2.])
+    nav = torch.tensor(11_000.)
+    options = dict(initial_capital=10_000., alive=torch.tensor(True), advance=torch.tensor(True))
+    _, selector = resolve_futures_account_policy(policy[0], quantities, nav, **options, return_selector=True)
+    row = policy[0].clone().requires_grad_()
+    payoff = torch.tensor([.20, -.15])
+    weights = resolve_futures_account_policy(row, quantities, nav, **options, saved_selector=selector)
+    gradient, = torch.autograd.grad((weights * payoff).sum(), row)
+    direction = torch.zeros_like(row)
+    direction[0, 1] = .002
+    plus = resolve_futures_account_policy(row.detach() + direction, quantities, nav, **options)
+    minus = resolve_futures_account_policy(row.detach() - direction, quantities, nav, **options)
+    torch.testing.assert_close(gradient[0, 1], ((plus - minus) * payoff).sum() / .004,
+                               rtol=2e-3, atol=3e-6)
+
+
 def test_chunked_state_feedback_and_padding_match_uninterrupted_account():
     p, x = packet(feedback=-.3), tape(3, 2)
     x[..., 5:7] = 1
@@ -338,19 +429,183 @@ def test_public_backtest_loss_use_actual_requests_and_finite_response_gradients(
     assert p.grad[..., ACCOUNT_COEFFICIENT_START:ACCOUNT_COEFFICIENT_START + 16].abs().sum() > 0
 
 
-def actor(enabled, net_cap=None, beta_cap=None):
+def actor(enabled, net_cap=None, beta_cap=None, *, feedback=True, output_mode="score_entmax_log_cash",
+          score_mode="off", budget_mode="full", underlying_score="off"):
     torch.set_num_threads(2)
     return FinancialTransformerFuturesModel(
         lookback=4, num_features=3, num_symbols=2, d_model=8,
         attention_mode='market_token', num_market_tokens=2, temporal_heads=2,
         temporal_layers=1, temporal_pooling='last', temporal_query_mode='last_only',
-        use_symbol_pos=False, portfolio_mode='long_short', portfolio_output_mode='score_entmax_log_cash',
+        use_symbol_pos=False, portfolio_mode='long_short', portfolio_output_mode=output_mode,
         center_long_short_logits=False, futures_denomination_hard_projection=False,
         futures_margin_budget_output=True, futures_margin_amount_context=True,
         futures_causal_account_policy=enabled, feature_bottleneck_dim=2, dropout=0., return_aux=False,
+        futures_account_state_feedback=feedback,
+        futures_market_only_score_mode=score_mode,
+        futures_market_gross_budget=budget_mode,
+        futures_underlying_score=underlying_score,
         futures_net_notional_cap=net_cap,
         futures_beta_notional_cap=beta_cap,
     ).eval()
+
+
+def test_market_only_l1_preserves_exact_account_and_adjoint_on_inactive_days():
+    from stockagent.models.futures_account_policy import is_futures_account_policy_packet
+    logits = torch.tensor([[.4, -.2], [.9, -.7], [.4, -.4], [-.2, .3]], requires_grad=True)
+    mask = torch.tensor([[1, 1], [1, 1], [0, 1], [0, 0]], dtype=torch.bool)
+    weights = masked_l1_projection_weights(logits, mask)
+    compact = torch.stack((weights, mask.float()), -1)
+    assert not is_futures_account_policy_packet(compact)
+    assert is_futures_account_policy_packet(compact, exact_futures=True)
+    assert futures_account_policy_version(compact.size(-1)) == 5
+    one = torch.ones_like(weights)
+    reference = pack_futures_account_policy(weights, logits, logits.new_zeros(4, 2, len(FUTURES_ACCOUNT_STATE_COLUMNS)),
+        mask, one*1000, one*100, one*75, one*2, one*.02, one, output_mode="projection_l1")
+    x = tape(4,2)
+    x[0,0,4] += 30
+    advance = torch.tensor([True, False, True, True])
+    books = [account(packet, x, state_advance_mask=advance, recoverable_backward=True) for packet in (reference,compact)]
+    for field in ("strategy_returns","requested_weights_history","contract_quantities_history",
+                  "residual_contract_quantities_history","margin_audit_history","default_history","final_alive"):
+        torch.testing.assert_close(getattr(books[0],field),getattr(books[1],field),rtol=0,atol=0)
+    grads = [torch.autograd.grad(book.strategy_returns.sum(),logits,retain_graph=True)[0] for book in books]
+    assert grads[0].abs().sum() > 0 and not torch.count_nonzero(grads[1][~mask])
+    torch.testing.assert_close(grads[0],grads[1],atol=1e-7,rtol=1e-5)
+
+
+def test_market_relative_score_centers_eligible_peers_and_keeps_singletons():
+    torch.manual_seed(41)
+    model = actor(True, feedback=False, output_mode="projection_l1",score_mode="relative")
+    features = torch.zeros(3, 1936, len(TW_STOCK_CONTEXT_FUTURES_MODEL_FEATURE_COLUMNS) + 5)
+    features[:, :2, 1:18] = torch.randn(3, 2, 17)
+    features[..., -5:] = torch.tensor([100., .1, .75, .02, 1.])
+    features[..., len(TW_STOCK_CONTEXT_FUTURES_MODEL_FEATURE_COLUMNS) - 1] = 1004
+    mask = torch.zeros(3,1936,dtype=torch.bool)
+    mask[0,:2] = True
+    mask[1,0] = True
+    inputs = torch.randn(3,4,2,3), torch.ones(3,2,dtype=torch.bool)
+    packet, scores = model(*inputs,portfolio_context={"candidate_features":features,"candidate_mask":mask},return_scores=True)
+    assert packet.shape == (*mask.shape,2)
+    expected = scores.masked_fill(~mask,0).clone()
+    expected[0,:2] -= expected[0,:2].mean()
+    expected = masked_l1_projection_weights(expected,mask)
+    torch.testing.assert_close(packet[...,0],expected)
+    torch.testing.assert_close(packet[...,1],mask.float())
+    assert abs(float(expected[0].sum().detach())) < 1e-6 and expected[1,0] != 0
+    assert not packet[2].count_nonzero()
+
+
+def test_issuer_skip_preserves_rng_allocates_once_and_rotates_only_present_issuers():
+    import copy
+    kwargs = dict(feedback=False, output_mode="projection_l1", score_mode="relative")
+    torch.manual_seed(53)
+    ref = actor(True, **kwargs)
+    rng = torch.get_rng_state()
+    torch.manual_seed(53)
+    own = actor(True, underlying_score="own", **kwargs)
+    assert torch.equal(rng, torch.get_rng_state())
+    for key, v in ref.state_dict().items():
+        assert torch.equal(v, own.state_dict()[key])
+    x = torch.zeros(2, 5, own.d_model)
+    x[:, :, 0] = torch.tensor([2., 99., -8., 77., 6.])
+    idx = torch.tensor([[0, 0, 2, 4, 1], [1, 1, 2, 4, 4]])
+    valid = torch.tensor([[1, 1, 1, 1, 0], [0, 0, 0, 0, 0]], dtype=torch.bool)
+    assert not own._linked_issuer_scores(x, idx, valid).any()
+    with torch.no_grad():
+        own.futures_underlying_score_weight[0, 0] = 1
+    rotated = copy.deepcopy(own)
+    rotated.futures_underlying_score = "rotated"
+    for model, expected in [(own, [1., 1., -8., 6., 0.]), (rotated, [3., 3., 2., -8., 0.])]:
+        out = model._linked_issuer_scores(x, idx, valid)
+        torch.testing.assert_close(out[0], torch.tensor(expected))
+        assert not out[1].any()
+        out[0,0].backward()
+        assert model.futures_underlying_score_weight.grad.isfinite().all()
+        assert model.futures_underlying_score_weight.grad.abs().sum() > 0
+
+
+def test_batch_market_requests_preserve_default_padding_and_vjp(monkeypatch):
+    v = torch.tensor([[.65, -.1], [.7, -.2], [-.35, .2], [.55, -.08]], requires_grad=True)
+    mask = torch.tensor([[1,1],[1,0],[1,1],[0,1]],dtype=torch.bool)
+    advance = torch.tensor([True,False,True,True])
+    packet = torch.stack((v, mask.float()), dim=-1)
+    for initially_alive in (False, True):
+        x = tape(4,2)
+        x[0,0,4] = .001
+        results=[]
+        for switch in ("0","1"):
+            monkeypatch.setenv("STOCKAGENT_FUTURES_BATCH_MARKET_REQUESTS", switch)
+            b=account(packet,x,state_advance_mask=advance,initial_alive=torch.tensor(initially_alive),recoverable_backward=True)
+            g,=torch.autograd.grad(b.strategy_returns.sum(),v,retain_graph=True)
+            results.append((b,g))
+        for field in ("strategy_returns","turnovers","contract_quantities_history","margin_audit_history",
+                      "residual_contract_quantities_history","requested_weights_history","default_history","final_alive"):
+            torch.testing.assert_close(getattr(results[0][0],field),getattr(results[1][0],field),rtol=0,atol=0)
+        torch.testing.assert_close(results[0][1], results[1][1],rtol=1e-6,atol=1e-7)
+
+
+def test_learned_gross_margin_starts_at_fixed_control_and_receives_gradient():
+    kwargs = dict(feedback=False, output_mode="projection_l1", score_mode="relative")
+    torch.manual_seed(57)
+    fixed = actor(True, budget_mode="fixed_quarter", **kwargs)
+    rng = torch.get_rng_state().clone()
+    torch.manual_seed(57)
+    learned = actor(True, budget_mode="learned_quarter", **kwargs)
+    assert torch.equal(rng, torch.get_rng_state())
+    for name, value in fixed.state_dict().items():
+        assert torch.equal(value, learned.state_dict()[name])
+    features = torch.zeros(2,1936,len(TW_STOCK_CONTEXT_FUTURES_MODEL_FEATURE_COLUMNS)+5)
+    features[:,:4,1:18] = torch.randn(2,4,17)
+    features[...,-5:] = torch.tensor([100.,.1,.75,.02,1.])
+    features[...,len(TW_STOCK_CONTEXT_FUTURES_MODEL_FEATURE_COLUMNS)-1]=1004
+    mask = torch.zeros(2,1936,dtype=torch.bool); mask[:,:4]=True
+    x=torch.randn(2,4,2,3); stocks=torch.ones(2,2,dtype=torch.bool)
+    context={"candidate_mask":mask,"candidate_features":features}
+    a=fixed(x,stocks,portfolio_context=context); b=learned(x,stocks,portfolio_context=context)
+    torch.testing.assert_close(a,b,rtol=0,atol=0)
+    assert (a[...,0].abs().sum(-1)<=.250001).all() and a[...,0].abs().sum()>0
+    b[...,0].square().sum().backward()
+    head=learned.futures_gross_budget_head
+    assert head.weight.grad.isfinite().all() and head.weight.grad.abs().sum()>0 and head.bias.grad.abs().sum()>0
+    with torch.no_grad(): head.bias.fill_(2.0)
+    c=learned(x,stocks,portfolio_context=context)
+    assert (c[...,0].abs().sum(-1)>a[...,0].abs().sum(-1)).all()
+    assert (c[...,0].abs().sum(-1)<=1.000001).all()
+    assert not c[...,0][~mask].count_nonzero() and torch.equal(c[...,1],a[...,1])
+    before={"futures_market_gross_budget":"full"}
+    assert _project_temporal_basis_model_config(before)==_project_temporal_basis_model_config({})
+    assert _project_temporal_basis_model_config({"futures_market_gross_budget":"learned_quarter"})!=_project_temporal_basis_model_config(before)
+
+
+def test_state_feedback_ablation_retains_the_causal_packet_and_changes_model_identity():
+    torch.manual_seed(41)
+    control = actor(True)
+    rng = torch.get_rng_state()
+    torch.manual_seed(41)
+    ablation = actor(True, feedback=False)
+    assert torch.equal(rng, torch.get_rng_state())
+    assert ablation.futures_account_response_head is None
+    for key, value in ablation.state_dict().items():
+        torch.testing.assert_close(value, control.state_dict()[key], rtol=0, atol=0)
+
+    features = torch.zeros(2, 1936, len(TW_STOCK_CONTEXT_FUTURES_MODEL_FEATURE_COLUMNS) + 5)
+    features[:, :2, 1:18] = torch.randn(2, 2, 17)
+    features[..., -5:] = torch.tensor([100., .1, .75, .02, 1.])
+    features[..., len(TW_STOCK_CONTEXT_FUTURES_MODEL_FEATURE_COLUMNS) - 1] = 1004
+    mask = torch.zeros(2, 1936, dtype=torch.bool)
+    mask[:, :2] = True
+    inputs = torch.randn(2, 4, 2, 3), torch.ones(2, 2, dtype=torch.bool)
+    context = {"candidate_features": features, "candidate_mask": mask}
+    expected = control(*inputs, portfolio_context=context)
+    result = ablation(*inputs, portfolio_context=context)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    assert torch.count_nonzero(result[..., ACCOUNT_COEFFICIENT_START:ACCOUNT_COEFFICIENT_START + 16]) == 0
+
+    config = load_config(CONFIG)
+    original = build_checkpoint_manifest(_stock_panel(), config, include_data_content=False)
+    config.training.financial_transformer.futures_account_state_feedback = False
+    changed = build_checkpoint_manifest(_stock_panel(), config, include_data_content=False)
+    assert original["fingerprints"]["model"] != changed["fingerprints"]["model"]
 
 
 @pytest.mark.parametrize('net_cap,beta_cap', [(None, None), (0., None), (None, 0.)])

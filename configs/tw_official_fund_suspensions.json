@@ -1,0 +1,11 @@
+{
+  "contract": "tw_official_dated_fund_suspensions_v1",
+  "notices": [
+    {
+      "symbol": "00662",
+      "suspension_date": "2026-11-11",
+      "resume_date": "2026-11-17",
+      "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00010&date=20260910&fund=00662&seq=1&type=all"
+    }
+  ]
+}

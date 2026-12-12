@@ -514,13 +514,17 @@ def test_annual_report_attributes_account_event_to_its_actual_year(monkeypatch):
 
 
 def test_tx_one_contract_report_keeps_account_day_marks_and_funding_out_of_return(monkeypatch, tmp_path):
+    import csv
+    from dataclasses import asdict
+
     from matplotlib.axes import Axes
-    from downloader.artifact_io import atomic_write_json
+    from downloader.artifact_io import atomic_write_json, sha256_file
     from stockagent.data.tw_futures_benchmark import (
         TxOneContractReplayContext, tx_one_contract_replay_payload,
         tx_one_contract_replay_from_payload, tx_one_contract_replay_input_fingerprint,
         tx_one_contract_continuous_report_segment,
     )
+    from stockagent.training.futures_tx_reporting import TX_REPORT_PLAN
 
     monkeypatch.setenv("STOCKAGENT_EVAL_BACKTEST_COMPILE", "0")
     calendar = build_futures_account_calendar(
@@ -582,6 +586,45 @@ def test_tx_one_contract_report_keeps_account_day_marks_and_funding_out_of_retur
                                                 futures_benchmark_replay=replay)
     assert "2.00%" in text_report
     assert report.TX_ONE_CONTRACT_BENCHMARK_LABEL in text_report
+
+    reset_inputs = dict(initial_capital_twd=100, multiplier_twd_per_point=1, opening_event=events[0])
+    reset_context = replace(replay_context,
+        replay_input_fingerprint=tx_one_contract_replay_input_fingerprint(events, **reset_inputs))
+    reset_path = tmp_path / "fold_replay.json"
+    atomic_write_json(reset_path, tx_one_contract_replay_payload(
+        events, calendar=calendar, context=reset_context, **reset_inputs))
+    plan_path = tmp_path / "tx_report_plan.json"
+    atomic_write_json(plan_path, {
+        "contract": TX_REPORT_PLAN, "decision_time": "08:45",
+        "independent_folds": {"1": {"path": reset_path.name, "sha256": sha256_file(reset_path),
+                                     "context": asdict(reset_context)}},
+        "continuous": {"path": replay_path.name, "sha256": sha256_file(replay_path),
+                       "context": asdict(replay_context)},
+    })
+    config = SimpleNamespace(
+        trading=TradingConfig(frequency="daily", buy_fee_rate=0., sell_fee_rate=0., long_only=False,
+            execution_mode="tw_stock_context_futures_portfolio", tw_futures_portfolio_capital_basis="initial_margin",
+            tw_futures_portfolio_decision_time="08:45", tw_futures_tx_account_report_plan_path=str(plan_path),
+            tw_futures_tx_account_report_plan_sha256=sha256_file(plan_path)),
+        training=TrainingConfig(non_blocking_transfer=False, save_daily_weights_table=False),
+        walk_forward=WalkForwardConfig(), data=SimpleNamespace(benchmark_name="cash"),
+    )
+    fold_dir = tmp_path / "fold_1"
+    fold_dir.mkdir()
+    fold_result = FoldResult(1, [2014], [2015], [2016, 2017], -.1, {}, {}, {}, {})
+    _save_fold_output_artifacts(
+        fold_dir=fold_dir, fold_result=fold_result, model=None,
+        test_backtest=result, test_dates=calendar.decision_dates, symbols=list(context.universe),
+        config=config, write_plots=False, write_model_checkpoint=False, print_report=False,
+        futures_account_context=context,
+    )
+    assert fold_result.test_metrics["cumulative_benchmark"] == pytest.approx(.02)
+    with (fold_dir / "tx_one_contract_account.csv").open(newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert [row["dates"] for row in rows] == calendar.dates.astype(str).tolist()
+    assert float(rows[1]["external_deposit_twd"]) == 48
+    report_path = fold_dir / "annual_report.txt"
+    assert report.TX_ONE_CONTRACT_BENCHMARK_LABEL in report_path.read_text()
 
     lines = []
     original = Axes.plot

@@ -341,7 +341,7 @@ def _source_verified_close_fixture(tmp_path):
     import polars as pl
 
     from scripts.settle_tw_day_trade_official_close import official_closes
-    from test_day_trade_official_close_settlement import reports
+    from tw_official_close_fixture import reports
 
     day, symbol = "2026-08-13", "2330"
     raw = reports(tmp_path, close="1100", day=day, volume="10000")
@@ -382,6 +382,46 @@ def test_research_cost_independently_reads_pinned_official_limit_and_minute_sour
     cost, hashes = _verify_research_close_source(fill, session, rate=0.07, expected_used=0)
     assert cost == pytest.approx(2000 * 1100 * 0.07)
     assert len(hashes) == 4  # official close, limits, minute partition and its receipt
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_research_terminal_zero_requires_an_explicit_normalized_observation(tmp_path, explicit):
+    import hashlib
+    import json
+    from datetime import datetime
+
+    import polars as pl
+
+    from scripts.audit_tw_day_trade_margin_replay import _verify_research_close_source
+    from scripts.run_tw_day_trade_simulation import _build_research_terminal_source_contexts
+
+    fill, session, minute, limits = _source_verified_close_fixture(tmp_path)
+    pl.read_parquet(minute).with_columns(
+        pl.lit(0.).alias("Volume"), pl.lit(0.).alias("Amount"), pl.lit(0.).alias("volume_shares"),
+        pl.lit("zero_trade" if explicit else "ambiguous").alias("volume_unit_proof"),
+    ).write_parquet(minute)
+    pin = hashlib.sha256(minute.read_bytes()).hexdigest()
+    (minute.parent.parent / "manifest.json").write_text(json.dumps({"partitions": [{
+        "status": "ok", "trade_date": fill["session_date"],
+        "output": str(minute.relative_to(minute.parent.parent)), "output_sha256": pin,
+    }]}))
+    envelope = fill["research_close_expense"]
+    envelope["closing_capacity_evidence"].update(source_sha256=pin, volume_shares=0)
+    envelope["cost"] = research_short_limit_up_close_cost(
+        signed_shares=-3_000, official_close=1100.0, upper_limit=1100.0,
+        available_source_capacity_shares=0, rate=0.07)
+    session["intraday_replay"]["source_files"][0]["sha256"] = pin
+    context = _build_research_terminal_source_contexts(
+        observed=datetime.fromisoformat(fill["fill_at"]), limit_path=limits,
+        minute_roots=[minute.parent.parent], targets={"2330": {"price": 1100.,
+            "upper_limit": 1100., "official_close_evidence": envelope["official_close_evidence"]}})["2330"]
+    assert bool(context["research_closing_minute_evidence"]) is explicit
+    if explicit:
+        amount, _ = _verify_research_close_source(fill, session, rate=0.07, expected_used=0)
+        assert amount == pytest.approx(231_000)
+    else:
+        with pytest.raises(ValueError, match="not an explicit collector observation"):
+            _verify_research_close_source(fill, session, rate=0.07, expected_used=0)
 
 
 @pytest.mark.parametrize("tamper", [False, True])
@@ -745,6 +785,44 @@ def _engine_source_quotes(tmp_path):
              "research_terminal_source_context": context,
              "research_closing_minute_evidence": envelope["closing_capacity_evidence"]}
     return engine, spec, mode, position, {"2330": quote}
+
+
+def test_prior_research_candidate_uses_original_day_and_keeps_entry_bytes(tmp_path, monkeypatch):
+    import json
+    from datetime import timedelta
+    from pathlib import Path
+
+    from scripts.settle_tw_day_trade_official_close import PRIOR_RESEARCH_CONTRACT, apply_plan, make_plan
+    from stockagent.live import minute_source_paths, quote_provider
+    from test_tw_day_trade_simulation import _now
+
+    engine, spec, mode, position, quotes = _engine_source_quotes(tmp_path)
+    old_day, original_fills = _now(13, 30).date(), engine.fills_path.read_bytes()
+    recorded = _now(9, 15) + timedelta(days=1)
+    mode["research_prior_session_reconciliation_required"] = str(old_day)
+    position["closing_auction_order_status"] = "waiting_research_close_source"
+    engine._persist(recorded)
+    source = quotes["2330"]["research_terminal_source_context"]
+    monkeypatch.setattr(quote_provider, "_tw_price_limit_snapshot_path",
+                        lambda date: Path(source["price_limit_path"]))
+    monkeypatch.setattr(minute_source_paths, "DEFAULT_LOCAL_MINUTE_ROOTS",
+                        (Path(source["intraday_replay"]["source_files"][0]["path"]).parent.parent,))
+    market = [spec.market]
+    with pytest.raises(ValueError, match="entire named residual"):
+        make_plan(engine.state_dir, tmp_path / "raw", old_day, markets=market, research_residual_symbol="9999")
+    plan = make_plan(engine.state_dir, tmp_path / "raw", old_day, markets=market, research_residual_symbol="2330")
+    assert plan["contract"] == PRIOR_RESEARCH_CONTRACT
+    audit = apply_plan(engine.state_dir, plan, recorded_at=recorded)
+    assert audit["remaining_count"] == 0
+    assert audit["rows"][0]["research_expense_twd"] > 0
+    contents = engine.fills_path.read_bytes()
+    assert contents.startswith(original_fills)
+    settlement, = contents[len(original_fills):].splitlines()
+    row = json.loads(settlement)
+    assert row["fill_at"] == _now(13, 30).isoformat()
+    assert row["recorded_at"] == recorded.isoformat()
+    assert row["terminal_close_receipt"]["broker_fill"] is False
+    assert (Path(audit["rollback_directory"]) / "fills.jsonl").read_bytes() == original_fills
 
 
 def _managed_interrupted_research_close(tmp_path, monkeypatch, *, before_order=False, managed_events=False):
@@ -1294,7 +1372,7 @@ def test_research_terminal_replay_reconciles_full_270_minute_curve_and_cost(tmp_
 def test_non_limit_research_short_settles_without_waiting_for_minute_source(tmp_path):
     from scripts.run_tw_day_trade_simulation import _build_research_terminal_source_contexts
     from scripts.settle_tw_day_trade_official_close import official_closes
-    from test_day_trade_official_close_settlement import reports
+    from tw_official_close_fixture import reports
     from test_tw_day_trade_simulation import _now
 
     engine, _, mode, position, quotes = _engine_source_quotes(tmp_path)

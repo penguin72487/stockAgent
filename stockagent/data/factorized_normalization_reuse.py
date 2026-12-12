@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import path_exists, source_name
 import pyarrow as pa
 
 from stockagent.data.factorized_panel import file_sha256
@@ -31,7 +33,7 @@ def implementation_identity():
     from stockagent.data import finlab_research_overlay, tw_public_release_schedule, tw_public_incremental
     paths = (Path(__file__), *(Path(module.__file__) for module in (
         normalizer, finlab_research_overlay, tw_public_release_schedule, tw_public_incremental)))
-    return {"code": {path.name: file_sha256(path) for path in paths},
+    return {"code": {source_name(path): file_sha256(path) for path in paths},
             "polars": pl.__version__, "arrow": pa.__version__}
 
 
@@ -80,7 +82,7 @@ class NormalizedSourceReuse:
             if not link_immutable_payload(self.previous_root / relative, target,
                     sha256=proof["sha256"], size=proof["bytes"]):
                 raise ValueError("normalized source member changed")
-            table = pl.read_parquet(target)
+            table = read_source_parquet(target)
             if table_content_sha256(table.to_arrow()) != proof["values_sha256"]:
                 raise ValueError("normalized source values changed")
             self.members[name] = proof
@@ -95,7 +97,7 @@ class NormalizedSourceReuse:
     def store(self, name, identity, sessions, calendar_closed, table):
         token = hashlib.sha256(name.encode()).hexdigest()
         path = self.staging / f"normalized_{token}.parquet"
-        if path.exists():
+        if path_exists(path):
             # A rejected donor remains audit evidence, not an overwrite target.
             path = self.staging / f"normalized_{token}_rebuilt.parquet"
         if self.write_budget is None:
@@ -104,10 +106,10 @@ class NormalizedSourceReuse:
             with self.write_budget.open(path) as stream:
                 table.write_parquet(stream, compression="zstd")
         values_sha = table_content_sha256(table.to_arrow())
-        if table_content_sha256(pl.read_parquet(path).to_arrow()) != values_sha:
+        if table_content_sha256(read_source_parquet(path).to_arrow()) != values_sha:
             raise ValueError("normalized source roundtrip changed typed values")
         seal_new_file(path)
-        self.members[name] = {"contract": CONTRACT, "path": path.name,
+        self.members[name] = {"contract": CONTRACT, "path": source_name(path),
             "sha256": file_sha256(path), "bytes": path.stat().st_size,
             "values_sha256": values_sha, "rows": table.height, "identity": identity,
             "session_count": len(sessions), "sessions_sha256": _calendar_sha256(sessions),

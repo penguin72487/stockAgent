@@ -7,7 +7,7 @@ all adopt the same source identity before the existing admission guards move.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 import math
 import re
 from typing import Mapping
@@ -223,6 +223,17 @@ def futures_account_ledger_payload(
     return payload
 
 
+def dated_futures_archive_decision_days(value) -> np.ndarray:
+    """Validate midnight timestamps before converting legacy archives to days."""
+    dates = np.asarray(value)
+    if dates.ndim != 1 or not np.issubdtype(dates.dtype, np.datetime64):
+        raise ValueError("dated futures archive requires one-dimensional datetime decision dates")
+    days = dates.astype("datetime64[D]", copy=False)
+    if np.isnat(days).any() or not np.array_equal(dates, days):
+        raise ValueError("dated futures archive decision dates must be exact calendar midnights")
+    return days
+
+
 def fresh_futures_account_context_for_dates(
     source,
     decision_dates,
@@ -266,6 +277,40 @@ def fresh_futures_account_context_for_dates(
     )
     _validate_context(context)
     return context
+
+
+def load_owned_futures_policy_packet(path, *, dates, context, packet_width):
+    """Read immutable policy inputs from their owned deployment interval.
+
+    A prior stitched refresh may have replaced the account history with a
+    carried-account replay. Its source and policy inputs keep their identity
+    independently of the incoming state of that replay.
+    """
+    from stockagent.models.futures_account_policy import futures_account_policy_version
+
+    _validate_context(context)
+    expected_fields = {
+        "abi": FUTURES_ACCOUNT_ARTIFACT_ABI,
+        "universe": context.universe,
+        "event_source_fingerprint": context.event_source_fingerprint,
+        "execution_release_fingerprint": context.execution_release_fingerprint,
+        "expected_calendar_fingerprint": context.expected_calendar_fingerprint,
+        "decision_dates": dates,
+    }
+    with np.load(path, allow_pickle=False) as archive:
+        if ("dates" not in archive or not np.array_equal(
+                dated_futures_archive_decision_days(archive["dates"]), dates)
+                or any(f"{_PREFIX}{name}" not in archive or not np.array_equal(
+                    archive[f"{_PREFIX}{name}"], np.asarray(value))
+                    for name, value in expected_fields.items())):
+            raise ValueError("owned futures policy differs from its source, slot order, or dates")
+        packet = archive.get("futures_account_policy_packet")
+        version = archive.get("futures_account_policy_version")
+    if (packet is None or packet.dtype != np.float32 or not np.isfinite(packet).all()
+            or packet.shape != (len(dates), len(context.universe), packet_width)
+            or not np.array_equal(version, futures_account_policy_version(packet_width))):
+        raise ValueError("owned futures deployment requires its complete policy packet")
+    return packet
 
 
 def bind_futures_account_result_context(
@@ -489,6 +534,50 @@ def validate_dated_futures_backtest(result, dates, ledger: DatedFuturesAccountLe
         actual = getattr(result, name, None)
         if actual is None or not np.array_equal(np.asarray(actual), expected):
             raise ValueError(f"dated futures backtest {name} disagrees with its account ledger")
+
+
+def join_dated_futures_backtest(
+    prefix, suffix, *,
+    prefix_context: FuturesAccountArtifactContext,
+    suffix_context: FuturesAccountArtifactContext,
+    full_context: FuturesAccountArtifactContext,
+):
+    """Join verified replay intervals without resetting a carried account."""
+    left, right = prefix.futures_account_ledger, suffix.futures_account_ledger
+    _validate_ledger(left, prefix_context)
+    _validate_ledger(right, suffix_context)
+    if (replace(full_context, expected_calendar_fingerprint=left.calendar_fingerprint)
+            != prefix_context
+            or replace(full_context, expected_calendar_fingerprint=right.calendar_fingerprint,
+                       initial_equity_scale=float(left.final_equity_scale),
+                       initial_alive=bool(left.final_alive),
+                       initial_quantities=tuple(map(int, left.final_quantities))) != suffix_context):
+        raise ValueError("dated futures stitches require the original incoming carry state")
+    account_rows = {
+        name: np.concatenate((getattr(left, name), getattr(right, name)), axis=0)
+        for name in _LEDGER_FIELDS if not name.startswith("final_") and name != "calendar_fingerprint"
+    }
+    ledger = replace(right, **account_rows, calendar_fingerprint=full_context.expected_calendar_fingerprint)
+    _validate_ledger(ledger, full_context)
+
+    decision_rows = {}
+    for item in fields(prefix):
+        name = item.name
+        if (name.startswith("final_")
+                or name in {"execution_mode", "settlement_ledger_unit", "futures_account_ledger"}):
+            continue
+        first, last = getattr(prefix, name), getattr(suffix, name)
+        if first is None and last is None:
+            continue
+        if (not isinstance(first, np.ndarray) or first.ndim == 0
+                or not isinstance(last, np.ndarray) or last.ndim == 0
+                or len(first) != len(left.decision_dates) or len(last) != len(right.decision_dates)
+                or first.shape[1:] != last.shape[1:] or first.dtype != last.dtype):
+            raise ValueError(f"dated futures backtest slices disagree on {name}")
+        decision_rows[name] = np.concatenate((first, last), axis=0)
+    result = replace(suffix, **decision_rows, futures_account_ledger=ledger)
+    validate_dated_futures_backtest(result, ledger.decision_dates, ledger)
+    return result
 
 
 def futures_account_artifact_from_payload(

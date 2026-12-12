@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import date, timedelta
+from datetime import datetime
 import json
 
 import numpy as np
@@ -7,6 +8,29 @@ import polars as pl
 import pytest
 import torch
 import yaml
+
+
+def test_observed_open_previous_close_uses_only_previous_traded_physical_generation():
+    from stockagent.data.tw_futures_decision_clock import opening_against_previous_session_close, PREVIOUS_CLOSE_FEATURES
+    prior,now=date(2026,5,8),date(2026,5,11)
+    names=["A#0","A#1","B#0","C#0","D#0","E#0","F#0"]
+    earlier=["A#0","B#0","C#0","D#0","E#0","F#0"]
+    rows=[]
+    for physical in earlier+names:
+        d=prior if len(rows)<len(earlier) else now
+        rows.append(dict(date=d,physical_contract=physical,previous_exchange_session_date=prior if d==now else date(2026,5,7),
+            observed_close=100. if d==prior else 999.,official_close="100" if d==prior else "999",
+            official_volume=5,outright_volume=0 if physical=="B#0" else 5,official_row_observed=True,source_row_observed=True,
+            official_source_sha256="a"*64 if physical!="D#0" else ""))
+    cutoff=datetime(2026,5,11,9,0)
+    refs=pl.DataFrame(dict(date=[now]*len(names),physical_contract=names,reference_kind=["observed_session_open"]*5+["last_observed_trade","observed_session_open"],
+        reference_trade_date=[now]*len(names),decision_ts=[cutoff]*len(names),
+        reference_available_by=[cutoff]*3+[cutoff+timedelta(minutes=1)]+[cutoff]*3,
+        reference_quote=[110.,102.,99.,100.,100.,100.,100.]))
+    for presence in (False,True):
+        out=opening_against_previous_session_close(refs,pl.DataFrame(rows),presence_only=presence).sort("physical_contract")
+        np.testing.assert_array_equal(out[PREVIOUS_CLOSE_FEATURES[1]].to_numpy(),[1,0,0,0,0,0,1])
+        np.testing.assert_allclose(out[PREVIOUS_CLOSE_FEATURES[0]].to_numpy(),[0 if presence else np.log(1.1),0,0,0,0,0,0])
 
 from downloader.artifact_io import sha256_file
 from scripts.prepare_tw_futures_decision_clocks import paired_entries
@@ -627,6 +651,21 @@ def test_quarantine_manifest_requires_exact_receipt_and_cannot_resume_legacy_clo
         execution_quarantine=dict(file=receipt.name, sha256=sha256_file(receipt), contract_days=1))
     path.with_name('manifest.json').write_text(json.dumps(manifest))
     validate_clock_source(path, daily_path=daily, rules_path=rules, decision_time='08:45')
+    approved = sha256_file(path.with_name('manifest.json'))
+    validate_clock_source(path, daily_path=daily, rules_path=rules, decision_time='08:45',
+                          existing_source_sha256=approved)
+    with pytest.raises(ValueError, match='approved SHA-256'):
+        validate_clock_source(path, daily_path=daily, rules_path=rules, decision_time='08:45',
+                              existing_source_sha256='0'*64)
+    invalid = pl.read_parquet(path).with_columns(pl.lit(None, dtype=pl.Float64).alias('entry_volume'))
+    original_entries = path.read_bytes()
+    invalid.write_parquet(path)
+    invalid_manifest = {**manifest, 'entries_sha256': sha256_file(path)}
+    path.with_name('manifest.json').write_text(json.dumps(invalid_manifest))
+    with pytest.raises(ValueError, match='synthetic fill'):
+        validate_clock_source(path, daily_path=daily, rules_path=rules, decision_time='08:45')
+    path.write_bytes(original_entries)
+    path.with_name('manifest.json').write_text(json.dumps(manifest))
     receipt.write_text(receipt.read_text() + ' ')
     with pytest.raises(ValueError, match='receipt'):
         validate_clock_source(path, daily_path=daily, rules_path=rules, decision_time='08:45')
@@ -634,6 +673,43 @@ def test_quarantine_manifest_requires_exact_receipt_and_cannot_resume_legacy_clo
     path.with_name('manifest.json').write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match='incompatible'):
         validate_clock_source(path, daily_path=daily, rules_path=rules, decision_time='08:45')
+
+
+def test_certified_recovery_retains_days_and_distinguishes_no_trade_from_unknown():
+    from scripts.derive_tw_futures_existing_source_clocks import KEYS, UNKNOWN, repair_entries
+
+    entries = pl.DataFrame(dict(date=[date(2011, 6, d) for d in (1, 2, 3, 4)],
+        physical_contract=['CTF:201106'] * 4, symbol=['slot1'] * 4,
+        entry_quote=[None, None, None, 12.], entry_volume=[0, 0, 0, 4],
+        status=[UNKNOWN, UNKNOWN, UNKNOWN, 'observed_minute']))
+    certified = entries.select(KEYS).head(2)
+    positive = certified.head(1).with_columns(pl.lit(13.).alias('entry_quote'),
+                                               pl.lit(2.).alias('entry_volume'))
+    recovered = repair_entries(entries, certified, positive)
+    assert recovered.select(KEYS).equals(entries.select(KEYS))
+    assert recovered['status'].to_list() == ['observed_minute', 'verified_no_window_trade', UNKNOWN, 'observed_minute']
+    assert recovered['entry_quote'].to_list() == [13., None, None, 12.]
+    assert recovered['entry_volume'].to_list() == [2, 0, 0, 4]
+    with pytest.raises(ValueError, match='parent execution quarantine'):
+        repair_entries(entries, entries.select(KEYS).tail(1), positive)
+    with pytest.raises(ValueError, match='unique verified days'):
+        repair_entries(entries, certified, positive.with_columns(pl.lit(1.5).alias('entry_volume')))
+
+
+def test_recovered_calendar_counts_only_market_days_as_decisions(tmp_path):
+    from scripts.derive_tw_futures_existing_source_clocks import clock_calendar_counts
+
+    first, holiday, last = [date(2012, 1, n) for n in (18, 19, 30)]
+    daily = tmp_path / 'daily.parquet'
+    pl.DataFrame({'date': [first, holiday, last],
+                  'accounting_only_date': [False, True, False]}).write_parquet(daily)
+    entries = pl.DataFrame({'date': [first, holiday, last],
+        'status': ['observed_minute', 'daily_not_executable', 'verified_no_window_trade']})
+    assert clock_calendar_counts(daily, entries) == (2, 1)
+    with pytest.raises(ValueError, match='account-only dates'):
+        clock_calendar_counts(daily, entries.with_columns(pl.lit('observed_minute').alias('status')))
+    with pytest.raises(ValueError, match='financial account calendar'):
+        clock_calendar_counts(daily, entries.filter(pl.col('date') != holiday))
 
 
 def test_universe_study_keeps_account_model_and_stopping_identical(tmp_path):

@@ -19,6 +19,7 @@ import unicodedata
 
 import numpy as np
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet
 
 from downloader.artifact_io import atomic_write_json, atomic_write_parquet, sha256_file
 from downloader.taifex_rule_parsing import margin_changes, temporal_mentions
@@ -1885,7 +1886,10 @@ def carry_cash_only_accounting_marks(physical: pl.DataFrame, calendar: pl.DataFr
 def physical_lifetime_calendar(observed: pl.DataFrame, final: pl.DataFrame,
                                market_dates: pl.DataFrame,
                                corporate: pl.DataFrame | None = None,
-                               delisting_rule: dict | None = None) -> tuple[pl.DataFrame, pl.DataFrame]:
+                               delisting_rule: dict | None = None,
+                               listing_evidence=None,
+                               listing_required_start: date | None = None,
+                               listing_required_end: date | None = None) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Partition observed codes/months by official settlement events.
 
     A code/month can be reused after an early settlement (DJF in 2010).
@@ -1995,6 +1999,12 @@ def physical_lifetime_calendar(observed: pl.DataFrame, final: pl.DataFrame,
             pl.when(delisted).then(pl.col('_next_session')).otherwise(None).alias('delisting_date'),
             pl.when(delisted).then(pl.lit(delisting_rule['law_source_sha256'])).otherwise(None).alias('delisting_law_sha256'),
         ).drop('_next_session')
+    if listing_evidence is None and (listing_required_start is not None or listing_required_end is not None):
+        raise ValueError('listing admission window requires its source evidence')
+    if listing_evidence is not None:
+        from stockagent.data.tw_futures_listing_evidence import bind_listing_evidence
+        lives = bind_listing_evidence(lives, listing_evidence,
+            required_start=listing_required_start,required_end=listing_required_end)
     calendar = (lives.with_columns(pl.date_ranges('first_observed_date', 'calendar_end').alias('date'))
         .explode('date', empty_as_null=True, keep_nulls=True)
         .join(dates, on='date', how='semi').sort('date', 'physical_instance'))
@@ -2014,7 +2024,7 @@ def load_preparation_final_settlements(path: Path) -> pl.DataFrame:
     receipt=json.loads(path.with_name('manifest.json').read_text())
     if receipt.get('schema_version')==1:
         load_final_settlements(path)
-        return pl.read_parquet(path)
+        return read_source_parquet(path)
     if (receipt.get('schema_version')!=2 or receipt.get('status')!='complete'
             or receipt.get('outputs',{}).get('futures_final_settlement_history',{}).get('sha256')!=sha256_file(path)
             or receipt.get('requires_product_specific_settlement_clock') is not True):
@@ -2029,7 +2039,7 @@ def load_preparation_final_settlements(path: Path) -> pl.DataFrame:
         if sha256_file(source_path)!=source['sha256']:
             raise ValueError('mixed final settlement raw source SHA mismatch')
         bound.add(source['sha256'])
-    frame=pl.read_parquet(path)
+    frame=read_source_parquet(path)
     required={'product','contract','settlement_date','final_settlement_price','final_settlement_value',
               'reported_date_role','settlement_method','source_sha256'}
     if required-set(frame.columns):
@@ -3596,12 +3606,18 @@ def corporate_native_table_candidates(
             if change and not fields.get('契約乘數') and index+1<len(entries):
                 npg,nti,nxt=entries[index+1];following=nxt['cells']
                 continuation=(npg['page']==page['page']+1 and nti==0 and not compact(nxt.get('caption',''))
-                    and following and all(len(r)==2 for r in following)
-                    and not compact(str(following[0][0] or '')))
+                    and following and all(len(r)==2 for r in following))
                 if continuation:
                     extra={compact(str(k or '')):compact(str(v or '')) for k,v in following if k}
                     multiplier=extra.get('契約乘數','')
-                    if (set(extra)=={'契約乘數'} and re.match(re.escape(change[2])+r'(?:契約|履約價格)乘數',multiplier)):
+                    empty_first = not compact(str(following[0][0] or ''))
+                    own_right = (fields.get('約定標的物','').startswith(change[2]+'約定標的物')
+                        and '優先參與現金增資' in fields['約定標的物'] and bool(fields.get('調整契約月份'))
+                        and len(extra)==len(following) and not (set(extra)&set(fields))
+                        and all(re.fullmatch(r'優先參與現金增資相當價值計算方式(?:註\d+)?', k)
+                                for k in set(extra)-{'契約乘數'}))
+                    if ((empty_first and set(extra)=={'契約乘數'} or own_right)
+                            and re.match(re.escape(change[2])+r'(?:契約|履約價格)乘數',multiplier)):
                         cells=[[str(k or ''),str(v or '')] for k,v in cells]
                         for key,value in following:
                             if not compact(str(key or '')):cells[-1][1]+='\n'+str(value or '')
@@ -5463,13 +5479,13 @@ def prepare_daily(daily_path: Path, evidence_path: Path, final_path: Path,
     final_manifest = json.loads(final_path.with_name("manifest.json").read_text())
     if final_manifest["outputs"]["futures_final_settlement_history"]["sha256"] != sha256_file(final_path):
         raise ValueError("final settlement source hash mismatch")
-    raw = pl.read_parquet(daily_path)
+    raw = read_source_parquet(daily_path)
     original_columns = raw.columns
     frame = raw.filter(pl.col("product").is_in(PRODUCTS) & pl.col("contract").str.contains(r"^\d{6}$")
                        & (pl.col("date") >= evidence["date"].min()) & (pl.col("date") <= end))
     frame = frame.join(evidence.select("date", "physical_contract", "official_settlement", "official_source_sha256"),
                        on=["date", "physical_contract"], how="left", validate="1:1")
-    final = pl.read_parquet(final_path).select(
+    final = read_source_parquet(final_path).select(
         pl.col("settlement_date").alias("date"), "product", "contract",
         pl.col("final_settlement_price").alias("_official_final"))
     frame = frame.join(final, on=["date", "product", "contract"], how="left", validate="m:1")

@@ -9,6 +9,8 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet, read_parquet_schema as read_source_parquet_schema
+from stockagent.data.working_parquet import source_is_file, source_name
 
 from stockagent.data.panel_cache import load_panel_cache_array
 from stockagent.data.tw_listing_admission import regular_market_admission_mask
@@ -489,7 +491,7 @@ def _write_partition_verification_receipt(
         "manifest_sha256": manifest_sha256,
         "partitions": contracts,
     }
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary = path.with_name(f".{source_name(path)}.{os.getpid()}.tmp")
     temporary.write_text(
         json.dumps(payload, sort_keys=True, separators=(",", ":")),
         encoding="utf-8",
@@ -507,7 +509,7 @@ def _partition_path(root: Path, summary: dict[str, Any]) -> Path:
     )
     for candidate in candidates:
         resolved = candidate.resolve()
-        if resolved.is_file():
+        if source_is_file(resolved):
             return resolved
     return candidates[-1].resolve()
 
@@ -711,7 +713,7 @@ class MinuteDatasetIndex:
             correction = (zeros, zeros.copy(), zeros.copy())
         else:
             rows = (
-                pl.scan_parquet(_partition_path(self.root, summary))
+                scan_source_parquet(_partition_path(self.root, summary))
                 .filter(
                     pl.col("symbol").cast(pl.String).is_in(excluded)
                     & pl.col("feature_valid").fill_null(False)
@@ -822,7 +824,7 @@ class MinuteDatasetIndex:
             "session_close",
             "session_exit_valid",
         ]
-        frame = pl.read_parquet(path, columns=columns).sort(["ts", "symbol"])
+        frame = read_source_parquet(path, columns=columns).sort(["ts", "symbol"])
         if frame.is_empty():
             raise RuntimeError(f"minute partition is empty: {path}")
 
@@ -991,7 +993,7 @@ def _resolve_panel_cache_array_root(
     dates_entry = metadata.get("arrays", {}).get("dates", {})
     relative = Path(str(dates_entry.get("file", "")))
     for candidate in (meta_path.parent, *meta_path.parents):
-        if relative.parts and (candidate / relative).is_file():
+        if relative.parts and source_is_file(candidate / relative):
             return candidate
     raise RuntimeError(
         f"minute daily-context metadata references a missing dates array: {meta_path}"
@@ -1010,9 +1012,9 @@ def _load_minute_daily_guidance(
 ) -> MinuteDailyGuidance:
     resolved = Path(path).resolve()
     manifest_path = minute_daily_guidance_manifest_path(resolved)
-    if not resolved.is_file():
+    if not source_is_file(resolved):
         raise RuntimeError(f"tw_minute daily-guidance parquet is missing: {resolved}")
-    if not manifest_path.is_file():
+    if not source_is_file(manifest_path):
         raise RuntimeError(
             f"tw_minute daily-guidance manifest is missing: {manifest_path}"
         )
@@ -1121,7 +1123,7 @@ def _load_minute_daily_guidance(
                 f"{missing_years}"
             )
 
-    schema = pl.read_parquet_schema(resolved)
+    schema = read_source_parquet_schema(resolved)
     required_columns = ("date", *minute_symbols)
     missing_symbols = [name for name in required_columns if name not in schema]
     if missing_symbols:
@@ -1129,7 +1131,7 @@ def _load_minute_daily_guidance(
             "tw_minute daily-guidance parquet lacks minute symbols: "
             f"{missing_symbols[:20]}"
         )
-    frame = pl.read_parquet(resolved, columns=list(required_columns)).with_columns(
+    frame = read_source_parquet(resolved, columns=list(required_columns)).with_columns(
         pl.col("date").cast(pl.Date)
     )
     guide_dates = frame["date"].to_numpy().astype("datetime64[D]")
@@ -1189,7 +1191,7 @@ def _load_minute_daily_feature_context(
     benchmark_name: str | None = None,
 ) -> MinuteDailyFeatureContext:
     resolved_meta = Path(meta_path).resolve()
-    if not resolved_meta.is_file():
+    if not source_is_file(resolved_meta):
         raise RuntimeError(
             f"tw_minute daily-context panel metadata is missing: {resolved_meta}"
         )
@@ -1203,7 +1205,7 @@ def _load_minute_daily_feature_context(
         if not isinstance(entry, dict) or not str(entry.get("file", "")):
             raise RuntimeError(f"tw_minute daily-context metadata lacks array {name!r}")
         path = (cache_root / str(entry["file"])).resolve()
-        if not path.is_file():
+        if not source_is_file(path):
             raise RuntimeError(
                 f"tw_minute daily-context array {name!r} is missing: {path}"
             )
@@ -1217,7 +1219,7 @@ def _load_minute_daily_feature_context(
     feature_names_path = (
         cache_root / str(metadata.get("feature_names_file", ""))
     ).resolve()
-    if not symbols_path.is_file() or not feature_names_path.is_file():
+    if not source_is_file(symbols_path) or not source_is_file(feature_names_path):
         raise RuntimeError("tw_minute daily-context symbol/feature metadata is missing")
     panel_symbols_payload = json.loads(symbols_path.read_text(encoding="utf-8"))
     cached_feature_payload = json.loads(feature_names_path.read_text(encoding="utf-8"))
@@ -1475,7 +1477,7 @@ def _load_minute_short_rules(
     """
 
     resolved = Path(path).resolve()
-    if not resolved.is_file():
+    if not source_is_file(resolved):
         raise RuntimeError(f"tw_minute short-rule parquet is missing: {resolved}")
     required = (
         "date",
@@ -1486,7 +1488,7 @@ def _load_minute_short_rules(
         "_twpub_short_capacity_shares_next_session",
     )
     frame = (
-        pl.scan_parquet(resolved)
+        scan_source_parquet(resolved)
         .select(required)
         .filter(
             pl.col("date").is_between(
@@ -1640,7 +1642,7 @@ def load_minute_dataset_index(
 ) -> MinuteDatasetIndex:
     resolved_root = Path(root).resolve()
     manifest_path = resolved_root / "manifest.json"
-    if not manifest_path.is_file():
+    if not source_is_file(manifest_path):
         raise RuntimeError(f"minute dataset manifest is missing: {manifest_path}")
     manifest = _read_json(manifest_path)
     if manifest.get("schema_version") != MINUTE_DATASET_SCHEMA_VERSION:
@@ -1689,7 +1691,7 @@ def load_minute_dataset_index(
     partition_contracts: list[dict[str, int | str]] = []
     for summary in partition_summaries:
         path = _partition_path(resolved_root, summary)
-        if not path.is_file():
+        if not source_is_file(path):
             raise RuntimeError(f"minute partition is missing: {path}")
         contract = _partition_stat_contract(path)
         contract["expected_sha256"] = str(summary.get("output_sha256", ""))

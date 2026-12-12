@@ -12,14 +12,10 @@ import argparse
 import csv
 from datetime import date, datetime, timedelta, timezone
 from fnmatch import fnmatchcase
-import hashlib
 import io
 import json
 from pathlib import Path
 import sys
-
-import polars as pl
-import pyarrow.parquet as pq
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -35,7 +31,13 @@ from scripts.build_bybit_crypto_public_daily_features import (  # noqa: E402
     SEC_MARKET_FEATURES,
 )
 from stockagent.config import load_config  # noqa: E402
-from downloader.artifact_io import atomic_write_json, atomic_write_text  # noqa: E402
+from stockagent.data import polars_io as pl  # noqa: E402
+from stockagent.data.partitioned_parquet import (  # noqa: E402
+    ParquetSource,
+    discover_sources,
+    resolve_source,
+)
+from downloader.artifact_io import atomic_write_json, atomic_write_text, sha256_file  # noqa: E402
 
 
 DEFAULT_CONFIG = ROOT / "configs/markets/bybit_perpetual_daily_0005_historical_pit_v1.yaml"
@@ -55,14 +57,6 @@ HISTORICAL_CONTRACTS = {
     "historical_initial_release_next_utc_day",
     "historical_acceptance_time_with_registry_selection_risk",
 }
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _selected(name: str, include: list[str], exclude: list[str], zero: list[str]) -> bool:
@@ -110,30 +104,6 @@ def _source_status(
     return "historical_selected"
 
 
-def _nonzero_counts(path: Path, names: list[str]) -> dict[str, int]:
-    if not names:
-        return {}
-    values = (
-        pl.scan_parquet(path)
-        .select(
-            [
-                (
-                    pl.col(name).cast(pl.Float64, strict=False)
-                    .is_finite()
-                    .fill_null(False)
-                    & (pl.col(name) != 0)
-                )
-                .sum()
-                .alias(name)
-                for name in names
-            ]
-        )
-        .collect(engine="streaming")
-        .row(0, named=True)
-    )
-    return {name: int(value or 0) for name, value in values.items()}
-
-
 def build_inventory(
     root: Path,
     config_path: Path,
@@ -151,12 +121,42 @@ def build_inventory(
         raise ValueError("training config and physical daily tree disagree on 00:05/v6")
     if daily_summary.get("failed_symbols"):
         raise ValueError("daily materialization has failed symbols")
-    if _sha256(public_path) != public_summary.get("output_sha256"):
+    # Use the same sealed source for the byte proof, schema and projected values.
+    public_source = resolve_source(public_path)
+    if sha256_file(public_source) != public_summary.get("output_sha256"):
         raise ValueError("public feature parquet differs from its build receipt")
-    if _sha256(quality_path) != public_summary.get("quality_sha256"):
+    if sha256_file(quality_path) != public_summary.get("quality_sha256"):
         raise ValueError("public feature quality CSV differs from its build receipt")
+    quality = _read_quality(quality_path)
+    feature_names = [row["feature"] for row in quality]
+    with ParquetSource(public_source) as snapshot:
+        public_rows = snapshot.metadata.num_rows
+        if public_summary.get("output_rows", public_rows) != public_rows:
+            raise ValueError("public feature row count differs from its build receipt")
+        if (
+            len(feature_names) != len(set(feature_names))
+            or set(feature_names) != set(snapshot.schema.names) - {"date", "symbol"}
+        ):
+            raise ValueError("feature quality CSV does not cover the exact public schema")
+        market_rows, *nonzero_counts = (
+            snapshot.scan()
+            .select(
+                (pl.col("symbol") == "__MARKET__").sum().alias("symbol"),
+                *[
+                    (
+                        pl.col(name).cast(pl.Float64, strict=False).is_finite().fill_null(False)
+                        & (pl.col(name) != 0)
+                    ).sum().alias(name)
+                    for name in feature_names
+                ],
+            )
+            .collect(engine="streaming")
+            .row(0)
+        )
+    nonzero = dict(zip(feature_names, map(int, nonzero_counts), strict=True))
+    symbol_rows = public_rows - int(market_rows)
 
-    daily_files = sorted(daily_root.glob("*_features.parquet"))
+    daily_files = discover_sources(daily_root)
     dates = []
     daily_rows = 0
     candidate_complete_rows = 0
@@ -187,19 +187,6 @@ def build_inventory(
             candidate_complete_rows += int(metrics["candidate"])
     daily_first = min(dates) if dates else None
     daily_last = max(dates) if dates else None
-    public_rows = pq.ParquetFile(public_path).metadata.num_rows
-    market_rows = (
-        pl.scan_parquet(public_path)
-        .select((pl.col("symbol") == "__MARKET__").sum())
-        .collect(engine="streaming")
-        .item()
-    )
-    symbol_rows = public_rows - int(market_rows)
-    quality = _read_quality(quality_path)
-    public_names = set(pq.read_schema(public_path).names)
-    if {row["feature"] for row in quality} != public_names - {"date", "symbol"}:
-        raise ValueError("feature quality CSV does not cover the exact public schema")
-    nonzero = _nonzero_counts(public_path, [row["feature"] for row in quality])
     included = list(config.data.feature_include)
     excluded = list(config.data.feature_exclude)
     zero = list(config.data.feature_zero_fill)

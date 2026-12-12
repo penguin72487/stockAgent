@@ -965,24 +965,27 @@ class WindowedSplitTensors:
 
     def _derivative_candidate_items(
         self,
-        candidate_features: torch.Tensor | None,
-        candidate_mask: torch.Tensor | None,
+        selection: torch.Tensor | slice,
         device: torch.device,
         non_blocking: bool,
         timing: Any | None,
     ) -> dict[str, torch.Tensor]:
-        if candidate_features is None and candidate_mask is None:
+        if self.derivative_candidate_features is None and self.derivative_candidate_mask is None:
             return {}
-        if candidate_features is None or candidate_mask is None:
+        if self.derivative_candidate_features is None or self.derivative_candidate_mask is None:
             raise RuntimeError(
                 "derivative candidate features and mask must be present as a pair"
             )
+        indices = (torch.arange(selection.start, selection.stop, device=device)
+                   if isinstance(selection, slice)
+                   else self._to_device(selection, device, non_blocking, timing))
         return {
+            "derivative_panel_index": indices,
             "derivative_candidate_features": self._to_device(
-                candidate_features, device, non_blocking, timing
+                self.derivative_candidate_features[selection], device, non_blocking, timing
             ),
             "derivative_candidate_mask": self._to_device(
-                candidate_mask, device, non_blocking, timing
+                self.derivative_candidate_mask[selection], device, non_blocking, timing
             ),
         }
 
@@ -1640,12 +1643,7 @@ class WindowedSplitTensors:
                 overnight_log_returns, device, non_blocking, prepare_timing
             ),
             **self._derivative_candidate_items(
-                None
-                if self.derivative_candidate_features is None
-                else self.derivative_candidate_features[date_idx],
-                None
-                if self.derivative_candidate_mask is None
-                else self.derivative_candidate_mask[date_idx],
+                date_idx,
                 device,
                 non_blocking,
                 prepare_timing,
@@ -1793,12 +1791,7 @@ class WindowedSplitTensors:
                 overnight_log_returns, device, non_blocking, prepare_timing
             ),
             **self._derivative_candidate_items(
-                None
-                if self.derivative_candidate_features is None
-                else self.derivative_candidate_features[date_idx],
-                None
-                if self.derivative_candidate_mask is None
-                else self.derivative_candidate_mask[date_idx],
+                date_idx,
                 device,
                 non_blocking,
                 prepare_timing,
@@ -1942,12 +1935,7 @@ class WindowedSplitTensors:
                 overnight_log_returns, device, non_blocking, prepare_timing
             ),
             **self._derivative_candidate_items(
-                None
-                if self.derivative_candidate_features is None
-                else self.derivative_candidate_features[date_idx],
-                None
-                if self.derivative_candidate_mask is None
-                else self.derivative_candidate_mask[date_idx],
+                date_idx,
                 device,
                 non_blocking,
                 prepare_timing,
@@ -2092,12 +2080,7 @@ class WindowedSplitTensors:
                 overnight_log_returns, device, non_blocking, prepare_timing
             ),
             **self._derivative_candidate_items(
-                None
-                if self.derivative_candidate_features is None
-                else self.derivative_candidate_features.narrow(0, date_start, rows),
-                None
-                if self.derivative_candidate_mask is None
-                else self.derivative_candidate_mask.narrow(0, date_start, rows),
+                slice(date_start, date_start + rows),
                 device,
                 non_blocking,
                 prepare_timing,
@@ -2250,12 +2233,7 @@ class WindowedSplitTensors:
                 overnight_log_returns, device, non_blocking, prepare_timing
             ),
             **self._derivative_candidate_items(
-                None
-                if self.derivative_candidate_features is None
-                else self.derivative_candidate_features.narrow(0, date_start, rows),
-                None
-                if self.derivative_candidate_mask is None
-                else self.derivative_candidate_mask.narrow(0, date_start, rows),
+                slice(date_start, date_start + rows),
                 device,
                 non_blocking,
                 prepare_timing,
@@ -2409,12 +2387,7 @@ class WindowedSplitTensors:
                 overnight_log_returns, device, non_blocking, prepare_timing
             ),
             **self._derivative_candidate_items(
-                None
-                if self.derivative_candidate_features is None
-                else self.derivative_candidate_features.narrow(0, date_start, rows),
-                None
-                if self.derivative_candidate_mask is None
-                else self.derivative_candidate_mask.narrow(0, date_start, rows),
+                slice(date_start, date_start + rows),
                 device,
                 non_blocking,
                 prepare_timing,

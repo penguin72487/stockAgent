@@ -57,7 +57,7 @@ TW_CURRENT_RULE_ORDINAL = int(np.iinfo(np.int64).max)
 # A bounded historical registry for the selected all-futures intraday archive.
 # This is deliberately not a latest-specification fallback for arbitrary dates.
 # Sources, product identity and limits: docs/tw_futures_price_grid_evidence_2026-09-27.md.
-TAIFEX_FUTURES_HISTORY_CONTRACT_VERSION = 7
+TAIFEX_FUTURES_HISTORY_CONTRACT_VERSION = 8
 TAIFEX_FUTURES_HISTORY_FIRST_DATE = np.datetime64("2020-03-23", "D")
 TAIFEX_STOCK_FUTURES_HISTORY_FIRST_DATE = np.datetime64("2011-01-03", "D")
 TAIFEX_ETF_FUTURES_HISTORY_FIRST_DATE = np.datetime64("2014-10-06", "D")
@@ -76,6 +76,9 @@ _TAIFEX_INDEX_HISTORY = {
     "T5F": (1.0, "2011-01-03", "2022-09-22"),
     "GTF": (0.05, "2011-01-03", None),
     "XIF": (1.0, "2011-01-03", None),
+    # TAIFEX 2016-11 I5F specification and the 2019 delisting notice.
+    # September 27 is the final cash settlement date, after trading ends.
+    "I5F": (1.0, "2016-11-07", "2019-09-27"),
     "TJF": (0.25, "2020-03-23", None),
     "UDF": (1.0, "2020-03-23", None),
     "SPF": (0.25, "2020-03-23", None),
@@ -396,6 +399,8 @@ def taifex_futures_day_session_minutes(
         (), day, product_code, asset_class,
     )
     product = str(products.item())
+    if product == "I5F":
+        return 525, 1080 if is_last_trading_day else 1095
     if product == "TJF":
         return 480, 975
     # The reviewed US/UK specifications keep the full day envelope on expiry;

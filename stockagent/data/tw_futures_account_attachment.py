@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
+from stockagent.data.polars_io import scan_parquet as scan_source_parquet
 
 from stockagent.data import tw_futures_margin as margin
 from stockagent.data.panel import PanelData
@@ -34,6 +35,9 @@ _KNOWN_BROKER_HOLIDAY_ACCOUNT_DATES = (
     "2022-01-27", "2022-01-28", "2023-01-18", "2023-01-19",
     "2024-02-06", "2024-02-07", "2025-01-23", "2025-01-24",
     "2026-02-12", "2026-02-13",
+)
+_EARLY_UNVERIFIED_PROCESSING_DATES = (
+    "2011-01-31", "2011-02-01", "2012-01-19", "2012-01-20",
 )
 
 
@@ -98,7 +102,7 @@ def _reject_unreviewed_holiday_valuations(
     list cannot prove the account is complete when a different product is held.
     Merely tagging some observations does not certify the remaining positions.
     """
-    frame = pl.scan_parquet(path)
+    frame = scan_source_parquet(path)
     schema = frame.collect_schema()
     required = {"date", "product", "accounting_only_date", "cash_settlement"}
     if not required <= set(schema.names()):
@@ -141,6 +145,8 @@ def attach_configured_futures_account_calendar(panel: PanelData, config) -> Pane
     created for an account-only node. Source/calendar identities are bound to
     the canonical attachment and its immutable manifests.
     """
+    from stockagent.data.futures_feature_hierarchy import validate_axes
+    validate_axes(panel,config)
     trading = config.trading
     if (trading.execution_mode != "tw_stock_context_futures_portfolio"
             or trading.tw_futures_portfolio_capital_basis != "initial_margin"
@@ -149,31 +155,59 @@ def attach_configured_futures_account_calendar(panel: PanelData, config) -> Pane
         raise ValueError("dual account attachment requires the configured carrying margin clock")
     dates = np.asarray(panel.dates, dtype="datetime64[D]")
     clock_path = Path(trading.tw_futures_portfolio_entry_clock_path)
-    clock = json.loads(clock_path.with_name("manifest.json").read_text())
+    existing_source_sha = getattr(trading, "tw_futures_existing_source_clock_sha256", None)
+    if existing_source_sha is not None:
+        from stockagent.data.tw_futures_decision_clock import read_clock_manifest
+        clock, _, _ = read_clock_manifest(clock_path, trading.tw_futures_portfolio_decision_time,
+                                          existing_source_sha256=existing_source_sha)
+    else:
+        clock = json.loads(clock_path.with_name("manifest.json").read_text())
     if not len(dates) or str(dates[0]) != clock.get("start_date") or str(dates[-1]) != clock.get("end_date"):
         raise ValueError("dual account panel must first be clipped to the verified clock horizon")
     daily_path = Path(trading.tw_futures_portfolio_data_path)
+    flat_scope = None
+    flat_scope_path = getattr(trading, "tw_futures_flat_holiday_scope_path", None)
     holiday_source = None
+    valuation_source = None
     holiday_path = getattr(trading, "tw_futures_holiday_account_dates_source", None)
-    if holiday_path is None:
+    if flat_scope_path is not None:
+        from stockagent.data.tw_futures_holiday_flat_scope import read_flat_holiday_scope
+
+        required = {
+            day for day in (*_EARLY_UNVERIFIED_PROCESSING_DATES, *_KNOWN_BROKER_HOLIDAY_ACCOUNT_DATES)
+            if str(dates[0]) < day < str(dates[-1])
+        }
+        flat_scope = read_flat_holiday_scope(
+            Path(flat_scope_path), trading.tw_futures_flat_holiday_scope_sha256, dates,
+            required_exclusions=required,
+        )
+    elif holiday_path is None:
         # Preserve the original failure boundary without reading a source that
         # cannot establish the early processing dates.
         _reject_unreviewed_early_holiday_calendars(dates)
     else:
         from stockagent.data.tw_futures_holiday_account_dates import load_holiday_account_dates
         holiday_source = load_holiday_account_dates(Path(holiday_path), workspace=Path.cwd())
-    days = pl.scan_parquet(daily_path).select("date", "accounting_only_date").unique().sort("date").collect()
+    days = scan_source_parquet(daily_path).select("date", "accounting_only_date").unique().sort("date").collect()
     if days["date"].is_duplicated().any() or days["accounting_only_date"].null_count():
         raise ValueError("futures source calendar has ambiguous account-only classification")
-    early_holidays = _reject_unreviewed_early_holiday_calendars(dates, source=holiday_source, days=days)
-    _reject_missing_holiday_account_dates(days, dates)
-    valuation_source = None
-    valuation_path = getattr(trading, "tw_futures_holiday_valuation_source", None)
-    if valuation_path is not None:
-        from stockagent.data.tw_futures_holiday_c11 import load_holiday_c11
-        valuation_source = load_holiday_c11(Path(valuation_path), workspace=Path.cwd())
-    _reject_unreviewed_holiday_valuations(
-        daily_path, dates, extra_holiday_dates=early_holidays, source=valuation_source)
+    if flat_scope is None:
+        early_holidays = _reject_unreviewed_early_holiday_calendars(dates, source=holiday_source, days=days)
+        _reject_missing_holiday_account_dates(days, dates)
+        valuation_path = getattr(trading, "tw_futures_holiday_valuation_source", None)
+        if valuation_path is not None:
+            from stockagent.data.tw_futures_holiday_c11 import load_holiday_c11
+            valuation_source = load_holiday_c11(Path(valuation_path), workspace=Path.cwd())
+        _reject_unreviewed_holiday_valuations(
+            daily_path, dates, extra_holiday_dates=early_holidays, source=valuation_source)
+    else:
+        horizon = days.filter(pl.col("date").is_between(dates[0].item(), dates[-1].item()))
+        classified_exclusion = pl.col("date").is_in(flat_scope.excluded_dates)
+        unexpected = horizon.filter(
+            classified_exclusion != pl.col("accounting_only_date")
+        )
+        if unexpected.height:
+            raise ValueError("flat holiday scope conflicts with market or account-only source dates")
     calendar = build_futures_account_calendar(
         dates, days["date"].to_numpy(), days["accounting_only_date"].to_numpy(),
     )
@@ -190,6 +224,22 @@ def attach_configured_futures_account_calendar(panel: PanelData, config) -> Pane
     daily = attached.stock_context_futures_portfolio_daily
     if daily is None or daily.integer_execution is None:
         raise ValueError("configured dual account lacks the exact integer tape")
+    if flat_scope is not None:
+        from stockagent.data.tw_futures_holiday_flat_scope import (
+            HOLIDAY_FLAT_POLICY, apply_flat_holiday_entry_scope, flat_holiday_entry_scope,
+        )
+
+        rejected, final_cash = flat_holiday_entry_scope(
+            flat_scope, daily_path=daily_path,
+            rules_path=Path(trading.tw_futures_portfolio_margin_rules_path),
+        )
+        apply_flat_holiday_entry_scope(daily, calendar, rejected, final_cash)
+        clock_metadata = {
+            **daily.decision_clock_contract,
+            "holiday_entry_policy": HOLIDAY_FLAT_POLICY,
+            "holiday_exclusion_scope_sha256": flat_scope.sha256,
+        }
+        daily = replace(daily, decision_clock_contract=clock_metadata)
     events = np.asarray(daily.integer_execution[calendar.account_only_indices], dtype=np.float32)
     capacity = events[..., [1, 8]]
     if np.any(~np.isfinite(capacity)) or np.any(capacity != 0):
@@ -204,4 +254,11 @@ def attach_configured_futures_account_calendar(panel: PanelData, config) -> Pane
         if isinstance(value, np.ndarray) and value.ndim and len(value) == len(calendar.dates):
             updates[field.name] = value[calendar.decision_indices]
     updates.update(futures_account_calendar=calendar, account_only_integer_execution=events)
-    return replace(panel, stock_context_futures_portfolio_daily=replace(daily, **updates))
+    attached = replace(panel, stock_context_futures_portfolio_daily=replace(daily, **updates))
+    from stockagent.data.tw_futures_issuer_route import verify_attached_route
+    verify_attached_route(attached, config)
+    from stockagent.data.tw_futures_horizon import verify_attached_horizon
+    verify_attached_horizon(attached, config)
+    from stockagent.data.futures_one_lot_value import verify_native_account
+    verify_native_account(attached, config)
+    return attached

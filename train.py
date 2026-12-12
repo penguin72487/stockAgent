@@ -69,6 +69,19 @@ def _attach_configured_stock_context_futures_panel(panel, config):
             f"decision_sessions={len(panel.dates)}",
             flush=True,
         )
+    if prepared_root := os.environ.get("STOCKAGENT_DATED_FUTURES_SNAPSHOT"):
+        from stockagent.data.tw_futures_account_snapshot import attach_futures_account_snapshot
+
+        try:
+            cached = attach_futures_account_snapshot(
+                panel, config, Path(prepared_root), os.environ["STOCKAGENT_DATED_FUTURES_SNAPSHOT_SHA256"],
+            )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"[futures-account] prepared arrays rejected; rebuilding from checked sources ({exc})",
+                  flush=True)
+        else:
+            print(f"[futures-account] verified prepared arrays: {prepared_root}", flush=True)
+            return cached
     return attach_configured_futures_account_calendar(panel, config)
 
 
@@ -899,7 +912,7 @@ def _build_panel_kwargs(config) -> dict:
     }
 
 
-def _preflight_day_trade_carry_abi(config) -> None:
+def _preflight_day_trade_carry_abi(config, *, materialization_year: int | None = None) -> None:
     """Reject a mixed physical-source implementation before loading a panel.
 
     A pinned service can run a workspace-root entrypoint outside the pinned
@@ -920,6 +933,8 @@ def _preflight_day_trade_carry_abi(config) -> None:
         "entry_remainder_policy", "terminal_liquidation_unlimited_capacity",
         "short_limit_up_penalty_rate", "sparse_event_slots",
     }
+    if materialization_year is not None:
+        required.add("materialization_year")
     parameters = inspect.signature(build_prepared_day_trade_carry_source).parameters
     keyword_kinds = {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}
     missing_parameters = sorted(
@@ -990,9 +1005,22 @@ def _panel_input_read_guard(config, *, mode: str):
         yield physical_path
 
 
-def _build_panel_rank_coordinated(build_panel, config, active_strategy: str, *, inference: bool = False):
+def _build_panel_rank_coordinated(build_panel, config, active_strategy: str, *, inference: bool = False,
+                                  optional_history_panel_cache: bool = False):
     kwargs = _build_panel_kwargs(config)
+    if optional_history_panel_cache:
+        if (not inference or active_strategy != "none" or _distributed_world_size() != 1
+                or str(config.trading.execution_mode) != "tw_day_trade"):
+            raise ValueError("an optional history panel cache requires single-process TW day-trade inference")
+        # The original builder still checks its sources, validates the panel,
+        # and attempts a guarded cache write. Only its disposable copy is optional.
+        kwargs["allow_cache_write_deferred"] = True
     def attach_features(panel):
+        financial = getattr(config.training, "financial_transformer", None)
+        if (getattr(financial,"futures_one_lot_manifest_path",None)
+                or getattr(financial,"futures_margin_price_manifest_path",None)):
+            from stockagent.data.futures_one_lot_value import calendar_only_panel
+            return calendar_only_panel(panel)
         manifest = getattr(config.data, "factorized_feature_manifest", "")
         if manifest:
             manifest = Path(manifest).resolve(strict=True)
@@ -1549,6 +1577,8 @@ def parse_args() -> argparse.Namespace:
         help="Start from this fold id (inclusive), e.g. --start-fold 7",
     )
     parser.add_argument("--max-folds", type=int, default=None, help="Run at most this many folds after --start-fold filtering.")
+    parser.add_argument("--optional-history-panel-cache", action="store_true",
+                        help="Allow a completed single-process TW yearly inference panel to remain in RAM if cache admission is denied.")
     parser.add_argument("--inference-year", type=int, default=None,
                         help="Rebuild only this owned test calendar year; retain prior feature context and validation evidence.")
     parser.add_argument(
@@ -1871,6 +1901,33 @@ def _order_training_folds(folds, *, order, warm_start_from_previous_fold=False):
     return sorted(folds, key=lambda fold: fold.fold_id, reverse=order == "descending")
 
 
+def _preflight_futures_margin_source(config) -> None:
+    if config.trading.tw_futures_portfolio_capital_basis != "initial_margin":
+        return
+    prepared_root = os.environ.get("STOCKAGENT_DATED_FUTURES_SNAPSHOT")
+    if prepared_root and config.trading.execution_mode == "tw_stock_context_futures_portfolio":
+        from stockagent.data.tw_futures_account_snapshot import verify_futures_snapshot_margin_sources
+
+        try:
+            verify_futures_snapshot_margin_sources(
+                config, Path(prepared_root), os.environ["STOCKAGENT_DATED_FUTURES_SNAPSHOT_SHA256"],
+            )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"[futures-margin preflight] revalidating source ({exc})", flush=True)
+        else:
+            print("[futures-margin preflight] verified prepared source inventory", flush=True)
+            return
+    from stockagent.data.tw_futures_margin import validate_margin_rule_source
+
+    try:
+        validate_margin_rule_source(
+            config.trading.tw_futures_portfolio_margin_rules_path,
+            config.trading.tw_futures_portfolio_data_path,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        raise SystemExit(f"[futures-margin preflight] {exc}") from exc
+
+
 def main() -> None:
     global _ACTIVE_OUTPUT_DIR
     startup_timing = _StartupTimingRecorder()
@@ -1881,21 +1938,14 @@ def main() -> None:
         warm_start_from_previous_fold=config.training.warm_start_from_previous_fold)
     mode = args.mode if args.mode is not None else config.runner.mode
     if args.inference_year is not None and (
-            mode != "infer" or config.trading.execution_mode != "tw_day_trade"
-            or not config.trading.tw_day_trade_unlimited_margin_conversion):
-        raise ValueError("inference-year is restricted to fresh-split physical TW day-trade inference")
+            mode != "infer" or config.trading.execution_mode != "tw_day_trade"):
+        raise ValueError("inference-year is restricted to fresh-split TW day-trade inference")
     # Fail before cold restores, large panel allocation or a trainer launch.
+    if args.optional_history_panel_cache and args.inference_year is None:
+        raise ValueError("optional history panel cache requires an explicit inference-year")
     _day_trade_physical_source_path(config, mode=mode)
-    _preflight_day_trade_carry_abi(config)
-    if config.trading.tw_futures_portfolio_capital_basis == "initial_margin":
-        from stockagent.data.tw_futures_margin import validate_margin_rule_source
-        try:
-            validate_margin_rule_source(
-                config.trading.tw_futures_portfolio_margin_rules_path,
-                config.trading.tw_futures_portfolio_data_path,
-            )
-        except (FileNotFoundError, ValueError) as exc:
-            raise SystemExit(f"[futures-margin preflight] {exc}") from exc
+    _preflight_day_trade_carry_abi(config, materialization_year=args.inference_year)
+    _preflight_futures_margin_source(config)
     if (config.trading.execution_mode == "tw_stock_context_futures_portfolio"
             and config.trading.tw_futures_portfolio_holding_policy == "intraday"):
         from stockagent.data.tw_all_futures_intraday import validate_all_futures_intraday_data
@@ -2231,7 +2281,8 @@ def main() -> None:
         return
 
     with _panel_input_read_guard(config, mode=mode) as physical_public_feature_path:
-        panel = _build_panel_rank_coordinated(build_panel, config, active_strategy, inference=mode == "infer")
+        panel = _build_panel_rank_coordinated(build_panel, config, active_strategy, inference=mode == "infer",
+                                              optional_history_panel_cache=args.optional_history_panel_cache)
         if (str(config.trading.execution_mode) == "tw_stock_context_futures_portfolio"
                 and config.trading.tw_futures_portfolio_benchmark_mode == "tx_front_rolling_1x_gross"):
             from stockagent.data.panel import slice_panel_end
@@ -2772,6 +2823,9 @@ def main() -> None:
             flush=True,
         )
     if args.check_data_only:
+        from stockagent.training.trainer import _validate_tx_account_report_plan
+
+        _validate_tx_account_report_plan(panel, folds, config)
         source = getattr(panel, "day_trade_carry_source", None)
         source_payload = (
             None

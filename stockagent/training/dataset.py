@@ -1522,6 +1522,7 @@ class CrossSectionalDataset(Dataset[dict[str, torch.Tensor]]):
                 {}
                 if self.derivative_candidate_features_t is None
                 else {
+                    "derivative_panel_index": torch.as_tensor(date_idx, dtype=torch.long),
                     "derivative_candidate_features": (
                         self.derivative_candidate_features_t[date_idx]
                     ),
@@ -1618,6 +1619,8 @@ def collate_batch(
             batch["volume_notional"] = torch.stack(
                 [s["volume_notional"] for s in samples]
             )
+        if "derivative_panel_index" in samples[0]:
+            batch["derivative_panel_index"] = torch.stack([s["derivative_panel_index"] for s in samples])
         if "derivative_candidate_features" in samples[0]:
             batch["derivative_candidate_features"] = torch.stack(
                 [s["derivative_candidate_features"] for s in samples]
@@ -1690,6 +1693,8 @@ def collate_batch(
     }
     if "volume_notional" in template:
         batch["volume_notional"] = _pad_tensor_list("volume_notional")
+    if "derivative_panel_index" in template:
+        batch["derivative_panel_index"] = _pad_tensor_list("derivative_panel_index")
     if "derivative_candidate_features" in template:
         batch["derivative_candidate_features"] = _pad_tensor_list(
             "derivative_candidate_features"

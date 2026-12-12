@@ -1,8 +1,10 @@
 """Verified node-local derivatives of immutable normalized CSR observations."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import time
@@ -19,11 +21,25 @@ _NAMES = ("crow", "columns", "values", "zero_value")
 
 
 def _sha256(path):
-    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        for part in iter(lambda: handle.read(8 * 1024**2), b""):
-            digest.update(part)
-    return digest.hexdigest()
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _read_verified_array(directory, name, proof):
+    path = (directory / proof["path"]).resolve(strict=True)
+    if not path.is_relative_to(directory):
+        raise ValueError("normalized CSR cache array escaped its block")
+    before = path.stat()
+    if before.st_size != proof["size"] or _sha256(path) != proof["sha256"]:
+        raise ValueError(f"normalized CSR cache content changed: {name}")
+    array = np.load(path, mmap_mode="r", allow_pickle=False)
+    after = path.stat()
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        raise ValueError(f"normalized CSR cache changed during read: {name}")
+    if list(array.shape) != proof["shape"] or array.dtype.str != proof["dtype"]:
+        raise ValueError(f"normalized CSR cache array ABI changed: {name}")
+    return array
 
 
 class NormalizedCSRDiskCache:
@@ -33,6 +49,11 @@ class NormalizedCSRDiskCache:
         digest = hashlib.sha256(json.dumps(self.identity, sort_keys=True,
             separators=(",", ":"), allow_nan=False).encode()).hexdigest()
         self.root = admit_output(Path(root), "cache") / digest
+        verify_threads = int(os.environ.get("STOCKAGENT_SPARSE_CSR_VERIFY_THREADS", "1"))
+        if not 1 <= verify_threads <= len(_NAMES):
+            raise ValueError("normalized CSR verification threads must be within 1..4")
+        self._verify_pool = (ThreadPoolExecutor(max_workers=verify_threads, thread_name_prefix="csr-verify")
+                             if verify_threads > 1 else None)
         self.stats = dict(hits=0, misses=0, writes=0, rejected=0,
                           verified_bytes=0, capacity_skips=0, read_s=0., write_s=0.)
 
@@ -43,19 +64,14 @@ class NormalizedCSRDiskCache:
         manifest = json.loads(ready.read_text())
         if manifest["identity"] != self.identity or manifest["block"] != expected:
             raise ValueError("normalized CSR cache identity changed")
-        result = {}
-        for name in _NAMES:
-            proof = manifest["arrays"][name]
-            path = (directory / proof["path"]).resolve(strict=True)
-            if not path.is_relative_to(directory.resolve()):
-                raise ValueError("normalized CSR cache array escaped its block")
-            if path.stat().st_size != proof["size"] or _sha256(path) != proof["sha256"]:
-                raise ValueError(f"normalized CSR cache content changed: {name}")
-            array = np.load(path, mmap_mode="r", allow_pickle=False)
-            if list(array.shape) != proof["shape"] or array.dtype.str != proof["dtype"]:
-                raise ValueError(f"normalized CSR cache array ABI changed: {name}")
-            self.stats["verified_bytes"] += proof["size"]
-            result[name] = array
+        directory = directory.resolve()
+        proofs = [manifest["arrays"][name] for name in _NAMES]
+        if self._verify_pool is None:
+            arrays = [_read_verified_array(directory, name, proof) for name, proof in zip(_NAMES, proofs)]
+        else:
+            arrays = list(self._verify_pool.map(_read_verified_array, (directory,) * len(_NAMES), _NAMES, proofs))
+        result = dict(zip(_NAMES, arrays))
+        self.stats["verified_bytes"] += sum(proof["size"] for proof in proofs)
         crow, columns, values, zero = (result[n] for n in _NAMES)
         rows, features = expected["shape"]
         if (crow.dtype != np.int32 or columns.dtype != np.int32

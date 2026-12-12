@@ -34,6 +34,76 @@ REPO = Path(__file__).resolve().parents[1]
 WORKER = REPO / "stockagent/training_rescue_worker.py"
 
 
+def test_blocked_nvml_census_reads_only_nvidia_kernel_waits(tmp_path):
+    from stockagent.training_rescue_worker import _blocked_nvml_probes
+
+    for pid, name, state in [(23, "nvidia-smi", "D"), (7, "nvidia-smi", "D"),
+                             (8, "nvidia-smi", "S"), (9, "train", "D")]:
+        proc = tmp_path / str(pid)
+        proc.mkdir()
+        (proc / "comm").write_text(name + "\n")
+        (proc / "stat").write_text(f"{pid} ({name}) {state} 1 2 3\n")
+    (tmp_path / "disappeared").mkdir()
+    assert _blocked_nvml_probes(tmp_path) == [7, 23]
+
+
+def test_health_keeps_checkpoint_capture_available_during_known_kernel_wait(monkeypatch):
+    from stockagent import training_rescue_worker as worker
+
+    monkeypatch.setattr(worker, "_blocked_nvml_probes", lambda: [23])
+    monkeypatch.setattr(worker, "node_identity", lambda: {"boot_id": "original"})
+    def forbidden(*args, **kwargs):
+        pytest.fail("known blocked NVML must not launch another GPU probe")
+    monkeypatch.setattr(worker.subprocess, "Popen", forbidden)
+    result = worker.health()
+    assert result == {"state": "gpu_fault", "reason": "nvml_probe_kernel_wait",
+                      "blocked_probe_pids": [23], "new_probe_started": False,
+                      "node_identity": {"boot_id": "original"}}
+
+
+def test_health_timeout_never_waits_without_bound_for_kernel_exit(monkeypatch):
+    from stockagent import training_rescue_worker as worker
+
+    calls = []
+    class BlockedProbe:
+        pid = 23
+        returncode = None
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        def communicate(self, *, timeout):
+            calls.append(timeout)
+            raise subprocess.TimeoutExpired("nvidia-smi", timeout)
+        def kill(self):
+            calls.append("kill_owned_probe")
+        def poll(self):
+            return None
+    probe = BlockedProbe()
+    monkeypatch.setattr(worker, "_blocked_nvml_probes", lambda: [])
+    monkeypatch.setattr(worker, "node_identity", lambda: {"boot_id": "original"})
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *a, **kw: probe)
+    result = worker.health()
+    assert calls == [8, "kill_owned_probe", 1]
+    assert result["state"] == "gpu_fault" and result["query_exit_pending"] is True
+    assert probe.stdout.closed and probe.stderr.closed
+
+
+@pytest.mark.parametrize("stdout,returncode,expected", [
+    ("0, GPU-a, GPU A, None\n1, GPU-b, GPU B, N/A\n", 0, "nvml_visible_not_compute_acceptance"),
+    ("0, GPU-a, GPU A, Reboot\n", 0, "gpu_fault"),
+    ("0, GPU-a\n", 0, "gpu_fault"),
+    ("", 2, "gpu_fault"),
+])
+def test_health_preserves_nvml_status_without_claiming_compute(monkeypatch, stdout, returncode, expected):
+    from stockagent import training_rescue_worker as worker
+
+    probe = SimpleNamespace(pid=23, returncode=returncode, stdout=io.StringIO(), stderr=io.StringIO(),
+                            communicate=lambda *, timeout: (stdout, ""))
+    monkeypatch.setattr(worker, "_blocked_nvml_probes", lambda: [])
+    monkeypatch.setattr(worker, "node_identity", lambda: {"boot_id": "original"})
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *a, **kw: probe)
+    assert worker.health()["state"] == expected
+
+
 @pytest.fixture
 def formal(tmp_path):
     root = tmp_path / "source"
@@ -90,6 +160,26 @@ def rescue(tmp_path, monkeypatch):
         state_dir=tmp_path/'retention', sync_root=fake_sync))
     monkeypatch.setattr(r, "_protect_packed_sources", lambda spec: list(spec.get("data_sources", [])))
     return r
+
+
+def test_rescue_keeps_named_graph_sparse_cache_and_compiler_controls(formal):
+    spec = dict(formal[0], environment={
+        "STOCKAGENT_DAY_TRADE_GRAPH_ADJOINT": "saved",
+        "STOCKAGENT_SPARSE_ADJOINT_ALGORITHM": "6",
+        "STOCKAGENT_SPARSE_ADJOINT_BACKEND": "cusparse_csr_transpose",
+        "STOCKAGENT_ANNUAL_BATCH_DEVICE_CACHE_BYTES": "536870912",
+        "STOCKAGENT_DAY_TRADE_SOURCE_CACHE_GIB": "16",
+        "STOCKAGENT_CPU_THREADS": "4", "CC": "/usr/bin/cc",
+        "PYTORCH_ALLOC_CONF": "expandable_segments:True",
+    })
+    assert validate_spec(spec)["environment"] == spec["environment"]
+
+
+@pytest.mark.parametrize("name", ["STOCKAGENT_DDP_LAUNCHED", "STOCKAGENT_RUN_ID",
+                                 "STOCKAGENT_ROOT_LAUNCH_MONOTONIC_NS", "API_TOKEN"])
+def test_rescue_rejects_process_identity_sentinels_and_credentials(formal, name):
+    with pytest.raises(ValueError, match="public training runtime controls"):
+        validate_spec(dict(formal[0], environment={name: "1"}))
 
 
 class LocalSource:

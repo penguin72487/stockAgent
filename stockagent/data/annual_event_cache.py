@@ -23,6 +23,8 @@ from uuid import uuid4
 
 import numpy as np
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import path_exists, source_is_file, source_name
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -133,7 +135,7 @@ class PreparedObservationCache:
         entry = self.root / key
         with _writer_lock(entry):
             head = entry / "current.json"
-            if head.exists():
+            if path_exists(head):
                 try:
                     generation, metadata = self._read(entry, identity)
                     if _stat(source) != before or _sha(source) != identity["source_sha256"]:
@@ -145,7 +147,7 @@ class PreparedObservationCache:
                     self.rejections += 1
                     atomic_write_json(entry / f"rejected-{uuid4().hex}.json", {
                         "contract": CONTRACT, "reason": str(error),
-                        "head_sha256": _sha(head) if not head.is_symlink() and head.is_file() else None})
+                        "head_sha256": _sha(head) if not head.is_symlink() and source_is_file(head) else None})
             estimate = source.stat().st_size * 16 + (16 << 20)
             if shutil.disk_usage(self.root).free < self.reserve_bytes + estimate:
                 raise ValueError("annual cache admission would consume the disk reserve")
@@ -196,7 +198,7 @@ class PreparedObservationCache:
             if terminal_periods is not None:
                 period_path = attempt / "terminal_periods.parquet"
                 terminal_periods.write_parquet(period_path, compression="zstd")
-                if not pl.read_parquet(period_path).equals(terminal_periods):
+                if not read_source_parquet(period_path).equals(terminal_periods):
                     raise ValueError("terminal version subjects changed during storage")
                 with period_path.open("rb") as stream:
                     os.fsync(stream.fileno())
@@ -220,7 +222,7 @@ class PreparedObservationCache:
     def _read(self, entry: Path, identity: dict) -> tuple[Path, dict]:
         try:
             head = entry / "current.json"
-            if head.is_symlink() or not head.is_file() or head.stat().st_size > 16 << 20:
+            if head.is_symlink() or not source_is_file(head) or head.stat().st_size > 16 << 20:
                 raise InvalidPreparedEvents("annual cache head exceeds bounded metadata")
             metadata = json.loads(head.read_bytes())
             if metadata.get("contract") != CONTRACT or metadata.get("identity") != identity:
@@ -294,11 +296,11 @@ class PreparedObservationCache:
         try:
             proof = metadata["terminal_periods"]
             path = generation / "terminal_periods.parquet"
-            if (proof["path"] != path.name or path.is_symlink()
+            if (proof["path"] != source_name(path) or path.is_symlink()
                     or not path.resolve().is_relative_to(self.root.resolve())
                     or path.stat().st_size != proof["bytes"] or _sha(path) != proof["sha256"]):
                 raise InvalidPreparedEvents("terminal version subject proof mismatch")
-            table = pl.read_parquet(path)
+            table = read_source_parquet(path)
             if (dict(table.schema) != PERIOD_SCHEMA or table.height != proof["rows"]
                     or any(table[name].null_count() for name in PERIOD_SCHEMA)
                     or table.select("symbol", "state_key").is_duplicated().any()):

@@ -15,6 +15,8 @@ import re
 import unicodedata
 
 import polars as pl
+from stockagent.data.polars_io import scan_parquet as scan_source_parquet
+from stockagent.data.working_parquet import source_is_file
 
 
 BOARD_CONCEPT = "DateAndProceduresOfAuthorisationForIssueOfFinancialStatements"
@@ -110,8 +112,8 @@ def _source_receipts(root: Path) -> list[dict[str, object]]:
         if (standard not in {"ifrs", "tw_gaap"}
                 or not re.fullmatch(r"[0-9a-f]{64}", digest)
                 or path != root / "raw" / standard / period / f"{digest}.json"
-                or not Path(str(receipt["raw_path"])).is_file()
-                or not Path(str(receipt["facts_path"])).is_file()):
+                or not source_is_file(Path(str(receipt["raw_path"])))
+                or not source_is_file(Path(str(receipt["facts_path"])))):
             raise ValueError(f"MOPS receipt paths or digest do not match: {path}")
         receipts.append(receipt)
     if not receipts:
@@ -136,7 +138,7 @@ def build_publication_candidates(root: Path) -> tuple[pl.DataFrame, dict[str, ob
         standard = str(receipt["standard"])
         digest = str(receipt["archive_sha256"])
         end = _period_end(period)
-        scan = pl.scan_parquet(path)
+        scan = scan_source_parquet(path)
         docs = scan.group_by("source_member", "document_sha256").agg(
             pl.col("entity_identifier").drop_nulls().first().alias("company_id"),
             pl.len().alias("fact_rows"),

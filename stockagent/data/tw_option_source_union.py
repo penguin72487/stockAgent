@@ -16,6 +16,8 @@ import sqlite3
 from zoneinfo import ZoneInfo
 
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import path_exists, source_is_file, source_name
 
 from downloader.artifact_io import sha256_file
 from stockagent.data.tw_option_full_carry_index import canonical_rows, lookup
@@ -36,7 +38,7 @@ def verified_overlay(manifest: Path, day: date, *, policy_sha256: str) -> tuple[
     not the completeness or historic delivery time of the underlying market.
     """
     manifest = Path(manifest)
-    if manifest.is_symlink() or not manifest.is_file():
+    if manifest.is_symlink() or not source_is_file(manifest):
         raise ValueError('a regular source manifest is required')
     manifest = manifest.resolve()
     manifest_sha = sha256_file(manifest)
@@ -83,15 +85,15 @@ def verified_overlay(manifest: Path, day: date, *, policy_sha256: str) -> tuple[
         # The official collector updates its live manifest.  Prefer its
         # content-addressed receipt snapshot when that exact snapshot exists.
         if (doc['contract'] == 'taifex_option_calendar_event_index_v1'
-                and name in receipt_paths and path.name == 'manifest.json'):
+                and name in receipt_paths and source_name(path) == 'manifest.json'):
             choices = [path.parent / 'manifest_versions' / f'{digest}.json',
                        path.parent / f'{digest}.json', path]
-        chosen = next((p for p in choices if not p.is_symlink() and p.is_file()
+        chosen = next((p for p in choices if not p.is_symlink() and source_is_file(p)
                        and sha256_file(p) == digest), None)
         if chosen is None:
             raise ValueError('source, receipt, policy or implementation pin differs: ' + name)
         physical_pins[name] = chosen
-    all_events = pl.read_parquet(data)
+    all_events = read_source_parquet(data)
     if all_events.height != doc.get('rows'):
         raise ValueError('source event row count differs from manifest')
     selected = all_events.filter(pl.col('source_date') == day)
@@ -115,7 +117,7 @@ def connect_union(database: Path, overlays: list[tuple[date, pl.DataFrame]]) -> 
     Inputs must have already passed their source and contract-identity checks.
     """
     database = Path(database)
-    if database.is_symlink() or not database.is_file():
+    if database.is_symlink() or not source_is_file(database):
         raise ValueError('a regular existing source index is required')
     dates = [day for day, _ in overlays]
     if len(dates) != len(set(dates)):
@@ -155,7 +157,7 @@ def connect_union(database: Path, overlays: list[tuple[date, pl.DataFrame]]) -> 
 def open_pinned_union(manifest: Path):
     """Open a completed union only while its frozen parents remain unchanged."""
     manifest = Path(manifest)
-    if manifest.is_symlink() or not manifest.is_file():
+    if manifest.is_symlink() or not source_is_file(manifest):
         raise ValueError('a regular union manifest is required')
     manifest = manifest.resolve()
     manifest_sha = sha256_file(manifest)
@@ -175,7 +177,7 @@ def open_pinned_union(manifest: Path):
     policy = Path(ident['policy_path'])
     pins = {str(plan): ident['plan_sha256'], str(policy): ident['policy_sha256'],
             **ident['policy_linked_pins'], **doc['implementation_sha256']}
-    if any(Path(p).is_symlink() or not Path(p).is_file() or sha256_file(Path(p)) != h for p, h in pins.items()):
+    if any(Path(p).is_symlink() or not source_is_file(Path(p)) or sha256_file(Path(p)) != h for p, h in pins.items()):
         raise ValueError('union policy, plan or implementation changed')
     if json.loads(plan.read_bytes()).get('not_planned_days', []) != doc['known_provider_gap_days']:
         raise ValueError('provider gap list differs from the frozen plan')
@@ -194,7 +196,7 @@ def open_pinned_union(manifest: Path):
     lock_path = database.parent / '.writer.lock'
     with lock_path.open('r') as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
-        if ((wal.exists() and wal.stat().st_size) or database.is_symlink()
+        if ((path_exists(wal) and wal.stat().st_size) or database.is_symlink()
                 or sha256_file(database) != doc['parent_sha256']):
             raise ValueError('frozen parent index changed or has an uncheckpointed WAL')
         conn = connect_union(database, overlays)

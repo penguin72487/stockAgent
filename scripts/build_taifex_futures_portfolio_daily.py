@@ -34,6 +34,8 @@ def main() -> int:
     parser.add_argument("--stock-master", default=DEFAULT_STOCK_MASTER_PATH)
     parser.add_argument("--public-features", default=DEFAULT_PUBLIC_FEATURE_PATH)
     parser.add_argument("--output-root", default=DEFAULT_OUTPUT_ROOT)
+    parser.add_argument("--slot-count", type=int, choices=(1936, 2560, 2816), default=1936,
+                        help="Versioned layout capacity; larger layouts require a separate output root.")
     args = parser.parse_args()
     try:
         manifest = build_dataset(
@@ -43,6 +45,7 @@ def main() -> int:
             stock_master_path=args.stock_master,
             public_feature_path=args.public_features,
             output_root=args.output_root,
+            fixed_slot_count=args.slot_count,
         )
     except FuturesPortfolioSlotCapacityExceeded as exc:
         # Retrying the same immutable layout cannot repair a structural limit.
@@ -53,4 +56,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from downloader.common import run_source_cli
+    raise SystemExit(run_source_cli(main))

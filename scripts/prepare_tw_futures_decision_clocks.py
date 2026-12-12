@@ -453,13 +453,13 @@ def load_bulk_minutes(root, block_manifest, tick_roots, source, *, progress, wor
         objects=sources, complementary_ticks=complements)
     if asset_scope=='all_twd':
         proof.update(source=BULK_ALL_TWD_SOURCE,price_policy=BULK_DATED_PRICE_POLICY,
-            product_history_contract_version='bound_dated_product_specification_unknown_final_certified_v4',
-            unknown_final_session=('intersection_then_full_book_reconciliation; authenticated_official_original_'
-                                   'may_use_union_candidate_only_if_full_book_matches'),
+            product_history_contract_version='bound_dated_product_specification_unknown_final_certified_v5',
+            unknown_final_session=('intersection_then_full_book_reconciliation; verified_finmind_disjoint_ordinary_'
+                                   'and_authenticated_official_originals_may_retry_union_if_full_book_matches'),
             deferred_cash_final_settlement='never_assume_final_settlement_day_is_last_trading_day',
             selected_day_after_known_final_date='reject')
         if any(item.get('source_kind') == PRODUCT_FALLBACK_SOURCE for item in sources):
-            proof.update(source='finmind_whole_market_and_exact_product_dated_all_twd_prints_v2',
+            proof.update(source='finmind_whole_market_and_exact_product_dated_all_twd_prints_v3',
                 product_fallback_price_representation='native_float64_decimal_exact_dated_tick',
                 missing_product_rule='official_zero_book_only_positive_volume_unverified',
                 product_fallback_reduction_order='physical_contract_then_minute')

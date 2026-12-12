@@ -391,6 +391,7 @@ _PADDED_ROW_ARGUMENTS = frozenset({
 def bind_padded_futures_account_loss(
     loss_fn: Callable, *, source: PreparedFuturesAccountSource, split,
     start: int, stop: int, device: torch.device, credit_boundary_events: bool = False,
+    use_validated_split_masks: bool = False,
 ) -> Callable:
     """Drop only a verified duplicate-padded suffix after global DDP gather.
 
@@ -398,6 +399,8 @@ def bind_padded_futures_account_loss(
     repeated decision is removed before the dated account ledger, so it can
     neither execute an order nor consume a real account event.  This adapter
     alone does not enable DDP or change its checkpoint and artifact contracts.
+    After validating the split's full calendar, the trainer can omit the
+    redundant device masks. Provided masks still receive the ordinary checks.
     """
     indices = split._valid_indices_cpu
     if not 0 <= start < stop <= len(indices):
@@ -428,10 +431,11 @@ def bind_padded_futures_account_loss(
                for value in (weights, returns, mask)):
             raise ValueError("padded futures account loss requires the complete gathered batch")
         supplied_sample = kwargs.get("sample_mask")
-        if (not isinstance(supplied_sample, torch.Tensor) or supplied_sample.dtype != torch.bool
-                or supplied_sample.shape != (total,) or not bool(torch.all(supplied_sample[:valid]))
-                or bool(torch.any(supplied_sample[valid:]))):
-            raise ValueError("padded futures account sample mask differs from the verified real prefix")
+        if supplied_sample is not None or not use_validated_split_masks:
+            if (not isinstance(supplied_sample, torch.Tensor) or supplied_sample.dtype != torch.bool
+                    or supplied_sample.shape != (total,) or not bool(torch.all(supplied_sample[:valid]))
+                    or bool(torch.any(supplied_sample[valid:]))):
+                raise ValueError("padded futures account sample mask differs from the verified real prefix")
         forwarded = dict(kwargs)
         for name in _PADDED_ROW_ARGUMENTS:
             value = forwarded.get(name)

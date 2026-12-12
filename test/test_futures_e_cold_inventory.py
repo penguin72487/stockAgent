@@ -4,6 +4,21 @@ import hashlib
 from scripts import check_futures_e_cold_inventory as worker
 
 
+def test_minute_cadence_keeps_an_activation_trigger_after_reset():
+    """An inactive-only timer has no next elapse before its first service run."""
+    from pathlib import Path
+    lines = (Path(__file__).resolve().parents[1]/'deploy/systemd/stockagent-futures-e-cold-inventory-cadence.conf').read_text().splitlines()
+    timers = []
+    for line in lines:
+        key, separator, value = line.partition('=')
+        if separator and key in {'OnActiveSec', 'OnBootSec', 'OnStartupSec', 'OnUnitInactiveSec'}:
+            if not value:
+                timers.clear()
+            else:
+                timers.append((key, value))
+    assert ('OnActiveSec', '1min') in timers and ('OnUnitInactiveSec', '1min') in timers
+
+
 def test_wait_then_compare_once_without_claiming_recovery(tmp_path, monkeypatch):
     workspace = tmp_path / 'e'; workspace.mkdir()
     (workspace / 'migration').mkdir(); (workspace / 'verify').mkdir()

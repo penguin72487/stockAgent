@@ -62,8 +62,8 @@ def pin_official_market_inputs(root: Path, days: set[str]) -> list[dict]:
     return records
 
 
-def read_official_market_evidence(record: dict, *, symbols: list[str]) -> pl.DataFrame:
-    """Only symbols observed in the official report on this exact date qualify."""
+def read_official_dated_report(record: dict) -> pl.DataFrame:
+    """Run the native date/schema parser on the exact downloader receipt bytes."""
     if record.get("contract") != CONTRACT or record["dataset"] not in SPECS:
         raise ValueError("unsupported official dated unit evidence contract")
     spec = SPECS[record["dataset"]]
@@ -79,6 +79,12 @@ def read_official_market_evidence(record: dict, *, symbols: list[str]) -> pl.Dat
                                                      raw, record["response_kind"])
     except HistoricalResponseError as error:
         raise ValueError(f"invalid dated official market response: {error}") from error
+    return frame
+
+
+def read_official_market_evidence(record: dict, *, symbols: list[str]) -> pl.DataFrame:
+    """Only symbols observed in the official report on this exact date qualify."""
+    frame = read_official_dated_report(record)
     identity = "證券代號" if record["venue"] == "twse" else "代號"
     frame = frame.select(pl.col(identity).alias("symbol")).unique()
     if symbols:

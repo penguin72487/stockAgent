@@ -8,6 +8,7 @@ import re
 
 import numpy as np
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet
 
 from downloader.artifact_io import sha256_file
 
@@ -66,7 +67,7 @@ def load_transition_bundle(path):
         if key in seen or dest in destinations:
             raise ValueError('ambiguous corporate contract transfer')
         seen.add(key);destinations.add(dest)
-    frames = {name: pl.read_parquet(path.parent/(name+'.parquet'))
+    frames = {name: read_source_parquet(path.parent/(name+'.parquet'))
               for name in ('daily','minutes','coverage','finals')}
     covered = frames['coverage']
     if covered.select('date','physical_contract').is_duplicated().any():
@@ -95,7 +96,7 @@ def load_transition_bundle(path):
         if proof is None or proof['status']!='complete':
             raise ValueError('adjusted KBar source receipt invalid')
         validate_kbar_completion(proof)
-        raw_frame=pl.read_parquet(raw)
+        raw_frame=read_source_parquet(raw)
         frame=normalize_futures_kbars(raw_frame,code=item['code'],
             physical_contract=item['physical_contract'],source_sha256=sha256_file(raw))
         reconstructed.append(frame)
@@ -103,7 +104,7 @@ def load_transition_bundle(path):
             physical_contract=item['physical_contract'],source_sha256=sha256_file(raw),full_session=True)
         source_days.append(full.select(verified.columns).unique())
     from stockagent.data.tw_stock_futures_history import normalize_continuous_ticks
-    official = pl.read_parquet(path.parent / 'official/official_evidence.parquet')
+    official = read_source_parquet(path.parent / 'official/official_evidence.parquet')
     for item in manifest.get('tick_sources', []):
         raw = path.parent / item['data_file']
         receipt_path = path.parent / item['receipt_file']
@@ -118,7 +119,7 @@ def load_transition_bundle(path):
         if proof is None or proof['status'] != 'complete' or proof.get('trading_date') != str(day):
             raise ValueError('adjusted tick source receipt invalid')
         validate_kbar_completion(dict(proof, start=str(day), end=str(day)))
-        raw_frame = pl.read_parquet(raw)
+        raw_frame = read_source_parquet(raw)
         if raw_frame.height != proof['rows']:
             raise ValueError('adjusted tick receipt row count mismatch')
         full, stats = normalize_continuous_ticks(raw_frame, day=day, alias=item['code'],

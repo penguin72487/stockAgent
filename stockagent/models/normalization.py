@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import torch.nn.functional as F
@@ -342,19 +343,38 @@ class _Entmax15Implicit(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, logits, mask, eps, n_iter):
-        probabilities = _masked_entmax15(logits, mask, eps=eps, n_iter=n_iter)
+    def forward(ctx, logits, mask, eps, n_iter, saved_probabilities):
+        ctx.fused_cuda = (
+            os.environ.get("STOCKAGENT_FUTURES_FOLD14_FUSED_ENTMAX_TRIAL") == "1"
+            and logits.is_cuda and logits.dtype == torch.float32 and logits.is_contiguous()
+            and mask.dtype == torch.bool and mask.device == logits.device and mask.is_contiguous()
+            and logits.ndim == 2 and logits.size(0) > 0 and 0 < logits.size(1) <= 4096
+            and eps == 1e-12 and n_iter == 32 and not torch.compiler.is_compiling()
+            and (saved_probabilities is None or saved_probabilities.is_contiguous())
+        )
+        if saved_probabilities is not None:
+            probabilities = saved_probabilities
+        elif ctx.fused_cuda:
+            from stockagent.models.entmax_cuda import entmax15_forward
+
+            probabilities = entmax15_forward(logits, mask)
+        else:
+            probabilities = _masked_entmax15(logits, mask, eps=eps, n_iter=n_iter)
         ctx.save_for_backward(probabilities)
         return probabilities
 
     @staticmethod
     def backward(ctx, grad_output):
         (probabilities,) = ctx.saved_tensors
+        if ctx.fused_cuda:
+            from stockagent.models.entmax_cuda import entmax15_vjp
+
+            return entmax15_vjp(probabilities, grad_output), None, None, None, None
         root = probabilities.float().sqrt()
         grad = grad_output.float()
         correction = (root * grad).sum(dim=1, keepdim=True) / root.sum(
             dim=1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
-        return (root * (grad - correction)).to(dtype=probabilities.dtype), None, None, None
+        return (root * (grad - correction)).to(dtype=probabilities.dtype), None, None, None, None
 
 
 def _masked_entmax15(
@@ -364,6 +384,7 @@ def _masked_entmax15(
     eps: float = 1e-12,
     n_iter: int = 32,
     implicit_backward: bool = False,
+    saved_probabilities: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Masked alpha=1.5 entmax over dim=1.
 
@@ -371,8 +392,8 @@ def _masked_entmax15(
     each valid row sums to one.  The operation is differentiable almost
     everywhere, and exact zeros are the useful sparse case.
     """
-    if implicit_backward:
-        return _Entmax15Implicit.apply(logits, mask, eps, n_iter)
+    if implicit_backward or saved_probabilities is not None:
+        return _Entmax15Implicit.apply(logits, mask, eps, n_iter, saved_probabilities)
     with profile_range("portfolio.entmax15"):
         mask_bool = mask.bool()
         logits_f = torch.nan_to_num(logits.float(), nan=0.0)
@@ -733,6 +754,7 @@ def masked_score_entmax_log_cash_weights(
     *,
     short_mask: torch.Tensor | None = None,
     return_parts: bool = False,
+    saved_relative_allocation: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Allocate cash-aware scores with sublinear, unbounded stock selection.
 
@@ -777,7 +799,9 @@ def masked_score_entmax_log_cash_weights(
     selector_logits = (
         selector_evidence - selector_evidence.max(dim=1, keepdim=True).values
     )
-    relative = _masked_entmax15(selector_logits, mask_bool).float()
+    relative = _masked_entmax15(
+        selector_logits, mask_bool, saved_probabilities=saved_relative_allocation,
+    ).float()
     signed_conviction = legal_scores / (1.0 + evidence)
     weights = (relative * signed_conviction).masked_fill(~mask_bool, 0.0)
     gross = weights.abs().sum(dim=1, keepdim=True)
@@ -932,7 +956,8 @@ def masked_l1_projection_weights(
 
         abs_clean = clean.abs()
         l1 = abs_clean.sum(dim=1, keepdim=True)
-        radius_t = clean.new_tensor(max(0.0, float(radius)))
+        # Fill on the destination device so CUDA Graph capture never stages a CPU scalar.
+        radius_t = clean.new_full((), max(0.0, float(radius)))
         inside = l1 <= (radius_t + float(eps))
 
         sorted_abs = torch.sort(abs_clean, dim=1, descending=True).values

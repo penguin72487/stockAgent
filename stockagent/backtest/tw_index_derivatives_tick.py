@@ -14,12 +14,16 @@ from numbers import Real
 from typing import Final, Sequence
 
 import torch
+from stockagent.backtest.tw_option_account import (
+    OptionAccountState as OptionTickState, book_option_account_event,
+    require_option_account as _require_option_condition,
+)
 
 from stockagent.models.normalization import masked_signed_action_weights
 
 
 TW_INDEX_DERIVATIVES_TICK_BACKTEST_CONTRACT_VERSION: Final[int] = 2
-TW_INDEX_OPTIONS_TICK_BACKTEST_CONTRACT_VERSION: Final[int] = 2
+TW_INDEX_OPTIONS_TICK_BACKTEST_CONTRACT_VERSION: Final[int] = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,22 +36,6 @@ class TickContinuousBacktest:
     turnovers: torch.Tensor
     tradable_mask: torch.Tensor
     final_exposure: torch.Tensor
-
-
-@dataclass(frozen=True, slots=True)
-class OptionTickState:
-    cash: torch.Tensor
-    equity: torch.Tensor
-    contracts: torch.Tensor
-    alive: torch.Tensor
-
-    def detached(self) -> OptionTickState:
-        return OptionTickState(
-            cash=self.cash.detach().clone(),
-            equity=self.equity.detach().clone(),
-            contracts=self.contracts.detach().clone(),
-            alive=self.alive.detach().clone(),
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,23 +297,29 @@ def execute_option_tick_target(
         tradable_mask.to(device=bids.device, dtype=torch.bool)
         & torch.isfinite(bid_prices).all(dim=1)
         & torch.isfinite(ask_prices).all(dim=1)
-        & torch.isfinite(next_bid_prices).all(dim=1)
-        & torch.isfinite(next_ask_prices).all(dim=1)
         & (bids[:, 0] > 0.0)
         & (asks[:, 0] >= bids[:, 0])
-        & (next_bids[:, 0] > 0.0)
-        & (next_asks[:, 0] >= next_bids[:, 0])
         & (bid_volumes[:, 0] > 0.0)
         & (ask_volumes[:, 0] > 0.0)
     )
-    alive = state.alive.to(device=bids.device, dtype=torch.bool)
+    started_alive = state.alive.to(device=bids.device, dtype=torch.bool)
+    alive = started_alive
     current_contracts = state.contracts.to(device=bids.device, dtype=torch.float32)
     current_cash = state.cash.to(device=bids.device, dtype=torch.float32)
+    previous_equity = state.equity.to(device=bids.device, dtype=torch.float32)
+    _require_option_condition(~alive | (torch.isfinite(current_cash)
+        & torch.isfinite(previous_equity) & (previous_equity > 0.0)),
+        'live option account requires finite cash and positive prior equity')
+    held_mark = torch.where(current_contracts >= 0.0, bid_prices[:, 0], ask_prices[:, 0])
+    _require_option_condition((~alive | (current_contracts == 0.0)
+        | (torch.isfinite(held_mark) & (held_mark >= 0.0))).all(),
+        'held option lacks a finite current-side valuation')
     current_marks = torch.where(current_contracts >= 0.0, bids[:, 0], asks[:, 0])
     marked_equity = current_cash + torch.sum(
         current_contracts * current_marks * float(multiplier)
     )
-    alive = alive & torch.isfinite(marked_equity) & (marked_equity > 0.0)
+    alive = alive & torch.isfinite(previous_equity) & (previous_equity > 0.0) \
+        & torch.isfinite(marked_equity) & (marked_equity > 0.0)
     safe_equity = torch.where(alive, marked_equity, torch.zeros_like(marked_equity))
 
     clean_weights = torch.nan_to_num(target_weights.float(), nan=0.0)
@@ -364,8 +358,7 @@ def execute_option_tick_target(
         requested_contracts,
         current_contracts,
     )
-    if not bool(alive.detach().cpu().item()):
-        requested_contracts = current_contracts * 0.0
+    requested_contracts = torch.where(alive, requested_contracts, torch.zeros_like(current_contracts))
     requested_delta = requested_contracts - current_contracts
     filled_delta_rows: list[torch.Tensor] = []
     execution_point_notional_rows: list[torch.Tensor] = []
@@ -390,6 +383,9 @@ def execute_option_tick_target(
     filled_delta = torch.stack(filled_delta_rows)
     execution_point_notional = torch.stack(execution_point_notional_rows)
     executed_contracts = current_contracts + filled_delta
+    if force_flat:
+        _require_option_condition((~alive | (executed_contracts.abs() <= 1e-6)).all(),
+            'option terminal flatten lacks executable depth for all held contracts')
     turnover_contracts = filled_delta.abs()
     unfilled_contracts = (requested_delta - filled_delta).abs().sum()
     fixed_fees = turnover_contracts.sum() * float(fee)
@@ -400,46 +396,37 @@ def execute_option_tick_target(
     premium_cash_flow = -torch.sum(torch.sign(filled_delta) * execution_notional)
     cash_after_trade = current_cash + premium_cash_flow - transaction_cost
     post_trade_marks = torch.where(executed_contracts >= 0.0, bids[:, 0], asks[:, 0])
-    equity_after_trade = cash_after_trade + torch.sum(
-        executed_contracts * post_trade_marks * float(multiplier)
-    )
+    traded = book_option_account_event(state, contracts=executed_contracts,
+        cash_flow_twd=premium_cash_flow-transaction_cost,
+        mark_values_twd=post_trade_marks*float(multiplier),financial_cost_twd=transaction_cost,
+        whole_contracts=False)
+    trade_alive = traded.state.alive
     margin_required = torch.sum((-executed_contracts).clamp_min(0.0) * short_margin)
-    margin_ok = margin_required <= (equity_after_trade.clamp_min(0.0) + 1e-4)
-    if not bool(margin_ok.detach().cpu().item()):
-        raise RuntimeError(
-            "option target exceeded configured naked-short margin capacity"
-        )
+    # Naked-short margin already includes the option premium liability. The
+    # premium is received into the cash balance (權益數); subtracting it again
+    # through liquidation NAV (權益總值) double-counts the same obligation.
+    margin_ok = margin_required <= (cash_after_trade.clamp_min(0.0) + 1e-4)
+    _require_option_condition(~alive | margin_ok,
+        'option target exceeded configured naked-short margin capacity')
+    held_next_mark = torch.where(executed_contracts >= 0.0, next_bid_prices[:, 0], next_ask_prices[:, 0])
+    _require_option_condition((~trade_alive | (executed_contracts == 0.0)
+        | (torch.isfinite(held_next_mark) & (held_next_mark >= 0.0))).all(),
+        'held option lacks a finite next-side valuation')
     next_marks = torch.where(
         executed_contracts >= 0.0, next_bids[:, 0], next_asks[:, 0]
     )
-    final_equity = cash_after_trade + torch.sum(
-        executed_contracts * next_marks * float(multiplier)
-    )
-    gross_pnl = (
-        current_cash
-        + premium_cash_flow
-        + torch.sum(executed_contracts * next_marks * float(multiplier))
-        - marked_equity
-    )
-    final_alive = alive & torch.isfinite(final_equity) & (final_equity > 0.0)
-    final_contracts = torch.where(
-        final_alive,
-        executed_contracts,
-        torch.zeros_like(executed_contracts),
-    )
-    final_cash = torch.where(final_alive, cash_after_trade, final_equity)
+    marked = book_option_account_event(traded.state, contracts=traded.state.contracts,
+        cash_flow_twd=torch.zeros_like(traded.state.cash),mark_values_twd=next_marks*float(multiplier),
+        financial_cost_twd=torch.zeros_like(transaction_cost),whole_contracts=False)
+    final_equity = marked.state.equity
+    gross_pnl = final_equity + transaction_cost - previous_equity
     net_return = torch.where(
-        alive,
-        final_equity / marked_equity.clamp_min(torch.finfo(torch.float32).tiny) - 1.0,
+        started_alive,
+        final_equity / previous_equity.clamp_min(torch.finfo(torch.float32).tiny) - 1.0,
         torch.zeros_like(marked_equity),
     )
     return OptionTickStep(
-        state=OptionTickState(
-            cash=final_cash,
-            equity=final_equity,
-            contracts=final_contracts,
-            alive=final_alive,
-        ),
+        state=marked.state,
         net_return=net_return,
         gross_pnl=gross_pnl,
         fixed_fees=fixed_fees,

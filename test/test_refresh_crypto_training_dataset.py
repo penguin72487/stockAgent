@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
 import fcntl
 import subprocess
@@ -15,6 +16,7 @@ from scripts import refresh_crypto_training_dataset as refresh
 def isolated_source_lease(tmp_path, monkeypatch):
     monkeypatch.setattr(refresh, "ROOT", tmp_path)
     monkeypatch.setattr(refresh.releases, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(refresh, "SOURCE_LOCK_WAIT_SECONDS", 0)
     monkeypatch.setattr(refresh, "_bybit_source_entry", lambda: {
         "dataset": "bybit", "source_coordination_lock": "bybit.lock",
     })
@@ -40,7 +42,7 @@ def test_mid_run_raw_writer_defers_without_publishing(tmp_path, monkeypatch) -> 
         ],
     )
 
-    refresh.main()
+    assert refresh.main() == refresh.SOURCE_BUSY_EXIT
 
     receipt = json.loads((tmp_path / "refresh_receipt.json").read_text())
     assert receipt["state"] == "deferred_raw_writer"
@@ -70,6 +72,20 @@ def test_materialization_signature_detects_atomic_source_replacement(tmp_path) -
     second = refresh.materialization_input_signature(tmp_path)
     assert first["files"] == second["files"] == 4
     assert first["metadata_sha256"] != second["metadata_sha256"]
+
+
+def test_materialization_signature_includes_manifest_only_funding(tmp_path) -> None:
+    funding = tmp_path / 'data_bybit/funding'
+    funding.mkdir(parents=True)
+    (funding / 'instruments.csv').write_text('code\nBTCUSDT\n')
+    (funding / 'funding_coverage.csv').write_text('symbol\nBTCUSDT\n')
+    source = funding / 'BTCUSDT_funding.parquet.manifest.json'
+    source.write_bytes(b'first')
+    first = refresh.materialization_input_signature(tmp_path)
+    source.write_bytes(b'correction')
+    second = refresh.materialization_input_signature(tmp_path)
+    assert first['files'] == second['files'] == 3
+    assert first['metadata_sha256'] != second['metadata_sha256']
 
 
 def test_source_change_during_materialization_defers_without_publishing(
@@ -142,6 +158,7 @@ def test_failed_stage_keeps_elapsed_and_command_in_receipt(tmp_path, monkeypatch
 def _mock_complete_core(tmp_path, monkeypatch, *, publish=True, busy_venue=None):
     commands = []
     monkeypatch.setattr(refresh, "materialization_input_signature", lambda: {"files": 2, "metadata_sha256": "stable"})
+    monkeypatch.setattr(refresh, "_prepared_output_digest", lambda _output: "stable-outputs")
     monkeypatch.setattr(refresh, "active_raw_writers", lambda names: (
         [f"12:download_{busy_venue}_perp_1m.py"]
         if busy_venue and f"download_{busy_venue}_perp_1m.py" in names else []
@@ -171,7 +188,7 @@ def _mock_complete_core(tmp_path, monkeypatch, *, publish=True, busy_venue=None)
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if command[1].endswith("report_crypto_training_features.py"):
             report_dir = tmp_path / "bybit"
-            report_dir.mkdir()
+            report_dir.mkdir(exist_ok=True)
             (report_dir / "summary.json").write_text(json.dumps({
                 "source_receipt_hashes_match": True,
                 "materialization_current_to_raw": True,
@@ -215,6 +232,40 @@ def test_core_and_publisher_share_lease_but_reports_do_not(tmp_path, monkeypatch
         fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+@pytest.mark.parametrize("outputs_changed", [False, True])
+def test_publication_timeout_can_retry_with_a_fresh_lease_and_exact_outputs(tmp_path, monkeypatch, outputs_changed):
+    commands = _mock_complete_core(tmp_path, monkeypatch)
+    step = refresh._run_step_process
+
+    def timeout_publication(command, **kwargs):
+        if "--result-receipt" in command:
+            commands.append(command)
+            raise subprocess.TimeoutExpired(command, 150)
+        return step(command, **kwargs)
+
+    monkeypatch.setattr(refresh, "_run_step_process", timeout_publication)
+    assert refresh.main() == refresh.SOURCE_BUSY_EXIT
+    receipt_file = tmp_path / "refresh_receipt.json"
+    first = json.loads(receipt_file.read_text())
+    assert first["publication_state"] == "outcome_unknown"
+    assert first["publication_preparation"]["retry_pending"] is True
+    assert len(commands) == 5
+    with (tmp_path / "bybit.lock").open("a+b") as other:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert refresh.main() == refresh.SOURCE_BUSY_EXIT
+    assert json.loads(receipt_file.read_text())["publication_preparation"] == first["publication_preparation"]
+
+    if outputs_changed:
+        monkeypatch.setattr(refresh, "_prepared_output_digest", lambda _output: "different-outputs")
+    monkeypatch.setattr(refresh, "_run_step_process", step)
+    assert refresh.main() == 0
+    last = json.loads(receipt_file.read_text())
+    assert last["publication_state"] == "published"
+    assert "publication_preparation" not in last
+    assert bool(last.get("publication_reused_preparation")) is not outputs_changed
+    assert len(commands) == (14 if outputs_changed else 10)
+
+
 def test_unrelated_live_venue_defers_reports_not_bybit_core(tmp_path, monkeypatch):
     commands = _mock_complete_core(tmp_path, monkeypatch, busy_venue="binance")
     refresh.main()
@@ -246,10 +297,37 @@ def test_busy_source_lease_defers_before_any_child(tmp_path, monkeypatch):
     commands = _mock_complete_core(tmp_path, monkeypatch)
     with (tmp_path / "bybit.lock").open("a+b") as other:
         fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        refresh.main()
+        assert refresh.main() == refresh.SOURCE_BUSY_EXIT
     receipt = json.loads((tmp_path / "refresh_receipt.json").read_text())
     assert receipt["state"] == "deferred_source_lock"
     assert commands == []
+
+
+def test_refresh_waits_for_native_writer_lease_before_checking_legacy_processes(tmp_path, monkeypatch):
+    from threading import Timer
+
+    commands = _mock_complete_core(tmp_path, monkeypatch)
+    monkeypatch.setattr(refresh, "SOURCE_LOCK_WAIT_SECONDS", 3)
+    with (tmp_path / "bybit.lock").open("a+b") as writer:
+        fcntl.flock(writer, fcntl.LOCK_EX)
+        still_writing = True
+
+        def finish_writer():
+            nonlocal still_writing
+            still_writing = False
+            fcntl.flock(writer, fcntl.LOCK_UN)
+
+        monkeypatch.setattr(refresh, "active_raw_writers",
+                            lambda _: ["321:download_bybit_perp_1m.py"] if still_writing else [])
+        timer = Timer(0.05, finish_writer)
+        timer.start()
+        try:
+            assert refresh.main() == 0
+        finally:
+            timer.join()
+    assert commands and not still_writing
+    receipt = json.loads((tmp_path / "refresh_receipt.json").read_text())
+    assert receipt["core_state"] == "published"
 
 
 def test_lease_budget_defer_releases_lock_and_never_publishes(tmp_path, monkeypatch):
@@ -264,6 +342,35 @@ def test_lease_budget_defer_releases_lock_and_never_publishes(tmp_path, monkeypa
     assert receipt["state"] == "deferred_source_lease_budget"
     assert receipt["core_state"] != "published"
     assert len(receipt["step_attempts"]) == 1
+    with (tmp_path / "bybit.lock").open("a+b") as other:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.parametrize("fresh,updated,should_retry", [(True, 2, True), (False, 2, False), (True, 0, False)])
+def test_materialization_budget_resumes_only_after_new_commits(tmp_path, monkeypatch, fresh, updated, should_retry):
+    _mock_complete_core(tmp_path, monkeypatch)
+
+    def timeout_after_commits(command, **_kwargs):
+        if not command[1].endswith("materialize_bybit_perpetual_daily.py"):
+            return
+        progress = tmp_path / "data_bybit/perpetual_daily/progress.json"
+        progress.parent.mkdir(parents=True)
+        start = datetime.now(timezone.utc) - timedelta(days=0 if fresh else 1)
+        progress.write_text(json.dumps({
+            "started_at_utc": start.isoformat(), "unit": "symbol", "current": 3, "total": 8,
+            "status_counts": {"updated": updated, "skipped_up_to_date": 3 - updated},
+        }))
+        raise subprocess.TimeoutExpired(command, 150)
+
+    monkeypatch.setattr(refresh, "_run_step_process", timeout_after_commits)
+    assert refresh.main() == (refresh.SOURCE_BUSY_EXIT if should_retry else 0)
+    receipt = json.loads((tmp_path / "refresh_receipt.json").read_text())
+    assert receipt["state"] == "deferred_source_lease_budget"
+    assert receipt["publication_state"] == "not_attempted"
+    if should_retry:
+        assert receipt["materialization_resume"] == {"updated": 2, "attempted": 3, "total": 8}
+    else:
+        assert "materialization_resume" not in receipt
     with (tmp_path / "bybit.lock").open("a+b") as other:
         fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
@@ -427,3 +534,19 @@ def test_transport_policy_must_match_without_revoking_committed_core(
     assert "requested batch policy" in receipt["transport_error"]
     assert "transport_result" not in receipt
     assert receipt.get("no_op", False) is no_op
+def test_stale_training_table_retains_a_known_upstream_capacity_wait(tmp_path):
+    directory = tmp_path/'bybit'
+    directory.mkdir()
+    inventory = {'source_receipt_hashes_match': True, 'materialization_current_to_raw': False,
+                 'daily_last_date':'2026-12-08', 'expected_last_complete_training_date':'2026-12-10'}
+    summary = directory/'summary.json'
+    summary.write_text(json.dumps(inventory))
+    wait = {'state':'deferred','reason':'filesystem_reserve'}
+    with pytest.raises(refresh.SourceWorkingCapacityDeferred) as error:
+        refresh._accepted_inventory(tmp_path, upstream_capacity=wait)
+    assert error.value.admission == wait
+    with pytest.raises(RuntimeError, match='behind last completed UTC day'):
+        refresh._accepted_inventory(tmp_path)
+    summary.write_text(json.dumps({**inventory, 'source_receipt_hashes_match': False}))
+    with pytest.raises(RuntimeError, match='hashes do not match'):
+        refresh._accepted_inventory(tmp_path, upstream_capacity=wait)

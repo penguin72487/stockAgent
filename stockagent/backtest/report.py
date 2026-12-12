@@ -31,9 +31,18 @@ TRADING_SESSION_EQUITY_DISPLAY_CONTRACT = "observed_account_session_equity_v2"
 TX_ONE_CONTRACT_BENCHMARK_LABEL = (
     "Benchmark (TX one-contract rolling margin account; deposits excluded)"
 )
+TX_CONTINUOUS_MARGIN_LABEL = "TX one contract, continuous roll, full initial margin"
 # Older frozen report consumers import this name. Its value identifies the
 # active report ABI, so they do not keep publishing the superseded calendar view.
 CALENDAR_EQUITY_DISPLAY_CONTRACT = TRADING_SESSION_EQUITY_DISPLAY_CONTRACT
+
+
+def tx_one_contract_benchmark_label(replay: Mapping[str, Any]) -> str:
+    from stockagent.data.tw_futures_benchmark import TX_ONE_CONTRACT_INITIAL_MARGIN_POLICY
+
+    if replay.get("account_policy") == TX_ONE_CONTRACT_INITIAL_MARGIN_POLICY:
+        return TX_CONTINUOUS_MARGIN_LABEL
+    return TX_ONE_CONTRACT_BENCHMARK_LABEL
 
 
 def _periods_per_year(result: BacktestResult) -> float:
@@ -671,7 +680,7 @@ def generate_annual_report(
     width = 109
     lines = ["Annual Performance Report", "=" * width]
     if futures_benchmark_replay is not None:
-        lines.append(TX_ONE_CONTRACT_BENCHMARK_LABEL)
+        lines.append(tx_one_contract_benchmark_label(futures_benchmark_replay))
     if period_contract is not None and period_contract.get("mode") == "lookback_shifted":
         lines.append(
             f"Annual period: first trading session + {period_contract['offset_sessions']} sessions "
@@ -758,7 +767,7 @@ def plot_annual_performance(
         result, dates, period_contract=period_contract, futures_benchmark_replay=futures_benchmark_replay,
     )
     if futures_benchmark_replay is not None:
-        benchmark_label = TX_ONE_CONTRACT_BENCHMARK_LABEL
+        benchmark_label = tx_one_contract_benchmark_label(futures_benchmark_replay)
     risk_text = _format_risk_metrics_text(result, futures_benchmark_replay=futures_benchmark_replay)
     years = sorted(annual_metrics.keys())
     
@@ -833,7 +842,7 @@ def plot_equity_curve(
         result, np.asarray(dates), futures_benchmark_replay=futures_benchmark_replay,
     )
     if futures_benchmark_replay is not None:
-        benchmark_label = TX_ONE_CONTRACT_BENCHMARK_LABEL
+        benchmark_label = tx_one_contract_benchmark_label(futures_benchmark_replay)
     benchmark_dates = np.asarray(dates) if account is None else account[0]
     b = _clean_log_returns(result.benchmark_returns) if account is None else account[2]
 
@@ -884,7 +893,7 @@ def plot_equity_curve_log(
         result, np.asarray(dates), futures_benchmark_replay=futures_benchmark_replay,
     )
     if futures_benchmark_replay is not None:
-        benchmark_label = TX_ONE_CONTRACT_BENCHMARK_LABEL
+        benchmark_label = tx_one_contract_benchmark_label(futures_benchmark_replay)
     benchmark_dates = np.asarray(dates) if account is None else account[0]
     b = _clean_log_returns(result.benchmark_returns) if account is None else account[2]
 
@@ -978,7 +987,7 @@ def plot_configured_leverage_equity_curve(
         result, np.asarray(dates), futures_benchmark_replay=futures_benchmark_replay,
     )
     if futures_benchmark_replay is not None:
-        benchmark_label = TX_ONE_CONTRACT_BENCHMARK_LABEL
+        benchmark_label = tx_one_contract_benchmark_label(futures_benchmark_replay)
     benchmark_dates = np.asarray(dates) if account is None else account[0]
     b = _clean_log_returns(result.benchmark_returns) if account is None else account[2]
 
@@ -1085,6 +1094,7 @@ def plot_fold_first_year_returns_log10(
     *,
     scope_label: str = "Walkforward First-Test-Year",
     benchmark_label: str = "Benchmark",
+    show_all_folds: bool = True,
 ) -> None:
     """Plot all folds' first test-year daily cumulative log10 NAV."""
     if not all_first_year_dates:
@@ -1114,7 +1124,8 @@ def plot_fold_first_year_returns_log10(
     _plot_daily_equity_line(ax, date_values, base_log10_nav, label=benchmark_label, linewidth=2.2)
     ax.set_xlabel("Date")
     ax.set_ylabel("log10(Cumulative NAV), start=0")
-    ax.set_title(f"{scope_label} Daily log10 Cumulative NAV (All Folds)")
+    fold_suffix = " (All Folds)" if show_all_folds else ""
+    ax.set_title(f"{scope_label} Daily log10 Cumulative NAV{fold_suffix}")
     ax.axhline(y=0.0, color="black", linewidth=0.8)
     ax.grid(True, alpha=0.3)
     ax.legend()

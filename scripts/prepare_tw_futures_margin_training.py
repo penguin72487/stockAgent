@@ -105,6 +105,8 @@ def _compile_accounting(source, universe, *, output, end, slots, save, log,
                         official_evidence_cache=None, official_spread_research_policy=None,
                         holiday_account_dates_source=None,
                         holiday_valuation_source=None,
+                        tej_listing_evidence=None,
+                        listing_scope_start=None,
                         allow_unobserved_catalog_products=False):
     """Canonical financial calculation, separately fingerprinted for reuse."""
     full_universe = universe
@@ -155,7 +157,11 @@ def _compile_accounting(source, universe, *, output, end, slots, save, log,
                            pl.lit("official_product_final").alias("final_fixing_origin")),
                        derived], how="diagonal_relaxed")
     physical, lives = physical_lifetime_calendar(observed, final, calendar, corporate=cf,
-        delisting_rule=load_adjusted_zero_oi_rule(source / "adjusted_lifecycle_rule/review.json"))
+        delisting_rule=load_adjusted_zero_oi_rule(source / "adjusted_lifecycle_rule/review.json"),
+        **({'listing_evidence': tej_listing_evidence,
+            **({'listing_required_start':listing_scope_start,'listing_required_end':end}
+               if listing_scope_start is not None else {})}
+           if tej_listing_evidence is not None else {}))
     # The expanded physical calendar owns its values. Do not retain the full
     # observed tape throughout the much wider execution-term compilation.
     del observed
@@ -1313,8 +1319,24 @@ def build(source: Path, output: Path, *, start: date, end: date, slots: int = 28
           holiday_account_dates_source: Path | None = None,
           holiday_valuation_source: Path | None = None,
           holiday_account_workspace: Path | None = None,
+          tej_listing_evidence: Path | None = None,
+          official_listing_adjustment_review: Path | None = None,
+          official_listing_day_review: Path | None = None,
+          official_i5f_listing_schedule: Path | None = None,
           allow_unobserved_catalog_products: bool = False) -> dict:
     begun = time.monotonic()
+    listing_source = None
+    if any((official_listing_adjustment_review, official_listing_day_review,
+            official_i5f_listing_schedule)) and tej_listing_evidence is None:
+        raise ValueError('official listing evidence requires the independently bound listing audit')
+    if tej_listing_evidence is not None:
+        if reuse_accounting or parent_accounting is not None or previous_sources is not None or replay_accounting is not None:
+            raise ValueError('listing evidence requires fresh financial compilation with new input fingerprints')
+        from stockagent.data.tw_futures_listing_evidence import load_listing_evidence
+        listing_source = load_listing_evidence(tej_listing_evidence, workspace=ROOT,
+            adjustment_review=official_listing_adjustment_review,
+            official_day_review=official_listing_day_review,
+            official_i5f_schedule=official_i5f_listing_schedule)
     if accounting_only and prepare_only:
         raise ValueError('accounting-only and prepare-only are separate preparation boundaries')
     if type(allow_unobserved_catalog_products) is not bool:
@@ -1420,6 +1442,12 @@ def build(source: Path, output: Path, *, start: date, end: date, slots: int = 28
     products = universe["product"].to_list()
     inputs = dict(source_manifest_sha256=sha256_file(source / "source_manifest.json"),
         end=str(end), slots=slots, products=products, calculation=_calculation_identity())
+    if listing_source is not None:
+        inputs['tej_listing_evidence'] = dict(contract='tej_retrospective_listing_first_observation_bound_v1',
+            corroboration_contracts=list(listing_source.contracts),
+            required_scope=dict(start=str(start),end=str(end)),
+            source_fingerprint=listing_source.fingerprint, membership_widened=False,
+            usable_as_historical_feature=False)
     if allow_unobserved_catalog_products:
         inputs['catalog_history_admission'] = dict(
             contract='unobserved_catalog_products_no_market_rows_v1',
@@ -1548,8 +1576,12 @@ def build(source: Path, output: Path, *, start: date, end: date, slots: int = 28
             official_spread_research_policy=official_spread_research_policy,
             **({'allow_unobserved_catalog_products': True} if allow_unobserved_catalog_products else {}),
             **({'holiday_valuation_source': holiday_marks} if holiday_marks is not None else {}),
+            **({'tej_listing_evidence': listing_source,'listing_scope_start':start}
+               if listing_source is not None else {}),
             **({'holiday_account_dates_source': holiday_source} if holiday_source is not None else {}))
         save("frame", frame); save("execution_dependencies", dependencies)
+        if listing_source is not None:
+            listing_source.verify()
         if holiday_source is not None:
             holiday_source.verify()
             if inputs['holiday_account_dates_research']['implementation_sha256'] != sha256_file(
@@ -1823,6 +1855,14 @@ if __name__ == "__main__":
                         help='Original C11/P08 marks for a fresh, unpublished accounting-only build')
     parser.add_argument('--holiday-account-workspace', type=Path,
                         help='Workspace containing pinned holiday inputs; defaults to the current directory')
+    parser.add_argument('--tej-listing-evidence', type=Path,
+                        help='Bind audited retrospective listing dates to observed lives in a fresh build')
+    parser.add_argument('--official-listing-adjustment-review', type=Path,
+                        help='Resolve exact adjusted-instance vendor conflicts using original PDF review')
+    parser.add_argument('--official-listing-day-review', type=Path,
+                        help='Corroborate exact first-observation days from original official daily records')
+    parser.add_argument('--official-i5f-listing-schedule', type=Path,
+                        help='Bind original I5F scheduled opening clocks to the same observed lives')
     parser.add_argument('--recheck-corporate-requirements-from',type=Path,
                         help='Exact baseline code receipt for an arithmetic-identical corporate-mask recheck')
     parser.add_argument("--repair-release-metadata", action="store_true")
@@ -1848,6 +1888,13 @@ if __name__ == "__main__":
     parser.add_argument('--empty-prefix-max-volume-participation', type=float,
                         help='Whole-contract prefix ABI; reject runtime participation above this explicit bound')
     args = parser.parse_args()
+    if any((args.official_listing_adjustment_review, args.official_listing_day_review,
+            args.official_i5f_listing_schedule)) and args.tej_listing_evidence is None:
+        parser.error('official listing evidence requires --tej-listing-evidence')
+    if args.tej_listing_evidence is not None and (args.rule_delta or args.publish_replay
+            or args.repair_release_metadata or args.reuse_accounting or args.reuse_parent_accounting
+            or args.previous_sources):
+        parser.error('listing evidence requires fresh financial compilation, not reuse or replay publication')
     if args.allow_unobserved_catalog_products and (args.rule_delta or args.publish_replay
             or args.repair_release_metadata or args.reuse_accounting or args.reuse_parent_accounting
             or args.previous_sources or args.diagnostic_product):
@@ -1903,6 +1950,10 @@ if __name__ == "__main__":
             holiday_account_dates_source=args.holiday_account_dates_source,
             holiday_valuation_source=args.holiday_valuation_source,
             holiday_account_workspace=args.holiday_account_workspace,
+            tej_listing_evidence=args.tej_listing_evidence,
+            official_listing_adjustment_review=args.official_listing_adjustment_review,
+            official_listing_day_review=args.official_listing_day_review,
+            official_i5f_listing_schedule=args.official_i5f_listing_schedule,
             allow_unobserved_catalog_products=args.allow_unobserved_catalog_products)
     elif args.publish_replay:
         if (not args.rule_delta or not args.valuation_research_policy or not args.omit_empty_account_prefixes
@@ -1945,4 +1996,8 @@ if __name__ == "__main__":
               holiday_account_dates_source=args.holiday_account_dates_source,
               holiday_valuation_source=args.holiday_valuation_source,
               holiday_account_workspace=args.holiday_account_workspace,
+              tej_listing_evidence=args.tej_listing_evidence,
+              official_listing_adjustment_review=args.official_listing_adjustment_review,
+              official_listing_day_review=args.official_listing_day_review,
+              official_i5f_listing_schedule=args.official_i5f_listing_schedule,
               allow_unobserved_catalog_products=args.allow_unobserved_catalog_products)

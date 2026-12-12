@@ -14,6 +14,22 @@ from stockagent.data.tw_futures_margin_preparation import (
 )
 
 
+def test_notice_delta_limits_all_passes_and_keeps_original_archive(tmp_path):
+    from scripts.build_tw_futures_margin_event_candidates import _limit_announcement_window
+    path=tmp_path/"rules.db"
+    with sqlite3.connect(path) as source:
+        source.execute("create table announcements(url text, published_date text)")
+        source.executemany("insert into announcements values (?,?)",[
+            (str(day),f"2026-10-{day:02}") for day in (1,2,3,4)])
+    with sqlite3.connect(f"file:{path}?mode=ro",uri=True) as audit:
+        with pytest.raises(ValueError,match="reversed"):
+            _limit_announcement_window(audit,(date(2026,10,3),date(2026,10,2)))
+        _limit_announcement_window(audit,(date(2026,10,2),date(2026,10,3)))
+        assert audit.execute("select url from announcements order by url").fetchall()==[("2",),("3",)]
+        assert audit.execute("select count(*) from main.announcements").fetchone()==(4,)
+        assert audit.execute("select count(*) from main.announcements a join announcements d using(url)").fetchone()==(2,)
+
+
 PDF = '''單位：新臺幣元
 TX
 調整後保證金金額 調整前保證金金額
@@ -539,6 +555,35 @@ def test_period_only_numbered_extension_is_not_a_retroactive_new_raise(view):
         old = deepcopy(wrong)
         assert not compose_bound_margin_extension_views(archive, [prior, bound, wrong])
         assert wrong == old
+
+
+def test_signed_disposition_extension_can_bind_an_ordinary_six_column_header_to_its_own_caption():
+    from scripts.build_tw_futures_margin_event_candidates import (
+        candidate_notice_clock, product_margin_restoration_clock, bind_native_margin_period_extension)
+    text = ('發文日期：中華民國115年11月26日。'
+        '本次延長保證金調整期間之商品為台勝科期貨(QDF)，調整情形列表如附，並自115年11月27日'
+        '(證券市場處置生效日次一營業日)一般交易時段結束後實施。115年12月2日一般交易時段結束後，'
+        '台勝科期貨恢復為115年11月24日調整前之保證金。'
+        '本公司115年11月23日台期結字第11503025411號函有關台勝科期貨保證金之規定，'
+        '自115年11月27日一般交易時段結束後停止適用。標的證券未經處置前及調高2倍後之保證金適用比例列表如下：'
+        '單位：比例(%)QDF(台勝科期貨)調整後保證金適用比例調整前保證金適用比例'
+        '原始保證金維持保證金結算保證金原始保證金維持保證金結算保證金'
+        '保證金45.90%35.19%34.00%22.95%17.60%17.00%')
+    prior = dict(product='QDF', published_date='2026-11-23', effective_date='2026-11-24',
+        issue_date_bound=True, known_at='2026-11-23T23:59:59+08:00', effective_phase='after_product_regular_close',
+        source_url='prior', source_content_sha256='a'*64, margin_kind='notional_rate',
+        after=[.459, .3519, .34], before=[.2295, .176, .17],
+        temporary_end_evidence=json.dumps([dict(date_iso='2026-11-27',boundary='after_regular_session')]))
+    clock = product_margin_restoration_clock(text, 'QDF', candidate_notice_clock(text, '2026-11-26'))
+    row = dict(clock, product='QDF', published_date='2026-11-26', known_at='2026-11-26T23:59:59+08:00',
+        source_url='extension', source_content_sha256='b'*64, margin_kind='notional_rate', after=prior['after'], before=prior['before'])
+    archive = SimpleNamespace(document=lambda url: dict(content_sha256='a'*64,
+        text='發文日期：中華民國115年11月23日。發文字號：台期結字第11503025411號。'))
+    bound = bind_native_margin_period_extension(archive,text,row,[prior])
+    assert bound['effective_date']=='2026-11-27' and bound['before']==bound['after']==prior['after']
+    for wrong in (text.replace('45.90%', '45.99%'), text.replace('單位：比例(%)QDF', '單位：比例(%)JBF'),
+                  text.replace('115年11月27日', '115年11月26日'), text.replace('11503025411', '11503099999')):
+        assert bind_native_margin_period_extension(archive,wrong,row,[prior]) is None
 
 
 @pytest.mark.parametrize('change', ['', 'missing_cash', 'zero_cash', 'wrong_prior_number',

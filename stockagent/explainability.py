@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import gc
+import hashlib
 import inspect
 import json
 import math
@@ -35,7 +36,7 @@ from stockagent.backtest.gpu_plot import (
     save_scatter_datashader,
 )
 from stockagent.data.panel import PanelData, build_panel
-from stockagent.data.walkforward import WalkForwardFold, build_expanding_year_folds
+from stockagent.data.walkforward import WalkForwardFold, build_expanding_year_folds, year_boundary_offset_sessions
 from stockagent.models.factory import build_model
 from stockagent.models.temporal_basis_fit import (
     temporal_basis_overrides_from_state_dict,
@@ -11679,7 +11680,13 @@ def load_model_from_checkpoint(
     *,
     strict: bool = False,
 ) -> tuple[nn.Module, dict[str, Any]]:
+    before = checkpoint_path.stat()
     checkpoint = load_checkpoint(checkpoint_path)
+    digest = _read_checkpoint_sha256(checkpoint_path)
+    after = checkpoint_path.stat()
+    if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+            before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns):
+        raise ValueError("checkpoint changed while loading explanation model")
     validate_checkpoint_manifest(
         checkpoint,
         build_checkpoint_manifest(panel, config, include_data_content=False),
@@ -11702,6 +11709,7 @@ def load_model_from_checkpoint(
     incompatible = model.load_state_dict(state_dict, strict=strict)
     model.eval()
     info = {
+        "checkpoint_sha256": digest,
         "checkpoint_epoch": checkpoint.get("epoch"),
         "checkpoint_best_val_loss": checkpoint.get("best_val_loss"),
         "missing_keys": list(getattr(incompatible, "missing_keys", [])),
@@ -11840,6 +11848,31 @@ def _sample_dataset_source(
     )
 
 
+def _explained_dates_digest(dates: Sequence) -> str:
+    values = np.asarray(dates, dtype="datetime64[D]").astype("<i8")
+    return hashlib.sha256(values.tobytes()).hexdigest()
+
+
+def _read_checkpoint_sha256(path: Path) -> str:
+    def witness(info):
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    with path.open("rb") as stream:
+        before = witness(os.fstat(stream.fileno()))
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if witness(os.fstat(stream.fileno())) != before or witness(path.stat()) != before:
+            raise ValueError("checkpoint changed during explainability receipt")
+    return digest
+
+
+def _research_panel_generation(panel: PanelData) -> str | None:
+    # No reuse on an unfenced in-memory panel; file names and dates alone
+    # cannot establish that those features and masks are the same generation.
+    if not panel.content_fingerprints:
+        return None
+    record = [panel.symbols, panel.feature_names, panel.content_fingerprints]
+    return hashlib.sha256(json.dumps(record, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
 def _sample_dataset(
     dataset: CrossSectionalDataset,
     max_rows: int,
@@ -11896,6 +11929,7 @@ def load_explanation_context(
         val_years=config.walk_forward.val_years,
         require_future_test_year=config.walk_forward.require_future_test_year,
         split_start_year=config.walk_forward.split_start_year,
+        year_boundary_offset_sessions=year_boundary_offset_sessions(config),
     )
     fold, checkpoint_path = _select_fold_and_checkpoint(folds, resolved_output_dir, fold_id, checkpoint)
     panel = _align_panel_to_checkpoint_universe(panel, resolved_output_dir, fold.fold_id, checkpoint_path)
@@ -12113,6 +12147,9 @@ def run_loaded_model_explanation(
         "sample_rows": int(len(dates)),
         "split_rows": int(len(dataset)),
         "sampled_date_coverage": float(len(dates)) / max(1, int(len(dataset))),
+        "ordered_explained_dates_sha256": _explained_dates_digest(dates),
+        "panel_generation_sha256": _research_panel_generation(panel),
+        "checkpoint_sha256": (checkpoint_info or {}).get("checkpoint_sha256"),
         "first_test_year_only": True,
         "train_years": list(fold.train_years),
         "validation_years": list(fold.val_years),
@@ -12335,6 +12372,7 @@ def _estimated_first_test_year_explain_rows(
     lookback_context: str,
     short_capacity_limit_enabled: bool,
     tw_corporate_action_mode: str,
+    day_trade_unlimited_margin_conversion: bool = False,
 ) -> int:
     # Keep scheduling semantics identical to the actual explanation dataset.
     # In particular, panel_history owns targets from the first test date while
@@ -12350,6 +12388,7 @@ def _estimated_first_test_year_explain_rows(
         lookback_context=lookback_context,
         short_capacity_limit_enabled=short_capacity_limit_enabled,
         tw_corporate_action_mode=tw_corporate_action_mode,
+        day_trade_unlimited_margin_conversion=day_trade_unlimited_margin_conversion,
     )
     rows = int(len(dataset))
     if int(max_rows) > 0:
@@ -12369,6 +12408,7 @@ def _balanced_fold_assignments(
     lookback_context: str,
     short_capacity_limit_enabled: bool,
     tw_corporate_action_mode: str,
+    day_trade_unlimited_margin_conversion: bool = False,
 ) -> tuple[list[list[int]], list[int]]:
     world_size = max(1, int(world_size))
     assignments: list[list[int]] = [[] for _ in range(world_size)]
@@ -12385,6 +12425,7 @@ def _balanced_fold_assignments(
                 lookback_context=lookback_context,
                 short_capacity_limit_enabled=short_capacity_limit_enabled,
                 tw_corporate_action_mode=tw_corporate_action_mode,
+                day_trade_unlimited_margin_conversion=day_trade_unlimited_margin_conversion,
             ),
         )
         for fold_id in fold_ids
@@ -12454,6 +12495,7 @@ def _run_explainability_for_config(
             val_years=config.walk_forward.val_years,
             require_future_test_year=config.walk_forward.require_future_test_year,
             split_start_year=config.walk_forward.split_start_year,
+            year_boundary_offset_sessions=year_boundary_offset_sessions(config),
         )
         fold_ids = _available_checkpoint_folds(folds, resolved_output_dir)
         if not fold_ids:

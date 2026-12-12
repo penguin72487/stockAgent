@@ -73,6 +73,9 @@ def test_partial_clock_needs_explicit_version_source_and_preserves_unknown(tmp_p
     frame, readback = validate_clock_source(entry, daily_path=daily, rules_path=rules, decision_time='08:45')
     assert frame['status'].to_list() == ['partial_observed_minute', 'unverified_execution_quarantined']
     assert readback['source_coverage_complete'] is False
+    with pytest.raises(ValueError, match='complete execution evidence for a fill'):
+        validate_clock_source(entry, daily_path=daily, rules_path=rules, decision_time='08:45',
+                              existing_source_sha256=sha256_file(entry.with_name('manifest.json')))
     assert clock_dataset('all_twd', quarantine_unknown=True, allow_partial_observations=True) == PARTIAL_TWD_CLOCK_DATASET
     assert decision_clock_contract('08:45', asset_scope='all_twd')['version'] == 5
     with pytest.raises(ValueError, match='partial observations require'):

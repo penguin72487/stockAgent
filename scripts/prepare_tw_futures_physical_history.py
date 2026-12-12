@@ -3,6 +3,7 @@
 from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
+from datetime import date
 import json
 from pathlib import Path
 import sys
@@ -52,7 +53,21 @@ def main():
     p.add_argument('--loss-reduction-halt-review',type=Path,action='append',default=[],
                    help='Source-bound pure loss-reduction halt: legal nonexpiry values only; no executable prices')
     p.add_argument('--output-dir',type=Path,required=True)
+    p.add_argument('--tej-listing-evidence',type=Path,
+                   help='Bind independently audited retrospective listing dates; never widen observed lifetimes')
+    p.add_argument('--official-listing-adjustment-review',type=Path,
+                   help='Original-PDF review resolving exact adjusted-instance vendor-date conflicts')
+    p.add_argument('--official-listing-day-review',type=Path,
+                   help='Corroborate first observed contract days from original official daily records; no first listing time claim')
+    p.add_argument('--official-i5f-listing-schedule',type=Path,
+                   help='Bind original I5F scheduled opening clocks to the same observed lives')
+    p.add_argument('--listing-required-start',type=date.fromisoformat)
+    p.add_argument('--listing-required-end',type=date.fromisoformat)
     a=p.parse_args(); started=time.monotonic()
+    if ((a.listing_required_start is None)!=(a.listing_required_end is None)
+            or a.listing_required_start is not None and (not a.tej_listing_evidence
+                or a.listing_required_start>a.listing_required_end)):
+        p.error('listing admission requires both ordered scope dates and its source')
     a.output_dir.mkdir(parents=True,exist_ok=True)
     if (a.output_dir/'manifest.json').exists():
         raise FileExistsError('completed outputs are immutable; select a new directory')
@@ -112,8 +127,20 @@ def main():
         for item in json.loads(a.adjusted_lifecycle_review.read_text())['sources']:
             target=folder/item['path'];target.parent.mkdir(parents=True,exist_ok=True)
             shutil.copyfile(a.adjusted_lifecycle_review.parent/item['path'],target)
+    listing_evidence=None
+    if any((a.official_listing_adjustment_review, a.official_listing_day_review,
+            a.official_i5f_listing_schedule)) and not a.tej_listing_evidence:
+        p.error('official listing evidence requires --tej-listing-evidence')
+    if a.tej_listing_evidence:
+        from stockagent.data.tw_futures_listing_evidence import load_listing_evidence
+        listing_evidence=load_listing_evidence(a.tej_listing_evidence,workspace=Path.cwd(),
+            adjustment_review=a.official_listing_adjustment_review,
+            official_day_review=a.official_listing_day_review,
+            official_i5f_schedule=a.official_i5f_listing_schedule)
     calendar,lives=physical_lifetime_calendar(parent.filter(pl.col('source_row_observed')),
-        final,parent.select('date'),corporate=corporate,delisting_rule=delisting_rule)
+        final,parent.select('date'),corporate=corporate,delisting_rule=delisting_rule,
+        listing_evidence=listing_evidence,listing_required_start=a.listing_required_start,
+        listing_required_end=a.listing_required_end)
     atomic_write_parquet(a.output_dir/'physical_lifetimes.parquet',lives)
     atomic_write_parquet(a.output_dir/'physical_calendar.parquet',calendar)
     print(json.dumps(dict(stage='calendar',rows=calendar.height,physical_lives=lives.height,
@@ -194,6 +221,19 @@ def main():
             for f in sorted(a.output_dir.rglob('*')) if f.is_file()},
         boundary_policy='official_early_or_regular_settlement_separates_lifetimes; EOF_is_not_liquidation',
         unresolved_lives=lives.filter(pl.col('lifetime_status')=='unresolved_expiry').height)
+    if listing_evidence is not None:
+        listing_evidence.verify()
+        result.update(schema_version=8, listing_evidence_fingerprint=listing_evidence.fingerprint,
+                      listing_dates_are_historical_features=False, listing_membership_widened=False,
+                      listing_evidence_contracts=list(listing_evidence.contracts))
+        if a.official_listing_day_review:
+            result['schema_version']=9
+        if a.listing_required_start is not None:
+            result.update(schema_version=9,listing_admission_scope=dict(
+                start=str(a.listing_required_start),end=str(a.listing_required_end),
+                out_of_scope_unresolved_facts_preserved=True))
+        if a.official_i5f_listing_schedule:
+            result.update(schema_version=10, listing_schedule_proves_first_trade=False)
     atomic_write_json(a.output_dir/'manifest.json',result)
     print(json.dumps({k:v for k,v in result.items() if k!='outputs'}),flush=True)
 

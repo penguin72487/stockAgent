@@ -79,6 +79,57 @@ def test_attachment_keeps_real_decisions_and_separate_account_tape(tmp_path, mon
         build_checkpoint_manifest(orphan_events, real_config, include_data_content=False)
 
 
+def test_prepared_account_arrays_bind_sources_calendar_and_writable_views(tmp_path, monkeypatch):
+    from stockagent.config import load_config
+    from stockagent.data import tw_futures_account_snapshot as snapshot
+
+    panel, fixture_config = _fixture(tmp_path, monkeypatch)
+    attached = attachment.attach_configured_futures_account_calendar(panel, fixture_config)
+    cfg = load_config("configs/markets/tw_stock_context_all_futures_portfolio_multi_basis_projection_l1.yaml")
+    original = Path(fixture_config.trading.tw_futures_portfolio_data_path)
+    monkeypatch.setattr(attachment, "attach_configured_futures_account_calendar", lambda *_: attached)
+    monkeypatch.setattr(snapshot, "_source_members", lambda _: [str(original)])
+    monkeypatch.setattr(snapshot.shutil, "disk_usage", lambda _: SimpleNamespace(free=100 * 1024**3))
+    root = tmp_path / "snapshot"
+    proof = snapshot.build_futures_account_snapshot(panel, cfg, root)
+    snapshot.verify_futures_snapshot_margin_sources(cfg, root, proof["manifest_sha256"])
+
+    with monkeypatch.context() as changed_scope:
+        changed_scope.setattr(snapshot, "_source_members", lambda _: [str(original.with_suffix(".new"))])
+        with pytest.raises(ValueError, match="configured margin dependencies"):
+            snapshot.verify_futures_snapshot_margin_sources(cfg, root, proof["manifest_sha256"])
+
+    def load():
+        return snapshot.attach_futures_account_snapshot(
+            panel, cfg, root, proof["manifest_sha256"],
+        ).stock_context_futures_portfolio_daily
+
+    daily = load()
+    expect = attached.stock_context_futures_portfolio_daily
+    assert daily.futures_account_calendar.fingerprint == expect.futures_account_calendar.fingerprint
+    assert np.array_equal(daily.integer_execution, expect.integer_execution)
+    assert np.array_equal(daily.account_only_integer_execution, expect.account_only_integer_execution)
+    new_report = replace(cfg, trading=replace(cfg.trading,
+        tw_futures_tx_account_report_plan_path=str(tmp_path / "new-report.json"),
+        tw_futures_tx_account_report_plan_sha256="a" * 64))
+    with pytest.raises(ValueError, match="scope differs"):
+        snapshot.attach_futures_account_snapshot(panel, new_report, root, proof["manifest_sha256"])
+    monkeypatch.setenv("STOCKAGENT_FUTURES_SNAPSHOT_ARCHIVED_REPORT", "[null,null]")
+    same_execution = snapshot.attach_futures_account_snapshot(panel, new_report, root, proof["manifest_sha256"])
+    assert np.array_equal(same_execution.stock_context_futures_portfolio_daily.integer_execution, expect.integer_execution)
+    daily.integer_execution[0, 0, 0] += 1
+    assert np.array_equal(load().integer_execution, expect.integer_execution)
+    different = replace(cfg, training=replace(cfg.training, lookback=cfg.training.lookback + 1))
+    with pytest.raises(ValueError, match="scope differs"):
+        snapshot.attach_futures_account_snapshot(panel, different, root, proof["manifest_sha256"])
+    with original.open("ab") as stream:
+        stream.write(b"changed")
+    with pytest.raises(ValueError, match="source files changed"):
+        load()
+    with pytest.raises(ValueError, match="source files changed"):
+        snapshot.verify_futures_snapshot_margin_sources(cfg, root, proof["manifest_sha256"])
+
+
 def test_dated_checkpoint_pins_event_tape_and_rejects_legacy_resume(tmp_path, monkeypatch):
     from downloader.artifact_io import sha256_file
     from stockagent.config import load_config
@@ -190,6 +241,8 @@ def test_dated_calendar_config_requires_complete_margin_carry_contract(tmp_path)
         return load_config(path)
 
     assert read().trading.tw_futures_account_calendar_contract == "dated_futures_account_calendar_v1"
+    raw.setdefault("data", {})["tw_futures_require_prior_capacity"] = True
+    assert read().data.tw_futures_require_prior_capacity
     for group, key, bad in (
         ("trading", "tw_futures_account_calendar_contract", "unknown"),
         ("trading", "tw_futures_portfolio_holding_policy", "intraday"),
@@ -200,7 +253,7 @@ def test_dated_calendar_config_requires_complete_margin_carry_contract(tmp_path)
     ):
         original = raw[group][key]
         raw[group][key] = bad
-        with pytest.raises(ValueError, match="futures account calendar|dated futures account calendar"):
+        with pytest.raises(ValueError, match="futures (?:account )?calendar"):
             read()
         raw[group][key] = original
 
@@ -208,6 +261,9 @@ def test_dated_calendar_config_requires_complete_margin_carry_contract(tmp_path)
     assert read().trading.tw_futures_holiday_account_dates_source == str(tmp_path / "reviewed_dates")
     raw["trading"]["tw_futures_account_calendar_contract"] = None
     with pytest.raises(ValueError, match="holiday account date evidence"):
+        read()
+    raw["trading"].pop("tw_futures_holiday_account_dates_source")
+    with pytest.raises(ValueError, match="prior capacity requires"):
         read()
 
 
@@ -574,9 +630,10 @@ def test_windowed_evaluation_uses_pinned_execution_without_staging_duplicate_tap
     moved_fields = []
     move = trainer._move_windowed_batch_to_device
 
-    def observe_move(batch, device, non_blocking):
-        moved_fields.append(set(batch))
-        return move(batch, device, non_blocking)
+    def observe_move(batch, device, non_blocking, *, execution_runtime=None):
+        staged = move(batch, device, non_blocking, execution_runtime=execution_runtime)
+        moved_fields.append(set(staged))
+        return staged
 
     monkeypatch.setattr(trainer, "_move_windowed_batch_to_device", observe_move)
     result, _, _ = trainer._evaluate_windowed_tensor_batch_decoupled(

@@ -101,6 +101,8 @@ def test_matching_extended_chunks_emit_bound_session_proof(tmp_path):
     assert source["product"] == "OCF" and source["asset_class"] == "etf_future"
     assert source["day_session"] == kbar_day_session_proof(DAY, product="OCF", asset_class="etf_future")
     validate_kbar_product_session(source, day=DAY)
+    legacy = dict(source, day_session={**source['day_session'], 'contract_version': 7})
+    validate_kbar_product_session(legacy, day=DAY)
     for wrong in [dict(source, day_session=None), dict(source, product="NYF"),
                   dict(source, day_session={**source["day_session"], "end_minute": 825})]:
         with pytest.raises(ValueError, match="session|identity"):

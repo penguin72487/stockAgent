@@ -46,6 +46,23 @@ ENV_NAMES = {
     "STOCKAGENT_CODE_RELEASE_RECEIPT", "STOCKAGENT_CUDA_ROOT",
     "FINTECH_ENV_PATH", "PYTHON_BIN", "PYTHONUNBUFFERED",
     "STOCKAGENT_GPU_LEASE_ROOT",
+    "CC", "CXX", "PYTORCH_ALLOC_CONF",
+    "STOCKAGENT_CPU_THREADS", "STOCKAGENT_TORCH_COMPILE_THREADS",
+    "STOCKAGENT_FEATURE_VERIFY_THREADS", "STOCKAGENT_BACKTEST_COMPILE_PREP",
+    "STOCKAGENT_STRICT_NO_FALLBACK", "STOCKAGENT_ANNUAL_BATCH_DEVICE_CACHE_BYTES",
+    "STOCKAGENT_TRAINING_TRANSFORM_CACHE_DIR", "STOCKAGENT_SPARSE_ROW_DISK_CACHE_DIR",
+    "STOCKAGENT_SPARSE_ADJOINT_ALGORITHM", "STOCKAGENT_SPARSE_ADJOINT_BACKEND",
+    "STOCKAGENT_DAY_TRADE_TRANSPORT_BLOCK_ROWS", "STOCKAGENT_DAY_TRADE_GRAPH_BLOCK_ROWS",
+    "STOCKAGENT_DAY_TRADE_OMIT_LEGACY_TAPE", "STOCKAGENT_DAY_TRADE_PREPARED_CACHE_BYTES",
+    "STOCKAGENT_DAY_TRADE_CARRY_CHECKPOINT_BLOCK_ROWS", "STOCKAGENT_DAY_TRADE_SPARSE_CAPACITY_BUCKETS",
+    "STOCKAGENT_DAY_TRADE_PREPARED_CACHE_PINNED", "STOCKAGENT_DAY_TRADE_DEVICE_PREFETCH_ROWS",
+    "STOCKAGENT_DAY_TRADE_SOURCE_CACHE_GIB", "STOCKAGENT_DAY_TRADE_DEVICE_PREFETCH",
+    "STOCKAGENT_DAY_TRADE_PARALLEL_ADJOINT", "STOCKAGENT_DAY_TRADE_GRAPH_PACKED_COPY",
+    "STOCKAGENT_DAY_TRADE_GRAPH_FUSED_STEP", "STOCKAGENT_DAY_TRADE_RECORDED_RETURN_CANDIDATE",
+    "STOCKAGENT_DAY_TRADE_SPARSE_EVENTS", "STOCKAGENT_DAY_TRADE_EXPLICIT_GRAPH",
+    "STOCKAGENT_DAY_TRADE_CARRY_FLAT_TERMINAL", "STOCKAGENT_DAY_TRADE_DEFER_PARALLEL_FORWARD_CERTIFICATE",
+    "STOCKAGENT_DAY_TRADE_SPARSE_COMPACT_TRANSPORT", "STOCKAGENT_DAY_TRADE_DEFER_VALIDATION",
+    "STOCKAGENT_DAY_TRADE_GRAPH_ADJOINT",
 }
 PREPARED_FILE_SET = "stockagent.prepared_file_set.v1"
 PREPARED_REPRESENTATION_FILE_SET = "stockagent.prepared_file_set.v2"
@@ -1210,14 +1227,62 @@ def runtime_link_target(path: Path, proof: dict) -> str:
     raise ValueError("unknown runtime symlink target encoding")
 
 
-def health() -> dict:
-    command = ["nvidia-smi", "--query-gpu=index,uuid,name,gpu_recovery_action", "--format=csv,noheader"]
+def _blocked_nvml_probes(proc_root: Path = Path("/proc")) -> list[int]:
+    """Do not add probes behind an existing uninterruptible NVIDIA query."""
+    blocked = []
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=8)
-        if result.returncode:
-            return {"state": "gpu_fault", "reason": "nvml_query_failed", "exit_code": result.returncode,
+        entries = proc_root.iterdir()
+        for entry in entries:
+            if not entry.name.isdecimal():
+                continue
+            try:
+                if (entry / "comm").read_text().strip() != "nvidia-smi":
+                    continue
+                # The comm field can contain spaces/parentheses; state follows
+                # its final closing parenthesis, not a fixed whitespace index.
+                state = (entry / "stat").read_text().rsplit(")", 1)[1].split()[0]
+                if state == "D":
+                    blocked.append(int(entry.name))
+                    if len(blocked) == 64:
+                        break
+            except (OSError, IndexError):
+                continue  # A process can exit during this read-only census.
+    except OSError:
+        pass
+    return sorted(blocked)
+
+
+def health() -> dict:
+    blocked = _blocked_nvml_probes()
+    if blocked:
+        return {"state": "gpu_fault", "reason": "nvml_probe_kernel_wait",
+                "blocked_probe_pids": blocked, "new_probe_started": False,
+                "node_identity": node_identity()}
+    command = ["nvidia-smi", "--query-gpu=index,uuid,name,gpu_recovery_action", "--format=csv,noheader"]
+    process = None
+    try:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            stdout, _ = process.communicate(timeout=8)
+        except subprocess.TimeoutExpired:
+            # subprocess.run(timeout=...) kills and then waits without a bound.
+            # A driver-blocked D-state process cannot reap until the host heals;
+            # checkpoint capture must still get its turn on this CPU-readable node.
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                process.communicate(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+            return {"state": "gpu_fault", "reason": "nvml_unavailable_or_timeout",
+                    "query_pid": process.pid, "query_exit_pending": process.poll() is None,
                     "node_identity": node_identity()}
-        rows = [line.split(",") for line in result.stdout.splitlines() if line.strip()]
+        if process.returncode:
+            return {"state": "gpu_fault", "reason": "nvml_query_failed", "exit_code": process.returncode,
+                    "node_identity": node_identity()}
+        rows = [line.split(",") for line in stdout.splitlines() if line.strip()]
         if not rows or any(len(r) != 4 for r in rows):
             return {"state": "gpu_fault", "reason": "gpu_inventory_invalid", "node_identity": node_identity()}
         devices = [{"index": int(r[0]), "uuid": r[1].strip(), "name": r[2].strip(),
@@ -1227,6 +1292,11 @@ def health() -> dict:
                 "node_identity": node_identity()}
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return {"state": "gpu_fault", "reason": "nvml_unavailable_or_timeout", "node_identity": node_identity()}
+    finally:
+        if process is not None:
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
 
 
 def reconcile_prepared(original: Path, rebuilt: Path, *, source_root: Path,

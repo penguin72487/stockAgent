@@ -120,8 +120,19 @@ def test_stitched_futures_replays_carried_account_and_holiday_event(tmp_path, mo
         policy = policies if fold_id == 1 else policies[1:]
         fresh, context = evaluate(indices, policy)
         dates = panel.dates[indices]
-        trainer._save_backtest_artifact(fold_dir / "test_backtest.npz", fresh, dates,
-                                        futures_account_context=context)
+        test_archive = fold_dir / "test_backtest.npz"
+        trainer._save_backtest_artifact(test_archive, fresh, dates.astype("datetime64[ns]"),
+                                        futures_account_context=context,
+                                        persist_futures_account_policy=False)
+        with np.load(test_archive, allow_pickle=False) as archive:
+            assert archive["dates"].dtype == np.dtype("datetime64[D]")
+            assert "futures_account_policy_packet" not in archive
+            legacy = dict(archive) if fold_id == 1 else None
+        if legacy is not None:
+            # Before this writer normalized the outer archive, a midnight-only
+            # ns date used by train.py coexisted with a day-resolution ledger.
+            legacy["dates"] = dates.astype("datetime64[ns]")
+            np.savez(test_archive, **legacy)
         (fold_dir / "test_backtest_symbols.json").write_text(json.dumps(list(source.universe)))
         prefix, prefix_context = trainer._slice_backtest_rows(
             fresh, 0, 1, futures_account_context=context, return_futures_context=True,
@@ -132,7 +143,20 @@ def test_stitched_futures_replays_carried_account_and_holiday_event(tmp_path, mo
     assert expected.futures_account_ledger.account_only_mask.tolist() == [False, True, False]
     assert expected.futures_account_ledger.opening_quantities[1, 0] != 0
     results = [SimpleNamespace(fold_id=1), SimpleNamespace(fold_id=2)]
+    uncached = trainer._replay_taiwan_stitched_deployment(tmp_path, results, panel=panel, config=config)
+    immutable_release = tmp_path / "test_release.json"
+    immutable_release.write_text("{}")
+    monkeypatch.setenv("STOCKAGENT_CODE_RELEASE_RECEIPT", str(immutable_release))
+    trainer._replay_taiwan_stitched_deployment(tmp_path, results[:1], panel=panel, config=config)
     replayed = trainer._replay_taiwan_stitched_deployment(tmp_path, results, panel=panel, config=config)
+    coverage_path = tmp_path / "walkforward_deployment_coverage.json"
+    incremental = json.loads(coverage_path.read_text())
+    assert incremental["dated_replay_reused_decisions"] == 1
+    assert incremental["dated_replay_recomputed_decisions"] == 1
+    for name in ("opening_quantities", "residual_quantities", "strategy_returns",
+                 "equity_scale", "default", "default_reason", "margin_audit"):
+        np.testing.assert_array_equal(getattr(replayed.futures_account_ledger, name),
+                                      getattr(uncached.futures_account_ledger, name))
     np.testing.assert_array_equal(replayed.futures_account_ledger.dates, expected.futures_account_ledger.dates)
     np.testing.assert_array_equal(replayed.futures_account_ledger.residual_quantities,
                                   expected.futures_account_ledger.residual_quantities)
@@ -171,12 +195,30 @@ def test_stitched_futures_replays_carried_account_and_holiday_event(tmp_path, mo
     np.testing.assert_array_equal(captured["dates"][1], calendar.dates[2:])
     np.testing.assert_allclose(captured["strategy"][1],
                                expected.futures_account_ledger.strategy_returns[1:])
+    # A repeated refresh reads the same learned policy after the deployment
+    # archive has been updated to reflect the carried second-fold state.
+    trainer._refresh_walkforward_artifacts(tmp_path, results, panel=panel, config=config)
     coverage = json.loads((tmp_path / "walkforward_deployment_coverage.json").read_text())
     assert coverage["report_contract"] == "contiguous_completed_fold_prefix_dated_futures_v1"
     assert coverage["account_only_event_rows"] == 1
     assert coverage["futures_account_source_fingerprint"] == source.fingerprint
     assert coverage["futures_execution_release_fingerprint"] == source.execution_release_fingerprint
+    assert coverage["dated_replay_reused_decisions"] == 2
+    assert coverage["dated_replay_recomputed_decisions"] == 0
+    coverage_path.write_text(json.dumps({**coverage, "dated_replay_archive_sha256": "0" * 64}))
+    trainer._replay_taiwan_stitched_deployment(tmp_path, results, panel=panel, config=config)
+    restored = json.loads(coverage_path.read_text())
+    assert restored["dated_replay_reused_decisions"] == 0
+    assert restored["dated_replay_recomputed_decisions"] == 2
     with pytest.raises(ValueError, match="pinned context differs"):
         trainer._load_fresh_dated_futures_test_artifact(
             tmp_path / "fold_02", source=replace(source, execution_release_fingerprint="a" * 64),
             initial_capital=1000.)
+    archive_path = tmp_path / "fold_01/test_backtest.npz"
+    with np.load(archive_path, allow_pickle=False) as archive:
+        payload = dict(archive)
+    payload["dates"] = payload["dates"] + np.timedelta64(1, "h")
+    np.savez(archive_path, **payload)
+    with pytest.raises(ValueError, match="exact calendar midnights"):
+        trainer._load_fresh_dated_futures_test_artifact(
+            archive_path.parent, source=source, initial_capital=1000.)

@@ -205,11 +205,20 @@ class _BlockCache:
         return value
 
     def get(self, index: int) -> np.ndarray | _ColumnBlock:
-        import pyarrow as pa
         if index in self.cache:
             self.hits += 1
             self.cache.move_to_end(index)
             return self.cache[index]
+        value, compressed_bytes = self._decode_verified(index)
+        self.misses += 1
+        self.bytes_read += compressed_bytes
+        self._admit(index, value)
+        return value
+
+    def _decode_verified(self, index: int) -> tuple[np.ndarray | _ColumnBlock, int]:
+        """Decode immutable bytes without touching the mutable packet cache."""
+        import pyarrow as pa
+
         proof = self.blocks[index]
         path = (self.root / proof["path"]).resolve(strict=True)
         if not path.is_relative_to(self.root):
@@ -217,13 +226,23 @@ class _BlockCache:
         compressed = path.read_bytes()
         if hashlib.sha256(compressed).hexdigest() != proof["sha256"]:
             raise ValueError(f"factorized block changed: {path.name}")
-        raw = pa.decompress(compressed, proof["serialized_bytes"], codec="zstd")
-        loaded = np.load(io.BytesIO(raw.to_pybytes()), allow_pickle=False)
+        raw = pa.decompress(compressed, proof["serialized_bytes"], codec="zstd",
+                            memory_pool=pa.system_memory_pool())
+        # NumPy can seek directly in the Arrow buffer. Keep the reader open
+        # through the lazy NPZ member reads instead of copying the whole tile.
+        with pa.BufferReader(raw) as reader:
+            loaded = np.load(reader, allow_pickle=False)
+            if isinstance(loaded, np.lib.npyio.NpzFile):
+                with loaded:
+                    if (proof.get("storage_format") != "positive_zero_columns_npz_v1"
+                            or set(loaded.files) != {"values", "columns"}):
+                        raise ValueError("column-elided block payload differs from its codec")
+                    values, columns = loaded["values"], loaded["columns"]
+            else:
+                values, columns = loaded, None
         if proof.get("storage_format") == "positive_zero_columns_npz_v1":
-            if not isinstance(loaded, np.lib.npyio.NpzFile) or set(loaded.files) != {"values", "columns"}:
+            if columns is None:
                 raise ValueError("column-elided block payload differs from its codec")
-            with loaded:
-                values, columns = loaded["values"], loaded["columns"]
             if (list(values.shape) != proof["stored_shape"] or values.dtype != np.float32
                     or list(values.shape[:2]) != proof["shape"][:2]
                     or columns.dtype != np.uint32 or columns.ndim != 1
@@ -234,17 +253,13 @@ class _BlockCache:
             columns.setflags(write=False)
             value = _ColumnBlock(values, columns)
         else:
-            values = loaded
             if not isinstance(values, np.ndarray) or list(values.shape) != proof["shape"] or values.dtype != np.float32:
                 raise ValueError("factorized block shape/dtype mismatch")
             value = values
         if not np.isfinite(values).all():
             raise ValueError("training blocks must be finite; raw missing observations remain NULL")
         values.setflags(write=False)
-        self.misses += 1
-        self.bytes_read += len(compressed)
-        self._admit(index, value)
-        return value
+        return value, len(compressed)
 
 
 class FactorizedPanelFeatures:
@@ -1095,7 +1110,8 @@ class FactorizedDateView:
 
     def __init__(self, source, rows):
         self.source = source
-        self.rows = np.asarray(rows, dtype=np.int64)
+        self.rows = np.array(rows, dtype=np.int64, copy=True)
+        self.rows.setflags(write=False)
         self.shape = (len(self.rows), *source.shape[1:])
         self.content_fingerprint = {**source.content_fingerprint,
             "shape": list(self.shape), "sha256": _digest({

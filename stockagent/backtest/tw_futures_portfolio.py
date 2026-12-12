@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import math
 import os
@@ -80,6 +80,9 @@ class FuturesPortfolioTensorResult:
     _surrogate_final_weights: torch.Tensor | None = None
     _surrogate_final_equity_scale: torch.Tensor | None = None
     _surrogate_final_alive: torch.Tensor | None = None
+    # Raw carry is private to a blocked replay within one public account call.
+    _final_exact_quantities: torch.Tensor | None = None
+    _final_exact_equity: torch.Tensor | None = None
 
 
 @dataclass(slots=True)
@@ -214,7 +217,12 @@ def _fake_funding_sum(value: torch.Tensor) -> torch.Tensor:
     return value.new_empty(())
 
 
-def _funding_sum(value: torch.Tensor) -> torch.Tensor:
+def _funding_sum(value: torch.Tensor, funding_axis: tuple[torch.Tensor, int] | None = None) -> torch.Tensor:
+    if funding_axis is not None:
+        indices, full_width = funding_axis
+        # Restore even the zero lanes before summing. FP32 reduction order can
+        # change which integer basket fits at a one-cent funding boundary.
+        value = value.new_zeros(full_width).index_copy_(0, indices, value)
     if torch.compiler.is_compiling():
         return _native_funding_sum(value)
     return value.sum()
@@ -229,6 +237,7 @@ def _globally_funded_group_candidate_indices_impl(
     target_cash: torch.Tensor,
     equity: torch.Tensor,
     target_candidate_count: int,
+    funding_axis: tuple[torch.Tensor, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Project discrete group choices onto the account-wide funding set.
 
@@ -300,7 +309,7 @@ def _globally_funded_group_candidate_indices_impl(
         score = torch.where(allowed, score, large + score.abs())
         selected = score.argmin(dim=1)
         selected_cash = cash_required.gather(1, selected[:, None])[:, 0]
-        return selected, _funding_sum(selected_cash)
+        return selected, _funding_sum(selected_cash, funding_axis)
 
     zero = cash_required.new_zeros(())
     one = cash_required.new_ones(())
@@ -312,10 +321,17 @@ def _globally_funded_group_candidate_indices_impl(
 
     min_cash_score = torch.where(allowed, cash_required, large * scale)
     min_cash = min_cash_score.argmin(dim=1)
-    min_cash_total = _funding_sum(cash_required.gather(1, min_cash[:, None])[:, 0])
+    min_cash_total = _funding_sum(cash_required.gather(1, min_cash[:, None])[:, 0], funding_axis)
     fundable = torch.isfinite(min_cash_total) & (
         min_cash_total <= equity
     )
+    # On an eager CPU both predicates are already local. The chosen basket
+    # and its affordability below are identical when the initial choice fits.
+    if (not torch.compiler.is_compiling() and torch.is_inference_mode_enabled()
+            and cash_required.device.type == "cpu" and type(cash_required) is torch.Tensor
+            and not torch.jit.is_tracing() and not torch._C._are_functorch_transforms_active()):
+        if bool(unconstrained_fits & fundable):
+            return unconstrained, fundable
 
     low = zero
     high = one
@@ -331,7 +347,7 @@ def _globally_funded_group_candidate_indices_impl(
         best = torch.where(midpoint_fits, midpoint_choice, best)
 
     selected = torch.where(unconstrained_fits, unconstrained, best)
-    selected_cash_total = _funding_sum(cash_required.gather(1, selected[:, None])[:, 0])
+    selected_cash_total = _funding_sum(cash_required.gather(1, selected[:, None])[:, 0], funding_axis)
     # Reversing a carried position and fixed per-contract costs can make the
     # discrete frontier locally non-monotone.  The radial search is therefore
     # an optimization only: when its final choice misses the funding boundary,
@@ -346,15 +362,27 @@ def _globally_funded_group_candidate_indices_impl(
     return selected, fundable
 
 
+def _exact_futures_compile_options() -> dict[str, bool]:
+    options = {
+        "triton.cudagraphs": False,
+        "emulate_precision_casts": True,
+        "eager_numerics.division_rounding": True,
+        "eager_numerics.disable_ftz": True,
+    }
+    # Older Inductor versions used this flag to align the TF32 GEMM heuristics.
+    # These ledger kernels contain no GEMMs, and newer Inductor removed the flag.
+    if "force_same_precision" in torch._inductor.list_options():
+        options["force_same_precision"] = True
+    return options
+
+
 @lru_cache(maxsize=1)
 def _compiled_funding_selector():
     # Fuse only the discrete funding search. Retain FP32 rounding, division
     # and subnormals; the chronological ledger and surrogate remain unchanged.
     return torch.compile(
         _globally_funded_group_candidate_indices_impl, fullgraph=True, dynamic=False,
-        options={"triton.cudagraphs": False, "emulate_precision_casts": True,
-                 "eager_numerics.division_rounding": True,
-                 "eager_numerics.disable_ftz": True, "force_same_precision": True},
+        options=_exact_futures_compile_options(),
     )
 
 
@@ -367,17 +395,193 @@ def _globally_funded_group_candidate_indices(
     target_cash: torch.Tensor,
     equity: torch.Tensor,
     target_candidate_count: int,
+    funding_axis: tuple[torch.Tensor, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     function = _globally_funded_group_candidate_indices_impl
-    if (cash_required.device.type == "cuda"
-            and _env_truthy("STOCKAGENT_FUTURES_FUNDING_COMPILE", "0")
-            and not torch.compiler.is_compiling()):
+    if (cash_required.is_cuda and not torch.compiler.is_compiling()
+            and _env_truthy("STOCKAGENT_FUTURES_FUNDING_COMPILE", "0")):
         function = _compiled_funding_selector()
     return function(
         cash_required=cash_required, candidate_exposure=candidate_exposure,
         target_exposure=target_exposure, capacity_ok=capacity_ok,
         target_cash=target_cash, equity=equity,
-        target_candidate_count=target_candidate_count,
+        target_candidate_count=target_candidate_count, funding_axis=funding_axis,
+    )
+
+
+def _choose_funded_group_quantities(
+    target_cash: torch.Tensor,
+    group_sign: torch.Tensor,
+    group_target_weight: torch.Tensor,
+    funding_equity: torch.Tensor,
+    valid_candidates: torch.Tensor,
+    can_trade_candidates: torch.Tensor,
+    collateral: torch.Tensor,
+    trade_fees: torch.Tensor,
+    trade_caps: torch.Tensor,
+    prior_group_quantities: torch.Tensor,
+    base_reserved_cash: torch.Tensor,
+    force_margin_close: torch.Tensor,
+    buy_allowed: torch.Tensor | None,
+    sell_allowed: torch.Tensor | None,
+    funding_axis: tuple[torch.Tensor, int] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Build the physical candidate frontier and select a funded basket."""
+    margin_mode = buy_allowed is not None
+    slots = target_cash.numel()
+    if (funding_axis is None and not torch.compiler.is_compiling() and torch.is_inference_mode_enabled()
+            and target_cash.device.type == "cpu" and type(target_cash) is torch.Tensor
+            and not torch.jit.is_tracing() and not torch._C._are_functorch_transforms_active()
+            and slots >= 32 and bool(torch.isfinite(funding_equity))):
+        dormant = ((target_cash == 0) & (group_target_weight == 0) & torch.isfinite(group_sign)
+                   & (prior_group_quantities == 0).all(1) & torch.isfinite(collateral).all(1)
+                   & torch.isfinite(trade_fees).all(1) & torch.isfinite(base_reserved_cash).all(1)
+                   & ((base_reserved_cash > 0) | ~valid_candidates).all(1) & (trade_caps >= 0).all(1))
+        live = torch.where(~dormant)[0]
+        if live.numel() <= slots // 2:
+            # Every feasible candidate, including forced close, is zero for the
+            # omitted groups. Preserve their positions in the returned account.
+            cash = None if margin_mode else torch.zeros_like(target_cash)
+            if not live.numel():
+                dtype = torch.promote_types(torch.int64, group_sign.dtype)
+                dtype = torch.promote_types(dtype, torch.promote_types(prior_group_quantities.dtype, trade_caps.dtype))
+                chosen = torch.zeros_like(prior_group_quantities, dtype=dtype)
+                return chosen, funding_equity >= 0, cash
+            selected, fundable, spend = _choose_funded_group_quantities(
+                target_cash[live], group_sign[live], group_target_weight[live], funding_equity,
+                valid_candidates[live], can_trade_candidates[live], collateral[live], trade_fees[live],
+                trade_caps[live], prior_group_quantities[live], base_reserved_cash[live], force_margin_close,
+                buy_allowed[live] if margin_mode else None, sell_allowed[live] if margin_mode else None,
+                funding_axis=(live, slots),
+            )
+            if cash is not None:
+                cash.index_copy_(0, live, spend)
+            chosen = selected.new_zeros(prior_group_quantities.shape)
+            return chosen.index_copy_(0, live, selected), fundable, cash
+    maximum_target_contracts = torch.where(
+        valid_candidates,
+        torch.floor(
+            target_cash[:, None]
+            / base_reserved_cash.clamp_min(1.0e-12)
+        ),
+        torch.zeros_like(base_reserved_cash),
+    )
+    unsigned_baskets = _integer_group_candidate_baskets(
+        target_cash,
+        base_reserved_cash,
+        maximum_target_contracts,
+        valid_candidates,
+    )
+    target_baskets = unsigned_baskets * group_sign[:, None, None]
+    current_basket = prior_group_quantities[:, None, :]
+    # A requested endpoint is an order target, not an all-or-none basket.
+    # Project its signed delta into the observed opening capacity before
+    # funding selection. Otherwise the sparse 1/32 target frontier can
+    # contain no small feasible fill (mini-only groups have just full/zero
+    # targets), even though one or more whole contracts can be executed.
+    # Existing feasible targets remain identical; no exit data enter this
+    # projection and a reversal consumes capacity closing the old side.
+    requested_delta = target_baskets - current_basket
+    permitted_delta = can_trade_candidates[:, None, :]
+    if margin_mode:
+        permitted_delta = permitted_delta & torch.where(
+            requested_delta > 0,
+            buy_allowed[:, None, :],
+            sell_allowed[:, None, :],
+        )
+    executed_delta = torch.where(
+        permitted_delta,
+        torch.sign(requested_delta) * torch.minimum(
+            requested_delta.abs(), trade_caps[:, None, :],
+        ),
+        torch.zeros_like(requested_delta),
+    )
+    target_baskets = current_basket + executed_delta
+    close_delta = torch.minimum(prior_group_quantities.abs(), trade_caps)
+    if margin_mode:
+        close_allowed = can_trade_candidates & torch.where(prior_group_quantities < 0, buy_allowed, sell_allowed)
+        close_delta = torch.where(close_allowed, close_delta, torch.zeros_like(close_delta))
+    close_basket = (
+        prior_group_quantities
+        - torch.sign(prior_group_quantities) * close_delta
+    )[:, None, :]
+    candidate_baskets = torch.cat(
+        (target_baskets, current_basket, close_basket), dim=1
+    )
+    deltas = candidate_baskets - prior_group_quantities[:, None, :]
+    capacity_ok = (
+        (deltas == 0)
+        | (
+            can_trade_candidates[:, None, :]
+            & (deltas.abs() <= trade_caps[:, None, :])
+        )
+    ).all(dim=-1)
+    if margin_mode:
+        direction_allowed = (deltas == 0) | torch.where(deltas > 0, buy_allowed[:, None, :], sell_allowed[:, None, :])
+        capacity_ok &= direction_allowed.all(-1)
+        capacity_ok &= ~force_margin_close | (candidate_baskets == close_basket).all(-1)
+    candidate_trade_cost = (
+        deltas.abs().to(target_cash.dtype)
+        * trade_fees[:, None, :]
+    ).sum(dim=-1)
+    candidate_reserved = (
+        candidate_baskets.abs().to(target_cash.dtype)
+        * base_reserved_cash[:, None, :]
+    ).sum(dim=-1)
+    cash_required = candidate_reserved + candidate_trade_cost
+    signed_exposure = (
+        candidate_baskets.to(target_cash.dtype) * collateral[:, None, :]
+    ).sum(dim=-1)
+    target_exposure = group_target_weight * funding_equity
+    best, globally_fundable = _globally_funded_group_candidate_indices(
+        cash_required=cash_required,
+        candidate_exposure=signed_exposure,
+        target_exposure=target_exposure,
+        capacity_ok=capacity_ok,
+        target_cash=target_cash,
+        equity=funding_equity,
+        target_candidate_count=int(target_baskets.size(1)), funding_axis=funding_axis,
+    )
+    chosen_group_quantities = candidate_baskets.gather(
+        1, best[:, None, None].expand(-1, 1, 2)
+    )[:, 0, :]
+    if margin_mode:
+        if (not torch.compiler.is_compiling() and torch.is_inference_mode_enabled()
+                and target_cash.device.type == "cpu" and type(target_cash) is torch.Tensor
+                and not torch.jit.is_tracing() and not torch._C._are_functorch_transforms_active()):
+            if bool(globally_fundable & ~force_margin_close):
+                return chosen_group_quantities, globally_fundable, None
+        # An existing position below initial margin but above maintenance
+        # is not bankrupt. If fully funded reallocation is impossible,
+        # allow only holding/reducing old contracts; no new risk can use
+        # the collateral deficit as an order budget.
+        reduction_only = ((candidate_baskets == 0) | (
+            (candidate_baskets * prior_group_quantities[:, None, :] > 0)
+            & (candidate_baskets.abs() <= prior_group_quantities[:, None, :].abs())
+        )).all(-1)
+        reduction_score = torch.where(capacity_ok & reduction_only,
+            (signed_exposure - target_exposure[:, None]).abs(),
+            torch.full_like(signed_exposure, float("inf")))
+        reduction_best = reduction_score.argmin(-1)
+        reduction_basket = candidate_baskets.gather(
+            1, reduction_best[:, None, None].expand(-1, 1, 2))[:, 0, :]
+        chosen_group_quantities = torch.where(
+            globally_fundable, chosen_group_quantities, reduction_basket)
+        # Closing an insolvent account may itself create debt. Lack of
+        # collateral must never suppress an otherwise executable close.
+        chosen_group_quantities = torch.where(force_margin_close,
+            close_basket[:, 0, :], chosen_group_quantities)
+    selected_cash = None if margin_mode else cash_required.gather(1, best[:, None])[:, 0]
+    return chosen_group_quantities, globally_fundable, selected_cash
+
+
+@lru_cache(maxsize=1)
+def _compiled_funded_group_quantities():
+    # Fuse the construction, funding search and final basket selection for one
+    # account date. Exact global sums still go through the native funding sum.
+    return torch.compile(
+        _choose_funded_group_quantities, fullgraph=True, dynamic=False,
+        options=_exact_futures_compile_options(),
     )
 
 
@@ -448,18 +652,15 @@ def _compiled_margin_position_projection():
     # in the continuous relaxation remains the original eager implementation.
     return torch.compile(
         _project_margin_position_limits_impl, fullgraph=True, dynamic=False,
-        options={"triton.cudagraphs": False, "emulate_precision_casts": True,
-                 "eager_numerics.division_rounding": True,
-                 "eager_numerics.disable_ftz": True, "force_same_precision": True},
+        options=_exact_futures_compile_options(),
     )
 
 
 def _project_margin_position_limits(proposed, previous, **kwargs):
     function = _project_margin_position_limits_impl
-    if (kwargs['whole_contracts'] and proposed.device.type == 'cuda'
+    if (kwargs['whole_contracts'] and proposed.is_cuda and not torch.compiler.is_compiling()
             and _env_truthy('STOCKAGENT_FUTURES_FUNDING_COMPILE', '0')
-            and _env_truthy('STOCKAGENT_FUTURES_POSITION_COMPILE', '1')
-            and not torch.compiler.is_compiling()):
+            and _env_truthy('STOCKAGENT_FUTURES_POSITION_COMPILE', '1')):
         function = _compiled_margin_position_projection()
     return function(proposed, previous, **kwargs)
 
@@ -495,26 +696,79 @@ def _positive_inventory_half_slope(quantity: torch.Tensor) -> torch.Tensor:
 
 def _project_margin_position_limit_axes(proposed, previous, *, execution_row,
                                        position_group, position_units, group_limits,
-                                       close_capacity, whole_contracts):
+                                       close_capacity, whole_contracts,
+                                       secondary_axes=None):
+    if secondary_axes is None:
+        # Standalone single-row callers do not own the all-dates metadata cache.
+        secondary_axes = _margin_position_axes_metadata(execution_row)[-2:]
+    project = _project_margin_position_limit_axes_eager
+    if (proposed.is_cuda
+            and _env_truthy('STOCKAGENT_FUTURES_AXES_COMPILE', '0')
+            and not torch.compiler.is_compiling()):
+        project = _compiled_margin_position_axes(whole_contracts, torch.is_grad_enabled(),
+            torch.is_inference_mode_enabled(), torch.is_autocast_enabled("cuda"), torch.is_autocast_cache_enabled())
+    return project(proposed, previous, execution_row=execution_row,
+        position_group=position_group, position_units=position_units,
+        group_limits=group_limits, close_capacity=close_capacity,
+        whole_contracts=whole_contracts, secondary_axes=secondary_axes)
+
+
+@lru_cache(maxsize=32)
+def _compiled_margin_position_axes(integer, grad, inference, autocast, autocast_cache):
+    # Training, replay and final reporting use different guard sets. Dynamo
+    # owns guards per code object, including the autocast-cache global flag.
+    from stockagent.backtest.tw_day_trade_carry import _compile_isolated_code_object
+    from torch._dynamo.exc import FailOnRecompileLimitHit
+    import logging
+    mode = "".join(str(int(flag)) for flag in (integer, grad, inference, autocast, autocast_cache))
+    isolated = _compile_isolated_code_object(_project_margin_position_limit_axes_eager, name="margin_axes_" + mode)
+    kernel = torch.compile(
+        isolated, fullgraph=True, dynamic=False,
+        options=_exact_futures_compile_options(),
+    )
+
+    def project(*args, **kwargs):
+        nonlocal kernel
+        if kernel is not None:
+            try:
+                return kernel(*args, **kwargs)
+            except FailOnRecompileLimitHit:
+                # Guard admission failed before this pure tensor operation ran.
+                # Keep all accounting, CUDA and numerical exceptions visible.
+                kernel = None
+                logging.getLogger(__name__).warning("margin axes %s exhausted compiler guards; using exact eager projection", mode)
+        # Inner one-axis projections can themselves be compiled. Protect the
+        # complete operation, including those calls, on subsequent cache misses.
+        with torch.compiler.set_stance("force_eager"):
+            return _project_margin_position_limit_axes_eager(*args, **kwargs)
+
+    return project
+
+
+def _project_margin_position_limit_axes_eager(proposed, previous, *, execution_row,
+                                             position_group, position_units, group_limits,
+                                             close_capacity, whole_contracts,
+                                             secondary_axes):
     """Apply schema-5 same-direction caps on independent long/short inventories.
 
     Splitting the two directions does not create a second tradable position:
     the request was already bounded by the physical net order's capacity and
     each physical slot has only one signed ending quantity.
     """
-    if execution_row.shape[-1] < margin.MARGIN_GRANDFATHER_EXECUTION_WIDTH:
-        return _project_margin_position_limit_axes_impl(proposed,previous,
-            execution_row=execution_row,position_group=position_group,
-            position_units=position_units,group_limits=group_limits,
-            close_capacity=close_capacity,whole_contracts=whole_contracts)
-    n=len(previous)
-    second_group=execution_row[:,margin.SECOND_POSITION_GROUP].nan_to_num().long().clamp(0,n-1)
-    second_limits=torch.zeros_like(group_limits).scatter_reduce(0,second_group,
-        execution_row[:,margin.SECOND_POSITION_LIMIT].nan_to_num(),reduce='amax')
-    for groups,units,limits,permission in (
-        (position_group,position_units,group_limits,execution_row[:,margin.POSITION_GRANDFATHER]),
-        (second_group,execution_row[:,margin.SECOND_POSITION_UNIT],second_limits,
-         execution_row[:,margin.SECOND_POSITION_GRANDFATHER])):
+    dated_hold = execution_row.shape[-1] >= margin.MARGIN_GRANDFATHER_EXECUTION_WIDTH
+    permission = execution_row[:, margin.POSITION_GRANDFATHER] if dated_hold else None
+    second_axis, split_second_axis = secondary_axes
+    if not dated_hold:
+        return _project_margin_position_limit_axes_impl(proposed, previous,
+            position_group=position_group, position_units=position_units,
+            group_limits=group_limits, close_capacity=close_capacity,
+            whole_contracts=whole_contracts, permission=permission, second_axis=second_axis)
+    n = len(previous)
+    second_group, _, second_limits = second_axis
+    for groups, units, limits in (
+        (position_group, position_units, group_limits),
+        (second_group, execution_row[:, margin.SECOND_POSITION_UNIT], second_limits),
+    ):
         long_used=torch.zeros_like(limits).scatter_add(0,groups,previous.clamp_min(0)*units)
         short_used=torch.zeros_like(limits).scatter_add(0,groups,(-previous).clamp_min(0)*units)
         permitted=torch.zeros_like(limits).scatter_reduce(0,groups,permission,reduce='amax')>.5
@@ -522,22 +776,65 @@ def _project_margin_position_limit_axes(proposed, previous, *, execution_row,
         reduction=torch.where(proposed*previous>0,
             previous.sign()*torch.minimum(previous.abs(),proposed.abs()),torch.zeros_like(proposed))
         proposed=torch.where(locked[groups],reduction,proposed)
-    ex=torch.cat((execution_row,execution_row),dim=0).clone()
-    ex[n:,margin.SECOND_POSITION_GROUP]+=n
+    split_limits = group_limits.repeat(2)
     q,failed,reduced=_project_margin_position_limit_axes_impl(
         torch.cat((_positive_inventory_half_slope(proposed),
                    _positive_inventory_half_slope(-proposed))),
         torch.cat((_positive_inventory_half_slope(previous),
                    _positive_inventory_half_slope(-previous))),
-        execution_row=ex,position_group=torch.cat((position_group,position_group+n)),
-        position_units=position_units.repeat(2),group_limits=group_limits.repeat(2),
-        close_capacity=close_capacity.repeat(2),whole_contracts=whole_contracts)
+        position_group=torch.cat((position_group,position_group+n)),
+        position_units=position_units.repeat(2),group_limits=split_limits,
+        close_capacity=close_capacity.repeat(2),whole_contracts=whole_contracts,
+        permission=permission.repeat(2), second_axis=split_second_axis)
     return q[:n]-q[n:],failed[:n]|failed[n:],reduced
 
 
-def _project_margin_position_limit_axes_impl(proposed, previous, *, execution_row,
-                                       position_group, position_units, group_limits,
-                                       close_capacity, whole_contracts):
+def _margin_secondary_position_axis(raw_group, raw_units, raw_limits, group_limits):
+    groups = raw_group.nan_to_num().long().clamp(0, group_limits.size(-1) - 1)
+    limits = torch.zeros_like(group_limits).scatter_reduce(
+        -1, groups, raw_limits.nan_to_num(), reduce='amax',
+    )
+    return groups, raw_units.nan_to_num(), limits
+
+
+def _margin_position_axes_metadata(execution: torch.Tensor):
+    """Prepare observed position ceilings across dates once for both account passes."""
+    slots = execution.size(-2)
+    raw_limits = execution[..., margin.POSITION_LIMIT]
+    groups = execution[..., margin.POSITION_GROUP].nan_to_num().long().clamp(0, slots - 1)
+    units = execution[..., margin.POSITION_UNIT].nan_to_num()
+    limits = torch.zeros_like(raw_limits).scatter_reduce(
+        -1, groups, raw_limits.nan_to_num(), reduce="amax",
+    )
+    second_axis = split_second_axis = None
+    if execution.size(-1) >= margin.MARGIN_MULTI_LIMIT_EXECUTION_WIDTH:
+        raw_second_group = execution[..., margin.SECOND_POSITION_GROUP]
+        raw_second_units = execution[..., margin.SECOND_POSITION_UNIT]
+        raw_second_limits = execution[..., margin.SECOND_POSITION_LIMIT]
+        second_axis = _margin_secondary_position_axis(
+            raw_second_group, raw_second_units, raw_second_limits, limits,
+        )
+        if execution.size(-1) >= margin.MARGIN_GRANDFATHER_EXECUTION_WIDTH:
+            split_second_axis = _margin_secondary_position_axis(
+                torch.cat((raw_second_group, raw_second_group + slots), dim=-1),
+                torch.cat((raw_second_units, raw_second_units), dim=-1),
+                torch.cat((raw_second_limits, raw_second_limits), dim=-1),
+                torch.cat((limits, limits), dim=-1),
+            )
+    return groups, units, limits, second_axis, split_second_axis
+
+
+def _secondary_axes_at_row(second_axis, split_second_axis, row):
+    return (
+        None if second_axis is None else tuple(value[row] for value in second_axis),
+        None if split_second_axis is None else tuple(value[row] for value in split_second_axis),
+    )
+
+
+def _project_margin_position_limit_axes_impl(proposed, previous, *,
+                                            position_group, position_units, group_limits,
+                                            close_capacity, whole_contracts, permission,
+                                            second_axis):
     """Intersect dated monthly and aggregate caps without doubling liquidity.
 
     Each projection preserves feasible reductions and only shrinks increases.
@@ -545,22 +842,18 @@ def _project_margin_position_limit_axes_impl(proposed, previous, *, execution_ro
     second constraint cannot spend the same close volume twice. Recheck both
     axes at the end: the second can also resolve a first-axis violation.
     """
-    grandfather=execution_row.shape[-1] >= margin.MARGIN_GRANDFATHER_EXECUTION_WIDTH
-    if grandfather:
+    if permission is not None:
         proposed,group_limits=_grandfather_position_limit(proposed,previous,position_group,
-            position_units,group_limits,execution_row[:,margin.POSITION_GRANDFATHER])
+            position_units,group_limits,permission)
     selected, failed, reduced = _project_margin_position_limits(
         proposed, previous, position_group=position_group, position_units=position_units,
         group_limits=group_limits, close_capacity=close_capacity, whole_contracts=whole_contracts)
-    if execution_row.shape[-1] < margin.MARGIN_MULTI_LIMIT_EXECUTION_WIDTH:
+    if second_axis is None:
         return selected, failed[position_group], reduced
-    second_group=execution_row[:,margin.SECOND_POSITION_GROUP].nan_to_num().long().clamp(0,len(previous)-1)
-    second_units=execution_row[:,margin.SECOND_POSITION_UNIT].nan_to_num()
-    second_limits=torch.zeros_like(group_limits).scatter_reduce(0,second_group,
-        execution_row[:,margin.SECOND_POSITION_LIMIT].nan_to_num(),reduce='amax')
-    if grandfather:
+    second_group, second_units, second_limits = second_axis
+    if permission is not None:
         selected,second_limits=_grandfather_position_limit(selected,previous,second_group,
-            second_units,second_limits,execution_row[:,margin.SECOND_POSITION_GRANDFATHER])
+            second_units,second_limits,permission)
     selected, _, reduced_second = _project_margin_position_limits(
         selected, previous, position_group=second_group, position_units=second_units,
         group_limits=second_limits, close_capacity=close_capacity, whole_contracts=whole_contracts)
@@ -628,11 +921,14 @@ def _margin_physical_backward(
     initial_quantities: torch.Tensor,
     advance: torch.Tensor,
     active_metadata: torch.Tensor,
+    position_axes: tuple,
     trace: list[tuple[torch.Tensor, ...]],
     recover: bool,
     return_weights_history: bool,
     return_turnovers: bool,
     account_policy: torch.Tensor | None = None,
+    account_selectors: list[torch.Tensor] | None = None,
+    batch_market_requests: bool = False,
 ) -> FuturesPortfolioTensorResult:
     """Linearize the executed physical account, never a fungible group book.
 
@@ -650,21 +946,25 @@ def _margin_physical_backward(
     capital = float(initial_capital)
     slots = weights.shape[1]
     q = initial_quantities.to(weights.dtype).round()
-    position_groups = execution[..., margin.POSITION_GROUP].nan_to_num().long().clamp(0, slots - 1)
-    position_limits = torch.zeros_like(weights).scatter_reduce(
-        1, position_groups, execution[..., margin.POSITION_LIMIT].nan_to_num(), reduce='amax')
+    position_groups, position_units, position_limits, second_axis, split_second_axis = position_axes
     # Immutable physical tape fields have no recurrent dependencies. Prepare
     # their exact pointwise values once, rather than launch the same kernels
     # independently on every date of the captured recurrence.
     initial_margins = torch.where(active_metadata, execution[..., margin.INITIAL], 1.)
     groups = execution[..., 9].round().long().clamp(0, slots - 1)
+    # Without account feedback the complete request is already known. Group
+    # across the date axis once; each row still owns its funding and survival.
+    grouped_requests = None
+    if batch_market_requests:
+        grouped_requests = torch.zeros_like(weights).scatter_add(
+            1, groups, torch.where(active_metadata, weights, 0.0)
+        )
     gaps = torch.where(active_metadata, execution[..., 3] - execution[..., margin.PREVIOUS_MARK], 0.).nan_to_num()
     moves = torch.where(active_metadata, execution[..., 4] - execution[..., 3], 0.).nan_to_num()
     terminal_moves = torch.where(active_metadata, execution[..., margin.TERMINAL_MARK] - execution[..., 4], 0.).nan_to_num()
     entry_fees = (execution[..., 5] + execution[..., 6]).nan_to_num()
     exit_fees = (execution[..., 5] + execution[..., 7]).nan_to_num()
     capacities = execution[..., 8].clamp_min(0.).floor()
-    position_units = execution[..., margin.POSITION_UNIT].nan_to_num()
     terminal_capacities = execution[..., margin.TERMINAL_CAPACITY].nan_to_num()
     reserves = initial_margins + 2 * entry_fees
     nav = trace[0][0]
@@ -687,7 +987,6 @@ def _margin_physical_backward(
             moved, transferred_cash, _ = _transfer_margin_inventory(q, x, whole_contracts=False)
             q = torch.where(do_row, moved, q)
             event_cash = torch.where(do_row, transferred_cash, event_cash)
-        row_weights = weights[row]
         if account_policy is not None:
             from stockagent.models.futures_account_policy import resolve_futures_account_policy
             # Differentiate state feedback through the anchored physical
@@ -697,12 +996,17 @@ def _margin_physical_backward(
                 account_policy[row], q, nav, initial_capital=capital,
                 alive=start_alive, advance=advance[row], detach_state=False,
                 previous_inventory_marks=x[:, margin.PREVIOUS_MARK:margin.PREVIOUS_MAINTENANCE + 1],
+                saved_selector=None if account_selectors is None else account_selectors[row],
             )
-            row_weights = feedback + (row_weights - feedback).detach()
+            row_weights = feedback + (weights[row] - feedback).detach()
+            requested = torch.zeros_like(q).scatter_add(0, group, torch.where(active, row_weights, 0.))
+        elif grouped_requests is not None:
+            requested = grouped_requests[row]
+        else:
+            requested = torch.zeros_like(q).scatter_add(0, group, torch.where(active, weights[row], 0.0))
         gap = (q * gaps[row]).sum()
         marked_nav = nav + event_cash + gap
         allocation_nav = torch.minimum(nav, marked_nav).clamp_min(0.)
-        requested = torch.zeros_like(q).scatter_add(0, group, torch.where(active, row_weights, 0.))
         mandatory_failed = force_close | position_failed
         requested = torch.where(mandatory_failed, torch.zeros_like(requested), requested)
         capacity = torch.where(active & (x[:, 1] > .5) & do_row, capacities[row], 0.)
@@ -735,6 +1039,7 @@ def _margin_physical_backward(
             group_limits=position_limits[row],
             close_capacity=torch.where(q < 0, buy_cap, sell_cap),
             whole_contracts=False,
+            secondary_axes=_secondary_axes_at_row(second_axis, split_second_axis, row),
         )
         held = proposed + (chosen.to(weights.dtype) - proposed).detach()
         traded = held - q
@@ -761,12 +1066,10 @@ def _margin_physical_backward(
             dated_hold=execution.shape[-1]>=margin.MARGIN_GRANDFATHER_EXECUTION_WIDTH
             position_slack=_margin_position_slack(held,q,position_groups[row],position_units[row],
                 position_limits[row],x[:,margin.POSITION_GRANDFATHER] if dated_hold else None)
-            if execution.shape[-1] >= margin.MARGIN_MULTI_LIMIT_EXECUTION_WIDTH:
-                second_group=x[:,margin.SECOND_POSITION_GROUP].nan_to_num().long().clamp(0,slots-1)
-                second_limits=torch.zeros_like(q).scatter_reduce(0,second_group,
-                    x[:,margin.SECOND_POSITION_LIMIT].nan_to_num(),reduce='amax')
-                second_slack=_margin_position_slack(held,q,second_group,
-                    x[:,margin.SECOND_POSITION_UNIT].nan_to_num(),second_limits,
+            if second_axis is not None:
+                second_groups, second_units, second_limits = second_axis
+                second_slack=_margin_position_slack(held,q,second_groups[row],
+                    second_units[row],second_limits[row],
                     x[:,margin.SECOND_POSITION_GRANDFATHER] if dated_hold else None)
                 position_slack=torch.minimum(position_slack,second_slack)
             wealth = torch.where(position_failed, position_slack, wealth)
@@ -1386,6 +1689,7 @@ def _run_tw_futures_portfolio_integer_torch_impl(
     _initial_surrogate_weights: torch.Tensor | None = None,
     _initial_surrogate_equity_scale: torch.Tensor | None = None,
     _initial_surrogate_alive: torch.Tensor | None = None,
+    _initial_exact_equity: torch.Tensor | None = None,
 ) -> FuturesPortfolioTensorResult:
     """Run the exact notional-funded or dated-margin futures carrying account.
 
@@ -1402,9 +1706,10 @@ def _run_tw_futures_portfolio_integer_torch_impl(
     """
 
     from stockagent.models.futures_account_policy import (
+        FUTURES_MARKET_ONLY_PACKET_WIDTH, FUTURES_PROJECTION_L1_PACKET_WIDTH,
         is_futures_account_policy_packet, resolve_futures_account_policy,
     )
-    account_policy = target_weights if is_futures_account_policy_packet(target_weights) else None
+    account_policy = target_weights if is_futures_account_policy_packet(target_weights, exact_futures=True) else None
     if account_policy is not None:
         if int(integer_execution.size(-1)) not in margin.MARGIN_EXECUTION_WIDTHS:
             raise ValueError("causal account policy requires the exact margin ledger")
@@ -1432,6 +1737,9 @@ def _run_tw_futures_portfolio_integer_torch_impl(
     # the explicit grouped relaxation below owns the complete backward path.
     weights = surrogate_weights.detach()
     training_shadow = bool(surrogate_weights.requires_grad and torch.is_grad_enabled())
+    use_saved_selector = (training_shadow and account_policy is not None
+                          and account_policy.size(-1) not in (FUTURES_PROJECTION_L1_PACKET_WIDTH, FUTURES_MARKET_ONLY_PACKET_WIDTH)
+                          and _env_truthy("STOCKAGENT_FUTURES_POLICY_IMPLICIT_ENTMAX", "0"))
     execution = integer_execution.to(device=weights.device, dtype=torch.float32)
     margin_mode = int(execution.size(-1)) in margin.MARGIN_EXECUTION_WIDTHS
     rows, slots = tuple(weights.shape)
@@ -1442,7 +1750,7 @@ def _run_tw_futures_portfolio_integer_torch_impl(
     )
     if tuple(advance.shape) != (rows,):
         raise ValueError("state_advance_mask must have shape [T]")
-    quantities = (
+    quantities = initial_quantities if _initial_exact_equity is not None else (
         torch.zeros((slots,), device=weights.device, dtype=torch.int64)
         if initial_quantities is None
         else torch.round(
@@ -1464,7 +1772,8 @@ def _run_tw_futures_portfolio_integer_torch_impl(
             dtype=weights.dtype,
         ).reshape(())
     )
-    equity = weights.new_full((), capital) * starting_scale
+    equity = (weights.new_full((), capital) * starting_scale
+              if _initial_exact_equity is None else _initial_exact_equity)
 
     # Every field below is exogenous execution metadata.  Grouping it inside
     # the recurrent loop repeated seven 1,936-slot scatter kernels per day,
@@ -1547,7 +1856,6 @@ def _run_tw_futures_portfolio_integer_torch_impl(
         ).reshape(rows, slots, 2)
         > 0
     )
-    notionals_all = grouped_all(opening_notional_all)
     collateral_group_all = grouped_all(collateral_all)
     fees_all = grouped_all(fixed_fee_all)
     entry_taxes_all = grouped_all(opening_tax_all)
@@ -1557,17 +1865,25 @@ def _run_tw_futures_portfolio_integer_torch_impl(
     if margin_mode:
         buy_allowed_all = grouped_all(execution[..., margin.CAN_BUY]) > 0.5
         sell_allowed_all = grouped_all(execution[..., margin.CAN_SELL]) > 0.5
+        position_axes = _margin_position_axes_metadata(execution)
+        position_group_all, position_units_all, group_limits_all, second_axis, split_second_axis = position_axes
     close_reserve_all = fees_all + entry_taxes_all
     base_reserved_cash_all = collateral_group_all + close_reserve_all
-    requested_group_all = torch.zeros_like(weights).scatter_add(
-        1,
-        group_index_all,
-        torch.where(
-            advance[:, None],
-            weights,
-            torch.zeros_like(weights),
-        ),
-    )
+    market_requests = None
+    if (account_policy is not None and account_policy.size(-1) == FUTURES_MARKET_ONLY_PACKET_WIDTH
+            and _env_truthy("STOCKAGENT_FUTURES_BATCH_MARKET_REQUESTS", "1")):
+        market_requests = torch.where(
+            (account_policy[..., 1] > 0.5) & advance[:, None], account_policy[..., 0], 0.0
+        )
+    requested_group_all = None
+    if market_requests is not None or account_policy is None:
+        exact_requests = (market_requests.detach() if market_requests is not None
+                          else torch.where(advance[:, None], weights, 0.0))
+        requested_group_all = torch.zeros_like(weights).scatter_add(1, group_index_all, exact_requests)
+    choose_group_quantities = _choose_funded_group_quantities
+    if (weights.is_cuda and not torch.compiler.is_compiling()
+            and _env_truthy("STOCKAGENT_FUTURES_BASKETS_COMPILE", "0")):
+        choose_group_quantities = _compiled_funded_group_quantities()
 
     return_rows: list[torch.Tensor] = []
     turnover_rows: list[torch.Tensor] = []
@@ -1580,6 +1896,8 @@ def _run_tw_futures_portfolio_integer_torch_impl(
     margin_audit_rows: list[torch.Tensor] = []
     residual_rows: list[torch.Tensor] = []
     requested_rows: list[torch.Tensor] = []
+    market_alive_rows: list[torch.Tensor] = []
+    account_selectors: list[torch.Tensor] = []
     for row in range(rows):
         must_liquidate = must_liquidate_all[row]
         opening_notional = opening_notional_all[row]
@@ -1596,7 +1914,7 @@ def _run_tw_futures_portfolio_integer_torch_impl(
         gap_pnl = weights.new_zeros(())
         force_margin_close = torch.zeros_like(alive)
         margin_metadata_ok = torch.ones_like(alive)
-        row_requested_group = requested_group_all[row]
+        row_requested_group = None if requested_group_all is None else requested_group_all[row]
         if margin_mode:
             event_cash = weights.new_zeros(())
             if execution.shape[-1] >= margin.MARGIN_CORPORATE_EXECUTION_WIDTH:
@@ -1605,7 +1923,10 @@ def _run_tw_futures_portfolio_integer_torch_impl(
                 quantities = torch.where(advance[row], moved, quantities)
                 event_cash = torch.where(advance[row], transferred_cash, event_cash)
                 margin_metadata_ok &= ~advance[row] | transfer_ok
-            if account_policy is not None:
+            if market_requests is not None:
+                if training_shadow or return_weights_history:
+                    market_alive_rows.append(row_start_alive)
+            elif account_policy is not None:
                 # Corporate quantity/identity conversion is preannounced. Its
                 # opening cash and current gap PnL have NOT entered settled NAV.
                 with torch.no_grad():
@@ -1613,7 +1934,11 @@ def _run_tw_futures_portfolio_integer_torch_impl(
                         account_policy[row], quantities, row_start_equity,
                         initial_capital=capital, alive=alive, advance=advance[row],
                         previous_inventory_marks=execution[row, :, margin.PREVIOUS_MARK:margin.PREVIOUS_MAINTENANCE + 1],
+                        return_selector=use_saved_selector,
                     )
+                if use_saved_selector:
+                    requested, selector = requested
+                    account_selectors.append(selector)
                 requested_rows.append(requested)
                 row_requested_group = torch.zeros_like(weights[row]).scatter_add(
                     0, group_index, requested.detach())
@@ -1635,10 +1960,9 @@ def _run_tw_futures_portfolio_integer_torch_impl(
             force_margin_close = advance[row] & alive & (
                 (row_start_equity < previous_requirement)
                 | (equity < opening_requirement * risk_ratio))
-            position_group = execution[row, :, margin.POSITION_GROUP].nan_to_num().long().clamp(0, slots - 1)
-            position_units = execution[row, :, margin.POSITION_UNIT].nan_to_num()
-            group_limits = torch.zeros_like(opening_notional).scatter_reduce(0, position_group,
-                execution[row, :, margin.POSITION_LIMIT].nan_to_num(), reduce="amax")
+            position_group = position_group_all[row]
+            position_units = position_units_all[row]
+            group_limits = group_limits_all[row]
         group_target_weight = torch.where(
             alive,
             row_requested_group,
@@ -1649,7 +1973,6 @@ def _run_tw_futures_portfolio_integer_torch_impl(
         group_sign = torch.sign(group_target_weight).to(torch.int64)
         valid_candidates = valid_candidates_all[row]
         can_trade_candidates = can_trade_candidates_all[row] & alive
-        notionals = notionals_all[row]
         collateral = collateral_group_all[row]
         fees = fees_all[row]
         entry_taxes = entry_taxes_all[row]
@@ -1664,118 +1987,14 @@ def _run_tw_futures_portfolio_integer_torch_impl(
 
         close_reserve = close_reserve_all[row]
         base_reserved_cash = base_reserved_cash_all[row]
-        maximum_target_contracts = torch.where(
-            valid_candidates,
-            torch.floor(
-                target_cash[:, None]
-                / base_reserved_cash.clamp_min(1.0e-12)
-            ),
-            torch.zeros_like(base_reserved_cash),
+        chosen_group_quantities, globally_fundable, selected_cash = choose_group_quantities(
+            target_cash, group_sign, group_target_weight,
+            allocation_equity.detach().clamp_min(0.0),
+            valid_candidates, can_trade_candidates, collateral, close_reserve, trade_caps,
+            prior_group_quantities, base_reserved_cash, force_margin_close,
+            buy_allowed_all[row] if margin_mode else None,
+            sell_allowed_all[row] if margin_mode else None,
         )
-        unsigned_baskets = _integer_group_candidate_baskets(
-            target_cash,
-            base_reserved_cash,
-            maximum_target_contracts,
-            valid_candidates,
-        )
-        target_baskets = unsigned_baskets * group_sign[:, None, None]
-        current_basket = prior_group_quantities[:, None, :]
-        # A requested endpoint is an order target, not an all-or-none basket.
-        # Project its signed delta into the observed opening capacity before
-        # funding selection. Otherwise the sparse 1/32 target frontier can
-        # contain no small feasible fill (mini-only groups have just full/zero
-        # targets), even though one or more whole contracts can be executed.
-        # Existing feasible targets remain identical; no exit data enter this
-        # projection and a reversal consumes capacity closing the old side.
-        requested_delta = target_baskets - current_basket
-        permitted_delta = can_trade_candidates[:, None, :]
-        if margin_mode:
-            buy_allowed = buy_allowed_all[row]
-            sell_allowed = sell_allowed_all[row]
-            permitted_delta = permitted_delta & torch.where(
-                requested_delta > 0,
-                buy_allowed[:, None, :],
-                sell_allowed[:, None, :],
-            )
-        executed_delta = torch.where(
-            permitted_delta,
-            torch.sign(requested_delta) * torch.minimum(
-                requested_delta.abs(), trade_caps[:, None, :],
-            ),
-            torch.zeros_like(requested_delta),
-        )
-        target_baskets = current_basket + executed_delta
-        close_delta = torch.minimum(prior_group_quantities.abs(), trade_caps)
-        if margin_mode:
-            buy_allowed = buy_allowed_all[row]
-            sell_allowed = sell_allowed_all[row]
-            close_allowed = can_trade_candidates & torch.where(prior_group_quantities < 0, buy_allowed, sell_allowed)
-            close_delta = torch.where(close_allowed, close_delta, torch.zeros_like(close_delta))
-        close_basket = (
-            prior_group_quantities
-            - torch.sign(prior_group_quantities) * close_delta
-        )[:, None, :]
-        candidate_baskets = torch.cat(
-            (target_baskets, current_basket, close_basket), dim=1
-        )
-        deltas = candidate_baskets - prior_group_quantities[:, None, :]
-        capacity_ok = (
-            (deltas == 0)
-            | (
-                can_trade_candidates[:, None, :]
-                & (deltas.abs() <= trade_caps[:, None, :])
-            )
-        ).all(dim=-1)
-        if margin_mode:
-            direction_allowed = (deltas == 0) | torch.where(deltas > 0, buy_allowed[:, None, :], sell_allowed[:, None, :])
-            capacity_ok &= direction_allowed.all(-1)
-            capacity_ok &= ~force_margin_close | (candidate_baskets == close_basket).all(-1)
-        candidate_trade_cost = (
-            deltas.abs().to(weights.dtype)
-            * (fees + entry_taxes)[:, None, :]
-        ).sum(dim=-1)
-        candidate_reserved = (
-            candidate_baskets.abs().to(weights.dtype)
-            * (collateral + close_reserve)[:, None, :]
-        ).sum(dim=-1)
-        cash_required = candidate_reserved + candidate_trade_cost
-        signed_exposure = (
-            candidate_baskets.to(weights.dtype) * collateral[:, None, :]
-        ).sum(dim=-1)
-        target_exposure = group_target_weight * allocation_equity.detach().clamp_min(0.0)
-        best, globally_fundable = _globally_funded_group_candidate_indices(
-            cash_required=cash_required,
-            candidate_exposure=signed_exposure,
-            target_exposure=target_exposure,
-            capacity_ok=capacity_ok,
-            target_cash=target_cash,
-            equity=allocation_equity.detach().clamp_min(0.0),
-            target_candidate_count=int(target_baskets.size(1)),
-        )
-        chosen_group_quantities = candidate_baskets.gather(
-            1, best[:, None, None].expand(-1, 1, 2)
-        )[:, 0, :]
-        if margin_mode:
-            # An existing position below initial margin but above maintenance
-            # is not bankrupt. If fully funded reallocation is impossible,
-            # allow only holding/reducing old contracts; no new risk can use
-            # the collateral deficit as an order budget.
-            reduction_only = ((candidate_baskets == 0) | (
-                (candidate_baskets * prior_group_quantities[:, None, :] > 0)
-                & (candidate_baskets.abs() <= prior_group_quantities[:, None, :].abs())
-            )).all(-1)
-            reduction_score = torch.where(capacity_ok & reduction_only,
-                (signed_exposure - target_exposure[:, None]).abs(),
-                torch.full_like(signed_exposure, float("inf")))
-            reduction_best = reduction_score.argmin(-1)
-            reduction_basket = candidate_baskets.gather(
-                1, reduction_best[:, None, None].expand(-1, 1, 2))[:, 0, :]
-            chosen_group_quantities = torch.where(
-                globally_fundable, chosen_group_quantities, reduction_basket)
-            # Closing an insolvent account may itself create debt. Lack of
-            # collateral must never suppress an otherwise executable close.
-            chosen_group_quantities = torch.where(force_margin_close,
-                close_basket[:, 0, :], chosen_group_quantities)
         chosen_by_slot = chosen_group_quantities.reshape(-1).gather(
             0, flat_candidate_index
         )
@@ -1796,6 +2015,7 @@ def _run_tw_futures_portfolio_integer_torch_impl(
                 position_units=position_units, group_limits=group_limits,
                 close_capacity=torch.where(close_permitted, physical_capacity, torch.zeros_like(physical_capacity)),
                 whole_contracts=True,
+                secondary_axes=_secondary_axes_at_row(second_axis, split_second_axis, row),
             )
             position_limit_failed_slots &= advance[row] & alive
             position_limit_failed = position_limit_failed_slots.any()
@@ -1827,7 +2047,7 @@ def _run_tw_futures_portfolio_integer_torch_impl(
                 * (fees + entry_taxes)
             ).sum(dim=-1)
         else:
-            final_group_cash = cash_required.gather(1, best[:, None])[:, 0]
+            final_group_cash = selected_cash
         final_cash_required = _funding_sum(final_group_cash)
         funded = (
             ~advance[row]
@@ -2014,7 +2234,11 @@ def _run_tw_futures_portfolio_integer_torch_impl(
         if return_weights_history
         else torch.empty((0, slots), device=weights.device, dtype=torch.int64)
     )
-    if account_policy is not None:
+    if market_alive_rows:
+        # The physical forward already applies alive before it funds a group.
+        # Use the same pre-row mask for the exact request history and its VJP.
+        surrogate_weights = torch.where(torch.stack(market_alive_rows)[:, None], market_requests, 0.0)
+    elif market_requests is None and account_policy is not None:
         surrogate_weights = torch.stack(requested_rows)
     if margin_mode and training_shadow:
         surrogate = _margin_physical_backward(
@@ -2022,9 +2246,12 @@ def _run_tw_futures_portfolio_integer_torch_impl(
             initial_quantities=(torch.zeros(slots, device=weights.device)
                                 if initial_quantities is None else initial_quantities.detach()),
             advance=advance, active_metadata=active_metadata_all,
+            position_axes=position_axes,
             trace=margin_backward_trace, recover=recoverable_backward,
             return_weights_history=return_weights_history, return_turnovers=return_turnovers,
-            account_policy=account_policy,
+            account_policy=account_policy if market_requests is None else None,
+            batch_market_requests=market_requests is not None,
+            account_selectors=account_selectors if use_saved_selector else None,
         )
     elif training_shadow:
         surrogate = run_tw_futures_portfolio_integer_surrogate_torch(
@@ -2111,6 +2338,8 @@ def _run_tw_futures_portfolio_integer_torch_impl(
             if training_shadow
             else None
         ),
+        _final_exact_quantities=quantities if _initial_exact_equity is not None else None,
+        _final_exact_equity=equity if _initial_exact_equity is not None else None,
     )
 
 
@@ -2378,6 +2607,73 @@ def _pad_integer_compile_tail(
     )
 
 
+def _run_integer_evaluation_blocks(
+    target_weights, integer_execution, *, initial_capital, state_advance_mask,
+    initial_quantities, initial_equity_scale, initial_alive, return_weights_history,
+    return_turnovers, return_margin_audit,
+):
+    """Replay a fixed eight-session evaluation graph with the original account state."""
+    block_rows = 8
+    rows, slots = target_weights.shape[:2]
+    device = target_weights.device
+    capital = float(initial_capital)
+    if not math.isfinite(capital) or capital <= 0.0:
+        raise ValueError("initial_capital must be finite and positive")
+    if rows <= 0 or integer_execution.shape[:2] != (rows, slots):
+        raise ValueError("integer evaluation requires aligned account rows")
+    advance = (torch.ones(rows, device=device, dtype=torch.bool)
+               if state_advance_mask is None else state_advance_mask.to(device=device, dtype=torch.bool))
+    if advance.shape != (rows,):
+        raise ValueError("state_advance_mask must have shape [T]")
+    quantities = (torch.zeros(slots, device=device, dtype=torch.int64)
+                  if initial_quantities is None else initial_quantities.to(device=device, dtype=torch.float32)
+                  .round().to(torch.int64))
+    equity = torch.full((), capital, device=device, dtype=torch.float32)
+    if initial_equity_scale is not None:
+        equity = equity * initial_equity_scale.to(equity).reshape(())
+    alive = (torch.ones((), device=device, dtype=torch.bool) if initial_alive is None
+             else initial_alive.to(device=device, dtype=torch.bool).reshape(()))
+
+    def block(tensor, start, stop):
+        data = tensor[start:stop]
+        if stop - start < block_rows:
+            data = torch.cat((data, data.new_zeros((block_rows - len(data), *data.shape[1:]))))
+        return data.contiguous()
+
+    output_fields = (
+        "strategy_returns", "turnovers", "weights_history", "equity_scale_history",
+        "contract_quantities_history", "default_history", "default_reason_history",
+        "margin_audit_history", "residual_contract_quantities_history", "requested_weights_history",
+    )
+    output = {field: [] for field in output_fields}
+    for start in range(0, rows, block_rows):
+        stop = min(start + block_rows, rows)
+        arguments = (
+            block(target_weights, start, stop),
+            block(integer_execution, start, stop),
+        )
+        options = dict(
+            initial_capital=capital, state_advance_mask=block(advance, start, stop),
+            initial_quantities=quantities, initial_alive=alive, _initial_exact_equity=equity,
+            return_weights_history=return_weights_history, return_turnovers=return_turnovers,
+            return_margin_audit=return_margin_audit,
+        )
+        if device.type == "cuda":
+            result = run_futures_cuda_graph(
+                _run_tw_futures_portfolio_integer_torch_impl, *arguments, _evaluation_block=True, **options,
+            )
+        else:
+            result = _run_tw_futures_portfolio_integer_torch_impl(*arguments, **options)
+        for field in output_fields:
+            value = getattr(result, field)
+            if value is not None:
+                output[field].append(value[:stop - start])
+        quantities, equity, alive = result._final_exact_quantities, result._final_exact_equity, result.final_alive
+    series = {field: torch.cat(values) if values else None for field, values in output.items()}
+    return replace(result, **series, final_equity_scale=series["equity_scale_history"][-1],
+                   _final_exact_quantities=None, _final_exact_equity=None)
+
+
 def run_tw_futures_portfolio_integer_torch(
     target_weights: torch.Tensor,
     integer_execution: torch.Tensor,
@@ -2394,10 +2690,30 @@ def run_tw_futures_portfolio_integer_torch(
 ) -> FuturesPortfolioTensorResult:
     """Run the exact account through reusable, gradient-identical blocks."""
 
+    if (not torch.is_grad_enabled() and target_weights.is_cuda
+            and integer_execution.device == target_weights.device
+            and _env_truthy("STOCKAGENT_FUTURES_CUDA_GRAPH", "0")
+            and _env_truthy("STOCKAGENT_FUTURES_EVAL_BLOCK_GRAPH", "0")
+            and integer_execution.ndim == 3
+            and integer_execution.size(-1) in margin.MARGIN_EXECUTION_WIDTHS
+            and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()):
+        return _run_integer_evaluation_blocks(
+            target_weights, integer_execution, initial_capital=initial_capital,
+            state_advance_mask=state_advance_mask, initial_quantities=initial_quantities,
+            initial_equity_scale=initial_equity_scale, initial_alive=initial_alive,
+            return_weights_history=return_weights_history, return_turnovers=return_turnovers,
+            return_margin_audit=return_margin_audit,
+        )
+
     if futures_cuda_graph_enabled(target_weights):
+        warmup_iters = 3
+        if torch.is_grad_enabled() and target_weights.requires_grad:
+            warmup_iters = int(os.environ.get("STOCKAGENT_FUTURES_INTEGER_GRAPH_WARMUP_ITERS", "3"))
         return run_futures_cuda_graph(
             _run_tw_futures_portfolio_integer_torch_impl,
             target_weights, integer_execution,
+            _warmup_iters=warmup_iters,
             initial_capital=initial_capital,
             state_advance_mask=state_advance_mask,
             initial_quantities=initial_quantities,

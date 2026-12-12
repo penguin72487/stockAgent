@@ -101,7 +101,7 @@ class _FuturesPolicy(torch.nn.Module):
         return self.scale * x[:, -1, 0, 0, None] * self.slots[None, :]
 
 
-def _trainer_update(distributed, prepared=False):
+def _trainer_update(distributed, prepared=False, mgda=False):
     from torch.amp import GradScaler
     from stockagent.data import tw_futures_margin as margin
     from stockagent.data.tw_futures_account_calendar import build_futures_account_calendar
@@ -153,7 +153,7 @@ def _trainer_update(distributed, prepared=False):
     optimizer = torch.optim.SGD(model.parameters(), lr=.01)
     loss_fn = partial(risk_aware_loss, execution_mode="tw_stock_context_futures_portfolio",
                       portfolio_activation="pre_normalized", day_trade_execution_initial_capital=1000.,
-                      log_utility_periods_per_year=1.)
+                      log_utility_periods_per_year=252. if mgda else 1.)
     options = dict(batch_size=2, device=torch.device("cpu"), amp_dtype=None,
         non_blocking=False, long_only=False, buy_fee_rate=0., sell_fee_rate=0.,
         max_turnover_ratio=0., gross_leverage=1., gamma_sharpe=1., gamma_excess=0.,
@@ -174,7 +174,57 @@ def _trainer_update(distributed, prepared=False):
 
     trainer._move_windowed_batch_to_device = record_move
     try:
-        if distributed:
+        if mgda:
+            from stockagent.training.multiobjective import ParameterGradientBank
+            from stockagent.training.return_adjoint import ReturnAdjointTape, task_return_gradients
+
+            options["ddp_trajectory_gradient_sync"] = "trajectory"
+            tape = ReturnAdjointTape.create(3, torch.device("cpu"))
+            train = trainer._train_epoch_windowed_tensor_ddp
+            initial = policy.scale.detach().clone()
+            joint = mgda == "log_first"
+            single_vjp = mgda in ("return", "market_growth", "regime_growth")
+            bank = ParameterGradientBank(model.parameters(), task_order=(1, 0, 2, 3) if joint else (0, 1, 2, 3))
+            _, capture = train(model, *args, **options, return_tape=tape, capture_only=not joint, gradient_only=joint,
+                               record_futures_without_grad=single_vjp)
+            assert capture.optimizer_steps == 0 and torch.equal(policy.scale, initial)
+            assert tape.counts.tolist() == [1, 1, 1]
+            assert tape.values[1] > 0 and tape.values[[0, 2]].abs().max() < 1e-7
+            values, row_gradients = task_return_gradients(tape.values, (0, 3))
+            oracle_log_gradient = _whole_sequence_reference()[2]
+            oracle_rows = (-3. * oracle_log_gradient * row_gradients[:, 1]).float().view(4, 1)
+            if joint:
+                bank.record()
+            if single_vjp:
+                if mgda in ("market_growth", "regime_growth"):
+                    market = torch.tensor([.01, -.02, .03])
+                    _, weights = trainer.return_adjoint_weights(
+                        tape.values, "trajectory_tx_regime_growth" if mgda == "regime_growth" else "trajectory_tx_independent_growth",
+                        (0,3), benchmark=market)
+                    mixed = weights * (-252. / 3.)
+                else:
+                    mixed, _ = trainer.combine_task_gradients(row_gradients, "mgda_l2", seed=42, step=1)
+                vectors = [mixed]
+                expected = (-3. * oracle_log_gradient * mixed[1]).float()
+            else:
+                vectors = [row_gradients[i] for i in bank.task_order[bank.count:]]
+                expected, _ = trainer.combine_task_gradients(oracle_rows, "mgda_l2", seed=42, step=1)
+            assert len(vectors) + 1 == (2 if single_vjp else 4 if joint else 5)
+            for i, vector in enumerate(vectors):
+                verifier = ReturnAdjointTape.create(3, torch.device("cpu"), expected=tape.values)
+                final = i == len(vectors) - 1
+                combine = (lambda: bank.combine("mgda_l2", seed=42, step=1)) if final and not single_vjp else None
+                loss, timing = train(model, *args, **options, return_tape=verifier,
+                                     log_return_weights=vector * (-3. / 252.), gradient_only=not final,
+                                     gradient_transform=combine)
+                assert timing.optimizer_steps == int(final) and verifier.maximum_replay_error == 0
+                if not final:
+                    bank.record()
+            if not single_vjp:
+                torch.testing.assert_close(bank.rows, oracle_rows, atol=2e-6, rtol=3e-5)
+            torch.testing.assert_close(policy.scale, initial - .01 * expected.reshape(()))
+            assert torch.isfinite(values).all()
+        elif distributed:
             loss, timing = trainer._train_epoch_windowed_tensor_ddp(model, *args, **options)
         else:
             loss, timing = trainer._train_epoch_windowed_tensor(model, None, *args, **options)
@@ -186,12 +236,12 @@ def _trainer_update(distributed, prepared=False):
     return (loss.item(), policy.scale.item(), policy.scale.grad.item())
 
 
-def _trainer_worker(rank, init_file, results, prepared):
+def _trainer_worker(rank, init_file, results, prepared, mgda=False):
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank,
                             world_size=2, timeout=timedelta(seconds=40))
     try:
-        results.put((rank, _trainer_update(distributed=True, prepared=prepared)))
+        results.put((rank, _trainer_update(distributed=True, prepared=prepared, mgda=mgda)))
     except BaseException as exc:
         results.put((rank, f"{type(exc).__name__}: {exc}"))
     finally:
@@ -225,8 +275,9 @@ def _whole_sequence_reference():
     return loss.item(), scale.item() - .01 * gradient, gradient
 
 
-@pytest.mark.parametrize("prepared", [False, True])
-def test_real_trainer_carries_holiday_settlement_across_two_rank_batches(tmp_path, prepared):
+@pytest.mark.parametrize(("prepared", "mgda"), [(False, False), (True, False), (True, True),
+                                                (True, "log_first"), (True, "return"), (True, "market_growth"), (True, "regime_growth")])
+def test_real_trainer_carries_holiday_settlement_across_two_rank_batches(tmp_path, prepared, mgda):
     torch.set_num_threads(1)
     expected = _trainer_update(distributed=False, prepared=prepared)
     assert expected[0] < 0
@@ -234,7 +285,7 @@ def test_real_trainer_carries_holiday_settlement_across_two_rank_batches(tmp_pat
     assert expected == pytest.approx(_whole_sequence_reference(), rel=2e-5, abs=2e-7)
     context = mp.get_context("spawn")
     results = context.Queue()
-    workers = [context.Process(target=_trainer_worker, args=(rank, str(tmp_path / "rendezvous"), results, prepared))
+    workers = [context.Process(target=_trainer_worker, args=(rank, str(tmp_path / "rendezvous"), results, prepared, mgda))
                for rank in range(2)]
     try:
         for worker in workers:
@@ -243,7 +294,9 @@ def test_real_trainer_carries_holiday_settlement_across_two_rank_batches(tmp_pat
         assert sorted(rank for rank, _ in messages) == [0, 1]
         for rank, actual in messages:
             assert not isinstance(actual, str), f"rank {rank}: {actual}"
-            assert actual == pytest.approx(expected, rel=2e-5, abs=2e-7)
+            if not mgda:
+                assert actual == pytest.approx(expected, rel=2e-5, abs=2e-7)
+        assert messages[0][1] == pytest.approx(messages[1][1], rel=2e-5, abs=2e-7)
         for worker in workers:
             worker.join(timeout=5)
             assert worker.exitcode == 0

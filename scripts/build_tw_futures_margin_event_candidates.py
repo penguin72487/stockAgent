@@ -1953,6 +1953,18 @@ def numbered_margin_extension_clauses(text, product):
     if len(names) != 1:
         return []
     name = re.escape(next(iter(names)))
+    # The signed letter can give its new start, restoration and numbered
+    # revocation in separate clauses. All three must name this contract.
+    stated = list(re.finditer(r'本次延長保證金調整期間之商品為'+name+r'\('+re.escape(product)+
+        r'\)[^。;；]{0,50}?自(?P<start>'+ROC_DATE+r')\([^()]{1,48}\)一般交易時段結束後(?:起)?實施', dense))
+    ends = list(re.finditer(r'(?P<end>'+ROC_DATE+r')一般交易時段結束後[,，]'+name+
+        r'恢復為(?P<reference>'+ROC_DATE+r')調整前之保證金', dense))
+    revoked = list(re.finditer(r'本公司(?P<prior_day>'+ROC_DATE+r')[臺台]期結字第(?P<number>\d{9,12})號函有關'+name+
+        r'保證金之規定[,，]自(?P<start>'+ROC_DATE+r')一般交易時段結束後停止適用', dense))
+    if len(stated) == len(ends) == len(revoked) == 1 and stated[0]['start'] == revoked[0]['start']:
+        a, e, r = stated[0], ends[0], revoked[0]
+        return [{0: a[0]+'。'+e[0]+'。'+r[0], 'prior_day': r['prior_day'], 'number': r['number'],
+                 'end': e['end'], 'reference': e['reference'], 'extension_start': a['start']}]
     clause = (r'(?:本公司|原期交所)(?P<prior_day>'+ROC_DATE+r')[臺台]期結字第'
         r'(?P<number>\d{9,12})號函[,，]?公告(?:自[^。;；]{0,80}?)?調整'+name+
         r'(?:之)?保證金[^。;；]{0,100}?之期間[,，]?延長至(?P<end>'+ROC_DATE+
@@ -2151,6 +2163,20 @@ def bind_native_margin_period_extension(archive, text, amendment, facts):
     """
     if not amendment.get('extension_prior_notice_join_required'):
         return bind_native_margin_period_replacement(archive,text,amendment,facts)
+    if amendment.get('before_column_semantics') is None and amendment.get('before') and amendment.get('after'):
+        # Some native annexes label the base as "before disposal" in the caption
+        # but use the ordinary before/after wording in the six-column header.
+        # Verify both triples in the same product's own table before interpreting it.
+        from decimal import Decimal
+        rate = r'(\d+(?:\.\d+)?)%'
+        header = ('原始保證金維持保證金結算保證金' * 2) + '保證金'
+        matches = re.findall(r'標的證券未經處置前及調高\d+(?:\.\d+)?倍後之保證金適用比例列表如下:'
+            r'單位:比例\(%\)' + re.escape(amendment['product']) + r'\([^()]{1,24}期貨\)'
+            r'調整後保證金適用比例調整前保證金適用比例' + header + rate*6, compact(text))
+        expected = [Decimal(str(v)) for v in [*amendment['after'], *amendment['before']]]
+        if matches and all([Decimal(x)/100 for x in row] == expected for row in matches):
+            amendment = dict(amendment, before_column_semantics='explicit_non_disposed_base',
+                             declared_non_disposed_margin=amendment['before'], before=None)
     if (not amendment.get('extension_prior_notice_join_required')
             or amendment.get('before_column_semantics')!='explicit_non_disposed_base'
             or amendment.get('margin_kind')!='notional_rate'
@@ -2192,6 +2218,8 @@ def bind_native_margin_period_extension(archive, text, amendment, facts):
         if (boundary!='after_regular_session' or not reference<start<end
                 or not prior_day<amendment['published_date']<start
                 or prior.get('known_at')!=timestamp(date.fromisoformat(prior_day),'23:59:59')):
+            continue
+        if isinstance(match, dict) and 'extension_start' in match and day('extension_start') != start:
             continue
         bound.append((prior,start))
     signatures={(p['source_content_sha256'],s) for p,s in bound}
@@ -3579,8 +3607,16 @@ def reconcile_corporate_numeric_views(facts):
                 or not re.fullmatch('[a-f0-9]{64}',row.get('source_content_sha256') or '')):return None
         return (*values,months)
     coherent=defaultdict(list)
+    native_by_event=defaultdict(list)
+    def bound_cells(peer):
+        proof=json.loads(peer['numeric_source_cells_evidence'])
+        return (proof.get('source_content_sha256')==peer['source_content_sha256']
+            and re.fullmatch('[a-f0-9]{64}',proof.get('sha256') or '')
+            and bool(proof.get('path')))
     for row in facts:
         scope=key(row);amount=row.get('contract_multiplier');quantity=row.get('deliverable_security_quantity')
+        if scope is not None and row.get('extraction_method')=='native_cell_grid':
+            native_by_event[scope[:-1]].append(row)
         if (scope is not None and isinstance(amount,(int,float)) and math.isfinite(amount) and amount>0
                 and amount==quantity):coherent[scope].append(row)
     repaired=[];report=[]
@@ -3588,6 +3624,38 @@ def reconcile_corporate_numeric_views(facts):
         scope=key(row);amount=row.get('contract_multiplier');quantity=row.get('deliverable_security_quantity')
         peers=coherent.get(scope,[])
         values={peer['contract_multiplier'] for peer in peers}
+        if (scope is not None and row.get('extraction_method')=='explicit_text_fields_requires_source_review'
+                and not row.get('deliverable_text') and quantity is None):
+            # A text-only view can preserve its own date, multiplier and cash credits
+            # while taking the missing physical deliverable from the original native cells.
+            months=set(scope[-1])
+            overlapping=[p for p in native_by_event[scope[:-1]] if months.intersection(p['contract_months'])]
+            candidates=[p for p in overlapping if months<=set(p['contract_months'])
+                and p.get('contract_multiplier')==p.get('deliverable_security_quantity')==amount
+                and p.get('deliverable_components_resolved') and p.get('numeric_source_cells_evidence')
+                and bound_cells(p) and all(p.get(k)==row.get(k) for k in
+                    ('has_equity_credit_fields','equity_credit_long_per_contract','equity_debit_short_per_contract'))
+                and (row.get('deliverable_cash_twd') is None or row['deliverable_cash_twd']==p['deliverable_cash_twd'])
+                and all(not row.get(k) or p.get(k) for k in
+                        ('requires_rights_valuation','includes_deliverable_cash','subscription_rights_at_final_settlement'))]
+            terms={p['deliverable_text'] for p in candidates}
+            if len(terms)==1 and len(candidates)==len(overlapping):
+                peer=candidates[0]
+                components=corporate_deliverable_components(peer['deliverable_text'],amount)
+                if components['deliverable_components_resolved']:
+                    evidence=dict(method='missing_text_bound_to_same_original_native_table',
+                        cells=json.loads(peer['numeric_source_cells_evidence']),original_deliverable_text=row.get('deliverable_text'),
+                        original_errors=row.get('deliverable_component_errors'),table_segments=peer.get('table_segments'))
+                    resolved=dict(row,deliverable_text=peer['deliverable_text'],**components)
+                    for field in ('includes_deliverable_cash','requires_rights_valuation'):
+                        resolved[field]=peer.get(field)
+                    resolved['numeric_repair_evidence']=json.dumps(evidence,sort_keys=True,ensure_ascii=False)
+                    repaired.append(resolved)
+                    report.append(dict(product=row['product'],effective_date=row['effective_date'],
+                        source_content_sha256=row['source_content_sha256'],contract_months=list(scope[-1]),
+                        before_multiplier=amount,before_quantity=None,after_multiplier=amount,
+                        after_quantity=components['deliverable_security_quantity'],evidence=evidence))
+                    continue
         # An internally coherent low value is not a proven OCR error. An
         # absent quantity likewise cannot select between numeric alternatives.
         inconsistent=(isinstance(amount,(int,float)) and isinstance(quantity,(int,float))
@@ -3599,11 +3667,6 @@ def reconcile_corporate_numeric_views(facts):
         # At least one independent field already agrees with the complete peer.
         if replacement!=max(amount,quantity):repaired.append(row);continue
         matching=[p for p in peers if p.get('deliverable_text') and p.get('numeric_source_cells_evidence')]
-        def bound_cells(peer):
-            proof=json.loads(peer['numeric_source_cells_evidence'])
-            return (proof.get('source_content_sha256')==peer['source_content_sha256']
-                and re.fullmatch('[a-f0-9]{64}',proof.get('sha256') or '')
-                and bool(proof.get('path')))
         matching=[p for p in matching if bound_cells(p)]
         components={json.dumps({k:p.get(k) for k in ('deliverable_cash_twd',
             'subscription_rights_at_final_settlement','requires_rights_valuation')},sort_keys=True) for p in matching}
@@ -4979,10 +5042,15 @@ def main():
                    help='Compose explicit latest-grade clauses at same-day restored share-cap boundaries')
     p.add_argument('--position-lifetimes', type=Path,
                    help='Receipted contract lives required for next-nearby position clock resolution')
+    p.add_argument('--notice-window',type=date.fromisoformat,nargs=2,metavar=('START','END'),
+                   help='Extract original announcements published in an inclusive date range into a separate delta bundle')
     p.add_argument('--output-dir',type=Path,default=DEFAULT_CURRENT)
     p.add_argument('--update-current',action='store_true',
                    help='Atomically update the one maintained rule bundle; no numbered copy')
     a=p.parse_args()
+    if a.notice_window and (a.notice_window[0]>a.notice_window[1] or a.base_candidates or a.update_current
+                            or a.output_dir.resolve()==DEFAULT_CURRENT.resolve()):
+        p.error('--notice-window needs ordered dates and a separate fresh delta output')
     try:
         check_rule_output_path(a.output_dir)
     except ValueError as exc:
@@ -5013,10 +5081,24 @@ def main():
         return compile_candidate_bundle(a,code_sha)
 
 
+def _limit_announcement_window(connection, bounds):
+    """Give every extraction pass the same inclusive original publication dates."""
+    if bounds[0]>bounds[1]:
+        raise ValueError("announcement window dates are reversed")
+    connection.execute('CREATE TEMP TABLE announcements AS SELECT * FROM main.announcements '
+                       'WHERE published_date BETWEEN ? AND ?',tuple(map(str,bounds)))
+    connection.execute('CREATE INDEX temp.delta_notice_url ON announcements(url)')
+
+
 def compile_candidate_bundle(a,code_sha):
     if (a.output_dir/'manifest.json').exists():
         raise FileExistsError('use --update-current to update the maintained rule directory')
     archive=RuleArchive(a.archive,a.output_dir)
+    bounds=getattr(a,'notice_window',None)
+    if bounds:
+        # Re-extractors also join the announcement table. Give every pass the
+        # same publication window without altering the collector database.
+        _limit_announcement_window(archive.conn,bounds)
     margin_restoration_scope=None
     if a.margin_restoration_source_scope:
         scope=json.loads(a.margin_restoration_source_scope.read_text());rows=scope.get('sources',[])
@@ -5315,7 +5397,7 @@ def compile_candidate_bundle(a,code_sha):
             pl.col('published_date').min().alias('first_notice'),pl.col('published_date').max().alias('last_notice'),
             pl.col('chronological').sum().alias('bounded_clock_events'))
         products.sort('product').write_csv(a.output_dir/'product_event_coverage.csv')
-    if any(sha256_file(path)!=code_sha[str(path)] for path in code_paths):
+    if any(sha256_file(Path(path))!=digest for path,digest in code_sha.items()):
         raise ValueError('rule compiler source changed during build; no complete receipt can be published')
     summary=dict(schema_version=1,status='candidate_facts_require_transition_and_source_review',
         builder_source_sha256=sha256_file(Path(__file__)),clock_parser_version=PARSER_VERSION,
@@ -5352,6 +5434,9 @@ def compile_candidate_bundle(a,code_sha):
         margin_interval_issues=len(margin_issues),
         sources=list(archive.sources.values()),outputs={f.name:dict(sha256=sha256_file(f))
             for f in a.output_dir.iterdir() if f.is_file()})
+    if bounds:
+        summary['announcement_delta']={'published_from':str(bounds[0]),'published_through':str(bounds[1]),
+            'prior_effective_rules_included':False,'complete_financial_release':False}
     atomic_write_json(a.output_dir/'manifest.json',summary)
     print(json.dumps({k:v for k,v in summary.items() if k not in ['sources','outputs']},ensure_ascii=False))
 

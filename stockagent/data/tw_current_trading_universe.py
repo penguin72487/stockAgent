@@ -17,6 +17,8 @@ from pathlib import Path
 import re
 import threading
 import time
+import unicodedata
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -51,11 +53,24 @@ SOURCES = {
 CATALOG_NAMES = ("twse_etf_catalog", *("tpex_etf_" + name for name in TPEX_ETF_CATALOGS))
 MEMBERSHIP_SOURCE = "active_product_membership"
 MEMBERSHIP_URL = "canonical:tw_current_trading_universe:active_product_membership"
+FUND_SUSPENSION_CONTRACT = "tw_official_dated_fund_suspensions_v1"
+FUND_SUSPENSION_SOURCE = "dated_fund_suspensions"
+FUND_SUSPENSION_URL = "canonical:tw_current_trading_universe:dated_fund_suspensions"
+FUND_SUSPENSION_CONFIG = Path(__file__).resolve().parents[2] / "configs/tw_official_fund_suspensions.json"
+TERMINAL_NOTICE_CONTRACT = "twse_dated_terminal_listing_notices_v1"
+TERMINAL_NOTICE_CONFIG = Path(__file__).resolve().parents[2] / "configs/tw_official_delisting_notices.json"
 _REFRESH_LOCK = threading.Lock()
+_PREOPEN_READ_LOCK = threading.Lock()
+PREOPEN_FINAL_SOURCE_TIME = daytime(8, 45)
+_SHORT_LIVED_STATUS_SOURCES = ("twse_halts", "twse_suspensions", "tpex_status", "tpex_halts")
 
 
 class TWTradingUniversePending(RuntimeError):
     code = "tw_official_trading_universe_pending"
+
+    def __init__(self, message: str, *, attempt_id: str | None = None):
+        super().__init__(message)
+        self.attempt_id = attempt_id
 
 
 def receipt_path(session_date: str) -> Path:
@@ -326,47 +341,277 @@ def corporate_suspension_evidence(parquet_root: str | Path, as_of: datetime,
     """
     import polars as pl
     root = Path(parquet_root).resolve().parent
-    summary_raw = (root / "tw_share_replacement_reference.summary.json").read_bytes()
-    summary = json.loads(summary_raw)
+    summary_path = root / "tw_share_replacement_reference.summary.json"
+    base_missing = not summary_path.is_file()
+    summary_raw = b"" if base_missing else summary_path.read_bytes()
+    summary = {} if base_missing else json.loads(summary_raw)
+    evidence_scope = "historical_catalog"
+    if base_missing or _date(summary["coverage_end"]) < as_of.date():
+        # The current halt predicate is suspension <= today < resumption.
+        # An independently accepted listing queried by *resumption date*
+        # covers it without a merged 2014 table. Never use an older tail,
+        # an attempt output, or a future observation to backdate an opening.
+        tail = root / "execution_actions"
+        path = tail / summary_path.name
+        if not path.is_file():
+            raise ValueError("official share-replacement lifecycle coverage is not ready")
+        summary_raw = path.read_bytes()
+        summary = json.loads(summary_raw)
+        if (summary.get("schema_version", 0) < 3 or summary.get("failure_count") != 0
+                or set(summary.get("covered_markets") or ()) != {"twse", "tpex"}
+                or not _date(summary["coverage_start"]) <= as_of.date() == _date(summary["coverage_end"])
+                or _date(summary["announced_resumption_query_end"]) <= as_of.date()):
+            raise ValueError("official share-replacement current tail does not cover the session")
+        from stockagent.live.tw_share_replacement import load_share_replacements
+        load_share_replacements(tail, required_start=as_of.date(), required_end=as_of.date())
+        root, summary_path, evidence_scope = tail, path, "accepted_current_action_tail"
     observed = datetime.fromisoformat(summary["generated_at_utc"])
     if (not all(summary.get(k) is True for k in ("source_download_complete", "lifecycle_catalog_complete", "complete_all_markets"))
             or _date(summary["coverage_end"]) < as_of.date()
             or _date(summary["announced_resumption_query_end"]) < as_of.date()
-            or observed.tzinfo is None or observed > datetime.now(TAIPEI)):
+            or observed.tzinfo is None or observed > min(as_of, datetime.now(TAIPEI))):
         raise ValueError("official share-replacement lifecycle coverage is not ready")
-    evidence = {"share_replacement_summary": summary_raw}
-    for name, receipt, filename in (
-        ("share_replacement_reference", summary["output_receipt"], "tw_share_replacement_reference.parquet"),
-        ("share_replacement_manifest", summary["raw_receipt_manifest"], summary["raw_receipt_manifest"]["relative_path"]),
-    ):
-        path = (root / filename).resolve()
+    def read_evidence(filename, size, sha256):
+        path = (root / filename).resolve(strict=True)
         if not path.is_relative_to(root):
             raise ValueError("official share-replacement receipt escaped source root")
         raw = path.read_bytes()
-        if len(raw) != receipt["size"] or hashlib.sha256(raw).hexdigest() != receipt["sha256"]:
+        if len(raw) != size or hashlib.sha256(raw).hexdigest() != sha256:
             raise ValueError("official share-replacement receipt fingerprint mismatch")
-        evidence[name] = raw
-    frame = pl.read_parquet(io.BytesIO(evidence["share_replacement_reference"]))
-    if frame.height != summary["rows"] or not {"symbol", "suspension_date", "resume_date", "historical_halt_evidence"}.issubset(frame.columns):
+        return raw
+
+    output = summary["output_receipt"]
+    raw_manifest = summary["raw_receipt_manifest"]
+    evidence = {
+        "share_replacement_summary": (summary_raw, ".json"),
+        "share_replacement_manifest": (read_evidence(raw_manifest["relative_path"],
+            raw_manifest["size"], raw_manifest["sha256"]), ".jsonl"),
+    }
+    logical = root / "tw_share_replacement_reference.parquet"
+    columns = ["symbol", "suspension_date", "resume_date", "historical_halt_evidence"]
+    declared = output.get("source_byte_lineage")
+    if declared is None:
+        raw = read_evidence(logical.name, output["size"], output["sha256"])
+        evidence["share_replacement_reference"] = (raw, ".parquet")
+        frame = pl.read_parquet(io.BytesIO(raw))
+    else:
+        from stockagent.data.parquet_lineage import ParquetLineage
+
+        # The downloader's SHA covers the pinned generation, not the retained
+        # physical .parquet alias. Validate and archive every member in order.
+        with ParquetLineage(logical) as lineage:
+            if lineage.identity != declared:
+                raise ValueError("official share-replacement partition lineage differs from receipt")
+            if declared["kind"] == "file":
+                members = [{"path": logical.name, "bytes": declared["bytes"], "sha256": declared["sha256"]}]
+            else:
+                members = declared["files"]
+            first = members[0]
+            if ((root / first["path"]).resolve() != Path(output["path"]).resolve()
+                    or first["bytes"] != output["size"] or first["sha256"] != output["sha256"]):
+                raise ValueError("official share-replacement output differs from pinned generation")
+            for index, member in enumerate(members):
+                name = "share_replacement_reference" if index == 0 else f"share_replacement_reference_part_{index:04d}"
+                evidence[name] = (read_evidence(member["path"], member["bytes"], member["sha256"]),
+                                  Path(member["path"]).suffix)
+            if not set(columns).issubset(lineage.source.schema.names):
+                raise ValueError("official share-replacement lifecycle schema/count mismatch")
+            frame = pl.from_arrow(lineage.source.read(columns=columns))
+    if frame.height != summary["rows"] or not set(columns).issubset(frame.columns):
         raise ValueError("official share-replacement lifecycle schema/count mismatch")
+    if summary_path.read_bytes() != summary_raw:
+        raise ValueError("official share-replacement receipt changed during read")
     halted = set(frame.filter(
         (pl.col("suspension_date") <= as_of.date()) & (pl.col("resume_date") > as_of.date())
         & pl.col("historical_halt_evidence").eq(True)
     ).get_column("symbol").to_list())
     sources = {}
-    for name, raw in evidence.items():
+    for name, (raw, suffix) in evidence.items():
         digest = hashlib.sha256(raw).hexdigest()
-        path = archive_root / (name + "." + digest + (".parquet" if name.endswith("reference") else ".json"))
+        path = archive_root / (name + "." + digest + suffix)
         atomic_write_bytes(path, raw, durable=True)
         sources[name] = {"url": "canonical:tw_share_replacement_reference", "sha256": digest,
                          "bytes": len(raw), "raw_path": str(path.resolve()),
+                         "upstream_scope": evidence_scope,
                          "upstream_observed_at_utc": summary["generated_at_utc"]}
     return halted, sources
+
+
+def _fund_notice_key(spec: dict) -> str:
+    return "fund_suspension_" + spec["symbol"] + "_" + spec["suspension_date"].replace("-", "")
+
+
+def _validate_fund_notice_spec(spec: dict) -> None:
+    if not isinstance(spec, dict) or set(spec) != {"symbol", "suspension_date", "resume_date", "url"}:
+        raise ValueError("official fund suspension descriptor schema mismatch")
+    start, resume = date.fromisoformat(spec["suspension_date"]), date.fromisoformat(spec["resume_date"])
+    url = urlsplit(spec["url"])
+    query = parse_qs(url.query, strict_parsing=True, keep_blank_values=True)
+    if (classify_tw_stock_or_etf(spec["symbol"]) != "etf" or start >= resume
+            or url.scheme != "https" or url.netloc != "www.twse.com.tw"
+            or url.path != "/zh/ETFortune/announcement" or url.fragment
+            or set(query) != {"company", "date", "fund", "seq", "type"}
+            or any(len(values) != 1 for values in query.values())
+            or query["fund"] != [spec["symbol"]]
+            or not re.fullmatch(r"A\d{5}", query["company"][0])
+            or not re.fullmatch(r"\d+", query["seq"][0])
+            or query["type"] != ["all"]
+            or _date(query["date"][0]) is None or _date(query["date"][0]) > start):
+        raise ValueError("official fund suspension identity/interval mismatch")
+
+
+def active_fund_suspension_notices(session_date: str) -> list[dict]:
+    """Reviewed notice locations, not an unconditional symbol exclusion.
+
+    The real official body must still independently confirm both dates. No
+    opening HTTP, price inference, fund adjustment or permanent exit is added.
+    """
+    config = json.loads(FUND_SUSPENSION_CONFIG.read_bytes())
+    if not isinstance(config, dict) or config.get("contract") != FUND_SUSPENSION_CONTRACT or not isinstance(config.get("notices"), list):
+        raise ValueError("official fund suspension config contract mismatch")
+    selected, keys = [], set()
+    day = date.fromisoformat(session_date)
+    for spec in config["notices"]:
+        _validate_fund_notice_spec(spec)
+        key = _fund_notice_key(spec)
+        if key in keys:
+            raise ValueError("duplicate official fund suspension notice")
+        keys.add(key)
+        if date.fromisoformat(spec["suspension_date"]) <= day < date.fromisoformat(spec["resume_date"]):
+            selected.append(spec)
+    return selected
+
+
+def parse_fund_suspension_notice(content: bytes, spec: dict) -> dict:
+    """Confirm a dated ETF split halt; it is not a capital-reduction payment."""
+    from bs4 import BeautifulSoup
+    _validate_fund_notice_spec(spec)
+    if not content or len(content) > 2 * 1024**2:
+        raise ValueError("official fund suspension body size invalid")
+    text = re.sub(r"\s+", "", BeautifulSoup(content.decode("utf-8"), "html.parser").get_text())
+    stamp = r"(\d{3,4})年(\d{1,2})月(\d{1,2})日"
+    intervals = re.findall(r"受益憑證停止交易期間[:：]" + stamp + "至" + stamp, text)
+    resumes = re.findall(r"新受益憑證上市買賣日[:：]" + stamp, text)
+    if (len(intervals) != 1 or len(resumes) != 1
+            or not re.search(r"證券代號[:：]?" + re.escape(spec["symbol"]) + r"(?=[，,）)])", text)):
+        raise ValueError("official fund suspension notice identity/labels missing or ambiguous")
+    def day(parts):
+        year, month, value = map(int, parts)
+        return date(year + 1911 if year < 1911 else year, month, value)
+    start, last, resume = day(intervals[0][:3]), day(intervals[0][3:]), day(resumes[0])
+    if (not start <= last < resume or start.isoformat() != spec["suspension_date"]
+            or resume.isoformat() != spec["resume_date"]):
+        raise ValueError("official fund suspension dates disagree with reviewed descriptor")
+    return {**spec, "last_suspended_date": last.isoformat(), "source_name": _fund_notice_key(spec)}
+
+
+def _read_fund_suspensions(payload: dict, as_of: datetime) -> set[str]:
+    """Additive wire evidence: old dated registries remain readable unchanged."""
+    source = payload["sources"].get(FUND_SUSPENSION_SOURCE)
+    if source is None:
+        if any(name.startswith("fund_suspension_") for name in payload["sources"]):
+            raise ValueError("official fund suspension manifest missing")
+        return set()
+    def verified(info, url):
+        raw = Path(info["raw_path"]).read_bytes()
+        observed = datetime.fromisoformat(info["observed_at_taipei"])
+        if (info["url"] != url or len(raw) != info["bytes"]
+                or hashlib.sha256(raw).hexdigest() != info["sha256"] or observed.tzinfo is None
+                or observed.astimezone(TAIPEI).date().isoformat() != payload["session_date"]
+                or observed > datetime.fromisoformat(payload["observed_at_taipei"])):
+            raise ValueError("official fund suspension raw evidence mismatch")
+        return raw
+    manifest = json.loads(verified(source, FUND_SUSPENSION_URL))
+    if (source.get("contract") != FUND_SUSPENSION_CONTRACT or manifest.get("contract") != FUND_SUSPENSION_CONTRACT
+            or not isinstance(manifest.get("notices"), list) or not manifest["notices"]):
+        raise ValueError("official fund suspension manifest contract mismatch")
+    halted = set()
+    for spec in manifest["notices"]:
+        _validate_fund_notice_spec(spec)
+        parse_fund_suspension_notice(verified(payload["sources"][_fund_notice_key(spec)], spec["url"]), spec)
+        if not date.fromisoformat(spec["suspension_date"]) <= as_of.date() < date.fromisoformat(spec["resume_date"]):
+            raise ValueError("inactive official fund suspension in current registry")
+        if spec["symbol"] in halted:
+            raise ValueError("duplicate official fund suspension evidence")
+        halted.add(spec["symbol"])
+    if any(next((r["trading_status"] for r in payload["records"] if r["symbol"] == symbol), None) != "halted" for symbol in halted):
+        raise ValueError("official fund suspension was not applied to registry status")
+    return halted
 
 
 def _identity(payload: dict) -> str:
     semantic = {k: payload[k] for k in ("contract", "session_date", "records", "sources")}
     return hashlib.sha256(json.dumps(semantic, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def _terminal_notice_key(spec: dict) -> str:
+    return "twse_terminal_notice_" + spec["symbol"] + "_" + spec["effective_date"].replace("-", "")
+
+
+def _terminal_notice_matches_listing(spec: dict, row: dict) -> bool:
+    # A later listing/venue transition is a different lifecycle. Keep it.
+    return (row["symbol"] == spec["symbol"] and row["market"] == "twse"
+            and row["security_type"] == "stock" and row["listing_date"] < spec["effective_date"])
+
+
+def _terminal_notices(session_date: str) -> list[dict]:
+    """Reviewed exchange notices cover the lagging historical delist table."""
+    config = json.loads(TERMINAL_NOTICE_CONFIG.read_bytes())
+    if (not isinstance(config, dict) or config.get("contract") != TERMINAL_NOTICE_CONTRACT
+            or not isinstance(config.get("notices"), list)):
+        raise ValueError("terminal listing notice configuration is invalid")
+    selected, seen = [], set()
+    for spec in config["notices"]:
+        if (not isinstance(spec, dict) or set(spec) != {"symbol", "effective_date", "url"}
+                or classify_tw_stock_or_etf(spec["symbol"]) != "stock"
+                or date.fromisoformat(spec["effective_date"]).isoformat() != spec["effective_date"]
+                or not re.fullmatch(r"https://twmonthly\.twse\.com\.tw/backEpaper/contentDemo/[a-f0-9]{32}", spec["url"])):
+            raise ValueError("terminal listing notice descriptor is invalid")
+        key = _terminal_notice_key(spec)
+        if key in seen:
+            raise ValueError("duplicate terminal listing notice")
+        seen.add(key)
+        if spec["effective_date"] <= session_date:
+            selected.append(spec)
+    return selected
+
+
+def _verify_terminal_notice(content: bytes, spec: dict) -> None:
+    """Require a positive, dated TWSE terminal decision, not an absent quote."""
+    from bs4 import BeautifulSoup
+
+    if not content or len(content) > 2 * 1024**2:
+        raise ValueError("terminal listing notice body size is invalid")
+    document = BeautifulSoup(content.decode("utf-8"), "html.parser")
+    day = date.fromisoformat(spec["effective_date"])
+    stamp = f"{day.strftime('%B')} {day.day}, {day.year}"
+    pattern = re.compile(r"\bTWSE has announced that [^()]{1,180}\(code\s*:\s*"
+        + re.escape(spec["symbol"]) + r"\) will be delisted and suspend the public issuance on "
+        + re.escape(stamp) + r"(?!\d)", re.IGNORECASE)
+    body = " ".join(unicodedata.normalize("NFKC", document.get_text(" ", strip=True)).split())
+    if not pattern.search(body):
+        raise ValueError("official terminal listing notice does not confirm symbol and effective date")
+
+
+def _apply_terminal_notices(records: list[dict], membership: dict, notices: list[dict], sources: dict):
+    if not notices:
+        return records
+    latest = {}
+    for spec in sorted(notices, key=lambda row: row["effective_date"]):
+        latest[spec["symbol"]] = spec
+    kept, excluded = [], list(membership["excluded_records"])
+    for row in records:
+        spec = latest.get(row["symbol"])
+        if spec is None or not _terminal_notice_matches_listing(spec, row):
+            kept.append(row)
+        else:
+            excluded.append({**row, "exclusion_reason": "official_terminal_delisting_effective",
+                "effective_date": spec["effective_date"], "source_key": _terminal_notice_key(spec)})
+    membership.update(listed_count=len(kept), excluded_count=len(excluded),
+        listed_records_sha256=_listed_records_identity(kept), excluded_records=sorted(excluded, key=lambda row: row["symbol"]),
+        terminal_listing_notice_sha256={_terminal_notice_key(spec): sources[_terminal_notice_key(spec)]["sha256"]
+                                        for spec in notices})
+    return kept
 
 
 def _fetch(url: str) -> bytes:
@@ -376,7 +621,8 @@ def _fetch(url: str) -> bytes:
         return response.content
 
 
-def _cached_source(name: str, root: Path, session_date: str, max_age: float) -> tuple[bytes, dict] | None:
+def _cached_source(name: str, root: Path, session_date: str, max_age: float,
+                   *, expected_url: str | None = None) -> tuple[bytes, dict] | None:
     """Keep successful transport facts across a failed aggregate refresh."""
     try:
         state_path = root / "source_state" / session_date / (name + ".json")
@@ -396,7 +642,8 @@ def _cached_source(name: str, root: Path, session_date: str, max_age: float) -> 
         now = datetime.now(TAIPEI)
         if (source.get("status", "received") != "received" or observed.tzinfo is None
                 or observed.astimezone(TAIPEI).date().isoformat() != session_date
-                or not 0 <= (now - observed).total_seconds() <= max_age or source["url"] != SOURCES[name]):
+                or not 0 <= (now - observed).total_seconds() <= max_age
+                or source["url"] != (expected_url if expected_url is not None else SOURCES[name])):
             return None
         raw = Path(source["raw_path"]).read_bytes()
         if len(raw) != source["bytes"] or hashlib.sha256(raw).hexdigest() != source["sha256"]:
@@ -406,31 +653,35 @@ def _cached_source(name: str, root: Path, session_date: str, max_age: float) -> 
         return None
 
 
-def _publish_refresh_status(root: Path, payload: dict) -> None:
+def _publish_refresh_status(root: Path, payload: dict) -> str:
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     atomic_write_json(root / "refresh_attempts" / (digest + ".json"), payload)
     atomic_write_json(root / "refresh_status.json", payload)
+    return digest
 
 
 def collect_current_sources(names, root: Path, session_date: str, *, fetch=None,
-                            force=False, max_age_seconds=900) -> tuple[dict, dict, dict]:
+                            force=False, max_age_seconds=900, source_urls=None,
+                            status_observed_since: datetime | None = None) -> tuple[dict, dict, dict]:
     """One raw-source/cache owner shared by promotion and source-only audits."""
     fetch = fetch or _fetch
+    urls = SOURCES if source_urls is None else source_urls
     raw, sources, failures = {}, {}, {}
 
     def receive(name):
         age = 86400 if name.endswith("registry") else max_age_seconds
-        cached = None if force else _cached_source(name, root, session_date, age)
-        if cached is not None:
+        cached = None if force else _cached_source(name, root, session_date, age, expected_url=urls[name])
+        if cached is not None and (status_observed_since is None or name not in _SHORT_LIVED_STATUS_SOURCES
+                or datetime.fromisoformat(cached[1]["observed_at_taipei"]) >= status_observed_since):
             return cached
-        content = fetch(SOURCES[name])
+        content = fetch(urls[name])
         observed = datetime.now(TAIPEI)
         if observed.date().isoformat() != session_date:
             raise ValueError("official source observation crossed the day")
         digest = hashlib.sha256(content).hexdigest()
         path = root / "raw" / session_date / (name + "." + digest + (".html" if name.endswith("registry") else ".json"))
         atomic_write_bytes(path, content, durable=True)
-        source = {"url": SOURCES[name], "sha256": digest, "bytes": len(content),
+        source = {"url": urls[name], "sha256": digest, "bytes": len(content),
                   "raw_path": str(path.resolve()), "observed_at_taipei": observed.isoformat(), "status": "received"}
         atomic_write_json(root / "source_state" / session_date / (name + ".json"), source)
         return content, source
@@ -447,7 +698,7 @@ def collect_current_sources(names, root: Path, session_date: str, *, fetch=None,
                 # force-refresh failure silently reuse that older successful
                 # transport as the retry of this failed request.
                 atomic_write_json(root / "source_state" / session_date / (name + ".json"),
-                    {"url": SOURCES[name], "status": "transport_failed",
+                    {"url": urls[name], "status": "transport_failed",
                      "observed_at_taipei": datetime.now(TAIPEI).isoformat(),
                      "error_type": type(exc).__name__})
     return raw, sources, failures
@@ -455,11 +706,19 @@ def collect_current_sources(names, root: Path, session_date: str, *, fetch=None,
 
 def refresh_current_universe(session_date: str, *, force: bool = False,
                              max_age_seconds: float | None = None, fetch=None,
-                             parquet_root: str | Path | None = None) -> dict:
+                             parquet_root: str | Path | None = None,
+                             status_observed_since: datetime | None = None) -> dict:
     """One preopen owner; complete source receipts before atomic promotion."""
     now = datetime.now(TAIPEI)
     if session_date != now.date().isoformat():
         raise ValueError("current official registry cannot be backdated")
+    if status_observed_since is not None and (
+        status_observed_since.utcoffset() is None or status_observed_since > now
+        or status_observed_since.astimezone(TAIPEI).date().isoformat() != session_date
+    ):
+        raise ValueError("official status freshness floor must be from the current session")
+    notices = active_fund_suspension_notices(session_date)
+    terminal_notices = _terminal_notices(session_date)
     with _REFRESH_LOCK, exclusive_dataset_lock(
         receipt_path(session_date).parent / "state" / "refresh.lock",
         provider="tw_official_trading_universe", timeout_seconds=60,
@@ -474,25 +733,37 @@ def refresh_current_universe(session_date: str, *, force: bool = False,
                         and attempt.get("status") in {"waiting_source", "invalid_source"})
                 except (OSError, ValueError, TypeError):
                     recovery_due = False
-                if not recovery_due and (max_age_seconds is None or age <= max_age_seconds):
+                notice_policy_matches = (not notices or
+                    (FUND_SUSPENSION_SOURCE in previous["sources"]
+                     and json.loads(Path(previous["sources"][FUND_SUSPENSION_SOURCE]["raw_path"]).read_bytes()).get("notices") == notices))
+                terminal_urls = {_terminal_notice_key(spec): spec["url"] for spec in terminal_notices}
+                terminal_policy_matches = (all(terminal_urls.get(key) == source.get("url")
+                    for key, source in previous["sources"].items() if key.startswith("twse_terminal_notice_"))
+                    and not any(_terminal_notice_matches_listing(spec, row)
+                        for spec in terminal_notices for row in previous["records"]))
+                if (not recovery_due and notice_policy_matches and terminal_policy_matches
+                        and (max_age_seconds is None or age <= max_age_seconds)
+                        and _status_sources_after(previous, status_observed_since)):
                     return previous
             except TWTradingUniversePending:
                 pass
         started = time.perf_counter()
         path = receipt_path(session_date)
-        raw, sources, failures = collect_current_sources(tuple(SOURCES), path.parent, session_date,
-            fetch=fetch, force=force, max_age_seconds=max_age_seconds if max_age_seconds is not None else 900)
+        source_urls = {**SOURCES, **{_fund_notice_key(spec): spec["url"] for spec in notices}}
+        raw, sources, failures = collect_current_sources(tuple(source_urls), path.parent, session_date,
+            fetch=fetch, force=force, max_age_seconds=max_age_seconds if max_age_seconds is not None else 900,
+            source_urls=source_urls, status_observed_since=status_observed_since)
         captured = datetime.now(TAIPEI)
         if captured.date().isoformat() != session_date:
             raise ValueError("official registry acquisition crossed the session date")
         # A failed refresh preserves both successful source bytes and the last
         # accepted pointer. Never publish a partial registry as a smaller market.
         if failures:
-            _publish_refresh_status(path.parent, {
+            attempt_id = _publish_refresh_status(path.parent, {
                 "status": "waiting_source", "session_date": session_date,
                 "observed_at_taipei": captured.isoformat(), "sources": sources,
                 "failures": failures})
-            raise TWTradingUniversePending("官方交易名冊來源尚未完整取得；保留既有驗收版本")
+            raise TWTradingUniversePending("官方交易名冊來源尚未完整取得；保留既有驗收版本", attempt_id=attempt_id)
         # Preopen: evaluate already announced effective dates at the open.
         # Midday: retain the true current observation, never pretend it was PIT.
         as_of = max(captured, datetime.combine(captured.date(), daytime(9), TAIPEI))
@@ -518,6 +789,22 @@ def refresh_current_universe(session_date: str, *, force: bool = False,
                 # of waiting out their normal daily cache TTL.
                 invalid_sources.update(("twse_registry", "tpex_registry"))
                 raise
+            # Query notices only when the current ISIN catalogue still shows
+            # the old listing. Once it catches up, this is not a daily gate.
+            applicable = [spec for spec in terminal_notices if any(
+                _terminal_notice_matches_listing(spec, row) for row in records)]
+            if applicable:
+                urls = {_terminal_notice_key(spec): spec["url"] for spec in applicable}
+                notice_raw, notice_sources, notice_failures = collect_current_sources(
+                    tuple(urls), path.parent, session_date, fetch=fetch, force=force,
+                    max_age_seconds=max_age_seconds if max_age_seconds is not None else 900, source_urls=urls)
+                raw.update(notice_raw)
+                sources.update(notice_sources)
+                if notice_failures:
+                    raise ValueError("official terminal listing notice transport unavailable")
+            for spec in applicable:
+                parse_source(_terminal_notice_key(spec), lambda content, spec=spec: _verify_terminal_notice(content, spec))
+            records = _apply_terminal_notices(records, membership, applicable, sources)
             lifecycle_names = ("twse_halts", "tpex_status", "tpex_halts")
             lifecycle = {k: parse_source(k, json.loads) for k in lifecycle_names}
             try:
@@ -531,6 +818,21 @@ def refresh_current_universe(session_date: str, *, force: bool = False,
                 as_of, path.parent / "raw" / session_date)
             halted.update(corporate)
             sources.update(corporate_sources)
+            for spec in notices:
+                name = _fund_notice_key(spec)
+                parse_source(name, lambda content, spec=spec: parse_fund_suspension_notice(content, spec))
+                if not any(row["symbol"] == spec["symbol"] and row["security_type"] == "etf" for row in records):
+                    raise ValueError("official suspended fund missing from complete registry/catalogue")
+                halted.add(spec["symbol"])
+            if notices:
+                content = json.dumps({"contract": FUND_SUSPENSION_CONTRACT, "notices": notices},
+                    sort_keys=True, ensure_ascii=False).encode()
+                digest = hashlib.sha256(content).hexdigest()
+                notice_path = path.parent / "raw" / session_date / (FUND_SUSPENSION_SOURCE + "." + digest + ".json")
+                atomic_write_bytes(notice_path, content, durable=True)
+                sources[FUND_SUSPENSION_SOURCE] = {"url": FUND_SUSPENSION_URL,
+                    "contract": FUND_SUSPENSION_CONTRACT, "sha256": digest, "bytes": len(content),
+                    "raw_path": str(notice_path.resolve()), "observed_at_taipei": captured.isoformat()}
             membership.update(session_date=session_date, observed_at_taipei=captured.isoformat(),
                 evaluated_at_taipei=as_of.isoformat(), historical_pit_claim=False,
                 source_sha256={name: sources[name]["sha256"] for name in ("twse_registry", "tpex_registry", *CATALOG_NAMES)})
@@ -545,11 +847,11 @@ def refresh_current_universe(session_date: str, *, force: bool = False,
             for name in invalid_sources:
                 sources[name]["status"] = "invalid_source"
                 atomic_write_json(path.parent / "source_state" / session_date / (name + ".json"), sources[name])
-            _publish_refresh_status(path.parent, {
+            attempt_id = _publish_refresh_status(path.parent, {
                 "status": "invalid_source", "session_date": session_date,
                 "observed_at_taipei": captured.isoformat(), "sources": sources,
                 "error_type": type(exc).__name__, "error_message": str(exc)})
-            raise TWTradingUniversePending("官方交易名冊未通過來源驗收；保留既有驗收版本") from exc
+            raise TWTradingUniversePending("官方交易名冊未通過來源驗收；保留既有驗收版本", attempt_id=attempt_id) from exc
         for row in records:
             row["trading_status"] = "halted" if row["symbol"] in halted else "listed_for_regular_trading"
         payload = {"schema_version": 1, "contract": CONTRACT, "session_date": session_date,
@@ -593,7 +895,10 @@ def _read_receipt(path: str, mtime_ns: int, size: int) -> dict:
                    or classify_tw_stock_or_etf(r["symbol"]) != r["security_type"] for r in records)):
         raise ValueError("official trading registry type/status mismatch")
     raw_sources = {}
-    for name in (*SOURCES, "share_replacement_reference", "share_replacement_summary", "share_replacement_manifest", MEMBERSHIP_SOURCE):
+    share_parts = sorted(name for name in payload["sources"]
+                         if re.fullmatch(r"share_replacement_reference_part_[0-9]{4}", name))
+    for name in (*SOURCES, "share_replacement_reference", "share_replacement_summary",
+                 "share_replacement_manifest", *share_parts, MEMBERSHIP_SOURCE):
         source = payload["sources"][name]
         raw = Path(source["raw_path"]).read_bytes()
         expected_url = MEMBERSHIP_URL if name == MEMBERSHIP_SOURCE else SOURCES.get(name, "canonical:tw_share_replacement_reference")
@@ -620,9 +925,18 @@ def _read_receipt(path: str, mtime_ns: int, size: int) -> dict:
             or policy.get("source_sha256") != {name: payload["sources"][name]["sha256"]
                 for name in ("twse_registry", "tpex_registry", *CATALOG_NAMES)}):
         raise ValueError("official membership policy/source binding mismatch")
+    for key, digest in (policy.get("terminal_listing_notice_sha256") or {}).items():
+        if not re.fullmatch(r"twse_terminal_notice_[0-9]{4}_[0-9]{8}", key):
+            raise ValueError("invalid terminal listing notice source key")
+        source = payload["sources"][key]
+        raw = Path(source["raw_path"]).read_bytes()
+        if (source["sha256"] != digest or len(raw) != source["bytes"]
+                or hashlib.sha256(raw).hexdigest() != digest):
+            raise ValueError("official terminal listing notice evidence changed")
     as_of = datetime.fromisoformat(payload["evaluated_at_taipei"])
     if as_of.tzinfo is None or as_of.astimezone(TAIPEI).date().isoformat() != payload["session_date"]:
         raise ValueError("official membership effective clock mismatch")
+    _read_fund_suspensions(payload, as_of)
     # The writer already parsed every source before atomically publishing its
     # immutable policy/projection. Bind that exact projection here while still
     # verifying ALL raw hashes above; do not parse multi-megabyte ISIN HTML or
@@ -687,6 +1001,46 @@ def load_current_universe(session_date: str) -> dict:
         return payload
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise TWTradingUniversePending("官方當日交易名冊尚未驗收；不使用模型歷史 alive_mask 作為市場分母") from exc
+
+
+def _status_sources_after(payload: dict, floor: datetime | None) -> bool:
+    if floor is None:
+        return True
+    try:
+        committed_at = datetime.fromisoformat(payload["observed_at_taipei"])
+        return committed_at >= floor and all(
+            floor <= datetime.fromisoformat(payload["sources"][name]["observed_at_taipei"]) <= committed_at
+            for name in _SHORT_LIVED_STATUS_SOURCES
+        )
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
+def load_preopen_universe(session_date: str, *, final_arm: bool) -> dict:
+    """Read the single producer's verified generation without a writer lease.
+
+    The last arm needs status evidence fresh at 09:00, not a registry
+    repackaged with a new clock while retaining stale halt sources.
+    """
+    with _PREOPEN_READ_LOCK:
+        payload = load_current_universe(session_date)
+    if not final_arm:
+        return payload
+    floor = datetime.combine(date.fromisoformat(session_date), PREOPEN_FINAL_SOURCE_TIME, TAIPEI)
+    if not _status_sources_after(payload, floor):
+        raise TWTradingUniversePending("等待原清冊排程完成 08:45 後停復牌來源重驗")
+    try:
+        attempt = json.loads((receipt_path(session_date).parent / "refresh_status.json").read_bytes())
+        if (attempt.get("session_date") == session_date
+                and attempt.get("status") in {"waiting_source", "invalid_source"}
+                and datetime.fromisoformat(attempt["observed_at_taipei"])
+                > datetime.fromisoformat(payload["observed_at_taipei"])):
+            raise TWTradingUniversePending("最新清冊來源重驗未通過；等待原清冊排程恢復")
+    except FileNotFoundError:
+        pass  # The receipt itself is fully verified and immutable.
+    except (OSError, AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise TWTradingUniversePending("無法核對清冊最新重驗收據") from exc
+    return payload
 
 
 @lru_cache(maxsize=4)

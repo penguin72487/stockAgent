@@ -217,7 +217,9 @@ def project_factorized_sparse_rows(model, slab):
         offset = (None if getattr(norm, "bias", None) is None
                   else F.linear(norm.bias.float(), weight))
         outputs = []
-        for values, zero_value in store.slices(slab.rows):
+        for values, zero_value in store.slices(
+            slab.rows, streaming=bool(getattr(model, "_factorized_final_account_scan", False)),
+        ):
             projected = fixed_row_csr_projection(values, effective)
             projected = projected + zero_value[:, None] * total
             if offset is not None:
@@ -245,6 +247,8 @@ def project_factorized_sparse_rows(model, slab):
     stats["sparse_resident_bytes"] = store.bytes
     stats["sparse_cache_hits"] = store.hits
     stats["sparse_cache_misses"] = store.misses
+    stats["sparse_raw_host_hits"] = store.raw_cache_hits
+    stats["sparse_raw_host_bytes"] = 0 if store.raw_cache is None else store.raw_cache["bytes"]
     stats["sparse_host_cache_bytes"] = store.host_bytes
     stats["sparse_host_cache_hits"] = store.host_hits
     stats["sparse_host_cache_misses"] = store.host_misses

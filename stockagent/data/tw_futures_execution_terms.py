@@ -367,6 +367,21 @@ def rebind_corporate_requirement_flags(frame: pl.DataFrame, flags: pl.DataFrame,
         .alias('has_blocker')).select(names)
 
 
+def resolve_margin_at_session_clock(frame: pl.DataFrame, prefix: str, clock: str) -> pl.DataFrame:
+    """Bind a same-day interval only once its knowledge and legal phase have arrived."""
+    effect = (pl.col(prefix + "rule_effective_date") + "T"
+        + pl.when(pl.col(prefix + "rule_effective_phase") == 0).then(pl.col("opening_time"))
+          .otherwise(pl.col("spec_settlement_time")) + "+08:00")
+    resolved = ((pl.col(prefix + "binding_status") == "same_day_clock_review")
+        & (_utc(pl.col(prefix + "rule_known_at")) <= _utc(_clock("date", clock)))
+        & (_utc(effect) <= _utc(_clock("date", clock)))).fill_null(False)
+    return frame.with_columns(
+        *[pl.when(resolved).then(pl.col(prefix + "rule_" + c)).otherwise(pl.col(prefix + c)).alias(prefix + c)
+          for c in ("initial", "maintenance", "margin_kind", "known_at")],
+        pl.when(resolved).then(pl.lit("bound_same_day_clock"))
+            .otherwise(pl.col(prefix + "binding_status")).alias(prefix + "binding_status"))
+
+
 def compile_execution_terms(frame: pl.DataFrame, margins: pl.DataFrame,
         positions: pl.DataFrame, corporate_terms: pl.DataFrame,
         margin_intervals: pl.DataFrame, specifications: pl.DataFrame,
@@ -515,17 +530,7 @@ def compile_execution_terms(frame: pl.DataFrame, margins: pl.DataFrame,
     # Now that the actual product clock is known, resolve only that case; an
     # ended interval or a later announcement cannot revive an earlier level.
     for prefix, clock in (("opening_", "opening_time"), ("settlement_", "settlement_time")):
-        effect = (pl.col(prefix + "rule_effective_date") + "T"
-            + pl.when(pl.col(prefix + "rule_effective_phase") == 0).then(pl.col("opening_time"))
-              .otherwise(pl.col("spec_settlement_time")) + "+08:00")
-        resolved = ((pl.col(prefix + "binding_status") == "same_day_clock_review")
-            & (_utc(pl.col(prefix + "rule_known_at")) <= _utc(_clock("date", clock)))
-            & (_utc(effect) <= _utc(_clock("date", clock)))).fill_null(False)
-        f = f.with_columns(
-            *[pl.when(resolved).then(pl.col(prefix + "rule_" + c)).otherwise(pl.col(prefix + c)).alias(prefix + c)
-              for c in ("initial", "maintenance", "margin_kind", "known_at")],
-            pl.when(resolved).then(pl.lit("bound_same_day_clock"))
-                .otherwise(pl.col(prefix + "binding_status")).alias(prefix + "binding_status"))
+        f = resolve_margin_at_session_clock(f, prefix, clock)
     f = f.with_columns(
         pl.when(pl.col("_corporate_event_today")).then(pl.col("event_from_product"))
           .otherwise(pl.col("product")).alias("_origin_product"),

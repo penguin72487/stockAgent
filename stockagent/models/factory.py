@@ -210,6 +210,19 @@ def build_model(
     temporal_basis_overrides: dict[str, torch.Tensor] | None = None,
 ) -> nn.Module:
     model_name = _normalized_model_name(config.training.model_name)
+    financial=getattr(config.training,"financial_transformer",None)
+    margin_path = getattr(financial,"futures_margin_price_manifest_path",None)
+    if model_name in {"financial_transformer","financial_transformer_model"} and (margin_path or getattr(financial,"futures_one_lot_manifest_path",None)):
+        from stockagent.data.futures_one_lot_value import CALENDAR_FEATURE
+        from stockagent.models.futures_one_lot_value import FuturesOneLotValuePolicy
+        if feature_names is not None and list(feature_names)!=[CALENDAR_FEATURE]:
+            raise ValueError("the native futures policy requires its contract observation panel")
+        if margin_path:
+            from stockagent.models.futures_margin_price import FuturesMarginPricePolicy
+            return FuturesMarginPricePolicy(margin_path,financial.futures_margin_price_manifest_sha256,
+                                            config.data.tw_futures_portfolio_slot_count)
+        return FuturesOneLotValuePolicy(financial.d_model,financial.futures_one_lot_manifest_path,
+                                        financial.futures_one_lot_manifest_sha256,config.data.tw_futures_portfolio_slot_count)
 
     if model_name in {"mlp", "cross_sectional_mlp"}:
         mlp_cfg = config.training.mlp
@@ -633,9 +646,21 @@ def build_model(
                 futures_notional_score_coordinates=fin_cfg.futures_notional_score_coordinates,
                 futures_margin_amount_context=fin_cfg.futures_margin_amount_context,
                 futures_causal_account_policy=fin_cfg.futures_causal_account_policy,
+                futures_account_state_feedback=fin_cfg.futures_account_state_feedback,
                 futures_net_notional_cap=fin_cfg.futures_net_notional_cap,
                 futures_beta_notional_cap=fin_cfg.futures_beta_notional_cap,
                 futures_residual_signal_context=fin_cfg.futures_residual_signal_context,
+                futures_market_only_score_mode=fin_cfg.futures_market_only_score_mode,
+                futures_market_gross_budget=fin_cfg.futures_market_gross_budget,
+                futures_underlying_score=fin_cfg.futures_underlying_score,
+                futures_issuer_route_path=fin_cfg.futures_issuer_route_path,
+                futures_issuer_route_sha256=fin_cfg.futures_issuer_route_sha256,
+                futures_horizon_manifest_path=fin_cfg.futures_horizon_manifest_path,
+                futures_horizon_manifest_sha256=fin_cfg.futures_horizon_manifest_sha256,
+                futures_hierarchy_mode=fin_cfg.futures_hierarchy_mode,
+                futures_hierarchy_initial_gain=fin_cfg.futures_hierarchy_initial_gain,
+                futures_hierarchy_manifest_path=fin_cfg.futures_hierarchy_manifest_path,
+                futures_hierarchy_manifest_sha256=fin_cfg.futures_hierarchy_manifest_sha256,
                 futures_joint_market_tokens=fin_cfg.futures_joint_market_tokens,
                 futures_opening_reference_feature=(
                     config.trading.tw_futures_portfolio_opening_reference_path is not None

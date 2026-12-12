@@ -7,12 +7,15 @@ The dense tape is executor-only. Bars are right labelled: 08:46 covers
 from __future__ import annotations
 
 import json
+import re
 from datetime import date
 from pathlib import Path
 import shlex
 
 import numpy as np
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import source_is_file
 
 from downloader.artifact_io import sha256_file
 from stockagent.data.tw_stock_futures_quarantine import (
@@ -103,8 +106,8 @@ def validate_futures_minute_data(
         raise ValueError("futures minute capacity rounding must be floor or ceil")
     path = Path(path)
     manifest_path = path.parent / "manifest.json"
-    if not path.is_file() or not manifest_path.is_file():
-        missing = [str(p) for p in (path, manifest_path) if not p.is_file()]
+    if not source_is_file(path) or not source_is_file(manifest_path):
+        missing = [str(p) for p in (path, manifest_path) if not source_is_file(p)]
         raise FileNotFoundError(
             f"08:45 futures minute data/receipt missing: {', '.join(missing)}. "
             "Use receipt-backed one-minute futures KBars with "
@@ -131,7 +134,7 @@ def validate_futures_minute_data(
             expected_name = f"{key}.parquet"
             if item.get("file") != expected_name or sha256_file(path.parent / expected_name) != item.get("sha256"):
                 raise ValueError(f"hybrid {key} SHA mismatch")
-        coverage = pl.read_parquet(path.parent / "coverage.parquet")
+        coverage = read_source_parquet(path.parent / "coverage.parquet")
         official = None
         if coverage.select("date", "physical_contract").is_duplicated().any():
             raise ValueError("duplicate historical contract-day evidence")
@@ -161,10 +164,18 @@ def validate_futures_minute_data(
                                                          and 'official_evidence' in receipt.get('outputs', {})):
             item = receipt.get('outputs', {}).get('official_evidence', {})
             official_path = path.parent/'official_evidence.parquet'
-            if (receipt.get('repair_contract_version') != 1 or item.get('file') != official_path.name
+            if (receipt.get('repair_contract_version') not in {1, 2} or item.get('file') != official_path.name
                     or sha256_file(official_path) != item.get('sha256')):
                 raise ValueError('official no-trade evidence SHA/contract mismatch')
-            official = pl.read_parquet(official_path)
+            finlab_rows = coverage.filter(pl.col('repair_kind') == 'finlab_closed_minutes') if 'repair_kind' in coverage.columns else coverage.head(0)
+            if receipt.get('repair_contract_version') == 2 or finlab_rows.height:
+                from stockagent.data.finlab_futures_sdk import MINUTE_RECOVERY_CONTRACT
+                proof = receipt.get('official_evidence', {}).get('finlab_minute_recovery', {})
+                if (receipt.get('repair_contract_version') != 2 or proof.get('contract') != MINUTE_RECOVERY_CONTRACT
+                        or proof.get('execution_claim') != 'native_vwap_of_completed_regular_minute_not_order_book_fill'
+                        or not re.fullmatch(r'[0-9a-f]{64}', proof.get('implementation_sha256', ''))):
+                    raise ValueError('FinLab closed-minute recovery contract is missing or incompatible')
+            official = read_source_parquet(official_path)
             if official.select('date','physical_contract').is_duplicated().any():
                 raise ValueError('duplicate official no-trade evidence')
             proven = official.filter((pl.col('outright_volume') == 0)
@@ -199,7 +210,7 @@ def validate_futures_minute_data(
         if coverage.filter((pl.col("status") == "daily_open_close_proxy")
                            & (pl.col("date").cast(pl.String) >= daily_proxy_before)).height:
             raise ValueError("daily OPEN/CLOSE approximation crosses the exclusive cutoff")
-        frame = pl.read_parquet(path)
+        frame = read_source_parquet(path)
         if (receipt.get('source_kind') == MULTISOURCE_INTRADAY_SOURCE
                 and receipt.get('source_scope_version', 0) >= 2):
             from stockagent.data.tw_stock_futures_history import _selection_sha256, _volume_bound_violations
@@ -248,7 +259,7 @@ def validate_futures_minute_data(
             "A complete recent-date build is not full training-history coverage. "
             "Supply the missing one-minute futures history; do not truncate folds or substitute daily bars."
         )
-    frame = pl.read_parquet(path)
+    frame = read_source_parquet(path)
     required = {"date", "physical_contract", "minute", "vwap", "high", "low",
                 "close", "volume", "source_file_sha256"}
     if not required <= set(frame.columns):
@@ -299,7 +310,7 @@ def validate_futures_minute_data(
         if (receipt.get("source_scope_version") != 1 or
                 receipt.get("outputs", {}).get("coverage", {}).get("sha256") != sha256_file(coverage_path)):
             raise ValueError("all-futures coverage scope or SHA mismatch")
-        coverage = pl.read_parquet(coverage_path)
+        coverage = read_source_parquet(coverage_path)
         keys = coverage.select("date", "physical_contract").sort("date", "physical_contract")
         expected_digest = hashlib.sha256(json.dumps(keys.rows(), default=str, separators=(",", ":")).encode()).hexdigest()
         if (keys.is_duplicated().any() or keys.height != receipt.get("expected_contract_days")
@@ -353,7 +364,7 @@ def preflight_futures_minute_training(config, *, config_path: str | Path) -> dic
             from stockagent.data.tw_stock_futures_transition import load_transition_bundle
             load_transition_bundle(config.trading.tw_stock_futures_day_trade_corporate_transition_path)
         missing = [str(p) for p in (daily, manifest, minute, minute.with_name("manifest.json"))
-                   if not p.is_file()]
+                   if not source_is_file(p)]
         if missing:
             raise FileNotFoundError(f"missing required source/receipt: {', '.join(missing)}")
         daily_receipt = json.loads(manifest.read_text())
@@ -459,7 +470,7 @@ def load_futures_minute_tape(
     daily_keys = set()
     if daily_proxy_before is not None:
         from stockagent.data.tw_stock_futures_history import ACCEPTED
-        coverage = pl.read_parquet(Path(path).parent / "coverage.parquet")
+        coverage = read_source_parquet(Path(path).parent / "coverage.parquet")
         covered_keys = set(coverage.filter(pl.col("status").is_in(ACCEPTED))
                            .select("date", "physical_contract").iter_rows())
         required_keys = {(d, c) for d, c in selected.select("date", "physical_contract").iter_rows()

@@ -63,6 +63,19 @@ def test_price_profit_and_sign_cross_charge_both_sides():
     assert result.margin_audit_history[:, 2].tolist() == [990, 970]
 
 
+def test_cash_delivery_uses_order_commission_and_separate_settlement_tax():
+    x = tape()
+    x[..., 2] = 1
+    x[..., m.CASH_SETTLEMENT] = 1
+    x[..., 5] = 60
+    x[..., 6] = 3
+    x[..., 7] = 4
+    result = run([[.3]], x)
+    assert result.contract_quantities_history.item() == 1
+    assert result.final_weights.item() == 0
+    assert result.margin_audit_history[0, 2].item() == 1000 - (60 + 3) - (60 + 4)
+
+
 def test_settlement_gap_and_chunk_boundary_match_exact_account():
     x = tape(3)
     x[:, 0, 3] = torch.tensor([1000, 1020, 1015])

@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
+from threading import Lock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -27,24 +30,45 @@ def tree_signature(root):
     This is a local native-stat guard, not the content/SHA transport proof. The
     publisher still validates its complete inventory before committing a head.
     """
+    root = Path(root)
     digest = hashlib.sha256()
     selected = root.resolve(strict=True)
-    for directory, dirs, names in os.walk(root, followlinks=False):
-        dirs.sort()
-        for name in dirs:
-            if (Path(directory)/name).is_symlink():
-                raise SnapshotError('validation cannot skip a symlinked source directory')
-        for name in sorted(names):
-            path = Path(directory)/name
-            # os.walk never followed a directory symlink. Resolve only actual
-            # file aliases, not every ancestor of hundreds of thousands of
-            # ordinary files; native dev/ino/ctime still guard atomic changes.
-            if path.is_symlink() and not path.resolve(strict=True).is_relative_to(selected):
-                raise SnapshotError(f'validation member escapes source: {path}')
-            digest.update(json.dumps([str(path.relative_to(root)), signature(path)],
-                                      separators=(',', ':')).encode())
+    pending = [(os.fspath(root), '')]
+    while pending:
+        directory, relative = pending.pop()
+        # Reuse one DirEntry stat instead of creating several Path objects
+        # and issuing lstat/stat repeatedly for each ordinary file. Directory
+        # traversal and record serialization retain the original byte order.
+        with os.scandir(directory) as iterator:
+            children = sorted(iterator, key=lambda row: row.name)
+        directories = []
+        for entry in children:
+            name = relative+'/'+entry.name if relative else entry.name
+            info = entry.stat(follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode):
+                path = Path(entry.path)
+                target = path.resolve(strict=True)
+                if target.is_dir():
+                    raise SnapshotError('validation cannot skip a symlinked source directory')
+                if not target.is_relative_to(selected):
+                    raise SnapshotError(f'validation member escapes source: {path}')
+                info = entry.stat(follow_symlinks=True)
+            elif stat.S_ISDIR(info.st_mode):
+                directories.append((entry.path, name))
+                continue
+            digest.update(json.dumps([name, [info.st_dev, info.st_ino, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns]], separators=(',', ':')).encode())
             digest.update(b'\n')
+        pending.extend(reversed(directories))
     return digest.hexdigest()
+
+
+# Process-local only. Every hit still takes a fresh full native tree signature
+# and hashes the controls. This saves repeated JSON/catalog decoding while the
+# publisher holds its source lease; it is neither a TTL nor an unlink proof.
+_SOURCE_IDENTITIES = OrderedDict()
+_SOURCE_IDENTITY_CACHE_SIZE = 8
+_SOURCE_IDENTITY_LOCK = Lock()
 
 
 def _root(entry, repo_root):
@@ -56,10 +80,8 @@ def _identity(entry, repo_root):
     root = _root(entry, repo_root)
     kind = entry['validation_gate']['kind']
     if kind == 'stock_minute_source':
-        from scripts.shioaji_minute_backfill_state import source_fingerprint
         data = {'summary': sha256_file(root / 'download_summary.json'),
-                'report': sha256_file(root / 'download_report.csv'),
-                'members': source_fingerprint(root)}
+                'report': sha256_file(root / 'download_report.csv')}
     elif kind == 'stock_minute_dataset':
         data = {'manifest': sha256_file(root / 'manifest.json')}
         raw = Path(entry['validation_gate']['calendar_root'])
@@ -69,7 +91,29 @@ def _identity(entry, repo_root):
     else:
         raise SnapshotError(f'unknown source validation gate: {kind}')
     data['native_tree_signature'] = tree_signature(root)
-    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    key = (str(root.absolute()), kind, json.dumps(data, sort_keys=True))
+    with _SOURCE_IDENTITY_LOCK:
+        cached = _SOURCE_IDENTITIES.get(key)
+        if cached is not None:
+            _SOURCE_IDENTITIES.move_to_end(key)
+            return cached
+    if kind == 'stock_minute_source':
+        from scripts.shioaji_minute_backfill_state import source_fingerprint
+        data['members'] = source_fingerprint(root)
+        # A first parse may be long; never cache a catalog read across source
+        # mutation under the earlier generation. Subsequent unchanged guards
+        # keep their full native scan without reparsing those same JSON bytes.
+        if (tree_signature(root) != data['native_tree_signature']
+                or sha256_file(root/'download_summary.json') != data['summary']
+                or sha256_file(root/'download_report.csv') != data['report']):
+            raise SnapshotError('source changed during semantic identity capture')
+    identity = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    with _SOURCE_IDENTITY_LOCK:
+        _SOURCE_IDENTITIES[key] = identity
+        _SOURCE_IDENTITIES.move_to_end(key)
+        while len(_SOURCE_IDENTITIES) > _SOURCE_IDENTITY_CACHE_SIZE:
+            _SOURCE_IDENTITIES.popitem(last=False)
+    return identity
 
 
 def verify_unchanged(entry, proof, *, repo_root=ROOT):

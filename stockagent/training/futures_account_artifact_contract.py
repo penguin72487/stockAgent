@@ -20,3 +20,14 @@ FUTURES_ACCOUNT_PAYLOAD_FIELDS = frozenset(
     for name in (*FUTURES_ACCOUNT_LEDGER_FIELDS, *FUTURES_ACCOUNT_CONTEXT_FIELDS,
                  "abi", "metrics_abi", "margin_audit_columns")
 )
+
+
+def dated_futures_report_details(event_source_fingerprint: str, execution_release_fingerprint: str) -> dict[str, str]:
+    """Use the same source-bound reporting contract at run and fold level."""
+    return {
+        "futures_account_artifact_abi": FUTURES_ACCOUNT_ARTIFACT_ABI,
+        "futures_account_metrics_abi": FUTURES_ACCOUNT_METRICS_ABI,
+        "futures_account_source_fingerprint": event_source_fingerprint,
+        "futures_execution_release_fingerprint": execution_release_fingerprint,
+        "risk_clock": "dated_futures_account_events_and_stock_decisions",
+    }

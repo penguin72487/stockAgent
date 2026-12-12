@@ -18,6 +18,7 @@ import re
 import zipfile
 
 import polars as pl
+from stockagent.data.polars_io import scan_parquet as scan_source_parquet
 
 from downloader.artifact_io import sha256_file
 from stockagent.data.tw_futures_community_rpt import pin_community_rpt_inventory
@@ -125,7 +126,7 @@ def reconcile_duplicate_spread(evidence: pl.DataFrame, policy_path: Path,
                     native.append((label, seconds, Decimal(row[4].strip()), int(row[5].strip())))
     if any(label not in wanted for label, *_ in native):
         raise ValueError('native tape contains an additional spread involving a selected leg')
-    provider = pl.scan_parquet(object_path).filter(pl.col('futures_id') == product).collect()
+    provider = scan_source_parquet(object_path).filter(pl.col('futures_id') == product).collect()
     if provider.schema.get('date') != pl.String or provider.schema.get('contract_date') != pl.String:
         raise ValueError('unexpected FinMind tick schema')
     provider_rows = []

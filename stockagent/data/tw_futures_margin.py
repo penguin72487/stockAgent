@@ -1,13 +1,20 @@
 """Dated TAIFEX rules for the existing whole-contract futures account."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, replace
 import json
+import os
 from pathlib import Path
+import re
+import shutil
+import subprocess
 
 import numpy as np
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import source_is_file
 
 from downloader.artifact_io import sha256_file
 from stockagent.research.taifex_transaction_tax import stock_index_futures_tax_rate
@@ -120,10 +127,53 @@ class ValidatedMarginSource:
         return self._rules.clone(), deepcopy(self._manifest)
 
 
+def _verify_official_margin_receipts(root: Path, sources: list[dict]) -> None:
+    expected = []
+    for source in sources:
+        relative = Path(source["path"])
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError("unsafe futures rule receipt path")
+        digest = source["sha256"]
+        if not isinstance(digest, str) or re.fullmatch("[0-9a-f]{64}", digest) is None:
+            raise ValueError("futures rule source receipt SHA-256 mismatch")
+        expected.append((relative, digest))
+
+    workers = int(os.environ.get("STOCKAGENT_FUTURES_RECEIPT_VERIFY_WORKERS", "1"))
+    if not 1 <= workers <= 16:
+        raise ValueError("futures receipt verification workers must be in [1,16]")
+    verifier = shutil.which("sha256sum") if workers > 1 else None
+    if (verifier is None or len(expected) < workers
+            or any(set(os.fspath(name)) & {"\r", "\n", "\\"} for name, _ in expected)):
+        for name, digest in expected:
+            if sha256_file(root / name) != digest:
+                raise ValueError("futures rule source receipt SHA-256 mismatch")
+        return
+
+    # Each native checker reads a complete contiguous batch of original
+    # receipts. Neither equal hashes nor duplicate-looking paths are skipped.
+    def check_batch(batch):
+        wire = b"".join(
+            digest.encode("ascii") + b"  ./" + os.fsencode(name) + b"\n" for name, digest in batch
+        )
+        check = subprocess.run(
+            [verifier, "--check", "--strict", "--quiet", "-"], input=wire, cwd=root,
+            capture_output=True, check=False,
+        )
+        if check.returncode:
+            raise ValueError("futures rule source receipt SHA-256 mismatch")
+
+    batch_size = (len(expected) + workers - 1) // workers
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for _ in pool.map(check_batch, (
+            expected[start:start + batch_size] for start in range(0, len(expected), batch_size)
+        )):
+            pass
+
+
 def validate_margin_rule_source(path: str | Path, daily_path: str | Path):
     """Validate a prepared rule release; a current quote is not history."""
     path = Path(path)
-    if not path.is_file() or not path.with_name("manifest.json").is_file():
+    if not source_is_file(path) or not source_is_file(path.with_name("manifest.json")):
         raise FileNotFoundError(
             f"dated futures margin/position/price-limit rules are missing: {path}; "
             "current TAIFEX tables cannot be backfilled as historical rules"
@@ -149,15 +199,10 @@ def validate_margin_rule_source(path: str | Path, daily_path: str | Path):
     sources = manifest.get("sources", [])
     if not sources:
         raise ValueError("futures margin rules require official source receipts")
-    for source in sources:
-        relative = Path(source["path"])
-        if relative.is_absolute() or ".." in relative.parts:
-            raise ValueError("unsafe futures rule receipt path")
-        if sha256_file(path.parent / relative) != source["sha256"]:
-            raise ValueError("futures rule source receipt SHA-256 mismatch")
+    _verify_official_margin_receipts(path.parent, sources)
     if manifest['schema_version'] >= MARGIN_TERMINAL_COMPONENT_CONTRACT_VERSION:
         load_margin_terminal_components(path, manifest)
-    rules = pl.read_parquet(path)
+    rules = read_source_parquet(path)
     if valuation_research:
         from stockagent.data.tw_futures_valuation_research import validate_research_valuation_rows
         validate_research_valuation_rows(rules)
@@ -363,7 +408,7 @@ def load_margin_terminal_components(path, manifest):
         expected=item.get('sha256')
         if receipts.get(item['path'])!=expected or sha256_file(root/relative)!=expected:
             raise ValueError('terminal components must belong to the release receipts')
-        return pl.read_parquet(root/relative)
+        return read_source_parquet(root/relative)
     terms=read('corporate_terms')
     if ('point_in_time_verified' not in terms.columns or terms['point_in_time_verified'].null_count()
             or not terms['point_in_time_verified'].all()):
@@ -593,7 +638,7 @@ def attach_futures_margin_rules(panel, path, *, broker_multiplier=1.0, liquidati
     observation_columns = (["taifex_settlement_logret_1d", "source_row_observed",
                             "same_contract_as_previous_session"]
                            if include_account_policy_observations else [])
-    frame = pl.read_parquet(daily.source_path, columns=[
+    frame = read_source_parquet(daily.source_path, columns=[
         "date", "physical_contract", "symbol", "open", "close", "settlement",
         "previous_settlement", "contract_multiplier", "volume", "liquidation_reason",
     ] + observation_columns).join(rules, on=["date", "physical_contract"], how="left", validate="1:1").sort("physical_contract", "date")
@@ -655,8 +700,9 @@ def attach_futures_margin_rules(panel, path, *, broker_multiplier=1.0, liquidati
     ).filter(pl.col("date").is_in(np.asarray(panel.dates, dtype="datetime64[D]").tolist()))
     # Cached stock panels can expose day, millisecond or nanosecond precision;
     # the dated rule contract always uses calendar days, not timestamp strings.
-    dates = {str(d): i for i, d in enumerate(np.asarray(panel.dates, dtype="datetime64[D]"))}
-    di = np.array([dates[str(d)] for d in frame["date"]], dtype=np.int64)
+    dates = np.asarray(panel.dates, dtype="datetime64[D]")
+    date_order = np.argsort(dates, kind="stable")
+    di = date_order[np.searchsorted(dates, frame["date"].to_numpy(), sorter=date_order)]
     si = frame["symbol"].str.extract(r"(\d+)$").cast(pl.Int64).to_numpy() - 1
     base = daily.integer_execution
     active = np.isfinite(base[di, si, 3]) & (base[di, si, 3] > 0)
@@ -673,6 +719,7 @@ def attach_futures_margin_rules(panel, path, *, broker_multiplier=1.0, liquidati
     group_ids = {g: i for i, g in enumerate(group_labels)}
     if len(group_ids) > base.shape[1]:
         raise ValueError("margin position groups exceed the fixed action axis")
+    position_groups = frame["position_group"].replace_strict(group_ids, return_dtype=pl.Int64).to_numpy()
     if frame.group_by("date", "position_group").agg(pl.col("position_limit").n_unique().alias("n")).filter(pl.col("n") != 1).height:
         raise ValueError("inconsistent limits within one combined product group")
     width = MARGIN_CORPORATE_EXECUTION_WIDTH if corporate else MARGIN_EXECUTION_WIDTH
@@ -686,7 +733,7 @@ def attach_futures_margin_rules(panel, path, *, broker_multiplier=1.0, liquidati
     session_mask = np.zeros(len(panel.dates), dtype=bool)
     session_mask[di] = True
     def values(name):
-        return frame[name].to_numpy().astype(np.float64)
+        return frame[name].to_numpy().astype(np.float64, copy=False)
     multiplier = values("contract_multiplier")
     opening, closing = values("open"), values("close")
     settlement = values("settlement_contract_value_twd") if corporate else values("settlement") * multiplier
@@ -724,7 +771,7 @@ def attach_futures_margin_rules(panel, path, *, broker_multiplier=1.0, liquidati
         values("_source_prior_im") / ratio if corporate else values("_prior_im"),
         values("_source_prior_mm") / ratio if corporate else values("_prior_mm"),
         opening_can_buy, opening_can_sell,
-        [group_ids[g] for g in frame["position_group"]], values("position_unit"), values("position_limit"),
+        position_groups, values("position_unit"), values("position_limit"),
         np.full(frame.height, liquidation_ratio), terminal,
         # An official mark (or a block-trade quantity without an OPEN/CLOSE)
         # supplies no executable terminal capacity. Preserve NULL source

@@ -22,11 +22,12 @@ MGDA_L2_ABI = "annual_four_metric_calmar_unit_l2_gram_surgery_v1"
 FRONTIER_L2_ABI = "annual_four_metric_calmar_unit_l2_direction_mgda_length_v2"
 FRONTIER_L2_METHODS = ("config_l2", "dibs_l2_1", "dibs_l2_5", "upgrad_log_l2")
 TASK_NAMES = ("sharpe", "log_return", "sortino", "calmar")
+PERIODIC_MGDA_ABI = "dated_parameter_unit_mgda_periodic_raw_coefficients_v1"
 TASK_OBJECTIVES = ("trajectory_sharpe", "log_utility", "trajectory_sortino", "trajectory_calmar")
 MULTIOBJECTIVE_OBJECTIVES = frozenset(
     f"trajectory_{method}_{space}"
     for method in ("pcgrad", "mgda") for space in ("return", "parameter")
-) | {"trajectory_mgda_l2_parameter"} | {
+) | {"trajectory_mgda_l2_parameter", "trajectory_mgda_l2_return"} | {
     f"trajectory_{method}_parameter" for method in FRONTIER_L2_METHODS
 }
 
@@ -56,6 +57,10 @@ def multiobjective_contract(objective: str) -> dict:
         optimizer="configured_optimizer_after_one_combination_and_one_clip_per_epoch",
         guarantee="declared_surrogate_gradient_geometry_not_discrete_fills_adamw_or_finite_step_performance",
     )
+    if objective == "trajectory_mgda_l2_return":
+        contract.update(gradient_geometry="four_unit_daily_log_return_gradient_rows",
+                        parameter_gradients="one_synchronized_vjp_after_return_space_combination",
+                        guarantee="common_descent_in_return_coordinates_before_account_and_model_pullback")
     if method in FRONTIER_L2_METHODS:
         contract.update(
             abi=FRONTIER_L2_ABI,
@@ -284,10 +289,37 @@ def combine_task_gradients(
     return mixed.to(gradients.dtype), diagnostics
 
 
+def periodic_mgda_coefficients(group, epoch: int, interval: int):
+    """Read the last exact parameter-space solve from the optimizer checkpoint."""
+    if interval == 1 or (epoch - 1) % interval == 0:
+        return None
+    state = group.get(PERIODIC_MGDA_ABI)
+    expected = epoch - (epoch - 1) % interval
+    if not isinstance(state, dict) or state.get("epoch") != expected or state.get("interval") != interval:
+        raise ValueError("missing matching periodic MGDA calibration in optimizer checkpoint")
+    weights = state.get("raw_coefficients")
+    if (not isinstance(weights, list) or len(weights) != len(TASK_NAMES)
+            or not all(isinstance(x, (int, float)) and np.isfinite(x) and x >= 0 for x in weights)):
+        raise ValueError("invalid periodic MGDA coefficients in optimizer checkpoint")
+    return tuple(weights)
+
+
+def save_periodic_mgda_calibration(group, epoch, interval, diagnostics):
+    # The raw coefficients include inverse task norms. Simplex weights alone
+    # would silently change the units of Sharpe/Calmar and log-return gradients.
+    weights = [float(diagnostics[f"raw_coefficient_{task}"]) for task in TASK_NAMES]
+    if not all(np.isfinite(x) and x >= 0 for x in weights):
+        raise ValueError("invalid exact Unit MGDA calibration")
+    group[PERIODIC_MGDA_ABI] = dict(epoch=int(epoch), interval=interval, raw_coefficients=weights)
+
+
 class ParameterGradientBank:
     """Four synchronized unclipped VJPs; globally unused parameters stay None."""
 
-    def __init__(self, parameters):
+    def __init__(self, parameters, *, task_order: tuple[int, ...] = (0, 1, 2, 3)):
+        if sorted(task_order) != list(range(len(TASK_NAMES))):
+            raise ValueError("parameter surgery requires each task exactly once")
+        self.task_order = task_order
         self.parameters = tuple(p for p in parameters if p.requires_grad)
         if not self.parameters or len({(p.device, p.dtype) for p in self.parameters}) != 1:
             raise ValueError("parameter surgery requires one device/dtype of trainable parameters")
@@ -303,7 +335,7 @@ class ParameterGradientBank:
             raise RuntimeError("parameter surgery already has four tasks")
         offset = 0
         for index, (p, size) in enumerate(zip(self.parameters, self.sizes, strict=True)):
-            destination = self.rows[self.count, offset:offset + size]
+            destination = self.rows[self.task_order[self.count], offset:offset + size]
             if p.grad is None:
                 destination.zero_()
             else:

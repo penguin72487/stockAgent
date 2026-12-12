@@ -12,6 +12,8 @@ import shutil
 import time
 
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet, read_parquet_schema as read_source_parquet_schema
+from stockagent.data.working_parquet import path_exists, source_is_file, source_name
 
 from downloader.artifact_io import atomic_write_json, atomic_write_parquet, sha256_file
 from stockagent.data.tw_futures_portfolio_daily import (
@@ -110,7 +112,7 @@ def validate_context_only_prefix_sources(frame: pl.DataFrame, rules: pl.DataFram
         if (path.is_absolute() or ".." in path.parts or receipts.get(str(path)) != item.get("sha256")
                 or sha256_file(root / path) != item.get("sha256")):
             raise ValueError("context-only original rules must be receipt-bound")
-        loaded.append(pl.read_parquet(root / path))
+        loaded.append(read_source_parquet(root / path))
     empty, suppressed = loaded
     keys = ["date", "physical_contract"]
     unproved = frame.join(pl.concat([rules.select(keys), empty.select(keys)]),
@@ -342,13 +344,13 @@ def read_bound_output(path: Path, *, output_key: str | None = None,
     Filtering cannot hide corruption outside the selected repair rows.
     """
     manifest = json.loads(path.with_name("manifest.json").read_text())
-    expected = manifest.get("outputs", {}).get(output_key or path.name, {}).get("sha256")
+    expected = manifest.get("outputs", {}).get(output_key or source_name(path), {}).get("sha256")
     if expected != sha256_file(path):
         raise ValueError(f"materialization input SHA mismatch: {path}")
     if path.suffix == ".csv":
         frame = pl.scan_csv(path, infer_schema=False)
     else:
-        frame = pl.scan_parquet(path)
+        frame = scan_source_parquet(path)
     if predicate is not None:
         frame = frame.filter(predicate)
     if columns is not None:
@@ -647,7 +649,7 @@ def margin_execution_dependency_rows(frame: pl.DataFrame, margins: pl.DataFrame,
 def materialize_all_twd_margin_inputs(*, physical_history: Path, raw_daily: Path,
         product_universe: Path, margin_inputs: Path, output: Path, slot_count: int = 2816) -> dict:
     started = time.monotonic()
-    if output.exists() and any(output.iterdir()):
+    if path_exists(output) and any(output.iterdir()):
         raise FileExistsError("use a new empty materialization directory")
     builder_sha = sha256_file(Path(__file__))
     paths = [physical_history / "physical_daily_marks.parquet", raw_daily, product_universe]
@@ -677,7 +679,7 @@ def materialize_all_twd_margin_inputs(*, physical_history: Path, raw_daily: Path
     atomic_write_parquet(output / "slot_map.parquet", slots)
     coverage.write_csv(output / "product_execution_coverage.csv")
     universe.write_csv(output / "products.csv")
-    outputs = {p.name: {"sha256": sha256_file(p), "bytes": p.stat().st_size} for p in output.iterdir() if p.is_file()}
+    outputs = {p.name: {"sha256": sha256_file(p), "bytes": p.stat().st_size} for p in output.iterdir() if source_is_file(p)}
     outputs["continuous_daily"] = outputs["continuous_daily.parquet"]
     summary = dict(dataset="taifex_futures_portfolio_daily", materialization_version=MARGIN_MATERIALIZATION_VERSION,
         prior_exchange_liquidity_contract=PRIOR_EXCHANGE_LIQUIDITY_CONTRACT,
@@ -727,7 +729,7 @@ def build_all_twd_execution_terms(*, materialization: Path, margin_inputs: Path,
         from stockagent.data.tw_futures_position_research import validate_position_research_policy
         policy = validate_position_research_policy(json.loads(position_research_policy.read_text()))
         policy_sha = sha256_file(position_research_policy)
-    if output.exists() and any(output.iterdir()):
+    if path_exists(output) and any(output.iterdir()):
         raise FileExistsError("use a new empty terms output directory")
     columns = ["date", "product", "contract", "physical_contract", "previous_market_date",
         "next_market_date", "previous_symbol_date", "open", "close", "settlement", "volume",
@@ -745,7 +747,7 @@ def build_all_twd_execution_terms(*, materialization: Path, margin_inputs: Path,
         "margin_level_intervals", "corporate_terms_intervals")]
     projections = [["date", "product", *MARGIN_INPUT_FIELDS],
                    [*KEYS, *POSITION_INPUT_FIELDS, *[c for c in POSITION_INPUT_EXTENSIONS
-                       if c in pl.read_parquet_schema(paths[1])]],
+                       if c in read_source_parquet_schema(paths[1])]],
                    [*KEYS, "terminal_value_input_twd"], None, None]
     inputs = [read_bound_output(p, columns=columns)[0] for p, columns in zip(paths, projections)]
     margin_manifest = json.loads((margin_inputs / "manifest.json").read_text())
@@ -830,7 +832,7 @@ def build_all_twd_execution_terms(*, materialization: Path, margin_inputs: Path,
             policy_proof = dict(path=str(relative), sha256=policy_sha)
             sources.append(dict(**policy_proof, kind="operator_research_position_policy", url=""))
     outputs = {p.name: dict(sha256=sha256_file(p), bytes=p.stat().st_size)
-               for p in output.iterdir() if p.is_file()}
+               for p in output.iterdir() if source_is_file(p)}
     outputs["rules"] = outputs["rules.parquet"]
     summary = dict(dataset="taifex_futures_margin_execution_terms", schema_version=7 if policy else 6,
         compiler_version=EXECUTION_TERMS_COMPILER_VERSION,
@@ -941,7 +943,7 @@ def publish_all_twd_margin_release(*, materialization: Path, execution_terms: Pa
             or proof.get("outputs", {}).get("rules", {}).get("sha256") != sha256_file(execution_terms)
             or proof.get("schema_version") not in (6, 7, 8)):
         raise ValueError("full, source-bound schema-6 execution terms are required; candidate inputs cannot be admitted")
-    rules = pl.read_parquet(execution_terms)
+    rules = read_source_parquet(execution_terms)
     keys = ["date", "physical_contract"]
     warmup = frame.join(rules.select(keys), on=keys, how="anti")
     # Only unowned first observations may be context-only. A first adjusted
@@ -971,7 +973,7 @@ def publish_all_twd_margin_release(*, materialization: Path, execution_terms: Pa
     if dependencies.select(pl.any_horizontal(*[pl.col(c) for c in blockers]).any()).item():
         raise ValueError("unresolved physical market evidence; see execution_dependencies.parquet")
     validate_accounting_continuation(frame, rules)
-    if output.exists() and any(output.iterdir()):
+    if path_exists(output) and any(output.iterdir()):
         raise FileExistsError("use a new empty execution release directory")
     if frame.filter(~pl.col("executable") & pl.col("open").is_null()).height:
         terminal_terms, _ = load_margin_terminal_components(execution_terms, proof)

@@ -7,12 +7,15 @@ explicit research execution proxy, not a reconstructed bid/ask fill.
 from __future__ import annotations
 
 from dataclasses import fields, replace
-from datetime import date
+from datetime import date, time
+from hashlib import sha256
 import json
 from pathlib import Path
 
 import numpy as np
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet
+from stockagent.data.working_parquet import source_is_file
 
 from downloader.artifact_io import sha256_file
 from stockagent.research.taifex_transaction_tax import futures_transaction_tax_rate
@@ -25,6 +28,7 @@ EXTENDED_WINDOW_CLOCK_DATASET = "tw_futures_carry_extended_execution_window_v4"
 ALL_TWD_CLOCK_DATASET = "tw_all_twd_futures_carry_execution_window_v5"
 PARTIAL_TWD_CLOCK_DATASET = "tw_all_twd_futures_observed_partial_window_v6"
 MAX_EXECUTION_WINDOW_MINUTES = 300
+FINMIND_DISJOINT_REGULAR_BOOK = 'union_for_receipted_disjoint_regular_book'
 QUARANTINE_CONTRACT = "tw_futures_unknown_entry_quarantine_v1"
 ENTRY_CAPACITY_POLICIES = ("previous_session", "single_contract_probe")
 ASSET_SCOPES = {
@@ -157,6 +161,19 @@ def clock_contract_from_manifest(manifest: dict, decision_time: str) -> dict:
             or declared != expected):
         raise ValueError(error)
     return expected
+
+
+def read_clock_manifest(path, decision_time: str, *, existing_source_sha256: str | None = None):
+    """Resolve the clock and, when selected, require the independently approved exact source."""
+    raw = Path(path).with_name("manifest.json").read_bytes()
+    digest = sha256(raw).hexdigest()
+    if existing_source_sha256 is not None and digest != existing_source_sha256:
+        raise ValueError("futures existing-source clock manifest differs from the approved SHA-256")
+    manifest = json.loads(raw)
+    contract = clock_contract_from_manifest(manifest, decision_time)
+    if existing_source_sha256 is not None and contract.get("allow_partial_observations"):
+        raise ValueError("futures existing-source study requires complete execution evidence for a fill")
+    return manifest, contract, digest
 
 
 def validate_execution_quarantine(document, gaps, *, daily_sha256, rules_sha256):
@@ -359,11 +376,13 @@ def validate_opening_reference_source(path, *, daily_path, decision_time, entry_
     path = Path(path)
     manifest = json.loads(path.with_name("opening_reference_manifest.json").read_text())
     opening_reference_contract_from_manifest(manifest, decision_time)
-    if (manifest.get("data_sha256") != sha256_file(path)
+    data_sha256 = sha256_file(path)
+    if (manifest.get("data_sha256") != data_sha256
+            or entry_manifest.get("opening_reference_sha256", data_sha256) != data_sha256
             or manifest.get("source_daily_sha256") != sha256_file(daily_path)
             or manifest.get("pair_identity") != entry_manifest.get("pair_identity")):
         raise ValueError("opening reference source/clock/pair identity is incompatible")
-    refs = pl.read_parquet(path)
+    refs = read_source_parquet(path)
     required = {"date", "physical_contract", "symbol", "decision_ts", "reference_quote", "reference_kind",
                 "reference_available_by", "reference_trade_date", "reference_trade_ts", "reference_source_sha256",
                 "prior_trade_quote", *OPENING_REFERENCE_FEATURES}
@@ -404,7 +423,7 @@ def _validate_partial_observation_source(directory, manifest, entries, expected)
         if item.get(field) != name:
             raise ValueError('partial observations require local immutable evidence')
         member = Path(directory) / name
-        if member.is_symlink() or not member.is_file() or sha256_file(member) != item.get(field.replace('_file', '_sha256')):
+        if member.is_symlink() or not source_is_file(member) or sha256_file(member) != item.get(field.replace('_file', '_sha256')):
             raise ValueError('partial observation evidence is missing or changed')
         paths[field] = member
     diagnostic = json.loads(paths['manifest_file'].read_text())
@@ -424,7 +443,7 @@ def _validate_partial_observation_source(directory, manifest, entries, expected)
             or readback.get('diagnostic_manifest_sha256') != item['manifest_sha256']
             or readback.get('rows_checked') != diagnostic.get('candidate_rows')):
         raise ValueError('partial observation diagnostic or independent arithmetic is incompatible')
-    candidates = pl.read_parquet(paths['data_file'])
+    candidates = read_source_parquet(paths['data_file'])
     required = {'date', 'physical_contract', 'window_minutes', 'decision_time',
                 'entry_quote', 'entry_volume', 'source_file_sha256'}
     if (required - set(candidates.columns)
@@ -440,11 +459,9 @@ def _validate_partial_observation_source(directory, manifest, entries, expected)
         raise ValueError('partial observed entry count differs')
 
 
-def validate_clock_source(path, *, daily_path, rules_path, decision_time):
+def validate_clock_source(path, *, daily_path, rules_path, decision_time, existing_source_sha256=None):
     path = Path(path)
-    manifest_path = path.with_name("manifest.json")
-    manifest = json.loads(manifest_path.read_text())
-    expected = clock_contract_from_manifest(manifest, decision_time)
+    manifest, expected, _ = read_clock_manifest(path, decision_time, existing_source_sha256=existing_source_sha256)
     scope = expected.get("asset_scope", "stock_only")
     options = dict(window_minutes=expected.get("window_minutes", 1),
                    quarantine_unknown=expected.get("quarantine_unknown_execution", False),
@@ -453,7 +470,7 @@ def validate_clock_source(path, *, daily_path, rules_path, decision_time):
             or manifest.get("source_daily_sha256") != sha256_file(daily_path)
             or manifest.get("source_rules_sha256") != sha256_file(rules_path)):
         raise ValueError("futures entry clock/source identity is incomplete or incompatible")
-    entries = pl.read_parquet(path)
+    entries = read_source_parquet(path)
     required = {"date", "physical_contract", "symbol", "entry_quote", "entry_volume", "status"}
     if required - set(entries.columns) or entries.select("date", "physical_contract").is_duplicated().any():
         raise ValueError("invalid futures entry clock schema or duplicate physical contract-day")
@@ -467,7 +484,7 @@ def validate_clock_source(path, *, daily_path, rules_path, decision_time):
         if item.get('file') != 'execution_quarantine.json':
             raise ValueError('execution quarantine must be a local immutable receipt')
         quarantine_path = path.parent / item.get("file", "")
-        if not quarantine_path.is_file() or sha256_file(quarantine_path) != item.get("sha256"):
+        if not source_is_file(quarantine_path) or sha256_file(quarantine_path) != item.get("sha256"):
             raise ValueError("execution quarantine receipt is missing or changed")
         unknown_statuses = ['unverified_execution_quarantined']
         if options['allow_partial_observations']:
@@ -490,7 +507,8 @@ def validate_clock_source(path, *, daily_path, rules_path, decision_time):
             | (pl.col("entry_volume") != pl.col("entry_volume").floor())).height:
         raise ValueError("observed clock entries require finite positive prices and whole-contract volume")
     if entries.filter(~pl.col('status').is_in(positive_statuses)
-            & (pl.col("entry_quote").is_not_null() | (pl.col("entry_volume") != 0))).height:
+            & (pl.col("entry_quote").is_not_null() | pl.col("entry_volume").is_null()
+               | (pl.col("entry_volume") != 0))).height:
         raise ValueError("non-executable clock rows cannot contain a synthetic fill")
     if (entries.height != manifest.get("rows") or not entries.height
             or str(entries["date"].min()) != manifest.get("start_date")
@@ -549,7 +567,7 @@ def dated_entry_sessions(source, *, unknown_final_mode="intersection"):
     the entire original book must subsequently match independent official
     day-session volume and high/low/close before any print is admitted.
     """
-    if unknown_final_mode not in {"intersection", "union_for_full_book_verification"}:
+    if unknown_final_mode not in {"intersection", "union_for_full_book_verification", FINMIND_DISJOINT_REGULAR_BOOK}:
         raise ValueError("unsupported unknown-final session mode")
     required={"date","product","contract","physical_contract","official_expiry",
               "specification_bound","spec_opening_time","spec_settlement_time","spec_expiry_time",
@@ -574,8 +592,22 @@ def dated_entry_sessions(source, *, unknown_final_mode="intersection"):
     # official_expiry is the recorded final-settlement date. For contracts
     # with next-day cash settlement it must not be mistaken for the last
     # trading date; until that date has separate evidence, use common hours.
-    unknown_end = (pl.min_horizontal(regular, expiry) if unknown_final_mode == "intersection"
-                   else pl.max_horizontal(regular, expiry))
+    common = pl.min_horizontal(regular, expiry)
+    possible = pl.max_horizontal(regular, expiry)
+    unknown_end = common
+    if unknown_final_mode == 'union_for_full_book_verification':
+        unknown_end = possible
+    elif unknown_final_mode == FINMIND_DISJOINT_REGULAR_BOOK:
+        # Index after-hours begin at 15:00. Equity/ETF futures after-hours
+        # begin at 17:25. Historical I5F has one ordinary session only.
+        # An extending candidate still needs full independent daily volume/HLC.
+        short = (pl.col('asset_class').is_in(['stock_future', 'etf_future', 'index_future'])
+                 & (start >= time(8, 45)) & (possible <= time(13, 45)))
+        equity_etf = (pl.col('asset_class').is_in(['stock_future', 'etf_future'])
+                      & (start == time(8, 45)) & (possible <= time(16, 15)))
+        india = ((pl.col('product') == 'I5F') & pl.col('date').is_between(date(2016, 11, 7), date(2019, 9, 26))
+                 & (start == time(8, 45)) & (regular == time(18, 15)) & (expiry == time(18)))
+        unknown_end = pl.when(short | equity_etf | india).then(possible).otherwise(common)
     end = (pl.when(pl.col("official_expiry").is_null()
                    | (pl.col("spec_final_cash_accounting_policy") == "official_final_day_end_v1"))
            .then(unknown_end)
@@ -616,7 +648,7 @@ def reprice_margin_entries(execution, source: pl.DataFrame, *, participation, br
     ex = np.asarray(execution, dtype=np.float32).copy()
     if ex.ndim != 2 or ex.shape[0] != source.height or ex.shape[1] < 33:
         raise ValueError("decision clock requires aligned corporate whole-contract margin execution")
-    get = lambda name: source[name].to_numpy().astype(np.float64)
+    get = lambda name: source[name].to_numpy().astype(np.float64, copy=False)
     if (not isinstance(allow_partial_observations, bool)
             or allow_partial_observations and asset_scope != 'all_twd'):
         raise ValueError('partial observations require the explicit all-TWD research clock')
@@ -664,7 +696,6 @@ def reprice_margin_entries(execution, source: pl.DataFrame, *, participation, br
     if np.any(~np.isfinite(value) | (value <= 0) | ~np.isfinite(margin_base) | (margin_base <= 0)):
         raise ValueError("clock valuation requires positive dated prior/entry values")
     tax_classes = {"stock_future": "stock", "etf_future": "etf", "index_future": "stock_index"}
-    assets = source["asset_class"].to_list() if "asset_class" in source.columns else ["stock_future"] * source.height
     if dated:
         # Resolve the date schedule once per product tax class and date; a wide
         # contract tape must not call a Python tax function for every row.
@@ -677,6 +708,7 @@ def reprice_margin_entries(execution, source: pl.DataFrame, *, participation, br
         old_tax_base=dated_base(tax_kind,old_quote*multiplier,full)
         entry_tax_base=dated_base(tax_kind,quote*multiplier,full+delta)
     else:
+        assets = source["asset_class"].to_list() if "asset_class" in source.columns else ["stock_future"] * source.height
         rate = np.asarray([futures_transaction_tax_rate(d, tax_class=tax_classes[a])
                            for d, a in zip(source["date"], assets)])
         old_tax_base,entry_tax_base=old_quote*multiplier,quote*multiplier
@@ -705,9 +737,44 @@ def reprice_margin_entries(execution, source: pl.DataFrame, *, participation, br
     return ex
 
 
+PREVIOUS_CLOSE_BASIS = "observed_open_previous_exchange_session_traded_close_v1"
+PREVIOUS_CLOSE_FEATURES = ("observed_open_log_return_from_prior_session_close",
+                           "observed_open_and_prior_session_close_available",
+                           *OPENING_REFERENCE_FEATURES[2:])
+
+
+def opening_against_previous_session_close(refs, daily, *, presence_only=False):
+    """Calculate a distinct research input; preserve opening and historical trade provenance."""
+    keys = ["date", "physical_contract"]
+    # Only completed earlier-session observations can establish a denominator.
+    # Joining the exact exchange session and physical generation also forbids
+    # carrying a contract code's price across a missing day or a re-listing.
+    close = pl.col("observed_close").cast(pl.Float64)
+    official = pl.col("official_close").cast(pl.Float64, strict=False)
+    verified = (pl.col("source_row_observed") & pl.col("official_row_observed")
+                & (pl.col("official_volume") > 0) & (pl.col("outright_volume") > 0)
+                & close.is_finite() & (close > 0) & (close == official)
+                & pl.col("official_source_sha256").str.contains(r"^[0-9a-f]{64}$"))
+    history = daily.filter(verified).select(pl.col("date").alias("previous_exchange_session_date"),
+        "physical_contract",close.alias("prior_session_traded_close"),
+        pl.col("official_source_sha256").alias("prior_close_source_sha256"))
+    joined = (refs.join(daily.select(*keys,"previous_exchange_session_date"),on=keys,how="left",validate="1:1")
+              .join(history,on=["previous_exchange_session_date","physical_contract"],how="left",validate="m:1"))
+    pair = ((pl.col("reference_kind") == "observed_session_open")
+            & (pl.col("reference_trade_date") == pl.col("date"))
+            & (pl.col("reference_available_by") <= pl.col("decision_ts"))
+            & pl.col("reference_quote").is_finite() & (pl.col("reference_quote") > 0)
+            & (pl.col("previous_exchange_session_date") < pl.col("date"))
+            & pl.col("prior_session_traded_close").is_not_null()).fill_null(False)
+    gap = (pl.col("reference_quote") / pl.col("prior_session_traded_close")).log()
+    return joined.with_columns(
+        pl.when(pair & pl.lit(not presence_only)).then(gap).otherwise(0.).alias(PREVIOUS_CLOSE_FEATURES[0]),
+        pair.cast(pl.Float64).alias(PREVIOUS_CLOSE_FEATURES[1]))
+
+
 def attach_futures_decision_clock(panel, path, *, decision_time, participation=.5, broker_multiplier=1.,
                                   opening_reference_path=None, capacity_policy="previous_session",
-                                  futures_account_calendar=None):
+                                  futures_account_calendar=None, existing_source_sha256=None, reference_return_basis="prior_trade"):
     from stockagent.data.panel import slice_panel_start
 
     daily = panel.stock_context_futures_portfolio_daily
@@ -724,7 +791,7 @@ def attach_futures_decision_clock(panel, path, *, decision_time, participation=.
                 or daily_manifest.get("context_only_prefix_contract") == WHOLE_CONTRACT_PREFIX_CONTRACT):
             raise ValueError("probe orders require a source admitted without prior-volume prefix omissions")
     entries, manifest = validate_clock_source(path, daily_path=daily.source_path,
-        rules_path=daily.margin_rules_path, decision_time=decision_time)
+        rules_path=daily.margin_rules_path, decision_time=decision_time, existing_source_sha256=existing_source_sha256)
     start, end = np.datetime64(manifest["start_date"]), np.datetime64(manifest["end_date"])
     dates = np.asarray(panel.dates, dtype="datetime64[D]")
     if dates[-1] != end or start not in dates:
@@ -738,7 +805,7 @@ def attach_futures_decision_clock(panel, path, *, decision_time, participation=.
     selected = pl.col("date").is_between(date.fromisoformat(manifest["start_date"]),
                                         date.fromisoformat(manifest["end_date"]))
     scope = manifest["clock"].get("asset_scope", "stock_only")
-    daily_scan = pl.scan_parquet(daily.source_path)
+    daily_scan = scan_source_parquet(daily.source_path)
     if (futures_account_calendar is not None
             and "accounting_only_date" not in daily_scan.collect_schema().names()):
         raise ValueError("entry clock account calendar requires source-backed date flags")
@@ -749,7 +816,7 @@ def attach_futures_decision_clock(panel, path, *, decision_time, participation=.
     if source.filter(pl.col("asset_class").is_null()
             | ~pl.col("asset_class").is_in(clock_asset_classes(scope))).height:
         raise ValueError("decision-clock source contains assets outside its declared scope")
-    rules = pl.scan_parquet(daily.margin_rules_path).filter(selected).collect()
+    rules = scan_source_parquet(daily.margin_rules_path).filter(selected).collect()
     # Both canonical releases own the units; don't let a join silently suffix
     # and substitute a different multiplier.
     source = source.join(rules.drop("contract_multiplier"), on=["date", "physical_contract"],
@@ -803,6 +870,8 @@ def attach_futures_decision_clock(panel, path, *, decision_time, participation=.
     candidate_features = daily.candidate_features
     clock_metadata = {**manifest["clock"], "entries_sha256": manifest["entries_sha256"],
                       "pair_identity": manifest["pair_identity"], "source_path": str(path)}
+    if existing_source_sha256 is not None:
+        clock_metadata["existing_source_manifest_sha256"] = existing_source_sha256
     if scope=="all_twd":
         clock_metadata["entry_specifications"]=manifest["entry_specifications"]
     if capacity_policy == "single_contract_probe":
@@ -815,8 +884,23 @@ def attach_futures_decision_clock(panel, path, *, decision_time, participation=.
         if not refs.select(axis).sort(axis[:2]).equals(source.select(axis).sort(axis[:2])):
             raise ValueError("opening reference must cover the exact physical action axis")
         aligned = source.select(axis).join(refs, on=axis, how="left", validate="1:1")
+        columns = OPENING_REFERENCE_FEATURES
+        if reference_return_basis != "prior_trade":
+            if reference_return_basis not in {"previous_session_close","previous_session_close_presence"}:
+                raise ValueError("unsupported reference return basis")
+            history = pl.read_parquet(daily.source_path, columns=[
+                "date","physical_contract","previous_exchange_session_date","source_row_observed","official_row_observed",
+                "observed_close","official_close","official_volume","outright_volume","official_source_sha256"])
+            aligned = opening_against_previous_session_close(aligned, history,
+                presence_only=reference_return_basis == "previous_session_close_presence")
+            # Polars does not provide a default join-order contract across versions.
+            aligned = source.select(axis).join(aligned, on=axis, how="left", validate="1:1", maintain_order="left")
+            columns = PREVIOUS_CLOSE_FEATURES
+            clock_metadata["policy_opening_reference"] = {"contract": PREVIOUS_CLOSE_BASIS,
+                "basis": reference_return_basis, "features": list(columns),
+                "daily_sha256": manifest["source_daily_sha256"]}
         extra = np.zeros((*daily.candidate_mask.shape, len(OPENING_REFERENCE_FEATURES)), dtype=np.float32)
-        extra[di, si] = aligned.select(OPENING_REFERENCE_FEATURES).to_numpy().astype(np.float32)
+        extra[di, si] = aligned.select(columns).to_numpy().astype(np.float32)
         candidate_features = np.concatenate((candidate_features, extra), axis=-1)
         clock_metadata["opening_reference"] = {**ref_manifest["contract"],
             "source_path": str(opening_reference_path), "data_sha256": ref_manifest["data_sha256"]}

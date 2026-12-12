@@ -15,6 +15,8 @@ from pathlib import Path
 import re
 
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet
+from stockagent.data.working_parquet import path_exists, source_name
 
 from downloader.artifact_io import atomic_write_json, atomic_write_parquet, sha256_file
 from stockagent.data.tw_index_futures import _decoded_csv_stream, _parse_trading_date, _taifex_futures_session
@@ -25,9 +27,17 @@ NO_TRADE = 'official_no_outright_trades'
 NO_CAPACITY = 'official_subcontract_capacity'
 
 
-def apply_block_evidence(official: pl.DataFrame, manifest_path: Path) -> tuple[pl.DataFrame, dict]:
+def apply_block_evidence(official: pl.DataFrame, manifest_path: Path, *,
+                         market_session: str = '一般') -> tuple[pl.DataFrame, dict]:
     """Deduct only independently downloaded, hash-verified block quantities."""
     import io
+    if market_session not in {'一般', '盤後'}:
+        raise ValueError('unsupported official market session')
+    if ((market_session == '盤後' and 'market_session' not in official.columns)
+            or ('market_session' in official.columns and
+                (official['market_session'].null_count()
+                 or not (official['market_session'] == market_session).all()))):
+        raise ValueError('official block session differs from source evidence')
     receipt = json.loads(manifest_path.read_text())
     ranged = receipt.get('source') == 'taifex_official_block_volume_inventory_v1'
     if not ranged and receipt.get('source') != 'taifex_official_block_volume_v1':
@@ -59,7 +69,7 @@ def apply_block_evidence(official: pl.DataFrame, manifest_path: Path) -> tuple[p
             day = str(_parse_trading_date(row['交易日期']))
             if not str(start) <= day <= str(end):
                 raise ValueError('block CSV query date mismatch')
-            if row['交易時段'].strip() != '一般':
+            if row['交易時段'].strip() != market_session:
                 continue
             physical = row['契約'].strip()+':'+row['到期月份(週別)'].strip()
             qty = int(row['成交數量'])
@@ -119,7 +129,7 @@ def _check_price_bounds(bars: pl.DataFrame, fact: dict, evidence: dict) -> pl.Da
 
 
 def _reuse_official_day_evidence(manifest_bytes, requested, output, cache, *, allow_unreported_volume,
-                                 spread_research_policy=None):
+                                 spread_research_policy=None, market_session='一般'):
     """Reuse the same parsed source contract, never a changed source or a partial tape."""
     cache = Path(cache).resolve()
     proof_path, data_path = cache/'official_evidence_manifest.json', cache/'official_evidence.parquet'
@@ -128,7 +138,10 @@ def _reuse_official_day_evidence(manifest_bytes, requested, output, cache, *, al
     proof_bytes = proof_path.read_bytes()
     proof = json.loads(proof_bytes)
     policy = 'preserve_unknown_never_zero' if allow_unreported_volume else 'reject'
-    if (proof.get('source') != 'taifex_complete_daily_and_spread_legs_v1'
+    expected_contract = ('taifex_complete_daily_and_spread_legs_v1' if market_session == '一般'
+                         else 'taifex_complete_session_and_spread_legs_v3')
+    if (proof.get('source') != expected_contract
+            or proof.get('market_session', '一般') != market_session
             or proof.get('spread_delivery_contract_version') != 2
             or proof.get('unreported_volume_policy') != policy
             or proof.get('spread_research_reconciliation') is not None):
@@ -138,7 +151,7 @@ def _reuse_official_day_evidence(manifest_bytes, requested, output, cache, *, al
     years = {str(year) for year in requested['date'].dt.year().unique()}
     def relevant(item):
         path = Path(item['path'])
-        return path.parent.name != 'annual' or path.name[:4] in years
+        return path.parent.name != 'annual' or source_name(path)[:4] in years
     receipts = [r for r in json.loads(manifest_bytes)['receipts'] if relevant(r)]
     retained = [r for r in proof['sources'] if relevant(r)]
     if Counter(r['sha256'] for r in receipts) != Counter(r['sha256'] for r in retained):
@@ -149,10 +162,14 @@ def _reuse_official_day_evidence(manifest_bytes, requested, output, cache, *, al
         if sha256_file(path) != item['sha256']:
             raise ValueError(f'official raw archive SHA mismatch: {path}')
         sources.append(dict(path=str(path), sha256=item['sha256']))
-    cached = pl.scan_parquet(data_path)
+    cached = scan_source_parquet(data_path)
     if cached.select(pl.len()).collect().item() != proof['rows']:
         raise ValueError('official evidence cache row count mismatch')
     subset = cached.join(requested.lazy(), on=['date','physical_contract'], how='semi').collect()
+    if market_session != '一般' and ('market_session' not in subset.columns
+            or subset['market_session'].null_count()
+            or not (subset['market_session'] == market_session).all()):
+        raise ValueError('official evidence cache lacks its typed session identity')
     result = requested.join(subset, on=['date','physical_contract'], how='left', validate='1:1')
     if result['official_reason'].null_count():
         raise ValueError('official evidence cache does not cover every requested physical day')
@@ -176,6 +193,8 @@ def _reuse_official_day_evidence(manifest_bytes, requested, output, cache, *, al
         reused_verified_evidence=dict(contract='same_originals_complete_evidence_subset_v1',
             path=str(cache), manifest_sha256=hashlib.sha256(proof_bytes).hexdigest(),
             sha256=proof['sha256'], original_rows=proof['rows'], selected_rows=result.height))
+    if market_session != '一般':
+        output_proof['market_session'] = market_session
     if research_proof is not None:
         output_proof['spread_research_reconciliation'] = research_proof
     atomic_write_json(output/'official_evidence_manifest.json', output_proof)
@@ -185,7 +204,12 @@ def _reuse_official_day_evidence(manifest_bytes, requested, output, cache, *, al
 def official_day_evidence(manifest_path: Path, keys: pl.DataFrame, output: Path, *,
                           allow_unreported_volume: bool = False,
                           reuse_verified_cache: Path | None = None,
-                          spread_research_policy: Path | None = None) -> pl.DataFrame:
+                          spread_research_policy: Path | None = None,
+                          market_session: str = '一般') -> pl.DataFrame:
+    if market_session not in {'一般', '盤後'}:
+        raise ValueError('unsupported official market session')
+    if market_session != '一般' and spread_research_policy is not None:
+        raise ValueError('day-session spread research policy cannot admit after-hours data')
     manifest_bytes = manifest_path.read_bytes()
     if reuse_verified_cache is not None:
         requested = keys.select(pl.col('date').cast(pl.Date), 'physical_contract').unique().sort(
@@ -194,7 +218,8 @@ def official_day_evidence(manifest_path: Path, keys: pl.DataFrame, output: Path,
             raise ValueError('official evidence cache requires non-null physical days')
         return _reuse_official_day_evidence(manifest_bytes, requested, output, reuse_verified_cache,
                                             allow_unreported_volume=allow_unreported_volume,
-                                            spread_research_policy=spread_research_policy)
+                                            spread_research_policy=spread_research_policy,
+                                            market_session=market_session)
     if spread_research_policy is not None:
         raise ValueError('spread research reconciliation requires the verified original evidence cache')
     needed = {(str(d), c) for d, c in keys.select('date', 'physical_contract').iter_rows()}
@@ -207,7 +232,7 @@ def official_day_evidence(manifest_path: Path, keys: pl.DataFrame, output: Path,
     sources = []
     for item in manifest['receipts']:
         path = Path(item['path'])
-        if path.parent.name == 'annual' and path.name[:4] not in {d[:4] for d in wanted_dates}:
+        if path.parent.name == 'annual' and source_name(path)[:4] not in {d[:4] for d in wanted_dates}:
             continue
         digest = sha256_file(path)
         if digest != item['sha256']:
@@ -229,7 +254,7 @@ def official_day_evidence(manifest_path: Path, keys: pl.DataFrame, output: Path,
                 if not has_session and day >= '2017-05-15':
                     raise ValueError(f'official session missing after night-session launch: {name} {day}')
                 session, _ = _taifex_futures_session(raw.get('交易時段'), source_has_session=has_session, source_name=name)
-                if session != '一般':
+                if session != market_session:
                     continue
                 product, month = raw['契約'].strip().upper(), raw['到期月份(週別)'].strip()
                 days.setdefault(day, set()).add(digest)
@@ -285,24 +310,29 @@ def official_day_evidence(manifest_path: Path, keys: pl.DataFrame, output: Path,
                          spread_leg_volume=spread, outright_volume=outright, official_reason=reason,
                          official_day_sources=json.dumps(sorted(days.get(day, set())))))
     frame = pl.DataFrame(rows, infer_schema_length=None)
+    if market_session != '一般':
+        frame = frame.with_columns(pl.lit(market_session).alias('market_session'))
     output.mkdir(parents=True, exist_ok=True)
     atomic_write_parquet(output/'official_evidence.parquet', frame)
     atomic_write_json(output/'official_evidence_manifest.json', dict(
-        source='taifex_complete_daily_and_spread_legs_v1', rows=frame.height,
+        source=('taifex_complete_daily_and_spread_legs_v1' if market_session == '一般'
+                else 'taifex_complete_session_and_spread_legs_v3'), rows=frame.height,
         spread_delivery_contract_version=2,
         sha256=sha256_file(output/'official_evidence.parquet'), sources=sources,
         input_manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
         unreported_volume_policy='preserve_unknown_never_zero' if allow_unreported_volume else 'reject',
-        rule_reference='https://www.taifex.com.tw/cht/3/futDailyMarketReport'))
+        rule_reference='https://www.taifex.com.tw/cht/3/futDailyMarketReport',
+        **({'market_session': market_session} if market_session != '一般' else {})))
     return frame
 
 
 class ExactMinuteRecovery:
     def __init__(self, root: Path | None, official: pl.DataFrame, *, participation: float | None = None,
-                 capacity_rounding: str = "floor"):
+                 capacity_rounding: str = "floor", finlab_root: Path | None = None):
         if capacity_rounding not in {"floor", "ceil"}:
             raise ValueError('futures minute capacity rounding must be floor or ceil')
         self.root = root
+        self.finlab_root = finlab_root.resolve(strict=True) if finlab_root is not None else None
         self.participation = participation
         self.capacity_rounding = capacity_rounding
         self.official = {(r['date'], r['physical_contract']): r for r in official.to_dicts()}
@@ -311,7 +341,7 @@ class ExactMinuteRecovery:
         for task in plan['tasks']:
             self.chunks.setdefault(task['physical_contract'], []).append(task)
         tick_plan = root/'repair_tick_plan.json' if root is not None else None
-        self.tick_tasks = json.loads(tick_plan.read_text())['tasks'] if tick_plan is not None and tick_plan.exists() else []
+        self.tick_tasks = json.loads(tick_plan.read_text())['tasks'] if tick_plan is not None and path_exists(tick_plan) else []
 
     def recover(self, row: dict, bars: pl.DataFrame, evidence: dict):
         from downloader.download_shioaji_historical_market_data import _valid_receipt
@@ -350,7 +380,7 @@ class ExactMinuteRecovery:
                     asset_class=row.get('asset_class', 'stock_future'),
                 )
                 receipt_sha = sha256_file(receipt_path)
-                raw = pl.read_parquet(path) if receipt['status'] == 'complete' else pl.DataFrame()
+                raw = read_source_parquet(path) if receipt['status'] == 'complete' else pl.DataFrame()
                 if raw.height != receipt['rows']:
                     raise ValueError('exact KBar receipt row count mismatch')
                 if raw.height:
@@ -417,7 +447,7 @@ class ExactMinuteRecovery:
                     asset_class=row.get('asset_class', 'stock_future'),
                 )
                 receipt_sha = sha256_file(receipt_path)
-                raw = pl.read_parquet(path)
+                raw = read_source_parquet(path)
                 if raw.height != receipt['rows']:
                     raise ValueError('exact tick receipt row count mismatch')
                 recovered, stats = normalize_continuous_ticks(
@@ -438,5 +468,35 @@ class ExactMinuteRecovery:
                                 repair_receipt_path=str(receipt_path), repair_data_path=str(path), repair_kind='exact_ticks')
                 return recovered, evidence
             except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
+                evidence.update(status='invalid_repair_source', detail=str(exc)[:300])
+        if self.finlab_root is not None:
+            from stockagent.data.finlab_futures_sdk import read_native_futures_minutes, normalize_finlab_futures_minutes
+            try:
+                product, month = physical.split(':', 1)
+                raw, receipt = read_native_futures_minutes(self.finlab_root,
+                    'tw_futures_minute:'+product+'_'+month, day)
+                recovered, stats = normalize_finlab_futures_minutes(raw,
+                    key='tw_futures_minute:'+product+'_'+month, day=day, physical_contract=physical,
+                    source_sha256=receipt['sha256'], asset_class=row.get('asset_class', 'stock_future'))
+                if fact['outright_volume'] is None or stats['raw_regular_volume'] != fact['outright_volume']:
+                    raise ValueError('FinLab regular volume differs from verified official outright volume')
+                if recovered.is_empty():
+                    evidence.update(status='source_empty_unresolved',
+                        detail='native_regular_trades_exist_but_no_closed_bar_before_session_end')
+                    return bars, evidence
+                recovered = _check_price_bounds(recovered, fact, evidence)
+                if (sha256_file(receipt['receipt_path']) != receipt['receipt_sha256']
+                        or sha256_file(receipt['data_path']) != receipt['sha256']):
+                    raise ValueError('FinLab native receipt or data changed during recovery')
+                evidence.update(status='minute_verified',
+                    detail='finlab_exact_month_native_vwap_closed_minute_with_official_outright_volume',
+                    tick_volume=int(recovered['volume'].sum()), tick_rows=raw.height,
+                    alias=product+'_'+month, receipt_sha256=receipt['receipt_sha256'],
+                    source_file_sha256=receipt['sha256'], repair_receipt_path=receipt['receipt_path'],
+                    repair_data_path=receipt['data_path'], repair_kind='finlab_closed_minutes')
+                return recovered, evidence
+            except FileNotFoundError:
+                pass  # No original receipt is an unresolved source, never zero trades.
+            except (OSError, ValueError, KeyError, TypeError, pl.exceptions.PolarsError) as exc:
                 evidence.update(status='invalid_repair_source', detail=str(exc)[:300])
         return bars, evidence

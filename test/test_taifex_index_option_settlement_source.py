@@ -33,3 +33,13 @@ def test_wrong_product_selection_or_unrecognized_series_fails_closed():
         parse(page(checked=''), date(2011, 1, 1), date(2026, 10, 31))
     with pytest.raises(ValueError, match='unsupported date or series'):
         parse(page(expiry='unknown'), date(2011, 1, 1), date(2026, 10, 31))
+
+
+def test_explicitly_optional_unreturned_columns_are_not_fabricated():
+    body = page().decode().replace('<th>商品（GTO）</th>', '').replace('<td>-</td></tr>', '</tr>')
+    args = (body.encode(), date(2011, 1, 1), date(2026, 10, 31))
+    with pytest.raises(ValueError, match='columns differ'):
+        parse(*args)
+    returned = parse(*args, optional_products=frozenset({'GTO'}))
+    assert returned.height == 5
+    assert 'GTO' not in returned['product_raw']

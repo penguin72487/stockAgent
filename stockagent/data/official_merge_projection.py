@@ -20,6 +20,7 @@ import time
 from uuid import uuid4
 
 import polars as pl
+from stockagent.data.polars_io import scan_parquet as scan_source_parquet
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -154,7 +155,7 @@ class OfficialMergeProjection:
         proof = self._prepared_sources.get(str(path.absolute()), {}).get("proof")
         clock = {"column": "date", "format": "iso", "ignore_null": False}
         if not proof or proof["session_clock"] != clock:
-            return pl.scan_parquet(path, glob=False, use_statistics=False), None
+            return scan_source_parquet(path, glob=False, use_statistics=False), None
         parquet = pq.ParquetFile(path)
         raw_type = parquet.schema_arrow.field("date").type
         physical = proof.get("physical_prefix")
@@ -168,7 +169,7 @@ class OfficialMergeProjection:
                 "total_groups": parquet.num_row_groups, "decoded_groups": len(selected),
                 "decoded_rows": sum(parquet.metadata.row_group(index).num_rows for index in selected)}
         else:
-            frame = pl.scan_parquet(path, glob=False, use_statistics=False)
+            frame = scan_source_parquet(path, glob=False, use_statistics=False)
         text = pa.types.is_string(raw_type) or pa.types.is_large_string(raw_type)
         if lower is not None:
             frame = frame.filter(pl.col("date") >= pl.lit(lower.isoformat() if text else lower))

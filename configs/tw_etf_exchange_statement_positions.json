@@ -1,0 +1,146 @@
+{
+  "/nas/t78fun/2017/A00037_06_06_00655L_201704.pdf": {
+    "file": "2017_04_A00037_D48.pdf", "sha256": "6383a79a2ffd4a791b79344c01519346066dd5675235cd3943b88ffc2b50208c",
+    "fund_symbol": "00655L", "manager_code": "A00037", "market": "twse", "date": "2017-12-31",
+    "published_at": "2018-02-23T15:48:19+08:00", "nav_twd": 10808774743, "balance_page": 6, "futures_page": 13,
+    "balances": [
+      ["fund", "00636 國泰中國 A50", 42420000, "0.4"],
+      ["repo_aggregate", "附買回債券", 5372495481, "49.7"],
+      ["bank_deposit_aggregate", "銀行存款－活期存款", 1464558427, "13.5"],
+      ["futures_margin", "期貨交易保證金", 3947021551, "36.5"],
+      ["fx_forward_aggregate", "換匯及遠期外匯合約", 30114433, "0.3"],
+      ["other_net_assets", "其他資產減負債後之淨額", -47835149, "-0.4"]
+    ],
+    "balance_details": {
+      "1": {"asset_symbol":"00636", "source_pct_of_issued_units":"0.47"},
+      "5": {"source_sell_currency":"USD", "source_sell_amount":101200000, "source_buy_currency":"NTD",
+            "source_buy_amount":3018677200, "source_maturity_range_start":"2018-05-08", "source_maturity_range_end":"2018-06-22"}
+    },
+    "futures": [
+      ["SGX FTSE CHINA A50", "買方", 9234, null, 3660024338, 3638478445, null],
+      ["SGX FTSE CHINA A50", "買方", 21052, null, 8346479760, 8295131928, null],
+      ["SGX FTSE CHINA A50", "買方", 4496, null, 1787610476, 1771561522, null],
+      ["SGX FTSE CHINA A50", "買方", 3960, null, 1574540053, 1560361126, null],
+      ["SGX FTSE CHINA A50", "買方", 16078, null, 6387335131, 6335223786, null]
+    ]
+  },
+  "/nas/t78fun/2017/A00037_06_06_00655L_201702.pdf": {
+    "file": "2017_02_A00037_D48.pdf", "sha256": "0440e90c4c59700fef963840bc382208372e2bd93028247e885f97d1bbe0d0e6",
+    "fund_symbol": "00655L", "manager_code": "A00037", "market": "twse", "date": "2017-06-30",
+    "published_at": "2017-08-11T17:22:27+08:00", "nav_twd": 2340972432, "balance_page": 4, "futures_page": 12,
+    "balances": [
+      ["fund","00636 國泰中國 A50",18030000,"0.8"],
+      ["repo_aggregate","附買回債券",1050277769,"44.8"],
+      ["bank_deposit_aggregate","銀行活期存款",337134824,"14.4"],
+      ["futures_margin","期貨交易保證金",943116325,"40.3"],
+      ["fx_forward","換匯及遠期外匯合約",-5431394,"-0.2"],
+      ["other_net_assets","其他資產減負債後之淨額",-2155092,"-0.1"]
+    ],
+    "balance_details": {"1":{"asset_symbol":"00636","source_pct_of_issued_units":"0.40"},"5":{"source_sell_currency":"USD","source_sell_amount":19200000,"source_buy_currency":"NTD","source_buy_amount":575696000,"source_maturity_date":"2017-11-09"}},
+    "futures": [
+      ["SGX FTSE CHINA A50","買方",4130,null,1424353040,1427429288,null],
+      ["SGX FTSE CHINA A50","買方",4413,null,1520335594,1525241029,null],
+      ["SGX FTSE CHINA A50","買方",4955,null,1712003062,1712569521,null]
+    ]
+  },
+  "/nas/t78fun/2020/A00037_06_06_00655L_202002.pdf": {
+    "file": "2020_02_A00037_D48.pdf", "sha256": "87823e5eb5cafdddb66f9a923f858db4684277fbc0307aab9ee4319e345fd440",
+    "fund_symbol": "00655L", "manager_code": "A00037", "market": "twse", "date": "2020-06-30",
+    "published_at": "2020-08-13T11:48:46+08:00", "nav_twd": 5222047946, "balance_page": 17, "futures_page": 25,
+    "balances": [
+      ["fund","00636 國泰中國 A50",41880000,"0.8"],
+      ["fund","80907786 中國信託華盈貨幣市場基金",100151732,"1.9"],
+      ["repo_aggregate","附買回債券",770000000,"14.8"],
+      ["bank_deposit_aggregate","銀行存款",307902219,"5.9"],
+      ["futures_margin","期貨交易保證金",4380649023,"83.9"],
+      ["fx_forward_aggregate","換匯及遠期外匯合約",6129038,"0.1"],
+      ["other_net_assets","其他資產減負債後之淨額",-384664066,"-7.4"]
+    ],
+    "balance_details": {"1":{"asset_symbol":"00636","source_pct_of_issued_units":"0.82"},"2":{"asset_symbol":"80907786","source_pct_of_issued_units":"0.30"},"6":{"source_sell_currency":"USD","source_sell_amount":44500000,"source_buy_currency":"NTD","source_buy_amount":1321552500,"source_maturity_range_start":"2020-07-17","source_maturity_range_end":"2020-12-24"}},
+    "futures": [
+      ["SGX FTSE CHINA A50","買方",4181,null,1683008126,1694585421,11577295],
+      ["SGX FTSE CHINA A50","買方",500,null,201240653,202653124,1412471],
+      ["SGX FTSE CHINA A50","買方",500,null,201243832,202653123,1409291],
+      ["SGX FTSE CHINA A50","買方",2804,null,1136581653,1136478718,-102935],
+      ["SGX FTSE CHINA A50","買方",6976,null,2808488115,2827416383,18928268],
+      ["SGX FTSE CHINA A50","買方",3458,null,1401729214,1401549004,-180210],
+      ["SGX FTSE CHINA A50","買方",7234,null,2932419466,2931985394,-434072]
+    ]
+  },
+  "/nas/t78fun/2024/A00016_06_06_00686R_202404.pdf": {
+    "file": "2024_04_A00016_D50.pdf", "sha256": "0006b4577da3976a3372e7f444c2cdd0aeabb5a95630902b34c9c8c643464bdc",
+    "fund_symbol": "00686R", "manager_code": "A00016", "market": "twse", "date": "2024-12-31",
+    "published_at": "2025-02-24T07:40:02+08:00", "nav_twd": 174573737, "balance_page": 5, "futures_page": 11,
+    "balances": [
+      ["fund","群益安穩貨幣市場基金",20814240,"11.92"],
+      ["repo_aggregate","附買回債券",86493317,"49.55"],
+      ["bank_deposit_aggregate","銀行存款",28237188,"16.17"],
+      ["other_net_assets","其他資產減負債後之淨額",39028992,"22.36"]
+    ],
+    "balance_details": {"1":{"source_pct_of_issued_units":"0.03"}},
+    "futures": [
+      ["台股指數期貨","賣方",33,null,152782200,152090400,null],
+      ["小型台股指數期貨","賣方",19,null,21896250,21891800,null]
+    ]
+  },
+  "/nas/t78fun/2018/A00037_06_06_00655L_201802.pdf": {
+    "file": "2018_02_A00037_D48.pdf",
+    "sha256": "08444c619a667dd06e0877c2749f7e9b4c6cc52424126b3d0c26a26697fe5a1e",
+    "fund_symbol": "00655L", "manager_code": "A00037", "market": "twse", "date": "2018-06-30",
+    "published_at": "2018-08-13T16:14:46+08:00", "nav_twd": 14172448244,
+    "balance_page": 4, "futures_page": 12,
+    "balances": [
+      ["fund", "00636 國泰中國 A50", 37600000, "0.3"],
+      ["repo_aggregate", "附買回債券", 8951491938, "63.1"],
+      ["bank_deposit_aggregate", "銀行存款－活期存款", 666960145, "4.7"],
+      ["futures_margin", "期貨交易保證金", 4714591543, "33.3"],
+      ["fx_forward_aggregate", "換匯及遠期外匯合約", -154615324, "-1.1"],
+      ["other_net_assets", "其他資產減負債後之淨額", -43580058, "-0.3"]
+    ],
+    "balance_details": {
+      "1": {"asset_symbol": "00636", "source_pct_of_issued_units": "0.29"},
+      "5": {"source_sell_currency": "USD", "source_sell_amount": 158700000,
+            "source_buy_currency": "NTD", "source_buy_amount": 4650218000,
+            "source_maturity_range_start": "2018-07-17", "source_maturity_range_end": "2018-12-24"}
+    },
+    "futures": [
+      ["SGX FTSE CHINA A50", "買方", 12799, null, 4529885796, 4499337038, null],
+      ["SGX FTSE CHINA A50", "買方", 23482, null, 8215795522, 8254819308, null],
+      ["SGX FTSE CHINA A50", "買方", 12431, null, 4405701889, 4369970991, null],
+      ["SGX FTSE CHINA A50", "買方", 10470, null, 3707026407, 3680604640, null],
+      ["SGX FTSE CHINA A50", "買方", 21318, null, 7445215317, 7494090708, null]
+    ]
+  },
+  "/nas/t78fun/2018/A00005_06_06_00637L_201804.pdf": {
+    "file": "2018_04_A00005_D128.pdf",
+    "sha256": "18252bd0341206c84be8798aaaaa5c5c8539630fa8925ac505fbd39cb032f6fb",
+    "fund_symbol": "00637L", "manager_code": "A00005", "market": "twse", "date": "2018-12-31",
+    "published_at": "2019-02-20T15:59:36+08:00", "nav_twd": 43171022730,
+    "balance_page": 6, "futures_page": 11,
+    "balances": [
+      ["repo_aggregate", "附買回債券", 20928175000, "48.48"],
+      ["futures_margin", "期貨交易保證金", 18966802812, "43.93"],
+      ["bank_deposit_aggregate", "銀行存款", 2051507264, "4.75"],
+      ["fund", "中國信託華盈貨幣市場基金", 1000009088, "2.32"],
+      ["fund", "元大標智滬深300證券投資信託基金", 320005000, "0.74"],
+      ["other_net_assets", "其他資產減負債後之淨額", -95476434, "-0.22"]
+    ],
+    "futures": [
+      ["富時中國 A50 指數期貨", "買方", 267092, null, 84847312447, 84948560499, null],
+      ["寶滬深股票期貨", "買方", 123, null, 18593000, 17564400, null]
+    ]
+  },
+  "/nas/t78fun/2019/A00037_06_06_00663L_201902.pdf": {
+    "file": "2019_02_A00037_D50.pdf",
+    "sha256": "8cfcbdab54f989d545e62fbc3561d55fb705da21827b8258fc581ddead4f88de",
+    "fund_symbol": "00663L", "manager_code": "A00037", "market": "twse", "date": "2019-06-30",
+    "published_at": "2019-08-13T16:49:49+08:00", "nav_twd": 136614425,
+    "balance_page": 17, "futures_page": 23,
+    "balances": [
+      ["bank_deposit_aggregate", "銀行存款", 35035142, "25.65"],
+      ["futures_margin", "期貨交易保證金", 101697879, "74.44"],
+      ["other_net_assets", "其他資產減負債後之淨額", -118596, "-0.09"]
+    ],
+    "futures": [["臺指期貨", "買方", 129, 13803000, 266764800, null, 6121800]]
+  }
+}

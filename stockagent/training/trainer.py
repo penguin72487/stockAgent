@@ -70,6 +70,9 @@ from stockagent.backtest.report import (
     plot_fold_first_year_returns,
     plot_fold_first_year_returns_log10,
 )
+from stockagent.training.futures_tx_reporting import (
+    TxReportPlan, load_tx_account_report_plan, tx_account_report_label, tx_account_report_metadata,
+)
 from stockagent.backtest.simulator import (
     CANONICAL_BACKTEST_CONTRACT_VERSION,
     BacktestResult,
@@ -140,7 +143,7 @@ from stockagent.backtest.tw_dual_session_compiled import (
 from stockagent.backtest.tw_integer_execution import (
     TaiwanIntegerState,
 )
-from stockagent.config import ExperimentConfig
+from stockagent.config import ExperimentConfig, FUTURES_MARKET_GROWTH_OBJECTIVES
 from stockagent.data.panel import PanelData
 from stockagent.data.tw_day_trade_execution import DAY_TRADE_MINUTE_EXECUTION_CONTRACT_VERSION
 from stockagent.data.tw_listing_admission import regular_market_admission_contract
@@ -204,6 +207,7 @@ from stockagent.training.return_adjoint import (
     CompoundReturnAdjoint,
     ReturnAdjointTape,
     account_offsets,
+    observed_training_tx_factor,
     return_adjoint_contract,
     return_adjoint_weights,
     trajectory_metric_loss,
@@ -570,6 +574,19 @@ class _Rank0StorePhase:
             if local_error is not None:
                 raise RuntimeError(message) from local_error
             raise RuntimeError(message)
+
+
+@contextmanager
+def _final_fold_artifact_phase(phase: _Rank0StorePhase, *, dated_futures_cuda: bool):
+    """Reuse admissible graphs and allow unseen inference guards to run eagerly."""
+    error = None
+    try:
+        stance = torch.compiler.set_stance("eager_on_recompile") if dated_futures_cuda else nullcontext()
+        with stance:
+            yield
+    except BaseException as exc:
+        error = exc
+    phase.finish(error)
 
 
 def _begin_rank0_store_synchronized_phase(
@@ -3226,6 +3243,9 @@ def _mode_artifact_contract_for_config(
     mode = normalize_execution_mode(config.trading.execution_mode)
     payload = canonical_mode_artifact_contract(mode)
     payload["equity_display_contract"] = TRADING_SESSION_EQUITY_DISPLAY_CONTRACT
+    tx_report_sha = getattr(config.trading, "tw_futures_tx_account_report_plan_sha256", None)
+    if tx_report_sha is not None:
+        payload["tx_account_report"] = tx_account_report_metadata(config.trading)
     if mode == "tw_day_trade":
         payload["mode_details"] = _benchmark_reporting_details(config)
     if (mode == "tw_stock_context_futures_portfolio"
@@ -3261,6 +3281,8 @@ def _mode_artifact_contract_for_config(
                 causal_account_policy_replay_version=1,
                 deployment_action_source="owned_market_policy_packets_resolved_from_continuously_carried_book_and_nav",
             )
+            if config.training.financial_transformer.portfolio_output_mode == "projection_l1":
+                payload["mode_details"]["causal_account_allocation"] = "signed_projection_l1_margin_budget_v1"
         if config.trading.tw_futures_portfolio_decision_time is not None:
             from stockagent.data.tw_futures_decision_clock import clock_contract_from_manifest
             decision_time = config.trading.tw_futures_portfolio_decision_time
@@ -4592,7 +4614,7 @@ def _loss_from_backtest_series(
     if objective_norm in RETURN_ADJOINT_OBJECTIVES:
         if gamma_turnover != 0.0 or gamma_sharpe != 1.0:
             raise ValueError("a single trajectory metric cannot include another loss")
-        return trajectory_metric_loss(valid_returns, objective_norm)
+        return trajectory_metric_loss(valid_returns, objective_norm, benchmark=valid_benchmark)
     if objective_norm in {"log_utility", "log_util", "kelly", "growth", "mean_log_return"}:
         annual_utility = _annual_log_utility_eval_value(
             risk_adjusted_log_growth(
@@ -6952,6 +6974,10 @@ def _write_loss_contract_metadata(
     day_trade_training_annual_episodes: bool = False,
     day_trade_sub_lot_recovery: bool = False,
     day_trade_annual_episode_boundary: str = "calendar_year_first_session_fresh_capital_v2",
+    dated_futures: bool = False,
+    futures_mgda_record_log_gradient: bool = False,
+    futures_mgda_refresh_interval: int = 1,
+    futures_replay_recorded_market_packet: bool = False,
 ) -> None:
     """Persist which loss components are shared with evaluation versus train-only."""
     if not _distributed_should_write():
@@ -6993,7 +7019,11 @@ def _write_loss_contract_metadata(
             "training_loss_comparable_to_continuous_account": not day_trade_training_annual_episodes,
         }
     if objective in RETURN_ADJOINT_OBJECTIVES:
-        payload["return_adjoint"] = return_adjoint_contract(objective)
+        payload["return_adjoint"] = return_adjoint_contract(
+            objective, dated_futures=dated_futures, record_log_gradient=futures_mgda_record_log_gradient,
+            mgda_refresh_interval=futures_mgda_refresh_interval,
+            recorded_market_packet=futures_replay_recorded_market_packet,
+        )
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2, sort_keys=True)
@@ -8451,6 +8481,7 @@ class _PanelSlabForwardWrapper(nn.Module):
         derivative_candidate_features: torch.Tensor | None = None,
         derivative_candidate_mask: torch.Tensor | None = None,
         execution_context: torch.Tensor | None = None,
+        hierarchy_row: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # A fixed slab can contain sample-masked dates that were absent from
         # CrossSectionalDataset because every symbol was non-tradable.  The
@@ -8476,6 +8507,8 @@ class _PanelSlabForwardWrapper(nn.Module):
             )
         if execution_context is not None:
             portfolio_context["execution_context"] = execution_context
+        if hierarchy_row is not None:
+            portfolio_context["hierarchy_row"] = hierarchy_row
         if portfolio_context:
             kwargs["portfolio_context"] = portfolio_context
         return self.model.forward_from_panel_slab(feature_slab, mask, **kwargs)
@@ -8635,6 +8668,7 @@ class _DynamicSymbolPanelSlabWrapper(nn.Module):
         derivative_candidate_features: torch.Tensor | None = None,
         derivative_candidate_mask: torch.Tensor | None = None,
         execution_context: torch.Tensor | None = None,
+        hierarchy_row: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if feature_slab.dim() != 3:
             raise ValueError(
@@ -8731,6 +8765,7 @@ class _DynamicSymbolPanelSlabWrapper(nn.Module):
                 derivative_candidate_features,
                 derivative_candidate_mask,
                 execution_context_for_compile,
+                **({"hierarchy_row": hierarchy_row} if hierarchy_row is not None else {}),
             )
 
 
@@ -8832,7 +8867,10 @@ def _derivative_portfolio_context(
         return None
     if features is None or mask is None:
         raise ValueError("derivative candidate features and mask must be paired")
-    return {"candidate_features": features, "candidate_mask": mask}
+    context = {"candidate_features": features, "candidate_mask": mask}
+    if "derivative_panel_index" in batch:
+        context["hierarchy_row"] = batch["derivative_panel_index"]
+    return context
 
 
 _EXECUTION_CONTEXT_BATCH_KEYS = (
@@ -8945,6 +8983,7 @@ def _call_panel_forward_for_batch(
                     if _model_requires_execution_context(panel_slab_model)
                     else None
                 ),
+                **({"hierarchy_row": batch["derivative_panel_index"]} if "derivative_panel_index" in batch else {}),
             )
     kwargs: dict[str, Any] = {"return_aux": return_aux}
     symbol_indices = batch.get("symbol_indices")
@@ -9984,8 +10023,10 @@ def _save_backtest_artifact(
         raise ValueError("dated futures archive requires both its full ledger and pinned context")
     if dated_futures is not None:
         from stockagent.training.futures_account_artifact import (
-            futures_account_ledger_payload, validate_dated_futures_backtest,
+            dated_futures_archive_decision_days, futures_account_ledger_payload,
+            validate_dated_futures_backtest,
         )
+        dates = dated_futures_archive_decision_days(dates)
         dated_futures_payload = futures_account_ledger_payload(dated_futures, futures_account_context)
         validate_dated_futures_backtest(result, dates, dated_futures)
     else:
@@ -10993,6 +11034,14 @@ def _benchmark_plot_label(config: object) -> str:
     return f"Benchmark ({benchmark_name})" if benchmark_name else "Benchmark"
 
 
+def _write_tx_report_account(path: Path, replay: Mapping[str, Any]) -> None:
+    columns = (
+        "dates", "end_contract_months", "gross_pnl_twd", "transaction_and_settlement_cost_twd",
+        "external_deposit_twd", "cumulative_external_deposit_twd", "equity_twd", "benchmark_log_returns",
+    )
+    _write_dataframe_table({name: replay[name] for name in columns}, path)
+
+
 def _write_reporting_leverage_artifacts(
     result: BacktestResult,
     future_returns: np.ndarray | torch.Tensor,
@@ -11331,6 +11380,8 @@ def _save_deployment_test_artifacts(
     benchmark_label: str = "Benchmark",
     day_trade_carry_context: DayTradeCarryArtifactContext | None = None,
     futures_account_context: object | None = None,
+    futures_benchmark_replay: Mapping[str, Any] | None = None,
+    write_report: bool = True,
 ) -> dict[str, float | int | str]:
     """Persist the non-overlapping deployment view separately from full test."""
     if (result.futures_account_ledger is None) != (futures_account_context is None):
@@ -11392,10 +11443,18 @@ def _save_deployment_test_artifacts(
     )
     timing["backtest_npz_s"] = float(time.perf_counter() - stage_start)
     timing["backtest_artifact_compression"] = str(backtest_artifact_compression)
+    if not write_report:
+        timing["total_s"] = timing["backtest_npz_s"]
+        return timing
 
+    report_options = ({} if futures_benchmark_replay is None
+                      else {"futures_benchmark_replay": futures_benchmark_replay})
     stage_start = time.perf_counter()
     if rows > 0:
-        report = generate_annual_report(result, date_values, period_contract=_load_annual_period_contract(fold_dir)).replace(
+        report = generate_annual_report(
+            result, date_values, period_contract=_load_annual_period_contract(fold_dir),
+            **report_options,
+        ).replace(
             "Annual Performance Report",
             "Annual Performance Report (Stitched Deployment)",
             1,
@@ -11407,6 +11466,8 @@ def _save_deployment_test_artifacts(
             "next-fold handoff.\n"
         )
     (fold_dir / "deployment_annual_report.txt").write_text(report, encoding="utf-8")
+    if futures_benchmark_replay is not None:
+        _write_tx_report_account(fold_dir / "deployment_tx_one_contract_account.csv", futures_benchmark_replay)
     timing["annual_report_s"] = float(time.perf_counter() - stage_start)
     stage_start = time.perf_counter()
     deployment_plot_path = fold_dir / "deployment_equity_curve.png"
@@ -11418,6 +11479,7 @@ def _save_deployment_test_artifacts(
                 deployment_plot_path,
                 scope_label="Owned Stitched Deployment Segment",
                 benchmark_label=benchmark_label,
+                **report_options,
             )
         elif deployment_plot_path.exists():
             deployment_plot_path.unlink()
@@ -11743,6 +11805,17 @@ def _save_fold_output_artifacts(
             )
     save_start = time.perf_counter()
     save_timing: dict[str, float | int | str] = {}
+    tx_plan = load_tx_account_report_plan(config.trading)
+    tx_replay = None if tx_plan is None else tx_plan.independent(fold_result.fold_id)
+    report_options = {} if tx_replay is None else {"futures_benchmark_replay": tx_replay}
+    if tx_replay is not None:
+        _aligned_dated_backtest_rows(test_backtest, test_dates, **report_options)
+        reported_metrics = compute_metrics(test_backtest, **report_options)
+        fold_result.test_metrics.update(reported_metrics)
+        if fold_result.test_integer_metrics is not None:
+            fold_result.test_integer_metrics.update(reported_metrics)
+        _write_tx_report_account(fold_dir / "tx_one_contract_account.csv", tx_replay)
+        save_timing["tx_account_report_s"] = float(time.perf_counter() - save_start)
     stage_start = time.perf_counter()
     if write_model_checkpoint:
         if model is None:
@@ -11856,7 +11929,7 @@ def _save_fold_output_artifacts(
         fold_dir / "daily_portfolio_returns",
         test_dates,
         test_backtest.strategy_returns,
-        test_backtest.benchmark_returns,
+        test_backtest.benchmark_returns if tx_replay is None else tx_replay["decision_log_returns"],
         test_backtest.turnovers,
         table_output_format=table_output_format,
     )
@@ -11891,7 +11964,9 @@ def _save_fold_output_artifacts(
     save_timing["table_output_format"] = table_output_format
 
     stage_start = time.perf_counter()
-    report = generate_annual_report(test_backtest, test_dates, period_contract=_load_annual_period_contract(fold_dir))
+    report = generate_annual_report(
+        test_backtest, test_dates, period_contract=_load_annual_period_contract(fold_dir), **report_options,
+    )
     save_timing["annual_report_compute_s"] = float(time.perf_counter() - stage_start)
     stage_start = time.perf_counter()
     with (fold_dir / "annual_report.txt").open("w", encoding="utf-8") as f:
@@ -11910,6 +11985,7 @@ def _save_fold_output_artifacts(
             backtest_artifact_compression=compression,
             day_trade_carry_context=day_trade_carry_context,
             futures_account_context=deployment_futures_account_context,
+            write_report=tx_plan is None,
         )
         for key, value in deployment_timing.items():
             save_timing[f"deployment_{key}"] = value
@@ -11947,7 +12023,8 @@ def _save_fold_output_artifacts(
         plot_timing[f"{name}_same_file_reused"] = same_file
 
     if write_plots:
-        benchmark_label = _benchmark_plot_label(config)
+        benchmark_label = (_benchmark_plot_label(config) if tx_replay is None
+                           else tx_account_report_label(config.trading))
         test_scope_label = "Full-Horizon Fold Test (Reset State)"
         _time_plot(
             "equity_curve",
@@ -11957,6 +12034,7 @@ def _save_fold_output_artifacts(
             fold_dir / "equity_curve.png",
             scope_label=test_scope_label,
             benchmark_label=benchmark_label,
+            **report_options,
         )
         _time_plot(
             "equity_curve_log",
@@ -11966,6 +12044,7 @@ def _save_fold_output_artifacts(
             fold_dir / "equity_curve_log.png",
             scope_label=test_scope_label,
             benchmark_label=benchmark_label,
+            **report_options,
         )
         _time_plot(
             "annual_performance",
@@ -11976,6 +12055,7 @@ def _save_fold_output_artifacts(
             scope_label=test_scope_label,
             benchmark_label=benchmark_label,
             period_contract=_load_annual_period_contract(fold_dir),
+            **report_options,
         )
         leverage_multiplier = float(getattr(config.trading, "reporting_leverage", 1.0))
         plot_timing["leverage_multiplier"] = float(leverage_multiplier)
@@ -12088,17 +12168,12 @@ def _save_fold_output_artifacts(
 
     artifact_contract = _mode_artifact_contract_for_config(config)
     if futures_account_context is not None:
-        from stockagent.training.futures_account_artifact_contract import (
-            FUTURES_ACCOUNT_ARTIFACT_ABI, FUTURES_ACCOUNT_METRICS_ABI,
-        )
+        from stockagent.training.futures_account_artifact_contract import dated_futures_report_details
         details = dict(artifact_contract.get("mode_details", {}))
-        details.update(
-            futures_account_artifact_abi=FUTURES_ACCOUNT_ARTIFACT_ABI,
-            futures_account_metrics_abi=FUTURES_ACCOUNT_METRICS_ABI,
-            futures_account_source_fingerprint=futures_account_context.event_source_fingerprint,
-            futures_execution_release_fingerprint=futures_account_context.execution_release_fingerprint,
-            risk_clock="dated_futures_account_events_and_stock_decisions",
-        )
+        details.update(dated_futures_report_details(
+            futures_account_context.event_source_fingerprint,
+            futures_account_context.execution_release_fingerprint,
+        ))
         artifact_contract["mode_details"] = details
     write_training_json(fold_dir / "mode_artifact_contract.json", artifact_contract)
     if inference_scope is not None:
@@ -14261,6 +14336,28 @@ def _split_valid_indices(
             | force_exit[valid_indices].any(axis=1)
         ]
     return valid_indices
+
+
+def _validate_tx_account_report_plan(panel: PanelData, folds: Sequence[WalkForwardFold],
+                                    config: ExperimentConfig) -> None:
+    tx_plan = load_tx_account_report_plan(config.trading)
+    if tx_plan is None:
+        if getattr(config.trading, "tw_futures_flat_holiday_scope_path", None) is not None:
+            raise ValueError("flat holiday futures research requires a matching one-contract TX report plan")
+        return
+    daily = panel.stock_context_futures_portfolio_daily
+    if daily is None:
+        raise ValueError("TX account reporting requires the prepared strategy panel")
+    expected = {}
+    for fold in folds:
+        indices = _split_valid_indices(
+            panel, fold.test_indices, config.training.lookback, config.trading.execution_mode,
+            config.walk_forward.lookback_context,
+        )
+        if daily.margin_session_mask is not None:
+            indices = indices[np.asarray(daily.margin_session_mask, dtype=bool)[indices]]
+        expected[fold.fold_id] = panel.dates[indices]
+    tx_plan.validate_calendar(daily.futures_account_calendar, expected)
 
 
 def _validate_annual_day_trade_training_boundaries(
@@ -16557,6 +16654,11 @@ def _pad_derivative_candidate_context_first_dim(
         ),
         dim=0,
     )
+    if "derivative_panel_index" in batch:
+        index = batch["derivative_panel_index"]
+        if index.shape != (rows,):
+            raise ValueError("derivative panel index must align with the candidate dates")
+        padded["derivative_panel_index"] = torch.cat((index, index.new_zeros(pad_rows)))
     return padded
 
 
@@ -16922,7 +17024,8 @@ def _run_eval_backtest_from_weight_buffers(
         and int(overnight_log_returns_all.size(-1)) in {11, *MARGIN_EXECUTION_WIDTHS}
     )
     from stockagent.models.futures_account_policy import is_futures_account_policy_packet
-    account_policy_output = is_futures_account_policy_packet(weights_all)
+    account_policy_output = is_futures_account_policy_packet(
+        weights_all, exact_futures=execution_mode == "tw_stock_context_futures_portfolio")
     num_symbols = int(
         future_log_returns_all.size(-1)
         if execution_mode in {"tw_index_futures_day", "tw_index_derivatives_day"}
@@ -17242,7 +17345,7 @@ def _run_eval_backtest_from_weight_buffers(
 
         backtest_start = time.perf_counter()
         backtest_prepare_start = time.perf_counter()
-        weights_chunk = weights_all[start:end]
+        weights_chunk = weights_all[start:end].to(device=device, non_blocking=non_blocking)
         returns_chunk = future_log_returns_all[start:end].to(device=device, non_blocking=non_blocking)
         overnight_returns_chunk = (
             None
@@ -17542,8 +17645,13 @@ def _run_eval_backtest_from_weight_buffers(
             if compile_eval_backtest
             else _temporary_env("STOCKAGENT_BACKTEST_COMPILE", "0")
         )
+        futures_graph_context = (
+            _temporary_env("STOCKAGENT_FUTURES_CUDA_GRAPH", "0")
+            if futures_account_source is not None and return_weights_history
+            else nullcontext()
+        )
         try:
-            with compile_context:
+            with compile_context, futures_graph_context:
                 futures_batch = (None if futures_account_source is None else
                     futures_account_source.prepare_batch(physical_split, start, end))
                 backtest_runner = (run_backtest_torch if physical_source is None
@@ -18532,6 +18640,20 @@ def _split_recurrent_symbol_count(split: WindowedSplitTensors) -> int:
     return int(split.num_symbols)
 
 
+@contextmanager
+def _factorized_final_account_scan(model: nn.Module, enabled: bool):
+    if not enabled:
+        yield
+        return
+    owner = _unwrap_model(model)
+    previous = owner.__dict__.get("_factorized_final_account_scan", False)
+    object.__setattr__(owner, "_factorized_final_account_scan", True)
+    try:
+        yield
+    finally:
+        object.__setattr__(owner, "_factorized_final_account_scan", previous)
+
+
 def _evaluate_windowed_tensor_batch_decoupled(
     model: nn.Module,
     panel_slab_model: nn.Module | None,
@@ -18598,6 +18720,9 @@ def _evaluate_windowed_tensor_batch_decoupled(
     model_chunk_rows = max(1, int(model_chunk_rows))
     backtest_chunk_rows = max(1, int(backtest_chunk_rows))
     dated_source = None if execution_runtime is None else execution_runtime.futures_account_source
+    stream_futures_history = (
+        dated_source is not None and return_weights_history and device.type == "cuda"
+    )
     use_prepared_futures_execution = bool(
         dated_source is not None and dated_source.decision_execution is not None
     )
@@ -18639,7 +18764,7 @@ def _evaluate_windowed_tensor_batch_decoupled(
     commission_rebate_payment_all: torch.Tensor | None = None
     panel_forward_model = _panel_forward_module(model)
 
-    with torch.inference_mode():
+    with torch.inference_mode(), _factorized_final_account_scan(model, stream_futures_history):
         for chunk_idx, (start, end) in enumerate(model_ranges, start=1):
             _maybe_cudagraph_step_begin()
             log_chunk_progress = bool(progress_label) and _should_log_eval_chunk(chunk_idx, len(model_ranges))
@@ -18824,6 +18949,7 @@ def _evaluate_windowed_tensor_batch_decoupled(
                                 if _model_requires_execution_context(panel_slab_model)
                                 else None
                             ),
+                            **({"hierarchy_row": batch_for_forward["derivative_panel_index"]} if "derivative_panel_index" in batch_for_forward else {}),
                         )
                     else:
                         model_output_chunk = _call_panel_forward_for_batch(
@@ -18859,8 +18985,9 @@ def _evaluate_windowed_tensor_batch_decoupled(
             if weights_all is None:
                 weights_all = torch.empty(
                     (total_rows, *tuple(weights_chunk.shape[1:])),
-                    device=device,
+                    device="cpu" if stream_futures_history else device,
                     dtype=weights_chunk.dtype,
+                    pin_memory=stream_futures_history,
                 )
                 returns_all = torch.empty((total_rows, split.num_symbols), device=device, dtype=returns_chunk.dtype)
                 if needs_legacy_execution_tape:
@@ -18950,7 +19077,7 @@ def _evaluate_windowed_tensor_batch_decoupled(
                         device=device,
                         dtype=short_margin_rate_chunk.dtype,
                     )
-            weights_all[start:end].copy_(weights_chunk[:valid_rows])
+            weights_all[start:end].copy_(weights_chunk[:valid_rows], non_blocking=stream_futures_history)
             returns_all[start:end].copy_(returns_chunk_padded[:valid_rows])
             if needs_legacy_execution_tape:
                 overnight_returns_all[start:end].copy_(overnight_returns_chunk[:valid_rows])
@@ -19102,6 +19229,10 @@ def _evaluate_windowed_tensor_batch_decoupled(
             ic = {}
         timing.ic_s += time.perf_counter() - ic_start
 
+    if stream_futures_history:
+        # Returned policy packets are consumed on the host by the artifact
+        # writer. Complete the asynchronous scan before exposing the buffer.
+        torch.cuda.current_stream(device).synchronize()
     timing.total_s = time.perf_counter() - overall_start
     if progress_label:
         _progress(f"{progress_label}: eval done total={timing.total_s:.1f}s backtest_chunks={timing.batches}")
@@ -19545,7 +19676,9 @@ def _load_fresh_dated_futures_test_artifact(
     establish its provenance or incoming account.  Only a fresh flat account
     is allowed here.  Carried deployment artifacts require the prior ledger.
     """
-    from stockagent.training.futures_account_artifact import fresh_futures_account_context_for_dates
+    from stockagent.training.futures_account_artifact import (
+        dated_futures_archive_decision_days, fresh_futures_account_context_for_dates,
+    )
 
     if tuple(_load_test_symbols(fold_dir)) != source.universe:
         raise ValueError("dated futures test symbols differ from the prepared source")
@@ -19554,15 +19687,16 @@ def _load_fresh_dated_futures_test_artifact(
         if "dates" not in payload.files:
             raise ValueError("dated futures test archive has no decision dates")
         dates = np.asarray(payload["dates"]).copy()
+    days = dated_futures_archive_decision_days(dates)
     context = fresh_futures_account_context_for_dates(
-        source, dates,
+        source, days,
         execution_release_fingerprint=source.execution_release_fingerprint,
         initial_capital=initial_capital,
     )
     result, validated_dates = _load_backtest_artifact(path, futures_account_context=context)
     if not np.array_equal(validated_dates, dates):
         raise ValueError("dated futures test archive dates changed during validation")
-    return result, validated_dates
+    return result, days
 
 
 def _try_load_fresh_fold_physical_deployment_segment(
@@ -19659,6 +19793,70 @@ def _stitched_deployment_prefix_results(
     return ordered
 
 
+def _dated_stitched_replay_identity(config, runtime) -> str:
+    from downloader.artifact_io import sha256_file
+
+    release = os.environ.get("STOCKAGENT_CODE_RELEASE_RECEIPT")
+    # Only reuse a report across invocations of the same verified release.
+    # A mutable checkout still runs replay through the usual source path.
+    if not release:
+        return ""
+    contract = {
+        "abi": "dated_stitched_replay_prefix_v1",
+        "release": sha256_file(Path(release)),
+        "device": "cpu",
+        "torch": str(torch.__version__),
+        "torch_threads": torch.get_num_threads(),
+        "execution": runtime.futures_execution_release_fingerprint,
+        "capital": runtime.futures_initial_capital,
+        "trading": asdict(config.trading),
+        "recurrent_fusion": config.training.futures_recurrent_fusion,
+        "replay_rows": config.training.eval_backtest_chunk_rows,
+    }
+    return hashlib.sha256(json.dumps(contract, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _load_dated_stitched_prefix(
+    output_path, *, dates, requests, fold_ends, source, runtime, replay_identity,
+):
+    """Reuse only a previously published exact replay of these same requests."""
+    from downloader.artifact_io import sha256_file
+    from stockagent.training.futures_account_artifact import (
+        fresh_futures_account_context_for_dates,
+    )
+
+    if not replay_identity:
+        return None
+    archive = _walkforward_deployment_backtest_path(output_path)
+    try:
+        prior = json.loads((output_path / "walkforward_deployment_coverage.json").read_text())
+        rows = prior["rows"]
+        if (prior.get("dated_replay_identity") != replay_identity
+                or isinstance(rows, bool) or not isinstance(rows, int) or rows not in fold_ends
+                or requests.ndim != 3):
+            return None
+        before = archive.stat()
+        if prior.get("dated_replay_archive_sha256") != sha256_file(archive):
+            return None
+        context = fresh_futures_account_context_for_dates(
+            source, dates[:rows],
+            execution_release_fingerprint=runtime.futures_execution_release_fingerprint,
+            initial_capital=runtime.futures_initial_capital,
+        )
+        result, stored_dates = _load_backtest_artifact(archive, futures_account_context=context)
+        after = archive.stat()
+        source_fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+        if (any(getattr(before, name) != getattr(after, name) for name in source_fields)
+                or not np.array_equal(stored_dates.astype("datetime64[D]"), dates[:rows])
+                or not np.array_equal(result.futures_account_policy_packet, requests[:rows])):
+            return None
+    except (OSError, ValueError, TypeError, KeyError):
+        # This is only an accelerator. Source-pinned policy artifacts still
+        # drive the fresh full pass and all validation when it misses.
+        return None
+    return result, context, rows
+
+
 def _replay_taiwan_stitched_deployment(
     output_path: Path,
     results: list[FoldResult],
@@ -19666,6 +19864,7 @@ def _replay_taiwan_stitched_deployment(
     panel: PanelData,
     config: ExperimentConfig,
     futures_account_runtime: _ExecutionRuntime | None = None,
+    tx_report_plan: TxReportPlan | None = None,
 ) -> BacktestResult | None:
     """Replay every owned fold row once through one canonical account.
 
@@ -19742,6 +19941,9 @@ def _replay_taiwan_stitched_deployment(
     replay_results = _stitched_deployment_prefix_results(
         results, execution_mode=mode, require_contiguous_account=dated_source is not None,
     )
+    if (tx_report_plan is not None and replay_results
+            and int(replay_results[0].fold_id) != min(tx_report_plan.folds)):
+        return None
     replay_fold_ids = {int(item.fold_id) for item in replay_results}
     deferred_fold_ids = sorted(
         int(item.fold_id) for item in results
@@ -19847,8 +20049,25 @@ def _replay_taiwan_stitched_deployment(
                 from stockagent.models.futures_account_policy import futures_account_policy_width
                 policy_width = futures_account_policy_width(
                     config.training.financial_transformer.futures_net_notional_cap,
-                    config.training.financial_transformer.futures_beta_notional_cap)
-                packet = fold_backtest.futures_account_policy_packet
+                    config.training.financial_transformer.futures_beta_notional_cap,
+                    output_mode=config.training.financial_transformer.portfolio_output_mode,
+                    market_only=config.training.financial_transformer.futures_market_only_score_mode != "off")
+                if dated_source is not None:
+                    from stockagent.training.futures_account_artifact import (
+                        fresh_futures_account_context_for_dates, load_owned_futures_policy_packet,
+                    )
+                    if tuple(_load_deployment_symbols(fold_dir, expected_width)) != dated_source.universe:
+                        raise ValueError("owned futures policy differs from the pinned slot order")
+                    policy_context = fresh_futures_account_context_for_dates(
+                        dated_source, fold_dates,
+                        execution_release_fingerprint=dated_source.execution_release_fingerprint,
+                        initial_capital=dated_runtime.futures_initial_capital,
+                    )
+                    packet = load_owned_futures_policy_packet(
+                        artifact_path, dates=fold_dates, context=policy_context, packet_width=policy_width,
+                    )
+                else:
+                    packet = fold_backtest.futures_account_policy_packet
                 if packet is not None:
                     packet = np.asarray(packet)[:rows]
                 if (packet is None
@@ -19900,6 +20119,7 @@ def _replay_taiwan_stitched_deployment(
 
     if not date_parts:
         return None
+    replay_start = time.perf_counter()
     stitched_dates = np.concatenate(date_parts)
     if np.isnat(stitched_dates).any() or np.any(stitched_dates[1:] <= stitched_dates[:-1]):
         raise RuntimeError(
@@ -19945,57 +20165,51 @@ def _replay_taiwan_stitched_deployment(
             "crypto_perpetual",
         }
     )
-    execution_dataset = CrossSectionalDataset(
-        panel,
-        panel_rows if dated_source is not None or getattr(panel, "inference_year", None) is not None
-        else np.arange(panel.num_dates, dtype=np.int64),
-        lookback=1,
-        allow_empty=True,
-        include_volume_notional=(
-            tensor_stitched_replay
-            and _volume_participation_enabled(
-                config.trading.max_volume_participation,
-                config.trading.volume_participation_equity,
-            )
-        ),
-        execution_mode=mode,
-        short_capacity_limit_enabled=config.trading.tw_short_capacity_limit_enabled,
-        day_trade_unlimited_margin_conversion=config.trading.tw_day_trade_unlimited_margin_conversion,
-        tw_corporate_action_mode=config.trading.tw_corporate_action_mode,
-        tw_commission_rebate_timing=config.trading.tw_commission_rebate_timing,
-        futures_account_source=dated_source,
-    )
+    def make_execution_dataset(rows):
+        return CrossSectionalDataset(
+            panel, rows, lookback=1, allow_empty=True,
+            include_volume_notional=(
+                dated_source is None and tensor_stitched_replay
+                and _volume_participation_enabled(
+                    config.trading.max_volume_participation,
+                    config.trading.volume_participation_equity,
+                )
+            ),
+            execution_mode=mode,
+            short_capacity_limit_enabled=config.trading.tw_short_capacity_limit_enabled,
+            day_trade_unlimited_margin_conversion=config.trading.tw_day_trade_unlimited_margin_conversion,
+            tw_corporate_action_mode=config.trading.tw_corporate_action_mode,
+            tw_commission_rebate_timing=config.trading.tw_commission_rebate_timing,
+            futures_account_source=dated_source,
+        )
 
     def selected(tensor: torch.Tensor) -> np.ndarray:
         return tensor[torch.from_numpy(panel_rows)].detach().cpu().numpy()
 
-    close_prices, open_prices, causal_volumes, day_eligible, day_buy_open, day_sell_open, can_short_open_open, unresolved_actions, cash_dividend_yield, cash_dividend_delay, _ = (
-        _active_panel_execution_rows(
-            panel,
-            panel_rows,
-            execution_mode=mode,
-            corporate_action_mode=config.trading.tw_corporate_action_mode,
-        )
-    )
     runtime = dated_runtime or _build_execution_runtime(panel, config, torch.device("cpu"))
-    stitched_short_capacity_shares, stitched_short_margin_rate = (
-        _active_panel_short_contract_rows(
-            panel,
-            panel_rows,
-            execution_mode=mode,
+    if dated_source is None:
+        execution_dataset = make_execution_dataset(
+            panel_rows if getattr(panel, "inference_year", None) is not None
+            else np.arange(panel.num_dates, dtype=np.int64),
         )
-    )
-    stitched_future_returns = selected(
-        execution_dataset.future_log_returns_t
-    )
-    if mode == "tw_cash" and full_requests.ndim == 2:
-        # Schema <=4 close-only cash artifacts predate the P2 OPEN/CLOSE ABI.
-        # Their exact integer continuation remains close[t] -> close[t+1];
-        # the phase dataset's intraday leg is not that legacy forward label.
-        stitched_future_returns = np.asarray(panel.returns_1d)[panel_rows]
+        close_prices, open_prices, causal_volumes, day_eligible, day_buy_open, day_sell_open, can_short_open_open, unresolved_actions, cash_dividend_yield, cash_dividend_delay, _ = (
+            _active_panel_execution_rows(
+                panel, panel_rows, execution_mode=mode,
+                corporate_action_mode=config.trading.tw_corporate_action_mode,
+            )
+        )
+        stitched_short_capacity_shares, stitched_short_margin_rate = _active_panel_short_contract_rows(
+            panel, panel_rows, execution_mode=mode,
+        )
+        stitched_future_returns = selected(execution_dataset.future_log_returns_t)
+        if mode == "tw_cash" and full_requests.ndim == 2:
+            # Legacy cash archives use the previous one-leg close return.
+            stitched_future_returns = np.asarray(panel.returns_1d)[panel_rows]
     physical_segments: list[BacktestResult] = []
     physical_segment_contexts: list[DayTradeCarryArtifactContext] = []
     stitched_futures_context = None
+    dated_replay_identity = ""
+    reused_dated_rows = 0
     if physical_source is not None:
         if runtime.day_trade_carry_source is not physical_source:
             raise RuntimeError("stitched physical source differs from execution runtime")
@@ -20040,43 +20254,74 @@ def _replay_taiwan_stitched_deployment(
             )
         stitched = _concatenate_physical_carry_segments(physical_segments)
     elif dated_source is not None:
-        from stockagent.training.futures_account_artifact import bind_futures_account_result_context
-
-        split = dataset_to_windowed_tensors(execution_dataset)
-        if not np.array_equal(split._valid_indices_cpu.numpy(), panel_rows):
-            raise ValueError("dated futures replay must retain every owned decision session")
-        indices = torch.as_tensor(panel_rows, dtype=torch.int64)
-        with torch.inference_mode():
-            stitched_tensor, _ = _run_eval_backtest_from_weight_buffers(
-                torch.as_tensor(full_requests, dtype=torch.float32),
-                execution_dataset.future_log_returns_t[indices],
-                execution_dataset.tradable_mask_t[indices],
-                execution_dataset.can_buy_mask_t[indices],
-                execution_dataset.can_sell_mask_t[indices],
-                execution_dataset.can_short_open_mask_t[indices],
-                execution_dataset.force_short_cover_mask_t[indices],
-                execution_dataset.force_exit_mask_t[indices],
-                execution_dataset.benchmark_t[indices],
-                device=torch.device("cpu"), non_blocking=False,
-                long_only=config.trading.long_only,
-                buy_fee_rate=config.trading.buy_fee_rate,
-                sell_fee_rate=config.trading.sell_fee_rate,
-                max_turnover_ratio=config.trading.max_turnover_ratio,
-                gross_leverage=1.0, min_trade_weight=config.trading.min_trade_weight,
-                backtest_chunk_rows=max(1, int(getattr(config.training, "eval_backtest_chunk_rows", 512))),
-                portfolio_activation=config.trading.portfolio_activation,
-                compute_metrics_summary=False, return_weights_history=True,
-                profile_timing=False, progress_label=None, timing=TimingBreakdown(), reset_at_rows=None,
-                max_volume_participation=config.trading.max_volume_participation,
-                volume_participation_equity=config.trading.volume_participation_equity,
-                execution_runtime=runtime, physical_split=split, panel_row_indices=split._valid_indices_cpu,
-            )
-        stitched_futures_context = bind_futures_account_result_context(
-            stitched_tensor.futures_account_calendar_result, dated_source, split,
-            execution_release_fingerprint=runtime.futures_execution_release_fingerprint,
-            initial_capital=runtime.futures_initial_capital,
+        from stockagent.training.futures_account_artifact import (
+            bind_futures_account_result_context, continue_futures_account_context,
+            fresh_futures_account_context_for_dates, join_dated_futures_backtest,
         )
-        stitched = stitched_tensor.to_numpy(futures_account_context=stitched_futures_context)
+
+        dated_replay_identity = _dated_stitched_replay_identity(config, runtime)
+        cached = _load_dated_stitched_prefix(
+            output_path, dates=stitched_dates, requests=full_requests,
+            fold_ends={end for _, _, end in fold_segments},
+            source=dated_source, runtime=runtime, replay_identity=dated_replay_identity,
+        )
+        if cached is not None:
+            stitched, stitched_futures_context, reused_dated_rows = cached
+        if reused_dated_rows < len(stitched_dates):
+            rows = panel_rows[reused_dated_rows:]
+            execution_dataset = make_execution_dataset(rows)
+            split = dataset_to_windowed_tensors(execution_dataset)
+            if not np.array_equal(split._valid_indices_cpu.numpy(), rows):
+                raise ValueError("dated futures replay must retain every owned decision session")
+            incoming = None if cached is None else continue_futures_account_context(
+                stitched.futures_account_ledger, stitched_futures_context, dated_source, split,
+                execution_release_fingerprint=runtime.futures_execution_release_fingerprint,
+            )
+            indices = slice(int(rows[0]), int(rows[-1]) + 1)
+            with torch.inference_mode():
+                replay, _ = _run_eval_backtest_from_weight_buffers(
+                    torch.as_tensor(full_requests[reused_dated_rows:], dtype=torch.float32),
+                    execution_dataset.future_log_returns_t[indices],
+                    execution_dataset.tradable_mask_t[indices],
+                    execution_dataset.can_buy_mask_t[indices],
+                    execution_dataset.can_sell_mask_t[indices],
+                    execution_dataset.can_short_open_mask_t[indices],
+                    execution_dataset.force_short_cover_mask_t[indices],
+                    execution_dataset.force_exit_mask_t[indices],
+                    execution_dataset.benchmark_t[indices],
+                    device=torch.device("cpu"), non_blocking=False,
+                    long_only=config.trading.long_only, buy_fee_rate=config.trading.buy_fee_rate,
+                    sell_fee_rate=config.trading.sell_fee_rate,
+                    max_turnover_ratio=config.trading.max_turnover_ratio,
+                    gross_leverage=1.0, min_trade_weight=config.trading.min_trade_weight,
+                    backtest_chunk_rows=max(1, int(getattr(config.training, "eval_backtest_chunk_rows", 512))),
+                    portfolio_activation=config.trading.portfolio_activation,
+                    compute_metrics_summary=False, return_weights_history=True,
+                    profile_timing=False, progress_label=None, timing=TimingBreakdown(), reset_at_rows=None,
+                    max_volume_participation=config.trading.max_volume_participation,
+                    volume_participation_equity=config.trading.volume_participation_equity,
+                    execution_runtime=runtime, physical_split=split, panel_row_indices=split._valid_indices_cpu,
+                    initial_futures_account_context=incoming,
+                )
+            context = bind_futures_account_result_context(
+                replay.futures_account_calendar_result, dated_source, split,
+                execution_release_fingerprint=runtime.futures_execution_release_fingerprint,
+                initial_capital=runtime.futures_initial_capital, incoming_context=incoming,
+            )
+            backtest = replay.to_numpy(futures_account_context=context)
+            if cached is None:
+                stitched, stitched_futures_context = backtest, context
+            else:
+                full_context = fresh_futures_account_context_for_dates(
+                    dated_source, stitched_dates,
+                    execution_release_fingerprint=runtime.futures_execution_release_fingerprint,
+                    initial_capital=runtime.futures_initial_capital,
+                )
+                stitched = join_dated_futures_backtest(
+                    stitched, backtest, prefix_context=stitched_futures_context,
+                    suffix_context=context, full_context=full_context,
+                )
+                stitched_futures_context = full_context
     elif tensor_stitched_replay:
         request_tensor = torch.as_tensor(full_requests, dtype=torch.float32)
         volume_limit_weights = _volume_limit_weights_from_notional(
@@ -20310,11 +20555,22 @@ def _replay_taiwan_stitched_deployment(
             ),
         )
 
+    replay_wall = time.perf_counter() - replay_start
+    tx_replay = None if tx_report_plan is None else tx_report_plan.stitched(
+        stitched_dates, require_account_start=True,
+    )
+    report_options = {} if tx_replay is None else {"futures_benchmark_replay": tx_replay}
+    benchmark_label = (_benchmark_plot_label(config) if tx_replay is None
+                       else tx_account_report_label(config.trading))
+    if tx_replay is not None:
+        _aligned_dated_backtest_rows(stitched, stitched_dates, **report_options)
+        _write_tx_report_account(output_path / "walkforward_tx_one_contract_account.csv", tx_replay)
     compression = str(
         getattr(config.training, "backtest_artifact_compression", "none")
     )
+    stitched_archive = _walkforward_deployment_backtest_path(output_path)
     _save_backtest_artifact(
-        _walkforward_deployment_backtest_path(output_path),
+        stitched_archive,
         stitched,
         stitched_dates,
         compression=compression,
@@ -20335,7 +20591,10 @@ def _replay_taiwan_stitched_deployment(
         encoding="utf-8",
     )
     (output_path / "walkforward_deployment_annual_report.txt").write_text(
-        generate_annual_report(stitched, stitched_dates, period_contract=_load_annual_period_contract(output_path)).replace(
+        generate_annual_report(
+            stitched, stitched_dates, period_contract=_load_annual_period_contract(output_path),
+            **report_options,
+        ).replace(
             "Annual Performance Report",
             "Annual Performance Report (Canonical Stitched Deployment)",
             1,
@@ -20347,22 +20606,25 @@ def _replay_taiwan_stitched_deployment(
         stitched_dates,
         output_path / "walkforward_equity_curve.png",
         scope_label="Canonical Stitched Walk-Forward Deployment",
-        benchmark_label=_benchmark_plot_label(config),
+        benchmark_label=benchmark_label,
+        **report_options,
     )
     plot_equity_curve_log(
         stitched,
         stitched_dates,
         output_path / "walkforward_equity_curve_log.png",
         scope_label="Canonical Stitched Walk-Forward Deployment",
-        benchmark_label=_benchmark_plot_label(config),
+        benchmark_label=benchmark_label,
+        **report_options,
     )
     plot_annual_performance(
         stitched,
         stitched_dates,
         output_path / "walkforward_annual_performance.png",
         scope_label="Canonical Stitched Walk-Forward Deployment",
-        benchmark_label=_benchmark_plot_label(config),
+        benchmark_label=benchmark_label,
         period_contract=_load_annual_period_contract(output_path),
+        **report_options,
     )
 
     for segment_index, (fold_dir, start, end) in enumerate(fold_segments):
@@ -20391,9 +20653,11 @@ def _replay_taiwan_stitched_deployment(
             symbols=global_symbols,
             backtest_artifact_compression=compression,
             write_plots=True,
-            benchmark_label=_benchmark_plot_label(config),
+            benchmark_label=benchmark_label,
             day_trade_carry_context=segment_context,
             futures_account_context=segment_futures_context,
+            futures_benchmark_replay=(None if tx_report_plan is None
+                                     else tx_report_plan.stitched(stitched_dates[start:end])),
         )
     from downloader.artifact_io import atomic_write_json
 
@@ -20425,7 +20689,19 @@ def _replay_taiwan_stitched_deployment(
             "account_only_event_rows": int(stitched.futures_account_ledger.account_only_mask.sum()),
             "futures_account_source_fingerprint": dated_source.fingerprint,
             "futures_execution_release_fingerprint": runtime.futures_execution_release_fingerprint,
+            "dated_replay_reused_decisions": reused_dated_rows,
+            "dated_replay_recomputed_decisions": len(stitched_dates) - reused_dated_rows,
+            "dated_replay_wall_s": replay_wall,
         })
+        if dated_replay_identity:
+            from downloader.artifact_io import sha256_file
+
+            coverage.update({
+                "dated_replay_identity": dated_replay_identity,
+                "dated_replay_archive_sha256": sha256_file(stitched_archive),
+            })
+    if tx_report_plan is not None:
+        coverage["tx_account_report_plan_sha256"] = tx_report_plan.sha256
     atomic_write_json(output_path / "walkforward_deployment_coverage.json", coverage)
     return stitched
 
@@ -20436,6 +20712,7 @@ def _refresh_walkforward_artifacts(
     *,
     panel: PanelData | None = None,
     config: ExperimentConfig | None = None,
+    prepared_futures_runtime: _ExecutionRuntime | None = None,
 ) -> None:
     if not _distributed_should_write():
         return
@@ -20464,13 +20741,16 @@ def _refresh_walkforward_artifacts(
     dated_runtime = None
     dated_source = None
     stitched = None
+    tx_plan = None if config is None else load_tx_account_report_plan(config.trading)
+    if tx_plan is not None and panel is None:
+        raise ValueError("TX account reporting requires the prepared strategy panel")
     if panel is not None and config is not None:
         daily = getattr(panel, "stock_context_futures_portfolio_daily", None)
         if daily is not None and (
             getattr(daily, "futures_account_calendar", None) is not None
             or getattr(daily, "account_only_integer_execution", None) is not None
         ):
-            dated_runtime = _build_execution_runtime(panel, config, torch.device("cpu"))
+            dated_runtime = prepared_futures_runtime or _build_execution_runtime(panel, config, torch.device("cpu"))
             dated_source = dated_runtime.futures_account_source
             if dated_source is None:
                 raise RuntimeError("dated futures reporting lost its prepared source")
@@ -20480,6 +20760,7 @@ def _refresh_walkforward_artifacts(
             panel=panel,
             config=config,
             futures_account_runtime=dated_runtime,
+            tx_report_plan=tx_plan,
         )
 
     # Future completed folds remain in reset-state diagnostics, but their
@@ -20494,6 +20775,8 @@ def _refresh_walkforward_artifacts(
             require_contiguous_account=dated_source is not None,
         )
     }
+    if tx_plan is not None and stitched is None:
+        deployment_fold_ids.clear()
 
     all_strategy_returns: list[np.ndarray] = []
     all_benchmark_returns: list[np.ndarray] = []
@@ -20566,8 +20849,12 @@ def _refresh_walkforward_artifacts(
             )
         if int(fold_dates.size) == 0:
             continue
+        tx_fold = None if tx_plan is None else tx_plan.independent(result.fold_id)
+        fold_report_options = {} if tx_fold is None else {"futures_benchmark_replay": tx_fold}
         all_strategy_returns.append(fold_backtest.strategy_returns)
-        all_benchmark_returns.append(fold_backtest.benchmark_returns)
+        all_benchmark_returns.append(
+            fold_backtest.benchmark_returns if tx_fold is None else tx_fold["decision_log_returns"],
+        )
         all_turnovers.append(fold_backtest.turnovers)
         all_weights.append(fold_backtest.weights_history)
         all_dates.append(fold_dates)
@@ -20584,7 +20871,7 @@ def _refresh_walkforward_artifacts(
             seen_first_test_years.add(first_year)
             mask = years == first_year
             metric_dates, metric_returns, metric_benchmark, metric_turnover = _aligned_dated_backtest_rows(
-                fold_backtest, fold_dates,
+                fold_backtest, fold_dates, **fold_report_options,
             )
             metric_years = (
                 period_labels_from_contract(metric_dates, annual_period_contract)
@@ -20651,8 +20938,11 @@ def _refresh_walkforward_artifacts(
                     deployment_backtest.day_trade_carry_state.last_nav.item()
                 )
             if int(deployment_dates.size) > 0:
+                deployment_report_options = ({} if tx_plan is None else {
+                    "futures_benchmark_replay": tx_plan.stitched(deployment_dates),
+                })
                 account_dates, account_returns, account_benchmark, account_turnover = _aligned_dated_backtest_rows(
-                    deployment_backtest, deployment_dates,
+                    deployment_backtest, deployment_dates, **deployment_report_options,
                 )
                 all_deployment_fold_ids.append(int(result.fold_id))
                 all_deployment_dates.append(account_dates)
@@ -20684,12 +20974,11 @@ def _refresh_walkforward_artifacts(
     if len(first_year_weight_labels) > 1 or len(deployment_weight_labels) > 1:
         raise ValueError("walk-forward concentration cannot mix allocation units")
 
+    benchmark_label = (
+        tx_account_report_label(config.trading) if tx_plan is not None
+        else _benchmark_plot_label(config) if config is not None else "Benchmark"
+    )
     if all_first_year_dates:
-        benchmark_label = (
-            _benchmark_plot_label(config)
-            if config is not None
-            else "Benchmark"
-        )
         plot_fold_first_year_returns(
             all_first_year_dates,
             all_first_year_strategy_log,
@@ -20725,11 +21014,6 @@ def _refresh_walkforward_artifacts(
             weight_label=next(iter(first_year_weight_labels), "Weight"),
         )
     if all_deployment_fold_ids:
-        benchmark_label = (
-            _benchmark_plot_label(config)
-            if config is not None
-            else "Benchmark"
-        )
         plot_fold_first_year_returns(
             all_deployment_dates,
             all_deployment_strategy_log,
@@ -20914,6 +21198,16 @@ def _wrap_distributed_data_parallel_model(
         isinstance(child, nn.modules.batchnorm._BatchNorm) for child in module.modules()
     ):
         raise ValueError("disabling DDP buffer broadcasts requires immutable model buffers")
+    immutable_inputs = set()
+    financial = getattr(config.training, "financial_transformer", None)
+    from stockagent.data.tw_futures_issuer_route import ROUTED_SCORE_MODES
+    if (getattr(financial, "futures_hierarchy_mode", "off") != "off"
+            or getattr(financial, "futures_horizon_manifest_path", None) is not None
+            or getattr(financial, "futures_one_lot_manifest_path", None) is not None
+            or getattr(financial, "futures_margin_price_manifest_path", None) is not None
+            or getattr(financial, "futures_underlying_score", "off") in ROUTED_SCORE_MODES):
+        from stockagent.models.futures_feature_hierarchy import exclude_verified_hierarchy_buffers
+        immutable_inputs = exclude_verified_hierarchy_buffers(module)
     try:
         wrapped = DistributedDataParallel(
             module,
@@ -20926,7 +21220,9 @@ def _wrap_distributed_data_parallel_model(
         # Keep rank-zero initialization authoritative, including fitted
         # normalizers. Subsequent immutable reads need no per-forward broadcast.
         with torch.no_grad():
-            for buffer in wrapped.module.buffers():
+            for name, buffer in wrapped.module.named_buffers():
+                if name in immutable_inputs:
+                    continue
                 if buffer.numel():
                     dist.broadcast(buffer, src=0)
         wrapped._stockagent_immutable_buffer_versions = {
@@ -21197,6 +21493,7 @@ def _probe_compiled_train_forward(
                             if _model_requires_execution_context(model)
                             else None
                         ),
+                        **({"hierarchy_row": batch["derivative_panel_index"]} if "derivative_panel_index" in batch else {}),
                     )
                 else:
                     output = _call_model(
@@ -22524,6 +22821,7 @@ def _train_epoch_windowed_tensor(
             batch_loss_fn = bind_padded_futures_account_loss(
                 batch_loss_fn, source=futures_account_source, split=split,
                 start=start, stop=end, device=device, credit_boundary_events=True,
+                use_validated_split_masks=True,
             )
         if log_return_weights is not None:
             from stockagent.training.exact_policy_step import bind_return_weighted_loss
@@ -22638,6 +22936,7 @@ def _train_epoch_windowed_tensor(
                                         )
                                         else None
                                     ),
+                                    **({"hierarchy_row": batch["derivative_panel_index"]} if "derivative_panel_index" in batch else {}),
                                 )
                             else:
                                 model_output = _call_panel_forward_for_batch(
@@ -22685,6 +22984,7 @@ def _train_epoch_windowed_tensor(
                                 if _model_requires_execution_context(panel_slab_model)
                                 else None
                             ),
+                            **({"hierarchy_row": batch["derivative_panel_index"]} if "derivative_panel_index" in batch else {}),
                         )
                     else:
                         model_output = _call_panel_forward_for_batch(
@@ -22819,8 +23119,9 @@ def _train_epoch_windowed_tensor(
                         ),
                         force_short_cover_mask=batch["force_short_cover_mask"],
                         force_exit_mask=batch["force_exit_mask"],
-                        sample_mask=batch_sample_mask,
-                        state_advance_mask=batch.get("session_advance_mask"),
+                        sample_mask=None if futures_account_source is not None else batch_sample_mask,
+                        state_advance_mask=(None if futures_account_source is not None
+                                            else batch.get("session_advance_mask")),
                         session_month_ids=batch.get("session_month_ids"),
                         commission_rebate_payment_eligible_mask=batch.get(
                             "commission_rebate_payment_eligible_mask"
@@ -23231,7 +23532,10 @@ def _defer_trajectory_ddp_sync(function: Callable[..., Any]) -> Callable[..., An
     @wraps(function)
     def run(model: nn.Module, *args: Any, **kwargs: Any) -> Any:
         deferred = kwargs.get("ddp_trajectory_gradient_sync", "batch") == "trajectory"
-        if not deferred:
+        if not deferred or (
+            kwargs.get("return_tape") is not None and _distributed_world_size() == 1
+            and not _distributed_is_initialized()
+        ):
             return function(model, *args, **kwargs)
         if not kwargs.get("optimizer_step_per_trajectory", False):
             raise ValueError("deferred DDP synchronization requires trajectory accumulation")
@@ -23396,12 +23700,18 @@ def _train_epoch_windowed_tensor_ddp(
     day_trade_annual_episode_world_size: int = 2,
     return_tape: ReturnAdjointTape | None = None,
     capture_only: bool = False,
+    record_futures_without_grad: bool = False,
     compound_return_adjoint: bool = False,
     gradient_only: bool = False,
     gradient_transform: Callable[[], None] | None = None,
 ) -> tuple[torch.Tensor, TimingBreakdown]:
+    futures_account_source = None if execution_runtime is None else execution_runtime.futures_account_source
+    replicated_futures_adjoint = futures_account_source is not None and return_tape is not None
+    if record_futures_without_grad and not (capture_only and replicated_futures_adjoint):
+        raise ValueError("grad-free account recording requires the dated futures capture pass")
+    verified_adjoint = day_trade_annual_episode_sharding or replicated_futures_adjoint
     if (gradient_only or gradient_transform is not None) and (
-            capture_only or not day_trade_annual_episode_sharding
+            capture_only or not verified_adjoint
             or not optimizer_step_per_trajectory or scaler.is_enabled()
             or (log_return_weights is not None and return_tape is None)
             or (log_return_weights is None and objective != "log_utility")):
@@ -23409,9 +23719,9 @@ def _train_epoch_windowed_tensor_ddp(
     if gradient_only and gradient_transform is not None:
         raise ValueError("capture a task gradient or apply its combined update, not both")
     if (capture_only or return_tape is not None) and (
-            return_tape is None or not day_trade_annual_episode_sharding
+            return_tape is None or not verified_adjoint
             or not optimizer_step_per_trajectory):
-        raise ValueError("return replay requires a tape and complete annual-account trajectory DDP")
+        raise ValueError("return replay requires a tape and verified complete-account trajectory DDP")
     if compound_return_adjoint and (capture_only or return_tape is None or log_return_weights is not None):
         raise ValueError("compound account adjoint requires a single unweighted gradient pass")
     if _training_needs_aux(
@@ -23428,7 +23738,6 @@ def _train_epoch_windowed_tensor_ddp(
     rank = _distributed_rank()
     policy_model = model.module if day_trade_annual_episode_sharding else model
     physical_source = None if execution_runtime is None else execution_runtime.day_trade_carry_source
-    futures_account_source = None if execution_runtime is None else execution_runtime.futures_account_source
     physical_previous: DayTradeCarryState | None = None
     verify_futures_account_binding(split, futures_account_source)
     if physical_source is not None and (
@@ -23440,17 +23749,19 @@ def _train_epoch_windowed_tensor_ddp(
     if futures_account_source is not None:
         if (physical_source is not None or split.execution_mode != "tw_stock_context_futures_portfolio"
                 or objective != "log_utility" or symbol_sharded_ledger
-                or day_trade_annual_episode_sharding or log_return_weights is not None
-                or return_tape is not None or capture_only or compound_return_adjoint
-                or gradient_only or gradient_transform is not None
+                or day_trade_annual_episode_sharding or compound_return_adjoint
+                or (log_return_weights is not None and not replicated_futures_adjoint)
+                or (replicated_futures_adjoint and (
+                    ddp_trajectory_gradient_sync != "trajectory" or scaler.is_enabled()))
                 or not _split_uses_recurrent_futures_equity_scale(split)):
-            raise ValueError("dated futures DDP requires chronological replicated exact log-utility accounting")
+            raise ValueError("dated futures DDP requires chronological replicated exact accounting")
         futures_account_source.verify_identity()
         futures_account_source.validate_training_split(split)
     use_prepared_futures_execution = bool(
         futures_account_source is not None and futures_account_source.decision_execution is not None
     )
-    if world_size <= 1 or not _distributed_is_initialized():
+    local_futures_adjoint = replicated_futures_adjoint and world_size == 1 and not _distributed_is_initialized()
+    if not local_futures_adjoint and (world_size <= 1 or not _distributed_is_initialized()):
         raise RuntimeError("DDP windowed hotpath requires an initialized distributed process group")
     if day_trade_annual_episode_sharding and world_size != day_trade_annual_episode_world_size:
         raise ValueError("annual ownership world size differs from its checkpoint contract")
@@ -23522,6 +23833,7 @@ def _train_epoch_windowed_tensor_ddp(
     compound_adjoint = CompoundReturnAdjoint(model.parameters()) if compound_return_adjoint else None
     replay_candidate_returns = (
         return_tape.expected if return_tape is not None
+        and not replicated_futures_adjoint
         and os.environ.get("STOCKAGENT_DAY_TRADE_RECORDED_RETURN_CANDIDATE", "0") == "1"
         else None)
     compound_account_ends = ({stop: (start, stop - start)
@@ -23665,6 +23977,7 @@ def _train_epoch_windowed_tensor_ddp(
             batch_loss_fn = bind_padded_futures_account_loss(
                 batch_loss_fn, source=futures_account_source, split=split,
                 start=global_start, stop=global_end, device=device, credit_boundary_events=True,
+                use_validated_split_masks=True,
             )
         if log_return_weights is not None:
             from stockagent.training.exact_policy_step import bind_return_weighted_loss
@@ -23763,6 +24076,7 @@ def _train_epoch_windowed_tensor_ddp(
                             if _model_requires_execution_context(policy_model)
                             else None
                         ),
+                        **({"hierarchy_row": batch["derivative_panel_index"]} if "derivative_panel_index" in batch else {}),
                     )
                 else:
                     if batch_x is None:
@@ -23847,8 +24161,15 @@ def _train_epoch_windowed_tensor_ddp(
                 ),
             )
             weights = routed["weights"]
-            if return_tape is not None:
-                return_tape.record_actions(global_start, weights)
+            if return_tape is not None and (
+                not replicated_futures_adjoint or (weights.ndim == 3 and weights.shape[-1] == 2)
+            ):
+                # DDP pads the last gathered batch. Only real decisions have a
+                # tape row. Compact market-only futures packets include the mask.
+                actual = min(weights.shape[0], return_tape.values.numel() - global_start)
+                return_tape.record_actions(global_start, weights[:actual])
+                if return_tape.replay_recorded_market:
+                    weights = return_tape.market_packet_for_replay(global_start, weights)
             if capture_only:
                 # Keep the NN's compiled training forward identical on both
                 # passes, but recording returns needs no financial backward
@@ -23915,7 +24236,8 @@ def _train_epoch_windowed_tensor_ddp(
             loss_start = time.perf_counter()
             with _cuda_timing(timing, "loss_cuda_s", device, enabled=profile_timing), \
                     _carry_loss_data_guard(split, optimizer, device, global_start, distributed=True,
-                                           execution_runtime=execution_runtime):
+                                           execution_runtime=execution_runtime), \
+                    (torch.no_grad() if record_futures_without_grad else nullcontext()):
                 aux_outputs: dict[str, torch.Tensor] | None = None
                 aux_outputs = {
                     "initial_weights": portfolio_prev_weights,
@@ -23923,6 +24245,8 @@ def _train_epoch_windowed_tensor_ddp(
                 }
                 if return_tape is not None:
                     aux_outputs["_capture_daily_log_returns"] = True
+                    if replicated_futures_adjoint:
+                        aux_outputs["_capture_dated_futures_decision_adjoint"] = True
                 if portfolio_prev_futures_carry_state is not None:
                     aux_outputs["initial_futures_carry_state"] = portfolio_prev_futures_carry_state
                 if _split_uses_recurrent_futures_equity_scale(split):
@@ -23966,8 +24290,8 @@ def _train_epoch_windowed_tensor_ddp(
                     can_short_open_open_mask=can_short_open_open_mask,
                     force_short_cover_mask=force_short_cover_mask,
                     force_exit_mask=force_exit_mask,
-                    sample_mask=sample_mask,
-                    state_advance_mask=state_advance_mask,
+                    sample_mask=None if futures_account_source is not None else sample_mask,
+                    state_advance_mask=None if futures_account_source is not None else state_advance_mask,
                     session_month_ids=session_month_ids,
                     commission_rebate_payment_eligible_mask=(
                         commission_rebate_payment_eligible_mask
@@ -24336,12 +24660,12 @@ def _train_epoch_windowed_tensor_ddp(
         compound_adjoint.restore_epoch_gradients()
     if return_tape is not None:
         # All ranks check the complete replay before any optimizer can step.
-        return_tape.finish()
+        return_tape.finish(replicated=replicated_futures_adjoint)
     if optimizer_step_per_trajectory and (steps > 0 or episode_spans is not None) and not capture_only:
         if finite_guard is not None:
             finite_guard.require_finite(optimizer, distributed=True)
             _flush_trajectory_progress(progress_label, num_batches, deferred_progress)
-        if ddp_trajectory_gradient_sync == "trajectory":
+        if ddp_trajectory_gradient_sync == "trajectory" and not local_futures_adjoint:
             sync_start = time.perf_counter()
             _synchronize_trajectory_gradients(model, allow_partial_presence=episode_spans is not None)
             _maybe_sync_cuda(device, profile_timing)
@@ -25217,6 +25541,19 @@ def _start_training_lifecycle(
     return lifecycle
 
 
+def _prepared_futures_report_details(runtime: _ExecutionRuntime) -> dict[str, str] | None:
+    source = runtime.futures_account_source
+    if source is None:
+        return None
+    from stockagent.training.futures_account_artifact_contract import dated_futures_report_details
+
+    source.verify_identity()
+    fingerprint = runtime.futures_execution_release_fingerprint
+    if fingerprint is None or fingerprint != source.execution_release_fingerprint:
+        raise ValueError("futures report requires the runtime's accepted execution release")
+    return dated_futures_report_details(source.fingerprint, fingerprint)
+
+
 def _finalize_isolated_training_lifecycle(
     panel: PanelData,
     folds: Sequence[WalkForwardFold],
@@ -25244,6 +25581,10 @@ def _finalize_isolated_training_lifecycle(
 
     lifecycle = _start_training_lifecycle(panel, fold_list, config, output_dir)
     experiment_manifest = _checkpoint_manifest(panel, config)
+    dated_report_details = None
+    if config.trading.tw_futures_account_calendar_contract is not None:
+        runtime = _build_execution_runtime(panel, config, torch.device("cpu"))
+        dated_report_details = _prepared_futures_report_details(runtime)
     lifecycle.update_manifest(
         dataset_fingerprint=str(
             experiment_manifest.get("fingerprints", {}).get("data", "")
@@ -25257,6 +25598,7 @@ def _finalize_isolated_training_lifecycle(
             ),
             "canonical_backtest": int(CANONICAL_BACKTEST_CONTRACT_VERSION),
         },
+        mode_details=dated_report_details,
     )
 
     grouped_folds: dict[tuple[int, ...], list[WalkForwardFold]] = {}
@@ -26387,10 +26729,9 @@ def run_inference(
 ) -> list[FoldResult]:
     if inference_year is not None:
         if (config.trading.execution_mode != "tw_day_trade"
-                or not config.trading.tw_day_trade_unlimited_margin_conversion
                 or _is_tree_model_name(config.training.model_name)
                 or str(config.training.model_name).strip().lower() == "classical"):
-            raise ValueError("year-only inference requires the physical neural day-trade executor")
+            raise ValueError("year-only inference requires the neural day-trade executor")
         panel = replace(panel, inference_year=inference_year)
     if str(config.training.model_name).strip().lower() == "classical":
         from stockagent.training.classical import run_classical
@@ -26432,6 +26773,7 @@ def _run_training_impl(
         if deployment_folds is None
         else list(deployment_folds)
     )
+    _validate_tx_account_report_plan(panel, fold_list_for_run, config)
     execution_coverage = validate_training_execution_coverage(
         panel,
         fold_list_for_run,
@@ -26907,6 +27249,7 @@ def _run_training_impl(
                 ),
                 "canonical_backtest": int(CANONICAL_BACKTEST_CONTRACT_VERSION),
             },
+            mode_details=_prepared_futures_report_details(execution_runtime),
         )
 
     results_by_fold: dict[int, FoldResult] = {}
@@ -26962,6 +27305,7 @@ def _run_training_impl(
                     list(results_by_fold.values()),
                     panel=panel,
                     config=config,
+                    prepared_futures_runtime=execution_runtime,
                 )
             except BaseException as exc:
                 resume_artifact_error = exc
@@ -27121,6 +27465,10 @@ def _run_training_impl(
                     day_trade_training_annual_episodes=config.training.day_trade_training_annual_episodes,
                     day_trade_sub_lot_recovery=config.training.day_trade_sub_lot_recovery,
                     day_trade_annual_episode_boundary=day_trade_training_episode_contract(config),
+                    dated_futures=config.trading.tw_futures_account_calendar_contract is not None,
+                    futures_mgda_record_log_gradient=config.training.futures_mgda_record_log_gradient,
+                    futures_mgda_refresh_interval=config.training.futures_mgda_refresh_interval,
+                    futures_replay_recorded_market_packet=config.training.futures_replay_recorded_market_packet,
                 )
         except BaseException as exc:
             loss_contract_error = exc
@@ -27844,7 +28192,13 @@ def _run_training_impl(
                         f"(checkpoint={resume_checkpoint_path})"
                     )
 
-        will_train_epochs = start_epoch <= config.training.epochs
+        early_stop_ratio = max(0.0, float(config.training.early_stopping_no_improve_ratio))
+        early_stop_patience = int(np.ceil(
+            (config.training.early_stopping_reference_epochs or config.training.epochs)
+            * early_stop_ratio
+        ))
+        resume_plateau = early_stop_patience > 0 and resume_no_improve_epochs >= early_stop_patience
+        will_train_epochs = start_epoch <= config.training.epochs and not resume_plateau
         effective_rms_report = _effective_causal_feature_rms_report(
             model, causal_feature_rms
         )
@@ -27857,7 +28211,10 @@ def _run_training_impl(
             )
             with effective_rms_path.open("w", encoding="utf-8") as handle:
                 json.dump(effective_rms_report, handle, indent=2, sort_keys=True)
-        if not will_train_epochs:
+        if resume_plateau:
+            print(f"[Train {train_years}] checkpoint reached {early_stop_patience} validation "
+                  f"checks without improvement at epoch {start_epoch - 1}; evaluating only")
+        elif not will_train_epochs:
             print(f"[Train {train_years}] checkpoint already reached epoch {config.training.epochs}; evaluating only")
 
         record_epoch_curve = bool(getattr(config.training, "record_epoch_curve", True))
@@ -29098,11 +29455,6 @@ def _run_training_impl(
             test_device=str(combined_test_windowed.features.device),
         )
 
-        early_stop_ratio = max(0.0, float(config.training.early_stopping_no_improve_ratio))
-        early_stop_patience = int(np.ceil(
-            (config.training.early_stopping_reference_epochs or config.training.epochs)
-            * early_stop_ratio
-        ))
         early_stop_min_delta = max(0.0, float(getattr(config.training, "early_stopping_min_delta", 0.0)))
         best_checkpoint_max_epoch = max(0, int(getattr(config.training, "best_checkpoint_max_epoch", 0)))
         val_interval = max(1, int(config.training.val_interval_epochs))
@@ -29123,7 +29475,7 @@ def _run_training_impl(
             next_epoch=int(start_epoch),
         )
         epoch_pbar = _progress_bar(
-            range(start_epoch, config.training.epochs + 1),
+            range(start_epoch, config.training.epochs + 1) if will_train_epochs else (),
             desc=" Epochs",
             unit="epoch",
             leave=True,
@@ -29582,6 +29934,13 @@ def _run_training_impl(
                 epoch_zero_error,
             )
 
+        train_tx_factor = None
+        if loss_objective in FUTURES_MARKET_GROWTH_OBJECTIVES:
+            train_tx_factor = observed_training_tx_factor(
+                panel.stock_context_futures_portfolio_daily, train_ds.valid_indices,
+                [ds.valid_indices for context in fold_contexts.values() for ds in (context.val_ds, context.test_ds)],
+                device)
+
         def _run_one_train_epoch(
             train_model: nn.Module, *, log_return_weights=None,
             return_tape: ReturnAdjointTape | None = None,
@@ -29592,8 +29951,8 @@ def _run_training_impl(
         ) -> tuple[torch.Tensor, TimingBreakdown]:
             if (loss_objective in RETURN_ADJOINT_OBJECTIVES
                     and return_tape is None and log_return_weights is None):
-                if not ddp_enabled or train_windowed is None:
-                    raise RuntimeError("complete-account return adjoints require annual windowed DDP")
+                if train_windowed is None or (not ddp_enabled and execution_runtime.futures_account_source is None):
+                    raise RuntimeError("complete-account return adjoints require windowed DDP or a dated futures account")
                 whole_start = time.perf_counter()
                 rows = _trajectory_valid_row_count(train_windowed)
                 if loss_objective == "trajectory_return":
@@ -29608,25 +29967,48 @@ def _run_training_impl(
                     return value, timing
                 rng_state = _capture_rng_state()
                 recorded = ReturnAdjointTape.create(rows, device)
-                _, record_timing = _run_one_train_epoch(
-                    train_model, return_tape=recorded, capture_only=True)
+                bank = None
+                interval = config.training.futures_mgda_refresh_interval
+                cached_weights = None
+                if interval > 1:
+                    from stockagent.training.multiobjective import periodic_mgda_coefficients
+                    cached_weights = periodic_mgda_coefficients(optimizer.param_groups[0], int(epoch), interval)
+                joint_log_record = config.training.futures_mgda_record_log_gradient and cached_weights is None
+                if joint_log_record:
+                    # Log utility is -252/N times the sum of daily log returns.
+                    # Its ledger VJP weights are identically one, known before this pass.
+                    log_index = TASK_NAMES.index("log_return")
+                    task_order = (log_index, *(i for i in range(len(TASK_NAMES)) if i != log_index))
+                    bank = ParameterGradientBank(model.parameters(), task_order=task_order)
+                    _, record_timing = _run_one_train_epoch(train_model, return_tape=recorded, gradient_only=True)
+                    bank.record()
+                else:
+                    _, record_timing = _run_one_train_epoch(train_model, return_tape=recorded, capture_only=True)
                 metric_start = time.perf_counter()
-                plan = train_model.__dict__["_annual_episode_plan"][1]
-                offsets = account_offsets(plan.accounts_by_rank, rows)
+                if execution_runtime.futures_account_source is not None:
+                    offsets = (0, rows)
+                else:
+                    plan = train_model.__dict__["_annual_episode_plan"][1]
+                    offsets = account_offsets(plan.accounts_by_rank, rows)
                 if loss_objective in MULTIOBJECTIVE_OBJECTIVES:
                     values, task_gradients = task_return_gradients(recorded.values, offsets)
                     method, space = surgery_spec(loss_objective)
                     diagnostics = {f"loss_{name}": float(value)
                                    for name, value in zip(TASK_NAMES, values, strict=True)}
                     diagnostics["parameter_space"] = float(space == "parameter")
-                    bank = ParameterGradientBank(model.parameters()) if space == "parameter" else None
-                    if bank is None:
+                    if space == "parameter" and bank is None and cached_weights is None:
+                        bank = ParameterGradientBank(model.parameters())
+                    if cached_weights is not None:
+                        weights = task_gradients.new_tensor(cached_weights)
+                        replay_gradients = (weights @ task_gradients).unsqueeze(0)
+                        diagnostics.update({f"raw_coefficient_{task}": weight for task, weight in zip(TASK_NAMES, cached_weights, strict=True)})
+                    elif bank is None:
                         row_gradient, geometry = combine_task_gradients(
                             task_gradients, method, seed=config.training.seed, step=int(epoch))
                         diagnostics.update(geometry)
                         replay_gradients = row_gradient.unsqueeze(0)
                     else:
-                        replay_gradients = task_gradients
+                        replay_gradients = tuple(task_gradients[i] for i in bank.task_order[bank.count:])
                     metric_s = time.perf_counter() - metric_start
                     passes = [record_timing]
                     maximum_error = 0.
@@ -29642,7 +30024,8 @@ def _run_training_impl(
                             raise RuntimeError("multiobjective replay could not restore its rank-local RNG")
                         final = task_index == len(replay_gradients) - 1
                         replay = ReturnAdjointTape.create(rows, device, expected=recorded.values,
-                                                         expected_actions=recorded.actions)
+                            expected_actions=recorded.actions,
+                            replay_recorded_market=config.training.futures_replay_recorded_market_packet)
                         _, timing = _run_one_train_epoch(
                             train_model, log_return_weights=row_gradient * (-rows / 252.),
                             return_tape=replay, apply_return_adjoint=final and not gradient_only,
@@ -29658,7 +30041,15 @@ def _run_training_impl(
                         diagnostics.update(bank.combine(method, seed=config.training.seed, step=int(epoch)))
                     if bank is not None:
                         diagnostics.update(bank.observe_update())
-                    diagnostics["vjp_passes"] = float(len(replay_gradients))
+                    if interval > 1:
+                        if bank is not None and not gradient_only:
+                            from stockagent.training.multiobjective import save_periodic_mgda_calibration
+                            save_periodic_mgda_calibration(optimizer.param_groups[0], int(epoch), interval, diagnostics)
+                        diagnostics["fresh_parameter_gram"] = float(cached_weights is None)
+                        diagnostics["coefficient_age_epochs"] = float((int(epoch) - 1) % interval)
+                    diagnostics["vjp_passes"] = float(len(replay_gradients) + int(joint_log_record))
+                    diagnostics["trajectory_passes"] = float(1 + len(replay_gradients))
+                    diagnostics["record_included_log_gradient"] = float(joint_log_record)
                     timing.multiobjective_diagnostics = diagnostics
                     # Preserve final combined-gradient diagnostics and sum the
                     # actual work of every pass, never the dummy optimizer clock.
@@ -29675,7 +30066,7 @@ def _run_training_impl(
                     timing.return_adjoint_replay_max_abs_error = maximum_error
                     timing.total_s = time.perf_counter() - whole_start
                     return values[1], timing
-                value, row_weights = return_adjoint_weights(recorded.values, loss_objective, offsets)
+                value, row_weights = return_adjoint_weights(recorded.values, loss_objective, offsets, benchmark=train_tx_factor)
                 if not _restore_rng_state(rng_state, rank_local=True):
                     raise RuntimeError("return-adjoint replay could not restore its rank-local RNG")
                 metric_s = time.perf_counter() - metric_start
@@ -29706,7 +30097,7 @@ def _run_training_impl(
             if config.training.day_trade_annual_episode_sharding and not ddp_enabled:
                 raise RuntimeError("annual episode sharding requires the canonical multi-rank DDP executor")
             if train_windowed is not None:
-                if ddp_enabled:
+                if ddp_enabled or (return_tape is not None and execution_runtime.futures_account_source is not None):
                     return _train_epoch_windowed_tensor_ddp(
                         train_model,
                         compiled_loss_fn,
@@ -29718,6 +30109,9 @@ def _run_training_impl(
                         day_trade_annual_episode_world_size=config.training.day_trade_annual_episode_world_size,
                         return_tape=return_tape,
                         capture_only=capture_only,
+                        record_futures_without_grad=(capture_only and execution_runtime.futures_account_source is not None
+                                                     and (loss_objective == "trajectory_mgda_l2_return" or
+                                                          loss_objective in FUTURES_MARKET_GROWTH_OBJECTIVES)),
                         gradient_only=gradient_only,
                         gradient_transform=gradient_transform,
                         compound_return_adjoint=loss_objective == "trajectory_return" and return_tape is not None,
@@ -31231,6 +31625,12 @@ def _run_training_impl(
         final_postprocess_sync = _begin_rank0_store_synchronized_phase(
             "final_postprocess"
         )
+        if device.type == "cuda" and execution_runtime.futures_account_source is not None:
+            # These account graphs own private CUDA pools for epoch shapes.
+            # The one-shot full-history artifact scan has its own bounded path.
+            from stockagent.backtest.futures_cuda_graph import clear_futures_cuda_graph_cache
+
+            clear_futures_cuda_graph_cache()
         if ddp_enabled and not _distributed_should_write():
             # Final fold metrics, plots, and parquet artifacts are rank0-only.
             # Drop rank-local model/data references before waiting so rank0 has
@@ -31268,6 +31668,9 @@ def _run_training_impl(
             if device.type == "cuda"
             else 0
         )
+        rank0_reserved_before_release = (
+            int(torch.cuda.memory_reserved(device)) if device.type == "cuda" else 0
+        )
         compiled_train_model = None
         panel_slab_model = None
         optimizer = None
@@ -31288,15 +31691,21 @@ def _run_training_impl(
             rank0_allocated_after_release = int(
                 torch.cuda.memory_allocated(device)
             )
+            rank0_reserved_after_release = int(torch.cuda.memory_reserved(device))
+            driver_free_bytes, _ = torch.cuda.mem_get_info(device)
             print(
                 f"[Train {train_years}] released inference-dead rank0 CUDA "
                 f"state before formal artifacts: "
                 f"{max(0, rank0_allocated_before_release - rank0_allocated_after_release) / 1024**3:.2f}GiB; "
-                f"live={rank0_allocated_after_release / 1024**3:.2f}GiB"
+                f"live={rank0_allocated_after_release / 1024**3:.2f}GiB "
+                f"reserved={rank0_reserved_before_release / 1024**3:.2f}→"
+                f"{rank0_reserved_after_release / 1024**3:.2f}GiB "
+                f"driver_free={driver_free_bytes / 1024**3:.2f}GiB"
             )
 
-        final_artifact_error: BaseException | None = None
-        try:
+        with _final_fold_artifact_phase(
+            final_artifact_sync, dated_futures_cuda=device.type == "cuda" and execution_runtime.futures_account_source is not None,
+        ):
             for index, (_, context) in enumerate(fold_contexts.items()):
                 fold = context.fold
                 fold_dir = context.fold_dir
@@ -31641,6 +32050,7 @@ def _run_training_impl(
                         list(results_by_fold.values()),
                         panel=panel,
                         config=config,
+                        prepared_futures_runtime=execution_runtime,
                     )
                     plot_timing["walkforward_refresh_s"] = float(
                         time.perf_counter() - refresh_start
@@ -31677,9 +32087,6 @@ def _run_training_impl(
                             + float(plot_timing.get("explainability_total_s", 0.0)),
                         ),
                     )
-        except BaseException as exc:
-            final_artifact_error = exc
-        final_artifact_sync.finish(final_artifact_error)
         if lifecycle is not None and _distributed_should_write():
             for fold in group_folds:
                 if fold.fold_id in results_by_fold:

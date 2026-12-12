@@ -236,8 +236,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--work-dir", type=Path, default=Path("artifacts/cache/futures_minute_history"))
     parser.add_argument('--repair-root', type=Path, help='Canonical exact-month KBar gap-repair workspace.')
     parser.add_argument('--official-evidence-dir', type=Path, help='SHA-bound complete official daily/spread evidence for repair.')
+    parser.add_argument('--block-evidence-manifest', type=Path,
+                        help='Exact retained official block inventory to deduct after spread legs; bound into recovery fingerprint.')
     parser.add_argument('--finmind-ticks-root', type=Path,
                         help='Existing receipt-backed FinMind raw ticks; requires official evidence and never downloads.')
+    parser.add_argument('--finlab-minutes-root', type=Path,
+                        help='Existing native FinLab futures minutes; exact-month, closed-bar recovery only, no downloads.')
     parser.add_argument('--refresh-dates', nargs='+', help='Refresh only these dates; preserve every other SHA-verified cached shard.')
     parser.add_argument('--capacity-participation', type=float, help='Prove zero integer capacity from an official daily volume upper bound.')
     parser.add_argument('--capacity-rounding', choices=['floor', 'ceil'], default=None,

@@ -305,6 +305,19 @@ def test_numeric_repair_does_not_cross_identity_or_choose_between_real_conflicts
     assert rows[0]==damaged and report==[]
 
 
+def test_incomplete_text_inherits_only_the_matching_native_months_and_deliverable():
+    from scripts.build_tw_futures_margin_event_candidates import reconcile_corporate_numeric_views
+    peer=_numeric_peer(extraction_method='native_cell_grid',contract_months=['201509','201512'])
+    blank=peer|dict(extraction_method='explicit_text_fields_requires_source_review',contract_months=['201509'],
+        deliverable_text='',deliverable_security_quantity=None,deliverable_cash_twd=None,deliverable_components_resolved=False)
+    rows,proof=reconcile_corporate_numeric_views([blank,peer])
+    assert len(proof)==1 and rows[0]['contract_months']==['201509']
+    assert rows[0]['deliverable_security_quantity']==peer['contract_multiplier']
+    for wrong in (dict(contract_months=['201601']),dict(deliverable_cash_twd=3.),dict(equity_credit_long_per_contract=9)):
+        original=blank|wrong
+        assert reconcile_corporate_numeric_views([original,peer])[0][0]==original
+
+
 def test_numeric_diagnostics_preserve_true_small_units_and_zero_cash():
     from scripts.build_tw_futures_margin_event_candidates import corporate_numeric_anomalies,reconcile_corporate_numeric_views
     true_small=_numeric_peer(79.5925,extraction_method='native_cell_grid')

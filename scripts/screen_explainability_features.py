@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -16,9 +17,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from stockagent.config import load_config
+from stockagent.config import external_panel_data_kwargs, load_config
 from stockagent.data.panel import build_panel
-from stockagent.data.walkforward import build_expanding_year_folds
+from stockagent.data.walkforward import build_expanding_year_folds, year_boundary_offset_sessions
 from stockagent import explainability as explain
 
 
@@ -34,20 +35,12 @@ def _build_panel_and_folds(config: Any):
         panel_backend=config.data.panel_backend,
         panel_load_workers=config.data.panel_load_workers,
         panel_cache_root=config.data.panel_cache_root or None,
-        external_feature_path=(
-            config.data.tw_public_feature_path
-            if config.data.use_tw_public_features or config.data.use_tw_public_rules
-            else None
-        ),
-        external_market_symbol=config.data.tw_public_market_symbol,
-        external_include_features=config.data.use_tw_public_features,
-        external_include_rules=config.data.use_tw_public_rules,
-        external_data_required=(
-            config.data.use_tw_public_features or config.data.use_tw_public_rules
-        ),
+        **external_panel_data_kwargs(config.data),
         feature_include=config.data.feature_include,
         feature_exclude=config.data.feature_exclude,
         feature_zero_fill=config.data.feature_zero_fill,
+        feature_availability_indicators=config.data.feature_availability_indicators,
+        feature_shift_next_session=config.data.feature_shift_next_session,
         panel_start_date=config.data.panel_start_date,
     )
     folds = build_expanding_year_folds(
@@ -56,13 +49,19 @@ def _build_panel_and_folds(config: Any):
         val_years=config.walk_forward.val_years,
         require_future_test_year=config.walk_forward.require_future_test_year,
         split_start_year=config.walk_forward.split_start_year,
+        year_boundary_offset_sessions=year_boundary_offset_sessions(config),
     )
     return panel, folds
 
 
 def _importance_frame(values: np.ndarray, feature_names: list[str], value_name: str) -> pl.DataFrame:
-    values = np.nan_to_num(np.asarray(values, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    values = np.asarray(values, dtype=np.float64)
+    if (not feature_names or len(set(feature_names)) != len(feature_names) or
+            values.shape != (len(feature_names),) or not np.isfinite(values).all() or (values < 0).any()):
+        raise ValueError("nonfinite or incomplete feature importance cannot establish an exact zero")
     total = float(values.sum())
+    if not np.isfinite(total):
+        raise ValueError("feature importance total is not finite")
     shares = values / total if total > 0.0 else np.zeros_like(values)
     return (
         pl.DataFrame(
@@ -116,6 +115,8 @@ def _screen_source(
         with explain._explain_autocast_context(device, amp_dtype):
             with torch.no_grad():
                 weights, _, _ = explain._forward_outputs(model, x, mask, return_aux=False)
+            if not torch.isfinite(weights[mask]).all():
+                raise ValueError("nonfinite selected model weights cannot establish zero importance")
             selected, direction, gross_weight = explain._selection_from_weights(weights.detach(), mask)
             grad_attr = explain._gradient_x_input_attribution(
                 model,
@@ -142,6 +143,8 @@ def _screen_source(
         del batch, x, mask, weights, selected, direction, gross_weight, grad_attr, ig_attr
         progress.update(end - start)
     progress.close()
+    if denominator <= 0:
+        raise ValueError("no explainable selections in fold; importance is unknown, not zero")
     scale = 1.0 / max(1, denominator)
     grad_feature = grad_sum.sum(axis=0) * scale
     ig_feature = ig_sum.sum(axis=0) * scale
@@ -166,59 +169,58 @@ def _screen_source(
     )
 
 
+_METHODS = (
+    ("gradient", "feature_importance_gradient.csv", "grad_x_input_abs"),
+    ("ig", "feature_importance_integrated_gradients.csv", "integrated_gradients_abs"),
+)
+
+
+def _read_importance(path, features, value_col):
+    data = pl.read_csv(path).select("feature", value_col, "share")
+    if data.height != len(features) or set(data["feature"].to_list()) != set(features):
+        raise ValueError("importance report feature axis differs from the model")
+    for column in (value_col, "share"):
+        values = data[column].cast(pl.Float64).to_numpy()
+        if not np.isfinite(values).all() or (values < 0).any():
+            raise ValueError("nonfinite or negative importance is not a zero")
+    expected = _importance_frame(data[value_col].to_numpy(), data["feature"].to_list(), value_col)
+    ordered = data.join(expected.select("feature", pl.col("share").alias("expected_share")), on="feature")
+    if not np.allclose(ordered["share"], ordered["expected_share"], rtol=1e-6, atol=1e-9):
+        raise ValueError("importance shares do not reconcile")
+    return data
+
+
 def _valid_reuse_fold(
     fold_id: int,
     *,
-    expected_rows: int,
+    dates: np.ndarray,
+    feature_names: list[str],
+    checkpoint: Path,
     explainability_root: Path,
     ig_steps: int,
+    amp_dtype: str,
+    panel_generation: str | None,
 ) -> bool:
     fold_dir = explainability_root / f"fold_{fold_id:02d}_test"
     summary_path = fold_dir / "summary.json"
-    gradient_path = fold_dir / "feature_importance_gradient.csv"
-    ig_path = fold_dir / "feature_importance_integrated_gradients.csv"
-    if not summary_path.is_file() or not gradient_path.is_file() or not ig_path.is_file():
-        return False
     try:
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
         metadata = summary.get("metadata", {}) or {}
-        if metadata.get("first_test_year_only") is not True:
+        n = len(dates)
+        if (not n or panel_generation is None or metadata.get("panel_generation_sha256") != panel_generation
+                or metadata.get("first_test_year_only") is not True or metadata.get("split") != "test"
+                or metadata.get("fold_id") != fold_id or summary.get("rows") != n
+                or metadata.get("sample_rows") != n or metadata.get("split_rows") != n
+                or metadata.get("sampled_date_coverage") != 1.0
+                or metadata.get("ordered_explained_dates_sha256") != explain._explained_dates_digest(dates)
+                or summary.get("ig_steps") != ig_steps or metadata.get("amp_dtype") != amp_dtype
+                or not isinstance(metadata.get("checkpoint_sha256"), str)):
             return False
-        complete_coverage = (
-            float(metadata.get("sampled_date_coverage", 0.0)) >= 1.0 - 1e-12
-            or (
-                int(metadata.get("sample_rows", -1)) > 0
-                and int(metadata.get("sample_rows", -1)) == int(metadata.get("split_rows", -2))
-            )
-            # CrossSectionalDataset currently reports one fewer row than the
-            # analytical N-lookback+1 estimate. Accept that known boundary
-            # convention while still rejecting genuinely sampled runs.
-            or int(summary.get("rows", -1)) in {int(expected_rows), int(expected_rows) - 1}
-        )
-        return (
-            complete_coverage
-            and int(summary.get("ig_steps", -1)) == int(ig_steps)
-            and pl.read_csv(gradient_path, n_rows=0).schema.get("share") is not None
-            and pl.read_csv(ig_path, n_rows=0).schema.get("share") is not None
-        )
-    except Exception:
+        for _, filename, value_col in _METHODS:
+            _read_importance(fold_dir / filename, feature_names, value_col)
+        return metadata["checkpoint_sha256"] == explain._read_checkpoint_sha256(checkpoint)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, pl.exceptions.PolarsError):
         return False
-
-
-def _method_path(
-    fold_id: int,
-    filename: str,
-    *,
-    screening_root: Path,
-    explainability_root: Path,
-) -> Path:
-    screened = screening_root / f"fold_{fold_id:02d}_test" / filename
-    if screened.is_file():
-        return screened
-    reused = explainability_root / f"fold_{fold_id:02d}_test" / filename
-    if reused.is_file():
-        return reused
-    raise FileNotFoundError(f"Missing Fold {fold_id} feature importance: {filename}")
 
 
 def _aggregate(
@@ -227,24 +229,20 @@ def _aggregate(
     *,
     screening_root: Path,
     explainability_root: Path,
+    reusable: set[int],
 ) -> Path:
-    method_specs = (
-        ("gradient", "feature_importance_gradient.csv", "grad_x_input_abs"),
-        ("ig", "feature_importance_integrated_gradients.csv", "integrated_gradients_abs"),
-    )
+    def fold_path(fold_id, filename):
+        # A previous partial file in the output directory must not override
+        # the particular complete input selected by this invocation.
+        base = explainability_root if fold_id in reusable else screening_root
+        return base / f"fold_{fold_id:02d}_test" / filename
+
     aggregate: pl.DataFrame | None = None
-    for prefix, filename, value_col in method_specs:
+    for prefix, filename, value_col in _METHODS:
         frames = []
         for fold_id in fold_ids:
-            path = _method_path(
-                fold_id,
-                filename,
-                screening_root=screening_root,
-                explainability_root=explainability_root,
-            )
             frames.append(
-                pl.read_csv(path)
-                .select("feature", value_col, "share")
+                _read_importance(fold_path(fold_id, filename), feature_names, value_col)
                 .with_columns(
                     pl.lit(fold_id).cast(pl.Int64).alias("fold"),
                     pl.col("share").rank(method="ordinal", descending=True).cast(pl.Int64).alias("rank"),
@@ -293,9 +291,7 @@ def _aggregate(
     aggregate.write_csv(output_path)
     per_fold_rows: dict[str, int] = {}
     for fold_id in fold_ids:
-        screened_summary = screening_root / f"fold_{fold_id:02d}_test" / "summary.json"
-        reused_summary = explainability_root / f"fold_{fold_id:02d}_test" / "summary.json"
-        summary_path = screened_summary if screened_summary.is_file() else reused_summary
+        summary_path = fold_path(fold_id, "summary.json")
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
         metadata = summary.get("metadata", {}) or {}
         if metadata.get("first_test_year_only", summary.get("first_test_year_only")) is not True:
@@ -305,7 +301,7 @@ def _aggregate(
     manifest = {
         "folds": fold_ids,
         "feature_count": feature_count,
-        "methods": [spec[0] for spec in method_specs],
+        "methods": [spec[0] for spec in _METHODS],
         "coverage": "first calendar year of each fold's test split only",
         "first_test_year_only": True,
         "total_rows": sum(per_fold_rows.values()),
@@ -367,20 +363,31 @@ def main() -> None:
     screening_root = args.screening_dir or (args.output_dir / "feature_screening_first_test_year")
     screening_root.mkdir(parents=True, exist_ok=True)
     explainability_root = args.output_dir / "explainability"
+    dataset_kwargs = {
+        "execution_mode": config.trading.execution_mode,
+        "lookback_context": config.walk_forward.lookback_context,
+        "short_capacity_limit_enabled": config.trading.tw_short_capacity_limit_enabled,
+        "tw_corporate_action_mode": config.trading.tw_corporate_action_mode,
+        "day_trade_unlimited_margin_conversion": config.trading.tw_day_trade_unlimited_margin_conversion,
+    }
     reusable: list[int] = []
     if bool(args.reuse_complete_explainability):
+        panel_generation = explain._research_panel_generation(panel)
         for fold_id in fold_ids:
-            expected_rows = explain._estimated_first_test_year_explain_rows(
-                folds_by_id[fold_id],
-                panel,
-                lookback=config.training.lookback,
-                max_rows=0,
-            )
+            if panel_generation is None:
+                break
+            dataset = explain._first_test_year_dataset(panel, folds_by_id[fold_id],
+                config.training.lookback, allow_empty=True, **dataset_kwargs)
+            dates = panel.dates[dataset.valid_indices]
             if _valid_reuse_fold(
                 fold_id,
-                expected_rows=expected_rows,
+                dates=dates,
+                feature_names=panel.feature_names,
+                checkpoint=args.output_dir / f"fold_{fold_id:02d}" / "checkpoint_best.pt",
                 explainability_root=explainability_root,
                 ig_steps=int(args.ig_steps),
+                amp_dtype=str(args.amp_dtype),
+                panel_generation=panel_generation,
             ):
                 reusable.append(fold_id)
     missing = [fold_id for fold_id in fold_ids if fold_id not in reusable]
@@ -391,6 +398,7 @@ def main() -> None:
         world_size=world_size,
         lookback=config.training.lookback,
         max_rows=0,
+        **dataset_kwargs,
     )
     if rank == 0:
         print(
@@ -421,14 +429,7 @@ def main() -> None:
             fold_panel,
             folds_by_id[fold_id],
             config.training.lookback,
-            execution_mode=getattr(config.trading, "execution_mode", "naive"),
-            lookback_context=config.walk_forward.lookback_context,
-            short_capacity_limit_enabled=bool(
-                getattr(config.trading, "tw_short_capacity_limit_enabled", True)
-            ),
-            tw_corporate_action_mode=str(
-                getattr(config.trading, "tw_corporate_action_mode", "avoid")
-            ),
+            **dataset_kwargs,
         )
         source = explain._sample_dataset_source(dataset, 0, "even")
         gradient, ig, timing = _screen_source(
@@ -481,6 +482,7 @@ def main() -> None:
             list(panel.feature_names),
             screening_root=screening_root,
             explainability_root=explainability_root,
+            reusable=set(reusable),
         )
         print(f"feature screening output: {output_path}")
     if initialized_here:

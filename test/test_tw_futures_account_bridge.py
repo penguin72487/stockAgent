@@ -266,7 +266,7 @@ def test_training_boundary_event_is_consumed_once_with_additive_credit():
     assert chunk_grad[0].abs().item() > 0
 
     from stockagent.training.loss import risk_aware_loss
-    with pytest.raises(ValueError, match="unweighted additive log utility"):
+    with pytest.raises(ValueError, match="additive log utility or a dated decision adjoint"):
         risk_aware_loss(actions[:1], torch.zeros(1, 1), torch.ones(1, 1, dtype=torch.bool),
                         objective="log_utility", execution_mode="tw_stock_context_futures_portfolio",
                         log_utility_risk_aversion=1., futures_account_calendar=first.calendar)
@@ -317,7 +317,8 @@ def test_evaluation_chunk_merge_retains_original_dated_account_and_state():
         merge_futures_account_calendar_results([training_result, b], source.calendar)
 
 
-def test_padded_gather_trims_only_duplicate_suffix_and_keeps_exact_gradient():
+@pytest.mark.parametrize("use_validated_split_masks", [False, True])
+def test_padded_gather_trims_only_duplicate_suffix_and_keeps_exact_gradient(use_validated_split_masks):
     daily, source = _source()
     split = SimpleNamespace(_valid_indices_cpu=torch.tensor([0, 1, 1, 1]),
                             sample_mask=torch.tensor([True, True, False, False]),
@@ -335,16 +336,18 @@ def test_padded_gather_trims_only_duplicate_suffix_and_keeps_exact_gradient():
         aux["_final_equity_scale"] = result.account_ledger.final_equity_scale
         return -result.decision_log_returns.sum()
     loss = bind_padded_futures_account_loss(exact_loss, source=source, split=split,
-                                            start=0, stop=4, device=torch.device("cpu"))
+                                            start=0, stop=4, device=torch.device("cpu"),
+                                            use_validated_split_masks=use_validated_split_masks)
     # Concatenation represents the ordered outputs after the rank-wise DDP
     # gather. Padded model rows must get exactly zero action gradients.
     rank0 = torch.tensor([[.5], [0.]], requires_grad=True)
     rank1 = torch.tensor([[.8], [-.8]], requires_grad=True)
     actions = torch.cat((rank0, rank1), dim=0)
     aux = {"_capture_daily_log_returns": True}
+    row_mask = None if use_validated_split_masks else split.sample_mask
     result = loss(actions, torch.zeros(4, 1), torch.ones(4, 1, dtype=torch.bool),
-                  objective="log_utility", sample_mask=split.sample_mask,
-                  state_advance_mask=split.sample_mask.clone(), benchmark_returns=torch.zeros(4),
+                  objective="log_utility", sample_mask=row_mask,
+                  state_advance_mask=row_mask, benchmark_returns=torch.zeros(4),
                   symbol_indices=torch.arange(4), aux_outputs=aux,
                   overnight_log_returns=torch.from_numpy(daily.integer_execution[[0, 1, 1, 1]]))
     reference_actions = rank0.detach().clone().requires_grad_()

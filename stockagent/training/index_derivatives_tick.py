@@ -113,12 +113,14 @@ def _tick_artifact_contract(
     dataset: IndexDerivativesTickDataset,
     config: ExperimentConfig,
 ) -> dict[str, Any]:
+    from stockagent.backtest.tw_option_account import OPTION_ACCOUNT_EVENT_ABI
     return {
         **canonical_mode_artifact_contract(config.trading.execution_mode),
         "checkpoint_schema_version": TICK_CHECKPOINT_SCHEMA_VERSION,
         "dataset_schema_version": TICK_DATASET_SCHEMA_VERSION,
         "feature_contract_version": TICK_FEATURE_CONTRACT_VERSION,
         "execution_contract_version": _execution_contract_version(config),
+        **({'option_cash_account_contract': OPTION_ACCOUNT_EVENT_ABI} if _option_mode(config) else {}),
         "feature_names": list(_feature_names(config)),
         "dataset_source_manifest_sha256": dataset.manifest[
             "source_manifest_sha256"

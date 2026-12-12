@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 
 import polars as pl
+from stockagent.data.polars_io import scan_parquet as scan_source_parquet
 
 from stockagent.data.tw_public_release_schedule import RULES, next_session, schedule_lookup
 from stockagent.data.tw_feature_semantic_report import semantic_role
@@ -56,7 +57,7 @@ def mops_native(path: Path, candidates: pl.DataFrame, symbols: list[str]) -> tup
     year,quarter=map(int,m.groups()); month=quarter*3
     end=date(year,month,calendar.monthrange(year,month)[1])
     start=date(year,month-2,1);year_start=date(year,1,1)
-    frame=pl.scan_parquet(path).filter(pl.col("entity_identifier").is_in(symbols)).select(
+    frame=scan_source_parquet(path).filter(pl.col("entity_identifier").is_in(symbols)).select(
         "archive_sha256","document_sha256","source_member","entity_identifier",
         "concept","unit_ref","dimensions_json","period_start","period_end","period_instant",
         "decimal_value","value_parse_status")

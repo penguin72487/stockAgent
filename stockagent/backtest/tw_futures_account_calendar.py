@@ -172,10 +172,13 @@ def run_futures_account_calendar_torch(
                 or decision_state_advance.dtype != torch.bool or account_state_advance.dtype != torch.bool
                 or decision_state_advance.device != actions.device or account_state_advance.device != actions.device):
             raise ValueError("advance masks must explicitly cover decisions and account events on the action device")
-        order = torch.empty(len(calendar.dates), dtype=torch.long, device=actions.device)
-        order[torch.as_tensor(calendar.decision_indices, device=actions.device)] = torch.arange(n, device=actions.device)
-        order[torch.as_tensor(calendar.account_only_indices, device=actions.device)] = n + torch.arange(e, device=actions.device)
-        advance = torch.cat((decision_state_advance, account_state_advance)).index_select(0, order)
+        if e == 0:
+            advance = decision_state_advance.contiguous()
+        else:
+            order = torch.empty(len(calendar.dates), dtype=torch.long, device=actions.device)
+            order[torch.as_tensor(calendar.decision_indices, device=actions.device)] = torch.arange(n, device=actions.device)
+            order[torch.as_tensor(calendar.account_only_indices, device=actions.device)] = n + torch.arange(e, device=actions.device)
+            advance = torch.cat((decision_state_advance, account_state_advance)).index_select(0, order)
     result = run_tw_futures_portfolio_integer_torch(
         actions, execution, initial_capital=initial_capital, state_advance_mask=advance,
         initial_quantities=initial_quantities, initial_equity_scale=initial_equity_scale,

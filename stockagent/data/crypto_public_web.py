@@ -15,6 +15,9 @@ from typing import Callable
 
 import numpy as np
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet
+from stockagent.data.working_parquet import source_is_file
+from stockagent.data.partitioned_parquet import discover_sources
 
 
 MARKET_SYMBOL = "__MARKET__"
@@ -190,9 +193,9 @@ def fred_macro_rows(
     path: Path, dates: list[str]
 ) -> tuple[pl.DataFrame, dict[str, object]]:
     rows = _empty_market_rows(dates, FRED_FEATURES)
-    if not path.is_file():
+    if not source_is_file(path):
         return pl.from_dicts(rows), {"status": "missing", "path": str(path)}
-    raw = pl.read_parquet(path)
+    raw = read_source_parquet(path)
     required = {"series_id", "observation_date", "value", "available_at_utc"}
     if missing := required - set(raw.columns):
         raise ValueError(f"FRED macro observations missing columns: {sorted(missing)}")
@@ -289,7 +292,7 @@ def sec_etf_filing_rows(
     dates: list[str],
     symbol_bases: dict[str, str],
 ) -> tuple[pl.DataFrame, dict[str, object]]:
-    paths = sorted(sec_root.glob("*/filings.parquet"))
+    paths = sorted(discover_sources(sec_root, '*/filings.parquet'))
     market_rows = _empty_market_rows(dates, SEC_MARKET_FEATURES)
     if not paths:
         return pl.from_dicts(market_rows), {
@@ -298,7 +301,7 @@ def sec_etf_filing_rows(
         }
     raw = pl.concat(
         [
-            pl.read_parquet(
+            read_source_parquet(
                 path,
                 columns=[
                     "accession_number",
@@ -418,7 +421,7 @@ def coinmetrics_vintage_rows(
         asset = _base_candidate(raw_base).lower()
         if (
             asset in COINMETRICS_SAFE_ASSET_IDS
-            and (vintage_root / f"{asset}_vintages.parquet").is_file()
+            and source_is_file(vintage_root / f"{asset}_vintages.parquet")
         ):
             by_asset.setdefault(asset, []).append(symbol)
     output: list[dict[str, object]] = []
@@ -431,7 +434,7 @@ def coinmetrics_vintage_rows(
     for asset, symbols in by_asset.items():
         path = vintage_root / f"{asset}_vintages.parquet"
         raw = (
-            pl.scan_parquet(path)
+            scan_source_parquet(path)
             .filter(
                 pl.col("metric").is_in(target_metrics) & pl.col("value").is_not_null()
             )
@@ -537,7 +540,7 @@ def coinmetrics_vintage_rows(
 
 
 def _snapshot_files(root: Path, dataset: str) -> list[Path]:
-    return sorted((root / "snapshots" / dataset).glob("**/*.parquet"))
+    return sorted(discover_sources(root / "snapshots" / dataset, '**/*.parquet'))
 
 
 def coingecko_snapshot_rows(
@@ -552,13 +555,13 @@ def coingecko_snapshot_rows(
         return pl.from_dicts(market_rows), {"status": "missing", "path": str(root)}
     globals_: list[dict[str, object]] = []
     for path in global_paths:
-        for item in pl.read_parquet(path).to_dicts():
+        for item in read_source_parquet(path).to_dicts():
             available = _parse_utc(item.get("available_at_utc"))
             if available is not None:
                 globals_.append({**item, "available": available})
     snapshots: list[tuple[datetime, pl.DataFrame]] = []
     for path in market_paths:
-        frame = pl.read_parquet(path)
+        frame = read_source_parquet(path)
         available = _parse_utc(frame["available_at_utc"][0]) if frame.height else None
         if available is not None:
             snapshots.append((available, frame))
@@ -672,13 +675,13 @@ def etf_issuer_snapshot_rows(
 ) -> tuple[pl.DataFrame, dict[str, object]]:
     holdings_path = root / "normalized" / "issuer_holdings_snapshots.parquet"
     reserves_path = root / "normalized" / "issuer_reserve_snapshots.parquet"
-    if not holdings_path.is_file() and not reserves_path.is_file():
+    if not source_is_file(holdings_path) and not source_is_file(reserves_path):
         return pl.DataFrame(), {"status": "missing", "path": str(root)}
     holdings = (
-        pl.read_parquet(holdings_path) if holdings_path.is_file() else pl.DataFrame()
+        read_source_parquet(holdings_path) if source_is_file(holdings_path) else pl.DataFrame()
     )
     reserves = (
-        pl.read_parquet(reserves_path) if reserves_path.is_file() else pl.DataFrame()
+        read_source_parquet(reserves_path) if source_is_file(reserves_path) else pl.DataFrame()
     )
     holding_records: list[dict[str, object]] = []
     for item in holdings.to_dicts() if holdings.height else []:

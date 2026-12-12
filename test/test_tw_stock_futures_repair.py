@@ -30,6 +30,15 @@ def test_ranged_official_block_inventory_maps_lifetimes_sums_real_rows_and_cover
     assert result['block_volume'].to_list()==[5,0]
     assert result['outright_volume'].to_list()==[0,20]
     assert official['outright_volume'].to_list()==[5,20]
+    night = official.with_columns(pl.lit(200).alias('outright_volume'),
+                                  pl.lit('盤後').alias('market_session'))
+    night_result, _ = apply_block_evidence(night, path, market_session='盤後')
+    assert night_result['block_volume'].to_list() == [100, 0]
+    assert night_result['outright_volume'].to_list() == [100, 200]
+    with pytest.raises(ValueError, match='session differs'):
+        apply_block_evidence(night, path)
+    with pytest.raises(ValueError, match='session differs'):
+        apply_block_evidence(official, path, market_session='盤後')
     with pytest.raises(ValueError,match='cover selected'):
         apply_block_evidence(official.with_columns(pl.lit(date(2025,1,2)).alias('date')),path)
     atomic_write_json(path,dict(source='taifex_official_block_volume_inventory_v1',sources=[source,source]))
@@ -48,6 +57,33 @@ def test_repair_tasks_keep_adjusted_and_unobserved_held_contract_days():
     assert (tasks[0].start, tasks[0].end) == (date(2024,9,24), date(2024,9,25))
     assert tasks[0].method == 'kbars'
     assert len(repair_tasks(inventory, gaps, method='ticks')) == 2
+
+
+def test_official_spread_evidence_keeps_session_volume_and_cache_identity_separate(tmp_path):
+    raw = tmp_path / 'sessions.csv'
+    raw.write_text('交易日期,契約,到期月份(週別),成交量,開盤價,最高價,最低價,收盤價,交易時段\n'
+        '2026/09/10,CAF,202610,100,100,110,90,105,一般\n'
+        '2026/09/10,CAF,202609/202610,25,1,1,1,1,一般\n'
+        '2026/09/10,CAF,202610,40,105,108,102,107,盤後\n'
+        '2026/09/10,CAF,202609/202610,10,1,1,1,1,盤後\n', encoding='cp950')
+    manifest = tmp_path / 'source.json'
+    atomic_write_json(manifest, {'receipts': [{'path': str(raw), 'sha256': sha256_file(raw)}]})
+    keys = pl.DataFrame({'date': [date(2026, 9, 10)], 'physical_contract': ['CAF:202610']})
+    day = official_day_evidence(manifest, keys, tmp_path / 'day')
+    night = official_day_evidence(manifest, keys, tmp_path / 'night', market_session='盤後')
+    assert day['outright_volume'].item() == 75
+    assert night['outright_volume'].item() == 30
+    proof = json.loads((tmp_path / 'night/official_evidence_manifest.json').read_text())
+    assert proof['source'] == 'taifex_complete_session_and_spread_legs_v3'
+    assert proof['market_session'] == '盤後'
+    with pytest.raises(ValueError, match='different source/volume contract'):
+        official_day_evidence(manifest, keys, tmp_path / 'bad', reuse_verified_cache=tmp_path / 'night')
+    restored = official_day_evidence(manifest, keys, tmp_path / 'restored',
+                                    market_session='盤後', reuse_verified_cache=tmp_path / 'night')
+    assert restored.equals(night)
+    with pytest.raises(ValueError, match='day-session spread research'):
+        official_day_evidence(manifest, keys, tmp_path / 'bad-policy', market_session='盤後',
+                             spread_research_policy=tmp_path / 'policy.json')
 
 
 def test_repair_tasks_never_silently_drop_unknown_identity():

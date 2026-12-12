@@ -8,6 +8,7 @@ performed while reading. Old generations and failed writes remain recoverable.
 from __future__ import annotations
 
 import base64
+from bisect import bisect_right
 from datetime import date
 import fcntl
 import hashlib
@@ -18,6 +19,8 @@ from pathlib import Path
 import re
 import time
 import uuid
+from collections import OrderedDict
+import threading
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -29,6 +32,57 @@ ROW_PARTS_CONTRACT = "ordered_row_parts_parquet_v1"
 MANIFEST_SUFFIX = ".manifest.json"
 MAX_MANIFEST_BYTES = 16 * 1024**2
 MAX_MEMBERS = 4096
+
+_MEMBER_PROOFS = OrderedDict()
+_MEMBER_PROOF_LOCK = threading.Lock()
+_MEMBER_PROOF_BYTES = 0
+_MEMBER_PROOF_LIMIT = 64*1024**2
+
+
+def clear_source_validation_cache():
+    global _MEMBER_PROOF_BYTES
+    with _MEMBER_PROOF_LOCK:
+        _MEMBER_PROOFS.clear()
+        _MEMBER_PROOF_BYTES = 0
+
+
+def _verified_member(path, before, digest, *, reuse, previously_hashed=False):
+    """Reuse only a full SHA/footer proof of the same readonly generation.
+
+    Every opening still checks complete inode/ctime/mode/xattr signatures.
+    Independent readback explicitly disables this bounded process cache.
+    """
+    global _MEMBER_PROOF_BYTES
+    key = (str(path),json.dumps(before,sort_keys=True,separators=(',',':')),digest)
+    if reuse:
+        with _MEMBER_PROOF_LOCK:
+            saved = _MEMBER_PROOFS.get(key)
+            if saved is not None:
+                _MEMBER_PROOFS.move_to_end(key)
+                return saved[:2]
+    if not previously_hashed and stable_payload_hash(path,before) != digest:
+        raise ValueError('partition member content proof mismatch')
+    with pq.ParquetFile(path) as parquet:
+        metadata,schema = parquet.metadata,parquet.schema_arrow
+        if any(metadata.row_group(i).column(j).file_path
+               for i in range(metadata.num_row_groups) for j in range(metadata.num_columns)):
+            raise ValueError('partition member references external column bytes')
+    if payload_info(path) != before:
+        raise ValueError('partition member changed during validation')
+    if reuse and not previously_hashed:
+        charge = max(4096,metadata.serialized_size*4+len(key[1])*2)
+        if charge <= _MEMBER_PROOF_LIMIT:
+            with _MEMBER_PROOF_LOCK:
+                previous = _MEMBER_PROOFS.pop(key,None)
+                if previous is not None:
+                    _MEMBER_PROOF_BYTES -= previous[2]
+                while _MEMBER_PROOFS and (_MEMBER_PROOF_BYTES+charge > _MEMBER_PROOF_LIMIT
+                                          or len(_MEMBER_PROOFS) >= 8192):
+                    _old,value = _MEMBER_PROOFS.popitem(last=False)
+                    _MEMBER_PROOF_BYTES -= value[2]
+                _MEMBER_PROOFS[key] = (metadata,schema,charge)
+                _MEMBER_PROOF_BYTES += charge
+    return metadata,schema
 
 
 def _manifest_location(path: Path):
@@ -73,6 +127,14 @@ def resolve_source(path: str | Path) -> Path:
         if path.exists():
             raise ValueError(f"ambiguous legacy/partitioned source: {path}")
         return alternative
+    # Explicit provider references live in their own namespace. A preserved
+    # legacy baseline is not an ambiguous second current head: the reference
+    # names and hashes one sealed generation. Adjacent legacy/manifest
+    # ambiguity above remains an error.
+    from stockagent.data.working_parquet import resolve_working_source
+    working = resolve_working_source(path)
+    if working != path:
+        return working
     return path
 
 
@@ -80,17 +142,111 @@ def source_exists(path: str | Path) -> bool:
     return resolve_source(path).is_file()
 
 
-def discover_sources(root: str | Path, pattern: str = "*_features.parquet") -> list[Path]:
+def discover_sources(root: str | Path, pattern: str = "*_features.parquet", *,
+                     logical_paths: bool = False) -> list[Path]:
+    """Find table names, or their fixed sources for callers pinning the read.
+
+    Per-table auditors can defer pointer validation until they open each table,
+    so a damaged reference is reported against its own symbol.
+    """
     root = Path(root)
-    return sorted(resolve_source(path) for path in (
+    family = root.parent/'manifest.json'
+    membership_marker = root/'.source_membership.json'
+    if membership_marker.is_file():
+        if (membership_marker.stat().st_size > 4096
+                or json.loads(membership_marker.read_bytes()) != {
+                    'contract':'sealed_table_membership_v1','manifest':'../manifest.json'}
+                or not family.is_file() or family.stat().st_size > MAX_MANIFEST_BYTES):
+            raise ValueError('invalid published source membership selector')
+        body = json.loads(family.read_bytes())
+        if body.get('working_table_membership_contract') == 'sealed_table_membership_v1':
+            membership = body.get('table_memberships',{}).get(root.name)
+            if membership is not None:
+                import fnmatch
+                if not isinstance(membership,dict):
+                    raise ValueError('invalid published source membership')
+                paths = []
+                for name,relative in sorted(membership.items()):
+                    if (Path(name).name != name or not isinstance(relative,str)
+                            or Path(relative).is_absolute() or '..' in Path(relative).parts):
+                        raise ValueError('published source membership escaped its root')
+                    if fnmatch.fnmatchcase(name,pattern):
+                        member = root/relative
+                        if logical_name(member) != name:
+                            raise ValueError('published source membership name differs')
+                        paths.append(member)
+                return paths
+        raise ValueError('published source membership unavailable')
+    paths = sorted(set(path for path in (
         *root.glob(pattern),
         *(path.with_name(path.name.removesuffix(MANIFEST_SUFFIX))
           for path in root.glob(pattern + MANIFEST_SUFFIX)),
-    ))
+        *(path.with_name(path.name.removesuffix('.source.json'))
+          for path in root.glob(pattern + '.source.json')),
+    ) if '_working_incremental_v1' not in path.relative_to(root).parts
+        and not any(part.endswith(MANIFEST_SUFFIX+'.parts') for part in path.relative_to(root).parts)))
+    return paths if logical_paths else list(dict.fromkeys(resolve_source(path) for path in paths))
 
 
 def logical_name(path: str | Path) -> str:
-    return Path(path).name.removesuffix(MANIFEST_SUFFIX)
+    path = Path(path)
+    location = _manifest_location(path)
+    if location is not None and location[2] is not None:
+        return location[1].removesuffix('.parts').removesuffix(MANIFEST_SUFFIX)
+    return path.name.removesuffix(MANIFEST_SUFFIX)
+
+
+def logical_origin(path: str | Path) -> Path:
+    """Find the original table location for ancillary receipts and rules.
+
+    This is a naming operation only: value reads still use the selected
+    generation and must not follow a newer logical head through this path.
+    """
+    path = Path(path)
+    location = _manifest_location(path)
+    if location is None:
+        return path
+    base, _, _ = location
+    from stockagent.data.working_parquet import DIRECTORY
+    if base.parent.name == DIRECTORY and re.fullmatch(r"[a-f0-9]{24}", base.name):
+        base = base.parent.parent
+    return base / logical_name(path)
+
+
+class _LogicalMetadata:
+    """Read-only row-group metadata of one already verified source snapshot.
+
+    Never append row groups to a physical member's FileMetaData: readers reuse
+    those same footers and must continue addressing only that physical file.
+    """
+
+    def __init__(self, source):
+        self.num_rows = source.rows
+        self.metadata = source.schema.metadata
+        self._footers = source.member_footers
+        if not self._footers:
+            # Schema-only in-memory metadata handles a valid empty manifest
+            # without inventing a disk member or flattening nested fields.
+            stream = pa.BufferOutputStream()
+            pq.write_metadata(source.schema, stream)
+            self._footers = (pq.read_metadata(pa.BufferReader(stream.getvalue())),)
+        self.num_columns = self._footers[0].num_columns
+        self._ends = []
+        for footer in self._footers:
+            self._ends.append((self._ends[-1] if self._ends else 0) + footer.num_row_groups)
+        self.num_row_groups = self._ends[-1] if self._ends else 0
+        self.schema = self._footers[0].schema
+
+    def row_group(self, index):
+        if type(index) is not int or not 0 <= index < self.num_row_groups:
+            raise IndexError('logical Parquet row-group index out of range')
+        member = bisect_right(self._ends, index)
+        offset = self._ends[member - 1] if member else 0
+        return self._footers[member].row_group(index - offset)
+
+
+class ParquetSourceReferenceChanged(ValueError):
+    """The working source advanced to another generation during a read."""
 
 
 class ParquetSource:
@@ -101,11 +257,18 @@ class ParquetSource:
     mutable manifest pointer is fenced as well, so no mixed generation passes.
     """
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, verify_cache=True, _member_witness=None):
+        if not verify_cache and _member_witness is not None:
+            raise ValueError('independent readback cannot use a retained member witness')
+        self.requested_path = Path(path)
+        from stockagent.data.working_parquet import reference_path
+        ref = reference_path(self.requested_path)
+        self._working_reference = (ref, payload_info(ref) if ref.is_file() else None)
         self.path = resolve_source(path).resolve(strict=True)
         self.before = payload_info(self.path)
         self.manifest = None
         self.byte_sha256 = None
+        self._sealed_live_pointer = None
         self.members = []
         self.signatures = []
         self._metadata = []
@@ -142,6 +305,8 @@ class ParquetSource:
         if archived_digest is not None and (manifest["manifest_sha256"] != archived_digest
                                             or self.before["mode"] & 0o222):
             raise ValueError("immutable generation path/content mismatch")
+        if archived_digest is not None:
+            self._sealed_live_pointer = base / namespace.removesuffix('.parts')
         self.schema = pa.ipc.read_schema(pa.BufferReader(base64.b64decode(manifest["schema"], validate=True)))
         row_parts = manifest["contract"] == ROW_PARTS_CONTRACT
         if not row_parts and not pa.types.is_date32(self.schema.field(manifest["date_column"]).type):
@@ -172,14 +337,8 @@ class ParquetSource:
                 raise ValueError("redirected partition member")
             before = payload_info(member)
             if (before["mode"] & 0o222 or before["uid"] != os.geteuid()
-                    or before["size"] != proof["bytes"]
-                    or stable_payload_hash(member, before) != proof["sha256"]):
+                    or before["size"] != proof["bytes"]):
                 raise ValueError("partition member content proof mismatch")
-            with pq.ParquetFile(member) as parquet:
-                if (parquet.metadata.num_rows != proof["rows"]
-                        or not parquet.schema_arrow.remove_metadata().equals(self.schema.remove_metadata())):
-                    raise ValueError("partition member schema/row mismatch")
-                self._metadata.append(parquet.metadata)
             self.members.append(member)
             self.signatures.append(before)
             total += proof["rows"]
@@ -188,7 +347,19 @@ class ParquetSource:
             raise ValueError("partition row accounting mismatch")
         self.rows = total
         self.manifest = manifest
+        # A provider can bind a previously verified local base to all current
+        # file identities. Ordinary readers continue to require member SHA.
+        previously_hashed = (_member_witness is not None and _member_witness.matches(self))
+        for member, before, proof in zip(self.members, self.signatures, proofs, strict=True):
+            metadata,schema = _verified_member(member,before,proof['sha256'],reuse=verify_cache,
+                                               previously_hashed=previously_hashed)
+            if (metadata.num_rows != proof['rows']
+                    or not schema.remove_metadata().equals(self.schema.remove_metadata())):
+                raise ValueError('partition member schema/row mismatch')
+            self._metadata.append(metadata)
         self.verify()
+        if _member_witness is not None and not previously_hashed:
+            _member_witness.record(self)
 
     def __enter__(self):
         return self
@@ -198,8 +369,32 @@ class ParquetSource:
             self.verify()
 
     def verify(self):
-        if payload_info(self.path) != self.before:
-            raise ValueError(f"Parquet source pointer changed during read: {self.path}")
+        ref, before = self._working_reference
+        if ((payload_info(ref) if ref.is_file() else None) != before
+                or resolve_source(self.requested_path).resolve(strict=True) != self.path):
+            raise ParquetSourceReferenceChanged('Parquet source reference changed during read')
+        current = payload_info(self.path)
+        if current != self.before:
+            # Older writers hardlinked the moving head to its sealed archive.
+            # Advancing that head removes one link from the *same* immutable
+            # archive inode. Accept only this exact legacy transition after a
+            # complete byte recheck; a live pointer or changed member still
+            # retains the strict generation fence.
+            stable_fields = set(self.before) - {'ctime_ns', 'nlink'}
+            live = self._sealed_live_pointer
+            admissible = (live is not None
+                and self.before['nlink'] - current['nlink'] == 1
+                and current['nlink'] >= 1
+                and all(current[key] == self.before[key] for key in stable_fields))
+            if admissible:
+                live_before = payload_info(live)
+                admissible = ((live_before['device'], live_before['inode']) !=
+                              (current['device'], current['inode'])
+                    and stable_payload_hash(self.path, current) == self.byte_sha256
+                    and payload_info(live) == live_before)
+            if not admissible:
+                raise ValueError(f"Parquet source pointer changed during read: {self.path}")
+            self.before = current
         for path, before in zip(self.members, self.signatures, strict=True):
             if payload_info(path) != before:
                 raise ValueError(f"Parquet source member changed during read: {path}")
@@ -213,6 +408,47 @@ class ParquetSource:
         of parsing the same metadata a second time for a column projection.
         """
         return tuple(self._metadata)
+
+    @property
+    def schema_arrow(self):
+        """Logical source metadata is preserved even when members share bytes."""
+        return self.schema
+
+    @property
+    def metadata(self):
+        return _LogicalMetadata(self)
+
+    def read(self, columns=None, use_threads=True):
+        """Projected full read for existing receipt-bound columnar consumers."""
+        self.verify()
+        tables = []
+        for path, footer in zip(self.members, self._metadata, strict=True):
+            with pq.ParquetFile(path, memory_map=True, metadata=footer) as parquet:
+                tables.append(parquet.read(columns=columns, use_threads=use_threads))
+        schema = self.schema if columns is None else pa.schema(
+            [self.schema.field(name) for name in columns], metadata=self.schema.metadata)
+        result = (pa.concat_tables(tables).replace_schema_metadata(schema.metadata)
+                  if tables else pa.Table.from_batches([], schema=schema))
+        self.verify()
+        return result
+
+    def iter_batches(self, batch_size=65536, columns=None, use_threads=True):
+        """Stream ordered members; decoding remains inside the source fence.
+
+        Batch size is a maximum, not a promise to join adjacent members in RAM.
+        Both fences run even when a consumer closes the iterator early.
+        """
+        if type(batch_size) is not int or batch_size <= 0:
+            raise ValueError('positive Parquet batch size required')
+        self.verify()
+        try:
+            for path, footer in zip(self.members, self._metadata, strict=True):
+                with pq.ParquetFile(path, memory_map=True, metadata=footer) as parquet:
+                    for batch in parquet.iter_batches(batch_size=batch_size, columns=columns,
+                                                       use_threads=use_threads):
+                        yield batch.replace_schema_metadata(self.schema.metadata)
+        finally:
+            self.verify()
 
     def table(self, *, columns=None, filters=None, tail_rows=None):
         self.verify()
@@ -287,7 +523,7 @@ def source_paths(paths):
     result = []
     for path in paths:
         path = resolve_source(path)
-        if path.name.endswith(MANIFEST_SUFFIX):
+        if is_partition_manifest(path):
             with ParquetSource(path) as source:
                 result.extend(source.source_paths())
         else:
@@ -314,13 +550,14 @@ def write_partitioned_table(table: pa.Table, path: str | Path, *, period="year",
     """
     from contextlib import ExitStack
     import pyarrow.compute as pc
-    from downloader.artifact_io import atomic_write_json, sha256_file
+    from downloader.artifact_io import atomic_write_json
     from stockagent.data.tw_public_incremental import table_content_sha256
     from stockagent.data_sync.cache_capacity import (
         GenerationWriteBudget, load_capacity_policy, reserve_cache_write,
     )
     from stockagent.data_sync.factorized_projection_reuse import seal_new_file
     from stockagent.data_sync.desync_snapshots import _fsync_directory
+    from stockagent.data_sync.source_seals import commit_batch, hash_sealed_member
 
     started = time.perf_counter()
     phases = {}
@@ -338,10 +575,12 @@ def write_partitioned_table(table: pa.Table, path: str | Path, *, period="year",
     if not isinstance(parquet_options, (dict, type(None))):
         raise ValueError("unsupported explicit partition Parquet encoding")
     options = {"compression": "snappy", "row_group_size": 64_000, **(parquet_options or {})}
-    if (set(options) - {"compression", "row_group_size", "use_dictionary", "use_byte_stream_split"}
+    if (set(options) - {"compression", "row_group_size", "use_dictionary", "use_byte_stream_split",
+                       "use_compliant_nested_type"}
             or options["compression"] not in ("snappy", "zstd", None)
             or type(options["row_group_size"]) is not int or not 1 <= options["row_group_size"] <= 1024**2
-            or any(type(options[name]) is not bool for name in ("use_dictionary", "use_byte_stream_split") if name in options)):
+            or any(type(options[name]) is not bool for name in ("use_dictionary", "use_byte_stream_split",
+                                                               "use_compliant_nested_type") if name in options)):
         raise ValueError("unsupported explicit partition Parquet encoding")
     if options.get("use_byte_stream_split"):
         options["use_byte_stream_split"] = [f.name for f in table.schema if pa.types.is_floating(f.type)]
@@ -411,6 +650,7 @@ def write_partitioned_table(table: pa.Table, path: str | Path, *, period="year",
                  "written_rows": 0, "reused_rows": sum(p["rows"] for p in kept),
                  "written_payload_bytes": 0, "old_generations_removed": 0,
                  "manifest_changed": True}
+        sealed_members = []
         planned, changed_bytes, changed_parts = [], 0, 0
         for raw_key, end in zip(run_keys, run_ends, strict=True):
             phase_started = time.perf_counter()
@@ -470,7 +710,7 @@ def write_partitioned_table(table: pa.Table, path: str | Path, *, period="year",
         # Admit only writes that are actually needed, including a metadata-only
         # generation. New members still have the original bounded serializer,
         # typed readback and durability gates before the pointer can advance.
-        growth = max(1024**2, changed_bytes * 3 + 2 * MAX_MANIFEST_BYTES
+        growth = max(1024**2, changed_bytes * 3 + 3 * MAX_MANIFEST_BYTES
                      + changed_parts * 512 * 1024)
         if write_budget is None:
             leases.enter_context(reserve_cache_write(namespace,
@@ -499,8 +739,10 @@ def write_partitioned_table(table: pa.Table, path: str | Path, *, period="year",
                 phases["roundtrip_proof"] = phases.get("roundtrip_proof", 0.0) + time.perf_counter() - phase_started
                 phase_started = time.perf_counter()
                 seal_new_file(target)
+                sealed = hash_sealed_member(target)
+                sealed_members.append(sealed)
                 proof = {"key": key, "path": str(target.relative_to(path.parent)),
-                    "sha256": sha256_file(target), "bytes": target.stat().st_size,
+                    "sha256": sealed.sha256, "bytes": sealed.identity[2],
                     "rows": part.num_rows, "values_sha256": values,
                     **({"row_start": raw_key} if row_parts else {
                         "min_date": pc.min(part[date_column]).as_py().isoformat(),
@@ -529,17 +771,20 @@ def write_partitioned_table(table: pa.Table, path: str | Path, *, period="year",
                 or payload_info(archived)["mode"] & 0o222):
             raise ValueError("immutable manifest archive changed; last-good pointer retained")
         _fsync_directory(namespace)
-        # The sealed archive inode is already durable. Publish those exact
-        # bytes once, without a second serialization/data fsync. Batch callers
-        # join all writers before their one final parent-directory barrier.
-        write_budget.charge(0)
+        # Keep the small moving head on its own inode. Sharing the archive
+        # inode makes a normal head advance change an old reader's ctime/link
+        # count. Payload parts remain shared; only these bounded metadata bytes
+        # are copied, charged and made durable before the pointer can advance.
         temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
         try:
-            os.link(archived, temporary, follow_symlinks=False)
+            with io.BufferedWriter(write_budget.open(temporary), buffer_size=1024**2) as stream:
+                stream.write(archived.read_bytes())
+            seal_new_file(temporary)
             os.replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
         if sync_directory:
             _fsync_directory(path.parent)
         phases["manifest_commit"] = time.perf_counter() - phase_started
+        commit_batch(archived, sealed_members)
         return finish_stats(manifest, archived)

@@ -7,7 +7,7 @@ never call a broker or fetch the network on a dashboard request.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 import hashlib
@@ -162,6 +162,7 @@ def _read_verified(path: Path, signature: tuple[int, ...]) -> dict[str, Any]:
             or data.get("row_count") != len(rows)):
         raise ValueError("invalid stock futures catalog proof")
     by_symbol: dict[str, list[str]] = {}
+    names: dict[str, set[str]] = {}
     for row in rows:
         if (not re.fullmatch(r"\d{4,6}[A-Z]?", row["symbol"])
                 or not re.fullmatch(r"[A-Z0-9]{2,5}", row["product"])
@@ -169,7 +170,10 @@ def _read_verified(path: Path, signature: tuple[int, ...]) -> dict[str, Any]:
             raise ValueError("invalid stock futures catalog record")
         if row["has_futures"]:
             by_symbol.setdefault(row["symbol"], []).append(row["product"])
-    return {**data, "by_symbol": by_symbol}
+            if isinstance(row.get("name"), str) and row["name"]:
+                names.setdefault(row["symbol"], set()).add(row["name"])
+    return {**data, "by_symbol": by_symbol,
+            "names": {symbol: next(iter(values)) for symbol, values in names.items() if len(values) == 1}}
 
 
 @dataclass(frozen=True)
@@ -178,6 +182,7 @@ class StockFuturesCatalog:
     observed_at: str | None
     reason: str
     products: dict[str, list[str]]
+    names: dict[str, str] = field(default_factory=dict)
 
     def membership(self, symbol: str) -> dict[str, Any]:
         code = str(symbol).strip().upper()
@@ -208,6 +213,7 @@ def load_stock_futures_catalog(path: Path | None = None, *, now: datetime | None
             raise ValueError("catalog timestamp has no timezone")
         age = (now or datetime.now(timezone.utc)) - observed
         reason = "stale_catalog" if age > MAX_AGE else "future_catalog" if age < timedelta(minutes=-5) else ""
-        return StockFuturesCatalog((str(target), *signature, reason), observed.isoformat(), reason, data["by_symbol"])
+        return StockFuturesCatalog((str(target), *signature, reason), observed.isoformat(), reason,
+                                   data["by_symbol"], data["names"])
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return StockFuturesCatalog((str(target), *signature, "invalid_catalog"), None, "missing_or_invalid_catalog", {})

@@ -5,6 +5,13 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 source "$repo_root/scripts/runtime_env.sh"
 
+# Native systemd has no login-shell Windows identity/PATH. Use the enrolled
+# bridge before measuring VHDX backing capacity; never relax that reserve.
+if ! ensure_enrolled_wsl_identity "$repo_root"; then
+  echo "[taifex-futures-daily] enrolled runtime identity unavailable" >&2
+  exit 75
+fi
+
 # This runner is scheduled after the TAIFEX day session has completed.  The
 # downloader's generic default is yesterday so that ad-hoc daytime invocations
 # fail conservatively, but using that default here made the scheduled archive
@@ -29,14 +36,15 @@ fi
 # will try again when capacity recovers.
 run_fintech_python "$repo_root/scripts/check_acquisition_capacity.py" \
   --path "$repo_root/data_tw_index_futures"
+run_fintech_python "$repo_root/scripts/check_acquisition_capacity.py" --path "$repo_root/data_tw_futures"
 
 run_fintech_python "$repo_root/scripts/download_tw_index_futures_day_session.py" \
   --output-dir "$repo_root/data_tw_index_futures" \
   --start-year 1998 \
   --end-date "$target_session"
 
-# Keep the contract-v4 training panel causally synchronized with the official
-# source archive. New adjusted/listed product codes must enter through the
+# Build the separate contract-v5 capacity release; the active v4 checkpoint
+# stays on its pinned source. New adjusted/listed codes enter through the
 # official TAIFEX master; an unknown code fails closed in the dataset builder.
 run_fintech_python "$repo_root/scripts/download_taifex_contract_codes.py" \
   --output "$repo_root/data_tw_futures/taifex_contract_codes.csv"
@@ -63,7 +71,8 @@ portfolio_rc=0
 run_fintech_python "$repo_root/scripts/build_taifex_futures_portfolio_daily.py" \
   --source "$repo_root/data_tw_index_futures/all_futures_daily_sessions.parquet" \
   --official-product-codes "$repo_root/data_tw_futures/taifex_contract_codes.csv" \
-  --output-root "$repo_root/data_tw_futures/taifex_portfolio_daily_v4" || portfolio_rc=$?
+  --slot-count 2560 \
+  --output-root "$repo_root/data_tw_futures/taifex_portfolio_daily_v5" || portfolio_rc=$?
 
 if (( membership_rc != 0 )); then
   echo "[taifex-futures-daily] stock-futures membership refresh failed: exit $membership_rc" >&2

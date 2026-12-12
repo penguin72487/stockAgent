@@ -3363,7 +3363,7 @@ def run_backtest_torch(
         raise ValueError("dual futures account execution requires the stock-context futures mode")
     from stockagent.models.futures_account_policy import is_futures_account_policy_packet
     account_policy = None
-    if is_futures_account_policy_packet(weights):
+    if is_futures_account_policy_packet(weights, exact_futures=mode == "tw_stock_context_futures_portfolio"):
         if (mode != "tw_stock_context_futures_portfolio" or long_only
                 or float(min_trade_weight) != 0 or float(gross_leverage) != 1
                 or normalize_portfolio_activation(portfolio_activation) != "pre_normalized"
@@ -3631,14 +3631,17 @@ def run_backtest_torch(
                     recoverable_backward=futures_portfolio_recoverable_backward,
                 )
                 result = dual.account_ledger
-                index = torch.as_tensor(futures_account_calendar.decision_indices,
-                                        device=weights.device, dtype=torch.long)
+                index = (
+                    torch.as_tensor(futures_account_calendar.decision_indices,
+                                    device=weights.device, dtype=torch.long)
+                    if len(futures_account_calendar.account_only_indices) else None
+                )
                 def decision_rows(value):
                     if value is None or value.shape[0] == 0:
                         return value
                     if value.shape[0] != len(futures_account_calendar.dates):
                         raise ValueError("dual futures account ledger history has an unexpected date axis")
-                    return value.index_select(0, index)
+                    return value if index is None else value.index_select(0, index)
                 quantities = decision_rows(result.contract_quantities_history)
                 history = (quantities.to(dtype=torch.float32) if quantities is not None
                            else result.weights_history.new_empty((0, weights.size(1))))

@@ -4175,7 +4175,8 @@ def test_final_group_checkpoint_collective_precedes_rank0_best_model_artifacts()
     assert "_save_group_checkpoint(" not in after_rank0_artifacts
     assert after_rank0_artifacts.index("_load_state_dict(model, checkpoint") > 0
     assert '_begin_rank0_store_synchronized_phase(\n            "final_fold_artifacts"' in source
-    assert "final_artifact_sync.finish(final_artifact_error)" in source
+    assert "with _final_fold_artifact_phase(\n            final_artifact_sync," in after_rank0_artifacts
+    assert "phase.finish(error)" in inspect.getsource(trainer_module._final_fold_artifact_phase)
     assert '_begin_rank0_store_synchronized_phase(\n            "final_postprocess"' in source
     assert "final_postprocess_sync.finish(final_postprocess_error)" in source
 

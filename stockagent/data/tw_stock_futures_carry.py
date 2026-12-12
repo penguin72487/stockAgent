@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet
 
 from downloader.artifact_io import sha256_file
 from stockagent.data.tw_stock_futures_minute import TAPE_FIELDS, EVENT_MINUTES, BAR_FIELDS
@@ -57,7 +58,7 @@ def load_carry_corporate_actions(path: str | Path, dates=None) -> pl.DataFrame:
         if (np.min(dates) < np.datetime64(receipt['coverage_start'])
                 or np.max(dates) > np.datetime64(receipt['coverage_end'])):
             raise ValueError('carry corporate-action archive does not cover the decision calendar')
-    events = pl.read_parquet(path)
+    events = read_source_parquet(path)
     pure_cash = ((pl.col('handling') == 'exact_cash') & pl.col('event_type').is_in(['息', '除息'])
                  & pl.col('cash_dividend_per_share').is_finite() & (pl.col('cash_dividend_per_share') >= 0)
                  & pl.col('announcement_date').is_not_null() & (pl.col('announcement_date') <= pl.col('date')))
@@ -72,7 +73,7 @@ def load_final_settlements(path: str | Path) -> pl.DataFrame:
     if (receipt.get("schema_version") != 1 or receipt.get("status") != "complete"
             or receipt.get("outputs", {}).get("futures_final_settlement_history", {}).get("sha256") != sha256_file(path)):
         raise ValueError("official final settlement receipt/SHA mismatch")
-    frame = pl.read_parquet(path).with_columns(
+    frame = read_source_parquet(path).with_columns(
         pl.concat_str("product", pl.lit(":"), "contract").alias("physical_contract"),
         pl.col("settlement_date").alias("date"),
     )
@@ -129,7 +130,7 @@ def _load_carry_official_evidence(path: str | Path) -> pl.DataFrame:
     for item in receipt['sources']:
         if sha256_file(Path(item['path'])) != item['sha256']:
             raise ValueError('carry no-trade raw archive SHA mismatch')
-    frame = pl.read_parquet(path)
+    frame = read_source_parquet(path)
     if frame.select('date', 'physical_contract').is_duplicated().any():
         raise ValueError('duplicate carry no-trade evidence')
     return frame

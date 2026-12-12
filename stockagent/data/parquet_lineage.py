@@ -9,7 +9,10 @@ from __future__ import annotations
 from pathlib import Path, PurePosixPath
 import re
 
-from stockagent.data.partitioned_parquet import CONTRACT as PARTITION_CONTRACT, ParquetSource, logical_name, resolve_source
+from stockagent.data.partitioned_parquet import (
+    CONTRACT as PARTITION_CONTRACT, ROW_PARTS_CONTRACT, MAX_MEMBERS,
+    ParquetSource, _manifest_location, logical_name, resolve_source,
+)
 from stockagent.data_sync.immutable_cache_files import stable_payload_hash
 
 CONTRACT = "parquet_byte_lineage_v1"
@@ -24,8 +27,13 @@ class ParquetLineage:
         if source.manifest is None:
             self.identity.update(bytes=source.before["size"], sha256=stable_payload_hash(source.path, source.before))
         else:
-            self.identity.update(manifest_contract=PARTITION_CONTRACT,
-                files=[{"path": Path(path).relative_to(source.path.parent).as_posix(), "bytes": size, "sha256": digest}
+            base = _manifest_location(source.path)[0]
+            from stockagent.data.working_parquet import DIRECTORY
+            if base.parent.name == DIRECTORY and re.fullmatch(r'[a-f0-9]{24}', base.name):
+                self.identity['storage_prefix'] = f'{DIRECTORY}/{base.name}'
+                base = base.parent.parent
+            self.identity.update(manifest_contract=source.manifest['contract'],
+                files=[{"path": Path(path).relative_to(base).as_posix(), "bytes": size, "sha256": digest}
                        for path, size, digest in source.fingerprints()])
         self.verify()
 
@@ -69,24 +77,30 @@ def inventory_hashes(identity, logical_relative):
     if identity["kind"] == "file":
         entries = [{"path": logical.name, "sha256": identity["sha256"]}]
     else:
-        if identity.get("manifest_contract") != PARTITION_CONTRACT:
+        if identity.get("manifest_contract") not in {PARTITION_CONTRACT, ROW_PARTS_CONTRACT}:
             raise ValueError("unsupported partition lineage contract")
         entries = identity.get("files")
-        if not isinstance(entries, list) or not 1 <= len(entries) <= 4097:
+        if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_MEMBERS + 1:
             raise ValueError("partition lineage member bound")
     result = {}
     pointer = logical.name + ".manifest.json"
+    prefix = identity.get('storage_prefix','')
+    if prefix and not re.fullmatch(r'_working_incremental_v1/[a-f0-9]{24}', prefix):
+        raise ValueError('invalid source storage namespace')
+    pointer = (prefix+'/' if prefix else '')+pointer
     for index, entry in enumerate(entries):
         name, digest = entry.get("path"), entry.get("sha256")
         if not isinstance(name, str) or not re.fullmatch(r"[a-f0-9]{64}", str(digest)):
             raise ValueError("invalid lineage member/hash")
         if identity["kind"] == "partitioned":
-            if ((index == 0 and name != pointer) or (index > 0 and not re.fullmatch(
+            if ((index == 0 and name != pointer and not re.fullmatch(
+                    re.escape(pointer) + r'\.parts/generation_[a-f0-9]{64}\.json', name))
+                    or (index > 0 and not re.fullmatch(
                     re.escape(pointer) + r"\.parts/p_[a-f0-9]{64}_[a-f0-9]{32}\.parquet", name))):
                 raise ValueError("lineage member escaped its source namespace")
         relative = (logical.parent / name).as_posix()
-        if relative in result:
-            raise ValueError("duplicate lineage member")
+        if relative in result and result[relative] != digest:
+            raise ValueError("conflicting duplicate lineage member")
         result[relative] = digest
     return result
 

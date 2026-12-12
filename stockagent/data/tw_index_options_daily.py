@@ -11,9 +11,12 @@ relative-to-ATM strike rank; it never filters the chain by future liquidity.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextlib import contextmanager
 from datetime import date
 from functools import lru_cache
 import csv
+import hashlib
+import json
 import math
 from pathlib import Path
 import re
@@ -32,12 +35,18 @@ from stockagent.data.tw_index_futures import (
     parse_taifex_trading_date,
 )
 from stockagent.data.tw_index_derivatives_tick import taifex_option_expiry
+from stockagent.data.taifex_option_calendar import (
+    CONTRACT as OPTION_CALENDAR_CONTRACT, OptionContractDates, TaifexOptionCalendar,
+)
+from stockagent.data.partitioned_parquet import (
+    ParquetSource, read_table as read_parquet_source, resolve_source,
+)
 
 
 TAIFEX_TXO_PRODUCT: Final[str] = "TXO"
 TAIFEX_TXO_MULTIPLIER: Final[float] = 50.0
-TAIFEX_OPTIONS_DAILY_DATA_CONTRACT_VERSION: Final[int] = 4
-TAIFEX_OPTIONS_FULL_CHAIN_DATA_CONTRACT_VERSION: Final[int] = 1
+TAIFEX_OPTIONS_DAILY_DATA_CONTRACT_VERSION: Final[int] = 5
+TAIFEX_OPTIONS_FULL_CHAIN_DATA_CONTRACT_VERSION: Final[int] = 2
 TAIFEX_OPTIONS_DAILY_PRICE_SOURCE: Final[str] = "taifex_daily_first_last_trade_proxy"
 TAIFEX_OPTION_SERIES_SCOPES: Final[tuple[str, str]] = ("monthly", "weekly")
 TaifexOptionSeriesScope = Literal["monthly", "weekly"]
@@ -203,6 +212,7 @@ class _OptionDailyRow:
     last_ask: float
     source_file: str
     source_sha256: str
+    source_expiry: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -563,6 +573,7 @@ def _read_txo_rows(
         volume_index = positions["成交量"]
         bid_index = positions.get("最後最佳買價")
         ask_index = positions.get("最後最佳賣價")
+        expiry_index = positions.get("契約到期日")
         for raw in reader:
             if not raw:
                 continue
@@ -603,6 +614,8 @@ def _read_txo_rows(
                 last_ask=parse_taifex_daily_price(raw[ask_index] if ask_index is not None else None),
                 source_file=source_name,
                 source_sha256=source_sha256,
+                source_expiry=(trading_date(raw[expiry_index])
+                               if expiry_index is not None else None),
             )
             key = (series, strike, right)
             previous = by_date.setdefault(parsed_date, {}).get(key)
@@ -711,6 +724,20 @@ def _none_row(
     }
 
 
+def _contract_dates(rows, series, calendar):
+    official = {row.source_expiry for (candidate, _strike, _right), row in rows.items()
+                if candidate == series and row.source_expiry is not None}
+    if len(official) > 1:
+        raise ValueError(f"{series}: inconsistent official contract expiry dates")
+    source_expiry = next(iter(official), None)
+    if calendar is not None:
+        return calendar.dates(series, source_expiry)
+    nominal = taifex_option_expiry(series)
+    return OptionContractDates(nominal, source_expiry or nominal,
+                               source_expiry or nominal,
+                               "source_expiry" if source_expiry else "nominal_only")
+
+
 def _select_atm_pair(
     trading_date: date,
     rows: Mapping[tuple[str, float, str], _OptionDailyRow],
@@ -718,6 +745,7 @@ def _select_atm_pair(
     series_scope: TaifexOptionSeriesScope,
     tx_contract_month: str | None,
     tx_open: float | None,
+    expiry_calendar: TaifexOptionCalendar | None = None,
 ) -> dict[str, object]:
     if tx_open is None or not _finite_positive(tx_open):
         return _none_row(
@@ -730,6 +758,10 @@ def _select_atm_pair(
     if series_scope == "monthly":
         calendar_month = trading_date.strftime("%Y%m")
         series_values = {series for series in series_values if series >= calendar_month}
+    if expiry_calendar is not None:
+        series_values = {series for series in series_values
+                         if _contract_dates(rows, series, expiry_calendar).last_trading
+                         >= trading_date}
     if not series_values:
         return _none_row(
             trading_date,
@@ -739,7 +771,9 @@ def _select_atm_pair(
         )
     series = min(
         series_values,
-        key=lambda candidate: _series_sort_key(candidate, series_scope),
+        key=lambda candidate: (
+            _contract_dates(rows, candidate, expiry_calendar).last_trading,
+            _series_sort_key(candidate, series_scope)),
     )
     call_strikes = {
         strike for candidate_series, strike, right in rows
@@ -845,17 +879,21 @@ class TaifexTxOpeningReference:
     source_identity: tuple[int, int, int, int, int]
     contract_open_by_date: Mapping[date, tuple[str, float]]
     open_by_date: Mapping[date, float]
+    source_snapshot: object | None = None
 
     def require_unchanged(self, futures_path: str | Path) -> None:
-        if (Path(futures_path).expanduser().resolve() != self.source_path
+        if (resolve_source(Path(futures_path).expanduser()).resolve() != self.source_path
                 or _futures_source_identity(self.source_path) != self.source_identity):
             raise ValueError("TAIFEX futures source changed since opening reference load")
+        if self.source_snapshot is not None:
+            self.source_snapshot.verify()
 
 
 def load_taifex_tx_opening_reference(futures_path: str | Path) -> TaifexTxOpeningReference:
     """Validate every TX tenor once and share only immutable opening scalars."""
 
-    source = Path(futures_path).expanduser().resolve()
+    source = resolve_source(Path(futures_path).expanduser()).resolve()
+    snapshot = ParquetSource(source)
     before = _futures_source_identity(source)
     futures = load_taifex_index_futures_day_session(source, products=("TX",))
     contract_open = {
@@ -867,7 +905,7 @@ def load_taifex_tx_opening_reference(futures_path: str | Path) -> TaifexTxOpenin
     }
     reference = TaifexTxOpeningReference(
         source, before, MappingProxyType(contract_open),
-        MappingProxyType({day: value[1] for day, value in contract_open.items()}),
+        MappingProxyType({day: value[1] for day, value in contract_open.items()}), snapshot,
     )
     reference.require_unchanged(futures_path)
     return reference
@@ -878,6 +916,7 @@ def project_taifex_atm_source(
     *,
     series_scope: TaifexOptionSeriesScope,
     tx_by_date: Mapping[date, tuple[str, float]],
+    expiry_calendar: TaifexOptionCalendar | None = None,
 ) -> AtmSourceProjection:
     rows_by_date, all_txo_dates = _read_txo_rows(
         source_path, series_scope=series_scope
@@ -891,6 +930,7 @@ def project_taifex_atm_source(
             series_scope=series_scope,
             tx_contract_month=tx_payload[0] if tx_payload else None,
             tx_open=tx_payload[1] if tx_payload else None,
+            expiry_calendar=expiry_calendar,
         )
     return AtmSourceProjection(selected, all_txo_dates)
 
@@ -903,6 +943,7 @@ def build_taifex_opening_atm_straddles(
     series_scope: TaifexOptionSeriesScope,
     source_projections: Mapping[Path, AtmSourceProjection] | None = None,
     futures_reference: TaifexTxOpeningReference | None = None,
+    expiry_calendar: TaifexOptionCalendar | None = None,
 ) -> Path:
     """Build one official daily opening-ATM TXO candidate per session."""
 
@@ -921,7 +962,8 @@ def build_taifex_opening_atm_straddles(
             raise FileNotFoundError(f"TAIFEX option source does not exist: {source_path}")
         projection = (
             project_taifex_atm_source(
-                source_path, series_scope=series_scope, tx_by_date=tx_by_date
+                source_path, series_scope=series_scope, tx_by_date=tx_by_date,
+                expiry_calendar=expiry_calendar,
             )
             if source_projections is None
             else source_projections[source_path]
@@ -1004,6 +1046,9 @@ def build_taifex_opening_atm_straddles(
             b"stockagent.product": TAIFEX_TXO_PRODUCT.encode("ascii"),
             b"stockagent.session": b"day",
             b"stockagent.series_scope": series_scope.encode("ascii"),
+            b"stockagent.expiry_calendar": (OPTION_CALENDAR_CONTRACT if expiry_calendar
+                                              else "nominal_series_v1").encode(),
+            b"stockagent.calendar_knowledge": b"reconstruction_not_publication_PIT",
             b"stockagent.price_source": TAIFEX_OPTIONS_DAILY_PRICE_SOURCE.encode(
                 "ascii"
             ),
@@ -1058,6 +1103,8 @@ def build_taifex_option_full_chain(
     source_dates: set[date] | None = None,
     allow_empty: bool = False,
     futures_reference: TaifexTxOpeningReference | None = None,
+    expiry_calendar: TaifexOptionCalendar | None = None,
+    allow_unmapped_slots: bool = False,
 ) -> Path:
     """Normalize every listed unexpired TXO leg to the fixed direct axis.
 
@@ -1083,6 +1130,9 @@ def build_taifex_option_full_chain(
             ("option_slot", pa.int32()),
             ("option_series", pa.string()),
             ("expiry", pa.date32()),
+            ("last_trading_date", pa.date32()),
+            ("expiry_evidence", pa.string()),
+            ("legacy_axis_compatible", pa.bool_()),
             ("strike", pa.float64()),
             ("option_right", pa.string()),
             ("tx_open", pa.float64()),
@@ -1105,6 +1155,10 @@ def build_taifex_option_full_chain(
             b"stockagent.product": TAIFEX_TXO_PRODUCT.encode("ascii"),
             b"stockagent.session": b"day",
             b"stockagent.series_scope": scope.encode("ascii"),
+            b"stockagent.expiry_calendar": (OPTION_CALENDAR_CONTRACT if expiry_calendar
+                                              else "nominal_series_v1").encode(),
+            b"stockagent.calendar_knowledge": b"reconstruction_not_publication_PIT",
+            b"stockagent.axis_overflow_policy": (b"preserve_unmapped" if allow_unmapped_slots else b"reject"),
             b"stockagent.price_source": TAIFEX_OPTIONS_DAILY_PRICE_SOURCE.encode("ascii"),
             b"stockagent.option_axis_size": str(TAIFEX_ALL_OPTION_SLOT_COUNT).encode("ascii"),
         },
@@ -1143,9 +1197,8 @@ def build_taifex_option_full_chain(
                 # Expiry is a property of the contract series, not of each
                 # strike/right row. A full chain has thousands of legs per
                 # session but only a handful of distinct series.
-                expiries = {
-                    series: taifex_option_expiry(series) for series in candidates
-                }
+                contract_dates = {series: _contract_dates(source_rows, series, expiry_calendar)
+                                  for series in candidates}
                 # The weekday calculation is the nominal date, not proof of
                 # actual expiry. A positive day-session trade after that date
                 # directly contradicts silently discarding the series. Stop
@@ -1154,7 +1207,7 @@ def build_taifex_option_full_chain(
                 # point-in-time expiry contract is needed to admit such days.
                 contradicted = sorted({
                     series for (series, _strike, _right), row in source_rows.items()
-                    if row.volume > 0 and expiries[series] < trading_date
+                    if row.volume > 0 and contract_dates[series].last_trading < trading_date
                 })
                 if contradicted:
                     raise ValueError(
@@ -1165,13 +1218,14 @@ def build_taifex_option_full_chain(
                 candidates = {
                     series
                     for series in candidates
-                    if expiries[series] >= trading_date
+                    if contract_dates[series].last_trading >= trading_date
                 }
                 ordered_series = sorted(
                     candidates,
-                    key=lambda value: _series_sort_key(value, scope),
+                    key=lambda value: (contract_dates[value].last_trading,
+                                       _series_sort_key(value, scope)),
                 )
-                if len(ordered_series) > TAIFEX_OPTION_EXPIRY_SLOTS:
+                if len(ordered_series) > TAIFEX_OPTION_EXPIRY_SLOTS and not allow_unmapped_slots:
                     raise ValueError(
                         f"{trading_date} {scope} has {len(ordered_series)} unexpired "
                         f"series, exceeding action schema {TAIFEX_OPTION_EXPIRY_SLOTS}"
@@ -1197,12 +1251,13 @@ def build_taifex_option_full_chain(
                         if candidate != series:
                             continue
                         moneyness_rank = rank_by_strike[strike]
-                        slot = option_slot_index(
-                            scope,
-                            expiry_rank,
-                            moneyness_rank,
-                            right,
-                        )
+                        try:
+                            slot = option_slot_index(scope, expiry_rank, moneyness_rank, right)
+                        except ValueError as error:
+                            if not allow_unmapped_slots or not any(
+                                message in str(error) for message in ('moneyness_rank outside', 'expiry_rank outside')):
+                                raise
+                            slot = None
                         failures: list[str] = []
                         if not _finite_positive(row.open):
                             failures.append("missing_open")
@@ -1218,7 +1273,10 @@ def build_taifex_option_full_chain(
                                 "moneyness_rank": moneyness_rank,
                                 "option_slot": slot,
                                 "option_series": series,
-                                "expiry": expiries[series],
+                                "expiry": contract_dates[series].expiry,
+                                "last_trading_date": contract_dates[series].last_trading,
+                                "expiry_evidence": contract_dates[series].evidence,
+                                "legacy_axis_compatible": slot is not None,
                                 "strike": strike,
                                 "option_right": right,
                                 "tx_open": tx_open,
@@ -1237,7 +1295,9 @@ def build_taifex_option_full_chain(
                             }
                         )
             if normalized_rows:
-                normalized_rows.sort(key=lambda item: (item["date"], item["option_slot"]))
+                normalized_rows.sort(key=lambda item: (
+                    item['date'], item['option_slot'] is None, item['option_slot'] or 0,
+                    item['option_series'], item['strike'], item['option_right']))
                 from stockagent.data.tw_price_rules import (
                     price_on_explicit_tick_grid_numpy,
                     taifex_option_tick_size_numpy,
@@ -1292,6 +1352,59 @@ def build_taifex_option_full_chain(
     return target
 
 
+def _projection_generation(path: Path) -> tuple[int, ...]:
+    value = path.stat()
+    return (value.st_dev, value.st_ino, value.st_mode, value.st_size,
+            value.st_mtime_ns, value.st_ctime_ns)
+
+
+@lru_cache(maxsize=16)
+def _projection_digest(path: Path, generation: tuple[int, ...]) -> str:
+    # Reuse a full read only for the same filesystem generation. Epoch-level
+    # loading must not hash an unchanged chain on every invocation.
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(4 * 1024 * 1024), b''):
+            digest.update(chunk)
+    if _projection_generation(path) != generation:
+        raise ValueError('option projection changed while verifying its receipt')
+    return digest.hexdigest()
+
+
+@contextmanager
+def _checked_projection_read(source: Path, role: str):
+    """Honor a co-located committed manifest when it declares this output.
+
+    Standalone/staged Parquet still follows its existing schema contract. A
+    present projection receipt cannot be ignored, including after a partial
+    replacement. Relocated immutable families retain logical member names.
+    This is byte consistency, not financial or point-in-time admission.
+    """
+    receipts = []
+    generation = _projection_generation(source)
+    for name in ('manifest.json', 'manifest_weekly.json'):
+        path = source.parent / name
+        if not path.exists():
+            continue
+        body = path.read_bytes()
+        manifest = json.loads(body)
+        declared = manifest.get(role + '_path')
+        if not isinstance(declared, str) or Path(declared).name != source.name:
+            continue
+        expected = manifest.get(role + '_sha256')
+        if (manifest.get('status') != 'complete' or not isinstance(expected, str)
+                or not re.fullmatch(r'[0-9a-f]{64}', expected)
+                or _projection_digest(source, generation) != expected):
+            raise ValueError(f'option projection differs from its committed manifest: {source}')
+        receipts.append((path, body))
+    if len(receipts) > 1:
+        raise ValueError('ambiguous option projection manifests')
+    yield
+    if (_projection_generation(source) != generation
+            or any(path.read_bytes() != body for path, body in receipts)):
+        raise ValueError('option projection or manifest changed during read')
+
+
 def load_taifex_option_full_chain(
     path: str | Path,
     *,
@@ -1306,24 +1419,25 @@ def load_taifex_option_full_chain(
     source = Path(path).expanduser().resolve()
     if not source.is_file():
         raise FileNotFoundError(f"TAIFEX full option-chain parquet does not exist: {source}")
-    table = pq.read_table(
-        source,
-        columns=[
-            "date",
-            "option_slot",
-            "option_series",
-            "strike",
-            "option_right",
-            "open",
-            "close",
-            "volume",
-            "executable",
-        ],
-    )
+    with _checked_projection_read(source, 'full_chain'):
+        table = read_parquet_source(
+            source,
+            columns=[
+                "date",
+                "option_slot",
+                "option_series",
+                "strike",
+                "option_right",
+                "open",
+                "close",
+                "volume",
+                "executable",
+            ],
+        )
     metadata = table.schema.metadata or {}
-    if int(metadata.get(b"stockagent.contract_version", b"-1")) != (
-        TAIFEX_OPTIONS_FULL_CHAIN_DATA_CONTRACT_VERSION
-    ):
+    if int(metadata.get(b"stockagent.contract_version", b"-1")) not in {
+        1, TAIFEX_OPTIONS_FULL_CHAIN_DATA_CONTRACT_VERSION
+    }:
         raise ValueError(f"{source} has unsupported full-chain contract metadata")
     if metadata.get(b"stockagent.series_scope", b"").decode("ascii") != scope:
         raise ValueError(f"{source} does not contain expected {scope} option scope")
@@ -1331,13 +1445,17 @@ def load_taifex_option_full_chain(
     if requested.ndim != 1 or requested.size == 0 or bool(np.any(requested[1:] <= requested[:-1])):
         raise ValueError("panel_dates must be a non-empty strictly increasing vector")
     source_dates = np.asarray(table.column("date").to_numpy(), dtype="datetime64[D]")
-    slots = np.asarray(table.column("option_slot").to_numpy(), dtype=np.int32)
+    slot_values = table.column('option_slot').to_pylist()
+    slots = np.asarray([-1 if value is None else value for value in slot_values], dtype=np.int32)
     order = np.lexsort((slots, source_dates.astype(np.int64)))
     source_dates = source_dates[order]
     slots = slots[order]
     panel_rows = np.searchsorted(requested, source_dates)
     matched = panel_rows < requested.size
     matched[matched] &= requested[panel_rows[matched]] == source_dates[matched]
+    if bool(np.any(slots[matched] < 0)):
+        raise ValueError('requested option chain contains source rows outside the legacy action axis; '
+                         'select a new audited model/data axis contract')
     selected = order[matched]
     selected_panel_rows = panel_rows[matched]
     counts = np.bincount(selected_panel_rows, minlength=requested.size).astype(np.int64)
@@ -1495,13 +1613,15 @@ def load_taifex_opening_atm_straddles(
     source = Path(path).expanduser().resolve()
     if not source.is_file():
         raise FileNotFoundError(f"TAIFEX ATM straddle parquet does not exist: {source}")
-    table = pq.read_table(source)
+    with _checked_projection_read(source, 'normalized'):
+        table = read_parquet_source(source)
     metadata = table.schema.metadata or {}
     version = metadata.get(b"stockagent.contract_version")
     if version is None or int(version) not in {
         1,
         2,
         3,
+        4,
         TAIFEX_OPTIONS_DAILY_DATA_CONTRACT_VERSION,
     }:
         raise ValueError(f"{source} has unsupported option daily contract {version!r}")

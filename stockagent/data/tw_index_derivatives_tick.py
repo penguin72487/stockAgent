@@ -22,6 +22,8 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import source_is_file, source_name
 
 from stockagent.data.shioaji_capture_parts import (
     read_capture_manifest_groups,
@@ -87,7 +89,7 @@ def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
         mode="w",
         encoding="utf-8",
         dir=path.parent,
-        prefix=path.name + ".",
+        prefix=source_name(path) + ".",
         suffix=".tmp",
         delete=False,
     ) as handle:
@@ -103,7 +105,7 @@ def _atomic_parquet(frame: pl.DataFrame, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         dir=path.parent,
-        prefix=path.name + ".",
+        prefix=source_name(path) + ".",
         suffix=".tmp",
         delete=False,
     ) as handle:
@@ -1054,7 +1056,7 @@ def _load_bidask_capture_day(
         raise ValueError(f"FOP capture has no contract metadata: {base_manifest_dir}")
     part_hashes = {str(path): _sha256_path(path) for path in all_paths}
     books = pl.concat(
-        [pl.read_parquet(path) for path in all_paths], how="vertical_relaxed"
+        [read_source_parquet(path) for path in all_paths], how="vertical_relaxed"
     )
     evidence = {
         "manifest_path": str(manifest_paths[0]),
@@ -1158,14 +1160,14 @@ def build_index_derivatives_tick_dataset(
             / f"trading_date={trade_date.isoformat()}"
             / "transactions.parquet"
         )
-        if not tx_path.is_file() or not txo_path.is_file():
+        if not source_is_file(tx_path) or not source_is_file(txo_path):
             raise FileNotFoundError(f"missing TX/TXO partition for {trade_date}")
         tx_sha256 = _sha256_path(tx_path)
         txo_sha256 = _sha256_path(txo_path)
         output_path = _partition_path(target_root, trade_date)
         receipt_path = output_path.with_suffix(".receipt.json")
         receipt: dict[str, Any] | None = None
-        if output_path.is_file() and receipt_path.is_file():
+        if source_is_file(output_path) and source_is_file(receipt_path):
             candidate = json.loads(receipt_path.read_text(encoding="utf-8"))
             if (
                 candidate.get("schema_version") == TICK_DATASET_SCHEMA_VERSION
@@ -1180,8 +1182,8 @@ def build_index_derivatives_tick_dataset(
                 receipt = candidate
         if receipt is None:
             frame = build_tick_day_frame(
-                pl.read_parquet(tx_path),
-                pl.read_parquet(txo_path),
+                read_source_parquet(tx_path),
+                read_source_parquet(txo_path),
                 trading_date=trade_date,
                 session=session,
                 decision_interval_seconds=decision_interval_seconds,
@@ -1445,7 +1447,7 @@ class IndexDerivativesTickDataset:
                             "option_executable"))
         columns = list(dict.fromkeys(columns))
         for raw_index in indices:
-            frame = pl.read_parquet(self.partition_paths[int(raw_index)], columns=columns)
+            frame = read_source_parquet(self.partition_paths[int(raw_index)], columns=columns)
             if option_mode:
                 frame = frame.filter(pl.col("option_executable"))
             values = (
@@ -1486,7 +1488,7 @@ class IndexDerivativesTickDataset:
             expected = self.manifest["partitions"][int(index)]["output_sha256"]
             if _sha256_path(path) != expected:
                 raise ValueError(f"tick dataset partition SHA256 mismatch: {path}")
-        frame = pl.read_parquet(path)
+        frame = read_source_parquet(path)
         quote_source = self.manifest.get(
             "execution_price_source", TAIFEX_TRADE_PROXY_SOURCE
         )
@@ -1692,7 +1694,7 @@ def load_index_derivatives_tick_dataset(
         _partition_path(dataset_root, date.fromisoformat(str(raw_date)))
         for raw_date in manifest["trading_dates"]
     )
-    if any(not path.is_file() for path in paths):
+    if any(not source_is_file(path) for path in paths):
         raise FileNotFoundError("tick strategy dataset has missing partitions")
     if len(manifest.get("partitions", [])) != len(paths):
         raise ValueError("tick strategy manifest partition count mismatch")

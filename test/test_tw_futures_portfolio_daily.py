@@ -20,6 +20,7 @@ from stockagent.data.tw_futures_portfolio_daily import (
     _validate_supported_outright_quotes,
     build_continuous_daily,
     build_product_master,
+    dated_futures_network_fee_groups,
 )
 from stockagent.data.panel import (
     BASE_PANEL_FEATURE_COLUMNS,
@@ -30,6 +31,18 @@ from stockagent.data.panel import (
 from stockagent.models.transformer_base_portfolio import (
     action_channels_for_execution_mode,
 )
+
+
+def test_network_fees_preserve_etf_denomination_and_dated_stock_family():
+    frame = pl.DataFrame({
+        "product": ["TX", "MTX", "TMF", "NY1", "SR1", "CA1", "TGF", "BRF", "CPF"],
+        "asset_class": ["index_future"] * 3 + ["etf_future"] * 2 + ["stock_future"]
+            + ["commodity_future"] * 2 + ["interest_rate_future"],
+        "sinopac_network_fee_group": ["standard"] * 9,
+    })
+    assert dated_futures_network_fee_groups(frame).to_list() == [
+        "large", "standard", "micro", "standard", "micro", "stock", "standard", "standard", "historical_interest",
+    ]
 
 
 def _source_row(
@@ -322,6 +335,19 @@ def test_same_delivery_month_overlap_gets_stable_lanes(tmp_path: Path) -> None:
     assert older["delivery_slot_symbol"].unique().to_list() == ["SPF_M09_L1"]
     assert farther["delivery_slot_symbol"].unique().to_list() == ["SPF_M09_L2"]
     assert farther["must_liquidate"].to_list() == [False, False, True]
+
+
+def test_official_mitac_contracts_separate_old_issuer_and_adjusted_unit(tmp_path):
+    stocks = tmp_path / "stocks.csv"
+    official = tmp_path / "official.csv"
+    pl.DataFrame({"code": ["2315", "3706"], "name": ["神達", "神達"],
+                  "security_type": ["stock", "stock"]}).write_csv(stocks)
+    codes = ["FUF", "PSF", "PS1", "PS2"]
+    _write_official_codes(official, [(code, "神達期貨") for code in codes])
+    master = build_product_master(tmp_path / "no_current_catalog", stocks, official, source_products=codes)
+    assert dict(master.select("official_product", "underlying_symbol").iter_rows()) == {
+        "FUF": "2315", "PSF": "3706", "PS1": "3706", "PS2": "3706"}
+    assert master.filter(pl.col("official_product") == "PS2")["fixed_fee_research_supported"].item() is False
 
 
 def test_historical_product_master_uses_official_codes_and_explicit_scope(

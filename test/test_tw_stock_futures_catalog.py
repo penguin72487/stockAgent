@@ -28,6 +28,24 @@ def write_catalog(path: Path, now: datetime, rows=None):
     return payload
 
 
+def test_futures_source_preserves_identical_generation_and_rejects_immutable_collision(tmp_path):
+    from scripts.download_taifex_contract_codes import _publish_catalog_bytes
+    path = tmp_path/'table.csv'
+    original = _publish_catalog_bytes(path, b'1234')
+    old = path.stat()
+    assert _publish_catalog_bytes(path, b'1234') == original
+    same = path.stat()
+    assert (old.st_ino, old.st_mtime_ns) == (same.st_ino, same.st_mtime_ns)
+    with pytest.raises(ValueError, match='differs'):
+        _publish_catalog_bytes(path, b'4321', immutable=True)
+    assert path.read_bytes() == b'1234'
+    assert _publish_catalog_bytes(path, b'4321') != original and path.read_bytes() == b'4321'
+    alias = tmp_path/'alias'
+    alias.symlink_to(path)
+    with pytest.raises(ValueError, match='regular file'):
+        _publish_catalog_bytes(alias, b'1234')
+
+
 def test_parser_counts_exact_membership_not_options_or_fuzzy_names():
     rows = parse_stock_futures_catalog(table())
     assert rows[0]["symbol"] == "0050"

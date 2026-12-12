@@ -27,6 +27,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from stockagent.config import load_config
+from stockagent.data.partitioned_parquet import (
+    ParquetSource, discover_sources, is_partition_manifest, logical_name, resolve_source,
+)
 from stockagent.data_sync.desync_snapshots import atomic_write_json
 
 
@@ -817,13 +820,14 @@ def specs():
 def inventory_one(spec, all_files, global_inodes):
     dataset, title, value, pattern, keys, role = spec
     root = REPO / value
-    files = (
+    symbol_tables = pattern == "*_features.parquet" and isinstance(keys, str)
+    files = discover_sources(root, pattern, logical_paths=True) if symbol_tables else (
         sorted(root.glob(pattern))
         if pattern and root.is_dir()
         else ([root] if root.is_file() else [])
     )
     if keys == "symbol-date-tail" and root.is_dir():
-        files += sorted((root / "_hot_tail").glob("*_features.parquet"))
+        files += discover_sources(root / "_hot_tail", logical_paths=True)
     row = {
         "dataset": dataset,
         "title": title,
@@ -849,7 +853,7 @@ def inventory_one(spec, all_files, global_inodes):
     metas, local_inodes, buckets = [], set(), defaultdict(list)
     inputs = defaultdict(list)
     for path in files:
-        inputs[path.name].append(path)
+        inputs[logical_name(path) if symbol_tables else path.name].append(path)
     # Read footer and keys in the same small per-symbol window, rather than
     # reading all footers before scanning ever-changing hot-tail keys.
     key_count = null_count = 0
@@ -857,33 +861,34 @@ def inventory_one(spec, all_files, global_inodes):
         arrays = []
         for path in paths:
             try:
-                meta, names = footer(path)
-                if isinstance(keys, str):
-                    values, nulls = timestamp_keys(path)
-                    current = path.stat()
-                    if (
-                        meta["device"],
-                        meta["inode"],
-                        meta["bytes"],
-                        meta["mtime_ns"],
-                    ) != signature(current):
-                        raise RuntimeError("timestamp source changed while scanning")
-                    arrays.append(values)
-                    null_count += nulls
-                meta.update(dataset=dataset)
-                all_files.append(meta)
-                metas.append(meta)
-                row["bytes"] += meta["bytes"]
-                row["allocated_bytes"] += meta["allocated_bytes"]
-                inode = meta["device"], meta["inode"]
-                if inode not in local_inodes:
-                    row["unique_inode_allocated_bytes"] += meta["allocated_bytes"]
-                    local_inodes.add(inode)
-                if inode not in global_inodes:
-                    row["new_globally_seen_inode_bytes"] += meta["allocated_bytes"]
-                    global_inodes.add(inode)
-                row["footer_rows"] += meta["rows"]
-                buckets[path.name].append((path, signature(path.stat())))
+                selected = resolve_source(path) if symbol_tables else path
+                source = ParquetSource(path) if symbol_tables and is_partition_manifest(selected) else None
+                members = source.members if source else [selected]
+                for member in members:
+                    meta, _ = footer(member)
+                    stamp = meta["device"], meta["inode"], meta["bytes"], meta["mtime_ns"]
+                    if isinstance(keys, str):
+                        values, nulls = timestamp_keys(member)
+                        if stamp != signature(member.stat()):
+                            raise RuntimeError("timestamp source changed while scanning")
+                        arrays.append(values)
+                        null_count += nulls
+                    meta.update(dataset=dataset, logical_name=symbol)
+                    all_files.append(meta)
+                    metas.append(meta)
+                    row["bytes"] += meta["bytes"]
+                    row["allocated_bytes"] += meta["allocated_bytes"]
+                    inode = stamp[:2]
+                    if inode not in local_inodes:
+                        row["unique_inode_allocated_bytes"] += meta["allocated_bytes"]
+                        local_inodes.add(inode)
+                    if inode not in global_inodes:
+                        row["new_globally_seen_inode_bytes"] += meta["allocated_bytes"]
+                        global_inodes.add(inode)
+                    row["footer_rows"] += meta["rows"]
+                    buckets[symbol].append((member, stamp))
+                if source is not None:
+                    source.verify()
             except Exception as error:
                 row["errors"].append({"path": str(path), "error": str(error)})
         if isinstance(keys, str) and arrays:
@@ -903,6 +908,8 @@ def inventory_one(spec, all_files, global_inodes):
     lows = [m["first"] for m in metas if m["first"]]
     highs = [m["last"] for m in metas if m["last"]]
     row.update(first=min(lows) if lows else None, last=max(highs) if highs else None)
+    if symbol_tables:
+        row["physical_member_files"] = len(metas)
     if isinstance(keys, str) and files:
         if not row["errors"]:
             row.update(

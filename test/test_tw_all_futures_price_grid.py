@@ -154,7 +154,18 @@ def test_float32_input_and_legacy_index_api_keep_existing_contract():
         np.array([12345.]), product_codes="TMF",
     ).item() == 1.
     assert TW_DERIVATIVE_PRICE_CONTRACT_VERSION == 2
-    assert TAIFEX_FUTURES_HISTORY_CONTRACT_VERSION == 7
+    assert TAIFEX_FUTURES_HISTORY_CONTRACT_VERSION == 8
+
+
+def test_delisted_i5f_uses_its_dated_tick_grid_and_extended_sessions():
+    params = {"product_code": "I5F", "asset_class": "index_future"}
+    assert taifex_futures_day_session_minutes("2016-11-07", **params) == (525, 1095)
+    assert taifex_futures_day_session_minutes("2019-09-26", **params, is_last_trading_day=True) == (525, 1080)
+    assert price_on_taifex_futures_tick_grid_numpy(np.array([9999., 9999.5]), "2018-01-02",
+        product_codes="I5F", asset_classes="index_future").tolist() == [True, False]
+    for day in ("2016-11-04", "2019-09-27"):
+        with pytest.raises(ValueError, match="outside verified"):
+            taifex_futures_day_session_minutes(day, **params)
 
 
 def test_stock_forward_rule_is_bounded_and_does_not_extend_other_asset_classes():

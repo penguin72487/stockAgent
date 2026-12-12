@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet
 
 from downloader.artifact_io import sha256_file
 
@@ -100,7 +101,7 @@ def load_holiday_night_marks(
             for path_key, hash_key in (("raw_path", "raw_sha256"), ("parsed_path", "parsed_sha256")):
                 if sha256_file(_bound_path(workspace, source[path_key])) != source[hash_key]:
                     raise ValueError("holiday official rule source hash differs")
-    rows = pl.read_parquet(marks_path)
+    rows = read_source_parquet(marks_path)
     if (set(rows.columns) != set(_COLUMNS) or rows.height != manifest["mark_count"] or not rows.height
             or rows.select("date", "physical_instance").is_duplicated().any()):
         raise ValueError("holiday source row schema, count or identity differs")

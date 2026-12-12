@@ -503,6 +503,49 @@ def test_exported_cookbook_links_to_the_catalog_that_is_actually_shipped():
     assert '[程式](../configs/data_sync/training_dataset_recipes.json)' in value
 
 
+def test_scheduled_recipe_refresh_skips_projection_when_publication_capacity_is_unavailable(tmp_path, monkeypatch, capsys):
+    from scripts import inventory_training_dataset_recipes, maintain_training_dataset_recipes as owner
+    from stockagent.data_sync import workspace_volume
+
+    (tmp_path / '.stockagent-d-primary').touch()
+
+    def unavailable():
+        raise workspace_volume.WorkspaceHeadroom(physical=120, guest=90, minimum=96, guest_minimum=96, growth=0)
+
+    monkeypatch.setattr(workspace_volume, 'admit', unavailable)
+    monkeypatch.setattr(inventory_training_dataset_recipes, 'inventory', lambda *_args, **_opts:
+                        pytest.fail('built a catalog with no admitted publication capacity'))
+    assert owner.main(['refresh', '--sync-root', str(tmp_path), '--source-lock-fd', '8']) == 75
+    assert json.loads(capsys.readouterr().out)['stage'] == 'recipe_publication_preflight'
+
+
+def test_recipe_inventory_preserves_old_manifest_without_entering_automount(tmp_path, monkeypatch):
+    from scripts import inventory_training_dataset_recipes as methods
+    from stockagent.data_sync import transport_namespace_handoff as namespace, working_set_policy
+
+    repo, output = tmp_path/'repo', tmp_path/'inventory'
+    archived = repo/'artifacts/markets/archive'
+    current = repo/'artifacts/markets/current'
+    for source in (archived, current):
+        source.mkdir(parents=True)
+        (source/'run_manifest.json').write_text('{}')
+    assert methods.inventory(repo, output, include_minutes=False)['training_manifests'] == 2
+    monkeypatch.setattr(namespace, 'mounts', lambda _: [{'filesystem':'autofs', 'target':str(archived)}])
+    scandir = working_set_policy.os.scandir
+
+    def local_only(path):
+        assert not Path(path).is_relative_to(archived)
+        return scandir(path)
+
+    from types import SimpleNamespace
+    monkeypatch.setattr(working_set_policy, 'os', SimpleNamespace(scandir=local_only))
+    summary = methods.inventory(repo, output, include_minutes=False)
+    assert summary['on_demand_workspaces_skipped'] == summary['archived_manifest_records_retained'] == 1
+    retained = next(row for row in json.loads((output/'training_combinations.json').read_text())
+                    if Path(row['evidence']).is_relative_to(archived))
+    assert retained['evidence_observation'] == 'retained_from_prior_inventory'
+
+
 def test_tampered_recipe_is_rejected_before_any_hydration_or_builder(tmp_path):
     repo, source, cold, _, _, output = recipe_fixture(tmp_path)
     status = recipes.refresh_recipes(repo=repo, sync_root=cold, output_root=output)

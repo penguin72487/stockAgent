@@ -223,6 +223,12 @@ def _configure_backtest_runtime_from_config(config: ExperimentConfig) -> None:
     os.environ["STOCKAGENT_FUTURES_FUNDING_COMPILE"] = (
         "1" if bool(training.futures_funding_compile) else "0"
     )
+    fusion = "1" if training.futures_recurrent_fusion else "0"
+    os.environ["STOCKAGENT_FUTURES_AXES_COMPILE"] = fusion
+    os.environ["STOCKAGENT_FUTURES_BASKETS_COMPILE"] = fusion
+    os.environ["STOCKAGENT_FUTURES_POLICY_IMPLICIT_ENTMAX"] = (
+        "1" if training.futures_policy_implicit_entmax_backward else "0"
+    )
     os.environ["STOCKAGENT_SYMBOL_SHARDED_PACK_METADATA"] = (
         "1" if bool(training.distributed_symbol_sharded_pack_metadata) else "0"
     )

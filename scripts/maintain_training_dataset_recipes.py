@@ -23,7 +23,7 @@ def packaged_cookbook(content: str) -> str:
         r'來源 repo 的 `docs/\1`（日期驗收報告不隨方法包複製）', content)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=('refresh', 'trial', 'build'))
     parser.add_argument('--sync-root', type=Path, default=Path('/srv/stockagent-packed'))
@@ -40,10 +40,21 @@ def main():
     parser.add_argument('--remote-run-report', type=Path, action='append', default=[])
     parser.add_argument('--source-lock-fd', type=int,
                         help='Borrow the canonical metadata owner lock from the shell wrapper.')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.mode == 'refresh':
         if args.materialize_inputs:
             parser.error('refresh is metadata only; hydration requires an explicit trial/build')
+        if args.source_lock_fd is not None and (args.sync_root / '.stockagent-d-primary').is_file():
+            from stockagent.data_sync import workspace_volume
+
+            try:
+                workspace_volume.admit()
+            except workspace_volume.WorkspaceHeadroom as error:
+                print(json.dumps({'state': 'capacity_deferred', 'stage': 'recipe_publication_preflight',
+                    'guest_available_bytes': error.guest_available_bytes,
+                    'physical_available_bytes': error.physical_available_bytes,
+                    'minimum_free_bytes': error.minimum_free_bytes}), flush=True)
+                return 75
         from scripts.inventory_training_dataset_recipes import inventory
         from scripts.publish_data_releases import _source_coordination_lock
         output = args.output_root.resolve()
@@ -74,7 +85,8 @@ def main():
             receipt_path=args.receipt, output_root=args.build_output, trial=args.mode=='trial',
             research_materialized_root=args.materialized_root if args.mode == 'build' else None)
     print(json.dumps(result, ensure_ascii=False))
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

@@ -19,7 +19,7 @@ requires_cuda = pytest.mark.skipif(
 )
 
 
-def case(mode, rows=17, slots=16):
+def case(mode, rows=17, slots=16, device="cuda"):
     generator = torch.Generator().manual_seed(1941)
     weights = torch.randn(rows, slots, generator=generator)
     weights = .75 * weights / weights.abs().sum(-1, keepdim=True)
@@ -65,9 +65,9 @@ def case(mode, rows=17, slots=16):
             tape[..., m.TERMINAL_CAPACITY] = 1000
             tape[1, 0, m.CAN_SELL] = 0
         function = run_tw_futures_portfolio_integer_torch
-    options["state_advance_mask"] = torch.ones(rows, dtype=torch.bool, device="cuda")
+    options["state_advance_mask"] = torch.ones(rows, dtype=torch.bool, device=device)
     options["state_advance_mask"][-1] = False
-    return function, weights.cuda(), tape.cuda(), options
+    return function, weights.to(device), tape.to(device), options
 
 
 def assert_result_equal(a, b):
@@ -77,6 +77,45 @@ def assert_result_equal(a, b):
             torch.testing.assert_close(x, y, rtol=0, atol=0, msg=field.name)
         else:
             assert x is y, field.name
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_cuda)])
+@pytest.mark.parametrize("history", [False, True])
+def test_margin_eval_blocks_keep_exact_cash_and_tail_across_replays(monkeypatch, device, history):
+    from stockagent.backtest.tw_futures_portfolio import _run_integer_evaluation_blocks
+
+    clear_futures_cuda_graph_cache()
+    before = get_futures_cuda_graph_stats()
+    function, weights, tape, options = case("margin", rows=19, device=device)
+    options.pop("recoverable_backward")
+    options.update(
+        return_weights_history=history,
+        initial_equity_scale=torch.tensor(.93858, device=device),
+        initial_quantities=torch.arange(weights.size(1), device=device),
+    )
+    monkeypatch.setenv("STOCKAGENT_FUTURES_CUDA_GRAPH", "0")
+    monkeypatch.setenv("STOCKAGENT_FUTURES_CUDA_GRAPH_EVAL", "0")
+    monkeypatch.setenv("STOCKAGENT_BACKTEST_COMPILE", "0")
+    with torch.inference_mode():
+        for length, sign in ((19, 1), (13, -1)):
+            args = (sign * weights[:length], tape[:length])
+            selected = dict(options, state_advance_mask=options["state_advance_mask"][:length])
+            expected = function(*args, **selected)
+            if device == "cuda":
+                monkeypatch.setenv("STOCKAGENT_FUTURES_CUDA_GRAPH", "1")
+                monkeypatch.setenv("STOCKAGENT_FUTURES_EVAL_BLOCK_GRAPH", "1")
+                actual = function(*args, **selected)
+                monkeypatch.setenv("STOCKAGENT_FUTURES_CUDA_GRAPH", "0")
+            else:
+                actual = _run_integer_evaluation_blocks(*args, **selected,
+                    initial_alive=None, return_turnovers=True, return_margin_audit=True)
+            assert_result_equal(expected, actual)
+    if device == "cuda":
+        after = get_futures_cuda_graph_stats()
+        assert after["eval_block_constructors"] - before["eval_block_constructors"] == 1
+        assert after["eval_block_calls"] - before["eval_block_calls"] == 5
+        assert after["cache_entries"] == before["cache_entries"]
+    clear_futures_cuda_graph_cache()
 
 
 @pytest.mark.parametrize("mode", ["general", "margin", "intraday"])
@@ -165,6 +204,75 @@ def test_cuda_graph_config_is_runtime_only_and_cpu_keeps_eager():
     config.training.futures_funding_compile = not config.training.futures_funding_compile
     assert _training_checkpoint_contract(config) == before
     assert not futures_cuda_graph_enabled(torch.zeros(1, 1))
+
+
+@requires_cuda
+def test_changing_market_request_grouping_uses_a_distinct_capture(monkeypatch):
+    monkeypatch.setenv("STOCKAGENT_FUTURES_CUDA_GRAPH", "1")
+    monkeypatch.setenv("STOCKAGENT_FUTURES_CUDA_GRAPH_EVAL", "1")
+    monkeypatch.setenv("STOCKAGENT_FUTURES_EVAL_BLOCK_GRAPH", "0")
+    monkeypatch.setenv("STOCKAGENT_FUTURES_CUDA_GRAPH_FREQUENCY_ADMISSION", "0")
+    clear_futures_cuda_graph_cache()
+    get_futures_cuda_graph_stats(reset=True)
+    function, weights, tape, options = case("margin", rows=6, slots=4)
+    packet = torch.stack((weights, torch.ones_like(weights)), -1)
+    with torch.no_grad():
+        monkeypatch.setenv("STOCKAGENT_FUTURES_BATCH_MARKET_REQUESTS", "0")
+        previous = function(packet, tape, **options)
+        monkeypatch.setenv("STOCKAGENT_FUTURES_BATCH_MARKET_REQUESTS", "1")
+        current = function(packet, tape, **options)
+    assert_result_equal(previous, current)
+    assert get_futures_cuda_graph_stats()["constructors"] == 2
+    clear_futures_cuda_graph_cache()
+
+
+def test_frequency_admission_keeps_main_scans_and_executes_rare_shapes(monkeypatch):
+    from stockagent.backtest import futures_cuda_graph as graph
+
+    class ExactReplay:
+        busy = False
+
+        def __init__(self, function, args, kwargs, *, warmup_iters):
+            self.function = function
+            assert warmup_iters == 3
+
+        def run(self, args, kwargs):
+            return self.function(*args, **kwargs)
+
+    monkeypatch.setattr(graph, '_Runner', ExactReplay)
+    monkeypatch.setenv('STOCKAGENT_FUTURES_CUDA_GRAPH_CACHE_ENTRIES', '2')
+    monkeypatch.setenv('STOCKAGENT_FUTURES_CUDA_GRAPH_FREQUENCY_ADMISSION', '1')
+
+    def execute(weights):
+        return weights.square()
+
+    graph.clear_futures_cuda_graph_cache()
+    before = graph.get_futures_cuda_graph_stats()
+    try:
+        for rows in (128, 64, 128, 64, 5, 128, 64, 5, 128, 64, 5):
+            weights = torch.arange(rows, dtype=torch.float32)
+            assert torch.equal(graph.run_futures_cuda_graph(execute, weights), execute(weights))
+        stats = graph.get_futures_cuda_graph_stats()
+        assert stats['constructors'] - before['constructors'] == 2
+        assert stats['admission_eager_calls'] - before['admission_eager_calls'] == 3
+        assert stats['cache_entries'] == 2
+    finally:
+        graph.clear_futures_cuda_graph_cache()
+
+
+@requires_cuda
+def test_training_graph_can_exclude_evaluation(monkeypatch):
+    from stockagent.backtest.futures_cuda_graph import futures_cuda_graph_enabled
+
+    monkeypatch.setenv("STOCKAGENT_FUTURES_CUDA_GRAPH", "1")
+    monkeypatch.setenv("STOCKAGENT_FUTURES_CUDA_GRAPH_EVAL", "0")
+    weights = torch.ones((1, 1), device="cuda", requires_grad=True)
+    assert futures_cuda_graph_enabled(weights)
+    assert not futures_cuda_graph_enabled(weights.detach())
+    with torch.no_grad():
+        assert not futures_cuda_graph_enabled(weights)
+        monkeypatch.setenv("STOCKAGENT_FUTURES_CUDA_GRAPH_EVAL", "1")
+        assert futures_cuda_graph_enabled(weights)
 
 
 @requires_cuda

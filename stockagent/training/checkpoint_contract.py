@@ -42,7 +42,7 @@ from stockagent.backtest.tw_futures_portfolio import (
     TW_FUTURES_PORTFOLIO_INTEGER_TRAINING_FORWARD,
     TW_FUTURES_PORTFOLIO_INTEGER_TRAINING_SURROGATE,
 )
-from stockagent.config import ExperimentConfig
+from stockagent.config import ExperimentConfig, FUTURES_MARKET_GROWTH_OBJECTIVES
 from stockagent.training.optimizer_config import optimizer_checkpoint_fields, sharpness_checkpoint_fields
 from stockagent.training.finite_checks import (
     TRAJECTORY_DEVICE_FINITE_GUARD_ABI, trajectory_device_finite_guard_enabled,
@@ -91,6 +91,7 @@ def _normalize_risk_objective(loss_type: str) -> str:
         "sharpck",
         "sharpe_ratio",
         "sortino",
+        *FUTURES_MARKET_GROWTH_OBJECTIVES,
         "trajectory_sharpe",
         "trajectory_return",
         "trajectory_sortino",
@@ -101,6 +102,7 @@ def _normalize_risk_objective(loss_type: str) -> str:
         "trajectory_pcgrad_parameter",
         "trajectory_mgda_parameter",
         "trajectory_mgda_l2_parameter",
+        "trajectory_mgda_l2_return",
         "trajectory_config_l2_parameter",
         "trajectory_dibs_l2_1_parameter",
         "trajectory_dibs_l2_5_parameter",
@@ -212,6 +214,52 @@ def _project_temporal_basis_model_config(
     """Keep disabled model branches compatible with pre-feature checkpoints."""
 
     projected = dict(values)
+    if projected.get("futures_margin_price_manifest_path") is None:
+        projected.pop("futures_margin_price_manifest_path",None)
+        projected.pop("futures_margin_price_manifest_sha256",None)
+    else:
+        from stockagent.data.futures_margin_price import CONTRACT as MARGIN_PRICE_CONTRACT
+        projected["native_observation_and_output_contract"]=MARGIN_PRICE_CONTRACT
+    if projected.get("futures_one_lot_manifest_path") is None:
+        projected.pop("futures_one_lot_manifest_path",None)
+        projected.pop("futures_one_lot_manifest_sha256",None)
+    else:
+        from stockagent.data.futures_one_lot_value import CONTRACT as LOT_CONTRACT
+        projected["native_observation_and_output_contract"]=LOT_CONTRACT
+    if projected.get("futures_horizon_manifest_path") is None:
+        projected.pop("futures_horizon_manifest_path", None)
+        projected.pop("futures_horizon_manifest_sha256", None)
+    else:
+        from stockagent.data.tw_futures_horizon import CONTRACT as HORIZON_CONTRACT
+        projected["futures_horizon_contract"] = HORIZON_CONTRACT
+    if not projected.get("futures_hierarchy_initial_gain", 0.0):
+        projected.pop("futures_hierarchy_initial_gain", None)
+    if projected.get("futures_hierarchy_mode","off")=="off":
+        for field in ("futures_hierarchy_mode","futures_hierarchy_manifest_path","futures_hierarchy_manifest_sha256"):
+            projected.pop(field,None)
+    else:
+        projected["futures_hierarchy_contract"]="tw_futures_native_feature_hierarchy_v1"
+    if projected.get("futures_market_only_score_mode", "off") == "off":
+        projected.pop("futures_market_only_score_mode", None)
+    if projected.get("futures_market_gross_budget", "full") == "full":
+        projected.pop("futures_market_gross_budget", None)
+    if projected.get("futures_underlying_score", "off") == "off":
+        projected.pop("futures_underlying_score", None)
+    else:
+        projected["futures_underlying_score_contract"] = "dated_link_equal_issuer_score_budget_v1"
+    from stockagent.data.tw_futures_issuer_route import CONTRACT, ROUTED_SCORE_MODES
+    route_mode = projected.get("futures_underlying_score")
+    if route_mode in ROUTED_SCORE_MODES:
+        projected["futures_underlying_score_contract"] = (
+            CONTRACT if route_mode == "own_preferred" else "convex_issuer_score_allocation_v1"
+        )
+    else:
+        projected.pop("futures_issuer_route_path", None)
+        projected.pop("futures_issuer_route_sha256", None)
+    if projected.get("futures_reference_return_basis", "prior_trade") == "prior_trade":
+        projected.pop("futures_reference_return_basis", None)
+    else:
+        projected["futures_reference_close_contract"] = "observed_open_previous_exchange_session_traded_close_v1"
     if projected.get("futures_net_notional_cap") is None:
         projected.pop("futures_net_notional_cap", None)
     else:
@@ -359,6 +407,9 @@ def _project_temporal_basis_model_config(
             # pre-existing non-futures checkpoint.  Enabled branches remain
             # explicit and therefore keep their own strict fingerprints.
             projected.pop(field_name, None)
+    if projected.get("futures_account_state_feedback", True):
+        # The default retains the original head and checkpoint fingerprint.
+        projected.pop("futures_account_state_feedback", None)
     if projected.get("futures_denomination_hard_projection") is None:
         # None preserves the historical behavior: hard model-side projection is
         # active exactly when denomination-aware output is active.
@@ -439,6 +490,10 @@ def _configuration_fingerprint_snapshot(config: ExperimentConfig) -> dict[str, A
     if snapshot["trading"]["tw_futures_feature_history_contract"] is None:
         # Preserve existing configuration identities when history is disabled.
         snapshot["trading"].pop("tw_futures_feature_history_contract")
+    if snapshot["trading"]["tw_futures_existing_source_clock_sha256"] is None:
+        snapshot["trading"].pop("tw_futures_existing_source_clock_sha256")
+    if snapshot["trading"]["tw_futures_portfolio_integer_commission_contract"] is None:
+        snapshot["trading"].pop("tw_futures_portfolio_integer_commission_contract")
     if not snapshot["training"]["early_stopping_reference_epochs"]:
         snapshot["training"].pop("early_stopping_reference_epochs")
     if snapshot["training"]["sharpness_mode"] == "none":
@@ -453,6 +508,12 @@ def _configuration_fingerprint_snapshot(config: ExperimentConfig) -> dict[str, A
         snapshot["training"].pop("ddp_broadcast_buffers")
     if snapshot["training"]["ddp_trajectory_gradient_sync"] == "batch":
         snapshot["training"].pop("ddp_trajectory_gradient_sync")
+    if snapshot["training"]["futures_mgda_refresh_interval"] == 1:
+        snapshot["training"].pop("futures_mgda_refresh_interval")
+    for key in ("futures_recurrent_fusion", "futures_policy_implicit_entmax_backward", "futures_mgda_record_log_gradient",
+                "futures_replay_recorded_market_packet"):
+        if not snapshot["training"][key]:
+            snapshot["training"].pop(key)
     if not snapshot["training"]["day_trade_annual_episode_sharding"]:
         snapshot["training"].pop("day_trade_annual_episode_sharding")
         snapshot["training"].pop("day_trade_annual_episode_world_size")
@@ -994,7 +1055,12 @@ def _training_checkpoint_contract(config: ExperimentConfig) -> dict[str, Any]:
         )
     from stockagent.training.return_adjoint import RETURN_ADJOINT_OBJECTIVES, return_adjoint_contract
     if objective in RETURN_ADJOINT_OBJECTIVES:
-        fold_continuation_contract["return_adjoint"] = return_adjoint_contract(objective)
+        fold_continuation_contract["return_adjoint"] = return_adjoint_contract(
+            objective, dated_futures=config.trading.tw_futures_account_calendar_contract is not None,
+            record_log_gradient=training.futures_mgda_record_log_gradient,
+            mgda_refresh_interval=training.futures_mgda_refresh_interval,
+            recorded_market_packet=training.futures_replay_recorded_market_packet,
+        )
     contract: dict[str, Any] = {
         "seed": int(training.seed),
         "objective": objective,
@@ -1085,6 +1151,10 @@ def _training_checkpoint_contract(config: ExperimentConfig) -> dict[str, Any]:
         contract["futures_margin_backward_contract_version"] = (
             MARGIN_TRAINING_GRADIENT_CONTRACT_VERSION
         )
+        if training.futures_recurrent_fusion:
+            contract["futures_margin_recurrent_fusion"] = "daily_basket_and_position_axes_inductor_v1"
+        if training.futures_policy_implicit_entmax_backward:
+            contract["futures_policy_selector_backward"] = "exact_forward_selector_implicit_entmax15_v1"
     if execution_mode == "crypto_perpetual":
         # Forward account values are unchanged; the exact signed-cap derivative
         # at a zero rebalance is not the historical sign/abs derivative. Keep
@@ -1479,11 +1549,12 @@ def _trading_checkpoint_contract(config: ExperimentConfig) -> dict[str, Any]:
     if execution_mode == "tw_stock_context_futures_portfolio":
         if trading.tw_futures_portfolio_decision_time is not None:
             from downloader.artifact_io import sha256_file
-            from stockagent.data.tw_futures_decision_clock import clock_contract_from_manifest
+            from stockagent.data.tw_futures_decision_clock import read_clock_manifest
             clock_path = Path(trading.tw_futures_portfolio_entry_clock_path)
-            clock_manifest_path = clock_path.with_name("manifest.json")
-            clock_manifest = json.loads(clock_manifest_path.read_text(encoding="utf-8"))
-            clock = clock_contract_from_manifest(clock_manifest, trading.tw_futures_portfolio_decision_time)
+            source_scope_sha = trading.tw_futures_existing_source_clock_sha256
+            clock_manifest, clock, manifest_sha = read_clock_manifest(
+                clock_path, trading.tw_futures_portfolio_decision_time, existing_source_sha256=source_scope_sha,
+            )
             entries_sha256 = sha256_file(clock_path)
             if clock_manifest.get("entries_sha256") != entries_sha256:
                 raise ValueError("futures checkpoint clock source differs from its manifest")
@@ -1491,8 +1562,10 @@ def _trading_checkpoint_contract(config: ExperimentConfig) -> dict[str, Any]:
                 **clock,
                 "source_path": str(clock_path),
                 "source_sha256": entries_sha256,
-                "manifest_sha256": sha256_file(clock_manifest_path),
+                "manifest_sha256": manifest_sha,
             }
+            if source_scope_sha is not None:
+                contract["futures_entry_clock"]["existing_source_manifest_sha256"] = source_scope_sha
             if trading.tw_futures_portfolio_opening_reference_path is not None:
                 from stockagent.data.tw_futures_decision_clock import opening_reference_contract_from_manifest
                 reference_path = Path(trading.tw_futures_portfolio_opening_reference_path)
@@ -1506,6 +1579,7 @@ def _trading_checkpoint_contract(config: ExperimentConfig) -> dict[str, Any]:
                 if (not isinstance(pair, str) or not pair or not isinstance(daily, str) or len(daily) != 64
                         or reference_manifest.get('pair_identity') != pair
                         or reference_manifest.get('source_daily_sha256') != daily
+                        or clock_manifest.get('opening_reference_sha256', reference_sha256) != reference_sha256
                         or reference_manifest.get('data_sha256') != reference_sha256):
                     raise ValueError('futures checkpoint opening reference differs from its paired source')
                 contract["futures_opening_reference"] = {
@@ -1728,9 +1802,14 @@ def _trading_checkpoint_contract(config: ExperimentConfig) -> dict[str, Any]:
             "integer_initial_capital_twd": float(
                 trading.tw_futures_portfolio_integer_initial_capital
             ),
-            "integer_fixed_fee_per_contract_per_side_twd": float(
-                trading.tw_futures_portfolio_integer_fee_per_contract_per_side_twd
-            ),
+            **({"integer_fee_contract": trading.tw_futures_portfolio_integer_commission_contract,
+                "network_order_commission_twd": {group: getattr(trading, f"tw_futures_portfolio_fee_{group}_twd")
+                    for group in ("large", "standard", "stock", "micro")},
+                "legacy_interest_commission_twd": trading.tw_futures_portfolio_integer_fee_per_contract_per_side_twd,
+                "cash_settlement_commission": "same_per_contract_as_order"}
+               if trading.tw_futures_portfolio_integer_commission_contract else {
+                "integer_fixed_fee_per_contract_per_side_twd": float(
+                    trading.tw_futures_portfolio_integer_fee_per_contract_per_side_twd)}),
             "integer_pairing": (
                 "same_underlying_same_delivery_standard_plus_mini_joint_basket"
             ),
@@ -1820,7 +1899,9 @@ def _trading_checkpoint_contract(config: ExperimentConfig) -> dict[str, Any]:
                 section = contract["taiwan_stock_context_futures_portfolio"]
                 packet_width = futures_account_policy_width(
                     config.training.financial_transformer.futures_net_notional_cap,
-                    config.training.financial_transformer.futures_beta_notional_cap)
+                    config.training.financial_transformer.futures_beta_notional_cap,
+                    output_mode=config.training.financial_transformer.portfolio_output_mode,
+                    market_only=config.training.financial_transformer.futures_market_only_score_mode != "off")
                 section["candidate_feature_columns"] += list(FUTURES_ACCOUNT_OBSERVATION_COLUMNS)
                 section["causal_account_policy"] = {
                     "version": futures_account_policy_version(packet_width),
@@ -1831,6 +1912,13 @@ def _trading_checkpoint_contract(config: ExperimentConfig) -> dict[str, Any]:
                     "gradient": "exact_state_forward_recurrent_anchored_shadow_feedback_backward_v1_batch_boundary_detached",
                     "initialization": "ordinary_market_policy_zero_feedback_residual",
                 }
+                if config.training.financial_transformer.portfolio_output_mode == "projection_l1":
+                    section["causal_account_policy"]["output_projection"] = "unscaled_signed_margin_l1_ball_v1"
+                if getattr(config.training.financial_transformer,"futures_one_lot_manifest_path",None):
+                    section["causal_account_policy"].update(
+                        output_projection="quarter_margin_signed_buy_sell_cash_probabilities_v1",
+                        initialization="prequential_native_opportunity_and_trainable_cold_actor",
+                        decision_input="native_contract_set_and_prior_only_32_session_participation")
                 if config.training.financial_transformer.futures_net_notional_cap is not None:
                     section["causal_account_policy"]["requested_prior_net_notional_cap"] = (
                         config.training.financial_transformer.futures_net_notional_cap)
@@ -2706,9 +2794,9 @@ def _checkpoint_manifest(
                     or not config.trading.tw_futures_portfolio_integer_contracts
                     or config.trading.tw_futures_portfolio_decision_time not in {"08:45", "09:00"}
                     or not config.trading.tw_futures_portfolio_entry_clock_path
-                    or config.training.loss_type != "log_utility"
+                    or config.training.loss_type not in {"log_utility", "trajectory_mgda_l2_parameter", "trajectory_mgda_l2_return", *FUTURES_MARKET_GROWTH_OBJECTIVES}
                     or not getattr(daily, "margin_contract_version", 0)):
-                raise ValueError("dated futures account checkpoint requires its exact margin carry log-utility contract")
+                raise ValueError("dated futures account checkpoint requires its exact margin carry contract")
             from stockagent.training.futures_account_bridge import PreparedFuturesAccountSource
             dated_futures_source = PreparedFuturesAccountSource.from_daily(daily, panel.dates)
     elif calendar_contract is not None:

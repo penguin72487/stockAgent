@@ -715,6 +715,7 @@ def build_taifex_index_futures_day_session(
     output_path: str | Path,
     *,
     products: Sequence[object] | None = None,
+    incremental: bool = False,
 ) -> Path:
     """Normalize official files into an auditable all-contract parquet."""
 
@@ -726,7 +727,7 @@ def build_taifex_index_futures_day_session(
     rolling_payload = _rolling_buy_hold_payload(rows, front_keys)
 
     import pyarrow as pa
-    import pyarrow.parquet as pq
+    from stockagent.data import parquet_io as pq
 
     table = pa.table(
         {
@@ -821,6 +822,9 @@ def build_taifex_index_futures_day_session(
     table = table.replace_schema_metadata(metadata)
     target = Path(output_path).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
+    if incremental:
+        from stockagent.data.working_parquet import write_working_parquet
+        return write_working_parquet(target,table)
     temporary = target.with_suffix(target.suffix + ".tmp")
     pq.write_table(table, temporary, compression="zstd")
     temporary.replace(target)
@@ -835,7 +839,7 @@ def load_taifex_index_futures_day_session(
 ) -> TaiwanIndexFuturesDaySession:
     """Load and optionally align v2 front-month and rolling benchmark data."""
 
-    import pyarrow.parquet as pq
+    from stockagent.data import parquet_io as pq
 
     normalized_products = _normalized_products(products)
     source = Path(path).expanduser().resolve()
@@ -1164,6 +1168,7 @@ def build_taifex_all_futures_daily_sessions(
     batch_rows: int = 100_000,
     include_valuation_rows: bool = False,
     include_reference_evidence: bool = False,
+    incremental: bool = False,
 ) -> Path:
     """Build all official TAIFEX futures trade bars without Shioaji traffic.
 
@@ -1187,7 +1192,7 @@ def build_taifex_all_futures_daily_sessions(
         raise ValueError("reference evidence requires all reported valuation rows")
 
     import pyarrow as pa
-    import pyarrow.parquet as pq
+    from stockagent.data import parquet_io as pq
 
     schema = pa.schema(
         [
@@ -1226,6 +1231,7 @@ def build_taifex_all_futures_daily_sessions(
             b"stockagent.row_policy": (b"all_reported_outrights" if include_valuation_rows else b"positive_volume_ohlc_trade_bars"),
         },
     )
+    source_paths = tuple(source_paths)
     target = Path(output_path).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_suffix(target.suffix + ".tmp")
@@ -1242,12 +1248,18 @@ def build_taifex_all_futures_daily_sessions(
         if not pending:
             return
         if writer is None:
-            writer = pq.ParquetWriter(
-                temporary,
-                schema,
-                compression="zstd",
-                use_dictionary=True,
-            )
+            if incremental:
+                from stockagent.data.working_parquet import WorkingParquetWriter
+                growth = max(64*1024**2, 48*sum(Path(p).stat().st_size for p in source_paths))
+                # Compressed multi-decade receipts make the 48x ceiling much
+                # larger than new encoded parts. Keep that hard ceiling and
+                # reserve native capacity before each actual write instead.
+                writer = WorkingParquetWriter(target,schema,maximum_growth_bytes=growth,
+                    reserve_as_written=True,
+                    source_identity={'dataset':'taifex_all_futures_daily_sessions',
+                                     'contract_version':schema.metadata[b'stockagent.contract_version'].decode()})
+            else:
+                writer = pq.ParquetWriter(temporary,schema,compression='zstd',use_dictionary=True)
         table = pa.Table.from_pylist(pending, schema=schema)
         writer.write_table(table)
         rows_written += len(pending)
@@ -1369,13 +1381,14 @@ def build_taifex_all_futures_daily_sessions(
         if writer is None or rows_written == 0:
             raise ValueError("no usable TAIFEX futures daily bars were found")
         writer.close()
+        published = Path(writer.result['source_path']) if incremental else target
         writer = None
-
-        temporary.replace(target)
-        return target
-    except Exception:
+        if not incremental:
+            temporary.replace(target)
+        return published
+    except Exception as error:
         if writer is not None:
-            writer.close()
+            writer.abort(error) if incremental else writer.close()
         if temporary.exists():
             temporary.unlink()
         raise

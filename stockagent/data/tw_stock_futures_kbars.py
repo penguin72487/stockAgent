@@ -14,6 +14,9 @@ import re
 from zoneinfo import ZoneInfo
 
 import polars as pl
+from stockagent.data.partitioned_parquet import resolve_source
+from stockagent.data.polars_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import source_is_file
 
 from downloader.artifact_io import sha256_file
 from stockagent.data.tw_stock_futures_minute import EVENT_MINUTES
@@ -64,7 +67,11 @@ def validate_kbar_product_session(item: dict, *, day: date) -> None:
     if (not isinstance(product, str) or not isinstance(asset_class, str)
             or item.get("physical_contract", "").split(":", 1)[0] != product):
         raise ValueError("all-futures KBar receipt lacks its physical product/session identity")
-    if item.get("day_session") != kbar_day_session_proof(day, product=product, asset_class=asset_class):
+    current = kbar_day_session_proof(day, product=product, asset_class=asset_class)
+    recorded = item.get("day_session")
+    # Version 8 adds I5F and leaves the prior products' exact intervals intact.
+    legacy = product.upper() != "I5F" and recorded == {**current, "contract_version": 7}
+    if recorded != current and not legacy:
         raise ValueError("all-futures KBar dated session proof differs from the product rules")
     validate_kbar_completion(item, product=product, asset_class=asset_class)
 
@@ -190,9 +197,12 @@ def read_futures_kbar_sources(root: Path, selected: pl.DataFrame,
     observed_days: dict[tuple[str, str], pl.DataFrame] = {}
     frames = []
     inventory = root / "inventory" / "contracts.parquet"
-    if inventory.is_file():
-        digest = sha256_file(inventory)
-        manifest = json.loads(inventory.with_name("manifest.json").read_text())
+    if source_is_file(inventory):
+        inventory_source = resolve_source(inventory)
+        digest = sha256_file(inventory_source)
+        manifest_path = inventory.with_name('manifest.json')
+        manifest_bytes = manifest_path.read_bytes()
+        manifest = json.loads(manifest_bytes)
         if manifest.get("source") != "shioaji_contract_v2" or manifest.get("contracts_sha256") != digest:
             raise ValueError("KBar physical-contract inventory SHA mismatch")
         for row, physical in inventory_targets(load_inventory(root)):
@@ -220,7 +230,7 @@ def read_futures_kbar_sources(root: Path, selected: pl.DataFrame,
                 )
                 receipt_sha = sha256_file(receipt_path)
                 chunk_sha = receipt.get("sha256") if receipt["status"] == "complete" else receipt_sha
-                raw = pl.read_parquet(data_path) if receipt["status"] == "complete" else pl.DataFrame()
+                raw = read_source_parquet(data_path) if receipt["status"] == "complete" else pl.DataFrame()
                 if raw.height != receipt.get("rows"):
                     raise ValueError(f"KBar receipt row count mismatch: {receipt_path}")
                 if raw.height:
@@ -323,7 +333,8 @@ def read_futures_kbar_sources(root: Path, selected: pl.DataFrame,
                                 asset_class=metadata["asset_class"],
                             )} if all_futures else {}),
                     }
-        if sha256_file(inventory) != digest:
+        if (resolve_source(inventory) != inventory_source or manifest_path.read_bytes() != manifest_bytes
+                or sha256_file(inventory_source) != digest):
             raise ValueError("KBar contract inventory changed during read")
     missing = [{"date": d, "physical_contract": contract} for d, contract in sorted(needed.keys() - covered.keys())]
     sources = []

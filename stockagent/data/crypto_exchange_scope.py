@@ -196,9 +196,19 @@ def validate_crypto_exchange_scope(
                 raise ValueError(f"data.{field} exposes out-of-scope feature {pattern!r}")
 
     if check_schema and external_path is not None:
-        import pyarrow.parquet as pq
+        from stockagent.data.partitioned_parquet import ParquetSource, resolve_source
 
-        columns = pq.read_schema(external_path).names
+        selected_source = resolve_source(external_path)
+        if not selected_source.resolve().is_relative_to(venue_root):
+            raise ValueError("external feature generation is outside its registered venue")
+        with ParquetSource(selected_source) as snapshot:
+            columns = snapshot.schema.names
+            rows = snapshot.rows
+            source_hash = snapshot.byte_sha256
+            source_identity = snapshot.manifest.get("source_identity", {}) if snapshot.manifest else {}
+            if source_hash is None:
+                with selected_source.open("rb") as handle:
+                    source_hash = hashlib.file_digest(handle, "sha256").hexdigest()
         if information_scope == "venue_only":
             foreign = [
                 name
@@ -273,9 +283,14 @@ def validate_crypto_exchange_scope(
                     "historical public features must begin no later than the "
                     f"training panel: {late_features[:8]}"
                 )
-        digest = hashlib.sha256()
-        with external_path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1 << 20), b""):
-                digest.update(chunk)
-        if digest.hexdigest() != summary.get("output_sha256"):
+        receipt_hash = summary.get("output_sha256")
+        exact_migration = (
+            isinstance(receipt_hash, str) and len(receipt_hash) == 64
+            and all(char in "0123456789abcdef" for char in receipt_hash)
+            and source_identity.get("provider") == venue
+            and source_identity.get("contract") == "local_working_migration_v1"
+            and source_identity.get("migration_original_sha256") == receipt_hash
+            and summary.get("output_rows") == rows
+        )
+        if source_hash != receipt_hash and not exact_migration:
             raise ValueError("external feature bytes do not match venue receipt")

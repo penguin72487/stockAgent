@@ -23,7 +23,7 @@ except Exception:  # pragma: no cover - optional parquet reader
 try:
     import pyarrow as pa
     import pyarrow.compute as pc
-    import pyarrow.parquet as pq
+    from stockagent.data import parquet_io as pq
 except Exception:  # pragma: no cover - optional parquet reader
     pa = None
     pc = None
@@ -768,13 +768,15 @@ def _resolve_corporate_action_reference_paths(
 
     if not include_rules or external_feature_path is None:
         return None
+    from stockagent.data.partitioned_parquet import logical_origin, source_exists
+    logical = logical_origin(external_feature_path)
     candidates: list[Path] = []
-    for directory in (external_feature_path.parent, external_feature_path.parent.parent):
+    for directory in (logical.parent, logical.parent.parent):
         candidate = directory / "tw_corporate_action_reference.parquet"
         if candidate not in candidates:
             candidates.append(candidate)
     for parquet_path in candidates:
-        if not parquet_path.exists():
+        if not source_exists(parquet_path):
             continue
         summary_path = parquet_path.with_suffix(".summary.json")
         if not summary_path.exists():
@@ -786,7 +788,8 @@ def _resolve_corporate_action_reference_paths(
             "tw_corporate_action_entitlements.parquet"
         )
         entitlement_summary = entitlement_path.with_suffix(".summary.json")
-        if entitlement_path.exists() != entitlement_summary.exists():
+        entitlement_exists = source_exists(entitlement_path)
+        if entitlement_exists != entitlement_summary.exists():
             raise FileNotFoundError(
                 "TW exact corporate-action entitlement parquet and receipt "
                 "must either both exist or both be absent: "
@@ -796,7 +799,7 @@ def _resolve_corporate_action_reference_paths(
             parquet=parquet_path,
             summary=summary_path,
             entitlements_parquet=(
-                entitlement_path if entitlement_path.exists() else None
+                entitlement_path if entitlement_exists else None
             ),
             entitlements_summary=(
                 entitlement_summary if entitlement_summary.exists() else None
@@ -878,21 +881,26 @@ def _load_exact_cash_entitlements(
     reference_receipt = summary.get("reference_receipt")
     if not isinstance(reference_receipt, dict):
         raise ValueError("TW exact entitlement reference_receipt is missing")
-    if int(reference_receipt.get("size", -1)) != int(paths.parquet.stat().st_size):
+    from stockagent.data.working_parquet import byte_object_receipt
+    from stockagent.data.partitioned_parquet import ParquetSource, resolve_source
+
+    reference_bytes = byte_object_receipt(paths.parquet)
+    if int(reference_receipt.get("size", -1)) != reference_bytes["size"]:
         raise ValueError("TW exact entitlement was built from another reference size")
-    if str(reference_receipt.get("sha256", "")).strip().lower() != _sha256_file(
-        paths.parquet
-    ):
+    if str(reference_receipt.get("sha256", "")).strip().lower() != reference_bytes["sha256"]:
         raise ValueError("TW exact entitlement was built from another reference SHA-256")
+    if reference_receipt.get("source_byte_lineage") != reference_bytes.get("source_byte_lineage"):
+        raise ValueError("TW exact entitlement reference lineage does not match")
     receipt = summary.get("output_receipt")
     if not isinstance(receipt, dict):
         raise ValueError("TW exact entitlement output_receipt is missing")
-    if int(receipt.get("size", -1)) != int(parquet_path.stat().st_size):
+    entitlement_bytes = byte_object_receipt(parquet_path)
+    if int(receipt.get("size", -1)) != entitlement_bytes["size"]:
         raise ValueError("TW exact entitlement size does not match its receipt")
-    if str(receipt.get("sha256", "")).strip().lower() != _sha256_file(
-        parquet_path
-    ):
+    if str(receipt.get("sha256", "")).strip().lower() != entitlement_bytes["sha256"]:
         raise ValueError("TW exact entitlement SHA-256 does not match its receipt")
+    if receipt.get("source_byte_lineage") != entitlement_bytes.get("source_byte_lineage"):
+        raise ValueError("TW exact entitlement lineage does not match its receipt")
 
     required = {
         "date",
@@ -902,13 +910,14 @@ def _load_exact_cash_entitlements(
         "cash_payment_date",
         "stop_transfer_start",
     }
-    missing = required - set(pq.read_schema(parquet_path).names)
+    with ParquetSource(resolve_source(parquet_path)) as source:
+        missing = required - set(source.schema.names)
+        table = source.read(columns=sorted(required)) if not missing else None
     if missing:
         raise ValueError(
             "TW exact entitlement archive is missing required columns: "
             f"{sorted(missing)}"
         )
-    table = pq.read_table(parquet_path, columns=sorted(required), memory_map=True)
     if int(summary.get("rows", -1)) != int(table.num_rows):
         raise ValueError("TW exact entitlement row count does not match its receipt")
     if int(summary.get("reference_rows", -1)) != int(table.num_rows):
@@ -1017,15 +1026,14 @@ def _load_corporate_action_avoidance_announcements(
     parquet_path = paths.entitlements_parquet
     if parquet_path is None:
         return None
-    available = set(pq.read_schema(parquet_path).names)
-    required = {"date", "symbol", "announcement_date", "handling"}
-    if not required.issubset(available):
-        return None
-    table = pq.read_table(
-        parquet_path,
-        columns=["date", "symbol", "announcement_date", "handling"],
-        memory_map=True,
-    )
+    from stockagent.data.partitioned_parquet import ParquetSource, resolve_source
+
+    with ParquetSource(resolve_source(parquet_path)) as source:
+        available = set(source.schema.names)
+        required = {"date", "symbol", "announcement_date", "handling"}
+        if not required.issubset(available):
+            return None
+        table = source.read(columns=["date", "symbol", "announcement_date", "handling"])
     event_dates = table["date"].combine_chunks().to_numpy(
         zero_copy_only=False
     ).astype("datetime64[D]", copy=False)
@@ -1109,7 +1117,12 @@ def _load_corporate_action_reference(
     receipt = summary.get("output_receipt")
     if not isinstance(receipt, dict):
         raise ValueError("TW corporate-action reference output_receipt is missing")
-    reference_stat_before = paths.parquet.stat()
+    from stockagent.data.partitioned_parquet import ParquetSource, resolve_source
+    from stockagent.data.working_parquet import byte_object_receipt
+
+    selected_path = resolve_source(paths.parquet)
+    reference_stat_before = selected_path.stat()
+    actual_receipt = byte_object_receipt(paths.parquet)
     actual_size = int(reference_stat_before.st_size)
     expected_size = int(receipt.get("size", -1))
     if actual_size != expected_size:
@@ -1117,25 +1130,24 @@ def _load_corporate_action_reference(
             "TW corporate-action reference size does not match its receipt "
             f"({actual_size} != {expected_size})"
         )
-    actual_sha256 = _sha256_file(paths.parquet)
+    actual_sha256 = actual_receipt["sha256"]
     expected_sha256 = str(receipt.get("sha256", "")).strip().lower()
     if actual_sha256 != expected_sha256:
         raise ValueError("TW corporate-action reference SHA-256 does not match its receipt")
+    if receipt.get("source_byte_lineage") != actual_receipt.get("source_byte_lineage"):
+        raise ValueError("TW corporate-action reference lineage does not match its receipt")
 
     required_columns = {"date", "symbol", "reference_price", "event_type"}
-    schema_names = set(pq.read_schema(paths.parquet).names)
-    missing = required_columns - schema_names
+    with ParquetSource(selected_path) as source:
+        schema_names = set(source.schema.names)
+        missing = required_columns - schema_names
+        table = source.read(columns=["date", "symbol", "reference_price"]) if not missing else None
     if missing:
         raise ValueError(
             "TW corporate-action reference is missing required columns: "
             f"{sorted(missing)}"
         )
-    table = pq.read_table(
-        paths.parquet,
-        columns=["date", "symbol", "reference_price"],
-        memory_map=True,
-    )
-    reference_stat_after = paths.parquet.stat()
+    reference_stat_after = selected_path.stat()
     if (
         int(reference_stat_before.st_size) != int(reference_stat_after.st_size)
         or int(reference_stat_before.st_mtime_ns)
@@ -5169,11 +5181,11 @@ def _compute_source_hash(paths: list[Path]) -> str:
     practical.
     """
 
-    from stockagent.data.partitioned_parquet import MANIFEST_SUFFIX, ParquetSource, resolve_source
+    from stockagent.data.partitioned_parquet import ParquetSource, resolve_source, is_partition_manifest
 
     def file_fingerprint(path: Path) -> list[tuple[str, int, str]]:
         path = resolve_source(path)
-        if path.name.endswith(MANIFEST_SUFFIX):
+        if is_partition_manifest(path):
             with ParquetSource(path) as source:
                 return source.fingerprints()
         for attempt in range(2):
@@ -6228,12 +6240,15 @@ def build_panel(
         # opted-in strict audit without writing its disposable cache. Never
         # waive physical admission, hide another failure, or alter inputs.
         if (not allow_cache_write_deferred
-                or error.details.get('reason') != 'physical_backing_reserve'
+                or error.details.get('reason') not in {
+                    'physical_backing_reserve', 'capacity_exhausted', 'filesystem_headroom_exhausted'
+                }
                 or error.details.get('allocation_admitted') is not False):
             raise
         if on_cache_write_deferred is not None:
             on_cache_write_deferred(dict(error.details))
-        print('[panel] optional cache write deferred by physical reserve; using the complete in-memory panel', flush=True)
+        print(f"[panel] optional cache write deferred ({error.details['reason']}); "
+              "using the complete in-memory panel", flush=True)
     cache_save_seconds = time_module.perf_counter() - cache_started
     print(
         "[panel] cold build stages "

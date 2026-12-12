@@ -97,6 +97,37 @@ def test_interleave_rejects_unknown_account_capacity_and_terminal_flags(channel,
         interleave_account_only_ledger_rows(calendar(), torch.zeros((2, 1)), tape(rows=2), event)
 
 
+def test_market_only_batch_borrows_the_tape_and_matches_direct_ledger_with_gradients():
+    dates = np.array(["2020-01-02", "2020-01-03"], dtype="datetime64[D]")
+    market = build_futures_account_calendar(dates, dates, np.zeros(2, dtype=bool))
+    execution = tape(rows=2)
+    actions = torch.tensor([[.45], [-.2]], requires_grad=True)
+    baseline_actions = actions.detach().clone().requires_grad_()
+    advance = torch.tensor([True, False])
+    no_events = execution[:0]
+    actual_actions, actual_execution = interleave_account_only_ledger_rows(
+        market, actions, execution, no_events,
+    )
+    assert actual_actions is actions
+    assert actual_execution is execution
+    result = run_futures_account_calendar_torch(
+        market, actions, execution, no_events, initial_capital=1000.,
+        decision_state_advance=advance, account_state_advance=advance[:0],
+    )
+    direct = run_tw_futures_portfolio_integer_torch(
+        baseline_actions, execution, initial_capital=1000., state_advance_mask=advance,
+    )
+    np.testing.assert_array_equal(
+        result.decision_log_returns.detach().numpy().view(np.uint32),
+        (direct.strategy_returns + 0).detach().numpy().view(np.uint32),
+    )
+    assert torch.equal(result.account_ledger.contract_quantities_history, direct.contract_quantities_history)
+    assert torch.equal(result.account_ledger.margin_audit_history, direct.margin_audit_history)
+    result.decision_log_returns.sum().backward()
+    direct.strategy_returns.sum().backward()
+    assert torch.equal(actions.grad, baseline_actions.grad)
+
+
 @pytest.mark.parametrize("sign,expected_equity", [(1, 1475), (-1, 475)])
 def test_off_session_cash_settlement_preserves_ledger_and_gradients(sign, expected_equity):
     dates = calendar()

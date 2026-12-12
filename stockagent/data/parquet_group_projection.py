@@ -16,6 +16,7 @@ import re
 import uuid
 
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -73,7 +74,7 @@ class ParquetGroupProjection:
                     or before["size"] != proof["bytes"] or proof["rows"] != rows
                     or stable_payload_hash(path, before) != proof["sha256"]):
                 raise ValueError("projected member proof changed")
-            frame = pl.read_parquet(path)
+            frame = read_source_parquet(path)
             if payload_info(path) != before or frame.height != rows:
                 raise ValueError("projected member changed during read")
             return frame
@@ -84,13 +85,23 @@ class ParquetGroupProjection:
     def project(self, path, transform, *, parser):
         """Owner supplies its exact row-local transform and implementation ID."""
         path = Path(path)
+        from stockagent.data.partitioned_parquet import is_partition_manifest, resolve_source
+        if is_partition_manifest(resolve_source(path)):
+            # A preserved legacy file can coexist with a newer selected
+            # working generation. Row-group offsets from the old file must
+            # never be projected under the new generation's source receipt.
+            from stockagent.data.parquet_lineage import ParquetLineage
+            with ParquetLineage(path):
+                frame = transform(read_source_parquet(path))
+            self.work["unsupported_sources"] += 1
+            return frame
         before = _generation(path)
         parquet = pq.ParquetFile(path)
         try:
             groups, proof_bytes = _encoded_row_groups(path, parquet)
         except (ValueError, pa.ArrowException):
             self.work["unsupported_sources"] += 1
-            frame = transform(pl.read_parquet(path))
+            frame = transform(read_source_parquet(path))
             if before != _generation(path):
                 raise OSError("source changed during uncached projection")
             return frame
@@ -130,7 +141,7 @@ class ParquetGroupProjection:
                         with budget.open(target) as stream:
                             frame.write_parquet(stream, compression="zstd")
                         values = table_content_sha256(frame.to_arrow())
-                        if table_content_sha256(pl.read_parquet(target).to_arrow()) != values:
+                        if table_content_sha256(read_source_parquet(target).to_arrow()) != values:
                             raise ValueError("source projection changed typed values on roundtrip")
                         seal_new_file(target)
                         members[keys[index]] = {"path": target.name, "sha256": sha256_file(target),

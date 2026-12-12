@@ -9,7 +9,6 @@ import argparse
 from collections import Counter
 from dataclasses import asdict
 import json
-import os
 from pathlib import Path
 import sys
 import yaml
@@ -19,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 from stockagent.config import load_config
 from stockagent.data_sync.desync_snapshots import atomic_write_json as _atomic_json, atomic_write_bytes, sha256_file
 from stockagent.data_sync.training_recipes import digest
+from stockagent.data_sync.working_set_policy import on_demand_mounts, walk_metadata
 from scripts.audit_training_source_inventory import footer, specs
 import csv
 import io
@@ -143,13 +143,20 @@ def inventory(repo: Path, output: Path, *, additional_run_roots=(), remote_repor
         errors.extend(remote.get('errors', []))
     roots = [repo/'artifacts'/v for v in ('markets', 'ablations', 'benchmarks', 'operations')]
     roots.extend(Path(p) for p in additional_run_roots)
-    paths = set()
-    for root in roots:
-        if root.is_dir():
-            # Do not follow aliases into raw/source trees or cold mounts.
-            for directory, _, names in os.walk(root, followlinks=False):
-                if 'run_manifest.json' in names:
-                    paths.add(Path(directory)/'run_manifest.json')
+    on_demand, skipped = on_demand_mounts(), set()
+    paths = {Path(entry.path) for root in roots for entry in walk_metadata(root, on_demand, skipped=skipped)
+             if entry.name == 'run_manifest.json' and entry.is_file(follow_symlinks=False)}
+    retained = 0
+    prior_catalog = output/'training_combinations.json'
+    if skipped and prior_catalog.is_file():
+        # Keep the last recorded SHA and configuration of a cold run without
+        # claiming a new observation or materializing its entire working set.
+        for row in json.loads(prior_catalog.read_bytes()):
+            evidence = Path(row['evidence'])
+            if (row.get('evidence_kind') == 'training_run_manifest' and evidence.is_absolute()
+                    and any(parent in skipped for parent in evidence.parents)):
+                records.append({**row, 'evidence_observation': 'retained_from_prior_inventory'})
+                retained += 1
     for path in sorted(paths):
         try:
             raw = json.loads(path.read_text())
@@ -218,6 +225,7 @@ def inventory(repo: Path, output: Path, *, additional_run_roots=(), remote_repor
                'distinct_combinations':len({r['combination_id'] for r in records}),
                'families':dict(Counter(r['family'] for r in records)), 'errors':len(errors),
                'minute_datasets':len(minute_rows), 'minute_inventory_requested': include_minutes,
+               'on_demand_workspaces_skipped': len(skipped), 'archived_manifest_records_retained': retained,
                'scope':'available local configs/run manifests + supplied exact evidence roots and remote metadata reports',
                'archived_payloads_not_opened':True, 'all_historical_training_sources_recoverable_claim':False,
                'data_deleted':False,'assemblies_retained':False}

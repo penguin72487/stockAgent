@@ -28,7 +28,10 @@ SCHEMA = {'source_row': pl.Int64, 'settlement_date': pl.Date, 'series_raw': pl.S
           'settlement_price_raw': pl.String, 'positive_numeric_price': pl.Boolean}
 
 
-def parse(body: bytes, start: date, end: date) -> pl.DataFrame:
+def parse(body: bytes, start: date, end: date, *, optional_products: frozenset[str] = frozenset()) -> pl.DataFrame:
+    requested = set(PRODUCTS.values())
+    if not optional_products < requested:
+        raise ValueError('optional products must leave at least one requested product required')
     soup = BeautifulSoup(body, 'html.parser')
     for name, expected in (('start_year', f'{start.year:04d}'), ('start_month', f'{start.month:02d}'),
                            ('end_year', f'{end.year:04d}'), ('end_month', f'{end.month:02d}')):
@@ -54,7 +57,8 @@ def parse(body: bytes, start: date, end: date) -> pl.DataFrame:
         if len(found) != 1:
             raise ValueError('unknown product column in official result')
         codes.append(found[0])
-    if len(codes) != len(set(codes)) or set(codes) != set(PRODUCTS.values()):
+    returned = set(codes)
+    if len(codes) != len(returned) or not requested - optional_products <= returned <= requested:
         raise ValueError('official product columns differ from requested products')
     body_tag = table.find('tbody')
     if body_tag is None:
@@ -83,7 +87,8 @@ def parse(body: bytes, start: date, end: date) -> pl.DataFrame:
     return pl.from_dicts(rows, schema=SCHEMA, strict=True)
 
 
-def publish(raw: Path, output: Path, start: date, end: date, source_url: str) -> dict:
+def publish(raw: Path, output: Path, start: date, end: date, source_url: str, *,
+            optional_products: frozenset[str] = frozenset()) -> dict:
     repo = Path(__file__).resolve().parents[1]
     raw, output = raw.resolve(), output.resolve()
     if (not raw.is_file() or raw.is_symlink() or not output.is_relative_to(repo / 'data_tw_index_options_daily' / 'research')
@@ -93,7 +98,7 @@ def publish(raw: Path, output: Path, start: date, end: date, source_url: str) ->
     implementation = [Path(__file__).resolve(), repo / 'scripts/download_taifex_futures_final_settlement_history.py']
     pins = {str(p): sha256_file(p) for p in implementation}
     raw_sha = sha256_file(raw)
-    data = parse(raw.read_bytes(), start, end)
+    data = parse(raw.read_bytes(), start, end, optional_products=optional_products)
     # Existing shared wide-table parser supplies an independent numeric check
     # for monthly and Wednesday series; it does not support Friday series.
     other = parse_index_futures_final_settlement_html(raw.read_bytes(), start_date=start, end_date=end,
@@ -127,6 +132,8 @@ def publish(raw: Path, output: Path, start: date, end: date, source_url: str) ->
                'raw_path': str(raw), 'raw_sha256': raw_sha, 'data_path': str(payload),
                'data_sha256': sha256_file(payload), 'rows': data.height,
                'positive_numeric_rows': data.filter(pl.col('positive_numeric_price')).height,
+               'optional_products': sorted(optional_products),
+               'products_with_returned_rows': sorted(set(data['product_raw'])),
                'independent_shared_parser_rows_checked': check.height,
                'product_series_with_multiple_positive_rows': duplicates,
                'implementation_sha256': pins, 'training_ready': False,
@@ -146,8 +153,10 @@ def main() -> None:
     parser.add_argument('--start', type=date.fromisoformat, required=True)
     parser.add_argument('--end', type=date.fromisoformat, required=True)
     parser.add_argument('--source-url', required=True)
+    parser.add_argument('--optional-product', action='append', choices=tuple(PRODUCTS.values()), default=[])
     args = parser.parse_args()
-    result = publish(args.raw, args.output, args.start, args.end, args.source_url)
+    result = publish(args.raw, args.output, args.start, args.end, args.source_url,
+                     optional_products=frozenset(args.optional_product))
     print(json.dumps({key: result[key] for key in ('rows', 'positive_numeric_rows',
           'independent_shared_parser_rows_checked', 'product_series_with_multiple_positive_rows')},
           ensure_ascii=False), flush=True)

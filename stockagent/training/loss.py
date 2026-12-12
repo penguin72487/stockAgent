@@ -1307,7 +1307,7 @@ def risk_aware_loss(
     weights = torch.nan_to_num(weights, nan=0.0, posinf=0.0, neginf=0.0)
     from stockagent.models.futures_account_policy import is_futures_account_policy_packet
     account_policy = None
-    if is_futures_account_policy_packet(weights):
+    if is_futures_account_policy_packet(weights, exact_futures=normalize_execution_mode(execution_mode) == "tw_stock_context_futures_portfolio"):
         if normalize_execution_mode(execution_mode) != "tw_stock_context_futures_portfolio":
             raise ValueError("account policy packets require exact futures execution")
         account_policy = weights
@@ -1326,11 +1326,12 @@ def risk_aware_loss(
     tradable = tradable_mask.to(dtype=torch.bool, device=weights.device)
     objective_norm = objective.strip().lower()
     if getattr(futures_account_calendar, "training_trailing_event_credit", False):
+        adjoint = (aux_outputs or {}).get("_capture_dated_futures_decision_adjoint", False)
         if (mode != "tw_stock_context_futures_portfolio" or objective_norm != "log_utility"
-                or log_return_weights is not None or log_utility_risk_aversion
+                or (log_return_weights is not None and not adjoint) or log_utility_risk_aversion
                 or log_utility_downside_aversion or log_utility_benchmark_shortfall_aversion
-                or (aux_outputs or {}).get("_capture_daily_log_returns", False)):
-            raise ValueError("boundary-event credit requires unweighted additive log utility")
+                or ((aux_outputs or {}).get("_capture_daily_log_returns", False) and not adjoint)):
+            raise ValueError("boundary-event credit requires additive log utility or a dated decision adjoint")
     if log_return_weights is not None and (
         objective_norm != "log_utility" or not (
             mode == "tw_stock_context_futures_portfolio"

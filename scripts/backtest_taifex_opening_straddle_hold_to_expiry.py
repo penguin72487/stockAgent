@@ -39,6 +39,7 @@ from scripts.backtest_taifex_classic_opening_straddle_daily import (  # noqa: E4
     _sha256,
 )
 from scripts.taifex_daily_download_common import atomic_write_json  # noqa: E402
+from stockagent.data.partitioned_parquet import ParquetSource,resolve_source  # noqa: E402
 from stockagent.data.tw_index_derivatives_tick import (  # noqa: E402
     taifex_option_expiry,
 )
@@ -124,12 +125,14 @@ def _finite_positive(value: object) -> bool:
 def _load_official_final_settlements(
     path: Path,
 ) -> dict[tuple[date, str], dict[str, object]]:
+    path = resolve_source(path)
     if not path.is_file():
         raise FileNotFoundError(
             f"official TXO final-settlement history does not exist: {path}"
         )
     source_sha256 = _sha256(path)
-    frame = pd.read_parquet(path)
+    with ParquetSource(path) as source:
+        frame = source.read().to_pandas()
     normalized_required = {
         "settlement_date",
         "option_series",
@@ -1188,9 +1191,10 @@ def main() -> int:
     ):
         parser.error("--option-premium-tax-rate must be finite and non-negative")
 
-    input_path = args.input.expanduser().resolve()
+    logical_input = args.input.expanduser().resolve()
+    input_path = resolve_source(logical_input)
     raw_root = args.raw_root.expanduser().resolve()
-    final_settlement_path = args.final_settlement_path.expanduser().resolve()
+    final_settlement_path = resolve_source(args.final_settlement_path.expanduser().resolve())
     position_side = str(args.position_side)
     direction = _position_direction(position_side)
     strategy_id = _strategy_id(position_side)
@@ -1325,7 +1329,7 @@ def main() -> int:
         artifact_paths["daily_metrics"],
     )
 
-    manifest_path = input_path.parent / "manifest_weekly.json"
+    manifest_path = logical_input.parent / "manifest_weekly.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"weekly manifest does not exist: {manifest_path}")
     summary = _summary(

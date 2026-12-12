@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import torch
 
-from stockagent.models.normalization import masked_score_entmax_log_cash_weights
+from stockagent.models.normalization import masked_l1_projection_weights, masked_score_entmax_log_cash_weights
 
 FUTURES_ACCOUNT_POLICY_VERSION = 1
 FUTURES_ACCOUNT_OBSERVATION_COLUMNS = (
@@ -45,19 +45,37 @@ FUTURES_NET_EXPOSURE_PACKET_WIDTH = FUTURES_ACCOUNT_PACKET_WIDTH + 1
 ACCOUNT_TX_BETA = FUTURES_ACCOUNT_PACKET_WIDTH
 ACCOUNT_BETA_NOTIONAL_CAP = FUTURES_ACCOUNT_PACKET_WIDTH + 1
 FUTURES_BETA_EXPOSURE_PACKET_WIDTH = FUTURES_ACCOUNT_PACKET_WIDTH + 2
+FUTURES_PROJECTION_L1_PACKET_WIDTH = FUTURES_ACCOUNT_PACKET_WIDTH + 3
+# V5 stores the batch-projected margin budget and causal eligibility only.
+FUTURES_MARKET_ONLY_PACKET_WIDTH = 2
 
 
 def futures_account_policy_version(packet_width: int) -> int:
+    if packet_width == FUTURES_MARKET_ONLY_PACKET_WIDTH:
+        return 5
     if packet_width == FUTURES_ACCOUNT_PACKET_WIDTH:
         return FUTURES_ACCOUNT_POLICY_VERSION
     if packet_width == FUTURES_NET_EXPOSURE_PACKET_WIDTH:
         return 2
     if packet_width == FUTURES_BETA_EXPOSURE_PACKET_WIDTH:
         return 3
+    if packet_width == FUTURES_PROJECTION_L1_PACKET_WIDTH:
+        return 4
     raise ValueError('unknown futures account policy packet width')
 
 
-def futures_account_policy_width(net_notional_cap: float | None, beta_notional_cap: float | None = None) -> int:
+def futures_account_policy_width(net_notional_cap: float | None, beta_notional_cap: float | None = None,
+                                 *, output_mode: str = "score_entmax_log_cash", market_only: bool = False) -> int:
+    if market_only:
+        if output_mode != "projection_l1" or net_notional_cap is not None or beta_notional_cap is not None:
+            raise ValueError("market-only L1 packets require an unconstrained signed score model")
+        return FUTURES_MARKET_ONLY_PACKET_WIDTH
+    if output_mode == "projection_l1":
+        if net_notional_cap is not None or beta_notional_cap is not None:
+            raise ValueError("futures Projection L1 does not include a separate notional cap")
+        return FUTURES_PROJECTION_L1_PACKET_WIDTH
+    if output_mode != "score_entmax_log_cash":
+        raise ValueError("unsupported futures account output map")
     if beta_notional_cap is not None:
         if net_notional_cap is not None:
             raise ValueError('net and beta notional caps are separate experiments')
@@ -66,10 +84,12 @@ def futures_account_policy_width(net_notional_cap: float | None, beta_notional_c
             else FUTURES_NET_EXPOSURE_PACKET_WIDTH)
 
 
-def is_futures_account_policy_packet(value: torch.Tensor) -> bool:
+def is_futures_account_policy_packet(value: torch.Tensor, *, exact_futures: bool = False) -> bool:
+    if value.ndim == 3 and exact_futures and value.size(-1) == FUTURES_MARKET_ONLY_PACKET_WIDTH:
+        return True
     return value.ndim == 3 and value.size(-1) in (
         FUTURES_ACCOUNT_PACKET_WIDTH, FUTURES_NET_EXPOSURE_PACKET_WIDTH,
-        FUTURES_BETA_EXPOSURE_PACKET_WIDTH)
+        FUTURES_BETA_EXPOSURE_PACKET_WIDTH, FUTURES_PROJECTION_L1_PACKET_WIDTH)
 
 
 def project_prior_net_notional(
@@ -117,6 +137,7 @@ def pack_futures_account_policy(
     prior_rms: torch.Tensor, prior_observation_fraction: torch.Tensor,
     *, net_notional_cap: float | None = None,
     beta_notional_cap: float | None = None, prior_beta: torch.Tensor | None = None,
+    output_mode: str = "score_entmax_log_cash",
 ) -> torch.Tensor:
     """Keep FP32 financial observations even when the backbone uses AMP."""
     if coefficients.shape != (*base_weights.shape, len(FUTURES_ACCOUNT_STATE_COLUMNS)):
@@ -126,6 +147,7 @@ def pack_futures_account_policy(
                      prior_rms, prior_observation_fraction)
     if any(field.shape != base_weights.shape for field in scalar_fields):
         raise ValueError("account policy observations must align with [T,S]")
+    width = futures_account_policy_width(net_notional_cap, beta_notional_cap, output_mode=output_mode)
     if beta_notional_cap is not None:
         if (net_notional_cap is not None or isinstance(beta_notional_cap, bool)
                 or not math.isfinite(beta_notional_cap) or beta_notional_cap < 0
@@ -147,6 +169,10 @@ def pack_futures_account_policy(
     if beta_notional_cap is not None:
         packet = torch.cat((packet, prior_beta.detach().float().unsqueeze(-1),
             torch.full_like(base_weights.float().unsqueeze(-1), beta_notional_cap)), -1)
+    if output_mode == "projection_l1":
+        # The packet width selects a static allocation map during exact replay.
+        # Keep the original field positions and reserve the extension columns.
+        packet = torch.nn.functional.pad(packet, (0, width - FUTURES_ACCOUNT_PACKET_WIDTH))
     return packet
 
 
@@ -204,14 +230,33 @@ def resolve_futures_account_policy(
     previous_equity: torch.Tensor, *, initial_capital: float,
     alive: torch.Tensor, advance: torch.Tensor, detach_state: bool = True,
     previous_inventory_marks: torch.Tensor | None = None,
-) -> torch.Tensor:
+    return_selector: bool = False,
+    saved_selector: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Resolve one action using the same output map as the market-only policy."""
+    if packet_row.size(-1) == FUTURES_MARKET_ONLY_PACKET_WIDTH:
+        if return_selector or saved_selector is not None:
+            raise ValueError("market-only L1 does not use an Entmax selector")
+        return torch.where((packet_row[:, 1] > 0.5) & alive & advance, packet_row[:, 0], 0.0)
     state = futures_account_state_features(packet_row, quantities, previous_equity,
                                           initial_capital=initial_capital, detach_state=detach_state,
                                           previous_inventory_marks=previous_inventory_marks)
     logits = packet_row[:, 1] + (packet_row[:, ACCOUNT_COEFFICIENT_START:ACCOUNT_COEFFICIENT_END] * state).sum(-1)
     mask = (packet_row[:, ACCOUNT_MASK] > 0.5) & alive & advance
-    weights = masked_score_entmax_log_cash_weights(logits.unsqueeze(0), mask.unsqueeze(0)).squeeze(0)
+    if packet_row.size(-1) == FUTURES_PROJECTION_L1_PACKET_WIDTH:
+        if return_selector or saved_selector is not None:
+            raise ValueError("Entmax selector state is incompatible with Projection L1")
+        return masked_l1_projection_weights(logits.unsqueeze(0), mask.unsqueeze(0)).squeeze(0)
+    request = masked_score_entmax_log_cash_weights(
+        logits.unsqueeze(0), mask.unsqueeze(0), return_parts=return_selector,
+        saved_relative_allocation=saved_selector,
+    )
+    if return_selector:
+        scores, parts = request
+        selector = parts["score_entmax_log_relative_alloc"]
+    else:
+        scores = request
+    weights = scores.squeeze(0)
     if packet_row.size(-1) == FUTURES_NET_EXPOSURE_PACKET_WIDTH:
         weights = project_prior_net_notional(weights, mask,
             packet_row[:, ACCOUNT_NOTIONAL].detach(), packet_row[:, ACCOUNT_INITIAL_MARGIN].detach(),
@@ -221,4 +266,4 @@ def resolve_futures_account_policy(
             packet_row[:, ACCOUNT_NOTIONAL].detach(), packet_row[:, ACCOUNT_INITIAL_MARGIN].detach(),
             packet_row[0, ACCOUNT_BETA_NOTIONAL_CAP].detach(),
             factor_beta=packet_row[:, ACCOUNT_TX_BETA].detach())
-    return weights
+    return (weights, selector) if return_selector else weights

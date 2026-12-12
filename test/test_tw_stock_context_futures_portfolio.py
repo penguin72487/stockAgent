@@ -1636,6 +1636,26 @@ def test_source_calendar_ignores_outside_horizon_but_never_omits_cash_events(tmp
         _require_source_calendar_within_stock_horizon(path, full)
 
 
+@pytest.mark.parametrize("column_type", [pa.date32(), pa.timestamp("us")])
+def test_source_calendar_pushes_only_typed_date_bounds_into_parquet(tmp_path, monkeypatch, column_type):
+    path = tmp_path / "daily.parquet"
+    days = np.arange("2011-01-03", "2011-01-07", dtype="datetime64[D]")
+    values = days.tolist() if pa.types.is_date(column_type) else days.astype("datetime64[us]")
+    pq.write_table(pa.table({"date": pa.array(values, type=column_type)}), path, row_group_size=1)
+    read_table = pq.read_table
+    seen = []
+
+    def observed_read(*args, **kwargs):
+        table = read_table(*args, **kwargs)
+        seen.append((kwargs.get("filters"), table.num_rows))
+        return table
+
+    monkeypatch.setattr(pq, "read_table", observed_read)
+    _require_source_calendar_within_stock_horizon(path, days[1:3])
+    expected = [("date", ">=", days[1].item()), ("date", "<=", days[2].item())]
+    assert seen == ([(expected, 2)] if pa.types.is_date(column_type) else [(None, 4)])
+
+
 def test_integer_0900_carry_config_is_fresh_full_feature_contract() -> None:
     config = load_config(
         "configs/markets/"

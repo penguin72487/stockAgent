@@ -36,6 +36,7 @@ except Exception:  # pragma: no cover - checked at the public entry point
     pl = None
 
 try:
+    import pyarrow as pa
     import pyarrow.parquet as pq
 except Exception:  # pragma: no cover - checked at the public entry point
     pq = None
@@ -248,9 +249,14 @@ def _require_source_calendar_within_stock_horizon(source_path: Path, dates: np.n
     schema = pq.read_schema(source_path)
     has_accounting = "accounting_only_date" in schema.names
     columns = ["date", *(["accounting_only_date"] if has_accounting else [])]
-    calendar = pl.from_arrow(pq.read_table(source_path, columns=columns, memory_map=True))
-    calendar = calendar.filter(pl.col("date").is_between(
-        date.fromisoformat(str(dates[0])), date.fromisoformat(str(dates[-1]))))
+    start, end = date.fromisoformat(str(dates[0])), date.fromisoformat(str(dates[-1]))
+    date_type = schema.field("date").type
+    filters = ([("date", ">=", start), ("date", "<=", end)]
+               if pa.types.is_date(date_type) else None)
+    calendar = pl.from_arrow(pq.read_table(
+        source_path, columns=columns, filters=filters, memory_map=True))
+    if filters is None:
+        calendar = calendar.filter(pl.col("date").is_between(start, end))
     if has_accounting:
         flags = calendar.select("date", "accounting_only_date").unique()
         if (flags["accounting_only_date"].null_count() or flags["date"].is_duplicated().any()):
@@ -318,6 +324,7 @@ def attach_stock_context_futures_portfolio_daily(
     expiry_settlement_valuation: bool = False,
     final_settlement_path: str | Path | None = None,
     integer_fee_per_contract_per_side_twd: float = 40.0,
+    integer_commission_contract: str | None = None,
     max_volume_participation: float = 0.0,
     margin_rules_path: str | Path | None = None,
     valuation_research_contract: str | None = None,
@@ -891,9 +898,20 @@ def attach_stock_context_futures_portfolio_daily(
         ).astype(np.float32, copy=False)
         current_open_available = np.zeros(shape, dtype=bool)
         current_open_available[date_indices, symbol_indices] = valid_current_open
-    fee_groups = frame["sinopac_network_fee_group"].to_numpy()
+    fee_schedule = fee_per_side_twd_by_group
+    if integer_commission_contract is not None:
+        from stockagent.data.tw_futures_portfolio_daily import (
+            SINOPAC_NETWORK_ORDER_COMMISSION_CONTRACT, dated_futures_network_fee_groups,
+        )
+
+        if integer_commission_contract != SINOPAC_NETWORK_ORDER_COMMISSION_CONTRACT or not integer_contracts:
+            raise ValueError("unsupported futures integer commission contract")
+        fee_groups = dated_futures_network_fee_groups(frame).to_numpy()
+        fee_schedule = {**fee_schedule, "historical_interest": integer_fee_per_contract_per_side_twd}
+    else:
+        fee_groups = frame["sinopac_network_fee_group"].to_numpy()
     fees = np.full(frame.height, np.nan, dtype=np.float64)
-    for group, raw_fee in fee_per_side_twd_by_group.items():
+    for group, raw_fee in fee_schedule.items():
         fee = float(raw_fee)
         if not np.isfinite(fee) or fee < 0.0:
             raise ValueError(f"fee for group={group!r} must be finite and non-negative")
@@ -943,7 +961,7 @@ def attach_stock_context_futures_portfolio_daily(
                 pl.col("contract_multiplier").n_unique().alias("_group_multipliers"),
             )
         )
-        integer_frame = frame.join(
+        integer_frame = frame.with_columns(pl.Series("_account_commission_twd", fees)).join(
             pair_stats,
             on=group_columns,
             how="left",
@@ -994,6 +1012,8 @@ def attach_stock_context_futures_portfolio_daily(
                 "integer exposure groups support at most standard+mini candidates"
             )
 
+        integer_fees = (integer_frame["_account_commission_twd"].to_numpy()
+                        if integer_commission_contract else np.full(integer_frame.height, integer_fee))
         integer_holding_values = integer_frame[
             "_effective_holding_log_return"
         ].to_numpy().astype(np.float64, copy=False)
@@ -1019,7 +1039,7 @@ def attach_stock_context_futures_portfolio_daily(
         # 08:45 research contract, current OPEN-derived sizing is the same-print
         # information/fill proxy and is intentionally checkpoint-distinct.
         one_contract_cash = (
-            open_notionals + (2.0 * integer_fee) + (2.0 * opening_tax)
+            open_notionals + (2.0 * integer_fees) + (2.0 * opening_tax)
         )
         model_one_contract_cash = one_contract_cash
         if prior_denomination or corporate_rules is not None:
@@ -1038,7 +1058,7 @@ def attach_stock_context_futures_portfolio_daily(
                          if corporate_rules is not None else np.floor(prior_notional * tax_rates + 0.5))
             model_one_contract_cash = np.where(
                 valid_prior,
-                prior_notional + (2.0 * integer_fee) + (2.0 * prior_tax),
+                prior_notional + (2.0 * integer_fees) + (2.0 * prior_tax),
                 0.0,
             )
         candidate_features[
@@ -1088,7 +1108,7 @@ def attach_stock_context_futures_portfolio_daily(
                 integer_frame["must_liquidate"].to_numpy().astype(np.float32),
                 open_notionals,
                 ending_notionals,
-                np.full(integer_frame.height, integer_fee, dtype=np.float64),
+                integer_fees,
                 opening_tax,
                 ending_tax,
                 maximum_trade_contracts,
@@ -1267,6 +1287,7 @@ def attach_configured_stock_context_futures_portfolio(
     price or a second implementation of eligibility, margin or execution.
     """
     trading, data, training = config.trading, config.data, config.training
+    commission_contract = getattr(trading, "tw_futures_portfolio_integer_commission_contract", None)
     if str(trading.execution_mode) != "tw_stock_context_futures_portfolio":
         raise ValueError("configured futures attachment requires its execution mode")
     if futures_account_calendar is not None and (
@@ -1299,6 +1320,7 @@ def attach_configured_stock_context_futures_portfolio(
         expiry_settlement_valuation=bool(data.tw_futures_expiry_settlement_valuation),
         final_settlement_path=trading.tw_futures_portfolio_final_settlement_path,
         integer_fee_per_contract_per_side_twd=float(trading.tw_futures_portfolio_integer_fee_per_contract_per_side_twd),
+        integer_commission_contract=commission_contract,
         max_volume_participation=float(trading.max_volume_participation),
         benchmark_mode=trading.tw_futures_portfolio_benchmark_mode,
         benchmark_data_path=trading.tw_futures_portfolio_benchmark_data_path,
@@ -1328,7 +1350,9 @@ def attach_configured_stock_context_futures_portfolio(
             participation=trading.max_volume_participation,
             broker_multiplier=trading.tw_futures_portfolio_broker_margin_multiplier,
             opening_reference_path=trading.tw_futures_portfolio_opening_reference_path,
+            reference_return_basis=training.financial_transformer.futures_reference_return_basis,
             capacity_policy=trading.tw_futures_portfolio_entry_capacity_policy,
+            existing_source_sha256=trading.tw_futures_existing_source_clock_sha256,
             futures_account_calendar=futures_account_calendar)
     if validated is not None:
         validated.read(trading.tw_futures_portfolio_margin_rules_path, trading.tw_futures_portfolio_data_path)

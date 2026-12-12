@@ -11,7 +11,12 @@ import stat
 from typing import Callable, Iterable, Sequence
 
 import polars as pl
-import pyarrow.parquet as pq
+import pyarrow as pa
+from stockagent.data.polars_io import scan_parquet as scan_source_parquet
+from stockagent.data.working_parquet import source_is_file
+from stockagent.data import parquet_io as pq
+from stockagent.data.partitioned_parquet import ParquetSource,resolve_source,is_partition_manifest
+from contextlib import nullcontext
 
 
 DATE_COLUMN_CANDIDATES = (
@@ -41,7 +46,7 @@ def read_daily_projection(
     """
     import pyarrow as pa
     import pyarrow.dataset as ds
-    source=Path(source).resolve(strict=True)
+    source=Path(source).absolute()
     if engine not in ('arrow','polars','duckdb'):
         raise ValueError('unknown columnar query engine')
     if type(duckdb_threads) is not int or not 1<=duckdb_threads<=1024:
@@ -54,33 +59,36 @@ def read_daily_projection(
         raise ValueError('query columns must be distinct names')
     if not symbols or any(not isinstance(s,str) or not s for s in symbols):
         raise ValueError('symbol identity must remain non-empty strings')
-    dataset=ds.dataset(source,format='parquet',partitioning='hive')
-    schema=dataset.schema
-    if 'date' not in schema.names or not pa.types.is_date(schema.field('date').type):
-        raise ValueError('daily query cannot reinterpret a timestamp or text as an observation date')
-    for name in (*columns,'symbol'):
-        if name not in schema.names:raise ValueError('source column missing: '+name)
-    if engine=='arrow':
-        predicate=(ds.field('date')>=start_date)&ds.field('symbol').isin(symbols)
-        if end_date is not None:predicate=predicate&(ds.field('date')<=end_date)
-        result=dataset.to_table(columns=list(columns),filter=predicate)
-    elif engine=='polars':
-        path=str(source/'**/*.parquet') if source.is_dir() else str(source)
-        predicate=(pl.col('date')>=start_date)&pl.col('symbol').is_in(symbols)
-        if end_date is not None:predicate=predicate&(pl.col('date')<=end_date)
-        result=pl.scan_parquet(path).filter(predicate).select(list(columns)).collect().to_arrow()
-    else:
-        import duckdb
-        path=str(source/'**/*.parquet') if source.is_dir() else str(source)
-        names=','.join('"'+name.replace('"','""')+'"' for name in columns)
-        sql='SELECT '+names+' FROM read_parquet(?) WHERE "date" >= ? AND "symbol" IN ('+','.join('?' for _ in symbols)+')'
-        parameters=[path,start_date,*symbols]
-        if end_date is not None:sql+=' AND "date" <= ?';parameters.append(end_date)
-        with duckdb.connect() as connection:
-            connection.execute('SET threads='+str(duckdb_threads))
-            connection.execute('SET memory_limit='+_duckdb_string(duckdb_memory_limit))
-            result=connection.execute(sql,parameters).to_arrow_table()
-    return result.cast(pa.schema([schema.field(name) for name in columns]))
+    with (nullcontext(None) if source.is_dir() else ParquetSource(source)) as snapshot:
+        dataset=ds.dataset([str(p) for p in snapshot.members],format='parquet',schema=snapshot.schema) if snapshot else ds.dataset(source,format='parquet',partitioning='hive')
+        schema=dataset.schema
+        if 'date' not in schema.names or not pa.types.is_date(schema.field('date').type):
+            raise ValueError('daily query cannot reinterpret a timestamp or text as an observation date')
+        for name in (*columns,'symbol'):
+            if name not in schema.names:raise ValueError('source column missing: '+name)
+        if engine=='arrow':
+            predicate=(ds.field('date')>=start_date)&ds.field('symbol').isin(symbols)
+            if end_date is not None:predicate=predicate&(ds.field('date')<=end_date)
+            result=dataset.to_table(columns=list(columns),filter=predicate)
+        elif engine=='polars':
+            path=str(source/'**/*.parquet') if source.is_dir() else str(snapshot.path)
+            predicate=(pl.col('date')>=start_date)&pl.col('symbol').is_in(symbols)
+            if end_date is not None:predicate=predicate&(pl.col('date')<=end_date)
+            result=scan_source_parquet(path).filter(predicate).select(list(columns)).collect().to_arrow()
+        else:
+            import duckdb
+            path=str(source/'**/*.parquet') if source.is_dir() else [str(p) for p in snapshot.members]
+            names=','.join('"'+name.replace('"','""')+'"' for name in columns)
+            sql='SELECT '+names+' FROM read_parquet(?) WHERE "date" >= ? AND "symbol" IN ('+','.join('?' for _ in symbols)+')'
+            parameters=[path,start_date,*symbols]
+            if end_date is not None:sql+=' AND "date" <= ?';parameters.append(end_date)
+            with duckdb.connect() as connection:
+                connection.execute('SET threads='+str(duckdb_threads))
+                connection.execute('SET memory_limit='+_duckdb_string(duckdb_memory_limit))
+                # A relation exports Arrow directly; DB-API materialization adds a
+                # complete row copy on current DuckDB. Keep identical bound SQL.
+                result=connection.sql(sql,params=parameters).to_arrow_table()
+        return result.cast(pa.schema([schema.field(name) for name in columns]))
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +110,9 @@ class SourceMetadataProof:
     uncompressed_bytes: int
     schema_fingerprint: str
     file_signature: tuple[int, int, int, int, int]
+    source_lineage: dict | None = None
+    payload_bytes: int | None = None
+    schema: pa.Schema | None = None
 
 
 def source_file_signature(path: str | Path) -> tuple[int, int, int, int, int]:
@@ -111,9 +122,16 @@ def source_file_signature(path: str | Path) -> tuple[int, int, int, int, int]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def observe_source_metadata(path: str | Path) -> SourceMetadataProof:
-    """Read one footer inside an identity fence, retaining only scalar evidence."""
-    resolved = Path(path).resolve()
+def observe_source_metadata(path: str | Path, *, keep_schema: bool = False) -> SourceMetadataProof:
+    """Read one footer inside an identity fence, optionally retaining its exact schema."""
+    resolved = resolve_source(path).resolve()
+    lineage = None
+    payload_bytes = None
+    if is_partition_manifest(resolved):
+        from stockagent.data.parquet_lineage import ParquetLineage
+        with ParquetLineage(path) as snapshot:
+            lineage = snapshot.identity
+            payload_bytes = sum(member.stat().st_size for member in snapshot.source.members)
     before = source_file_signature(resolved)
     with pq.ParquetFile(resolved) as parquet_file:
         metadata = parquet_file.metadata
@@ -127,7 +145,8 @@ def observe_source_metadata(path: str | Path) -> SourceMetadataProof:
     if source_file_signature(resolved) != before:
         raise RuntimeError(f"source changed during metadata observation: {resolved}")
     return SourceMetadataProof(
-        str(resolved), rows, before[2], uncompressed, fingerprint, before
+        str(resolved), rows, before[2], uncompressed, fingerprint, before,
+        lineage, payload_bytes, schema if keep_schema else None,
     )
 
 
@@ -143,7 +162,7 @@ def verify_source_metadata_proofs(
         # each fence when the lexical path already matches the observation.
         resolved = Path(path)
         if not isinstance(proof, SourceMetadataProof) or str(resolved) != proof.path:
-            resolved = resolved.resolve()
+            resolved = resolve_source(resolved).resolve()
         if not isinstance(proof, SourceMetadataProof) or (
             str(resolved) != proof.path
             or type(proof.rows) is not int or proof.rows < 0
@@ -158,6 +177,12 @@ def verify_source_metadata_proofs(
             raise RuntimeError(f"invalid source metadata proof: {resolved}")
         if source_file_signature(resolved) != proof.file_signature:
             raise RuntimeError(f"source changed since metadata observation: {resolved}")
+        if is_partition_manifest(resolved):
+            from stockagent.data.parquet_lineage import ParquetLineage
+            with ParquetLineage(path) as snapshot:
+                if (proof.source_lineage != snapshot.identity
+                        or proof.payload_bytes != sum(p.stat().st_size for p in snapshot.source.members)):
+                    raise RuntimeError(f"source members changed since metadata observation: {resolved}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,7 +259,7 @@ def _duckdb_string(value: str | Path) -> str:
 def _polars_summary(
     path: Path,
 ) -> tuple[int, str | None, str | None, str | None]:
-    scan = pl.scan_parquet(path)
+    scan = scan_source_parquet(path)
     schema = scan.collect_schema()
     date_column = next(
         (name for name in DATE_COLUMN_CANDIDATES if name in schema),
@@ -287,7 +312,8 @@ def compact_parquet_files(
     # Metadata/receipt helpers must not load this optional offline SQL engine.
     import duckdb
 
-    paths = [Path(path).resolve() for path in source_paths]
+    requested_paths = [Path(path) for path in source_paths]
+    paths = [resolve_source(path).resolve() for path in requested_paths]
     codec = str(compression).strip().lower()
     if codec not in {"zstd", "snappy", "gzip", "lz4", "uncompressed"}:
         raise ValueError(f"unsupported Parquet compression codec: {compression!r}")
@@ -298,21 +324,26 @@ def compact_parquet_files(
             raise ValueError("zstd compression_level must be between 1 and 22")
     if not paths:
         raise ValueError("at least one source Parquet file is required")
-    missing = [str(path) for path in paths if not path.is_file()]
+    missing = [str(path) for path in paths if not source_is_file(path)]
     if missing:
         raise FileNotFoundError(f"source Parquet files are missing: {missing[:5]}")
 
+    # Retain the logical reference as well as its sealed target so a head
+    # advancing during this build fails the original source fence.
+    snapshots = [ParquetSource(path) for path in requested_paths]
+    physical_paths = [member for source in snapshots for member in source.members]
     proofs = None if source_metadata_proofs is None else tuple(source_metadata_proofs)
     if proofs is None:
         source_rows = 0
         source_bytes = 0
-        for path in paths:
-            source_rows += int(pq.ParquetFile(path).metadata.num_rows)
-            source_bytes += int(path.stat().st_size)
+        for source in snapshots:
+            source_rows += source.rows
+            source_bytes += sum(member.stat().st_size for member in source.members)
     else:
-        verify_source_metadata_proofs(paths, proofs)
+        verify_source_metadata_proofs(requested_paths, proofs)
         source_rows = sum(proof.rows for proof in proofs)
-        source_bytes = sum(proof.bytes for proof in proofs)
+        source_bytes = sum(proof.payload_bytes if proof.payload_bytes is not None else proof.bytes
+                           for proof in proofs)
     if expected_rows is not None and source_rows != int(expected_rows):
         raise RuntimeError(
             "source row-count mismatch: "
@@ -340,7 +371,7 @@ def compact_parquet_files(
             f"SET temp_directory={_duckdb_string(duckdb_temp.resolve())}"
         )
         relation = connection.read_parquet(
-            [str(path) for path in paths],
+            [str(path) for path in physical_paths],
             union_by_name=True,
         )
         relation.create_view("_columnar_lake_source", replace=True)
@@ -356,7 +387,7 @@ def compact_parquet_files(
             f"ROW_GROUP_SIZE {max(1, int(row_group_size_rows))})"
         )
         if proofs is not None:
-            verify_source_metadata_proofs(paths, proofs)
+            verify_source_metadata_proofs(requested_paths, proofs)
 
         metadata = pq.ParquetFile(temporary).metadata
         arrow_rows = int(metadata.num_rows)
@@ -377,7 +408,9 @@ def compact_parquet_files(
         if before_publish is not None:
             before_publish()
         if proofs is not None:
-            verify_source_metadata_proofs(paths, proofs)
+            verify_source_metadata_proofs(requested_paths, proofs)
+        for snapshot in snapshots:
+            snapshot.verify()
         os.replace(temporary, target)
         _fsync_directory(target.parent)
         output_metadata = pq.ParquetFile(target).metadata

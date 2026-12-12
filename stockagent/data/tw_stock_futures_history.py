@@ -14,6 +14,8 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet
+from stockagent.data.working_parquet import path_exists, source_is_file, source_name
 
 from downloader.artifact_io import atomic_write_json, atomic_write_parquet, sha256_file
 from stockagent.data.tw_price_rules import (
@@ -51,7 +53,7 @@ def _load_base_bundle(path: Path, *, selected: pl.DataFrame, daily_digest: str,
     """Reuse independently validated facts, never a prior universe/quarantine."""
     from stockagent.data.tw_stock_futures_minute import validate_futures_minute_data
 
-    path = path.parent if path.name == "minutes.parquet" else path
+    path = path.parent if source_name(path) == "minutes.parquet" else path
     manifest_path = path / "manifest.json"
     manifest_digest = sha256_file(manifest_path)
     manifest = json.loads(manifest_path.read_text())
@@ -66,7 +68,7 @@ def _load_base_bundle(path: Path, *, selected: pl.DataFrame, daily_digest: str,
     coverage_path = path / "coverage.parquet"
     if manifest.get("outputs", {}).get("coverage", {}).get("sha256") != sha256_file(coverage_path):
         raise ValueError("base minute coverage SHA mismatch")
-    coverage = pl.read_parquet(coverage_path)
+    coverage = read_source_parquet(coverage_path)
     if coverage.select("date", "physical_contract").is_duplicated().any():
         raise ValueError("base minute bundle has duplicate physical contract-days")
     accepted = coverage.filter(pl.col("status").is_in(ACCEPTED - {"daily_open_close_proxy"})).join(
@@ -106,7 +108,7 @@ def _load_base_bundle(path: Path, *, selected: pl.DataFrame, daily_digest: str,
         official_path = path / "official_evidence.parquet"
         if sha256_file(official_path) != manifest["outputs"]["official_evidence"]["sha256"]:
             raise ValueError("base official evidence SHA mismatch")
-        official = pl.read_parquet(official_path).join(
+        official = read_source_parquet(official_path).join(
             accepted.select("date", "physical_contract"), on=["date", "physical_contract"], how="semi",
         )
     if sha256_file(manifest_path) != manifest_digest:
@@ -233,7 +235,7 @@ def _read_verified_tick_partition(root: Path, alias: str, query_date: date, *, a
     digest = sha256_file(path)
     if digest != receipt.get("sha256"):
         raise ValueError("tick SHA differs from receipt")
-    frame = pl.read_parquet(path)
+    frame = read_source_parquet(path)
     if frame.height != receipt.get("rows"):
         raise ValueError("tick rows differ from receipt")
     required = {"event_ts", "ts", "close", "volume", "trading_date", "query_contract", "source_row_index"}
@@ -365,6 +367,11 @@ def _volume_bound_violations(coverage, bars, selected, official):
 
 
 def _load_official_recovery(args):
+    explicit_block = getattr(args, 'block_evidence_manifest', None)
+    if explicit_block is not None and not getattr(args, 'official_evidence_dir', None):
+        raise ValueError('block volume recovery requires independent official spread evidence')
+    if getattr(args, 'finlab_minutes_root', None) and not getattr(args, 'official_evidence_dir', None):
+        raise ValueError('FinLab minute recovery requires independent official spread/block evidence')
     if not (getattr(args, 'repair_root', None) or getattr(args, 'official_evidence_dir', None)):
         return None, None, None, None
     from stockagent.data.tw_stock_futures_repair import ExactMinuteRecovery, apply_block_evidence
@@ -376,16 +383,38 @@ def _load_official_recovery(args):
     for item in evidence_receipt['sources']:
         if sha256_file(item['path']) != item['sha256']:
             raise ValueError('official archive changed since audit')
-    official = pl.read_parquet(evidence_dir/'official_evidence.parquet')
+    official = read_source_parquet(evidence_dir/'official_evidence.parquet')
     if official.select('date', 'physical_contract').is_duplicated().any():
         raise ValueError('duplicate official physical contract-day evidence')
-    block_manifest = evidence_dir/'block_evidence_manifest.json'
-    if block_manifest.exists():
+    block_manifest = Path(explicit_block) if explicit_block is not None else evidence_dir/'block_evidence_manifest.json'
+    if explicit_block is not None and not source_is_file(block_manifest):
+        raise ValueError('explicit official block evidence manifest is missing')
+    if path_exists(block_manifest):
+        block_manifest_sha = sha256_file(block_manifest)
+        for name, field in [('product','field_0'), ('contract','field_1')]:
+            derived = pl.col('physical_contract').str.split_exact(':',1).struct.field(field)
+            if name in official.columns:
+                if official.filter(pl.col(name) != derived).height:
+                    raise ValueError('official block identity differs from its physical contract')
+            else:
+                official = official.with_columns(derived.alias(name))
         official, block_receipt = apply_block_evidence(official, block_manifest)
+        if sha256_file(block_manifest) != block_manifest_sha:
+            raise ValueError('official block source changed during recovery preparation')
         evidence_receipt['block_evidence'] = block_receipt
+        if explicit_block is not None:
+            evidence_receipt['block_evidence_manifest_sha256'] = block_manifest_sha
     recovery = ExactMinuteRecovery(Path(args.repair_root) if getattr(args, 'repair_root', None) else None, official,
                                    participation=getattr(args, 'capacity_participation', None),
-                                   capacity_rounding=getattr(args, 'capacity_rounding', 'floor'))
+                                   capacity_rounding=getattr(args, 'capacity_rounding', 'floor'),
+                                   finlab_root=getattr(args, 'finlab_minutes_root', None))
+    if recovery.finlab_root is not None:
+        from stockagent.data import finlab_futures_sdk
+        evidence_receipt['finlab_minute_recovery'] = {
+            'contract': finlab_futures_sdk.MINUTE_RECOVERY_CONTRACT,
+            'root': str(recovery.finlab_root),
+            'implementation_sha256': sha256_file(Path(finlab_futures_sdk.__file__)),
+            'execution_claim': 'native_vwap_of_completed_regular_minute_not_order_book_fill'}
     return recovery, official, evidence_receipt, official_sha
 
 
@@ -418,7 +447,7 @@ def _reuse_verified_contract(root: Path, evidence: dict) -> bool:
                             for part in partitions))
         except (OSError, ValueError, KeyError, TypeError):
             return False
-    if evidence.get('repair_kind') in {'exact_kbars', 'exact_ticks', 'finmind_ticks'}:
+    if evidence.get('repair_kind') in {'exact_kbars', 'exact_ticks', 'finmind_ticks', 'finlab_closed_minutes'}:
         try:
             return (sha256_file(evidence['repair_receipt_path']) == evidence['receipt_sha256']
                     and sha256_file(evidence['repair_data_path']) == evidence['source_file_sha256'])
@@ -523,6 +552,9 @@ def build_continuous_history(args, source: pl.DataFrame, expected_dates: list[da
     original_cache = cache
     if recovery:
         cache = cache.with_name(cache.name + '-exact-v1-' + official_sha[:16])
+        if recovery.finlab_root is not None:
+            policy = json.dumps(evidence_receipt['finlab_minute_recovery'], sort_keys=True).encode()
+            cache = cache.with_name(cache.name + '-finlab-' + hashlib.sha256(policy).hexdigest()[:16])
         if getattr(args, 'capacity_rounding', 'floor') != 'floor':
             cache = cache.with_name(cache.name + '-' + args.capacity_rounding)
     cache.mkdir(parents=True, exist_ok=True)
@@ -537,8 +569,8 @@ def build_continuous_history(args, source: pl.DataFrame, expected_dates: list[da
             cache_bars, cache_coverage, receipt_path = (cache / f"{day}.{suffix}" for suffix in ("parquet", "coverage.parquet", "json"))
             # Reuse verified contract facts individually, re-read gaps, and detect
             # corrected raw data even when a dated shard was previously complete.
-            saved = json.loads(receipt_path.read_text()) if receipt_path.is_file() else {}
-            cached = (cache_bars.is_file() and cache_coverage.is_file()
+            saved = json.loads(receipt_path.read_text()) if source_is_file(receipt_path) else {}
+            cached = (source_is_file(cache_bars) and source_is_file(cache_coverage)
                     and saved.get("price_rule_contract_version") == TW_DERIVATIVE_PRICE_CONTRACT_VERSION
                     and saved.get("bars_sha256") == sha256_file(cache_bars)
                     and saved.get("coverage_sha256") == sha256_file(cache_coverage))
@@ -548,8 +580,8 @@ def build_continuous_history(args, source: pl.DataFrame, expected_dates: list[da
             prior_bars, prior_coverage = cache_bars, cache_coverage
             if recovery and not cached and not scope_fingerprint:
                 prior_bars, prior_coverage, old_receipt = (original_cache / f'{day}.{suffix}' for suffix in ('parquet','coverage.parquet','json'))
-                old = json.loads(old_receipt.read_text()) if old_receipt.is_file() else {}
-                cached = (prior_bars.is_file() and prior_coverage.is_file()
+                old = json.loads(old_receipt.read_text()) if source_is_file(old_receipt) else {}
+                cached = (source_is_file(prior_bars) and source_is_file(prior_coverage)
                           and old.get("price_rule_contract_version") == TW_DERIVATIVE_PRICE_CONTRACT_VERSION
                           and sha256_file(prior_bars) == old.get('bars_sha256')
                           and sha256_file(prior_coverage) == old.get('coverage_sha256'))
@@ -558,7 +590,7 @@ def build_continuous_history(args, source: pl.DataFrame, expected_dates: list[da
                 if not cached or prior_bars != cache_bars:
                     raise ValueError(f"cannot assemble missing/corrupt dated shard: {day}")
             elif cached and day < cutoff:
-                bars, coverage = pl.read_parquet(cache_bars), pl.read_parquet(cache_coverage)
+                bars, coverage = read_source_parquet(cache_bars), read_source_parquet(cache_coverage)
             else:
                 rows = day_selected.to_dicts()
                 if scope == "all_futures_intraday":
@@ -569,8 +601,8 @@ def build_continuous_history(args, source: pl.DataFrame, expected_dates: list[da
                             row['_outright_volume'] = fact['outright_volume']
                 previous_evidence, previous_bars = {}, {}
                 if cached:
-                    previous_evidence = {r["physical_contract"]: r for r in pl.read_parquet(prior_coverage).to_dicts()}
-                    previous_bars = pl.read_parquet(prior_bars).partition_by("physical_contract", as_dict=True)
+                    previous_evidence = {r["physical_contract"]: r for r in read_source_parquet(prior_coverage).to_dicts()}
+                    previous_bars = read_source_parquet(prior_bars).partition_by("physical_contract", as_dict=True)
                 frozen_evidence = {r["physical_contract"]: r for r in base_coverage_by_day.get(
                     (day,), pl.DataFrame()).to_dicts()}
                 frozen_bars = base_bars_by_day.get((day,), pl.DataFrame(schema=MINUTE_SCHEMA)).partition_by(
@@ -645,7 +677,7 @@ def build_continuous_history(args, source: pl.DataFrame, expected_dates: list[da
                     shard_receipt.update(scope_fingerprint=scope_fingerprint, expected_keys_sha256=expected_key_digest)
                 atomic_write_json(receipt_path, shard_receipt)
             if scope_fingerprint:
-                actual_keys = pl.read_parquet(cache_coverage, columns=["date", "physical_contract"])
+                actual_keys = read_source_parquet(cache_coverage, columns=["date", "physical_contract"])
                 if actual_keys.is_duplicated().any() or _selection_sha256(actual_keys) != expected_key_digest:
                     raise ValueError(f"cached coverage differs from requested physical contract-days: {day}")
             frames.append(cache_bars)
@@ -658,8 +690,8 @@ def build_continuous_history(args, source: pl.DataFrame, expected_dates: list[da
         "status": "assembling", "sessions_done": len(expected_dates), "sessions_total": len(expected_dates),
     })
     # One multi-file scan avoids thousands of nested union query plans.
-    full = pl.scan_parquet(frames).collect(engine="streaming")
-    coverage = pl.scan_parquet(inventories).collect(engine="streaming")
+    full = scan_source_parquet(frames).collect(engine="streaming")
+    coverage = scan_source_parquet(inventories).collect(engine="streaming")
     if scope == "all_futures_intraday" and _volume_bound_violations(coverage, full, selected, official).height:
         raise ValueError("accepted minute source volume exceeds official capacity; revalidate contradictory source keys")
     if scope_fingerprint and (coverage.select("date", "physical_contract").is_duplicated().any()
@@ -713,7 +745,8 @@ def build_continuous_history(args, source: pl.DataFrame, expected_dates: list[da
             ], how='diagonal_relaxed'))
         atomic_write_parquet(output/'official_evidence.parquet', official)
         outputs['official_evidence'] = dict(file='official_evidence.parquet', sha256=sha256_file(output/'official_evidence.parquet'), rows=official.height)
-        manifest.update(source_kind=REPAIR_SOURCE, repair_contract_version=1,
+        manifest.update(source_kind=REPAIR_SOURCE,
+                        repair_contract_version=2 if recovery and recovery.finlab_root is not None else 1,
                         capacity_participation=getattr(args, 'capacity_participation', None),
                         official_evidence=evidence_receipt,
                         mapping='dated_R1_OHLC_or_exact_physical_month_with_official_outright_evidence',
@@ -735,7 +768,7 @@ def build_continuous_history(args, source: pl.DataFrame, expected_dates: list[da
         manifest.update(base_bundle=base_receipt,
                         all_minutes_scope='base_scheduled_event_minutes_plus_new_observed_full_session_minutes')
     manifest_path = output / "manifest.json"
-    previous_manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else None
+    previous_manifest = json.loads(manifest_path.read_text()) if source_is_file(manifest_path) else None
     # Preserve the exact manifest bytes for an identical inventory. JSON key
     # ordering must not invalidate checkpoints or advance a timestamp-only head.
     if previous_manifest != manifest:

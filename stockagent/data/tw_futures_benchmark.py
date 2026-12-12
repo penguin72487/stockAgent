@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 from zoneinfo import ZoneInfo
@@ -17,6 +18,7 @@ from downloader.artifact_io import sha256_file
 
 
 TX_ONE_CONTRACT_REPLAY_ARTIFACT_ABI = "tx_one_contract_source_bound_replay_artifact_v1"
+TX_ONE_CONTRACT_INITIAL_MARGIN_POLICY = "tx_one_contract_initial_margin_published_settlement_v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,30 +42,61 @@ class TxOneContractReplayContext:
                 raise ValueError("TX replay artifact context requires SHA256 fingerprints")
 
 
+def tx_one_contract_event_cost(quote, *, when: datetime, exchange_fee_twd, broker_fee_twd,
+                               fee_evidence: str) -> dict:
+    """Price the dated tax and explicit fees for a TX fill or cash settlement."""
+    from stockagent.data.tw_index_futures import TAIFEX_INDEX_FUTURES_MULTIPLIERS
+    from stockagent.research.taifex_transaction_tax import (
+        _non_negative_decimal, futures_transaction_tax_twd,
+    )
+
+    if not isinstance(when, datetime) or when.utcoffset() is None:
+        raise ValueError('TX costs require an aware event time')
+    if not isinstance(fee_evidence, str) or not fee_evidence.strip():
+        raise ValueError('TX costs require an explicit dated fee source')
+    price = _non_negative_decimal(quote, name='TX quote')
+    exchange = _non_negative_decimal(exchange_fee_twd, name='TX exchange fee')
+    broker = _non_negative_decimal(broker_fee_twd, name='TX broker fee')
+    if price <= 0:
+        raise ValueError('TX costs require a positive contract quote')
+    trade_day = when.astimezone(ZoneInfo('Asia/Taipei')).date()
+    tax = futures_transaction_tax_twd(price * TAIFEX_INDEX_FUTURES_MULTIPLIERS['TX'],
+                                      trading_date=trade_day, tax_class='stock_index')
+    fee = float(exchange + broker)
+    if not np.isfinite(fee + tax):
+        raise ValueError('TX costs exceed the account representation')
+    return {'cost_twd': fee + tax, 'tax_twd': tax, 'exchange_fee_twd': float(exchange),
+            'broker_fee_twd': float(broker), 'fee_evidence': fee_evidence}
+
+
 def _replay_json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def _tx_replay_inputs(events, initial_capital_twd, multiplier_twd_per_point,
-                      opening_event, require_market_close_position) -> dict:
+                      opening_event, require_market_close_position, account_policy=None) -> dict:
     if (type(require_market_close_position) is not bool
             or isinstance(initial_capital_twd, bool) or isinstance(multiplier_twd_per_point, bool)):
         raise ValueError("TX replay artifact requires numeric capital and a boolean position policy")
-    return json.loads(_replay_json({
+    inputs = {
         "events": events, "opening_event": opening_event,
         "initial_capital_twd": initial_capital_twd,
         "multiplier_twd_per_point": multiplier_twd_per_point,
         "require_market_close_position": require_market_close_position,
-    }))
+    }
+    if account_policy is not None:
+        inputs["account_policy"] = account_policy
+    return json.loads(_replay_json(inputs))
 
 
 def tx_one_contract_replay_input_fingerprint(
     events: list[dict], *, initial_capital_twd: float, multiplier_twd_per_point: float,
     opening_event: dict | None = None, require_market_close_position: bool = True,
+    account_policy: str | None = None,
 ) -> str:
     """Pin the exact tape, independent opening, capital and accounting policy."""
     inputs = _tx_replay_inputs(events, initial_capital_twd, multiplier_twd_per_point,
-                              opening_event, require_market_close_position)
+                              opening_event, require_market_close_position, account_policy)
     return hashlib.sha256(_replay_json(inputs).encode()).hexdigest()
 
 
@@ -85,6 +118,7 @@ def tx_one_contract_replay_payload(
     events: list[dict], *, calendar, context: TxOneContractReplayContext,
     initial_capital_twd: float, multiplier_twd_per_point: float,
     opening_event: dict | None = None, require_market_close_position: bool = True,
+    account_policy: str | None = None,
 ) -> dict:
     """Build a JSON-safe, reproducible replay alongside retained input events.
 
@@ -102,7 +136,7 @@ def tx_one_contract_replay_payload(
     # Detach mutable caller dictionaries, reject NaN/Infinity, and keep the
     # precise independent opening even when it is absent from the shared tape.
     inputs = _tx_replay_inputs(events, initial_capital_twd, multiplier_twd_per_point,
-                              opening_event, require_market_close_position)
+                              opening_event, require_market_close_position, account_policy)
     if hashlib.sha256(_replay_json(inputs).encode()).hexdigest() != context.replay_input_fingerprint:
         raise ValueError("TX replay artifact input fingerprint differs from pinned context")
     replay = replay_tx_one_contract_on_account_calendar(calendar=calendar, **inputs)
@@ -119,7 +153,7 @@ def tx_one_contract_replay_from_payload(
     the stored events reproduce every serialized output exactly. This is a
     persistence/integrity gate, not proof of authentic historical execution.
     """
-    from stockagent.data.tw_futures_account_calendar import build_futures_account_calendar
+    from stockagent.data.tw_futures_account_calendar import _calendar_from_nodes
 
     if not isinstance(context, TxOneContractReplayContext):
         raise ValueError("TX replay artifact requires the caller's pinned context")
@@ -131,9 +165,10 @@ def tx_one_contract_replay_from_payload(
         raise ValueError("TX replay artifact contract or pinned context differs")
     try:
         inputs = payload["inputs"]
-        if (not isinstance(inputs, dict) or set(inputs) != {
-                "events", "opening_event", "initial_capital_twd", "multiplier_twd_per_point",
-                "require_market_close_position"}
+        base_keys = {"events", "opening_event", "initial_capital_twd", "multiplier_twd_per_point",
+                     "require_market_close_position"}
+        if (not isinstance(inputs, dict) or set(inputs) not in (base_keys, base_keys | {"account_policy"})
+                or ("account_policy" in inputs and inputs["account_policy"] != TX_ONE_CONTRACT_INITIAL_MARGIN_POLICY)
                 or payload["inputs_sha256"] != context.replay_input_fingerprint
                 or hashlib.sha256(_replay_json(inputs).encode()).hexdigest() != payload["inputs_sha256"]):
             raise ValueError("TX replay artifact input fingerprint differs")
@@ -144,11 +179,16 @@ def tx_one_contract_replay_from_payload(
             if set(item) != {"dtype", "values"}:
                 raise ValueError("TX replay artifact array layout differs")
             decoded[key] = np.asarray(item["values"], dtype=np.dtype(item["dtype"]))
-        market = decoded["market_session_mask"]
-        if market.dtype != np.bool_:
+        dates, decisions, market = (
+            decoded["dates"], decoded["decision_dates"], decoded["market_session_mask"],
+        )
+        if (market.dtype != np.bool_ or market.ndim != 1 or market.shape != dates.shape
+                or decisions.ndim != 1 or not decisions.size):
             raise ValueError("TX replay artifact requires a boolean market mask")
-        calendar = build_futures_account_calendar(
-            decoded["decision_dates"], decoded["dates"], ~market)
+        # A persisted reset window can explicitly own flat account-only days
+        # immediately before its first market entry. Rebuild the exact nodes
+        # and let the replay validate their ordering and position semantics.
+        calendar = _calendar_from_nodes(dates, decisions, ~market)
         if (calendar.fingerprint != context.account_calendar_fingerprint
                 or type(inputs["require_market_close_position"]) is not bool
                 or isinstance(inputs["initial_capital_twd"], bool)
@@ -181,11 +221,22 @@ def tx_one_contract_continuous_report_segment(
     checked before selecting any rows. This is a report adapter, not proof of
     source admission, actual execution, or training/report integration.
     """
+    replay = tx_one_contract_replay_from_payload(payload, context=context)
+    return slice_verified_tx_one_contract_replay(
+        replay, context=context, initial_capital_twd=payload["inputs"]["initial_capital_twd"],
+        start=start, stop=stop,
+    )
+
+
+def slice_verified_tx_one_contract_replay(
+    replay: Mapping, *, context: TxOneContractReplayContext,
+    initial_capital_twd: float, start: int, stop: int,
+) -> dict:
+    """Slice an already verified parent without replaying the full tape per fold."""
     from stockagent.data.tw_futures_account_calendar import (
         build_futures_account_calendar, slice_futures_account_calendar,
     )
 
-    replay = tx_one_contract_replay_from_payload(payload, context=context)
     if replay["account_scope"] != "continuous_from_first_supplied_event":
         raise ValueError("TX report segment requires a continuous parent account")
     count = len(replay["decision_dates"])
@@ -221,13 +272,15 @@ def tx_one_contract_continuous_report_segment(
         parent_replay_input_fingerprint=context.replay_input_fingerprint,
         parent_decision_start=start,
         parent_decision_stop=stop,
-        incoming_equity_twd=(float(payload["inputs"]["initial_capital_twd"]) if first == 0
+        incoming_equity_twd=(float(initial_capital_twd) if first == 0
                              else float(replay["equity_twd"][first - 1])),
         incoming_contract_month=("" if first == 0 else str(replay["end_contract_months"][first - 1])),
         incoming_cumulative_external_deposit_twd=(
             0.0 if first == 0 else float(replay["cumulative_external_deposit_twd"][first - 1])
         ),
     )
+    if "account_policy" in replay:
+        result["account_policy"] = replay["account_policy"]
     return result
 
 
@@ -469,6 +522,7 @@ def replay_tx_one_contract_event_tape(
     initial_capital_twd: float,
     multiplier_twd_per_point: float,
     require_market_close_position: bool = True,
+    account_policy: str | None = None,
 ) -> dict[str, np.ndarray]:
     """Replay a long TX contract from an explicit, chronologically ordered tape.
 
@@ -484,19 +538,24 @@ def replay_tx_one_contract_event_tape(
     forbidden on account-only dates. ``expiry`` ends the old market exposure
     after an explicit same-day mark but keeps its margin reserved. A new
     contract can open before the expired contract's later ``cash_settlement``;
-    until then the arithmetic conservatively reserves both margins. Settlement
+    the legacy policy then conservatively reserves both margins. Settlement
     uses the explicit final fixing and releases the expired margin without
     inventing a closing fill. This double-margin convention is a research
-    assumption, not evidence of an individual broker's intraday treatment.
+    assumption. The full-initial-margin policy reserves the larger of the two
+    requirements during replacement, when only the new contract is exposed.
+    It marks only trading sessions and holds the position across account-only
+    dates. Both posting policies describe modeled broker cash timing.
     Pending settlement must resolve by the end of its supplied day. The old/new
     price spread is never booked as PnL. A ``mark`` is required on each day
-    ending with a position, including days with no orders. Event evidence is a
+    ending with a position, including days with no orders, subject to the
+    selected account-calendar policy. Event evidence is a
     caller-supplied identifier, not proof of authenticity.
 
     Costs on trades and final settlement are explicit TWD per-event amounts;
     marks and margin updates have zero cost. Funds added immediately before an
     entry or after a mark/margin update are external deposits, not profits.
     Time-weighted log returns are chained at each actual deposit boundary.
+    Use the scalar logarithm for each event to keep NumPy dispatch out of replay.
     Non-positive equity before a deposit fails because an unobserved intraday
     margin call or liquidation cannot be reconstructed retrospectively.
     """
@@ -508,6 +567,10 @@ def replay_tx_one_contract_event_tape(
         raise ValueError("event benchmark requires ordered calendar dates and a boolean market mask")
     if type(require_market_close_position) is not bool:
         raise ValueError("event benchmark requires an explicit boolean position policy")
+    if account_policy is not None and (
+        account_policy != TX_ONE_CONTRACT_INITIAL_MARGIN_POLICY or not require_market_close_position
+    ):
+        raise ValueError("unsupported continuous TX margin or position policy")
     if (isinstance(initial_capital_twd, (bool, np.bool_))
             or isinstance(multiplier_twd_per_point, (bool, np.bool_))):
         raise ValueError("event benchmark requires positive finite capital and multiplier")
@@ -558,6 +621,12 @@ def replay_tx_one_contract_event_tape(
     pending_mark = np.nan
     pending_margin = 0.0
 
+    def required_margin(active: float, expired: float) -> float:
+        # In the one-initial-margin research account, the expiring contract
+        # has given up its exposure before the next contract opens. Its
+        # cash fixing still posts later and pays the explicit fee.
+        return max(active, expired) if account_policy is not None else active + expired
+
     def finite_number(event: dict, key: str, *, positive: bool) -> float:
         try:
             raw = event[key]
@@ -582,6 +651,8 @@ def replay_tx_one_contract_event_tape(
                 raise ValueError("event benchmark has an unknown event type")
             if not market[index] and kind in {"open", "close"}:
                 raise ValueError("account-only dates cannot execute an order")
+            if account_policy is not None and (not market[index] or kind == "close"):
+                raise ValueError("continuous TX rolls at expiry and books marks only on trading sessions")
             contract = event.get("contract")
             if not isinstance(contract, str) or not contract.strip() or len(contract) > 32:
                 raise ValueError("event benchmark requires a physical contract identity")
@@ -595,7 +666,8 @@ def replay_tx_one_contract_event_tape(
                 margin = finite_number(event, "margin_twd", positive=True)
                 evidence(event, "margin_evidence")
                 cost = finite_number(event, "cost_twd", positive=False)
-                deposit = max(0.0, pending_margin + margin + cost - balance)
+                reserve = required_margin(margin, pending_margin)
+                deposit = max(0.0, reserve + cost - balance)
                 balance += deposit
                 if not np.isfinite(balance):
                     raise ValueError(f"event benchmark funding overflow at {days[index]}")
@@ -604,11 +676,11 @@ def replay_tx_one_contract_event_tape(
                 balance -= cost
                 if balance <= 0:
                     raise ValueError(f"event benchmark is insolvent at {days[index]}")
-                returns[index] += np.log(balance / before)
+                returns[index] += math.log(balance / before)
                 costs[index] += cost
                 opens[index] += 1
                 held, last_mark, held_margin, marked_held = contract, price, margin, False
-                peak_margin[index] = max(peak_margin[index], pending_margin + held_margin)
+                peak_margin[index] = max(peak_margin[index], reserve)
                 continue
             if kind == "cash_settlement":
                 if not pending or contract != pending:
@@ -623,7 +695,7 @@ def replay_tx_one_contract_event_tape(
                     raise ValueError(f"event benchmark is insolvent at {days[index]}; intraday funding is unobserved")
                 pnl[index] += gross
                 costs[index] += cost
-                returns[index] += np.log(balance / before)
+                returns[index] += math.log(balance / before)
                 settlements[index] = True
                 pending, pending_mark, pending_margin = "", np.nan, 0.0
                 deposit = max(0.0, held_margin - balance)
@@ -649,8 +721,9 @@ def replay_tx_one_contract_event_tape(
                 margin = finite_number(event, "margin_twd", positive=True)
                 evidence(event, "margin_evidence")
                 held_margin = margin
-                peak_margin[index] = max(peak_margin[index], pending_margin + held_margin)
-                deposit = max(0.0, pending_margin + held_margin - balance)
+                reserve = required_margin(held_margin, pending_margin)
+                peak_margin[index] = max(peak_margin[index], reserve)
+                deposit = max(0.0, reserve - balance)
                 balance += deposit
                 deposits[index] += deposit
                 continue
@@ -666,14 +739,15 @@ def replay_tx_one_contract_event_tape(
                 raise ValueError(f"event benchmark is insolvent at {days[index]}; intraday funding is unobserved")
             pnl[index] += gross
             costs[index] += cost
-            returns[index] += np.log(balance / before)
+            returns[index] += math.log(balance / before)
             last_mark = price
             if kind == "mark":
                 margin = finite_number(event, "margin_twd", positive=True)
                 evidence(event, "margin_evidence")
                 held_margin = margin
-                peak_margin[index] = max(peak_margin[index], pending_margin + held_margin)
-                deposit = max(0.0, pending_margin + held_margin - balance)
+                reserve = required_margin(held_margin, pending_margin)
+                peak_margin[index] = max(peak_margin[index], reserve)
+                deposit = max(0.0, reserve - balance)
                 balance += deposit
                 deposits[index] += deposit
                 marked_held = True
@@ -686,7 +760,7 @@ def replay_tx_one_contract_event_tape(
                 deposits[index] += deposit
         if pending:
             raise ValueError(f"event benchmark lacks the expired-contract settlement at {days[index]}")
-        if held and not marked_held:
+        if held and not marked_held and (account_policy is None or market[index]):
             raise ValueError(f"event benchmark lacks a held-contract daily mark at {days[index]}")
         if market[index] and require_market_close_position and not held:
             raise ValueError(f"event benchmark is flat at the market close on {days[index]}")
@@ -796,6 +870,7 @@ def replay_tx_one_contract_on_account_calendar(
     multiplier_twd_per_point: float,
     opening_event: dict | None = None,
     require_market_close_position: bool = True,
+    account_policy: str | None = None,
 ) -> dict:
     """Replay an explicit account tape and project its returns to market days.
 
@@ -851,8 +926,10 @@ def replay_tx_one_contract_on_account_calendar(
         require_market_close_position=require_market_close_position,
     )
     if opening_event is None:
-        result = replay_tx_one_contract_event_tape(events, **kwargs)
+        result = replay_tx_one_contract_event_tape(events, **kwargs, account_policy=account_policy)
     else:
+        if account_policy is not None:
+            raise ValueError("the continuous TX margin policy requires one opening for the full account")
         result = replay_tx_one_contract_event_tape_window(
             events, opening_event=opening_event, **kwargs,
         )
@@ -878,4 +955,6 @@ def replay_tx_one_contract_on_account_calendar(
         account_scope=("continuous_from_first_supplied_event" if opening_event is None
                        else "independent_window_reset"),
     )
+    if account_policy is not None:
+        result["account_policy"] = account_policy
     return result

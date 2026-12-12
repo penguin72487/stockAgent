@@ -222,20 +222,23 @@ def interleave_account_only_ledger_rows(
         raise ValueError("account, decision and policy tensors must share a device")
     if decision_execution.dtype != account_execution.dtype:
         raise ValueError("account and decision execution dtypes must match")
+    if e == 0:
+        # The chronological axis is already the executor axis. The ledger
+        # reads these inputs; expanding an empty tape would duplicate them.
+        return decision_actions.contiguous(), decision_execution.contiguous()
     # The account event source is exact: missing values cannot be interpreted
     # as zero order capacity or a nonterminal event.
-    if e:
-        executable = account_execution[..., 1]
-        capacity = account_execution[..., 8]
-        terminal = account_execution[..., 2]
-        cash = account_execution[..., margin.CASH_SETTLEMENT]
-        if (torch.any(~torch.isfinite(executable)) or torch.any(~torch.isfinite(capacity))
-                or torch.any(executable != 0) or torch.any(capacity != 0)):
-            raise ValueError("account-only dates cannot contain executable capacity")
-        if (torch.any(~torch.isfinite(terminal)) or torch.any(~torch.isfinite(cash))
-                or torch.any((terminal != 0) & (terminal != 1))
-                or torch.any((cash != 0) & (cash != 1)) or torch.any(terminal != cash)):
-            raise ValueError("account-only terminal obligations require cash settlement")
+    executable = account_execution[..., 1]
+    capacity = account_execution[..., 8]
+    terminal = account_execution[..., 2]
+    cash = account_execution[..., margin.CASH_SETTLEMENT]
+    if (torch.any(~torch.isfinite(executable)) or torch.any(~torch.isfinite(capacity))
+            or torch.any(executable != 0) or torch.any(capacity != 0)):
+        raise ValueError("account-only dates cannot contain executable capacity")
+    if (torch.any(~torch.isfinite(terminal)) or torch.any(~torch.isfinite(cash))
+            or torch.any((terminal != 0) & (terminal != 1))
+            or torch.any((cash != 0) & (cash != 1)) or torch.any(terminal != cash)):
+        raise ValueError("account-only terminal obligations require cash settlement")
     order = np.empty(len(calendar.dates), dtype=np.int64)
     order[calendar.decision_indices] = np.arange(n)
     order[calendar.account_only_indices] = n + np.arange(e)
@@ -256,6 +259,10 @@ def aggregate_account_log_returns_to_decisions(
     """
     if account_log_returns.ndim != 1 or account_log_returns.shape[0] != len(calendar.dates):
         raise ValueError("account log returns must align with every account date")
+    if not len(calendar.account_only_indices):
+        # Match accumulation into zero (including signed zero) without an
+        # identity index array or scatter buffer.
+        return account_log_returns + account_log_returns.new_zeros(())
     indices = np.searchsorted(calendar.decision_dates, calendar.dates, side="left")
     if np.any(indices == len(calendar.decision_dates)):
         if not calendar.training_trailing_event_credit:

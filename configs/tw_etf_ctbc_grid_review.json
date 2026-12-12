@@ -1,0 +1,61 @@
+{
+  "00847B/2019-12-31": {
+    "source_sha256": "bbed5fa5bf28a34e94c3e6c62f25c0a7e45d7b61bc45eb39999a9d4f952705c8",
+    "pages": [
+      {"sha256": "5918472be9870f68fcec0f19e01f7051359e8008d8bd3a2ca917286c2e9519fd", "cells": {"13": {"value": "56743"}}},
+      {"sha256": "9f03f44c9979485800ab4ae7fd844d37a58b04836f3d5d400d917fe6a0a7e566", "cells": {"14": {"name": "MSINAI 3.981 07/01/4"}}},
+      {"sha256": "3fe45d4dfb9a1af3709a0cc629bc99917791c1541eec789b7b571cafe1bf7a27", "cells": {"1": {"value": "55172"}, "5": {"name": "NSHRLI 3.979 11/01/4"}}},
+      {"sha256": "695e35ed5b3ae3b12931c42b39350dde5be4c8f2f77c161b143803ffa66eaa3a", "cells": {"6": {"name": "TOLHOS 5 3/4 11/15/3"}, "11": {"name": "USCTRJ 3.028 10/01/3"}, "13": {"name": "合計"}}}
+    ]
+  },
+  "00847B/2020-03-31": {
+    "source_sha256": "10fc5524a99a21ec010e51c52d81d172000ad1bcdaa116b79c83d1f65e737fdc",
+    "pages": [
+      {"sha256": "ecbfc1377d930190cac7ced647bd9073459b63b0c6d128be0adac2828528dd11", "cells": {"7": {"weight": "5.53"}, "16": {"name": "NSHRLI 3.979 11/01/4"}}},
+      {"sha256": "1232bf69971a7707ad1ba460c9743e6fe8e44418c69144df5f3276ecf2957255", "cells": {"8": {"weight": "5.57"}, "11": {"name": "UNIVND 3.394 02/15/4"}, "12": {"value": "7524"}, "13": {"name": "合計"}}}
+    ]
+  },
+  "00847B/2020-06-30": {
+    "source_sha256": "19e438dfed986d03aae4f04d9b54bb7d53b30bb787cb44aa0a17569be85ea455",
+    "pages": [
+      {"sha256": "bc7bcf7dd50f66e6dc9768b687e252f179470bc6368f55245002e44f8579e5aa", "cells": {"13": {"name": "JHHSYS 3.837 05/15/4"}}},
+      {"sha256": "b26a6eeb01005bf754b862fb510a6f6f60a81148fb7835655396f85e42925910", "cells": {"5": {"name": "NSHRLI 3.979 11/01/4"}, "15": {"value": "7774"}}},
+      {"sha256": "b992248d64e4466d50012cb350e6163fd5bbdb48fb02048cfb719c79f8b3fdc5", "cells": {"3": {"name": "TOLHOS 5 3/4 11/15/3"}, "8": {"name": "合計", "value": "555898"}}}
+    ]
+  },
+  "00848B/2020-06-30": {
+    "source_sha256": "cdc213c0ce7327e461d9f018d2fdef0d0993823643c0312768b338fe65685868",
+    "pages": [
+      {"sha256": "f6d67d120e909b65c546077dc1770b0f3321f18c7b2ad38540a61cec29fece5b", "cells": {"1": {"name": "ADANEM 3.949 02/12/3"}}},
+      {"sha256": "fc69a0e48032d49a6fe19ebbf0d92f69d5eace133907c2c2dcd79fd8a454679b", "cells": {}},
+      {"sha256": "86d3581bab0b37f4058490cb33a802fddbe02adc724586753e91a0f9280367aa", "cells": {"3": {"face": "3500000"}, "10": {"face": "5575540"}, "12": {"name": "MINCAP 4 5/8 08/10/3", "face": "7500000"}}},
+      {"sha256": "307cc5878827550716e631780a4f72fb1f207c839fba8ec351b1211b31c95935", "cells": {"1": {"face": "5500000"}, "4": {"value": "143571"}, "10": {"name": "PHILIP 6 3/8 01/15/3", "face": "3500000", "value": "143050"}, "11": {"name": "PHILIP 6 3/8 10/23/3"}, "12": {"name": "PHILIP 7 3/4 01/14/3"}}},
+      {"sha256": "d6622912ce48a13c1254d36404e3177d56f437bbb01ed6ec434c3c6f8196a5f4", "cells": {"9": {"weight": "0.53"}, "13": {"name": "合計"}}}
+    ]
+  },
+  "00848B/2020-09-30": {
+    "source_sha256": "64f6916516f39ed421be8b6cdbc7b35c7dd57fbbc866e46953aced6f8faef037",
+    "pages": [
+      {"sha256": "8de08be8e1d81c7a1be78d6915b07af0559186fc9d0a9a18ed80b6edd06d3c73", "cells": {"1": {"name": "ADANEM 3.949 02/12/3"}, "7": {"name": "HAKAIJ 3 3/4 05/11/3"}, "10": {"value": "57235"}}},
+      {"sha256": "5b20283e5252bcff54083a97043a7966f57d654e885a7ba26aa7a7b730b74449", "cells": {}},
+      {"sha256": "dff99ed132ec862833798f5642e2587e3519b6217492b7264e60b21ba0eb1c2c", "cells": {"12": {"name": "LGCHM 3 5/8 04/15/29"}, "13": {"name": "LLPLCA 6 7/8 02/04/3"}, "15": {"name": "MINCAP 4 5/8 08/10/3"}}},
+      {"sha256": "8afd25bc631b5b18a9a3abec9486a114513af903f26f863b01d86698ebf52063", "cells": {"14": {"name": "PHILIP 6 3/8 01/15/3"}, "15": {"name": "PHILIP 6 3/8 10/23/3"}, "16": {"name": "PHILIP 7 3/4 01/14/3"}}},
+      {"sha256": "e6d3bcbd75185dec1ad22d586933e4a9fa74d86252525700fd5ab522940379e4", "cells": {"2": {"value": "58342", "weight": "0.43"}, "13": {"value": "50749"}, "14": {"name": "SHNHAN 3 7/8 03/24/2"}}},
+      {"sha256": "b9fba6017d03753a3e538fffd69af63c7b7b1a54fff0c9121ef8b1a5ea6dbbac", "cells": {"3": {"name": "UPLLIN 4 5/8 06/16/3"}, "5": {"name": "合計"}}}
+    ]
+  },
+  "00864B/2020-06-30": {
+    "source_sha256": "4197067dac10994add7426a8f7081f40897b51c21e8f054042d918fa8db61911",
+    "pages": [
+      {"sha256": "dea6dbba391b69d9f19b18531667e648b2b642765629b7e85ebf2809df32d391", "cells": {"9": {"weight": "5"}, "14": {"face": "500000"}}},
+      {"sha256": "7c9c0c2e05c0a9b5e5c398d36d223db679707dcea1473342bb31154cc7418c00", "cells": {"2": {"value": "11933"}, "8": {"value": "5954"}, "10": {"name": "合計"}}}
+    ]
+  },
+  "00864B/2020-09-30": {
+    "source_sha256": "31169cb5984b42511dca8e89476bcf205b9ff0879cdb161b67e0f7383ec53aa5",
+    "pages": [
+      {"sha256": "08ca7bad057e695cd4de34a1d036b8e33469467631de3e60f4f50fb2d10821c9", "cells": {"12": {"name": "T 2 1/2 01/31/21"}}},
+      {"sha256": "ec50971d0ab03af13a67438edcc9434c5dda58e6f8069e58096b302accea0c42", "cells": {"4": {"name": "T 2 5/8 05/15/21"}, "5": {"name": "T 2 5/8 06/15/21"}, "9": {"name": "合計"}}}
+    ]
+  }
+}

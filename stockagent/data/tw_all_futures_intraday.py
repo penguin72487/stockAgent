@@ -8,6 +8,7 @@ import json
 
 import numpy as np
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet
 
 from downloader.artifact_io import sha256_file
 from stockagent.data.tw_stock_futures_minute import (
@@ -40,14 +41,14 @@ def validate_all_futures_intraday_data(
         raise ValueError("intraday coverage SHA mismatch")
     if not np.isfinite(participation) or not 0 < participation <= 1:
         raise ValueError("minute participation must be in (0,1]")
-    source = pl.read_parquet(daily_path)
+    source = read_source_parquet(daily_path)
     if dates is not None:
         source = source.filter(pl.col("date").is_in(np.asarray(dates, dtype="datetime64[D]").tolist()))
     if start_date is not None:
         source = source.filter(pl.col("date") >= date.fromisoformat(start_date))
     selected = select_intraday_contracts(source)
     keys = ["date", "physical_contract"]
-    coverage = pl.read_parquet(coverage_path)
+    coverage = read_source_parquet(coverage_path)
     if coverage.select(keys).is_duplicated().any():
         raise ValueError("duplicate physical-contract coverage keys")
     accepted = coverage.filter(pl.col("status").is_in(
