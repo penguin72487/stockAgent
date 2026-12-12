@@ -1,4 +1,5 @@
 import json
+from itertools import product
 
 import pytest
 
@@ -6,6 +7,43 @@ from stockagent.data_sync import handoff_index_archive, index_archive_publish as
 from stockagent.data_sync import packed_snapshots as packed, stream_repack
 from stockagent.data_sync.desync_snapshots import SnapshotError
 from test_handoff_source_repack import fixture
+
+
+def test_source_index_text_parent_matches_canonical_path_oracle():
+    components = ['', '.', '..', '...', '.hidden', 'A', 'a', '台灣', r'back\slash', 'line\n', '\x00']
+    candidates = [None, 7, True, '', '/root', '//root', 'trailing/', 'a//b', 'a/./b', 'a/../b']
+    candidates += ['/'.join(parts) for width in (1, 2, 3) for parts in product(components, repeat=width)]
+    for name in candidates:
+        try:
+            relative = packed._safe_relative_path(name, 'source index path')
+            valid = relative.as_posix() == name
+        except SnapshotError:
+            valid = False
+        if valid:
+            assert publish._source_index_parent(name) == relative.parent.as_posix()
+        else:
+            with pytest.raises(SnapshotError, match='namespace'):
+                publish._source_index_parent(name)
+
+
+def test_source_summary_keeps_canonical_fingerprint_for_diverse_tree(tmp_path):
+    from stockagent.data_sync import workspace_relocation as relocation
+    source = tmp_path/'source'
+    for name in ('A/file', 'a/file', 'a/child/value', '資料/台灣.bin', '.hidden/item', 'flat file', 'line\n'):
+        target = source/name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(name.encode('utf-8'))
+    (source/'empty').mkdir()
+    copy = relocation.copy(source, tmp_path/'E-copy', tmp_path/'evidence')
+    index = tmp_path/'evidence/files.sqlite'
+    prepared = {'source_index_signature': relocation.signature(index),
+                'files': copy['files'], 'logical_bytes': copy['logical_bytes']}
+    actual = publish.source_summary(index, prepared, 'source')
+    _entries, canonical = packed._collect_entries(source)
+    assert actual['portable_fingerprint_sha256'] == canonical['portable_fingerprint_sha256']
+    assert actual['files'] == canonical['files']
+    assert actual['directories'] == canonical['directories']
+    assert actual['logical_bytes'] == canonical['logical_bytes']
 
 
 def setup_archive(tmp_path, monkeypatch):

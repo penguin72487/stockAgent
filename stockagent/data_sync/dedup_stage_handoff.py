@@ -273,8 +273,12 @@ def prune_legacy(cold: Path, legacy_stage: Path, stream_stage: Path, dataset: st
         with sqlite3.connect(checkpoint.as_uri()+'?mode=ro', uri=True, timeout=0) as db:
             meta = dict(db.execute('SELECT key,value FROM meta'))
             packages = [json.loads(row[0]) for row in db.execute('SELECT body FROM packages ORDER BY number')]
-        if (meta != {'contract': s.CONTRACT+'.checkpoint', 'dataset': dataset,
-                     'old_manifest_sha256': expected_sha} or len(packages) > 100000):
+        try:
+            pack_target = s.checkpoint_pack_target(meta, dataset, expected_sha)
+        except SnapshotError as error:
+            raise SnapshotError('old E checkpoint identity differs') from error
+        if (len(packages) > 100000 or legacy_prepared is not None and
+                pack_target != legacy_prepared.get('pack_target_bytes', s.LEGACY_TARGET_BYTES)):
             raise SnapshotError('old E checkpoint identity differs')
         if legacy_prepared is not None and packages != legacy_prepared['packages']:
             raise SnapshotError('sealed old E checkpoint package set differs')

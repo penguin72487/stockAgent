@@ -25,19 +25,32 @@ from downloader.artifact_io import atomic_write_json
 from stockagent.data_sync import packed_snapshots as packed
 
 
-def trial(path: Path, adaptive: bool) -> dict:
+def trial(path: Path, adaptive: bool, *, compare_fused=False, fused=False) -> dict:
     manifest = json.loads(path.read_bytes())
     started, cpu = time.perf_counter(), time.process_time()
-    with packed._open_inventory(path.parent, manifest, adaptive_memory=adaptive) as rows:
-        proof = packed._validate_inventory(manifest, rows)
+    with packed._open_inventory(path.parent, manifest, adaptive_memory=adaptive, validate=fused) as rows:
+        proof = (None if fused else packed._validate_inventory(
+            manifest, rows, retain_object_members=not compare_fused))
+        index_ready_seconds = time.perf_counter() - started
         digest = hashlib.sha256()
+        counts = dict.fromkeys(('files', 'directories', 'symlinks', 'logical_bytes'), 0)
+        decoded_members = 0
         for row in rows:
             digest.update(json.dumps(row, sort_keys=True).encode() + b'\n')
-        members = sum(1 for names in proof['object_members'].values() for _ in names)
+            if compare_fused:
+                counts[{'file': 'files', 'directory': 'directories', 'symlink': 'symlinks'}[row['kind']]] += 1
+                if row['kind'] == 'file':
+                    counts['logical_bytes'] += row['size']
+                    decoded_members += row['storage']['kind'] == 'pack'
+        members = (decoded_members if compare_fused else
+                   sum(1 for names in proof['object_members'].values() for _ in names))
+        if not compare_fused:
+            counts = proof['counts']
         index_bytes = (Path(rows._scratch.name) / 'index.sqlite').stat().st_size if rows.spilled else 0
-        result = {'adaptive': adaptive, 'rows': len(rows), 'members': members,
+        result = {'adaptive': adaptive, 'fused': fused, 'rows': len(rows), 'members': members,
                   'spilled': rows.spilled, 'index_bytes': index_bytes,
-                  'counts': proof['counts'], 'inventory_sha256': digest.hexdigest()}
+                  'counts': counts, 'inventory_sha256': digest.hexdigest(),
+                  'index_ready_seconds': index_ready_seconds}
     return {**result, 'wall_seconds': time.perf_counter() - started,
             'cpu_seconds': time.process_time() - cpu,
             'peak_rss_bytes': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024}
@@ -70,21 +83,35 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--trial-manifest', type=Path)
     parser.add_argument('--adaptive', action='store_true')
+    parser.add_argument('--compare-fused', action='store_true',
+                        help='compare spilled single-pass validation with the original separate passes')
+    parser.add_argument('--fused', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.fused and not (args.trial_manifest and args.compare_fused):
+        parser.error('--fused requires an internal --trial-manifest --compare-fused trial')
+    if args.compare_fused and args.adaptive:
+        parser.error('the fused comparison keeps both candidates on the same spilled-index policy')
     if args.trial_manifest:
-        print(json.dumps(trial(args.trial_manifest, args.adaptive)))
+        print(json.dumps(trial(args.trial_manifest, args.adaptive,
+                               compare_fused=args.compare_fused, fused=args.fused)))
         return
     if not args.output or not 1 <= args.files <= 1000000:
         parser.error('select --output and 1..1000000 fixture rows')
     code_paths = [Path(__file__), ROOT / 'stockagent/data_sync/packed_metadata.py',
                   ROOT / 'stockagent/data_sync/packed_snapshots.py']
     before = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in code_paths}
-    with tempfile.TemporaryDirectory(prefix='stockagent-inventory-benchmark-', dir='/var/tmp') as work:
+    from stockagent.data_sync.packed_metadata import _metadata_scratch_location
+    scratch, _, _ = _metadata_scratch_location()
+    with tempfile.TemporaryDirectory(prefix='stockagent-inventory-benchmark-', dir=scratch) as work:
         path = fixture(Path(work), args.files)
         trials = []
-        for adaptive in (False, True, True, False):
+        for candidate in (False, True, True, False):
             command = [sys.executable, __file__, '--trial-manifest', str(path)]
-            if adaptive:
+            if args.compare_fused:
+                command.append('--compare-fused')
+                if candidate:
+                    command.append('--fused')
+            elif candidate:
                 command.append('--adaptive')
             result = subprocess.run(command, check=True, capture_output=True, text=True)
             trials.append(json.loads(result.stdout))
@@ -95,13 +122,20 @@ def main():
             raise ValueError('complete inventory and object membership parity failed')
     if before != {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in code_paths}:
         raise ValueError('benchmark implementation changed')
-    means = {label: statistics.mean(t['wall_seconds'] for t in trials if t['adaptive'] == flag)
-             for label, flag in [('spilled', False), ('adaptive', True)]}
-    report = {'contract': 'packed_inventory_exact_abba_v1', 'state': 'verified',
+    key = 'fused' if args.compare_fused else 'adaptive'
+    labels = ('separate', 'fused') if args.compare_fused else ('spilled', 'adaptive')
+    means = {label: statistics.mean(t['wall_seconds'] for t in trials if t[key] == flag)
+             for label, flag in zip(labels, (False, True))}
+    ready_means = {label: statistics.mean(t['index_ready_seconds'] for t in trials if t[key] == flag)
+                   for label, flag in zip(labels, (False, True))}
+    report = {'contract': ('packed_inventory_fused_abba_v1' if args.compare_fused else
+                           'packed_inventory_exact_abba_v1'), 'state': 'verified',
               'observed_at_utc': datetime.now(timezone.utc).isoformat(),
               'scope': 'complete synthetic inventory loading, validation and queries; no payload restore',
               'trials': trials, 'mean_seconds': means,
-              'observed_speedup': means['spilled'] / means['adaptive'], 'code_sha256': before,
+              'index_ready_mean_seconds': ready_means,
+              'index_ready_speedup': ready_means[labels[0]] / ready_means[labels[1]],
+              'observed_speedup': means[labels[0]] / means[labels[1]], 'code_sha256': before,
               'provider_calls': 0, 'source_files_deleted': 0, 'production_payload_acceptance': False}
     atomic_write_json(args.output, report)
     print(json.dumps({'observed_speedup': report['observed_speedup'], 'mean_seconds': means}))

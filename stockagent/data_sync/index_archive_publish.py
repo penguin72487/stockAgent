@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import time
 
 from stockagent.data_sync import handoff_source_repack as handoff, packed_snapshots as p
@@ -18,10 +19,23 @@ from stockagent.data_sync import stream_repack as s, workspace_relocation as rel
 from stockagent.data_sync.desync_snapshots import SnapshotError, atomic_write_json
 
 CONTRACT = 'stockagent.index_source_private_D_publication.v1'
+_NONCANONICAL_COMPONENT = re.compile(r'(?:\A|/)(?:\.{1,2})?(?:/|\Z)')
 
 
 class ExistingPrivateHead(SnapshotError):
     """An existing private head needs the original owner's comparison."""
+
+
+def _source_index_parent(name):
+    """Validate canonical POSIX text without allocating multiple Path objects.
+
+    Equivalent to the original safe-relative-path plus as_posix equality:
+    reject absolute, empty, repeated/trailing separators and dot components.
+    Backslashes, Unicode and newlines keep their original POSIX semantics.
+    """
+    if not isinstance(name, str) or not name or _NONCANONICAL_COMPONENT.search(name):
+        raise SnapshotError('source index namespace differs')
+    return name.rpartition('/')[0] or '.'
 
 
 def source_summary(index: Path, prepared: dict, root_name: str) -> dict:
@@ -33,13 +47,16 @@ def source_summary(index: Path, prepared: dict, root_name: str) -> dict:
     files = logical = directories = 0
     with closing(handoff._index_connection(index)) as db:
         for name, kind, size in db.execute('SELECT path,kind,bytes FROM files ORDER BY path'):
-            relative = p._safe_relative_path(name, 'source index path')
-            if relative.as_posix() != name or kind not in {'directory', 'file'}:
+            parent = _source_index_parent(name)
+            if kind not in {'directory', 'file'}:
                 raise SnapshotError('source index namespace differs')
-            parent = relative.parent.as_posix()
-            children.setdefault(parent, {'directory': [], 'file': []})[kind].append((name, size))
+            entries = children.get(parent)
+            if entries is None:
+                entries = children[parent] = {'directory': [], 'file': []}
+            entries[kind].append((name, size))
             if kind == 'directory':
-                children.setdefault(name, {'directory': [], 'file': []})
+                if name not in children:
+                    children[name] = {'directory': [], 'file': []}
                 directories += 1
             else:
                 if type(size) is not int or size < 0:
@@ -187,6 +204,10 @@ def publish(cold: Path, stage: Path, dataset: str, identity: str, index: Path, r
                         'archive': archive, 'metadata': {'migration_source_identity_sha256': identity,
                             'source_mode': 'retained_handoff_C_index', 'public_dataset_merged': False,
                             'independent_D_readback': False, 'NAS_accepted': False}}
+            selection = prepared.get('source_selection')
+            if selection is not None:
+                manifest['metadata'].update(source_scope=selection.get('source_scope', 'independent_files_only'),
+                    full_source_restore_ready=False, source_selection_sha256=s._identity(selection))
             p._validate_manifest(manifest)
             journal.update(state='manifest_planned', manifest=manifest)
             atomic_write_json(journal_path, journal, durable=True)
@@ -195,6 +216,11 @@ def publish(cold: Path, stage: Path, dataset: str, identity: str, index: Path, r
         if (manifest.get('dataset') != dataset or manifest.get('source') != source
                 or manifest.get('metadata', {}).get('migration_source_identity_sha256') != identity):
             raise SnapshotError('planned private D source manifest differs')
+        selection = prepared.get('source_selection')
+        if selection is not None and (
+                manifest['metadata'].get('source_scope') != selection.get('source_scope', 'independent_files_only')
+                or manifest['metadata'].get('source_selection_sha256') != s._identity(selection)):
+            raise SnapshotError('planned private D source selection differs')
         s.validate_new_inventory(cold, manifest, progress=progress)
         if progress is not None:
             progress({'stage': 'committing_D_head', 'objects_completed': len(items),

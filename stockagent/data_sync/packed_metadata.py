@@ -16,7 +16,7 @@ import stat
 import tempfile
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, Generic, TypeVar
@@ -24,6 +24,18 @@ from typing import Any, Generic, TypeVar
 T = TypeVar("T")
 DEFAULT_METADATA_MEMORY_ROWS = 32768
 METADATA_SCRATCH_ROOT = Path('/var/tmp')
+
+
+class MetadataWorkspaceCapacity(OSError):
+    """Keep the observed E shortfall available to the scheduling owner."""
+
+    def __init__(self, available_bytes: int, minimum_free_bytes: int, allocated_bytes: int, *,
+                 checkpoint_bytes: int = 0):
+        super().__init__("packed metadata scratch is below its free-space reserve")
+        self.available_bytes = available_bytes
+        self.minimum_free_bytes = minimum_free_bytes
+        self.requested_growth_bytes = allocated_bytes + 4096
+        self.checkpoint_bytes = checkpoint_bytes
 
 
 def _metadata_scratch_location() -> tuple[Path, int, bool]:
@@ -36,9 +48,13 @@ def _metadata_scratch_location() -> tuple[Path, int, bool]:
     enrollment = workspace_volume.ENROLLMENT
     if enrollment.exists() or enrollment.is_symlink():
         config = workspace_volume.configuration()
-        workspace_volume.admit(0, c=config)
+        try:
+            workspace_volume.admit(0, c=config)
+        except workspace_volume.WorkspaceHeadroom as error:
+            raise MetadataWorkspaceCapacity(min(error.physical_available_bytes, error.guest_available_bytes),
+                error.minimum_free_bytes, 0) from error
         return (workspace_volume.path('verify', create=True),
-                config['minimum_free_bytes'], True)
+                workspace_volume.scratch_write_reserve(config), True)
     return METADATA_SCRATCH_ROOT, 256 * 1024**2, False
 
 
@@ -66,7 +82,27 @@ def _scratch_document(path: Path) -> tuple[dict, str]:
     return value, digest
 
 
-def plan_failed_metadata_scratch(scratch: Path, failed_attempt: Path | None = None, *, empty_index: bool = False) -> dict:
+def _scratch_index_hash(path, expected, *, committed_bytes=None):
+    from stockagent.data_sync.immutable_cache_files import payload_info, stable_payload_hash
+    if committed_bytes is None:
+        return stable_payload_hash(path, expected)
+    if type(committed_bytes) is not int or not 0 < committed_bytes <= min(expected['size'], 65536):
+        raise ValueError('empty metadata commitment exceeds the initial SQLite bound')
+    if payload_info(path) != expected:
+        raise ValueError('empty metadata index changed before commitment')
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(descriptor, 'rb') as stream:
+        opened = os.fstat(stream.fileno())
+        if (opened.st_dev, opened.st_ino) != (expected['device'], expected['inode']):
+            raise ValueError('empty metadata index changed while opening')
+        raw = stream.read(committed_bytes)
+    if len(raw) != committed_bytes or payload_info(path) != expected:
+        raise ValueError('empty metadata index changed during commitment')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def plan_failed_metadata_scratch(scratch: Path, failed_attempt: Path | None = None, *, empty_index: bool = False,
+                                 committed_only: bool = False) -> dict:
     """Explicit failed-operation indexes only; never discover/delete by prefix.
 
     These SQLite rows are disposable census/reuse metadata, not original
@@ -81,6 +117,8 @@ def plan_failed_metadata_scratch(scratch: Path, failed_attempt: Path | None = No
 
     if type(empty_index) is not bool or (empty_index and failed_attempt is not None):
         raise ValueError('select one explicit metadata retirement provenance')
+    if type(committed_only) is not bool or committed_only and not empty_index:
+        raise ValueError('committed metadata scope requires a proved empty initial database')
     if not empty_index and failed_attempt is None:
         raise ValueError('a superseded failure or explicit empty-index proof is required')
     scratch = scratch.absolute()
@@ -116,7 +154,11 @@ def plan_failed_metadata_scratch(scratch: Path, failed_attempt: Path | None = No
         raise ValueError('retain unknown metadata scratch members')
     database = scratch / 'index.sqlite'
     info = payload_info(database)
-    if info['uid'] != os.geteuid() or info['nlink'] != 1 or info['mode'] != 0o600 or info['xattrs']:
+    # Older sqlite3-created files inherited 0644 inside the already-required
+    # root-owned 0700 directory. That is equally private; never permit a
+    # group/other writer, shared inode, or broaden populated-index provenance.
+    modes = {0o600, 0o644} if empty_index else {0o600}
+    if info['uid'] != os.geteuid() or info['nlink'] != 1 or info['mode'] not in modes or info['xattrs']:
         raise ValueError('metadata scratch index is shared or not private')
     keys = {(info['device'], info['inode'])}
     if process_references_many([scratch], inode_keys=keys, include_current_process=True):
@@ -152,15 +194,20 @@ def plan_failed_metadata_scratch(scratch: Path, failed_attempt: Path | None = No
             provenance = {'empty_index_reconstruction': {
                 'schema': [list(row) for row in schema], 'logical_rows': 0,
                 'committed_database_bytes': committed, 'trailing_bytes': info['size'] - committed}}
-    digest = stable_payload_hash(database, info)
+    hash_bytes = committed if committed_only else None
+    digest = _scratch_index_hash(database, info, committed_bytes=hash_bytes)
     after = scratch.lstat()
     if (before.st_dev, before.st_ino, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_mtime_ns):
         raise ValueError('metadata scratch directory changed during inspection')
-    result = {'contract': 'empty_metadata_index_retirement_v1' if empty_index else 'failed_metadata_index_retirement_v1',
+    result = {'contract': ('empty_metadata_index_retirement_v2' if committed_only else
+                          'empty_metadata_index_retirement_v1' if empty_index else 'failed_metadata_index_retirement_v1'),
               'state': 'eligible', 'scratch': str(scratch), **provenance,
               'directory_identity': [before.st_dev, before.st_ino],
               'index': {**info, 'sha256': digest}, 'source_data_files_deleted': 0,
               'cold_objects_deleted': 0}
+    if committed_only:
+        result.update(hash_scope='committed_empty_sqlite_pages', hash_bytes=hash_bytes,
+                      uncommitted_tail_payload_verified=False)
     result['plan_sha256'] = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
     return result
 
@@ -177,8 +224,9 @@ def retire_failed_metadata_scratch(plan: dict, receipt: Path) -> dict:
     scratch = Path(plan['scratch'])
     if receipt.absolute().is_relative_to(scratch):
         raise ValueError('retirement evidence must remain outside its disposable index')
-    if plan.get('contract') == 'empty_metadata_index_retirement_v1':
-        current_plan = plan_failed_metadata_scratch(scratch, empty_index=True)
+    committed_only = plan.get('contract') == 'empty_metadata_index_retirement_v2'
+    if plan.get('contract') in {'empty_metadata_index_retirement_v1', 'empty_metadata_index_retirement_v2'}:
+        current_plan = plan_failed_metadata_scratch(scratch, empty_index=True, committed_only=committed_only)
     else:
         current_plan = plan_failed_metadata_scratch(scratch, Path(plan['failed_attempt']))
     if current_plan != plan:
@@ -196,7 +244,8 @@ def retire_failed_metadata_scratch(plan: dict, receipt: Path) -> dict:
     if ({p.name for p in quarantine.iterdir()} != {'index.sqlite'}
             or [quarantine.stat().st_dev, quarantine.stat().st_ino] != plan['directory_identity']
             or current != {k: v for k, v in expected.items() if k != 'sha256'}
-            or stable_payload_hash(database, current) != expected['sha256']
+            or _scratch_index_hash(database, current,
+                committed_bytes=plan['hash_bytes'] if committed_only else None) != expected['sha256']
             or process_references_many([scratch, quarantine], inode_keys={(current['device'], current['inode'])},
                                        include_current_process=True)):
         raise ValueError('quarantined metadata changed or gained a reference; retained')
@@ -211,15 +260,87 @@ def retire_failed_metadata_scratch(plan: dict, receipt: Path) -> dict:
     return result
 
 
+def maintain_empty_metadata_scratch(root: Path, state: Path, *, apply=False, now=None,
+                                    maximum_items=4, minimum_age_seconds=3600) -> dict:
+    """Bounded discovery through the original empty-index plan/apply owner.
+
+    A name/age only selects candidates. The complete original schema, empty
+    committed state, full hash, inode and process-reference gates still decide
+    retirement. Populated or unknown indexes remain untouched.
+    """
+    from stockagent.data_sync.desync_snapshots import SnapshotError, atomic_write_json
+    import re
+    now = time.time() if now is None else now
+    root, state = Path(root).absolute(), Path(state).absolute()
+    if (not _canonical_scratch_parent(root) or root.resolve(strict=True) != root
+            or type(maximum_items) is not int or not 1 <= maximum_items <= 16
+            or type(minimum_age_seconds) is not int or minimum_age_seconds < 3600
+            or type(apply) is not bool or state.is_relative_to(root)):
+        raise ValueError('empty metadata maintenance scope differs')
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if state.resolve(strict=True) != state:
+        raise ValueError('metadata maintenance state redirected')
+    candidates = []
+    for path in root.iterdir():
+        if not re.fullmatch(r'stockagent-packed-metadata-[a-z0-9_]{8}', path.name) or path.is_symlink():
+            continue
+        try:
+            info = (path/'index.sqlite').lstat()
+            if (stat.S_ISREG(info.st_mode) and now-max(info.st_mtime, info.st_ctime) >= minimum_age_seconds
+                    and info.st_size > 65536):
+                candidates.append((info.st_size, path))
+        except FileNotFoundError:
+            continue  # A live producer normally cleans its own temporary tree.
+    candidates.sort(key=lambda row: (-row[0], str(row[1])))
+    result = {'contract': 'stockagent.empty_metadata_maintenance.v1', 'state': 'checking',
+        'observed_at_epoch': now, 'candidate_count': len(candidates), 'apply': apply,
+        'source_data_files_deleted': 0, 'cold_objects_deleted': 0, 'results': []}
+    for _, path in candidates[:maximum_items]:
+        result.update(active_candidate=path.name, observed_at_epoch=time.time())
+        atomic_write_json(state/'status.json', result, durable=False)
+        try:
+            plan = plan_failed_metadata_scratch(path, empty_index=True, committed_only=True)
+            plan_path = state/(plan['plan_sha256']+'.plan.json')
+            if plan_path.exists() or plan_path.is_symlink():
+                if _scratch_document(plan_path)[0] != plan:
+                    raise ValueError('existing metadata maintenance plan differs')
+            else:
+                atomic_write_json(plan_path, plan, durable=True)
+            done = retire_failed_metadata_scratch(plan, state/(plan['plan_sha256']+'.result.json')) if apply else plan
+            result['results'].append({'candidate': path.name, 'state': done['state'],
+                'allocated_bytes_reclaimed': done.get('allocated_bytes_reclaimed', 0),
+                'plan_sha256': plan['plan_sha256']})
+        except (OSError, ValueError, sqlite3.Error, SnapshotError) as error:
+            result['results'].append({'candidate': path.name, 'state': 'retained',
+                'reason': str(error)[:240], 'error_type': type(error).__name__, 'allocated_bytes_reclaimed': 0})
+    result.pop('active_candidate', None)
+    retired = {}
+    for receipt in state.glob('*.result.json'):
+        value, _ = _scratch_document(receipt)
+        if (value.get('contract') in {'empty_metadata_index_retirement_v1', 'empty_metadata_index_retirement_v2'}
+                and value.get('state') == 'retired' and value.get('plan_sha256') == receipt.name[:-len('.result.json')]
+                and value.get('source_data_files_deleted') == 0 and value.get('cold_objects_deleted') == 0
+                and type(value.get('allocated_bytes_reclaimed')) is int and value['allocated_bytes_reclaimed'] >= 0):
+            retired[value['plan_sha256']] = value['allocated_bytes_reclaimed']
+    result.update(state='checked', observed_at_epoch=time.time(),
+        allocated_bytes_reclaimed=sum(row['allocated_bytes_reclaimed'] for row in result['results']),
+        cumulative_allocated_bytes_reclaimed=sum(retired.values()), retired_indexes_total=len(retired))
+    atomic_write_json(state/'status.json', result, durable=True)
+    return result
+
+
 class MetadataRows(Generic[T]):
     def __init__(self, encode: Callable[[T], dict], decode: Callable[[dict], T], *,
                  memory_rows: int = DEFAULT_METADATA_MEMORY_ROWS,
-                 memory_guard: Callable[[], bool] | None = None):
+                 memory_guard: Callable[[], bool] | None = None, volatile_index_bytes: int = 0):
         if type(memory_rows) is not int or memory_rows < 1:
             raise ValueError("metadata memory bound must be positive")
+        if type(volatile_index_bytes) is not int or volatile_index_bytes < 0:
+            raise ValueError("invalid volatile metadata index limit")
         self._encode, self._decode = encode, decode
         self._limit = memory_rows
         self._memory_guard = memory_guard
+        self._volatile_index_bytes = volatile_index_bytes
         self._rows: list[T] = []
         self._buckets: dict[str, int] = {}
         self._hints: dict[str, T] | None = None
@@ -234,11 +355,18 @@ class MetadataRows(Generic[T]):
         self._next_physical_check = 0.0
         self._count = 0
         self._work_index = self._object_index = False
+        self._tracking_changes = False
+        self._change_tracking_budget = 0
         self._cursors: set[sqlite3.Cursor] = set()
 
     @property
     def spilled(self) -> bool:
         return self._db is not None
+
+    @property
+    def large_publication(self) -> bool:
+        """The bounded index is large enough to amortize buffered routing."""
+        return self.spilled and self._count >= max(256, 4 * self._limit)
 
     def __enter__(self):
         return self
@@ -271,25 +399,38 @@ class MetadataRows(Generic[T]):
 
     def _record(self, value: T, bucket: int | None = None):
         row = self._encode(value)
+        path = row["path"]
+        if path.isascii() and path.isprintable() and '"' not in path and '\\' not in path:
+            # SQLite's BLOB key already holds this exact path. Keep escaped
+            # paths in the JSON so the UTF-8 output bound remains inexpensive.
+            row = row.copy()
+            del row['path']
         storage = row.get("storage") or {}
-        return (self._key(row["path"]), row["kind"], int(row.get("size", 0)),
+        return (self._key(path), row["kind"], int(row.get("size", 0)),
                 storage.get("object_sha256"), bucket,
                 json.dumps(row, ensure_ascii=True, separators=(",", ":")))
 
-    def _spill(self):
+    def _decode_record(self, key: bytes, payload: str) -> T:
+        row = json.loads(payload)
+        # Sealed checkpoints made before this layout still carry the path in
+        # their JSON. Their database schema and exact SHA remain valid.
+        if 'path' not in row:
+            row['path'] = key.decode('utf-8', errors='surrogatepass')
+        return self._decode(row)
+
+    def _spill(self, *, allow_volatile=True):
         # mkdtemp creates mode 0700. Only reconstructible metadata lives here;
         # no source file or authoritative cold object is copied or removed.
         # /tmp is tmpfs on penguin. E is the enrolled native SSD workspace;
         # retain /var/tmp only on nodes without this enrollment.
-        self._scratch_root, self._scratch_reserve, self._workspace_scratch = _metadata_scratch_location()
-        self._next_physical_check = time.monotonic() + 60
-        self._check_space()
-        self._scratch = tempfile.TemporaryDirectory(prefix="stockagent-packed-metadata-", dir=self._scratch_root)
-        self._db = sqlite3.connect(str(Path(self._scratch.name) / "index.sqlite"))
-        self._db.execute("PRAGMA journal_mode=OFF")
-        self._db.execute("PRAGMA synchronous=OFF")
-        self._db.execute("PRAGMA temp_store=FILE")
-        self._db.execute("PRAGMA cache_size=-8192")
+        if allow_volatile and self._volatile_index_bytes:
+            self._open_index(volatile=True)
+        else:
+            self._scratch_root, self._scratch_reserve, self._workspace_scratch = _metadata_scratch_location()
+            self._next_physical_check = time.monotonic() + 60
+            self._check_space()
+            self._scratch = tempfile.TemporaryDirectory(prefix="stockagent-packed-metadata-", dir=self._scratch_root)
+            self._open_index()
         self._db.execute("CREATE TABLE entries (path BLOB PRIMARY KEY, kind TEXT NOT NULL, "
                          "size INTEGER NOT NULL, object_sha TEXT, bucket INTEGER, data TEXT NOT NULL) "
                          "WITHOUT ROWID")
@@ -298,14 +439,93 @@ class MetadataRows(Generic[T]):
         self._rows.clear()
         self._positions = None
 
+    def _open_index(self, *, volatile=False):
+        self._db = sqlite3.connect(':memory:' if volatile else str(Path(self._scratch.name) / 'index.sqlite'))
+        if volatile:
+            page_size = self._db.execute("PRAGMA page_size").fetchone()[0]
+            self._db.execute(f"PRAGMA max_page_count={max(1, self._volatile_index_bytes // page_size)}")
+        self._db.execute("PRAGMA journal_mode=OFF")
+        self._db.execute("PRAGMA synchronous=OFF")
+        self._db.execute("PRAGMA temp_store=FILE")
+        self._db.execute("PRAGMA cache_size=-8192")
+
+    def census_index(self):
+        """Return the current committed disposable index before routing mutates it."""
+        if self._db is None or self._scratch is None:
+            return None
+        self._db.commit()
+        return Path(self._scratch.name)/'index.sqlite'
+
+    def serialized_rows_bound(self):
+        """Bound the smaller publication JSON rows using the stored superset."""
+        index = self.census_index()
+        if index is not None:
+            stored = index.stat().st_size
+        elif self._db is not None:
+            stored = (self._db.execute("PRAGMA page_count").fetchone()[0]
+                      * self._db.execute("PRAGMA page_size").fetchone()[0])
+        else:
+            stored = sum(len(key) + len(payload) for key, _, _, _, _, payload
+                         in map(self._record, self._rows))
+        # The key covers the path bytes. Budget JSON field syntax and newline
+        # for every row, including any rows restored from legacy checkpoints.
+        return stored + 11 * self._count
+
+    def volatile_census_bytes(self):
+        if self._db is None or self._scratch is not None:
+            return 0
+        self._db.commit()
+        return (self._db.execute('PRAGMA page_count').fetchone()[0]
+                * self._db.execute('PRAGMA page_size').fetchone()[0])
+
+    def backup_volatile_census(self, target: Path, progress):
+        if self._db is None or self._scratch is not None:
+            raise ValueError('a volatile census index is required')
+        with closing(sqlite3.connect(target)) as output:
+            self._db.backup(output, pages=4096, progress=progress)
+
+    def can_resume_volatile_census(self, size):
+        return 0 < size <= self._volatile_index_bytes
+
+    def resume_volatile_census(self, count, source: Path, progress):
+        if self._count or self._db is not None:
+            raise ValueError('a census index may only restore into an empty collector')
+        self._open_index(volatile=True)
+        with closing(sqlite3.connect(source.as_uri() + '?mode=ro&immutable=1', uri=True)) as index:
+            index.backup(self._db, pages=4096, progress=progress)
+        self._count = count
+
+    def resume_census_index(self, count, copy):
+        if self._count or self._db is not None:
+            raise ValueError('a census index may only restore into an empty collector')
+        self._spill(allow_volatile=False)
+        path = Path(self._scratch.name)/'index.sqlite'
+        self._db.close()
+        self._db = None
+        copy(path)
+        self._open_index()
+        self._count = count
+
     def _check_space(self):
+        if self._db is not None and self._scratch is None:
+            return  # A volatile index has a SQLite page limit and no persistent scratch bytes.
         # A local statvfs check per 8192 rows is cheap. Recheck native backing
         # and enrollment at most once per minute, not once per database row.
         if self._workspace_scratch and time.monotonic() >= self._next_physical_check:
-            from stockagent.data_sync.workspace_volume import admit
-            admit(0)
+            from stockagent.data_sync.workspace_volume import WorkspaceHeadroom, admit
+            try:
+                admit(0)
+            except WorkspaceHeadroom as error:
+                allocated = (Path(self._scratch.name)/'index.sqlite').stat().st_blocks * 512
+                raise MetadataWorkspaceCapacity(min(error.physical_available_bytes, error.guest_available_bytes),
+                    error.minimum_free_bytes, allocated) from error
             self._next_physical_check = time.monotonic() + 60
-        if shutil.disk_usage(self._scratch_root).free < self._scratch_reserve:
+        available = shutil.disk_usage(self._scratch_root).free
+        if available < self._scratch_reserve:
+            if self._workspace_scratch:
+                allocated = ((Path(self._scratch.name) / "index.sqlite").stat().st_blocks * 512
+                             if self._scratch is not None else 0)
+                raise MetadataWorkspaceCapacity(available, self._scratch_reserve, allocated)
             raise OSError("packed metadata scratch is below its free-space reserve")
 
     def append(self, value: T):
@@ -360,8 +580,9 @@ class MetadataRows(Generic[T]):
         if self._hints is not None:
             raise ValueError('non-consuming lookup must precede hint consumption')
         if self._db is not None:
-            found = self._db.execute('SELECT data FROM entries WHERE path=?', (self._key(path),)).fetchone()
-            return self._decode(json.loads(found[0])) if found else None
+            key = self._key(path)
+            found = self._db.execute('SELECT data FROM entries WHERE path=?', (key,)).fetchone()
+            return self._decode_record(key, found[0]) if found else None
         if self._positions is None:
             self._positions = {self._encode(row)['path']: index for index, row in enumerate(self._rows)}
         position = self._positions.get(path)
@@ -402,11 +623,14 @@ class MetadataRows(Generic[T]):
         return self._count
 
     def _query(self, clause: str = "", parameters=()) -> Iterator[T]:
-        cursor = self._db.execute("SELECT data FROM entries " + clause + " ORDER BY path", parameters)
+        return self._query_rows("SELECT path,data FROM entries " + clause + " ORDER BY path", parameters)
+
+    def _query_rows(self, sql, parameters) -> Iterator[T]:
+        cursor = self._db.execute(sql, parameters)
         self._cursors.add(cursor)
         try:
-            for (payload,) in cursor:
-                yield self._decode(json.loads(payload))
+            for key, payload in cursor:
+                yield self._decode_record(key, payload)
         finally:
             if cursor in self._cursors:
                 self._cursors.remove(cursor)
@@ -417,6 +641,78 @@ class MetadataRows(Generic[T]):
             yield from self._rows
         else:
             yield from self._query()
+
+    def in_publication_order(self) -> Iterator[T]:
+        """Bounded sorted batches for updating only already-yielded members.
+
+        The publisher keeps every path fixed during routing. Reading a short
+        batch before those updates avoids repeatedly repositioning SQLite's
+        active table cursor after each row/page rewrite. General iteration
+        retains its existing visibility semantics.
+        """
+        if self._db is None:
+            yield from self._rows
+            return
+        cursor = self._db.execute('SELECT path,data FROM entries ORDER BY path')
+        self._cursors.add(cursor)
+        try:
+            while True:
+                batch, size = [], 0
+                while len(batch) < 256 and size < 4 * 1024**2:
+                    row = cursor.fetchone()
+                    if row is None:
+                        break
+                    batch.append(row)
+                    size += len(row[0]) + len(row[1])
+                if not batch:
+                    break
+                for key, payload in batch:
+                    yield self._decode_record(key, payload)
+        finally:
+            if cursor in self._cursors:
+                self._cursors.remove(cursor)
+                cursor.close()
+
+    @contextmanager
+    def ordered_file_hints(self):
+        """Merge a dense sorted source against immutable hints in O(N+M)."""
+        if self._hints is not None:
+            raise ValueError('ordered hints must precede consuming hints')
+        def file_rows():
+            if self._db is None:
+                for value in self._rows:
+                    row = self._encode(value)
+                    if row['kind'] == 'file':
+                        yield self._key(row['path']), value
+                return
+            cursor = self._db.execute("SELECT path,data FROM entries WHERE kind='file' ORDER BY path")
+            self._cursors.add(cursor)
+            try:
+                yield from cursor
+            finally:
+                if cursor in self._cursors:
+                    self._cursors.remove(cursor)
+                    cursor.close()
+
+        decode = self._decode_record if self._db is not None else lambda key, value: value
+        with closing(file_rows()) as iterator:
+            current, last = next(iterator, None), None
+
+            def lookup(path):
+                nonlocal current, last
+                key = self._key(path)
+                if last is not None and key <= last:
+                    raise ValueError('ordered hint requests must be strictly increasing')
+                last = key
+                while current is not None and current[0] < key:
+                    current = next(iterator, None)
+                if current is not None and current[0] == key:
+                    value = decode(*current)
+                    current = next(iterator, None)
+                    return value
+                return None
+
+            yield lookup
 
     def in_census_order(self) -> Iterator[T]:
         """Original portable scan order without retaining a second inventory.
@@ -429,11 +725,12 @@ class MetadataRows(Generic[T]):
             yield from sorted(self._rows, key=lambda value: self._encode(value)['census_order'])
         else:
             self._db.commit()
-            cursor = self._db.execute("SELECT data FROM entries ORDER BY CAST(json_extract(data,'$.census_order') AS INTEGER)")
+            cursor = self._db.execute("SELECT path,data FROM entries "
+                                      "ORDER BY CAST(json_extract(data,'$.census_order') AS INTEGER)")
             self._cursors.add(cursor)
             try:
-                for row, in cursor:
-                    yield self._decode(json.loads(row))
+                for key, payload in cursor:
+                    yield self._decode_record(key, payload)
             finally:
                 if cursor in self._cursors:
                     self._cursors.remove(cursor)
@@ -446,9 +743,7 @@ class MetadataRows(Generic[T]):
         are BLOB keys so unusual Linux names keep Python's string ordering.
         This is a disposable ordering, not a new authoritative index.
         """
-        def walk_key(row):
-            path = row['path']
-            kind = row['kind']
+        def walk_key(path, kind):
             if kind not in ('file', 'directory'):
                 raise ValueError('portable virtual union does not support symlinks')
             parts = path.split('/')
@@ -457,7 +752,10 @@ class MetadataRows(Generic[T]):
                 b'\0' if kind == 'directory' else b'\1') + encode(parts[-1])
 
         if self._db is None:
-            yield from sorted(self._rows, key=lambda value: walk_key(self._encode(value)))
+            def memory_key(value):
+                row = self._encode(value)
+                return walk_key(row['path'], row['kind'])
+            yield from sorted(self._rows, key=memory_key)
         else:
             # Keep the sort index inside the already admitted E workspace
             # database. SQLite's generic ORDER BY sorter may otherwise put
@@ -466,18 +764,18 @@ class MetadataRows(Generic[T]):
                              'path BLOB NOT NULL) WITHOUT ROWID')
             try:
                 def records():
-                    with closing(self._db.execute('SELECT path,data FROM entries ORDER BY path')) as read:
-                        for index, (path, payload) in enumerate(read, 1):
+                    with closing(self._db.execute('SELECT path,kind FROM entries ORDER BY path')) as read:
+                        for index, (path, kind) in enumerate(read, 1):
                             if index % 8192 == 0:
                                 self._check_space()
-                            yield walk_key(json.loads(payload)), path
+                            yield walk_key(path.decode('utf-8', errors='surrogatepass'), kind), path
                 self._db.executemany('INSERT INTO portable_walk VALUES (?,?)', records())
-                cursor = self._db.execute('SELECT e.data FROM portable_walk AS w '
+                cursor = self._db.execute('SELECT e.path,e.data FROM portable_walk AS w '
                     'CROSS JOIN entries AS e ON e.path=w.path ORDER BY w.sort_key')
                 self._cursors.add(cursor)
                 try:
-                    for payload, in cursor:
-                        yield self._decode(json.loads(payload))
+                    for key, payload in cursor:
+                        yield self._decode_record(key, payload)
                 finally:
                     if cursor in self._cursors:
                         self._cursors.remove(cursor)
@@ -520,6 +818,14 @@ class MetadataRows(Generic[T]):
                 result = self._db.execute("UPDATE entries SET kind=?,size=?,object_sha=?,data=? WHERE path=?",
                                           (kind, size, digest, payload, path))
             else:
+                if self._tracking_changes:
+                    self._change_tracking_budget -= 1
+                    if self._change_tracking_budget < 0:
+                        # Dense revisions are faster with the ordinary bulk-built
+                        # index. The authoritative bucket is updated in both paths.
+                        self._db.execute("DROP TRIGGER track_publication_bucket")
+                        self._db.execute("DROP TRIGGER track_publication_size")
+                        self._tracking_changes = False
                 result = self._db.execute("UPDATE entries SET kind=?,size=?,object_sha=?,bucket=?,data=? WHERE path=?",
                                           (kind, size, digest, bucket, payload, path))
             if result.rowcount != 1:
@@ -548,10 +854,43 @@ class MetadataRows(Generic[T]):
         if result.rowcount != count:
             raise ValueError("metadata updates do not identify every census member")
 
+    def clear_changed_groups(self):
+        """A resumed routing pass selects its changed groups from current objects."""
+        self._buckets.clear()
+        self._groups = None
+        if self._db is not None:
+            self._db.execute('UPDATE entries SET bucket=NULL WHERE bucket IS NOT NULL')
+
+    def begin_incremental_routing(self):
+        """Track this pass's changed keys as they are assigned on a spilled census."""
+        if self._db is None or self._work_index or self._tracking_changes:
+            return
+        if self._db.execute("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='changed_entries'").fetchone():
+            self._work_index = True  # An older census already paid for the full index.
+            return
+        # Keep reconstruction metadata in the admitted database (E or capped
+        # SQLite RAM). A restored census can contain a previous pass's work.
+        self._db.execute("DROP TABLE IF EXISTS publication_changes")
+        self._db.execute("CREATE TABLE publication_changes (bucket INTEGER NOT NULL,path BLOB NOT NULL,"
+                         "size INTEGER NOT NULL,PRIMARY KEY(bucket,path)) WITHOUT ROWID")
+        self._db.execute("""CREATE TEMP TRIGGER track_publication_bucket AFTER UPDATE OF bucket ON main.entries BEGIN
+            DELETE FROM publication_changes WHERE OLD.bucket IS NOT NEW.bucket AND bucket=OLD.bucket AND path=OLD.path;
+            INSERT OR REPLACE INTO publication_changes SELECT NEW.bucket,NEW.path,NEW.size WHERE NEW.bucket IS NOT NULL;
+        END""")
+        self._db.execute("""CREATE TEMP TRIGGER track_publication_size AFTER UPDATE OF size ON main.entries
+            WHEN NEW.bucket IS NOT NULL AND OLD.size != NEW.size BEGIN
+            UPDATE publication_changes SET size=NEW.size WHERE bucket=NEW.bucket AND path=NEW.path;
+        END""")
+        self._change_tracking_budget = max(128, self._count // 16)
+        self._tracking_changes = True
+
     def changed_groups(self) -> list[tuple[int, int, int]]:
         if self._db is not None:
+            if self._tracking_changes:
+                return list(self._db.execute("SELECT bucket,COUNT(*),SUM(size) FROM publication_changes "
+                                             "GROUP BY bucket ORDER BY bucket"))
             if not self._work_index:
-                self._db.execute("CREATE INDEX changed_entries ON entries(bucket,path) "
+                self._db.execute("CREATE INDEX IF NOT EXISTS changed_entries ON entries(bucket,path) "
                                  "WHERE bucket IS NOT NULL")
                 self._work_index = True
             return list(self._db.execute("SELECT bucket,COUNT(*),SUM(size) FROM entries "
@@ -566,7 +905,10 @@ class MetadataRows(Generic[T]):
                 for bucket, group in sorted(self._groups.items())]
 
     def changed(self, bucket: int) -> Iterator[T]:
-        if self._db is not None:
+        if self._tracking_changes:
+            yield from self._query_rows("SELECT w.path,e.data FROM publication_changes AS w "
+                "CROSS JOIN entries AS e ON e.path=w.path WHERE w.bucket=? ORDER BY w.path", (bucket,))
+        elif self._db is not None:
             yield from self._query("WHERE bucket=?", (bucket,))
         elif self._groups is not None:
             yield from self._groups.get(bucket, ())
@@ -579,9 +921,9 @@ class MetadataRows(Generic[T]):
         if self._db is not None:
             # Source paths are unique. The disk index is an immutable hint,
             # not a second RAM inventory: no N DELETEs/page rewrites required.
-            found = self._db.execute("SELECT data FROM entries WHERE path=? AND kind='file'",
-                                     (self._key(path),)).fetchone()
-            return self._decode(json.loads(found[0])) if found else None
+            key = self._key(path)
+            found = self._db.execute("SELECT data FROM entries WHERE path=? AND kind='file'", (key,)).fetchone()
+            return self._decode_record(key, found[0]) if found else None
         if self._hints is None:
             self._hints = {self._encode(row)["path"]: row for row in self._rows
                            if self._encode(row)["kind"] == "file"}
@@ -635,4 +977,51 @@ class MetadataRows(Generic[T]):
         for value in rows:
             if (self._encode(value).get("storage") or {}).get("kind") == "chunks":
                 yield value
+
+
+class _PathKindRows(MetadataRows[dict]):
+    """Internal coverage projection; source metadata retains the full JSON path."""
+
+    def _record(self, value, bucket=None):
+        return (self._key(value['path']), value['kind'], 0, None, bucket, '')
+
+    def lookup(self, path):
+        if self._db is None:
+            return super().lookup(path)
+        row = self._db.execute('SELECT kind FROM entries WHERE path=?', (self._key(path),)).fetchone()
+        return {'path': path, 'kind': row[0]} if row is not None else None
+
+
+class PathKindIndex:
+    """Bounded, disposable path/type membership for original history coverage.
+
+    Reuse the same spill storage, uniqueness, Unicode keys and capacity guards,
+    without encoding a second copy of every path as JSON. This narrow interface
+    cannot be used as a full source inventory, publication or recovery proof.
+    """
+
+    def __init__(self, *, memory_rows=DEFAULT_METADATA_MEMORY_ROWS, memory_guard=None):
+        self._rows = _PathKindRows(dict, dict, memory_rows=memory_rows, memory_guard=memory_guard)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self._rows.close()
+
+    def extend(self, values):
+        def projection():
+            for row in values:
+                if (not isinstance(row, dict) or len(row) != 2
+                        or not isinstance(row.get('path'), str)
+                        or row.get('kind') not in {'file', 'directory', 'symlink'}):
+                    raise ValueError('path/type coverage requires its exact projection')
+                yield row
+        self._rows.extend(projection())
+
+    def lookup(self, path):
+        return self._rows.lookup(path)
+
+    def __len__(self):
+        return len(self._rows)
 

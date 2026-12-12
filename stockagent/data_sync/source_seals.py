@@ -1,0 +1,365 @@
+"""Local, disposable byte proofs for completed producer generations."""
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import stat
+import struct
+import subprocess
+
+from stockagent.data_sync.desync_snapshots import SnapshotError
+
+_REPO = Path(__file__).resolve().parents[2]
+_BOOT = Path('/proc/sys/kernel/random/boot_id')
+_APP_ID = 0x53535031
+_HASH = re.compile(r'[0-9a-f]{64}\Z')
+_PROOF_PAGE_ROWS = 512
+
+
+def generation(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _encoded(generation_fields, mode):
+    return struct.pack('<QQQqqH', *generation_fields, mode)
+
+
+@dataclass(frozen=True, slots=True)
+class SealedMember:
+    path: Path
+    sha256: str
+    identity: tuple[int, int, int, int, int]
+    mode: int
+
+
+def _read_sealed(path: Path, *, maximum_bytes=None):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(descriptor, 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_mode & 0o222
+                or before.st_uid != os.geteuid() or before.st_nlink != 1):
+            raise SnapshotError('producer seal requires an owned readonly regular file')
+        raw = None
+        if maximum_bytes is None:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        else:
+            if not 0 < before.st_size <= maximum_bytes:
+                raise SnapshotError('producer batch manifest exceeds its bound')
+            raw = stream.read(before.st_size + 1)
+            if len(raw) != before.st_size:
+                raise SnapshotError('producer batch manifest bytes changed')
+            digest = hashlib.sha256(raw).hexdigest()
+        after = path.lstat()
+        end = os.fstat(stream.fileno())
+        if (generation(before) != generation(end) or generation(before) != generation(after)
+                or (before.st_mode, before.st_uid, before.st_nlink) !=
+                   (after.st_mode, after.st_uid, after.st_nlink)):
+            raise SnapshotError('sealed producer member changed while hashing')
+    return SealedMember(path, digest, generation(before), stat.S_IMODE(before.st_mode)), raw
+
+
+def hash_sealed_member(path: Path) -> SealedMember:
+    """Bind the producer's single complete byte read to its final sealed inode."""
+    return _read_sealed(path)[0]
+
+
+def _location(source: Path):
+    """Accept only the registered provider path and the enrolled E workspace."""
+    try:
+        name = source.relative_to(_REPO).parts[0]
+    except (ValueError, IndexError):
+        return None
+    if not name.startswith('data_'):
+        return None
+    from stockagent.data_sync.dataset_version_layout import version_policy
+    from stockagent.data_sync import workspace_volume
+
+    if name not in version_policy(_REPO)['roots']:
+        return None
+    root = (_REPO / name).resolve(strict=True)
+    if root != _REPO / name:
+        return None
+    config = workspace_volume.configuration()
+    workspace = Path(config['mount_point'])
+    if root.stat().st_dev != workspace.stat().st_dev:
+        return None
+    index_root = workspace / 'migration' / 'producer-source-seals-v1'
+    # The boot identifier prevents a new mount/device assignment from
+    # qualifying a proof stamped by another kernel. Old proofs are optional.
+    boot = _BOOT.read_text().strip()
+    if not re.fullmatch(r'[0-9a-f-]{36}', boot):
+        raise SnapshotError('invalid producer seal boot identity')
+    return root, index_root / (name + '.sqlite'), boot, config
+
+
+def _check_directory(path):
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or path.resolve(strict=True) != path
+            or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid()):
+        raise SnapshotError('producer seal index directory is redirected or shared')
+
+
+def _open(path, *, write=False):
+    if write and not os.path.lexists(path):
+        try:
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(descriptor)
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+        raise SnapshotError('producer seal index file is redirected or shared')
+    connection = sqlite3.connect(path.as_uri() + ('?mode=rw' if write else '?mode=ro'), uri=True, timeout=0.2)
+    try:
+        connection.execute('PRAGMA trusted_schema=OFF')
+        application = connection.execute('PRAGMA application_id').fetchone()[0]
+        if write and application == 0:
+            with connection:
+                # The second check also handles two original writers starting
+                # before either process has initialized the database.
+                connection.execute('BEGIN IMMEDIATE')
+                application = connection.execute('PRAGMA application_id').fetchone()[0]
+                if application == 0 and not connection.execute('SELECT 1 FROM sqlite_schema LIMIT 1').fetchone():
+                    connection.execute('PRAGMA application_id=' + str(_APP_ID))
+                    connection.execute('CREATE TABLE batches('
+                                       'path BLOB PRIMARY KEY, manifest_sha TEXT NOT NULL, '
+                                       'members INTEGER NOT NULL, bytes INTEGER NOT NULL) WITHOUT ROWID')
+                    connection.execute('CREATE TABLE members('
+                                       'path BLOB PRIMARY KEY, boot TEXT NOT NULL, generation BLOB NOT NULL, '
+                                       'sha TEXT NOT NULL, batch_path BLOB NOT NULL REFERENCES batches(path)) '
+                                       'WITHOUT ROWID')
+                elif application != _APP_ID:
+                    raise SnapshotError('producer seal index has another application identity')
+        elif application != _APP_ID:
+            raise SnapshotError('producer seal index has another application identity')
+        if write:
+            connection.execute('PRAGMA foreign_keys=ON')
+        if not os.path.samestat(info, path.lstat()):
+            raise SnapshotError('producer seal index was replaced while opening')
+        return connection
+    except BaseException:
+        connection.close()
+        raise
+
+
+def _manifest_members(archived):
+    from stockagent.data.partitioned_parquet import CONTRACT, MAX_MANIFEST_BYTES, ROW_PARTS_CONTRACT, _digest
+
+    manifest, raw = _read_sealed(archived, maximum_bytes=MAX_MANIFEST_BYTES)
+    value = json.loads(raw)
+    if not isinstance(value, dict) or value.get('contract') not in {CONTRACT, ROW_PARTS_CONTRACT}:
+        raise SnapshotError('producer batch has no recognized generation contract')
+    identity = value.pop('manifest_sha256', None)
+    if identity != _digest(value) or archived.name != f'generation_{identity}.json':
+        raise SnapshotError('producer batch identity differs from its immutable name')
+    return manifest, {(row['path'], row['sha256'], row['bytes']) for row in value['members']}
+
+
+@contextmanager
+def _writable_index(location, required_bytes):
+    root, path, _, config = location
+    from stockagent.data.working_parquet import admit_source_growth
+    from stockagent.data_sync import workspace_volume
+
+    capacity = admit_source_growth(root, required_bytes, wait_for_sample=False)
+    available, backing = capacity.get('available_bytes'), capacity.get('physical_free_bytes')
+    floor = max(config['minimum_free_bytes'], capacity.get('minimum_free_bytes') or 0)
+    if (capacity.get('state') != 'admitted'
+            or type(available) is not int or type(backing) is not int
+            or min(available, backing) < floor + required_bytes):
+        raise SnapshotError('producer seal index has no optional write headroom')
+    with workspace_volume.reserve_write(required_bytes, key=hashlib.sha256(os.fsencode(path)).hexdigest(),
+                                        c=config, minimum_free_bytes=floor, timeout_seconds=0.2):
+        _check_directory(path.parent.parent)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        _check_directory(path.parent)
+        with closing(_open(path, write=True)) as connection, connection:
+            yield connection
+
+
+def commit_batch(archived: Path, members: list[SealedMember]) -> bool:
+    """Commit only new member stamps after the writer seals a generation."""
+    if not members:
+        return False
+    try:
+        # An unavailable E index cannot block the authoritative writer.
+        location = _location(archived)
+        if location is None:
+            return False
+        root, _, boot, _ = location
+        manifest, declared = _manifest_members(archived)
+        root_device = root.stat().st_dev
+        if manifest.identity[0] != root_device or archived.resolve(strict=True) != archived:
+            raise SnapshotError('producer batch manifest is redirected or off volume')
+        batch_path = os.fsencode(archived.relative_to(root).as_posix())
+        records = []
+        for member in members:
+            relative = member.path.relative_to(root).as_posix()
+            current = member.path.lstat()
+            if (not _HASH.fullmatch(member.sha256) or member.identity != generation(current)
+                    or member.mode != stat.S_IMODE(current.st_mode) or current.st_nlink != 1
+                    or current.st_dev != root_device or current.st_uid != os.geteuid()
+                    or not stat.S_ISREG(current.st_mode) or member.mode & 0o222
+                    or member.path.resolve(strict=True) != member.path):
+                raise SnapshotError('producer batch member no longer matches the sealed generation')
+            if (member.path.relative_to(archived.parent.parent).as_posix(),
+                    member.sha256, member.identity[2]) not in declared:
+                raise SnapshotError('producer batch member is absent from the sealed generation')
+            records.append((os.fsencode(relative), boot, _encoded(member.identity, member.mode),
+                            member.sha256, batch_path))
+        with _writable_index(location, 128 * 1024 + len(records) * 8192) as connection:
+            connection.execute('INSERT INTO batches VALUES (?,?,?,?) ON CONFLICT(path) DO NOTHING',
+                               (batch_path, manifest.sha256, len(records),
+                                sum(member.identity[2] for member in members)))
+            if connection.execute('SELECT manifest_sha FROM batches WHERE path=?',
+                                  (batch_path,)).fetchone() != (manifest.sha256,):
+                raise SnapshotError('producer batch reuses an immutable path for other bytes')
+            connection.executemany('INSERT INTO members VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET '
+                                   'boot=excluded.boot,generation=excluded.generation,sha=excluded.sha,'
+                                   'batch_path=excluded.batch_path', records)
+        return True
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, subprocess.SubprocessError, SnapshotError):
+        # The immutable generation and its portable bytes are authoritative.
+        # A missing observation merely takes the normal archive hash path.
+        return False
+
+
+def index_finmind_receipt(owner_root: Path, receipt_path: Path, receipt: dict, *, archived=()) -> bool:
+    """Index the settled native receipt and its exact recorded members.
+
+    This outbox is a positive list of observed commits. SQLite state, legacy
+    controls and filesystem mutations outside these receipts need their own
+    coverage before a consumer can use it to omit a source walk.
+    """
+    owner_root, receipt_path = owner_root.absolute(), receipt_path.absolute()
+    finmind = _REPO / 'data_finmind'
+    owners = {finmind: 'free', finmind/'complement': 'complement', finmind/'sponsor': 'sponsor'}
+    owner = owners.get(owner_root)
+    if owner is None or receipt_path == owner_root or not receipt_path.is_relative_to(owner_root):
+        return False
+    local = receipt_path.relative_to(owner_root)
+    audited_tree = (local.parts[0] == 'receipts' or owner == 'complement'
+                    and local.parts[:3] == ('working_incremental_v1', 'receipts', 'USStockPriceMinute'))
+    if not audited_tree or local.suffix != '.json':
+        return False
+    try:
+        from stockagent.data_sync.packed_member_stream import read_stable_bytes
+
+        location = _location(receipt_path)
+        if location is None:
+            return False
+        # The caller used the native durable writer. Bind the exact installed
+        # JSON, including correction metadata and archived receipt identities.
+        raw = read_stable_bytes(receipt_path, maximum=16 * 1024**2)
+        if json.loads(raw) != receipt:
+            return False
+        relative = receipt_path.relative_to(finmind).as_posix()
+        members = {relative: {'sha256': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw)}}
+        for evidence in (receipt, receipt.get('previous_source', {}), receipt.get('previous_source_receipt', {})):
+            for name_key, hash_key, size_key in (
+                    ('parquet_path', 'sha256', 'parquet_size_bytes'),
+                    ('raw_response_path', 'raw_response_sha256', None)):
+                name = evidence.get(name_key)
+                if name is None:
+                    continue
+                if not isinstance(name, str) or Path(name).is_absolute() or '..' in Path(name).parts:
+                    raise SnapshotError('FinMind receipt member is outside its writer root')
+                path = owner_root/name
+                digest = evidence.get(hash_key)
+                size = evidence.get(size_key) if size_key is not None else None
+                if not isinstance(digest, str) or not _HASH.fullmatch(digest):
+                    raise SnapshotError('FinMind receipt has an invalid member SHA')
+                info = path.lstat()
+                if (not stat.S_ISREG(info.st_mode) or path.resolve(strict=True) != path
+                        or size is not None and size != info.st_size):
+                    raise SnapshotError('FinMind receipt member path or length differs')
+                members.setdefault(path.relative_to(finmind).as_posix(), {'sha256': digest, 'bytes': info.st_size})
+        for path, digest in archived:
+            path = path.absolute()
+            if (not path.is_relative_to(owner_root) or not _HASH.fullmatch(digest)
+                    or path.resolve(strict=True) != path or not path.is_file()):
+                raise SnapshotError('FinMind archived receipt member is outside its settled scope')
+            members[path.relative_to(finmind).as_posix()] = {'sha256': digest, 'bytes': path.stat().st_size}
+        member_list = [{'path': name, **proof} for name, proof in sorted(members.items())]
+        payload = json.dumps({'contract': 'finmind_producer_batch_v1', 'writer': owner,
+            'receipt': relative, 'members': member_list}, sort_keys=True, separators=(',', ':')).encode()
+        with _writable_index(location, 256 * 1024 + 2 * len(payload)) as connection:
+            connection.execute('CREATE TABLE IF NOT EXISTS writer_commits('
+                               'sequence INTEGER PRIMARY KEY, writer TEXT NOT NULL, '
+                               'batch_sha TEXT NOT NULL UNIQUE, manifest BLOB NOT NULL)')
+            connection.execute('INSERT INTO writer_commits(writer,batch_sha,manifest) VALUES (?,?,?) '
+                               'ON CONFLICT(batch_sha) DO NOTHING',
+                               (owner, hashlib.sha256(payload).hexdigest(), payload))
+        return True
+    except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error, subprocess.SubprocessError, SnapshotError):
+        return False
+
+
+class SourceSeals:
+    def __init__(self, connection, prefix, boot):
+        self.connection, self.prefix, self.boot = connection, prefix, boot
+        self.reused_members = 0
+        self.reused_bytes = 0
+        self._page = {}
+        self._first = None
+        self._last = None
+        self._at_end = False
+        self._failed = False
+
+    def _lookup(self, key):
+        if self._first is None or key < self._first or not self._at_end and key > self._last:
+            rows = self.connection.execute(
+                'SELECT m.path,m.boot,m.generation,m.sha FROM members m '
+                'JOIN batches b ON b.path=m.batch_path WHERE m.path >= ? ORDER BY m.path LIMIT ?',
+                (key, _PROOF_PAGE_ROWS)).fetchall()
+            self._page = {path: (boot, signature, sha) for path, boot, signature, sha in rows}
+            self._first = key
+            self._at_end = len(rows) < _PROOF_PAGE_ROWS
+            self._last = rows[-1][0] if rows else key
+        return self._page.get(key)
+
+    def match(self, entry, previous):
+        if (self._failed or previous is None or not entry.path.endswith('.parquet')
+                or entry.source_stat is None or entry.mode & 0o222
+                or entry.read_path is not None or entry.atomic_json_control):
+            return False
+        try:
+            row = self._lookup(os.fsencode(self.prefix + entry.path))
+        except sqlite3.Error:
+            self._failed = True
+            return False
+        digest = previous.get('sha256')
+        if (not isinstance(digest, str) or not _HASH.fullmatch(digest)
+                or previous.get('size') != entry.size
+                or row != (self.boot, _encoded(entry.source_stat, entry.mode), digest)):
+            return False
+        entry.sha256 = digest
+        self.reused_members += 1
+        self.reused_bytes += entry.size
+        return True
+
+
+def open_source_seals(stack, source: Path):
+    try:
+        location = _location(source)
+        if location is None:
+            return None
+        root, path, boot, config = location
+        if not os.path.lexists(path):
+            return None
+        from stockagent.data_sync import workspace_volume
+        workspace_volume.check(c=config)
+        _check_directory(path.parent)
+        relative = source.relative_to(root).as_posix()
+        connection = stack.enter_context(closing(_open(path)))
+        return SourceSeals(connection, '' if relative == '.' else relative + '/', boot)
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError, SnapshotError):
+        return None

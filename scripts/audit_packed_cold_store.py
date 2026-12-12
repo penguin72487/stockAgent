@@ -46,7 +46,8 @@ def _group(dataset: str) -> str:
     return dataset.split("-", 1)[0]
 
 
-def audit(root: Path, compare_root: Path | None = None, *, fast: bool = False) -> dict[str, Any]:
+def audit(root: Path, compare_root: Path | None = None, *, fast: bool = False,
+          list_unreferenced: bool = False) -> dict[str, Any]:
     root = root.resolve(strict=True)
     if not root.is_dir():
         raise ValueError(f"not a directory: {root}")
@@ -138,7 +139,7 @@ def audit(root: Path, compare_root: Path | None = None, *, fast: bool = False) -
         compare_present = sum((compare_root / relative).is_file() for relative in missing)
     orphan = set(objects) - set(all_expected)
     historical = (set(all_expected) - current_refs) & set(objects)
-    return {
+    report = {
         "root": str(root),
         "proof_level": (
             "metadata_and_presence_only; referenced sizes and hashes not checked"
@@ -170,6 +171,12 @@ def audit(root: Path, compare_root: Path | None = None, *, fast: bool = False) -
         )[:15],
         "errors": errors[:100],
     }
+    if list_unreferenced:
+        # An original operation can have sealed these objects before publishing its manifest.
+        report["unreferenced_candidates"] = [
+            {"relpath": relative, "bytes": objects[relative]} for relative in sorted(orphan)
+        ]
+    return report
 
 
 def main() -> int:
@@ -177,9 +184,11 @@ def main() -> int:
     parser.add_argument("root", type=Path)
     parser.add_argument("--compare-root", type=Path)
     parser.add_argument("--fast", action="store_true", help="Skip per-object stat for referenced files")
+    parser.add_argument("--list-unreferenced", action="store_true",
+                        help="Include local candidate identities for reconciliation with owners and recovery receipts")
     args = parser.parse_args()
     try:
-        result = audit(args.root, args.compare_root, fast=args.fast)
+        result = audit(args.root, args.compare_root, fast=args.fast, list_unreferenced=args.list_unreferenced)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))

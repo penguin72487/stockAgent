@@ -86,7 +86,7 @@ def test_okx_namespace_binds_only_its_nested_fixed_marker(tmp_path, monkeypatch)
     root = tmp_path / 'repo'; root.mkdir()
     target = root / 'data_okx'; (target / '1m').mkdir(parents=True)
     marker = target / '1m/download_summary.json'; marker.write_text('{"snapshot":1}')
-    monkeypatch.setattr(namespace.common, 'mounts', lambda: {str(target): {}})
+    monkeypatch.setattr(namespace.common, 'mount_state', lambda path, **kw: (path == target, False))
     fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
     proc = os.open('/proc', os.O_RDONLY | os.O_DIRECTORY)
     try:

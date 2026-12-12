@@ -49,13 +49,16 @@ def read_stable_bytes(path: Path, *, maximum: int) -> bytes:
 
 
 def stream_members(root: Path, resolved, *, names, consume, maximum_file_bytes: int,
-                   maximum_total_bytes: int) -> dict:
+                   maximum_total_bytes: int, consume_blocks: bool = False) -> dict:
     """Call ``consume(path, original_bytes)`` in physical pack order.
 
-    The callback must not publish or delete data before this function returns:
+    With consume_blocks the callback receives a bounded block iterator and
+    must consume it to exhaustion. Do not publish or delete data before return:
     a later member or immutable-object generation check may still fail.
     """
-    if (type(maximum_file_bytes) is not int or not 0 < maximum_file_bytes <= 256*1024**2
+    supported_bytes = 4*1024**3 if consume_blocks else 256*1024**2
+    if (type(consume_blocks) is not bool or type(maximum_file_bytes) is not int
+            or not 0 < maximum_file_bytes <= supported_bytes
             or type(maximum_total_bytes) is not int or not 0 < maximum_total_bytes <= 2*1024**4
             or isinstance(names, (str, bytes)) or not callable(consume)):
         raise SnapshotError('member streaming requires explicit bounded admission')
@@ -87,9 +90,17 @@ def stream_members(root: Path, resolved, *, names, consume, maximum_file_bytes: 
         p._validate_manifest(resolved.manifest)
         inventory = p._read_object_path(root, resolved.manifest['archive']['inventory']['relpath'], 'inventory')
         inventory_sig = _signature(inventory)
-        with p._open_inventory(root, resolved.manifest) as entries:
-            p._validate_inventory(resolved.manifest, entries, retain_object_members=False)
-            selected = [row for row in entries if row['path'] in selected_names]
+        selected = []
+
+        def inventory_rows():
+            for row in p._iter_inventory(root, resolved.manifest):
+                if row['path'] in selected_names:
+                    selected.append(row)
+                yield row
+
+        # Validate every authenticated row, retaining only the requested names.
+        # A read-only member check can release space even under E pressure.
+        p._validate_inventory(resolved.manifest, inventory_rows(), retain_object_members=False)
         if (len(selected) != len(selected_names) or any(row.get('kind') != 'file' for row in selected)
                 or any(type(row.get('size')) is not int or row['size'] > maximum_file_bytes for row in selected)
                 or sum(row['size'] for row in selected) > maximum_total_bytes):
@@ -114,10 +125,14 @@ def stream_members(root: Path, resolved, *, names, consume, maximum_file_bytes: 
             if name in seen or name not in selected_names:
                 raise SnapshotError('streamed original was returned more than once')
             chunks = p._verified_member_blocks(stream, row['size'], row['sha256'], label=name)
-            value = b''.join(chunks)
-            consume(name, value)
+            if consume_blocks:
+                consume(name, chunks)
+                if next(chunks, None) is not None:
+                    raise SnapshotError('streamed member callback did not consume the complete file')
+            else:
+                consume(name, b''.join(chunks))
             seen.add(name)
-            count += len(value)
+            count += row['size']
 
         try:
             p._materialize_indexed_files(root, resolved.manifest, selected, None,

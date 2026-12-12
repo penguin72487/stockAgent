@@ -298,3 +298,17 @@ def test_native_restore_cannot_accept_wrong_expected_hash(tmp_path):
         copy_verified_bytes(source, tmp_path / 'restored.bin', expected_sha256='f' * 64,
                             expected_bytes=source.stat().st_size, native_windows_io=True)
     assert source.read_bytes() == b'authoritative original'
+
+
+def test_stream_progress_reaching_expected_length_does_not_waive_hash_failure(tmp_path, monkeypatch):
+    import itertools
+    from stockagent.data_sync import offhost_backup
+    source = tmp_path/'source.bin'
+    source.write_bytes(b'original bytes')
+    monkeypatch.setattr(offhost_backup.time, 'monotonic', itertools.count(step=6).__next__)
+    progress = []
+    with pytest.raises(SnapshotError, match='canonical selection'):
+        copy_verified_bytes(source, tmp_path/'partial.bin', expected_sha256='f'*64,
+                            expected_bytes=source.stat().st_size, progress=progress.append)
+    assert progress == [0, source.stat().st_size]
+    assert source.read_bytes() == b'original bytes'

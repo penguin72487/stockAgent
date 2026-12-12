@@ -1,0 +1,15 @@
+{
+  "contract": "explicit-e-workspace-testing-copy-discard-v1",
+  "authority_node_id": "penguin",
+  "origin_node_id": "penguin",
+  "authorization": "User permits disposal of old performance-validation copies. Exactly reviewed completed Nov 15 synthetic trial children; retain their bounded conclusions and all sibling native rollback indexes. Exclude source data, mounted minute tests and 247 unknown objects.",
+  "decision": "discard_without_preservation",
+  "targets": [
+    {"base": "workspace-benchmark", "relative": "performance_cleanup_20261115/maps_flow", "kind": "directory", "reason": "benchmark"},
+    {"base": "workspace-benchmark", "relative": "performance_batch_recovery_20261115/response_cache", "kind": "directory", "reason": "benchmark"},
+    {"base": "workspace-benchmark", "relative": "performance_batch_recovery_20261115/openbb_key_lookup", "kind": "directory", "reason": "benchmark"},
+    {"base": "workspace-benchmark", "relative": "performance_batch_recovery_20261115/full_flow", "kind": "directory", "reason": "benchmark"},
+    {"base": "workspace-benchmark", "relative": "performance_batch_recovery_20261115/openbb_key_lookup_retry", "kind": "directory", "reason": "benchmark"}
+  ],
+  "identity_sha256": "774da3f1652686e965bb1acee3411e74955264406636f34091f1cc28e41935de"
+}

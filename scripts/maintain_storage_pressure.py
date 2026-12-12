@@ -205,6 +205,29 @@ def combine_results(results: list[dict]) -> dict:
     return result
 
 
+def _relief_observer(receipts, name, filename, contract):
+    """Keep the last positive action across no-work ticks using the original receipts."""
+    from stockagent.data_sync.packed_object_placement import regular_document
+    path = receipts.parent / filename
+    prior = regular_document(path) if path.exists() else {}
+    last = prior.get('last_recovery') if prior.get('contract') == contract else None
+    if last is None and 'last_recovery' not in prior:
+        # Upgrade recent receipts written before the dashboard retained this field.
+        for archived in sorted(receipts.glob('storage-pressure-apply-*.json'), reverse=True)[:32]:
+            old = regular_document(archived, limit=16*1024**2)
+            event = old.get(name) or {}
+            if event.get('released_allocation_bytes', 0) > 0 and old.get('completed_at'):
+                last = {**event, 'observed_at_epoch':datetime.fromisoformat(old['completed_at']).timestamp()}
+                break
+    def report(value):
+        nonlocal last
+        epoch = datetime.now(UTC).timestamp()
+        if value.get('released_allocation_bytes', 0) > 0 and value.get('state') in ('retired','checked','target_met'):
+            last = {**value, 'observed_at_epoch':epoch}
+        atomic_write_json(path, {**value, 'contract':contract, 'observed_at_epoch':epoch, 'last_recovery':last})
+    return report
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache-root", action="append", type=Path)
@@ -220,6 +243,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--high-watermark-percent", type=float)
     parser.add_argument("--target-percent", type=float)
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument('--empty-metadata-scratch', action='store_true',
+                        help='also check the enrolled E disposable empty SQLite indexes under this same owner')
     parser.add_argument("--force", action="store_true")
     parser.add_argument(
         "--protected-process-substring",
@@ -286,6 +311,170 @@ def main() -> int:
                 ),
             ) for _label, allowed, roots in scopes]
             result = combine_results(results)
+            if args.empty_metadata_scratch:
+                # Keep one existing hourly owner. Never treat a candidate
+                # basename or a zero-row hint as deletion authority.
+                from scripts.run_bounded_storage_maintenance import TradingPriorityGuard
+                from stockagent.data_sync import workspace_volume
+                from stockagent.data_sync.packed_metadata import maintain_empty_metadata_scratch
+                try:
+                    TradingPriorityGuard().check()
+                    workspace_volume.check()
+                    result['metadata_scratch'] = maintain_empty_metadata_scratch(
+                        workspace_volume.path('verify'), args.receipt_dir.parent/'metadata-scratch', apply=args.apply)
+                except (OSError, ValueError, SnapshotError) as error:
+                    result['metadata_scratch'] = {'state': 'deferred', 'reason': str(error)[:240],
+                        'source_data_files_deleted': 0, 'cold_objects_deleted': 0}
+                from stockagent.data_sync.packing_checkpoint import retire_abandoned_pack_work
+                from stockagent.data_sync.cold_primary import _check_d_primary_mount
+                try:
+                    config = workspace_volume.configuration()
+                    priority = TradingPriorityGuard()
+                    def check_pack_work():
+                        priority.check()
+                        workspace_volume.check(c=config)
+                        _check_d_primary_mount(Path(config['cold_root']))
+                    result['abandoned_pack_work'] = retire_abandoned_pack_work(
+                        Path(config['mount_point']), Path(config['cold_root']), apply=args.apply, guard=check_pack_work)
+                except (OSError, ValueError, SnapshotError) as error:
+                    result['abandoned_pack_work'] = {'state':'deferred', 'error_type':type(error).__name__}
+                from stockagent.data_sync.interrupted_carrier_placement import reconcile as place_carrier
+                from subprocess import SubprocessError
+                try:
+                    result['interrupted_carrier'] = place_carrier(apply=args.apply)
+                except (OSError, ValueError, SnapshotError, SubprocessError) as error:
+                    result['interrupted_carrier'] = {'state': 'deferred', 'reason': str(error)[:240]}
+                atomic_write_json(args.receipt_dir.parent/'interrupted-carrier-observation.json',
+                                  result['interrupted_carrier'])
+                from stockagent.data_sync.dataset_migration import retire_historical_frozen_preparation
+                import time
+                prepared_path = args.receipt_dir.parent/'frozen-preparation-retirement.json'
+                from stockagent.data_sync.packed_object_placement import regular_document
+                try:
+                    previous = regular_document(prepared_path, limit=128*1024)
+                except (OSError, ValueError, SnapshotError):
+                    previous = {}
+                prior_bytes = previous.get('reclaimed_allocated_bytes', 0)
+                if (previous.get('contract') != 'stockagent.frozen_preparation_retirement.v1'
+                        or type(prior_bytes) is not int or prior_bytes < 0):
+                    prior_bytes = 0
+                retired = []
+                cohort = previous.get('closed_control_cohort') if previous.get('contract') == 'stockagent.frozen_preparation_retirement.v1' else None
+                previous_observation = 0.0
+                previous_phase = None
+                def publish_preparation(state, **extra):
+                    reclaimed = sum(row['reclaimed_allocated_bytes'] for row in retired)
+                    if len(extra.get('completed', ())) > 32:
+                        # Per-wave proofs are durable in their original journals;
+                        # keep the monitor receipt readable on the next start.
+                        extra.update(completed=extra['completed'][-32:],completed_evidence_truncated=True)
+                    atomic_write_json(prepared_path, {'contract':'stockagent.frozen_preparation_retirement.v1',
+                        'observed_at_epoch':time.time(), 'state': state, 'completed_items':len(retired),
+                        'reclaimed_allocated_bytes':prior_bytes+reclaimed,
+                        'cycle_reclaimed_allocated_bytes':reclaimed,
+                        **({'closed_control_cohort':cohort} if cohort else {}),
+                        **extra})
+                def check_preparation(event):
+                    nonlocal previous_observation, previous_phase, cohort
+                    if event.get('stage') == 'closed_control_cohort':
+                        cohort = {**event,'observed_at_epoch':time.time()}
+                        return  # Published with the next wave or terminal observation.
+                    now = time.monotonic()
+                    phase = (event.get('dataset'), event.get('stage'))
+                    if phase != previous_phase or now - previous_observation >= 5:
+                        previous_observation = now
+                        previous_phase = phase
+                        publish_preparation('verifying', progress=event)
+                try:
+                    guarded = TradingPriorityGuard()
+                    while True:
+                        guarded.check()
+                        candidate = retire_historical_frozen_preparation(apply=args.apply, progress=check_preparation,
+                            continue_closed_controls=bool(retired and retired[-1].get('closed_baseline_controls')),
+                            finish_closed_controls=True, active_owner_wait_seconds=120 if args.apply else 0)
+                        if candidate['state'] != 'retired':
+                            break
+                        retired.append(candidate)
+                        publish_preparation('retiring')
+                    if candidate['state'] in {'headroom_met','no_recoverable_duplicate'} and cohort:
+                        from stockagent.data_sync import closed_control_retirement, frozen_sqlite_workspace
+                        from stockagent.data_sync.dataset_migration import MIGRATION_OPERATIONS
+                        try:
+                            confirmed = closed_control_retirement.reconciled_terminal_cohort(
+                                MIGRATION_OPERATIONS, frozen_sqlite_workspace.D_HISTORY, cohort)
+                        except (OSError, ValueError, KeyError, SnapshotError) as error:
+                            candidate = {**candidate, 'historical_counter_state':'waiting_for_evidence',
+                                         'historical_counter_error':type(error).__name__}
+                        else:
+                            if confirmed:
+                                cohort = {**confirmed, 'observed_at_epoch':time.time()}
+                    publish_preparation(candidate['state'], decision=candidate, completed=retired)
+                except (OSError, ValueError, KeyError, SnapshotError) as error:
+                    # Retain the failing call site privately so a bridge memory
+                    # error can be distinguished from a filesystem or process scan.
+                    import traceback
+                    frame = traceback.extract_tb(error.__traceback__)[-1]
+                    candidate = {'state':'deferred', 'reason':str(error)[:240],
+                                 'error_type':type(error).__name__, 'errno':getattr(error,'errno',None),
+                                 'location':Path(frame.filename).name + '.' + frame.name}
+                    publish_preparation('deferred', decision=candidate, completed=retired)
+                result['frozen_preparations'] = {'decision':candidate, 'completed':retired}
+                from stockagent.data_sync import build_restore_pressure
+                path=args.receipt_dir.parent/'expired-build-restores.json'
+                def observed_build(value):
+                    atomic_write_json(path,{**value,'contract':build_restore_pressure.CONTRACT,'observed_at_epoch':time.time()})
+                try:
+                    build_result=build_restore_pressure.reclaim(apply=args.apply,guard=TradingPriorityGuard().check,progress=observed_build)
+                except (OSError, ValueError, SnapshotError) as error:
+                    build_result={'state':'deferred','reason':type(error).__name__}
+                observed_build(build_result)
+                result['expired_build_restores']=build_result
+                from stockagent.data_sync import archived_working_sets
+                observed_sdk_index = _relief_observer(args.receipt_dir, 'archived_interrupted_sdk_index',
+                    'archived-interrupted-sdk-index.json', archived_working_sets.INTERRUPTED_INDEX_ARCHIVE)
+                try:
+                    sdk_index = archived_working_sets.reclaim_interrupted_sdk_index(
+                        state=args.receipt_dir.parent, apply=args.apply, guard=TradingPriorityGuard().check,
+                        progress=observed_sdk_index)
+                except (OSError, ValueError, KeyError, SnapshotError) as error:
+                    sdk_index = {'state': 'deferred', 'reason': type(error).__name__}
+                observed_sdk_index(sdk_index)
+                result['archived_interrupted_sdk_index'] = sdk_index
+                observed_research = _relief_observer(args.receipt_dir, 'idle_research_restores',
+                    'idle-research-restores.json', archived_working_sets.PRESSURE_CONTRACT)
+                try:
+                    research_path = args.receipt_dir.parent/'idle-research-restores.json'
+                    prior_research = regular_document(research_path) if research_path.exists() else {}
+                    blocked = archived_working_sets.research_retry_hints(prior_research, time.time())
+                    research_result = archived_working_sets.reclaim_idle_research(
+                        apply=args.apply, guard=TradingPriorityGuard().check,
+                        progress=lambda event: observed_research({**event, 'recent_blockers': blocked}),
+                        recently_blocked=blocked)
+                    research_result['recent_blockers'] = blocked
+                except (OSError, ValueError, SnapshotError) as error:
+                    research_result = {'state': 'deferred', 'reason': type(error).__name__}
+                observed_research(research_result)
+                result['idle_research_restores'] = research_result
+                from stockagent.data_sync.dataset_migration import share_prepared_finlab_parts
+                observed_sharing = _relief_observer(args.receipt_dir, 'finlab_capture_sharing',
+                    'finlab-capture-sharing.json', 'stockagent.finlab_capture_sharing.v1')
+                try:
+                    sharing = share_prepared_finlab_parts(apply=args.apply, guard=TradingPriorityGuard().check,
+                                                         progress=observed_sharing)
+                except (OSError, ValueError, SnapshotError) as error:
+                    sharing = {'state':'deferred', 'reason':type(error).__name__}
+                observed_sharing(sharing)
+                result['finlab_capture_sharing'] = sharing
+                from stockagent.data_sync.dataset_migration import retire_replaced_finmind_census
+                observed_census = _relief_observer(args.receipt_dir, 'replaced_finmind_census',
+                    'replaced-finmind-census.json', 'stockagent.replaced_finmind_census.v1')
+                try:
+                    census = retire_replaced_finmind_census(apply=args.apply, guard=TradingPriorityGuard().check,
+                                                           progress=observed_census)
+                except (OSError, ValueError, SnapshotError) as error:
+                    census = {'state':'deferred', 'reason':type(error).__name__}
+                observed_census(census)
+                result['replaced_finmind_census'] = census
         except (OSError, ValueError, SnapshotError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
@@ -325,6 +514,14 @@ def main() -> int:
                 "skipped_open": result["skipped_open"],
                 "skipped_protected_start": result["skipped_protected_start"],
                 "errors": result["errors"],
+                **({'metadata_scratch': result['metadata_scratch']} if 'metadata_scratch' in result else {}),
+                **({'abandoned_pack_work': result['abandoned_pack_work']} if 'abandoned_pack_work' in result else {}),
+                **({'interrupted_carrier': result['interrupted_carrier']} if 'interrupted_carrier' in result else {}),
+                **({'frozen_preparations': result['frozen_preparations']} if 'frozen_preparations' in result else {}),
+                **({'expired_build_restores':result['expired_build_restores']} if 'expired_build_restores' in result else {}),
+                **({'archived_interrupted_sdk_index':result['archived_interrupted_sdk_index']}
+                    if 'archived_interrupted_sdk_index' in result else {}),
+                **({'idle_research_restores':result['idle_research_restores']} if 'idle_research_restores' in result else {}),
             },
             ensure_ascii=False,
             indent=2,

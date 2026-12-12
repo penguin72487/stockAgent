@@ -27,6 +27,19 @@ def retire(versions,*,apply,process_check=lambda _paths:[]):
         retention_state=retention,current_head_only=True,apply=apply,process_check=process_check)
 
 
+def test_daily_baseline_requires_the_same_present_head(tmp_path):
+    row = {'authority':'private','dataset':'example'}
+    key = 'private/example'
+    cold = tmp_path/'.local-state/private-history'
+    assert ordinary_archive.pending_head_owners(tmp_path,[row],{key:{}}) == [row]
+    head = cold/'heads/example'
+    head.mkdir(parents=True)
+    previous = {key:{'head_generation':ordinary_archive.head_generation(cold,'example')}}
+    assert not ordinary_archive.pending_head_owners(tmp_path,[row],previous)
+    (head/'changed').write_text('new head')
+    assert ordinary_archive.pending_head_owners(tmp_path,[row],previous) == [row]
+
+
 def test_unused_versions_are_removed_but_a_research_pin_and_current_bytes_survive(versions,tmp_path):
     cold,stage,hot,retention,releases=versions
     first,second,current=releases
@@ -47,10 +60,10 @@ def test_unused_versions_are_removed_but_a_research_pin_and_current_bytes_surviv
 
 def test_current_inventory_is_validated_once_without_raw_restore(versions,monkeypatch):
     cold,stage,*_=versions
-    for name in ('fetch_packed_snapshot','verify_packed_snapshot'):
-        monkeypatch.setattr(p,name,lambda *_a,**_k:pytest.fail('unexpected raw reconstruction'))
+    for name in ('fetch_packed_snapshot','verify_packed_snapshot','_open_inventory'):
+        monkeypatch.setattr(p,name,lambda *_a,**_k:pytest.fail('unexpected reconstruction or index spill'))
     ordinary_archive.validate_current_inventory(cold,'fixture',stage)
-    monkeypatch.setattr(p,'_open_inventory',lambda *_a,**_k:pytest.fail('unchanged validation repeated'))
+    monkeypatch.setattr(p,'_iter_inventory',lambda *_a,**_k:pytest.fail('unchanged validation repeated'))
     ordinary_archive.validate_current_inventory(cold,'fixture',stage)
 
 
@@ -75,6 +88,79 @@ def test_active_or_unknown_protection_never_authorizes_deletion(versions):
     with pytest.raises(SnapshotError):
         retire(versions,apply=True)
     assert all(x.manifest_path.exists() for x in releases)
+
+
+def test_fixed_coverage_cache_skips_redecoding_but_rechecks_processes_and_new_research_pins(versions,monkeypatch):
+    cold,stage,hot,retention,releases=versions
+    retire(versions,apply=False)
+    assert len(list((stage/'inventory-coverage').glob('*.json')))==2
+    monkeypatch.setattr(history,'_path_inventory',lambda *_a,**_k:pytest.fail('fixed coverage repeated'))
+    with pytest.raises(SnapshotError,match='running process'):
+        retire(versions,apply=True,process_check=lambda _paths:['new live reader'])
+    assert all(x.manifest_path.exists() for x in releases)
+    (hot/'research').mkdir()
+    p.write_packed_pin(hot/'research/source.pin.json',releases[1])
+    result=retire(versions,apply=True)
+    assert result['versions_removed']==1 and not releases[0].manifest_path.exists()
+    assert releases[1].manifest_path.exists() and releases[2].manifest_path.exists()
+
+
+@pytest.mark.parametrize('changed',['inventory_generation','validator'])
+def test_coverage_cache_is_invalidated_by_inventory_generation_or_validator(versions,monkeypatch,changed):
+    from contextlib import contextmanager
+    import os
+    cold,stage,hot,retention,releases=versions
+    retire(versions,apply=False)
+    if changed=='inventory_generation':
+        descriptor=releases[0].manifest['archive']['inventory']
+        path=p._read_object_path(cold,descriptor['relpath'],'inventory')
+        stat=path.stat()
+        os.utime(path,ns=(stat.st_atime_ns,stat.st_mtime_ns+1))
+    else:
+        monkeypatch.setattr(history,'COVERAGE_VALIDATOR_SHA256','d'*64)
+    original=history._path_inventory
+    builds=[]
+    @contextmanager
+    def measured(*args,**kwargs):
+        builds.append(True)
+        with original(*args,**kwargs) as rows:
+            yield rows
+    monkeypatch.setattr(history,'_path_inventory',measured)
+    retire(versions,apply=False)
+    assert len(builds)==1 and all(x.manifest_path.exists() for x in releases)
+
+
+def test_coverage_cache_rejects_a_redirected_control_directory(versions):
+    cold,stage,*_=versions
+    retire(versions,apply=False)
+    cache=stage/'inventory-coverage'
+    moved=stage/'moved-cache'
+    cache.rename(moved)
+    cache.symlink_to(moved,target_is_directory=True)
+    with pytest.raises(SnapshotError,match='cache directory redirected'):
+        retire(versions,apply=True)
+    assert all(release.manifest_path.exists() for release in versions[-1])
+
+
+def test_cached_inventory_generation_is_rechecked_at_final_retirement_boundary(versions,monkeypatch):
+    import os
+    cold,stage,hot,retention,releases=versions
+    retire(versions,apply=False)
+    original=history.r._read_manifest
+    changes=[]
+    def change_inventory(root,relative):
+        value=original(root,relative)
+        if not changes:
+            changes.append(True)
+            descriptor=releases[0].manifest['archive']['inventory']
+            path=p._read_object_path(cold,descriptor['relpath'],'inventory')
+            stat=path.stat()
+            os.utime(path,ns=(stat.st_atime_ns,stat.st_mtime_ns+1))
+        return value
+    monkeypatch.setattr(history.r,'_read_manifest',change_inventory)
+    with pytest.raises(SnapshotError,match='inventory changed before retirement'):
+        retire(versions,apply=True)
+    assert all(release.manifest_path.exists() for release in releases)
 
 
 def test_new_head_keeps_the_validated_anchor_and_its_current_successor(versions):

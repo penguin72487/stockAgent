@@ -3,22 +3,6 @@
   "contract": "stockagent.workspace_source_staging_queue.v1",
   "sources": [
     {
-      "name": "tw-daytrade-close-rollback-e-20261108-v1",
-      "source": "service_data/live/official-close-settlement-kb2xdiof",
-      "marker": "receipt.json",
-      "budget_bytes": 68719476736,
-      "seed_hardlinks": false,
-      "copy_mode": "source_stream_no_readback"
-    },
-    {
-      "name": "tw-daytrade-atomic-repair-e-20261108-v1",
-      "source": "service_data/live/tw_day_trade_simulation.atomic-repair-fp8q78y4",
-      "marker": "promotion_receipt.json",
-      "budget_bytes": 103079215104,
-      "seed_hardlinks": false,
-      "copy_mode": "source_stream_no_readback"
-    },
-    {
       "name": "tw-futures-prepared-e-primary-20261104-v1",
       "source": "data_tw_index_futures/training_prepared",
       "catalog_source": "data_tw_index_futures",

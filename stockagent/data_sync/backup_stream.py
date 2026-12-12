@@ -414,7 +414,7 @@ def _cold_object_paths(cold: Path, pinned: PinnedObjectSignatures):
 def capture_catalog(cold: Path, publication_catalog: Path, history_disposition: Path | None = None,
                     *, include_unreferenced_objects: bool = False, testing_disposition: Path | None = None,
                     metadata_workers: int | None = None, private_backup_policy: dict | None = None,
-                    history_retirement_root: Path | None = None) -> dict:
+                    history_retirement_root: Path | None = None, remote_format_policy: dict | None = None) -> dict:
     """Fixed metadata inventory, with per-release missing-object diagnostics.
 
     Missing historical objects do not erase a historical manifest or obstruct
@@ -434,7 +434,7 @@ def capture_catalog(cold: Path, publication_catalog: Path, history_disposition: 
             include_unreferenced_objects=include_unreferenced_objects,
             testing_disposition=testing_disposition, metadata_pins=metadata_pins,
             metadata_workers=workers, private_backup_policy=private_backup_policy,
-            history_retirement_root=history_retirement_root)
+            history_retirement_root=history_retirement_root, remote_format_policy=remote_format_policy)
         metadata_pins.recheck()
         if private_backup_policy is not None:
             validate_private_root(cold, private_backup_policy)
@@ -445,7 +445,7 @@ def _capture_catalog(cold: Path, publication_catalog: Path, history_disposition:
                      *, include_unreferenced_objects: bool, testing_disposition: Path | None,
                      metadata_pins: PinnedObjectSignatures, metadata_workers: int = 1,
                      private_backup_policy: dict | None = None,
-                     history_retirement_root: Path | None = None) -> dict:
+                     history_retirement_root: Path | None = None, remote_format_policy: dict | None = None) -> dict:
     cold = cold.absolute()
     entries = json.loads(publication_catalog.read_bytes())["datasets"]
     excluded = ({r["dataset"] for r in entries if r.get("publish") is not True}
@@ -456,6 +456,12 @@ def _capture_catalog(cold: Path, publication_catalog: Path, history_disposition:
     errors = []
     excluded_manifests = []
     metadata = {}
+    head_bindings = {}
+    eligible_manifests = set()
+    if remote_format_policy is not None:
+        from stockagent.data_sync import remote_archive_format
+        remote_archive_format.validate_policy(remote_format_policy)
+        include_unreferenced_objects = False
     shared_references = {}
     # Pass-local validation reuse only. Every original manifest is still fully
     # read/hashed, and shared objects are independently pinned and rechecked.
@@ -499,7 +505,11 @@ def _capture_catalog(cold: Path, publication_catalog: Path, history_disposition:
                 manifest, shared_references, retain_objects=False), row)
             return False
         retained_referenced_objects.update(r["relpath"] for r in refs)
-        metadata[relative] = (_catalog_manifest(manifest, shared_references, retain_objects=True), row)
+        new_format=(remote_format_policy is not None and remote_archive_format.eligible(cold, manifest))
+        metadata[relative] = (_catalog_manifest(manifest, shared_references,
+            retain_objects=remote_format_policy is None or new_format), row)
+        if new_format:
+            eligible_manifests.add(relative)
         return True
 
     if private_backup_policy is not None:
@@ -571,6 +581,7 @@ def _capture_catalog(cold: Path, publication_catalog: Path, history_disposition:
             if head["manifest_relpath"] in discarded_testing_metadata:
                 continue
             head_snapshots.add((manifest.dataset, manifest.snapshot_id))
+            head_bindings[relative] = head['manifest_relpath']
             row["captured_bytes_utf8"] = raw.decode("utf-8")
         except (OSError, ValueError, KeyError, TypeError, SnapshotError) as error:
             rows.pop(relative, None)
@@ -618,12 +629,18 @@ def _capture_catalog(cold: Path, publication_catalog: Path, history_disposition:
                         raise SnapshotError("historical head does not match its fixed manifest")
                     if head["manifest_relpath"] in discarded_testing_metadata:
                         continue
+                    head_bindings[relative] = head['manifest_relpath']
                 except (OSError, ValueError, KeyError, TypeError, SnapshotError) as error:
                     rows.pop(relative, None)
                     if include_unreferenced_objects:
                         orphan_scan_blocked = True
                     errors.append({"relative": relative, "reason": type(error).__name__})
 
+    remote_selection = None
+    if remote_format_policy is not None:
+        selected, remote_selection = remote_archive_format.select_metadata(
+            cold, metadata, rows, head_bindings, remote_format_policy, eligible_names=eligible_manifests)
+        metadata = {key:value for key,value in metadata.items() if key in selected}
     missing = {}
     object_file_keys = {}
     with PinnedObjectSignatures(cold, parallel_signatures=metadata_workers > 1) as pinned:
@@ -700,7 +717,7 @@ def _capture_catalog(cold: Path, publication_catalog: Path, history_disposition:
                 except (OSError, SnapshotError) as error:
                     errors.append({"relative": relative, "reason": type(error).__name__})
         pinned.recheck()
-    if not releases:
+    if not releases and remote_format_policy is None:
         raise SnapshotError("no valid retained packed releases found")
     body = {"contract": CATALOG, "releases": releases,
             "files": sorted(rows.values(), key=lambda r: r["relative"]),
@@ -712,6 +729,9 @@ def _capture_catalog(cold: Path, publication_catalog: Path, history_disposition:
     if private_backup_policy is not None:
         body.update(scope='all retained private immutable manifests; separate personal NAS backup authorization',
                     private_backup_policy_identity_sha256=identity_sha256(private_backup_policy))
+    if remote_selection is not None:
+        body.update(remote_archive_format=remote_selection,
+                    scope='confirmed new-format source packages; existing remote archives preserved')
     from stockagent.data_sync.backup_history import apply_disposition
     def enrolled_retirement_root():
         # Only the canonical D authority may consult the enrolled E owner
@@ -1127,6 +1147,12 @@ class BackupStream:
 
     def _publish_cycle_status(self, result: dict) -> None:
         """Publish the same bounded observation locally and to the receiver."""
+        from stockagent.data_sync.remote_archive_format import for_root, summary, adoption
+        policy = for_root(self.cold)
+        if policy is not None:
+            result.setdefault('remote_archive_format', summary(policy,eligible_releases=None,legacy_releases=None))
+            result['remote_archive_format'].update(adoption(self.config,policy))
+            result['all_history_backup_verified'] = False
         payload = json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2).encode()
         atomic_write_bytes(self.state / "status.json", payload, mode=0o600)
         atomic_write_bytes(self.transport / "tools/source-status.json", payload, mode=0o600)
@@ -1300,9 +1326,12 @@ class BackupStream:
                 return capacity_wait
             fcntl.flock(owner, fcntl.LOCK_UN)
             try:
+                from stockagent.data_sync.remote_archive_format import for_root
+                remote_policy = for_root(self.cold)
                 catalog = capture_catalog(self.backup_read_root(), Path(self.config["publication_catalog"]),
                                           Path(self.config["history_disposition"]) if self.config.get("history_disposition") else None,
-                                          include_unreferenced_objects=self.config.get("include_unreferenced_cold_objects", False))
+                                          include_unreferenced_objects=self.config.get("include_unreferenced_cold_objects", False),
+                                          **({'remote_format_policy':remote_policy} if remote_policy is not None else {}))
             finally:
                 fcntl.flock(owner, fcntl.LOCK_EX)
             self.storage_guard()
@@ -1311,6 +1340,7 @@ class BackupStream:
             receipt_errors.extend(self.ingest(ledger))
             catalog_storage = save_catalog_snapshot(self.state, catalog)
             covered = coverage(catalog, ledger)
+            remote_selection = catalog.get('remote_archive_format')
             state = "inspected"
             readiness_error = None
             published_waves, export_errors = [], []
@@ -1362,7 +1392,8 @@ class BackupStream:
                         selection_catalog, selection_covered,
                         maximum_bytes=limit, maximum_files=self.config["maximum_batch_files"])
                     selection_identity = catalog['identity_sha256']
-                    if (not selection and metadata_only and self.config.get('metadata_backfill_catalog')
+                    if (not selection and metadata_only and remote_policy is None
+                            and self.config.get('metadata_backfill_catalog')
                             and not (auxiliary and auxiliary['complete_bytes'] <= limit)):
                         fixed_path = _regular(Path(self.config['metadata_backfill_catalog']))
                         if fixed_path.stat().st_size > 128 * 1024**2:
@@ -1489,6 +1520,8 @@ class BackupStream:
                 "catalog_observed_at_utc": catalog["observed_at_utc"],
                 "catalog_storage": catalog_storage,
                 "observed_at_utc": datetime.now(timezone.utc).isoformat()}
+            if remote_selection is not None:
+                result['remote_archive_format'] = remote_selection
             from stockagent.data_sync.nas_recovery_acceptance import recovery_status
             if self.config.get('immutable_archive_state_root'):
                 from stockagent.data_sync.nas_coverage import combined_coverage, read_ledger

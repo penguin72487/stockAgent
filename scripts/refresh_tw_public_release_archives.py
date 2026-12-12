@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from datetime import datetime
 import fcntl
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -39,6 +40,9 @@ SCRIPTS = {
 
 class SourceUpdateLockBusy(RuntimeError):
     """The source writer is busy; retry without making any provider calls."""
+
+
+RESEARCH_CAPACITY_WAIT = 76  # Wait for the normal timer; do not repeat the strict/remote stages after 5s.
 
 
 def _money_recent_pages(root: Path, *, full_index: bool) -> int:
@@ -121,7 +125,7 @@ def _source_update_lock(root: Path, *, wait_seconds: float = 120.0):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def _refresh(root: Path, commands: dict[str, list[str]]) -> None:
+def _refresh_strict(root: Path, commands: dict[str, list[str]]) -> int:
     def run(name: str) -> None:
         subprocess.run(commands[name], cwd=REPO_ROOT, check=True)
 
@@ -162,34 +166,50 @@ def _refresh(root: Path, commands: dict[str, list[str]]) -> None:
                  "--input-dir", str(root), "--symbols-root", str(root / "stocks"),
                  "--output-path", str(root / "features" / "tw_public_stock_daily.parquet"),
                  "--defer-market-hours", "--source-update-lock-held"]
-    subprocess.run(reconcile, cwd=REPO_ROOT, check=True)
+    try:
+        subprocess.run(reconcile, cwd=REPO_ROOT, check=True)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 75:
+            raise
+        print("[tw-public-release-archives] deferred=feature_working_capacity", flush=True)
+        return 75
+    return 0
+
+
+def report_archive_progress(milestone: str) -> None:
+    """Extend the existing oneshot deadline only after real work and outside the opening window."""
+    if os.getenv('STOCKAGENT_TW_RELEASE_PROGRESS') != '1' or not os.getenv('NOTIFY_SOCKET'):
+        return
+    from scripts.check_outside_tw_opening_resource_window import evaluate
+    from stockagent.live.service_notify import notify_systemd
+    if evaluate(datetime.now(ZoneInfo('Asia/Taipei')), minimum_runway_minutes=45)['allowed']:
+        notify_systemd(f'EXTEND_TIMEOUT_USEC={45 * 60 * 1_000_000}\nSTATUS={milestone}')
+
+
+def _refresh_research(root: Path) -> None:
     # MOF is a separate host and only enriches the research-only publication
     # ledger. A failure here cannot roll back the already-audited strict table.
-    subprocess.run(
-        [sys.executable, str(REPO_ROOT / "downloader" /
-         "download_tw_mof_macro_release_dates.py"),
-         "--output-dir", str(root), "--request-interval", "0.5",
-         "--recent-pages", str(_mof_recent_pages(root)),
-         "--source-update-lock-held"],
-        cwd=REPO_ROOT, check=True,
-    )
-    subprocess.run(
-        [sys.executable, str(REPO_ROOT / "downloader" /
-         "download_tw_mof_trade_release_values.py"),
-         "--output-dir", str(root), "--request-interval", "0.5",
-         "--source-update-lock-held"],
-        cwd=REPO_ROOT, check=True,
-    )
-    # Preserve the indexed original MOF documents after the strict feature
-    # reconciliation. An old subject month does not establish first-published
-    # bytes, so this archive is never used to upgrade PIT eligibility here.
-    mof_archive = [sys.executable, str(REPO_ROOT / "downloader" /
-                   "download_tw_mof_release_archive.py"),
-                   "--output-dir", str(root), "--request-interval", "0.5",
-                   "--source-update-lock-held"]
-    if datetime.now(ZoneInfo("Asia/Taipei")).weekday() == 6:
-        mof_archive.append("--full-recheck")
-    subprocess.run(mof_archive, cwd=REPO_ROOT, check=True)
+    # Each original has its own completion receipt and native collector lock.
+    # Never hold the TW writer between independent completed publications.
+    # Consumers still take the same lease; no half-written source is exposed.
+    for script in ("download_tw_mof_macro_release_dates.py",
+                   "download_tw_mof_trade_release_values.py", "download_tw_mof_release_archive.py"):
+        with _source_update_lock(root):
+            cmd = [sys.executable, str(REPO_ROOT / "downloader" / script),
+                   "--output-dir", str(root), "--request-interval", "0.5", "--source-update-lock-held"]
+            if script == "download_tw_mof_macro_release_dates.py":
+                cmd.extend(("--recent-pages", str(_mof_recent_pages(root))))
+            elif script == "download_tw_mof_release_archive.py" and datetime.now(ZoneInfo("Asia/Taipei")).weekday() == 6:
+                cmd.append("--full-recheck")
+            subprocess.run(cmd, cwd=REPO_ROOT, check=True)
+    report_archive_progress('MOF original-release archive checked')
+    # Unlike the independent collectors these builders consume one another's
+    # outputs. Read and publish this whole chain under a single generation.
+    with _source_update_lock(root):
+        _publish_research_features(root)
+
+
+def _publish_research_features(root: Path) -> None:
     # MOF's latest original-release clock may refine the provisional ledger.
     # Refresh it only after all original archives, then publish the separate
     # wide research table without altering the strict PIT feature contract.
@@ -214,12 +234,35 @@ def _refresh(root: Path, commands: dict[str, list[str]]) -> None:
          "--base-path", str(root / "features" / "tw_public_research_wide_2014_v1.parquet")],
         cwd=REPO_ROOT, check=True,
     )
+    report_archive_progress('TAIFEX research inputs reconciled')
     subprocess.run(
         [sys.executable, str(REPO_ROOT / "scripts" /
          "build_tw_public_research_all_features.py"),
          "--official-path", str(root / "features" / "tw_public_stock_daily.parquet")],
         cwd=REPO_ROOT, check=True,
     )
+
+
+def _refresh(root: Path, commands: dict[str, list[str]]) -> int:
+    # The audited strict table is already a complete publication here. Let
+    # queued close/read work proceed before the optional wide research rebuild.
+    # The wide stage still reacquires the same lease and reads the current
+    # accepted inputs under it; no stage carries a mutable snapshot across it.
+    with _source_update_lock(root):
+        strict_result = _refresh_strict(root, commands)
+    if strict_result == 75:
+        return 75
+    report_archive_progress('Official release archives and strict features checked')
+    try:
+        _refresh_research(root)
+    except subprocess.CalledProcessError as exc:
+        if (exc.returncode != 75 or not isinstance(exc.cmd, list) or len(exc.cmd) < 2
+                or Path(exc.cmd[1]) != REPO_ROOT / "scripts/build_tw_public_research_features.py"):
+            raise
+        print("[tw-public-release-archives] deferred=research_capacity; strict_features_already_checked=true",
+              flush=True)
+        return RESEARCH_CAPACITY_WAIT
+    return 0
 
 
 def main() -> int:
@@ -242,14 +285,12 @@ def main() -> int:
                          ensure_ascii=False, indent=2))
         return 0
     try:
-        with _source_update_lock(root):
-            _refresh(root, commands)
+        return _refresh(root, commands)
     except SourceUpdateLockBusy as exc:
-        # Only the lock-acquisition timeout is retryable at the service layer.
-        # Source and reconciliation failures must retain their original status.
+        # Contention and strict feature capacity use the existing short retry.
+        # Research capacity instead returns to the normal timer (76).
         print(str(exc), file=sys.stderr)
         return 75
-    return 0
 
 
 if __name__ == "__main__":

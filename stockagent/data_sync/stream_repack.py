@@ -32,8 +32,34 @@ from stockagent.data_sync.desync_snapshots import SnapshotError, atomic_write_js
 from stockagent.data_sync.packed_metadata import MetadataRows
 
 CONTRACT = 'stockagent.stream_source_local_repack.v1'
-TARGET_BYTES = 4 * 1024**3
+WORKSPACE_CAPACITY_CONTRACT = 'stockagent.stream_repack_workspace.v2'
+LEGACY_TARGET_BYTES = 4 * 1024**3
+TARGET_BYTES = 0  # No fixed byte split; keep dataset and ZIP metadata bounds.
 PARALLEL_DEFLATE_MIN_BYTES = 64 * 1024**2
+MAX_PARALLEL_DEFLATE_WORKERS = 8
+
+
+def _large_member_worker_budget(stage: Path, *, maximum_workers=4) -> int:
+    """Overlap ordered deflate blocks within observed CPU and memory headroom.
+
+    This reserves one CPU for the source/hash/writer and at least 512 MiB for
+    the bounded compression queue. Unknown capacity retains the serial path.
+    Already-compressed and small originals never use this pool.
+    """
+    if type(maximum_workers) is not int or not 1 <= maximum_workers <= MAX_PARALLEL_DEFLATE_WORKERS:
+        raise ValueError('invalid parallel compression worker budget')
+    try:
+        from stockagent.remote_build import observe_node
+        limits = observe_node(stage, stage)['limits']
+        cpus, memory = limits['cpu_worker_budget'], limits['memory_headroom_bytes']
+        if type(cpus) is int and type(memory) is int and memory >= 512 * 1024**2:
+            # At most two ordered 8 MiB blocks per worker plus compression
+            # state/output. Keep a conservative 128 MiB observed headroom
+            # per worker, without changing older callers' four-worker cap.
+            return min(maximum_workers, max(1, cpus - 1), memory // (128 * 1024**2))
+    except (ImportError, OSError, ValueError, KeyError, TypeError):
+        pass
+    return 1
 
 
 def _identity(value):
@@ -128,6 +154,17 @@ def _safe_stage_file(root: Path, name: str) -> Path:
     return path
 
 
+def checkpoint_pack_target(meta: dict, dataset: str, expected_sha: str) -> int:
+    """Validate the same checkpoint contract for both resume and retirement."""
+    values = dict(meta)
+    raw = values.pop('pack_target_bytes', str(LEGACY_TARGET_BYTES))
+    target = int(raw) if isinstance(raw, str) and re.fullmatch(r'[0-9]{1,19}', raw) else -1
+    if (values != {'contract': CONTRACT+'.checkpoint', 'dataset': dataset, 'old_manifest_sha256': expected_sha}
+            or not 0 <= target <= p.MAX_SOURCE_PACK_TARGET_BYTES or str(target) != raw):
+        raise SnapshotError('streaming checkpoint identity differs')
+    return target
+
+
 class _Checkpoint:
     """E-only durable map of complete ZIPs; at most the open ZIP is redone."""
     def __init__(self, stage: Path, dataset: str, expected_sha: str):
@@ -147,7 +184,8 @@ class _Checkpoint:
                     db.execute('CREATE TABLE members (path BLOB PRIMARY KEY, digest TEXT NOT NULL, '
                                'size INTEGER NOT NULL) WITHOUT ROWID')
                     db.executemany('INSERT INTO meta VALUES (?,?)', [('contract', CONTRACT+'.checkpoint'),
-                        ('dataset', dataset), ('old_manifest_sha256', expected_sha)])
+                        ('dataset', dataset), ('old_manifest_sha256', expected_sha),
+                        ('pack_target_bytes', str(TARGET_BYTES))])
             finally:
                 db.close()
             os.rename(temporary, self.path)
@@ -158,9 +196,11 @@ class _Checkpoint:
         self.db.execute('PRAGMA synchronous=FULL')
         self.db.execute('PRAGMA journal_mode=DELETE')
         meta = dict(self.db.execute('SELECT key,value FROM meta'))
-        if meta != {'contract': CONTRACT+'.checkpoint', 'dataset': dataset, 'old_manifest_sha256': expected_sha}:
+        try:
+            self.pack_target_bytes = checkpoint_pack_target(meta, dataset, expected_sha)
+        except SnapshotError:
             self.db.close()
-            raise SnapshotError('streaming checkpoint identity differs')
+            raise
         self.packages = [json.loads(row[0]) for row in self.db.execute('SELECT body FROM packages ORDER BY number')]
         digests = {row['sha256'] for row in self.packages}
         if len(digests) != len(self.packages):
@@ -250,8 +290,8 @@ def _independent_deflate_block(data: bytes) -> bytes:
 class _ParallelDeflate:
     """Bounded ordered compressor implementing ZipFile's compressor interface."""
     def __init__(self, workers: int):
-        if type(workers) is not int or not 2 <= workers <= 4:
-            raise ValueError('parallel deflate requires two to four workers')
+        if type(workers) is not int or not 2 <= workers <= MAX_PARALLEL_DEFLATE_WORKERS:
+            raise ValueError('parallel deflate requires two to eight workers')
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='source-pack-deflate')
         self.pending = deque()
         self.maximum_pending = workers * 2
@@ -280,9 +320,10 @@ class _PackBuilder:
                  large_member_deflate_workers=1):
         if output is None and checkpoint is None:
             raise ValueError('a pack builder requires an output index or durable checkpoint')
-        if type(large_member_deflate_workers) is not int or not 1 <= large_member_deflate_workers <= 4:
-            raise ValueError('large-member deflate workers must be between one and four')
+        if type(large_member_deflate_workers) is not int or not 1 <= large_member_deflate_workers <= MAX_PARALLEL_DEFLATE_WORKERS:
+            raise ValueError('large-member deflate workers must be between one and eight')
         self.large_member_deflate_workers = large_member_deflate_workers
+        self.target_bytes = getattr(checkpoint, 'pack_target_bytes', TARGET_BYTES)
         self.stage, self.output, self.progress, self.checkpoint = stage, output, progress, checkpoint
         self.raw = self.writer = self.archive = self.temporary = None
         self.pending = []
@@ -335,7 +376,7 @@ class _PackBuilder:
     def consume(self, stream, row):
         size = int(row['size'])
         if self.pending and (len(self.pending) >= p.MAX_PACK_MEMBERS
-                             or self.pending_bytes + size > TARGET_BYTES):
+                             or (self.target_bytes != 0 and self.pending_bytes + size > self.target_bytes)):
             self._finish()
         if self.archive is None:
             self._start()
@@ -393,7 +434,8 @@ class _BoundedMemberReader:
         return block
 
 
-def _stream_inputs(cold: Path, manifest: dict, entries, consume, *, native: bool, completed=lambda _path: False):
+def _stream_inputs(cold: Path, manifest: dict, entries, consume, *, native: bool,
+                   completed=lambda _path: False, allow_disk_scratch=True):
     if not native:
         def only_unfinished(stream, row):
             if not completed(row['path']):
@@ -453,7 +495,7 @@ def _stream_inputs(cold: Path, manifest: dict, entries, consume, *, native: bool
     packs = [item for item in sorted((x for x in objects.values() if x['kind'] == 'pack'),
                                      key=lambda x: x['relpath'])
              if any(not completed(row['path']) for row in entries.object_rows(item['sha256']))]
-    sources = PackSources(cold, packs, native=True)
+    sources = PackSources(cold, packs, native=True, allow_disk_scratch=allow_disk_scratch)
     try:
         for item in packs:
             rows = (row for row in entries.object_rows(item['sha256']) if not completed(row['path']))
@@ -465,12 +507,13 @@ def _stream_inputs(cold: Path, manifest: dict, entries, consume, *, native: bool
         sources.close()
 
 
-def _reset_unfinished(stage: Path, retained=()):
+def _reset_unfinished(stage: Path, retained=(), *, permitted_metadata=()):
     """Delete only unfinished E scratch; keep journalled complete packages."""
     retained = set(retained) | {'intent.json', 'checkpoint.sqlite', 'checkpoint.sqlite-journal'}
     permitted = re.compile(r'(?:intent\.json|checkpoint\.sqlite(?:-journal)?|checkpoint-[0-9a-f]{32}\.partial\.sqlite(?:-journal)?|pack-[0-9a-f]{32}\.partial|pack-[0-9a-f]{64}\.zip|inventory-[0-9a-f]{32}\.partial|inventory-[0-9a-f]{64}\.jsonl\.gz)')
     for path in stage.iterdir():
-        if (not permitted.fullmatch(path.name) or path.is_symlink() or not path.is_file()
+        if ((not permitted.fullmatch(path.name) and path.name not in permitted_metadata)
+                or path.is_symlink() or not path.is_file()
                 or path.stat().st_nlink != 1):
             raise SnapshotError('unrecognised interrupted streaming scratch; retained')
         if path.name not in retained:
@@ -497,7 +540,8 @@ def _checkpoint_mapped_inventory(original, checkpoint):
         raise SnapshotError('streaming checkpoint contains an extra source member')
 
 
-def _build(cold: Path, resolved, stage: Path, *, native: bool, progress=None) -> dict:
+def _build(cold: Path, resolved, stage: Path, *, native: bool, progress=None, allow_disk_scratch=True,
+           adaptive_inventory_memory=False) -> dict:
     manifest = resolved.manifest
     def report_inventory(event):
         if progress is not None:
@@ -510,17 +554,26 @@ def _build(cold: Path, resolved, stage: Path, *, native: bool, progress=None) ->
         checkpoint = _Checkpoint(stage, manifest['dataset'], resolved.manifest_sha256)
         stack.callback(checkpoint.close)
         _reset_unfinished(stage, (item['name'] for item in checkpoint.packages))
-        original = stack.enter_context(p._open_inventory(cold, manifest, progress=report_inventory))
-        p._validate_inventory(manifest, original, retain_object_members=False, progress=report_inventory)
+        # A scoped migration lease may own E payload space while the separate
+        # inventory index still waits for its ordinary reserve. Reuse the
+        # adaptive read-only in-RAM index when the host/cgroup can fund it;
+        # its original disk fallback and all validation stay unchanged.
+        inventory_options = {'adaptive_memory': True} if adaptive_inventory_memory else {}
+        original = stack.enter_context(p._open_inventory(cold, manifest, progress=report_inventory,
+                                                       validate=True, **inventory_options))
         has_completed_packs = bool(checkpoint.packages)
         total = len(original)
+        deflate_workers = _large_member_worker_budget(stage)
         if progress is not None:
             # The loaded source index already supplies the required ordering.
             progress({'stage': 'indexing_source_inventory', 'inventory_items_completed': total,
-                      'inventory_items_total': total, 'source_index_reused': True})
-        builder = _PackBuilder(stage, None, checkpoint=checkpoint, progress=progress)
+                      'inventory_items_total': total, 'source_index_reused': True,
+                      'large_member_deflate_workers': deflate_workers})
+        builder = _PackBuilder(stage, None, checkpoint=checkpoint, progress=progress,
+                               large_member_deflate_workers=deflate_workers)
         try:
             _stream_inputs(cold, manifest, original, builder.consume, native=native,
+                           allow_disk_scratch=allow_disk_scratch,
                            completed=(lambda path: checkpoint.lookup(path) is not None)
                            if has_completed_packs else (lambda _path: False))
             packages = builder.close()
@@ -551,6 +604,7 @@ def _build(cold: Path, resolved, stage: Path, *, native: bool, progress=None) ->
                 'resume_index': {'name': checkpoint_path.name, 'bytes': checkpoint_path.stat().st_size,
                                  'E_signature': _signature(checkpoint_path)},
                 'files': builder.files, 'logical_bytes': builder.bytes,
+                'pack_target_bytes': checkpoint.pack_target_bytes,
                 'source_member_sha_streamed': True, 'destination_independent_readback': False,
                 'raw_extraction_tree_created': False, 'observed_at_epoch': time.time()}
         body['identity_sha256'] = _identity(body)
@@ -570,6 +624,9 @@ def _prepared_metadata(stage: Path, dataset: str, expected_sha: str) -> dict:
             or value.get('raw_extraction_tree_created') is not False
             or not isinstance(value.get('packages'), list)):
         raise SnapshotError('streaming repack prepared identity differs')
+    if ('pack_target_bytes' in value and (type(value['pack_target_bytes']) is not int
+            or not 0 <= value['pack_target_bytes'] <= p.MAX_SOURCE_PACK_TARGET_BYTES)):
+        raise SnapshotError('streaming repack prepared encoding policy differs')
     if value.get('packed_format') == 'same-root-subset-v1':
         from stockagent.data_sync import private_subset_reuse as subset
         candidate_path = stage/'subset-prepared.json'
@@ -604,6 +661,9 @@ def _prepared_metadata(stage: Path, dataset: str, expected_sha: str) -> dict:
                 or value.get('source_member_sha_streamed') is not False
                 or value.get('packages') != []):
             raise SnapshotError('same-root subset candidate binding differs')
+    elif value.get('packed_format') == 'historical-shared-v1':
+        from stockagent.data_sync.historical_shared_repack import validate_prepared
+        validate_prepared(stage, value)
     elif value.get('packed_format') == 'content-alias-v3':
         candidate_path = stage/'candidate.json'
         if candidate_path.is_symlink() or not candidate_path.is_file() or candidate_path.stat().st_size > 32*1024**2:
@@ -683,7 +743,8 @@ def require_content_alias_install(stage: Path, dataset: str, expected_sha: str, 
         raise SnapshotError('content-alias local install is not activated for this fixed generation')
 
 
-def cleanup_stage(cold: Path, stage: Path, receipt: dict, *, guard=lambda: None) -> dict:
+def cleanup_stage(cold: Path, stage: Path, receipt: dict, *, guard=lambda: None,
+                  historical_retention_state=None) -> dict:
     """Retire only the exact E packages committed to D; keep the small journal.
 
     This user-requested fast migration checks fixed metadata and generations;
@@ -694,8 +755,12 @@ def cleanup_stage(cold: Path, stage: Path, receipt: dict, *, guard=lambda: None)
     expected = p._validate_hash(receipt.get('old_manifest_sha256'), 'old manifest SHA')
     new_sha = p._validate_hash(receipt.get('new_manifest_sha256'), 'new manifest SHA')
     snapshot = p.validate_slug(receipt.get('new_snapshot_id'), 'snapshot_id')
-    if (receipt.get('contract') != 'stockagent.source_local_exact_repack.v1'
-            or receipt.get('state') != 'new_D_head_committed_from_exact_E_source'
+    from stockagent.data_sync import historical_repack as history
+    from stockagent.data_sync import retained_source_layout as retained
+    historical = receipt.get('state') == history.RECEIPT_STATE
+    same_head = receipt.get('contract') == retained.CONTRACT and receipt.get('state') == retained.STATE
+    if (not same_head and (receipt.get('contract') != 'stockagent.source_local_exact_repack.v1'
+            or receipt.get('state') not in ('new_D_head_committed_from_exact_E_source', history.RECEIPT_STATE))
             or p._paths_overlap(cold, stage) or stage.is_symlink()
             or stage.resolve(strict=True) != stage):
         raise SnapshotError('streaming cleanup receipt or stage differs')
@@ -704,26 +769,42 @@ def cleanup_stage(cold: Path, stage: Path, receipt: dict, *, guard=lambda: None)
         # its readers, its payloads remain needed even after a D commit.
         raise SnapshotError('temporary E authority must be retired before stage cleanup')
     prepared = _prepared_metadata(stage, dataset, expected)
+    if same_head:
+        from stockagent.data_sync import temporary_e_authority
+        from stockagent.data_sync.index_archive_existing import _locked_head, _locks
+        from stockagent.data_sync.materialized_cache import process_references_many
+
+        with _locks(cold, dataset, None), p._try_publication_lock(stage/temporary_e_authority.LOCK):
+            guard()
+            if os.path.lexists(stage/temporary_e_authority.MARKER) or process_references_many([stage]):
+                raise SnapshotError('retained D layout E stage has a running reader')
+            retained.verify_retained(cold, stage, receipt, _locked_head(cold, dataset), prepared)
+            return _retire_prepared_members(stage, prepared, new_sha)
+
     journal_path = stage/'install.json'
     if journal_path.is_symlink() or not journal_path.is_file():
         raise SnapshotError('streaming cleanup install journal missing')
     install = json.loads(journal_path.read_text())
-    if (install.get('contract') != CONTRACT+'.install' or install.get('state') != 'head_pending'
+    if (install.get('contract') != CONTRACT+'.install'
+            or install.get('state') != ('history_pending' if historical else 'head_pending')
+            or (historical and install.get('publication_mode') != 'historical')
             or install.get('dataset') != dataset or install.get('old_manifest_sha256') != expected
             or install.get('new_manifest_sha256') != new_sha or install.get('snapshot_id') != snapshot
             or install.get('prepared_sha256') != prepared['identity_sha256']
             or not isinstance(install.get('installed'), list)):
         raise SnapshotError('streaming cleanup install identity differs')
     payloads = [*prepared['packages'], prepared['inventory']]
-    members = payloads + ([prepared['resume_index']] if isinstance(prepared.get('resume_index'), dict) else [])
     installed = {row['sha256']: row for row in install['installed']}
     install_refs = ([*prepared['archive']['objects'], prepared['inventory']]
-                    if prepared.get('packed_format') == 'same-root-subset-v1' else payloads)
+                    if prepared.get('packed_format') in {'same-root-subset-v1','historical-shared-v1'} else payloads)
     if len(installed) != len(install_refs) or set(installed) != {row['sha256'] for row in install_refs}:
         raise SnapshotError('streaming cleanup installed object set differs')
-    cleanup_path = stage/'cleanup.json'
     with p._try_publication_lock(cold/'.local-state/locks/publish-retention-global.lock', shared=True):
         guard()
+        if historical:
+            if historical_retention_state is None:
+                raise SnapshotError('historical E cleanup requires its protected D version')
+            history.require_protection(cold, Path(historical_retention_state), dataset, expected, new_sha, snapshot)
         resolved = p.resolve_packed_snapshot_id(cold, dataset, snapshot, require_objects=False)
         if resolved.manifest_sha256 != new_sha:
             raise SnapshotError('streaming cleanup published manifest differs')
@@ -735,53 +816,67 @@ def cleanup_stage(cold: Path, stage: Path, receipt: dict, *, guard=lambda: None)
             target = p._read_object_path(cold, references[digest], 'installed D object')
             if target.is_symlink() or not target.is_file() or not _signature_matches(target, row.get('D_signature')):
                 raise SnapshotError('streaming cleanup installed D generation changed')
-        if cleanup_path.exists() or cleanup_path.is_symlink():
-            if cleanup_path.is_symlink() or not cleanup_path.is_file():
-                raise SnapshotError('streaming cleanup journal redirected')
-            cleanup = json.loads(cleanup_path.read_text())
-        else:
-            cleanup = {'contract': CONTRACT+'.cleanup', 'dataset': dataset, 'old_manifest_sha256': expected,
-                       'new_manifest_sha256': new_sha, 'prepared_sha256': prepared['identity_sha256'],
-                       'removed': [], 'state': 'removing'}
-            atomic_write_json(cleanup_path, cleanup, durable=True)
-        names = {row['name'] for row in members}
-        if (cleanup.get('contract') != CONTRACT+'.cleanup' or cleanup.get('dataset') != dataset
-                or cleanup.get('old_manifest_sha256') != expected or cleanup.get('new_manifest_sha256') != new_sha
-                or cleanup.get('prepared_sha256') != prepared['identity_sha256']
-                or cleanup.get('state') not in ('removing', 'completed')
-                or not isinstance(cleanup.get('removed'), list)
-                or len(set(cleanup['removed'])) != len(cleanup['removed'])
-                or not set(cleanup['removed']).issubset(names)
-                or cleanup.get('pending') not in (None, *names)):
-            raise SnapshotError('streaming cleanup journal identity differs')
-        for row in members:
-            name, path = row['name'], stage/row['name']
-            if name in cleanup['removed']:
-                if os.path.lexists(path):
-                    raise SnapshotError('removed E stage member unexpectedly returned')
-                continue
-            if not os.path.lexists(path):
-                if cleanup.get('pending') != name:
-                    raise SnapshotError('E stage member disappeared without cleanup intent')
-            else:
-                source = _safe_stage_file(stage, name)
-                if not _signature_matches(source, row.get('E_signature')):
-                    raise SnapshotError('E stage member changed before cleanup')
-                cleanup['pending'] = name
-                atomic_write_json(cleanup_path, cleanup, durable=True)
-                source.unlink()
-                p._fsync_directory(stage)
-            cleanup['removed'].append(name)
-            cleanup.pop('pending', None)
-            atomic_write_json(cleanup_path, cleanup, durable=True)
-        cleanup.update(state='completed', completed_at_epoch=time.time())
+        return _retire_prepared_members(stage, prepared, new_sha)
+
+
+def _retire_prepared_members(stage: Path, prepared: dict, new_sha: str) -> dict:
+    """Journal exact E unlinks after the caller validates D and owns the fences."""
+    members = [*prepared['packages'], prepared['inventory']]
+    if isinstance(prepared.get('resume_index'), dict):
+        members.append(prepared['resume_index'])
+    cleanup_path = stage/'cleanup.json'
+    binding = {'contract': CONTRACT+'.cleanup', 'dataset': prepared['dataset'],
+               'old_manifest_sha256': prepared['old_manifest_sha256'],
+               'new_manifest_sha256': new_sha, 'prepared_sha256': prepared['identity_sha256']}
+    if os.path.lexists(cleanup_path):
+        if cleanup_path.is_symlink() or not cleanup_path.is_file():
+            raise SnapshotError('streaming cleanup journal redirected')
+        cleanup = json.loads(cleanup_path.read_text())
+    else:
+        cleanup = {**binding, 'removed': [], 'state': 'removing'}
         atomic_write_json(cleanup_path, cleanup, durable=True)
-        return {'state': 'completed', 'files_removed': len(members),
-                'bytes_removed': sum(item['bytes'] for item in members),
-                'independent_D_readback': False}
+    names = {row['name'] for row in members}
+    if (any(cleanup.get(key) != value for key, value in binding.items())
+            or cleanup.get('state') not in ('removing', 'completed')
+            or not isinstance(cleanup.get('removed'), list)
+            or len(set(cleanup['removed'])) != len(cleanup['removed'])
+            or not set(cleanup['removed']).issubset(names)
+            or cleanup.get('pending') not in (None, *names)):
+        raise SnapshotError('streaming cleanup journal identity differs')
+    for row in members:
+        name, path = row['name'], stage/row['name']
+        if name in cleanup['removed']:
+            if os.path.lexists(path):
+                raise SnapshotError('removed E stage member unexpectedly returned')
+            continue
+        if not os.path.lexists(path):
+            if cleanup.get('pending') != name:
+                raise SnapshotError('E stage member disappeared without cleanup intent')
+        else:
+            source = _safe_stage_file(stage, name)
+            if not _signature_matches(source, row.get('E_signature')):
+                raise SnapshotError('E stage member changed before cleanup')
+            cleanup['pending'] = name
+            atomic_write_json(cleanup_path, cleanup, durable=True)
+            source.unlink()
+            p._fsync_directory(stage)
+        cleanup['removed'].append(name)
+        cleanup.pop('pending', None)
+        atomic_write_json(cleanup_path, cleanup, durable=True)
+    cleanup.update(state='completed', completed_at_epoch=time.time())
+    atomic_write_json(cleanup_path, cleanup, durable=True)
+    return {'state': 'completed', 'files_removed': len(members),
+            'bytes_removed': sum(item['bytes'] for item in members),
+            'independent_D_readback': False}
 
 
 def _archive(prepared: dict, old_manifest: dict) -> dict:
+    if prepared.get('packed_format') == 'historical-shared-v1':
+        archive = prepared['archive']
+        if (archive.get('base_snapshot_id') != old_manifest['snapshot_id']
+                or archive.get('alias_policy') != 'incremental-shared-v1'):
+            raise SnapshotError('historical shared archive differs from original source')
+        return archive
     if prepared.get('packed_format') == 'same-root-subset-v1':
         archive = prepared.get('archive')
         if (not isinstance(archive, dict) or archive.get('base_snapshot_id') != old_manifest['snapshot_id']
@@ -789,23 +884,35 @@ def _archive(prepared: dict, old_manifest: dict) -> dict:
             raise SnapshotError('same-root subset archive differs from original source')
         return archive
     content_alias = prepared.get('packed_format') == 'content-alias-v3'
+    alias_source = old_manifest['schema_version'] == p.ALIAS_SNAPSHOT_SCHEMA_VERSION
     objects = []
     for item in prepared['packages']:
         digest = p._validate_hash(item['sha256'], 'stream pack SHA')
+        physical_counts = {}
+        if content_alias:
+            physical_counts = {'stored_file_count':item['stored_file_count'],
+                               'stored_logical_bytes':item['stored_logical_bytes']}
+        elif alias_source:
+            # A normal sealed ZIP contains one physical member per source
+            # path. Keep v3 readers, with truthful incremental-sharing counts;
+            # do not label these packages as strict unique-content encoding.
+            physical_counts = {'stored_file_count':item['file_count'],
+                               'stored_logical_bytes':item['logical_bytes']}
         objects.append({'bucket': 0, 'bytes': item['bytes'], 'file_count': item['file_count'],
                         'kind': 'pack', 'logical_bytes': item['logical_bytes'],
                         'relpath': p._object_relpath('packs', digest, '.zip').as_posix(), 'sha256': digest,
-                        **({'stored_file_count': item['stored_file_count'],
-                            'stored_logical_bytes': item['stored_logical_bytes']} if content_alias else {})})
+                        **physical_counts})
     inv = prepared['inventory']
     inv_sha = p._validate_hash(inv['sha256'], 'stream inventory SHA')
     old = old_manifest['archive']
     archive = {'format': p.ALIAS_ARCHIVE_FORMAT if content_alias else old['format'],
-        **({'alias_policy': 'unique-content-v1'} if content_alias else {}),
+        **({'alias_policy': 'unique-content-v1'} if content_alias else
+           {'alias_policy': 'incremental-shared-v1'} if alias_source else {}),
         'inventory': {'bytes': inv['bytes'], 'format': p.INVENTORY_FORMAT,
         'relpath': p._object_relpath('inventories', inv_sha, '.jsonl.gz').as_posix(), 'sha256': inv_sha},
-        'loose_file_threshold_bytes': TARGET_BYTES, 'pack_buckets': 1,
-        'new_pack_layout': p.SOURCE_DATASET_PACK_LAYOUT, 'new_pack_target_bytes': TARGET_BYTES,
+        'loose_file_threshold_bytes': LEGACY_TARGET_BYTES, 'pack_buckets': 1,
+        'new_pack_layout': p.SOURCE_DATASET_PACK_LAYOUT,
+        'new_pack_target_bytes': prepared.get('pack_target_bytes', LEGACY_TARGET_BYTES),
         'compression': 'deflate-or-store-by-extension', 'compression_level': 6,
         'objects': sorted(objects, key=lambda row: (row['kind'], row['sha256'])),
         'object_count': len(objects), 'stored_bytes': sum(item['bytes'] for item in objects)+inv['bytes'],
@@ -813,7 +920,7 @@ def _archive(prepared: dict, old_manifest: dict) -> dict:
         'changed_files': prepared['files'], 'new_object_count': len(objects)+1,
         'new_stored_bytes': sum(item['bytes'] for item in objects)+inv['bytes']}
     if old_manifest['schema_version'] in {p.CHUNKED_SNAPSHOT_SCHEMA_VERSION, p.ALIAS_SNAPSHOT_SCHEMA_VERSION}:
-        archive.update(file_chunk_bytes=old['file_chunk_bytes'],
+        archive.update(file_chunk_bytes=old.get('file_chunk_bytes',p.DEFAULT_FILE_CHUNK_BYTES),
                        file_chunking=old.get('file_chunking', 'fixed-v1'),
                        new_large_file_layout=p.WHOLE_LARGE_FILE_LAYOUT)
     return archive
@@ -835,7 +942,48 @@ PRIVATE_REPACK_ROOT = Path('/srv/stockagent-packed/.local-state/private-history'
 # owner or granting replication. These tokens are deliberately excluded while
 # their original live-service or concurrent migration owners remain in charge.
 PRIVATE_REPACK_EXCLUDED_TOKENS = ('finlab', 'finmind', 'tej', 'factorized', 'tw-daytrade', 'tw-day-trade')
-PRIVATE_REPACK_POLICY = 'private-existing-heads-v1'
+PRIVATE_PROVIDER_ROOTS = {
+    'finlab-research': ('data_finlab', 'local-licensed-research-not-pit-validated'),
+    'finmind-free': ('data_finmind', 'local-public-raw-research-not-pit-validated'),
+    'tej-research': ('data_tej', 'local-licensed-query-grid-research-not-native-pit-validated'),
+}
+# Finite remaining immutable observations requested on 2026-11-14. This does
+# not admit their live producer, another observation, a ledger or export.
+# Values bind original manifest bytes, source root/role and portable contents.
+PRIVATE_FIXED_SOURCE_REPACKS = {
+    'tej-research': (
+        'cb8028f9f11e72b481c1fd42d47f6b423416abecae9cd0527c836f68409ea4f5',
+        'data_tej', 'local-licensed-query-grid-research-not-native-pit-validated',
+        'ad4dd7f1f1dfd02613422565cb09757e7d6b63a858b0d1a3e0b40b35661082fe'),
+    'tw-daytrade-panel-sources-20261004-gaprepair-v1': (
+        '1033ebf03e3f104a959991ad93f95cf16c58e0ef4ac984f924ad6fe51039b7d6',
+        'data_tw_daytrade_panel_sources_20261004_gaprepair_v1',
+        'owner-private-nullable-native-panel-sources-for-vastai1T-research',
+        '4ae8fd30d49a4d5ecdd84d11f69f75e89e560ddef8f99d51141421525529d3ef'),
+    'tw-daytrade-panel-sources-20261004-gaprepair-v3': (
+        '460d699016b850a23af0848cccecc4c4c69b4160b220a0db73ac806dc0755324',
+        'data_tw_daytrade_panel_sources_20261004_gaprepair_v3',
+        'owner-private-nullable-native-panel-sources-for-vastai1T-research',
+        'e3d55689bba21d0dea52ed99bb6e890c4b74b025874bafb9d6305cbc2d091887'),
+}
+PRIVATE_REPACK_POLICY = 'private-existing-heads-and-frozen-sqlite-compaction-v4'
+
+
+def frozen_provider_state(name, manifest=None):
+    """Only the original provider's sealed SQLite child can use the small-member compactor."""
+    if not isinstance(name, str):
+        return False
+    parent, _, suffix = name.rpartition('-state-')
+    if parent not in PRIVATE_PROVIDER_ROOTS or not re.fullmatch('[0-9a-f]{12}', suffix):
+        return False
+    if manifest is None:
+        return True
+    meta = manifest.get('metadata', {})
+    relative = meta.get('source_relative')
+    return (meta.get('role') == 'private_consistent_sqlite_state'
+            and meta.get('shared_export') == meta.get('nas_export') == 'false'
+            and isinstance(relative, str) and relative and not Path(relative).is_absolute()
+            and '..' not in Path(relative).parts and hashlib.sha256(relative.encode()).hexdigest()[:12] == suffix)
 
 
 class _PrivateRepackDatasets:
@@ -847,6 +995,8 @@ class _PrivateRepackDatasets:
     discovers only actual, non-redirected private head directories.
     """
     def __contains__(self, name):
+        if isinstance(name, str) and (name in PRIVATE_PROVIDER_ROOTS or name in PRIVATE_FIXED_SOURCE_REPACKS):
+            return True
         return (isinstance(name, str)
                 and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,127}', name) is not None
                 and not any(token in name for token in PRIVATE_REPACK_EXCLUDED_TOKENS))
@@ -881,6 +1031,38 @@ def private_repack_source_allowed(dataset: str, manifest: dict) -> bool:
     metadata = manifest.get('metadata', {})
     if not isinstance(metadata, dict):
         return False
+    if dataset in PRIVATE_FIXED_SOURCE_REPACKS and dataset not in PRIVATE_PROVIDER_ROOTS:
+        expected, root, role, contents = PRIVATE_FIXED_SOURCE_REPACKS[dataset]
+        source = manifest.get('source', {})
+        selection = source.get('selection', {}) if isinstance(source, dict) else {}
+        if (not isinstance(source, dict) or source.get('snapshot_root_name') != root
+                or source.get('portable_fingerprint_sha256') != contents
+                or metadata.get('role') != role or metadata.get('shared_export') != 'false'
+                or metadata.get('nas_export') != 'false' or not isinstance(selection, dict)
+                or selection.get('private_observation_cohort') is not True
+                or any(metadata.get(key, '') not in ('', root) for key in
+                       ('source_relative', 'source_relative_root', 'artifact_relative_root'))):
+            return False
+        if hashlib.sha256(p._canonical_json_bytes(manifest)).hexdigest() == expected:
+            return True
+        # The original exact-source publisher may subsequently retain its
+        # physical successor. A different observation is never admitted.
+        archive = manifest.get('archive', {})
+        return (metadata.get('physical_repack_original_manifest_sha256') == expected
+                and isinstance(archive, dict)
+                and archive.get('new_pack_layout') == 'source-dataset-v1'
+                and type(archive.get('reused_files')) is int and archive['reused_files'] == 0)
+    if dataset in PRIVATE_PROVIDER_ROOTS:
+        root, role = PRIVATE_PROVIDER_ROOTS[dataset]
+        source = manifest.get('source', {})
+        selection = source.get('selection', {}) if isinstance(source, dict) else {}
+        return (isinstance(source, dict) and source.get('snapshot_root_name') == root
+            and metadata.get('role') == role and isinstance(selection, dict)
+            and selection.get('private_observation_cohort') is True
+            and (dataset != 'tej-research' or
+                 metadata.get('shared_export') == 'false' and metadata.get('nas_export') == 'false')
+            and all(metadata.get(key, '') in ('', root) for key in
+                ('source_relative', 'source_relative_root', 'artifact_relative_root')))
     for key in ('source_relative', 'source_relative_root', 'artifact_relative_root'):
         value = metadata.get(key, '')
         if (not isinstance(value, str) or
@@ -911,7 +1093,20 @@ def _repack_pin(root: Path, dataset: str, expected: str, snapshot_id: str, stage
              'manifest': {'snapshot_id': p.validate_slug(snapshot_id, 'original snapshot')},
              'manifest_sha256': expected, 'stage': str(stage)}
     if os.path.lexists(path):
-        if path.is_symlink() or not path.is_file() or json.loads(path.read_text()) != value:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 16384:
+            raise SnapshotError('streaming repack pin belongs to another transaction')
+        existing = json.loads(path.read_text())
+        if existing != value:
+            # Different source-local producers can legitimately retain the
+            # same fixed release. Preserve that original pin and create this
+            # stage's already-supported scoped pin; never adopt or clear the
+            # other transaction's protection. Corrupt identities still reject.
+            other_stage = existing.get('stage') if isinstance(existing, dict) else None
+            if (not scoped and isinstance(other_stage, str) and Path(other_stage).is_absolute()
+                    and os.path.normpath(other_stage) == other_stage and other_stage != str(stage)
+                    and set(existing) == set(value)
+                    and all(existing[key] == value[key] for key in value if key != 'stage')):
+                return _repack_pin(root, dataset, expected, snapshot_id, stage, scoped=True)
             raise SnapshotError('streaming repack pin belongs to another transaction')
     else:
         atomic_write_json(path, value, durable=True)
@@ -1012,15 +1207,56 @@ def _reconcile_owned_incoming(cold: Path, journal: dict, journal_path: Path, pre
     return True
 
 
+def install_members(prepared: dict, journal: dict, relief: dict | None = None) -> list[dict]:
+    """Use the same physical write order for E-only recovery, admission and reporting."""
+    members = [*prepared['packages'], prepared['inventory']]
+    if not relief or relief.get('state') != 'completed' or not relief.get('removed'):
+        return members
+    installed = {row['sha256'] for row in journal.get('installed', [])}
+    pending = journal.get('pending')
+    pending_sha = pending.get('sha256') if isinstance(pending, dict) else None
+    if pending is not None and (not isinstance(pending_sha, str)
+                                or not any(row['sha256'] == pending_sha for row in members)):
+        raise SnapshotError('pending D install is outside its sealed generation')
+
+    def priority(member):
+        digest = member['sha256']
+        if digest in installed:
+            return (0, 0)
+        if digest == pending_sha:
+            return (1, 0)
+        return (2, member['bytes'])
+
+    # Finish an interrupted intent before opening a different object. Every
+    # other sealed file is independent; small writes can proceed while the
+    # capacity owner funds the largest. The immutable manifest keeps its order.
+    return sorted(members, key=priority)
+
+
 def repack(cold: Path, stage: Path, dataset: str, expected_sha: str, *,
            node_id='penguin', native=False, guard=lambda: None, progress=None,
            admit_install=lambda _prepared, _journal: None, admit_next=lambda _item: None,
            materialized_pin_root=None, install_lock=None, native_write_reserve_bytes=None,
            before_head_commit=lambda _prepared: None, subset_donor=None,
-           subset_layout_check=lambda _cold, _name, _manifest: False):
+           subset_layout_check=lambda _cold, _name, _manifest: False,
+           historical_snapshot_id=None, historical_retention_state=None,
+           historical_shared_donors=None, sealed_only=False, allow_disk_scratch=True,
+           adaptive_inventory_memory=False):
     """Commit a replacement head without deleting any old release or object."""
+    if type(adaptive_inventory_memory) is not bool:
+        raise SnapshotError('adaptive repack inventory memory needs an explicit boolean')
     dataset = p.validate_slug(dataset, 'dataset')
     expected_sha = p._validate_hash(expected_sha, 'original manifest SHA')
+    historical = historical_snapshot_id is not None
+    shared_history = historical_shared_donors is not None
+    if shared_history and (not historical or (historical_shared_donors != 'auto' and
+            (not isinstance(historical_shared_donors,(tuple,list)) or not 1 <= len(historical_shared_donors) <= 64))):
+        raise SnapshotError('shared historical repack requires fixed historical donors')
+    if historical:
+        from stockagent.data_sync import historical_repack as history
+        historical_snapshot_id = p.validate_slug(historical_snapshot_id, 'historical snapshot')
+        if historical_retention_state is None or materialized_pin_root is None or subset_donor is not None:
+            raise SnapshotError('historical repack needs its retention protection owner')
     cold, stage = cold.absolute(), stage.absolute()
     if subset_donor is not None:
         from stockagent.data_sync import private_subset_reuse as subset
@@ -1036,6 +1272,9 @@ def repack(cold: Path, stage: Path, dataset: str, expected_sha: str, *,
     if stage.resolve(strict=True) != stage or stat.S_IMODE(stage.stat().st_mode) != 0o700:
         raise SnapshotError('streaming E stage is redirected or not private')
     intent = {'contract': CONTRACT+'.intent', 'dataset': dataset, 'old_manifest_sha256': expected_sha}
+    if shared_history:
+        intent['historical_shared_donors'] = (historical_shared_donors if historical_shared_donors == 'auto'
+                                              else list(historical_shared_donors))
     if subset_donor is not None:
         intent.update(subset_donor=donor_name, subset_donor_manifest_sha256=donor_sha)
     intent_path = stage/'intent.json'
@@ -1070,9 +1309,54 @@ def repack(cold: Path, stage: Path, dataset: str, expected_sha: str, *,
         if cross_authority:
             stack.enter_context(p._try_publication_lock(
                 Path('/srv/stockagent-packed/.local-state/locks')/f'publish-{donor_name}.lock'))
-        latest = p.resolve_latest_packed(cold, dataset, require_objects=False)
+        winner = p.resolve_latest_packed(cold, dataset, require_objects=False)
+        from stockagent.data_sync.retained_source_layout import PROOF as retained_layout_proof
+        from stockagent.data_sync.sealed_history_retirement import RECEIPT as historical_retirement
+        if os.path.lexists(stage/retained_layout_proof):
+            raise SnapshotError('existing D layout is already owned by the retained-layout transaction')
+        if os.path.lexists(stage/historical_retirement):
+            raise SnapshotError('the sealed preparation is owned by the historical E retirement')
         journal_path = stage/'install.json'
         journal = json.loads(journal_path.read_text()) if journal_path.is_file() and not journal_path.is_symlink() else {}
+        if not historical and journal.get('publication_mode') == 'historical':
+            raise SnapshotError('current-head repack cannot adopt a historical installation')
+        if historical:
+            if journal and journal.get('publication_mode') != 'historical':
+                raise SnapshotError('historical repack cannot adopt a current-head installation')
+            if journal.get('state') == 'history_pending':
+                prepared = _prepared_metadata(stage,dataset,expected_sha)
+                fixed = p.resolve_packed_snapshot_id(cold, dataset, journal['snapshot_id'], require_objects=False)
+                if (journal.get('contract') != CONTRACT+'.install' or journal.get('dataset') != dataset
+                        or journal.get('old_manifest_sha256') != expected_sha
+                        or journal.get('old_snapshot_id') != historical_snapshot_id
+                        or journal.get('prepared_sha256') != prepared['identity_sha256']
+                        or fixed.manifest_sha256 != journal.get('new_manifest_sha256')
+                        or fixed.manifest['source']['files'] != prepared['files']
+                        or fixed.manifest['source']['logical_bytes'] != prepared['logical_bytes']):
+                    raise SnapshotError('historical committed successor differs')
+                if shared_history:
+                    from stockagent.data_sync.historical_shared_repack import verify_installed
+                    readback = verify_installed(cold, fixed, stage, guard=guard, progress=progress,native=native)
+                protection = history.protect(cold, Path(historical_retention_state), fixed, expected_sha,
+                    **({'shared_readback':readback} if shared_history else {}))
+                source_pin_path = Path(materialized_pin_root)/'.stream-repack-pins'/dataset/_repack_pin_name(expected_sha,stage)
+                if os.path.lexists(source_pin_path):
+                    _clear_repack_pin(_repack_pin(materialized_pin_root,dataset,expected_sha,historical_snapshot_id,stage))
+                if shared_history:
+                    from stockagent.data_sync.historical_shared_repack import clear_donor_pins
+                    clear_donor_pins(Path(materialized_pin_root),dataset,stage)
+                stack.close()
+                paths = tuple(row['relpath'] for row in fixed.manifest['archive']['objects']) + (
+                    fixed.manifest['archive']['inventory']['relpath'],)
+                _notify_committed_repack(cold, dataset, new_object_paths=paths,
+                    new_manifest_paths=(fixed.manifest_path.relative_to(cold).as_posix(),))
+                return {'state': 'published', 'dataset': dataset, 'old_manifest_sha256': expected_sha,
+                        'new_manifest_sha256': fixed.manifest_sha256, 'snapshot_id': fixed.manifest['snapshot_id'],
+                        'files': fixed.manifest['source']['files'], 'logical_bytes': fixed.manifest['source']['logical_bytes'],
+                        'objects': fixed.manifest['archive']['object_count'], 'recovered_after_head_commit': True,
+                        'historical_protection': protection, 'moving_head_updated': False}
+        latest = (p.resolve_packed_snapshot_id(cold, dataset, historical_snapshot_id, require_objects=False)
+                  if historical else winner)
         # Crash after head commit: the immutable new head is already the result.
         if latest.manifest_sha256 != expected_sha:
             if (journal.get('contract') == CONTRACT+'.install' and journal.get('state') == 'head_pending'
@@ -1101,6 +1385,16 @@ def repack(cold: Path, stage: Path, dataset: str, expected_sha: str, *,
         if materialized_pin_root is not None:
             pin = _repack_pin(materialized_pin_root, dataset, expected_sha, latest.manifest['snapshot_id'], stage)
         donor = None
+        historical_donors = []
+        shared_pins = []
+        if shared_history:
+            from stockagent.data_sync.historical_shared_repack import fixed_donors
+            historical_donors = fixed_donors(cold,dataset,stage,Path(historical_retention_state),winner,
+                                             expected_sha,historical_shared_donors,Path(materialized_pin_root))
+            for fixed_donor in historical_donors:
+                donor_id = fixed_donor.manifest['snapshot_id']
+                shared_pins.append(_repack_pin(materialized_pin_root,dataset,fixed_donor.manifest_sha256,
+                    donor_id,stage,scoped=True))
         if subset_donor is not None:
             if (stage/'prepared.json').exists():
                 previous = _prepared_metadata(stage, dataset, expected_sha)
@@ -1115,6 +1409,12 @@ def repack(cold: Path, stage: Path, dataset: str, expected_sha: str, *,
                     or not private_repack_source_allowed(dataset, latest.manifest)
                     or not private_repack_source_allowed(donor_name, donor.manifest)):
                 raise SnapshotError('same-root subset donor changed or its source layout is unproven')
+            if not journal and not (stage/'prepared.json').exists() and subset.target_exceeds_donor(latest.manifest, donor.manifest):
+                # Both fixed manifests are under their dataset fences. The
+                # counts alone prove incomplete coverage before any donor
+                # object validation or publication attempt is needed.
+                subset.record_incompatibility(stage, dataset, expected_sha, donor_sha, intent, pin, 'missing_path')
+                raise SnapshotError('fixed donor does not cover every target path')
             donor_proof = subset_layout_check(cold, donor_name, donor.manifest)
             if (not isinstance(donor_proof, dict) or donor_proof.get('contract') != subset.CONTRACT+'.donor-proof'
                     or donor_proof.get('identity_sha256') != _identity(donor_proof)
@@ -1133,6 +1433,11 @@ def repack(cold: Path, stage: Path, dataset: str, expected_sha: str, *,
                     or prepared.get('donor_manifest_sha256') != donor_sha
                     or subset._stable_document(stage/'subset-prepared.json').get('donor_proof') != donor_proof):
                 raise SnapshotError('same-root subset prepared donor differs')
+        elif sealed_only:
+            raise SnapshotError('sealed E stage unavailable for readback and retirement')
+        elif shared_history:
+            from stockagent.data_sync.historical_shared_repack import prepare
+            prepared = prepare(cold,latest,historical_donors,stage,native=native,guard=guard,progress=progress)
         elif subset_donor is not None:
             try:
                 candidate = subset.prepare(cold, stage, latest, donor, guard=guard, donor_proof=donor_proof,
@@ -1153,11 +1458,14 @@ def repack(cold: Path, stage: Path, dataset: str, expected_sha: str, *,
             # exact source. Other datasets may retire while the bulk read runs.
             if pin is not None:
                 global_lock.close()
-            prepared = _build(cold, latest, stage, native=native, progress=progress)
+            inventory_options = {'adaptive_inventory_memory': True} if adaptive_inventory_memory else {}
+            prepared = _build(cold, latest, stage, native=native, progress=progress,
+                              allow_disk_scratch=allow_disk_scratch, **inventory_options)
             if pin is not None:
                 global_lock.enter_context(p._try_publication_lock(locks/'publish-retention-global.lock', shared=True))
                 guard()
-                if p.resolve_latest_packed(cold, dataset, require_objects=False).manifest_sha256 != expected_sha:
+                if p.resolve_latest_packed(cold, dataset, require_objects=False).manifest_sha256 != (
+                        winner.manifest_sha256 if historical else expected_sha):
                     raise SnapshotError('streaming repack fixed head changed during E build')
                 _check_repack_pin(pin)
         if (prepared['files'] != latest.manifest['source']['files']
@@ -1196,6 +1504,8 @@ def repack(cold: Path, stage: Path, dataset: str, expected_sha: str, *,
             journal = {'contract': CONTRACT+'.install', 'dataset': dataset,
                        'old_manifest_sha256': expected_sha, 'prepared_sha256': prepared['identity_sha256'],
                        'old_snapshot_id': latest.manifest['snapshot_id'], 'state': 'installing', 'installed': []}
+            if historical:
+                journal['publication_mode'] = 'historical'
             atomic_write_json(journal_path, journal, durable=True)
         if (journal.get('contract') != CONTRACT+'.install' or journal.get('dataset') != dataset
                 or journal.get('old_manifest_sha256') != expected_sha
@@ -1209,11 +1519,14 @@ def repack(cold: Path, stage: Path, dataset: str, expected_sha: str, *,
             journal['old_snapshot_id'] = latest.manifest['snapshot_id']
             atomic_write_json(journal_path, journal, durable=True)
         installed = {item['sha256']: item for item in journal['installed']}
-        install_items = [*prepared['packages'], prepared['inventory']]
+        install_items = install_members(prepared, journal, relief)
         install_total = sum(item['bytes'] for item in install_items)
         installed_bytes = installed_count = 0
+        resumed_count = len(installed)
         def report_install(count):
-            if progress is not None:
+            if progress is not None and count >= resumed_count:
+                # The fixed installed prefix is checked before reporting it.
+                # Do not show its internal recheck as newly installed bytes.
                 progress({'stage': 'installing_D_objects', 'objects_completed': count,
                           'objects_total': len(install_items), 'encoded_bytes_installed': installed_bytes,
                           'encoded_bytes_total': install_total})
@@ -1254,7 +1567,7 @@ def repack(cold: Path, stage: Path, dataset: str, expected_sha: str, *,
                 report_install(installed_count)
                 continue
             # The pending intent is durable before the immutable linker runs.
-            admit_next(item)
+            admit_next({**item, 'install_bytes_remaining': install_total-installed_bytes})
             journal['pending'] = {'sha256': digest, 'target_absent_before': not os.path.lexists(target)}
             atomic_write_json(journal_path, journal, durable=True)
             def report_copy(sent):
@@ -1294,7 +1607,7 @@ def repack(cold: Path, stage: Path, dataset: str, expected_sha: str, *,
             installed_bytes += item['bytes']
             installed_count += 1
             report_install(installed_count)
-        if subset_donor is not None:
+        if subset_donor is not None or shared_history:
             # These objects already belong to the fixed donor under the same
             # private D authority. Bind their unchanged inode generations to
             # the original retirement journal; no payload readback is claimed.
@@ -1322,13 +1635,26 @@ def repack(cold: Path, stage: Path, dataset: str, expected_sha: str, *,
                                       f"{nanos:09d}Z-l{stamp.logical}-{node_id[:40]}-{archive['inventory']['sha256'][:16]}",
                                       'snapshot_id')
         manifest = {'schema_version': (p.ALIAS_SNAPSHOT_SCHEMA_VERSION
-                                       if prepared.get('packed_format') == 'content-alias-v3'
+                                       if prepared.get('packed_format') in {'content-alias-v3','historical-shared-v1'}
                                        else latest.manifest['schema_version']), 'dataset': dataset,
                     'snapshot_id': snapshot_id, 'published_at': p._utc_iso_from_ns(stamp.physical_ns),
                     'hlc': stamp.to_dict(), 'publisher': {'node_id': node_id},
                     'source': latest.manifest['source'], 'archive': archive,
                     'metadata': {**latest.manifest.get('metadata', {}),
                                  'physical_repack_original_manifest_sha256': expected_sha}}
+        if historical:
+            manifest['metadata']['historical_repack_contract'] = history.CONTRACT
+        if shared_history:
+            from stockagent.data_sync.historical_shared_repack import CONTRACT as shared_contract
+            root_source = latest.manifest.get('metadata',{}).get('historical_source_manifest_sha256')
+            if root_source is None and latest.manifest.get('metadata',{}).get('historical_repack_contract') == history.CONTRACT:
+                root_source = latest.manifest['metadata']['physical_repack_original_manifest_sha256']
+            manifest['metadata'].update(historical_shared_contract=shared_contract,
+                historical_source_manifest_sha256=root_source or expected_sha,
+                historical_shared_content_identity_sha256=prepared['shared_content_identity_sha256'],
+                historical_preserved_versions=[*latest.manifest.get('metadata',{}).get('historical_preserved_versions',[]),
+                    {'manifest_sha256':expected_sha,'snapshot_id':latest.manifest['snapshot_id'],
+                     'inventory_sha256':latest.manifest['archive']['inventory']['sha256']}])
         p._validate_manifest(manifest)
         if prepared.get('packed_format') == 'content-alias-v3':
             # Adoption already validated the complete E inventory against the
@@ -1352,21 +1678,40 @@ def repack(cold: Path, stage: Path, dataset: str, expected_sha: str, *,
                 'snapshot_id': snapshot_id, 'hlc': stamp.to_dict(), 'updated_at': p._utc_iso_from_ns(stamp.physical_ns),
                 'manifest_relpath': manifest_rel.as_posix(), 'manifest_sha256': manifest_sha}
         head_path = cold/'heads'/dataset/(node_id+'.json')
-        p._ensure_shared_packed_directory(cold, head_path.parent)
-        archived = p._archive_d_primary_head(cold, head_path)
-        journal.update(state='head_pending', new_manifest_sha256=manifest_sha, snapshot_id=snapshot_id)
+        archived = None
+        if not historical:
+            p._ensure_shared_packed_directory(cold, head_path.parent)
+            archived = p._archive_d_primary_head(cold, head_path)
+        journal.update(state='history_pending' if historical else 'head_pending',
+                       new_manifest_sha256=manifest_sha, snapshot_id=snapshot_id)
         atomic_write_json(journal_path, journal, durable=True)
         guard()
         before_head_commit(prepared)
-        atomic_write_json(head_path, head, durable=True)
+        if historical:
+            if p.resolve_latest_packed(cold, dataset, require_objects=False).manifest_sha256 != winner.manifest_sha256:
+                raise SnapshotError('moving head changed during historical publication')
+            fixed = p.resolve_packed_snapshot_id(cold, dataset, snapshot_id, require_objects=False)
+            if shared_history:
+                from stockagent.data_sync.historical_shared_repack import verify_installed
+                readback = verify_installed(cold, fixed, stage, guard=guard, progress=progress,native=native)
+            protection = history.protect(cold, Path(historical_retention_state), fixed, expected_sha,
+                **({'shared_readback':readback} if shared_history else {}))
+        else:
+            atomic_write_json(head_path, head, durable=True)
     new_paths = tuple(item['relpath'] for item in archive['objects']) + (archive['inventory']['relpath'],)
     if archived:
         new_paths += (archived,)
     _notify_committed_repack(cold, dataset, new_object_paths=new_paths,
                              new_manifest_paths=(manifest_rel.as_posix(),))
     _clear_repack_pin(donor_pin)
+    for shared_pin in shared_pins:
+        _clear_repack_pin(shared_pin)
+    if shared_history:
+        from stockagent.data_sync.historical_shared_repack import clear_donor_pins
+        clear_donor_pins(Path(materialized_pin_root),dataset,stage)
     _clear_repack_pin(pin)
     return {'state': 'published', 'dataset': dataset, 'old_manifest_sha256': expected_sha,
             'new_manifest_sha256': manifest_sha, 'snapshot_id': snapshot_id,
             'files': prepared['files'], 'logical_bytes': prepared['logical_bytes'],
-            'objects': archive['object_count'], 'recovered_after_head_commit': False}
+            'objects': archive['object_count'], 'recovered_after_head_commit': False,
+            **({'historical_protection': protection, 'moving_head_updated': False} if historical else {})}

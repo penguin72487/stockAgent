@@ -30,7 +30,7 @@ def payload_info(path: Path) -> dict:
             "xattrs": attrs}
 
 
-def stable_payload_hash(path: Path, expected: dict) -> str:
+def stable_payload_hash(path: Path, expected: dict, *, progress=None) -> str:
     if payload_info(path) != expected:
         raise ValueError(f"cache changed before hashing: {path}")
     digest = hashlib.sha256()
@@ -45,8 +45,12 @@ def stable_payload_hash(path: Path, expected: dict) -> str:
         opened = os.fstat(stream.fileno())
         if (opened.st_dev, opened.st_ino) != (expected["device"], expected["inode"]):
             raise ValueError(f"cache changed while opening: {path}")
+        read = 0
         for block in iter(lambda: stream.read(8 * 1024**2), b""):
             digest.update(block)
+            if progress is not None:
+                read += len(block)
+                progress(read)
     if payload_info(path) != expected:
         raise ValueError(f"cache changed during hashing: {path}")
     return digest.hexdigest()

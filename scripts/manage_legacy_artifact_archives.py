@@ -81,7 +81,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--restore-cache", type=Path,
-        default=Path("/srv/stockagent-d-volume/stockagent-legacy-archive-restore")
+        default=Path("/srv/stockagent-d-volume/stockagent-cold-primary/stockagent-legacy-archive-restore")
     )
     args = parser.parse_args()
     try:

@@ -48,21 +48,6 @@ mkdir -p "$state_dir"
 # supervisor acquire that lock instead of treating an unrelated process that
 # inherited a recycled PID as an active archive worker.
 
-source scripts/runtime_env.sh
-python_bin="$(resolve_fintech_python)" || {
-  echo "Unable to resolve the fintech Python runtime." >&2
-  exit 2
-}
-
-"$python_bin" - <<'PY'
-import importlib.util
-
-required = ("duckdb", "openbb", "polars", "pyarrow")
-missing = [name for name in required if importlib.util.find_spec(name) is None]
-if missing:
-    raise SystemExit("Missing fintech runtime modules: " + ", ".join(missing))
-PY
-
 min_free_bytes="${OPENBB_MIN_FREE_BYTES:-107374182400}"
 if [[ ! "$min_free_bytes" =~ ^[0-9]+$ ]]; then
   echo "OPENBB_MIN_FREE_BYTES must be a non-negative integer." >&2
@@ -78,9 +63,24 @@ if [[ ! "$free_bytes" =~ ^[0-9]+$ ]]; then
   exit 2
 fi
 if ((min_free_bytes > 0 && free_bytes < min_free_bytes)); then
-  echo "Free space $free_bytes bytes is below the safety floor $min_free_bytes; not starting." >&2
-  exit 2
+  echo "Free space $free_bytes bytes is below the safety floor $min_free_bytes; download deferred." >&2
+  exit 75
 fi
+
+source scripts/runtime_env.sh
+python_bin="$(resolve_fintech_python)" || {
+  echo "Unable to resolve the fintech Python runtime." >&2
+  exit 2
+}
+
+"$python_bin" - <<'PY'
+import importlib.util
+
+required = ("duckdb", "openbb", "polars", "pyarrow")
+missing = [name for name in required if importlib.util.find_spec(name) is None]
+if missing:
+    raise SystemExit("Missing fintech runtime modules: " + ", ".join(missing))
+PY
 
 archive_end_date=""
 if [[ -s "$state_dir/archive_end_date.txt" ]]; then

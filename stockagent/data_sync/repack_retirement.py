@@ -9,11 +9,12 @@ from __future__ import annotations
 from contextlib import ExitStack, closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
-import itertools
+from itertools import zip_longest
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 import time
 
@@ -22,22 +23,126 @@ from stockagent.data_sync import packed_retention, packed_snapshots as p, stream
 from stockagent.data_sync.backup_stream import _private_catalog_generation
 from stockagent.data_sync.desync_snapshots import SnapshotError, atomic_write_json
 from stockagent.data_sync.materialized_cache import process_references_many
+from stockagent.data_sync.manifest_reference_cache import ManifestReferenceCache, iter_manifest_signatures
 from stockagent.data_sync.packed_backup import same_file_signature, signature
+from stockagent.data_sync.packed_member_stream import read_stable_bytes
 
 CONTRACT = 'stockagent.source_local_repack_retirement.v1'
+
+# These two enrolled E-source publications predate the streaming install journal.
+# Bind both immutable manifests. A directory name alone never admits a legacy cut.
+LEGACY_E_PAIRS = {
+    'tw-microstructure-train': ('a754984102d059d0d70712518d4f8c18217c09fc456cf6801aa1fa5f74ae6bc0',
+                                '3beb8fdf827c7d01c2c2c73e07cc2937db118a624942ac120e7843781c7fd1e6'),
+    'tw-futures-margin-sources': ('8433b1e5ab9d9693f5f5f981fddc291e2b11a525d2bfee10bb47729ddf6a8613',
+                                  '6b2c9e319d7dd2e6f4e2dfdbea80d5d4dae3e93d1d75584e8782cdd026af5145'),
+}
+
+
+def legacy_e_pair(receipt):
+    pair = LEGACY_E_PAIRS.get(receipt.get('dataset'))
+    return (pair is not None and pair == (receipt.get('old_manifest_sha256'),receipt.get('new_manifest_sha256'))
+            and receipt.get('contract')=='stockagent.source_local_exact_repack.v1'
+            and receipt.get('state')=='new_D_head_committed_from_exact_E_source'
+            and 'source_mode' not in receipt and not receipt.get('private')
+            and receipt.get('pack_layout')=='source-dataset-v1')
+
+
+def legacy_pair_preparation(cold, stage, receipt, guard):
+    """Adopt actual fixed D encodings, preserving the original E publisher's receipt."""
+    if (not legacy_e_pair(receipt) or stage.resolve(strict=True)!=stage or stage.stat().st_uid!=os.geteuid()
+            or stat.S_IMODE(stage.stat().st_mode)!=0o700):
+        raise SnapshotError('legacy E retirement requires an enrolled fixed pair and private stage')
+    name = receipt['dataset']
+    old_sha, new_sha = LEGACY_E_PAIRS[name]
+    fixed = {'contract': CONTRACT + '.legacy_fixed_pair.v1', 'authority': str(cold), 'dataset': name,
+             'old_snapshot_id': p.validate_slug(receipt['old_snapshot_id'], 'old snapshot'), 'old_manifest_sha256': old_sha,
+             'new_snapshot_id': p.validate_slug(receipt['new_snapshot_id'], 'new snapshot'), 'new_manifest_sha256': new_sha,
+             'files': receipt['files'], 'logical_bytes': receipt['logical_bytes']}
+    path = stage/'legacy-pair.json'
+    if os.path.lexists(path):
+        saved=json.loads(read_stable_bytes(path,maximum=65536))
+        if (saved.get('identity_sha256')!=stream_repack._identity(saved) or not isinstance(saved.get('installed'), list)
+                or any(saved.get(k)!=v for k,v in fixed.items()) or path.lstat().st_uid!=os.geteuid()):
+            raise SnapshotError('legacy E preparation receipt changed')
+        return saved
+    guard()
+    old = p.resolve_packed_snapshot_id(cold, name, fixed['old_snapshot_id'], require_objects=False)
+    new = p.resolve_packed_snapshot_id(cold, name, fixed['new_snapshot_id'], require_objects=False)
+    if (old.manifest_sha256 != old_sha or new.manifest_sha256 != new_sha
+            or any(release.manifest['source'][key] != fixed[key] for release in (old, new) for key in ('files', 'logical_bytes'))):
+        raise SnapshotError('legacy E original or replacement differs from its registered publication')
+    with closing(p._iter_inventory(cold, old.manifest)) as original, closing(p._iter_inventory(cold, new.manifest)) as replacement:
+        for index, (before, after) in enumerate(zip_longest(original, replacement)):
+            if index % 8192 == 0:
+                guard()
+            if before is None or after is None:
+                raise SnapshotError('legacy E replacement differs in original member count')
+            before.pop('storage', None)
+            after.pop('storage', None)
+            if before != after:
+                raise SnapshotError('legacy E replacement differs in original member metadata or SHA')
+    objects = [new.manifest['archive']['inventory'], *new.manifest['archive']['objects']]
+    installed = []
+    for item in objects:
+        guard()
+        if not os.path.lexists(cold/item['relpath']):
+            from stockagent.data_sync.drive_cold_handoff import request_return
+            if request_return(cold, name, fixed['new_snapshot_id'], new_sha, item['relpath']):
+                raise SnapshotError('replacement D payload is parked on Drive; exact return requested')
+        target = _regular(cold, item['relpath'], allow_hardlinks=True)
+        generation = stream_repack._signature(target)
+        if (generation[3] != item['bytes'] or target.stat().st_dev != cold.stat().st_dev
+                or p._installed_object_sha256(cold, target) != item['sha256']
+                or stream_repack._signature(target) != generation):
+            raise SnapshotError('legacy E replacement encoded D identity differs')
+        installed.append({'sha256': item['sha256'], 'bytes': item['bytes'], 'D_signature': generation})
+    value = {**fixed, 'installed': installed}
+    value['identity_sha256'] = stream_repack._identity(value)
+    atomic_write_json(path, value, durable=True)
+    return value
+
+
 MANIFEST_STAT_WORKERS = 8
 MANIFEST_STAT_BATCH = 512
+MANIFEST_READ_BATCH = 16
+MANIFEST_READ_BYTES = 64 * 1024**2
+# Capture the loaded validator, rather than adopting files edited after import.
+# This cache is only an acceleration of the complete final locked census.
+MANIFEST_REFERENCE_VALIDATOR_SHA256 = hashlib.sha256(b''.join(
+    path.read_bytes() for path in (Path(__file__), Path(p.__file__),
+        Path(__file__).with_name('manifest_reference_cache.py'),
+        Path(__file__).with_name('packed_backup.py'),
+        Path(__file__).with_name('desync_snapshots.py')))).hexdigest()
 
 
 @contextmanager
-def _boundary(cold: Path, extra_locks, *, attempts=1):
+def _boundary(cold: Path, extra_locks, *, attempts=1, queue_busy_extra=False):
     """Retry briefly without ever retaining a partial set of owner locks."""
     last = 'publication'
+    queued = None
+    deadline = time.monotonic() + max(0,attempts-1)
     for attempt in range(attempts):
         stack = ExitStack()
         try:
+            first = None
+            if queued is not None:
+                remaining = deadline-time.monotonic()
+                if remaining <= 0:
+                    raise SnapshotError('retirement owner busy: '+last)
+                if not stack.enter_context(queued.acquire_after_wait(min(5,remaining))):
+                    stack.close()
+                    if attempt+1 == attempts:
+                        raise SnapshotError('retirement owner busy: '+last)
+                    continue
+                first = queued.path
+                queued = None
             for lock in extra_locks:
+                if lock == first:
+                    continue
                 last = lock.name
+                if queue_busy_extra:
+                    named = lock.lstat()
                 stack.enter_context(old_retirement._existing_lock(lock))
             # All acquisitions are nonblocking and any partial set is
             # discarded. Check the long-lived replication/backup owners
@@ -49,8 +154,17 @@ def _boundary(cold: Path, extra_locks, *, attempts=1):
             stack.close()
             if attempt+1 == attempts:
                 raise SnapshotError('retirement owner busy: '+last) from None
-            time.sleep(1)
+            if queue_busy_extra and last != 'publication':
+                # No other lock is held while waiting. Once granted, every
+                # other lease is still acquired nonblocking or all are shed.
+                from stockagent.data_sync.cold_tiers import ColdTierOwnerBusy
+                queued = ColdTierOwnerBusy(lock.name,lock,(named.st_dev,named.st_ino))
+            else:
+                time.sleep(1)
             continue
+        except BaseException:
+            stack.close()
+            raise
         try:
             yield
         finally:
@@ -76,7 +190,17 @@ def _refs(manifest: dict) -> set[str]:
     return {row['relpath'] for row in [manifest['archive']['inventory'], *manifest['archive']['objects']]}
 
 
-def include_other_authority_repack_pins(cold: Path, materialized: Path, known: set[str]) -> set[str]:
+def include_other_authority_repack_pins(cold: Path, materialized: Path, known: set[str], *,
+                                       research_pin_root: Path | None = None) -> set[str]:
+    """Resolve fixed protections across the two local authorities within one stable read batch."""
+    from stockagent.data_sync.cold_primary import pin_read_batch
+    public = cold.parent.parent if cold.name == 'private-history' and cold.parent.name == '.local-state' else cold
+    with pin_read_batch(public):
+        return _other_authority_pins((public, public/'.local-state/private-history'), cold, materialized, known,
+                                     research_pin_root=research_pin_root)
+
+
+def _other_authority_pins(roots, cold, materialized, known, *, research_pin_root):
     """Recognize exact public/private pins without weakening unknown-pin checks.
 
     Both authorities share the materialization pin namespace. A valid private
@@ -84,8 +208,6 @@ def include_other_authority_repack_pins(cold: Path, materialized: Path, known: s
     because the other authority's cached manifest census has not caught up.
     """
     known = set(known)
-    public = cold.parent.parent if cold.name == 'private-history' and cold.parent.name == '.local-state' else cold
-    roots = (public, public/'.local-state/private-history')
     pin_root = materialized/'.stream-repack-pins'
     if pin_root.exists() or pin_root.is_symlink():
         if pin_root.is_symlink() or not pin_root.is_dir() or pin_root.resolve(strict=True) != pin_root:
@@ -164,6 +286,78 @@ def include_other_authority_repack_pins(cold: Path, materialized: Path, known: s
                 # The original protection reader still rejects an unresolved
                 # active pin; never convert a bad pin into permission to delete.
                 continue
+    # Ordinary fixed materializations and research pins share this protection
+    # namespace too. A valid private research source must not look missing to
+    # public retirement (or public historical training pins to private GC).
+    # Keep stream/training naming rules above; these are separate enrolled
+    # namespaces, not a fallback that accepts a malformed scoped pin.
+    fixed_pins = list(materialized.glob('*.pin.json'))
+    fixed_pins.extend(packed_retention._materialized_pin_paths(materialized/'pins'))
+    fixed_pins.extend(materialized.glob('*/*.READY.json'))
+    if research_pin_root is not None:
+        if (research_pin_root.is_symlink() or (research_pin_root.exists()
+                and (not research_pin_root.is_dir()
+                     or research_pin_root.resolve(strict=True) != research_pin_root))):
+            raise SnapshotError('research pin namespace redirected')
+        fixed_pins.extend(research_pin_root.glob('*/*.pin.json'))
+    if len(fixed_pins) > 4096:
+        raise SnapshotError('fixed protection namespace exceeds bound')
+    for pin in fixed_pins:
+        try:
+            if (pin.resolve(strict=True) != pin or not pin.is_file()
+                    or not 0 < pin.stat().st_size <= p.MAX_PACKED_PIN_BYTES):
+                continue
+            preview = json.loads(pin.read_bytes())
+            manifest = preview.get('manifest') if isinstance(preview, dict) else None
+            if not isinstance(preview, dict):
+                continue
+            compact = (set(preview) == {'schema_version', 'purpose', 'dataset', 'manifest', 'manifest_sha256'}
+                and type(preview['schema_version']) is int and preview['schema_version'] == 1
+                and preview['purpose'] == 'pending_tw_day_trade_strategy_deployment'
+                and isinstance(manifest, dict) and set(manifest) == {'snapshot_id'})
+            ready = (pin.name.endswith('.READY.json') and set(preview) == {
+                'inventory_sha256', 'manifest_sha256', 'snapshot_id', 'verified_at'})
+            if ready:
+                dataset, snapshot = pin.parent.name, preview['snapshot_id']
+                if pin.name != '.' + snapshot + '.READY.json':
+                    continue
+            elif isinstance(manifest, dict):
+                dataset = preview.get('dataset') if compact else manifest.get('dataset')
+                snapshot = manifest.get('snapshot_id')
+            else:
+                continue
+            dataset = p.validate_slug(dataset, 'fixed pin dataset')
+            snapshot = p.validate_slug(snapshot, 'fixed pin snapshot')
+            if preview.get('snapshot_id', snapshot) != snapshot or snapshot in known:
+                continue
+            for root in roots:
+                candidate = root/'manifests'/dataset/(snapshot+'.json')
+                if not candidate.exists() or candidate.is_symlink():
+                    continue
+                try:
+                    _regular(root, candidate.relative_to(root).as_posix())
+                    if compact or ready:
+                        # These legacy protection records contain a fixed
+                        # SHA, not the standard full pin. Recognize only an
+                        # OTHER authority's exact manifest; this adds retention
+                        # protection and makes no payload/readiness assertion.
+                        if root == cold:
+                            continue
+                        fixed = p.resolve_packed_snapshot_id(root, dataset, snapshot, require_objects=False)
+                        if (fixed.manifest_sha256 != p._validate_hash(preview['manifest_sha256'], 'protection SHA')
+                                or (ready and fixed.manifest['archive']['inventory']['sha256'] !=
+                                    p._validate_hash(preview['inventory_sha256'], 'protection inventory SHA'))
+                                or json.loads(pin.read_bytes()) != preview):
+                            continue
+                    else:
+                        fixed = p.resolve_packed_pin(root, pin, expected_dataset=dataset)
+                except (OSError, ValueError, TypeError, KeyError, SnapshotError):
+                    continue
+                if fixed.manifest['snapshot_id'] == snapshot:
+                    known.add(snapshot)
+                    break
+        except (OSError, ValueError, TypeError, KeyError, SnapshotError):
+            continue  # The full protection validator retains unresolved pins.
     return known
 
 
@@ -286,40 +480,78 @@ def catalog_references(catalog: Path, cold: Path, metadata: dict, targets: set[s
     return references
 
 
-def fresh_manifest_references(cold: Path, metadata: dict, targets: set[str], references: dict) -> set[str]:
+def fresh_manifest_references(cold: Path, metadata: dict, targets: set[str], references: dict,
+                              *, cache_root=None, reserve_bytes=0, stats=None) -> set[str]:
     known, current_paths = set(), set()
-    def inspect(entry):
-        # One no-follow metadata lookup covers both regular-file validation
-        # and the same five fields used by the existing signature contract.
-        info = entry.stat(follow_symlinks=False)
-        if not stat.S_ISREG(info.st_mode):
-            raise SnapshotError('cold manifest is not a regular file')
-        return Path(entry.path), (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    started = time.monotonic()
+    counters = {'contract': 'stockagent.manifest_reference_scan.v1',
+                'manifests_checked': 0, 'source_reads': 0, 'cache_hits': 0,
+                'cache_available': False}
+    def read_checked(item):
+        relative, observed = item
+        manifest = _read_manifest(cold, relative)
+        if signature(cold/relative) != observed:
+            raise SnapshotError('retirement manifest changed after census')
+        return relative, observed, manifest['snapshot_id'], _refs(manifest)
 
-    def manifest_entries():
-        with os.scandir(cold/'manifests') as datasets:
-            for dataset in datasets:
-                if not dataset.is_dir(follow_symlinks=False):
-                    raise SnapshotError('unexpected cold manifest namespace member')
-                with os.scandir(dataset.path) as manifests:
-                    for entry in manifests:
-                        if entry.name.endswith('.json'):
-                            yield entry
+    # Every invocation still freshly enumerates and stats every current name
+    # under the original owner. Only source-validated reference parsing is
+    # reusable, bound to the complete file signature and loaded validator.
+    try:
+        with ExitStack() as stack:
+            reference_cache = None
+            if cache_root is not None:
+                try:
+                    reference_cache = ManifestReferenceCache(
+                        cache_root, cold, MANIFEST_REFERENCE_VALIDATOR_SHA256,
+                        reserve_bytes=reserve_bytes)
+                except (OSError, ValueError, sqlite3.Error):
+                    pass  # Optional E metadata never authorizes a skipped source read.
+            if reference_cache is not None:
+                stack.callback(reference_cache.close)
+                counters['cache_available'] = True
+            pool = stack.enter_context(ThreadPoolExecutor(
+                max_workers=MANIFEST_STAT_WORKERS, thread_name_prefix='cold-manifest'))
+            entries = stack.enter_context(closing(iter_manifest_signatures(cold, pool,
+                workers=MANIFEST_STAT_WORKERS, batch_size=MANIFEST_STAT_BATCH)))
+            pending, pending_bytes = [], 0
 
-    # DrvFs metadata calls are independent but have significant per-call
-    # latency. Keep the scan under the original publication lock, bound both
-    # threads and memory, and merge results in the original directory order.
-    with ThreadPoolExecutor(max_workers=MANIFEST_STAT_WORKERS, thread_name_prefix='cold-manifest') as pool, \
-            closing(manifest_entries()) as entries:
-        while batch := tuple(itertools.islice(entries, MANIFEST_STAT_BATCH)):
-            for path, observed in pool.map(inspect, batch):
-                relative = path.relative_to(cold).as_posix()
-                current_paths.add(relative)
-                known.add(path.stem)
-                if same_file_signature(metadata.get(relative), observed):
-                    continue
-                for ref in _refs(_read_manifest(cold, relative)) & targets:
-                    references[ref].add(relative)
+            def flush():
+                nonlocal pending_bytes
+                for relative, observed, snapshot_id, all_refs in pool.map(read_checked, pending):
+                    counters['source_reads'] += 1
+                    if reference_cache is not None:
+                        reference_cache.put(relative, observed, snapshot_id, all_refs)
+                    for ref in all_refs & targets:
+                        references[ref].add(relative)
+                pending.clear()
+                pending_bytes = 0
+
+            for batch in entries:
+                for path, observed in batch:
+                    relative = path.relative_to(cold).as_posix()
+                    current_paths.add(relative)
+                    known.add(path.stem)
+                    counters['manifests_checked'] += 1
+                    if same_file_signature(metadata.get(relative), observed):
+                        continue
+                    cached = reference_cache.get(relative, observed) if reference_cache is not None else None
+                    if cached is not None:
+                        counters['cache_hits'] += 1
+                        for ref in cached & targets:
+                            references[ref].add(relative)
+                        continue
+                    if pending and (len(pending) >= MANIFEST_READ_BATCH
+                                    or pending_bytes + observed[2] > MANIFEST_READ_BYTES):
+                        flush()
+                    pending.append((relative, observed))
+                    pending_bytes += observed[2]
+                    if pending_bytes >= MANIFEST_READ_BYTES:
+                        flush()  # Oversized manifests are read singly, never truncated.
+                flush()
+    finally:
+        if stats is not None:
+            stats.update(counters, elapsed_seconds=time.monotonic()-started)
     # Previously retired catalog versions no longer own objects. This census
     # runs under the publication lock, so their absent names are authoritative.
     for owners in references.values():
@@ -358,19 +590,79 @@ def plan_member(cold: Path, kind: str, relative: str) -> dict:
             **({'placement': located} if located is not None else {})}
 
 
+class ReplacementGenerationDrift(SnapshotError):
+    def __init__(self, cold, target, receipt, binding):
+        super().__init__('replacement object generation changed; exact encoded SHA-256 recheck needed')
+        self.cold = cold
+        self.target = target
+        self.receipt = receipt
+        self.binding = binding
+
+
+def _check_replacement_generation(cold, stage, manifest_sha, row, target, original):
+    current = stream_repack._signature(target)
+    # Preserve the original inode, file attributes and content timestamp. A
+    # ctime change can still reflect a write, so require the whole encoded SHA.
+    if (not isinstance(original, list) or len(original) != len(current)
+            or original[5] == current[5] or current[3] != row['bytes']
+            or not stream_repack._generation_matches(target, original, [*current[:5], original[5], current[6]])):
+        raise SnapshotError('replacement object generation changed')
+    binding = {'contract':CONTRACT+'.replacement_generation', 'authority':str(cold),
+               'manifest_sha256':manifest_sha, 'relative':row['relpath'], 'encoded_sha256':row['sha256'],
+               'bytes':row['bytes'], 'installed_signature':original, 'verified_signature':current}
+    receipt = stage/('replacement-generation-'+row['sha256']+'.json')
+    if receipt.exists():
+        proof = json.loads(read_stable_bytes(receipt, maximum=4096))
+        if proof == binding:  # The first version persisted the binding only on a successful match.
+            return
+        if isinstance(proof, dict) and proof.get('binding') == binding:
+            if proof.get('observed_sha256') == row['sha256']:
+                return
+            raise SnapshotError('replacement object generation changed and exact SHA-256 differs')
+    raise ReplacementGenerationDrift(cold, target, receipt, binding)
+
+
+def retry_with_replacement_recheck(owner, *args, **kwargs):
+    """Verify one drifted immutable generation outside the D publication boundary."""
+    try:
+        return owner(*args, **kwargs)
+    except ReplacementGenerationDrift as drift:
+        kwargs['guard']()
+        target, expected = drift.target, drift.binding['verified_signature']
+        if target.resolve(strict=True) != target or stream_repack._signature(target) != expected:
+            raise SnapshotError('replacement object generation changed before SHA-256 recheck') from None
+        digest = p._installed_object_sha256(drift.cold, target)
+        if stream_repack._signature(target) != expected:
+            raise SnapshotError('replacement object generation changed during SHA-256 recheck') from None
+        kwargs['guard']()
+        atomic_write_json(drift.receipt, {'binding':drift.binding, 'observed_sha256':digest})
+        if digest != drift.binding['encoded_sha256']:
+            raise SnapshotError('replacement object generation changed and exact SHA-256 differs') from None
+    return owner(*args, **kwargs)
+
+
 def check_replacement(cold: Path, stage: Path, dataset: str, old_sha: str,
                       new_sha: str, new_id: str, prepared: dict):
     replacement = p.resolve_packed_snapshot_id(cold, dataset, new_id, require_objects=False)
+    legacy = (prepared.get('contract') == CONTRACT+'.legacy_fixed_pair.v1'
+              and LEGACY_E_PAIRS.get(dataset) == (old_sha,new_sha))
     if (replacement.manifest_sha256 != new_sha
-            or replacement.manifest.get('metadata', {}).get('physical_repack_original_manifest_sha256') != old_sha
+            or not legacy and replacement.manifest.get('metadata', {}).get('physical_repack_original_manifest_sha256') != old_sha
             or replacement.manifest['source']['files'] != prepared['files']
             or replacement.manifest['source']['logical_bytes'] != prepared['logical_bytes']):
         raise SnapshotError('replacement release differs from source-hashed build')
-    install = json.loads((stage/'install.json').read_text())
+    if legacy:
+        if (prepared.get('authority')!=str(cold) or prepared.get('old_manifest_sha256')!=old_sha
+                or prepared.get('new_manifest_sha256')!=new_sha or prepared.get('new_snapshot_id')!=new_id
+                or prepared.get('identity_sha256')!=stream_repack._identity(prepared)):
+            raise SnapshotError('legacy E replacement binding differs before retirement')
+        install = prepared
+    else:
+        install = json.loads((stage/'install.json').read_text())
     installed = {row['sha256']: row for row in install.get('installed', [])}
     new_refs = [replacement.manifest['archive']['inventory'], *replacement.manifest['archive']['objects']]
     if (install.get('new_manifest_sha256') != new_sha
-            or install.get('prepared_sha256') != prepared['identity_sha256']
+            or not legacy and install.get('prepared_sha256') != prepared['identity_sha256']
             or set(installed) != {row['sha256'] for row in new_refs}):
         raise SnapshotError('replacement installation journal differs')
     for row in new_refs:
@@ -378,10 +670,29 @@ def check_replacement(cold: Path, stage: Path, dataset: str, old_sha: str,
         # immutable object by hardlink. Its exact post-link signature is
         # recorded by the sharing transaction in the original install journal.
         target = p._read_object_path(cold, row['relpath'])
+        if legacy and (target != cold/row['relpath'] or (target.exists() and target.stat().st_dev != cold.stat().st_dev)):
+            raise SnapshotError('legacy E retirement is waiting for its encoded replacement on D')
         if target.is_symlink() or not target.is_file():
+            from stockagent.data_sync.drive_cold_handoff import request_return
+            if request_return(cold, dataset, new_id, new_sha, row['relpath']):
+                raise SnapshotError('replacement D payload is parked on Drive; exact return requested')
             raise SnapshotError('replacement placed object is missing or redirected')
-        if not stream_repack._signature_matches(target, installed[row['sha256']]['D_signature']):
-            raise SnapshotError('replacement object generation changed')
+        before = installed[row['sha256']]['D_signature']
+        if not stream_repack._signature_matches(target, before):
+            from stockagent.data_sync.drive_cold_handoff import accepts_returned_generation
+            if not accepts_returned_generation(cold, dataset, new_id, new_sha, row['relpath'], row['sha256'], target):
+                _check_replacement_generation(cold, stage, new_sha, row, target, before)
+    if prepared.get('packed_format') == 'historical-shared-v1':
+        from stockagent.data_sync.historical_shared_repack import CONTRACT as shared_contract
+        readback=json.loads(read_stable_bytes(stage/'shared-readback.json',maximum=32*1024**2))
+        if (readback.get('contract') != shared_contract+'.readback'
+                or readback.get('identity_sha256') != stream_repack._identity(readback)
+                or readback.get('manifest_sha256') != new_sha
+                or readback.get('source') != replacement.manifest['source']
+                or readback.get('result',{}).get('independently_reconstructed_files') != prepared['files']
+                or readback.get('result',{}).get('independently_reconstructed_bytes') != prepared['logical_bytes']
+                or readback.get('object_signatures') != {sha:row['D_signature'] for sha,row in installed.items()}):
+            raise SnapshotError('historical shared replacement lacks exact full streaming readback')
     return replacement
 
 
@@ -485,14 +796,14 @@ def save_journal(path: Path, journal: dict):
 
 
 def journalled_unlink(cold: Path, journal_path: Path, journal: dict, *, batch_size=64, guard=lambda: None,
-                      parallel_objects=1):
+                      parallel_objects=1, notify_syncthing=True):
     """Durably intent bounded exact batches; recover a partly unlinked batch."""
     items = journal['plan']['items']
     names = [item['relative'] for item in items]
     removed = journal.get('removed')
     pending = journal.get('pending')
     pending = [pending] if isinstance(pending, str) else pending
-    if (type(parallel_objects) is not int or not 1 <= parallel_objects <= 16
+    if (type(notify_syncthing) is not bool or type(parallel_objects) is not int or not 1 <= parallel_objects <= 16
             or not isinstance(removed, list) or len(set(names)) != len(names)
             or len(set(removed)) != len(removed) or not set(removed).issubset(names)
             or (pending is not None and (not isinstance(pending, list) or not pending
@@ -516,22 +827,27 @@ def journalled_unlink(cold: Path, journal_path: Path, journal: dict, *, batch_si
 
         def remove(item):
             path = member_path(cold, item, missing_ok=True)
+            counted = item.get('kind')=='object' and 'placement' not in item
+            measured = None
             if os.path.lexists(path):
                 if 'placement' not in item:
                     path = _regular(cold, item['relative'], allow_hardlinks=item.get('kind') == 'object')
                 if not stream_repack._signature_matches(path, item['signature']):
                     raise SnapshotError('retirement member changed before unlink')
+                info = path.lstat() if counted else None
                 try:
                     path.unlink()
                 except PermissionError:
                     if item.get('kind') != 'object':
                         raise
-                    return item['relative']
+                    return item['relative'],None
+                if info is not None and not os.path.lexists(path):
+                    measured=info.st_blocks*512 if info.st_nlink==1 else 0
             if 'placement' in item:
                 from stockagent.data_sync.packed_object_placement import retirement_path
                 locations, record, _path = retirement_path(cold, item['placement'], missing_ok=True)
                 locations.mark_retired(record, journal['plan_sha256'])
-            return None
+            return None,(item['relative'],measured) if counted else None
 
         # Only object-only batches may run out of order. Histories and
         # manifests remain serial and cannot be skipped ahead of objects.
@@ -543,7 +859,7 @@ def journalled_unlink(cold: Path, journal_path: Path, journal: dict, *, batch_si
                     pending = [item['relative'] for item in batch]
                     journal['pending'] = pending
                     save_journal(journal_path, journal)
-                busy_objects = [value for value in pool.map(remove, batch) if value is not None]
+                outcomes = list(pool.map(remove,batch))
         else:
             if not existing_intent:
                 for item in batch:
@@ -551,9 +867,17 @@ def journalled_unlink(cold: Path, journal_path: Path, journal: dict, *, batch_si
                 pending = [item['relative'] for item in batch]
                 journal['pending'] = pending
                 save_journal(journal_path, journal)
-            busy_objects = [value for item in batch if (value := remove(item)) is not None]
+            outcomes = [remove(item) for item in batch]
         for parent in sorted({member_path(cold, item, missing_ok=True).parent for item in batch}):
             p._fsync_directory(parent)
+        busy_objects=[busy for busy,_ in outcomes if busy is not None]
+        measured=[value for _,value in outcomes if value is not None]
+        if measured and cold in p._NATIVE_IMMUTABLE_ROOTS:
+            from stockagent.data_sync import frozen_sqlite_retirement as meter
+            try:
+                meter.record_batch(journal['plan_sha256'],cold.name,measured)
+            except (OSError,sqlite3.Error) as exc:
+                journal['allocation_measurement_error']=type(exc).__name__
         if busy_objects:
             # Keep the whole durable pending batch. A retry treats successfully
             # unlinked names as absent and rechecks each remaining generation.
@@ -568,7 +892,7 @@ def journalled_unlink(cold: Path, journal_path: Path, journal: dict, *, batch_si
     # be marked complete. A retry requeues an interrupted final notification;
     # a scan acknowledgement is not peer delivery or restore evidence.
     from stockagent.data_sync import syncthing_scan
-    if (cold.absolute() == syncthing_scan.CANONICAL_ROOT
+    if (notify_syncthing and cold.absolute() == syncthing_scan.CANONICAL_ROOT
             and (cold/syncthing_scan.D_PRIMARY_MARKER).is_file() and journal['removed']):
         syncthing_scan.queue_after_publish(cold, journal['dataset'],
                                            new_object_paths=tuple(journal['removed']))
@@ -577,19 +901,27 @@ def journalled_unlink(cold: Path, journal_path: Path, journal: dict, *, batch_si
 
 def retire(cold: Path, stage: Path, receipt: dict, *, catalog: Path, observation: Path,
            cache: Path, materialized: Path, retention_state: Path,
-           extra_locks=(), guard=lambda: None, apply=False) -> dict:
+           extra_locks=(), guard=lambda: None, apply=False,
+           manifest_cache_root=None, manifest_cache_reserve_bytes=0) -> dict:
     """Dry-run or journal and remove one exact old encoding's unused D names."""
     cold, stage = cold.absolute(), stage.absolute()
     dataset = p.validate_slug(receipt.get('dataset'), 'dataset')
     old_sha = p._validate_hash(receipt.get('old_manifest_sha256'), 'old SHA')
     new_sha = p._validate_hash(receipt.get('new_manifest_sha256'), 'new SHA')
     new_id = p.validate_slug(receipt.get('new_snapshot_id'), 'new snapshot')
+    from stockagent.data_sync import historical_repack as history
+    historical = receipt.get('state') == history.RECEIPT_STATE
+    legacy = legacy_e_pair(receipt)
     if (receipt.get('contract') != 'stockagent.source_local_exact_repack.v1'
-            or receipt.get('state') != 'new_D_head_committed_from_exact_E_source'
-            or receipt.get('source_mode') != 'D_streamed_to_E_dataset_pack'
+            or receipt.get('state') not in ('new_D_head_committed_from_exact_E_source', history.RECEIPT_STATE)
+            or not legacy and receipt.get('source_mode') != 'D_streamed_to_E_dataset_pack'
             or stage.is_symlink() or stage.resolve(strict=True) != stage):
         raise SnapshotError('retirement receipt or stage is not an enrolled streaming repack')
-    prepared = stream_repack._prepared_metadata(stage, dataset, old_sha)
+    if legacy:
+        with p._try_publication_lock(stage/'legacy-comparison-owner.lock'):
+            prepared = legacy_pair_preparation(cold,stage,receipt,guard)
+    else:
+        prepared = stream_repack._prepared_metadata(stage, dataset, old_sha)
     old_id = p.validate_slug(prepared['old_snapshot_id'], 'old snapshot')
     old_relative = f'manifests/{dataset}/{old_id}.json'
     journal_path = stage/'retirement.json'
@@ -631,6 +963,8 @@ def retire(cold: Path, stage: Path, receipt: dict, *, catalog: Path, observation
         # Another publisher may still own the old head. Check that cheap
         # blocker before reading the large catalog, then repeat at unlink.
         _require_not_current_head(cold, dataset, old_sha, old_id)
+        if historical:
+            history.require_protection(cold, retention_state, dataset, old_sha, new_sha, new_id)
         # This is only an early *negative* decision: a pin that names this
         # exact old version lets us yield without a full reference census.
         # Unrelated or unreadable pin metadata can never authorize removal;
@@ -648,11 +982,16 @@ def retire(cold: Path, stage: Path, receipt: dict, *, catalog: Path, observation
         guard()
         if _private_catalog_generation(catalog) != generation:
             raise SnapshotError('catalog changed during retirement')
-        known = fresh_manifest_references(cold, metadata, old_refs, references)
+        reference_scan = {}
+        known = fresh_manifest_references(cold, metadata, old_refs, references,
+            cache_root=manifest_cache_root, reserve_bytes=manifest_cache_reserve_bytes, stats=reference_scan)
         check_replacement(cold, stage, dataset, old_sha, new_sha, new_id, prepared)
+        if historical:
+            history.require_protection(cold, retention_state, dataset, old_sha, new_sha, new_id)
         _require_not_current_head(cold, dataset, old_sha, old_id)
         known.update((old_id, new_id))
-        known = include_other_authority_repack_pins(cold, materialized, known)
+        known = include_other_authority_repack_pins(cold, materialized, known,
+            research_pin_root=retention_state/'research-pins')
         protected, _, errors = packed_retention._local_protected_snapshot_ids(materialized, known,
             research_pin_root=retention_state/'research-pins',
             research_pin_marker=retention_state/packed_retention.RESEARCH_PIN_MARKER)
@@ -701,6 +1040,7 @@ def retire(cold: Path, stage: Path, receipt: dict, *, catalog: Path, observation
                 raise SnapshotError('references changed during retirement retry')
         if process_references_many([member_path(cold, item, missing_ok=True) for item in plan['items']]):
             raise SnapshotError('old release is used by a running process')
+        journal['manifest_reference_scan'] = {**reference_scan, 'observed_at_epoch': time.time()}
         if not apply:
             return {**journal, 'apply': False, 'reclaimable_bytes': sum(i['bytes'] for i in plan['items']
                                                                       if i['kind'] == 'object')}

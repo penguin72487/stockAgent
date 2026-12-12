@@ -6,7 +6,7 @@ attempt is never confused with a reconstructible version or a deletion proof.
 """
 from __future__ import annotations
 
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from datetime import UTC, datetime
 import fcntl
 import hashlib
@@ -18,28 +18,172 @@ import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import time
 from types import SimpleNamespace
 from urllib.parse import quote
 import uuid
+import zipfile
 
 from stockagent.data_sync.desync_snapshots import (
-    SnapshotError, _safe_relative_path, atomic_write_bytes, atomic_write_json, sha256_file,
+    SnapshotError, _safe_relative_path, atomic_write_bytes, atomic_write_json, sha256_file, validate_slug,
 )
+from stockagent.data_sync.completed_forward_capacity import CapacityDeferred
+from stockagent.data_sync.local_migration_window import COMMITTED_STATES
 from stockagent.data_sync.packed_snapshots import (
     IncompleteIncrementalWorkspace, PackedPublicationBusy, UnsafeSnapshotSymlink, _check_packed_read_authority, _iter_inventory,
-    _storage_extents,
+    _source_stat, _storage_extents, PAPER_JOURNAL_OBJECT,
     initialize_packed_layout, publish_packed_snapshot, resolve_latest_packed,
     resolve_packed_snapshot_id, verify_packed_snapshot,
 )
-from stockagent.data_sync.packed_metadata import MetadataRows
+from stockagent.data_sync.packed_metadata import MetadataRows, MetadataWorkspaceCapacity
+from stockagent.data_sync.archive_schedule import (MIGRATION_COMMIT_CONTRACT,
+    migration_identity as _identity, refresh_previous_record as _refresh_previous_record,
+    pending_local_preparation as _pending_local_preparation, source_refresh_control_root as _source_refresh_control_root)
 
 CONTRACT = "all_catalog_incremental_migration_v1"
 PRIVATE_RELATIVE = ".local-state/private-history"
-CONTROL_SCOPE = "recursive_mutable_controls_v18"
+CONTROL_SCOPE = "recursive_mutable_controls_v27"
+TW_PUBLIC_CONTROL_SCOPE = "tw_public_working_tables_v28"
 FROZEN_CONTROLS_INLINE_LIMIT = 4096
+FINLAB_ANNUAL_PART = re.compile(r'normalized/builds/[0-9a-f]{24}/part-[0-9]{4}\.parquet')
 MIGRATION_OPERATIONS = Path('/var/lib/stockagent/lakehouse-control/dataset-versions/operations')
 RECOVERY_PAUSE_CONTRACT = 'stockagent.dataset_recovery_migration_pause.v1'
+LOCAL_CAPTURE_STATES = frozenset({'preparing_local_sqlite', 'preparing_local_controls'})
+
+
+class _LocalSnapshotScheduled(Exception):
+    """The original activity will capture local inputs after releasing its cold catalog lease."""
+
+    def __init__(self, state="preparing_local_sqlite"):
+        self.state = state
+
+
+class _PublicationObjectCapacity(SnapshotError):
+    def __init__(self, encoded_bytes, available, reserve):
+        self.encoded_bytes = encoded_bytes
+        self.available = available
+        self.reserve = reserve
+        super().__init__('D space is reserved before the next sealed object write')
+
+
+class _ScratchOutsideOperation(SnapshotError):
+    """A committed source may still reference scratch from a prior operation."""
+
+
+def _local_preparation_path(operation, source, staging, directory, prefix):
+    from stockagent.data_sync import workspace_volume
+
+    config = workspace_volume.configuration()
+    workspace_volume.check(c=config)
+    workspace = Path(config["mount_point"])
+    expected = workspace / "migration/dataset-versions" / operation.name / directory
+    return (operation.parent == MIGRATION_OPERATIONS and staging.parent == expected
+            and re.fullmatch(prefix + r"-[0-9a-f]{32}", staging.name) is not None
+            and staging.resolve() == staging and source.resolve(strict=True) == source
+            and source.stat().st_dev in {workspace.stat().st_dev, Path("/").stat().st_dev})
+
+
+def _local_snapshot_path(operation, source, staging):
+    return _local_preparation_path(operation, source, staging, "sqlite-snapshots", "sqlite")
+
+
+def _local_control_path(operation, source, staging):
+    return _local_preparation_path(operation, source, staging, "controls", "controls")
+
+
+def _local_control_mounts(source: Path) -> tuple[tuple[Path, int, int], ...]:
+    """Bind the root and exact provider-overlay children for one capture."""
+    from stockagent.data_sync import provider_workspace, workspace_source_handoff as handoff, workspace_volume
+
+    roots = [source]
+    for name in provider_workspace.PROVIDERS:
+        if source != provider_workspace.ROOT / ('data_' + name):
+            continue
+        entry = provider_workspace.load()['providers'].get(name)
+        if entry is not None:
+            if provider_workspace.MIGRATION_FENCE.exists():
+                raise SnapshotError('provider control capture waits for the E migration handoff')
+            provider_workspace.check_entry(name, entry)
+            roots.extend(source / child['relative'] for child in entry.get('external_subtrees', ()))
+        break
+    workspace_checked = False
+    for name in handoff.registered_names():
+        scope = handoff._registered_scope(name)
+        if scope.source == source or not scope.source.is_relative_to(source):
+            continue
+        with handoff.selected_source(name):
+            installed = handoff.read_journal()
+        if installed is None or installed['state'] != 'active':
+            continue
+        if not workspace_checked:
+            workspace_volume.check()
+            workspace_checked = True
+        destination = Path(installed['destination'])
+        if (not provider_workspace.exact_mount(scope.source, destination)
+                or destination.stat().st_ino != installed.get('destination_inode')):
+            raise SnapshotError('registered E source subtree differs from its active handoff')
+        roots.append(scope.source)
+
+    def identity(root):
+        info = root.lstat()
+        return root, info.st_dev, info.st_ino
+    return tuple(identity(root) for root in sorted(set(roots), key=lambda path: (-len(path.parts), path)))
+
+
+def _record_e_capture_wait(row, error):
+    from stockagent.data_sync.workspace_volume import WorkspaceHeadroom
+
+    if (isinstance(error, CapacityDeferred) and 'requested_growth_bytes' in error.details
+            and error.details['reason'] in {'filesystem_headroom_exhausted',
+                                           'source_workspace_backing_headroom_exhausted'}):
+        row['E_capacity_wait'] = {key:error.details[key] for key in (
+            'available_bytes', 'minimum_free_bytes', 'reserved_and_requested_growth_bytes',
+            'requested_growth_bytes')}
+        row['E_capacity_wait']['observed_at_utc'] = _now()
+        if 'workspace_phase' in error.details:
+            row['E_capacity_wait']['workspace_phase'] = error.details['workspace_phase']
+    elif isinstance(error, WorkspaceHeadroom) and error.minimum_free_bytes == error.guest_minimum_free_bytes:
+        row['E_capacity_wait'] = {
+            'available_bytes': min(error.physical_available_bytes, error.guest_available_bytes),
+            'minimum_free_bytes': error.minimum_free_bytes,
+            'requested_growth_bytes': error.requested_growth_bytes,
+            'reserved_and_requested_growth_bytes': error.requested_growth_bytes,
+            'observed_at_utc': _now(),
+        }
+
+
+def _run_local_snapshot(operation, preparation, expected, attempt, dataset, capture, retry,
+                        *, state="preparing_local_sqlite"):
+    """Only the fixed operation's C journal and E scratch may change in this phase."""
+    try:
+        with _operation_owner(operation, wait_seconds=120):
+            current = json.loads((operation.parent.parent / "current.json").read_bytes())
+            progress_path = operation / "progress.json"
+            progress = json.loads(progress_path.read_bytes())
+            status = progress["datasets"].get(dataset, {})
+            if (current.get("operation_directory") != str(operation)
+                    or current.get("plan_sha256") != progress.get("plan_sha256")
+                    or status.get("attempt_id") != attempt or status.get("state") != state
+                    or json.loads(preparation.read_bytes()) != expected):
+                return 0
+            try:
+                from stockagent.data_sync.workspace_volume import migration_scratch
+
+                with migration_scratch(_historical_scratch_scope(dataset, status, Path('/srv/stockagent-packed'))
+                                       and operation.parent == MIGRATION_OPERATIONS):
+                    capture()
+            except (OSError, ValueError, SnapshotError, sqlite3.Error) as error:
+                status.update(state="waiting_retry", error_type=type(error).__name__, error=str(error),
+                              retry_at_unix=time.time()+retry)
+                _record_e_capture_wait(status, error)
+            else:
+                status.update(state="pending", retry_at_unix=0)
+            progress["updated_at_utc"] = _now()
+            atomic_write_json(progress_path, progress)
+    except PackedPublicationBusy:
+        return 3
+    return 0
 
 
 def _recovery_paused(path) -> bool:
@@ -62,8 +206,6 @@ def _recovery_paused(path) -> bool:
     return True
 
 
-def _identity(document):
-    return hashlib.sha256(json.dumps(document, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def _now():
@@ -85,19 +227,146 @@ def _require_capture_headroom(directory: Path, payload_bytes: int) -> None:
     # not guarantee that the Windows volume can grow. This inexpensive 9p
     # capacity query avoids starting PowerShell once per captured control file;
     # the workspace identity is independently admitted before creating a stage.
-    from stockagent.data_sync.workspace_volume import ENROLLMENT, configuration
+    from stockagent.data_sync.workspace_volume import ENROLLMENT, configuration, scratch_write_reserve
     if ENROLLMENT.exists() or ENROLLMENT.is_symlink():
         config = configuration()
         if directory.absolute().is_relative_to(Path(config['mount_point'])):
             physical = Path('/mnt/e')
             if physical.is_symlink() or not physical.is_mount():
                 raise SnapshotError('E workspace physical capacity mount is unavailable')
-            minimum = max(minimum, config['minimum_free_bytes'])
-            available = min(available, shutil.disk_usage(physical).free)
+            minimum = scratch_write_reserve(config)
+            physical_available = shutil.disk_usage(physical).free
+            if min(available, physical_available) < minimum + growth:
+                reason = ('source_workspace_backing_headroom_exhausted'
+                          if physical_available <= available else 'filesystem_headroom_exhausted')
+                raise CapacityDeferred(reason, available_bytes=min(available, physical_available),
+                    minimum_free_bytes=minimum, reserved_and_requested_growth_bytes=growth,
+                    requested_growth_bytes=growth)
+            return
     if available < minimum + growth:
         raise SnapshotError(
             f'migration capture scratch headroom insufficient: available={available}, '
             f'required_growth={growth}, minimum_free={minimum}; retain preparation and retry')
+
+
+def _source_workspace_growth(payload_bytes):
+    return (payload_bytes * 6 + 4)//5 + 1024**2
+
+
+def _historical_scratch_scope(dataset, row, cold):
+    from stockagent.data_sync.archive_schedule import RESUMABLE_SOURCE_PUBLICATIONS
+
+    return (cold == Path('/srv/stockagent-packed') and dataset in RESUMABLE_SOURCE_PUBLICATIONS
+            and not row.get('freshness_refresh') and not row.get('snapshot_id'))
+
+
+def _source_workspace_pack_budget():
+    """Size the next contiguous pack before requesting its actual E lease."""
+    from stockagent.data_sync import workspace_volume
+    from stockagent.data_sync.completed_forward_capacity import CONTROL_HEADROOM_BYTES, capacity_status
+
+    config = workspace_volume.configuration()
+    workspace, physical = Path(config['mount_point']), Path('/mnt/e')
+    if not workspace.is_mount() or not physical.is_mount() or physical.is_symlink():
+        return None  # The existing write admission still rejects missing mounts.
+    control = workspace / workspace_volume.CAPACITY_LEASE_DIRECTORY
+    try:
+        reserved = capacity_status(control, timeout_seconds=0.25)['reserved_growth_bytes']
+        available = min(shutil.disk_usage(workspace).free, shutil.disk_usage(physical).free)
+    except (OSError, SnapshotError):
+        return None
+    headroom = available - workspace_volume.scratch_write_reserve(config) - reserved - CONTROL_HEADROOM_BYTES
+    e_budget = max(1, (headroom - _source_workspace_growth(0)) * 5 // 6)
+    cold = Path(config.get('cold_root', ''))
+    if cold != Path('/srv/stockagent-packed') or not cold.is_mount():
+        return e_budget
+    # A permanently full disk can still receive a sealed E checkpoint later.
+    # Bound speculative output to one sequential buffer until D has runway.
+    # Keep whole members intact and let the native writer admit actual bytes.
+    from stockagent.data_sync.packed_snapshots import VOLATILE_SOURCE_PACK_BYTES
+    try:
+        writable = max(0, shutil.disk_usage(cold).free - _source_cold_minimum(cold))
+    except OSError:
+        return e_budget  # Final publication rechecks the mounted D authority.
+    rounded = writable // 65536 * 65536
+    # The file-level staging estimate includes ZIP headers. Leave room for
+    # deflate expansion and the final allocation unit before starting a wave.
+    d_budget = max(VOLATILE_SOURCE_PACK_BYTES, rounded - (rounded // 2048) - 65536)
+    return min(e_budget, d_budget)
+
+
+@contextmanager
+def _source_workspace_write(directory, payload_bytes):
+    """Reserve a single encode/census copy alongside the existing E users."""
+    from stockagent.data_sync import workspace_volume
+
+    config = workspace_volume.configuration()
+    workspace = Path(config['mount_point'])
+    if not directory.is_relative_to(workspace) or directory.resolve() != directory:
+        raise SnapshotError('scoped publication stage is outside the enrolled E workspace')
+    growth = _source_workspace_growth(payload_bytes)
+    token = hashlib.sha256(f'source-publication\0{directory}'.encode()).hexdigest()
+    with workspace_volume.reserve_write(growth, key=token, c=config):
+        yield growth
+
+
+def _active_workspace_relief(directory, shortfall, dataset=None):
+    """Only a fresh, independent E reclaim with enough measured candidates can fund this wait."""
+    from stockagent.data_sync.packed_object_placement import regular_document
+    if not Path(directory).is_relative_to('/srv/stockagent-workspace') or shortfall <= 0:
+        return False
+    now = time.time()
+    for filename, contract, state in (
+            ('finlab-capture-sharing.json', 'stockagent.finlab_capture_sharing.v1', 'sharing'),
+            ('replaced-finmind-census.json', 'stockagent.replaced_finmind_census.v1', 'checking_successor')):
+        if dataset == 'finlab-research' and state == 'sharing':
+            continue  # This relief needs the FinLab publication lock held by that encoder.
+        try:
+            value = regular_document(Path('/var/lib/stockagent-storage-pressure')/filename)
+        except (OSError, ValueError, SnapshotError):
+            continue
+        stamp, size, done = (value.get('observed_at_epoch'), value.get('candidate_bytes'), value.get('released_allocation_bytes'))
+        if (value.get('contract') == contract and value.get('state') == state and type(stamp) in (int, float)
+                and 0 <= now - stamp <= 90 and type(size) is int and type(done) is int
+                and 0 <= done <= size and shortfall <= size-done):
+            return True
+    return False
+
+
+@contextmanager
+def _catalog_staging_turn(directory, payload_bytes, *, wait_seconds, stopped, progress, dataset=None):
+    """Preserve a live encoder when the E write fits once another reservation ends."""
+    deadline = time.monotonic() + min(180, max(0, wait_seconds))
+    delay = 1
+    with ExitStack() as lease:
+        while True:
+            if stopped():
+                raise InterruptedError('original worker stopped before staging admission')
+            try:
+                admitted = lease.enter_context(_source_workspace_write(directory, payload_bytes))
+                break
+            except CapacityDeferred as error:
+                details = error.details
+                free, floor, own, reserved = (details.get(key) for key in ('available_bytes','minimum_free_bytes',
+                    'requested_growth_bytes','reserved_and_requested_growth_bytes'))
+                remaining = deadline - time.monotonic()
+                if (remaining <= 0 or details['reason'] not in
+                        {'filesystem_headroom_exhausted','source_workspace_backing_headroom_exhausted'}
+                        or any(type(n) is not int or n < 0 for n in (free,floor,own,reserved))):
+                    raise
+                another_reservation = 0 < own < reserved and floor + own <= free < floor + reserved
+                if not another_reservation and not (details['reason'] == 'filesystem_headroom_exhausted'
+                        and _active_workspace_relief(directory, floor + reserved - free, dataset)):
+                    raise
+                if progress:
+                    progress({'stage':'waiting_E_staging_turn','available_bytes':free,'minimum_free_bytes':floor,
+                              'requested_growth_bytes':own,'reserved_and_requested_growth_bytes':reserved,
+                              'acceptance':False})
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, 5)
+        # Errors raised while writing are returned to the publisher. Only an
+        # unsuccessful admission can be retried here; the body runs once.
+        yield admitted
 
 
 def migration_process_identity(pid=None):
@@ -108,6 +377,13 @@ def migration_process_identity(pid=None):
     fields = Path(f'/proc/{pid}/stat').read_text().rpartition(') ')[2].split()
     return {'pid': pid, 'start_ticks': int(fields[19]),
             'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip()}
+
+
+def _same_migration_process(owner):
+    try:
+        return migration_process_identity(owner['pid']) == {key:owner[key] for key in ('pid','start_ticks','boot_id')}
+    except (OSError, TypeError, ValueError, KeyError, IndexError):
+        return False
 
 
 def migration_owner_observation(directory, owner):
@@ -125,13 +401,7 @@ def migration_owner_observation(directory, owner):
             held = True
         if os.fstat(descriptor).st_ino != path.lstat().st_ino:
             raise ValueError('migration owner lock inode changed during status')
-        matches = False
-        if owner:
-            try:
-                matches = migration_process_identity(owner['pid']) == {
-                    key: owner[key] for key in ('pid', 'start_ticks', 'boot_id')}
-            except (OSError, ValueError, KeyError, IndexError):
-                pass
+        matches = _same_migration_process(owner)
         return {'lock_held': held, 'process_matches': matches}
     finally:
         os.close(descriptor)
@@ -151,11 +421,17 @@ def migration_entries(repo: Path, catalog: list[dict], policy: dict) -> list[dic
         if any(_source_path(entry).resolve() == root and not entry.get("excluded_subtrees")
                and not entry.get("included_root_files") for entry in bindings):
             continue
+        # A whole-root private observation uses this host's reader capability.
+        # An unrelated v3 subtree does not enroll the entire containing root.
+        reader_contract = ('packed-v3-content-alias' if any(
+            _source_path(entry).resolve() == root
+            and entry.get('reader_contract') == 'packed-v3-content-alias'
+            for entry in bindings) else 'packed-v2-chunks')
         entries.append({"dataset": "local-" + name[5:].replace("_", "-").lower(), "source": str(root),
             "publish": False, "role": "host-private-whole-root-preservation",
             "note": "Includes original catalog omissions locally only; no export or retirement grant.",
             "pack_buckets": 64, "loose_threshold_mib": 8,
-            "reader_contract": "packed-v2-chunks", "file_chunk_bytes": policy["file_chunk_bytes"],
+            "reader_contract": reader_contract, "file_chunk_bytes": policy["file_chunk_bytes"],
             "active_process_substrings": sorted({pattern for entry in bindings
                                                  for pattern in entry.get("active_process_substrings", [])}),
             "migration_root": name})
@@ -286,58 +562,114 @@ def private_history_root(parent: Path, policy: dict, *, initialize: bool = True)
     return root
 
 
+class _MigrationOwnerBusy(PackedPublicationBusy):
+    """The original catalog or operation journal is occupied."""
+
+
 @contextmanager
-def _operation_owner(directory: Path):
+def _operation_owner(directory: Path, *, wait_seconds=0):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     if directory.resolve() != directory:
         raise SnapshotError("migration journal must not be redirected")
-    descriptor = os.open(directory / "owner.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    lock = directory / "owner.lock"
+    descriptor = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise PackedPublicationBusy("the original migration operation is still active") from None
-        yield
+            if wait_seconds <= 0:
+                raise _MigrationOwnerBusy("the original migration operation is still active") from None
+            # flock(1) blocks on this same open file description. The grant
+            # survives the child and stays with this transaction until close.
+            code = subprocess.run(['/usr/bin/flock','--exclusive','--timeout',str(wait_seconds),str(descriptor)],
+                                  pass_fds=(descriptor,), timeout=wait_seconds+3, check=False).returncode
+            if code == 1:
+                raise _MigrationOwnerBusy("the original migration operation is still active") from None
+            if code or not os.path.samestat(os.fstat(descriptor), lock.lstat()):
+                raise SnapshotError('migration retirement did not receive its original lock')
+        yield descriptor
     finally:
         os.close(descriptor)
 
 
+@contextmanager
+def _local_census_turn(descriptor, current_path, binding, *, stopped, waiting):
+    """Retain the per-operation owner while offering D maintenance its own turn."""
+    lock = current_path.parent/'owner.lock'
+    original = os.fstat(descriptor)
+    fcntl.flock(descriptor, fcntl.LOCK_UN)
+    try:
+        yield
+    finally:
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if stopped():
+                    raise InterruptedError('original worker stopped waiting for the D publication turn') from None
+                waiting()
+                time.sleep(2)
+        current = json.loads(current_path.read_bytes())
+        if (not os.path.samestat(original, lock.lstat()) or lock.is_symlink()
+                or (current.get('operation_directory'), current.get('plan_sha256')) != binding):
+            raise PackedPublicationBusy('original operation changed while the local census ran')
+
+
+def _openbb_audit_scratch_paths(source: Path) -> list[str]:
+    """The file audit builds disposable owners.sqlite3 outside its durable manifest."""
+    state = source / '_state'
+    if source.name != 'data_openBB' or not state.is_dir() or state.is_symlink():
+        return []
+    with os.scandir(state) as entries:
+        return sorted('_state/' + entry.name for entry in entries
+                      if re.fullmatch(r'file-audit-[a-z0-9_]{8}', entry.name)
+                      and entry.is_dir(follow_symlinks=False))
+
+
 def _sqlite_databases(source: Path, excluded: list[str], *, progress=None) -> list[Path]:
-    """Discover databases, not arbitrary state to silently omit from coverage."""
-    result = []
-    examined, last_progress = 0, time.monotonic()
+    """Walk each directory once. Only candidate databases require file reads."""
+    ignored = {str(source / name) for name in excluded}
+    databases = []
+    examined = directories = 0
+    last_report = time.monotonic()
+
     def report():
+        nonlocal last_report
         if progress is not None:
             progress({"stage": "discovering_sqlite_states", "acceptance": False,
-                      "files_completed": 0, "files_total": None,
-                      "logical_bytes_processed": 0, "logical_bytes_total": None,
-                      "files_examined": examined, "sqlite_states_discovered": len(result)})
+                      "files_completed": 0, "files_total": None, "logical_bytes_processed": 0,
+                      "logical_bytes_total": None, "files_examined": examined,
+                      "sqlite_states_discovered": len(databases)})
+            last_report = time.monotonic()
+
     report()
-    def walk_error(error):
-        raise error
-    for directory, names, files in os.walk(source, followlinks=False, onerror=walk_error):
-        relative = Path(directory).relative_to(source)
-        names[:] = sorted(name for name in names
-                          if (relative / name).as_posix() not in excluded)
-        for name in sorted(files):
-            examined += 1
-            if examined % 1024 == 0 and time.monotonic() - last_progress >= 5:
-                last_progress = time.monotonic()
-                report()
-            # Reject by name first. A parquet/body does not need ANY file stat
-            # merely to discover a handful of native SQLite databases.
-            if not name.lower().endswith((".db", ".sqlite", ".sqlite3")):
-                continue
-            path = Path(directory) / name
-            if path.is_symlink():
-                continue
-            if path.relative_to(source).as_posix() in excluded:
-                continue
-            with path.open("rb") as stream:
-                if stream.read(16) == b"SQLite format 3\x00":
-                    result.append(path)
+    pending = [str(source)]
+    while pending:
+        directory = pending.pop()
+        directories += 1
+        if directories % 512 == 0 and time.monotonic() - last_report >= 5:
+            report()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.path not in ignored:
+                        pending.append(entry.path)
+                    continue
+                examined += 1
+                if examined % 1024 == 0 and time.monotonic() - last_report >= 5:
+                    report()
+                if not entry.name.lower().endswith((".db", ".sqlite", ".sqlite3")) or entry.path in ignored:
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+                with os.fdopen(os.open(entry.path, flags), "rb") as file:
+                    if stat.S_ISREG(os.fstat(file.fileno()).st_mode) and file.read(16) == b"SQLite format 3\x00":
+                        databases.append(Path(entry.path))
     report()
-    return result
+    # Keep the original parent-first order without sorting millions of unrelated file names.
+    return sorted(databases, key=lambda path: (path.relative_to(source).parts[:-1], path.name))
 
 
 def _snapshot_sqlite(database: Path, staging: Path, logical_path: str, *, progress=None) -> dict:
@@ -381,10 +713,12 @@ def _snapshot_sqlite(database: Path, staging: Path, logical_path: str, *, progre
             raise SnapshotError("native SQLite staging differs from its durable owned intent")
         if (staging / "snapshot.json").exists():
             proof = json.loads((staging / "snapshot.json").read_text())
-            payload = staging / "snapshot.sqlite3"
-            if (payload.is_symlink() or payload.stat().st_size != proof["snapshot_bytes"]
-                    or hash_snapshot(payload) != proof["snapshot_sha256"]):
-                raise SnapshotError("completed native SQLite backup changed")
+            from stockagent.data_sync.frozen_sqlite_workspace import materialized
+            with materialized(staging, proof) as complete:
+                payload = complete / "snapshot.sqlite3"
+                if (payload.is_symlink() or payload.stat().st_size != proof["snapshot_bytes"]
+                        or hash_snapshot(payload) != proof["snapshot_sha256"]):
+                    raise SnapshotError("completed native SQLite backup changed")
             return proof
     else:
         staging.mkdir(mode=0o700)
@@ -525,24 +859,61 @@ def _mutable_control_file_locations(source: Path) -> dict[str, tuple[str, ...]]:
     if source.name in {'shioaji', 'shioaji_1m'}:
         locations['.'] = ('download_report.csv',)
     if source.name in {'data_binance', 'data_bybit', 'data_okx'}:
-        locations.update({grain: ('.download.lock', 'download_report.csv')
+        locations.update({grain: ('.download.lock', 'download_report.csv', 'download_summary.json',
+                                   'acquisition_capacity.json')
                           for grain in ('1m', '15m', 'daily')})
+    if source.name == 'data_bybit':
+        from stockagent.data_sync.partitioned_publication_heads import (
+            BYBIT_ATOMIC_CSV_ADDITIONS, BYBIT_CONTRACT, working_reference,
+        )
+
+        locations['1m'] += ('symbols.csv',)
+        # The funding owner replaces each complete coverage report atomically.
+        locations['funding'] = ('funding_coverage.csv', 'funding_summary.json')
+        for path in BYBIT_ATOMIC_CSV_ADDITIONS:
+            directory, name = path.split('/')
+            locations[directory] += (name,)
+        for grain in ('1m', '15m', 'daily'):
+            scope = grain+'/_hot_tail'
+            directory = source/scope
+            if directory.exists():
+                if directory.resolve() != directory or not directory.is_dir():
+                    raise SnapshotError('Bybit hot-tail reference directory is redirected')
+                locations[scope] = tuple(member.name for member in directory.iterdir()
+                    if working_reference(scope+'/'+member.name, BYBIT_CONTRACT))
+    if source.name == 'data_taifex_public_history':
+        from stockagent.data_sync.partitioned_publication_heads import TAIFEX_TABLES
+
+        locations['rules/normalized'] = tuple(f'{name}.parquet.source.json' for name in TAIFEX_TABLES)
     if source.name in {'data_tw_futures', 'data_tw_index_futures'}:
         history = source / 'shioaji_history'
         if history.is_dir() and not history.is_symlink():
             for contract in sorted(history.iterdir()):
                 if not contract.is_symlink() and contract.is_dir():
                     locations['shioaji_history/' + contract.name] = ('download.lock',)
+    if source.name == 'data_tw_index_futures':
+        from stockagent.data_sync.partitioned_publication_heads import TW_INDEX_FUTURES_TABLES
+
+        locations['.'] = tuple(name+'.parquet.source.json' for name in TW_INDEX_FUTURES_TABLES)
     if source.name == 'data_tw_public':
         # Both original builders atomically publish these exact companions.
         # They are separate fixed observations, not a globally atomic pair.
+        from stockagent.data_sync.partitioned_publication_heads import (
+            TW_DAILY_CONTRACT, TW_DAILY_TABLES, TW_RESEARCH_TABLE, working_reference,
+        )
+
         locations['features'] = ('tw_public_stock_daily.summary.json',
-                                 'tw_public_research_wide_2014_v1.research.json')
-        from downloader.tw_public_contract import DAILY_CLOSE_CORE_DATASETS, DAILY_CLOSE_OPTIONAL_DATASETS
+                                 'tw_public_research_wide_2014_v1.research.json', TW_RESEARCH_TABLE+'.source.json')
         # _finish_historical_coverage_state uses _write_json and os.replace for
         # these exact market coverage records; data rows remain separate.
-        market_states = DAILY_CLOSE_CORE_DATASETS | DAILY_CLOSE_OPTIONAL_DATASETS | {'tpex_day_trade_eligibility'}
-        locations['state'] = tuple(sorted(name + '.json' for name in market_states))
+        locations['state'] = tuple(sorted(name + '.json' for name in TW_DAILY_TABLES))
+        # Use the producer's closed reference names without importing a
+        # downloader or walking the immutable historical partition trees.
+        references = {name+'.parquet.source.json' for name in TW_DAILY_TABLES}
+        with os.scandir(source) as files:
+            references.update(item.name for item in files if item.name.endswith('.parquet.source.json')
+                              and working_reference(item.name,TW_DAILY_CONTRACT))
+        locations['.'] = tuple(sorted(references))
         daily = source / 'shioaji/daily'
         if daily.exists() or daily.is_symlink():
             if daily.resolve() != daily or not daily.is_dir():
@@ -595,6 +966,18 @@ def _mutable_control_file_locations(source: Path) -> dict[str, tuple[str, ...]]:
         # and checks/ retain the original dated evidence. They are not raw
         # financial observations or permission to freeze arbitrary plan files.
         locations['announcements'] = ('head.json', 'repair_plan.json')
+        from stockagent.data_sync.partitioned_publication_heads import FINMIND_OPTION_WINDOWS
+
+        options = source / FINMIND_OPTION_WINDOWS
+        if options.exists() or options.is_symlink():
+            if options.resolve() != options or not options.is_dir():
+                raise SnapshotError('FinMind option checkpoint directory is redirected')
+            for directory in options.iterdir():
+                if not re.fullmatch(r'[a-f0-9]{64}', directory.name):
+                    continue
+                if directory.is_symlink() or not directory.is_dir():
+                    raise SnapshotError('FinMind option task directory is redirected')
+                locations[FINMIND_OPTION_WINDOWS+'/'+directory.name] = ('plan.json',)
     if source.name == 'data_openBB':
         # The priority queue and L1 compactor own these atomic control heads.
         # Probe exact names on retry instead of rescanning millions of shards.
@@ -650,6 +1033,238 @@ def _validate_frozen_control(raw: bytes, *, json_control: bool, json_lines: bool
             raise SnapshotError('public source journal has an incomplete final record')
         for line in raw.splitlines():
             json.loads(line)
+
+
+def _finlab_part_donor_root(source):
+    from stockagent.data_sync import provider_workspace
+    if source == provider_workspace.ROOT / 'data_finlab':
+        placement = provider_workspace.check_path(source)
+        if placement is not None:
+            return Path(placement['destination'])
+    return source
+
+
+def _share_sealed_finlab_part(source, target, logical, *, captured=None, donor_root=None):
+    """Keep one inode for an exact, producer-sealed annual part and its private capture."""
+    from stockagent.data_sync.desync_snapshots import _fsync_directory, rename_without_overwrite
+    from stockagent.data_sync.immutable_cache_files import payload_info, stable_payload_hash
+
+    if source.name != 'data_finlab' or FINLAB_ANNUAL_PART.fullmatch(logical) is None:
+        return None
+    original = (donor_root or source) / logical
+    if (original.resolve(strict=True) != original or target.parent.resolve(strict=True) != target.parent
+            or not original.samefile(source / logical)):
+        raise SnapshotError('FinLab annual capture path is redirected')
+    donor = payload_info(original)
+    if (donor['mode'] != 0o444 or donor['uid'] != os.geteuid() or donor['gid'] != os.getegid()
+            or donor['xattrs'] or donor['device'] != target.parent.stat().st_dev):
+        return None
+    old = None
+    if captured is not None:
+        old = payload_info(target)
+        if (old['device'], old['inode']) == (donor['device'], donor['inode']):
+            return None
+        if (captured.get('capture_kind') != 'closed_atomic_published_payload' or captured.get('path') != str(target)
+                or old['mode'] != 0o600 or old['uid'] != os.geteuid() or old['gid'] != os.getegid()
+                or old['nlink'] != 1 or old['xattrs'] or old['size'] != captured['bytes']
+                or donor['size'] != old['size']):
+            return None
+    temporary = target.with_name('.capture-' + uuid.uuid4().hex + '.partial')
+    try:
+        # Linking through the enrolled E path also works when the producer
+        # path is a separate bind mount of the same ext4 filesystem.
+        try:
+            os.link(original, temporary, follow_symlinks=False)
+        except OSError as error:
+            import errno
+            if error.errno in (errno.EXDEV, errno.ENOENT, errno.EMLINK, errno.EOPNOTSUPP):
+                return None
+            raise
+        linked = payload_info(temporary)
+        if any(linked[k] != donor[k] for k in ('device', 'inode', 'size', 'mtime_ns', 'mode', 'uid', 'gid', 'xattrs')):
+            return None
+        digest = stable_payload_hash(temporary, linked)
+        if old is None:
+            rename_without_overwrite(temporary, target)
+        else:
+            if digest != captured['sha256'] or stable_payload_hash(target, old) != digest:
+                return None
+            if payload_info(target) != old:
+                raise SnapshotError('FinLab frozen capture changed before sharing')
+            os.replace(temporary, target)
+        _fsync_directory(target.parent)
+        return {'path': str(target), 'sha256': digest, 'bytes': linked['size'],
+                'capture_kind': 'closed_atomic_published_payload'}
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def share_prepared_finlab_parts(*, apply, guard, progress):
+    """Coalesce closed FinLab captures in the existing pressure owner's turn."""
+    from scripts.run_private_subset_reuse_queue import _current_operation
+    from stockagent.data_sync import packed_snapshots as packed, workspace_volume
+    from stockagent.data_sync.cold_primary import _check_d_primary_mount
+    from stockagent.data_sync.packed_object_placement import regular_document
+
+    config = workspace_volume.configuration()
+    workspace = Path(workspace_volume.check(c=config)['mount_point'])
+    cold = Path(config['cold_root'])
+    _check_d_primary_mount(cold)
+    floor = workspace_volume.catalog_write_reserve(config)
+    operation, catalog = _current_operation(MIGRATION_OPERATIONS.parent)
+    target_bytes = workspace_volume.catalog_reclaim_target(floor, datasets=catalog['datasets'])
+    source = Path(__file__).resolve().parents[2] / 'data_finlab'
+    donor = _finlab_part_donor_root(source)
+    report = {'shared_files': 0, 'released_allocation_bytes': 0, 'target_bytes': target_bytes}
+    def sample(state):
+        return {**report, 'state': state, 'available_bytes': shutil.disk_usage(workspace).free}
+    if shutil.disk_usage(workspace).free >= target_bytes:
+        return sample('target_met')
+    if (catalog['datasets'].get('finlab-research', {}).get('state') != 'waiting_retry'
+            or donor == source or not donor.is_relative_to(workspace)):
+        return sample('waiting_source_owner')
+    prep_path = operation / 'preparations/finlab-research.json'
+    prep = regular_document(prep_path, limit=16 * 1024**2)
+    staging = Path(prep['controls_staging'])
+    if (prep.get('source') != str(source) or prep.get('dataset') != 'finlab-research'
+            or staging.parent != _migration_scratch_root(operation, create=False) / 'controls'
+            or not re.fullmatch('controls-[a-f0-9]{32}', staging.name)
+            or staging.resolve(strict=True) != staging or stat.S_IMODE(staging.stat().st_mode) != 0o700
+            or staging.stat().st_uid != os.geteuid() or staging.stat().st_dev != workspace.stat().st_dev
+            or regular_document(staging.with_suffix('.intent.json')).get('source') != str(source)):
+        raise SnapshotError('FinLab preparation differs from the enrolled private workspace')
+    candidates = []
+    for logical, proof in prep['controls'].items():
+        if not re.fullmatch(r'normalized/builds/[0-9a-f]{24}/part-[0-9]{4}\.parquet', logical):
+            continue
+        target = staging / logical
+        if proof.get('path') != str(target) or proof.get('capture_kind') != 'closed_atomic_published_payload':
+            continue
+        try:
+            current, saved = (donor / logical).lstat(), target.lstat()
+        except FileNotFoundError:
+            continue
+        if (stat.S_ISREG(current.st_mode) and stat.S_IMODE(current.st_mode) == 0o444
+                and stat.S_ISREG(saved.st_mode) and stat.S_IMODE(saved.st_mode) == 0o600
+                and saved.st_nlink == 1 and current.st_size == saved.st_size == proof.get('bytes')):
+            candidates.append((saved.st_blocks * 512, logical, proof))
+    candidates.sort(key=lambda entry: -entry[0])
+    report.update(candidate_files=len(candidates), candidate_bytes=sum(row[0] for row in candidates), examined_files=0)
+    if not apply:
+        return sample('planned')
+    # The private publisher takes this dataset lock before using any census.
+    # Yield it between groups, including when a new catalog turn selects FinLab.
+    lock = cold / PRIVATE_RELATIVE / '.local-state/locks/publish-finlab-research.lock'
+    prep_identity = prep_path.stat()
+    for start in range(0, len(candidates), 8):
+        guard()
+        try:
+            with packed._try_publication_lock(lock):
+                observed, status = _current_operation(MIGRATION_OPERATIONS.parent)
+                if (observed != operation or status['datasets']['finlab-research'].get('state') != 'waiting_retry'
+                        or not os.path.samestat(prep_identity, prep_path.stat())):
+                    return sample('waiting_source_owner')
+                for size, logical, proof in candidates[start:start+8]:
+                    if _share_sealed_finlab_part(source, staging / logical, logical, captured=proof, donor_root=donor):
+                        report['shared_files'] += 1
+                        report['released_allocation_bytes'] += size
+                    report['examined_files'] += 1
+        except PackedPublicationBusy:
+            return sample('waiting_source_owner')
+        progress(sample('sharing'))
+        if shutil.disk_usage(workspace).free >= target_bytes:
+            return sample('target_met')
+    return sample('checked')
+
+
+def retire_replaced_finmind_census(*, apply, guard, progress):
+    """Retire only a previous operation's disposable index after checking its successor."""
+    from scripts.run_private_subset_reuse_queue import _current_operation
+    from stockagent.data_sync import workspace_volume
+    from stockagent.data_sync.immutable_cache_files import payload_info, stable_payload_hash
+    from stockagent.data_sync.packing_checkpoint import SourceCensusCheckpoint
+    from stockagent.data_sync.packed_object_placement import regular_document
+
+    dataset = 'finmind-free'
+    config = workspace_volume.configuration()
+    workspace = Path(workspace_volume.check(c=config)['mount_point'])
+    floor = workspace_volume.catalog_write_reserve(config)
+    active, current = _current_operation(MIGRATION_OPERATIONS.parent)
+    row = current['datasets'].get(dataset, {})
+    scope = Path('source-census-checkpoints') / dataset / _identity({
+        'dataset':dataset, 'previous_refresh_receipt':(row.get('freshness_refresh') or {}).get('previous_receipt')})
+    result = {'state':'no_candidate', 'target_bytes':floor, 'released_allocation_bytes':0}
+    if row.get('domain') != 'host_private' or row.get('source') != str(Path(__file__).resolve().parents[2] / 'data_finmind'):
+        return result
+    successor = _migration_scratch_root(active, create=False) / scope
+    if not (successor / 'census.sqlite').is_file():
+        return result
+    new = SourceCensusCheckpoint(successor, None)
+    keep = new._read_record()
+    if not keep or keep.get('state') != 'sealed':
+        return result
+    root = workspace / 'migration/dataset-versions'
+    available = shutil.disk_usage(workspace).free
+    for directory in sorted(root.iterdir()):
+        previous = MIGRATION_OPERATIONS / directory.name
+        if (previous == active or not re.fullmatch('[a-f0-9]{16}-[a-f0-9]{32}', directory.name)
+                or not (directory / scope / 'census.json').is_file() or not previous.is_dir()):
+            continue
+        with _operation_owner(previous):
+            guard()
+            if directory != _migration_scratch_root(previous, create=False):
+                raise SnapshotError('previous census is outside its operation')
+            old_progress = regular_document(previous/'progress.json', limit=16*1024**2)
+            old_row = old_progress.get('datasets', {}).get(dataset, {})
+            try:
+                old_update = datetime.fromisoformat(old_progress['updated_at_utc'])
+                active_start = datetime.fromisoformat(current['created_at_utc'])
+            except (TypeError, ValueError, KeyError):
+                continue
+            if (old_progress.get('contract') != CONTRACT or old_row.get('source') != row['source']
+                    or old_row.get('domain') != row['domain'] or _same_migration_process(old_progress.get('runtime_owner'))
+                    or old_update.tzinfo is None or active_start.tzinfo is None or old_update >= active_start
+                    or not re.fullmatch('[a-f0-9]{64}', str(old_progress.get('plan_sha256')))
+                    or not previous.name.startswith(old_progress['plan_sha256'][:16]+'-')
+                    or _current_operation(MIGRATION_OPERATIONS.parent)[0] != active):
+                continue
+            prior = SourceCensusCheckpoint(directory / scope, None)
+            old = prior._read_record()
+            if not old or old.get('state') not in ('sealed', 'superseded'):
+                continue
+            if not os.path.lexists(prior.index):
+                # A crash after the original unlink can leave a planned receipt.
+                # Its recovery closes the journal without claiming bytes a second time.
+                if apply and old['state'] == 'superseded':
+                    prior.retire_superseded()
+                continue
+            if available >= floor and old['state'] != 'superseded':
+                return {**result, 'state':'target_met', 'available_bytes':available}
+            info = payload_info(prior.index)
+            if (info['size'] != old.get('bytes') or info['nlink'] != 1 or info['xattrs']
+                    or info['device'] != workspace.stat().st_dev):
+                raise SnapshotError('previous FinMind census identity differs')
+            if not apply:
+                return {**result, 'state':'planned', 'candidate_bytes':info['allocated']}
+            progress({**result, 'state':'checking_successor', 'candidate_bytes':info['allocated']})
+            successor_info = payload_info(new.index)
+            if (successor_info['size'] != keep.get('bytes') or stable_payload_hash(new.index, successor_info) != keep.get('sha256')
+                    or new._read_record() != keep):
+                raise SnapshotError('FinMind census checksum differs')
+            if (_current_operation(MIGRATION_OPERATIONS.parent)[0] != active or prior._read_record() != old
+                    or new._read_record() != keep or payload_info(new.index) != successor_info):
+                raise SnapshotError('FinMind census selection changed during verification')
+            guard()
+            prior.retire_superseded(replaced_receipt=old)
+            retired = regular_document(prior.root / ('census-retirement-' + old['sha256'] + '.json'))
+            if (prior.index.exists() or retired.get('state') != 'retired'
+                    or retired.get('allocated_bytes_reclaimed') != info['allocated']):
+                raise SnapshotError('previous FinMind census retirement has no matching receipt')
+            result.update(state='retired', released_allocation_bytes=info['allocated'],
+                          successor_sha256=keep['sha256'], retired_sha256=old['sha256'],
+                          available_bytes=shutil.disk_usage(workspace).free)
+            return result
+    return {**result, 'available_bytes':available}
 
 
 def _freeze_streamed_observation(original: Path, target: Path, logical: str, *,
@@ -738,8 +1353,70 @@ def _freeze_streamed_observation(original: Path, target: Path, logical: str, *,
     raise AssertionError('bounded published capture did not return or reject')
 
 
+def _freeze_futures_contract_catalog(source, staging, frozen, excluded):
+    """Freeze the code table and the producer receipt that commits exactly those bytes."""
+    from stockagent.data_sync.packed_member_stream import read_stable_bytes
+
+    csv_name = 'taifex_contract_codes.csv'
+    manifest_name = 'taifex_contract_codes.manifest.json'
+    if {csv_name, manifest_name}.intersection(excluded):
+        return
+    previous = frozen.get(manifest_name)
+    previous_raw = None
+    if previous is not None:
+        pinned = Path(previous['path'])
+        if not pinned.is_relative_to(staging):
+            raise SnapshotError('fixed TAIFEX catalog receipt is outside its preparation')
+        previous_raw = read_stable_bytes(pinned, maximum=64*1024)
+        if len(previous_raw) != previous['bytes'] or hashlib.sha256(previous_raw).hexdigest() != previous['sha256']:
+            raise SnapshotError('fixed TAIFEX catalog receipt changed')
+
+    def matches(raw, digest, size):
+        body = json.loads(raw)
+        return (isinstance(body, dict) and body.get('dataset') == 'taifex_contract_codes'
+                and body.get('sha256') == digest and type(body.get('size')) is int and body['size'] == size)
+
+    csv_row = frozen.get(csv_name)
+    if csv_row is not None:
+        if previous_raw is not None and matches(previous_raw, csv_row['sha256'], csv_row['bytes']):
+            return
+        raise SnapshotError('fixed TAIFEX catalog CSV lacks its matching receipt')
+    csv_path, manifest_path = source/csv_name, source/manifest_name
+    if previous is None and not os.path.lexists(csv_path) and not os.path.lexists(manifest_path):
+        return
+    # Two separate atomic producer renames can straddle a read. Only a
+    # matching commitment can authorize the pair, including after a retry.
+    for _ in range(3):
+        csv = read_stable_bytes(csv_path, maximum=4*1024**2)
+        digest = hashlib.sha256(csv).hexdigest()
+        raw = previous_raw
+        if raw is None or not matches(raw, digest, len(csv)):
+            raw = read_stable_bytes(manifest_path, maximum=64*1024)
+        if matches(raw, digest, len(csv)):
+            break
+    else:
+        raise SnapshotError('TAIFEX catalog CSV is waiting for its matching producer receipt')
+    pair = staging/('taifex-catalog-' + hashlib.sha256(raw).hexdigest())
+    pair.mkdir(mode=0o700, exist_ok=True)
+    if pair.resolve(strict=True) != pair or pair.stat().st_uid != os.geteuid() or stat.S_IMODE(pair.stat().st_mode) != 0o700:
+        raise SnapshotError('TAIFEX catalog pair staging differs')
+    for name, payload in ((csv_name, csv), (manifest_name, raw)):
+        if name == manifest_name and previous is not None and previous_raw == raw:
+            continue
+        path = pair/name
+        if os.path.lexists(path):
+            if read_stable_bytes(path, maximum=4*1024**2) != payload:
+                raise SnapshotError('TAIFEX catalog pair staging changed')
+        else:
+            _require_capture_headroom(pair, len(payload))
+            atomic_write_bytes(path, payload, mode=0o600, durable=True)
+        frozen[name] = {'path': str(path), 'sha256': hashlib.sha256(payload).hexdigest(), 'bytes': len(payload)}
+    if previous is not None and previous_raw != raw:
+        frozen[manifest_name]['previous_observed_receipt'] = previous
+
+
 def _freeze_controls(source: Path, staging: Path, excluded: list[str], *, existing=None,
-                     progress=None, upgrade_from=None) -> dict:
+                     progress=None, upgrade_from=None, local_mounts=(), immutable_paper_journal=False) -> dict:
     """Freeze bounded controls and known atomically published mutable outputs.
 
     Unknown in-place writers are NOT silently accepted: the canonical source
@@ -750,19 +1427,24 @@ def _freeze_controls(source: Path, staging: Path, excluded: list[str], *, existi
     """
     staging.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     intent_path = staging.with_suffix(".intent.json")
-    intent = {"contract": CONTROL_SCOPE, "source": str(source), "excluded": sorted(excluded)}
+    scope = TW_PUBLIC_CONTROL_SCOPE if source.name == 'data_tw_public' else CONTROL_SCOPE
+    intent = {"contract": scope, "source": str(source), "excluded": sorted(excluded)}
     if intent_path.exists():
         previous_intent = json.loads(intent_path.read_bytes())
         if intent_path.is_symlink() or previous_intent not in tuple(
                 {**intent, "contract": version} for version in
-                (CONTROL_SCOPE, "recursive_mutable_controls_v2", "recursive_mutable_controls_v3",
+                (scope, CONTROL_SCOPE, "recursive_mutable_controls_v2", "recursive_mutable_controls_v3",
                  "recursive_mutable_controls_v4", "recursive_mutable_controls_v5",
                  "recursive_mutable_controls_v6", "recursive_mutable_controls_v7",
                  "recursive_mutable_controls_v8", "recursive_mutable_controls_v9",
                  "recursive_mutable_controls_v10", "recursive_mutable_controls_v11",
                  "recursive_mutable_controls_v12", "recursive_mutable_controls_v13",
                  "recursive_mutable_controls_v14", "recursive_mutable_controls_v15",
-                 "recursive_mutable_controls_v16", "recursive_mutable_controls_v17")):
+                 "recursive_mutable_controls_v16", "recursive_mutable_controls_v17",
+                 "recursive_mutable_controls_v18", "recursive_mutable_controls_v19",
+                 "recursive_mutable_controls_v20", "recursive_mutable_controls_v21",
+                 "recursive_mutable_controls_v22", "recursive_mutable_controls_v23",
+                 "recursive_mutable_controls_v24", "recursive_mutable_controls_v25", "recursive_mutable_controls_v26")):
             raise SnapshotError("control freeze intent changed")
         if previous_intent != intent:
             # Expand the named control scope without replacing retained
@@ -777,7 +1459,11 @@ def _freeze_controls(source: Path, staging: Path, excluded: list[str], *, existi
             or stat.S_IMODE(staging.stat().st_mode) != 0o700):
         raise SnapshotError("control freeze staging is not private")
     frozen = dict(existing or {})
+    if source.name == 'data_tw_futures':
+        _freeze_futures_contract_catalog(source, staging, frozen, excluded)
+    finlab_parts = _finlab_part_donor_root(source) if source.name == 'data_finlab' else None
     examined = 0
+    scan_total = None
     captured_bytes = sum(row["bytes"] for row in frozen.values())
     last_progress = time.monotonic()
     def report():
@@ -786,7 +1472,8 @@ def _freeze_controls(source: Path, staging: Path, excluded: list[str], *, existi
                       "files_completed": 0, "files_total": None,
                       "logical_bytes_processed": 0, "logical_bytes_total": None,
                       "files_examined": examined, "controls_frozen": len(frozen),
-                      "control_bytes_frozen": captured_bytes})
+                      "control_bytes_frozen": captured_bytes,
+                      **({'control_scan_total':scan_total} if scan_total is not None else {})})
     report()
     control_names = {"state.json", "manifest.json", "checkpoint.json", "cursor.json", "current.json",
                      "status.json", "progress.json", "history.json", "active_run.json", ".sync.lock"}
@@ -803,7 +1490,11 @@ def _freeze_controls(source: Path, staging: Path, excluded: list[str], *, existi
                         'recursive_mutable_controls_v11', 'recursive_mutable_controls_v12',
                         'recursive_mutable_controls_v13', 'recursive_mutable_controls_v14',
                         'recursive_mutable_controls_v15', 'recursive_mutable_controls_v16',
-                        'recursive_mutable_controls_v17', CONTROL_SCOPE}:
+                        'recursive_mutable_controls_v17', 'recursive_mutable_controls_v18',
+                        'recursive_mutable_controls_v19', 'recursive_mutable_controls_v20',
+                        'recursive_mutable_controls_v21', 'recursive_mutable_controls_v22',
+                        'recursive_mutable_controls_v23', 'recursive_mutable_controls_v24',
+                        'recursive_mutable_controls_v25', 'recursive_mutable_controls_v26', CONTROL_SCOPE, scope}:
         # Completed recursive censuses only need named delta probes. v4 added
         # reports/atomic outputs; v5 added rule-only TAIFEX, v6 news controls.
         # v7 adds native CEX reports/lock epochs and the official feature table;
@@ -819,6 +1510,16 @@ def _freeze_controls(source: Path, staging: Path, excluded: list[str], *, existi
         # v16 adds the FinLab overlay's exact token/year closed outputs.
         # v17 adds only the two reviewed mutable null-audit JSON reports.
         # v18 adds exact TW market-coverage states and Shioaji daily tables.
+        # v19 freezes each CEX collector's atomically replaced grain summary.
+        # v20 binds the Bybit one-minute symbol roster written by the collector.
+        # v21 observes the exact TAIFEX working-table references.
+        # v22 applies the same fixed binding to published Bybit hot-tail references.
+        # v23 freezes the two atomic Bybit funding coverage reports.
+        # v24 freezes the grain-level acquisition capacity observations.
+        # v25 observes the published TW daily market table references.
+        # v26 observes the original Taiwan index futures working table references.
+        # v27 captures FinMind option plans and the TW research feature reference.
+        # TW v28 adds provider references, keeping other producers' censuses intact.
         # Large receipt
         # trees are observed directly into cold packs, never millions of copies.
         # Never rewalk millions of raw files or replace retained observations.
@@ -847,9 +1548,18 @@ def _freeze_controls(source: Path, staging: Path, excluded: list[str], *, existi
     else:
         walks = os.walk(source, followlinks=False, onerror=walk_error)
     for directory, names, files in walks:
-        relative = Path(directory).relative_to(source)
+        directory = Path(directory)
+        expected_device = None
+        if local_mounts:
+            root, expected_device, expected_inode = next(row for row in local_mounts if directory.is_relative_to(row[0]))
+            info = directory.lstat()
+            if info.st_dev != expected_device or (root == directory and info.st_ino != expected_inode):
+                raise SnapshotError("local control capture crossed outside its fixed source mounts")
+        relative = directory.relative_to(source)
         names[:] = sorted(name for name in names
                           if (relative / name).as_posix() not in excluded)
+        if immutable_paper_journal and directory == source and not names:
+            scan_total = len(files)
         for name in sorted(files):
             examined += 1
             if (progress is not None and examined % 1024 == 0
@@ -877,20 +1587,35 @@ def _freeze_controls(source: Path, staging: Path, excluded: list[str], *, existi
             logical = (relative / name).as_posix()
             if logical in frozen or logical in excluded:
                 continue
-            original = Path(directory) / name
+            original = directory / name
             before = original.lstat()
+            if expected_device is not None and before.st_dev != expected_device:
+                raise SnapshotError("local control capture crossed outside its fixed source mounts")
             if not stat.S_ISREG(before.st_mode) or (not (published_payload or streamed_control)
                                                    and before.st_size > 64 * 1024**2):
                 if published_payload or streamed_control:
                     raise SnapshotError(f'published mutable payload exceeds its bounded capture: {logical}')
                 continue
             target = staging / logical
+            # The journal publisher installs readonly hash-named objects without
+            # replacement. The packed inventory checks the address against the
+            # member digest. Adopt any capture already installed by an older worker.
+            if (immutable_paper_journal and not before.st_mode & 0o222
+                    and PAPER_JOURNAL_OBJECT.fullmatch(logical) and not os.path.lexists(target)):
+                continue
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             if target.resolve() != target or target.is_symlink():
                 raise SnapshotError("control freeze target is redirected")
             if published_payload or streamed_control:
                 streamed_jsonl = streamed_control and name.endswith('.jsonl')
                 openbb_supervisor = source.name == 'data_openBB' and logical == 'logs/supervisor.log'
+                shared = None
+                if published_payload and source.name == 'data_finlab' and not os.path.lexists(target):
+                    shared = _share_sealed_finlab_part(source, target, logical, donor_root=finlab_parts)
+                if shared is not None:
+                    frozen[logical] = shared
+                    captured_bytes += shared['bytes']
+                    continue
                 frozen[logical] = _freeze_streamed_observation(original, target, logical,
                     capture_kind=('verified_operational_log_prefix' if openbb_supervisor else
                                   'stable_operational_jsonl' if streamed_jsonl else 'stable_operational_log')
@@ -936,8 +1661,119 @@ def _freeze_controls(source: Path, staging: Path, excluded: list[str], *, existi
     return frozen
 
 
+
+
 def _preparation_path(args, dataset):
-    return args.migration_state.absolute() / "preparations" / (dataset + ".json")
+    return getattr(args, 'source_control_root', args.migration_state).absolute() / 'preparations' / (dataset + '.json')
+
+
+def _finmind_preparation_base(args, source):
+    from stockagent.data_sync.packed_member_stream import read_stable_bytes
+
+    base_path = getattr(args, 'finmind_previous_receipt', None)
+    if base_path is None:
+        return None, {}, {}
+    previous_path = Path(base_path)
+    try:
+        base = json.loads(read_stable_bytes(previous_path, maximum=16*1024**2))
+        if (not isinstance(base, dict) or base.get('contract') != 'stockagent.whole_root_refresh_previous.v1'
+                or base.get('dataset') != 'finmind-free' or base.get('source_root') != source.name
+                or _identity(base) != previous_path.stem):
+            return None, {}, {}
+        previous = base['previous']
+        sha = previous['manifest_sha256']
+        if (previous.get('state') not in COMMITTED_STATES or not re.fullmatch(r'[a-f0-9]{64}', sha)
+                or not isinstance(previous.get('snapshot_id'), str)):
+            return None, {}, {}
+        publication = previous['publication']
+        if publication.get('state') != 'published':
+            return None, {}, {}
+        states = {row['source_relative']:row for row in publication.get('sqlite_states', [])}
+        controls = publication.get('frozen_control_files', {})
+        if 'frozen_controls_receipt' in publication:
+            pin = publication['frozen_controls_receipt']
+            path = Path(pin['path'])
+            origin = previous_path.parent.parent.parent
+            if (not path.is_relative_to(origin) or path.parent.name != 'preparations'
+                    or path.name != 'finmind-free.json'):
+                return None, {}, {}
+            raw = read_stable_bytes(path, maximum=256*1024**2)
+            document = json.loads(raw)
+            controls = document['controls']
+            if (hashlib.sha256(raw).hexdigest() != pin['sha256'] or document['dataset'] != 'finmind-free'
+                    or document['source'] != str(source) or len(controls) != pin['files']):
+                return None, {}, {}
+        if not isinstance(controls, dict):
+            return None, {}, {}
+        return {'snapshot_id':previous['snapshot_id'], 'manifest_sha256':sha}, states, controls
+    except (OSError, TypeError, ValueError, KeyError, AttributeError, SnapshotError):
+        return None, {}, {}  # Bootstrap a complete preparation if its comparison base cannot be read.
+
+
+def _reuse_finmind_sqlite(cold, frozen, row, earlier):
+    """Reuse an exact D generation after comparing a fresh native backup and its controls."""
+    from stockagent.data_sync import packed_snapshots as packed
+
+    if (not earlier or earlier.get('consistent_state') != row['consistent_state']
+            or earlier.get('dataset') != row['dataset']):
+        return None
+    try:
+        with packed._try_publication_lock(cold/'.local-state/locks/publish-retention-global.lock', shared=True):
+            fixed = resolve_packed_snapshot_id(cold, row['dataset'], earlier['snapshot_id'])
+            metadata = fixed.manifest.get('metadata', {})
+            if (fixed.manifest_sha256 != earlier['manifest_sha256']
+                    or metadata.get('role') != 'private_consistent_sqlite_state'
+                    or metadata.get('source_relative') != row['source_relative']):
+                return None
+            items = {item['path']:item for item in packed._load_inventory(cold, fixed.manifest)}
+            if set(items) != {'snapshot.sqlite3', 'snapshot.json', 'backup-intent.json'}:
+                return None
+            proof = row['consistent_state']
+            for name, item in items.items():
+                path = frozen/name
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or item['kind'] != 'file' or item['mode'] != stat.S_IMODE(info.st_mode):
+                    return None
+                sha = proof['snapshot_sha256'] if name == 'snapshot.sqlite3' else sha256_file(path)
+                if (item['sha256'] != sha or item['size'] != info.st_size
+                        or name == 'snapshot.sqlite3' and info.st_size != proof['snapshot_bytes']):
+                    return None
+            return fixed
+    except (OSError, KeyError, ValueError, SnapshotError):
+        return None  # The normal snapshot publisher retains ownership and verifies a missing donor.
+
+
+def _finmind_preparation_delta(path, prepared, base, previous_states, previous_controls):
+    def identity(row, kind):
+        if kind == 'sqlite':
+            state = row['consistent_state']
+            return {**{key:row[key] for key in ('dataset','snapshot_id','manifest_sha256')},
+                    'sha256':state['snapshot_sha256'], 'bytes':state['snapshot_bytes']}
+        return {key:row[key] for key in ('sha256','bytes')}
+
+    current = {row['source_relative']:row for row in prepared['sqlite_states']}
+    receipt = {'contract':'stockagent.finmind_prepared_batch_delta.v1', 'dataset':'finmind-free',
+               'scope':'native_sqlite_and_frozen_controls', 'base':base, 'scopes':{}}
+    for kind, before, after in (('sqlite', previous_states, current),
+                                ('controls', previous_controls, prepared['controls'])):
+        old = {name:identity(row, kind) for name,row in before.items()}
+        updated = {name:identity(row, kind) for name,row in after.items()}
+        changes = {name:row for name,row in updated.items() if row != old.get(name)}
+        receipt['scopes'][kind] = {'members':len(updated), 'unchanged':len(updated)-len(changes),
+            'inventory_sha256':_identity(updated), 'changed':changes,
+            'missing_from_current_preparation':sorted(old.keys()-updated.keys())}
+    digest = _identity(receipt)
+    target = path.parent.parent/'finmind-prepared-deltas'/(digest+'.json')
+    if target.is_symlink() or target.parent.resolve() != target.parent:
+        raise SnapshotError('FinMind prepared batch delta is redirected')
+    if target.exists():
+        if _identity(json.loads(target.read_bytes())) != digest:
+            raise SnapshotError('FinMind prepared batch delta changed after sealing')
+    else:
+        atomic_write_json(target, receipt, durable=True)
+    return {'receipt':str(target), 'identity':digest, 'baseline_bound':base is not None,
+            'counts':{key:{'members':row['members'], 'changed':len(row['changed']), 'unchanged':row['unchanged']}
+                      for key,row in receipt['scopes'].items()}}
 
 
 def _repack_evidence_workspace() -> Path:
@@ -947,7 +1783,7 @@ def _repack_evidence_workspace() -> Path:
     return Path(config['mount_point'])
 
 
-def _reconcile_prepared_sqlite(entry: dict, args, cold: Path, prepared: dict) -> None:
+def _reconcile_prepared_sqlite(entry: dict, args, cold: Path, prepared: dict, *, states=None) -> None:
     """Follow exact physical encodings of the already-frozen SQLite observation.
 
     Reuse the original backup's bytes and clocks. A missing manifest may have
@@ -955,7 +1791,7 @@ def _reconcile_prepared_sqlite(entry: dict, args, cold: Path, prepared: dict) ->
     still an error. The final reference is persisted while retirement is fenced.
     """
     from stockagent.data_sync import packed_snapshots as packed, repack_generation_evidence as evidence
-    for row in prepared['sqlite_states']:
+    for row in prepared['sqlite_states'] if states is None else states:
         try:
             fixed = resolve_packed_snapshot_id(cold, row['dataset'], row['snapshot_id'])
         except FileNotFoundError:
@@ -989,6 +1825,323 @@ def _reconcile_prepared_sqlite(entry: dict, args, cold: Path, prepared: dict) ->
             raise SnapshotError('prepared SQLite release identity changed')
 
 
+def _sqlite_archive_layout_confirmed(cold, dataset, manifest):
+    from stockagent.data_sync import packed_sqlite_delta as delta
+    if manifest.get('schema_version') == delta.SCHEMA:
+        return manifest['archive'].get('format') == delta.FORMAT and delta.eligible(dataset,manifest.get('metadata'))
+    from stockagent.data_sync.repack_generation_evidence import source_layout_confirmed
+    from stockagent.data_sync.packed_snapshots import sparse_pack_reference
+    objects = manifest.get('archive', {}).get('objects')
+    return (isinstance(objects, list) and bool(objects)
+            and all(item.get('kind') == 'pack' and not sparse_pack_reference(item) for item in objects)
+            and source_layout_confirmed(cold, dataset, manifest))
+
+
+def _upgrade_prepared_sqlite(entry: dict, args, cold: Path, prepared: dict, *, states=None,
+                            bind_preparation=True) -> None:
+    """Re-encode this owner's frozen SQLite states without a new live backup.
+
+    Old parent/research references remain valid. A crash after publication but
+    before rebinding may adopt only an exact same-observation successor; never
+    overwrite another SQLite observation's newer head.
+    """
+    from stockagent.data_sync import packed_snapshots as packed
+
+    def logical_inventory(selected):
+        with closing(packed._iter_inventory(cold, selected.manifest)) as rows:
+            return [{key: row[key] for key in ('path', 'kind', 'mode', 'size', 'sha256', 'target') if key in row}
+                    for row in rows]
+
+    for row in prepared['sqlite_states'] if states is None else states:
+        state_wall, state_cpu = time.monotonic(), time.process_time()
+        old = resolve_packed_snapshot_id(cold, row['dataset'], row['snapshot_id'])
+        if old.manifest_sha256 != row['manifest_sha256']:
+            raise SnapshotError('prepared SQLite layout source identity changed')
+        if _sqlite_archive_layout_confirmed(cold, row['dataset'], old.manifest):
+            continue
+        metadata = old.manifest.get('metadata', {})
+        if (metadata.get('role') != 'private_consistent_sqlite_state'
+                or metadata.get('source_relative') != row['source_relative']
+                or metadata.get('shared_export') != 'false' or metadata.get('nas_export') != 'false'):
+            raise SnapshotError('prepared SQLite layout belongs to another source owner')
+        current = resolve_latest_packed(cold, row['dataset'], require_objects=False)
+        repack_source = old
+        saved = None
+        if current.manifest_sha256 != old.manifest_sha256:
+            inherited = {key: value for key, value in current.manifest.get('metadata', {}).items()
+                         if key != 'physical_repack_original_manifest_sha256'}
+            original = {key: value for key, value in metadata.items()
+                        if key != 'physical_repack_original_manifest_sha256'}
+            if inherited != original or logical_inventory(current) != logical_inventory(old):
+                # The original bound release is still valid; its source owner
+                # must not republish it over a genuinely different observation.
+                continue
+            if _sqlite_archive_layout_confirmed(cold, row['dataset'], current.manifest):
+                saved = current
+            else:
+                repack_source = current
+        if saved is None:
+            source = Path(row['retained_snapshot_staging'])
+            if not source.is_dir():
+                continue  # Preserve the binding; absence is not permission to resnapshot live SQLite.
+            if source.is_symlink() or source.resolve(strict=True) != source:
+                raise SnapshotError('prepared SQLite layout source is redirected')
+            reporter = getattr(args, 'publication_progress', None)
+            from stockagent.data_sync.repack_generation_evidence import source_layout_confirmed
+            objects = repack_source.manifest['archive']['objects']
+            sparse_only = (any(packed.sparse_pack_reference(obj) for obj in objects)
+                           and all(obj['kind']=='pack' for obj in objects)
+                           and source_layout_confirmed(cold, row['dataset'], repack_source.manifest))
+            from stockagent.data_sync import packed_sqlite_delta as delta
+            from stockagent.data_sync.frozen_sqlite_workspace import materialized
+            successor_meta={**metadata,'physical_repack_original_manifest_sha256':repack_source.manifest_sha256}
+            with materialized(source, row.get('consistent_state')) as complete:
+                try:
+                    saved = delta.publish(cold,row['dataset'],complete,node_id=args.node_id,metadata=successor_meta,
+                                          expected=repack_source.manifest_sha256,progress=getattr(args,'frame_progress',None),
+                                          migration_restore_waiver=getattr(args,'migration_restore_waiver',None),
+                                          consistent_state=(row.get('consistent_state') if getattr(args,'migration_restore_waiver',None)
+                                                            else None),
+                                          guard=getattr(args,'compaction_guard',lambda:None)) if sparse_only else None
+                except (delta.FrameScratchFull,delta.FrameInstallDeferred):
+                    # Remove the tiny member's oversized dependency now. Future
+                    # observations still use the measured block writer.
+                    if row['dataset']=='finmind-free-state-c368b1aca9d7':
+                        raise
+                    saved = None
+                if saved is None:
+                    saved = publish_packed_snapshot(cold, row['dataset'], complete,
+                        node_id=args.node_id, pack_layout='source-dataset-v1', pack_target_bytes=0,
+                        compression_level=1,
+                        # A whole-file blob is still uncompressed. Keep the complete
+                        # frozen observation in its streaming ZIP/ZIP64 pack instead.
+                        loose_file_threshold_bytes=repack_source.manifest['source']['logical_bytes'] + 1,
+                        large_file_layout='whole-file-v1', file_chunk_bytes=repack_source.manifest['archive'].get('file_chunk_bytes'),
+                        batch_directory_fsync=True, publication_lock_nonblocking=True,
+                        repack_exact_manifest_sha256=repack_source.manifest_sha256,
+                        **({'repack_sparse_members_only': True} if sparse_only else {}),
+                        metadata=successor_meta,
+                        **({'progress': lambda event: reporter({**event, 'stage': 'upgrading_frozen_sqlite_state',
+                            'sqlite_substage': event.get('stage'), 'sqlite_state_identity': row['dataset']})}
+                           if reporter is not None else {}))
+        # Fsync the binding before the parent can reference it. Existing old
+        # manifests/payloads and every live/research pin remain untouched.
+        with packed._try_publication_lock(cold/'.local-state/locks/publish-retention-global.lock', shared=True):
+            fixed = resolve_packed_snapshot_id(cold, row['dataset'], saved.manifest['snapshot_id'])
+            if fixed.manifest_sha256 != saved.manifest_sha256:
+                raise SnapshotError('prepared SQLite layout successor changed before binding')
+            row.setdefault('physical_layout_upgrades', []).append({
+                'old_snapshot_id': old.manifest['snapshot_id'], 'old_manifest_sha256': old.manifest_sha256,
+                'snapshot_id': saved.manifest['snapshot_id'], 'manifest_sha256': saved.manifest_sha256,
+                'original_consistent_state_unchanged': True, 'old_release_removed': False,
+                'repacked_manifest_sha256': repack_source.manifest_sha256,
+                'old_stored_bytes': old.manifest['archive']['stored_bytes'],
+                'stored_bytes': saved.manifest['archive']['stored_bytes'],
+                'old_object_count': old.manifest['archive']['object_count'],
+                'object_count': saved.manifest['archive']['object_count'],
+                'logical_bytes': saved.manifest['source']['logical_bytes'],
+                'wall_seconds': time.monotonic() - state_wall,
+                'cpu_seconds': time.process_time() - state_cpu,
+                'observed_at_utc': _now()})
+            row.update(snapshot_id=saved.manifest['snapshot_id'], manifest_sha256=saved.manifest_sha256)
+            if bind_preparation:
+                atomic_write_json(_preparation_path(args, entry['dataset']), prepared, durable=True)
+
+
+def compact_frozen_head(cold, dataset, expected, *, operations, node_id, guard, admit, progress=None):
+    """Publish from an already frozen SQLite source, leaving historical preparation records intact."""
+    from stockagent.data_sync import packed_snapshots as packed
+    from stockagent.data_sync.repack_generation_evidence import source_layout_confirmed
+
+    current = resolve_latest_packed(cold, dataset, require_objects=False)
+    upstream = current.manifest.get('metadata', {}).get('physical_repack_original_manifest_sha256')
+    if current.manifest_sha256 != expected and upstream != expected:
+        return None
+    parent, separator, suffix = dataset.rpartition('-state-')
+    if not separator or not re.fullmatch('[0-9a-f]{12}', suffix):
+        return None
+    packed.validate_slug(parent, 'dataset')
+    if operations.is_symlink() or operations.resolve() != operations:
+        raise SnapshotError('frozen source registry is redirected')
+    # Only local control metadata is searched. No cold payload census or live database backup.
+    for directory in sorted(operations.glob('*'), reverse=True):
+        if not re.fullmatch(r'[0-9a-f]{16}-[0-9a-f]{32}', directory.name):
+            continue
+        path = directory/'preparations'/(parent+'.json')
+        if not path.is_file():
+            continue
+        if path.resolve(strict=True) != path:
+            raise SnapshotError('frozen SQLite preparation is redirected')
+        def read_binding():
+            preparation = json.loads(path.read_bytes())
+            if preparation.get('contract') != CONTRACT or preparation.get('dataset') != parent:
+                raise SnapshotError('frozen SQLite preparation owner differs')
+            return next((item for item in preparation.get('sqlite_states', [])
+                         if item.get('dataset') == dataset and item.get('manifest_sha256') == expected), None)
+        if read_binding() is None:
+            continue
+        with _operation_owner(directory):
+            row = read_binding()
+            if row is None:
+                continue
+            plan_file = directory/'plan.json'
+            if plan_file.resolve() != plan_file:
+                raise SnapshotError('frozen SQLite operation plan is redirected')
+            plan = json.loads(plan_file.read_bytes())
+            fixed_plan = _identity({'catalog':plan['catalog'], 'policy':plan['policy']})
+            if (plan.get('contract') != CONTRACT or plan.get('plan_sha256') != fixed_plan
+                    or not directory.name.startswith(fixed_plan[:16]+'-')
+                    or not any(entry.get('dataset') == parent and entry.get('publish') is False
+                               for entry in plan['catalog'])):
+                raise SnapshotError('frozen SQLite source is outside its private operation plan')
+            source = Path(row['retained_snapshot_staging'])
+            if (source.parent not in {directory/'sqlite-snapshots', _migration_scratch_root(directory, create=False)/'sqlite-snapshots'}
+                    or not re.fullmatch(r'sqlite-[0-9a-f]{32}', source.name)
+                    or source.resolve() != source):
+                raise SnapshotError('frozen SQLite stage differs from the registered operation')
+            if not source.is_dir() and current.manifest_sha256 == expected:
+                continue
+            fixed = resolve_packed_snapshot_id(cold, dataset, row['snapshot_id'], require_objects=False)
+            if fixed.manifest_sha256 != expected:
+                raise SnapshotError('frozen source manifest changed')
+            objects = fixed.manifest['archive']['objects']
+            sparse = [item for item in objects if packed.sparse_pack_reference(item)]
+            if (not sparse or any(item['kind'] != 'pack' for item in objects)
+                    or not source_layout_confirmed(cold, dataset, fixed.manifest)):
+                return None
+            # ZIP members, the new inventory and bounded manifest/control metadata.
+            new_bytes = sum(item['logical_bytes'] for item in sparse)
+            budget = new_bytes + 2*fixed.manifest['archive']['inventory']['bytes'] + 1024**2
+            if current.manifest_sha256 == expected:
+                admit(budget)
+            else:
+                guard()
+            args = SimpleNamespace(migration_state=directory, node_id=node_id,frame_progress=progress,compaction_guard=guard,
+                                   publication_progress=lambda _: guard())
+            _upgrade_prepared_sqlite({'dataset':parent}, args, cold, {'sqlite_states':[row]},
+                                    states=[row], bind_preparation=False)
+            if row['manifest_sha256'] == expected:
+                raise SnapshotError('streaming repack fixed head changed')
+            return row['physical_layout_upgrades'][-1]
+    return None
+
+
+def upgrade_prepared_sqlite_archives(repo: Path, configuration: dict, *, apply=False) -> dict:
+    """Finite layout maintenance under the original activity/operation owners.
+
+    Uses only states registered in the current operation's original catalog
+    and preparations. Never resets its cycle, resumes source backup, creates
+    live SQLite observations, retires a release or starts another scheduler.
+    """
+    import stat
+    from stockagent.data_sync.dataset_version_layout import version_policy
+    from scripts.run_bounded_storage_maintenance import TradingPriorityGuard
+
+    state = Path(configuration['state_root']).absolute()
+    if type(apply) is not bool or state.is_symlink() or state.resolve(strict=True) != state:
+        raise SnapshotError('SQLite layout control root or apply mode is invalid')
+    root = state/'dataset-versions'
+    parent = Path(configuration['cold_root']).absolute()
+    _check_packed_read_authority(parent)
+    descriptor = os.open(state/'activity-lease.lock', os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(descriptor, 'r+b') as lease:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise SnapshotError('SQLite layout activity lease is not regular')
+        fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        with _operation_owner(root):
+            current = json.loads((root/'current.json').read_bytes())
+            operation = Path(current['operation_directory'])
+            if (operation.parent != root/'operations' or not operation.is_dir()
+                    or operation.resolve(strict=True) != operation):
+                raise SnapshotError('SQLite layout operation is outside its original owner')
+            with _operation_owner(operation):
+                plan = json.loads((operation/'plan.json').read_bytes())
+                if plan.get('contract') != CONTRACT or plan.get('plan_sha256') != current.get('plan_sha256'):
+                    raise SnapshotError('SQLite layout operation plan changed')
+                cold = private_history_root(parent, version_policy(repo))
+                result = {'contract': 'stockagent.prepared_sqlite_layout_upgrade.v1',
+                    'state': 'planned', 'observed_at_utc': _now(), 'apply': apply,
+                    'operation_directory': str(operation), 'states': [],
+                    'source_retirement': False, 'NAS_accepted': False,
+                    'independent_D_readback': False, 'live_sqlite_backups': 0}
+                progress_path = operation/'sqlite-layout-upgrade.json'
+                guard = TradingPriorityGuard()
+                last_progress = 0.0
+                def progress(event):
+                    nonlocal last_progress
+                    guard.check()
+                    if time.monotonic()-last_progress >= 5:
+                        atomic_write_json(progress_path, {**result, 'state': 'working',
+                            'progress': event, 'observed_at_utc': _now()})
+                        last_progress = time.monotonic()
+                args = SimpleNamespace(migration_state=operation, node_id=configuration.get('node_id'),
+                                       publication_progress=progress)
+                try:
+                    progress_path = operation/'progress.json'
+                    progress_state = json.loads(progress_path.read_bytes()) if progress_path.exists() else {}
+                    for entry in plan['catalog']:
+                        if entry.get('publish') is not False:
+                            continue
+                        args.source_control_root = _source_refresh_control_root(operation, entry['dataset'],
+                            progress_state.get('datasets', {}).get(entry['dataset'], {}).get('freshness_refresh'))
+                        path = _preparation_path(args, entry['dataset'])
+                        if not path.is_file():
+                            continue
+                        if path.is_symlink():
+                            raise SnapshotError('SQLite layout preparation is redirected')
+                        prepared = json.loads(path.read_bytes())
+                        if (prepared.get('contract') != CONTRACT or prepared.get('dataset') != entry['dataset']):
+                            raise SnapshotError('SQLite layout preparation owner differs')
+                        rows = prepared.get('sqlite_states', [])
+                        if not rows:
+                            continue
+                        published = []
+                        for row in rows:
+                            has_id, has_sha = bool(row.get('snapshot_id')), bool(row.get('manifest_sha256'))
+                            if has_id and has_sha:
+                                published.append(row)
+                            elif (has_id or has_sha or prepared.get('state') != 'preparing'
+                                    or row.get('native_backup_state') not in {'pending','snapshot_ready'}):
+                                raise SnapshotError('invalid partial SQLite publication binding')
+                            else:
+                                result['states'].append({'parent_dataset':entry['dataset'], 'dataset':row['dataset'],
+                                    'state':'waiting_original_snapshot', 'layout_confirmed':False, 'upgraded':False,
+                                    'old_release_removed':False})
+                        before = {row['dataset']: row['manifest_sha256'] for row in published}
+                        if apply and published:
+                            guard.check()
+                            _reconcile_prepared_sqlite(entry, args, cold, prepared, states=published)
+                            _upgrade_prepared_sqlite(entry, args, cold, prepared, states=published)
+                        for row in published:
+                            confirmed = None
+                            if apply:
+                                selected = resolve_packed_snapshot_id(cold, row['dataset'], row['snapshot_id'])
+                                if selected.manifest_sha256 != row['manifest_sha256']:
+                                    raise SnapshotError('SQLite layout final binding changed')
+                                confirmed = _sqlite_archive_layout_confirmed(cold, row['dataset'], selected.manifest)
+                            result['states'].append({'parent_dataset': entry['dataset'], 'dataset': row['dataset'],
+                                'old_manifest_sha256': before[row['dataset']], 'manifest_sha256': row['manifest_sha256'],
+                                'source_stage_present': Path(row['retained_snapshot_staging']).is_dir(),
+                                'layout_confirmed': confirmed,
+                                'upgraded': before[row['dataset']] != row['manifest_sha256'],
+                                **({'logical_bytes': selected.manifest['source']['logical_bytes'],
+                                    'stored_bytes': selected.manifest['archive']['stored_bytes'],
+                                    'object_count': selected.manifest['archive']['object_count']} if apply else {}),
+                                'old_release_removed': False})
+                    result.update(state=('nothing_registered' if not result['states'] else
+                                         'completed' if all(row['layout_confirmed'] for row in result['states'])
+                                         else 'completed_with_deferred') if apply else 'planned',
+                                  observed_at_utc=_now())
+                    if apply:
+                        atomic_write_json(progress_path, result, durable=True)
+                except BaseException as error:
+                    if apply:
+                        atomic_write_json(progress_path, {**result, 'state': 'failed',
+                            'error_type': type(error).__name__, 'observed_at_utc': _now()}, durable=True)
+                    raise
+                return result
+
+
 def _migration_scratch_root(directory: Path, *, create: bool) -> Path:
     """Use E for new production preparations; keep journals and old paths fixed.
 
@@ -1016,6 +2169,379 @@ def _migration_scratch_root(directory: Path, *, create: bool) -> Path:
     return root
 
 
+def _published_sqlite_member(dataset, row):
+    """An individual database can finish before its parent's other databases."""
+    relative = row.get('source_relative')
+    proof = row.get('consistent_state') or {}
+    return (isinstance(relative, str) and bool(relative) and not Path(relative).is_absolute()
+            and '..' not in Path(relative).parts and row.get('native_backup_state') == 'snapshot_ready'
+            and row.get('dataset') == dataset + '-state-' + hashlib.sha256(relative.encode()).hexdigest()[:12]
+            and proof.get('contract') == 'sqlite_backup_api_consistent_state_v1'
+            and proof.get('source_relative') == relative and proof.get('destination_connections_closed') is True
+            and proof.get('raw_main_wal_shm_byte_copy') is False
+            and bool(re.fullmatch('[a-f0-9]{64}', str(proof.get('snapshot_sha256'))))
+            and type(proof.get('snapshot_bytes')) is int and proof['snapshot_bytes'] > 0
+            and bool(row.get('snapshot_id')) and bool(re.fullmatch('[a-f0-9]{64}', str(row.get('manifest_sha256')))))
+
+
+def _retire_sqlite_member_under_pressure(entry, args, cold, row):
+    """Free the previous database before the next capture needs the same workspace."""
+    from stockagent.data_sync import frozen_sqlite_workspace as frozen
+    from stockagent.data_sync.packed_archive_headroom import workspace_request
+    from stockagent.data_sync.packed_object_placement import load_policy
+
+    waiver = getattr(args, 'migration_restore_waiver', None)
+    if not waiver or cold != frozen.D_HISTORY or not _published_sqlite_member(entry['dataset'], row):
+        return
+    stage = Path(row['retained_snapshot_staging'])
+    if (args.migration_state.parent != MIGRATION_OPERATIONS
+            or stage.parent != _migration_scratch_root(args.migration_state, create=False) / 'sqlite-snapshots'
+            or not (stage / frozen.DATABASE).is_file()):
+        return
+    placement = load_policy()
+    request = workspace_request(placement) if placement else None
+    if (not request or not stage.is_relative_to(Path(placement['workspace_root']))
+            or shutil.disk_usage(stage).free >= request['available_bytes']):
+        return
+    fixed = resolve_packed_snapshot_id(cold, row['dataset'], row['snapshot_id'])
+    if fixed.manifest_sha256 != row['manifest_sha256']:
+        raise SnapshotError('published native database changed before workspace release')
+    if _sqlite_archive_layout_confirmed(cold, row['dataset'], fixed.manifest):
+        try:
+            frozen.retire_loose_cold_copy(stage, row, apply=True, restore_waiver=waiver)
+        except (BlockingIOError, PackedPublicationBusy):
+            # A live reader or publication keeps its copy. The pressure owner
+            # can finish the same retirement later under this operation lease.
+            pass
+
+
+def retire_historical_frozen_preparation(*, apply, progress=None, continue_closed_controls=False,
+                                         finish_closed_controls=False, active_owner_wait_seconds=0) -> dict:
+    """Retire one closed preparation after binding its exact bytes on D."""
+    from stockagent.data_sync import frozen_sqlite_workspace as frozen, workspace_volume
+    from stockagent.data_sync.packed_archive_headroom import workspace_request
+    from stockagent.data_sync.packed_object_placement import load_policy, regular_document
+    from stockagent.data_sync.local_migration_window import restore_waiver
+
+    configuration = workspace_volume.configuration()
+    if Path(configuration['cold_root']) / PRIVATE_RELATIVE != frozen.D_HISTORY:
+        raise SnapshotError('original D archive is unavailable')
+    workspace = Path(workspace_volume.check(c=configuration)['mount_point'])
+    placement = load_policy()
+    request = workspace_request(placement) if placement and Path(placement['workspace_root']) == workspace else None
+    target = request['available_bytes'] if request else configuration['minimum_free_bytes']
+    if request and workspace == Path('/srv/stockagent-workspace'):
+        target = workspace_volume.catalog_reclaim_target(target)
+    available = shutil.disk_usage(workspace).free
+    from stockagent.data_sync.closed_control_retirement import WAVE_BYTES, pending_waves
+    pending_controls = pending_waves(MIGRATION_OPERATIONS)
+    waiver = restore_waiver()
+    retire_surplus = finish_closed_controls and bool(waiver)
+    if available >= target and not pending_controls and not retire_surplus:
+        return {'state':'headroom_met', 'available_bytes':available, 'target_bytes':target}
+    current = MIGRATION_OPERATIONS.parent/'current.json'
+    current_binding = regular_document(current)
+    active = Path(current_binding['operation_directory'])
+    active_plan = current_binding['plan_sha256']
+    private_preparation_names = {'finmind-free', 'local-openbb', 'finlab-research'}
+    if active.parent != MIGRATION_OPERATIONS or active.resolve(strict=True) != active:
+        raise SnapshotError('current migration operation is outside its original owner')
+
+    def preparation_document(path):
+        # FinMind stores its frozen-control index beside these few SQLite
+        # bindings. Use the existing FinMind control-receipt bound here too.
+        maximum = 256*1024**2 if path.name == 'finmind-free.json' else 16*1024**2
+        return regular_document(path, limit=maximum)
+
+    def current_datasets():
+        current_progress = regular_document(active/'progress.json', limit=16*1024**2)
+        if current_progress.get('contract') != CONTRACT or current_progress.get('plan_sha256') != active_plan:
+            raise SnapshotError('active SQLite preparation has a different catalog binding')
+        return current_progress['datasets']
+
+    def active_preparations(datasets, rows=None):
+        rows = current_datasets() if rows is None else rows
+        for dataset in datasets:
+            refresh = rows.get(dataset, {}).get('freshness_refresh')
+            if refresh:
+                yield _source_refresh_control_root(active, dataset, refresh)/'preparations'/(dataset+'.json')
+
+    rows = {}
+    try:
+        rows = current_datasets()
+        # Any enrolled private refresh may pause after a SQLite side release
+        # committed. Its verified redundant stage can fund the next source.
+        private_preparation_names.update(name for name, row in rows.items()
+            if re.fullmatch(r'[a-z0-9][a-z0-9-]{0,127}', name) and row.get('domain') == 'host_private'
+            and row.get('state') in {'processing', 'preparing_local_sqlite', 'preparing_local_controls',
+                                     'pending', 'waiting_retry'})
+        active_refresh_paths = set(active_preparations(private_preparation_names, rows))
+    except (FileNotFoundError, ValueError, SnapshotError):
+        active_refresh_paths = set()
+    def closed_wave():
+        from stockagent.data_sync.closed_control_retirement import retire_wave
+        from stockagent.data_sync.cold_primary import _check_d_primary_mount
+
+        def guard_closed_controls():
+            workspace_volume.check(c=configuration)
+            _check_d_primary_mount(Path(configuration['cold_root']))
+            live = regular_document(current)
+            if (live.get('operation_directory'), live.get('plan_sha256')) != (str(active), active_plan):
+                raise _MigrationOwnerBusy('active catalog changed during closed control retirement')
+
+        if waiver and 'finlab-research' in rows:
+            guard_closed_controls()
+            # A verified drain already owns a bounded wave. Near the target other E writers can
+            # consume a small shortfall before its lock and process checks have finished.
+            need = max(WAVE_BYTES, target-available) if retire_surplus else target-available
+            return retire_wave(active, workspace, frozen.D_HISTORY, rows['finlab-research'], waiver, apply=apply,
+                               need=need, guard=guard_closed_controls, progress=progress)
+        return None
+
+    if pending_controls or continue_closed_controls or available>=target:
+        closed = closed_wave()
+        if closed is not None:
+            return closed
+        if pending_controls:
+            return {'state':'deferred', 'deferred_error_counts':{'closed_predecessor_unavailable':1},
+                    'available_bytes':available,'target_bytes':target}
+        if available>=target:
+            return {'state':'headroom_met','available_bytes':available,'target_bytes':target}
+    candidates = []
+    for root in (workspace / frozen.REGISTRY).iterdir():
+        operation = MIGRATION_OPERATIONS / root.name
+        preparations = operation/'preparations'
+        if not preparations.is_dir() or preparations.resolve() != preparations:
+            continue
+        if operation == active:
+            controls = sorted(active_refresh_paths | {preparations/(name+'.json') for name in private_preparation_names})
+        else:
+            if not any((stage/frozen.DATABASE).is_file() for stage in (root/'sqlite-snapshots').glob('sqlite-*')):
+                continue
+            controls = sorted(preparations.glob('*.json'))
+            # A closed daily refresh has its own preparation under the
+            # predecessor identity. Scanning the base alone loses that source.
+            for path in sorted((operation/'freshness-history').glob('*/*/preparations/*.json')):
+                scope = path.parent.parent
+                if (path.stem == scope.parent.name and re.fullmatch('[a-f0-9]{64}',scope.name)
+                        and path.resolve()==path):
+                    controls.append(path)
+        for control in controls:
+            try:
+                value = preparation_document(control)
+            except (OSError, ValueError, SnapshotError):
+                continue
+            for row in value.get('sqlite_states', []):
+                if (operation == active and value.get('state') != 'prepared' and not (
+                        value.get('state') == 'preparing' and (control in active_refresh_paths
+                            or waiver and _published_sqlite_member(control.stem, row)))):
+                    continue
+                stage = Path(row['retained_snapshot_staging'])
+                unpublished = (operation != active and waiver and 'snapshot_id' not in row and 'manifest_sha256' not in row)
+                if (row.get('native_backup_state') != 'snapshot_ready' or not (row.get('snapshot_id') or unpublished)
+                        or stage.parent != root/'sqlite-snapshots' or stage.resolve() != stage):
+                    continue
+                try:
+                    info = (stage/frozen.DATABASE).lstat()
+                except FileNotFoundError:
+                    continue
+                if info.st_nlink == 1 and stat.S_ISREG(info.st_mode):
+                    recover = False
+                    if not unpublished:
+                        original = frozen.D_HISTORY/'manifests'/row['dataset']/(row['snapshot_id']+'.json')
+                        recover = bool(waiver and operation != active and not os.path.lexists(original))
+                    candidates.append((bool(unpublished or recover), info.st_blocks, control, operation, stage,
+                                       row, bool(unpublished)))
+    deferred = 0
+    reasons = {}
+    ranked = sorted(candidates, key=lambda item: (item[0], -item[1], item[4]))
+    turns = [(candidate, 0) for candidate in ranked]
+    waiter = None
+    wait_hint = None
+    for candidate, wait in turns:
+        recover, blocks, control, operation, stage, row, unpublished = candidate
+        try:
+            if wait and progress:
+                progress({**wait_hint, 'stage':'waiting_catalog_retirement_turn', 'wait_seconds':wait,
+                          'target_bytes':target, 'available_bytes':available})
+            with _operation_owner(operation, wait_seconds=wait):
+                live = regular_document(current)
+                if (live.get('operation_directory'), live.get('plan_sha256')) != (str(active), active_plan):
+                    continue
+                plan = regular_document(operation/'plan.json', limit=16*1024**2)
+                plan_sha = _identity({'catalog':plan['catalog'], 'policy':plan['policy']})
+                prepared = preparation_document(control)
+                if (plan.get('contract') != CONTRACT or plan.get('plan_sha256') != plan_sha
+                        or not operation.name.startswith(plan_sha[:16]+'-')
+                        or prepared.get('contract') != CONTRACT or prepared.get('dataset') != control.stem
+                        or not any(item['dataset'] == control.stem and not item['publish'] for item in plan['catalog'])
+                        or row not in prepared['sqlite_states']):
+                    raise SnapshotError('frozen SQLite preparation no longer matches its private operation')
+                if operation != active and control.parent != operation/'preparations':
+                    scope = control.parent.parent
+                    prior = regular_document(scope.with_suffix('.json'),limit=4*1024**2)
+                    if (scope.parent != operation/'freshness-history'/control.stem or
+                            _identity(prior)!=scope.name or prior.get('contract')!='stockagent.whole_root_refresh_previous.v1'
+                            or prior.get('dataset')!=control.stem or (prior.get('previous') or {}).get('domain')!='host_private'):
+                        raise SnapshotError('historical refresh preparation identity changed')
+                if unpublished:
+                    relative = row.get('source_relative')
+                    if (not isinstance(relative,str) or not relative or Path(relative).is_absolute()
+                            or '..' in Path(relative).parts or (control.stem+'-state-'+hashlib.sha256(relative.encode()).hexdigest()[:12])!=row.get('dataset')
+                            or prepared.get('state') not in ('preparing','prepared')):
+                        raise SnapshotError('unpublished SQLite preparation belongs to a different source')
+                if operation == active:
+                    # Once a side release's final layout is durable, the
+                    # original retry can use its fixed D binding. The active
+                    # operation lock excludes a simultaneous capture or pack.
+                    if plan_sha != active_plan:
+                        continue
+                    if control.parent == active/'preparations':
+                        if prepared.get('state') != 'prepared' and not (
+                                waiver and prepared.get('state') == 'preparing' and _published_sqlite_member(control.stem, row)):
+                            continue
+                    elif (prepared.get('state') not in ('preparing', 'prepared')
+                            or control not in active_preparations((control.stem,))):
+                        continue
+                    fixed = resolve_packed_snapshot_id(frozen.D_HISTORY, row['dataset'], row['snapshot_id'])
+                    if (fixed.manifest_sha256 != row.get('manifest_sha256')
+                            or not _sqlite_archive_layout_confirmed(frozen.D_HISTORY, row['dataset'], fixed.manifest)):
+                        continue
+                return frozen.retire_loose_cold_copy(stage, row, apply=apply, progress=progress,
+                                                     restore_waiver=waiver,
+                                                     **({'preserve_unpublished':True} if unpublished else
+                                                        {'recover_missing':True} if recover else {}))
+        except (OSError, ValueError, SnapshotError) as error:
+            # A busy or unresolved generation must not delay an independent,
+            # already recoverable E copy. Each skipped original remains intact.
+            if (apply and active_owner_wait_seconds > 0 and isinstance(error, _MigrationOwnerBusy)
+                    and operation == active and waiter is None and available < target):
+                # Let every independent candidate run first. A nonblocking
+                # timer can miss the gap between two multi-hour sources forever.
+                waiter = candidate
+                wait_hint = {'dataset':control.stem, 'operation':operation.name, 'plan_sha256':active_plan,
+                             'allocated_bytes':blocks * 512, 'snapshot_id':row.get('snapshot_id'),
+                             'manifest_sha256':row.get('manifest_sha256')}
+                turns.append((candidate, active_owner_wait_seconds))
+            if wait:
+                continue  # This candidate was already counted on its first pass.
+            deferred += 1
+            reason = PackedPublicationBusy.__name__ if isinstance(error, PackedPublicationBusy) else type(error).__name__
+            reasons[reason] = reasons.get(reason, 0) + 1
+    if waiver:
+        # The private side release may already be committed in a more compact
+        # encoding even when this old, different physical ZIP never reached D.
+        plan = regular_document(active/'plan.json', limit=16*1024**2)
+        if (plan.get('contract') != CONTRACT or plan.get('plan_sha256') != active_plan
+                or _identity({'catalog':plan['catalog'], 'policy':plan['policy']}) != active_plan
+                or not active.name.startswith(active_plan[:16]+'-')):
+            raise SnapshotError('fixed SQLite seal does not belong to the active catalog plan')
+        parents = {row['dataset'] for row in plan['catalog'] if row['publish'] is False}
+        landings = workspace/'build/private-packed'
+        if landings.is_dir() and landings.resolve(strict=True) == landings:
+            prepared_states = {}
+            for seal in sorted(landings.glob('*-state-*.sealed-pack')):
+                match = re.fullmatch(r'(.+)-state-([a-f0-9]{12})-([a-f0-9]{64})\.sealed-pack',seal.name)
+                if not match or match[1] not in parents:
+                    continue
+                parent, digest = match[1], match[3]
+                dataset = f'{parent}-state-{match[2]}'
+                try:
+                    if parent not in prepared_states:
+                        document = preparation_document(active/'preparations'/(parent+'.json'))
+                        if (document.get('state') != 'prepared' or document.get('dataset') != parent
+                                or document.get('contract') != CONTRACT):
+                            continue
+                        prepared_states[parent] = {row['dataset']:row for row in document['sqlite_states']}
+                    binding = prepared_states[parent].get(dataset)
+                    if binding is None:
+                        continue
+                    journal = active/'sqlite-seal-retirement'/(digest+'.json')
+                    if journal.parent.resolve() != journal.parent:
+                        raise SnapshotError('SQLite seal retirement state is redirected')
+                    return frozen.retire_equivalent_seal(seal,binding,journal,apply=apply,restore_waiver=waiver,
+                        guard=lambda:workspace_volume.check(c=configuration),progress=progress)
+                except (OSError, ValueError, SnapshotError, zipfile.BadZipFile) as error:
+                    deferred += 1
+                    reason = PackedPublicationBusy.__name__ if isinstance(error, PackedPublicationBusy) else type(error).__name__
+                    reasons[reason] = reasons.get(reason, 0) + 1
+    if not continue_closed_controls:
+        closed = closed_wave()
+        if closed is not None:
+            return closed
+    return {'state':'deferred' if deferred else 'no_recoverable_duplicate', 'deferred_candidates':deferred,
+            'deferred_error_counts': reasons,
+            **({'waiting_catalog_retirement':wait_hint} if wait_hint else {}),
+            'available_bytes':available, 'target_bytes':target}
+
+
+def _validate_prepared_controls(path, prepared, *, reuse_generations, progress=None, volatile_proofs=None):
+    controls = prepared['controls']
+    total_bytes = sum(row['bytes'] for row in controls.values()) if progress is not None else 0
+    done_bytes = reused_bytes = reused_files = 0
+    last = 0.
+
+    def report(completed):
+        nonlocal last
+        if progress is not None and (completed == len(controls) or time.monotonic() - last >= 5):
+            last = time.monotonic()
+            progress({'stage': 'validating_frozen_controls', 'acceptance': False,
+                      'phase_completed_items': completed, 'phase_total_items': len(controls),
+                      'completed_bytes': done_bytes, 'total_bytes': total_bytes,
+                      'prepared_control_reused_files': reused_files, 'prepared_control_reused_bytes': reused_bytes})
+
+    if not controls:
+        report(0)
+        return
+    if not reuse_generations and volatile_proofs is None:
+        for completed, row in enumerate(controls.values(), 1):
+            original = Path(row['path'])
+            if original.is_symlink() or original.stat().st_size != row['bytes'] or sha256_file(original) != row['sha256']:
+                raise SnapshotError('prepared private control bytes changed')
+            done_bytes += row['bytes']
+            report(completed)
+        return
+
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    staging = Path(prepared['controls_staging'])
+    old = (volatile_proofs.frozen_control_proofs(str(staging)) if volatile_proofs is not None
+           else prepared.get('validated_control_generations', {}))
+    known = old.get('files', {}) if boot and old.get('boot_id') == boot else {}
+    checked = {}
+    for name, row in controls.items():
+        original = staging / _safe_relative_path(name, 'prepared control')
+        info = original.lstat()
+        generation = _source_stat(info)
+        if (str(original) != row['path'] or original.resolve() != original
+                or not stat.S_ISREG(info.st_mode) or info.st_size != row['bytes']):
+            raise SnapshotError('prepared private control generation changed')
+        proof = {'sha256': row['sha256'], 'generation': list(generation)}
+        if known.get(name) == proof:
+            reused_files += 1
+            reused_bytes += info.st_size
+        else:
+            fd = os.open(original, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(fd, 'rb') as stream:
+                if _source_stat(os.fstat(stream.fileno())) != generation:
+                    raise SnapshotError('prepared private control changed before hashing')
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+                if (digest != row['sha256'] or _source_stat(os.fstat(stream.fileno())) != generation
+                        or _source_stat(original.lstat()) != generation):
+                    raise SnapshotError('prepared private control bytes changed')
+        checked[name] = proof
+        done_bytes += info.st_size
+        report(len(checked))
+    receipt = {'boot_id': boot, 'files': checked}
+    if receipt != old:
+        if volatile_proofs is not None:
+            # FinMind delta/reader bindings include the preparation file SHA.
+            # Its accelerator lives with the bounded, disposable RAM census.
+            volatile_proofs.save_frozen_control_proofs(str(staging), receipt)
+        else:
+            prepared['validated_control_generations'] = receipt
+            atomic_write_json(path, prepared)
+
+
 def _private_preparation(entry: dict, args, source: Path, cold: Path, policy: dict) -> dict:
     """Persist SQLite bindings/control copies before attempting the main head.
 
@@ -1023,6 +2549,8 @@ def _private_preparation(entry: dict, args, source: Path, cold: Path, policy: di
     Retain the original prepared evidence until its exact recovery has passed.
     """
     path = _preparation_path(args, entry["dataset"])
+    finmind = entry['dataset'] == 'finmind-free' and source.name == 'data_finmind'
+    base, previous_states, previous_controls = _finmind_preparation_base(args, source) if finmind else (None, {}, {})
     if path.exists():
         prepared = json.loads(path.read_text())
         if (prepared.get("contract") != CONTRACT or prepared.get("source") != str(source)
@@ -1033,8 +2561,35 @@ def _private_preparation(entry: dict, args, source: Path, cold: Path, policy: di
                     "created_at_utc": _now(), "sqlite_states": [], "state": "preparing"}
         atomic_write_json(path, prepared)
     excluded = list(entry.get("excluded_subtrees", []))
+    if entry['dataset'] == 'local-openbb' and source.name == 'data_openBB':
+        excluded.extend(_openbb_audit_scratch_paths(source))
+        abandoned = [row for row in prepared['sqlite_states']
+                     if row.get('native_backup_state') == 'pending'
+                     and 'consistent_state' not in row and 'snapshot_id' not in row
+                     and re.fullmatch(r'_state/file-audit-[a-z0-9_]{8}/owners\.sqlite3', row['source_relative'])]
+        if abandoned:
+            # Older attempts could journal a monitor's temporary index just
+            # before the monitor removed it. Preserve the intent privately
+            # and keep all fixed SQLite versions in their existing bindings.
+            prepared['sqlite_states'] = [row for row in prepared['sqlite_states'] if row not in abandoned]
+            prepared.setdefault('excluded_disposable_audit_intents', []).extend(abandoned)
+            atomic_write_json(path, prepared)
+    if prepared['state'] == 'prepared':
+        # Space may have been plentiful when the native backups were first
+        # published. A resumed source already owns the exact operation lock.
+        for row in prepared['sqlite_states']:
+            _retire_sqlite_member_under_pressure(entry, args, cold, row)
     known = {row["source_relative"] for row in prepared["sqlite_states"]}
-    if prepared["state"] == "preparing":
+    def pending_and_discovered():
+        # Complete the exact, already-journaled SQLite work first. A busy D
+        # writer used to make every retry rewalk millions of unrelated files.
+        # A complete discovery pass still precedes "prepared" and enrolls any
+        # databases that appeared while earlier immutable bindings were busy.
+        registered = prepared["sqlite_states"]
+        existing = len(registered)
+        resume = any("snapshot_id" not in row for row in registered)
+        if resume:
+            yield from tuple(registered)
         for database in _sqlite_databases(source, excluded,
                                          progress=getattr(args, "publication_progress", None)):
             relative = database.relative_to(source).as_posix()
@@ -1048,7 +2603,10 @@ def _private_preparation(entry: dict, args, source: Path, cold: Path, policy: di
             prepared["sqlite_states"].append({"source_relative": relative, "dataset": name,
                 "retained_snapshot_staging": str(stage), "native_backup_state": "pending"})
             atomic_write_json(path, prepared)
-        for index, row in enumerate(prepared["sqlite_states"], 1):
+        yield from registered[existing if resume else 0:]
+
+    if prepared["state"] == "preparing":
+        for index, row in enumerate(pending_and_discovered(), 1):
             reporter = getattr(args, 'publication_progress', None)
             sqlite_scope = hashlib.sha256(row['source_relative'].encode()).hexdigest()
             def report_sqlite(event):
@@ -1056,23 +2614,59 @@ def _private_preparation(entry: dict, args, source: Path, cold: Path, policy: di
                     reporter({**event, 'sqlite_state_identity': sqlite_scope,
                               'sqlite_state_index': index, 'sqlite_states_total': len(prepared['sqlite_states'])})
             if "consistent_state" not in row:
-                row["consistent_state"] = _snapshot_sqlite(source / row["source_relative"],
-                    Path(row["retained_snapshot_staging"]), row["source_relative"],
-                    progress=report_sqlite if reporter is not None else None)
-                row["native_backup_state"] = "snapshot_ready"
-                atomic_write_json(path, prepared)
+                database = source / row["source_relative"]
+                staging = Path(row["retained_snapshot_staging"])
+                def capture():
+                    row["consistent_state"] = _snapshot_sqlite(database, staging, row["source_relative"],
+                        progress=report_sqlite if reporter is not None else None)
+                    row["native_backup_state"] = "snapshot_ready"
+                    atomic_write_json(path, prepared)
+
+                schedule = getattr(args, "schedule_local_snapshot", None)
+                if (schedule is not None and entry['dataset'] != 'news-training-local'
+                        and not entry.get('retained_source_contract')
+                        and _local_snapshot_path(args.migration_state, database, staging)):
+                    def capture_checked():
+                        if not _local_snapshot_path(args.migration_state, database, staging):
+                            raise SnapshotError("local SQLite capture volume changed")
+                        capture()
+                    schedule(lambda: _run_local_snapshot(args.migration_state, path, prepared,
+                        args.snapshot_attempt_id, entry["dataset"], capture_checked, args.retry_seconds))
+                    raise _LocalSnapshotScheduled()
+                capture()
             if "snapshot_id" in row:
+                _retire_sqlite_member_under_pressure(entry, args, cold, row)
                 continue
-            saved = publish_packed_snapshot(cold, row["dataset"], Path(row["retained_snapshot_staging"]),
-                node_id=args.node_id, pack_buckets=1, file_chunk_bytes=policy["file_chunk_bytes"],
-                batch_directory_fsync=True, publication_lock_nonblocking=True,
-                **({'progress': lambda event: report_sqlite({**event, 'sqlite_substage': event.get('stage'),
-                                                             'stage': 'publishing_sqlite_state'})}
-                   if reporter is not None else {}),
-                metadata={"role": "private_consistent_sqlite_state", "source_relative": row["source_relative"],
-                          "shared_export": "false", "nas_export": "false"})
+            from stockagent.data_sync import packed_sqlite_delta as delta
+            meta={"role":"private_consistent_sqlite_state","source_relative":row["source_relative"],
+                  "shared_export":"false","nas_export":"false"}
+            from stockagent.data_sync.frozen_sqlite_workspace import materialized
+            with materialized(Path(row["retained_snapshot_staging"]), row["consistent_state"]) as frozen:
+                saved = _reuse_finmind_sqlite(cold, frozen, row, previous_states.get(row['source_relative']))
+                if saved is None:
+                    saved = delta.publish(cold,row["dataset"],frozen,node_id=args.node_id,metadata=meta,
+                        consistent_state=row['consistent_state'],
+                        migration_restore_waiver=getattr(args,'migration_restore_waiver',None),
+                        progress=(lambda phase,done,total:report_sqlite({'stage':'publishing_sqlite_state','sqlite_substage':phase,
+                            'completed_bytes':done,'total_bytes':total})) if reporter is not None else None)
+                if saved is None:
+                    saved = publish_packed_snapshot(cold, row["dataset"], frozen,
+                    node_id=args.node_id, pack_buckets=1, file_chunk_bytes=policy["file_chunk_bytes"],
+                    # These are already-consistent private SQLite observations.
+                    # Produce the current physical layout at their original owner;
+                    # never make another live backup merely to change encoding.
+                    pack_layout='source-dataset-v1', pack_target_bytes=0,
+                    compression_level=1,
+                    loose_file_threshold_bytes=max(8 * 1024**2, row['consistent_state']['snapshot_bytes']) + 1,
+                    large_file_layout='whole-file-v1',
+                    batch_directory_fsync=True, publication_lock_nonblocking=True,
+                    **({'progress': lambda event: report_sqlite({**event, 'sqlite_substage': event.get('stage'),
+                                                                 'stage': 'publishing_sqlite_state'})}
+                       if reporter is not None else {}),
+                    metadata=meta)
             row.update(snapshot_id=saved.manifest["snapshot_id"], manifest_sha256=saved.manifest_sha256)
             atomic_write_json(path, prepared)
+            _retire_sqlite_member_under_pressure(entry, args, cold, row)
         prepared.update(state="prepared", prepared_at_utc=_now())
         atomic_write_json(path, prepared)
     # Repeat bounded named control probes, not the initial raw/database census.
@@ -1085,18 +2679,122 @@ def _private_preparation(entry: dict, args, source: Path, cold: Path, policy: di
             prepared["controls_staging"] = str(_migration_scratch_root(args.migration_state, create=True) / "controls"
                                                / ("controls-" + uuid.uuid4().hex))
             atomic_write_json(path, prepared)
-        prepared["controls"] = _freeze_controls(source, Path(prepared["controls_staging"]), excluded,
-                                               existing=prepared.get("controls", {}),
-                                               progress=getattr(args, "publication_progress", None),
-                                               upgrade_from=prepared.get("control_scope"))
-        prepared["control_scope"] = CONTROL_SCOPE
-        atomic_write_json(path, prepared)
+        staging = Path(prepared["controls_staging"])
+        reporter = getattr(args, "publication_progress", None)
+        def capture_controls(*, local_mounts=(), progress=reporter):
+            journal_objects = (entry['dataset'] == 'tw-paper-journal-objects'
+                               and entry.get('role') == 'private-daily-service-increment'
+                               and source.name == 'journal_objects')
+            controls = _freeze_controls(source, staging, excluded,
+                existing=prepared.get("controls", {}), progress=progress,
+                upgrade_from=prepared.get("control_scope"), local_mounts=local_mounts,
+                **({'immutable_paper_journal': True} if journal_objects else {}))
+            if local_mounts and _local_control_mounts(source) != local_mounts:
+                raise SnapshotError('local control capture mounts changed before commit')
+            scope = TW_PUBLIC_CONTROL_SCOPE if source.name == 'data_tw_public' else CONTROL_SCOPE
+            if controls != prepared.get('controls') or prepared.get('control_scope') != scope:
+                prepared.update(controls=controls, control_scope=scope)
+                atomic_write_json(path, prepared)
+
+        schedule = getattr(args, "schedule_local_snapshot", None)
+        if (prepared.get("control_scope") in (None, "recursive_mutable_controls_v2")
+                and schedule is not None and entry['dataset'] != 'news-training-local'
+                and not entry.get('retained_source_contract')
+                and _local_control_path(args.migration_state, source, staging)):
+            state = "preparing_local_controls"
+            stop_requested = getattr(args, "stop_requested", lambda: False)
+            mounts = _local_control_mounts(source)
+
+            def local_progress(event):
+                if stop_requested():
+                    raise InterruptedError("local control capture yielded to the original worker shutdown")
+                if reporter is not None:
+                    reporter(event)
+
+            def capture_checked():
+                if (not _local_control_path(args.migration_state, source, staging)
+                        or _local_control_mounts(source) != mounts):
+                    raise SnapshotError("local control capture volume changed")
+                capture_controls(local_mounts=mounts, progress=local_progress)
+
+            schedule(lambda: _run_local_snapshot(args.migration_state, path, prepared,
+                args.snapshot_attempt_id, entry["dataset"], capture_checked, args.retry_seconds, state=state))
+            raise _LocalSnapshotScheduled(state)
+        capture_controls()
     _reconcile_prepared_sqlite(entry, args, cold, prepared)
-    for row in prepared["controls"].values():
-        original = Path(row["path"])
-        if original.is_symlink() or original.stat().st_size != row["bytes"] or sha256_file(original) != row["sha256"]:
-            raise SnapshotError("prepared private control bytes changed")
+    _upgrade_prepared_sqlite(entry, args, cold, prepared)
+    _validate_prepared_controls(path, prepared, reuse_generations=getattr(args, 'reuse_control_generations', False),
+                                progress=getattr(args, 'publication_progress', None),
+                                volatile_proofs=getattr(args, 'finmind_control_proofs', None) if finmind else None)
+    if finmind:
+        args.finmind_prepared_delta = _finmind_preparation_delta(path, prepared, base, previous_states, previous_controls)
     return prepared
+
+
+def _volatile_source_census(stack, provider, scope):
+    from stockagent.data_sync.packed_snapshots import (
+        FINMIND_CENSUS_RAM_BYTES, LOCAL_MIGRATION_INDEX_RAM_BYTES, local_migration_metadata_ram_ready,
+    )
+    from stockagent.data_sync.packed_sqlite_delta import tmpfs_stage
+    from stockagent.data_sync.packing_checkpoint import SourceCensusCheckpoint
+
+    if provider == 'finlab':
+        limit = LOCAL_MIGRATION_INDEX_RAM_BYTES
+        ram = tmpfs_stage(limit) if local_migration_metadata_ram_ready('finlab-research') else None
+    else:
+        # FinMind's reservation uses the SQLite image's actual allocated pages.
+        # The full in-memory census budget is an upper bound, not a tmpfs write.
+        limit = FINMIND_CENSUS_RAM_BYTES
+        ram = tmpfs_stage(256 * 1024**2)
+    if ram is None:
+        return None
+    root = ram / f'stockagent-{provider}-source-census-{os.geteuid()}'
+
+    @contextmanager
+    def admit(directory, size):
+        if directory != root or size > limit or tmpfs_stage(size) != ram:
+            raise CapacityDeferred('filesystem_headroom_exhausted')
+        yield 0  # Metadata only. This does not reserve or write E payload bytes.
+
+    with ExitStack() as owner:
+        checkpoint = SourceCensusCheckpoint(root, admit, volatile_scope=scope)
+        try:
+            owner.enter_context(_operation_owner(root))
+        except _MigrationOwnerBusy:
+            return None
+        owner.enter_context(checkpoint)
+        stack.enter_context(owner.pop_all())
+        return checkpoint
+
+
+def _bybit_checkpoint_control_failure(operation, source, failure, checkpoint):
+    """Match the mutable-control failure that actually superseded this checkpoint."""
+    from stockagent.data_sync.partitioned_publication_heads import BYBIT_ATOMIC_CSV_ADDITIONS
+    from stockagent.data_sync.packed_object_placement import regular_document
+
+    if not isinstance(failure,dict) or failure.get('error_type') != 'SnapshotError':
+        return None
+    attempt = failure.get('attempt_id')
+    if not re.fullmatch(r'[a-f0-9]{32}', str(attempt)):
+        return None
+    prefix = 'source file changed while packing: '
+    name = next((name for name in BYBIT_ATOMIC_CSV_ADDITIONS if failure.get('error') == prefix+str(source/name)), None)
+    if name is None:
+        return None
+    try:
+        receipt = regular_document(operation/'attempts/local-bybit'/(attempt+'.json'), limit=128*1024)
+        record = checkpoint._read_record()
+        updated = checkpoint.record.stat().st_mtime
+        if (receipt.get('attempt_id') == attempt and receipt.get('state') == 'waiting_retry'
+                and receipt.get('source') == str(source)
+                and all(receipt.get(key) == value for key,value in failure.items())
+                and record and record.get('state') == 'superseded'
+                and datetime.fromisoformat(receipt['started_at_utc']).timestamp() <= updated
+                <= datetime.fromisoformat(receipt['finished_at_utc']).timestamp()):
+            return name
+    except (OSError, SnapshotError, ValueError, TypeError, KeyError):
+        pass
+    return None
 
 
 def _private_publish(repo: Path, entry: dict, args, parent: Path, policy: dict, catalog: list[dict]):
@@ -1115,11 +2813,72 @@ def _private_publish(repo: Path, entry: dict, args, parent: Path, policy: dict, 
         validate_catalog(entry)
     with (_source_coordination_lock(entry, wait_seconds=0)
           if native_news or retained_contract else nullcontext()), \
-            MetadataRows(dict, dict) as bootstrap_index:
+            MetadataRows(dict, dict) as bootstrap_index, ExitStack() as private_preparation:
         status = _status(entry, _running_commands(), sync_root=cold)
         if not status["source_exists"] or (native_news and status["active_blockers"]):
             return None, {"state": "waiting_source_owner", "source_status": status}
         source = _source_path(entry).resolve()
+        finlab_heads = entry['dataset'] == 'finlab-research' and source == (repo/'data_finlab').resolve()
+        from stockagent.data_sync.packing_checkpoint import SealedPackHints, SourceCensusCheckpoint
+        from stockagent.data_sync.archive_schedule import RESUMABLE_SOURCE_PUBLICATIONS, SOURCE_PUBLICATION_RUNWAY
+        write_admission = None
+        if parent == Path('/srv/stockagent-packed') and (
+                entry['dataset'] in RESUMABLE_SOURCE_PUBLICATIONS or entry['dataset'] in SOURCE_PUBLICATION_RUNWAY
+                or getattr(args,'migration_write_admission',None)):
+            from stockagent.data_sync.archive_capacity_recovery import wake_consumer
+            started_routing = time.monotonic()
+            def write_admission(encoded_bytes):
+                return _publication_write_admission(encoded_bytes,
+                    progress=getattr(args, 'publication_progress', None),
+                    stopped=getattr(args, 'stop_requested', None),
+                    capacity_wait_seconds=180 if local_turn is not None else 0,
+                    preserve_work_seconds=time.monotonic()-started_routing if local_turn is not None else 0,
+                    dataset=entry['dataset'],
+                    wake_capacity=lambda: wake_consumer('stockagent-cold-tiers.service'))
+        local_turn = (getattr(args, 'local_census_turn', None)
+                      if entry['dataset'] in RESUMABLE_SOURCE_PUBLICATIONS and write_admission is not None else None)
+        def staging_admission(directory, payload_bytes):
+            return _catalog_staging_turn(directory, payload_bytes,
+                wait_seconds=time.monotonic()-started_routing if local_turn is not None else 0,
+                stopped=getattr(args,'stop_requested',lambda:False), progress=getattr(args,'publication_progress',None),
+                dataset=entry['dataset'])
+        checkpoint = repair_replaced_control = None
+        args.reuse_control_generations = finlab_heads and local_turn is not None
+        args.finmind_control_proofs = None
+        if local_turn is not None:
+            suffix = Path('source-census-checkpoints')/entry['dataset']/args.source_census_cohort
+            if args.reuse_control_generations and getattr(args, 'volatile_migration_metadata', False):
+                checkpoint = _volatile_source_census(private_preparation, 'finlab', str(args.migration_state/suffix))
+            if checkpoint is None:
+                root = _migration_scratch_root(args.migration_state, create=False)/suffix
+                if not root.exists() and not root.is_symlink():
+                    root = _migration_scratch_root(args.migration_state, create=True)/suffix
+                memory_checkpoint = None
+                if entry['dataset'] == 'finmind-free' and getattr(args, 'volatile_finmind_metadata', False):
+                    memory_checkpoint = _volatile_source_census(private_preparation, 'finmind', str(root))
+                    args.finmind_control_proofs = memory_checkpoint
+                checkpoint = private_preparation.enter_context(SourceCensusCheckpoint(
+                    root, _source_workspace_write, memory_checkpoint=memory_checkpoint,
+                    durable_census=(memory_checkpoint is not None and entry['dataset'] == 'finmind-free'
+                                    and not getattr(args, 'expected_incremental_base', None))))
+            reporter = getattr(args, 'publication_progress', None)
+            def reclaiming_census(completed, total, reclaimed):
+                if reporter is not None:
+                    reporter({'stage':'reclaiming_superseded_source_census',
+                              'completed_bytes':completed, 'total_bytes':total,
+                              'reclaimed_allocated_bytes':reclaimed, 'acceptance':False})
+            if entry['dataset'] == 'local-bybit':
+                for failure in (getattr(args,'previous_source_failure',None),
+                                getattr(args,'bybit_checkpoint_repair_origin',None)):
+                    repair_replaced_control = _bybit_checkpoint_control_failure(args.migration_state, source,
+                        failure, checkpoint)
+                    if repair_replaced_control:
+                        args.bybit_checkpoint_repair_origin = failure
+                        break
+            if repair_replaced_control is None:
+                checkpoint.retire_superseded(progress=None if checkpoint.volatile_scope else reclaiming_census)
+                if checkpoint.memory_checkpoint is not None:
+                    checkpoint.memory_checkpoint.retire_superseded()
         from stockagent.data_sync.retained_source import BINDING, load_retained_source
         if not retained_contract and ((source / BINDING).exists() or (source / BINDING).is_symlink()):
             raise SnapshotError('retained source binding requires its catalogued publisher contract')
@@ -1136,11 +2895,22 @@ def _private_publish(repo: Path, entry: dict, args, parent: Path, policy: dict, 
             progress=getattr(args, "publication_progress", None))
         excluded = list(entry.get("excluded_subtrees", []))
         excluded.extend(binding["name"] for binding in source_links)
+        if entry['dataset'] == 'local-openbb':
+            excluded.extend(_openbb_audit_scratch_paths(source))
         prepared = _private_preparation(entry, args, source, cold, policy)
-        # Mutable operational controls may be frozen, but the new readonly
-        # Parquet head and immutable members stay under the packed publisher's
-        # whole-tree before/after fences. Do not resurrect a retained legacy
-        # override after a format cutover.
+        history_anchor = None
+        if entry['dataset'] == 'finmind-free' and parent == Path('/srv/stockagent-packed'):
+            from scripts.prepare_finmind_cold_history import catalog_history_anchor, record_census_workload
+
+            history_anchor = catalog_history_anchor(cold, source)
+            if history_anchor and checkpoint is not None:
+                record_census_workload(args.migration_state, checkpoint,
+                                       getattr(args, 'snapshot_attempt_id', None), history_anchor)
+        # TW partitioned sources retain their strict whole-tree proof. The
+        # named FinMind producer separately binds each moving row-parts head
+        # to its existing sealed generation during census, including every
+        # required member in the fully hashed inventory. No legacy override
+        # or arbitrary mutable Parquet exemption is introduced.
         from stockagent.data_sync.parquet_publication import ParquetPublicationSnapshot
         parquet_proof = ParquetPublicationSnapshot(source, excluded=excluded,
             dataset=entry["dataset"],
@@ -1153,6 +2923,9 @@ def _private_publish(repo: Path, entry: dict, args, parent: Path, policy: dict, 
                      if key in {"source_relative", "dataset", "snapshot_id", "manifest_sha256"}}
                     for row in snapshots]
         staging_rules = ["artifact_io_atomic_sibling_v1"]
+        if (entry.get('role') == 'private-daily-service-increment'
+                and entry['dataset'] in {'tw-paper-mode-objects', 'tw-paper-journal-objects'}):
+            staging_rules.append('paper_cas_pending_v1')
         if entry["dataset"] == "finmind-free" and source == (repo / "data_finmind").resolve():
             staging_rules.append("finmind_parquet_promote_v1")
         if source == (repo / 'data_finlab').resolve():
@@ -1161,9 +2934,18 @@ def _private_publish(repo: Path, entry: dict, args, parent: Path, policy: dict, 
         if source == (repo / 'data_openBB').resolve():
             staging_rules.append('openbb_l1_atomic_sibling_v1')
             staging_rules.append('openbb_operational_atomic_sibling_v1')
-        from stockagent.data_sync.packing_checkpoint import SealedPackHints
+        shioaji_minute = entry['dataset'] == 'local-tw-minute' and source == (repo/'data_tw_minute').resolve()
+        if shioaji_minute:
+            staging_rules.append('shioaji_minute_summary_sibling_v1')
         hints = SealedPackHints(args.migration_state.absolute() / 'sealed-pack-checkpoints' / str(entry['dataset']),
                                cold, source, str(entry['dataset']))
+        taifex_working_heads = (entry['dataset'] == 'local-taifex-public-history'
+                               and source == (repo/'data_taifex_public_history').resolve())
+        bybit_working_heads = entry['dataset'] == 'local-bybit' and source == (repo/'data_bybit').resolve()
+        tw_daily_heads = entry['dataset'] == 'local-tw-public' and source == (repo/'data_tw_public').resolve()
+        index_futures_heads = (entry['dataset'] == 'local-tw-index-futures'
+                               and source == (repo/'data_tw_index_futures').resolve())
+        working_heads = taifex_working_heads or bybit_working_heads or tw_daily_heads or index_futures_heads or finlab_heads
         def source_guard():
             if retained is not None:
                 retained.check_generation()
@@ -1183,7 +2965,10 @@ def _private_publish(repo: Path, entry: dict, args, parent: Path, policy: dict, 
             loose_file_threshold_bytes=(_loose_threshold_bytes(entry)
                                        if entry.get("loose_threshold_bytes") or entry.get("loose_threshold_mib") else 8 * 1024**2),
             pack_buckets=int(entry["pack_buckets"]) or 64,
+            prefer_source_packs=True,
+            **{key: entry[key] for key in ('pack_layout', 'pack_target_bytes', 'large_file_layout') if key in entry},
             file_chunk_bytes=policy["file_chunk_bytes"], excluded_subtrees=excluded,
+            allow_content_alias_v3=entry.get('reader_contract') == 'packed-v3-content-alias',
             batch_directory_fsync=True, publication_lock_nonblocking=True,
             d_primary_native_chunk_reuse=(cold == Path('/srv/stockagent-packed/.local-state/private-history')),
             d_primary_native_chunk_reuse_pipeline=(cold == Path('/srv/stockagent-packed/.local-state/private-history')),
@@ -1191,16 +2976,28 @@ def _private_publish(repo: Path, entry: dict, args, parent: Path, policy: dict, 
             private_observation_cohort=True,
             private_atomic_json_controls=source.name in {
                 'data_finlab', 'data_finmind', 'data_crypto_reference', 'data_tej',
-                'data_tw_index_derivatives_ticks'},
+                'data_tw_futures', 'data_tw_index_derivatives_ticks'} or working_heads or shioaji_minute,
+            private_partitioned_heads=(working_heads or entry['dataset'] == 'finmind-free'
+                and source == (repo / 'data_finmind').resolve()),
+            local_census_turn=local_turn,
+            census_checkpoint=checkpoint,
+            **({'volatile_finmind_metadata': True} if getattr(args, 'volatile_finmind_metadata', False) else {}),
+            **({'volatile_bybit_metadata': True} if getattr(args, 'volatile_bybit_metadata', False) else {}),
+            **({'volatile_migration_metadata': True} if getattr(args, 'volatile_migration_metadata', False) else {}),
             private_staging_file_rules=staging_rules,
             sealed_pack_hints=hints,
-            **({'require_previous_files_present': True}
-               if getattr(args, 'require_previous_files_present', False) else {}),
-            **({'merge_previous_missing_files': True}
-               if getattr(args, 'merge_previous_missing_files', False) else {}),
+            require_previous_files_present=getattr(args, 'require_previous_files_present', False),
+            merge_previous_missing_files=getattr(args, 'merge_previous_missing_files', False),
+            **({'finmind_history_anchor_sha256': history_anchor} if history_anchor else {}),
+            **({'bybit_census_replaced_control':repair_replaced_control} if repair_replaced_control else {}),
             **({'expected_incremental_base': args.expected_incremental_base}
                if getattr(args, 'expected_incremental_base', None) is not None else {}),
             file_overrides={name: Path(row["path"]) for name, row in prepared["controls"].items()},
+            **({'verified_file_overrides':prepared['validated_control_generations']['files']}
+               if args.reuse_control_generations else {}),
+            **({'write_admission': write_admission, 'staging_admission': staging_admission}
+               if write_admission else {}),
+            **({'staging_pack_budget': _source_workspace_pack_budget} if write_admission else {}),
             **({"source_guard": source_guard} if source_links or snapshots or parquet_proof.applicable or retained else {}),
             **({'retained_source_files': retained.publication_request()} if retained is not None else {}),
             progress=getattr(args, "publication_progress", None),
@@ -1211,6 +3008,14 @@ def _private_publish(repo: Path, entry: dict, args, parent: Path, policy: dict, 
                           {"sqlite_states": bindings, "source_links": source_links}),
                       **source_link_metadata(source_links),
                       "public_bootstrap_releases": json.dumps(inherited_proofs, sort_keys=True)})
+        memory_checkpoint = (checkpoint if checkpoint.volatile_scope else checkpoint.memory_checkpoint
+                             ) if checkpoint is not None else None
+        if memory_checkpoint is not None:
+            memory_checkpoint.invalidate()
+            try:
+                memory_checkpoint.retire_superseded()
+            except BlockingIOError:
+                pass  # The next original owner turn can retire the optional RAM index.
         # The compound source keeps exact link provenance and immutable target
         # dependencies, not unsafe absolute links in a portable file inventory.
         control_evidence = ({'frozen_control_files': prepared['controls']} if len(prepared['controls']) <= FROZEN_CONTROLS_INLINE_LIMIT else
@@ -1220,14 +3025,18 @@ def _private_publish(repo: Path, entry: dict, args, parent: Path, policy: dict, 
         return saved, {"state": "published", "sqlite_states": snapshots, "shared_export": False,
                        "source_status": status, "consistency": "fixed_observed_files_not_atomic_workspace",
                        **control_evidence,
+                       **({'prepared_batch_delta':args.finmind_prepared_delta}
+                          if entry['dataset'] == 'finmind-free' and getattr(args, 'finmind_prepared_delta', None) else {}),
                        "sealed_pack_hint_files": list(hints.receipts.values()),
                        "sealed_pack_hints": dict(hints.statistics),
+                       **({'source_census_scratch':checkpoint.retirement_targets()}
+                          if checkpoint is not None and not checkpoint.volatile_scope else {}),
                        "source_links": source_links,
                        "nas_export": False, "source_files_deleted": 0}
 
 
 def _recover(cold: Path, dataset: str, snapshot: str, receipt: Path, progress_path: Path,
-             *, attempt_id: str | None = None) -> dict:
+             *, attempt_id: str | None = None, on_progress=None) -> dict:
     retained = receipt.exists()
     # A new full verifier performs its own complete presence/size pass. Do not
     # stat every cold object once in each resolver and then a third time in
@@ -1250,6 +3059,8 @@ def _recover(cold: Path, dataset: str, snapshot: str, receipt: Path, progress_pa
             atomic_write_json(progress_path, {**document, "updated_at_utc": _now(),
                               "snapshot_id": snapshot, "attempt_id": attempt_id,
                               "acceptance": False}, durable=False)
+            if on_progress is not None:
+                on_progress(document)
     started = time.monotonic()
     primary = Path('/srv/stockagent-packed')
     native_pack_reads = cold in (primary, primary / '.local-state/private-history')
@@ -1279,7 +3090,74 @@ def _recover(cold: Path, dataset: str, snapshot: str, receipt: Path, progress_pa
     return proof
 
 
-def _retire_owned_scratch(directory: Path, dataset: str, publication: dict, *, progress=None) -> dict:
+def _accept_migration_commit(cold, selected, receipt, request_sha256, *, retired_catalog_history=None,
+                             refresh_predecessor=None):
+    """Record the durable encoded closure without reconstructing originals."""
+    from stockagent.data_sync.private_source_links import manifest_source_links, source_link_dependencies
+
+    manifest = selected.manifest
+    bindings = json.loads(manifest.get('metadata', {}).get('consistent_sqlite_bindings', '[]'))
+    if not isinstance(bindings, list):
+        raise SnapshotError('invalid committed SQLite dependencies')
+    dependencies = [*bindings, *source_link_dependencies(manifest_source_links(selected))]
+    fixed = {'dataset': manifest['dataset'], 'snapshot_id': manifest['snapshot_id'],
+             'manifest_sha256': selected.manifest_sha256}
+    fields = ('dataset', 'snapshot_id', 'manifest_sha256')
+    source_identity = tuple(fixed[key] for key in fields)
+    seen = set()
+    for binding in [fixed, *dependencies]:
+        if not isinstance(binding, dict) or any(not isinstance(binding.get(key), str) for key in fields):
+            raise SnapshotError('invalid fixed migration dependency')
+        key = tuple(binding[field] for field in fields)
+        if key not in seen:
+            release = resolve_packed_snapshot_id(cold, key[0], key[1])
+            if release.manifest_sha256 != key[2]:
+                raise SnapshotError('migration commit does not match its fixed manifest')
+            seen.add(key)
+    document = {'contract': MIGRATION_COMMIT_CONTRACT, **fixed,
+                'request_sha256': request_sha256, 'source_files': manifest['source']['files'],
+                'source_logical_bytes': manifest['source']['logical_bytes'],
+                'inventory_sha256': manifest['archive']['inventory']['sha256'],
+                'encoded_members_present_at_expected_size': True,
+                'fixed_dependencies': [dict(zip(fields, key)) for key in sorted(seen - {source_identity})],
+                'full_original_file_reconstruction_verified': False, 'accepted_at_utc': _now()}
+    if retired_catalog_history is not None:
+        document['retired_catalog_history'] = retired_catalog_history
+    if refresh_predecessor is not None:
+        document['refresh_predecessor'] = refresh_predecessor
+    atomic_write_json(receipt, document, durable=True)
+
+
+def _recover_with_dependencies(cold, saved, row, publication, proof):
+    from stockagent.data_sync.private_source_links import manifest_source_links, source_link_dependencies
+
+    dataset = saved.manifest['dataset']
+    _recover(cold, dataset, row["snapshot_id"], proof,
+             proof.with_suffix(".progress.json"), attempt_id=row["attempt_id"])
+    source_links = manifest_source_links(saved)
+    for link in source_link_dependencies(source_links):
+        dependency = resolve_packed_snapshot_id(cold, link["dataset"], link["snapshot_id"], require_objects=False)
+        if dependency.manifest_sha256 != link["manifest_sha256"]:
+            raise SnapshotError("fixed source link dependency identity changed")
+        linkproof = proof.parent / (link["dataset"] + ".json")
+        _recover(cold, link["dataset"], link["snapshot_id"], linkproof,
+                 linkproof.with_suffix(".progress.json"), attempt_id=row["attempt_id"])
+    if source_links:
+        link_receipt = proof.parent / (dataset + ".source-links.json")
+        atomic_write_json(link_receipt, {"contract": CONTRACT,
+            "snapshot_id": row["snapshot_id"], "manifest_sha256": saved.manifest_sha256,
+            "bindings": source_links, "all_fixed_dependencies_recovered": True,
+            "unsafe_absolute_links_materialized": False,
+            "source_files_deleted": 0, "verified_at_utc": _now()})
+        row["source_links_recovery_receipt"] = str(link_receipt)
+    for database in publication.get("sqlite_states", []):
+        dbproof = proof.parent / (database["dataset"] + ".json")
+        _recover(cold, database["dataset"], database["snapshot_id"], dbproof,
+                 dbproof.with_suffix(".progress.json"), attempt_id=row["attempt_id"])
+
+
+def _retire_owned_scratch(directory: Path, dataset: str, publication: dict, *, control_root=None, progress=None,
+                          check_inode_references=False, before_reference_check=None, before_unlink=None) -> dict:
     """Unlink only our reproducible freeze copies after all cold proofs passed.
 
     This never targets a data_* source, authoritative object, NAS file or an
@@ -1287,13 +3165,16 @@ def _retire_owned_scratch(directory: Path, dataset: str, publication: dict, *, p
     only measured last-link releases are counted as reclaimed allocated bytes.
     """
     from stockagent.data_sync.materialized_cache import process_references_many
-    receipt = directory / "scratch-retirement" / (dataset + ".json")
-    previous = json.loads(receipt.read_text()) if receipt.exists() else {}
+    control_root = directory if control_root is None else control_root
+    receipt = control_root / "scratch-retirement" / (dataset + ".json")
+    previous = json.loads(receipt.read_text()) if receipt.exists() and not receipt.is_symlink() else {}
     controls = publication.get('frozen_control_files', {})
     if 'frozen_controls_receipt' in publication:
         binding = publication['frozen_controls_receipt']
-        path = directory / 'preparations' / (dataset + '.json')
-        if (binding['path'] != str(path) or path.is_symlink() or path.resolve() != path
+        path = Path(binding['path'])
+        # An original in-flight refresh can already own the baseline path.
+        if (path not in {root / 'preparations' / (dataset + '.json') for root in (directory, control_root)}
+                or path.is_symlink() or path.resolve() != path
                 or sha256_file(path) != binding['sha256']):
             raise SnapshotError('frozen control receipt no longer matches its exact preparation')
         prepared = json.loads(path.read_bytes())
@@ -1301,6 +3182,12 @@ def _retire_owned_scratch(directory: Path, dataset: str, publication: dict, *, p
             raise SnapshotError('frozen control receipt dataset/count changed')
         controls = prepared['controls']
     targets = {row["path"]: row["sha256"] for row in controls.values()}
+    shared_finlab_sizes = {
+        row['path']: row['bytes'] for logical, row in controls.items()
+        if dataset == 'finlab-research' and FINLAB_ANNUAL_PART.fullmatch(logical)
+        and row.get('capture_kind') == 'closed_atomic_published_payload' and type(row.get('bytes')) is int
+        and Path(row['path']).parts[-4:] == Path(logical).parts
+    }
     for row in publication.get("sqlite_states", []):
         targets[str(Path(row["retained_snapshot_staging"]) / "snapshot.sqlite3")] = row["consistent_state"]["snapshot_sha256"]
     hints_root = directory / 'sealed-pack-checkpoints' / dataset
@@ -1308,15 +3195,31 @@ def _retire_owned_scratch(directory: Path, dataset: str, publication: dict, *, p
         if Path(row['path']).parent != hints_root:
             raise SnapshotError('sealed-pack hint retirement differs from its original operation')
         targets[row['path']] = row['sha256']
-    result = {"contract": "owned_migration_scratch_retirement_v1", "dataset": dataset,
+    checkpoint = publication.get('source_census_scratch', {})
+    if checkpoint:
+        enrolled = _migration_scratch_root(directory, create=False)/'source-census-checkpoints'/dataset
+        root = Path(next(iter(checkpoint))).parent
+        if (root.parent != enrolled or re.fullmatch('[a-f0-9]{64}', root.name) is None
+                or set(checkpoint) != {str(root/'census.json'), str(root/'census.sqlite')}):
+            raise SnapshotError('source census retirement differs from its exact enrolled dataset')
+        targets.update(checkpoint)
+    contract = "owned_migration_scratch_retirement_v1"
+    if previous and (previous.get('contract'), previous.get('dataset')) != (contract, dataset):
+        raise SnapshotError("owned scratch retirement receipt differs from its operation")
+    result = {"contract": contract, "dataset": dataset,
               "source_files_deleted": 0, "cold_objects_deleted": 0, "nas_files_deleted": 0,
               "files": previous.get("files", {})}
     permitted = (directory / "controls", directory / "sqlite-snapshots", hints_root)
+    if checkpoint:
+        permitted += (root,)
     if any(not any(Path(name).is_relative_to(root) for root in permitted) for name in targets):
         scratch = _migration_scratch_root(directory, create=False)
         permitted += (scratch / 'controls', scratch / 'sqlite-snapshots')
-    pending = []
+    pending = {}
+    inodes_to_check = set()
     last_report = 0.0
+    last_hash_checkpoint = time.monotonic()
+    hashed_since_checkpoint = 0
     def report(stage, completed=0, *, force=False):
         nonlocal last_report
         if progress is not None and (force or time.monotonic() - last_report >= 5):
@@ -1325,15 +3228,18 @@ def _retire_owned_scratch(directory: Path, dataset: str, publication: dict, *, p
                       'completed_bytes': None, 'total_bytes': None, 'acceptance': False,
                       'source_files_deleted': 0, 'cold_objects_deleted': 0, 'nas_files_deleted': 0})
     report('verify-owned-preparation-scratch', force=True)
-    signature = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
-                              info.st_ctime_ns, info.st_nlink)
+    def signature(info):
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                info.st_mode, info.st_uid, info.st_gid, info.st_ctime_ns, info.st_nlink]
+
     for index, (name, expected_sha) in enumerate(targets.items()):
         if index % 128 == 0:
             report('verify-owned-preparation-scratch', index)
         path = Path(name)
         if path.resolve() != path or not any(path.is_relative_to(root) for root in permitted):
-            raise SnapshotError("owned scratch retirement target escapes its operation")
-        if result["files"].get(name, {}).get("state") in {"unlinked", "already_absent"}:
+            raise _ScratchOutsideOperation("owned scratch retirement target escapes its operation")
+        prior = result["files"].get(name, {})
+        if prior.get("state") in {"unlinked", "already_absent"}:
             if path.exists():
                 raise SnapshotError("retired owned scratch name was unexpectedly recreated")
             continue
@@ -1341,36 +3247,86 @@ def _retire_owned_scratch(directory: Path, dataset: str, publication: dict, *, p
             result["files"][name] = {"state": "already_absent", "allocated_bytes_reclaimed": 0}
             continue
         before = path.lstat()
-        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or sha256_file(path) != expected_sha:
+        if not stat.S_ISREG(before.st_mode):
             raise SnapshotError("owned scratch identity/link/hash changed; preserve it")
+        inode = (before.st_dev, before.st_ino)
+        if before.st_nlink != 1:
+            # The FinLab writer can share this inode with the producer and
+            # other generations. This owner retires only its bound names.
+            if (shared_finlab_sizes.get(name) != before.st_size or stat.S_IMODE(before.st_mode) != 0o444
+                    or (before.st_uid, before.st_gid) != (os.geteuid(), os.getegid())):
+                raise SnapshotError("owned scratch identity/link/hash changed; preserve it")
+            inodes_to_check.add(inode)
+        if check_inode_references:
+            inodes_to_check.add(inode)
+        group = pending.setdefault(inode, [])
+        sealed_identity = signature(before)
+        if group:
+            if (group[0][1], signature(group[0][2])) != (expected_sha, sealed_identity):
+                raise SnapshotError("owned scratch linked names disagree with the published proof")
+        elif not (prior.get('state') in {'hash_verified', 'unlink_planned', 'waiting_process_reference'}
+                  and prior.get('sha256') == expected_sha and prior.get('verified_identity') == sealed_identity):
+            if sha256_file(path) != expected_sha:
+                raise SnapshotError("owned scratch identity/link/hash changed; preserve it")
+            hashed_since_checkpoint += before.st_size
         if signature(before) != signature(path.lstat()):
             raise SnapshotError("owned scratch changed during final retirement check")
-        pending.append((path, expected_sha, before))
+        group.append((path, expected_sha, before))
+        result['files'][name] = {'state':'hash_verified', 'sha256':expected_sha,
+            'verified_identity':sealed_identity, 'allocated_bytes_reclaimed':0}
+        # Persist completed checks while the next file is still on disk. A
+        # restart may reuse this exact inode proof but still checks all live
+        # references and records a separate unlink intent before reclamation.
+        if hashed_since_checkpoint and (time.monotonic()-last_hash_checkpoint >= 30
+                                        or hashed_since_checkpoint >= 2*1024**3):
+            atomic_write_json(receipt, result)
+            hashed_since_checkpoint = 0
+            last_hash_checkpoint = time.monotonic()
     # One fresh /proc observation and one durable intent for this owned batch,
     # not a complete process scan plus an O(N) journal rewrite per small hint.
     # A positive reference conservatively holds the entire batch. The original
     # operation lock and per-file final identity fences remain mandatory.
+    if before_reference_check is not None:
+        before_reference_check()
     report('check-owned-scratch-process-references', len(targets), force=True)
-    references = process_references_many([path for path, _, _ in pending]) if pending else []
-    for path, expected_sha, _ in pending:
-        result["files"][str(path)] = {"state": "waiting_process_reference" if references else "unlink_planned",
-            "sha256": expected_sha, "allocated_bytes_reclaimed": 0,
-            **({"references": references} if references else {})}
+    reference_options = ({'inode_keys': inodes_to_check, 'include_current_process': True}
+                         if inodes_to_check else {})
+    pending_paths = [path for group in pending.values() for path, _, _ in group]
+    references = process_references_many(pending_paths, **reference_options) if pending else []
+    for group in pending.values():
+        for path, expected_sha, before in group:
+            result["files"][str(path)] = {"state": "waiting_process_reference" if references else "unlink_planned",
+                "sha256": expected_sha, "verified_identity": signature(before), "allocated_bytes_reclaimed": 0,
+                **({"references": references} if references else {})}
     if pending:
         atomic_write_json(receipt, result)
     changed_directories = set()
-    report('unlink-owned-preparation-scratch', len(targets) - len(pending), force=True)
+    completed = len(targets) - len(pending_paths)
+    report('unlink-owned-preparation-scratch', completed, force=True)
     try:
         if not references:
-            for index, (path, _, before) in enumerate(pending):
-                if index % 128 == 0:
-                    report('unlink-owned-preparation-scratch', len(targets) - len(pending) + index)
-                if path.resolve() != path or signature(before) != signature(path.lstat()):
-                    raise SnapshotError("owned scratch changed during final retirement check")
-                path.unlink()
-                changed_directories.add(path.parent)
-                result["files"][str(path)].update(state="unlinked",
-                    allocated_bytes_reclaimed=before.st_blocks * 512)
+            if pending and before_unlink is not None:
+                before_unlink()
+            for group in pending.values():
+                expected = signature(group[0][2])
+                for index, (path, _, _) in enumerate(group):
+                    if completed % 128 == 0:
+                        report('unlink-owned-preparation-scratch', completed)
+                    before = path.lstat()
+                    if path.resolve() != path or signature(before) != expected:
+                        raise SnapshotError("owned scratch changed during final retirement check")
+                    path.unlink()
+                    changed_directories.add(path.parent)
+                    result["files"][str(path)].update(state="unlinked",
+                        allocated_bytes_reclaimed=before.st_blocks * 512 if before.st_nlink == 1 else 0)
+                    completed += 1
+                    if index + 1 < len(group):
+                        # The unlink advances ctime and reduces nlink for
+                        # every name of this inode. Rebind only that change.
+                        after = signature(group[index + 1][0].lstat())
+                        if after[:-2] != expected[:-2] or after[-1] != expected[-1] - 1:
+                            raise SnapshotError("owned scratch aliases changed outside their retirement")
+                        expected = after
     finally:
         for parent in changed_directories:
             descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -1384,8 +3340,36 @@ def _retire_owned_scratch(directory: Path, dataset: str, publication: dict, *, p
                   observed_at_utc=_now())
     atomic_write_json(receipt, result)
     report('owned-preparation-scratch-' + result['state'], len(targets) if result['state'] == 'retired'
-           else len(targets) - len(pending), force=True)
+           else completed, force=True)
     return result
+
+
+def _retire_committed_scratch(directory, dataset, row, publication, control_root, progress):
+    try:
+        return (_retire_owned_scratch(directory, dataset, publication, control_root=control_root,
+                                      progress=progress), control_root)
+    except _ScratchOutsideOperation:
+        from stockagent.data_sync.packed_object_placement import regular_document
+
+        parent = _migration_scratch_root(directory, create=False).parent
+        names = [Path(record['path']) for record in publication.get('frozen_control_files', {}).values()]
+        if (not names or any(name == parent or not name.is_relative_to(parent) for name in names)
+                or len(owners := {name.relative_to(parent).parts[0] for name in names}) != 1):
+            raise
+        owner, = owners
+        origin = directory.parent / owner
+        if (origin == directory or not re.fullmatch('[a-f0-9]{16}-[a-f0-9]{32}', owner)
+                or not origin.is_dir() or origin.resolve(strict=True) != origin):
+            raise
+        with _operation_owner(origin):
+            prior = regular_document(origin/'progress.json', limit=16*1024**2)
+            original = prior.get('datasets', {}).get(dataset, {})
+            if (prior.get('contract') != CONTRACT or not owner.startswith(str(prior.get('plan_sha256',''))[:16]+'-')
+                    or original.get('manifest_sha256') != row['manifest_sha256']
+                    or original.get('snapshot_id') != row['snapshot_id']
+                    or original.get('publication') != publication):
+                raise
+            return _retire_owned_scratch(origin, dataset, publication, progress=progress), origin
 
 
 def _expected_packed_schemas(entry: dict) -> set[int]:
@@ -1457,19 +3441,267 @@ def _pending_source_priorities(value, entries):
     return {name: index for index, name in enumerate(value)}
 
 
-def _source_step_order(entries, datasets, priorities):
-    """Finish fixed recovery first; prioritize only untouched pending work.
+def _newly_installed_seal(row):
+    seal = row.get('installed_D_seal')
+    if isinstance(seal, dict) and type(seal.get('bytes')) is int and seal['bytes'] > 0:
+        sha = seal.get('encoded_sha256')
+        if isinstance(sha,str) and re.fullmatch('[a-f0-9]{64}',sha) and sha != row.get('scheduled_D_seal_sha256'):
+            return sha
+    return None
+
+
+
+
+def _interrupted_finmind_preparation(operation, row, seal):
+    """Check the original activity's interrupt receipt before restoring its turn."""
+    from stockagent.data_sync.packed_object_placement import regular_document
+
+    interrupted = row.get('last_interruption') or {}
+    attempt = row.get('attempt_id')
+    if (not operation or not isinstance(interrupted, dict) or not re.fullmatch('[a-f0-9]{32}', str(attempt))
+            or interrupted.get('attempt_id') != attempt or interrupted.get('state') != 'processing'
+            or interrupted.get('reason') != 'previous_activity_released_exclusive_operation_owner'):
+        return False
+    path = Path(str(interrupted.get('receipt', '')))
+    if (path.parent != operation/'interruptions/finmind-free' or not re.fullmatch(r'[a-f0-9]{32}\.json', path.name)
+            or path.resolve() != path):
+        return False
+    proof = regular_document(path)
+    event = regular_document(operation/'publication/finmind-free.json', limit=2*1024**2)
+    stop = proof.get('shutdown_interruption')
+    return (proof.get('attempt_id') == attempt and proof.get('reason') == interrupted['reason']
+            and proof.get('source_retirement') is False and proof.get('scheduled_D_seal_sha256') == seal
+            and isinstance(stop, dict) and stop.get('reason') == 'canonical_activity_stop_requested'
+            and event.get('dataset') == 'finmind-free' and event.get('attempt_id') == attempt
+            and event.get('acceptance') is False and event.get('stage') in {
+                'reading_cached_source_census', 'loading_previous_inventory', 'routing_and_hashing'})
+
+
+def _finmind_reader_turn(state, row, *, operation=None):
+    """One scheduling turn for a proven C cut waiting on its newer D publication."""
+    from stockagent.data_sync import finmind_history_reader as history, retirement_turn
+    from stockagent.data_sync.packed_object_placement import reader_rollout_confirms_retry, regular_document
+
+    if (not isinstance(row, dict) or row.get('state') not in ('pending','waiting_retry')
+            or row.get('domain') != 'host_private' or row.get('snapshot_id')):
+        return None
+    try:
+        report = regular_document(state/'progress.json')
+        sha = report.get('manifest_sha256')
+        coverage = report.get('scoped_C_reconstruction')
+        if (report.get('contract') != history.STATE or report.get('phase') != 'waiting_reader_cutover'
+                or not isinstance(sha,str) or not re.fullmatch('[a-f0-9]{64}',sha)
+                or report.get('reader_activated') is not False
+                or report.get('independent_full_recovery_verified') is not True or report.get('D_count_shortfall') != {}
+                or not isinstance(coverage,dict) or set(coverage) != set(history.HISTORY_TREES)):
+            return None
+        from stockagent.data_sync import partitioned_publication_heads as heads
+        sponsor_turn = _identity({'finmind_history_anchor':sha, 'sponsor_head_contract':heads.CONTRACT})
+        stream_turn = _identity({'finmind_history_anchor': sha, 'native_object_read': 'batch-or-bounded-stream-v1'})
+        served = row.get('reader_publication_turn_sha256')
+        known_turns = (sha, sponsor_turn, stream_turn)
+        installed = row.get('installed_D_seal')
+        seal = installed.get('encoded_sha256') if isinstance(installed, dict) else None
+        recovery_turn = None
+        if isinstance(seal, str) and re.fullmatch('[a-f0-9]{64}', seal) and row.get('scheduled_D_seal_sha256') == seal:
+            recovery_turn = _identity({'finmind_history_anchor':sha, 'interrupted_preparation_after_D_seal':seal})
+            known_turns += (recovery_turn,)
+        turn = served if served in known_turns else sha
+        if served in known_turns and not _pending_local_preparation(row):
+            error = row.get('error')
+            retirement_wait_elapsed = (row.get('error_type') == 'PackedPublicationBusy'
+                and error in (f'publication owner busy: {retirement_turn.INTENT_LOCK_NAME}',
+                              f'publication owner busy: {retirement_turn.LOCK_NAME}'))
+            revised_head = False
+            if served == sha and isinstance(error,str) and error.startswith('source file changed while packing: '):
+                _, marker, relative = error.rpartition('/data_finmind/')
+                revised_head = bool(marker and relative.startswith('sponsor/') and heads.matches(relative))
+            accepted_repair = (row.get('error_type') == 'SnapshotError'
+                and (revised_head or error == 'placed archive reader rollout is missing or changed')
+                and reader_rollout_confirms_retry(MIGRATION_OPERATIONS.parent.parent, row.get('started_at_utc')))
+            stream_repair = False
+            if (operation is not None and served != stream_turn and row.get('state') == 'waiting_retry'
+                    and (row.get('error_type') == 'NativeReadStartupUnavailable'
+                         or isinstance(error, str) and error.startswith('Native batch failed (startup-'))):
+                from stockagent.data_sync.archive_schedule import interrupted_finmind_object_read
+                event_path = operation / 'publication/finmind-free.json'
+                if event_path.exists():
+                    event = regular_document(event_path, limit=2*1024**2)
+                    stream_repair = (interrupted_finmind_object_read(row, event)
+                                     and reader_rollout_confirms_retry(MIGRATION_OPERATIONS.parent.parent,
+                                                                       row.get('started_at_utc')))
+            if not (retirement_wait_elapsed or accepted_repair or stream_repair):
+                if not recovery_turn or served == recovery_turn or not _interrupted_finmind_preparation(operation,row,seal):
+                    return None
+                turn = recovery_turn
+            if stream_repair:
+                turn = stream_turn
+            elif revised_head:
+                turn = sponsor_turn
+        preflight = regular_document(state/'deployed-reader-preflight.json')
+        readers = preflight.get('readers') or {}
+        required = {'research':len(history.HISTORY_TREES), 'downloader':1}
+        if (preflight.get('contract') == 'stockagent.finmind_deployed_reader_preflight.v1'
+                and preflight.get('manifest_sha256') == sha and preflight.get('isolated_mounts') is True
+                and preflight.get('reader_activated') is False and isinstance(readers,dict)
+                and all(isinstance(readers.get(name),dict) and type(readers[name].get('checked')) is int
+                        and readers[name]['checked'] >= checks for name, checks in required.items())):
+            return turn
+    except (OSError, ValueError, SnapshotError):
+        pass  # A missing scheduling hint never blocks the regular publication.
+    return None
+
+
+def _due_workspace_retirement_turn(directory, operation, receipt, now):
+    """Offer a transaction boundary to one proven scratch candidate when E is under pressure."""
+    decision = receipt.get('decision') or {}
+    event = receipt.get('progress') or {}
+    if not isinstance(decision, dict) or not isinstance(event, dict):
+        return None
+    verifying = receipt.get('state') == 'verifying' and event.get('stage') == 'waiting_catalog_retirement_turn'
+    if not verifying and not (receipt.get('state') == 'deferred' and decision.get('state') == 'deferred'):
+        return None
+    demand = event if verifying else decision
+    item = event if verifying else decision.get('waiting_catalog_retirement')
+    stamp, target = receipt.get('observed_at_epoch'), demand.get('target_bytes')
+    if (receipt.get('contract') != 'stockagent.frozen_preparation_retirement.v1'
+            or not isinstance(item, dict) or item.get('operation') != directory.name
+            or item.get('plan_sha256') != operation.get('plan_sha256')
+            or type(stamp) not in (int, float) or not 0 <= now-stamp <= 300
+            or type(target) is not int or target <= 0 or type(item.get('allocated_bytes')) is not int
+            or item['allocated_bytes'] <= 0 or not isinstance(item.get('dataset'), str)
+            or not re.fullmatch('[a-f0-9]{64}', str(item.get('manifest_sha256','')))
+            or operation['datasets'].get(item['dataset'], {}).get('domain') != 'host_private'):
+        return None
+    last = operation.get('workspace_retirement_turn') or {}
+    if (isinstance(last, dict) and last.get('manifest_sha256') == item['manifest_sha256']
+            and last.get('dataset') == item['dataset'] and type(last.get('granted_at_epoch')) in (int,float)
+            and 0 <= now-last['granted_at_epoch'] < 300):
+        return None
+    from stockagent.data_sync.packed_object_placement import WORKSPACE
+    if shutil.disk_usage(WORKSPACE).free >= target:
+        return None
+    return {'dataset':item['dataset'], 'manifest_sha256':item['manifest_sha256'], 'granted_at_epoch':now}
+
+
+def _committed_scratch_due(directory, dataset, row, request, now):
+    """A failed local cleanup has already crossed D admission. Give it a bounded retry turn."""
+    if (row.get('state') != 'waiting_retry' or row.get('domain') != 'host_private'
+            or not row.get('snapshot_id') or not row.get('attempt_id')
+            or not row.get('error_type') or row.get('retry_at_unix', 0) > now):
+        return False
+    previous = row.get('committed_scratch_retry') or {}
+    if (previous.get('manifest_sha256') == row.get('manifest_sha256')
+            and now < previous.get('after_epoch', 0)):
+        return False
+    from stockagent.data_sync.packed_object_placement import regular_document
+    root = _source_refresh_control_root(directory, dataset, row.get('freshness_refresh'))
+    try:
+        accepted = regular_document(root/'migration-commits'/(dataset+'.json'), limit=4*1024**2)
+        progress = regular_document(root/'recovery'/(dataset+'.progress.json'))
+    except (OSError, ValueError, SnapshotError):
+        return False
+    return (accepted.get('contract') == MIGRATION_COMMIT_CONTRACT
+            and accepted.get('dataset') == dataset and accepted.get('request_sha256') == request
+            and accepted.get('manifest_sha256') == row.get('manifest_sha256')
+            and accepted.get('encoded_members_present_at_expected_size') is True
+            and accepted.get('snapshot_id') == progress.get('snapshot_id') == row['snapshot_id']
+            and progress.get('attempt_id') == row['attempt_id']
+            and progress.get('stage') in {'verify-owned-preparation-scratch',
+                'check-owned-scratch-process-references', 'unlink-owned-preparation-scratch'})
+
+
+def _source_step_order(entries, datasets, priorities, *, resume_daily=(), deferred_tail=False,
+                       failed_commit_tail=False, resume_capacity_wait=False, previous_preparation_turn=False,
+                       reader_dependencies=(), committed_scratch=(), missing_baselines=(),
+                       previous_missing_baseline=False):
+    """Finish fixed recovery first; schedule qualified publication retries.
 
     Finite pending work still advances before source retries. Retries retain
     their oldest-attempt order and original per-source eligibility deadlines.
     This cannot interrupt the current source or replace an accepted version.
     """
+    from stockagent.data_sync.archive_schedule import RESUMABLE_SOURCE_PUBLICATIONS
+
     def key(entry):
-        row = datasets[entry['dataset']]
-        phase = 0 if 'snapshot_id' in row else 1 if row['state'] == 'pending' else 2
-        preference = priorities.get(entry['dataset'], len(priorities)) if phase == 1 else 0
-        return phase, preference, row.get('started_at_utc', ''), row.get('attempts', 0)
+        dataset = entry['dataset']
+        row = datasets[dataset]
+        sealed = (dataset in RESUMABLE_SOURCE_PUBLICATIONS and
+                  (type(row.get('pending_D_object_bytes')) is int and row['pending_D_object_bytes'] > 0
+                   or row.get('state') == 'waiting_retry' and _newly_installed_seal(row) is not None))
+        historical_capacity_retry = (resume_capacity_wait and row.get('state') == 'waiting_retry'
+                                     and row.get('E_capacity_wait') and not row.get('freshness_refresh'))
+        prepared = resume_capacity_wait and _pending_local_preparation(row)
+        resume_previous_census = False
+        # During historical migration, an unsealed daily census can yield to
+        # the existing history and reader-handoff lanes.
+        if (not resume_capacity_wait and dataset == 'binance' and dataset in priorities
+                and row['state'] == 'waiting_retry'
+                and (row.get('freshness_refresh') or {}).get('source_root') == 'data_binance'):
+            from stockagent.data_sync.partitioned_publication_heads import cex_writer_temporary
+
+            failure = row.get('last_failure') or {}
+            _, marker, omitted = str(failure.get('error', '')).partition('incremental workspace omits previously published files: ')
+            # The old cold version carried these producer work files. Give the
+            # already-due retry a turn once this exact old fence is corrected.
+            resume_previous_census = (failure.get('error_type') == 'IncompleteIncrementalWorkspace'
+                and bool(marker) and all(cex_writer_temporary(name) for name in omitted.split(', ')))
+            interrupted = row.get('last_interruption') or {}
+            if (row.get('attempt_id') and interrupted.get('attempt_id') == row['attempt_id']
+                    and interrupted.get('reason') == 'previous_activity_released_exclusive_operation_owner'
+                    and interrupted.get('state') == 'processing'):
+                resume_previous_census = True
+        phase = (0 if 'snapshot_id' in row else 1 if dataset in resume_daily or resume_previous_census
+                 else 2 if sealed or historical_capacity_retry or prepared or dataset in reader_dependencies
+                 else 3 if row['state'] == 'pending' else 4)
+        if deferred_tail and row['state'] == 'recovery_deferred_user_migration':
+            phase = 5  # Finish already-admissible migration writes before extra historical readback.
+        if (failed_commit_tail and phase == 0 and row['state'] == 'waiting_retry'
+                and row.get('error_type') and dataset not in committed_scratch):
+            phase = 5  # A failed fixed release must yield to runnable source publications.
+        preference = priorities.get(dataset, len(priorities)) if phase == 3 else 0
+        # A closed E batch gets a commit opportunity before allocating another
+        # one. Alternate with waiting producers even if one source has many
+        # databases. An already installed D seal retains first claim.
+        lane = 0
+        if phase == 2 and not sealed:
+            lane = 2 if prepared == previous_preparation_turn else 1
+        if phase == 2 and dataset in reader_dependencies:
+            lane = -1
+        cohort = 0
+        if missing_baselines and 0 < phase < 5:
+            # Alternate a first cold release with work that already has a
+            # predecessor. Consume the turn only after admission, below.
+            cohort = 1 if (dataset in missing_baselines) != previous_missing_baseline else 2
+            if dataset in reader_dependencies:
+                cohort = 1
+                phase, lane = 1, -1
+        elif phase == 5:
+            cohort = 3
+        return cohort, phase, lane, preference, row.get('started_at_utc', ''), row.get('attempts', 0)
     return sorted(entries, key=key)
+
+
+def _due_daily_resumption(entries, datasets, now):
+    """Resume the already armed TAIFEX batch when the original window was missed."""
+    for entry in entries:
+        if entry['dataset'] != 'local-taifex-public-history' or entry['publish'] is not False:
+            continue
+        row = datasets[entry['dataset']]
+        refresh = row.get('freshness_refresh')
+        if ('snapshot_id' not in row and row.get('state') in {'pending','waiting_retry','waiting_source_owner'}
+                and isinstance(refresh, dict) and refresh.get('contract') == 'stockagent.whole_root_refresh.v1'
+                and refresh.get('source_root') == 'data_taifex_public_history'
+                and re.fullmatch(r'[0-9a-f]{64}', str(refresh.get('previous_manifest_sha256', '')))
+                and isinstance(refresh.get('previous_snapshot_id'), str)
+                and type(refresh.get('due_at_epoch')) in (int,float) and 0 < refresh['due_at_epoch'] <= now):
+            return frozenset({entry['dataset']})
+    return frozenset()
+
+
+def _daily_service_roots(entries):
+    from stockagent.data_sync.archive_schedule import service_increment_root
+    return {source for entry in entries if (source := service_increment_root(entry)) is not None}
 
 
 def _whole_root_refresh_schedule(repo: Path, entries: list[dict], policy: dict,
@@ -1486,7 +3718,7 @@ def _whole_root_refresh_schedule(repo: Path, entries: list[dict], policy: dict,
             continue
         by_path.setdefault(_source_path(entry).resolve(), []).append(entry)
     choices, ambiguous, closed = [], 0, 0
-    for name in sorted(policy['roots']):
+    for name in sorted(set(policy['roots']) | _daily_service_roots(entries)):
         matches = by_path.get((repo/name).resolve(), [])
         if len(matches) != 1:
             ambiguous += 1
@@ -1501,7 +3733,7 @@ def _whole_root_refresh_schedule(repo: Path, entries: list[dict], policy: dict,
             # lifecycle; they are not daily incremental sources.
             closed += 1
             continue
-        if (row.get('state') not in {'verified', 'recovery_deferred_user_migration'}
+        if (row.get('state') not in COMMITTED_STATES | {'recovery_deferred_user_migration'}
                 or not isinstance(row.get('snapshot_id'), str)
                 or not re.fullmatch(r'[0-9a-f]{64}', str(row.get('manifest_sha256', '')))):
             continue
@@ -1621,6 +3853,71 @@ def _rebind_refresh_base(repo: Path, parent: Path, entry: dict, row: dict) -> bo
     return True
 
 
+def _missing_snapshot_id(row: dict) -> str | None:
+    missing = row.get('missing_committed_manifest')
+    if not isinstance(missing, str) or missing != row.get('snapshot_id'):
+        return None
+    try:
+        return validate_slug(missing, 'missing committed snapshot')
+    except SnapshotError:
+        return None
+
+
+def _resume_rebound_catalog(row: dict) -> None:
+    """Queue encoded acceptance and preserve the obsolete attempt as history."""
+    if row.get('error'):
+        row['last_failure'] = {key: row[key] for key in
+            ('error', 'error_type', 'attempts', 'attempt_id', 'started_at_utc') if key in row}
+    for key in ('error', 'error_type', 'missing_committed_manifest'):
+        row.pop(key, None)
+    row.update(state='waiting_retry', retry_at_unix=0)
+
+
+def _rebind_missing_catalog_manifest(repo: Path, parent: Path, entry: dict, row: dict, *, waiver_args=None) -> bool:
+    """Continue acceptance for an exact repack or a separately closed old binding."""
+    publication = row.get('publication') or {}
+    missing = _missing_snapshot_id(row)
+    if (publication.get('state') != 'fixed_committed_catalog_release'
+            or row.get('freshness_refresh') or not entry['publish']
+            or missing is None
+            or os.path.lexists(parent/'manifests'/entry['dataset']/(missing+'.json'))):
+        return False
+    try:
+        proof = _refresh_successor(repo, parent, entry, row)
+        if proof is not None and proof.get('contract') in {
+                'stockagent.refresh_exact_repack_binding.v1',
+                'stockagent.refresh_exact_repack_chain_binding.v1'}:
+            selected = resolve_packed_snapshot_id(parent, entry['dataset'], proof['snapshot_id'])
+            if (proof['previous_snapshot_id'] == row['snapshot_id']
+                    and proof['previous_manifest_sha256'] == row['manifest_sha256']
+                    and selected.manifest_sha256 == proof['manifest_sha256']
+                    and selected.manifest['schema_version'] in _expected_packed_schemas(entry)
+                    and selected.manifest['metadata'].get('catalog_entry_sha256') == publication.get('catalog_entry_sha256')):
+                row.update(snapshot_id=proof['snapshot_id'], manifest_sha256=proof['manifest_sha256'],
+                           publication={**publication, 'exact_repack_successor': proof}, retry_at_unix=0)
+                return True
+    except (SnapshotError, OSError, ValueError, KeyError):
+        pass
+    if waiver_args is None or parent != Path('/srv/stockagent-packed'):
+        return False
+    from stockagent.data_sync.superseded_repack_history import catalog_retirement_proof
+
+    try:
+        retired = catalog_retirement_proof(parent, _repack_evidence_workspace(), entry['dataset'],
+                                           missing, row['manifest_sha256'])
+        selected = _committed_catalog_release(entry, waiver_args, parent) if retired else None
+        if selected is None or selected.manifest_sha256 == row['manifest_sha256']:
+            return False
+    except (SnapshotError, OSError, ValueError, KeyError):
+        return False
+    row.update(snapshot_id=selected.manifest['snapshot_id'], manifest_sha256=selected.manifest_sha256,
+               source_files=selected.manifest['source']['files'],
+               logical_bytes=selected.manifest['source']['logical_bytes'],
+               publication={**publication, 'catalog_entry_sha256': selected.manifest['metadata']['catalog_entry_sha256'],
+                            'retired_catalog_history': retired}, retry_at_unix=0)
+    return True
+
+
 def _arm_whole_root_refresh(directory: Path, result: dict, choice, *, observed: float, successor=None):
     """Save the prior fixed binding before scheduling a fresh source read."""
     due, dataset, root_name = choice
@@ -1647,6 +3944,51 @@ def _arm_whole_root_refresh(directory: Path, result: dict, choice, *, observed: 
                               'source_freshness_checked': False}}
 
 
+
+
+def _accept_deferred_refresh_base(directory, cold, entry, row, request):
+    """Accept an already-published baseline without starting a new source scan."""
+    dataset = entry['dataset']
+    record = _refresh_previous_record(directory, dataset, row)
+    if record is None or record[1].get('state') != 'recovery_deferred_user_migration':
+        return False
+    path, previous = record
+    receipt = path.with_suffix('.migration-commit.json')
+    if os.path.lexists(receipt):
+        return False  # Immutable predecessor acceptance, already recorded.
+    snapshot, digest = previous.get('snapshot_id'), previous.get('manifest_sha256')
+    if not isinstance(snapshot, str) or not re.fullmatch('[a-f0-9]{64}', str(digest)):
+        return False
+    from stockagent.data_sync.packed_snapshots import _try_publication_lock
+
+    with _try_publication_lock(cold/'.local-state/locks/publish-retention-global.lock', shared=True):
+        try:
+            selected = resolve_packed_snapshot_id(cold, dataset, snapshot, require_objects=False)
+            if selected.manifest_sha256 != digest:
+                raise SnapshotError('historical refresh base differs from its immutable receipt')
+            _accept_migration_commit(cold, selected, receipt, request)
+        except FileNotFoundError:
+            from stockagent.data_sync import repack_generation_evidence, workspace_volume
+
+            refresh = row['freshness_refresh']
+            rebound = refresh.get('base_rebinding')
+            if not isinstance(rebound, dict) or rebound.get('contract') not in {
+                    'stockagent.refresh_exact_repack_binding.v1', 'stockagent.refresh_exact_repack_chain_binding.v1'}:
+                raise
+            config = workspace_volume.configuration()
+            workspace_volume.check(c=config)
+            selected = resolve_packed_snapshot_id(cold, dataset, refresh['previous_snapshot_id'],
+                                                  require_objects=False)
+            if selected.manifest_sha256 != refresh['previous_manifest_sha256']:
+                raise SnapshotError('fixed refresh successor no longer matches its journal')
+            proof = repack_generation_evidence.chain(cold, Path(config['mount_point']), dataset, previous,
+                private=not entry['publish'], current=selected)
+            if proof is None:
+                raise SnapshotError('fixed refresh successor has no exact generation provenance')
+            _accept_migration_commit(cold, selected, receipt, request, refresh_predecessor=proof)
+    return True
+
+
 def _source_link_observation(source: Path, relative: str) -> dict | None:
     """Bounded metadata for one known bad link; never follow its target."""
     from stockagent.data_sync.desync_snapshots import _safe_relative_path
@@ -1669,11 +4011,262 @@ def _source_link_observation(source: Path, relative: str) -> dict | None:
 
 def _source_cold_minimum(cold: Path) -> int:
     # Match the canonical native writer, not the unrelated E workspace reserve.
-    return 32 * 1024**3 if Path(cold).absolute() == Path('/srv/stockagent-packed') else 64 * 1024**2
+    if Path(cold).absolute() != Path('/srv/stockagent-packed'):
+        return 64 * 1024**2
+    from stockagent.data_sync.archive_schedule import return_capacity_turn
+    _, returning = return_capacity_turn(time.time())
+    return 32*1024**3 + returning
+
+
+@contextmanager
+def _publication_writer_turn(lock, encoded_bytes, progress, stopped, wait_seconds, *, keep_queue=False):
+    """Acquire only the actual physical writer, with a bounded kernel wait."""
+    from stockagent.data_sync import packed_snapshots
+    from stockagent.data_sync.cold_tiers import ColdTierOwnerBusy
+
+    # The source still holds its dataset lease. Bound this secondary wait even
+    # if another owner is stalled or needs one of the source's higher locks.
+    deadline = time.monotonic() + wait_seconds
+    with ExitStack() as writer:
+        while True:
+            if stopped is not None and stopped():
+                raise InterruptedError('source publication yielded to the original worker shutdown')
+            try:
+                writer.enter_context(packed_snapshots._try_publication_lock(lock))
+            except PackedPublicationBusy as busy:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or busy.lock_path != lock or busy.lock_identity is None:
+                    if busy.lock_path == lock and busy.lock_identity is not None:
+                        busy.encoded_bytes = encoded_bytes
+                    raise
+                def heartbeat():
+                    if stopped is not None and stopped():
+                        raise InterruptedError('original source owner cancelled its queued D writer')
+                    if progress is not None:
+                        progress({'stage': 'waiting_D_publication_turn', 'acceptance': False,
+                                  'batch_D_encoded_bytes': encoded_bytes, 'batch_E_growth_bytes': 0})
+                heartbeat()
+                with ExitStack() as candidate:
+                    waiter = ColdTierOwnerBusy(lock.name, lock, busy.lock_identity)
+                    grant = (waiter.acquire_after_wait(remaining,heartbeat=heartbeat) if keep_queue
+                             else waiter.acquire_after_wait(min(5,remaining)))
+                    acquired = candidate.enter_context(grant)
+                    if acquired:
+                        writer.enter_context(candidate.pop_all())
+                        break
+            else:
+                break
+        if stopped is not None and stopped():
+            raise InterruptedError('source publication yielded to the original worker shutdown')
+        yield
+
+
+def _source_seal_relief_progress(dataset, rounded, since):
+    """Latest actual allocation credit while the D owner is funding this sealed wave."""
+    from stockagent.data_sync import archive_capacity_recovery as recovery, packed_object_placement as placement
+
+    try:
+        record = placement.regular_document(recovery.STATE/'return-capacity.json', limit=65536)
+    except (OSError, ValueError, SnapshotError):
+        return None
+    now = time.time()
+    observed = record.get('observed_at_epoch')
+    if (record.get('contract') != recovery.CONTRACT or record.get('D_source_dataset') != dataset
+            or record.get('D_source_wave_bytes') != rounded or type(observed) not in (float, int)
+            or not 0 <= now-observed <= 75 or not isinstance(record.get('stage_samples'), list)):
+        return None
+    return max((row['finished_epoch'] for row in record['stage_samples'] if isinstance(row, dict)
+                and type(row.get('saved')) is int and row['saved'] >= min(8*1024**2, rounded)
+                and type(row.get('finished_epoch')) in (float, int)
+                and since < row['finished_epoch'] <= observed), default=None)
+
+
+@contextmanager
+def _publication_write_admission(encoded_bytes, *, progress=None, stopped=None, wait_seconds=60,
+                                 capacity_wait_seconds=0, preserve_work_seconds=0, wake_capacity=None, dataset=None):
+    """Give D relief a turn without discarding this cohort's routed inventory."""
+    from stockagent.data_sync import workspace_volume
+
+    cold = Path('/srv/stockagent-packed')
+    lock = workspace_volume.path('migration')/'cold-install-write-owner.lock'
+    rounded = (encoded_bytes + 65535) // 65536 * 65536
+    deadline = maximum_deadline = best_headroom = None
+    last_credit = None
+    while True:
+        with _publication_writer_turn(lock,encoded_bytes,progress,stopped,max(wait_seconds,preserve_work_seconds),
+                                      keep_queue=preserve_work_seconds > 0):
+            available = shutil.disk_usage(cold).free
+            reserve = _source_cold_minimum(cold)
+            if available >= reserve + rounded:
+                yield reserve
+                return
+        # The catalog turn and physical writer are both available to the
+        # maintenance owner here. Keep the source lease and sealed E object.
+        now = time.monotonic()
+        first_wait = deadline is None
+        if first_wait:
+            deadline = now + capacity_wait_seconds
+            maximum_deadline = now + max(capacity_wait_seconds,preserve_work_seconds)
+            best_headroom = available-reserve
+            last_credit = time.time()
+        elif available-reserve >= best_headroom + min(8*1024**2,rounded):
+            # Extend a productive capacity wait, bounded by the actual work
+            # already invested in this cohort. Oscillations earn no extra time.
+            best_headroom = available-reserve
+            deadline = min(maximum_deadline,now+capacity_wait_seconds)
+        if dataset and rounded and capacity_wait_seconds and deadline <= now < maximum_deadline:
+            # A second live writer can consume newly freed bytes before this
+            # poll. Only new, measured credits can extend the existing budget.
+            credit = _source_seal_relief_progress(dataset, rounded, last_credit)
+            if credit is not None:
+                last_credit = credit
+                deadline = min(maximum_deadline, now+capacity_wait_seconds)
+        if now >= deadline:
+            raise _PublicationObjectCapacity(encoded_bytes, available, reserve)
+        if progress is not None:
+            progress({'stage': 'waiting_D_source_capacity', 'acceptance': False,
+                      'batch_D_encoded_bytes': encoded_bytes, 'batch_E_growth_bytes': 0,
+                      'D_reserve_bytes': reserve, 'D_available_bytes': available})
+        if first_wait and wake_capacity is not None:
+            wake_capacity()
+        time.sleep(min(5, deadline-now))
+
+
+def _release_installed_D_budget(directory: Path, parent: Path, entry: dict, row: dict) -> bool:
+    """Reconcile a cross-queue seal before reserving space for the same bytes again."""
+    from stockagent.data_sync.archive_schedule import RESUMABLE_SOURCE_PUBLICATIONS
+    from stockagent.data_sync.packing_checkpoint import installed_catalog_seal
+
+    size, dataset = row.get('pending_D_object_bytes'), entry['dataset']
+    expected = row.get('pending_D_object_sha256')
+    legacy_writer_wait = (row.get('error_type') == 'PackedPublicationBusy'
+                          and row.get('error') == 'publication owner busy: cold-install-write-owner.lock'
+                          and not expected)
+    if (parent != Path('/srv/stockagent-packed')
+            or (not expected and (entry['publish'] or dataset not in RESUMABLE_SOURCE_PUBLICATIONS))
+            or row['state'] != 'waiting_retry' or 'snapshot_id' in row
+            or not legacy_writer_wait and (type(size) is not int or size <= 0)):
+        return False
+    attempt = row.get('attempt_id')
+    authority = parent if entry['publish'] else parent/PRIVATE_RELATIVE
+    installed = installed_catalog_seal(directory,authority,dataset,attempt,
+        None if legacy_writer_wait else size, **({'expected_sha256':expected} if expected else {}))
+    if (installed is None or row.get('pending_D_object_sha256',installed['encoded_sha256']) != installed['encoded_sha256']
+            or size is None and row.get('installed_D_seal') == installed):
+        return False
+    if legacy_writer_wait and size is not None and size != installed['bytes']:
+        row['superseded_D_reservation'] = {'bytes':size,'sealed_attempt_id':attempt,'sealed_bytes':installed['bytes']}
+    row['installed_D_seal'] = installed
+    row.pop('pending_D_object_bytes',None)
+    row.pop('pending_D_object_sha256',None)
+    row['retry_at_unix'] = 0
+    if dataset == 'finmind-free' and 'E_metadata_ram_admission' not in row:
+        # An older owner might have discarded the memory plan when the E
+        # payload wait cleared. Recover it only from this finished attempt.
+        from stockagent.data_sync.packed_member_stream import read_stable_bytes
+        try:
+            path = directory/'attempts'/dataset/(attempt+'.json')
+            failed = json.loads(read_stable_bytes(path, maximum=256*1024))
+            plan = failed.get('E_metadata_ram_admission')
+            if (failed.get('attempt_id') == attempt and failed.get('state') == 'waiting_retry'
+                    and failed.get('pending_D_object_bytes') == size and failed.get('finished_at_utc')
+                    and isinstance(plan, dict) and all(type(plan.get(key)) is int and plan[key] > 0
+                        for key in ('minimum_free_bytes', 'requested_growth_bytes'))):
+                row['E_metadata_ram_admission'] = plan
+        except (OSError, SnapshotError, ValueError, AttributeError):
+            pass
+    return True
+
+
+def _yield_to_prepared_catalog_seal(directory: Path, parent: Path, entry: dict, row: dict, *, now=None):
+    """Give a funded, already-encoded object one bounded install turn."""
+    if parent != Path('/srv/stockagent-packed') or row.get('state') != 'waiting_retry' or 'snapshot_id' in row:
+        return False
+    size, digest, attempt = (row.get('pending_D_object_bytes'), row.get('pending_D_object_sha256'),
+                             row.get('attempt_id'))
+    if (type(size) is not int or not 0 < size < 2**62 or not isinstance(digest, str)
+            or not re.fullmatch('[a-f0-9]{64}', digest) or not isinstance(attempt, str)
+            or not re.fullmatch('[a-f0-9]{32}', attempt)):
+        return False
+    from stockagent.data_sync.archive_capacity_recovery import wake_consumer
+    from stockagent.data_sync.packed_object_placement import regular_document
+    from stockagent.data_sync.packing_checkpoint import CATALOG_SEAL_CONTRACT
+
+    try:
+        receipt = regular_document(directory/'sealed-installs'/(entry['dataset']+'.json'), limit=128*1024)
+    except (OSError, SnapshotError, ValueError):
+        return False
+    if (receipt.get('contract') != CATALOG_SEAL_CONTRACT or receipt.get('dataset') != entry['dataset']
+            or receipt.get('attempt_id') != attempt or receipt.get('total_bytes') != size
+            or receipt.get('expected_encoded_sha256') != digest
+            or receipt.get('state') not in ('waiting', 'installing', 'verifying')
+            or receipt.get('reason') not in (None, 'physical_capacity', 'owner_busy')):
+        return False
+    now = time.time() if now is None else now
+    turn = row.get('prepared_catalog_install_turn')
+    if not isinstance(turn, dict) or turn.get('attempt_id') != attempt:
+        rounded = (size + 65535) // 65536 * 65536
+        if shutil.disk_usage(parent).free < _source_cold_minimum(parent) + rounded:
+            return False
+        turn = {'attempt_id': attempt, 'until_epoch': now+180}
+        row['prepared_catalog_install_turn'] = turn
+        wake_consumer('stockagent-prepared-stream-install.service')
+    until = turn.get('until_epoch')
+    if type(until) not in (int, float) or not now < until <= now+180:
+        return False
+    row['retry_at_unix'] = min(until, now+15)
+    return True
+
+
+def _missing_source_wait(entry, row, *, now, retry_seconds):
+    """Poll a never-seen root cheaply and start normally as soon as the collector creates it."""
+    from scripts.publish_data_releases import _source_path
+
+    if row.get('state') != 'waiting_source_owner' or row.get('snapshot_id') or row.get('freshness_refresh'):
+        return False
+    publication = row.get('publication') or {}
+    status = publication.get('source_status') or {}
+    source = _source_path(entry)
+    if (status.get('dataset') != entry['dataset'] or status.get('source') != str(source)
+            or status.get('source_exists') is not False or status.get('active_blockers')
+            or status.get('latest_cold_freshness') is not None):
+        return False
+    try:
+        source.lstat()
+    except FileNotFoundError:
+        if publication.get('state') != 'waiting_source_directory' or row.get('retry_at_unix', 0) <= now:
+            publication.update(state='waiting_source_directory', last_path_check_epoch=now)
+            row['retry_at_unix'] = now + max(1, retry_seconds)
+        return True
+    if publication.get('state') == 'waiting_source_directory':
+        row['retry_at_unix'] = 0
+    return False
+
+
+def _reauthenticated_finmind_anchor(workspace: Path) -> str | None:
+    """Recognize an exact retained scope which makes the historical RAM failure stale."""
+    from stockagent.data_sync.finmind_history_reader import MOUNT_PROOF, STATE
+    from stockagent.data_sync.packed_object_placement import regular_document
+
+    root = workspace/'migration'/STATE
+    try:
+        recovery = regular_document(root/'reader-index-recovery.json', limit=16*1024)
+        source = regular_document(root/'progress.json', limit=64*1024)
+    except (OSError, ValueError, SnapshotError):
+        return None
+    anchor = source.get('manifest_sha256')
+    if (source.get('contract') == STATE and source.get('independent_full_recovery_verified') is True
+            and source.get('phase') == 'waiting_reader_cutover' and isinstance(anchor, str)
+            and re.fullmatch('[a-f0-9]{64}', anchor) and isinstance(source.get('snapshot_id'), str)
+            and recovery.get('contract') == MOUNT_PROOF+'.progress' and recovery.get('state') == 'verified'
+            and recovery.get('manifest_sha256') == anchor and recovery.get('snapshot_id') == source['snapshot_id']):
+        return anchor
+    return None
 
 
 def _source_precondition_wait(entry: dict, row: dict, datasets: dict, *, retry_seconds: float,
-                              cold: Path | None = None, recovery_pause_path=None) -> bool:
+                              cold: Path | None = None, recovery_pause_path=None, publication_dir=None,
+                              allow_encoded_preparation=False) -> bool:
     """Wait on observable conditions without spending another publication attempt.
 
     Fixed committed releases must finish their own recovery first. Every real
@@ -1681,6 +4274,136 @@ def _source_precondition_wait(entry: dict, row: dict, datasets: dict, *, retry_s
     """
     if 'snapshot_id' in row:
         return False
+    scratch_scope = _historical_scratch_scope(entry['dataset'], row, cold)
+    workspace_wait = row.get('E_capacity_wait')
+    if workspace_wait and cold == Path('/srv/stockagent-packed'):
+        from stockagent.data_sync.completed_forward_capacity import CONTROL_HEADROOM_BYTES, capacity_status
+        from stockagent.data_sync.workspace_volume import (
+            CAPACITY_LEASE_DIRECTORY, catalog_write_reserve, configuration, scratch_write_reserve,
+        )
+
+        config = configuration()
+        workspace = Path(config['mount_point'])
+        physical = Path('/mnt/e')
+        if not workspace.is_mount() or not physical.is_mount() or physical.is_symlink():
+            row['retry_at_unix'] = time.time() + retry_seconds
+            return True
+        control = workspace / CAPACITY_LEASE_DIRECTORY
+        try:
+            reserved = capacity_status(control, timeout_seconds=0.25)['reserved_growth_bytes']
+        except (OSError, SnapshotError):
+            row['retry_at_unix'] = time.time() + retry_seconds
+            return True
+        available = min(shutil.disk_usage(workspace).free, shutil.disk_usage(physical).free)
+        growth = workspace_wait['requested_growth_bytes'] + reserved
+        normal_reserve = catalog_write_reserve(config)
+        scratch_reserve = scratch_write_reserve(config, migration=scratch_scope)
+        workspace_wait['minimum_free_bytes'] = (scratch_reserve if scratch_reserve < normal_reserve else
+            max(workspace_wait['minimum_free_bytes'], normal_reserve))
+        required = workspace_wait['minimum_free_bytes'] + growth
+        phase = workspace_wait.get('workspace_phase')
+        legacy_ram_probe = (entry['dataset'] == 'finmind-free' and phase is None
+                            and row.get('error_type') == 'CapacityDeferred'
+                            and isinstance(row.get('installed_D_seal'), dict)
+                            and not row.get('legacy_workspace_ram_probed')
+                            and workspace_wait['minimum_free_bytes'] + reserved <= available < required)
+        metadata_wait = (row.get('error_type') == 'MetadataWorkspaceCapacity'
+                         or row.get('volatile_metadata_limit_reached')
+                         or phase == 'reading_source_census_checkpoint')
+        staging_lookup = (row.get('error_type') == 'WorkspaceHeadroom'
+                          and workspace_wait['requested_growth_bytes'] == 0
+                          and isinstance(row.get('E_metadata_ram_admission'), dict))
+        ram_admission = workspace_wait if metadata_wait or legacy_ram_probe else row.get('E_metadata_ram_admission')
+        use_ram = False
+        reauthenticated_anchor = None
+        if (entry['dataset'] == 'finmind-free' and isinstance(ram_admission, dict)
+                and (phase == 'reading_source_census_checkpoint'
+                     or available >= workspace_wait['minimum_free_bytes'] + reserved)):
+            from stockagent.data_sync.packed_snapshots import (
+                FINMIND_METADATA_ALLOCATION_VERSION, FINMIND_METADATA_RAM_BYTES,
+                FINMIND_RETAINED_SPOOL_ALLOCATION_VERSION, _finmind_retained_stage, finmind_metadata_ram_ready,
+            )
+
+            exhausted_budget = row.get('volatile_metadata_exhausted_bytes', 18 * 1024**3)
+            can_retry_ram = (not row.get('volatile_metadata_limit_reached')
+                             or type(exhausted_budget) is int and exhausted_budget < FINMIND_METADATA_RAM_BYTES)
+            allocation_version = row.get('volatile_metadata_allocation_version', 1)
+            if not can_retry_ram and type(allocation_version) is int and (
+                    (phase == 'reading_source_census_checkpoint'
+                     and allocation_version < FINMIND_RETAINED_SPOOL_ALLOCATION_VERSION)
+                    or (row.get('error_phase') == 'loading_sealed_pack_hints'
+                        and row.get('sqlite_error_code') == sqlite3.SQLITE_FULL
+                        and allocation_version < FINMIND_METADATA_ALLOCATION_VERSION)):
+                # Old failures belong to a different scratch layout. Retry the
+                # same sealed inputs once under the new placement and limits.
+                can_retry_ram = _finmind_retained_stage() is not None
+            if not can_retry_ram and metadata_wait and available >= workspace_wait['minimum_free_bytes'] + reserved:
+                anchor = _reauthenticated_finmind_anchor(workspace)
+                if anchor is not None and anchor != row.get('volatile_metadata_retry_anchor'):
+                    # The writer still authenticates this anchor and the census
+                    # under its own locks. This earns one new RAM attempt.
+                    can_retry_ram = _finmind_retained_stage() is not None
+                    if can_retry_ram:
+                        reauthenticated_anchor = anchor
+            use_ram = can_retry_ram and finmind_metadata_ram_ready()
+        elif (entry['dataset'] == 'local-bybit' and metadata_wait and not row.get('bybit_metadata_ram_exhausted')
+              and available >= workspace_wait['minimum_free_bytes'] + reserved):
+            from stockagent.data_sync.packed_snapshots import bybit_metadata_ram_ready
+
+            use_ram = bybit_metadata_ram_ready()
+        elif isinstance(ram_admission, dict) and not row.get('volatile_metadata_limit_reached'):
+            from stockagent.data_sync.packed_snapshots import local_migration_metadata_ram_ready
+
+            use_ram = local_migration_metadata_ram_ready(entry['dataset'])
+        can_encode_in_ram = False
+        if available < required and phase in {None, 'committing_complete_inventory', 'packing_changed_small_files'}:
+            from stockagent.data_sync.packed_snapshots import (
+                FINMIND_ENCODED_INVENTORY_RAM_BYTES, VOLATILE_PRIVATE_PACK_ROOTS, VOLATILE_SOURCE_PACK_BYTES,
+            )
+            from stockagent.data_sync.packed_sqlite_delta import tmpfs_stage
+
+            if (phase is None and publication_dir is not None
+                    and entry['dataset'] in VOLATILE_PRIVATE_PACK_ROOTS and row.get('attempt_id')
+                    and row.get('error_type') == 'CapacityDeferred'):
+                from stockagent.data_sync.packed_object_placement import regular_document
+
+                try:
+                    event = regular_document(publication_dir/f"{entry['dataset']}.json")
+                except (OSError, ValueError, SnapshotError):
+                    event = {}
+                if (event.get('dataset') == entry['dataset'] and event.get('attempt_id') == row['attempt_id']
+                        and event.get('acceptance') is False and event.get('stage') == 'packing_changed_small_files'):
+                    phase = workspace_wait['workspace_phase'] = event['stage']
+            if phase == 'committing_complete_inventory':
+                can_encode_in_ram = tmpfs_stage(FINMIND_ENCODED_INVENTORY_RAM_BYTES) is not None
+            elif (phase == 'packing_changed_small_files' and entry['dataset'] in VOLATILE_PRIVATE_PACK_ROOTS
+                    and 0 < workspace_wait['requested_growth_bytes']
+                    <= _source_workspace_growth(VOLATILE_SOURCE_PACK_BYTES) + CONTROL_HEADROOM_BYTES):
+                # The retry can read E and encode in RAM. Any later allocation
+                # on E must still obtain its own normal capacity lease.
+                can_encode_in_ram = tmpfs_stage(VOLATILE_SOURCE_PACK_BYTES) is not None
+        if available < required and not ((metadata_wait or legacy_ram_probe or staging_lookup) and use_ram
+                                         or can_encode_in_ram):
+            workspace_wait.update(available_bytes=available, reserved_and_requested_growth_bytes=growth,
+                                  observed_at_utc=_now())
+            row['retry_at_unix'] = time.time() + retry_seconds
+            return True
+        if use_ram:
+            row['E_metadata_ram_admission'] = ram_admission
+            if reauthenticated_anchor is not None:
+                row['volatile_metadata_retry_anchor'] = reauthenticated_anchor
+            if legacy_ram_probe:
+                # Old receipts did not identify which stage requested space.
+                # Reclassify once after a proved install and keep every real
+                # payload write behind its original E admission.
+                row['legacy_workspace_ram_probed'] = True
+            row.pop('volatile_metadata_limit_reached', None)
+            row.pop('volatile_metadata_exhausted_bytes', None)
+            row.pop('volatile_metadata_allocation_version', None)
+        else:
+            row.pop('E_metadata_ram_admission', None)
+        row.pop('E_capacity_wait', None)
+        row['retry_at_unix'] = 0
     if cold is not None:
         # A bounded physical preflight prevents repeating a multi-million-file
         # census while no new pack can be installed. This is a write admission,
@@ -1691,10 +4414,22 @@ def _source_precondition_wait(entry: dict, row: dict, datasets: dict, *, retry_s
         # that same admission failure after the census. Non-D fixtures and
         # portable authorities retain their original small metadata floor.
         minimum = _source_cold_minimum(cold)
-        if available < minimum:
+        from stockagent.data_sync.archive_schedule import SOURCE_PUBLICATION_RUNWAY, source_write_budget
+        measured = row.get('pending_D_object_bytes')
+        scoped = cold == Path('/srv/stockagent-packed') and (
+            entry['dataset'] in SOURCE_PUBLICATION_RUNWAY or type(measured) is int and measured > 0)
+        # A resumable historical attempt can seal on E before a guessed D
+        # wave fits. Preserve exact object requirements on retries, and the
+        # D writer still admits each encoded allocation independently.
+        preparing = allow_encoded_preparation and scratch_scope and measured is None
+        planned = source_write_budget(entry['dataset'], measured) if scoped and not preparing else 0
+        required = minimum + planned
+        if available < required:
             row.update(state='waiting_retry', retry_at_unix=time.time() + retry_seconds,
-                capacity_wait={'contract': 'source_publication_capacity_v1',
-                    'available_bytes': available, 'minimum_write_headroom_bytes': minimum,
+                capacity_wait={'contract': 'source_publication_capacity_v2' if scoped else 'source_publication_capacity_v1',
+                    'available_bytes': available, 'minimum_write_headroom_bytes': required,
+                    **({'D_reserve_bytes':minimum,'planned_write_bytes':planned,
+                        'pending_D_object_bytes':measured} if scoped else {}),
                     'observed_at_utc': _now()})
             return True
         if row.pop('capacity_wait', None) is not None:
@@ -1705,13 +4440,22 @@ def _source_precondition_wait(entry: dict, row: dict, datasets: dict, *, retry_s
                     and isinstance(dependency.get('snapshot_id'), str) and bool(dependency['snapshot_id'])
                     and re.fullmatch('[a-f0-9]{64}', str(dependency.get('manifest_sha256'))) is not None
                     and _recovery_paused(recovery_pause_path))
-        if dependency['state'] != 'verified' and not deferred:
+        predecessor = None
+        if dependency['state'] not in COMMITTED_STATES and not deferred and publication_dir is not None:
+            from stockagent.data_sync.private_source_links import refreshing_interface_predecessor
+            predecessor = refreshing_interface_predecessor(publication_dir.parent, dependency)
+        if (dependency['state'] not in COMMITTED_STATES and not deferred
+                and (predecessor is None or predecessor['manifest_sha256'] == row.get('attempted_interface_predecessor'))):
             row.update(state='waiting_retry',
                 dependency_wait={'dataset': 'local-tw-index-futures', 'state': dependency['state']},
                 retry_at_unix=time.time() + retry_seconds)
             # Keep the original error/attempt receipt, if present. A pending
             # dependent has not made a failed publisher call.
             return True
+        if predecessor is not None:
+            row['pending_interface_predecessor'] = predecessor['manifest_sha256']
+        else:
+            row.pop('pending_interface_predecessor', None)
         if row.pop('dependency_wait', None) is not None:
             row['retry_at_unix'] = 0
     from scripts.publish_data_releases import _source_path
@@ -1737,8 +4481,11 @@ def _source_precondition_wait(entry: dict, row: dict, datasets: dict, *, retry_s
         row['retry_at_unix'] = time.time() + retry_seconds
         return True
     if observation == wait.get('observation'):
-        row['retry_at_unix'] = time.time() + retry_seconds
-        return True
+        from stockagent.data_sync.private_source_links import portable_close_target
+        if (entry['dataset'] != 'local-tw-index-futures' or entry.get('publish') is not False
+                or portable_close_target(source, wait['path'], observation.get('target')) is None):
+            row['retry_at_unix'] = time.time() + retry_seconds
+            return True
     row['last_source_link_wait'] = row.pop('blocked_source_link')
     row['retry_at_unix'] = 0
     return False
@@ -1769,8 +4516,21 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                                                for e in catalog)):
         raise SnapshotError("migration journal must remain outside cold and every source")
     policy = version_policy(repo)
+    finishing_plan = getattr(args, 'finish_catalog_plan_sha256', None)
+    if finishing_plan is not None:
+        from stockagent.data_sync.closed_source import _read
+        original = json.loads(_read(directory / 'plan.json', limit=32 * 1024**2))
+        if (original.get('contract') != CONTRACT or original.get('plan_sha256') != finishing_plan
+                or _identity({'catalog': original['catalog'], 'policy': original['policy']}) != finishing_plan
+                or migration_entries(repo, catalog, original['policy']) != original['catalog']):
+            raise SnapshotError('fixed recovery differs from its original catalog and policy')
+        policy = original['policy']
     entries = migration_entries(repo, catalog, policy)
-    priorities = _pending_source_priorities(getattr(args, 'pending_source_priority', ()), entries)
+    priority_names = getattr(args, 'pending_source_priority', ())
+    if finishing_plan is not None:
+        members = {entry['dataset'] for entry in entries}
+        priority_names = [name for name in priority_names if name in members]
+    priorities = _pending_source_priorities(priority_names, entries)
     identity = _identity({"catalog": entries, "policy": policy})
     run_args = SimpleNamespace(**vars(args))
     # The CLI supplies this option, but the durable activity is also an
@@ -1802,15 +4562,22 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
         # This exact operation's exclusive lock proves no previous activity is
         # still writing here. Preserve its attempt/proof and fixed snapshot;
         # do not leave a crashed process permanently displayed as processing.
+        prior_owner = result.get('runtime_owner') or {}
         for dataset, row in result['datasets'].items():
-            if row['state'] in ('processing', 'recovery'):
+            local_capture = row['state'] in LOCAL_CAPTURE_STATES
+            if (local_capture and row.get('owner_activity_id') and row['owner_activity_id'] == prior_owner.get('activity_id')
+                    and _same_migration_process(prior_owner)):
+                # Its callback can be waiting on this operation between its
+                # two lease scopes. Never supersede a live, current dispatch.
+                continue
+            if row['state'] in ('processing', 'recovery') or local_capture:
                 interruption = {**{k: v for k, v in row.items() if k != 'last_interruption'},
                     'detected_at_utc': _now(),
                     'reason': 'previous_activity_released_exclusive_operation_owner',
                     'source_retirement': False}
                 receipt = directory / 'interruptions' / dataset / (uuid.uuid4().hex + '.json')
                 atomic_write_json(receipt, interruption)
-                row.update(state='waiting_retry', retry_at_unix=0,
+                row.update(state='pending' if local_capture and not row.get('snapshot_id') else 'waiting_retry', retry_at_unix=0,
                     last_interruption={**{k: interruption[k] for k in
                         ('state', 'attempt_id', 'started_at_utc', 'snapshot_id', 'detected_at_utc', 'reason')
                         if k in interruption}, 'receipt': str(receipt)})
@@ -1823,8 +4590,12 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
         result['runtime_owner'] = activity
         def save():
             states = [row["state"] for row in result["datasets"].values()]
-            result.update(updated_at_utc=_now(), verified_datasets=states.count("verified"),
-                          state="verified" if all(s == "verified" for s in states) else "processing")
+            committed = states.count('migration_committed')
+            state = ('migration_committed' if committed else 'verified') if all(
+                item in COMMITTED_STATES for item in states) else 'processing'
+            result.update(updated_at_utc=_now(), verified_datasets=states.count("verified"), state=state)
+            if committed or 'migration_committed_datasets' in result:
+                result['migration_committed_datasets'] = committed
             atomic_write_json(state_path, result)
         save()
         if refresh_interval is not None:
@@ -1839,7 +4610,8 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
             result['whole_root_refresh'] = {
                 'contract': 'stockagent.whole_root_refresh_queue.v1',
                 'scope': 'one_unexcluded_owner_per_registered_data_root',
-                'registered_roots': len(policy['roots']),
+                'registered_roots': len(set(policy['roots']) | _daily_service_roots(entries)),
+                'registered_service_roots': len(_daily_service_roots(entries)),
                 'eligible_roots': len(choices), 'ambiguous_roots': ambiguous, 'closed_roots': closed,
                 'due_roots': len(due), 'window_allowed': refresh_allowed,
                 'next_due_epoch': choices[0][0] if choices else None,
@@ -1864,16 +4636,145 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
         completed_this_call = 0
         attempted_this_call = 0
         stop_requested = getattr(args, 'stop_requested', lambda: False)
+        verify_scoped = frozenset(getattr(args, 'verify_source_publications', ()))
+        streaming_recovery = getattr(args, 'continuous_migration', False)
+        restore_waiver = getattr(args, 'migration_restore_waiver', None)
+        if restore_waiver is not None and (not streaming_recovery
+                or not re.fullmatch('[a-f0-9]{64}', restore_waiver)):
+            raise SnapshotError('migration restore waiver is outside its original campaign')
+
+        last_workspace_wake = 0.0
+        def offer_workspace_retirement():
+            if not restore_waiver or parent != Path('/srv/stockagent-packed') or directory.parent != MIGRATION_OPERATIONS:
+                return False
+            from stockagent.data_sync.archive_capacity_recovery import wake_consumer
+            from stockagent.data_sync.packed_object_placement import regular_document
+            try:
+                receipt = regular_document(Path('/var/lib/stockagent-storage-pressure/frozen-preparation-retirement.json'))
+                grant = _due_workspace_retirement_turn(directory, result, receipt, time.time())
+            except (OSError, SnapshotError, ValueError):
+                return False
+            if not grant:
+                return False
+            result['workspace_retirement_turn'] = grant
+            save()
+            wake_consumer('stockagent-storage-pressure.service')
+            return True
+
+        def wake_workspace_reclaim(row):
+            nonlocal last_workspace_wake
+            if not restore_waiver or parent != Path('/srv/stockagent-packed') or not row.get('E_capacity_wait'):
+                return
+            now = time.time()
+            receipt = Path('/var/lib/stockagent-storage-pressure/frozen-preparation-retirement.json')
+            try:
+                last_observed = receipt.stat().st_mtime
+            except OSError:
+                last_observed = 0.0
+            if now - max(last_workspace_wake, last_observed) >= 60:
+                from stockagent.data_sync.archive_capacity_recovery import wake_consumer
+
+                last_workspace_wake = now
+                wake_consumer('stockagent-storage-pressure.service')
+
+        resumed = (_due_daily_resumption(entries, result['datasets'], time.time())
+                   if getattr(args, 'resume_armed_daily', False) else frozenset())
+        if resumed and result.get('whole_root_refresh'):
+            result['whole_root_refresh']['resuming_armed_sources'] = sorted(resumed)
+            save()
+        if restore_waiver:
+            # A proven replacement only needs the original encoded-closure
+            # acceptance. Let it take a turn before another long source census.
+            changed = False
+            checked = time.time()
+            for entry in entries:
+                row = result['datasets'][entry['dataset']]
+                if isinstance(row.get('freshness_refresh'), dict) and 'snapshot_id' not in row:
+                    refresh = row['freshness_refresh']
+                    if not refresh.get('baseline_commit_checked') and refresh.get('baseline_commit_retry_at_epoch', 0) <= checked:
+                        authority = parent if entry['publish'] else parent/PRIVATE_RELATIVE
+                        try:
+                            _accept_deferred_refresh_base(directory, authority, entry, row, restore_waiver)
+                        except (OSError, ValueError, SnapshotError):
+                            refresh['baseline_commit_retry_at_epoch'] = checked + max(60, args.retry_seconds)
+                        else:
+                            refresh['baseline_commit_checked'] = True
+                            refresh.pop('baseline_commit_retry_at_epoch', None)
+                        changed = True
+                missing = _missing_snapshot_id(row)
+                retired = (row.get('publication') or {}).get('retired_catalog_history') or {}
+                original = retired.get('original_snapshot_id')
+                if (missing is None and row['state'] == 'waiting_retry'
+                        and retired.get('contract') == 'stockagent.catalog_retired_history_binding.v1'
+                        and isinstance(original, str) and row.get('error_type') == 'FileNotFoundError'
+                        and f'/manifests/{entry["dataset"]}/{original}.json' in (row.get('error') or '')):
+                    _resume_rebound_catalog(row)
+                    changed = True
+                if (missing is None or row['state'] != 'waiting_retry'
+                        or row.get('retry_at_unix', 0) > checked):
+                    continue
+                if _rebind_missing_catalog_manifest(repo, parent, entry, row, waiver_args=run_args):
+                    _resume_rebound_catalog(row)
+                    changed = True
+                else:
+                    authority = parent if entry['publish'] else parent/PRIVATE_RELATIVE
+                    original = authority/'manifests'/entry['dataset']/(missing+'.json')
+                    if not original.is_file():
+                        # Resume when the original or exact successor arrives.
+                        # Do not run the same proof search again in this pass.
+                        row['retry_at_unix'] = time.time()+args.retry_seconds
+                        changed = True
+            if changed:
+                save()
         for pass_number in range(args.maximum_passes):
+            if offer_workspace_retirement():
+                return result
+            from stockagent.data_sync.packing_checkpoint import bind_interrupted_catalog_seal
+            reader_turn = None
+            if restore_waiver and directory.parent == MIGRATION_OPERATIONS and parent == Path('/srv/stockagent-packed'):
+                from stockagent.data_sync import packed_object_placement, finmind_history_reader
+                reader_turn = _finmind_reader_turn(packed_object_placement.WORKSPACE/'migration'/finmind_history_reader.STATE,
+                                                  result['datasets'].get('finmind-free'), operation=directory)
+            rebound_any = False
+            for dataset, row in result['datasets'].items():
+                rebound = bind_interrupted_catalog_seal(directory, dataset, row)
+                if rebound is not row:
+                    row.update(rebound)
+                    rebound_any = True
+            if rebound_any:
+                save()
             # Resume committed releases first, then untouched work. A repeatedly
             # changing multi-million-file source must not starve every pending
             # branch on each durable activity. Among retries, oldest attempt
             # goes first: historical failure counts are not waiting time.
-            ordered = _source_step_order(entries, result['datasets'], priorities)
+            cleanup_now = time.time()
+            committed_scratch = {name for name, row in result['datasets'].items()
+                                 if restore_waiver and getattr(args, 'retire_staging', False)
+                                 and _committed_scratch_due(directory, name, row, restore_waiver, cleanup_now)}
+            missing_baselines = set()
+            if restore_waiver and directory.parent == MIGRATION_OPERATIONS and parent == Path('/srv/stockagent-packed'):
+                from stockagent.data_sync.local_migration_window import catalog_baseline_coverage
+                committed, refreshing = catalog_baseline_coverage(directory, result['datasets'])
+                missing_baselines = result['datasets'].keys() - committed - refreshing
+            ordered = _source_step_order(entries, result['datasets'], priorities, resume_daily=resumed,
+                                         deferred_tail=streaming_recovery and not restore_waiver,
+                                         failed_commit_tail=bool(restore_waiver),
+                                         resume_capacity_wait=bool(restore_waiver),
+                                         previous_preparation_turn=result.get('last_historical_source_turn') == 'E_preparation',
+                                         reader_dependencies=('finmind-free',) if reader_turn else (),
+                                         committed_scratch=committed_scratch, missing_baselines=missing_baselines,
+                                         previous_missing_baseline=result.get('last_source_had_no_baseline') is True)
             for entry in ordered:
                 if stop_requested():
                     return result
                 row = result["datasets"][entry["dataset"]]
+                if row['state'] in LOCAL_CAPTURE_STATES:
+                    continue  # Only the original fenced callback can claim this in-flight dispatch.
+                before_check=row.get('retry_at_unix')
+                if _missing_source_wait(entry,row,now=time.time(),retry_seconds=args.retry_seconds):
+                    if row.get('retry_at_unix')!=before_check:
+                        save()
+                    continue
                 allowed_pending = getattr(args, 'allowed_unchanged_pending_datasets', None)
                 if (allowed_pending is not None and 'snapshot_id' not in row
                         and entry['dataset'] not in allowed_pending):
@@ -1884,13 +4785,16 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                     continue
                 if getattr(args, 'committed_recovery_only', False) and 'snapshot_id' not in row:
                     continue
-                if row.get('freshness_refresh') and 'snapshot_id' not in row and not refresh_allowed:
+                if (row.get('freshness_refresh') and 'snapshot_id' not in row and not refresh_allowed
+                        and entry['dataset'] not in resumed):
                     # An interrupted daily refresh waits for its next admitted
                     # window; never mistake a queued retry for urgent trading.
                     continue
-                if row["state"] == "verified":
+                if row["state"] in COMMITTED_STATES:
                     continue
-                if 'snapshot_id' in row and _recovery_paused(recovery_pause):
+                defer_recovery = (not streaming_recovery and entry['dataset'] not in verify_scoped
+                                  and _recovery_paused(recovery_pause))
+                if 'snapshot_id' in row and defer_recovery:
                     if row.get('state') != 'recovery_deferred_user_migration':
                         row.update(state='recovery_deferred_user_migration',
                                    recovery_deferred_at_utc=_now(),
@@ -1908,6 +4812,11 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                     # journal write. Disk pressure forbids new publication,
                     # never recovery of an already admitted fixed version.
                     if row.get('freshness_refresh'):
+                        if (type(row.get('pending_D_object_bytes')) is int and row['pending_D_object_bytes'] > 0
+                                and _source_precondition_wait(entry,row,result['datasets'],
+                                    retry_seconds=args.retry_seconds,cold=parent,recovery_pause_path=recovery_pause)):
+                            save()
+                            continue
                         row.update(state='waiting_retry', error_type='ColdCapacity',
                                    error='cold capacity below the enrolled publication reserve',
                                    retry_at_unix=time.time()+args.retry_seconds)
@@ -1923,12 +4832,31 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                                 'catalog_entry_sha256': committed.manifest['metadata']['catalog_entry_sha256'],
                                 'current_source_freshness_checked': False,
                                 'all_current_source_history_complete_claim': False})
-                if _source_precondition_wait(entry, row, result['datasets'], retry_seconds=args.retry_seconds,
-                                             cold=parent, recovery_pause_path=recovery_pause):
+                if _release_installed_D_budget(directory, parent, entry, row):
+                    row.pop('prepared_catalog_install_turn', None)
                     save()
+                if _yield_to_prepared_catalog_seal(directory, parent, entry, row):
+                    save()
+                    continue
+                if _source_precondition_wait(entry, row, result['datasets'], retry_seconds=args.retry_seconds,
+                                             cold=parent, recovery_pause_path=recovery_pause,
+                                             publication_dir=directory/'publication',
+                                             allow_encoded_preparation=getattr(args, 'local_census_turn', None) is not None):
+                    save()
+                    wake_workspace_reclaim(row)
                     continue
                 if row.get("retry_at_unix", 0) > time.time():
                     continue
+                missing = _missing_snapshot_id(row)
+                if missing is not None:
+                    authority = parent if entry['publish'] else parent/PRIVATE_RELATIVE
+                    if (not (authority/'manifests'/entry['dataset']/(missing+'.json')).is_file()
+                            and not _rebind_missing_catalog_manifest(repo, parent, entry, row,
+                                                                     waiver_args=run_args if restore_waiver else None)):
+                        row['retry_at_unix'] = time.time() + args.retry_seconds
+                        save()
+                        continue
+                    row.pop('missing_committed_manifest', None)
                 blocked_paths = row.get('blocked_incremental_paths')
                 if blocked_paths:
                     # An absent prior file cannot become present by rescanning
@@ -1959,26 +4887,102 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                 if attempt_budget is not None and attempted_this_call >= attempt_budget:
                     return result
                 attempted_this_call += 1
+                if pending_interface := row.pop('pending_interface_predecessor', None):
+                    row['attempted_interface_predecessor'] = pending_interface
+                if entry['dataset'] in committed_scratch:
+                    previous = row.get('committed_scratch_retry') or {}
+                    delay = (min(3600, 2 * previous.get('delay_seconds', 0))
+                             if previous.get('manifest_sha256') == row['manifest_sha256'] else 0)
+                    delay = max(300, delay)
+                    row['committed_scratch_retry'] = {'manifest_sha256':row['manifest_sha256'],
+                        'delay_seconds':delay, 'after_epoch':time.time()+delay}
+                if reader_turn and entry['dataset'] == 'finmind-free':
+                    row['reader_publication_turn_sha256'] = reader_turn
+                if missing_baselines and 'snapshot_id' not in row:
+                    result['last_source_had_no_baseline'] = entry['dataset'] in missing_baselines
+                if restore_waiver and 'snapshot_id' not in row and not row.get('freshness_refresh'):
+                    result['last_historical_source_turn'] = 'E_preparation' if _pending_local_preparation(row) else 'source'
                 if row.get("error"):
                     row["last_failure"] = {key: row[key] for key in
-                        ("error", "error_type", "attempts", "attempt_id", "started_at_utc") if key in row}
-                for key in ("error", "error_type", "retry_at_unix"):
+                        ("error", "error_type", "error_errno", "error_site", "sqlite_error_code", "error_phase",
+                         "attempts", "attempt_id", "started_at_utc") if key in row}
+                for key in ("error", "error_type", "error_errno", "error_site", "sqlite_error_code", "error_phase",
+                            "sealed_io_attempt", "retry_at_unix"):
                     row.pop(key, None)
+                if fresh_seal := _newly_installed_seal(row):
+                    # Charge priority once per proved physical install, only
+                    # when an attempt actually starts after all admissions.
+                    row['scheduled_D_seal_sha256'] = fresh_seal
                 row.update(state="processing", attempts=row["attempts"] + 1,
                            attempt_id=uuid.uuid4().hex, started_at_utc=_now(),
                            owner_activity_id=activity['activity_id'])
                 activity.update(active_dataset=entry['dataset'], active_attempt_id=row['attempt_id'])
+                run_args.snapshot_attempt_id = row['attempt_id']
+                run_args.previous_source_failure = row.get('last_failure')
+                run_args.bybit_checkpoint_repair_origin = row.get('bybit_checkpoint_repair_origin')
+                run_args.volatile_finmind_metadata = (entry['dataset'] == 'finmind-free'
+                    and ('E_metadata_ram_admission' in row or not row.get('volatile_metadata_limit_reached')
+                         and bool(restore_waiver) and parent == Path('/srv/stockagent-packed')
+                         and getattr(args, 'local_census_turn', None) is not None))
+                run_args.volatile_bybit_metadata = (
+                    entry['dataset'] == 'local-bybit' and parent == Path('/srv/stockagent-packed')
+                    and getattr(args, 'local_census_turn', None) is not None
+                    and not row.get('bybit_metadata_ram_exhausted'))
+                from stockagent.data_sync.packed_snapshots import LOCAL_MIGRATION_RAM_DATASETS
+
+                run_args.volatile_migration_metadata = (
+                    entry['dataset'] in LOCAL_MIGRATION_RAM_DATASETS and parent == Path('/srv/stockagent-packed')
+                    and getattr(args, 'local_census_turn', None) is not None
+                    and ('E_metadata_ram_admission' in row or entry['dataset'] == 'finlab-research'
+                         and not row.get('volatile_metadata_limit_reached')))
                 save()
                 try:
                     progress_path = directory / "publication" / (entry["dataset"] + ".json")
+                    source_progress = {}
+                    phase_receipts = {}
+                    phase_receipt_path = progress_path.with_suffix('.phases.json')
                     def publication_progress(progress):
+                        nonlocal source_progress
+                        if (progress.get('stage') in {'waiting_D_publication_turn', 'waiting_D_source_capacity'}
+                                and 'batch_D_encoded_bytes' in progress):
+                            progress = {**source_progress, **progress}
+                        observed_at = _now()
+                        previous_phase, phase = source_progress.get('stage'), progress.get('stage')
+                        if previous_phase != phase:
+                            if previous_phase in phase_receipts:
+                                phase_receipts[previous_phase]['last_observed_at_utc'] = source_progress['observed_at_utc']
+                                for counter in ('phase_completed_items', 'phase_total_items', 'files_completed',
+                                                'files_total', 'completed_bytes', 'total_bytes'):
+                                    if type(source_progress.get(counter)) is int:
+                                        phase_receipts[previous_phase][counter] = source_progress[counter]
+                                if (type(source_progress.get('phase_total_items')) is int
+                                        and source_progress['phase_total_items'] > 0
+                                        and source_progress.get('phase_completed_items') == source_progress['phase_total_items']):
+                                    phase_receipts[previous_phase]['counter_completed_at_utc'] = source_progress['observed_at_utc']
+                            if isinstance(phase, str) and (phase in phase_receipts or len(phase_receipts) < 64):
+                                phase_receipts.setdefault(phase, {'first_observed_at_utc': observed_at})
+                                atomic_write_json(phase_receipt_path, {
+                                    'contract': 'stockagent.catalog_publication_phases.v1',
+                                    'dataset': entry['dataset'], 'attempt_id': row['attempt_id'],
+                                    'phase': phase, 'observed_at_utc': observed_at,
+                                    'phases': phase_receipts,
+                                }, durable=True)
+                        source_progress = {**progress, 'observed_at_utc': observed_at}
                         atomic_write_json(progress_path,
-                            {**progress, "dataset": entry["dataset"], "attempt_id": row["attempt_id"],
-                             "observed_at_utc": _now()}, durable=False)
+                            {**source_progress, "dataset": entry["dataset"], "attempt_id": row["attempt_id"]},
+                            durable=False)
                         if (row.get('freshness_refresh') and
                                 getattr(args, 'whole_root_refresh_stop_requested', lambda: False)()):
                             raise SnapshotError('daily refresh yielded to the TW trading priority window')
                     run_args.publication_progress = publication_progress
+                    if parent == Path('/srv/stockagent-packed') and getattr(args,'local_census_turn',None) is not None:
+                        # Use the same physical writer for public and private
+                        # catalog payloads. A known encoded size survives a
+                        # failed admission and gates the next source census.
+                        run_args.migration_write_admission = lambda size: _publication_write_admission(
+                            size,progress=publication_progress,stopped=stop_requested)
+                        run_args.migration_stage_admission = _source_workspace_write
+                        run_args.migration_pack_budget = _source_workspace_pack_budget
                     run_args.publication_progress({"stage": "preparing_source", "acceptance": False,
                         "files_completed": 0, "files_total": None,
                         "logical_bytes_processed": 0, "logical_bytes_total": None})
@@ -1988,6 +4992,12 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                     # history OR deliberate compaction/deletion. Only an audited
                     # source-specific append-only contract can distinguish them.
                     refresh = row.get('freshness_refresh') or {}
+                    control_root = _source_refresh_control_root(directory, entry['dataset'], refresh)
+                    run_args.source_control_root = control_root
+                    if entry['dataset'] == 'finmind-free':
+                        run_args.finmind_previous_receipt = refresh.get('previous_receipt')
+                    run_args.source_census_cohort = _identity({'dataset':entry['dataset'],
+                        'previous_refresh_receipt':refresh.get('previous_receipt')})
                     if refresh and 'snapshot_id' not in row:
                         # A repack may commit after this refresh was armed, or
                         # its receipt may arrive after an earlier failed try.
@@ -2016,7 +5026,10 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                             run_args.sealed_pack_hints = SealedPackHints(
                                 directory / 'sealed-pack-checkpoints' / entry['dataset'],
                                 parent, _source_path(entry).resolve(), entry['dataset'])
-                            status, saved = _publish_entry(entry, run_args, parent)
+                            from stockagent.data_sync.workspace_volume import migration_scratch
+
+                            with migration_scratch(_historical_scratch_scope(entry['dataset'], row, parent)):
+                                status, saved = _publish_entry(entry, run_args, parent)
                             extra = {"source_status": status,
                                 "sealed_pack_hint_files": list(run_args.sealed_pack_hints.receipts.values()),
                                 "sealed_pack_hints": dict(run_args.sealed_pack_hints.statistics)}
@@ -2027,7 +5040,10 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                                 "current_source_freshness_checked": False,
                                 "all_current_source_history_complete_claim": False}
                     else:
-                        saved, extra = _private_publish(repo, entry, run_args, parent, policy, catalog)
+                        from stockagent.data_sync.workspace_volume import migration_scratch
+
+                        with migration_scratch(_historical_scratch_scope(entry['dataset'], row, parent)):
+                            saved, extra = _private_publish(repo, entry, run_args, parent, policy, catalog)
                     if saved is None:
                         row.update(state="waiting_source_owner", publication=extra,
                                    retry_at_unix=time.time() + args.retry_seconds)
@@ -2052,60 +5068,61 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                         source_files=saved.manifest["source"]["files"],
                         logical_bytes=saved.manifest["source"]["logical_bytes"],
                         new_payload_bytes=saved.manifest["archive"].get("new_stored_bytes"))
+                    row.pop('pending_D_object_bytes', None)
+                    row.pop('pending_D_object_sha256', None)
+                    row.pop('bybit_checkpoint_repair_origin', None)
                     if row.get('freshness_refresh'):
                         supplied = getattr(args, 'whole_root_refresh_observed_epoch', None)
                         row['freshness_completed_at_epoch'] = time.time() if supplied is None else supplied
                         row['freshness_refresh']['source_freshness_checked'] = True
                     save()
-                    if _recovery_paused(recovery_pause):
+                    if defer_recovery:
                         row.update(state='recovery_deferred_user_migration',
                                    recovery_deferred_at_utc=_now(), recovery_deferred_by_user=True,
                                    retry_at_unix=time.time()+args.retry_seconds)
                         save()
                         continue
-                    proof = directory / "recovery" / (entry["dataset"] + ".json")
-                    _recover(cold, entry["dataset"], row["snapshot_id"], proof,
-                             proof.with_suffix(".progress.json"), attempt_id=row["attempt_id"])
-                    from stockagent.data_sync.private_source_links import manifest_source_links, source_link_dependencies
-                    source_links = manifest_source_links(saved)
-                    for link in source_link_dependencies(source_links):
-                        dependency = resolve_packed_snapshot_id(cold, link["dataset"], link["snapshot_id"],
-                                                               require_objects=False)
-                        if dependency.manifest_sha256 != link["manifest_sha256"]:
-                            raise SnapshotError("fixed source link dependency identity changed")
-                        linkproof = directory / "recovery" / (link["dataset"] + ".json")
-                        _recover(cold, link["dataset"], link["snapshot_id"], linkproof,
-                                 linkproof.with_suffix(".progress.json"), attempt_id=row["attempt_id"])
-                    if source_links:
-                        link_receipt = directory / "recovery" / (entry["dataset"] + ".source-links.json")
-                        atomic_write_json(link_receipt, {"contract": CONTRACT,
-                            "snapshot_id": row["snapshot_id"], "manifest_sha256": saved.manifest_sha256,
-                            "bindings": source_links, "all_fixed_dependencies_recovered": True,
-                            "unsafe_absolute_links_materialized": False,
-                            "source_files_deleted": 0, "verified_at_utc": _now()})
-                        row["source_links_recovery_receipt"] = str(link_receipt)
-                    for database in extra.get("sqlite_states", []):
-                        dbproof = directory / "recovery" / (database["dataset"] + ".json")
-                        _recover(cold, database["dataset"], database["snapshot_id"], dbproof,
-                                 dbproof.with_suffix(".progress.json"), attempt_id=row["attempt_id"])
+                    proof = control_root / "recovery" / (entry["dataset"] + ".json")
+                    if restore_waiver:
+                        acceptance = control_root / 'migration-commits' / (entry['dataset'] + '.json')
+                        _accept_migration_commit(cold, saved, acceptance, restore_waiver,
+                            retired_catalog_history=extra.get('retired_catalog_history'))
+                        completion = {'state': 'migration_committed', 'migration_commit_receipt': str(acceptance),
+                                      'migration_committed_at_utc': _now()}
+                    else:
+                        _recover_with_dependencies(cold, saved, row, extra, proof)
+                        completion = {'state': 'verified', 'recovery_receipt': str(proof), 'verified_at_utc': _now()}
                     if getattr(args, "retire_staging", False) and not entry["publish"]:
                         def scratch_progress(document):
                             atomic_write_json(proof.with_suffix('.progress.json'),
                                 {**document, 'updated_at_utc': _now(), 'snapshot_id': row['snapshot_id'],
                                  'attempt_id': row['attempt_id']}, durable=False)
-                        scratch = _retire_owned_scratch(directory, entry["dataset"], extra,
-                                                       progress=scratch_progress)
+                        local_turn = getattr(args, 'local_census_turn', None)
+                        def waiting_for_D():
+                            publication_progress({'stage': 'waiting_D_publication_turn', 'acceptance': False})
+                        # This phase hashes and removes only its own C/E
+                        # preparation under the per-operation lock. D tiering
+                        # can use its existing owner after the commit receipt.
+                        with (local_turn(waiting_for_D) if local_turn is not None else nullcontext()):
+                            scratch, scratch_owner = _retire_committed_scratch(
+                                directory, entry['dataset'], row, extra, control_root, scratch_progress)
                         row['owned_scratch_retirement'] = {k: v for k, v in scratch.items() if k != 'files'}
                         row['owned_scratch_retirement'].update(files_checked=len(scratch['files']),
-                            receipt=str(directory / 'scratch-retirement' / (entry['dataset'] + '.json')))
+                            receipt=str(scratch_owner / 'scratch-retirement' / (entry['dataset'] + '.json')))
                         if scratch["state"] != "retired":
-                            row.update(state="verified_scratch_retirement_pending",
-                                       retry_at_unix=time.time() + args.retry_seconds)
+                            row.update({**completion, 'state':completion['state']+'_scratch_retirement_pending',
+                                        'retry_at_unix':time.time() + args.retry_seconds})
                             save()
                             continue
-                    row.update(state="verified", recovery_receipt=str(proof), verified_at_utc=_now())
+                    row.update(completion)
+                    row.pop('committed_scratch_retry', None)
+                    row.pop('E_metadata_ram_admission', None)
                     completed_this_call += 1
                     row.pop("error", None)
+                except _LocalSnapshotScheduled as scheduled:
+                    row.update(state=scheduled.state, retry_at_unix=0)
+                    save()
+                    return result
                 except (SnapshotError, OSError, ValueError, sqlite3.Error, ImportError) as error:
                     if stop_requested():
                         # A drained worker can lose its native I/O child. Keep
@@ -2118,6 +5135,70 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                     else:
                         row.update(state="waiting_retry", error_type=type(error).__name__, error=str(error),
                                    retry_at_unix=time.time() + args.retry_seconds)
+                        if isinstance(error, (OSError, sqlite3.Error)):
+                            trace = error.__traceback__
+                            while trace is not None and trace.tb_next is not None:
+                                trace = trace.tb_next
+                            if trace is not None:
+                                row['error_site'] = trace.tb_frame.f_code.co_name
+                            if isinstance(source_progress.get('stage'), str):
+                                row['error_phase'] = source_progress['stage']
+                        if isinstance(error, OSError) and type(error.errno) is int:
+                            row['error_errno'] = error.errno
+                            row.update(bind_interrupted_catalog_seal(directory, entry['dataset'], row))
+                        if isinstance(error, sqlite3.Error) and type(getattr(error, 'sqlite_errorcode', None)) is int:
+                            row['sqlite_error_code'] = error.sqlite_errorcode
+                        if isinstance(error, FileNotFoundError) and 'snapshot_id' in row:
+                            authority = parent if entry['publish'] else parent/PRIVATE_RELATIVE
+                            if error.filename == str(authority/'manifests'/entry['dataset']/(row['snapshot_id']+'.json')):
+                                row['missing_committed_manifest'] = row['snapshot_id']
+                        if (isinstance(error,_PublicationObjectCapacity) or isinstance(error,PackedPublicationBusy)
+                                and type(getattr(error,'encoded_bytes',None)) is int):
+                            row['pending_D_object_bytes'] = error.encoded_bytes
+                            if hasattr(error,'encoded_sha256'):
+                                row['pending_D_object_sha256'] = error.encoded_sha256
+                            else:
+                                row.pop('pending_D_object_sha256',None)
+                            _source_precondition_wait(entry, row, result['datasets'], retry_seconds=args.retry_seconds,
+                                                      cold=parent, recovery_pause_path=recovery_pause)
+                        else:
+                            _record_e_capture_wait(row, error)
+                        if isinstance(error, MetadataWorkspaceCapacity) and parent == Path('/srv/stockagent-packed'):
+                            # A disposed index is no longer counted by statvfs.
+                            # Require space to reproduce at least that verified
+                            # allocation before scheduling another census.
+                            growth = error.requested_growth_bytes
+                            phase = {}
+                            if error.checkpoint_bytes:
+                                from stockagent.data_sync.completed_forward_capacity import CONTROL_HEADROOM_BYTES
+                                growth = _source_workspace_growth(error.checkpoint_bytes) + CONTROL_HEADROOM_BYTES
+                                phase = {'workspace_phase': 'reading_source_census_checkpoint'}
+                            row['E_capacity_wait'] = {
+                                'available_bytes':error.available_bytes,
+                                'minimum_free_bytes':error.minimum_free_bytes,
+                                'requested_growth_bytes':growth,
+                                'reserved_and_requested_growth_bytes':growth,
+                                'observed_at_utc':_now(),
+                                **phase,
+                            }
+                        from stockagent.data_sync.packed_snapshots import (
+                            FINMIND_METADATA_ALLOCATION_VERSION, FINMIND_METADATA_RAM_BYTES,
+                            _InventoryStagingLimit, local_migration_metadata_plan,
+                        )
+                        sqlite_full = (isinstance(error, sqlite3.Error)
+                                       and getattr(error, 'sqlite_errorcode', None) == sqlite3.SQLITE_FULL)
+                        if ((run_args.volatile_finmind_metadata or run_args.volatile_migration_metadata) and sqlite_full
+                                or (run_args.volatile_finmind_metadata and isinstance(error, _InventoryStagingLimit))):
+                            row['volatile_metadata_limit_reached'] = True
+                            row['volatile_metadata_exhausted_bytes'] = (FINMIND_METADATA_RAM_BYTES
+                                if run_args.volatile_finmind_metadata else sum(local_migration_metadata_plan(entry['dataset'])))
+                            if run_args.volatile_finmind_metadata:
+                                row['volatile_metadata_allocation_version'] = FINMIND_METADATA_ALLOCATION_VERSION
+                            if ram_admission := row.pop('E_metadata_ram_admission', None):
+                                row['E_capacity_wait'] = ram_admission
+                        if (run_args.volatile_bybit_metadata and isinstance(error, sqlite3.Error)
+                                and getattr(error, 'sqlite_errorcode', None) == sqlite3.SQLITE_FULL):
+                            row['bybit_metadata_ram_exhausted'] = True
                         if isinstance(error, IncompleteIncrementalWorkspace):
                             row['blocked_incremental_paths'] = [
                                 {'path': path, 'kind': kind} for path, kind in error.members]
@@ -2128,15 +5209,22 @@ def migrate_catalog(repo: Path, args, catalog: list[dict]) -> dict:
                                     'path': error.relative_path, 'observation': observation,
                                     'failed_attempt_id': row['attempt_id']}
                 finally:
+                    if (entry['dataset'] == 'local-bybit' and 'snapshot_id' not in row
+                            and run_args.bybit_checkpoint_repair_origin):
+                        # If E couldn't fit an upgraded index, preserve the
+                        # exact predecessor evidence across unrelated D waits.
+                        row['bybit_checkpoint_repair_origin'] = run_args.bybit_checkpoint_repair_origin
                     atomic_write_json(directory / "attempts" / entry["dataset"] / (row["attempt_id"] + ".json"),
                                       {**row, "finished_at_utc": _now()})
                     activity.update(active_dataset=None, active_attempt_id=None)
                     save()
-                if stop_requested():
+                if stop_requested() or offer_workspace_retirement():
                     return result
+                if row.get('state') == 'waiting_retry':
+                    wake_workspace_reclaim(row)
                 if budget is not None and completed_this_call >= budget:
                     return result
-            if result["state"] == "verified" or not args.watch:
+            if result["state"] in COMMITTED_STATES or not args.watch:
                 break
             result["completed_passes"] = pass_number + 1
             save()
@@ -2221,20 +5309,36 @@ def _catalog_contract_transition(repo, root, current, catalog, policy, cold, *, 
         # A newly enrolled source must not discard already accepted sources or
         # an unfinished fixed release. Removing a source is a different scope
         # change and retains the existing new-plan behavior.
-        if saved['policy'] != policy or not set(old).issubset(new):
+        if not set(old).issubset(new):
             return None
+        old_policy = saved['policy']
+        extra_roots = set(policy['roots']).difference(old_policy['roots'])
+        if old_policy != policy:
+            # Root enrollment changes source-scoped encoding, coverage and handle
+            # ownership. A global format change or editing an existing root
+            # cannot adopt work under the old policy.
+            if (not extra_roots or {**policy, 'roots': old_policy['roots']} != old_policy
+                    or any(policy['roots'].get(key) != value for key, value in old_policy['roots'].items())):
+                return None
+        root_paths = tuple((repo / key).resolve() for key in extra_roots)
         added = set(new) - set(old)
-        changed = [name for name in old if old[name] != new[name]]
+        changed = {name for name in old if old[name] != new[name]}
+        for name, entry in old.items():
+            if root_paths:
+                source = _source_path(entry).resolve()
+                if any(source.is_relative_to(path) or path.is_relative_to(source) for path in root_paths):
+                    changed.add(name)
         if not changed and not added:
             return None
         unfinished_committed = [row for row in rows.values()
-                                if row.get('state') != 'verified' and 'snapshot_id' in row]
+                                if row.get('state') not in COMMITTED_STATES and 'snapshot_id' in row]
         if unfinished_committed and not (allow_deferred and all(
                 row.get('state') == 'recovery_deferred_user_migration' for row in unfinished_committed)):
             frozen = [old[entry['dataset']] for entry in catalog if entry['dataset'] in old]
-            if migration_entries(repo, frozen, policy) != saved['catalog']:
+            if migration_entries(repo, frozen, old_policy) != saved['catalog']:
                 raise SnapshotError('pending transition cannot reconstruct the committed original plan')
-            return {'state': 'finish_original_committed_recovery', 'catalog': frozen}
+            return {'state': 'finish_original_committed_recovery', 'catalog': frozen,
+                    'policy': old_policy, 'changed_sources': sorted(changed)}
 
         from stockagent.data_sync.private_source_links import manifest_source_links, source_link_dependencies
 
@@ -2316,6 +5420,8 @@ def _catalog_contract_transition(repo, root, current, catalog, policy, cold, *, 
                     if row['adopted_verification'].get('contract') != 'unchanged_fixed_migration_proof_v1':
                         raise SnapshotError('unsupported adopted migration proof contract')
                     source_directory = source_directory / 'adopted' / name
+                elif row.get('freshness_refresh') and row.get('recovery_receipt') != str(source_directory / (name + '.json')):
+                    source_directory = _source_refresh_control_root(operation, name, row['freshness_refresh']) / 'recovery'
                 target_directory = Path('recovery') / 'adopted' / name
                 path = source_directory / (name + '.json')
                 if (row.get('recovery_receipt') != str(path)
@@ -2364,6 +5470,27 @@ def _catalog_contract_transition(repo, root, current, catalog, policy, cold, *, 
                     'original_receipt': str(path), 'receipt_sha256': hashlib.sha256(raw).hexdigest(),
                     'scope': 'previous_fixed_release_full_reconstruction_not_new_payload_or_NAS_verification'}
                 carried.append(name)
+            elif row['state'] == 'migration_committed':
+                authority = cold if entry['publish'] else private_history_root(cold, policy, initialize=False)
+                path = Path(row['migration_commit_receipt'])
+                if not path.is_relative_to(operation):
+                    raise SnapshotError('migration acceptance receipt escapes its operation')
+                try:
+                    fixed = resolve_packed_snapshot_id(authority, name, row['snapshot_id'], require_objects=False)
+                except FileNotFoundError as error:
+                    if not missing_own_manifest(error, authority, name, row):
+                        raise
+                    adopted[name] = pending_after_unavailable_manifest(name, entry, row)
+                    continue
+                raw, acceptance = control(path, 1024**2)
+                if (acceptance.get('contract') != MIGRATION_COMMIT_CONTRACT
+                        or acceptance.get('dataset') != name or acceptance.get('snapshot_id') != row['snapshot_id']
+                        or acceptance.get('manifest_sha256') != row['manifest_sha256']
+                        or row['manifest_sha256'] != fixed.manifest_sha256
+                        or acceptance.get('encoded_members_present_at_expected_size') is not True
+                        or acceptance.get('full_original_file_reconstruction_verified') is not False):
+                    raise SnapshotError('migration acceptance does not cover its fixed archive')
+                proofs[Path('migration-commits') / f'{name}.json'] = raw
             elif row['state'] in ('processing', 'recovery'):
                 copied.update(state='waiting_retry', retry_at_unix=0,
                     previous_operation_interruption={'operation': str(operation),
@@ -2379,10 +5506,11 @@ def _catalog_contract_transition(repo, root, current, catalog, policy, cold, *, 
             'original_progress_sha256': hashlib.sha256(progress_raw).hexdigest(),
             'plan_sha256': identity, 'operation_directory': str(destination),
             'changed_sources': sorted(changed), 'added_sources': sorted(added),
+            'added_data_roots': sorted(extra_roots),
             'adopted_verified_sources': sorted(carried),
             'source_files_deleted': 0, 'NAS_acceptance': False, 'new_source_payload_verification': False}
         deadline = current.get('preserved_cycle_deadline_unix')
-        if current.get('state') == 'verified':
+        if current.get('state') in COMMITTED_STATES:
             deadline = current['next_cycle_unix']
         if deadline is not None:
             transition['preserved_cycle_deadline_unix'] = deadline
@@ -2401,6 +5529,9 @@ def _catalog_contract_transition(repo, root, current, catalog, policy, cold, *, 
                 adopted[name]['recovery_receipt'] = str(directory / (name + '.json'))
                 if 'source_links_recovery_receipt' in adopted[name]:
                     adopted[name]['source_links_recovery_receipt'] = str(directory / (name + '.source-links.json'))
+            for name, row in adopted.items():
+                if row['state'] == 'migration_committed':
+                    row['migration_commit_receipt'] = str(destination / 'migration-commits' / f'{name}.json')
             atomic_write_json(destination / 'plan.json', {'contract': CONTRACT, 'plan_sha256': identity,
                 'catalog': entries, 'policy': policy, 'source_retirement': False})
             atomic_write_json(destination / 'progress.json', {'contract': CONTRACT,
@@ -2412,8 +5543,54 @@ def _catalog_contract_transition(repo, root, current, catalog, policy, cold, *, 
         return transition
 
 
+_FINMIND_HANDOFF_PHASES = frozenset({
+    'checking_finmind_readers', 'switching_finmind_readers',
+    'verifying_finmind_readers', 'retiring_finmind_history_C',
+})
+
+
+def _advance_finmind_handoff(result: dict) -> bool:
+    from scripts.prepare_finmind_cold_history import resume_verified
+
+    try:
+        handoff = resume_verified()
+    except (SnapshotError, OSError, sqlite3.Error, ValueError):
+        result['finmind_history_retry_pending'] = True
+        return False
+    if isinstance(handoff,dict) and handoff.get('phase') in _FINMIND_HANDOFF_PHASES:
+        delay = 60 if handoff.get('cutover_blocker') else 1
+        result['next_poll_seconds'] = min(result.get('next_poll_seconds',delay),delay)
+        return not handoff.get('cutover_blocker')
+    return False
+
+
 def advance_catalog_versions(repo: Path, configuration: dict, *, now: float | None = None,
                              stop_requested=None) -> dict:
+    """Run the catalog transaction, then its enrolled local preparation under the operation lease."""
+    scheduled = []
+    try:
+        result = _advance_catalog_versions(repo, configuration, now=now, stop_requested=stop_requested,
+                                           schedule_local_snapshot=scheduled.append)
+    except _MigrationOwnerBusy:
+        # A scheduled D readback or E retirement can hold this exact journal.
+        # The same workflow will poll it again without a failed activity.
+        return {"state": "waiting_migration_owner"}
+    if stop_requested and stop_requested():
+        return result
+    if scheduled:
+        result["next_poll_seconds"] = scheduled[0]()
+    if (not (stop_requested and stop_requested()) and result.get('state') != 'disabled'
+            and repo == Path(__file__).resolve().parents[2]
+            and Path(configuration['state_root'])/'dataset-versions' == MIGRATION_OPERATIONS.parent
+            and Path(configuration['cold_root']) == Path('/srv/stockagent-packed')):
+        # The catalog transaction and its D owner are already released. A
+        # restart or a busy local history lock cannot lose this follow-up.
+        if result.get('state') != 'advancing_finmind_history':
+            _advance_finmind_handoff(result)
+    return result
+
+
+def _advance_catalog_versions(repo, configuration, *, now, stop_requested, schedule_local_snapshot):
     """One bounded source step for the existing Temporal storage worker.
 
     No market API, new scheduler/service, external export or moving-latest
@@ -2429,7 +5606,8 @@ def advance_catalog_versions(repo: Path, configuration: dict, *, now: float | No
     interval, retry = settings.get("completed_cycle_interval_seconds"), settings.get("busy_retry_seconds")
     refresh_interval = settings.get('whole_root_refresh_interval_seconds')
     from stockagent.data_sync.archive_schedule import validate_window, allows_start, next_due
-    daily_window = validate_window(settings.get('daily_merge_window'))
+    from stockagent.data_sync.local_migration_window import policy as migration_window_policy, restore_waiver
+    configured_window = validate_window(settings.get('daily_merge_window'))
     if (type(interval) is not int or not 3600 <= interval <= 7 * 86400
             or type(retry) is not int or not 10 <= retry <= 300
             or (refresh_interval is not None and
@@ -2441,6 +5619,16 @@ def advance_catalog_versions(repo: Path, configuration: dict, *, now: float | No
     cold = Path(configuration["cold_root"]).absolute()
     _check_packed_read_authority(cold)
     root = Path(configuration["state_root"]).absolute() / settings["state_directory"]
+    local = root == MIGRATION_OPERATIONS.parent and cold == Path('/srv/stockagent-packed')
+    if local and repo == Path(__file__).resolve().parents[2] and not (stop_requested and stop_requested()):
+        # Finish advancing the one-time reader cutover in its existing 45-second waves.
+        # Entering the next multi-hour source after every wave strands the already verified C copies.
+        handoff = {'state':'advancing_finmind_history'}
+        if _advance_finmind_handoff(handoff):
+            return handoff
+    window_mode = migration_window_policy()['mode'] if local else 'scheduled'
+    continuous_migration = window_mode == 'continuous'
+    daily_window = None if continuous_migration else configured_window
     catalog = _load_catalog(repo / "configs/data_sync/packed_datasets.json")
     policy = version_policy(repo)
     entries = migration_entries(repo, catalog, policy)
@@ -2451,21 +5639,38 @@ def advance_catalog_versions(repo: Path, configuration: dict, *, now: float | No
     refresh_stop = lambda: False
     if refresh_allowed and cold == Path('/srv/stockagent-packed'):
         from stockagent.control.lakehouse import _trading_priority_window
-        refresh_allowed = not _trading_priority_window()
-        refresh_stop = _trading_priority_window
+        refresh_allowed = continuous_migration or not _trading_priority_window()
+        if continuous_migration:
+            refresh_stop = lambda: migration_window_policy()['mode'] != 'continuous' and _trading_priority_window()
+        else:
+            refresh_stop = _trading_priority_window
+    resume_armed_daily = (refresh_allowed and cold == Path('/srv/stockagent-packed')
+                          and (continuous_migration or window_mode == 'scheduled'
+                               and settings.get('ordinary_history_migration_catchup') is True))
     refresh_allowed = refresh_allowed and allows_start(observed, daily_window)
-    with _operation_owner(root):
+    if local:
+        from stockagent.data_sync.archive_schedule import return_capacity_turn
+        delay,_ = return_capacity_turn(observed)
+        if delay:
+            # The existing funding worker is already waiting on this inode.
+            # Return before taking it. Temporal preserves the original operation,
+            # wakes independently and retries even if the funding process exits.
+            return {"state":"waiting_archive_capacity_turn","next_poll_seconds":delay}
+    with _operation_owner(root) as version_owner:
         current_path = root / "current.json"
         current = json.loads(current_path.read_text()) if current_path.exists() else None
-        if current and daily_window is not None and current.get('daily_merge_window') != daily_window:
+        mode_changed = current and bool(current.get('continuous_migration')) != continuous_migration
+        if current and (mode_changed or configured_window is not None and current.get('daily_merge_window') != configured_window):
             # Timing changes never replace an in-flight exact source or its
             # durable preparation. A completed rolling deadline may advance.
-            current['daily_merge_window'] = daily_window
-            if current.get('state') == 'verified':
-                current['next_cycle_unix'] = next_due(None, observed, daily_window)
+            current['daily_merge_window'] = configured_window
+            current['continuous_migration'] = continuous_migration
+            if current.get('state') in COMMITTED_STATES:
+                current['next_cycle_unix'] = next_due(None, observed, daily_window) if daily_window else observed
             atomic_write_json(current_path, current)
         transition = None
         committed_recovery_only = False
+        finish_catalog_plan_sha256 = None
         allowed_unchanged_pending = None
         # Coordination policy changes neither the accepted bytes nor their
         # source scope. Complete an in-flight original plan, and preserve a
@@ -2473,7 +5678,7 @@ def advance_catalog_versions(repo: Path, configuration: dict, *, now: float | No
         # source just because a reader's lock mode changed. At the deadline a
         # new exact plan adopts the revised catalog normally.
         if (current and current.get('plan_sha256') != plan
-                and (current.get('state') != 'verified'
+                and (current.get('state') not in COMMITTED_STATES
                      or observed < current['next_cycle_unix'])):
             frozen = _inflight_lock_only_catalog(repo, root, current, catalog, policy)
             if frozen is not None:
@@ -2496,14 +5701,15 @@ def advance_catalog_versions(repo: Path, configuration: dict, *, now: float | No
                         # Changed and newly enrolled sources still wait for
                         # the versioned transition; no acceptance is implied.
                         latest_entries = {e['dataset']: e for e in migration_entries(repo, catalog, policy)}
-                        frozen_entries = {e['dataset']: e for e in migration_entries(repo, transition['catalog'], policy)}
+                        frozen_entries = {e['dataset']: e for e in migration_entries(repo, transition['catalog'], transition['policy'])}
                         allowed_unchanged_pending = frozenset(name for name, entry in frozen_entries.items()
-                                                              if latest_entries.get(name) == entry)
+                                                              if name not in transition['changed_sources'] and latest_entries.get(name) == entry)
                     catalog, plan = transition['catalog'], current['plan_sha256']
+                    finish_catalog_plan_sha256 = plan
                     transition = None
                     committed_recovery_only = allowed_unchanged_pending is None
         if (refresh_interval is not None and policy['roots'] and current
-                and current.get('plan_sha256') == plan and current.get('state') == 'verified'
+                and current.get('plan_sha256') == plan and current.get('state') in COMMITTED_STATES
                 and observed >= current['next_cycle_unix']):
             if not refresh_allowed:
                 scheduled_wait = daily_window is not None and not allows_start(observed, daily_window)
@@ -2515,27 +5721,34 @@ def advance_catalog_versions(repo: Path, configuration: dict, *, now: float | No
             # refresh one whole-root owner rather than adopting the old head.
             current['state'] = 'processing'
         if (current is None or current.get("plan_sha256") != plan
-                or (current.get("state") == "verified" and observed >= current["next_cycle_unix"])):
+                or (current.get("state") in COMMITTED_STATES and observed >= current["next_cycle_unix"])):
             current = {"contract": CONTRACT, "plan_sha256": plan, "state": "processing",
                 "operation_directory": (transition['operation_directory'] if transition is not None else
                     str(root / "operations" / (plan[:16] + "-" + uuid.uuid4().hex))),
-                "created_at_utc": _now(), "shared_export_permissions_changed": False}
+                "created_at_utc": _now(), "shared_export_permissions_changed": False,
+                'continuous_migration':continuous_migration, 'daily_merge_window':configured_window}
             if transition is not None:
                 current['adopted_verified_sources'] = transition['adopted_verified_sources']
                 if 'preserved_cycle_deadline_unix' in transition:
                     current['preserved_cycle_deadline_unix'] = transition['preserved_cycle_deadline_unix']
             atomic_write_json(current_path, current)
-        elif current.get("state") == "verified":
+        elif current.get("state") in COMMITTED_STATES:
             return {"state": "waiting_next_daily_cycle", "verified_datasets": current["verified_datasets"],
                     "source_count": current["source_count"], "next_cycle_unix": current["next_cycle_unix"],
                     **({'deferred_catalog_plan_sha256': current['deferred_catalog_plan_sha256']}
                        if 'deferred_catalog_plan_sha256' in current else {})}
         permit_refresh = refresh_allowed and not committed_recovery_only and allowed_unchanged_pending is None
+        from stockagent.data_sync.archive_schedule import SOURCE_PUBLICATION_RUNWAY
+        verify_scoped = frozenset(SOURCE_PUBLICATION_RUNWAY) if cold == Path('/srv/stockagent-packed') else frozenset()
+        original_binding = (current['operation_directory'], current['plan_sha256'])
         args = SimpleNamespace(sync_root=cold, migration_state=Path(current["operation_directory"]),
             node_id=None, retry_seconds=retry, maximum_passes=1, watch=False,
+            schedule_local_snapshot=(schedule_local_snapshot if root == MIGRATION_OPERATIONS.parent
+                                     and cold == Path('/srv/stockagent-packed') else None),
             maximum_completed_sources=1, retire_staging=True,
             maximum_attempted_sources=1,
             pending_source_priority=settings.get('pending_source_priority', ()),
+            finish_catalog_plan_sha256=finish_catalog_plan_sha256,
             committed_recovery_only=committed_recovery_only,
             allowed_unchanged_pending_datasets=allowed_unchanged_pending,
             recovery_pause_path=Path(configuration['state_root']).absolute()/'dataset-recovery-migration-pause.json',
@@ -2544,12 +5757,27 @@ def advance_catalog_versions(repo: Path, configuration: dict, *, now: float | No
             whole_root_refresh_interval_seconds=refresh_interval,
             whole_root_refresh_daily_window=daily_window,
             whole_root_refresh_allowed=permit_refresh,
+            continuous_migration=continuous_migration,
+            migration_restore_waiver=restore_waiver() if continuous_migration else None,
+            verify_source_publications=verify_scoped,
+            resume_armed_daily=(resume_armed_daily and not committed_recovery_only and allowed_unchanged_pending is None),
             whole_root_refresh_stop_requested=refresh_stop,
             whole_root_refresh_observed_epoch=observed if now is not None else None)
+        if root == MIGRATION_OPERATIONS.parent and cold == Path('/srv/stockagent-packed'):
+            args.local_census_turn = lambda waiting: _local_census_turn(
+                version_owner, current_path, original_binding, stopped=args.stop_requested, waiting=waiting)
         result = migrate_catalog(repo, args, catalog)
+        if args.stop_requested():
+            return {**{key: current[key] for key in ('state','source_count','verified_datasets','plan_sha256')},
+                    'next_poll_seconds':retry}
+        live = json.loads(current_path.read_bytes())
+        if (live.get('operation_directory'), live.get('plan_sha256')) != original_binding:
+            raise PackedPublicationBusy('original operation changed before recording the publication turn')
         current.update(state=result["state"], verified_datasets=result["verified_datasets"],
                        source_count=result["source_count"], updated_at_utc=_now())
-        if result["state"] == "verified":
+        if 'migration_committed_datasets' in result:
+            current['migration_committed_datasets'] = result['migration_committed_datasets']
+        if result["state"] in COMMITTED_STATES:
             choices = []
             if refresh_interval is not None:
                 choices, _, _ = _whole_root_refresh_schedule(repo, entries, policy, result['datasets'],
@@ -2564,17 +5792,18 @@ def advance_catalog_versions(repo: Path, configuration: dict, *, now: float | No
         # Hand off immediately when another source is eligible. Busy sources
         # have individual deadlines; never hot-poll them to remove a blanket
         # 30-second delay, or hold the operation lock while sleeping.
-        recovery_paused = _recovery_paused(args.recovery_pause_path)
-        pending = [row for name, row in result['datasets'].items() if row['state'] != 'verified'
-                   and not (recovery_paused and row.get('state') == 'recovery_deferred_user_migration')
-                   and not (row.get('freshness_refresh') and 'snapshot_id' not in row and not permit_refresh)
+        recovery_paused = not continuous_migration and _recovery_paused(args.recovery_pause_path)
+        resumed = set(result.get('whole_root_refresh', {}).get('resuming_armed_sources', ()))
+        pending = [row for name, row in result['datasets'].items() if row['state'] not in COMMITTED_STATES
+                   and not (recovery_paused and name not in verify_scoped and row.get('state') == 'recovery_deferred_user_migration')
+                   and not (row.get('freshness_refresh') and 'snapshot_id' not in row and not permit_refresh and name not in resumed)
                    and (not committed_recovery_only or 'snapshot_id' in row)
                    and (allowed_unchanged_pending is None or 'snapshot_id' in row
                         or name in allowed_unchanged_pending)]
         poll_clock = time.time()
         held_refresh = any(row.get('freshness_refresh') and 'snapshot_id' not in row and not permit_refresh
                            for row in result['datasets'].values())
-        default_delay = retry if (recovery_paused and result['state'] != 'verified' or held_refresh) else 0
+        default_delay = retry if (recovery_paused and result['state'] not in COMMITTED_STATES or held_refresh) else 0
         remaining = min((row.get('retry_at_unix', 0) - poll_clock for row in pending), default=default_delay)
         delay = min(retry, max(0, math.ceil(remaining)))
         if refresh_interval is not None and permit_refresh:

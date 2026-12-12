@@ -1,7 +1,7 @@
 # Run from a Windows-native copy: shutting WSL stops scripts on its UNC share.
 [CmdletBinding()]
 param(
-    [ValidateSet('Plan', 'Expand', 'Compact', 'CompactIfStopped')]
+    [ValidateSet('Plan', 'Expand', 'Compact', 'CompactIfStopped', 'ExpandDataOnline')]
     [string]$Mode = 'Plan',
     [Parameter(Mandatory = $true)][string]$DistroName,
     [Parameter(Mandatory = $true)][string]$ExpectedVhdPath,
@@ -22,6 +22,23 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $PSNativeCommandUseErrorActionPreference = $false
 $wsl = Join-Path $env:WINDIR 'System32\wsl.exe'
+function Test-DataExpansionTarget([long]$Target, [switch]$Online) {
+    # The earlier offline maintenance plan has a pinned 3.7 TB ceiling.
+    # An explicitly targeted online E expansion is admitted against the
+    # enrolled native volume's current full-allocation and reserve proof.
+    return ($Target -ge 3298534883328 -and $Target % 1MB -eq 0 -and
+        ($Online -or $Target -le 3699998982144))
+}
+function Set-NativeMaintenanceDirectory([string]$Directory) {
+    if (-not [IO.Path]::IsPathRooted($Directory) -or $Directory.StartsWith('\\') -or
+        -not [IO.Directory]::Exists($Directory)) {
+        throw 'Maintenance working directory must be an existing native Windows directory'
+    }
+    # A RunAs process can inherit the caller's WSL UNC cwd even when its
+    # script is native. Pin both PowerShell and Win32 cwd before WSL stops.
+    Set-Location -LiteralPath $Directory
+    [Environment]::CurrentDirectory = [IO.Path]::GetFullPath($Directory)
+}
 if ($DistroName -notmatch '^[A-Za-z0-9_.-]+$' -or
     $RepoRoot -notmatch '^/[A-Za-z0-9_./-]+$') {
     throw 'Unsafe distribution or repository argument'
@@ -38,14 +55,17 @@ if (@($CompanionDistroNames | Where-Object {
 $resizeData = [bool]($DataDistroName -or $ExpectedDataVhdPath -or
     $ExpectedDataVolumeId -or $ExpectedDataFilesystemUuid -or
     $PSBoundParameters.ContainsKey('DataTargetSizeBytes'))
-if ($resizeData -and ($Mode -notin @('Plan', 'Compact') -or
+if ($resizeData -and ($Mode -notin @('Plan', 'Compact', 'ExpandDataOnline') -or
     $DataDistroName -notmatch '^[A-Za-z0-9_.-]+$' -or $DataDistroName -eq $DistroName -or
     $DataDistroName -in $CompanionDistroNames -or
     $ExpectedDataVhdPath -notmatch '^E:\\' -or
     $ExpectedDataVolumeId -notmatch '^[a-fA-F0-9-]{36}$' -or
     $ExpectedDataFilesystemUuid -notmatch '^[a-fA-F0-9-]{36}$' -or
-    $DataTargetSizeBytes -ne 3298534883328)) {
-    throw 'Data expansion requires Compact/Plan, distinct enrolled E identity and exactly 3 TiB'
+    -not (Test-DataExpansionTarget $DataTargetSizeBytes -Online:($Mode -eq 'ExpandDataOnline')))) {
+    throw 'Data expansion requires Compact/Plan or ExpandDataOnline, distinct enrolled E identity and a valid MiB-aligned target'
+}
+if ($Mode -eq 'ExpandDataOnline' -and -not $resizeData) {
+    throw 'Online expansion requires the complete enrolled E data identity'
 }
 
 function Get-FullAllocationGrowth([long]$Target, [long]$Allocated) {
@@ -167,7 +187,7 @@ $receipt = [ordered]@{
     script_sha256 = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash;
     errors = @(); events = @(); recovery = $null
 }
-$plannedGrowth = if ($Mode -in @('Compact', 'CompactIfStopped')) { 0L } else {
+$plannedGrowth = if ($Mode -in @('Compact', 'CompactIfStopped', 'ExpandDataOnline')) { 0L } else {
     Get-FullAllocationGrowth $TargetSizeBytes $receipt.before.allocated_bytes
 }
 $maintenanceReserve = if ($Mode -eq 'Compact') { 1GB } else { 32GB }
@@ -201,6 +221,8 @@ if (-not ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole(
 if ($PSCommandPath.StartsWith('\\') -or $ReceiptRoot.StartsWith('\\')) {
     throw 'Worker and receipts must survive WSL shutdown on a native Windows volume'
 }
+Set-NativeMaintenanceDirectory $PSScriptRoot
+$receipt['native_working_directory'] = [Environment]::CurrentDirectory
 $mutex = [Threading.Mutex]::new($false, 'Local\StockAgent.WslStorage.' + $registration[0].PSChildName)
 $locked = $false
 try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
@@ -256,6 +278,57 @@ function Invoke-WslChecked([string[]]$WslArguments) {
     [IO.File]::AppendAllText((Join-Path $runRoot 'wsl.log'), $output)
     if ($code -ne 0) { throw "wsl.exe exited $code; see wsl.log" }
     return $output
+}
+
+function ConvertTo-WslBashCommand([string]$Script) {
+    # WinPS 5 native argument marshalling removes nested double quotes. Only
+    # the base64 ASCII transport crosses that boundary; Bash receives the
+    # exact UTF-8 script, including quotes and command substitutions.
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Script))
+    return 'printf %s ' + $encoded + ' | /usr/bin/base64 --decode | /bin/bash'
+}
+function Invoke-WslBash([string]$Distribution, [string]$Script) {
+    return Invoke-WslChecked @('--distribution', $Distribution, '--user', 'root',
+        '--exec', '/usr/bin/nsenter', '-t', '1', '-m', '--', '/bin/bash', '-c',
+        (ConvertTo-WslBashCommand $Script))
+}
+function Get-OnlineDataProbe([bool]$Grow) {
+    $script = @'
+set -euo pipefail
+target=/srv/stockagent-workspace
+test "$(findmnt -no UUID -T "$target")" = '__UUID__'
+test "$(findmnt -no FSTYPE -T "$target")" = ext4
+case ",$(findmnt -no OPTIONS -T "$target")," in *,rw,*) ;; *) exit 72;; esac
+dev=$(findmnt -no SOURCE -T "$target")
+dev=${dev%%\[*}
+test -b "$dev"
+name=${dev##*/}
+test ! -e "/sys/class/block/$name/partition"
+test -e "/sys/class/block/$name/device/rescan"
+case "$(readlink -f "/sys/class/block/$name/device")" in */host*/target*/*) ;; *) exit 73;; esac
+reserved_before=$(LC_ALL=C tune2fs -l "$dev" | awk -F: '/^Reserved block count:/ {printf "%.0f", $2}')
+__GROW__
+read -r blocks size reserved < <(LC_ALL=C tune2fs -l "$dev" | awk -F: '/^Block count:/ {n=$2} /^Block size:/ {s=$2} /^Reserved block count:/ {r=$2} END {printf "%.0f %.0f %.0f\n", n,s,r}')
+printf '{"device":"%s","uuid":"%s","block_bytes":%s,"filesystem_bytes":%s,"reserved_bytes":%s,"boot_id":"%s"}\n' "$dev" '__UUID__' "$(blockdev --getsize64 "$dev")" "$((blocks*size))" "$((reserved*size))" "$(cat /proc/sys/kernel/random/boot_id)"
+'@
+    $growth = ''
+    if ($Grow) {
+        $growth = @'
+printf '1\n' > "/sys/class/block/$name/device/rescan"
+for attempt in $(seq 1 30); do
+    test "$(blockdev --getsize64 "$dev")" -eq __TARGET__ && break
+    sleep 1
+done
+test "$(blockdev --getsize64 "$dev")" -eq __TARGET__
+# Mounted ext4 growth is supported; never run fsck, force resize or TRIM E.
+resize2fs "$dev" >&2
+# resize2fs can scale the reserved-block count. Restore the same original
+# absolute reservation instead of silently changing the enrolled 16-GiB floor.
+tune2fs -r "$reserved_before" "$dev" >&2
+'@
+    }
+    return $script.Replace('__GROW__', $growth).Replace('__UUID__',
+        $ExpectedDataFilesystemUuid).Replace('__TARGET__', $DataTargetSizeBytes.ToString())
 }
 
 function Test-ShutdownJournalEvent([string]$Path, [string]$Token, [string]$Event) {
@@ -363,7 +436,50 @@ $exitCode = 0
 try {
     Save-Receipt 'admitted'
     if ($DelaySeconds) { Start-Sleep -Seconds $DelaySeconds }
-    if ($Mode -eq 'CompactIfStopped') {
+    if ($Mode -eq 'ExpandDataOnline') {
+        # Microsoft Resize-VHD supports online growth on SCSI. This is a
+        # separate growth-only branch: no distro/task shutdown or C compaction.
+        $dataCheck = Get-DataVhdObservation
+        $dataGrowth = Get-FullAllocationGrowth $DataTargetSizeBytes $dataCheck.allocated_bytes
+        if (-not $dataCheck.attached -or $dataCheck.virtual_bytes -gt $DataTargetSizeBytes -or
+            $dataCheck.host_free_bytes -lt ($dataGrowth + 64GB)) {
+            throw 'Online E growth requires an attached enrolled VHD, no shrink and complete physical reserve'
+        }
+        $guestBefore = (Invoke-WslBash $DistroName (Get-OnlineDataProbe $false)) | ConvertFrom-Json
+        $awaitingGuestRescan = $dataCheck.virtual_bytes -eq $DataTargetSizeBytes -and
+            $guestBefore.block_bytes -lt $dataCheck.virtual_bytes
+        if (($guestBefore.block_bytes -ne $dataCheck.virtual_bytes -and -not $awaitingGuestRescan) -or
+            $guestBefore.filesystem_bytes -gt $guestBefore.block_bytes) {
+            throw 'Online E guest/native capacity baseline differs'
+        }
+        $receipt.data_expansion['guest_before'] = $guestBefore
+        Add-Event 'online-data-scsi-uuid-capacity-verified'
+        if ($dataCheck.virtual_bytes -lt $DataTargetSizeBytes) {
+            Resize-VHD -Path $dataCheck.path -SizeBytes $DataTargetSizeBytes
+        }
+        $receipt.data_expansion.after = Get-DataVhdObservation
+        if ($receipt.data_expansion.after.virtual_bytes -ne $DataTargetSizeBytes) {
+            throw 'Online data VHD target readback mismatch'
+        }
+        $receipt.data_expansion.state = 'native_expanded_guest_pending'
+        Add-Event 'online-data-native-resize-verified'
+        # Preserve resize2fs stderr in the log; its last stdout line is the
+        # fixed JSON capacity proof, not diagnostic text from the native tool.
+        $readback = Invoke-WslBash $DistroName (Get-OnlineDataProbe $true)
+        $guestAfter = ($readback.Trim() -split '\r?\n')[-1] | ConvertFrom-Json
+        $receipt.data_expansion.readback = $guestAfter
+        if ($guestAfter.block_bytes -ne $DataTargetSizeBytes -or
+            $guestAfter.filesystem_bytes -ne $DataTargetSizeBytes -or
+            $guestAfter.device -ne $guestBefore.device -or
+            $guestAfter.boot_id -ne $guestBefore.boot_id -or
+            $guestAfter.reserved_bytes -ne $guestBefore.reserved_bytes -or
+            (Get-VhdObservation).virtual_bytes -ne $receipt.before.virtual_bytes) {
+            throw 'Online E filesystem capacity, original reserve, device, boot or C identity differs'
+        }
+        $receipt.data_expansion.state = 'expanded_and_guest_filesystem_verified'
+        $receipt.data_expansion['observed_at_utc'] = [DateTime]::UtcNow.ToString('o')
+        Save-Receipt 'online-data-expanded-and-verified'
+    } elseif ($Mode -eq 'CompactIfStopped') {
         # This branch NEVER launches or stops a distro, changes tasks, or resizes it.
         if ($DistroName -in @(Get-RunningDistributions) -or (Get-VHD -Path $vhdPath).Attached) {
             Save-Receipt 'skipped-running'
@@ -599,8 +715,7 @@ try {
                 $capacityProbe = $capacityProbe.Replace('__UUID__', $receipt.root_uuid).Replace('__TARGET__', $expectedBootBytes.ToString())
                 $probe = $capacityProbe + "cd $RepoRoot && timeout 180 bash scripts/run_boot_recovery_audit.sh"
                 try {
-                    $receipt.recovery = Invoke-WslChecked @('--distribution', $DistroName, '--user', 'root',
-                        '--exec', '/bin/bash', '-lc', $probe)
+                    $receipt.recovery = Invoke-WslBash $DistroName $probe
                     Add-Event 'canonical-boot-audit-passed'
                 } catch {
                     # A separate source/service readiness failure must remain
@@ -611,8 +726,7 @@ try {
                 if ($resizeData) {
                     $dataProbe = 'set -e; target=/srv/stockagent-workspace; test "$(findmnt -no UUID -T "$target")" = "__UUID__"; dev=$(findmnt -no SOURCE -T "$target"); dev=${dev%%\[*}; test "$(blockdev --getsize64 "$dev")" -eq __TARGET__; fs_bytes=$(LC_ALL=C tune2fs -l "$dev" | awk -F: ''/^Block count:/ {n=$2} /^Block size:/ {s=$2} END {printf "%.0f", n*s}''); test "$fs_bytes" -eq __TARGET__; df -B1 "$target"'
                     $dataProbe = $dataProbe.Replace('__UUID__', $ExpectedDataFilesystemUuid).Replace('__TARGET__', $DataTargetSizeBytes.ToString())
-                    $receipt.data_expansion.readback = Invoke-WslChecked @('--distribution', $DistroName,
-                        '--user', 'root', '--exec', '/bin/bash', '-c', $dataProbe)
+                    $receipt.data_expansion.readback = Invoke-WslBash $DistroName $dataProbe
                     $receipt.data_expansion.state = 'expanded_and_guest_filesystem_verified'
                     $receipt.data_expansion['observed_at_utc'] = [DateTime]::UtcNow.ToString('o')
                     Add-Event 'data-native-filesystem-readback-passed'

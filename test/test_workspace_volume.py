@@ -1,11 +1,105 @@
 import json
 from pathlib import Path
 import tarfile
+from types import SimpleNamespace
 
 import pytest
 
 from stockagent.data_sync import workspace_volume as volume
+from stockagent.data_sync.completed_forward_capacity import CONTROL_HEADROOM_BYTES, CapacityDeferred, capacity_status
 from stockagent.data_sync.desync_snapshots import SnapshotError
+
+
+@pytest.fixture(autouse=True)
+def isolated_native_probe(monkeypatch):
+    # These tests supply their own fixed PowerShell response; an operator's
+    # installed helper must not introduce a real Windows call into unit tests.
+    monkeypatch.setattr('stockagent.data_sync.workspace_native_probe.read_identity', lambda _c: None)
+    monkeypatch.setattr(volume, '_NATIVE_PROBE_RETRY_AT', 0.0)
+
+
+def test_e_writers_charge_inflight_bytes_to_both_filesystems(tmp_path, monkeypatch):
+    floor, growth = 96 * 1024**2, 8 * 1024**2
+    config = {'mount_point': str(tmp_path), 'minimum_free_bytes': floor // 2}
+    guest, physical = floor + 25 * 1024**2, floor + 12 * 1024**2
+    monkeypatch.setattr(volume, 'check', lambda *, c: None)
+    monkeypatch.setattr(volume, 'catalog_write_reserve', lambda c: floor)
+    monkeypatch.setattr(volume.os, 'statvfs', lambda _: SimpleNamespace(f_bavail=guest, f_frsize=1))
+    monkeypatch.setattr(volume, 'native_identity', lambda c: {'registration': True, 'free_bytes': physical})
+    controls = tmp_path / volume.CAPACITY_LEASE_DIRECTORY
+    with volume.reserve_write(growth, key='a'*64, c=config):
+        guest = physical
+        with pytest.raises(CapacityDeferred, match='filesystem_headroom_exhausted'):
+            with volume.reserve_write(growth, key='b'*64, c=config):
+                pytest.fail('writers spent the same ext4 headroom')
+        guest = floor + 25 * 1024**2
+        with pytest.raises(CapacityDeferred, match='source_workspace_backing_headroom_exhausted') as deferred:
+            with volume.reserve_write(growth, key='b'*64, c=config):
+                pytest.fail('writers spent the same Windows headroom')
+        assert deferred.value.details['requested_growth_bytes'] == growth + CONTROL_HEADROOM_BYTES
+        assert capacity_status(controls)['reserved_growth_bytes'] == growth + CONTROL_HEADROOM_BYTES
+    with volume.reserve_write(growth, key='b'*64, c=config):
+        assert capacity_status(controls)['reserved_growth_bytes'] == growth + CONTROL_HEADROOM_BYTES
+    assert capacity_status(controls)['reserved_growth_bytes'] == 0
+
+
+def test_permanent_e_write_floor_outlives_migration_request(monkeypatch):
+    from stockagent.data_sync import packed_object_placement
+
+    monkeypatch.setattr(packed_object_placement, 'load_policy', lambda: None)
+    configured = volume.configuration()
+    assert volume.catalog_write_reserve(configured) == 96 * 1024**3
+    assert configured['minimum_free_bytes'] == volume.catalog_write_reserve(configured)
+
+
+def test_migration_e_scratch_scope_uses_only_the_enrolled_turnover_budget(monkeypatch):
+    from stockagent.data_sync import local_migration_window, packed_object_placement
+
+    c = volume.configuration()
+    monkeypatch.setattr(packed_object_placement, 'load_policy', lambda: None)
+    monkeypatch.setattr(local_migration_window, 'active', lambda: True)
+    with volume.migration_scratch():
+        assert volume.scratch_write_reserve(c) == c['filesystem_reserved_bytes']
+        assert volume.catalog_write_reserve(c) == c['minimum_free_bytes']
+    assert volume.scratch_write_reserve(c) == c['minimum_free_bytes']
+    monkeypatch.setattr(local_migration_window, 'active', lambda: False)
+    assert volume.scratch_write_reserve(c, migration=True) == c['minimum_free_bytes']
+
+
+def test_background_E_writer_keeps_next_batch_available(monkeypatch):
+    from scripts import run_private_subset_reuse_queue
+    from stockagent.data_sync import packed_object_placement
+
+    monkeypatch.setattr(packed_object_placement, 'load_policy', lambda: None)
+    c = volume.configuration()
+    growth = 50 * 1024**2
+    row = {'state': 'waiting_retry', 'E_capacity_wait': {'minimum_free_bytes': c['minimum_free_bytes'],
+           'requested_growth_bytes': growth}}
+    monkeypatch.setattr(run_private_subset_reuse_queue, '_current_operation',
+                        lambda _: (None, {'datasets': {'finmind-free': row}}))
+    assert volume.background_write_reserve(c) == 96 * 1024**3 + growth
+    assert volume.catalog_write_reserve(c) == 96 * 1024**3
+
+
+def test_missing_accelerator_retries_legacy_guard_without_reusing_capacity(monkeypatch):
+    c = volume.configuration()
+    calls = []
+    def unavailable(_c):
+        calls.append('fast')
+        raise SnapshotError('missing program')
+    def legacy(*_a, **_kw):
+        calls.append('legacy')
+        return {'volume_id': c['volume_id'], 'filesystem': 'NTFS',
+                'registration': {'base_path': c['install_location'], 'version': 2},
+                'free_bytes': 1000-len(calls)}
+    monkeypatch.setattr('stockagent.data_sync.workspace_native_probe.read_identity', unavailable)
+    monkeypatch.setattr(volume, 'native', legacy)
+    assert volume.native_identity(c)['free_bytes'] == 998
+    assert volume.native_identity(c)['free_bytes'] == 997
+    assert calls == ['fast', 'legacy', 'legacy']
+    monkeypatch.setattr(volume, 'native', lambda *_a, **_kw: {'volume_id': 'wrong', 'filesystem': 'NTFS'})
+    with pytest.raises(SnapshotError, match='pinned NVMe identity'):
+        volume.native_identity(c)
 
 
 def test_workspace_mount_enqueues_original_lifecycle_without_forcing_restart():
@@ -65,14 +159,101 @@ def test_workspace_mount_checks_e_identity_before_changing_discard(tmp_path, mon
     monkeypatch.setattr(manager, 'ENROLLMENT', enrollment)
     monkeypatch.setattr(manager, 'native_identity', lambda _: {'registration': True})
     monkeypatch.setattr(manager, 'wsl_command', lambda *args, **kwargs: None)
-    monkeypatch.setattr(manager, '_mount_info', lambda _: {'fstype': 'ext4'})
+    monkeypatch.setattr(manager, '_mount_info', lambda path: {'fstype': 'ext4', 'target': str(path)})
     monkeypatch.setattr(manager, 'marker', lambda _: {'fixed': True})
     monkeypatch.setattr(Path, 'is_mount', lambda path: path in (shared, target))
-    monkeypatch.setattr(manager, 'check', lambda **kwargs: events.append('verified') or {'state': 'mounted'})
+    monkeypatch.setattr(manager, 'check', lambda **kwargs: events.append(
+        ('verified', kwargs['c']['mount_point'])) or {'state': 'mounted'})
     monkeypatch.setattr(manager, 'disable_workspace_online_discard',
                         lambda path: events.append(('nodiscard', path)))
     assert manager.mount(c) == {'state': 'mounted'}
-    assert events == ['verified', ('nodiscard', shared)]
+    assert events == [('verified', str(shared)), ('verified', str(target)), ('nodiscard', shared)]
+
+
+def test_unenrolled_shared_mount_never_changes_host_attachment(tmp_path, monkeypatch):
+    from scripts import manage_workspace_volume as manager
+
+    shared, target = tmp_path/'shared', tmp_path/'target'
+    shared.mkdir()
+    enrollment = tmp_path/'enrollment.json'
+    enrollment.write_text(json.dumps({'marker': {'fixed': True}, 'filesystem_uuid': 'enrolled-uuid'}))
+    (shared/volume.MARKER).write_text(json.dumps({'fixed': True}))
+    c = {'shared_root': str(shared), 'mount_point': str(target), 'distribution': 'StockAgentData'}
+    monkeypatch.setattr(manager, 'native_identity', lambda _: {'registration': True})
+    monkeypatch.setattr(manager, 'wsl_command', lambda *args, **kwargs: None)
+    monkeypatch.setattr(manager, 'marker', lambda _: {'fixed': True})
+    monkeypatch.setattr(volume, 'marker', lambda _: {'fixed': True})
+    monkeypatch.setattr(volume, 'ENROLLMENT', enrollment)
+    def info(path):
+        assert path == shared
+        return {'target': str(shared), 'fstype': 'ext4', 'uuid': 'different-uuid'}
+    monkeypatch.setattr(manager, '_mount_info', info)
+    monkeypatch.setattr(volume, '_mount_info', info)
+    monkeypatch.setattr(manager.subprocess, 'run', lambda *a, **kw: pytest.fail('unexpected host write'))
+    with pytest.raises(SnapshotError, match='filesystem UUID differs'):
+        manager.mount(c)
+    assert not target.exists()
+
+
+@pytest.mark.parametrize('apply',[False,True])
+def test_E_reserve_adjustment_keeps_application_floor_and_verifies_superblock(tmp_path,monkeypatch,apply):
+    import os,stat
+    from types import SimpleNamespace
+    from scripts import manage_workspace_volume as manager
+    c={'mount_point':str(tmp_path/'E'),'minimum_free_bytes':64*1024**3,
+       'filesystem_reserved_bytes':16*1024**3}
+    state={'reserved':40265316,'commands':[],'checks':0}
+    def check(**_kwargs):
+        state['checks']+=1
+        return {'filesystem_uuid':'enrolled-E'}
+    monkeypatch.setattr(manager,'check',check)
+    monkeypatch.setattr(manager,'_mount_info',lambda path:
+        {'source':'/dev/root','fstype':'ext4','uuid':'root'} if str(path)=='/' else
+        {'source':'/dev/reserveE[/workspace]','fstype':'ext4','uuid':'enrolled-E'})
+    old_stat=os.stat
+    monkeypatch.setattr(os,'stat',lambda path,*a,**kw:
+        SimpleNamespace(st_mode=stat.S_IFBLK,st_dev=1,st_ino=2,st_rdev=3)
+        if str(path)=='/dev/reserveE' else old_stat(path,*a,**kw))
+    monkeypatch.setattr(manager,'ENROLLMENT',tmp_path/'enrollment.json')
+    def run(args,**_kwargs):
+        state['commands'].append(args)
+        if args[1]=='-r':
+            assert state['checks']==2
+            state['reserved']=int(args[2])
+        return SimpleNamespace(stdout='Filesystem UUID: enrolled-E\nBlock size: 4096\n'
+            f'Block count: 805306368\nReserved block count: {state["reserved"]}\n')
+    monkeypatch.setattr(manager.subprocess,'run',run)
+    result=manager.configure_filesystem_reserve(c,apply=apply)
+    assert result['application_minimum_free_bytes']==64*1024**3
+    assert not result['payload_reclamation_claimed'] and result['data_files_removed']==0
+    assert result['target_reserved_blocks']==4194304 and result['trim_issued'] is False
+    if apply:
+        assert result['released_reserved_bytes']==(40265316-4194304)*4096
+        assert json.loads((tmp_path/'filesystem-reserve.json').read_text())==result
+    else:
+        assert all(command[1]=='-l' for command in state['commands'])
+        assert not (tmp_path/'filesystem-reserve.json').exists()
+
+
+@pytest.mark.parametrize('root_volume',[True,False])
+def test_E_reserve_refuses_root_or_unenrolled_volume_before_any_command(tmp_path,monkeypatch,root_volume):
+    from scripts import manage_workspace_volume as manager
+    c={'mount_point':str(tmp_path/'E'),'minimum_free_bytes':64*1024**3,
+       'filesystem_reserved_bytes':16*1024**3}
+    monkeypatch.setattr(manager,'check',lambda **_kwargs:{'filesystem_uuid':'enrolled-E'})
+    monkeypatch.setattr(manager,'_mount_info',lambda path:
+        {'source':'/dev/root','fstype':'ext4','uuid':'enrolled-E'} if str(path)=='/' else
+        {'source':'/dev/other','fstype':'ext4','uuid':'enrolled-E' if root_volume else 'wrong'})
+    monkeypatch.setattr(manager.subprocess,'run',lambda *_a,**_kw:pytest.fail('must reject before tune2fs'))
+    with pytest.raises(ValueError,match='distinct enrolled E'):
+        manager.configure_filesystem_reserve(c,apply=True)
+
+
+@pytest.mark.parametrize('reserve',[0,True,1024**3,33*1024**3,16*1024**3+1])
+def test_workspace_config_rejects_invalid_filesystem_reserve(tmp_path,reserve):
+    c=volume.configuration();c['filesystem_reserved_bytes']=reserve
+    path=tmp_path/'configuration.json';path.write_text(json.dumps(c))
+    with pytest.raises(SnapshotError,match='configuration'):volume.configuration(path)
 
 
 def test_work_volume_does_not_relocate_cold_authority(tmp_path):
@@ -107,6 +288,44 @@ def test_different_or_unregistered_workspace_is_not_admitted(tmp_path, monkeypat
         volume.check(c=c)
     enrollment.write_text(json.dumps({"marker": volume.marker(c), "filesystem_uuid": "one"}))
     assert volume.check(c=c)["state"] == "mounted"
+
+
+def test_sealed_drain_counts_only_measured_protected_ext4_space_and_preserves_host_floor(monkeypatch):
+    gib = 1024**3
+    config = {"mount_point": "/workspace", "minimum_free_bytes": 64*gib,
+              "filesystem_reserved_bytes": 16*gib}
+    host = {"physical_free_bytes": 200*gib}
+    disk = SimpleNamespace(f_bavail=63*1024, f_bfree=79*1024, f_frsize=1024**2)
+    monkeypatch.setattr(volume, "check", lambda **_: dict(host))
+    monkeypatch.setattr(volume.os, "statvfs", lambda _: disk)
+    with pytest.raises(SnapshotError, match="headroom"):
+        volume.admit(gib, c=config)
+    assert volume.admit(gib, c=config, sealed_drain=True)["filesystem_available_bytes"] == 63*gib
+
+    host["physical_free_bytes"] = 64*gib
+    with pytest.raises(SnapshotError, match="headroom"):
+        volume.admit(gib, c=config, sealed_drain=True)
+    host["physical_free_bytes"] = 200*gib
+    disk.f_bfree = disk.f_bavail + 1024
+    with pytest.raises(SnapshotError, match="headroom"):
+        volume.admit(gib, c=config, sealed_drain=True)
+
+
+def test_ordinary_E_growth_uses_migration_floor_but_allows_funded_sealed_returns(monkeypatch):
+    gib = 1024**3
+    config = {'mount_point':'/srv/stockagent-workspace','minimum_free_bytes':64*gib}
+    disk = SimpleNamespace(f_bavail=94, f_bfree=100, f_frsize=gib)
+    monkeypatch.setattr(volume, 'check', lambda **kw: {'physical_free_bytes':98*gib})
+    monkeypatch.setattr(volume.os, 'statvfs', lambda path: disk)
+    monkeypatch.setattr(volume, 'catalog_write_reserve', lambda cfg: 96*gib)
+    with pytest.raises(volume.WorkspaceHeadroom) as error:
+        volume.admit(gib, c=config)
+    assert error.value.guest_minimum_free_bytes == 96*gib
+    assert volume.admit(gib, c=config, sealed_drain=True)['filesystem_available_bytes'] == 94*gib
+    disk.f_bavail = 97
+    assert volume.admit(gib, c=config)['filesystem_available_bytes'] == 97*gib
+    with pytest.raises(volume.WorkspaceHeadroom):
+        volume.admit(3*gib, c=config)
 
 
 def test_native_e_identity_requires_original_disk_and_location(monkeypatch):
@@ -243,3 +462,22 @@ def test_relocation_failure_stays_visible_until_real_progress_resumes(tmp_path):
     (tmp_path/'progress.json').write_text(json.dumps(snapshot))
     row,=progress.workspace_transport_tasks(tmp_path)
     assert row['state']=='running' and row['reason'] is None
+
+
+def test_cold_demand_roots_separate_public_private_and_fail_on_redirect(tmp_path, monkeypatch):
+    from stockagent.data_sync import packed_object_placement as placement, workspace_volume as workspace
+    from stockagent.data_sync.desync_snapshots import SnapshotError
+    cold, root = tmp_path/'cold', tmp_path/'E'
+    root.mkdir()
+    (root/'restore').mkdir(mode=0o700)
+    monkeypatch.setattr(placement, 'AUTHORITY', cold)
+    monkeypatch.setattr(placement, 'load_policy', lambda: {'cold_residency':'D'})
+    monkeypatch.setattr(workspace, 'path', lambda kind, **kw: root/kind)
+    public = workspace.demand_archive_root(cold, create=True)
+    private = workspace.demand_archive_root(cold/'.local-state/private-history', create=True)
+    assert public == root/'restore/packed-releases/public' and private == public.with_name('private')
+    assert private.stat().st_mode & 0o077 == 0
+    assert workspace.demand_archive_root(tmp_path/'other') is None
+    private.rmdir(); private.symlink_to(public, target_is_directory=True)
+    with pytest.raises(SnapshotError,match='redirected'):
+        workspace.demand_archive_root(cold/'.local-state/private-history',create=True)

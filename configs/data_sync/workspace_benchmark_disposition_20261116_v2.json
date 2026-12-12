@@ -1,0 +1,154 @@
+{
+  "contract": "explicit-e-workspace-testing-copy-discard-v1",
+  "authority_node_id": "penguin",
+  "origin_node_id": "penguin",
+  "authorization": "User explicitly permits discarding old performance-validation copies. Reviewed Nov 14-15 incremental fixtures only; retain bounded acceptance summaries. Exclude native rollback/backups, mounted minute fixtures, source data and 247 unknown objects.",
+  "decision": "discard_without_preservation",
+  "targets": [
+    {
+      "base": "workspace-benchmark",
+      "relative": "performance_kernel_round2_20261114T0855",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental-bootstrap-final-20261115",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental-costs-20261115-full-observer-heap",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental-costs-20261115-monitor-complete",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental-costs-20261115-monitor-repaired",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental-costs-20261115-openbb",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental-costs-20261115-openbb-release",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental-costs-20261115-openbb-repaired",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental-costs-20261115-writer",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental-finmind-writer-20261115",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental-monitor-batched-cold-20261115",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental-openbb-sec-final-20261115",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental-openbb-sec-smoke-20261115",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental-openbb-sec-smoke2-20261115",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental-openbb-sec-smoke3-20261115",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental-runtime-cold-qualified-20261115",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental_runtime_20261114T145823Z",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental_runtime_20261114T145823Z-coldfinal",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental_runtime_20261114T145823Z-final",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "incremental_runtime_20261114T145823Z-r1",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "obseg-20261115",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "obseg-20261115-r1",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "obseg-smoke-20261115",
+      "kind": "directory",
+      "reason": "benchmark"
+    },
+    {
+      "base": "workspace-benchmark",
+      "relative": "performance_kernel_followup_20261115",
+      "kind": "directory",
+      "reason": "benchmark"
+    }
+  ],
+  "identity_sha256": "0fe2d8e4b2a0416adbfb17c0e5b41da5f33da6658981bf5a5b9ff539fd5e0d64"
+}

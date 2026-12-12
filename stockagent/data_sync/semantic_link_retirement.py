@@ -124,7 +124,8 @@ def retire(cold: Path, private: Path, *, promotion: dict, plan: dict, rows: dict
         _check_replacement(cold, private, promotion, plan)
         r._require_not_current_head(cold, name, old_sha, old_id)
         known.update((old_id, new_id))
-        known = r.include_other_authority_repack_pins(cold, materialized, known)
+        known = r.include_other_authority_repack_pins(cold, materialized, known,
+            research_pin_root=retention_state/'research-pins')
         protected, _, errors = packed_retention._local_protected_snapshot_ids(materialized, known,
             research_pin_root=retention_state/'research-pins',
             research_pin_marker=retention_state/packed_retention.RESEARCH_PIN_MARKER)

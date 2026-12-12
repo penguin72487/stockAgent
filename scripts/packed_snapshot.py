@@ -5,6 +5,7 @@ import argparse
 from datetime import UTC, datetime
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -30,7 +31,9 @@ from stockagent.data_sync.packed_snapshots import (  # noqa: E402
     publish_packed_snapshot,
     referenced_packed_objects,
     resolve_latest_packed,
+    resolve_packed_pin,
     resolve_packed_snapshot_id,
+    use_packed_subtree,
     verify_packed_snapshot,
     write_packed_pin,
 )
@@ -43,8 +46,13 @@ def _sync_root(value: str | None) -> Path:
     return Path(selected).expanduser()
 
 
-def _materialized_root(value: str | None) -> Path:
+def _materialized_root(value: str | None, cold: Path | None = None) -> Path:
     selected = value or os.environ.get("STOCKAGENT_MATERIALIZED_ROOT")
+    if not selected and cold is not None:
+        from stockagent.data_sync.workspace_volume import demand_archive_root
+        demand = demand_archive_root(cold, create=True)
+        if demand is not None:
+            return demand
     if not selected:
         raise SnapshotError(
             "provide --materialized-root or STOCKAGENT_MATERIALIZED_ROOT"
@@ -62,14 +70,18 @@ def _metadata(values: list[str]) -> dict[str, str]:
     return result
 
 
-def _resolved(args: argparse.Namespace):
+def _resolved(args: argparse.Namespace, *, require_objects=True):
     root = _sync_root(args.sync_root)
+    options = {} if require_objects else {'require_objects':False}
+    if getattr(args, "from_pin", None):
+        return resolve_packed_pin(root, args.from_pin, expected_dataset=args.dataset, **options)
     if getattr(args, "snapshot_id", None):
-        return resolve_packed_snapshot_id(root, args.dataset, args.snapshot_id)
+        return resolve_packed_snapshot_id(root, args.dataset, args.snapshot_id, **options)
     return resolve_latest_packed(
         root,
         args.dataset,
         max_clock_skew_seconds=args.max_clock_skew_seconds,
+        **options,
     )
 
 
@@ -93,7 +105,9 @@ def _process_read_counters() -> dict[str, int] | None:
 
 def _add_resolution_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("dataset")
-    parser.add_argument("--snapshot-id")
+    release = parser.add_mutually_exclusive_group()
+    release.add_argument("--snapshot-id")
+    release.add_argument("--from-pin", type=Path, help="read the exact dataset and manifest recorded by a research run")
     parser.add_argument("--sync-root")
     parser.add_argument(
         "--max-clock-skew-seconds",
@@ -202,6 +216,8 @@ def build_parser() -> argparse.ArgumentParser:
     fetch_subtree.add_argument("subtree")
     fetch_subtree.add_argument("--materialized-root")
     fetch_subtree.add_argument("--pin", type=Path)
+    fetch_subtree.add_argument("--run", dest="consumer", nargs=argparse.REMAINDER,
+        help="run a foreground command in a temporary verified E working set and release it on exit")
 
     objects = subparsers.add_parser(
         "objects", help="count stored and manifest-referenced objects; never deletes"
@@ -387,10 +403,18 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "fetch":
             root = _sync_root(args.sync_root)
-            resolved = _resolved(args)
-            target = fetch_packed_snapshot(
-                root, _materialized_root(args.materialized_root), resolved
-            )
+            hot = _materialized_root(args.materialized_root, root)
+            leased = not (args.materialized_root or os.environ.get('STOCKAGENT_MATERIALIZED_ROOT'))
+            resolved = _resolved(args, require_objects=not leased)
+            if leased:
+                from stockagent.data_sync.materialized_cache import use_materialized_snapshot
+                lease = use_materialized_snapshot(root, hot, resolved.manifest['dataset'],
+                    snapshot_id=resolved.manifest['snapshot_id'], d_primary_native_pack_reads=True)
+                if lease['manifest_sha256'] != resolved.manifest_sha256:
+                    raise SnapshotError("E lease differs from the requested fixed manifest")
+                target = Path(lease['target'])
+            else:
+                target = fetch_packed_snapshot(root, hot, resolved)
             if args.pin:
                 write_packed_pin(args.pin, resolved)
             _print(
@@ -403,6 +427,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "fetch-subtree":
             root = _sync_root(args.sync_root)
+            if args.consumer is not None:
+                if not args.consumer or args.materialized_root is not None:
+                    raise SnapshotError("--run requires a command and uses the enrolled E workspace")
+                resolved = _resolved(args, require_objects=False)
+                with use_packed_subtree(root, resolved, args.subtree) as target:
+                    if args.pin:
+                        write_packed_pin(args.pin, resolved)
+                    return subprocess.run(args.consumer, cwd=target, check=False).returncode
             resolved = _resolved(args)
             target = fetch_packed_subtree(
                 root,

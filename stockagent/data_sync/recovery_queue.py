@@ -203,16 +203,19 @@ def physical_free_bytes(configuration: dict) -> int:
         raise ValueError("recovery queue must identify its actual WSL distribution")
     # The executable and program are installed locally; the request cannot
     # contain PowerShell, shell syntax, paths or additional command arguments.
+    # Keep this native argv compact: the longer equivalent encoded query was
+    # rejected with EINVAL by the live Discord service's WSL interop context,
+    # even though the same verified bridge accepted this exact shorter query.
+    # The identity, VHDX existence and physical-drive checks are unchanged.
     command = r"""& { param($distribution)
 $ErrorActionPreference='Stop'
-$matches=@(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' |
-  Get-ItemProperty | Where-Object { $_.DistributionName -eq $distribution })
-if ($matches.Count -ne 1) { throw 'WSL backing volume not identified' }
-$base=$matches[0].BasePath
-if ($base.StartsWith('\\?\')) { $base=$base.Substring(4) }
-if (-not (Test-Path -LiteralPath (Join-Path $base 'ext4.vhdx'))) { throw 'VHDX not found' }
-$drive=[System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($base))
-@{free_bytes=[int64]$drive.AvailableFreeSpace;distribution=$distribution} | ConvertTo-Json -Compress
+$r=@(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' | Get-ItemProperty | Where-Object {$_.DistributionName -ceq $distribution})
+if ($r.Count -ne 1) {throw 'WSL backing volume not identified'}
+$b=$r[0].BasePath
+if ($b.StartsWith('\\?\')) {$b=$b.Substring(4)}
+if (-not(Test-Path -LiteralPath(Join-Path $b 'ext4.vhdx'))) {throw 'VHDX not found'}
+$f=[System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($b)).AvailableFreeSpace
+@{free_bytes=[int64]$f;distribution=$distribution} | ConvertTo-Json -Compress
 }""" + " '" + distro + "'"
     encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")
     from stockagent.data_sync.windows_cold_io import (
@@ -221,18 +224,21 @@ $drive=[System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($base))
     # An unattended init alias can exist while its Windows process context
     # rejects launches. Use the same bounded, verified bridge as native I/O;
     # never mutate the global environment of concurrent recovery activities.
-    try:
-        native_environment = _windows_process_environment()
-    except SnapshotError as error:
-        raise ValueError("actual Windows backing-drive capacity is unavailable: no-verified-interop") from error
-    if native_environment is None:
-        raise ValueError("actual Windows backing-drive capacity is unavailable: no-verified-interop")
+    failed_bridge = None
     for attempt in range(3):
+        try:
+            native_environment = (_windows_process_environment(retry_after=failed_bridge) if failed_bridge
+                                  else _windows_process_environment())
+        except SnapshotError as error:
+            raise ValueError("actual Windows backing-drive capacity is unavailable: no-verified-interop") from error
+        if native_environment is None:
+            raise ValueError("actual Windows backing-drive capacity is unavailable: no-verified-interop")
         result = subprocess.run([configuration["powershell"], "-NoProfile", "-NonInteractive", "-EncodedCommand",
                                  encoded], capture_output=True, timeout=30, env=native_environment)
         if not result.returncode:
             break
         if attempt < 2 and not result.stdout and retryable_interop_startup(result.stderr):
+            failed_bridge = native_environment.get('WSL_INTEROP')
             time.sleep((0.2, 1.0)[attempt])
             continue
         category = "interop-startup-timeout" if retryable_interop_startup(result.stderr) else "native-query-rejected"

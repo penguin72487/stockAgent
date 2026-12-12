@@ -1513,6 +1513,8 @@ class ImmutableFixtureInputs:
     Only source inputs are eligible. Mutable SQLite variants and trial outputs
     must never be passed to this owner. Unknown, busy, writable or corrupt donors
     are misses, not reasons to trust another experiment's acceptance result.
+    Only ``commit`` publishes durable inputs: synchronize each changed
+    directory once before its receipt, rather than once per captured member.
     """
 
     def __init__(self, root: Path):
@@ -1529,6 +1531,7 @@ class ImmutableFixtureInputs:
         self.scan_truncated = False
         self._donors = defaultdict(list)
         self._lock = None
+        self._pending_directories: set[Path] = set()
 
     def __enter__(self):
         path = self.root / ".immutable-inputs.lock"
@@ -1639,16 +1642,21 @@ class ImmutableFixtureInputs:
                 with temporary.open("xb") as writer, source.open("rb") as reader:
                     shutil.copyfileobj(reader, writer, 8 * 1024**2)
                     writer.flush()
+                    # Freeze the source generation when its read completes.
+                    # Subsequent durability waits concern only the private
+                    # copy; a later normal source update cannot change it.
+                    source_after_copy = payload_info(source)
+                    if source_after_copy != before:
+                        raise ValueError("source changed during fixture capture")
                     os.fchmod(writer.fileno(), 0o400)
                     os.fsync(writer.fileno())
                 copied = payload_info(temporary)
                 if copied["size"] != before["size"] or stable_payload_hash(temporary, copied) != digest:
                     raise ValueError("private fixture copy differs from its selected source")
                 os.link(temporary, target, follow_symlinks=False)
-                _fsync_directory(target.parent)
             finally:
                 temporary.unlink(missing_ok=True)
-        after = payload_info(source)
+        after = payload_info(source) if reused else source_after_copy
         if after != before:
             # An already frozen source may itself own the selected donor inode.
             # Adding its alias changes nlink/ctime only. Mutable sources retain
@@ -1660,6 +1668,12 @@ class ImmutableFixtureInputs:
                         "device", "inode", "size", "mtime_ns", "mode", "uid", "gid", "xattrs"))
                     or stable_payload_hash(source, after) != digest):
                 raise ValueError("source changed during fixture capture")
+        # Include newly created intermediate directory entries, bottom-up.
+        # An interrupted, uncommitted capture remains ineligible as a donor.
+        directory = target.parent
+        while directory != self.root:
+            self._pending_directories.add(directory)
+            directory = directory.parent
         item = {"name": name, "size": before["size"], "sha256": digest}
         self.members.append(item)
         self._names.add(name)
@@ -1680,6 +1694,10 @@ class ImmutableFixtureInputs:
             info = payload_info(path)
             if info["mode"] & 0o222 or info["size"] != item["size"] or stable_payload_hash(path, info) != item["sha256"]:
                 raise ValueError("fixture input changed before commit")
+        for directory in sorted(self._pending_directories, key=lambda path: (-len(path.parts), str(path))):
+            if directory.resolve(strict=True) != directory or not directory.is_dir():
+                raise ValueError("fixture directory changed before commit")
+            _fsync_directory(directory)
         result = {"contract": CONTRACT, "state": "committed_inputs", "files": self.members,
                   "copied_files": self.copied, "copied_bytes": self.copied_bytes,
                   "reused_files": self.reused, "reused_bytes": self.reused_bytes,

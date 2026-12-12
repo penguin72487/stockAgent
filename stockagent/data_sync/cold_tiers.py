@@ -8,9 +8,11 @@ follows a synchronized command, or makes a NAS backup claim.
 from __future__ import annotations
 
 import base64
+from bisect import bisect_right
 from collections import deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
+import errno
 import fcntl
 import hashlib
 import json
@@ -19,6 +21,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import tempfile
 import time
 from zoneinfo import ZoneInfo
 
@@ -32,6 +35,64 @@ CONTROL_POLICY = Path("/etc/stockagent/lakehouse-control.json")
 PRIVATE_PREFIX = ".local-state/private-history/"
 OBJECT = re.compile(r"(?P<private>\.local-state/private-history/)?objects/blobs/(?P<prefix>[0-9a-f]{2})/(?P<sha>[0-9a-f]{64})\.blob\Z")
 HASH = re.compile(r"[0-9a-f]{64}\Z")
+
+
+class ColdTierOwnerBusy(BlockingIOError):
+    """A bounded maintenance turn can retry after releasing every partial lease."""
+
+    def __init__(self, owner, path=None, identity=None):
+        self.owner = owner
+        self.path = path
+        self.identity = identity
+        super().__init__(owner)
+
+    def wait_for_release(self, seconds, *, shared=False):
+        """Wait on this one contested inode only, then release it before rechecking the full set."""
+        with self.acquire_after_wait(seconds, shared=shared) as acquired:
+            return acquired
+
+    @contextmanager
+    def acquire_after_wait(self, seconds, *, shared=False, heartbeat=None):
+        """Keep the kernel grant on the same FD when no other locks need reacquisition."""
+        if self.path is None:
+            time.sleep(min(.5,seconds))
+            yield False
+            return
+        with os.fdopen(os.open(self.path,os.O_RDWR|os.O_CLOEXEC|os.O_NOFOLLOW),'rb+') as waiter:
+            st=os.fstat(waiter.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_uid!=0 or st.st_mode&0o022
+                    or (st.st_dev,st.st_ino)!=self.identity or not os.path.samestat(st,self.path.lstat())):
+                raise SnapshotError("cold disk owner changed during the wait")
+            mode = "--shared" if shared else "--exclusive"
+            args = ["/usr/bin/flock",mode,"--timeout",str(seconds),str(waiter.fileno())]
+            if heartbeat is None:
+                code = subprocess.run(args,pass_fds=(waiter.fileno(),),capture_output=True,
+                                      timeout=seconds+3,check=False).returncode
+            else:
+                # Publish heartbeats without abandoning our place in the
+                # kernel flock queue. Cancel this waiter if its owner stops.
+                deadline = time.monotonic()+seconds+3
+                with subprocess.Popen(args,pass_fds=(waiter.fileno(),),stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL) as process:
+                    try:
+                        while True:
+                            remaining = deadline-time.monotonic()
+                            if remaining <= 0:
+                                raise SnapshotError('cold owner kernel wait did not terminate')
+                            try:
+                                code = process.wait(timeout=min(5,remaining))
+                                break
+                            except subprocess.TimeoutExpired:
+                                heartbeat()
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait()
+            if code not in (0,1):
+                raise SnapshotError("could not wait on the original cold disk owner")
+            if code == 0 and (self.path.is_symlink() or not os.path.samestat(st,self.path.lstat())):
+                raise SnapshotError("cold disk owner changed before handoff")
+            yield code == 0
 
 
 def identity(value) -> str:
@@ -180,7 +241,7 @@ def maintenance_owner(policy: dict):
 
 
 @contextmanager
-def publication_window(rows):
+def publication_window(rows, *, wait_for_dataset_turn=False):
     """Borrow existing exclusive owners without delaying an active reader.
 
     Transparent encoding preserves bytes but changes NTFS/WSL generations.
@@ -200,10 +261,19 @@ def publication_window(rows):
         raise SnapshotError("cold tier control enrollment differs from its original authority")
     paths = [state / "dataset-versions/owner.lock",
              state / "source-replication-owner.lock", state / "catalog-owner.lock"]
-    roots = [AUTHORITY]
+    public_lock = AUTHORITY / ".local-state/locks/publish-retention-global.lock"
+    paths.append(public_lock)
+    # An inventory-selected private wave has its own exclusive retention
+    # lock. A shared public lock still excludes cross-authority retirement.
+    # Eligibility for each write is rechecked by _encode_under_owner, which
+    # rejects links, generation drift, placements and live references.
+    private_wave = bool(rows) and all(
+        row["path"].startswith(PRIVATE_PREFIX + "objects/")
+        and {"device", "inode", "mode", "mtime", "bytes", "state"} <= set(row.keys())
+        for row in rows
+    )
     if any(row["path"].startswith(PRIVATE_PREFIX) for row in rows):
-        roots.append(AUTHORITY / ".local-state/private-history")
-    paths.extend(root / ".local-state/locks/publish-retention-global.lock" for root in roots)
+        paths.append(AUTHORITY / PRIVATE_PREFIX / ".local-state/locks/publish-retention-global.lock")
     descriptors, identities = [], []
 
     def check_owner(path, fd, before):
@@ -223,7 +293,23 @@ def publication_window(rows):
             fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
             descriptors.append(fd)
             check_owner(path, fd, before)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                mode = fcntl.LOCK_SH if private_wave and path == public_lock else fcntl.LOCK_EX
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+            except BlockingIOError:
+                names = ("dataset_versions", "source_replication", "catalog", "public_publisher", "private_publisher")
+                owner = names[len(descriptors)-1]
+                # Queue on the first inode only, before acquiring another owner.
+                # flock(1) uses our inherited open-file description. On timeout it
+                # exits without leaving a waiter. Regular overnight work never waits.
+                if not wait_for_dataset_turn or owner != "dataset_versions":
+                    raise ColdTierOwnerBusy(owner,path,(before.st_dev,before.st_ino)) from None
+                attempt = subprocess.run(["/usr/bin/flock","--exclusive","--timeout","15",str(fd)],
+                                         pass_fds=(fd,),capture_output=True,timeout=18,check=False)
+                if attempt.returncode == 1:
+                    raise ColdTierOwnerBusy(owner,path,(before.st_dev,before.st_ino)) from None
+                if attempt.returncode:
+                    raise SnapshotError("could not queue on the original dataset version owner")
             check_owner(path, fd, before)
             identities.append((path, fd, before))
         yield
@@ -281,33 +367,173 @@ def seed_existing(policy: dict, *, policy_path=LOCAL_POLICY) -> dict:
     return value
 
 
-def native_compress(rows: list[dict], policy: dict) -> list[dict]:
-    from stockagent.data_sync.windows_cold_io import _windows_process_environment, windows_path
+def _tier_command(*, session=False):
+    from stockagent.data_sync.windows_cold_io import POWERSHELL
     program = (ROOT / "scripts/windows_cold_tiers.ps1").read_text()
+    if session:
+        program = "$stockagentCapacitySession=$true\n" + program
+    return [POWERSHELL, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+            base64.b64encode(program.encode("utf-16le")).decode()]
+
+
+@contextmanager
+def capacity_session(*, diagnostic_root=None):
+    """An admitted native process accepts one bounded exact object at a time."""
+    from stockagent.data_sync.windows_cold_io import (
+        _BatchNotReady, _windows_process_environment, _writer_readiness_line, retryable_interop_startup,
+    )
+    command = _tier_command(session=True)
+    previous = None
+    for attempt in range(3):
+        env = _windows_process_environment(retry_after=previous) if previous else _windows_process_environment()
+        with ExitStack() as resources:
+            errors = resources.enter_context(tempfile.TemporaryFile())
+            try:
+                proc = resources.enter_context(subprocess.Popen(
+                    command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, env=env,
+                    cwd=str(Path(command[0]).parent), bufsize=0))
+            except OSError as error:
+                if error.errno != errno.ENOMEM or attempt == 2:
+                    raise
+                # A failed Popen has no child and has received no member.
+                # Repeat just the empty admission through a qualified bridge.
+                previous = (env or {}).get('WSL_INTEROP')
+                continue
+            try:
+                try:
+                    ready = _writer_readiness_line(proc,timeout=30)
+                except _BatchNotReady as error:
+                    ready = error.received
+                if ready.rstrip(b'\r\n') != b'stockagent.ntfs.capacity.ready.v1':
+                    errors.seek(0)
+                    diagnostic = errors.read(4096)
+                    if attempt<2 and not ready and (not diagnostic or retryable_interop_startup(diagnostic)):
+                        previous = (env or {}).get('WSL_INTEROP')
+                        continue  # No source path or command has been sent.
+                    if diagnostic and diagnostic_root is not None:
+                        atomic_write_bytes(diagnostic_root/f"{time.time_ns()}.private.log", diagnostic, mode=0o600)
+                    raise SnapshotError("Windows interop could not admit the capacity session")
+
+                def submit(request,timeout,heartbeat):
+                    data=json.dumps(request).encode()+b'\n'
+                    if proc.stdin.write(data)!=len(data):
+                        raise SnapshotError("Windows interop submitted a partial request; reconcile intent")
+                    proc.stdin.flush()
+                    deadline = time.monotonic()+timeout
+                    received = bytearray()
+                    while len(received)<4096:
+                        remaining = deadline-time.monotonic()
+                        if remaining<=0:
+                            raise SnapshotError("native capacity readback timed out; journal retained")
+                        try:
+                            chunk = _writer_readiness_line(proc,timeout=min(45,remaining))
+                        except _BatchNotReady as error:
+                            received.extend(error.received)
+                            if heartbeat:
+                                heartbeat()
+                            continue
+                        if not chunk:
+                            errors.seek(0)
+                            diagnostic=errors.read(16384)
+                            if diagnostic and diagnostic_root is not None:
+                                atomic_write_bytes(diagnostic_root/f"{time.time_ns()}.private.log",diagnostic,mode=0o600)
+                            if retryable_interop_startup(diagnostic):
+                                raise SnapshotError("Windows interop closed after submission; reconcile intent")
+                            raise SnapshotError("native capacity session closed without a full readback")
+                        received.extend(chunk)
+                        if received.endswith(b'\n') and len(received)<=4096:
+                            response=json.loads(received)
+                            if not isinstance(response,dict) or not isinstance(response.get("results"),list):
+                                raise SnapshotError("native capacity receipt has no object proofs")
+                            return response["results"]
+                    raise SnapshotError("oversized native capacity receipt")
+                yield submit
+                return
+            finally:
+                # Submit is synchronous. An ambiguous invocation is reconciled
+                # by a later full-SHA transaction; this session never resends it.
+                proc.stdin.close()
+                try:
+                    proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=10)
+
+
+def native_compress(rows: list[dict], policy: dict, *, capacity_floor_bytes: int | None = None,
+                    verify_only: bool = False, session=None, heartbeat=None, skip_stable=False,
+                    closed_benchmark=False) -> list[dict]:
+    from stockagent.data_sync.windows_cold_io import _windows_process_environment, windows_path
+    if closed_benchmark:
+        from pathlib import PureWindowsPath
+        from stockagent.data_sync.benchmark_duplicates import collection_report
+        if (capacity_floor_bytes is None or session is None or len(rows) != 1
+                or not collection_report(rows[0]['path'])):
+            raise SnapshotError('unregistered closed benchmark compression request')
+        base = PureWindowsPath('D:/.stockagent-workflow-speed-20261021/artifacts/benchmarks')
+        paths = [str(base / rows[0]['path'])]
+    else:
+        paths = [windows_path(AUTHORITY / row["path"]) for row in rows]
     request = {"minimum_saving_ratio": policy["minimum_saving_ratio"], "objects": [
-        {"path": windows_path(AUTHORITY / row["path"]), "sha256": row["sha256"], "bytes": row["bytes"]} for row in rows]}
-    completed = subprocess.run(["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
-        base64.b64encode(program.encode("utf-16le")).decode()], input=json.dumps(request).encode(),
-        capture_output=True, timeout=300, env=_windows_process_environment())
-    if completed.returncode:
-        diagnostic = Path(policy["state_root"]) / "diagnostics" / f"{time.time_ns()}.private.log"
-        atomic_write_bytes(diagnostic, completed.stderr[-16384:], mode=0o600)
-        raise SnapshotError("native cold tier encoding/readback failed; originals retained; diagnostics=" + str(diagnostic))
-    result = json.loads(completed.stdout.decode("utf-8-sig"))["results"]
+        {"path": path, "sha256": row["sha256"], "bytes": row["bytes"]} for path, row in zip(paths, rows, strict=True)]}
+    if capacity_floor_bytes is not None:
+        if type(capacity_floor_bytes) is not int or capacity_floor_bytes <= 0 or len(rows) != 1:
+            raise SnapshotError("capacity recovery requires one bounded physical encoding")
+        purpose = 'closed_benchmark_report_capacity' if closed_benchmark else 'registered_archive_capacity'
+        request.update(purpose=purpose, floor_bytes=capacity_floor_bytes, verify_only=verify_only)
+        request["objects"][0]["mtime_ticks"] = 621355968000000000 + rows[0]["mtime_ns"] // 100
+    elif verify_only:
+        raise SnapshotError("read-only encoding reconciliation requires a fixed capacity intent")
+    if skip_stable:
+        if capacity_floor_bytes is None or session is None or verify_only:
+            raise SnapshotError('already encoded objects may be skipped only during an admitted capacity search')
+        request['skip_stable'] = True
+    timeout = 300 if capacity_floor_bytes is None else max(300, 60 + rows[0]["bytes"] // (4 * 1024**2))
+
+    if session is not None:
+        if capacity_floor_bytes is None:
+            raise SnapshotError("warm session requires one registered capacity object")
+        result = session(request,timeout,heartbeat)
+    else:
+        completed = subprocess.run(_tier_command(),input=json.dumps(request).encode(),capture_output=True,
+                                   timeout=timeout,env=_windows_process_environment())
+        if completed.returncode:
+            diagnostic = Path(policy["state_root"]) / "diagnostics" / f"{time.time_ns()}.private.log"
+            atomic_write_bytes(diagnostic, completed.stderr[-16384:], mode=0o600)
+            raise SnapshotError("native cold tier encoding/readback failed; originals retained; diagnostics=" + str(diagnostic))
+        result = json.loads(completed.stdout.decode("utf-8-sig"))["results"]
     if not isinstance(result, list) or len(result) != len(rows):
         raise SnapshotError("native tier result inventory differs")
     for expected, observed in zip(rows, result):
+        allocation = tuple(observed.get(k) for k in ('before_allocated_bytes', 'after_allocated_bytes'))
+        physical_only = (skip_stable and observed.get('stable_metadata_only') is True
+                         and observed.get('already_stable') is True and observed.get('native_full_sha_verified') is False
+                         and observed.get('codec') not in (None, 'none')
+                         and observed.get('codec') == observed.get('previous_codec') and allocation[0] == allocation[1])
         if (observed.get("sha256") != expected["sha256"] or observed.get("bytes") != expected["bytes"]
-                or observed.get("native_full_sha_verified") is not True
+                or not (physical_only or observed.get('native_full_sha_verified') is True)
                 or observed.get("codec") not in {"none", "LZX", "XPRESS4K", "XPRESS8K", "XPRESS16K"}
-                or any(type(observed.get(key)) is not int or observed[key] < 0
-                       for key in ("before_allocated_bytes", "after_allocated_bytes"))):
+                or any(type(size) is not int or size < 0 for size in allocation)):
             raise SnapshotError("native original-byte proof differs")
     return result
 
 
-def consolidate_intent(intent_path: Path, policy: dict, report: dict, *, now: float, apply: bool) -> bool:
-    """Process one bounded wave. True requeues unfinished stable members."""
+def _shard_names(directory: Path, cache: dict) -> frozenset:
+    """One directory listing per wave owner. An absence can only defer optional work."""
+    if directory not in cache:
+        if directory.resolve(strict=False) != directory:
+            raise SnapshotError("redirected cold tier shard")
+        try:
+            with os.scandir(directory) as entries:
+                names = frozenset(entry.name for entry in entries if entry.name.endswith(".blob"))
+        except FileNotFoundError:
+            names = frozenset()
+        cache[directory] = names
+    return cache[directory]
+
+
+def consolidate_intent(intent_path: Path, policy: dict, report: dict, *, now: float, apply: bool, shards: dict):
+    """Process present members independently; return whether more fit later and the absent count."""
     state = Path(policy["state_root"])
     intent = read_intent(intent_path)
     progress_path = state / "work" / intent_path.name
@@ -315,15 +541,25 @@ def consolidate_intent(intent_path: Path, policy: dict, report: dict, *, now: fl
     if (any(key not in intent["objects"] for key in progress["completed"])
             or (progress_path.exists() and progress.get("intent_identity_sha256") != intent["identity_sha256"])):
         raise SnapshotError("tier progress contains an invalid object identity")
-    batch, batch_bytes = [], 0
+    batch, batch_bytes, absent, more = [], 0, 0, False
+    initial_done = len(progress["completed"])
     for name in intent["objects"]:
         path = AUTHORITY / name
         sha = path.stem
         if name in progress["completed"]:
             continue
-        if path.resolve(strict=True) != path:
+        if path.name not in _shard_names(path.parent, shards):
+            absent += 1
+            continue
+        # The list is only an ordering hint. Recheck the physical name before
+        # using it, including if another owner retired it since the listing.
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            absent += 1
+            continue
+        if path.is_symlink() or path.resolve(strict=True) != path:
             raise SnapshotError("redirected cold tier payload")
-        info = path.lstat()
         if not stat.S_ISREG(info.st_mode):
             raise SnapshotError("cold tier payload is not regular")
         if now - info.st_mtime < policy["stable_after_hours"] * 3600:
@@ -334,6 +570,7 @@ def consolidate_intent(intent_path: Path, policy: dict, report: dict, *, now: fl
         if (report["objects_completed"] + len(batch) >= policy["maximum_cycle_objects"]
                 or report["logical_bytes_processed"] + batch_bytes + info.st_size > policy["maximum_cycle_bytes"]
                 or (batch and batch_bytes + info.st_size > policy["native_batch_bytes"])):
+            more = True
             break
         batch.append({"path": name, "sha256": sha, "bytes": info.st_size,
                       "inode": info.st_ino, "mode": info.st_mode, "mtime_ns": info.st_mtime_ns})
@@ -351,29 +588,32 @@ def consolidate_intent(intent_path: Path, policy: dict, report: dict, *, now: fl
     report["objects_completed"] += len(batch)
     report["logical_bytes_processed"] += batch_bytes
     if apply:
-        progress.update(contract=CONTRACT, intent_identity_sha256=intent["identity_sha256"],
-                        observed_at_epoch=time.time())
-        atomic_write_json(progress_path, progress)
+        if (initial_done != len(progress["completed"])
+                or progress.get("deferred_missing_members") != absent):
+            progress.update(contract=CONTRACT, intent_identity_sha256=intent["identity_sha256"],
+                            observed_at_epoch=time.time(), deferred_missing_members=absent)
+            atomic_write_json(progress_path, progress)
         if len(progress["completed"]) == len(intent["objects"]):
             destination = state / "cold" / intent_path.name
             atomic_write_json(destination, {"intent": intent, "proof": progress})
             intent_path.unlink()  # Queue metadata only, never an original.
-        elif batch:
-            return True
     else:
         report["state"] = "dry_run_no_payload_reads_or_changes"
-    return False
+    return bool(apply and batch and more), absent
 
 
 def cycle(policy: dict, *, policy_path=LOCAL_POLICY, apply=False, force_window=False, seed=False) -> dict:
     from stockagent.data_sync.cold_primary import _check_d_primary_mount
+    from stockagent.data_sync.local_migration_window import active
     started = time.monotonic()
     now = time.time()
     report = {"contract": CONTRACT, "observed_at_epoch": now, "original_objects_deleted": 0,
               "payload_copies_created": 0, "objects_completed": 0, "logical_bytes_processed": 0,
               "allocation_bytes_saved": 0, "apply": apply, "NAS_compression_claim": False,
               "failed_intents": 0, "intent_waves_attempted": 0}
-    if not force_window and not is_work_window(policy, now):
+    local_catchup = (Path(policy_path) == LOCAL_POLICY and policy.get('sync_root') == '/srv/stockagent-packed'
+                     and active())
+    if not force_window and not is_work_window(policy, now) and not local_catchup:
         return {**report, "state": "outside_daily_window"}
     _check_d_primary_mount(AUTHORITY)
     free = os.statvfs(AUTHORITY)
@@ -383,21 +623,45 @@ def cycle(policy: dict, *, policy_path=LOCAL_POLICY, apply=False, force_window=F
     if state.resolve(strict=False) != state or any(p.is_symlink() for p in state.parents):
         raise SnapshotError("redirected cold tier state")
     with maintenance_owner(policy):
+        if apply:
+            # Every native batch needs these common owners. Avoid a full HDD
+            # queue/shard scan when a real publication already excludes it.
+            # An idle observation cannot authorize a later native write.
+            try:
+                with publication_window(()):
+                    pass
+            except BlockingIOError:
+                return {**report, "state":"waiting_publication_window",
+                        "complete_cycle_seconds":time.monotonic()-started}
+            except (OSError, SnapshotError):
+                pass  # Preserve the ordinary per-intent error evidence below.
         if seed and apply:
             report["baseline"] = seed_existing(policy, policy_path=policy_path)
         incoming = state / "incoming"
-        paths = deque(sorted(incoming.glob("*.json"), key=lambda p: p.stat().st_mtime_ns)) if incoming.exists() else deque()
+        order = sorted((path.stat().st_mtime_ns, path.name) for path in incoming.glob("*.json"))
+        cursor = state / "queue-cursor.json"
+        start = 0
+        if cursor.exists():
+            last = read_document(cursor, maximum=4096)
+            if (last.get("contract") == CONTRACT + ".queue_cursor" and type(last.get("mtime_ns")) is int
+                    and isinstance(last.get("name"), str)):
+                start = bisect_right(order, (last["mtime_ns"], last["name"]))
+        paths = deque(order[start:] + order[:start])
+        visited, shards, missing = None, {}, {}
         while paths:
-            intent_path = paths.popleft()
             if (time.monotonic()-started >= policy["maximum_cycle_seconds"]
                     or report["objects_completed"] >= policy["maximum_cycle_objects"]
                     or report["logical_bytes_processed"] >= policy["maximum_cycle_bytes"]
                     or report["intent_waves_attempted"] >= policy["maximum_cycle_objects"]):
                 break
+            visited = paths.popleft()
+            intent_path = incoming / visited[1]
             report["intent_waves_attempted"] += 1
             try:
-                if consolidate_intent(intent_path, policy, report, now=now, apply=apply):
-                    paths.appendleft(intent_path)
+                more, absent = consolidate_intent(intent_path, policy, report, now=now, apply=apply, shards=shards)
+                missing[intent_path.name] = absent
+                if more:
+                    paths.append(visited)
             except BlockingIOError:
                 report["state"] = "waiting_publication_window"
                 break
@@ -410,7 +674,13 @@ def cycle(policy: dict, *, policy_path=LOCAL_POLICY, apply=False, force_window=F
                         "contract": CONTRACT, "observed_at_epoch": time.time(),
                         "error_type": type(error).__name__, "private_reason": str(error)[:1024],
                         "original_objects_deleted": 0, "cohort_acknowledged": False})
-        report.setdefault("state", "partial_failures_preserved" if report["failed_intents"] else "bounded_cycle_complete")
+        if visited is not None and apply:
+            atomic_write_json(cursor, {"contract":CONTRACT + ".queue_cursor", "mtime_ns":visited[0], "name":visited[1]})
+        report["deferred_missing_members"] = sum(missing.values())
+        report["intents_with_missing_members"] = sum(count > 0 for count in missing.values())
+        report.setdefault("state", "partial_failures_preserved" if report["failed_intents"] else
+                          "waiting_local_objects" if report["deferred_missing_members"] and not report["objects_completed"]
+                          else "bounded_cycle_complete")
     report["complete_cycle_seconds"] = time.monotonic()-started
     return report
 

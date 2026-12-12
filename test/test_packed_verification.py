@@ -128,6 +128,20 @@ def pool_options(tmp_path):
             'evidence_directory': str(tmp_path/'proofs')}
 
 
+def test_local_only_reconstruction_never_initializes_a_remote_session(tmp_path, monkeypatch):
+    cold, release = fixture_release(tmp_path)
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError('local-only verification must not inspect or contact a remote')
+    monkeypatch.setattr(lanes, 'RemotePacks', forbidden)
+    selected = {**pool_options(tmp_path), 'remote_workers': 0, 'local_workers': 2}
+    proof = packed.verify_packed_snapshot(cold, release, reconstruct_all=True,
+                                         pack_verification=selected)
+    assert proof['independently_reconstructed_files'] == 12
+    summary = json.loads((tmp_path/'proofs/summary.json').read_bytes())
+    assert summary['nodes'] == {'local': summary['jobs']}
+    assert summary['remote_initialization_failure'] is None
+
+
 def test_shared_pool_overlaps_disjoint_local_remote_and_keeps_sqlite_on_owner_thread(tmp_path, monkeypatch):
     cold, release = fixture_release(tmp_path)
     original_inspect = lanes.inspect_pack

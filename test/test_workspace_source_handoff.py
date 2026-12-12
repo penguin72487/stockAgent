@@ -72,6 +72,34 @@ def synthetic(tmp_path, monkeypatch):
             'evidence': evidence, 'report': report, 'item': item}
 
 
+@pytest.mark.parametrize('disk_state,journal_state,can_observe', [
+    ('mounted','active',True), ('exchanged','active',False), ('mounted','prepared',False)])
+def test_busy_writer_allows_only_existing_active_mount_observation(
+        synthetic, monkeypatch, disk_state, journal_state, can_observe):
+    record = {'state':journal_state}
+    monkeypatch.setattr(handoff, 'read_journal', lambda:record.copy())
+    monkeypatch.setattr(handoff, '_source_state', lambda _:disk_state)
+    monkeypatch.setattr(handoff, '_assert_retained', lambda _:synthetic['destination'])
+    released = []
+    def busy(stack, *paths):
+        stack.callback(released.append, True)
+        raise BlockingIOError('collector is writing')
+    monkeypatch.setattr(handoff, '_lock_writer_roots', busy)
+    def observe(value, *, verify_only):
+        assert verify_only and released == [True]
+        return [{'verified':True}]
+    monkeypatch.setattr(handoff, 'mount_everywhere', observe)
+    saved = []
+    monkeypatch.setattr(handoff, 'save', saved.append)
+    if can_observe:
+        assert handoff.handoff()['namespaces'] == 1
+        assert saved[0]['last_namespace_readback'] == [{'verified':True}]
+    else:
+        with pytest.raises(BlockingIOError, match='collector is writing'):
+            handoff.handoff()
+        assert not saved
+
+
 def test_full_sha_and_exact_namespace_are_rechecked(synthetic):
     proof = handoff.verify_current_copy(synthetic['item'], synthetic['workspace'])
     assert proof['files'] == 3
@@ -217,6 +245,24 @@ def test_source_device_rebind_does_not_admit_an_unrelated_root(synthetic, monkey
     assert handoff._source_device_rebind(synthetic['workspace'], recorded, current) is None
     recorded[1] += 1
     assert handoff._source_device_rebind(source, recorded, current) is None
+
+
+def test_c_source_enrollment_is_validated_once_per_observation(synthetic, monkeypatch):
+    from stockagent.data_sync import working_set_policy as policy
+    source=synthetic['source'];calls=[]
+    monkeypatch.setattr(handoff,'ROOT',Path('/'))
+    monkeypatch.setattr(policy,'C_ROOT_VIEW',source.parent)
+    monkeypatch.setattr(policy,'C_REFERENCE_ROOT',Path('/declared'))
+    def rows():
+        calls.append(1)
+        return {str(i):{'source':'/declared/'+source.name} for i in range(200)}
+    monkeypatch.setattr(policy,'enrollments',rows)
+    monkeypatch.setattr(policy,'source_view',lambda _key: (_ for _ in ()).throw(AssertionError('quadratic lookup')))
+    expected=source.stat().st_dev==Path('/').stat().st_dev
+    assert handoff._canonical_c_source(source,source.stat().st_dev)==expected
+    assert len(calls)==1
+    assert handoff._canonical_c_source(source,source.stat().st_dev)==expected
+    assert len(calls)==2, 'a later observation must obtain a fresh validated registry'
 
 
 def test_streaming_large_copy_rejects_changed_or_added_destination(synthetic, monkeypatch):
@@ -1149,6 +1195,26 @@ def test_priority_boot_only_restores_the_registered_minute_source(tmp_path, monk
     assert len(json.loads(capsys.readouterr().out)['sources']) == 1
 
 
+@pytest.mark.parametrize('error, status, state', [
+    (BlockingIOError('source owner busy'), 75, 'waiting'),
+    (RuntimeError('retained proof differs'), 1, 'blocked'),
+])
+def test_priority_boot_exit_distinguishes_a_busy_owner(tmp_path, monkeypatch, capsys, error, status, state):
+    from scripts import run_workspace_source_handoff as runner
+
+    monkeypatch.setattr('sys.argv', ['handoff', '--boot', '--priority-minute-boot'])
+    monkeypatch.setattr(handoff, 'registered_names', lambda: (handoff.MINUTE_NAME,))
+    monkeypatch.setattr(runner, 'record_outcome', lambda row: row)
+
+    def unavailable(*, boot):
+        assert boot
+        raise error
+
+    monkeypatch.setattr(handoff, 'handoff', unavailable)
+    assert runner.main() == status
+    assert json.loads(capsys.readouterr().out)['sources'][0]['state'] == state
+
+
 def test_direct_collector_lock_is_bound_to_the_current_inode(tmp_path):
     lock = tmp_path / '.download.lock'; lock.write_bytes(b'')
     with lock.open('r+b') as original:
@@ -1306,7 +1372,8 @@ def test_namespace_census_permission_error_is_not_treated_as_process_exit(synthe
 
 
 @pytest.mark.parametrize('missing_failures', [1, 3])
-def test_namespace_missing_attach_is_reobserved_but_never_blindly_accepted(synthetic, monkeypatch, missing_failures):
+@pytest.mark.parametrize('failure', ['attach', 'repository', 'empty', 'changed', 'advanced_marker', 'wrong_marker'])
+def test_namespace_missing_attach_is_reobserved_but_never_blindly_accepted(synthetic, monkeypatch, missing_failures, failure):
     from scripts import relocate_provider_workspace as provider
     from stockagent.data_sync import transport_namespace_handoff as transport
     namespace_id = os.stat('/proc/self/ns/mnt').st_ino
@@ -1320,6 +1387,7 @@ def test_namespace_missing_attach_is_reobserved_but_never_blindly_accepted(synth
         return {namespace_id: (fd, root)}
     @contextmanager
     def detached(source, flags):
+        assert not verify_only, 'a read-only check must not construct a detached mount'
         fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
         try:
             yield fd
@@ -1330,12 +1398,26 @@ def test_namespace_missing_attach_is_reobserved_but_never_blindly_accepted(synth
     monkeypatch.setattr(transport, 'prepared_tree', detached)
     monkeypatch.setattr(handoff, '_assert_retained', lambda value: synthetic['destination'])
     original_run = handoff.subprocess.run
+    marker = synthetic['destination'] / 'download_summary.json'
     def fake_run(argv, **kwargs):
         if argv[1:4] == ['-S', '-c', 'import scripts.workspace_source_handoff_namespace as h; h.main()']:
             attempts.append(1)
+            request = json.loads(kwargs['input'])
+            assert request['marker_sha256'] == handoff.relocation.digest(marker, no_follow=True)
+            if verify_only:
+                assert request['tree_fd'] is None and len(kwargs['pass_fds']) == 3
             if len(attempts) <= missing_failures:
-                return SimpleNamespace(returncode=1, stdout='', stderr=
-                    f'FileNotFoundError: [Errno 2] provider alias attach failed: {handoff.SOURCE}')
+                errors = {'attach': f'FileNotFoundError: [Errno 2] provider alias attach failed: {handoff.SOURCE}',
+                          'repository': f'FileNotFoundError: [Errno 2] No such file or directory: {str(handoff.ROOT)!r}',
+                          'empty': 'RuntimeError: empty namespace mount census',
+                          'changed': 'RuntimeError: source handoff mounted inode differs',
+                          'advanced_marker': 'RuntimeError: source handoff marker readback differs',
+                          'wrong_marker': 'RuntimeError: source handoff marker readback differs'}
+                if failure == 'advanced_marker':
+                    next_marker = marker.with_suffix('.next')
+                    next_marker.write_text(json.dumps({'generation': len(attempts)}))
+                    next_marker.replace(marker)
+                return SimpleNamespace(returncode=1, stdout='', stderr=errors[failure])
             identity = handoff.inode(synthetic['destination'])
             return SimpleNamespace(returncode=0, stderr='', stdout=json.dumps({
                 'verified': True, 'namespace_inode': namespace_id, 'destination_identity': identity}))
@@ -1344,9 +1426,18 @@ def test_namespace_missing_attach_is_reobserved_but_never_blindly_accepted(synth
         return original_run(argv, **kwargs)
     monkeypatch.setattr(handoff.subprocess, 'run', fake_run)
     value = {'placeholder_inode': 1, 'original_lock_inode': 2}
-    if missing_failures == 1:
-        assert len(handoff.mount_everywhere(value)) == 1
+    verify_only = failure.endswith('_marker')
+    if failure == 'wrong_marker':
+        with pytest.raises(RuntimeError, match='source namespace handoff failed'):
+            handoff.mount_everywhere(value, verify_only=verify_only)
+        assert len(attempts) == 1
+    elif missing_failures == 1:
+        assert len(handoff.mount_everywhere(value, verify_only=verify_only)) == 1
         assert len(attempts) == 2
+    elif failure == 'advanced_marker':
+        with pytest.raises(BlockingIOError, match='source marker keeps changing'):
+            handoff.mount_everywhere(value, verify_only=True)
+        assert len(attempts) == 3
     else:
         with pytest.raises(RuntimeError, match='source namespace handoff failed'):
             handoff.mount_everywhere(value)
@@ -1419,7 +1510,7 @@ def test_namespace_helper_accepts_only_reviewed_source_with_matching_marker(tmp_
     marker = source / marker_name; marker.parent.mkdir(parents=True, exist_ok=True); marker.write_text('{"snapshot":1}')
     info = source.stat()
     identity = [info.st_dev, info.st_ino]
-    monkeypatch.setattr(namespace.common, 'mounts', lambda: {str(source): {}})
+    monkeypatch.setattr(namespace.common, 'mount_state', lambda path, **kw: (path == source, False))
     descriptor = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
     proc = os.open('/proc', os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -1428,6 +1519,14 @@ def test_namespace_helper_accepts_only_reviewed_source_with_matching_marker(tmp_
             'tree_fd': descriptor, 'destination_identity': identity, 'isolated_probe': True,
             'marker_relative': marker_name, 'marker_sha256': relocation.digest(marker, no_follow=True)})
         assert result['verified'] and result['destination_identity'] == identity
+        with monkeypatch.context() as scoped:
+            scoped.setattr(namespace.common, 'mount_state', lambda path, **kw: (False,False))
+            scoped.setattr(namespace, 'attach_tree', lambda *args: pytest.fail('observer attempted an attachment'))
+            with pytest.raises(RuntimeError, match='needs the writer lock'):
+                namespace.attach({'repository_root': str(root), 'target': str(source),
+                    'repository_identity': namespace.common.identity(root), 'proc_fd': proc,
+                    'tree_fd': descriptor, 'destination_identity': identity,
+                    'isolated_probe': True, 'verify_only': True})
         if name == 'data_tw_index_options_daily/raw':
             with pytest.raises(RuntimeError, match='marker scope differs'):
                 namespace.attach({'repository_root': str(root), 'target': str(source),

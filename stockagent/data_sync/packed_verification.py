@@ -312,7 +312,7 @@ def configuration(dataset, path=POLICY):
     if (not isinstance(data.get('datasets'), list)
             or any(not isinstance(name, str) for name in data['datasets'])
             or type(data['local_workers']) is not int or data['local_workers'] < 1
-            or type(data['remote_workers']) is not int or not 1 <= data['remote_workers'] <= 32
+            or type(data['remote_workers']) is not int or not 0 <= data['remote_workers'] <= 32
             or type(data.get('remote_spool', False)) is not bool
             or type(data.get('remote_spool_reserve_bytes', 32*1024**3)) is not int
             or data.get('remote_spool_reserve_bytes', 32*1024**3) < 1024**3
@@ -477,10 +477,11 @@ def verify_pack_jobs(sync_root, resolved, entries, options, *, native, progress=
     sources = PackSources(sync_root, packs, native=native)
     remote = None
     remote_error = None
-    try:
-        remote = RemotePacks(options, resolved.manifest_sha256)
-    except (OSError, ValueError, EOFError, RuntimeError, subprocess.SubprocessError) as exc:
-        remote_error = type(exc).__name__
+    if options['remote_workers'] > 0:
+        try:
+            remote = RemotePacks(options, resolved.manifest_sha256)
+        except (OSError, ValueError, EOFError, RuntimeError, subprocess.SubprocessError) as exc:
+            remote_error = type(exc).__name__
     jobs = deque(packs)
     proofs, completed_files, completed_bytes = {}, 0, 0
     lanes = ['local'] * options['local_workers'] + (['vast'] * options['remote_workers'] if remote else [])

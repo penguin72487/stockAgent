@@ -81,7 +81,7 @@ def test_bybit_namespace_requires_its_exact_physical_root_and_marker(tmp_path, m
     target.mkdir(parents=True)
     marker = target / 'download_summary.json'
     marker.write_text('{"generation":1}')
-    monkeypatch.setattr(namespace.common, 'mounts', lambda: {str(target): {}})
+    monkeypatch.setattr(namespace.common, 'mount_state', lambda path, **kw: (path == target, False))
     tree, proc = os.open(target, os.O_RDONLY | os.O_DIRECTORY), os.open('/proc', os.O_RDONLY | os.O_DIRECTORY)
     try:
         request = {'repository_root': str(root), 'target': str(target),

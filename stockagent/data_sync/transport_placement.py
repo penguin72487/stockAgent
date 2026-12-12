@@ -49,13 +49,13 @@ def backing(*, guard=True):
 
 def check_transport(*, physical=False):
     c, raw = placement()
-    root = backing()
+    root = backing(guard=False)
+    if c['physical_volume'] == 'E:':
+        from stockagent.data_sync.workspace_volume import check
+        check(physical=physical)
     if root.is_symlink() or not root.is_dir() or not CANONICAL.is_mount() or not root.samefile(CANONICAL):
         raise SnapshotError("transport alias differs from its enrolled backing")
     marker = root / ".transport-owner.json"
     if marker.is_symlink() or marker.read_bytes() != raw:
         raise SnapshotError("transport backing marker differs")
-    if on_e():
-        from stockagent.data_sync.workspace_volume import check
-        check(physical=physical)
     return {"physical_volume": c["physical_volume"], "backing": str(root)}

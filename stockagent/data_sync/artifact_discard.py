@@ -391,7 +391,16 @@ def _gates(source: Path, observed: dict, repo_root: Path, materialized_root: Pat
     if artifact_service_references([source], repo_root).get(str(source)):
         blockers.append("service-dependency")
     pins = _pinned_snapshot_ids(materialized_root)
-    if pins:
+    # This pin ABI interprets every legal protected source relative to the
+    # repository (data_*) or its artifacts directory. Disjoint E/D test roots
+    # cannot overlap either. Keep parsing the live pins, but do not probe all
+    # cold dataset/version directories for an impossible path intersection.
+    # Original-source checks still run before a renamed quarantine is removed.
+    pin_scope_overlap = (source == repo_root or source in repo_root.parents
+                         or repo_root in source.parents)
+    if pins and not pin_scope_overlap:
+        _pinned_manifest_names(pins)  # Preserve malformed-control rejection.
+    if pins and pin_scope_overlap:
         for p in _pinned_manifest_paths(cold_root, pins):
             m = json.loads(real(p).read_bytes()); meta = m.get("metadata", {})
             relative = meta.get("source_relative_root", meta.get("artifact_relative_root"))
@@ -404,6 +413,16 @@ def _gates(source: Path, observed: dict, repo_root: Path, materialized_root: Pat
     return sorted(set(blockers))
 
 
+def _pinned_manifest_names(pins):
+    names=set()
+    for snapshot in pins:
+        if (not isinstance(snapshot,str) or not snapshot
+                or Path(snapshot).name!=snapshot or snapshot in ('.','..')):
+            raise SnapshotError('pinned snapshot is not an exact manifest filename')
+        names.add(snapshot+'.json')
+    return names
+
+
 def _pinned_manifest_paths(cold_root: Path, pins):
     """Read exact pin filenames across datasets, not every historical version.
 
@@ -412,12 +431,7 @@ def _pinned_manifest_paths(cold_root: Path, pins):
     Duplicate basenames in every dataset and literal metacharacters are kept;
     selected redirected paths still reach real() and fail the original gate.
     """
-    names = set()
-    for snapshot in pins:
-        if (not isinstance(snapshot, str) or not snapshot
-                or Path(snapshot).name != snapshot or snapshot in ('.', '..')):
-            raise SnapshotError('pinned snapshot is not an exact manifest filename')
-        names.add(snapshot + '.json')
+    names = _pinned_manifest_names(pins)
     if not names:
         return
     directory = cold_root / 'manifests'

@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -538,19 +539,24 @@ def test_atomic_control_atomic_replacement_preserves_held_observation(tmp_path, 
     assert all(stream.closed for stream in streams)
 
 
-def test_atomic_control_fifo_is_nonblocking_and_rejected(tmp_path, monkeypatch):
+@pytest.mark.parametrize('native', [True, False])
+def test_atomic_control_fifo_is_nonblocking_and_rejected(tmp_path, monkeypatch, native):
+    from stockagent.data_sync import immutable_replication as immutable
     source, path, entry = _atomic_control_fixture(tmp_path)
     path.unlink()
     os.mkfifo(path)
-    native, descriptors = os.open, []
-    def nonblocking_open(target, flags, *args, **kwargs):
-        assert flags & os.O_NONBLOCK  # Refuse a blocking reference before opening the FIFO.
-        descriptor = native(target, flags, *args, **kwargs)
+    if not native:
+        monkeypatch.setattr(immutable, '_OPENAT2', None)
+    original, descriptors = packed_snapshots.open_readonly_no_symlinks, []
+    def observed_open(target):
+        descriptor = original(target)
         descriptors.append(descriptor)
+        assert not os.get_blocking(descriptor)
         return descriptor
-    monkeypatch.setattr(packed_snapshots.os, 'open', nonblocking_open)
+    monkeypatch.setattr(packed_snapshots, 'open_readonly_no_symlinks', observed_open)
     with pytest.raises(SnapshotError, match='bounded regular-file scope'):
         packed_snapshots._read_atomic_json_control(source, entry)
+    assert len(descriptors) == 1
     for descriptor in descriptors:
         with pytest.raises(OSError):
             os.fstat(descriptor)
@@ -795,6 +801,41 @@ def test_inventory_digest_writer_handles_partial_writes_and_empty_blocks():
     assert target.getvalue() == payload
 
 
+def test_ram_inventory_stops_at_the_encoded_byte_limit():
+    target = io.BytesIO()
+    observed = packed_snapshots._InventoryDigestWriter(target, maximum_bytes=8)
+    assert observed.write(b'first') == 5
+    with pytest.raises(SnapshotError, match='admitted RAM staging size'):
+        observed.write(b'overflow')
+    assert observed.write(b'end') == 3
+    assert target.getvalue() == b'firstend'
+
+
+def test_finmind_sqlite_memory_budget_uses_host_headroom(monkeypatch):
+    from stockagent.data_sync import packed_sqlite_delta
+
+    minimum = 2 * packed_snapshots.FINMIND_METADATA_RAM_BYTES
+    monkeypatch.setattr(packed_sqlite_delta, 'resident_memory_headroom', lambda: minimum - 1)
+    assert not packed_snapshots.finmind_metadata_ram_ready()
+    census = packed_snapshots.FINMIND_CENSUS_RAM_BYTES
+    assert packed_snapshots._finmind_index_budgets() == (census, 0)
+    monkeypatch.setattr(packed_sqlite_delta, 'resident_memory_headroom', lambda: 2 * census - 1)
+    assert packed_snapshots._finmind_index_budgets() == (0, 0)
+    monkeypatch.setattr(packed_sqlite_delta, 'resident_memory_headroom', lambda: minimum)
+    assert packed_snapshots.finmind_metadata_ram_ready()
+    assert packed_snapshots._finmind_index_budgets() == (census, packed_snapshots.FINMIND_PREVIOUS_INVENTORY_RAM_BYTES)
+
+
+def test_frozen_history_spool_fails_closed_at_encoded_limit():
+    from io import BytesIO
+
+    row = packed_snapshots._SourceEntry(path='old', kind='directory', mode=0o755, size=0)
+    spool = packed_snapshots._FrozenHistorySpool(BytesIO(), 16)
+    spool.extend([row])
+    with pytest.raises(packed_snapshots._InventoryStagingLimit, match='admitted RAM'):
+        list(spool)
+
+
 @pytest.mark.parametrize('returned', [0, None, True, -1, 1000])
 def test_inventory_digest_writer_rejects_incomplete_or_invalid_writes(returned):
     from types import SimpleNamespace
@@ -827,6 +868,37 @@ def test_inventory_progress_is_bounded_and_completion_follows_fsync(tmp_path, mo
     assert events == [4096, 8192, 'fsync', 8200]
 
 
+@pytest.mark.parametrize('limit', [1, 4*1024**2])
+def test_publisher_reuses_inventory_codec_with_bounded_ram_or_disk(tmp_path, monkeypatch, limit):
+    from contextlib import contextmanager
+    from stockagent.data_sync import packed_metadata, packed_sqlite_delta
+
+    source = _source_tree(tmp_path)
+    baseline = publish_packed_snapshot(tmp_path/'baseline-D', 'prices', source, node_id='test')
+    ram = tmp_path/'ram'
+    ram.mkdir()
+    monkeypatch.setattr(packed_snapshots, 'METADATA_MEMORY_ROWS', 1)
+    monkeypatch.setattr(packed_metadata, '_metadata_scratch_location', lambda: (tmp_path, 0, False))
+    monkeypatch.setattr(packed_snapshots, 'FINMIND_ENCODED_INVENTORY_RAM_BYTES', limit)
+    monkeypatch.setattr(packed_sqlite_delta, 'tmpfs_stage', lambda _limit: ram)
+    write_inventory = packed_snapshots._write_inventory
+    destinations = []
+
+    def observe(path, entries, **options):
+        destinations.append(path.is_relative_to(ram))
+        return write_inventory(path, entries, **options)
+
+    @contextmanager
+    def admit(_path, size):
+        yield size
+
+    monkeypatch.setattr(packed_snapshots, '_write_inventory', observe)
+    result = publish_packed_snapshot(tmp_path/'D', 'prices', source, node_id='test', staging_admission=admit)
+    assert result.manifest['archive']['inventory']['sha256'] == baseline.manifest['archive']['inventory']['sha256']
+    assert destinations == ([True, False] if limit == 1 else [True])
+    assert not list(ram.iterdir())
+
+
 def test_private_observation_stability_reports_its_own_stage_without_early_acceptance(tmp_path):
     from stockagent.data_sync.dataset_migration import private_history_root
     source = _source_tree(tmp_path)
@@ -845,6 +917,76 @@ def test_private_observation_stability_reports_its_own_stage_without_early_accep
     assert cohort['phase_completed_items'] == 0 and cohort['phase_total_items'] > 0
     assert all(event['acceptance'] is False for event in events)
     assert verify_packed_snapshot(cold, selected, reconstruct_all=True)['independently_reconstructed_files'] == 4
+
+
+@pytest.mark.parametrize('source_name, relative', [
+    ('data_tw_public', 'state/mof_original_release_archive.json'),
+    ('data_tw_futures', 'shioaji_history/XIFR2/receipts/trading_date=2026-10-29.json'),
+    ('data_tw_index_futures', 'shioaji_history/TXFR1/receipts/trading_date=2026-10-29.json'),
+    ('data_tw_minute', 'shioaji_1m/download_summary.json'),
+    ('data_tw_minute', 'shioaji_1m/latest_run_summary.json'),
+])
+def test_catalog_observes_exact_tw_writer_state_during_atomic_replacement(tmp_path, monkeypatch, source_name, relative):
+    from stockagent.data_sync.dataset_migration import private_history_root
+
+    source = tmp_path / source_name
+    receipt = source / relative
+    receipt.parent.mkdir(parents=True)
+    receipt.write_bytes(b'{"attempts":1}')
+    (source / 'raw.json').write_bytes(b'{"source":5}')
+    cold = tmp_path / 'cold'
+    initialize_packed_layout(cold, node_id='test')
+    private = private_history_root(cold, {'private_history': {
+        'enabled': True, 'relative_root': '.local-state/private-history',
+        'shared_export': False, 'nas_export': False, 'source_retirement': False}})
+    entries, _ = packed_snapshots._collect_entries(source)
+    routed = {entry.path: entry for entry in packed_snapshots._reclassify_resumed_atomic_json(source, entries)}
+    assert routed[relative].atomic_json_control
+    assert not routed['raw.json'].atomic_json_control
+    replacement = b'{"attempts":100,"completed":true}'
+    original_pack = packed_snapshots._write_pack
+    def write_pack(*args, **kwargs):
+        temp = tmp_path / 'atomic-replacement'
+        temp.write_bytes(replacement)
+        temp.replace(receipt)
+        return original_pack(*args, **kwargs)
+    monkeypatch.setattr(packed_snapshots, '_write_pack', write_pack)
+    release = publish_packed_snapshot(private, 'reviewed-observations', source, node_id='test',
+        pack_buckets=1, private_observation_cohort=True, private_atomic_json_controls=True)
+    restored = fetch_packed_snapshot(private, tmp_path / 'restore', release)
+    assert (restored / relative).read_bytes() == replacement
+    assert (restored / 'raw.json').read_bytes() == b'{"source":5}'
+
+
+def test_shioaji_minute_staging_rule_only_matches_its_two_summary_siblings():
+    rule = ('shioaji_minute_summary_sibling_v1',)
+    assert packed_snapshots._is_private_writer_staging('shioaji_1m/download_summary.json.tmp', rule)
+    assert packed_snapshots._is_private_writer_staging('shioaji_1m/latest_run_summary.json.tmp', rule)
+    assert not packed_snapshots._is_private_writer_staging('shioaji_1m/download_summary.json', rule)
+    assert not packed_snapshots._is_private_writer_staging('shioaji_1m/receipts/download_summary.json.tmp', rule)
+    assert not packed_snapshots._is_private_writer_staging('shioaji_1m/minute.parquet.tmp', rule)
+
+
+def test_native_public_publishers_join_the_existing_retirement_admission(tmp_path, monkeypatch):
+    from stockagent.data_sync import retirement_turn, workspace_volume
+
+    source = _source_tree(tmp_path)
+    cold, workspace = tmp_path / 'cold', tmp_path / 'E'
+    queue = workspace / 'migration/source-local-exact-repack'
+    queue.mkdir(parents=True)
+    initialize_packed_layout(cold, node_id='test')
+    monkeypatch.setattr(packed_snapshots, '_PUBLIC_CEX_AUTHORITY', cold)
+    monkeypatch.setattr(workspace_volume, 'ENROLLMENT', tmp_path / 'absent-workspace-enrollment.json')
+    monkeypatch.setattr(workspace_volume, 'configuration', lambda: {'mount_point': str(workspace)})
+    monkeypatch.setattr(workspace_volume, 'path', lambda kind: workspace / kind)
+    options = dict(publication_lock_nonblocking=True, node_id='test')
+    with retirement_turn.reservation(queue):
+        with pytest.raises(packed_snapshots.PackedPublicationBusy) as busy:
+            publish_packed_snapshot(cold, 'daily', source, **options)
+        assert busy.value.lock_path == queue / retirement_turn.INTENT_LOCK_NAME
+        assert not (cold / 'heads/daily').exists()
+    release = publish_packed_snapshot(cold, 'daily', source, **options)
+    assert verify_packed_snapshot(cold, release, reconstruct_all=True)['independently_reconstructed_files'] == 4
 
 
 def test_portable_observation_fingerprint_reports_a_distinct_phase(tmp_path):
@@ -1012,21 +1154,86 @@ def test_publication_releases_consumed_previous_file_rows_during_hashing(tmp_pat
     assert not live and second.manifest_sha256 == first.manifest_sha256
 
 
-def test_publication_reports_previous_inventory_passes_without_claiming_acceptance(tmp_path):
+@pytest.mark.parametrize('check_source_coverage', [False, True])
+def test_publication_validates_previous_inventory_in_one_index_pass_without_claiming_acceptance(
+        tmp_path, check_source_coverage):
     source, cold = _source_tree(tmp_path), tmp_path / "cold"
     first = publish_packed_snapshot(cold, "inventory-progress", source, node_id="node-a")
     events = []
-    second = publish_packed_snapshot(cold, "inventory-progress", source, progress=events.append)
-    names = ("loading_previous_inventory", "validating_previous_inventory")
+    second = publish_packed_snapshot(cold, "inventory-progress", source, progress=events.append,
+                                    require_previous_files_present=check_source_coverage)
+    name = "loading_previous_inventory"
     stages = [event["stage"] for event in events]
-    assert stages.index(names[0]) < stages.index(names[1]) < stages.index("routing_and_hashing")
+    assert stages.index(name) < stages.index("routing_and_hashing")
+    comparison = 'validating_previous_inventory'
+    assert (comparison in stages) == check_source_coverage
     expected = sum(first.manifest["source"][key] for key in ("files", "directories", "symlinks"))
-    for name in names:
-        observed = [event for event in events if event["stage"] == name]
-        assert [observed[0]["phase_completed_items"], observed[-1]["phase_completed_items"]] == [0, expected]
-        assert all(event["phase_total_items"] == expected and event["phase_unit"] == "previous_inventory_entries"
-                   and event["files_completed"] == 0 and event["acceptance"] is False for event in observed)
+    observed = [event for event in events if event["stage"] == name]
+    assert [observed[0]["phase_completed_items"], observed[-1]["phase_completed_items"]] == [0, expected]
+    assert all(event["phase_total_items"] == expected and event["phase_unit"] == "previous_inventory_entries"
+               and event["files_completed"] == 0 and event["acceptance"] is False for event in observed)
+    if check_source_coverage:
+        checks = [event for event in events if event['stage'] == comparison]
+        assert stages.index(name) < stages.index(comparison) < stages.index('routing_and_hashing')
+        assert [(event['phase_completed_items'], event['phase_total_items']) for event in checks] == [
+            (0, expected), (expected, expected)]
+        assert all(event['acceptance'] is False for event in checks)
     assert second.manifest_sha256 == first.manifest_sha256
+
+
+@pytest.mark.parametrize("paths, expected, error", [
+    (["a", "資料/原值"], ["a", "資料/原值"], None),
+    (["./a", "b//c/"], ["a", "b/c"], None),
+    (["./a", "a"], None, "paths are duplicated"),
+    (["a/../b"], None, "unsafe inventory row"),
+    (["/absolute"], None, "unsafe inventory row"),
+    ([""], None, "unsafe inventory row"),
+])
+def test_inventory_path_fast_path_retains_normalization_and_order(tmp_path, paths, expected, error):
+    raw = gzip.compress("".join(json.dumps({"path": path}) + "\n" for path in paths).encode())
+    (tmp_path / "inventory.jsonl.gz").write_bytes(raw)
+    manifest = {"archive": {"inventory": {"relpath": "inventory.jsonl.gz",
+        "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}}}
+    values = packed_snapshots._iter_inventory(tmp_path, manifest)
+    if error is None:
+        assert [row["path"] for row in values] == expected
+    else:
+        with pytest.raises(SnapshotError, match=error):
+            list(values)
+
+
+@pytest.mark.parametrize("replace_source", [False, True])
+def test_finmind_local_routing_hashes_the_same_originals_before_reuse(tmp_path, replace_source):
+    entries = []
+    original = {}
+    for index in range(70):
+        filename = f"part-{index:02}.parquet"
+        path = tmp_path / filename
+        raw = f"original-{index}".encode()
+        path.write_bytes(raw)
+        info = path.stat()
+        entries.append(packed_snapshots._SourceEntry(path=filename, kind="file",
+            size=info.st_size, mode=stat.S_IMODE(info.st_mode), source_stat=packed_snapshots._source_stat(info)))
+        if index != 65:
+            original[filename] = {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
+                "storage": {"kind": "pack", "member": filename}}
+    if replace_source:
+        (tmp_path / entries[10].path).write_bytes(b"replacement after census")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        routes = packed_snapshots._publication_file_routes(tmp_path, entries, None, previous=None,
+            file_chunk_bytes=None, file_chunking="fixed-v1", loose_file_threshold_bytes=1024,
+            native_d_io=False, previous_hint_lookup=original.get, local_hash_pool=pool)
+        if replace_source:
+            with pytest.raises(SnapshotError, match="changed while packing"):
+                next(routes)
+        else:
+            results = list(routes)
+            assert [row[0].path for row in results] == [entry.path for entry in entries]
+            for entry, prior, new_small, _one_pass, source_hashed, _retry in results:
+                if prior is None:
+                    assert new_small and not source_hashed and entry.sha256 is None
+                else:
+                    assert source_hashed and not new_small and entry.sha256 == prior["sha256"]
 
 
 def test_bounded_census_benchmark_is_readonly_and_checks_every_summary_field(tmp_path):
@@ -1558,6 +1765,14 @@ def test_recovery_progress_counts_verified_objects_and_materialized_bytes(tmp_pa
     assert copies[0]['completed_items'] == copies[0]['completed_bytes'] == 0
     assert copies[-1]['completed_items'] == copies[-1]['total_items'] == resolved.manifest['source']['files']
     assert copies[-1]['completed_bytes'] == copies[-1]['total_bytes'] == resolved.manifest['source']['logical_bytes']
+    # Independent E readback is real work after copying, not a stalled copy
+    # counter. Its callback must reach the original migration observer too.
+    readback = [event for event in events if event['stage'] == 'verify-materialized-files']
+    tree = [event for event in events if event['stage'] == 'verify-materialized-tree']
+    assert readback[0]['completed_items'] == readback[0]['completed_bytes'] == 0
+    assert readback[-1]['completed_items'] == resolved.manifest['source']['files']
+    assert readback[-1]['completed_bytes'] == resolved.manifest['source']['logical_bytes']
+    assert tree[-1]['fingerprint_matched'] is True
     assert scan_tree(target)['portable_fingerprint_sha256'] == scan_tree(source)['portable_fingerprint_sha256']
     assert not list(scratch.rglob('*.READY.json'))
 
@@ -1991,6 +2206,57 @@ def test_packed_snapshot_fetch_subtree_rejects_missing_directory(
         )
 
 
+def test_subtree_demand_streams_full_inventory_and_releases_E_on_consumer_exit(tmp_path, monkeypatch):
+    import sys
+    from stockagent.data_sync import packed_metadata, workspace_volume
+
+    cold, work = tmp_path/'D', tmp_path/'E'
+    work.mkdir()
+    source = _source_tree(tmp_path)
+    (source/'text'/'inside').symlink_to('first.json')
+    fixed = publish_packed_snapshot(cold, 'prices', source, node_id='test')
+    pin = tmp_path/'research.pin.json'
+    write_packed_pin(pin, fixed)
+    original_bytes = (source/'text'/'first.json').read_bytes()
+    (source/'text'/'first.json').write_text('new daily observation')
+    newest = publish_packed_snapshot(cold, 'prices', source, node_id='test')
+    assert newest.manifest_sha256 != fixed.manifest_sha256
+    monkeypatch.setattr(workspace_volume, 'demand_archive_root', lambda root, create: work if root == cold else None)
+    monkeypatch.setattr(packed_metadata, '_metadata_scratch_location', lambda: (tmp_path, 0, False))
+    monkeypatch.setattr(packed_snapshots, 'METADATA_MEMORY_ROWS', 2)
+    monkeypatch.setattr(packed_snapshots, '_load_inventory', lambda *_: pytest.fail('loaded all rows into a list'))
+    original = packed_snapshots._iter_inventory
+    visited = []
+
+    def observe(*args):
+        for row in original(*args):
+            visited.append(row['path'])
+            yield row
+
+    monkeypatch.setattr(packed_snapshots, '_iter_inventory', observe)
+    result = packed_snapshot_main(['fetch-subtree', '--sync-root', str(cold), '--from-pin', str(pin),
+        'prices', 'text', '--run', sys.executable, '-c',
+        f'from pathlib import Path; assert Path("inside").read_bytes()=={original_bytes!r}; raise SystemExit(7)'])
+    assert result == 7 and not list(work.iterdir())
+    assert 'large-a.bin' in visited and 'text/first.json' in visited
+
+
+def test_subtree_demand_refuses_links_outside_selected_directory_and_cached_mode_drift(tmp_path):
+    source = _source_tree(tmp_path)
+    cold, hot = tmp_path/'D', tmp_path/'work'
+    (source/'text'/'outside').symlink_to('../large-a.bin')
+    release = publish_packed_snapshot(cold, 'prices', source, node_id='test')
+    with pytest.raises(SnapshotError, match='escapes the snapshot root'):
+        fetch_packed_subtree(cold, hot, release, 'text')
+    (source/'text'/'outside').unlink()
+    release = publish_packed_snapshot(cold, 'prices', source, node_id='test')
+    view = fetch_packed_subtree(cold, hot, release, 'text')
+    original = view/'first.json'
+    original.chmod(original.stat().st_mode ^ stat.S_IXUSR)
+    with pytest.raises(SnapshotError, match='file differs'):
+        fetch_packed_subtree(cold, hot, release, 'text')
+
+
 def test_packed_snapshot_excludes_reproducible_subtree(tmp_path: Path) -> None:
     source = _source_tree(tmp_path)
     cache = source / "text" / "cache"
@@ -2350,6 +2616,59 @@ def test_independent_publishers_share_retention_but_same_dataset_stays_exclusive
     verify_packed_snapshot(cold, second)
 
 
+def test_blocking_publisher_waits_for_its_dataset_without_holding_shared_retention(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    p = packed_snapshots
+    retention, dataset = tmp_path/'retention', tmp_path/'dataset'
+    lock = p._try_publication_lock
+    waiting = Event()
+    def observed(path, *, shared=False, blocking=False):
+        if blocking and path == dataset:
+            waiting.set()
+        return lock(path, shared=shared, blocking=blocking)
+    monkeypatch.setattr(p, '_try_publication_lock', observed)
+    def publish():
+        with p._source_publication_boundary(retention, dataset, nonblocking=False):
+            return 'published'
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with lock(dataset):
+            task = pool.submit(publish)
+            assert waiting.wait(3)
+            with lock(retention):
+                assert not task.done()
+        assert task.result(timeout=3)=='published'
+
+
+@pytest.mark.parametrize('busy_owner', ['retention', 'dataset'])
+def test_prepared_publication_wait_releases_partial_locks(tmp_path, monkeypatch, busy_owner):
+    from contextlib import ExitStack
+
+    packed = packed_snapshots
+    retention, dataset = (tmp_path/name for name in ('retention', 'dataset'))
+    blocked = retention if busy_owner == 'retention' else dataset
+    events = []
+    monkeypatch.setattr(packed.time, 'sleep', lambda _: None)
+    with ExitStack() as existing:
+        existing.enter_context(packed._try_publication_lock(blocked))
+
+        def waiting():
+            assert events == ['yield']
+            existing.close()
+            # A failed dataset acquisition must have released the partial
+            # retention lease before a competing transaction can finish.
+            with packed._try_publication_lock(retention):
+                events.append('wait')
+
+        with packed._source_publication_boundary(retention, dataset, nonblocking=True,
+                waiting=waiting, yield_turn=lambda: events.append('yield')):
+            events.append('publish')
+            with pytest.raises(packed.PackedPublicationBusy), packed._try_publication_lock(dataset):
+                pytest.fail('same dataset write slot was not held')
+    assert events == ['yield', 'wait', 'publish']
+
+
 @pytest.mark.parametrize('batched', [False, True])
 def test_racing_cas_install_never_replaces_the_winners_inode(tmp_path, monkeypatch, batched):
     import hashlib
@@ -2424,6 +2743,10 @@ def test_bucket_completes_after_all_its_bounded_packs(tmp_path, monkeypatch):
     assert all(row['phase_completed_items'] == 0 for row in packing if row['files_completed'] < 3)
     assert packing[-1]['phase_completed_items'] == packing[-1]['phase_total_items'] == 1
     assert packing[-1]['files_completed'] == 3
+    work = [row['small_pack_work'] for row in packing]
+    assert [v['completed_items'] for v in work] == sorted(v['completed_items'] for v in work)
+    assert work[0]['completed_items'] == 0 and work[-1]['completed_items'] == work[-1]['total_items'] == 3
+    assert work[-1]['completed_bytes'] == work[-1]['total_bytes'] > 0
     verify_packed_snapshot(cold, result)
 
 
@@ -2511,6 +2834,33 @@ def test_e_workspace_stages_public_and_private_d_builds_fail_closed(tmp_path, mo
         packed_snapshots._publication_staging_root(primary)
 
 
+def test_low_E_headroom_can_only_resolve_an_existing_approved_staging_directory(tmp_path, monkeypatch):
+    from stockagent.data_sync import workspace_volume
+
+    enrollment = tmp_path / 'enrollment.json'
+    enrollment.touch()
+    build = tmp_path / 'build'
+    build.mkdir()
+    private = build / 'private-packed'
+    private.mkdir()
+    monkeypatch.setattr(workspace_volume, 'ENROLLMENT', enrollment)
+    def reject(_growth):
+        raise workspace_volume.WorkspaceHeadroom(physical=20, guest=1, minimum=10, guest_minimum=10, growth=0)
+    def existing(kind, *, create=False):
+        assert kind == 'build' and not create
+        return build
+    monkeypatch.setattr(workspace_volume, 'admit', reject)
+    monkeypatch.setattr(workspace_volume, 'path', existing)
+    authority = Path('/srv/stockagent-packed/.local-state/private-history')
+    with pytest.raises(workspace_volume.WorkspaceHeadroom):
+        packed_snapshots._publication_staging_root(authority)
+    assert packed_snapshots._publication_staging_root(authority, allow_existing=True) == private
+    private.rmdir()
+    private.symlink_to(build, target_is_directory=True)
+    with pytest.raises(SnapshotError, match='staging directory is unavailable'):
+        packed_snapshots._publication_staging_root(authority, allow_existing=True)
+
+
 def test_large_blob_uses_linux_io_for_e_staging_and_native_only_for_d(monkeypatch):
     calls = []
     monkeypatch.setattr(packed_snapshots, '_copy_and_hash', lambda *_: calls.append('linux') or 'sha')
@@ -2537,6 +2887,118 @@ def test_cross_volume_build_reconstructs_original_bytes(tmp_path, monkeypatch):
         selected = publish_packed_snapshot(cold, 'original', source, node_id='test', pack_buckets=1)
         restored = fetch_packed_snapshot(cold, tmp_path / 'restore', selected)
         assert (restored / 'original.txt').read_bytes() == (source / 'original.txt').read_bytes()
+
+
+@pytest.mark.parametrize('source_races', [False, True])
+def test_ssd_source_blob_is_its_own_landing_and_survives_failed_cold_copy(tmp_path, monkeypatch, source_races):
+    import tempfile
+    if not Path('/dev/shm').is_dir() or Path('/dev/shm').stat().st_dev == tmp_path.stat().st_dev:
+        pytest.skip('requires separate temporary filesystems')
+    cold = tmp_path/'cold'
+    with tempfile.TemporaryDirectory(dir='/dev/shm') as directory:
+        workspace = Path(directory)
+        source = workspace/'source'
+        source.mkdir()
+        original = source/'new.parquet'
+        data = b'finite service increment' * 4096
+        original.write_bytes(data)
+        monkeypatch.setattr(packed_snapshots, '_publication_staging_root', lambda *_: workspace/'build')
+        monkeypatch.setattr(packed_snapshots, '_copy_publication_blob',
+                            lambda *_a, **_k: pytest.fail('duplicate SSD blob staging'))
+        install = packed_snapshots._install_immutable_object
+        def fail(cold, candidate, target, **kwargs):
+            if target.suffix == '.blob':
+                assert candidate == original and kwargs['retain_source'] is True
+                if source_races:
+                    result = install(cold, candidate, target, **kwargs)
+                    original.write_bytes(data + b'late source revision')
+                    return result
+                raise OSError('cold write interrupted')
+            return install(cold, candidate, target, **kwargs)
+        monkeypatch.setattr(packed_snapshots, '_install_immutable_object', fail)
+        options = dict(node_id='test', pack_buckets=1, loose_file_threshold_bytes=32)
+        error = SnapshotError if source_races else OSError
+        with pytest.raises(error, match='changed' if source_races else 'cold write interrupted'):
+            publish_packed_snapshot(cold, 'service', source, **options)
+        expected = data + b'late source revision' if source_races else data
+        assert original.read_bytes() == expected and not list((cold/'heads/service').glob('*.json'))
+        monkeypatch.setattr(packed_snapshots, '_install_immutable_object', install)
+        release = publish_packed_snapshot(cold, 'service', source, **options)
+        restored = fetch_packed_snapshot(cold, tmp_path/'restore', release)
+        assert original.read_bytes() == (restored/'new.parquet').read_bytes() == expected
+        assert publish_packed_snapshot(cold, 'service', source, **options).manifest_sha256 == release.manifest_sha256
+
+
+def test_small_inventory_validates_before_yielding_without_preliminary_disk_pass(tmp_path, monkeypatch):
+    source = tmp_path/'source'
+    source.mkdir()
+    (source/'part').write_text('accepted bytes')
+    cold = tmp_path/'cold'
+    release = publish_packed_snapshot(cold, 'service', source, node_id='test')
+    item = release.manifest['archive']['inventory']
+    path = cold/item['relpath']
+    monkeypatch.setattr(packed_snapshots, 'sha256_file', lambda *_: pytest.fail('second disk pass'))
+    assert next(packed_snapshots._iter_inventory(cold, release.manifest))['path'] == 'part'
+    body = bytearray(path.read_bytes())
+    body[-1] ^= 1
+    path.write_bytes(body)
+    with pytest.raises(SnapshotError, match='inventory checksum mismatch'):
+        next(packed_snapshots._iter_inventory(cold, release.manifest))
+
+
+def test_c_source_retains_one_verified_ssd_seal_between_failed_d_installs(tmp_path, monkeypatch):
+    import tempfile
+    if not Path('/dev/shm').is_dir() or Path('/dev/shm').stat().st_dev == tmp_path.stat().st_dev:
+        pytest.skip('requires separate temporary filesystems')
+    source = tmp_path/'source'
+    source.mkdir()
+    data = b'closed original service facts' * 2048
+    original = source/'history'
+    original.write_bytes(data)
+    with tempfile.TemporaryDirectory(dir='/dev/shm') as directory:
+        staging = Path(directory)/'build'
+        monkeypatch.setattr(packed_snapshots, '_publication_staging_root', lambda *_: staging)
+        cold = tmp_path/'D'
+        install = packed_snapshots._install_immutable_object
+        def no_room(sync_root, candidate, target, **options):
+            if target.suffix == '.blob':
+                assert candidate.parent == staging and candidate.name.endswith('.sealed-blob')
+                raise OSError('D capacity wait')
+            return install(sync_root, candidate, target, **options)
+        monkeypatch.setattr(packed_snapshots, '_install_immutable_object', no_room)
+        def attempt():
+            return publish_packed_snapshot(cold, 'service', source, node_id='test', loose_file_threshold_bytes=16)
+        with pytest.raises(OSError, match='D capacity wait'):
+            attempt()
+        seal, = staging.glob('*.sealed-blob')
+        assert seal.read_bytes() == data and not list(staging.glob('*.partial'))
+        monkeypatch.setattr(packed_snapshots, '_copy_publication_blob', lambda *_a, **_k: pytest.fail('duplicate landing'))
+        with pytest.raises(OSError, match='D capacity wait'):
+            attempt()
+        monkeypatch.setattr(packed_snapshots, '_install_immutable_object', install)
+        release = attempt()
+        assert original.read_bytes() == (fetch_packed_snapshot(cold,tmp_path/'restore',release)/'history').read_bytes()
+        assert not seal.exists()
+
+
+def test_daily_source_delta_reports_changed_member_sizes_and_avoids_recounting_the_base(tmp_path):
+    src, cold = tmp_path/'source', tmp_path/'cold'
+    src.mkdir()
+    (src/'fixed').write_text('large stable history'*200)
+    (src/'tail').write_text('old')
+    opts = dict(node_id='test', pack_buckets=1)
+    base = publish_packed_snapshot(cold, 'feed', src, **opts)
+    assert 'daily_source_delta' not in base.manifest['archive']
+    (src/'tail').write_bytes(b'revision')
+    (src/'added').write_bytes(b'new')
+    refreshed = publish_packed_snapshot(cold,'feed',src, **opts, require_previous_files_present=True,
+        expected_incremental_base=(base.manifest['snapshot_id'],base.manifest_sha256))
+    assert refreshed.manifest['archive']['daily_source_delta'] == {
+        'contract':'stockagent.published_working_delta.v1', 'changed_file_logical_bytes':11,
+        'base_manifest_sha256':base.manifest_sha256}
+    same = publish_packed_snapshot(cold,'feed',src, **opts, require_previous_files_present=True,
+        expected_incremental_base=(refreshed.manifest['snapshot_id'],refreshed.manifest_sha256))
+    assert same.manifest_sha256 == refreshed.manifest_sha256
 
 
 def test_known_private_staging_rules_cannot_change_shared_publication_scope(tmp_path):
@@ -2675,6 +3137,98 @@ def test_deferred_scan_cannot_claim_queue_when_d_primary_disappears(tmp_path, mo
     with pytest.raises(SnapshotError, match="durable scan intent was not queued"):
         publish_packed_snapshot(cold, "prices", source, defer_scan=True)
     assert (cold / "heads/prices/node-a.json").is_file()
+
+
+def test_tiny_unchanged_member_releases_large_zip_from_new_head_and_both_versions_restore(tmp_path):
+    import random
+    source, cold = tmp_path/'source', tmp_path/'cold'
+    source.mkdir()
+    payload = random.Random(104).randbytes(9*1024**2)
+    (source/'backup-intent.json').write_bytes(b'fixed small receipt')
+    (source/'observation').write_bytes(payload)
+    opts = dict(node_id='test', pack_layout='source-dataset-v1', pack_target_bytes=0,
+                loose_file_threshold_bytes=32*1024**2, compression_level=1)
+    old = publish_packed_snapshot(cold, 'test-feed', source, **opts)
+    assert publish_packed_snapshot(cold, 'test-feed', source, **opts).manifest_sha256 == old.manifest_sha256
+    (source/'observation').write_bytes(b'corrected source content')
+    new = publish_packed_snapshot(cold, 'test-feed', source, **opts)
+    assert new.manifest['archive']['unchanged_files_repacked'] == new.manifest['archive']['changed_files'] == 1
+    assert sum(o['bytes'] for o in new.manifest['archive']['objects']) < 1024
+    for version, data in [(old, payload), (new, b'corrected source content')]:
+        restored = fetch_packed_snapshot(cold,tmp_path/'restored',version)
+        assert (restored/'observation').read_bytes() == data
+        assert (restored/'backup-intent.json').read_bytes() == b'fixed small receipt'
+
+
+def test_whole_blob_appends_reuse_verified_prefix_coalesce_tail_and_reject_rewritten_prefix(tmp_path):
+    src, cold = tmp_path/'source', tmp_path/'cold'
+    src.mkdir()
+    path = src/'series'
+    base = b'a'*(2*1024**2)
+    versions = []
+    opts = dict(node_id='test', pack_layout='source-dataset-v1', pack_target_bytes=0,
+                loose_file_threshold_bytes=1, large_file_layout='whole-file-v1', file_chunk_bytes=1024**2)
+    for value in (base, base+b'first', base+b'firstsecond', b'b'+base[1:]+b'firstsecondrevision'):
+        path.write_bytes(value)
+        versions.append((publish_packed_snapshot(cold,'source',src,**opts),value))
+    first, second, third, revised = (v.manifest['archive'] for v, _ in versions)
+    digest = first['objects'][0]['sha256']
+    assert first['new_stored_bytes'] - first['inventory']['bytes'] == len(base)
+    assert second['verified_append_prefix_bytes'] == third['verified_append_prefix_bytes'] == len(base)
+    assert second['new_stored_bytes'] - second['inventory']['bytes'] == 5
+    assert third['new_stored_bytes'] - third['inventory']['bytes'] == 11
+    assert digest in {o['sha256'] for o in third['objects']} and len(third['objects']) == 2
+    assert 'verified_append_prefix_bytes' not in revised
+    assert revised['new_stored_bytes'] - revised['inventory']['bytes'] == len(versions[-1][1])
+    for version, value in versions:
+        target = fetch_packed_snapshot(cold, tmp_path/'restored',version)
+        assert (target/'series').read_bytes() == value
+    assert publish_packed_snapshot(cold,'source',src,**opts).manifest_sha256 == versions[-1][0].manifest_sha256
+
+
+def test_exact_sparse_compaction_rebinds_only_tiny_members_of_a_legacy_head(tmp_path, monkeypatch):
+    import random
+    src, cold = tmp_path/'source', tmp_path/'cold'
+    src.mkdir()
+    (src/'receipt').write_text('retained')
+    data = src/'observation'
+    data.write_bytes(random.Random(39).randbytes(9*1024**2))
+    opts = dict(node_id='test', pack_layout='source-dataset-v1', pack_target_bytes=0,
+                loose_file_threshold_bytes=20*1024**2, compression_level=1)
+    original = publish_packed_snapshot(cold,'source',src,**opts)
+    replacement = random.Random(40).randbytes(1024**2)
+    data.write_bytes(replacement)
+    with monkeypatch.context() as previous_writer:
+        previous_writer.setattr(packed_snapshots._SparsePackMembers,'reroute',lambda *_:0)
+        bloated = publish_packed_snapshot(cold,'source',src,**opts)
+    assert any(packed_snapshots.sparse_pack_reference(o) for o in bloated.manifest['archive']['objects'])
+    compact = publish_packed_snapshot(cold,'source',src,**opts,repack_exact_manifest_sha256=bloated.manifest_sha256,
+                                      repack_sparse_members_only=True)
+    assert compact.manifest['archive']['unchanged_files_repacked'] == 1
+    assert compact.manifest['archive']['new_stored_bytes'] < 4096
+    assert not any(packed_snapshots.sparse_pack_reference(o) for o in compact.manifest['archive']['objects'])
+    for release in (bloated,compact):
+        hot = fetch_packed_snapshot(cold,tmp_path/'recovery',release)
+        assert (hot/'receipt').read_text() == 'retained' and (hot/'observation').read_bytes() == replacement
+    assert len((fetch_packed_snapshot(cold,tmp_path/'recovery',original)/'observation').read_bytes()) == 9*1024**2
+
+
+def test_whole_file_policy_reuses_real_legacy_extents_after_in_place_edits(tmp_path):
+    src, cold = tmp_path/'source', tmp_path/'cold'
+    src.mkdir()
+    extent = 1024**2
+    old_bytes = b'a'*extent + b'b'*extent + b'c'*extent
+    new_bytes = b'd'*extent + b'b'*extent + b'c'*extent
+    path = src/'observations.bin'
+    opts = dict(node_id='test',file_chunk_bytes=extent,loose_file_threshold_bytes=1)
+    path.write_bytes(old_bytes)
+    old = publish_packed_snapshot(cold,'source',src,large_file_layout='chunked-v1',**opts)
+    path.write_bytes(new_bytes)
+    new = publish_packed_snapshot(cold,'source',src,large_file_layout='whole-file-v1',**opts)
+    archive = new.manifest['archive']
+    assert len(archive['objects'])==3 and archive['new_stored_bytes']-archive['inventory']['bytes']==extent
+    for release, original in ((old,old_bytes),(new,new_bytes)):
+        assert (fetch_packed_snapshot(cold,tmp_path/'restore',release)/path.name).read_bytes()==original
 
 
 def test_changed_small_file_uses_delta_pack_and_reuses_old_members(

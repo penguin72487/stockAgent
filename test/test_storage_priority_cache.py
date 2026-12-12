@@ -200,6 +200,7 @@ def test_cache_tampering_cannot_override_verified_session(context):
     ({'observed_at': '2026-11-09T10:00:00+08:00'}, False),
     ({'minimum_runway_minutes': 0}, False),
     ({'minimum_runway_minutes': 20}, True),
+    ({'minimum_runway_minutes': 10}, True),
     ({'protected_until': '13:30:00'}, False),
     ({'calendar_refresh': True}, False),
     ({'session_status': True}, False),
@@ -211,6 +212,11 @@ def test_cli_cache_is_confined_to_exact_storage_guard(monkeypatch, capsys, chang
               'official_calendar_root': root, 'calendar_refresh': False, 'session_status': False}
     monkeypatch.setattr(guard, 'parse_args', lambda: SimpleNamespace(**{**values, **change}))
     local = datetime(2026, 11, 9, 10, tzinfo=ZoneInfo('Asia/Taipei'))
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return local
+    monkeypatch.setattr(guard, 'datetime', Clock)
     monkeypatch.setattr(guard, 'evaluate', lambda *_a, **_kw: decision(local))
     calls = []
     def wrapped(_local, _root, compute):
@@ -252,3 +258,26 @@ def test_installer_reuses_the_session_cache_without_inheriting_an_early_start_bl
     assert value['allowed'] is installer_allowed and value['protected_start'] == '08:00:00'
     assert value['minimum_runway_minutes'] == 20 and value['stock_session'] is session
     assert calls == [120]
+
+
+@pytest.mark.parametrize(('minute','session','expected'),[
+    (5,True,{120:False,20:False,10:True}),
+    (10,True,{120:False,20:False,10:False}),
+    (10,False,{120:True,20:True,10:True}),
+])
+def test_all_storage_runways_share_evidence_but_preserve_each_admission_boundary(
+        context,monkeypatch,minute,session,expected):
+    root,target,_=context
+    local=datetime(2026,11,11,8,minute,tzinfo=ZoneInfo('Asia/Taipei'))
+    calls=[]
+    original=cache.evaluate_cached
+    monkeypatch.setattr(cache,'evaluate_cached',lambda at,directory,compute:
+        original(at,directory,compute,cache_root=target))
+    def compute():
+        calls.append(True)
+        return decision(local,session=session)
+    for runway in [120,20,10]:
+        value=cache.evaluate_for_runway(local,root,compute,minimum_runway_minutes=runway)
+        assert value['allowed'] is expected[runway]
+        assert value['minimum_runway_minutes']==runway
+    assert calls==[True]

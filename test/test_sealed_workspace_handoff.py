@@ -99,6 +99,73 @@ def test_changed_e_destination_refuses_c_retirement(prepared):
     assert (source/'b').read_bytes() == b'world'
 
 
+def completed_before_device_renumber(prepared):
+    source, stage, _ = prepared
+    mount = FakeMount()
+    run(prepared, mount)
+    checkpoint_path, journal_path = stage/'copy-checkpoint.json', stage.parent/'handoff.json'
+    checkpoint, journal = (json.loads(path.read_bytes()) for path in (checkpoint_path, journal_path))
+    old_device = journal['data_identity'][0]-1
+    journal['data_identity'][0] = old_device
+    for row in checkpoint['files'].values():
+        row['destination_signature'][0] = old_device
+    checkpoint_path.write_text(json.dumps(checkpoint)); journal_path.write_text(json.dumps(journal))
+    return mount, checkpoint_path.read_bytes(), journal_path.read_bytes()
+
+
+def test_completed_remount_hashes_once_and_preserves_original_retirement_receipts(prepared, monkeypatch):
+    source, stage, digest = prepared
+    mount, checkpoint, journal = completed_before_device_renumber(prepared)
+    events = []
+    options = {'destination_volume_uuid': '12345678-1234-1234-1234-123456789abc'}
+    with pytest.raises(SnapshotError, match='generation changed'):
+        run(prepared, mount)  # Existing callers never waive device changes.
+    assert run(prepared, mount, progress=events.append, **options)['state'] == 'completed'
+    proof, = stage.glob('destination-remount-*.json')
+    checked = json.loads(proof.read_bytes())
+    assert checked['all_member_sha256_verified'] and checked['source_names_deleted'] == 0
+    assert checked['NAS_acceptance_claimed'] is False
+    assert events[-1]['bytes_completed'] == events[-1]['bytes_total']
+    assert (stage/'copy-checkpoint.json').read_bytes() == checkpoint
+    assert (stage.parent/'handoff.json').read_bytes() == journal
+    events.clear()
+    assert run(prepared, mount, progress=events.append, **options)['state'] == 'completed'
+    assert events == [] and len(list(stage.glob('destination-remount-*.json'))) == 1
+    assert handoff.recover_mount(source, stage, digest, mount_ensure=mount.ensure,
+        mount_matches=mount.matches, **options)
+
+
+@pytest.mark.parametrize('defect', ['bytes', 'incomplete', 'old_source', 'root_inode', 'proof', 'interrupted'])
+def test_completed_remount_rejects_unproven_generations_and_preserves_evidence(prepared, defect):
+    source, stage, _ = prepared
+    mount, checkpoint, journal = completed_before_device_renumber(prepared)
+    options = {'destination_volume_uuid': '12345678-1234-1234-1234-123456789abc'}
+    if defect == 'bytes':
+        (stage/'data/b').write_bytes(b'alter')
+    elif defect in {'incomplete', 'root_inode'}:
+        value = json.loads(journal)
+        if defect == 'incomplete':
+            value['source_deleted'] = False
+        else:
+            value['data_identity'][1] += 1
+        (stage.parent/'handoff.json').write_text(json.dumps(value))
+        journal = (stage.parent/'handoff.json').read_bytes()
+    elif defect == 'old_source':
+        source.with_name('.source.pre-e-'+prepared[2][:16]).mkdir()
+    elif defect == 'proof':
+        run(prepared, mount, **options)
+        proof, = stage.glob('destination-remount-*.json')
+        proof.write_text('{}')
+    elif defect == 'interrupted':
+        def stop():
+            raise InterruptedError('priority interruption')
+        options['guard'] = stop
+    with pytest.raises((SnapshotError, InterruptedError)):
+        run(prepared, mount, **options)
+    assert (stage/'copy-checkpoint.json').read_bytes() == checkpoint
+    assert (stage.parent/'handoff.json').read_bytes() == journal
+
+
 def test_handoff_resumes_after_source_rename_before_journal(prepared, monkeypatch):
     source, stage, digest = prepared
     mount = FakeMount()

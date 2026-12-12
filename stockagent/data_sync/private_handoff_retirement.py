@@ -189,6 +189,7 @@ def _pending_preparation_protections(cold: Path, dataset: str, *,
         expected_cold=Path('/srv/stockagent-packed/.local-state/private-history')) -> dict[str, str]:
     """Protect exact SQLite side releases before their parent manifest commits."""
     from stockagent.data_sync.packed_member_stream import read_stable_bytes
+    from stockagent.data_sync.dataset_migration import _source_refresh_control_root
     match = re.fullmatch(r'(.+)-state-([a-f0-9]{12})', dataset)
     if match is None or cold.absolute() != Path(expected_cold).absolute():
         return {}
@@ -204,7 +205,17 @@ def _pending_preparation_protections(cold: Path, dataset: str, *,
             or re.fullmatch('[a-f0-9]{16}-[a-f0-9]{32}', directory.name) is None
             or directory.is_symlink() or directory.resolve(strict=True) != directory):
         raise SnapshotError('private preparation owner pointer differs')
-    path = directory/'preparations'/(parent+'.json')
+    progress_path = directory/'progress.json'
+    root = directory
+    if os.path.lexists(directory/'freshness-history'/parent) and os.path.lexists(progress_path):
+        progress = json.loads(read_stable_bytes(progress_path, maximum=32*1024**2))
+        if (progress.get('contract'), progress.get('plan_sha256')) != (current['contract'], current.get('plan_sha256')):
+            raise SnapshotError('private preparation progress owner differs')
+        root = _source_refresh_control_root(directory, parent,
+            progress.get('datasets', {}).get(parent, {}).get('freshness_refresh'))
+    path = root/'preparations'/(parent+'.json')
+    if root != directory and not os.path.lexists(path):
+        path = directory/'preparations'/(parent+'.json')  # A legacy running worker may own this preparation.
     if not os.path.lexists(path):
         return {}
     value = json.loads(read_stable_bytes(path, maximum=32*1024**2))
@@ -296,7 +307,8 @@ def retire(cold: Path, stage: Path, receipt: dict, *, public_index: Path, materi
         for ref in r._refs(manifest) & old_refs:
             references[ref].add(relative)
     known = {Path(name).stem for name in census} | _public_known(public_index) | {old_id, new_id}
-    known = r.include_other_authority_repack_pins(cold, materialized, known)
+    known = r.include_other_authority_repack_pins(cold, materialized, known,
+        research_pin_root=retention_state/'research-pins')
 
     with r._boundary(cold, extra_locks):
         guard()

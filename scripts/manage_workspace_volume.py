@@ -8,7 +8,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -53,6 +55,67 @@ def disable_workspace_online_discard(shared):
                        check=True, timeout=15)
     if "discard" in options():
         raise ValueError("E workspace still has online discard enabled")
+
+
+def configure_filesystem_reserve(c, *, apply=False):
+    """Cap ext4's data-volume reserve; keep the separate application floor.
+
+    This changes only the enrolled E superblock's reserved block count. It
+    neither frees payload blocks nor changes VHD size or issues TRIM.
+    """
+    budget=c.get('filesystem_reserved_bytes')
+    if budget is None:return {'state':'not_configured'}
+    if (type(budget) is not int or not 4*1024**3<=budget<=c['minimum_free_bytes']//2
+            or budget%4096):
+        raise ValueError('invalid enrolled E filesystem reserve')
+    verified=check(physical=True,c=c)
+    target=Path(c['mount_point']);mount=_mount_info(target)
+    device=str(mount['source']).split('[',1)[0]
+    root=_mount_info(Path('/'))
+    if (mount.get('uuid')!=verified['filesystem_uuid'] or mount.get('fstype')!='ext4'
+            or root.get('uuid')==mount['uuid'] or root.get('source','').split('[',1)[0]==device
+            or re.fullmatch(r'/dev/[A-Za-z0-9]+',device) is None):
+        raise ValueError('filesystem reserve requires the distinct enrolled E device')
+    info=Path(device).lstat()
+    if not stat.S_ISBLK(info.st_mode):raise ValueError('E reserve device is not a native block device')
+    environment={**os.environ,'LC_ALL':'C'}
+    def observe():
+        output=subprocess.run(['tune2fs','-l',device],check=True,capture_output=True,
+                              text=True,timeout=15,env=environment).stdout
+        fields={line.partition(':')[0]:line.partition(':')[2].strip()
+                for line in output.splitlines() if ':' in line}
+        value={'uuid':fields['Filesystem UUID'],'block_size':int(fields['Block size']),
+               'blocks':int(fields['Block count']),'reserved_blocks':int(fields['Reserved block count'])}
+        if (value['uuid']!=verified['filesystem_uuid'] or value['block_size']<1024
+                or value['block_size'] & (value['block_size']-1) or budget%value['block_size']
+                or value['blocks']*value['block_size']<=4*budget
+                or not 0<=value['reserved_blocks']<value['blocks']):
+            raise ValueError('E superblock identity or reserve geometry differs')
+        return value
+    before=observe();wanted=min(before['reserved_blocks'],budget//before['block_size'])
+    result={'contract':'stockagent.E_filesystem_reserve.v1','apply':apply,
+            'state':'planned' if wanted<before['reserved_blocks'] else 'already_within_policy',
+            'filesystem_uuid':verified['filesystem_uuid'],'device':device,'before':before,
+            'reserved_bytes_ceiling':budget,'application_minimum_free_bytes':c['minimum_free_bytes'],
+            'target_reserved_blocks':wanted,'data_files_removed':0,'trim_issued':False,
+            'vhd_resized':False,'payload_reclamation_claimed':False}
+    if apply:
+        fresh=check(physical=True,c=c)
+        native=Path(device).lstat()
+        if (fresh['filesystem_uuid']!=before['uuid'] or not stat.S_ISBLK(native.st_mode)
+                or (native.st_dev,native.st_ino,native.st_rdev)!=(info.st_dev,info.st_ino,info.st_rdev)
+                or observe()!=before):
+            raise ValueError('E device changed before reserve adjustment')
+        if wanted<before['reserved_blocks']:
+            subprocess.run(['tune2fs','-r',str(wanted),device],check=True,
+                           capture_output=True,text=True,timeout=30,env=environment)
+        after=observe()
+        if after!={**before,'reserved_blocks':wanted}:
+            raise ValueError('E reserve readback differs; retain original plan')
+        result.update(state='applied',after=after,
+            released_reserved_bytes=(before['reserved_blocks']-wanted)*before['block_size'])
+        atomic_write_json(ENROLLMENT.parent/'filesystem-reserve.json',result)
+    return result
 
 
 def rootfs(c, target):
@@ -138,20 +201,21 @@ def mount(c, *, enrolling=False):
     wsl_command(c, ["--distribution", c["distribution"], "--user", "root", "--exec",
                    "/bin/bash", "/opt/stockagent/share.sh"], timeout=90)
     shared, target = Path(c["shared_root"]), Path(c["mount_point"])
-    if (shared.is_symlink() or not shared.is_mount() or _mount_info(shared)["fstype"] != "ext4"
-            or json.loads((shared / MARKER).read_bytes()) != marker(c)):
-        raise ValueError("E data instance failed to expose its exact ext4 workspace")
+    shared_marker = shared / MARKER
     info = _mount_info(shared)
+    if (shared.is_symlink() or info["target"] != str(shared) or info["fstype"] != "ext4"
+            or shared_marker.is_symlink() or not shared_marker.is_file()
+            or json.loads(shared_marker.read_bytes()) != marker(c)):
+        raise ValueError("E data instance failed to expose its exact ext4 workspace")
     if enrolling:
-        if ENROLLMENT.exists() or not info.get("uuid"):
+        if ENROLLMENT.exists() or ENROLLMENT.is_symlink() or not info.get("uuid"):
             raise ValueError("preserve enrollment or reject missing filesystem UUID")
         atomic_write_json(ENROLLMENT, {"marker": marker(c), "filesystem_uuid": info["uuid"]})
-    elif not ENROLLMENT.exists():
-        raise ValueError("E workspace has no completed enrollment")
+    check(c={**c, 'mount_point': str(shared)})
     if target.is_symlink():
         raise ValueError("workspace target is redirected")
     target.mkdir(mode=0o700, exist_ok=True)
-    if not target.is_mount():
+    if _mount_info(target)['target'] != str(target):
         if any(target.iterdir()):
             raise ValueError("refuse to hide C data beneath E workspace")
         subprocess.run(["mount", "--bind", str(shared), str(target)], check=True)
@@ -159,6 +223,8 @@ def mount(c, *, enrolling=False):
     # `check` binds this mount to the fixed E volume before changing its
     # superblock option. The bind-mounted service paths share that option.
     disable_workspace_online_discard(shared)
+    if c.get('filesystem_reserved_bytes') is not None:
+        result['filesystem_reserve']=configure_filesystem_reserve(c,apply=True)
     for role in ("downloads", "increments", "build", "verify", "restore", "transport", "migration"):
         child = target / role
         if child.is_symlink():
@@ -202,15 +268,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("install", "mount", "check", "install-services",
                                             "mount-finlab-futures", "check-finlab-futures",
-                                            "install-finlab-futures-service"))
+                                            "install-finlab-futures-service", "filesystem-reserve"))
+    parser.add_argument('--apply',action='store_true',help='apply the enrolled filesystem-reserve plan')
     args = parser.parse_args()
+    if args.apply and args.command!='filesystem-reserve':parser.error('--apply is only for filesystem-reserve')
     if os.geteuid() != 0:
         parser.error("use the original local root storage owner")
     c = configuration()
     ENROLLMENT.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (ENROLLMENT.parent / "owner.lock").open("a") as owner:
         fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if args.command == 'install-finlab-futures-service':
+        if args.command == 'filesystem-reserve':
+            result=configure_filesystem_reserve(c,apply=args.apply)
+        elif args.command == 'install-finlab-futures-service':
             result = check(physical=True, c=c)
             repo = Path(__file__).resolve().parents[1]
             name = 'stockagent-finlab-futures-workspace.service'

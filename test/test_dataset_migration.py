@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import fcntl
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
@@ -16,6 +19,106 @@ from stockagent.data_sync.packed_snapshots import (
     PackedPublicationBusy, initialize_packed_layout, publish_packed_snapshot,
     resolve_latest_packed, fetch_packed_snapshot, _source_blocks,
 )
+
+
+@pytest.mark.parametrize("case", [
+    "success", "uncertain_snapshot", "capacity_wait", "changed_attempt", "changed_preparation",
+])
+def test_local_sqlite_work_releases_cold_owner_and_retains_operation_binding(tmp_path, case):
+    root = tmp_path / "dataset-versions"
+    op = root / "operations" / "fixed"
+    op.mkdir(parents=True)
+    (root / "current.json").write_text(json.dumps({"operation_directory": str(op), "plan_sha256": "plan"}))
+    status = {"state": "preparing_local_sqlite", "attempt_id": "new" if case == "changed_attempt" else "original"}
+    progress = op / "progress.json"
+    progress.write_text(json.dumps({"plan_sha256": "plan", "datasets": {"market": status}}))
+    prep = op / "prep.json"
+    expected = {"stage": "fixed"}
+    prep.write_text(json.dumps({} if case == "changed_preparation" else expected))
+    called = []
+    def capture():
+        with migration._operation_owner(root):
+            with pytest.raises(migration.PackedPublicationBusy), migration._operation_owner(op):
+                pass
+            called.append(True)
+            if case == "uncertain_snapshot":
+                raise SnapshotError("snapshot failed its own integrity check")
+            if case == "capacity_wait":
+                raise migration.CapacityDeferred('filesystem_headroom_exhausted',
+                    available_bytes=10, minimum_free_bytes=8, requested_growth_bytes=3,
+                    reserved_and_requested_growth_bytes=4)
+            prep.write_text(json.dumps({"stage": "snapshot_ready"}))
+    migration._run_local_snapshot(op, prep, expected, "original", "market", capture, 30)
+    after = json.loads(progress.read_bytes())["datasets"]["market"]
+    if case == "success":
+        assert called and after["state"] == "pending" and json.loads(prep.read_bytes())["stage"] == "snapshot_ready"
+    elif case == "uncertain_snapshot":
+        assert called and after["state"] == "waiting_retry" and after["error_type"] == "SnapshotError"
+    elif case == "capacity_wait":
+        wait = after["E_capacity_wait"]
+        assert called and after["state"] == "waiting_retry" and after["error_type"] == "CapacityDeferred"
+        assert wait["requested_growth_bytes"] == 3 and wait["reserved_and_requested_growth_bytes"] == 4
+        assert wait["minimum_free_bytes"] == 8 and wait["available_bytes"] == 10
+    else:
+        assert not called and after == status
+
+
+def test_local_control_capture_checks_enrolled_roots_and_rejects_an_unexpected_device(tmp_path, monkeypatch):
+    from stockagent.data_sync import provider_workspace
+
+    source = tmp_path/'data_finmind'
+    child = source/'complement/parquet/USStockPriceMinute'
+    child.mkdir(parents=True)
+    (source/'status.json').write_text('{"source":"root"}')
+    (child/'status.json').write_text('{"source":"enrolled child"}')
+    entry = {'external_subtrees':[{'relative':child.relative_to(source).as_posix()}]}
+    checked = []
+    monkeypatch.setattr(provider_workspace, 'ROOT', tmp_path)
+    monkeypatch.setattr(provider_workspace, 'MIGRATION_FENCE', tmp_path/'migration-fence')
+    monkeypatch.setattr(provider_workspace, 'load', lambda: {'providers':{'finmind':entry}})
+    monkeypatch.setattr(provider_workspace, 'check_entry', lambda *args: checked.append(args))
+    roots = migration._local_control_mounts(source)
+    assert checked == [('finmind', entry)] and [row[0] for row in roots] == [child, source]
+    captured = migration._freeze_controls(source, tmp_path/'capture', [], local_mounts=roots)
+    assert set(captured) == {'status.json', 'complement/parquet/USStockPriceMinute/status.json'}
+    wrong = ((child, roots[0][1]+1, roots[0][2]), roots[1])
+    with pytest.raises(SnapshotError, match='outside its fixed source mounts'):
+        migration._freeze_controls(source, tmp_path/'capture', [], local_mounts=wrong)
+
+
+def test_local_controls_accept_only_the_active_registered_handoff_mount(tmp_path, monkeypatch):
+    from stockagent.data_sync import provider_workspace, workspace_source_handoff as handoff, workspace_volume
+
+    source = tmp_path/'data_tw_minute'
+    child = source/'research_dataset'
+    child.mkdir(parents=True)
+    destination = tmp_path/'e-workspace/research_dataset'
+    destination.mkdir(parents=True)
+    (child/'status.json').write_text('{"source":"registered working set"}')
+    entry = {'state':'active', 'destination':str(destination), 'destination_inode':destination.stat().st_ino}
+    monkeypatch.setattr(handoff, 'ROOT', tmp_path)
+    monkeypatch.setattr(handoff, 'registered_names', lambda: (handoff.MINUTE_NAME,))
+    monkeypatch.setattr(handoff, 'read_journal', lambda: entry)
+    monkeypatch.setattr(workspace_volume, 'check', lambda: None)
+    monkeypatch.setattr(provider_workspace, 'exact_mount', lambda path, target: (path, target) == (child, destination))
+    roots = migration._local_control_mounts(source)
+    assert [row[0] for row in roots] == [child, source]
+    captured = migration._freeze_controls(source, tmp_path/'capture', [], local_mounts=roots)
+    assert set(captured) == {'research_dataset/status.json'}
+    entry['destination_inode'] += 1
+    with pytest.raises(SnapshotError, match='differs from its active handoff'):
+        migration._local_control_mounts(source)
+
+
+def test_v19_freezes_only_the_declared_cex_summary_on_scope_upgrade(tmp_path):
+    source = tmp_path/'data_bybit'
+    (source/'1m').mkdir(parents=True)
+    (source/'1m/download_summary.json').write_text('{"generation":1}')
+    (source/'1m/arbitrary_payload.json').write_text('{"data":7}')
+    captured = migration._freeze_controls(source, tmp_path/'capture', [], upgrade_from='recursive_mutable_controls_v18')
+    assert set(captured) == {'1m/download_summary.json'}
+    (source/'1m/download_summary.json').write_text('{"generation":2}')
+    assert Path(captured['1m/download_summary.json']['path']).read_text() == '{"generation":1}'
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -109,8 +212,395 @@ def test_e_capture_headroom_uses_physical_volume_and_e_reserve(tmp_path, monkeyp
     monkeypatch.setattr(Path, 'is_mount', lambda path: path == Path('/mnt/e'))
     monkeypatch.setattr(migration.shutil, 'disk_usage', lambda path: SimpleNamespace(
         free=(60 if Path(path) == Path('/mnt/e') else 800) * 1024**3))
-    with pytest.raises(SnapshotError, match='minimum_free=68719476736'):
+    with pytest.raises(migration.CapacityDeferred, match='source_workspace_backing_headroom_exhausted') as wait:
         migration._require_capture_headroom(workspace, 1)
+    assert wait.value.details['minimum_free_bytes'] == 64 * 1024**3
+    assert wait.value.details['available_bytes'] == 60 * 1024**3
+    assert wait.value.details['requested_growth_bytes'] == wait.value.details['reserved_and_requested_growth_bytes']
+
+
+def test_catalog_growth_keeps_e_target_during_pending_retries(monkeypatch):
+    from stockagent.data_sync import completed_forward_capacity, packed_object_placement, workspace_volume
+
+    gib = 1024**3
+    workspace, cold = Path('/srv/stockagent-workspace'), Path('/srv/stockagent-packed')
+    config = {'mount_point': str(workspace), 'cold_root': str(cold), 'minimum_free_bytes': 64*gib}
+    policy = {'workspace_root': str(workspace), 'cold_root': str(cold), 'cold_residency':'D',
+              'reserve_bytes':64*gib, 'workspace_headroom':{'available_bytes':96*gib,'requested_at_epoch':1}}
+    monkeypatch.setattr(workspace_volume,'configuration',lambda:config)
+    monkeypatch.setattr(packed_object_placement,'load_policy',lambda:policy)
+    monkeypatch.setattr(Path,'is_mount',lambda p:p in {workspace,Path('/mnt/e')})
+    monkeypatch.setattr(completed_forward_capacity,'capacity_status',lambda *a,**k:{'reserved_growth_bytes':gib})
+    available = {workspace:100*gib,Path('/mnt/e'):102*gib,cold:300*gib}
+    monkeypatch.setattr(migration.shutil,'disk_usage',lambda p:SimpleNamespace(free=available[Path(p)]))
+    assert workspace_volume.catalog_write_reserve(config) == 96*gib
+    assert migration._source_workspace_pack_budget() < 3*gib
+    row = {'error_type':'CapacityDeferred','E_capacity_wait':{
+        'requested_growth_bytes':gib,'minimum_free_bytes':64*gib}}
+    entry = {'dataset':'finmind-free','source':str(workspace/'data_finmind')}
+    available[Path('/mnt/e')] = 97*gib
+    assert migration._source_precondition_wait(entry,row,{},retry_seconds=60,cold=cold)
+    assert row['E_capacity_wait']['minimum_free_bytes'] == 96*gib
+    available[Path('/mnt/e')] = 98*gib
+    assert not migration._source_precondition_wait(entry,row,{},retry_seconds=60,cold=cold)
+    assert 'E_capacity_wait' not in row
+    policy['cold_residency'] = 'tiered'
+    assert workspace_volume.catalog_write_reserve(config) == 64*gib
+
+    # E has room for several waves while D can initially admit only two GiB.
+    monkeypatch.setattr(Path, 'is_mount', lambda p: p in {workspace, cold, Path('/mnt/e')})
+    monkeypatch.setattr(migration, '_source_cold_minimum', lambda _cold: 32*gib)
+    available.update({workspace:200*gib, Path('/mnt/e'):200*gib, cold:34*gib})
+    assert gib < migration._source_workspace_pack_budget() < 2*gib
+    available[cold] = 31*gib
+    assert migration._source_workspace_pack_budget() == 256*1024**2
+
+
+@pytest.mark.parametrize('has_ram, expected_headroom_mib, failure, failed_budget_gib, allowed, keep_ram', [
+    (True, 0, 'metadata', None, True, True),
+    (False, 0, 'metadata', None, False, False),
+    (True, -1, 'metadata', None, False, False),
+    (True, 0, 'metadata', 0, True, True),
+    (True, 0, 'metadata', 18, True, True),
+    (True, 0, 'metadata', 36, False, False),
+    (True, -1, 'checkpoint_read', None, True, True),
+    (False, -1, 'checkpoint_read', None, False, False),
+    (True, -1, 'checkpoint_read', 36, False, False),
+    (True, -1, 'legacy_checkpoint_read', 36, True, True),
+    (True, 0, 'old_sealed_hints_full', 36, True, True),
+    (True, 0, 'current_sealed_hints_full', 36, False, False),
+    (False, 0, 'old_sealed_hints_full', 36, False, False),
+    (True, 0, 'remounted_anchor', 36, True, True),
+    (False, 0, 'remounted_anchor', 36, False, False),
+    (True, 0, 'same_anchor_retried', 36, False, False),
+    (True, -1, 'checkpoint_seal', None, False, False),
+    (True, -1, 'encode_inventory', None, True, False),
+    (False, -1, 'encode_inventory', None, False, False),
+    (True, 1, 'legacy_capacity', None, True, True),
+    (True, 1, 'legacy_rechecked', None, False, False),
+    (True, -1, 'legacy_capacity', None, False, False),
+    (True, 127, 'payload', None, False, True),
+    (True, 128, 'payload', None, True, True),
+    (False, 128, 'payload', None, True, False),
+])
+def test_finmind_metadata_pressure_can_use_ram_without_spending_e_reserve(
+        tmp_path, monkeypatch, has_ram, expected_headroom_mib, failure, failed_budget_gib, allowed, keep_ram):
+    from stockagent.data_sync import completed_forward_capacity, packed_snapshots, packed_sqlite_delta, workspace_volume
+
+    floor = 64*1024**3
+    cold = Path('/srv/stockagent-packed')
+    workspace = tmp_path/'native-e'
+    required_by_other_source = 128*1024**2
+    monkeypatch.setattr(workspace_volume, 'configuration', lambda: {
+        'mount_point':str(workspace), 'minimum_free_bytes':floor})
+    monkeypatch.setattr(Path, 'is_mount', lambda path: path in {workspace, Path('/mnt/e')})
+    monkeypatch.setattr(completed_forward_capacity, 'capacity_status', lambda *_a, **_kw: {
+        'reserved_growth_bytes': required_by_other_source})
+    monkeypatch.setattr(packed_snapshots, 'finmind_metadata_ram_ready', lambda: has_ram)
+    monkeypatch.setattr(packed_sqlite_delta, 'tmpfs_stage', lambda _limit: tmp_path if has_ram else None)
+    monkeypatch.setattr(migration.shutil, 'disk_usage', lambda path: SimpleNamespace(
+        free=256*1024**3 if Path(path) == cold
+        else floor+required_by_other_source+expected_headroom_mib*1024**2))
+    metadata_bound = {'requested_growth_bytes':4*1024**3, 'minimum_free_bytes':floor}
+    if failure == 'payload':
+        row = {'error_type':'CapacityDeferred', 'E_capacity_wait':{
+            'requested_growth_bytes':128*1024**2, 'minimum_free_bytes':floor},
+            'E_metadata_ram_admission':metadata_bound}
+    else:
+        row = {'error_type':'MetadataWorkspaceCapacity', 'E_capacity_wait':metadata_bound}
+        phases = {'checkpoint_read': 'reading_source_census_checkpoint',
+                  'legacy_checkpoint_read': 'reading_source_census_checkpoint',
+                  'checkpoint_seal': 'sealing_source_census_checkpoint',
+                  'encode_inventory': 'committing_complete_inventory'}
+        if failure in phases:
+            row['error_type'] = 'CapacityDeferred'
+            metadata_bound['workspace_phase'] = phases[failure]
+        if failure in {'legacy_capacity', 'legacy_rechecked'}:
+            row.update(error_type='CapacityDeferred', installed_D_seal={'bytes': 50},
+                       legacy_workspace_ram_probed=failure == 'legacy_rechecked')
+    if failed_budget_gib is not None:
+        row.update(error_type='OperationalError', volatile_metadata_limit_reached=True)
+        if failure != 'legacy_checkpoint_read':
+            row['volatile_metadata_allocation_version'] = packed_snapshots.FINMIND_METADATA_ALLOCATION_VERSION
+        if failure in {'old_sealed_hints_full', 'current_sealed_hints_full'}:
+            row.update(error_phase='loading_sealed_pack_hints', sqlite_error_code=13)
+        if failure == 'old_sealed_hints_full':
+            row['volatile_metadata_allocation_version'] = packed_snapshots.FINMIND_METADATA_ALLOCATION_VERSION - 1
+        if failed_budget_gib > 0:
+            row['volatile_metadata_exhausted_bytes'] = failed_budget_gib * 1024**3
+    if failure in {'remounted_anchor', 'same_anchor_retried'}:
+        from stockagent.data_sync.finmind_history_reader import MOUNT_PROOF, STATE
+
+        anchor = 'a'*64
+        status = workspace/'migration'/STATE
+        status.mkdir(mode=0o700, parents=True)
+        fixed = {'manifest_sha256': anchor, 'snapshot_id': 'original'}
+        (status/'progress.json').write_text(json.dumps({**fixed, 'contract': STATE,
+            'phase': 'waiting_reader_cutover', 'independent_full_recovery_verified': True}))
+        (status/'reader-index-recovery.json').write_text(json.dumps({**fixed,
+            'contract': MOUNT_PROOF+'.progress', 'state': 'verified'}))
+        if failure == 'same_anchor_retried':
+            row['volatile_metadata_retry_anchor'] = anchor
+    entry = {'dataset':'finmind-free', 'source':str(tmp_path/'data_finmind')}
+    assert migration._source_precondition_wait(entry, row, {},
+                                               retry_seconds=60, cold=cold) is not allowed
+    assert ('E_metadata_ram_admission' in row) is keep_ram
+    if keep_ram:
+        assert row['E_metadata_ram_admission'] == metadata_bound
+        if failure == 'remounted_anchor':
+            assert row['volatile_metadata_retry_anchor'] == anchor
+    if failure == 'legacy_capacity' and allowed:
+        assert row['legacy_workspace_ram_probed'] is True
+    assert ('E_capacity_wait' in row) is not allowed
+
+
+@pytest.mark.parametrize(('dataset', 'free_delta', 'ram', 'event', 'allowed'), [
+    ('finmind-free', 0, True, 'tagged', True),
+    ('finmind-free', -1, True, 'tagged', True),
+    ('finmind-free', 0, False, 'tagged', False),
+    ('local-openbb', 0, True, 'tagged', False),
+    ('finlab-research', 0, True, 'matching', True),
+    ('finlab-research', 0, True, 'older', False),
+])
+def test_private_small_pack_retry_can_encode_without_E_allocation(
+        tmp_path, monkeypatch, dataset, free_delta, ram, event, allowed):
+    from stockagent.data_sync import completed_forward_capacity, packed_snapshots, packed_sqlite_delta, workspace_volume
+
+    floor = 96 * 1024**3
+    cold = Path('/srv/stockagent-packed')
+    monkeypatch.setattr(workspace_volume, 'configuration', lambda: {
+        'mount_point': str(tmp_path), 'minimum_free_bytes': floor})
+    monkeypatch.setattr(Path, 'is_mount', lambda path: path in {tmp_path, Path('/mnt/e')})
+    monkeypatch.setattr(completed_forward_capacity, 'capacity_status', lambda *_a, **_kw: {
+        'reserved_growth_bytes': 1024**2})
+    monkeypatch.setattr(packed_sqlite_delta, 'tmpfs_stage', lambda _limit: tmp_path if ram else None)
+    monkeypatch.setattr(migration.shutil, 'disk_usage', lambda path: SimpleNamespace(
+        free=256 * 1024**3 if path in {cold, Path('/mnt/e')} else floor + free_delta))
+    required = (migration._source_workspace_growth(packed_snapshots.VOLATILE_SOURCE_PACK_BYTES)
+                + completed_forward_capacity.CONTROL_HEADROOM_BYTES)
+    row = {'attempt_id': 'a'*32, 'error_type': 'CapacityDeferred', 'E_capacity_wait': {
+        'minimum_free_bytes': floor, 'requested_growth_bytes': required}}
+    if event == 'tagged':
+        row['E_capacity_wait']['workspace_phase'] = 'packing_changed_small_files'
+    else:
+        (tmp_path/f'{dataset}.json').write_text(json.dumps({
+            'dataset': dataset, 'attempt_id': 'a'*32 if event == 'matching' else 'b'*32,
+            'stage': 'packing_changed_small_files', 'acceptance': False}))
+    source = packed_snapshots.VOLATILE_PRIVATE_PACK_ROOTS.get(dataset, 'data_openBB')
+    entry = {'dataset': dataset, 'source': str(tmp_path/source)}
+    assert migration._source_precondition_wait(entry, row, {}, retry_seconds=60, cold=cold,
+                                               publication_dir=tmp_path) is not allowed
+    assert ('E_capacity_wait' in row) is not allowed
+
+
+@pytest.mark.parametrize('dataset,allowed', [
+    ('binance', True), ('okx', True), ('local-tw-index-derivatives-ticks', True),
+    ('finlab-research', True), ('local-tw-public', True), ('local-tw-minute', True), ('other', False),
+])
+@pytest.mark.parametrize('checkpoint', [False, True])
+def test_local_history_metadata_wait_can_resume_without_writing_E(tmp_path, monkeypatch, dataset, allowed, checkpoint):
+    from stockagent.data_sync import completed_forward_capacity, packed_snapshots, workspace_volume
+
+    cold = Path('/srv/stockagent-packed')
+    floor = 64 * 1024**3
+    monkeypatch.setattr(workspace_volume, 'configuration', lambda: {
+        'mount_point':str(tmp_path), 'minimum_free_bytes':floor})
+    monkeypatch.setattr(Path, 'is_mount', lambda path: path in {tmp_path, Path('/mnt/e')})
+    monkeypatch.setattr(completed_forward_capacity, 'capacity_status', lambda *_a, **_kw: {'reserved_growth_bytes': 0})
+    monkeypatch.setattr(packed_snapshots, '_metadata_ram_ready', lambda _limit: True)
+    monkeypatch.setattr(migration.shutil, 'disk_usage', lambda path: SimpleNamespace(
+        free=2*floor if Path(path) == cold else floor - 1024**2))
+    wait = {'minimum_free_bytes': floor, 'requested_growth_bytes': 128*1024**2}
+    if checkpoint:
+        row = {'error_type': 'CapacityDeferred', 'E_capacity_wait': {
+            **wait, 'workspace_phase': 'reading_source_census_checkpoint',
+        }}
+    else:
+        row = {'error_type': 'MetadataWorkspaceCapacity', 'E_capacity_wait': wait}
+    entry = {'dataset': dataset, 'source': str(tmp_path/'source')}
+    assert migration._source_precondition_wait(entry, row, {}, retry_seconds=60, cold=cold) is not allowed
+    assert ('E_metadata_ram_admission' in row) is allowed
+
+    payload_wait = {'error_type': 'CapacityDeferred', 'E_capacity_wait': wait,
+                    'E_metadata_ram_admission': wait}
+    assert migration._source_precondition_wait(entry, payload_wait, {}, retry_seconds=60, cold=cold)
+
+    lookup_wait = {'error_type': 'WorkspaceHeadroom', 'E_capacity_wait': {
+        'minimum_free_bytes': floor, 'requested_growth_bytes': 0,
+    }, 'E_metadata_ram_admission': wait}
+    assert migration._source_precondition_wait(entry, lookup_wait, {}, retry_seconds=60, cold=cold) is not allowed
+    assert lookup_wait.get('E_metadata_ram_admission') == wait
+    assert ('E_capacity_wait' in lookup_wait) is not allowed
+
+
+@pytest.mark.parametrize('guest,physical', [(63, 90), (90, 63)])
+def test_initial_E_spill_wait_preserves_measured_capacity(tmp_path, monkeypatch, guest, physical):
+    from stockagent.data_sync import packed_metadata, workspace_volume
+
+    gib = 1024**3
+    enrolled = tmp_path/'enrollment.json'
+    enrolled.touch()
+    monkeypatch.setattr(workspace_volume, 'ENROLLMENT', enrolled)
+    monkeypatch.setattr(workspace_volume, 'configuration', lambda: {
+        'mount_point':str(tmp_path), 'minimum_free_bytes':64*gib})
+    monkeypatch.setattr(workspace_volume, 'check', lambda **_: {'physical_free_bytes':physical*gib})
+    monkeypatch.setattr(workspace_volume.os, 'statvfs', lambda _: SimpleNamespace(
+        f_bavail=guest*gib//4096, f_frsize=4096))
+    with pytest.raises(workspace_volume.WorkspaceHeadroom) as denied:
+        workspace_volume.admit(1024)
+    row = {}
+    migration._record_e_capture_wait(row, denied.value)
+    assert row['E_capacity_wait']['available_bytes'] == 63*gib
+    assert row['E_capacity_wait']['minimum_free_bytes'] == 64*gib
+    assert row['E_capacity_wait']['requested_growth_bytes'] == 1024
+    with pytest.raises(packed_metadata.MetadataWorkspaceCapacity) as scratch:
+        packed_metadata._metadata_scratch_location()
+    assert scratch.value.available_bytes == 63*gib
+    assert scratch.value.requested_growth_bytes == 4096
+
+
+def test_catalog_seal_handoff_drops_D_budget_and_preserves_finished_ram_plan(tmp_path, monkeypatch):
+    from stockagent.data_sync import packing_checkpoint
+
+    attempt = 'a'*32
+    dataset = 'finmind-free'
+    entry = {'dataset':dataset, 'publish':False}
+    row = {'attempt_id':attempt, 'state':'waiting_retry', 'pending_D_object_bytes':20, 'retry_at_unix':100}
+    installed = {'encoded_sha256':'c'*64, 'bytes':20, 'attempt_id':attempt}
+    plan = {'requested_growth_bytes':100, 'minimum_free_bytes':200}
+    path = tmp_path/'attempts'/dataset/(attempt+'.json')
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({**row, 'finished_at_utc':'2026-11-27T00:00:00Z',
+                                'E_metadata_ram_admission':plan}))
+    cold = Path('/srv/stockagent-packed')
+    assert not migration._release_installed_D_budget(tmp_path, cold, entry, row)
+    assert row['pending_D_object_bytes'] == 20
+
+    def verify(directory, authority, source, attempt_id, size):
+        assert (directory, authority, source, attempt_id, size) == (
+            tmp_path, cold/migration.PRIVATE_RELATIVE, dataset, attempt, 20)
+        return installed
+
+    monkeypatch.setattr(packing_checkpoint, 'installed_catalog_seal', verify)
+    assert migration._release_installed_D_budget(tmp_path, cold, entry, row)
+    assert 'pending_D_object_bytes' not in row
+    assert row['installed_D_seal'] == installed
+    assert row['E_metadata_ram_admission'] == plan
+    assert row['retry_at_unix'] == 0
+
+
+def test_funded_seal_has_one_install_turn_without_rescanning(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from stockagent.data_sync import archive_capacity_recovery, packing_checkpoint
+
+    cold = Path('/srv/stockagent-packed')
+    dataset, attempt = 'finmind-free', 'a'*32
+    entry = {'dataset':dataset, 'publish':False}
+    row = {'attempt_id':attempt, 'state':'waiting_retry', 'pending_D_object_bytes':20,
+           'pending_D_object_sha256':'b'*64}
+    status = tmp_path/'sealed-installs'/(dataset+'.json')
+    status.parent.mkdir()
+    status.write_text(json.dumps({'contract':packing_checkpoint.CATALOG_SEAL_CONTRACT,
+        'dataset':dataset, 'attempt_id':attempt, 'state':'waiting', 'total_bytes':20,
+        'expected_encoded_sha256':'b'*64, 'reason':'physical_capacity'}))
+    wake = []
+    monkeypatch.setattr(archive_capacity_recovery, 'wake_consumer', wake.append)
+    monkeypatch.setattr(migration, '_source_cold_minimum', lambda _: 100)
+    monkeypatch.setattr(migration.shutil, 'disk_usage', lambda _: SimpleNamespace(free=100))
+    check = migration._yield_to_prepared_catalog_seal
+    assert not check(tmp_path, cold, entry, row, now=1000)
+    assert not wake
+    monkeypatch.setattr(migration.shutil, 'disk_usage', lambda _: SimpleNamespace(free=100_000))
+    assert not check(tmp_path, cold, entry, {**row, 'attempt_id':'c'*32}, now=1001)
+    assert not check(tmp_path, cold, entry, {**row, 'pending_D_object_sha256':'c'*64}, now=1001)
+    assert check(tmp_path, cold, entry, row, now=1001)
+    assert row['retry_at_unix'] == 1016
+    assert check(tmp_path, cold, entry, row, now=1060)
+    assert not check(tmp_path, cold, entry, row, now=1181)
+    assert not check(tmp_path, cold, entry, row, now=1300)
+    assert wake == ['stockagent-prepared-stream-install.service']
+
+
+def test_legacy_writer_wait_reconciles_its_own_seal_after_an_older_sized_reservation(tmp_path,monkeypatch):
+    from stockagent.data_sync import packing_checkpoint
+    cold = Path('/srv/stockagent-packed')
+    entry = {'dataset':'local-bybit','publish':False}
+    row = {'state':'waiting_retry','attempt_id':'a'*32,'error_type':'PackedPublicationBusy',
+           'error':'publication owner busy: cold-install-write-owner.lock','pending_D_object_bytes':12}
+    proof = {'encoded_sha256':'b'*64,'bytes':10,'attempt_id':row['attempt_id']}
+    def verified(_dir,_cold,_dataset,attempt,size,*,expected_sha256=None):
+        return proof if (attempt == proof['attempt_id'] and size in (None,10)
+                         and expected_sha256 in (None, proof['encoded_sha256'])) else None
+    monkeypatch.setattr(packing_checkpoint,'installed_catalog_seal',verified)
+    other = {**row,'pending_D_object_bytes':10,'pending_D_object_sha256':'c'*64}
+    assert not migration._release_installed_D_budget(tmp_path,cold,entry,other)
+    assert migration._release_installed_D_budget(tmp_path,cold,entry,row)
+    assert row['installed_D_seal']==proof and row['superseded_D_reservation']['bytes']==12
+    assert not migration._release_installed_D_budget(tmp_path,cold,entry,row)
+
+
+@pytest.mark.parametrize(('refresh', 'name'),
+                         [(False, 'local-openbb'), (True, 'local-openbb'), (True, 'news-training-local'),
+                          (True, 'news-fulltext-local')])
+def test_pressure_retires_active_prepared_sqlite_only_after_final_layout(tmp_path, monkeypatch, refresh, name):
+    from stockagent.data_sync import frozen_sqlite_workspace, packed_object_placement, workspace_volume
+
+    cold = tmp_path / 'cold'
+    operations = tmp_path / 'control/operations'
+    workspace = tmp_path / 'work'
+    entry = {'dataset': name, 'publish': False}
+    plan_sha = migration._identity({'catalog': [entry], 'policy': {}})
+    operation = operations / (plan_sha[:16] + '-' + 'a'*32)
+    (operation / 'preparations').mkdir(parents=True)
+    stage = workspace / frozen_sqlite_workspace.REGISTRY / operation.name / 'sqlite-snapshots/sqlite-test'
+    stage.mkdir(parents=True)
+    (stage / frozen_sqlite_workspace.DATABASE).write_bytes(b'owned frozen copy')
+    state = {'retained_snapshot_staging': str(stage), 'snapshot_id': 'pinned',
+             'dataset': name+'-state-fixed', 'manifest_sha256': 'b'*64,
+             'native_backup_state': 'snapshot_ready'}
+    (operations.parent / 'current.json').write_text(json.dumps({'operation_directory': str(operation),
+                                                                'plan_sha256': plan_sha}))
+    (operation / 'plan.json').write_text(json.dumps({'contract': migration.CONTRACT,
+        'plan_sha256': plan_sha, 'catalog': [entry], 'policy': {}}))
+    scope = operation
+    if refresh:
+        previous = operation/'freshness-history'/name/('e'*64+'.json')
+        previous.parent.mkdir(parents=True)
+        previous.write_text('{}')
+        scope = previous.with_suffix('')
+        (scope/'preparations').mkdir(parents=True)
+        (operation/'progress.json').write_text(json.dumps({'contract': migration.CONTRACT,
+            'plan_sha256':plan_sha, 'datasets':{name:{'domain':'host_private','state':'waiting_retry',
+                **({'error':'source changed while packing'} if name == 'news-fulltext-local'
+                   else {'E_capacity_wait':{}}), 'freshness_refresh': {
+                'contract':'stockagent.whole_root_refresh.v1', 'previous_receipt':str(previous)}}}}))
+    (scope/'preparations'/(name+'.json')).write_text(json.dumps({'contract': migration.CONTRACT,
+        'dataset': name, 'state': 'preparing' if refresh else 'prepared', 'sqlite_states': [state]}))
+    config = {'cold_root': str(cold), 'mount_point': str(workspace), 'minimum_free_bytes': 2**62}
+    monkeypatch.setattr(migration, 'MIGRATION_OPERATIONS', operations)
+    monkeypatch.setattr(frozen_sqlite_workspace, 'D_HISTORY', cold / migration.PRIVATE_RELATIVE)
+    monkeypatch.setattr(workspace_volume, 'configuration', lambda: config)
+    monkeypatch.setattr(workspace_volume, 'check', lambda *, c: c)
+    monkeypatch.setattr(packed_object_placement, 'load_policy', lambda: None)
+    monkeypatch.setattr(migration, 'resolve_packed_snapshot_id', lambda *_: SimpleNamespace(
+        manifest_sha256=state['manifest_sha256'], manifest={}))
+    retired = []
+    def retire(path, row, *, apply, **_):
+        retired.append((path, row, apply))
+        return {'state': 'retired'}
+    monkeypatch.setattr(frozen_sqlite_workspace, 'retire_loose_cold_copy', retire)
+    monkeypatch.setattr(migration, '_sqlite_archive_layout_confirmed', lambda *_: False)
+    assert migration.retire_historical_frozen_preparation(apply=True)['state'] == 'no_recoverable_duplicate'
+    assert not retired
+    monkeypatch.setattr(migration, '_sqlite_archive_layout_confirmed', lambda *_: True)
+    if refresh:
+        with migration._operation_owner(operation):
+            decision = migration.retire_historical_frozen_preparation(apply=True)
+            assert decision['state'] == 'deferred'
+            assert decision['deferred_error_counts'] == {'PackedPublicationBusy': 1}
+            assert not retired
+    assert migration.retire_historical_frozen_preparation(apply=True)['state'] == 'retired'
+    assert retired == [(stage, state, True)]
 
 
 def test_production_private_preparation_uses_e_and_retires_only_after_recovery(setup, monkeypatch):
@@ -165,6 +655,88 @@ def test_private_preparation_keeps_old_c_binding_when_e_is_enrolled(setup, monke
     monkeypatch.setattr(workspace_volume, 'path', lambda *_a, **_k: pytest.fail('existing binding changed'))
     after = migration._private_preparation(entries[1], args, source, private, policy)
     assert after == before
+
+
+def test_sqlite_preparation_resumes_with_real_values_after_the_separate_capture(setup, tmp_path, monkeypatch):
+    # Only the SQLite capture is scheduled in this fixture. The following
+    # control capture uses the ordinary synchronous path on the test volume.
+    monkeypatch.setattr(migration, "_local_control_path", lambda *_: False)
+    _, cold, entries, args, policy = setup
+    op = tmp_path/'coordinator/operations/fixed'
+    op.mkdir(parents=True)
+    args.migration_state, args.snapshot_attempt_id, args.retry_seconds = op, 'original', 10
+    jobs = []
+    args.schedule_local_snapshot = jobs.append
+    entry = entries[1]
+    name, source = entry['dataset'], Path(entry['source'])
+    (op.parent.parent/'current.json').write_text(json.dumps({'operation_directory':str(op),'plan_sha256':'plan'}))
+    (op/'progress.json').write_text(json.dumps({'plan_sha256':'plan','datasets':{
+        name:{'state':'preparing_local_sqlite','attempt_id':'original'}}}))
+    with sqlite3.connect(source/'state.sqlite3') as db:
+        db.execute('CREATE TABLE original(value)')
+        db.execute('INSERT INTO original VALUES(-7)')
+    private = migration.private_history_root(cold, policy)
+    initialize_packed_layout(private, node_id='test')
+    monkeypatch.setattr(migration,'_local_snapshot_path',lambda *_:True)
+    with migration._operation_owner(op.parent.parent), migration._operation_owner(op), pytest.raises(migration._LocalSnapshotScheduled):
+        migration._private_preparation(entry, args, source, private, policy)
+    assert len(jobs) == 1 and jobs[0]() == 0
+    row = json.loads(migration._preparation_path(args,name).read_bytes())['sqlite_states'][0]
+    with sqlite3.connect(Path(row['retained_snapshot_staging'])/'snapshot.sqlite3') as db:
+        assert db.execute('PRAGMA quick_check').fetchall()==[('ok',)]
+        assert db.execute('SELECT value FROM original').fetchall()==[(-7,)]
+    monkeypatch.setattr(migration,'_snapshot_sqlite',lambda *a,**kw:pytest.fail('repeated captured SQLite'))
+    result = migration._private_preparation(entry,args,source,private,policy)
+    assert result['sqlite_states'][0]['consistent_state']==row['consistent_state']
+    assert result['sqlite_states'][0]['snapshot_id'] and len(jobs)==1
+
+
+def test_control_preparation_reuses_original_files_without_holding_cold_owner(setup, tmp_path, monkeypatch):
+    _, cold, entries, args, policy = setup
+    root = tmp_path / 'version-owner'
+    op = root / 'operations' / 'fixed'
+    op.mkdir(parents=True, exist_ok=True)
+    args.migration_state, args.snapshot_attempt_id, args.retry_seconds = op, 'original', 10
+    jobs = []
+    args.schedule_local_snapshot = jobs.append
+    entry = entries[1]
+    name, source = entry['dataset'], Path(entry['source'])
+    (source / 'status.json').write_text('{"value":1}')
+    (source / 'history.json').write_text('{"new":3}')
+    (root / 'current.json').write_text(json.dumps({'operation_directory': str(op), 'plan_sha256': 'plan'}))
+    progress = op / 'progress.json'
+    progress.write_text(json.dumps({'plan_sha256': 'plan', 'datasets': {
+        name: {'state': 'preparing_local_controls', 'attempt_id': 'original'}}}))
+    private = migration.private_history_root(cold, policy)
+    initialize_packed_layout(private, node_id='test')
+    monkeypatch.setattr(migration, '_local_control_path', lambda *_: True)
+    with migration._operation_owner(root), migration._operation_owner(op):
+        with pytest.raises(migration._LocalSnapshotScheduled) as scheduled:
+            migration._private_preparation(entry, args, source, private, policy)
+    assert scheduled.value.state == 'preparing_local_controls' and len(jobs) == 1
+    prep = migration._preparation_path(args, name)
+    staging = Path(json.loads(prep.read_bytes())['controls_staging'])
+    staging.mkdir(parents=True, mode=0o700)
+    staging.with_suffix(".intent.json").write_text(json.dumps({
+        'contract': migration.CONTROL_SCOPE, 'source': str(source), 'excluded': []}))
+    (staging / 'status.json').write_text('{"value":0}')
+
+    freeze = migration._freeze_controls
+    def check_lock(*a, **kw):
+        with migration._operation_owner(root):
+            with pytest.raises(migration.PackedPublicationBusy), migration._operation_owner(op):
+                pass
+            return freeze(*a, **kw)
+    monkeypatch.setattr(migration, '_freeze_controls', check_lock)
+    assert jobs[0]() == 0
+    assert json.loads(progress.read_bytes())['datasets'][name]['state'] == 'pending'
+    record = json.loads(prep.read_bytes())
+    assert record['control_scope'] == migration.CONTROL_SCOPE
+    assert Path(record['controls']['status.json']['path']).read_text() == '{"value":0}'
+    assert Path(record['controls']['history.json']['path']).read_text() == '{"new":3}'
+    monkeypatch.setattr(migration, '_freeze_controls', freeze)
+    after = migration._private_preparation(entry, args, source, private, policy)
+    assert after['controls'] == record['controls'] and len(jobs) == 1
 
 
 def test_prepared_sqlite_follows_exact_repack_without_backing_up_live_database_again(setup, tmp_path, monkeypatch):
@@ -420,6 +992,300 @@ def setup(tmp_path, monkeypatch):
     return repo, cold, entries, args, policy["source_versioning"]
 
 
+def test_daily_refresh_retires_new_scratch_and_keeps_original_proofs(setup):
+    repo, cold, entries, args, _ = setup
+    entry = entries[1]
+    source = Path(entry['source'])
+    (source/'status.json').write_text('{"version": 1}')
+    with sqlite3.connect(source/'queue.sqlite3') as connection:
+        connection.execute('CREATE TABLE records (value INTEGER)')
+        connection.execute('INSERT INTO records VALUES (1)')
+    args.retire_staging = True
+    first = migration.migrate_catalog(repo, args, [entry])
+    first_row = first['datasets']['private']
+    assert first_row['state'] == 'verified' and first_row['owned_scratch_retirement']['state'] == 'retired'
+    original = [migration._preparation_path(args, 'private'), Path(first_row['recovery_receipt']),
+        Path(first_row['owned_scratch_retirement']['receipt'])]
+    original += list((args.migration_state/'recovery').glob('private-state-*.json'))
+    original_bytes = {path: path.read_bytes() for path in original}
+    first_control = json.loads(original_bytes[original[0]])['controls']['status.json']
+    assert not Path(first_control['path']).exists()
+
+    (source/'status.json').write_text('{"version": 2}')
+    with sqlite3.connect(source/'queue.sqlite3') as connection:
+        connection.execute('INSERT INTO records VALUES (2)')
+    observed = migration.time.time()
+    migration._arm_whole_root_refresh(args.migration_state, first,
+        (observed, 'private', 'private'), observed=observed)
+    migration.atomic_write_json(args.migration_state/'progress.json', first)
+    args.whole_root_refresh_allowed = True
+    second = migration.migrate_catalog(repo, args, [entry])['datasets']['private']
+    assert second['state'] == 'verified', second.get('error')
+    assert second['freshness_refresh']['source_freshness_checked']
+    assert second['manifest_sha256'] != first_row['manifest_sha256']
+    active = migration._source_refresh_control_root(args.migration_state, 'private', second['freshness_refresh'])
+    assert Path(second['recovery_receipt']) == active/'recovery/private.json'
+    assert Path(second['owned_scratch_retirement']['receipt']) == active/'scratch-retirement/private.json'
+    assert second['owned_scratch_retirement']['state'] == 'retired'
+    new_preparation = json.loads((active/'preparations/private.json').read_bytes())
+    assert new_preparation['controls']['status.json']['sha256'] != first_control['sha256']
+    assert (new_preparation['sqlite_states'][0]['snapshot_id']
+            != json.loads(original_bytes[original[0]])['sqlite_states'][0]['snapshot_id'])
+    assert all(path.read_bytes() == raw for path, raw in original_bytes.items())
+
+
+def test_openbb_resumes_past_a_retired_disposable_ownership_index(setup):
+    repo, _, entries, args, _ = setup
+    source = repo / 'data_openBB'
+    state = source / '_state'
+    scratch = state / 'file-audit-abcdefgh'
+    scratch.mkdir(parents=True)
+    durable = state / 'openbb_archive.sqlite3'
+    for database in (durable, scratch / 'owners.sqlite3'):
+        with sqlite3.connect(database) as connection:
+            connection.execute('CREATE TABLE records (value INTEGER)')
+            connection.execute('INSERT INTO records VALUES (1)')
+    entry = {**entries[1], 'dataset': 'local-openbb', 'source': str(source)}
+    pending = {'source_relative': '_state/file-audit-01234567/owners.sqlite3',
+               'native_backup_state': 'pending', 'retained_snapshot_staging': str(repo / 'original-intent')}
+    journal = migration._preparation_path(args, entry['dataset'])
+    migration.atomic_write_json(journal, {
+        'contract': migration.CONTRACT, 'dataset': entry['dataset'], 'source': str(source),
+        'state': 'preparing', 'sqlite_states': [pending],
+    })
+
+    result = migration.migrate_catalog(repo, args, [entry])['datasets'][entry['dataset']]
+    assert result['state'] == 'verified', result.get('error')
+    prepared = json.loads(journal.read_bytes())
+    assert prepared['excluded_disposable_audit_intents'] == [pending]
+    assert [row['source_relative'] for row in prepared['sqlite_states']] == ['_state/openbb_archive.sqlite3']
+    assert (scratch / 'owners.sqlite3').is_file()
+
+
+@pytest.mark.parametrize('change_database', [False, True])
+def test_finmind_prepared_delta_resumes_exact_sqlite_and_control_batches(setup, monkeypatch, change_database):
+    repo, cold, entries, args, policy = setup
+    source = repo/'data_finmind'
+    source.mkdir()
+    entry = {**entries[1], 'dataset':'finmind-free', 'source':str(source)}
+    (source/'status.json').write_text('{"version":1}')
+    (source/'history_status.json').write_text('{"retained":true}')
+    database = source/'queue.sqlite3'
+    with sqlite3.connect(database) as connection:
+        connection.execute('CREATE TABLE records(value INTEGER)')
+        connection.execute('INSERT INTO records VALUES (10)')
+    monkeypatch.setattr(migration, 'FROZEN_CONTROLS_INLINE_LIMIT', 0)
+    first = migration.migrate_catalog(repo, args, [entry])
+    baseline = first['datasets']['finmind-free']
+    assert baseline['state'] == 'verified', baseline.get('error')
+    initial = baseline['publication']['prepared_batch_delta']
+    assert initial['baseline_bound'] is False
+    assert initial['counts']['controls'] == {'members':2,'changed':2,'unchanged':0}
+    prior_database, = baseline['publication']['sqlite_states']
+    assert Path(initial['receipt']).is_file()
+
+    (source/'status.json').write_text('{"version":2}')
+    if change_database:
+        with sqlite3.connect(database) as connection:
+            connection.execute('UPDATE records SET value=20')
+    now = migration.time.time()
+    migration._arm_whole_root_refresh(args.migration_state, first, (now,'finmind-free',source.name), observed=now)
+    migration.atomic_write_json(args.migration_state/'progress.json', first)
+    args.whole_root_refresh_allowed = True
+    native_publish = migration.publish_packed_snapshot
+    native_reuse = migration._reuse_finmind_sqlite
+    reuse_attempts = []
+
+    def track_reuse(*call_args):
+        fixed = native_reuse(*call_args)
+        reuse_attempts.append(fixed is not None)
+        return fixed
+
+    def interrupt(root, dataset, original, **options):
+        if dataset == 'finmind-free':
+            raise SnapshotError('interrupted after closing prepared batches')
+        return native_publish(root, dataset, original, **options)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(migration, '_reuse_finmind_sqlite', track_reuse)
+        interrupted.setattr(migration, 'publish_packed_snapshot', interrupt)
+        failed = migration.migrate_catalog(repo, args, [entry])
+    row = failed['datasets']['finmind-free']
+    assert row['state'] == 'waiting_retry', row.get('error')
+    assert reuse_attempts == [not change_database]
+    active = migration._source_refresh_control_root(args.migration_state,'finmind-free',row['freshness_refresh'])
+    first_delta, = (active/'finmind-prepared-deltas').glob('*.json')
+    row['retry_at_unix'] = 0
+    migration.atomic_write_json(args.migration_state/'progress.json', failed)
+    monkeypatch.setattr(migration, '_snapshot_sqlite',
+                        lambda *_a, **_kw: pytest.fail('retry created a second native backup'))
+    resumed = migration.migrate_catalog(repo, args, [entry])['datasets']['finmind-free']
+    assert resumed['state'] == 'verified', resumed.get('error')
+    current = resumed['publication']['prepared_batch_delta']
+    assert Path(current['receipt']) == first_delta
+    assert current['baseline_bound'] is True
+    assert current['counts']['sqlite'] == {'members':1,'changed':int(change_database),
+                                          'unchanged':int(not change_database)}
+    report = json.loads(first_delta.read_bytes())
+    assert report['base']['manifest_sha256'] == baseline['manifest_sha256']
+    assert set(report['scopes']['controls']['changed']) == {'status.json'}
+    assert report['scopes']['controls']['unchanged'] == 1
+    updated_database, = resumed['publication']['sqlite_states']
+    assert (updated_database['manifest_sha256'] == prior_database['manifest_sha256']) is not change_database
+    history = migration.private_history_root(cold, policy)
+    saved = resolve_latest_packed(history, 'finmind-free')
+    assert (fetch_packed_snapshot(history, repo/'restore', saved)/'status.json').read_text() == '{"version":2}'
+
+
+def test_finmind_daily_head_does_not_rebuild_an_exact_prepared_history(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    from scripts import prepare_finmind_cold_history as handoff
+
+    cold, state, alias = (tmp_path/name for name in ('D','workspace','data_finmind'))
+    fixed = SimpleNamespace(manifest_sha256='a'*64)
+    checked = []
+    scoped = {}
+    for role in handoff.history.HISTORY_TREES:
+        path = alias/'complement'/role/'USStockPriceMinute'
+        path.mkdir(parents=True)
+        scoped[role] = {'source_root_generation':handoff.signature(path)}
+    report = {'contract':handoff.history.STATE,'phase':'waiting_reader_cutover','manifest_sha256':fixed.manifest_sha256,
+        'snapshot_id':'older-fixed-D-history','scoped_C_reconstruction':scoped,'independent_full_recovery_verified':True}
+    monkeypatch.setattr(handoff.packed, 'resolve_packed_snapshot_id', lambda *_a,**_kw: fixed)
+    monkeypatch.setattr(handoff.provider, 'load', lambda: {'providers':{'finmind':{'alias':str(alias)}}})
+    monkeypatch.setattr(handoff.provider, 'check_entry', lambda *_: None)
+
+    def existing_index(authority, selected, document):
+        checked.append((authority, selected, document))
+        return nullcontext()
+
+    monkeypatch.setattr(handoff.history, 'open_index', existing_index)
+    assert handoff._fixed_handoff_already_prepared(cold,state,report)
+    assert checked == [(cold,fixed,state/(fixed.manifest_sha256+'.json'))]
+    (alias/'complement/receipts/USStockPriceMinute/changed').touch()
+    assert not handoff._fixed_handoff_already_prepared(cold,state,report)
+
+
+def test_finmind_resumes_exact_C_comparison_after_restart_while_next_catalog_is_processing(tmp_path, monkeypatch):
+    from scripts import prepare_finmind_cold_history as handoff
+
+    work = tmp_path/'E'
+    state = work/'migration'/handoff.history.STATE
+    (state/'D-recovery').mkdir(parents=True)
+    sha = 'c'*64
+    old = SimpleNamespace(manifest={'dataset':'finmind-free','snapshot_id':'original','source':{'files':7}},
+                          manifest_sha256=sha)
+    (state/'progress.json').write_text(json.dumps({'contract':handoff.history.STATE, 'phase':'comparing_C_history',
+        'snapshot_id':'original','manifest_sha256':sha}))
+    proof = {'dataset':'finmind-free', 'snapshot_id':'original', 'manifest_sha256':sha,
+             'full_original_file_reconstruction_verified':True, 'independently_reconstructed_files':7}
+    path = state/'D-recovery'/(sha+'.json')
+    path.write_text(json.dumps(proof))
+    monkeypatch.setattr(handoff, '_operation_directory', lambda: tmp_path/'operations')
+    monkeypatch.setattr(handoff.history, 'RETENTION', tmp_path/'retention')
+    monkeypatch.setattr(handoff, '_verified_row', lambda _: {})
+    monkeypatch.setattr(handoff.volume,'configuration',lambda:{'cold_root':str(tmp_path/'D'),'mount_point':str(work)})
+    monkeypatch.setattr(handoff.packed,'resolve_packed_snapshot_id',lambda _c,_d,s,**_: old if s=='original' else None)
+    seen = []
+    monkeypatch.setattr(handoff,'advance',lambda *,fixed: seen.append(fixed))
+    handoff.resume_verified()
+    assert seen == [old]
+    path.write_text(json.dumps({**proof, 'independently_reconstructed_files':6}))
+    handoff.resume_verified()
+    assert seen == [old]
+
+
+def test_refresh_control_writes_stay_in_the_current_catalog_operation(tmp_path):
+    previous = tmp_path/('a'*16+'-'+'b'*32)/'freshness-history/private'/('c'*64+'.json')
+    previous.parent.mkdir(parents=True)
+    previous.write_text('{}')
+    operation = tmp_path/('d'*16+'-'+'e'*32)
+    refresh = {'contract':'stockagent.whole_root_refresh.v1', 'previous_receipt':str(previous)}
+    assert migration._source_refresh_control_root(operation, 'private', refresh) == (
+        operation/'freshness-history/private'/('c'*64))
+    with pytest.raises(SnapshotError, match='escaped its original catalog operations'):
+        migration._source_refresh_control_root(operation/'unrelated', 'private', refresh)
+
+
+def test_private_publisher_honors_dataset_pack_layout_and_next_increment_inherits_it(setup):
+    repo,cold,entries,args,policy=setup
+    entry={**entries[1],'pack_layout':'source-dataset-v1','pack_target_bytes':1024,
+           'large_file_layout':'whole-file-v1'}
+    first,_=migration._private_publish(repo,entry,args,cold,policy,entries)
+    assert first.manifest['archive']['new_pack_layout']=='source-dataset-v1'
+    assert first.manifest['archive']['new_pack_target_bytes']==1024
+    inherited={key:value for key,value in entry.items()
+               if key not in ('pack_layout','pack_target_bytes','large_file_layout')}
+    (repo/'private'/'new.txt').write_bytes(b'new raw observation -1')
+    second,_=migration._private_publish(repo,inherited,args,cold,policy,entries)
+    assert second.manifest['archive']['new_pack_layout']=='source-dataset-v1'
+    from stockagent.data_sync.packed_snapshots import fetch_packed_snapshot
+    private=migration.private_history_root(cold,policy)
+    restored=fetch_packed_snapshot(private,repo/'restored',second)
+    assert (restored/'raw.txt').read_text()=='private'
+    assert (restored/'new.txt').read_bytes()==b'new raw observation -1'
+
+
+def test_private_publisher_requires_and_honors_explicit_v3_reader(setup, monkeypatch):
+    import copy
+    import hashlib
+    from stockagent.data_sync import packed_snapshots as packed, packed_alias_v3 as aliases
+    from stockagent.data_sync import packed_metadata, workspace_volume
+    repo,cold,entries,args,policy=setup
+    monkeypatch.setattr(workspace_volume, 'ENROLLMENT', repo/'unenrolled-test-volume.json')
+    monkeypatch.setattr(packed_metadata, 'METADATA_SCRATCH_ROOT', repo)
+    entry=entries[1]
+    old,_=migration._private_publish(repo,entry,args,cold,policy,entries)
+    private=migration.private_history_root(cold,policy)
+    # One unique member is also a valid v3 archive. Keep its original bytes,
+    # inventory and physical object, and install an explicit test-only v3 head.
+    manifest=copy.deepcopy(old.manifest)
+    manifest['schema_version']=aliases.SCHEMA_VERSION
+    manifest['archive']['format']=aliases.ARCHIVE_FORMAT
+    for item in manifest['archive']['objects']:
+        item['stored_file_count']=item['file_count']
+        item['stored_logical_bytes']=item['logical_bytes']
+    raw=packed._canonical_json_bytes(manifest)
+    old.manifest_path.write_bytes(raw)
+    head=json.loads(old.head_path.read_text())
+    head['manifest_sha256']=hashlib.sha256(raw).hexdigest()
+    old.head_path.write_text(json.dumps(head))
+    packed.verify_packed_snapshot(private,packed.resolve_latest_packed(private,'private'),reconstruct_all=True)
+    (repo/'private'/'copy.txt').write_bytes(b'private')
+    with pytest.raises(SnapshotError,match='explicit v3 reader capability'):
+        migration._private_publish(repo,entry,args,cold,policy,entries)
+    enrolled={**entry,'reader_contract':'packed-v3-content-alias'}
+    saved,_=migration._private_publish(repo,enrolled,args,cold,policy,entries)
+    assert saved.manifest['schema_version']==3
+    rows={row['path']:row for row in packed._iter_inventory(private,saved.manifest)}
+    assert rows['raw.txt']['storage']==rows['copy.txt']['storage']
+    assert {row['sha256'] for row in saved.manifest['archive']['objects']}=={
+        row['sha256'] for row in manifest['archive']['objects']}
+    proof=packed.verify_packed_snapshot(private,saved,reconstruct_all=True)
+    assert proof['independently_reconstructed_files']==2
+    restored=packed.fetch_packed_snapshot(private,repo/'restored-v3',saved)
+    assert (restored/'raw.txt').read_bytes()==(restored/'copy.txt').read_bytes()==b'private'
+
+
+@pytest.mark.parametrize('binding_root,contract,expected',[
+    ('data_fixture','packed-v3-content-alias','packed-v3-content-alias'),
+    ('data_fixture','packed-v2-chunks','packed-v2-chunks'),
+    ('data_fixture/subtree','packed-v3-content-alias','packed-v2-chunks'),
+])
+def test_whole_root_preservation_inherits_only_exact_root_reader(setup,binding_root,contract,expected):
+    repo,cold,entries,args,policy=setup
+    root=repo/'data_fixture';(root/'subtree').mkdir(parents=True)
+    policy={**policy,'roots':{'data_fixture':{}}}
+    entry={**entries[1],'source':str(repo/binding_root),'reader_contract':contract,
+           'excluded_subtrees':['omitted']}
+    selected=migration.migration_entries(repo,[entry],policy)
+    added=next(row for row in selected if row['dataset']=='local-fixture')
+    assert added['reader_contract']==expected
+    assert added['publish'] is False
+    assert added['source']==str(root)
+
+
 def test_pending_priority_changes_only_untouched_order_with_real_recovery(setup):
     repo, _, entries, args, _ = setup
     args.maximum_attempted_sources = 1
@@ -447,6 +1313,30 @@ def test_queue_preference_never_outranks_committed_recovery_or_oldest_retry():
     priorities = migration._pending_source_priorities(['finmind', 'retry-new'], entries)
     assert [row['dataset'] for row in migration._source_step_order(entries, rows, priorities)] == [
         'bulk', 'finmind', 'finlab', 'retry-old', 'retry-new']
+
+
+def test_binance_retry_gets_a_turn_only_for_the_old_uncommitted_inventory():
+    entries = [{'dataset': name} for name in ['fixed', 'untouched', 'binance']]
+    waiting = {'state': 'waiting_retry', 'freshness_refresh': {'source_root': 'data_binance'},
+               'last_failure': {'error_type': 'IncompleteIncrementalWorkspace',
+                   'error': 'incremental workspace omits previously published files: 1m/.progress.json.12.345.tmp'}}
+    rows = {'fixed': {'state': 'waiting_retry', 'snapshot_id': 'verified-base'},
+            'untouched': {'state': 'pending'}, 'binance': waiting}
+    priorities = {'binance': 0}
+    assert [entry['dataset'] for entry in migration._source_step_order(entries, rows, priorities)] == [
+        'fixed', 'binance', 'untouched']
+    waiting['last_failure']['error'] = 'incremental workspace omits previously published files: 1m/BTCUSDT_features.parquet'
+    assert [entry['dataset'] for entry in migration._source_step_order(entries, rows, priorities)] == [
+        'fixed', 'untouched', 'binance']
+    waiting.update(attempt_id='new', last_interruption={'state': 'processing', 'attempt_id': 'old',
+        'reason': 'previous_activity_released_exclusive_operation_owner'})
+    assert migration._source_step_order(entries, rows, priorities)[1]['dataset'] == 'untouched'
+    waiting['last_interruption']['attempt_id'] = 'new'
+    assert migration._source_step_order(entries, rows, priorities)[1]['dataset'] == 'binance'
+    rows['finmind-free'] = {'state': 'waiting_retry', 'E_capacity_wait': {'requested_growth_bytes': 20}}
+    assert [entry['dataset'] for entry in migration._source_step_order(
+        [*entries, {'dataset': 'finmind-free'}], rows, priorities, resume_capacity_wait=True)
+    ][:2] == ['fixed', 'finmind-free']
 
 
 def test_bad_source_link_waits_for_real_change_then_finishes_original_recovery(setup):
@@ -565,6 +1455,8 @@ def test_full_cold_volume_waits_without_spending_attempt_and_wakes_on_capacity(t
 
 
 def test_d_cold_floor_matches_native_writer_without_spending_attempt(tmp_path, monkeypatch):
+    from stockagent.data_sync import archive_schedule
+    monkeypatch.setattr(archive_schedule,'return_capacity_turn',lambda *_:(0,0))
     entry = {'dataset': 'pending', 'source': str(tmp_path)}
     row = {'state': 'pending', 'attempts': 0}
     monkeypatch.setattr(migration.shutil, 'disk_usage', lambda _: SimpleNamespace(free=13 * 1024**3))
@@ -576,6 +1468,481 @@ def test_d_cold_floor_matches_native_writer_without_spending_attempt(tmp_path, m
     assert not migration._source_precondition_wait(entry, row, {}, retry_seconds=60,
                                                     cold=Path('/srv/stockagent-packed'))
     assert row['attempts'] == 0 and 'capacity_wait' not in row
+    monkeypatch.setattr(archive_schedule,'return_capacity_turn',lambda *_:(0,8*1024**3))
+    assert migration._source_precondition_wait(entry,row,{},retry_seconds=60,cold=Path('/srv/stockagent-packed'))
+    assert row['capacity_wait']['minimum_write_headroom_bytes']==40*1024**3
+    assert not migration._source_precondition_wait(entry,{**row,'snapshot_id':'already-published'},
+                                                  {},retry_seconds=60,cold=Path('/srv/stockagent-packed'))
+
+
+@pytest.mark.parametrize('outcome', ['ready', 'capacity_consumed', 'timeout', 'stop'])
+def test_sealed_D_batch_waits_only_for_its_original_writer(tmp_path, monkeypatch, outcome):
+    from stockagent.data_sync import cold_tiers, packed_snapshots, workspace_volume
+
+    lock = tmp_path / 'cold-install-write-owner.lock'
+    reserve, encoded_bytes = 32 * 1024**3, 65537
+    monkeypatch.setattr(workspace_volume, 'path', lambda _: tmp_path)
+    monkeypatch.setattr(migration, '_source_cold_minimum', lambda _: reserve)
+    elapsed, observations, capacities = [0], [], []
+    monkeypatch.setattr(migration.time, 'monotonic', lambda: elapsed[0])
+    def live_capacity(_):
+        with pytest.raises(PackedPublicationBusy), packed_snapshots._try_publication_lock(lock):
+            pytest.fail('capacity sampled outside the canonical writer lease')
+        capacities.append(outcome)
+        return SimpleNamespace(free=reserve + (65536 if outcome == 'capacity_consumed' else 2 * 65536))
+    monkeypatch.setattr(migration.shutil, 'disk_usage', live_capacity)
+
+    with lock.open('w') as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        @contextmanager
+        def owner_wait(owner, seconds):
+            inode = lock.stat()
+            assert owner.path == lock and owner.identity == (inode.st_dev, inode.st_ino)
+            assert 0 < seconds <= 5
+            elapsed[0] += seconds
+            if outcome in {'ready', 'capacity_consumed'}:
+                fcntl.flock(held, fcntl.LOCK_UN)
+                with packed_snapshots._try_publication_lock(lock):
+                    yield True
+            else:
+                yield False
+        monkeypatch.setattr(cold_tiers.ColdTierOwnerBusy, 'acquire_after_wait', owner_wait)
+        admission = migration._publication_write_admission(encoded_bytes, progress=observations.append,
+            stopped=lambda: outcome == 'stop' and elapsed[0] > 0)
+        if outcome == 'ready':
+            with admission as actual_reserve:
+                assert actual_reserve == reserve
+        else:
+            exception = {'capacity_consumed': migration._PublicationObjectCapacity,
+                         'timeout': PackedPublicationBusy, 'stop': InterruptedError}[outcome]
+            with pytest.raises(exception), admission:
+                pytest.fail('write admitted without capacity or the canonical writer')
+    assert elapsed[0] == (60 if outcome == 'timeout' else 5)
+    assert capacities == ([outcome] if outcome in {'ready', 'capacity_consumed'} else [])
+    assert observations and all(row == {'stage': 'waiting_D_publication_turn', 'acceptance': False,
+        'batch_D_encoded_bytes': encoded_bytes, 'batch_E_growth_bytes': 0} for row in observations)
+    with packed_snapshots._try_publication_lock(lock):
+        pass
+
+
+def test_installed_seal_advances_a_waiting_reader_source_once():
+    seal = {'bytes':17,'encoded_sha256':'a'*64}
+    rows = {'local-bybit':{'state':'waiting_retry','started_at_utc':'01','pending_D_object_bytes':50},
+            'finmind-free':{'state':'waiting_retry','started_at_utc':'00','installed_D_seal':seal}}
+    entries = [{'dataset':name} for name in rows]
+    assert migration._source_step_order(entries,rows,{})[0]['dataset']=='finmind-free'
+    rows['finmind-free']['scheduled_D_seal_sha256'] = seal['encoded_sha256']
+    assert migration._source_step_order(entries,rows,{})[0]['dataset']=='local-bybit'
+
+
+def test_migration_workspace_recovery_can_resume_before_a_daily_retry():
+    rows = {'daily': {'state':'waiting_retry', 'started_at_utc':'00', 'freshness_refresh':{'source_root':'daily'}},
+            'finmind-free': {'state':'waiting_retry', 'started_at_utc':'01', 'E_capacity_wait':{'requested_growth_bytes':20}}}
+    entries = [{'dataset':name} for name in rows]
+    assert migration._source_step_order(entries, rows, {})[0]['dataset'] == 'daily'
+    assert migration._source_step_order(entries, rows, {}, resume_capacity_wait=True)[0]['dataset'] == 'finmind-free'
+
+
+def test_frozen_preparation_wait_owns_the_original_inode_through_release(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    ready, release = Event(), Event()
+    directory = tmp_path/'operation'
+    def active():
+        with migration._operation_owner(directory):
+            ready.set()
+            assert release.wait(5)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(active)
+        assert ready.wait(5)
+        with pytest.raises(migration._MigrationOwnerBusy):
+            with migration._operation_owner(directory,wait_seconds=.1):
+                pass
+        release.set()
+        with migration._operation_owner(directory,wait_seconds=3) as fd:
+            assert os.path.samestat(os.fstat(fd),(directory/'owner.lock').stat())
+            with pytest.raises(migration._MigrationOwnerBusy):
+                with migration._operation_owner(directory):
+                    pass
+        running.result()
+
+
+def test_continuous_migration_alternates_closed_local_work_and_other_capacity_retries():
+    rows = {'local-bybit':{'state':'pending','domain':'host_private','attempts':2,'attempt_id':'a'*32,
+                           'retry_at_unix':0,'started_at_utc':'02'},
+            'finmind-free':{'state':'waiting_retry','E_capacity_wait':{'requested_growth_bytes':4},'started_at_utc':'01'},
+            'untouched':{'state':'pending','attempts':0}}
+    entries = [{'dataset':name} for name in rows]
+    def first(previous=False):
+        return migration._source_step_order(entries,rows,{},resume_capacity_wait=True,
+            previous_preparation_turn=previous)[0]['dataset']
+    assert first() == 'local-bybit' and first(True) == 'finmind-free'
+    rows['finmind-free']['installed_D_seal'] = {'bytes':100,'encoded_sha256':'b'*64}
+    assert first() == first(True) == 'finmind-free'
+
+
+@pytest.mark.parametrize('verifying', [True,False])
+def test_workspace_retirement_turn_yields_only_for_fresh_matching_pressure(tmp_path, monkeypatch, verifying):
+    from stockagent.data_sync import packed_object_placement
+    op = {'plan_sha256':'1'*64,'datasets':{'news-fulltext-local':{'domain':'host_private'}}}
+    item = {'dataset':'news-fulltext-local','manifest_sha256':'b'*64,'operation':tmp_path.name,
+            'plan_sha256':op['plan_sha256'],'allocated_bytes':100}
+    evidence = {'contract':'stockagent.frozen_preparation_retirement.v1','observed_at_epoch':500,
+        **({'state':'verifying','progress':{**item,'stage':'waiting_catalog_retirement_turn','target_bytes':96}}
+           if verifying else {'state':'deferred','decision':{'state':'deferred','target_bytes':96,
+                                                           'waiting_catalog_retirement':item}})}
+    monkeypatch.setattr(packed_object_placement,'WORKSPACE',tmp_path)
+    monkeypatch.setattr(migration.shutil,'disk_usage',lambda path: SimpleNamespace(free=95))
+    grant = migration._due_workspace_retirement_turn(tmp_path,op,evidence,501)
+    assert grant == {'dataset':'news-fulltext-local','manifest_sha256':'b'*64,'granted_at_epoch':501}
+    assert not migration._due_workspace_retirement_turn(tmp_path,op,evidence,802)
+    assert not migration._due_workspace_retirement_turn(tmp_path,{**op,'plan_sha256':'9'*64},evidence,501)
+    assert not migration._due_workspace_retirement_turn(tmp_path,{**op,'workspace_retirement_turn':grant},evidence,502)
+    monkeypatch.setattr(migration.shutil,'disk_usage',lambda path: SimpleNamespace(free=96))
+    assert not migration._due_workspace_retirement_turn(tmp_path,op,evidence,501)
+
+
+def test_futures_code_table_is_pinned_to_its_matching_receipt_across_publisher_changes(tmp_path, monkeypatch):
+    source, stage = tmp_path/'data_tw_futures', tmp_path/'frozen'
+    source.mkdir()
+    stage.mkdir()
+    name = 'taifex_contract_codes.csv'
+    manifest = 'taifex_contract_codes.manifest.json'
+    def receipt(data):
+        return {'dataset':'taifex_contract_codes', 'size':len(data), 'sha256':hashlib.sha256(data).hexdigest()}
+    old_data, new_data = b'code\nold\n', b'code\nnew\n'
+    old = stage/manifest
+    old.write_text(json.dumps(receipt(old_data)))
+    old_record = {'path': str(old), 'sha256': hashlib.sha256(old.read_bytes()).hexdigest(), 'bytes': old.stat().st_size}
+    (source/name).write_bytes(new_data)
+    (source/manifest).write_text(json.dumps(receipt(new_data)))
+    frozen = {manifest: old_record}
+    monkeypatch.setattr(migration, '_require_capture_headroom', lambda *_: None)
+    migration._freeze_futures_contract_catalog(source, stage, frozen, [])
+    assert Path(frozen[name]['path']).read_bytes() == new_data
+    assert json.loads(Path(frozen[manifest]['path']).read_bytes()) == receipt(new_data)
+    assert frozen[manifest]['previous_observed_receipt'] == old_record
+    assert json.loads(old.read_bytes()) == receipt(old_data)
+    (source/name).write_bytes(b'pending later receipt')
+    migration._freeze_futures_contract_catalog(source, stage, frozen, [])
+    assert Path(frozen[name]['path']).read_bytes() == new_data
+    with pytest.raises(migration.SnapshotError, match='matching producer receipt'):
+        migration._freeze_futures_contract_catalog(source, stage, {}, [])
+
+
+def test_completed_reader_preflight_earns_one_source_turn_and_cannot_activate_reader(tmp_path, monkeypatch):
+    from stockagent.data_sync import finmind_history_reader as history, retirement_turn
+    sha = 'a'*64
+    row = {'domain':'host_private','state':'waiting_retry', 'E_capacity_wait':{'requested_growth_bytes':1}}
+    report = {'contract':history.STATE, 'phase':'waiting_reader_cutover','reader_activated':False,
+              'manifest_sha256':sha,'independent_full_recovery_verified':True,'D_count_shortfall':{},
+              'scoped_C_reconstruction':dict.fromkeys(history.HISTORY_TREES,{})}
+    proof = {'contract':'stockagent.finmind_deployed_reader_preflight.v1','manifest_sha256':sha,
+             'isolated_mounts':True,'reader_activated':False,
+             'readers':{'research':{'checked':3},'downloader':{'checked':1}}}
+    migration.atomic_write_json(tmp_path/'progress.json',report)
+    assert migration._finmind_reader_turn(tmp_path,row) is None
+    migration.atomic_write_json(tmp_path/'deployed-reader-preflight.json',proof)
+    assert migration._finmind_reader_turn(tmp_path,row) == sha
+    operation = tmp_path/'interrupted-catalog'
+    attempt, seal = 'b'*32, 'c'*64
+    receipt = operation/'interruptions/finmind-free'/('d'*32+'.json')
+    receipt.parent.mkdir(parents=True)
+    (operation/'publication').mkdir()
+    cause = 'previous_activity_released_exclusive_operation_owner'
+    stopped = {**row,'reader_publication_turn_sha256':sha,'attempt_id':attempt,'scheduled_D_seal_sha256':seal,
+               'installed_D_seal':{'encoded_sha256':seal},'last_interruption':{'attempt_id':attempt,
+                   'state':'processing','reason':cause,'receipt':str(receipt)}}
+    migration.atomic_write_json(receipt,{'attempt_id':attempt,'reason':cause,'source_retirement':False,
+                          'scheduled_D_seal_sha256':seal,'shutdown_interruption':{'reason':'canonical_activity_stop_requested'}})
+    sample = {'dataset':'finmind-free','attempt_id':attempt,'acceptance':False,'stage':'reading_cached_source_census'}
+    migration.atomic_write_json(operation/'publication/finmind-free.json',sample)
+    earned=migration._finmind_reader_turn(tmp_path,stopped,operation=operation)
+    assert earned and earned!=sha
+    assert migration._finmind_reader_turn(tmp_path,{**stopped,'reader_publication_turn_sha256':earned},operation=operation) is None
+    migration.atomic_write_json(operation/'publication/finmind-free.json',{**sample,'attempt_id':'e'*32})
+    assert migration._finmind_reader_turn(tmp_path,stopped,operation=operation) is None
+    rows={'local-bybit':{**row,'pending_D_object_bytes':100},'finmind-free':row}
+    entries=[{'dataset':key} for key in rows]
+    assert migration._source_step_order(entries,rows,{},resume_capacity_wait=True,
+        reader_dependencies=('finmind-free',))[0]['dataset']=='finmind-free'
+    assert migration._finmind_reader_turn(tmp_path,{**row,'reader_publication_turn_sha256':sha}) is None
+    contended = {**row, 'reader_publication_turn_sha256':sha, 'error_type':'PackedPublicationBusy'}
+    for lock in (retirement_turn.INTENT_LOCK_NAME, retirement_turn.LOCK_NAME):
+        assert migration._finmind_reader_turn(tmp_path, {**contended, 'error':f'publication owner busy: {lock}'}) == sha
+    assert migration._finmind_reader_turn(tmp_path,
+        {**contended, 'error':'publication owner busy: cold-install-write-owner.lock'}) is None
+    from stockagent.data_sync import packed_object_placement as placement
+    failure = {**row, 'reader_publication_turn_sha256':sha, 'error_type':'SnapshotError',
+               'error':'placed archive reader rollout is missing or changed', 'started_at_utc':'before acceptance'}
+    monkeypatch.setattr(placement, 'reader_rollout_confirms_retry', lambda _, stamp: stamp == 'before acceptance')
+    assert migration._finmind_reader_turn(tmp_path, failure) == sha
+    assert migration._finmind_reader_turn(tmp_path, {**failure, 'started_at_utc':'after acceptance'}) is None
+    assert migration._finmind_reader_turn(tmp_path, {**failure, 'error':'source changed'}) is None
+    sponsor = {**failure,'error':'source file changed while packing: /source/data_finmind/sponsor/parquet/'
+              'TaiwanStockCashFlowsStatement/all/2026-06-30/history.parquet.manifest.json'}
+    repair = migration._finmind_reader_turn(tmp_path,sponsor)
+    assert repair and repair != sha
+    assert migration._finmind_reader_turn(tmp_path,{**sponsor,'reader_publication_turn_sha256':repair}) is None
+    assert migration._finmind_reader_turn(tmp_path,{**sponsor,'started_at_utc':'after acceptance'}) is None
+    interrupted = {**failure, 'attempt_id':'c'*32, 'reader_publication_turn_sha256':repair,
+                   'error':'Native batch failed (startup-eof, output_bytes=0); no metadata sent'}
+    event = {'dataset':'finmind-free','attempt_id':interrupted['attempt_id'],
+             'stage':'packing_changed_loose_files','acceptance':False}
+    operation = tmp_path/'operation'
+    (operation/'publication').mkdir(parents=True)
+    migration.atomic_write_json(operation/'publication/finmind-free.json', event)
+    turn = migration._finmind_reader_turn(tmp_path, interrupted, operation=operation)
+    assert turn and turn not in (sha, repair)
+    for fields in ({'attempt_id':'b'*32}, {'reader_publication_turn_sha256':turn},
+                   {'started_at_utc':'after acceptance'}, {'error':'different failure'}):
+        assert migration._finmind_reader_turn(tmp_path, {**interrupted, **fields}, operation=operation) is None
+    # A successful E snapshot returns the same journal to pending. It has
+    # not yet spent its physical D publication turn on that reader binding.
+    resumed = {**row,'reader_publication_turn_sha256':sha,'state':'pending','attempts':2,
+               'attempt_id':'a'*32,'retry_at_unix':0}
+    assert migration._finmind_reader_turn(tmp_path,resumed) == sha
+    assert migration._finmind_reader_turn(tmp_path,{**resumed,'retry_at_unix':100}) is None
+    assert migration._source_step_order(entries,rows,{},resume_capacity_wait=True)[0]['dataset']=='local-bybit'
+    for field,value in [('manifest_sha256','b'*64),('isolated_mounts',False),('readers',{'research':{'checked':3}})]:
+        migration.atomic_write_json(tmp_path/'deployed-reader-preflight.json',{**proof,field:value})
+        assert migration._finmind_reader_turn(tmp_path,row) is None
+    assert not report['reader_activated'] and row['state']=='waiting_retry'
+
+
+def test_source_turn_alternates_missing_and_established_baselines_without_delaying_commits():
+    rows = {name:{'state':'waiting_retry'} for name in ('first', 'daily', 'handoff', 'committed')}
+    rows['committed'] = {'state':'recovery', 'snapshot_id':'v1'}
+    entries = [{'dataset':name} for name in rows]
+    def order(previous, readers=()):
+        return [e['dataset'] for e in migration._source_step_order(entries, rows, {}, resume_daily=('daily',),
+            missing_baselines={'first', 'handoff'}, previous_missing_baseline=previous, reader_dependencies=readers)]
+    assert order(False)[:2] == ['committed','first']
+    assert order(True)[:2] == ['committed','daily']
+    assert order(True, ('handoff',))[:2] == ['committed','handoff']
+
+
+def test_paper_archive_reads_immutable_addresses_once_and_adopts_prior_capture(tmp_path):
+    from stockagent.data_sync.packed_snapshots import publish_packed_snapshot, verify_packed_snapshot
+    source, stage = tmp_path/'journal_objects', tmp_path/'controls'
+    source.mkdir()
+    payloads = {hashlib.sha256(data).hexdigest()+suffix:data for suffix, data in
+                [('.json', b'{"node":1}'), ('.json', b'{"node":2}'), ('.zst', b'compressed member')]}
+    for name, data in payloads.items():
+        (source/name).write_bytes(data)
+        (source/name).chmod(0o400)
+    (source/'status.json').write_text('{}')
+    fixed = migration._freeze_controls(source, stage, [], immutable_paper_journal=True)
+    assert set(fixed) == {'status.json'}
+    old_name = next(iter(payloads))
+    (stage/old_name).write_bytes(payloads[old_name])
+    fixed = migration._freeze_controls(source, stage, [], existing=fixed, immutable_paper_journal=True)
+    assert set(fixed) == {old_name, 'status.json'}
+    cold = tmp_path/'.local-state/private-history'
+    cold.mkdir(parents=True)
+    (cold/'private-history.json').write_text(json.dumps(dict.fromkeys(('shared_export','nas_export','source_retirement'), False)))
+    def publish():
+        return publish_packed_snapshot(cold, 'tw-paper-journal-objects', source, node_id='test',
+            private_observation_cohort=True, private_staging_file_rules=('paper_cas_pending_v1',),
+            file_overrides={name:Path(v['path']) for name,v in fixed.items()})
+    first = publish()
+    assert verify_packed_snapshot(cold, first, reconstruct_all=True)['independently_reconstructed_files'] == 4
+    corrupt = source/('0'*64+'.json')
+    corrupt.write_text('{}')
+    corrupt.chmod(0o400)
+    with pytest.raises(migration.SnapshotError, match='differs from its content address'):
+        publish()
+    assert migration.resolve_latest_packed(cold,'tw-paper-journal-objects').manifest_sha256 == first.manifest_sha256
+
+
+@pytest.mark.parametrize('reason',['filesystem_headroom_exhausted','source_workspace_backing_headroom_exhausted'])
+def test_catalog_staging_retries_only_competing_lease_admission_not_its_caller(tmp_path, monkeypatch, reason):
+    from contextlib import contextmanager
+    events, waits, entered = [], [], []
+    other = [20]
+    @contextmanager
+    def write(directory, size):
+        assert (directory,size)==(tmp_path,8)
+        if other[0]:
+            raise migration.CapacityDeferred(reason, available_bytes=115, minimum_free_bytes=100,
+                requested_growth_bytes=10, reserved_and_requested_growth_bytes=10+other[0])
+        entered.append(size)
+        yield 10
+    def release(wait):
+        waits.append(wait)
+        other[0] = 0
+    monkeypatch.setattr(migration,'_source_workspace_write',write)
+    monkeypatch.setattr(migration.time,'sleep',release)
+    with pytest.raises(migration.CapacityDeferred,match='inside_writer'):
+        with migration._catalog_staging_turn(tmp_path,8,wait_seconds=40,stopped=lambda:False,progress=events.append) as growth:
+            assert growth==10
+            raise migration.CapacityDeferred('inside_writer')
+    assert entered==[8] and waits==[1] and events[0]['stage']=='waiting_E_staging_turn'
+
+
+@pytest.mark.parametrize(('free','reserved','wait','stop'),[(105,30,40,False),(105,10,40,False),(115,30,0,False),
+                                                            (115,30,40,True)])
+def test_catalog_staging_returns_real_shortage_deadline_or_shutdown(tmp_path, monkeypatch, free,reserved,wait,stop):
+    def refuse(*_):
+        raise migration.CapacityDeferred('filesystem_headroom_exhausted', available_bytes=free,minimum_free_bytes=100,
+                                        requested_growth_bytes=10,reserved_and_requested_growth_bytes=reserved)
+    monkeypatch.setattr(migration,'_source_workspace_write',refuse)
+    monkeypatch.setattr(migration.time,'sleep',lambda _:pytest.fail('no independent grant could free this batch'))
+    with pytest.raises(InterruptedError if stop else migration.CapacityDeferred):
+        with migration._catalog_staging_turn(tmp_path,8,wait_seconds=wait,stopped=lambda:stop,progress=None):
+            pytest.fail('no space was admitted')
+
+
+def test_capacity_wait_requires_current_and_independent_reclaim(monkeypatch):
+    from stockagent.data_sync import packed_object_placement as placement
+    value = {'contract':'stockagent.finlab_capture_sharing.v1','state':'sharing',
+             'candidate_bytes':200,'released_allocation_bytes':120,'observed_at_epoch':990}
+    monkeypatch.setattr(migration.time, 'time', lambda:1000)
+    def receipt(path):
+        if path.name == 'finlab-capture-sharing.json':
+            return value
+        raise FileNotFoundError
+    monkeypatch.setattr(placement, 'regular_document', receipt)
+    directory = Path('/srv/stockagent-workspace/build/private-packed')
+    assert migration._active_workspace_relief(directory,80,'finmind-free')
+    assert not migration._active_workspace_relief(directory,81,'finmind-free')
+    assert not migration._active_workspace_relief(directory,1,'finlab-research')
+    assert not migration._active_workspace_relief(Path('/tmp'),1,'finmind-free')
+    value['observed_at_epoch'] = 800
+    assert not migration._active_workspace_relief(directory,1,'finmind-free')
+
+
+def test_short_capacity_wait_lends_the_writer_and_reuses_the_same_seal(tmp_path, monkeypatch):
+    from stockagent.data_sync import packed_snapshots as packed, workspace_volume
+
+    monkeypatch.setattr(workspace_volume, 'path', lambda _: tmp_path)
+    floor, free, events = 100000, [100000], []
+    lock = tmp_path/'cold-install-write-owner.lock'
+    monkeypatch.setattr(migration, '_source_cold_minimum', lambda _: floor)
+    monkeypatch.setattr(migration.shutil, 'disk_usage', lambda _: SimpleNamespace(free=free[0]))
+    def reclaim(_):
+        with packed._try_publication_lock(lock):
+            free[0] += 65536
+    monkeypatch.setattr(migration.time, 'sleep', reclaim)
+    with migration._publication_write_admission(8000, progress=events.append, capacity_wait_seconds=5) as reserve:
+        assert reserve == floor
+        with pytest.raises(packed.PackedPublicationBusy), packed._try_publication_lock(lock):
+            pytest.fail('write lost its physical admission')
+    assert [row['stage'] for row in events] == ['waiting_D_source_capacity']
+
+
+def test_only_new_measured_relief_for_this_seal_can_extend_capacity_wait(monkeypatch):
+    from stockagent.data_sync import archive_capacity_recovery as recovery, packed_object_placement as placement
+    wave = 100*1024**2
+    record = {'contract':recovery.CONTRACT, 'D_source_dataset':'finmind-free', 'D_source_wave_bytes':wave,
+              'observed_at_epoch':1000, 'stage_samples':[{'finished_epoch':980, 'saved':8*1024**2},
+                                                       {'finished_epoch':999, 'saved':0}]}
+    monkeypatch.setattr(placement,'regular_document',lambda *a,**kw:record)
+    monkeypatch.setattr(migration.time,'time',lambda:1001)
+    assert migration._source_seal_relief_progress('finmind-free',wave,950) == 980
+    assert migration._source_seal_relief_progress('finmind-free',wave,980) is None
+    assert migration._source_seal_relief_progress('finmind-free',wave+65536,950) is None
+    assert migration._source_seal_relief_progress('local-bybit',wave,950) is None
+    monkeypatch.setattr(migration.time,'time',lambda:1100)
+    assert migration._source_seal_relief_progress('finmind-free',wave,950) is None
+
+
+@pytest.mark.parametrize('allow_write', [True, False])
+def test_reclaim_credit_preserves_routing_once_while_competing_writer_spends_free_space(monkeypatch, allow_write):
+    from contextlib import nullcontext
+    from stockagent.data_sync import workspace_volume
+
+    clock = [1000.0]
+    observed_credits = []
+    def credit(dataset, rounded, since):
+        assert dataset == 'finmind-free' and rounded == 65536
+        observed_credits.append(since)
+        return 1004.0 if since < 1004.0 else None
+    def free(_):
+        return SimpleNamespace(free=65536 if allow_write and clock[0]>=1010 else 0)
+    monkeypatch.setattr(workspace_volume, 'path', lambda _: Path('/unused'))
+    monkeypatch.setattr(migration, '_publication_writer_turn', lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(migration, '_source_cold_minimum', lambda _: 0)
+    monkeypatch.setattr(migration, '_source_seal_relief_progress', credit)
+    monkeypatch.setattr(migration.shutil, 'disk_usage', free)
+    monkeypatch.setattr(migration.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(migration.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(migration.time, 'sleep', lambda seconds: clock.__setitem__(0, clock[0]+seconds))
+    admission = migration._publication_write_admission(8000, dataset='finmind-free',
+                    capacity_wait_seconds=5, preserve_work_seconds=20)
+    if allow_write:
+        with admission as reserved:
+            assert reserved == 0
+        assert observed_credits == [1000.0]
+    else:
+        with pytest.raises(migration._PublicationObjectCapacity), admission:
+            pytest.fail('a capacity credit cannot admit a write')
+        assert observed_credits == [1000.0, 1004.0]
+    assert clock[0] == 1010.0
+
+
+def test_cold_writer_keeps_one_kernel_wait_while_reporting_progress(tmp_path):
+    from stockagent.data_sync import cold_tiers
+    lock = tmp_path/'writer.lock'
+    lock.touch(mode=0o600)
+    info=lock.stat()
+    owner=cold_tiers.ColdTierOwnerBusy(lock.name,lock,(info.st_dev,info.st_ino))
+    heartbeats=[]
+    with lock.open('r+') as hold:
+        fcntl.flock(hold,fcntl.LOCK_EX)
+        def release():
+            heartbeats.append(True)
+            fcntl.flock(hold,fcntl.LOCK_UN)
+        # The first heartbeat releases the other open-file description.
+        # The same waiter acquires the inode and still owns it after reporting.
+        with owner.acquire_after_wait(12,heartbeat=release) as granted:
+            assert granted and heartbeats==[True]
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(hold,fcntl.LOCK_EX|fcntl.LOCK_NB)
+
+
+def test_source_census_turn_yields_only_global_owner_and_reacquires_before_publish(tmp_path):
+    top, operation = tmp_path/'all', tmp_path/'all/one'
+    top.mkdir()
+    current = top/'current.json'
+    current.write_text(json.dumps({'operation_directory':str(operation), 'plan_sha256':'fixed'}))
+    with migration._operation_owner(top) as descriptor, migration._operation_owner(operation):
+        with migration._local_census_turn(descriptor, current, (str(operation),'fixed'),
+                stopped=lambda:False, waiting=lambda:pytest.fail('uncontended turn waited')):
+            with migration._operation_owner(top):
+                with pytest.raises(migration.PackedPublicationBusy):
+                    with migration._operation_owner(operation):
+                        pytest.fail('another version worker acquired the current operation')
+        with pytest.raises(migration.PackedPublicationBusy):
+            with migration._operation_owner(top):
+                pytest.fail('the original global owner was not reacquired')
+
+
+def test_source_with_no_D_seal_prepares_at_floor_and_retry_uses_exact_size(tmp_path, monkeypatch):
+    from stockagent.data_sync import archive_schedule
+
+    gib = 1024**3
+    cold = Path('/srv/stockagent-packed')
+    entry = {'dataset':'local-bybit', 'source':str(tmp_path)}
+    row = {'state':'pending', 'attempts':0}
+    monkeypatch.setattr(archive_schedule, 'return_capacity_turn', lambda *_:(0,0))
+    monkeypatch.setattr(migration.shutil, 'disk_usage', lambda _:SimpleNamespace(free=33*gib))
+    assert not migration._source_precondition_wait(entry, row, {}, retry_seconds=60, cold=cold)
+    row['pending_D_object_bytes'] = gib+1
+    assert migration._source_precondition_wait(entry, row, {}, retry_seconds=60, cold=cold)
+    assert row['capacity_wait']['minimum_write_headroom_bytes'] == 33*gib + 65536
+    assert row['attempts'] == 0
+
+
+def test_catalog_poll_defers_when_its_original_operation_is_busy(tmp_path, monkeypatch):
+    def advance(*_args, **_kwargs):
+        with migration._operation_owner(tmp_path):
+            pytest.fail('the duplicate writer acquired the original operation')
+
+    monkeypatch.setattr(migration, '_advance_catalog_versions', advance)
+    with migration._operation_owner(tmp_path):
+        result = migration.advance_catalog_versions(tmp_path, {})
+    assert result == {'state': 'waiting_migration_owner'}
 
 
 def test_private_recovery_pause_rejects_unsafe_or_wrong_marker(tmp_path):
@@ -623,6 +1990,97 @@ def test_user_recovery_pause_retains_fixed_publication_and_resumes_without_repub
     assert resumed['state'] == 'verified'
     assert resumed['datasets']['public']['snapshot_id'] == fixed['snapshot_id']
     assert resumed['datasets']['public']['manifest_sha256'] == fixed['manifest_sha256']
+
+
+def test_migration_commit_skips_restore_and_leaves_normal_new_work_verified(setup, monkeypatch):
+    repo, _, entries, args, _ = setup
+    entry = next(row for row in entries if row['publish'])
+    args.continuous_migration = True
+    args.migration_restore_waiver = 'e'*64
+    with monkeypatch.context() as patch:
+        patch.setattr(migration, '_recover', lambda *a, **kw: pytest.fail('migration reconstructed originals'))
+        result = migration.migrate_catalog(repo, args, [entry])
+    fixed = result['datasets']['public']
+    assert result['state'] == fixed['state'] == 'migration_committed'
+    assert result['verified_datasets'] == 0 and result['migration_committed_datasets'] == 1
+    proof = json.loads(Path(fixed['migration_commit_receipt']).read_bytes())
+    assert proof['manifest_sha256'] == fixed['manifest_sha256']
+    assert proof['encoded_members_present_at_expected_size'] is True
+    assert proof['full_original_file_reconstruction_verified'] is False
+    assert not (args.migration_state/'recovery/public.json').exists()
+
+    args.continuous_migration = False
+    args.migration_restore_waiver = None
+    args.migration_state = args.migration_state.with_name('next-daily')
+    result = migration.migrate_catalog(repo, args, [entry])
+    assert result['state'] == 'verified'
+    assert result['verified_datasets'] == 1
+
+
+def test_failed_migration_commits_yield_to_runnable_sources():
+    entries = [{'dataset':name} for name in ('stale-commit','source','fresh-commit')]
+    rows = {'stale-commit':{'snapshot_id':'missing','state':'waiting_retry','error_type':'FileNotFoundError'},
+            'source':{'state':'waiting_retry'}, 'fresh-commit':{'snapshot_id':'fixed','state':'recovery'}}
+    assert [row['dataset'] for row in migration._source_step_order(
+        entries, rows, {}, failed_commit_tail=True)] == ['fresh-commit','source','stale-commit']
+
+
+def test_only_proved_post_commit_cleanup_can_retry_before_new_source(tmp_path):
+    dataset, request, digest = 'finlab-research', 'a'*64, 'b'*64
+    row = {'state':'waiting_retry', 'domain':'host_private', 'snapshot_id':'fixed',
+           'manifest_sha256':digest, 'attempt_id':'c'*32, 'error_type':'SnapshotError'}
+    (tmp_path/'migration-commits').mkdir()
+    (tmp_path/'recovery').mkdir()
+    accepted = {'contract':migration.MIGRATION_COMMIT_CONTRACT, 'dataset':dataset,
+                'request_sha256':request, 'manifest_sha256':digest, 'snapshot_id':'fixed',
+                'encoded_members_present_at_expected_size':True}
+    (tmp_path/'migration-commits'/(dataset+'.json')).write_text(json.dumps(accepted))
+    progress = tmp_path/'recovery'/(dataset+'.progress.json')
+    checkpoint = {'stage':'verify-owned-preparation-scratch', 'snapshot_id':'fixed', 'attempt_id':'c'*32}
+    progress.write_text(json.dumps(checkpoint))
+    def due():
+        return migration._committed_scratch_due(tmp_path, dataset, row, request, 1000)
+    assert due()
+    entries = [{'dataset':'openbb'}, {'dataset':dataset}]
+    ordered = migration._source_step_order(entries, {'openbb':{'state':'pending'}, dataset:row}, {},
+        failed_commit_tail=True, committed_scratch={dataset})
+    assert [item['dataset'] for item in ordered] == [dataset, 'openbb']
+    row['committed_scratch_retry'] = {'manifest_sha256':digest, 'after_epoch':1100}
+    assert not due()
+    row['committed_scratch_retry']['after_epoch'] = 1000
+    assert due()
+    assert not migration._committed_scratch_due(tmp_path, dataset, row, 'd'*64, 1000)
+    progress.write_text(json.dumps({**checkpoint, 'attempt_id':'older'}))
+    assert not due()
+    progress.write_text(json.dumps({**checkpoint, 'stage':'publishing'}))
+    assert not due()
+
+
+def test_adopted_migration_preparation_retires_under_its_original_owner(tmp_path, monkeypatch):
+    owner = 'a'*16+'-'+'b'*32
+    operations = tmp_path/'operations'
+    origin = operations/owner
+    current = operations/('c'*16+'-'+'d'*32)
+    origin.mkdir(parents=True)
+    current.mkdir()
+    workspace = tmp_path/'migration'
+    control = workspace/owner/'controls'/'freeze'/'status.json'
+    control.parent.mkdir(parents=True)
+    control.write_text('{"fixed":true}')
+    publication = {'frozen_control_files':{'status.json':{'path':str(control),
+                    'sha256':migration.sha256_file(control)}}}
+    row = {'snapshot_id':'fixed','manifest_sha256':'1'*64,'publication':publication}
+    migration.atomic_write_json(origin/'progress.json', {'contract':migration.CONTRACT,
+        'plan_sha256':'a'*64, 'datasets':{'source':row}})
+    monkeypatch.setattr(migration, '_migration_scratch_root', lambda directory, **_:workspace/directory.name)
+    from stockagent.data_sync import materialized_cache
+    monkeypatch.setattr(materialized_cache, 'process_references_many', lambda *_:[])
+    with pytest.raises(migration.SnapshotError, match='escapes its operation'):
+        migration._retire_committed_scratch(current,'source',{**row,'manifest_sha256':'2'*64},
+                                           publication,current,None)
+    assert control.is_file()
+    result, directory = migration._retire_committed_scratch(current,'source',row,publication,current,None)
+    assert directory == origin and result['state'] == 'retired' and not control.exists()
 
 
 def test_recovery_pause_does_not_block_other_source_publications(setup, monkeypatch):
@@ -890,6 +2348,39 @@ def _futures_interfaces(setup):
     return repo, cold, catalog, args, policy
 
 
+def test_futures_can_use_a_matching_committed_interface_during_parent_refresh(setup):
+    from stockagent.data_sync import private_source_links as links
+    repo,cold,catalog,args,policy = _futures_interfaces(setup)
+    args.continuous_migration = True
+    args.migration_restore_waiver = 'a'*64
+    result = migration.migrate_catalog(repo,args,catalog)
+    dataset = 'local-tw-index-futures'
+    original = result['datasets'][dataset]
+    assert original['state'] == 'migration_committed'
+    operation = args.migration_state
+    migration._arm_whole_root_refresh(operation,result,(100,dataset,'data_tw_index_futures'),observed=100)
+    (operation/'progress.json').write_text(json.dumps(result))
+    target = result['datasets'][dataset]
+    assert links.refreshing_interface_predecessor(operation,target) == original
+    row = {'state':'pending'}
+    entry = next(item for item in catalog if item['dataset']=='local-tw-futures')
+    assert not migration._source_precondition_wait(entry,row,result['datasets'],retry_seconds=30,
+                                                   publication_dir=operation/'publication')
+    assert row['pending_interface_predecessor'] == original['manifest_sha256']
+    row['attempted_interface_predecessor'] = row.pop('pending_interface_predecessor')
+    assert migration._source_precondition_wait(entry,row,result['datasets'],retry_seconds=30,
+                                               publication_dir=operation/'publication')
+    source = repo/'data_tw_futures'
+    private = migration.private_history_root(cold,policy)
+    bound = links.prepare_source_links(repo,entry,source,private,operation)
+    assert all(link['manifest_sha256']==original['manifest_sha256'] for link in bound) and len(bound)==len(links.NAMES)
+    (source/links.NAMES[0]/'original.csv').write_bytes(b'changed source')
+    with pytest.raises(SnapshotError):
+        links.prepare_source_links(repo,entry,source,private,operation)
+    target['freshness_refresh']['previous_manifest_sha256'] = '0'*64
+    assert links.refreshing_interface_predecessor(operation,target) is None
+
+
 def test_futures_cross_root_interfaces_bind_fixed_versions_without_payload_copy(
         setup, monkeypatch, tiny_metadata_scratch_capacity):
     from stockagent.data_sync import private_source_links as links
@@ -1135,6 +2626,66 @@ def test_finmind_inflight_parquet_promotion_is_not_a_missing_observation(setup, 
         "artifact_io_atomic_sibling_v1", "finmind_parquet_promote_v1"]
 
 
+def test_original_finmind_migration_pins_row_head_while_collector_advances(setup, monkeypatch):
+    from contextlib import contextmanager
+    import pyarrow as pa
+    from stockagent.data import partitioned_parquet as parts
+    from stockagent.data_sync import cache_capacity, packed_snapshots as packed
+    from stockagent.data.tw_public_incremental import table_content_sha256
+    repo, cold, entries, args, policy = setup
+    controls = repo/'capacity-controls'
+    controls.mkdir()
+    monkeypatch.setattr(cache_capacity, 'CONTROL_ROOT', controls)
+    monkeypatch.setattr(cache_capacity, '_admit_backing_volume', lambda *_: {})
+    source = repo/'data_finmind'
+    folder = source/'complement/parquet/USStockPrice/0016bf8e57e6/history'
+    folder.mkdir(parents=True)
+    pointer = folder/'history.parquet.manifest.json'
+    value = pa.table({'value': [-3.0, None, -0.0]})
+    def write(table):
+        return parts.write_partitioned_table(table, pointer, period='rows', date_column=None,
+            partition_rows=2, source_identity={'dataset': 'USStockPrice',
+                'contract': 'finmind_history_working_rows_v3'})
+    write(value)
+    entry = {**entries[1], 'dataset': 'finmind-free', 'source': str(source)}
+    native_lock, native_census = packed._try_publication_lock, packed._collect_entries
+    held = []
+    @contextmanager
+    def observed_lock(path, **options):
+        with native_lock(path, **options):
+            held.append(path.name)
+            try:
+                yield
+            finally:
+                held.pop()
+    def collect(root, **options):
+        if root == source and options.get('partitioned_head_observations'):
+            assert 'publish-retention-global.lock' not in held
+            assert 'publish-finmind-free.lock' not in held
+        return native_census(root, **options)
+    monkeypatch.setattr(packed, '_try_publication_lock', observed_lock)
+    monkeypatch.setattr(packed, '_collect_entries', collect)
+    native = packed._write_pack
+    advanced = False
+    def advance(root, selected, temporary, **options):
+        nonlocal advanced
+        if root == source and not advanced:
+            assert 'publish-retention-global.lock' in held
+            assert 'publish-finmind-free.lock' in held
+            advanced = True
+            write(pa.table({'value': [10.0, 11.0, 12.0]}))
+        return native(root, selected, temporary, **options)
+    monkeypatch.setattr(packed, '_write_pack', advance)
+    result = migration.migrate_catalog(repo, args, [entry])
+    assert result['state'] == 'verified' and advanced, result
+    private = migration.private_history_root(cold, policy)
+    saved = resolve_latest_packed(private, 'finmind-free')
+    assert saved.manifest['source']['selection']['partitioned_heads_observed_files'] == 1
+    target = fetch_packed_snapshot(private, repo/'recovered', saved)
+    with parts.ParquetSource(target/pointer.relative_to(source)) as restored:
+        assert table_content_sha256(restored.table()) == table_content_sha256(value)
+
+
 def test_finlab_sync_lock_is_frozen_without_dropping_its_bytes(setup, monkeypatch):
     from stockagent.data_sync import packed_snapshots as packed
     repo, cold, entries, args, policy = setup
@@ -1221,7 +2772,210 @@ def test_sqlite_is_consistent_snapshot_not_raw_wal_copy(setup):
     with sqlite3.connect(Path(snapshot["retained_snapshot_staging"]) / "snapshot.sqlite3") as db:
         assert db.execute("SELECT value FROM observations").fetchall() == [(23,)]
     private = migration.private_history_root(cold, policy)
-    assert resolve_latest_packed(private, snapshot["dataset"]).manifest["schema_version"] == 2
+    selected = resolve_latest_packed(private, snapshot["dataset"])
+    assert selected.manifest["schema_version"] == 2
+    assert selected.manifest['archive']['new_pack_layout'] == 'source-dataset-v1'
+    assert selected.manifest['archive']['new_pack_target_bytes'] == 0
+    restored = fetch_packed_snapshot(private, repo/'sqlite-readback', selected)
+    with sqlite3.connect(restored/'snapshot.sqlite3') as db:
+        assert db.execute('SELECT value FROM observations').fetchall() == [(23,)]
+    assert selected.manifest['metadata']['shared_export'] == 'false'
+    assert selected.manifest['metadata']['nas_export'] == 'false'
+
+
+def _legacy_sqlite_preparation(setup, monkeypatch, *, payload_bytes=0):
+    repo, cold, entries, args, policy = setup
+    entry = entries[1]
+    source = Path(entry['source'])
+    database = source/'state.sqlite3'
+    with sqlite3.connect(database) as db:
+        db.execute('CREATE TABLE observations(value INTEGER)')
+        db.execute('INSERT INTO observations VALUES (-7)')
+        if payload_bytes:
+            db.execute('CREATE TABLE payload(data BLOB)')
+            db.execute('INSERT INTO payload VALUES (zeroblob(?))', (payload_bytes,))
+    private = migration.private_history_root(cold, policy)
+    initialize_packed_layout(private, node_id='test')
+    original_publish = migration.publish_packed_snapshot
+    original_upgrade = migration._upgrade_prepared_sqlite
+    def legacy_publish(*positional, **options):
+        for key in ('pack_layout', 'pack_target_bytes', 'large_file_layout'):
+            options.pop(key, None)
+        if payload_bytes:
+            options['file_chunk_bytes'] = None
+        return original_publish(*positional, **options)
+    monkeypatch.setattr(migration, 'publish_packed_snapshot', legacy_publish)
+    monkeypatch.setattr(migration, '_upgrade_prepared_sqlite', lambda *_a: None)
+    prepared = migration._private_preparation(entry, args, source, private, policy)
+    monkeypatch.setattr(migration, 'publish_packed_snapshot', original_publish)
+    monkeypatch.setattr(migration, '_upgrade_prepared_sqlite', original_upgrade)
+    return repo, private, entry, args, policy, database, prepared
+
+
+def test_old_prepared_sqlite_upgrades_its_frozen_bytes_without_resnapshot_or_retirement(setup, monkeypatch):
+    repo, private, entry, args, policy, database, prepared = _legacy_sqlite_preparation(setup, monkeypatch)
+    old = dict(prepared['sqlite_states'][0])
+    consistent_state = dict(old['consistent_state'])
+    with sqlite3.connect(database) as db:
+        db.execute('UPDATE observations SET value=999')
+    monkeypatch.setattr(migration, '_snapshot_sqlite', lambda *_a, **_k: pytest.fail('live backup repeated'))
+    upgraded = migration._private_preparation(entry, args, Path(entry['source']), private, policy)
+    row = upgraded['sqlite_states'][0]
+    assert row['consistent_state'] == consistent_state
+    assert row['manifest_sha256'] != old['manifest_sha256']
+    selected = resolve_latest_packed(private, row['dataset'])
+    assert selected.manifest['archive']['new_pack_layout'] == 'source-dataset-v1'
+    restored = fetch_packed_snapshot(private, repo/'state-readback', selected)
+    with sqlite3.connect(restored/'snapshot.sqlite3') as db:
+        assert db.execute('SELECT value FROM observations').fetchall() == [(-7,)]
+    from stockagent.data_sync.packed_snapshots import resolve_packed_snapshot_id
+    assert resolve_packed_snapshot_id(private, old['dataset'], old['snapshot_id']).manifest_sha256 == old['manifest_sha256']
+    assert row['physical_layout_upgrades'][0]['old_release_removed'] is False
+    monkeypatch.setattr(migration, 'publish_packed_snapshot', lambda *_a, **_k: pytest.fail('same state repacked twice'))
+    assert migration._private_preparation(entry, args, Path(entry['source']), private, policy) == upgraded
+
+
+def test_large_frozen_sqlite_is_compressed_instead_of_becoming_an_uncompressed_blob(setup, monkeypatch):
+    repo, private, entry, args, policy, database, prepared = _legacy_sqlite_preparation(
+        setup, monkeypatch, payload_bytes=12 * 1024**2)
+    old = dict(prepared['sqlite_states'][0])
+    upgraded = migration._private_preparation(entry, args, Path(entry['source']), private, policy)
+    row = upgraded['sqlite_states'][0]
+    selected = resolve_latest_packed(private, row['dataset'])
+    assert all(item['kind'] == 'pack' for item in selected.manifest['archive']['objects'])
+    assert selected.manifest['archive']['stored_bytes'] < old['consistent_state']['snapshot_bytes'] // 5
+    assert migration._sqlite_archive_layout_confirmed(private, row['dataset'], selected.manifest)
+    from stockagent.data_sync.packed_snapshots import verify_packed_snapshot
+    proof = verify_packed_snapshot(private, selected, reconstruct_all=True)
+    assert proof['independently_reconstructed_bytes'] == selected.manifest['source']['logical_bytes']
+
+
+def test_sqlite_layout_rebind_recovers_after_publication_before_preparation_commit(setup, monkeypatch):
+    repo, private, entry, args, policy, database, prepared = _legacy_sqlite_preparation(setup, monkeypatch)
+    old_sha = prepared['sqlite_states'][0]['manifest_sha256']
+    original_write = migration.atomic_write_json
+    def fail_rebinding(path, value, *positional, **options):
+        if value.get('sqlite_states') and value['sqlite_states'][0].get('physical_layout_upgrades'):
+            raise OSError('interrupted before durable preparation binding')
+        return original_write(path, value, *positional, **options)
+    monkeypatch.setattr(migration, 'atomic_write_json', fail_rebinding)
+    with pytest.raises(OSError, match='interrupted'):
+        migration._private_preparation(entry, args, Path(entry['source']), private, policy)
+    saved = resolve_latest_packed(private, prepared['sqlite_states'][0]['dataset'])
+    assert saved.manifest_sha256 != old_sha
+    monkeypatch.setattr(migration, 'atomic_write_json', original_write)
+    monkeypatch.setattr(migration, 'publish_packed_snapshot', lambda *_a, **_k: pytest.fail('committed state packed again'))
+    upgraded = migration._private_preparation(entry, args, Path(entry['source']), private, policy)
+    assert upgraded['sqlite_states'][0]['manifest_sha256'] == saved.manifest_sha256
+
+
+def test_sqlite_layout_never_overwrites_a_different_observation_head(setup, monkeypatch):
+    repo, private, entry, args, policy, database, prepared = _legacy_sqlite_preparation(setup, monkeypatch)
+    row = prepared['sqlite_states'][0]
+    original = row['manifest_sha256']
+    other = repo/'another-observation'
+    other.mkdir()
+    (other/'snapshot.sqlite3').write_bytes(b'another independently fixed observation')
+    newer = publish_packed_snapshot(private, row['dataset'], other, pack_layout='source-dataset-v1',
+        metadata={'role':'private_consistent_sqlite_state', 'source_relative':row['source_relative'],
+                  'shared_export':'false','nas_export':'false'})
+    monkeypatch.setattr(migration, 'publish_packed_snapshot', lambda *_a, **_k: pytest.fail('new observation overwritten'))
+    kept = migration._private_preparation(entry, args, Path(entry['source']), private, policy)
+    assert kept['sqlite_states'][0]['manifest_sha256'] == original
+    assert resolve_latest_packed(private, row['dataset']).manifest_sha256 == newer.manifest_sha256
+
+
+def test_finite_sqlite_layout_command_uses_original_plan_and_keeps_cycle_and_sources(setup, tmp_path, monkeypatch):
+    repo, cold, entries, args, policy = setup
+    control = tmp_path/'control'
+    root = control/'dataset-versions'
+    operation = root/'operations'/('a'*16+'-'+'b'*32)
+    operation.mkdir(parents=True)
+    args.migration_state = operation
+    (control/'activity-lease.lock').touch(mode=0o600)
+    repo, private, entry, args, policy, database, prepared = _legacy_sqlite_preparation(setup, monkeypatch)
+    current = {'contract': migration.CONTRACT, 'state':'processing', 'plan_sha256':'a'*64,
+               'operation_directory':str(operation)}
+    plan = {'contract':migration.CONTRACT,'plan_sha256':'a'*64,'catalog':entries}
+    (root/'current.json').write_text(json.dumps(current))
+    (operation/'plan.json').write_text(json.dumps(plan))
+    config = {'state_root':str(control),'cold_root':str(cold),'node_id':'test'}
+    original_db = database.read_bytes()
+    monkeypatch.setattr(migration, '_snapshot_sqlite', lambda *_a, **_k: pytest.fail('live source captured again'))
+    planned = migration.upgrade_prepared_sqlite_archives(repo, config)
+    assert planned['state'] == 'planned' and len(planned['states']) == 1
+    assert not (operation/'sqlite-layout-upgrade.json').exists()
+    result = migration.upgrade_prepared_sqlite_archives(repo, config, apply=True)
+    assert result['state'] == 'completed' and result['states'][0]['upgraded'] is True
+    assert result['live_sqlite_backups'] == 0 and result['source_retirement'] is False
+    assert json.loads((root/'current.json').read_bytes()) == current
+    assert json.loads((operation/'plan.json').read_bytes()) == plan
+    assert database.read_bytes() == original_db
+    repeated = migration.upgrade_prepared_sqlite_archives(repo, config, apply=True)
+    assert repeated['states'][0]['upgraded'] is False
+    with migration._operation_owner(root), pytest.raises(PackedPublicationBusy):
+        migration.upgrade_prepared_sqlite_archives(repo, config, apply=True)
+    frozen = prepared['sqlite_states'][0]
+    path = migration._preparation_path(args, entry['dataset'])
+    saved = json.loads(path.read_bytes())
+    saved['state'] = 'preparing'
+    pending = {'dataset':'pending-original-backup','native_backup_state':'pending'}
+    saved['sqlite_states'].append(pending)
+    path.write_text(json.dumps(saved))
+    mixed = migration.upgrade_prepared_sqlite_archives(repo, config, apply=True)
+    assert mixed['state'] == 'completed_with_deferred'
+    assert {r['dataset'] for r in mixed['states']} == {pending['dataset'], frozen['dataset']}
+    assert next(r for r in mixed['states'] if r['dataset'] == pending['dataset'])['state'] == 'waiting_original_snapshot'
+    assert json.loads(path.read_bytes())['sqlite_states'][-1] == pending
+    saved['sqlite_states'][-1]['snapshot_id'] = 'half-bound'
+    path.write_text(json.dumps(saved))
+    with pytest.raises(SnapshotError, match='partial SQLite'):
+        migration.upgrade_prepared_sqlite_archives(repo, config)
+
+
+def test_exact_frozen_compaction_uses_private_operation_and_preserves_old_binding(tmp_path, monkeypatch):
+    import random
+    from stockagent.data_sync import packed_snapshots as pack
+    meta = {'role':'private_consistent_sqlite_state','source_relative':'queue.sqlite3',
+            'shared_export':'false','nas_export':'false'}
+    parent = 'finmind-free'
+    name = parent+'-state-805f3ca341f5'
+    plan = {'catalog':[{'dataset':parent,'publish':False}],'policy':{}}
+    plan_sha = migration._identity(plan)
+    ops = tmp_path/'operations'
+    op = ops/(plan_sha[:16]+'-'+'d'*32)
+    stage = op/'sqlite-snapshots'/('sqlite-'+'e'*32)
+    stage.mkdir(parents=True)
+    (op/'preparations').mkdir()
+    (op/'plan.json').write_text(json.dumps({**plan, 'contract':migration.CONTRACT, 'plan_sha256':plan_sha}))
+    (stage/'receipt').write_bytes(b'fixed metadata')
+    (stage/'observation').write_bytes(random.Random(11).randbytes(65536))
+    opts = dict(node_id='test',pack_layout='source-dataset-v1',pack_target_bytes=0,
+                loose_file_threshold_bytes=100000,compression_level=1,metadata=meta)
+    monkeypatch.setattr(pack, 'SPARSE_PACK_MINIMUM_BYTES', 16384)
+    monkeypatch.setattr(pack, 'SPARSE_PACK_MAX_LIVE_BYTES', 64)
+    cold=tmp_path/'cold'
+    publish_packed_snapshot(cold,name,stage,**opts)
+    (stage/'observation').write_bytes(random.Random(12).randbytes(17000))
+    with monkeypatch.context() as legacy:
+        legacy.setattr(pack._SparsePackMembers,'reroute',lambda *_:0)
+        old=publish_packed_snapshot(cold,name,stage,**opts)
+    row={'dataset':name,'snapshot_id':old.manifest['snapshot_id'],'manifest_sha256':old.manifest_sha256,
+         'source_relative':'queue.sqlite3','retained_snapshot_staging':str(stage)}
+    prep=op/'preparations'/(parent+'.json')
+    prep.write_text(json.dumps({'contract':migration.CONTRACT,'dataset':parent,'state':'prepared','sqlite_states':[row]}))
+    immutable=prep.read_bytes()
+    for _ in range(2):
+        proof=migration.compact_frozen_head(cold,name,old.manifest_sha256,operations=ops,node_id='test',
+                                           admit=lambda _n:None,guard=lambda:None)
+        assert proof['old_manifest_sha256']==old.manifest_sha256 and proof['old_release_removed'] is False
+        assert prep.read_bytes()==immutable
+        new=resolve_latest_packed(cold,name)
+        assert new.manifest_sha256==proof['manifest_sha256']
+    for release in (old,new):
+        hot=fetch_packed_snapshot(cold,tmp_path/'restore',release)
+        assert (hot/'receipt').read_bytes()==(stage/'receipt').read_bytes()
+        assert (hot/'observation').read_bytes()==(stage/'observation').read_bytes()
 
 
 def test_nonblocking_packed_lock_retains_same_owner_inode(setup):
@@ -1664,7 +3418,8 @@ def test_v11_producer_updates_roundtrip_complete_selected_original(
     assert path.read_bytes() == changed
     preparation = json.loads((args.migration_state / 'preparations/private.json').read_bytes())
     assert preparation['controls'][logical]['sha256'] == hashlib.sha256(payload).hexdigest()
-    assert preparation['control_scope'] == migration.CONTROL_SCOPE
+    assert preparation['control_scope'] == (migration.TW_PUBLIC_CONTROL_SCOPE if source_name == 'data_tw_public'
+                                            else migration.CONTROL_SCOPE)
 
 
 def test_v18_public_upgrade_captures_only_reviewed_atomic_outputs(tmp_path, monkeypatch):
@@ -2348,6 +4103,108 @@ def test_owned_scratch_progress_distinguishes_retirement_from_recovery(tmp_path,
     assert not capture.exists()
 
 
+@pytest.mark.parametrize('changed', [False, True])
+def test_interrupted_scratch_hash_reuses_only_the_same_inode_generation(tmp_path, monkeypatch, changed):
+    from stockagent.data_sync import materialized_cache
+    operation = tmp_path/'operation'
+    root = operation/'controls'
+    root.mkdir(parents=True)
+    paths = [root/'first', root/'second']
+    controls = {}
+    for index, path in enumerate(paths):
+        path.write_bytes(bytes([index]))
+        controls[path.name] = {'path':str(path), 'sha256':migration.sha256_file(path)}
+    original = migration.sha256_file
+    reads = []
+    def interrupt_second(path):
+        reads.append(path.name)
+        if path == paths[1]:
+            raise InterruptedError('test interrupted between files')
+        return original(path)
+    # Advance the checkpoint wall clock after the first complete digest.
+    with monkeypatch.context() as patch:
+        clock = iter(range(0, 1000, 31))
+        patch.setattr(migration.time, 'monotonic', lambda:next(clock))
+        patch.setattr(migration, 'sha256_file', interrupt_second)
+        with pytest.raises(InterruptedError):
+            migration._retire_owned_scratch(operation, 'data', {'frozen_control_files':controls})
+    receipt = json.loads((operation/'scratch-retirement/data.json').read_bytes())
+    assert receipt['files'][str(paths[0])]['state'] == 'hash_verified' and all(p.exists() for p in paths)
+    def record(path):
+        reads.append(path.name)
+        return original(path)
+    monkeypatch.setattr(migration, 'sha256_file', record)
+    monkeypatch.setattr(materialized_cache, 'process_references_many', lambda *args, **kwargs:[])
+    reads.clear()
+    if changed:
+        paths[0].write_bytes(b'X')
+        with pytest.raises(SnapshotError, match='identity/link/hash changed'):
+            migration._retire_owned_scratch(operation,'data',{'frozen_control_files':controls})
+        assert reads == ['first'] and all(p.exists() for p in paths)
+        return
+    assert migration._retire_owned_scratch(operation,'data',{'frozen_control_files':controls})['state'] == 'retired'
+    assert reads == ['second']
+
+
+def test_finlab_scratch_retires_shared_names_and_keeps_producer_data(tmp_path, monkeypatch):
+    import hashlib
+    from stockagent.data_sync import materialized_cache
+
+    operation = tmp_path / 'operation'
+    donor = tmp_path / 'producer.parquet'
+    raw = b'fixed FinLab partition'
+    donor.write_bytes(raw)
+    donor.chmod(0o444)
+    controls = {}
+    for generation in ('a' * 24, 'b' * 24):
+        logical = f'normalized/builds/{generation}/part-2024.parquet'
+        alias = operation / 'controls/capture' / logical
+        alias.parent.mkdir(parents=True)
+        alias.hardlink_to(donor)
+        controls[logical] = {'path': str(alias), 'bytes': len(raw),
+                             'sha256': hashlib.sha256(raw).hexdigest(),
+                             'capture_kind': 'closed_atomic_published_payload'}
+    paths = [Path(row['path']) for row in controls.values()]
+    hashes = []
+    original_hash = migration.sha256_file
+
+    def checksum(path):
+        hashes.append(path)
+        return original_hash(path)
+
+    def has_reference(targets, *, inode_keys, include_current_process):
+        assert targets == paths
+        assert inode_keys == {(donor.stat().st_dev, donor.stat().st_ino)} and include_current_process
+        return ['producer-reference']
+
+    publication = {'frozen_control_files': controls}
+    monkeypatch.setattr(migration, 'sha256_file', checksum)
+    monkeypatch.setattr(materialized_cache, 'process_references_many', has_reference)
+    held = migration._retire_owned_scratch(operation, 'finlab-research', publication)
+    assert held['state'] == 'waiting' and all(path.exists() for path in paths)
+    monkeypatch.setattr(materialized_cache, 'process_references_many', lambda *args, **kwargs: [])
+    retired = migration._retire_owned_scratch(operation, 'finlab-research', publication)
+    assert hashes == paths[:1]
+    assert retired['state'] == 'retired' and retired['allocated_bytes_reclaimed'] == 0
+    assert donor.read_bytes() == raw and donor.stat().st_nlink == 1
+    assert all(not path.exists() for path in paths)
+
+
+def test_owned_scratch_rejects_hardlinks_outside_producer_contract(tmp_path):
+    import hashlib
+
+    operation = tmp_path / 'operation'
+    path = operation / 'controls/capture/status.json'
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b'preserve this')
+    shared = tmp_path / 'elsewhere.json'
+    shared.hardlink_to(path)
+    controls = {'status.json': {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}}
+    with pytest.raises(SnapshotError, match='identity/link/hash'):
+        migration._retire_owned_scratch(operation, 'finlab-research', {'frozen_control_files': controls})
+    assert path.samefile(shared)
+
+
 @pytest.mark.parametrize('payload', [b'{"partial":', b'{"complete":true}', b'not JSON\n'])
 def test_public_catalog_version_capture_never_silently_truncates_invalid_rows(tmp_path, payload):
     source = tmp_path / 'data_tw_public'
@@ -2491,6 +4348,61 @@ def test_sqlite_discovery_avoids_every_non_database_stat_and_reports_progress(tm
     assert all(row['files_total'] is None and row['acceptance'] is False for row in progress)
 
 
+def test_finmind_scandir_preserves_database_order_and_exclusions(tmp_path):
+    source = tmp_path / "data_finmind"
+    source.mkdir()
+    header = b"SQLite format 3\x00"
+    (source / "z.sqlite").write_bytes(header)
+    expected = [source / "z.sqlite"]
+    for index in range(25):
+        directory = source / f"partition-{index:02}"
+        nested = directory / "nested"
+        nested.mkdir(parents=True)
+        (directory / "z.DB").write_bytes(header)
+        (nested / "a.sqlite3").write_bytes(header)
+        (nested / "false.db").write_bytes(b"ordinary content")
+        (nested / "unrelated").write_bytes(header)
+        if index > 0:
+            expected.append(directory / "z.DB")
+            if index > 1:
+                expected.append(nested / "a.sqlite3")
+    (source / "linked").symlink_to(source / "partition-03", target_is_directory=True)
+    (source / "link.sqlite").symlink_to(source / "z.sqlite")
+    assert migration._sqlite_databases(source, ["partition-00", "partition-01/nested/a.sqlite3"]) == expected
+
+
+def test_pending_database_is_published_before_rediscovery_and_late_database_is_included(setup, monkeypatch):
+    from stockagent.data_sync import packed_sqlite_delta
+    repo, cold, entries, args, policy = setup
+    source = Path(entries[1]["source"])
+    entry = {**entries[1], "dataset":"finmind-free"}
+    for name in ("pending.sqlite3","late.sqlite3"):
+        with sqlite3.connect(source/name) as connection:
+            connection.execute("CREATE TABLE facts(value INTEGER)")
+    private = migration.private_history_root(cold,policy)
+    journal = migration._preparation_path(args,entry["dataset"])
+    journal.parent.mkdir(parents=True,exist_ok=True)
+    journal.write_text(json.dumps({"contract":migration.CONTRACT,"dataset":entry["dataset"],"source":str(source),
+        "state":"preparing","sqlite_states":[{"source_relative":"pending.sqlite3","dataset":"fixed-first",
+        "retained_snapshot_staging":str(repo/"fixed-snapshot"),"native_backup_state":"pending"}]}))
+    phases=[]
+    discover=migration._sqlite_databases
+    publish=packed_sqlite_delta.publish
+    def observe_scan(*args,**kwargs):
+        phases.append("scan")
+        assert json.loads(journal.read_bytes())["sqlite_states"][0]["manifest_sha256"]
+        return discover(*args,**kwargs)
+    def observe_publish(*args,**kwargs):
+        phases.append("publish")
+        return publish(*args,**kwargs)
+    monkeypatch.setattr(migration,"_sqlite_databases",observe_scan)
+    monkeypatch.setattr(packed_sqlite_delta,"publish",observe_publish)
+    result=migration._private_preparation(entry,args,source,private,policy)
+    assert phases[0:2]==["publish","scan"] and phases.count("scan")==1
+    assert result["state"]=="prepared"
+    assert {"pending.sqlite3","late.sqlite3"} <= {r["source_relative"] for r in result["sqlite_states"] if r["manifest_sha256"]}
+
+
 @pytest.mark.parametrize('report_directory', ['shioaji', 'shioaji_1m'])
 @pytest.mark.parametrize('old_scope', ['recursive_mutable_controls_v2', 'recursive_mutable_controls_v3'])
 def test_named_shioaji_report_scope_upgrade_keeps_previous_captures_not_raw_csv(
@@ -2571,9 +4483,10 @@ def test_native_reports_and_epoch_bytes_survive_live_updates_without_replacing_l
     assert (restored / 'raw.csv').read_bytes() == (source / 'raw.csv').read_bytes()
 
 
-@pytest.mark.parametrize('old_scope', [f'recursive_mutable_controls_v{version}' for version in range(3, 7)])
+@pytest.mark.parametrize('old_scope', [f'recursive_mutable_controls_v{version}' for version in (3, 4, 5, 6, 23)])
 @pytest.mark.parametrize('source_name,relative,raw', [
     ('data_bybit', '1m/download_report.csv', b'symbol,status\nBTCUSDT,complete\n'),
+    ('data_bybit', '1m/acquisition_capacity.json', b'{"state":"capacity_deferred","provider_calls":0}\n'),
     ('data_okx', 'daily/.download.lock', b'original lock owner bytes\n'),
     ('data_tw_futures', 'shioaji_history/FT1R1/download.lock', b'{"nonce":"original"}\n'),
     ('data_tw_public', 'features/tw_public_stock_daily.parquet', b'closed original feature table'),
@@ -2710,6 +4623,82 @@ def test_known_published_mutable_payload_keeps_exact_old_bytes_and_raw_files(
     assert publication['frozen_control_files'][relative]['capture_kind'] == 'closed_atomic_published_payload'
 
 
+def test_finlab_sealed_capture_shares_only_identical_closed_year_parts(tmp_path):
+    import hashlib
+    source = tmp_path / 'data_finlab'
+    logical = 'normalized/builds/' + 'a'*24 + '/part-2026.parquet'
+    part, capture = source/logical, tmp_path/'capture'/logical
+    for path in (part, capture):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'part one')
+    capture.chmod(0o600)
+    proof = dict(path=str(capture), bytes=8, sha256=hashlib.sha256(b'part one').hexdigest(),
+                 capture_kind='closed_atomic_published_payload')
+    assert migration._share_sealed_finlab_part(source, capture, logical, captured=proof) is None
+    part.chmod(0o444)
+    capture.write_bytes(b'part two')
+    assert migration._share_sealed_finlab_part(source, capture, logical, captured=proof) is None
+    assert capture.read_bytes() == b'part two'
+    capture.write_bytes(b'part one')
+    assert migration._share_sealed_finlab_part(source, capture, logical, captured=proof) == proof
+    assert capture.samefile(part)
+    assert migration._share_sealed_finlab_part(source, capture, logical, captured=proof) is None
+    replacement = part.with_suffix('.tmp')
+    replacement.write_bytes(b'part two')
+    replacement.replace(part)
+    assert capture.read_bytes() == b'part one' and part.read_bytes() == b'part two'
+    assert not list(capture.parent.glob('.capture-*'))
+
+
+@pytest.mark.parametrize('damage,live,future', [(False, False, False), (True, False, False),
+                                              (False, True, False), (False,False,True)])
+def test_old_operation_index_needs_a_verified_current_successor(tmp_path, monkeypatch, damage, live, future):
+    import hashlib
+    from stockagent.data_sync import workspace_volume
+    operations = tmp_path / 'ops' / 'operations'
+    scratch = tmp_path / 'E/migration/dataset-versions'
+    old, active = [operations / (ch*16 + '-' + ch*32) for ch in ('a','b')]
+    source = str(Path(migration.__file__).resolve().parents[2]/'data_finmind')
+    row = {'source':source, 'domain':'host_private'}
+    cohort = migration._identity({'dataset':'finmind-free','previous_refresh_receipt':None})
+    indices = []
+    for ordinal, operation in enumerate((old, active)):
+        operation.mkdir(parents=True)
+        progress = {'contract':migration.CONTRACT, 'plan_sha256':operation.name[0]*64, 'datasets':{'finmind-free':row},
+                    'created_at_utc':'2026-12-03T00:00:00+00:00' if ordinal else '2026-12-01T00:00:00+00:00',
+                    'updated_at_utc':'2026-12-04T00:00:00+00:00' if future else '2026-12-02T00:00:00+00:00'}
+        if ordinal == 0 and live:
+            progress['runtime_owner'] = migration.migration_process_identity()
+        (operation/'progress.json').write_text(json.dumps(progress))
+        cache = scratch/operation.name/'source-census-checkpoints/finmind-free'/cohort
+        cache.mkdir(parents=True, mode=0o700)
+        index = cache/'census.sqlite'
+        index.write_bytes(b'old' if not ordinal else b'new')
+        digest = hashlib.sha256(index.read_bytes()).hexdigest()
+        (cache/'census.json').write_text(json.dumps({'binding':'a'*64,'state':'sealed','bytes':3,'sha256':digest}))
+        indices.append(index)
+    (operations.parent/'current.json').write_text(json.dumps({'operation_directory':str(active),
+        'contract':migration.CONTRACT, 'plan_sha256':'b'*64}))
+    monkeypatch.setattr(migration, 'MIGRATION_OPERATIONS', operations)
+    monkeypatch.setattr(migration, '_migration_scratch_root', lambda op, **_: scratch/op.name)
+    monkeypatch.setattr(workspace_volume, 'check', lambda **_: {'mount_point':str(tmp_path/'E')})
+    monkeypatch.setattr(workspace_volume, 'catalog_write_reserve', lambda cfg: 2**62)
+    def run(apply):
+        return migration.retire_replaced_finmind_census(apply=apply, guard=lambda:None, progress=lambda _:None)
+    if damage:
+        indices[1].write_bytes(b'bad')
+        with pytest.raises(migration.SnapshotError, match='checksum'):
+            run(True)
+        assert indices[0].read_bytes() == b'old'
+    elif live or future:
+        assert run(True)['state'] == 'no_candidate' and indices[0].is_file()
+    else:
+        assert run(False)['state'] == 'planned' and indices[0].is_file()
+        assert run(True)['state'] == 'retired' and not indices[0].exists()
+        assert run(True)['state'] == 'no_candidate'
+    assert indices[1].is_file()
+
+
 def test_v16_finlab_overlay_upgrade_keeps_native_state_and_observations_without_raw_census(setup, monkeypatch):
     repo, cold, entries, args, policy = setup
     source = repo / 'data_finlab'
@@ -2792,6 +4781,57 @@ def test_v3_delta_payload_upgrade_is_named_not_recursive_and_keeps_exclusions(tm
     excluded = migration._freeze_controls(source, tmp_path / 'excluded/captured', ['1m'],
                                           upgrade_from='recursive_mutable_controls_v3')
     assert not excluded
+
+
+@pytest.mark.parametrize('old_scope', ['recursive_mutable_controls_v19', 'recursive_mutable_controls_v22',
+                                       migration.CONTROL_SCOPE])
+def test_bybit_upgrade_freezes_atomic_reports_without_a_raw_census(tmp_path, monkeypatch, old_scope):
+    source = tmp_path/'data_bybit'
+    minute = source/'1m'
+    minute.mkdir(parents=True)
+    summary = minute/'download_summary.json'
+    summary.write_text('{"previous": true}')
+    stage = tmp_path/'controls/captured'
+    captured = migration._freeze_controls(source, stage, [])
+    stage.with_suffix('.intent.json').write_text(json.dumps({
+        'contract': old_scope, 'source': str(source), 'excluded': []}))
+    (minute/'symbols.csv').write_text('symbol\nBTCUSDT\n')
+    summary.write_text('{"previous": false}')
+    funding = source/'funding'
+    funding.mkdir()
+    coverage = funding/'funding_coverage.csv'
+    coverage.write_text('symbol,rows\nBTCUSDT,100\n')
+    instruments = funding/'instruments.csv'
+    instruments.write_text('symbol\nBTCUSDT\n')
+    (funding/'funding_summary.json').write_text('{"rows": 100}')
+    (funding/'BTCUSDT.csv').write_text('raw payload')
+    def no_walk(*args, **kwargs):
+        pytest.fail('v19 upgrade scanned unrelated Bybit data')
+    monkeypatch.setattr(migration.os, 'walk', no_walk)
+    upgraded = migration._freeze_controls(source, stage, [], existing=captured, upgrade_from=old_scope)
+    assert upgraded['1m/download_summary.json'] == captured['1m/download_summary.json']
+    assert Path(upgraded['1m/symbols.csv']['path']).read_text() == 'symbol\nBTCUSDT\n'
+    coverage.write_text('symbol,rows\nBTCUSDT,101\n')
+    instruments.write_text('symbol\nETHUSDT\n')
+    assert Path(upgraded['funding/funding_coverage.csv']['path']).read_text() == 'symbol,rows\nBTCUSDT,100\n'
+    assert Path(upgraded['funding/funding_summary.json']['path']).read_text() == '{"rows": 100}'
+    assert Path(upgraded['funding/instruments.csv']['path']).read_text() == 'symbol\nBTCUSDT\n'
+    assert 'funding/BTCUSDT.csv' not in upgraded
+
+
+def test_only_an_armed_due_taifex_batch_gets_an_out_of_window_turn():
+    taifex = 'local-taifex-public-history'
+    entries = [{'dataset': taifex, 'publish': False}, {'dataset': 'local-bybit', 'publish': False}]
+    refresh = {'contract': 'stockagent.whole_root_refresh.v1', 'source_root': 'data_taifex_public_history',
+               'previous_manifest_sha256': 'a'*64, 'previous_snapshot_id': 'taifex-fixed', 'due_at_epoch': 90}
+    rows = {taifex: {'state': 'waiting_retry', 'freshness_refresh': refresh},
+            'local-bybit': {'state': 'waiting_retry', 'freshness_refresh': refresh}}
+    resumable = migration._due_daily_resumption(entries, rows, 100)
+    assert resumable == {taifex}
+    assert migration._source_step_order(entries[::-1], rows, {}, resume_daily=resumable)[0]['dataset'] == taifex
+    assert not migration._due_daily_resumption(entries, rows, 80)
+    rows[taifex]['snapshot_id'] = 'already-committed'
+    assert not migration._due_daily_resumption(entries, rows, 100)
 
 
 @pytest.mark.parametrize('old_scope', ['recursive_mutable_controls_v3', 'recursive_mutable_controls_v4',
@@ -3266,6 +5306,25 @@ def test_interrupted_activity_preserves_fixed_snapshot_and_attempt_before_resume
     assert first['datasets']['public']['state'] == 'verified'
 
 
+@pytest.mark.parametrize('phase', sorted(migration.LOCAL_CAPTURE_STATES))
+def test_local_capture_survives_original_dispatch_and_requeues_a_superseded_callback(setup, phase):
+    repo, _, entries, args, _ = setup
+    args.stop_requested = lambda: True
+    migration.migrate_catalog(repo, args, entries)
+    path = args.migration_state/'progress.json'
+    document = json.loads(path.read_bytes())
+    attempt, activity = 'b'*32, document['runtime_owner']['activity_id']
+    document['datasets']['private'].update(state=phase, attempt_id=attempt, owner_activity_id=activity, attempts=1,
+                                         started_at_utc=migration._now())
+    path.write_text(json.dumps(document))
+    original = migration.migrate_catalog(repo,args,entries)['datasets']['private']
+    assert original['state']==phase and not original.get('last_interruption')
+    resumed = migration.migrate_catalog(repo,args,entries)['datasets']['private']
+    assert resumed['state']=='pending' and resumed['retry_at_unix']==0 and resumed['attempt_id']==attempt
+    record = json.loads(Path(resumed['last_interruption']['receipt']).read_bytes())
+    assert record['state']==phase and record['owner_activity_id']==activity and not record['source_retirement']
+
+
 @pytest.mark.parametrize('phase', ['publication', 'recovery'])
 def test_shutdown_io_failure_retains_phase_and_resumes_exact_committed_release(setup, monkeypatch, phase):
     repo, _, entries, args, _ = setup
@@ -3411,10 +5470,22 @@ def test_owned_scratch_is_retired_only_after_recovery_not_originals(setup, monke
     from stockagent.data_sync import materialized_cache
     monkeypatch.setattr(materialized_cache, "process_references_many", lambda *_: [])
     args.retire_staging = True
+    from contextlib import contextmanager
+    closed = []
+
+    @contextmanager
+    def scratch_turn(_waiting):
+        proof = args.migration_state/'recovery/private.json'
+        assert json.loads(proof.read_bytes())['full_original_file_reconstruction_verified']
+        yield
+        closed.append(True)
+
+    args.local_census_turn = scratch_turn
     result = migration.migrate_catalog(repo, args, [entries[1]])
     row = result["datasets"]["private"]
     assert row["state"] == "verified", row
     assert row["owned_scratch_retirement"]["state"] == "retired"
+    assert closed == [True]
     assert (source / "status.json").exists() and (source / "state.sqlite3").exists()
     retirement = json.loads(Path(row['owned_scratch_retirement']['receipt']).read_bytes())
     assert not any(Path(name).exists() for name in retirement['files'])
@@ -3811,6 +5882,37 @@ def test_lifecycle_schedules_ready_sources_without_delay_but_respects_each_busy_
     monkeypatch.setattr(migration, '_private_publish', lambda *_: pytest.fail('busy deadline was ignored'))
     assert migration.advance_catalog_versions(repo, configuration)['next_poll_seconds'] == 60
     assert all(row['attempts'] == 1 for row in json.loads(progress_path.read_bytes())['datasets'].values())
+
+
+def test_progressing_finmind_cutover_gets_next_original_turn(monkeypatch):
+    from scripts import prepare_finmind_cold_history
+
+    repo = Path(migration.__file__).resolve().parents[2]
+    configuration = {'cold_root':'/srv/stockagent-packed','state_root':str(migration.MIGRATION_OPERATIONS.parents[1])}
+    events = []
+    handoff = {'phase':'retiring_finmind_history_C','source_files_reclaimed':64}
+
+    def resume():
+        events.append('reader')
+        return handoff
+
+    monkeypatch.setattr(prepare_finmind_cold_history,'resume_verified',resume)
+    monkeypatch.setattr(migration,'_check_packed_read_authority',lambda _:None)
+    policy = repo/'configs/columnar_storage.json'
+    read = Path.read_text
+    def load(path,*args,**kwargs):
+        if path == policy:
+            return json.dumps({'dataset_version_lifecycle':{'enabled':True,'completed_cycle_interval_seconds':3600,
+                'busy_retry_seconds':60,'completed_source_budget_per_activity':1,'attempted_source_budget_per_activity':1,
+                'state_directory':'dataset-versions'}})
+        return read(path,*args,**kwargs)
+    monkeypatch.setattr(Path,'read_text',load)
+    assert migration.advance_catalog_versions(repo,configuration) == {
+        'state':'advancing_finmind_history','next_poll_seconds':1}
+    assert events == ['reader']
+    handoff['cutover_blocker']='finmind_cutover_reference'
+    blocked = {'state':'processing'}
+    assert not migration._advance_finmind_handoff(blocked) and blocked['next_poll_seconds']==60
 
 
 def test_root_subtree_bindings_do_not_silently_omit_the_rest(setup):

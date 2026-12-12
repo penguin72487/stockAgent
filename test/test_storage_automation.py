@@ -130,6 +130,60 @@ def test_selected_lakehouse_runtime_gate_keeps_pending_coverage_separate(lake_re
     assert result['full_history_archive_verified'] is False
 
 
+@pytest.mark.parametrize('wrong_candidate', [False, True])
+def test_local_lakehouse_accepts_only_the_named_safe_worker_handoff(lake_readiness, monkeypatch, wrong_candidate):
+    args, base, _receipts, live = lake_readiness
+    rollout = base/'worker-reload.json'
+    monkeypatch.setattr(automation, 'WORKER_ROLLOUT', rollout)
+    (base/'worker-ready.json').write_text(json.dumps({'state': 'polling', 'code_identity_sha256': 'a'*64}))
+    live['worker_code_identity_sha256'] = 'b'*64
+    rollout.write_text(json.dumps({'contract': 'stockagent.workspace_worker_handoff.v1',
+        'state': 'waiting_for_original_owner', 'observed_at_epoch': args['now']-10, 'failures': 0,
+        'candidate_code_identity_sha256': 'c'*64 if wrong_candidate else 'b'*64}))
+    args['observations']['lifecycle_control_backup']['scheduler_active'] = False
+    result = automation.lakehouse_readiness(**args)
+    assert result['worker_update_pending'] is not wrong_candidate
+    assert result['local_ready'] is not wrong_candidate
+    assert result['ready'] is False
+
+
+@pytest.mark.parametrize('defect', [None, 'missing_pause', 'source_stale', 'relay_stale', 'catalog_invalid',
+                                   'pause_newer_than_ack', 'workflow_failed', 'catalog_future'])
+def test_confirmed_user_pause_does_not_expire_the_closed_catalog_but_preserves_live_gates(lake_readiness, defect):
+    args, base, receipts, live = lake_readiness
+    now = args['now']
+    stamp = lambda n: datetime.fromtimestamp(n, timezone.utc).isoformat()
+    (base/'catalog-status.json').write_text(json.dumps({'state': 'registered', 'snapshot_id': 1100,
+        'observed_at_utc': stamp(now-5*86400)}))
+    (base/'source-replication-status.json').write_text(json.dumps({'state': 'paused_for_user_migration',
+        'observed_at_utc': stamp(now-10)}))
+    marker = base/'source-replication-migration-pause.json'
+    marker.write_text(json.dumps({'contract': 'stockagent.source_replication_migration_pause.v1',
+                                 'paused': True, 'requested_at_epoch': now-30}))
+    if defect == 'missing_pause':
+        marker.unlink()
+    elif defect in {'source_stale', 'relay_stale'}:
+        path = base/'source-replication-status.json' if defect == 'source_stale' else receipts/'relay-status.json'
+        value = json.loads(path.read_bytes()); value['observed_at_utc'] = stamp(now-901)
+        path.write_text(json.dumps(value))
+    elif defect == 'catalog_invalid':
+        (base/'catalog-status.json').write_text('{}')
+    elif defect == 'catalog_future':
+        path = base/'catalog-status.json'
+        value = json.loads(path.read_bytes()); value['observed_at_utc'] = stamp(now+121)
+        path.write_text(json.dumps(value))
+    elif defect == 'pause_newer_than_ack':
+        value = json.loads(marker.read_bytes()); value['requested_at_epoch'] = now-5
+        marker.write_text(json.dumps(value))
+    elif defect == 'workflow_failed':
+        live['source_replication_workflow']['status'] = 'FAILED'
+    result = automation.lakehouse_readiness(**args)
+    assert result['ready'] is (defect is None)
+    assert result['catalog_status_fresh'] is False and result['all_status_receipts_fresh'] is False
+    assert result['full_history_archive_verified'] is False
+    assert (base/'catalog-status.json').exists()
+
+
 @pytest.mark.parametrize('damage', ['stale', 'pair', 'loaded_code', 'owner', 'workflow', 'dataset_workflow', 'policy_mode'])
 def test_lakehouse_runtime_gate_refuses_stale_wrong_peer_code_or_disabled_owner(lake_readiness, damage):
     args, base, receipts, live = lake_readiness
@@ -192,6 +246,50 @@ def test_systemd_status_only_runs_read_only_show_and_preserves_last_failure(monk
     assert status["delivery"]["service"]["Result"] == "exit-code"
     assert calls[0][:2] == ["systemctl", "show"]
     assert "start" not in calls[0] and "restart" not in calls[0]
+
+
+def test_systemd_next_times_use_one_batched_query_and_only_observed_active_timers(monkeypatch):
+    calls = []
+
+    def run(command, **_options):
+        calls.append(command)
+        if command[1] == 'show':
+            return SimpleNamespace(stdout='Id=retry.timer\nActiveState=active\nUnitFileState=enabled\n'
+                'NextElapseUSecMonotonic=1d 2h 5min\n\nId=other.timer\nActiveState=inactive\n\n'
+                'Id=existing.service\nLoadState=loaded\nActiveState=failed\n')
+        return SimpleNamespace(stdout=json.dumps([
+            {'unit': 'retry.timer', 'next': 1796000300000000},
+            {'unit': 'other.timer', 'next': 1796000400000000},
+        ]))
+
+    monkeypatch.setattr(automation.subprocess, 'run', run)
+    status = automation.systemd_observations({'delivery': 'existing', 'other': 'other'},
+        timer_overrides={'existing': 'retry'}, include_next=True)
+    assert status['delivery']['next_timer_epoch'] == 1796000300
+    assert status['delivery']['service']['ActiveState'] == 'failed'
+    assert 'next_timer_epoch' not in status['other']
+    assert 'other.timer' not in [arg for command in calls for arg in command]
+    assert calls[-1] == ['systemctl', 'list-timers', '--all', '--output=json', '--no-pager', 'retry.timer']
+
+
+def test_dated_jobs_and_readers_keep_service_evidence_when_timer_query_times_out(monkeypatch):
+    calls = []
+
+    def query(command, **kwargs):
+        calls.append(command)
+        if 'reader.service' in command:
+            return SimpleNamespace(stdout='Id=reader.service\nActiveState=failed\nResult=exit-code\n'
+                'TriggeredBy=workset.mount\n\nId=collector.service\nActiveState=inactive\n'
+                'ExecMainStatus=75\nTriggeredBy=hourly-retry.timer\n')
+        raise automation.subprocess.TimeoutExpired(command, 10, output=b'Id=hourly-retry.timer\nActiveState=ac')
+
+    monkeypatch.setattr(automation.subprocess, 'run', query)
+    observed = automation.systemd_observations({'read': 'reader', 'download': 'collector'}, include_next=True)
+    assert observed['read']['service']['Result'] == 'exit-code'
+    assert observed['download']['service']['ExecMainStatus'] == '75'
+    assert observed['download']['timer'] == {}
+    assert len(calls) == 2 and 'hourly-retry.timer' in calls[1]
+    assert all('reader.timer' not in command and 'collector.timer' not in command for command in calls)
 
 
 def test_cron_status_checks_the_known_gc_command_and_running_daemon(tmp_path):

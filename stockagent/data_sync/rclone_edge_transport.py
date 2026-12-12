@@ -11,7 +11,7 @@ import time
 from stockagent.data_sync.offhost_backup import private_json
 from stockagent.data_sync.packed_backup import signature
 from stockagent.data_sync.desync_snapshots import SnapshotError
-from stockagent.remote_ssh import ssh_base, validate_ssh_target
+from stockagent.remote_ssh import post_quantum_ssh, ssh_base, validate_ssh_target
 from stockagent.runtime_identity import identity_sha256
 
 POLICY = Path('/etc/stockagent/packed-rclone-transport.json')
@@ -132,7 +132,7 @@ def configuration(path=POLICY):
 
 
 def remote(args, c, payload):
-    command = [*ssh_base(args.identity_file, args.ssh_port), '-o', 'StrictHostKeyChecking=yes',
+    command = [*ssh_base(args.identity_file, args.ssh_port, target=args.ssh_target), '-o', 'StrictHostKeyChecking=yes',
                validate_ssh_target(args.ssh_target), 'cd ' + shlex.quote(c['remote_repo_root'])
                + ' && source scripts/runtime_env.sh && run_fintech_python -c ' + shlex.quote(REMOTE_ADAPTER)]
     result = subprocess.run(command, input=json.dumps(payload), text=True, capture_output=True, timeout=180)
@@ -183,10 +183,12 @@ def deliver(args, c, demand, allowed, *, remote_call=remote):
         filelist = args.state_root / 'rclone-files.txt'
         filelist.write_text(''.join(relative + '\n' for relative in chosen));filelist.chmod(0o600)
         private_json(args.state_root / 'rclone-transfer.json', {'state': 'copying', **request})
+        ssh = post_quantum_ssh(args.ssh_target, args.ssh_port, args.identity_file)
+        transport = ['--sftp-ssh', shlex.join([*ssh, args.ssh_target])] if ssh else []
         result = subprocess.run([c['rclone'], 'copy', str(args.sync_root), c['remote_name'] + ':' + prepared['staging'],
             '--config', c['rclone_config'], '--files-from-raw', str(filelist), '--immutable', '--checksum',
             '--transfers', str(c['workers']), '--checkers', str(c['workers']), '--buffer-size', '8Mi',
-            '--retries', '1', '--low-level-retries', '2', '--stats', '0'], capture_output=True, timeout=1200)
+            '--retries', '1', '--low-level-retries', '2', '--stats', '0', *transport], capture_output=True, timeout=1200)
         if result.returncode:
             raise SnapshotError('immutable rclone SFTP transfer failed; unpublished staging retained')
         for relative in chosen:

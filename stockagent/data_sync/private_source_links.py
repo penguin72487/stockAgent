@@ -28,6 +28,48 @@ CONTRACT = "private_futures_source_links_v1"
 NAMES = ("margin_sources", "margin_repair_pending", "margin_repair_inputs")
 TARGET_DATASET = "local-tw-index-futures"
 METADATA_KEY = "private_source_link_bindings"
+STUDY_ROOT = Path("training_prepared/clock_forward_20261208_v1")
+STAGED_CLOSE = STUDY_ROOT / "staged-close"
+STAGE_NAME = re.compile(r"\d{4}-\d{2}-\d{2}-[a-f0-9]{32}")
+STAGE_INPUT = re.compile(r"final-through-\d{8}|predecision|stock-reference")
+
+
+def portable_close_target(source: Path, relative: str, original: str) -> str | None:
+    """Only the original close writer's directory aliases inside this study."""
+    path = Path(relative)
+    if (source.name != 'data_tw_index_futures' or path.as_posix() != relative
+            or path.parent.parent != STAGED_CLOSE or not STAGE_NAME.fullmatch(path.parent.name)
+            or not STAGE_INPUT.fullmatch(path.name)):
+        return None
+    target = source / STUDY_ROOT / path.name
+    if original != str(target):
+        return None
+    try:
+        if ((source / path.parent).resolve(strict=True) != source / path.parent
+                or target.resolve(strict=True) != target or not stat.S_ISDIR(target.lstat().st_mode)):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    return os.path.relpath(target, source / path.parent)
+
+
+def close_link_bindings(source: Path) -> dict[str, str]:
+    """Retain the original absolute spellings in private manifest metadata."""
+    root = source / STAGED_CLOSE
+    if root.resolve() != root or not root.is_dir():
+        return {}
+    bindings = {}
+    for stage in root.iterdir():
+        if not STAGE_NAME.fullmatch(stage.name) or stage.is_symlink() or not stage.is_dir():
+            continue
+        for alias in stage.iterdir():
+            if not STAGE_INPUT.fullmatch(alias.name) or not alias.is_symlink():
+                continue
+            relative = alias.relative_to(source).as_posix()
+            original = os.readlink(alias)
+            if portable_close_target(source, relative, original) is not None:
+                bindings[relative] = original
+    return bindings
 
 
 def _sqlite_rows(binding: dict) -> list[dict]:
@@ -98,6 +140,41 @@ def _read_fixed_dependency(cold: Path, row: dict, recovery: dict | None, *, reco
     return selected
 
 
+def _check_interface_commit(operation, row):
+    from stockagent.data_sync.archive_schedule import MIGRATION_COMMIT_CONTRACT
+    from stockagent.data_sync.packed_object_placement import regular_document
+    accepted = Path(row['migration_commit_receipt'])
+    if accepted.resolve() != accepted or not accepted.is_relative_to(operation):
+        raise SnapshotError('futures interface target has an invalid migration receipt path')
+    receipt = regular_document(accepted, limit=4*1024**2)
+    if (receipt.get('contract') != MIGRATION_COMMIT_CONTRACT or receipt.get('dataset') != TARGET_DATASET
+            or receipt.get('snapshot_id') != row['snapshot_id'] or receipt.get('manifest_sha256') != row['manifest_sha256']
+            or receipt.get('encoded_members_present_at_expected_size') is not True):
+        raise SnapshotError('futures interface target has a different migration receipt')
+
+
+def refreshing_interface_predecessor(operation, row):
+    """An unfinished daily refresh can still name its exact committed predecessor."""
+    from stockagent.data_sync.archive_schedule import refresh_previous_record
+    if row.get('snapshot_id') or not isinstance(row.get('freshness_refresh'), dict):
+        return None
+    record = refresh_previous_record(operation, TARGET_DATASET, row)
+    if record is None:
+        return None
+    _, previous = record
+    refresh = row['freshness_refresh']
+    if (previous.get('state') != 'migration_committed' or not previous.get('snapshot_id')
+            or not re.fullmatch('[0-9a-f]{64}',str(previous.get('manifest_sha256')))
+            or previous['snapshot_id'] != refresh.get('previous_snapshot_id')
+            or previous['manifest_sha256'] != refresh.get('previous_manifest_sha256')):
+        return None
+    try:
+        _check_interface_commit(operation, previous)
+    except (KeyError, TypeError, OSError, ValueError, SnapshotError):
+        return None
+    return previous
+
+
 def prepare_source_links(repo: Path, entry: dict, source: Path, cold: Path,
                          operation: Path, *, progress=None, recovery_pause_path=None) -> list[dict]:
     if entry["dataset"] != "local-tw-futures":
@@ -108,12 +185,18 @@ def prepare_source_links(repo: Path, entry: dict, source: Path, cold: Path,
     journal = json.loads((operation / "progress.json").read_text())
     target_row = journal["datasets"].get(TARGET_DATASET, {})
     from stockagent.data_sync.dataset_migration import _recovery_paused
+    predecessor = refreshing_interface_predecessor(operation, target_row)
+    if predecessor is not None:
+        target_row = predecessor
+    committed = target_row.get('state') == 'migration_committed'
     deferred = (target_row.get('state') == 'recovery_deferred_user_migration'
                 and _recovery_paused(recovery_pause_path))
-    if target_row.get("state") != "verified" and not deferred:
+    if committed and predecessor is None:
+        _check_interface_commit(operation, target_row)
+    if target_row.get("state") != "verified" and not (deferred or committed):
         raise SnapshotError("futures interface target must finish its original migration first")
-    recovery = None if deferred else json.loads(Path(target_row["recovery_receipt"]).read_text())
-    selected = _read_fixed_dependency(cold, target_row, recovery, recovery_deferred=deferred)
+    recovery = None if deferred or committed else json.loads(Path(target_row["recovery_receipt"]).read_text())
+    selected = _read_fixed_dependency(cold, target_row, recovery, recovery_deferred=deferred or committed)
     sqlite_states = json.loads(selected.manifest.get("metadata", {}).get("consistent_sqlite_bindings", "[]"))
     if not isinstance(sqlite_states, list):
         raise SnapshotError("fixed target SQLite dependencies are invalid")
@@ -137,6 +220,8 @@ def prepare_source_links(repo: Path, entry: dict, source: Path, cold: Path,
                 "subtree": "preparation_sources/" + name}
             if deferred:
                 binding['dependency_recovery'] = 'deferred_by_user'
+            elif committed:
+                binding['dependency_recovery'] = 'migration_commit_only'
             states = [row for row in sqlite_states if isinstance(row, dict)
                       and str(row.get("source_relative", "")).startswith(binding["subtree"] + "/")]
             if states:
@@ -144,11 +229,12 @@ def prepare_source_links(repo: Path, entry: dict, source: Path, cold: Path,
                     sqlite_capture_basis="original_fixed_native_backup_not_current_main_wal_bytes")
                 for row in _sqlite_rows(binding):
                     fixed = resolve_packed_snapshot_id(cold, row["dataset"], row["snapshot_id"])
-                    proof = None if deferred else json.loads((operation / "recovery" / (row["dataset"] + ".json")).read_text())
+                    proof = (None if deferred or committed else
+                             json.loads((operation / "recovery" / (row["dataset"] + ".json")).read_text()))
                     if (fixed.manifest_sha256 != row["manifest_sha256"]
                             or fixed.manifest.get("metadata", {}).get("role") != "private_consistent_sqlite_state"
                             or fixed.manifest["metadata"].get("source_relative") != row["source_relative"]
-                            or not deferred and (proof.get("manifest_sha256") != row["manifest_sha256"]
+                            or not (deferred or committed) and (proof.get("manifest_sha256") != row["manifest_sha256"]
                                 or proof.get("snapshot_id") != row["snapshot_id"]
                                 or proof.get("dataset") != row["dataset"]
                                 or proof.get("full_original_file_reconstruction_verified") is not True)):
@@ -264,7 +350,7 @@ def manifest_source_links(selected) -> list[dict]:
                 or not isinstance(row.get("snapshot_id"), str) or not row["snapshot_id"]
                 or re.fullmatch(r"[0-9a-f]{64}", str(row.get("manifest_sha256"))) is None
                 or re.fullmatch(r"[0-9a-f]{64}", str(row.get("target_stability_sha256"))) is None
-                or row.get('dependency_recovery') not in (None, 'deferred_by_user')
+                or row.get('dependency_recovery') not in (None, 'deferred_by_user', 'migration_commit_only')
                 or any(type(row.get(field)) is not int or row[field] < 0
                        for field in ("files", "logical_bytes"))
                 or row["name"] not in selected.manifest["source"].get("excluded_subtrees", [])):

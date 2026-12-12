@@ -2,6 +2,7 @@ import pytest
 
 from scripts.relocate_provider_workspace import (
     _provider_child_mount_unit, _provider_child_upgrade, _provider_parent_mount_unit,
+    FINMIND_HISTORY_SERVICES, ROOT,
 )
 
 
@@ -20,6 +21,17 @@ def test_parent_mount_wants_all_retained_children_after_delayed_recovery():
 def test_parent_mount_without_retained_children_has_no_empty_wants():
     entry = {"alias": "/root/stockAgent/data_tej", "destination": "/srv/workspace/tej"}
     assert "Wants=" not in _provider_parent_mount_unit(entry, [])
+
+
+def test_late_finmind_parent_requeues_only_original_continuous_collectors():
+    entry = {'alias': str(ROOT / 'data_finmind'), 'destination': '/srv/workspace/finmind'}
+    rendered = _provider_parent_mount_unit(entry, [])
+    assert 'Wants=' + ' '.join(FINMIND_HISTORY_SERVICES) + '\n' in rendered
+    assert not any(name in rendered for name in ('stockagent-finlab', 'stockagent-tej', 'ExecStart='))
+    assert len(FINMIND_HISTORY_SERVICES) == 3
+    for provider in ('finlab', 'tej'):
+        assert 'Wants=' not in _provider_parent_mount_unit(
+            {**entry, 'alias': str(ROOT / ('data_' + provider))}, [])
 
 
 def test_only_the_exact_legacy_child_unit_is_upgraded():

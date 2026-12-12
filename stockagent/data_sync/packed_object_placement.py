@@ -8,6 +8,7 @@ must not silently fall back to another copy. This is not a recovery receipt.
 from __future__ import annotations
 
 from contextlib import closing, nullcontext
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -30,12 +31,19 @@ READER_FILES = (
     'stockagent/data_sync/packed_object_placement.py', 'scripts/run_packed_object_placement.py',
     'scripts/stage_d_cold_relocation.py',
     'stockagent/data_sync/packed_snapshots.py', 'stockagent/data_sync/packed_alias_v3.py',
+    'stockagent/data_sync/packed_sqlite_delta.py','stockagent/data_sync/frozen_sqlite_compaction.py',
+    'stockagent/data_sync/frozen_sqlite_retirement.py',
     'stockagent/data_sync/packed_backup.py', 'stockagent/data_sync/offhost_backup.py',
     'stockagent/data_sync/packed_verification_sources.py', 'stockagent/data_sync/packed_member_stream.py',
     'stockagent/data_sync/packed_verification.py', 'stockagent/data_sync/windows_chunk_hash.py',
     'stockagent/data_sync/dedup_native_chunks.py', 'stockagent/data_sync/dedup_native_packs.py',
     'stockagent/data_sync/stream_repack.py', 'stockagent/data_sync/repack_retirement.py',
+    'stockagent/data_sync/historical_repack.py',
+    'stockagent/data_sync/historical_shared_repack.py',
+    'stockagent/data_sync/manifest_reference_cache.py',
+    'stockagent/data_sync/packed_retention.py',
     'stockagent/data_sync/private_handoff_retirement.py', 'stockagent/data_sync/private_repack_history.py',
+    'scripts/rollout_lakehouse_source_policy.py',
 )
 OBJECT = re.compile(r'objects/(?:blobs/[0-9a-f]{2}/[0-9a-f]{64}\.blob|'
                     r'packs/[0-9a-f]{2}/[0-9a-f]{64}\.zip|'
@@ -62,6 +70,26 @@ def require_reader_rollout(state: Path) -> dict:
             or not re.fullmatch('[a-f0-9]{64}', str(value.get('loaded_worker_code_identity', '')))):
         raise SnapshotError('placed archive reader rollout is missing or changed')
     return value
+
+
+def reader_rollout_confirms_retry(control_root: Path, started_at_utc, *, now=None) -> bool:
+    """Only a later acceptance for the running worker can clear its earlier reader failure."""
+    if not isinstance(started_at_utc, str):
+        return False
+    try:
+        started = datetime.fromisoformat(started_at_utc)
+        policy = load_policy()
+        if started.tzinfo is None or not policy:
+            return False
+        ready = require_reader_rollout(Path(policy['state_root']))
+        worker = regular_document(control_root/'worker-ready.json')
+        verified, loaded = ready.get('verified_at_epoch'), ready.get('loaded_worker_code_identity')
+        return (type(verified) in (int, float) and started.timestamp() <= verified <=
+                (time.time() if now is None else now) + 60
+                and isinstance(loaded, str) and re.fullmatch('[a-f0-9]{64}', loaded) is not None
+                and worker.get('state') == 'polling' and worker.get('code_identity_sha256') == loaded)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, SnapshotError):
+        return False
 
 
 def signature(path: Path) -> list[int]:
@@ -113,8 +141,9 @@ def load_policy(path: Path | None = None) -> dict | None:
     if (not isinstance(names, list) or not names or len(names) > 128 or len(set(names)) != len(names)
             or any(not isinstance(name, str) or re.fullmatch(r'[a-z0-9][a-z0-9-]{0,127}', name) is None
                    for name in names)
-            or type(value.get('maximum_wave_bytes')) is not int
-            or not 64*1024**2 <= value['maximum_wave_bytes'] <= 16*1024**3
+            or 'maximum_wave_bytes' not in value
+            or (value['maximum_wave_bytes'] is not None and
+                (type(value['maximum_wave_bytes']) is not int or not 0 < value['maximum_wave_bytes'] < 2**63))
             or type(value.get('reserve_bytes')) is not int or value['reserve_bytes'] < 64*1024**3):
         raise SnapshotError('invalid placement cohort or capacity limits')
     _POLICY_CACHE = key, value
@@ -292,6 +321,8 @@ class Locations:
 def finish_handoff(locations: Locations, row: dict, *, guard=lambda: None,
                    process_check=lambda _paths: [], before_unlink=lambda: None) -> dict:
     """Resume the exact handoff after its full source-hashed E copy is durable."""
+    from stockagent.data_sync.stream_repack import _generation_matches
+
     locations.physical(row)
     source_root = locations.authority
     if row['authority'] == 'private':
@@ -307,7 +338,11 @@ def finish_handoff(locations: Locations, row: dict, *, guard=lambda: None,
             raise SnapshotError('D source absent without this handoff intent')
         return locations.update(row, 'E_authoritative', reclaimed_bytes=None)
     before = source.lstat()
-    if signature(source) != json.loads(row['D_signature']) or before.st_nlink != 1:
+    expected = json.loads(row['D_signature'])
+    # WSL assigns st_dev again at mount time. Reuse the original volume guard
+    # for a device-only difference; every persistent file field remains exact.
+    # Do not rewrite the old journal or re-read an already source-hashed copy.
+    if not _generation_matches(source, expected, signature(source)) or before.st_nlink != 1:
         raise SnapshotError('D source changed or shared before tier handoff')
     if process_check([source]):
         raise SnapshotError('D source has an active reader; tier handoff deferred')
@@ -316,7 +351,7 @@ def finish_handoff(locations: Locations, row: dict, *, guard=lambda: None,
     before_unlink()
     guard()
     locations.physical(row)
-    if signature(source) != json.loads(row['D_signature']):
+    if not _generation_matches(source, expected, signature(source)):
         raise SnapshotError('D source changed after durable tier intent')
     source.unlink()
     _fsync_directory(source.parent)
@@ -396,7 +431,8 @@ def relocate(locations: Locations, cold: Path, dataset: str, manifest_sha: str, 
                       'completed_bytes': count, 'total_bytes': plan['bytes'], 'total_objects': plan['files'],
                       'wave_identity': plan['identity_sha256']})
         result = (copier or staging.stage_fast)(plan, cold=cold, destination=destination,
-            progress=checkpoint, resume=destination.exists())
+            progress=checkpoint, resume=destination.exists(),
+            **({'stream_progress': checkpoint} if copier is None else {}))
         verified = closed_E_handoff(plan, result, destination)
         with handoff_owner():
             guard()
@@ -500,8 +536,60 @@ def retirement_path(cold: Path, record: dict, *, missing_ok=False) -> tuple[Loca
     return locations, row, path
 
 
+def returned_object_binding(locations, row: dict, path: Path) -> tuple[Path, dict]:
+    """Require an independent D return and match all metadata except encoding ctime."""
+    from stockagent.data_sync import packed_archive_headroom as returns
+    from stockagent.data_sync.stream_repack import _generation_matches
+
+    plan = {'contract': returns.CONTRACT+'.plan', 'object': returns._descriptor(row)}
+    identity = returns._identity(plan)
+    root = locations.state/'returns'/identity
+    cold = locations.authority/('.local-state/private-history' if row['authority']=='private' else '')
+    if (row.get('state') != 'E_retired' or row.get('retired_by') != identity
+            or path != cold/row['relative'] or path.parent.resolve(strict=True) != path.parent
+            or root.resolve(strict=True) != root or regular_document(root/'plan.json') != plan):
+        raise SnapshotError('D return plan or location changed')
+    journal = regular_document(root/'journal.json')
+    installed, current = journal.get('D_signature'), signature(path)
+    if (journal.get('contract') != returns.CONTRACT+'.journal' or journal.get('plan_sha256') != identity
+            or journal.get('state') != 'completed' or journal.get('independent_D_readback') is not True
+            or journal.get('manifest_changed') is not False or journal.get('bytes') != row['bytes']
+            or current[2] != row['bytes'] or current[6] != 1
+            or not isinstance(installed,list) or len(installed)!=7
+            or any(type(v) is not int or v<0 for v in installed)
+            or not _generation_matches(path, installed, [*current[:4], installed[4], *current[5:]])):
+        raise SnapshotError('D return completion or generation differs')
+    return root, {'contract':returns.CONTRACT+'.encoded_generation.v1', 'return_plan_sha256':identity,
+                  'sha256':row['sha256'], 'bytes':row['bytes'], 'returned_signature':installed,
+                  'encoded_signature':current}
+
+
+def returned_generation_verified(path, root, binding):
+    """Physical encoding changes ctime. Only a fresh full hash can bridge that change."""
+    from stockagent.data_sync.stream_repack import _generation_matches
+    actual = binding['encoded_signature']
+    if binding['returned_signature'][4] == actual[4]:
+        return True
+    proof = regular_document(root/'encoding-readback.json')
+    return (proof == {**binding, 'encoded_signature':proof.get('encoded_signature')}
+            and _generation_matches(path,proof.get('encoded_signature'),actual))
+
+
 def matches_original_generation(path: Path, expected: list) -> bool:
     """Bind an original installed D inode to its source-hashed E relocation."""
+    if Path(path).is_relative_to(AUTHORITY) and POLICY.exists():
+        try:
+            cold = (AUTHORITY/'.local-state/private-history'
+                    if path.is_relative_to(AUTHORITY/'.local-state/private-history') else AUTHORITY)
+            locations = enrolled_locations(cold)
+            row = locations.get('private' if cold != AUTHORITY else 'public', path.relative_to(cold).as_posix())
+            if row is not None and row['state'] == 'E_retired':
+                root, binding = returned_object_binding(locations, row, path)
+                original = json.loads(row['D_signature'])
+                source = [original[0], original[1], original[5], original[2], original[3], original[4], original[6]]
+                return expected == source and returned_generation_verified(path,root,binding)
+        except (OSError,ValueError,TypeError,KeyError,IndexError,AttributeError,SnapshotError):
+            return False
     if not is_archive_path(path) or not POLICY.exists():
         return False
     locations = enrolled_locations(AUTHORITY)

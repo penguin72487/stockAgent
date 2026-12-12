@@ -37,6 +37,13 @@ D_LANDING = Path("/mnt/d/stockagent-cold-primary/remote-artifact-incoming")
 TRANSPORT_LOCK_ROOT = Path("/run/lock")
 
 
+def _require_open_batch(directory: Path, scopes) -> None:
+    """A failed capture explicitly abandoned on 12/12 is never a resume target."""
+    from stockagent.data_sync.interrupted_carrier_placement import BATCH
+    if directory.name == BATCH and {"markets", "ablations"}.intersection(scopes):
+        raise SnapshotError("retired failed transport; use a new batch for new source data")
+
+
 def producer_code(scope: str, threads: int, cache_inventory=None) -> str:
     if scope not in SCOPES or not 1 <= threads <= 16:
         raise SnapshotError("fixed artifact scopes and bounded compression threads required")
@@ -183,6 +190,7 @@ def retained_prefix_sha(payload, receipt, offset, scope):
 
 
 def receive(args, scope: str, directory: Path) -> dict:
+    _require_open_batch(directory, (scope,))
     payload = directory / (scope + ".tar.zst.partial")
     receipt = directory / (scope + ".receipt.json")
     errors = directory / (scope + ".transport-" + str(time.time_ns()) + ".log")
@@ -354,6 +362,7 @@ def main() -> int:
         fcntl.flock(owner.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
         directory = args.resume_batch or args.landing / (stamp + "-" + uuid.uuid4().hex[:12])
+        _require_open_batch(directory, scopes)
         if args.resume_batch:
             if directory.parent != args.landing or directory.resolve() != directory:
                 p.error('Resume requires exact existing non-redirected D batch')

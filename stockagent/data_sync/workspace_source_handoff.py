@@ -619,6 +619,18 @@ def guard_path(path: Path):
     return None
 
 
+def public_cex_publication_source(alias: Path, dataset: str) -> Path | None:
+    """Resolve the public catalog alias through the enrolled writable E mount."""
+    if dataset not in {'binance', 'bybit'} or alias != ROOT / ('data_' + dataset):
+        return None
+    source = ROOT / 'service_data/stockagent-live/data_bybit' if dataset == 'bybit' else alias
+    if guard_path(source) is None:
+        return None
+    if not alias.samefile(source):
+        raise SnapshotError('CEX public catalog alias differs from the original source mount')
+    return alias.resolve(strict=True)
+
+
 def guard_locked_path(path: Path, handle, *, lock_name='.download.lock'):
     """A lock opened before an alias change cannot authorize the new path."""
     path = Path(path)
@@ -645,8 +657,16 @@ def _safe_relative(name):
 
 def _canonical_c_source(source: Path, current_device: int) -> bool:
     try:
+        from stockagent.data_sync import working_set_policy
+        # source_view() validates the complete registry again. Calling it for
+        # every key makes a single remount guard quadratic in enrolled roots.
+        # Each row below already passed that SAME validation in this snapshot.
+        rows = working_set_policy.enrollments()
+        enrolled_view = source in {
+            working_set_policy.C_ROOT_VIEW / Path(row['source']).relative_to(working_set_policy.C_REFERENCE_ROOT)
+            for row in rows.values()}
         return (not source.is_symlink() and source.resolve(strict=True) == source
-                and source.is_relative_to(ROOT) and source.stat().st_dev == current_device
+                and (source.is_relative_to(ROOT) or enrolled_view) and source.stat().st_dev == current_device
                 and ROOT.stat().st_dev == current_device and Path('/').stat().st_dev == current_device)
     except OSError:
         return False
@@ -1424,7 +1444,7 @@ def _assert_retained(value):
     return destination
 
 
-def mount_everywhere(value):
+def mount_everywhere(value, *, verify_only=False):
     """Attach the fixed E source in each pinned visible repository namespace."""
     from scripts import relocate_provider_workspace as providers
     from stockagent.data_sync.transport_namespace_handoff import prepared_tree
@@ -1436,8 +1456,9 @@ def mount_everywhere(value):
     marker = destination / marker_relative
     marker_sha = relocation.digest(marker, no_follow=True)
     destination_identity = inode(destination)
-    placeholder_identity = [ROOT.stat().st_dev, value['placeholder_inode']]
-    original_lock_identity = [ROOT.stat().st_dev, value['original_lock_inode']]
+    repository_identity = inode(ROOT)
+    placeholder_identity = [repository_identity[0], value['placeholder_inode']]
+    original_lock_identity = [repository_identity[0], value['original_lock_inode']]
     proc_fd = os.open('/proc', os.O_RDONLY | os.O_DIRECTORY)
     seen, observations, attach_retries, stat_retries = set(), [], {}, {}
     try:
@@ -1457,17 +1478,22 @@ def mount_everywhere(value):
                     volume.check()
                     return observations
                 for ns_inode, (ns_fd, root_fd) in pending.items():
-                    with prepared_tree(destination, ['rw', 'relatime']) as tree_fd:
-                        info = os.fstat(tree_fd)
-                        if [info.st_dev, info.st_ino] != destination_identity:
-                            raise SnapshotError('detached E source inode differs')
-                        request = {'repository_root': str(ROOT), 'repository_identity': inode(ROOT),
+                    tree = nullcontext(None) if verify_only else prepared_tree(destination, ['rw', 'relatime'])
+                    with tree as tree_fd:
+                        descriptors = (ns_fd, root_fd, proc_fd)
+                        if tree_fd is not None:
+                            info = os.fstat(tree_fd)
+                            if [info.st_dev, info.st_ino] != destination_identity:
+                                raise SnapshotError('detached E source inode differs')
+                            descriptors += (tree_fd,)
+                        request = {'repository_root': str(ROOT), 'repository_identity': repository_identity,
                                    'target': str(source), 'namespace_inode': ns_inode,
                                    'namespace_fd': ns_fd, 'namespace_root_fd': root_fd,
                                    'proc_fd': proc_fd, 'tree_fd': tree_fd,
                                    'destination_identity': destination_identity,
                                    'placeholder_identity': placeholder_identity,
                                    'original_lock_identity': original_lock_identity,
+                                   'verify_only': verify_only,
                                    'marker_relative': marker_relative.as_posix(),
                                    'marker_sha256': marker_sha}
                         program = ('import scripts.workspace_source_handoff_namespace as h; h.main()')
@@ -1476,22 +1502,38 @@ def mount_everywhere(value):
                         # every source/namespace pair while retaining a fresh
                         # process, the pinned FDs and all mount/readback checks.
                         child = subprocess.run([sys.executable, '-S', '-c', program], cwd=ROOT,
-                            pass_fds=(ns_fd, root_fd, proc_fd, tree_fd), input=json.dumps(request),
+                            pass_fds=descriptors, input=json.dumps(request),
                             capture_output=True, text=True, timeout=90)
                         if child.returncode:
                             error = RuntimeError('source namespace handoff failed: ' + child.stderr[-1800:])
                             if providers.vanished_namespace_after_missing_attach(ns_inode, error):
                                 continue
-                            # A short-lived namespace can still be visible in
-                            # the first re-census while move_mount returns
-                            # ENOENT. Re-pin it on the next complete census;
-                            # persistent or unrelated failures still block.
-                            missing_attach = ('FileNotFoundError: [Errno 2]' in str(error)
-                                and f'provider alias attach failed: {source}' in str(error))
-                            if missing_attach and attach_retries.get(ns_inode, 0) < 2:
+                            # A service starting or exiting can change its
+                            # root between pinning and entering the namespace.
+                            # A retry re-pins both FDs and repeats all checks.
+                            detail = child.stderr.rstrip().rpartition('\n')[2]
+                            needs_writer = verify_only and detail == 'RuntimeError: source mount attachment needs the writer lock'
+                            transient = needs_writer or detail in (
+                                'RuntimeError: empty namespace mount census',
+                                'RuntimeError: source handoff mounted inode differs',
+                                'RuntimeError: source handoff placeholder identity differs',
+                            ) or (detail.startswith('FileNotFoundError: [Errno 2]') and (
+                                    f'provider alias attach failed: {source}' in detail
+                                    or detail.endswith(f': {str(ROOT)!r}')))
+                            if verify_only and detail == 'RuntimeError: source handoff marker readback differs':
+                                # The original writer can advance this marker
+                                # while existing mounts are being checked.
+                                current_sha = relocation.digest(marker, no_follow=True)
+                                if current_sha != marker_sha:
+                                    if attach_retries.get(ns_inode, 0) >= 2:
+                                        raise BlockingIOError('source marker keeps changing during namespace verification')
+                                    marker_sha, transient = current_sha, True
+                            if transient and attach_retries.get(ns_inode, 0) < 2:
                                 attach_retries[ns_inode] = attach_retries.get(ns_inode, 0) + 1
                                 continue
-                            raise error
+                            if needs_writer:
+                                raise BlockingIOError('original writer must release its lock before namespace repair')
+                            raise SnapshotError(f'source {source} namespace {ns_inode}: {error}') from error
                         observed = json.loads(child.stdout)
                         if (observed.get('verified') is not True or observed.get('namespace_inode') != ns_inode
                                 or observed.get('destination_identity') != destination_identity):
@@ -1840,11 +1882,18 @@ def handoff(*, boot=False):
                 return _activate_prepared_locked(item, value, mutation_fence=fence)
         if state in {'exchanged', 'mounted'}:
             with ExitStack() as locks:
-                _lock_writer_roots(locks, backup, destination)
+                verify_only = False
+                try:
+                    _lock_writer_roots(locks, backup, destination)
+                except BlockingIOError:
+                    locks.close()
+                    if state != 'mounted' or value.get('state') != 'active':
+                        raise
+                    verify_only = True
                 _assert_retained(value)
                 if state == 'exchanged':
                     immutable_placeholder(source)
-                observations = mount_everywhere(value)
+                observations = mount_everywhere(value, verify_only=True) if verify_only else mount_everywhere(value)
                 value.update(state='active', last_namespace_readback=observations,
                              checked_at_epoch=time.time())
                 save(value)

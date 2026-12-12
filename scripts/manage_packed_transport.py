@@ -98,7 +98,7 @@ def requested_payloads(sync_root: Path, demand: dict) -> set[str]:
 
 
 def observe_remote(args) -> dict:
-    command = [*_ssh_base(args.identity_file, args.ssh_port),
+    command = [*_ssh_base(args.identity_file, args.ssh_port, target=args.ssh_target),
                _validate_ssh_target(args.ssh_target),
                "cd /root/stockAgent && source scripts/runtime_env.sh && run_fintech_python -"]
     result = subprocess.run(command, input=REMOTE_READER, capture_output=True,

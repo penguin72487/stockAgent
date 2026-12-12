@@ -90,7 +90,36 @@ def test_adding_source_retains_fixed_accepted_proof_and_existing_pending_work(tr
     assert result['state'] == 'verified' and result['source_count'] == 3
 
 
-def test_added_source_waits_for_unfinished_original_fixed_recovery(transition, monkeypatch):
+def test_root_enrollment_reuses_unrelated_proofs_and_rechecks_existing_subtrees(transition):
+    repo, _, entries, _, configuration, root = transition
+    parent = repo / 'data_exchange'
+    parent.mkdir()
+    child = parent / 'parts'
+    Path(entries[1]['source']).rename(child)
+    entries[1] = {**entries[1], 'source': str(child)}
+    migration.advance_catalog_versions(repo, configuration, now=100)
+    migration.advance_catalog_versions(repo, configuration, now=110)
+    _, original, before = state(root)
+    assert before['verified_datasets'] == 2
+
+    path = repo / 'configs/columnar_storage.json'
+    settings = json.loads(path.read_bytes())
+    settings['source_versioning']['roots']['data_exchange'] = {'native_layout': 'files', 'target_grain': 'daily'}
+    path.write_text(json.dumps(settings))
+    migration.advance_catalog_versions(repo, configuration, now=120)
+    current, updated, after = state(root)
+    receipt = json.loads((updated / 'transition.json').read_bytes())
+    assert updated != original
+    assert receipt['added_data_roots'] == ['data_exchange']
+    assert receipt['changed_sources'] == ['private']
+    assert receipt['added_sources'] == ['local-exchange']
+    assert current['adopted_verified_sources'] == ['public']
+    assert after['datasets']['public']['snapshot_id'] == before['datasets']['public']['snapshot_id']
+    assert after['datasets']['private']['previous_contract_binding']['snapshot_id'] == before['datasets']['private']['snapshot_id']
+
+
+@pytest.mark.parametrize('enroll_root', [False, True])
+def test_added_source_waits_for_unfinished_original_fixed_recovery(transition, monkeypatch, enroll_root):
     repo, _, entries, _, configuration, root = transition
     native = migration._recover
     monkeypatch.setattr(migration, '_recover', lambda *_a, **_k:
@@ -99,10 +128,16 @@ def test_added_source_waits_for_unfinished_original_fixed_recovery(transition, m
     original, operation, before = state(root)
     before['datasets']['public']['retry_at_unix'] = 0
     (operation / 'progress.json').write_text(json.dumps(before))
-    extra = repo / 'extra'
+    extra = repo / 'data_extra'
     extra.mkdir()
     (extra / 'raw.txt').write_text('new private source')
     entries.append({**entries[1], 'dataset': 'extra', 'source': str(extra)})
+    if enroll_root:
+        path = repo / 'configs/columnar_storage.json'
+        settings = json.loads(path.read_bytes())
+        settings['source_versioning']['roots']['data_extra'] = {'native_layout': 'files', 'target_grain': 'daily'}
+        settings['dataset_version_lifecycle']['pending_source_priority'] = ['extra']
+        path.write_text(json.dumps(settings))
     monkeypatch.setattr(migration, '_recover', native)
     migration.advance_catalog_versions(repo, configuration, now=200)
     resumed, same, after = state(root)
@@ -114,7 +149,7 @@ def test_added_source_waits_for_unfinished_original_fixed_recovery(transition, m
     revised, destination, after = state(root)
     assert destination != operation and revised['adopted_verified_sources'] == ['public']
     assert after['datasets']['public']['snapshot_id'] == before['datasets']['public']['snapshot_id']
-    assert after['datasets']['extra']['state'] == 'pending'
+    assert after['datasets']['extra']['state'] == ('verified' if enroll_root else 'pending')
 
 
 def test_a_committed_unfinished_release_finishes_before_the_pending_cutover(transition, monkeypatch):
@@ -216,10 +251,29 @@ def test_busy_original_operation_never_adopts_or_replaces_its_current_pointer(tr
     pointer = (root / 'current.json').read_bytes()
     entries[1] = {**entries[1], 'role': 'new-pending-contract'}
     with migration._operation_owner(operation):
-        with pytest.raises(migration.PackedPublicationBusy):
-            migration.advance_catalog_versions(repo, configuration, now=200)
+        assert migration.advance_catalog_versions(repo, configuration, now=200) == {'state': 'waiting_migration_owner'}
     assert (root / 'current.json').read_bytes() == pointer
     assert migration.advance_catalog_versions(repo, configuration, now=300)['state'] == 'verified'
+
+
+def test_missing_source_poll_wakes_on_first_directory_without_another_failed_attempt(tmp_path):
+    source = tmp_path / 'data_market' / 'parts'
+    entry = {'dataset': 'source', 'source': str(source)}
+    observed = {'dataset': 'source', 'source': str(source), 'source_exists': False, 'active_blockers': []}
+    row = {'state': 'waiting_source_owner', 'attempts': 7, 'publication': {'source_status': observed}}
+    assert migration._missing_source_wait(entry, row, now=100, retry_seconds=60)
+    assert row['retry_at_unix'] == 160 and row['publication']['last_path_check_epoch'] == 100
+    assert migration._missing_source_wait(entry, row, now=101, retry_seconds=60)
+    assert row['retry_at_unix'] == 160 and row['attempts'] == 7
+    source.mkdir(parents=True)
+    assert not migration._missing_source_wait(entry, row, now=102, retry_seconds=60)
+    assert row['retry_at_unix'] == 0
+    source.rmdir()
+    observed['active_blockers'] = ['original owner']
+    assert not migration._missing_source_wait(entry, row, now=200, retry_seconds=60)
+    observed['active_blockers'] = []
+    row['snapshot_id'] = 'fixed'
+    assert not migration._missing_source_wait(entry, row, now=200, retry_seconds=60)
 
 
 def test_unchanged_retry_budget_deadline_and_failure_survive_another_pending_cutover(transition, monkeypatch):

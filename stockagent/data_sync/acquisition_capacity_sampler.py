@@ -13,6 +13,14 @@ from typing import Callable
 from stockagent.data_sync.cache_capacity import acquisition_dispatch_status
 
 
+def capacity_probe_pending(sample: dict) -> bool:
+    """Recognize an unfinished capacity measurement without hiding a known reserve failure."""
+    return sample.get('probe_inflight') is True and sample.get('reason') in {
+        'capacity_sample_pending', 'capacity_sample_expired',
+        'physical_backing_headroom_unconfirmed', 'capacity_probe_failed',
+    }
+
+
 def capacity_retry_delay_seconds(sample: dict) -> int:
     """Revisit an in-flight sample before it can become stale.
 
@@ -20,10 +28,8 @@ def capacity_retry_delay_seconds(sample: dict) -> int:
     stale physical probe needs a short retry because its completed value has a
     bounded lifetime measured from the start of that probe.
     """
-    reason = sample.get('reason')
-    return 5 if (reason in {'capacity_sample_pending', 'capacity_sample_expired'}
-                 or (reason in {'physical_backing_headroom_unconfirmed', 'capacity_probe_failed'}
-                     and sample.get('probe_inflight') is True)) else 60
+    return 5 if (sample.get('reason') in {'capacity_sample_pending', 'capacity_sample_expired'}
+                 or capacity_probe_pending(sample)) else 60
 
 
 class AcquisitionCapacitySampler:
@@ -94,10 +100,16 @@ class AcquisitionCapacitySampler:
 
     def initial_sample(self, timeout_seconds: float = 12) -> dict:
         """Wait for an initial or expired probe before a long dispatch phase."""
+        deadline = time.monotonic() + timeout_seconds
         value = self.sample()
-        if value.get("reason") in {"capacity_sample_pending", "capacity_sample_expired"}:
-            self._done.wait(timeout_seconds)
+        while value.get("reason") in {"capacity_sample_pending", "capacity_sample_expired"} and value.get("probe_inflight"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            finished = self._done.wait(remaining)
             value = self.sample()
+            if not finished:
+                break
         return value
 
     def wait_for_refresh(self, timeout_seconds: float = 29) -> dict:

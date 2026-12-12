@@ -29,6 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 POLICY_PATH = REPO_ROOT / "configs/data_sync/cache_capacity.json"
 ACQUISITION_POLICY_PATH = REPO_ROOT / "configs/data_sync/acquisition_capacity.json"
 PREPARED_POLICY_PATH = REPO_ROOT / "configs/data_sync/prepared_capacity.json"
+SIGNAL_STORAGE_POLICY_PATH = REPO_ROOT / "configs/data_sync/tw_day_trade_signal_storage.json"
 MATERIALIZED_ROOT = Path("/srv/stockagent-packed-materialized")
 ARTIFACT_CACHE_ROOT = REPO_ROOT / "artifacts/cache"
 PANEL_COMPATIBILITY_ROOT = REPO_ROOT / "data_tw_public"
@@ -51,6 +52,11 @@ TRADING_PRIORITY_ENV = "STOCKAGENT_TW_DAY_TRADE_PRIORITY_SOURCE"
 # Not /tmp or /var/tmp: PrivateTmp services must see the SAME reservations.
 CONTROL_ROOT = Path("/var/lib") if os.geteuid() == 0 else Path.home() / ".cache"
 CONTRACT = "bounded_cache_writes_v1"
+# The shared reservation wire contract uses a positive signed-63-bit limit.
+# This sentinel is not a reservation size; physical admission still measures
+# and reserves the real requested growth across all cache namespaces.
+NO_NAMESPACE_LIMIT = 2**63 - 1
+PREPARED_RESERVATION_QUANTUM = 1024**3
 
 
 def _mountinfo() -> str:
@@ -111,6 +117,27 @@ def load_prepared_capacity_policy(path: Path = PREPARED_POLICY_PATH) -> dict:
     return value
 
 
+def _signal_storage_physical_only() -> bool:
+    """Separate small override; pinned v1 readers still parse the base policy."""
+    try:
+        with SIGNAL_STORAGE_POLICY_PATH.open("rb") as source:
+            raw = source.read(4097)
+    except FileNotFoundError:
+        return False
+    if len(raw) > 4096:
+        raise ValueError("signal storage policy exceeds its schema bound")
+    pairs = json.loads(raw, object_pairs_hook=lambda rows: rows)
+    if not isinstance(pairs, list) or any(not isinstance(row, tuple) or len(row) != 2 for row in pairs):
+        raise ValueError("invalid signal storage policy")
+    policy = dict(pairs)
+    if (len(policy) != len(pairs) or set(policy) != {"schema_version", "contract", "capacity_mode"}
+            or type(policy["schema_version"]) is not int or policy["schema_version"] != 1
+            or policy["contract"] != "tw_day_trade_signal_storage_v1"
+            or policy["capacity_mode"] not in ("physical_only", "default_budget")):
+        raise ValueError("invalid signal storage policy")
+    return policy["capacity_mode"] == "physical_only"
+
+
 def load_acquisition_verification_reserve(path: Path = ACQUISITION_POLICY_PATH) -> int:
     """Read the extra acquisition-only floor without changing cache writers."""
     def unique(pairs):
@@ -136,6 +163,21 @@ def load_acquisition_verification_reserve(path: Path = ACQUISITION_POLICY_PATH) 
     return value["minimum_free_bytes"]
 
 
+def _cache_mount_table(root: Path) -> str:
+    """Check the one measured volume even when no payload census is needed."""
+    mounts = _mountinfo()
+    for line in mounts.splitlines():
+        columns = line.split()
+        if len(columns) < 10 or "-" not in columns:
+            raise CapacityDeferred("unmeasured_cache_mounts")
+        mount = Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), columns[4]))
+        if mount != root and mount.is_relative_to(root):
+            # st_dev alone misses a same-filesystem bind mount. Read the
+            # bounded mount table once, not realpath/stat each payload file.
+            raise CapacityDeferred("nested_cache_mount", root=str(root))
+    return mounts
+
+
 def allocated_tree_bytes(root: Path, *, maximum_entries: int,
                          maximum_seconds: float) -> int:
     """Physical census without decoding payloads; unknown objects count or defer.
@@ -151,16 +193,7 @@ def allocated_tree_bytes(root: Path, *, maximum_entries: int,
     pending, seen, total, entries = [root], set(), 0, 0
     root_info = root.lstat()
     device = root_info.st_dev
-    mounts = _mountinfo()
-    for line in mounts.splitlines():
-        columns = line.split()
-        if len(columns) < 10 or "-" not in columns:
-            raise CapacityDeferred("unmeasured_cache_mounts")
-        mount = Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), columns[4]))
-        if mount != root and mount.is_relative_to(root):
-            # st_dev alone misses a same-filesystem bind mount. Read the
-            # bounded mount table once, not realpath/stat each payload file.
-            raise CapacityDeferred("nested_cache_mount", root=str(root))
+    mounts = _cache_mount_table(root)
     while pending:
         path = pending.pop()
         info = path.lstat()
@@ -270,6 +303,10 @@ def acquisition_dispatch_status(root: Path, *, maximum_growth_bytes: int = 0) ->
     if placement is not None:
         result['provider_workspace'] = placement
     minimum_free = max(policy["minimum_free_bytes"], load_acquisition_verification_reserve())
+    from stockagent.data_sync import workspace_volume
+    if placement is not None or root == Path('/srv/stockagent-workspace'):
+        workspace = workspace_volume.configuration()
+        minimum_free = max(minimum_free, workspace_volume.background_write_reserve(workspace))
     if minimum_free + maximum_growth_bytes >= 2**63:
         raise ValueError("dispatch requirement exceeds bounded byte range")
     if root.resolve(strict=True) != root or not root.is_dir():
@@ -285,7 +322,9 @@ def acquisition_dispatch_status(root: Path, *, maximum_growth_bytes: int = 0) ->
         backing = _admit_backing_volume(root, required)
     except CapacityDeferred as error:
         return {**error.details, **result, "state": "deferred", "retryable": True}
-    return {**result, "state": "admitted", "backing_volume": backing}
+    return {**result, "state": "admitted", "backing_volume": backing,
+            **({'physical_free_bytes':backing['physical_free_bytes']}
+               if type(backing.get('physical_free_bytes')) is int else {})}
 
 
 def _cache_root(root: Path) -> Path:
@@ -300,10 +339,36 @@ def _cache_root(root: Path) -> Path:
         raise CapacityDeferred("redirected_cache_namespace") from error
 
 
+def _signal_namespace_capacity(root: Path, family: str, policy: dict) -> int | None:
+    """Only the exact current TW signal derivatives may dispense with a quota."""
+    if socket.gethostname() not in policy["nodes"]:
+        return None
+    if family == "prepared":
+        paths = (TRADING_PREPARED_ROOT,)
+    elif family == "panel" and root.name == "panel_cache_v2":
+        paths = (TRADING_SYMBOL_ROOT / "panel_cache_v2",
+                 PANEL_COMPATIBILITY_ROOT / "stocks/panel_cache_v2", TRADING_PANEL_ROOT)
+    elif family == "panel" and (
+            root.name == "tw_public_stock_daily.parquet.parts"
+            or os.environ.get(TRADING_PRIORITY_ENV) == "1"):
+        names = ("features/tw_public_stock_daily.parquet.parts",)
+        paths = tuple(parent / name for parent in (TRADING_SYMBOL_ROOT.parent, PANEL_COMPATIBILITY_ROOT)
+                      for name in names)
+        if os.environ.get(TRADING_PRIORITY_ENV) == "1":
+            paths += (TRADING_SYMBOL_SOURCE_ROOT, TRADING_SYMBOL_SOURCE_ROOT / "merged")
+    else:
+        return None
+    if any(root == _cache_root(path) for path in paths) and _signal_storage_physical_only():
+        return NO_NAMESPACE_LIMIT
+    return None
+
+
 def _enrolled_capacity(root: Path, family: str, policy: dict) -> int | None:
     if socket.gethostname() not in policy["nodes"]:
         return None
     root = _cache_root(root)
+    if (signal_capacity := _signal_namespace_capacity(root, family, policy)) is not None:
+        return signal_capacity
     artifact_cache_root = _cache_root(ARTIFACT_CACHE_ROOT)
     if family == "materialized" and root == MATERIALIZED_ROOT:
         return policy["materialized_capacity_bytes"]
@@ -333,8 +398,11 @@ def cache_capacity_status(root: Path, *, family: str = "materialized") -> dict:
     while not existing.exists():
         existing = existing.parent
     filesystem = os.statvfs(existing)
+    unlimited = limit == NO_NAMESPACE_LIMIT
     result = {"contract": CONTRACT, "root": str(root), "family": family,
-              "capacity_bytes": limit, "minimum_free_bytes": policy["minimum_free_bytes"],
+              "namespace_budget": "physical_only" if unlimited else "fixed",
+              "capacity_bytes": None if unlimited else limit,
+              "minimum_free_bytes": policy["minimum_free_bytes"],
               "filesystem_available_bytes": filesystem.f_bavail * filesystem.f_frsize,
               "data_paths_removed": 0, "automatic_early_eviction": False}
     try:
@@ -346,7 +414,7 @@ def cache_capacity_status(root: Path, *, family: str = "materialized") -> dict:
             result["deferred_details"] = error.details
     else:
         result.update(inventory_complete=True, allocated_bytes=used,
-                      capacity_remaining_bytes=max(0, limit - used))
+                      capacity_remaining_bytes=None if unlimited else max(0, limit - used))
     return result
 
 
@@ -362,13 +430,31 @@ def reserve_cache_write(root: Path, *, key: str, maximum_growth_bytes: int | Cal
     if not enabled:
         yield {"state": "existing-hit", "data_paths_removed": 0}
         return
+    from stockagent.data_sync import packed_object_placement as placement
+    restore = placement.WORKSPACE/'restore/packed-releases'
+    if family == 'materialized' and Path(root) in (restore/'public', restore/'private'):
+        from stockagent.data_sync import workspace_volume
+        configured = workspace_volume.configuration()
+        if Path(root).resolve() != Path(root) or placement.WORKSPACE != Path(configured['mount_point']):
+            raise CapacityDeferred('redirected_on_demand_workspace')
+        growth = maximum_growth_bytes() if callable(maximum_growth_bytes) else maximum_growth_bytes
+        token = hashlib.sha256((str(root)+'\0'+key).encode()).hexdigest()
+        with workspace_volume.reserve_write(growth, key=token, c=configured) as lease:
+            yield lease
+        return
     if family not in {"materialized", "panel", "prepared"}:
         raise ValueError("unknown enrolled cache family")
     root = _cache_root(root)
     configured = load_capacity_policy() if policy is None else policy
-    capacity = (_enrolled_capacity(root, family, configured) if policy is None else
-                load_prepared_capacity_policy()["family_capacity_bytes"] if family == "prepared" else
-                configured[{"materialized": "materialized_capacity_bytes", "panel": "panel_family_capacity_bytes"}[family]])
+    if policy is None:
+        capacity = _enrolled_capacity(root, family, configured)
+    else:
+        # Canonical partition writers pass the base policy explicitly too.
+        capacity = _signal_namespace_capacity(root, family, configured)
+        if capacity is None:
+            capacity = (load_prepared_capacity_policy()["family_capacity_bytes"] if family == "prepared"
+                        else configured[{"materialized": "materialized_capacity_bytes",
+                                         "panel": "panel_family_capacity_bytes"}[family]])
     if capacity is None:
         yield {"state": "not-enrolled", "data_paths_removed": 0}
         return
@@ -376,6 +462,8 @@ def reserve_cache_write(root: Path, *, key: str, maximum_growth_bytes: int | Cal
         maximum_growth_bytes = maximum_growth_bytes()
     if root.resolve() != root:
         raise CapacityDeferred("redirected_cache_namespace")
+    unlimited = capacity == NO_NAMESPACE_LIMIT
+    mount_table = _cache_mount_table(root) if unlimited else None
     existing = root
     while not existing.exists():
         existing = existing.parent
@@ -405,16 +493,62 @@ def reserve_cache_write(root: Path, *, key: str, maximum_growth_bytes: int | Cal
         backing = _admit_backing_volume(existing, maximum_growth_bytes
             + filesystem["other_reserved_growth_bytes"] + filesystem["control_bytes"]
             + physical_floor)
+        # Do not inventory tens of GiB of retained payload on each write if
+        # that census can no longer affect admission. Keep the same control
+        # namespace and its mixed-old/new-writer reservation check.
         cache = leases.enter_context(reserve_capacity(
             controls, key=token, maximum_growth_bytes=maximum_growth_bytes,
             capacity_bytes=capacity,
-            external_usage_bytes=lambda: allocated_tree_bytes(root,
+            external_usage_bytes=None if unlimited else lambda: allocated_tree_bytes(root,
                 maximum_entries=configured["maximum_inventory_entries"],
                 maximum_seconds=configured["maximum_inventory_seconds"]),
         ))
+        if mount_table is not None and _mountinfo() != mount_table:
+            raise CapacityDeferred("cache_namespace_changed")
         yield {"contract": CONTRACT, "filesystem": filesystem, "backing_volume": backing, "cache": cache,
+               "namespace_budget": "physical_only" if unlimited else "fixed",
                "physical_reserve_bytes": physical_floor,
                "data_paths_removed": 0}
+
+
+def reserve_prepared_generation_budget(root: Path, *, key: str, leases: ExitStack):
+    """Grow a native signal generation as it writes, holding every lease."""
+    if _signal_namespace_capacity(_cache_root(root), "prepared", load_capacity_policy()) != NO_NAMESPACE_LIMIT:
+        maximum = load_prepared_capacity_policy()["maximum_generation_bytes"]
+        admission = leases.enter_context(reserve_cache_write(
+            root, key=key, maximum_growth_bytes=maximum, family="prepared"))
+        return leases.enter_context(GenerationWriteBudget(maximum)), admission
+
+    reserved = 0
+    admission = {"contract": CONTRACT, "namespace_budget": "physical_only",
+                 "reservation_mode": "elastic_before_write", "reserved_growth_bytes": 0,
+                 "reservation_count": 0, "data_paths_removed": 0}
+
+    def extend(required: int) -> int:
+        nonlocal reserved
+        needed = required - reserved
+        addition = max(needed, PREPARED_RESERVATION_QUANTUM)
+        try:
+            row = leases.enter_context(reserve_cache_write(
+                root, key=key, maximum_growth_bytes=addition, family="prepared"))
+        except CapacityDeferred as error:
+            # The quantum only amortizes capacity probes. It must not turn
+            # into a second minimum-space requirement for a smaller write.
+            if (addition == needed or error.details.get("reason") not in
+                    {"filesystem_headroom_exhausted", "physical_backing_reserve"}):
+                raise
+            addition = needed
+            row = leases.enter_context(reserve_cache_write(
+                root, key=key, maximum_growth_bytes=addition, family="prepared"))
+        if row.get("namespace_budget") != "physical_only":
+            raise CapacityDeferred("capacity_policy_changed_while_busy")
+        reserved += addition
+        admission.update(reserved_growth_bytes=reserved,
+                         reservation_count=admission["reservation_count"] + 1,
+                         last_reservation=row)
+        return reserved
+
+    return leases.enter_context(GenerationWriteBudget(0, extend=extend)), admission
 
 
 class GenerationWriteBudget:
@@ -428,10 +562,11 @@ class GenerationWriteBudget:
     through open/charge/charge_json. No automatic eviction is involved.
     """
 
-    def __init__(self, maximum_bytes):
-        if type(maximum_bytes) is not int or not 0 < maximum_bytes < 2**63:
-            raise ValueError("positive generation byte allowance required")
+    def __init__(self, maximum_bytes, *, extend: Callable[[int], int] | None = None):
+        if type(maximum_bytes) is not int or not (0 if extend else 1) <= maximum_bytes < 2**63:
+            raise ValueError("invalid generation byte allowance")
         self.maximum_bytes = maximum_bytes
+        self.extend = extend
         self.charged_bytes = self.write_calls = 0
         self.deferred = None
 
@@ -452,7 +587,17 @@ class GenerationWriteBudget:
         allocation = ((size + 65535) // 65536 + 1) * 65536
         if self.deferred is not None:
             raise self.deferred
-        if self.charged_bytes + allocation > self.maximum_bytes:
+        required = self.charged_bytes + allocation
+        if required > self.maximum_bytes and self.extend is not None:
+            try:
+                admitted = self.extend(required)
+            except CapacityDeferred as error:
+                self.deferred = error
+                raise
+            if type(admitted) is not int or not required <= admitted < 2**63:
+                raise ValueError("generation extension did not reserve the pending write")
+            self.maximum_bytes = admitted
+        if required > self.maximum_bytes:
             self.deferred = CapacityDeferred("prepared_generation_byte_budget_exhausted",
                 maximum_generation_bytes=self.maximum_bytes, charged_bytes=self.charged_bytes,
                 requested_charge_bytes=allocation, last_good_generation_retained=True)

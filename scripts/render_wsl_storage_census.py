@@ -88,6 +88,11 @@ def render(output: Path, *, observed_run_state: str = 'not_observed') -> dict:
         # honest running view until the supervisor reports a final state.
         final = None
     report, rows = _view(plan, raw, final)
+    scan_root = Path(plan['root'])
+    view_root = Path(plan.get('uncovered_physical_root', plan['root']))
+    if view_root != scan_root:
+        rows = [{**row, 'path': str(view_root / Path(row['path']).relative_to(scan_root))}
+                for row in rows]
     stamp = datetime.now(timezone.utc).isoformat()
     by_path = {row['path']: row for row in rows}
     csv_io = io.StringIO(newline='')
@@ -103,17 +108,24 @@ def render(output: Path, *, observed_run_state: str = 'not_observed') -> dict:
              '大子樹可能耗時不同，這不是完成百分比或 ETA。',
              '- 數值為同一 `du` 的 allocated bytes；同一 inode 只計一次。資料持續變動，'
              '不是原子快照，也不代表可刪除空間。未走訪的路徑顯示「尚未量測」，不是零。',
-             '- 只列 WSL 同裝置命名空間；其他掛載點、Windows 磁碟和未遍歷範圍不包含在總額中。',
+             ('- 私有唯讀底層視圖：顯示 C 的原始 ext4 路徑；可能被日常掛載覆蓋，'
+              '不是正在使用的同名路徑，也不會重複計入 D/E。'
+              if view_root != scan_root else
+              '- 只列 WSL 同裝置命名空間；其他掛載點、Windows 磁碟和未遍歷範圍不包含在總額中。'),
              '- 子目錄與父目錄包含關係，不能將不同層數相加。硬連結歸屬於先掃描到的路徑。',
              '- `已核對` 僅指凍結計畫的路徑已有 du 紀錄或完成後已核對硬連結省略；'
              '不代表來源、冷還原或可退休性已驗證。',
              f"- 掃描錯誤／變更目錄：{len(report['planning_errors'])}／"
              f"{len(report['unresolved_roots'])}／{len(report['changed_expanded_directories'])}",
              '', '完整已觀察路徑與 bytes 見同目錄的 `path_usage.csv`。']
-    for title, parent in [('WSL 根目錄', Path(plan['root'])),
+    for title, parent in [('掃描根目錄', view_root),
+                          ('WSL 使用者區', Path('/root')),
                           ('專案主要資料', Path('/root/stockAgent')),
                           ('專案 artifacts', Path('/root/stockAgent/artifacts')),
-                          ('服務目錄', Path('/srv')), ('系統狀態目錄', Path('/var'))]:
+                          ('服務實體資料', Path('/root/stockAgent/service_data')),
+                          ('服務目錄', Path('/srv')), ('系統狀態目錄', Path('/var')),
+                          ('工作卷下載', view_root / 'downloads'),
+                          ('工作卷遷移', view_root / 'migration')]:
         if str(parent) not in by_path:
             continue
         children = _children(rows, parent)

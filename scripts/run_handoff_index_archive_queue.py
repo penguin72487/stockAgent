@@ -96,7 +96,7 @@ def handoff_active(source: str) -> bool:
 
 def lock_owner_pid(path: Path) -> int | None:
     """Resolve the actual exclusive owner of this private queue lock."""
-    from stockagent.data_sync.storage_progress import _staging_owner_pid
+    from stockagent.data_sync.kernel_locks import exclusive_flock_owner
     try:
         info = path.lstat()
         if (path.is_symlink() or not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
@@ -106,7 +106,7 @@ def lock_owner_pid(path: Path) -> int | None:
             data = stream.read(4*1024**2 + 1)
         if len(data) > 4*1024**2:
             return None
-        return _staging_owner_pid(data.decode('ascii'),
+        return exclusive_flock_owner(data.decode('ascii'),
                                   (os.major(info.st_dev), os.minor(info.st_dev)), info.st_ino)
     except (OSError, UnicodeError, ValueError):
         return None

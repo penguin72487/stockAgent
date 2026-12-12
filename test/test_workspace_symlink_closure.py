@@ -26,6 +26,21 @@ def make_index(db, source):
                    (name, kind, json.dumps(signature), sha, 'verified' if kind != 'directory' else 'pending'))
 
 
+def test_new_futures_research_directory_does_not_replace_an_indexed_one(tmp_path):
+    source = tmp_path / 'source'
+    source.mkdir()
+    original = source / 'original'
+    original.mkdir()
+    index = tmp_path / 'files.sqlite'
+    with sqlite3.connect(index) as db:
+        make_index(db, source)
+    expected = relocation.signature(source)
+    (source / 'new-research').mkdir()
+    assert closure._additional_futures_directories(source, index, expected, relocation.signature(source))
+    original.rename(source / 'renamed-original')
+    assert not closure._additional_futures_directories(source, index, expected, relocation.signature(source))
+
+
 def test_internal_target_is_mapped_to_fixed_destination(tmp_path):
     source = tmp_path / 'source'; source.mkdir()
     (source / 'data').mkdir(); (source / 'data' / 'part').write_bytes(b'data')

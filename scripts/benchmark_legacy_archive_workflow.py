@@ -230,7 +230,8 @@ def main():
     for turn in range(args.rounds):
         for name, codec, batched in (profiles if turn % 2 == 0 else list(reversed(profiles))):
             _check_d_primary_mount(Path("/srv/stockagent-packed"))
-            d_scratch = Path(tempfile.mkdtemp(prefix=".stockagent-archive-benchmark-", dir="/srv/stockagent-d-volume"))
+            d_scratch = Path(tempfile.mkdtemp(prefix=".stockagent-archive-benchmark-",
+                                            dir=archive_module.D_COLD_PARENT))
             stage_on_d = args.encoding_on_d or (args.compare_staging and name == 'd-stage')
             stage = ((d_scratch / "encoding-stage") if stage_on_d
                      else native / f"stage-{turn}-{name}")

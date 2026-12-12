@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from stockagent.data.working_parquet import path_exists
+
 import argparse
 from datetime import date
 import hashlib
@@ -7,8 +9,8 @@ import json
 from pathlib import Path
 import sys
 
-import polars as pl
-import pyarrow.parquet as pq
+from stockagent.data import polars_io as pl
+from stockagent.data import parquet_io as pq
 import pytest
 
 from scripts.build_tw_yahoo_fallback_archive import (
@@ -204,7 +206,7 @@ def test_archive_fails_when_transfer_key_is_not_a_source_first_row(
     with pytest.raises(RuntimeError, match="did not map 1:1"):
         _run_archive(monkeypatch, tmp_path, output, transfer_path)
 
-    assert not output.exists()
+    assert not path_exists(output)
     summary = json.loads(output.with_suffix(".summary.json").read_text())
     assert summary["transfer_adjustment_reference_rows"] == 1
     assert summary["transfer_adjustment_applied_rows"] == 0

@@ -2,7 +2,6 @@ import contextlib
 import hashlib
 import io
 from pathlib import Path
-from types import SimpleNamespace
 import zipfile
 
 import pytest
@@ -136,6 +135,7 @@ def test_large_pack_batch_keeps_member_byte_and_single_object_bounds(tmp_path, m
 
 def test_anonymous_scratch_exposes_only_a_verified_pack_and_detects_changes(tmp_path, monkeypatch):
     from stockagent.data_sync import workspace_volume
+    from stockagent.data_sync.completed_forward_capacity import capacity_status
     source = tmp_path / 'pack.zip'
     with zipfile.ZipFile(source, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr('one.json', b'one')
@@ -146,16 +146,21 @@ def test_anonymous_scratch_exposes_only_a_verified_pack_and_detects_changes(tmp_
     enrollment = tmp_path / 'enrolled'
     enrollment.touch()
     monkeypatch.setattr(workspace_volume, 'ENROLLMENT', enrollment)
+    config = {'mount_point': str(tmp_path), 'minimum_free_bytes': 1024**2}
+    monkeypatch.setattr(workspace_volume, 'configuration', lambda: config)
+    monkeypatch.setattr(workspace_volume, 'check', lambda **_: {'state': 'mounted'})
+    monkeypatch.setattr(workspace_volume, 'native_identity',
+                        lambda _: {'registration': True, 'free_bytes': 2**30})
     monkeypatch.setattr(workspace_volume, 'path', lambda *_a, **_k: scratch)
-    monkeypatch.setattr(packed.shutil, 'disk_usage', lambda *_: SimpleNamespace(free=2**50))
-    monkeypatch.setattr(windows, 'admit_workspace', lambda *_: None)
-    monkeypatch.setattr(windows, 'binary_reader', lambda path: path.open('rb'))
+    monkeypatch.setattr(windows, 'binary_reader', lambda path, **_: path.open('rb'))
 
     with packed._native_pack_source(source, item, enabled=True, prefer_memory=False) as decoded:
+        assert capacity_status(tmp_path/workspace_volume.CAPACITY_LEASE_DIRECTORY)['reserved_growth_bytes'] > 0
         with zipfile.ZipFile(decoded) as archive:
             assert archive.read('one.json') == b'one'
             assert archive.read('two.bin') == b'two' * 100
     assert list(scratch.iterdir()) == []
+    assert capacity_status(tmp_path/workspace_volume.CAPACITY_LEASE_DIRECTORY)['reserved_growth_bytes'] == 0
 
     with pytest.raises(packed.SnapshotError, match='checksum'):
         with packed._native_pack_source(source, {**item, 'sha256': '0' * 64},

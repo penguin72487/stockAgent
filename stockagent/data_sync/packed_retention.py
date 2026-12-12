@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ from stockagent.data_sync.desync_snapshots import (
     _fsync_directory,
     atomic_write_json,
     sha256_file,
+    validate_slug,
 )
 from stockagent.data_sync.materialized_cache import process_references
 from stockagent.data_sync.packed_backup import (
@@ -36,6 +38,7 @@ from stockagent.data_sync.packed_snapshots import (
 PLAN_SCHEMA = 1
 RESEARCH_PIN_MARKER = "research-pins-enabled.json"
 RESEARCH_PIN_CONTRACT = "stockagent.research_pins.v1"
+SERVICE_MATERIALIZED_ROOT = Path('/srv/stockagent-packed-materialized')
 
 
 def _utc_now() -> str:
@@ -90,6 +93,33 @@ def _manifest_identity(sync_root: Path, path: Path, manifest: Mapping[str, Any])
     return path.relative_to(sync_root).as_posix()
 
 
+def _materialized_pin_paths(materialized_root: Path):
+    """Visit each directory once, retaining the original non-cache pin scope.
+
+    Do not descend into .cache-state and then discard its results. Its leases
+    and quarantine remain separately observed below. Directory symlinks are
+    not followed, while every matching name, including malformed directories,
+    still reaches the existing protection validator.
+    """
+    if '.cache-state' in materialized_root.parts:
+        return
+    pending = [materialized_root]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.name == '.cache-state':
+                        continue
+                    path = Path(entry.path)
+                    if entry.name.endswith('.pin.json'):
+                        yield path
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # The original rglob also ignored vanished directories.
+
+
 def _local_protected_snapshot_ids(
     materialized_root: Path, known: set[str], *, research_pin_root: Path | None = None,
     research_pin_marker: Path | None = None,
@@ -97,6 +127,50 @@ def _local_protected_snapshot_ids(
     protected: set[str] = set()
     evidence: list[str] = []
     errors: list[str] = []
+    if materialized_root == SERVICE_MATERIALIZED_ROOT:
+        from stockagent.data_sync import frozen_sqlite_compaction as cohort
+        try:
+            for item in cohort.members().values():
+                candidates={item['snapshot_id']}
+                receipt=cohort.STATE/(item['manifest_sha256']+'.handoff.json')
+                if receipt.exists():
+                    saved=json.loads(receipt.read_bytes())
+                    if (saved.get('dataset')!=item['dataset'] or saved.get('old_manifest_sha256')!=item['manifest_sha256']
+                            or saved.get('new_reconstructed_sha256')!=saved.get('manifest_sha256')):
+                        raise SnapshotError('frozen SQLite handoff pin differs')
+                    candidates.add(validate_slug(saved['snapshot_id'],'frozen SQLite handoff'))
+                for snapshot in candidates & known:
+                    protected.add(snapshot)
+                    evidence.append(f'{snapshot}:frozen-sqlite-reconstruction')
+        except (OSError,KeyError,ValueError,TypeError,SnapshotError) as error:
+            errors.append(f'cannot enumerate frozen SQLite handoffs: {error}')
+        from stockagent.data_sync.packed_object_placement import AUTHORITY
+        from stockagent.data_sync.workspace_volume import demand_archive_root
+        try:
+            for authority in (AUTHORITY, AUTHORITY/'.local-state/private-history'):
+                hot = demand_archive_root(authority)
+                if hot is None or not hot.exists():
+                    continue
+                # Only the lease/READY controls and quarantine names are relevant.
+                # The leased checkout can contain millions of raw files on E.
+                for path in itertools.chain(hot.glob('*/*.READY.json'), (hot/'.cache-state/leases').glob('*/*.json')):
+                    if path.resolve() != path or not path.is_file():
+                        raise SnapshotError('redirected on-demand cache protection')
+                    value = json.loads(path.read_bytes())
+                    snapshot_id = validate_slug(value['snapshot_id'], 'snapshot_id')
+                    marker = path.name.endswith('.READY.json')
+                    if path.name != ('.'+snapshot_id+'.READY.json' if marker else snapshot_id+'.json'):
+                        raise SnapshotError('on-demand cache protection binding differs')
+                    if snapshot_id in known and (marker or value.get('state') == 'hot'):
+                        protected.add(snapshot_id)
+                        evidence.append(f'{snapshot_id}:{path}')
+                for path in (hot/'.cache-state/quarantine').glob('*/*'):
+                    for snapshot_id in known:
+                        if snapshot_id in path.name:
+                            protected.add(snapshot_id)
+                            evidence.append(f'{snapshot_id}:{path}')
+        except (OSError, ValueError, KeyError, TypeError, SnapshotError) as error:
+            errors.append(f'cannot verify on-demand cache protection: {error}')
     if research_pin_root is not None:
         # Rescue plans can name a source that is missing today. Keep that
         # exact identity enrolled without treating its absence as a reason to
@@ -111,11 +185,10 @@ def _local_protected_snapshot_ids(
                     evidence.append(f'{snapshot_id}:rescue-source-reference')
         except (OSError, ValueError, TypeError, SnapshotError) as error:
             errors.append(f'cannot enumerate rescue source references: {error}')
-    candidates = [
-        path
-        for path in materialized_root.rglob("*.pin.json")
-        if ".cache-state" not in path.parts
-    ]
+    try:
+        candidates = list(_materialized_pin_paths(materialized_root))
+    except OSError as error:
+        return protected, evidence, [f"cannot enumerate materialized protection: {error}"]
     candidates += list((materialized_root / ".cache-state/leases").glob("*/*.json"))
     candidates += list(materialized_root.glob("*/*.READY.json"))
     if research_pin_root is not None:

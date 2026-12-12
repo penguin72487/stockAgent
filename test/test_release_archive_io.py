@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from stockagent.data.working_parquet import source_stat
+
 from pathlib import Path
 
-import polars as pl
+from stockagent.data import polars_io as pl
 import pytest
 
 from downloader.release_archive_io import write_release_rows_if_changed
@@ -13,12 +15,12 @@ def test_release_archive_is_byte_stable_when_only_poll_clock_changes(tmp_path: P
     original = [{"source": "cpi", "release_id": "one", "html_sha256": "a", "observed_at_utc": "first"}]
     digest, changed = write_release_rows_if_changed(path, original, identity_columns=("source", "release_id"))
     assert changed is True
-    original_stat = path.stat().st_mtime_ns
+    original_stat = source_stat(path).st_mtime_ns
     later_poll = [{**original[0], "observed_at_utc": "later"}]
     digest_again, changed = write_release_rows_if_changed(path, later_poll, identity_columns=("source", "release_id"))
     assert changed is False
     assert digest_again == digest
-    assert path.stat().st_mtime_ns == original_stat
+    assert source_stat(path).st_mtime_ns == original_stat
     assert pl.read_parquet(path)["observed_at_utc"].to_list() == ["first"]
 
     revised = [{**later_poll[0], "html_sha256": "b"}]

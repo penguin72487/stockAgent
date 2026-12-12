@@ -5,7 +5,18 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 unit_root=/etc/systemd/system
 units=(stockagent-minute-source-handoff-boot.service stockagent-workspace-source-handoff-boot.service stockagent-workspace-source-handoff.service stockagent-workspace-source-handoff.timer stockagent-workspace-symlink-closure.service stockagent-workspace-symlink-closure.timer stockagent-futures-e-cold-inventory.service stockagent-futures-e-cold-inventory.timer stockagent-futures-725-index-projection.service stockagent-futures-725-index-projection.timer)
-consumers=(stockagent-registered-data-daily.service stockagent-crypto-training-refresh.service stockagent-data-refresh-status-snapshot.service stockagent-shioaji-minute-backfill.service)
+consumers=(
+  stockagent-registered-data-daily.service
+  stockagent-registered-data-intraday.service
+  stockagent-registered-data-crypto-daily.service
+  stockagent-crypto-training-refresh.service
+  stockagent-data-refresh-status-snapshot.service
+  stockagent-shioaji-minute-backfill.service
+  stockagent-keyed-public-catalogs.service
+  stockagent-public-economic-history.service
+  stockagent-openbb-archive.service
+  stockagent-taifex-rules.service
+)
 
 systemd-analyze verify "${units[@]/#/$repo_root/deploy/systemd/}"
 for unit in "${units[@]}"; do

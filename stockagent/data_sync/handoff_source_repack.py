@@ -16,12 +16,15 @@ import sqlite3
 import stat
 import time
 import uuid
-from itertools import zip_longest
+from itertools import islice, zip_longest
 
 from stockagent.data_sync import packed_snapshots as p, stream_repack as s, workspace_relocation as relocation
 from stockagent.data_sync.desync_snapshots import SnapshotError, atomic_write_json
 from stockagent.data_sync.packed_metadata import MetadataRows
 from stockagent.data_sync.materialized_cache import process_references_many
+
+SDK_RETIREMENT_BATCH_FILES = 8192
+SDK_RETIREMENT_GUARD_SECONDS = 5
 
 
 def _index_connection(index: Path):
@@ -40,7 +43,10 @@ def _source_index_rebind(source: Path, index: Path, original_inode: int):
         recorded = intent.get('source_root_signature')
         current = relocation.signature(source)
         contract = intent.get('contract')
-        if contract == 'workspace_scoped_relocation_v1':
+        if contract == 'stockagent.offline_candidate_selected_files.v1':
+            from stockagent.data_sync import offline_candidate_selection as selection
+            selection.validate(source, index, intent.get('dataset'), intent.get('selection'))
+        elif contract == 'workspace_scoped_relocation_v1':
             # A generic scoped copy is not a handoff. The futures projections
             # and the TAIFEX complete-source copy each require their exact
             # enrolled index, retained root and source-generation evidence.
@@ -88,6 +94,19 @@ def _validated_source_overrides(dataset: str, db, overrides):
     from stockagent.data_sync.workspace_source_handoff import NEWS_SIDECAR_PATHS
     if overrides is None:
         return {}
+    from stockagent.data_sync import research_hardlink_generation as research
+    if dataset in research.DATASETS:
+        index = Path(db.execute('PRAGMA database_list').fetchone()[2])
+        if not research.enrolled(dataset, index) or not isinstance(overrides, dict) or not overrides:
+            raise SnapshotError('research alias overrides are outside the enrolled fixed index')
+        for name, actual in overrides.items():
+            row = db.execute('SELECT kind,sig,sha,bytes,state FROM files WHERE path=? COLLATE BINARY',
+                             (name,)).fetchone()
+            if (row is None or row[0] != 'file' or row[4] != 'verified'
+                    or not research.alias_only(json.loads(row[1]), actual) or row[3] != actual[3]):
+                raise SnapshotError('research alias override differs beyond decreasing links and ctime')
+            p._validate_hash(row[2], 'fixed research alias SHA')
+        return overrides
     if (dataset != 'news-training-workspace' or not isinstance(overrides, dict)
             or not overrides or not set(overrides) <= NEWS_SIDECAR_PATHS):
         raise SnapshotError('source generation overrides are outside the reviewed news sidecars')
@@ -134,10 +153,68 @@ def _checked_internal_symlink(source: Path, db, name: str, digest, *, check_targ
     return target
 
 
+def _indexed_namespace_rows(db, entries):
+    """One bounded binary-key lookup per batch, retaining every original row."""
+    size = min(128, db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER))
+    if size < 1:
+        raise SnapshotError('fixed index cannot bind a namespace key')
+    for batch in relocation._namespace_batches(entries, size):
+        marks = ','.join('?' for _ in batch)
+        rows = {row[0]: row[1:] for row in db.execute(
+            'SELECT path,kind,sig,sha,bytes,state FROM files WHERE path COLLATE BINARY IN (' + marks + ')',
+            [row[0] for row in batch])}
+        for relative, kind, actual in batch:
+            yield relative, kind, actual, rows.get(relative)
+
+
+def _retirement_planning_rows(source: Path, rows):
+    """Observe every member through a bounded, unchanged parent-directory FD.
+
+    This read-only planning pass never unlinks. Revalidating the parent on both
+    sides of each batch avoids resolving the same ancestor chain per file;
+    the later unlink pass still checks each current pathname and generation.
+    SQLite iteration and journal writes remain on the owning thread.
+    """
+    rows = iter(rows)
+    while batch := list(islice(rows, 256)):
+        parents = {}
+        observed = [None] * len(batch)
+        for position, row in enumerate(batch):
+            relative = p._safe_relative_path(row[0], 'handoff retirement member')
+            target = source / relative
+            parents.setdefault(target.parent, []).append((position, row, target.name))
+        for parent, members in parents.items():
+            if parent.resolve(strict=True) != parent:
+                raise SnapshotError('handoff retirement member parent redirected')
+            descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                before = relocation.signature_from_stat(os.fstat(descriptor))
+                if relocation.signature(parent) != before:
+                    raise SnapshotError('handoff retirement planning parent changed')
+                for position, row, name in members:
+                    observed[position] = (row, os.stat(name, dir_fd=descriptor, follow_symlinks=False))
+                if (relocation.signature_from_stat(os.fstat(descriptor)) != before
+                        or relocation.signature(parent) != before
+                        or parent.resolve(strict=True) != parent):
+                    raise SnapshotError('handoff retirement planning parent changed')
+            finally:
+                os.close(descriptor)
+        yield from observed
+
+
 def _check_source(source: Path, db, *, original_inode: int, original_lock_inode: int,
                   supplemental_root_lock: bool = False, source_rebind=None, source_overrides=None,
-                  progress=None, preserve_internal_symlinks: bool = False):
+                  progress=None, preserve_internal_symlinks: bool = False, source_selection=None,
+                  mutable_preserved_controls=(), metadata_workers=1):
     from stockagent.data_sync.workspace_source_handoff import _same_source_generation
+    if source_selection is not None:
+        from stockagent.data_sync import offline_candidate_selection as selection
+        index = Path(db.execute('PRAGMA database_list').fetchone()[2])
+        selection.validate(source, index, source_selection.get('dataset'), source_selection)
+        if source_overrides or preserve_internal_symlinks or supplemental_root_lock or mutable_preserved_controls:
+            raise SnapshotError('partial source cannot widen the selected namespace contract')
+        return selection.check_source(source, db, source_selection, original_inode=original_inode,
+            original_lock_inode=original_lock_inode, source_rebind=source_rebind, progress=progress)
     info = source.lstat()
     if source.is_symlink() or not stat.S_ISDIR(info.st_mode) or info.st_ino != original_inode:
         raise SnapshotError('retained source root identity changed')
@@ -145,9 +222,9 @@ def _check_source(source: Path, db, *, original_inode: int, original_lock_inode:
     seen = 0
     if progress:
         progress(0, expected_count)
-    for relative, kind, actual in relocation.walk(source, preserve_symlinks=preserve_internal_symlinks):
-        row = db.execute('SELECT kind,sig,sha,bytes,state FROM files WHERE path=? COLLATE BINARY',
-                         (relative,)).fetchone()
+    for relative, kind, actual, row in _indexed_namespace_rows(db,
+            relocation.walk(source, preserve_symlinks=preserve_internal_symlinks,
+                            **({'metadata_workers':metadata_workers} if metadata_workers!=1 else {}))):
         if (row is None and supplemental_root_lock and relative == '.download.lock'
                 and kind == 'file' and actual[1] == original_lock_inode and actual[3] == 0):
             continue
@@ -157,6 +234,9 @@ def _check_source(source: Path, db, *, original_inode: int, original_lock_inode:
         if relative == '.download.lock':
             if kind != 'file' or actual[1] != original_lock_inode:
                 raise SnapshotError('retained source lock identity changed')
+        elif relative in mutable_preserved_controls:
+            if kind!='file':
+                raise SnapshotError('preserved SDK control is not a regular file')
         elif not _same_source_generation(actual, expected, source_rebind):
             raise SnapshotError('retained source generation changed since fixed copy')
         if kind == 'symlink':
@@ -435,22 +515,133 @@ def _active_taifex_external_scope(source: Path, index: Path, original_inode: int
         return False
 
 
+def _cleaned_working_set_prepared(source, stage, dataset, expected_sha, original_inode):
+    """Keep the exact SDK C journal usable after its redundant E packs retire."""
+    from stockagent.data_sync import working_set_policy
+    if dataset not in {'offline-workset-finlab-sdk', 'offline-workset-shioaji-sdk'}:
+        raise SnapshotError('cleaned working-set stage is outside the SDK scope')
+    enrolled = working_set_policy.enrollments().get(dataset)
+    if (not isinstance(enrolled, dict) or enrolled.get('root_inode') != original_inode
+            or source != working_set_policy.source_view(dataset)):
+        raise SnapshotError('cleaned working-set stage source enrollment differs')
+    prepared = s._prepared_metadata(stage, dataset, expected_sha)
+    path = stage/'cleanup.json'
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 32*1024**2:
+        raise SnapshotError('cleaned working-set stage journal is missing or redirected')
+    cleanup = json.loads(path.read_bytes())
+    if not isinstance(cleanup,dict):
+        raise SnapshotError('cleaned working-set stage journal is not an object')
+    install_path = stage/'install.json'
+    if install_path.is_symlink() or not install_path.is_file() or install_path.stat().st_size > 32*1024**2:
+        raise SnapshotError('cleaned working-set stage installation journal is missing')
+    installed = json.loads(install_path.read_bytes())
+    if not isinstance(installed,dict):
+        raise SnapshotError('cleaned working-set stage installation journal is not an object')
+    members = [*prepared['packages'], prepared['inventory']]
+    if isinstance(prepared.get('resume_index'), dict):
+        members.append(prepared['resume_index'])
+    names = {row['name'] for row in members}
+    removed = cleanup.get('removed')
+    if (cleanup.get('contract') != s.CONTRACT+'.cleanup' or cleanup.get('state') != 'completed'
+            or cleanup.get('dataset') != dataset or cleanup.get('old_manifest_sha256') != expected_sha
+            or cleanup.get('prepared_sha256') != prepared['identity_sha256']
+            or installed.get('contract') != s.CONTRACT+'.install' or installed.get('state') != 'head_pending'
+            or installed.get('dataset') != dataset or installed.get('old_manifest_sha256') != expected_sha
+            or installed.get('prepared_sha256') != prepared['identity_sha256']
+            or cleanup.get('new_manifest_sha256') != installed.get('new_manifest_sha256')
+            or not isinstance(removed, list) or len(removed) != len(names)
+            or set(removed) != names or cleanup.get('pending') is not None):
+        raise SnapshotError('cleaned working-set stage journal identity differs')
+    for name in names:
+        member = stage/p._safe_relative_path(name, 'cleaned SDK stage member')
+        if os.path.lexists(member):
+            raise SnapshotError('cleaned working-set stage payload returned')
+    return prepared
+
+
+def _reconcile_absent_sdk_unlinks(source, journal, index, preserved, dependency_guard):
+    """Commit already absent intent names before testing reused C inodes."""
+    intents = journal.execute('SELECT path,sig,bytes FROM files WHERE state=1 ORDER BY path LIMIT ?',
+                              (SDK_RETIREMENT_BATCH_FILES+1,)).fetchall()
+    if len(intents) > SDK_RETIREMENT_BATCH_FILES:
+        raise SnapshotError('SDK retirement has more interrupted intents than one batch')
+    if not intents:
+        return
+    absent = []
+    parents = set()
+    with closing(_index_connection(index)) as fixed:
+        for name, signature, size in intents:
+            original = fixed.execute('SELECT kind,sig,bytes FROM files WHERE path=?', (name,)).fetchone()
+            if name in preserved or original != ('file', signature, size) or json.loads(signature)[8] != 1:
+                raise SnapshotError('interrupted SDK unlink intent differs from the fixed source row')
+            target = source/p._safe_relative_path(name, 'interrupted SDK unlink intent')
+            if target.parent.resolve(strict=True) != target.parent:
+                raise SnapshotError('interrupted SDK unlink parent redirected')
+            try:
+                target.lstat()
+            except FileNotFoundError:
+                absent.append((name, target))
+                parents.add(target.parent)
+    if not absent:
+        return
+    dependency_guard()
+    for parent in sorted(parents):
+        p._fsync_directory(parent)
+    for _, target in absent:
+        try:
+            target.lstat()
+        except FileNotFoundError:
+            continue
+        raise SnapshotError('interrupted SDK unlink name reappeared before journal commit')
+    with journal:
+        journal.executemany('UPDATE files SET state=2 WHERE path=? AND state=1', [(name,) for name,_ in absent])
+
+
 def retire(source: Path, stage: Path, dataset: str, expected_sha: str, index: Path, *,
            original_inode: int, original_lock_inode: int, guard=lambda: None,
            process_check=process_references_many, progress=None, planning_progress=None, batch_size=512,
-           preserve_external_hardlinks=False, reuse_existing_minute_D=False) -> dict:
+           preserve_external_hardlinks=False, reuse_existing_minute_D=False,
+           compressed_minute_cache=False, planning_guard=None, cleaned_working_set_stage=False,
+           metadata_workers=1, recovery_guard=None, streamed_paper=False) -> dict:
     """Journal exact C payload unlinks; retain the handoff root and lock inode."""
     from stockagent.data_sync.workspace_source_handoff import _canonical_c_source, _same_source_generation
     source, stage, index = (Path(x).absolute() for x in (source, stage, index))
     dataset = p.validate_slug(dataset, 'dataset')
     expected_sha = p._validate_hash(expected_sha, 'fixed private manifest SHA')
-    if type(batch_size) is not int or not 1 <= batch_size <= 512:
+    sdk_batch = (dataset == 'offline-workset-shioaji-sdk' and cleaned_working_set_stage is True
+                 and preserve_external_hardlinks is False)
+    maximum_batch = SDK_RETIREMENT_BATCH_FILES if sdk_batch else 512
+    if type(batch_size) is not int or not 1 <= batch_size <= maximum_batch:
         raise SnapshotError('handoff retirement batch size is invalid')
+    if type(metadata_workers) is not int or not 1<=metadata_workers<=16:
+        raise SnapshotError('handoff retirement metadata worker count is invalid')
     if type(preserve_external_hardlinks) is not bool:
         raise SnapshotError('external hardlink policy is invalid')
     if type(reuse_existing_minute_D) is not bool:
         raise SnapshotError('existing minute D reuse policy must be explicit')
-    if reuse_existing_minute_D:
+    if type(compressed_minute_cache) is not bool or compressed_minute_cache and reuse_existing_minute_D:
+        raise SnapshotError('compressed minute retirement policy differs')
+    if (type(cleaned_working_set_stage) is not bool
+            or cleaned_working_set_stage and (compressed_minute_cache or reuse_existing_minute_D)):
+        raise SnapshotError('cleaned working-set preparation policy differs')
+    if planning_guard is not None and not callable(planning_guard):
+        raise ValueError('read-only retirement planning guard must be callable')
+    if recovery_guard is not None and (not sdk_batch or not callable(recovery_guard)):
+        raise ValueError('interrupted unlink reconciliation requires the enrolled SDK dependency guard')
+    if streamed_paper:
+        if (streamed_paper is not True or cleaned_working_set_stage or compressed_minute_cache
+                or reuse_existing_minute_D or preserve_external_hardlinks):
+            raise SnapshotError('incompatible paper source retirement representation')
+        from stockagent.data_sync.paper_candidate_stream import preparation
+        prepared=preparation(source,stage,index,dataset,expected_sha,original_inode,original_lock_inode)
+    elif cleaned_working_set_stage:
+        (recovery_guard or guard)()
+        prepared = _cleaned_working_set_prepared(source,stage,dataset,expected_sha,original_inode)
+    elif compressed_minute_cache:
+        from stockagent.data_sync import minute_cache_archive
+        prepared=minute_cache_archive.retirement_preparation(source,stage,index,dataset=dataset,
+            identity=expected_sha,original_inode=original_inode,original_lock_inode=original_lock_inode)
+    elif reuse_existing_minute_D:
         from stockagent.data_sync import minute_raw_existing_d
         prepared, coverage = minute_raw_existing_d.retirement_preparation(
             source, stage, index, dataset=dataset, identity=expected_sha,
@@ -462,28 +653,48 @@ def retire(source: Path, stage: Path, dataset: str, expected_sha: str, index: Pa
     else:
         prepared = s._read_prepared(stage, dataset, expected_sha)
     mode = prepared.get('source_mode')
+    source_selection = prepared.get('source_selection')
+    if batch_size > 512 and source_selection is not None:
+        raise SnapshotError('larger SDK retirement batches require the full source scope')
+    if source_selection is not None:
+        from stockagent.data_sync import offline_candidate_selection as selection
+        selection.validate(source, index, dataset, source_selection)
     if (mode not in {'retained_handoff_C_original', 'retained_handoff_C_index'}
             or prepared.get('source_root_inode') != original_inode
             or not s._generation_matches(index, prepared.get('source_index_signature'), relocation.signature(index))):
         raise SnapshotError('E preparation does not bind this retained source')
-    if preserve_external_hardlinks and (dataset != 'taifex-public-workspace'
-            or mode != 'retained_handoff_C_index'
-            or not _active_taifex_external_scope(source, index, original_inode)):
-        raise SnapshotError('external hardlink policy is not bound to the active TAIFEX source')
+    if preserve_external_hardlinks:
+        from stockagent.data_sync.archived_working_sets import external_hardlink_scope
+        known_taifex = (dataset == 'taifex-public-workspace'
+            and mode == 'retained_handoff_C_index' and _active_taifex_external_scope(source,index,original_inode))
+        known_working_set = mode == 'retained_handoff_C_index' and external_hardlink_scope(source,index,dataset,original_inode)
+        if not known_taifex and not known_working_set:
+            raise SnapshotError('external hardlink policy is not bound to the active TAIFEX source or exact working set')
     preserved = prepared.get('preserved_paths', ['.download.lock'])
     if (not isinstance(preserved, list) or not preserved or len(preserved) != len(set(preserved))
             or '.download.lock' not in preserved
             or any(not isinstance(name, str) or p._safe_relative_path(name, 'preserved lock').as_posix() != name
                    for name in preserved)):
         raise SnapshotError('preserved handoff lock scope differs')
+    mutable_controls=()
+    if dataset=='offline-workset-finlab-sdk':
+        from stockagent.data_sync import archived_working_sets
+        if not archived_working_sets.external_hardlink_scope(source,index,dataset,original_inode):
+            raise SnapshotError('mutable SDK controls require the exact published original-path handoff')
+        mutable_controls=tuple(name for name in ('expiry.pkl','last_reset_data_time.txt','_reset_data_time.txt') if name in preserved)
     supplemental = mode == 'retained_handoff_C_index' and prepared.get('supplemental_root_lock') is True
     preserve_symlinks = prepared.get('preserve_internal_symlinks', False)
     if type(preserve_symlinks) is not bool or preserve_symlinks and mode != 'retained_handoff_C_index':
         raise SnapshotError('handoff symlink preservation scope differs')
     with closing(_index_connection(index)) as source_index:
+        from stockagent.data_sync import research_hardlink_generation as research
+        if (dataset in research.DATASETS and prepared.get('source_generation_overrides')
+                and prepared.get('source_generation_override_policy') != research.CONTRACT):
+            raise SnapshotError('research alias generation policy is not bound to the sealed preparation')
         overrides = _validated_source_overrides(dataset, source_index,
                                                 prepared.get('source_generation_overrides'))
-    guard()
+    if recovery_guard is None:
+        guard()
     root_info = source.lstat()
     lock_info = (source/'.download.lock').lstat()
     if (source.is_symlink() or not stat.S_ISDIR(root_info.st_mode) or root_info.st_ino != original_inode
@@ -521,6 +732,8 @@ def retire(source: Path, stage: Path, dataset: str, expected_sha: str, index: Pa
                'source_lock_inode': original_lock_inode, 'source_index_signature': relocation.signature(index)}
     if mode == 'retained_handoff_C_index':
         binding.update(preserved_paths=preserved, supplemental_root_lock=supplemental)
+    if mutable_controls:
+        binding['mutable_preserved_controls']=list(mutable_controls)
     if preserve_external_hardlinks:
         binding['external_hardlinks'] = 'preserve_other_names_zero_reclaim_v1'
     if overrides:
@@ -529,20 +742,27 @@ def retire(source: Path, stage: Path, dataset: str, expected_sha: str, index: Pa
     fixed_query = ("SELECT path,sig,bytes FROM files WHERE kind='file' AND path NOT IN ("
                    + placeholders + ') ORDER BY path')
     last_phase_report = 0.0
+    journal_progress = {}
     def phase_report(phase, completed, total):
         nonlocal last_phase_report
         if planning_progress is None:
             return
-        guard()
+        (planning_guard or guard)()
         now = time.monotonic()
         if completed == 0 or completed == total or now-last_phase_report >= 1:
             last_phase_report = now
-            planning_progress({'stage': phase, 'inventory_items_completed': completed, 'inventory_items_total': total})
+            planning_progress({'stage': phase, 'inventory_items_completed': completed,
+                               'inventory_items_total': total, 'retirement_journal': journal_progress.copy()})
     if not journal.exists():
+        if recovery_guard is not None:
+            guard()
         with closing(_index_connection(index)) as fixed:
             _check_source(source, fixed, original_inode=original_inode, original_lock_inode=original_lock_inode,
                           supplemental_root_lock=supplemental, source_rebind=source_rebind,
                           source_overrides=overrides, preserve_internal_symlinks=preserve_symlinks,
+                          source_selection=source_selection,
+                          mutable_preserved_controls=mutable_controls,
+                          metadata_workers=metadata_workers,
                           progress=lambda n, total: phase_report('retirement_source_namespace', n, total))
             temporary = stage/('C-retirement-'+uuid.uuid4().hex+'.partial.sqlite')
             descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -561,18 +781,15 @@ def retire(source: Path, stage: Path, dataset: str, expected_sha: str, index: Pa
                     planned_total = fixed.execute("SELECT count(*) FROM files WHERE kind='file' AND path NOT IN ("
                                                   + placeholders + ')', preserved).fetchone()[0]
                     phase_report('retirement_planning', 0, planned_total)
-                    for name, signature, size in fixed.execute(fixed_query, preserved):
-                        relative = p._safe_relative_path(name, 'handoff retirement member')
-                        target = source/relative
-                        if target.parent.resolve(strict=True) != target.parent:
-                            raise SnapshotError('handoff retirement member parent redirected')
-                        info = target.lstat()
+                    for (name, signature, size), info in _retirement_planning_rows(
+                            source, fixed.execute(fixed_query, preserved)):
                         actual = relocation.signature_from_stat(info)
                         expected = overrides.get(name, json.loads(signature))
                         if not _same_source_generation(actual, expected, source_rebind) or actual[8] < 1:
                             raise SnapshotError('handoff retirement member changed')
                         db.execute('INSERT INTO files VALUES (?,?,?,?,0)',
-                                   (name, signature, size, info.st_blocks*512))
+                                   (name, json.dumps(expected) if name in overrides else signature,
+                                    size, info.st_blocks*512))
                         if actual[8] > 1:
                             digest_row = fixed.execute('SELECT sha FROM files WHERE path=? COLLATE BINARY',
                                                        (name,)).fetchone()
@@ -611,8 +828,23 @@ def retire(source: Path, stage: Path, dataset: str, expected_sha: str, index: Pa
                     or not s._generation_matches(index, values.get('source_index_signature'),
                                                  binding['source_index_signature'])):
                 raise SnapshotError('handoff retirement journal identity differs')
-        totals = db.execute('SELECT count(*),coalesce(sum(bytes),0),coalesce(sum(allocated),0) FROM files').fetchone()
         has_hardlinks = _validate_hardlink_plan(db, preserve_external=preserve_external_hardlinks)
+        if has_hardlinks:
+            batch_size = min(batch_size, 512)
+        if recovery_guard is not None:
+            if not has_hardlinks:
+                _reconcile_absent_sdk_unlinks(source, db, index, preserved, recovery_guard)
+            guard()
+        totals_and_done = db.execute(
+            'SELECT count(*),coalesce(sum(bytes),0),coalesce(sum(allocated),0),'
+            'count(CASE WHEN state=2 THEN 1 END),'
+            'coalesce(sum(CASE WHEN state=2 THEN bytes ELSE 0 END),0),'
+            'coalesce(sum(CASE WHEN state=2 THEN allocated ELSE 0 END),0) FROM files').fetchone()
+        totals = totals_and_done[:3]
+        done_files, done_bytes, done_allocated = totals_and_done[3:]
+        journal_progress.update(files_completed=done_files, files_total=totals[0],
+                                allocated_bytes_reclaimed=done_allocated, allocated_bytes_total=totals[2],
+                                batch_files=batch_size)
         # Verify the deletion plan against the sealed source index on every
         # resume, including after an interrupted batch. Counts alone would not
         # detect substitution of another pathname of the same length.
@@ -625,7 +857,9 @@ def retire(source: Path, stage: Path, dataset: str, expected_sha: str, index: Pa
             planned = db.execute('SELECT path,sig,bytes,allocated,state FROM files ORDER BY path')
             phase_report('retirement_plan_recheck', 0, totals[0])
             for checked, (original, item) in enumerate(zip_longest(expected, planned), 1):
-                if (original is None or item is None or tuple(original) != tuple(item[:3])
+                fixed_row = ((original[0], json.dumps(overrides[original[0]]), original[2])
+                             if original is not None and original[0] in overrides else original)
+                if (original is None or item is None or tuple(fixed_row) != tuple(item[:3])
                         or type(item[3]) is not int or item[3] < 0 or item[4] not in (0, 1, 2)):
                     raise SnapshotError('handoff retirement plan differs from fixed source index')
                 if checked % 1024 == 0 or checked == totals[0]:
@@ -635,13 +869,29 @@ def retire(source: Path, stage: Path, dataset: str, expected_sha: str, index: Pa
                     if fixed.execute('SELECT sha FROM files WHERE path=? COLLATE BINARY',
                                      (name,)).fetchone() != (digest,):
                         raise SnapshotError('handoff retirement hardlink SHA differs from fixed source')
-        done_files, done_bytes = db.execute(
-            'SELECT count(*),coalesce(sum(bytes),0) FROM files WHERE state=2').fetchone()
         # A retired row remains in the journal. Starting each 512-file query
         # at the beginning would rescan the growing retired prefix, and an
         # empty state=1 query would scan the entire journal on every batch.
         # First finish any interrupted state=1 rows, then visit state=0 rows;
         # the primary-key cursor bounds each pass even after a restart.
+        def commit_unlinks(done, parents, link_states):
+            nonlocal done_files, done_bytes, done_allocated
+            for parent in sorted(parents):
+                p._fsync_directory(parent)
+            with db:
+                db.executemany('UPDATE files SET state=2 WHERE path=? AND state=1', [(row[0],) for row in done])
+                if link_states:
+                    db.executemany('UPDATE hardlink_groups SET ctime=? WHERE device=? AND inode=?',
+                        [(state['ctime'], *key) for key, state in link_states.items()])
+            done_files += len(done)
+            done_bytes += sum(row[2] for row in done)
+            done_allocated += sum(row[3] for row in done)
+            journal_progress.update(files_completed=done_files, allocated_bytes_reclaimed=done_allocated)
+            if progress is not None:
+                progress({'stage': 'retiring_C_payload', 'files_completed': done_files, 'files_total': totals[0],
+                          'logical_bytes_processed': done_bytes, 'logical_bytes_total': totals[1],
+                          'retirement_journal': journal_progress.copy()})
+
         pending_state, after_path = 1, ''
         while True:
             pending = list(db.execute('SELECT path,sig,bytes,allocated FROM files '
@@ -657,9 +907,22 @@ def retire(source: Path, stage: Path, dataset: str, expected_sha: str, index: Pa
                 with db:
                     db.executemany('UPDATE files SET state=1 WHERE path=? AND state=0', [(row[0],) for row in pending])
             guard()
+            next_guard = time.monotonic() + SDK_RETIREMENT_GUARD_SECONDS if batch_size > 512 else None
             parents = set()
             link_states = {}
-            for name, signature, _size, _allocated in pending:
+            checked = []
+            for row in pending:
+                if next_guard is not None and checked and time.monotonic() >= next_guard:
+                    # Freeing the original inode can immediately give its
+                    # number to a new file. Commit the checked prefix before
+                    # the reference guard classifies that new generation.
+                    commit_unlinks(checked, parents, link_states)
+                    checked.clear()
+                    parents.clear()
+                    link_states.clear()
+                    guard()
+                    next_guard = time.monotonic() + SDK_RETIREMENT_GUARD_SECONDS
+                name, signature, _size, _allocated = row
                 relative = p._safe_relative_path(name, 'handoff retirement member')
                 target = source/relative
                 if target.parent.resolve(strict=True) != target.parent:
@@ -706,18 +969,8 @@ def retire(source: Path, stage: Path, dataset: str, expected_sha: str, index: Pa
                         finally:
                             os.close(descriptor)
                     parents.add(target.parent)
-            for parent in sorted(parents):
-                p._fsync_directory(parent)
-            with db:
-                db.executemany('UPDATE files SET state=2 WHERE path=? AND state=1', [(row[0],) for row in pending])
-                if link_states:
-                    db.executemany('UPDATE hardlink_groups SET ctime=? WHERE device=? AND inode=?',
-                        [(state['ctime'], *key) for key, state in link_states.items()])
-            done_files += len(pending)
-            done_bytes += sum(row[2] for row in pending)
-            if progress is not None:
-                progress({'stage': 'retiring_C_payload', 'files_completed': done_files, 'files_total': totals[0],
-                          'logical_bytes_processed': done_bytes, 'logical_bytes_total': totals[1]})
+                checked.append(row)
+            commit_unlinks(checked, parents, link_states)
         guard()
         if (done_files != totals[0] or done_bytes != totals[1]
                 or db.execute('SELECT 1 FROM files WHERE state!=2 LIMIT 1').fetchone() is not None):

@@ -8,8 +8,147 @@ from threading import Event
 
 import pytest
 
+
+@pytest.mark.parametrize('workers',[2,4,8])
+def test_parallel_metadata_preserves_exact_scandir_order_and_every_signature(tmp_path,workers):
+    from stockagent.data_sync import workspace_relocation as relocation
+    source=tmp_path/'source';source.mkdir()
+    for branch in ('first','second'):
+        folder=source/branch;folder.mkdir()
+        for i in range(260):(folder/f'file-{i:04d}').write_bytes(bytes([i%256]))
+    (source/'first/alias').symlink_to('file-0000')
+    serial=list(relocation.walk(source,preserve_symlinks=True,excluded_subtrees=('second',)))
+    parallel=list(relocation.walk(source,preserve_symlinks=True,excluded_subtrees=('second',),metadata_workers=workers))
+    assert parallel==serial
+    with pytest.raises(ValueError,match='redirected/special'):
+        list(relocation.walk(source,metadata_workers=workers))
+
+
+@pytest.mark.parametrize('workers',[0,-1,True,17,1.5])
+def test_namespace_metadata_worker_budget_rejects_invalid_values(tmp_path,workers):
+    from stockagent.data_sync import workspace_relocation as relocation
+    with pytest.raises(ValueError,match='metadata workers'):
+        list(relocation.walk(tmp_path,metadata_workers=workers))
+
 from stockagent.data_sync import workspace_relocation as relocation
 from stockagent.data_sync import packed_snapshots as packed
+
+
+@pytest.mark.parametrize('corrupt',[False,True])
+def test_spawn_verification_preserves_complete_SHA_and_originals(tmp_path,corrupt):
+    source=tmp_path/'source';source.mkdir()
+    for n in range(197):(source/f'f{n:03}').write_bytes(f'original {n}'.encode())
+    destination,evidence=tmp_path/'dest',tmp_path/'proof'
+    relocation.copy(source,destination,evidence,workers=2)
+    (evidence/'copy-result.json').unlink()  # Simulate an interrupted namespace stage.
+    if corrupt:
+        path=destination/'f001';before=path.stat();path.write_bytes(b'corrupt! 1')
+        os.utime(path,ns=(before.st_atime_ns,before.st_mtime_ns))
+        with pytest.raises(ValueError,match='previously verified E member changed'):
+            relocation.copy(source,destination,evidence,verify_workers=2,verify_processes=True)
+        assert not (evidence/'copy-result.json').exists()
+    else:
+        result=relocation.copy(source,destination,evidence,verify_workers=2,verify_processes=True)
+        assert result['files']==197 and result['all_source_sha256_and_destination_readback_verified']
+    assert (source/'f001').read_bytes()==b'original 1'
+
+
+def _copy_growth_fixture(tmp_path):
+    path=tmp_path/'capacity.sqlite'
+    with sqlite3.connect(path) as db:
+        db.execute('CREATE TABLE files(kind TEXT,state TEXT,bytes INTEGER)')
+        db.executemany('INSERT INTO files VALUES(?,?,?)',[
+            ('file','pending',5000),('file','verified',10000),('directory','verified',0)])
+    return path
+
+
+def test_unchanged_copy_capacity_is_cached_but_new_committed_rows_are_not(tmp_path,monkeypatch):
+    index=_copy_growth_fixture(tmp_path);connect=sqlite3.connect;calls=[]
+    def counted(*args,**kwargs):
+        calls.append(1)
+        return connect(*args,**kwargs)
+    monkeypatch.setattr(relocation.sqlite3,'connect',counted)
+    first=relocation.remaining_copy_growth(index)
+    assert first['remaining_files']==1 and first['remaining_payload_allocation_bytes']==8192
+    first['remaining_files']=999  # A caller cannot mutate the shared cache.
+    assert relocation.remaining_copy_growth(index)['remaining_files']==1 and len(calls)==1
+    with connect(index) as db:
+        db.execute("UPDATE files SET state='verified' WHERE state='pending'")
+    assert relocation.remaining_copy_growth(index)['remaining_files']==0 and len(calls)==2
+
+
+def test_copy_capacity_observes_wal_changes_without_main_database_changes(tmp_path):
+    index=_copy_growth_fixture(tmp_path)
+    with sqlite3.connect(index) as writer:
+        writer.execute('PRAGMA journal_mode=WAL')
+        first=relocation.remaining_copy_growth(index)
+        before=index.stat()
+        writer.execute("UPDATE files SET state='verified' WHERE state='pending'")
+        writer.commit()
+        assert (before.st_ino,before.st_mtime_ns)==(index.stat().st_ino,index.stat().st_mtime_ns)
+        assert first['remaining_files']==1
+        assert relocation.remaining_copy_growth(index)['remaining_files']==0
+
+
+def test_copy_capacity_revalidates_replaced_and_invalid_indexes(tmp_path):
+    index=_copy_growth_fixture(tmp_path)
+    relocation.remaining_copy_growth(index)
+    replacement=tmp_path/'replacement.sqlite'
+    with sqlite3.connect(replacement) as db:
+        db.execute('CREATE TABLE files(kind TEXT,state TEXT,bytes INTEGER)')
+        db.execute("INSERT INTO files VALUES('symlink','verified',0)")
+    os.replace(replacement,index)
+    with pytest.raises(ValueError,match='unsupported members'):
+        relocation.remaining_copy_growth(index)
+
+
+def test_copy_capacity_rejects_redirected_journal_even_on_a_cached_plan(tmp_path):
+    index=_copy_growth_fixture(tmp_path)
+    relocation.remaining_copy_growth(index)
+    unknown=tmp_path/'unrelated';unknown.write_bytes(b'unique')
+    Path(str(index)+'-wal').symlink_to(unknown)
+    with pytest.raises(ValueError,match='redirected'):
+        relocation.remaining_copy_growth(index)
+    assert unknown.read_bytes()==b'unique'
+
+
+def test_empty_WAL_permission_refresh_does_not_invalidate_unchanged_capacity(tmp_path,monkeypatch):
+    index=_copy_growth_fixture(tmp_path);connect=sqlite3.connect
+    with connect(index) as writer:
+        writer.execute('PRAGMA journal_mode=WAL')
+        writer.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        wal=Path(str(index)+'-wal')
+        assert wal.stat().st_size==0
+        first=relocation.remaining_copy_growth(index)
+        before=wal.stat();wal.chmod(before.st_mode & 0o777)
+        assert wal.stat().st_mtime_ns==before.st_mtime_ns
+        monkeypatch.setattr(relocation.sqlite3,'connect',
+            lambda *_a,**_kw:pytest.fail('empty WAL ctime alone triggered a full index scan'))
+        assert relocation.remaining_copy_growth(index)==first
+
+
+@pytest.mark.parametrize('change_source',[False,True])
+@pytest.mark.parametrize('phase',['copy','readback'])
+def test_cooperative_copy_cancel_only_clears_its_own_recoverable_temporary(tmp_path,change_source,phase):
+    source=tmp_path/'C';source.mkdir()
+    original=b'x'*(9*1024**2)
+    (source/'raw').write_bytes(original)
+    destination=tmp_path/'E';evidence=tmp_path/'index'
+    def cancelled(_name,observed_phase,done,_total):
+        if done and observed_phase==phase:
+            if change_source:
+                (source/'raw').write_bytes(b'new source generation')
+            raise BlockingIOError('cooperative stop')
+    with pytest.raises(BlockingIOError,match='cooperative stop'):
+        relocation.copy(source,destination,evidence,workers=1,progress=cancelled)
+    partials=list(destination.glob('raw.relocating-*'))
+    assert bool(partials)==change_source
+    assert not (destination/'raw').exists()
+    if not change_source:
+        assert (source/'raw').read_bytes()==original
+        result=relocation.copy(source,destination,evidence,workers=1)
+        assert result['state']=='exact_destination_readback_verified'
+        assert (destination/'raw').read_bytes()==original
 
 
 def test_exact_copy_preserves_payload_modes_empty_dirs_and_source(tmp_path):
@@ -121,6 +260,26 @@ def test_relocation_rejects_zero_workers_without_creating_destination(tmp_path):
     with pytest.raises(ValueError, match='at least one worker'):
         relocation.copy(source, tmp_path / 'destination', tmp_path / 'evidence', workers=0)
     assert not (tmp_path / 'destination').exists()
+
+
+def test_resumed_readback_obeys_cooperative_stop_without_losing_verified_proofs(tmp_path):
+    source=tmp_path/'C';source.mkdir()
+    for n in range(130):
+        (source/f'{n:03d}').write_bytes(f'original-{n}'.encode())
+    destination,evidence=tmp_path/'E',tmp_path/'proof'
+    relocation.copy(source,destination,evidence,workers=2)
+    seen=[]
+    def stop(_name,phase,done,total):
+        if phase=='verify_retained':
+            seen.append((done,total))
+            raise BlockingIOError('stop at retained readback boundary')
+    with pytest.raises(BlockingIOError,match='retained readback boundary'):
+        relocation.copy(source,destination,evidence,workers=2,verify_workers=2,progress=stop)
+    assert seen and 0<seen[0][0]<=130 and seen[0][1]==130
+    with sqlite3.connect(evidence/'files.sqlite') as db:
+        assert db.execute("SELECT count(*) FROM files WHERE kind='file' AND state='verified'").fetchone()==(130,)
+    assert relocation.copy(source,destination,evidence,workers=2)['files']==130
+    assert all((source/f'{n:03d}').read_bytes()==(destination/f'{n:03d}').read_bytes() for n in range(130))
 
 
 def test_copy_reports_namespace_verification_as_distinct_phases(tmp_path, monkeypatch):
@@ -248,7 +407,8 @@ def test_scoped_copy_rejects_unproven_exclusion(tmp_path, exclusions):
     assert (source/'payload').read_bytes() == b'preserve'
 
 
-def test_batched_sync_failure_commits_no_unflushed_completion_and_can_resume(tmp_path, monkeypatch):
+@pytest.mark.parametrize(('batch','interval'),[(8,1),(4096,5)])
+def test_batched_sync_failure_commits_no_unflushed_completion_and_can_resume(tmp_path, monkeypatch,batch,interval):
     source = tmp_path/'source'; source.mkdir()
     for i in range(15):
         (source/str(i)).write_bytes(('source-'+str(i)).encode())
@@ -258,13 +418,14 @@ def test_batched_sync_failure_commits_no_unflushed_completion_and_can_resume(tmp
         raise OSError('simulated E flush failure')
     monkeypatch.setattr(relocation, 'sync_filesystem', failed_sync)
     with pytest.raises(OSError, match='flush failure'):
-        relocation.copy(source, dest, proof, workers=2, sync_batch_files=8)
+        relocation.copy(source, dest, proof, workers=2, sync_batch_files=batch,sync_interval_seconds=interval)
     with sqlite3.connect(proof/'files.sqlite') as db:
         assert db.execute("SELECT count(*) FROM files WHERE state='verified'").fetchone() == (0,)
     monkeypatch.setattr(relocation, 'sync_filesystem', real_sync)
-    result = relocation.copy(source, dest, proof, workers=2, sync_batch_files=8)
+    result = relocation.copy(source, dest, proof, workers=2, sync_batch_files=batch,sync_interval_seconds=interval)
     assert result['files'] == 15 and result['source_files_deleted'] == 0
     assert result['durability'] == 'filesystem_barrier_before_verified_commit'
+    assert result['sync_interval_seconds']==interval
     assert all((source/str(i)).read_bytes() == (dest/str(i)).read_bytes() for i in range(15))
 
 

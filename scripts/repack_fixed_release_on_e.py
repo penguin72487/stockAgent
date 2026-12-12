@@ -83,7 +83,7 @@ def main() -> int:
         new = publish_packed_snapshot(
             COLD, args.dataset, source, node_id='penguin',
             metadata=old.manifest.get('metadata', {}),
-            pack_layout='source-dataset-v1', pack_target_bytes=4 * 1024**3,
+            pack_layout='source-dataset-v1', pack_target_bytes=0,
             loose_file_threshold_bytes=4 * 1024**3, large_file_layout='whole-file-v1',
             file_chunk_bytes=old.manifest['archive'].get('file_chunk_bytes'),
             pack_source_workers=2, publication_lock_nonblocking=True,

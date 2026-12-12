@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+from contextvars import ContextVar
+import errno
+import hashlib
 import json
+import os
+import re
+import stat
 import subprocess
 from pathlib import Path
 
@@ -18,6 +25,12 @@ D_PRIMARY_MARKER = ".stockagent-d-primary"
 D_PRIMARY_VOLUME_ID = "9ba6ab87-3889-40e7-90e4-9597dc88abaf"
 D_PRIMARY_BACKING = "drvfs_msize8192"
 NATIVE_D_PRIMARY = Path("/mnt/d/stockagent-cold-primary/packed")
+
+# The in-process comparison covers the inputs of this revision's --check.
+# A changed mount contract automatically keeps its ordinary per-pin checks.
+_PIN_CHECKER = Path(__file__).resolve().parents[2] / 'scripts/mount_packed_d_cold.sh'
+_PIN_CHECKER_SHA = '21b3059847197e55bc93721c0230cd80aba4ad1c7cae1b4bc17057f46314ae7d'
+_PIN_READ_CHECK = ContextVar('stockagent_pin_read_check', default=None)
 
 
 def _check_d_primary_mount(sync_root: Path) -> None:
@@ -45,7 +58,93 @@ def _check_d_primary_mount(sync_root: Path) -> None:
         )
 
 
-def d_primary_read_alias(path: Path) -> Path:
+def _pin_mount_generation(canonical, *, volume=Path('/srv/stockagent-d-volume'), mountinfo=Path('/proc/self/mountinfo')):
+    packed = volume/'stockagent-cold-primary/packed'
+    directories = (volume, packed.parent, packed, canonical, packed/'.stfolder',
+                   packed/'.local-state', canonical/'.local-state')
+    controls = (_PIN_CHECKER, packed.parent/'volume.json', packed/D_PRIMARY_MARKER,
+                canonical/D_PRIMARY_MARKER, packed/'.stignore', packed/'.local-state/node-id',
+                canonical/'.local-state/node-id')
+    paths = (*directories, *controls)
+    watched = {os.fsencode(p) for item in paths for p in (item, *item.parents)}
+    with mountinfo.open('rb') as stream:
+        mounts = tuple(line for line in stream if line.split(b' ',5)[4] in watched)
+    signatures = []
+    for path in paths:
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            raise SnapshotError('redirected D mount input during the pin census')
+        identity = (info.st_dev, info.st_ino, info.st_mode)
+        if path in controls:
+            identity += (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
+            if path != packed/'.stignore':
+                # NTFS timestamps can be preserved. Compare the actual marker
+                # contents, including the enrolled checker, on each pin read.
+                if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+                    raise SnapshotError('D mount identity control cannot be sampled')
+                with os.fdopen(os.open(path, os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK), 'rb') as stream:
+                    body = stream.read(65537)
+                if len(body) != info.st_size:
+                    raise SnapshotError('D mount identity control changed while reading')
+                identity += (body,)
+        signatures.append(identity)
+    return mounts, tuple(signatures)
+
+
+@contextlib.contextmanager
+def pin_read_batch(canonical):
+    """Reuse the full mount check only within one unchanged read-only pin census."""
+    if canonical != Path('/srv/stockagent-packed') or hashlib.sha256(_PIN_CHECKER.read_bytes()).hexdigest() != _PIN_CHECKER_SHA:
+        yield
+        return
+    try:
+        baseline = _pin_mount_generation(canonical)
+    except (OSError, SnapshotError):
+        _check_d_primary_mount(canonical)
+        yield  # Unusual layouts continue through the original guard for each pin.
+        return
+    # Fence both ends of the initial sample as well as every call inside it.
+    _check_d_primary_mount(canonical)
+    invalidated = False
+    def check():
+        nonlocal invalidated
+        try:
+            stable = _pin_mount_generation(canonical) == baseline
+        except (OSError, SnapshotError):
+            invalidated = True
+            raise
+        if not stable:
+            invalidated = True
+            raise SnapshotError('D mount generation changed during the pin census')
+    check()
+    owner_pid = os.getpid()
+    active = True
+    def check_while_active():
+        if active and os.getpid() == owner_pid:
+            check()
+        else:
+            _check_d_primary_mount(canonical)
+    token = _PIN_READ_CHECK.set(check_while_active)
+    try:
+        yield
+    finally:
+        active = False
+        _PIN_READ_CHECK.reset(token)
+    check()
+    if invalidated:
+        raise SnapshotError('a pin observed a different D mount generation')
+    _check_d_primary_mount(canonical)
+
+
+def check_packed_read_mount(canonical):
+    current = _PIN_READ_CHECK.get()
+    if current is not None and canonical == Path('/srv/stockagent-packed'):
+        current()
+    else:
+        _check_d_primary_mount(canonical)
+
+
+def d_primary_read_alias(path: Path, *, private_immutable=False) -> Path:
     """Read one existing canonical object through the native D mount only.
 
     Locks, heads and authority remain canonical. The enrolled D volume and
@@ -60,8 +159,74 @@ def d_primary_read_alias(path: Path) -> Path:
         relative = path.relative_to(canonical)
     except ValueError as error:
         raise SnapshotError("D read alias outside canonical cold store") from error
-    if not relative.parts or relative.parts[0] != "objects" or path.resolve() != path:
+    scope=relative.parts
+    if private_immutable and scope[:2]==(".local-state","private-history"):
+        from stockagent.data_sync.packed_object_placement import OBJECT
+        member=Path(*scope[2:])
+        if not OBJECT.fullmatch(member.as_posix()) or member.parent.name!=member.name[:2]:
+            raise SnapshotError("private D readback requires a canonical immutable object")
+        scope=member.parts
+    if not scope or scope[0] != "objects" or path.resolve() != path:
         raise SnapshotError("native D fast reads are restricted to existing immutable objects")
+    return _matching_d_file(path,canonical,relative)
+
+
+def d_primary_incoming_alias(path: Path) -> Path:
+    """Open only an original publisher's already-created, exact D incoming file."""
+    canonical=Path("/srv/stockagent-packed")
+    _check_d_primary_mount(canonical)
+    relative=path.relative_to(canonical)
+    if (not re.fullmatch(r'(?:\.local-state/private-history/)?\.local-state/incoming/object-[a-f0-9]{32}\.partial',
+                         relative.as_posix()) or path.resolve(strict=True)!=path):
+        raise SnapshotError("registered return needs its exact D incoming name")
+    return _matching_d_file(path,canonical,relative)
+
+
+def hash_mounted_d_file(path: Path, size: int, *, incoming=False) -> str:
+    """Hash one enrolled NTFS inode, resuming on the 8 KiB mount if the fast mount refuses a read."""
+    from stockagent.data_sync.windows_cold_io import _stable
+
+    alias = d_primary_incoming_alias(path) if incoming else d_primary_read_alias(path, private_immutable=True)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    digest = hashlib.sha256()
+    with contextlib.ExitStack() as stack:
+        handles = []
+        for name in (alias, path):
+            before = name.lstat()
+            fd = os.open(name, flags)
+            stack.callback(os.close, fd)
+            if (not stat.S_ISREG(before.st_mode) or before.st_size != size
+                    or not _stable(before, os.fstat(fd))):
+                raise SnapshotError('mounted D hash handle differs from the enrolled generation')
+            handles.append((name, fd, before))
+        fast, canonical = handles
+        if (fast[2].st_ino, fast[2].st_mtime_ns) != (canonical[2].st_ino, canonical[2].st_mtime_ns):
+            raise SnapshotError('mounted D hash handles differ')
+        fd, offset, block = fast[1], 0, 4 * 1024**2
+        while offset < size:
+            try:
+                data = os.pread(fd, min(block, size - offset), offset)
+            except OSError as error:
+                if error.errno != errno.ENOMEM:
+                    raise
+                if fd == fast[1]:
+                    fd = canonical[1]
+                elif block > 4096:
+                    block = 4096
+                else:
+                    raise
+                continue
+            if not data:
+                raise SnapshotError('mounted D hash ended before its expected length')
+            digest.update(data)
+            offset += len(data)
+        if any(not _stable(before, os.fstat(fd)) or not _stable(before, name.lstat())
+               for name, fd, before in handles):
+            raise SnapshotError('mounted D hash generation changed')
+    return digest.hexdigest()
+
+
+def _matching_d_file(path,canonical,relative):
     if NATIVE_D_PRIMARY.resolve() != NATIVE_D_PRIMARY:
         raise SnapshotError("native D primary alias is redirected")
     try:

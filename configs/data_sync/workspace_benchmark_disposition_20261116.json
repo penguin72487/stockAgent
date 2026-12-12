@@ -1,0 +1,13 @@
+{
+  "contract": "explicit-e-workspace-testing-copy-discard-v1",
+  "authority_node_id": "penguin",
+  "origin_node_id": "penguin",
+  "authorization": "User authorized disposal of old performance validation copies; retain small acceptance evidence; free E workspace for current local migration.",
+  "decision": "discard_without_preservation",
+  "targets": [
+    {"base": "workspace-benchmark", "relative": "incremental_remaining_20261114T083406Z", "kind": "directory", "reason": "benchmark"},
+    {"base": "workspace-benchmark", "relative": "incremental_membership_20261114T0357", "kind": "directory", "reason": "benchmark"},
+    {"base": "workspace-benchmark", "relative": "performance_upgrade_20261114", "kind": "directory", "reason": "benchmark"}
+  ],
+  "identity_sha256": "f821731452a07146fbf93b52e7acd5f81284f27960dbd4e7afe57e5f2440ff21"
+}

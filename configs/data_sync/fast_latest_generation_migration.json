@@ -2,6 +2,16 @@
   "contract": "stockagent.fast_latest_generation_migration.v1",
   "datasets": ["binance", "bybit", "okx", "yahoo-market", "legacy-parquet", "free-public-context", "forex-pepperstone"],
   "allow_uncompared_historical_values": true,
+  "latest_conflict_resolution": {
+    "contract": "stockagent.latest_source_union_policy.v1",
+    "datasets": ["binance-public-archive"],
+    "overlap_precedence": "current_public",
+    "precedence_basis": "canonical_incremental_head_after_retained_handoff",
+    "retain_older_unique_keys": true,
+    "retain_current_only_paths": true,
+    "reuse_bound_source_audits": true,
+    "reason": "2026-11-11 user requests latest values to win conflicts; retain unique historical rows and paths without reconstructing unchanged archives."
+  },
   "generations": {
     "binance": {
       "public_manifest_sha256": "f3ac25eb6c4210b61c1078119ebe8dfd75a25f9412c989837bdcbc5512e2e1e0",

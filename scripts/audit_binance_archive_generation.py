@@ -47,7 +47,8 @@ def compare_fixed_members(spool, records, *, cold, current, private_root, privat
         for key, value in result.items():
             if key != 'category':
                 totals[key] += value
-        if result['old_only_rows'] or result['overlap_rows_with_price_change']:
+        if (result['old_only_rows'] or result['new_only_rows']
+                or result['overlap_rows_with_any_change']):
             report['differences'].append({'path': name, **result})
         report['files_completed'] += 1
         report['stage_files_completed'] = report['files_completed']

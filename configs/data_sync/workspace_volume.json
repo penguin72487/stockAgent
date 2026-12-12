@@ -9,7 +9,10 @@
   "install_location": "E:\\StockAgent\\workspace",
   "shared_root": "/mnt/wsl/stockagent-workspace",
   "mount_point": "/srv/stockagent-workspace",
-  "minimum_free_bytes": 68719476736,
+  "minimum_free_bytes": 103079215104,
+  "reclaim_margin_bytes": 536870912,
+  "filesystem_reserved_bytes": 17179869184,
+  "minute_image_ssd_cache": true,
   "cold_root": "/srv/stockagent-packed",
   "cold_physical_volume": "D:"
 }

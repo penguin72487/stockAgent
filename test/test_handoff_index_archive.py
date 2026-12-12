@@ -17,6 +17,65 @@ from stockagent.data_sync.desync_snapshots import SnapshotError
 from test_handoff_source_repack import fixture, _simulate_c_device_renumber
 
 
+class OrderedCheckpointFixture:
+    def __init__(self,rows):
+        self.rows=dict(rows);self.lookups=0;self.closed=0
+    def lookup(self,name):
+        self.lookups+=1
+        return self.rows.get(name,(None,None))[0]
+    def ordered_members(self):
+        try:
+            for name,(digest,size) in sorted(self.rows.items()):
+                yield name.encode('utf-8',errors='surrogatepass'),digest,size
+        finally:self.closed+=1
+
+
+@pytest.mark.parametrize('count',[0,1,3])
+def test_ordered_checkpoint_prefix_needs_no_point_queries(count):
+    names=['a','c','é','水']
+    checkpoint=OrderedCheckpointFixture((name,('a'*64,1)) for name in names[:count])
+    with archive._checkpoint_hints(checkpoint,ordered=True) as lookup:
+        results=[lookup(name,1) for name in names]
+    assert results==['a'*64]*count+[None]*(len(names)-count)
+    assert checkpoint.lookups==0 and checkpoint.closed==1
+
+
+def test_sparse_checkpoint_reverts_to_original_point_queries():
+    checkpoint=OrderedCheckpointFixture([('a',('a'*64,1)),('c',('b'*64,1))])
+    with archive._checkpoint_hints(checkpoint,ordered=True) as lookup:
+        assert [lookup(name,1) for name in ('a','b','c')]==['a'*64,None,'b'*64]
+    assert checkpoint.lookups==2 and checkpoint.closed==1
+
+
+def test_consumed_prefix_does_not_revisit_names_committed_by_same_writer():
+    checkpoint=OrderedCheckpointFixture([('a',('a'*64,1))])
+    with archive._checkpoint_hints(checkpoint,ordered=True) as lookup:
+        assert lookup('a',1)=='a'*64 and lookup('b',1) is None
+        checkpoint.rows['b']=('b'*64,1)
+        assert lookup('c',1) is None
+    assert checkpoint.lookups==0 and checkpoint.closed==1
+
+
+@pytest.mark.parametrize('case',['size','order','missing','tail'])
+def test_ordered_checkpoint_rejects_wrong_size_order_or_unknown_members(case):
+    checkpoint=OrderedCheckpointFixture([('a',('a'*64,1)),('c',('b'*64,1))])
+    with pytest.raises(SnapshotError):
+        with archive._checkpoint_hints(checkpoint,ordered=True) as lookup:
+            if case=='size':lookup('a',2)
+            elif case=='order':lookup('a',1);lookup('a',1)
+            elif case=='missing':lookup('b',1)
+            else:lookup('a',1)
+    assert checkpoint.closed==1
+
+
+def test_checkpoint_cursor_closes_without_masking_cancellation():
+    checkpoint=OrderedCheckpointFixture([('a',('a'*64,1)),('c',('b'*64,1))])
+    with pytest.raises(RuntimeError,match='cancelled'):
+        with archive._checkpoint_hints(checkpoint,ordered=True):
+            raise RuntimeError('cancelled')
+    assert checkpoint.closed==1
+
+
 def test_two_native_locks_are_preserved_while_indexed_payload_retires(tmp_path, monkeypatch):
     source, _cold, stage, index, _old, kwargs = fixture(tmp_path, monkeypatch)
     from stockagent.data_sync import workspace_relocation
@@ -57,6 +116,28 @@ def _symlink_fixture(tmp_path, monkeypatch, target='a.parquet'):
             'nested/internal-link', 'symlink', json.dumps(workspace_relocation.signature(link)),
             hashlib.sha256(os.fsencode(target)).hexdigest(), 0, 'verified'))
     return source, cold, stage, index, old, kwargs
+
+
+def test_mutable_sdk_control_is_preserved_without_blocking_archived_values(tmp_path, monkeypatch):
+    from stockagent.data_sync import workspace_relocation,archived_working_sets
+    source,_cold,stage,index,_old,kwargs=fixture(tmp_path,monkeypatch)
+    control=source/'expiry.pkl';control.write_bytes(b'captured SDK hints')
+    with sqlite3.connect(index) as db:
+        db.execute('INSERT INTO files VALUES(?,?,?,?,?,?)',('expiry.pkl','file',
+            json.dumps(workspace_relocation.signature(control)),hashlib.sha256(control.read_bytes()).hexdigest(),
+            control.stat().st_size,'verified'))
+    dataset='offline-workset-finlab-sdk'
+    archive.prepare(source,stage,dataset,'a'*64,index,**kwargs,
+                    preserved_paths=['.download.lock','expiry.pkl'])
+    control.write_bytes(b'new live SDK hints after the fixed capture')
+    monkeypatch.setattr(archived_working_sets,'external_hardlink_scope',lambda *a:False)
+    with pytest.raises(SnapshotError,match='exact published original-path handoff'):
+        handoff.retire(source,stage,dataset,'a'*64,index,**kwargs,process_check=lambda _paths:[])
+    monkeypatch.setattr(archived_working_sets,'external_hardlink_scope',lambda *a:True)
+    result=handoff.retire(source,stage,dataset,'a'*64,index,**kwargs,process_check=lambda _paths:[])
+    assert result['files_removed']==2
+    assert not (source/'nested/a.parquet').exists()
+    assert control.read_bytes()==b'new live SDK hints after the fixed capture'
 
 
 def test_internal_symlink_is_preserved_in_prepared_inventory_and_c_payload_retires(tmp_path, monkeypatch):
@@ -603,7 +684,8 @@ def test_renumbered_source_with_late_empty_root_lock_is_packed_and_retired(tmp_p
     assert result['files_removed'] == 2 and (source/'.download.lock').is_file()
 
 
-def test_fixed_index_archive_resumes_sealed_packs_after_interruption(tmp_path, monkeypatch):
+@pytest.mark.parametrize('read_workers',[1,4])
+def test_fixed_index_archive_resumes_sealed_packs_after_interruption(tmp_path, monkeypatch,read_workers):
     source, _cold, stage, index, _old, kwargs = fixture(tmp_path, monkeypatch)
     monkeypatch.setattr(stream_repack, 'TARGET_BYTES', 1)
     consume = stream_repack._PackBuilder.consume
@@ -614,11 +696,155 @@ def test_fixed_index_archive_resumes_sealed_packs_after_interruption(tmp_path, m
     monkeypatch.setattr(stream_repack._PackBuilder, 'consume', interrupted)
     with pytest.raises(OSError, match='after sealed package'):
         archive.prepare(source, stage, 'fixture', 'a'*64, index, **kwargs,
-                        preserved_paths=['.download.lock'])
+                        preserved_paths=['.download.lock'],small_member_read_workers=read_workers)
     monkeypatch.setattr(stream_repack._PackBuilder, 'consume', consume)
     result = archive.prepare(source, stage, 'fixture', 'a'*64, index, **kwargs,
-                             preserved_paths=['.download.lock'])
+                             preserved_paths=['.download.lock'],small_member_read_workers=read_workers)
     assert result['files'] == 3 and len(result['packages']) >= 2
+
+
+def test_parallel_source_reads_preserve_complete_ordered_zip_bytes(tmp_path,monkeypatch):
+    from stockagent.data_sync import workspace_relocation
+    source,_cold,stage,index,_old,kwargs=fixture(tmp_path,monkeypatch)
+    for i in range(48):
+        (source/'nested'/f'{i:04d}.parquet').write_bytes(bytes([i])*((i+1)*31))
+    (source/'large.bin').write_bytes(b'x'*(archive.MAX_SMALL_MEMBER_BYTES+1))
+    with sqlite3.connect(index) as db:
+        db.execute('DELETE FROM files')
+        for name,kind,sig in workspace_relocation.walk(source):
+            data=(source/name).read_bytes() if kind=='file' else b''
+            db.execute('INSERT INTO files VALUES (?,?,?,?,?,?)',(name,kind,json.dumps(sig),
+                hashlib.sha256(data).hexdigest() if kind=='file' else None,len(data),
+                'verified' if kind=='file' else 'pending'))
+    serial=archive.prepare(source,stage,'fixture','a'*64,index,**kwargs,preserved_paths=['.download.lock'])
+    parallel=archive.prepare(source,stage.parent/'parallel','fixture','a'*64,index,**kwargs,
+        preserved_paths=['.download.lock'],small_member_read_workers=4)
+    assert [(x['sha256'],x['bytes'],x['file_count']) for x in serial['packages']]==[
+        (x['sha256'],x['bytes'],x['file_count']) for x in parallel['packages']]
+    assert serial['files']==parallel['files'] and serial['logical_bytes']==parallel['logical_bytes']
+    with zipfile.ZipFile(stage.parent/'parallel'/parallel['packages'][0]['name']) as encoded:
+        assert encoded.namelist()==sorted(encoded.namelist())
+        for name in encoded.namelist():assert encoded.read(name)==(source/name).read_bytes()
+
+
+def test_prefetched_member_mutation_is_rejected_before_next_write(tmp_path,monkeypatch):
+    from contextlib import closing
+    source,_cold,_stage,index,_old,kwargs=fixture(tmp_path,monkeypatch)
+    with closing(sqlite3.connect(index)) as db:
+        rows=db.execute("SELECT path,kind,sig,sha,bytes,state FROM files WHERE kind='file' AND path!='.download.lock' ORDER BY path").fetchall()
+    with closing(archive._source_streams(source,iter(rows),SimpleNamespace(lookup=lambda _:None),
+            original_lock_inode=kwargs['original_lock_inode'],overrides={},source_rebind=None,
+            guard=lambda:None,workers=4)) as members:
+        item,stream=next(members)
+        assert stream.read()==(source/item.path).read_bytes()
+        (source/item.path).write_bytes(b'changed after prefetch')
+        with pytest.raises(SnapshotError,match='changed while packing'):next(members)
+    assert (source/'nested/b.bin').read_bytes()==b'second-value'*4
+
+
+def test_prefetch_checksum_error_preserves_source_and_rejects_preparation(tmp_path,monkeypatch):
+    source,_cold,stage,index,_old,kwargs=fixture(tmp_path,monkeypatch)
+    with sqlite3.connect(index) as db:
+        db.execute('UPDATE files SET sha=? WHERE path=?',('f'*64,'nested/a.parquet'))
+    with pytest.raises(SnapshotError,match='checksum mismatch'):
+        archive.prepare(source,stage,'fixture','a'*64,index,**kwargs,
+            preserved_paths=['.download.lock'],small_member_read_workers=4)
+    assert not (stage/'prepared.json').exists()
+    assert (source/'nested/a.parquet').read_bytes()==b'first-value'*4
+
+
+def test_prefetch_cancellation_drains_its_bounded_readers(tmp_path,monkeypatch):
+    from contextlib import closing
+    import threading
+    source,_cold,_stage,index,_old,kwargs=fixture(tmp_path,monkeypatch)
+    with closing(sqlite3.connect(index)) as db:
+        rows=db.execute("SELECT path,kind,sig,sha,bytes,state FROM files WHERE kind='file' ORDER BY path").fetchall()
+    calls=[]
+    def cancel():
+        calls.append(1)
+        if len(calls)==4:raise BlockingIOError('bounded cancellation')
+    with pytest.raises(BlockingIOError,match='bounded cancellation'):
+        with closing(archive._source_streams(source,iter(rows),SimpleNamespace(lookup=lambda _:None),
+                original_lock_inode=kwargs['original_lock_inode'],overrides={},source_rebind=None,
+                guard=cancel,workers=2)) as members:
+            list(members)
+    assert not any(t.name.startswith('source-pack-read') for t in threading.enumerate())
+    assert (source/'nested/a.parquet').read_bytes()==b'first-value'*4
+
+
+@pytest.mark.parametrize('damage',[None,'newer_value','missing','symlink'])
+def test_source_byte_cache_is_untrusted_and_preserves_newer_cache_values(tmp_path,monkeypatch,damage):
+    import shutil
+    source,_cold,stage,index,_old,kwargs=fixture(tmp_path,monkeypatch)
+    cache=tmp_path/'mutable-E-cache';shutil.copytree(source,cache)
+    cached=cache/'nested/a.parquet';original=(source/'nested/a.parquet').read_bytes()
+    if damage=='newer_value':cached.write_bytes(b'newer native API observation')
+    elif damage=='missing':cached.unlink()
+    elif damage=='symlink':cached.unlink();cached.symlink_to(source/'nested/a.parquet')
+    events=[]
+    result=archive.prepare(source,stage,'fixture','a'*64,index,**kwargs,
+        preserved_paths=['.download.lock'],small_member_read_workers=4,
+        source_byte_cache=cache,progress=events.append)
+    with zipfile.ZipFile(stage/result['packages'][0]['name']) as encoded:
+        assert encoded.read('nested/a.parquet')==original
+    assert (source/'nested/a.parquet').read_bytes()==original
+    if damage=='newer_value':assert cached.read_bytes()==b'newer native API observation'
+    if damage=='missing':assert not cached.exists()
+    if damage=='symlink':assert cached.is_symlink()
+    assert result['source_byte_cache_used'] and result['small_member_read_workers']==4
+
+
+def test_source_byte_cache_cannot_hide_a_changed_original_source(tmp_path,monkeypatch):
+    import shutil
+    source,_cold,stage,index,_old,kwargs=fixture(tmp_path,monkeypatch)
+    cache=tmp_path/'cache';shutil.copytree(source,cache)
+    (source/'nested/a.parquet').write_bytes(b'changed source')
+    with pytest.raises(SnapshotError,match='generation changed'):
+        archive.prepare(source,stage,'fixture','a'*64,index,**kwargs,
+            preserved_paths=['.download.lock'],small_member_read_workers=4,source_byte_cache=cache)
+    assert not (stage/'prepared.json').exists()
+
+
+def test_sdk_cache_census_still_rejects_source_changes_before_prepared_commit(tmp_path,monkeypatch):
+    import shutil
+    source,_cold,stage,index,_old,kwargs=fixture(tmp_path,monkeypatch)
+    cache=tmp_path/'cache';shutil.copytree(source,cache)
+    monkeypatch.setattr(archive,'_sdk_census_byte_cache',lambda *_a,**_kw:True)
+    consume=stream_repack._PackBuilder.consume
+    def mutate(self,stream,row):
+        result=consume(self,stream,row)
+        if row['path']=='nested/a.parquet':
+            (source/'nested/a.parquet').write_bytes(b'changed while E supplies bytes')
+        return result
+    monkeypatch.setattr(stream_repack._PackBuilder,'consume',mutate)
+    with pytest.raises(SnapshotError,match='generation changed'):
+        archive.prepare(source,stage,'fixture','a'*64,index,**kwargs,
+            preserved_paths=['.download.lock'],small_member_read_workers=4,source_byte_cache=cache)
+    assert not (stage/'prepared.json').exists()
+    assert (source/'nested/a.parquet').read_bytes()==b'changed while E supplies bytes'
+
+
+@pytest.mark.parametrize('damage',[None,'source','cache','index','owner','digest','selection'])
+def test_sdk_census_cache_is_bound_to_its_original_owner_and_full_index(tmp_path,monkeypatch,damage):
+    from stockagent.data_sync import shioaji_sdk_migration as sdk,archived_working_sets as working
+    from scripts import run_handoff_index_archive_queue as locks
+    source=tmp_path/'C';source.mkdir();cache=tmp_path/'queue/empty-destination';cache.mkdir(parents=True)
+    index=cache.parent/'source-index/files.sqlite';index.parent.mkdir();index.write_bytes(b'fixed metadata')
+    proof={'target':str(cache),'source_index_sha256':hashlib.sha256(index.read_bytes()).hexdigest()}
+    monkeypatch.setattr(sdk,'require_writer',lambda:proof)
+    monkeypatch.setattr(working,'ensure_source_view',lambda _:source)
+    monkeypatch.setattr(locks,'lock_owner_pid',lambda _:os.getpid() if damage!='owner' else 0)
+    selected_source=tmp_path/'other' if damage=='source' else source
+    selected_cache=tmp_path/'other-cache' if damage=='cache' else cache
+    selected_index=tmp_path/'other-index' if damage=='index' else index
+    if damage=='digest':index.write_bytes(b'changed metadata')
+    args=dict(source_overrides=None,source_selection={} if damage=='selection' else None,preserve_symlinks=False)
+    if damage is None:
+        assert archive._sdk_census_byte_cache(source,cache,index,'offline-workset-shioaji-sdk',**args)
+    else:
+        with pytest.raises(SnapshotError,match='fixed index'):
+            archive._sdk_census_byte_cache(selected_source,selected_cache,selected_index,
+                'offline-workset-shioaji-sdk',**args)
 
 
 def test_index_archive_cli_uses_original_C_without_touching_live_E_writer(tmp_path, monkeypatch):

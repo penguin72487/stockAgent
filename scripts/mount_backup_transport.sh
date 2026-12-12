@@ -13,7 +13,7 @@ fi
 backup_backing=/srv/stockagent-d-volume/stockagent-backup-ingress-lab203
 backup_transport=/srv/stockagent-backup-ingress-lab203
 [[ $# -eq 1 ]] || exit 2
-[[ "$1" == --check || "$1" == --mount || "$1" == --unmount ]] || exit 2
+[[ "$1" == --check || "$1" == --check-mount || "$1" == --mount || "$1" == --unmount ]] || exit 2
 if [[ "$1" == --unmount ]]; then
   if [[ "$(findmnt -n -o TARGET -T "$backup_transport")" == "$backup_transport" ]]; then
     [[ "$(findmnt -n -o SOURCE -T "$backup_transport")" == 'D:[/stockagent-backup-ingress-lab203]' &&

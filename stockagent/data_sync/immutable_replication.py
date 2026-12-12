@@ -48,6 +48,34 @@ def _native_openat2_syscall():
 _OPENAT2 = _native_openat2_syscall()
 
 
+def open_readonly_no_symlinks(path: Path) -> int:
+    """Return a nonblocking data FD after checking the full absolute path."""
+    global _OPENAT2
+    if not path.is_absolute() or '..' in path.parts:
+        raise ValueError('source observation path must be absolute and normalized')
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW
+    call = _OPENAT2
+    if call is not None:
+        # Unlike an O_PATH probe, this FD is the actual observation. Atomic
+        # replacement after open cannot redirect the subsequent data read.
+        how = _OpenHow(flags, 0, 0x04)  # RESOLVE_NO_SYMLINKS
+        # ctypes does not provide os.open's automatic EINTR retry.
+        while True:
+            fd = call(ctypes.c_long(437), ctypes.c_int(-100), ctypes.c_char_p(os.fsencode(path)),
+                      ctypes.byref(how), ctypes.c_size_t(ctypes.sizeof(how)))
+            if fd >= 0:
+                return fd
+            error = ctypes.get_errno()
+            if error != errno.EINTR:
+                break
+        if error not in {errno.ENOSYS, errno.EINVAL, errno.EPERM}:
+            raise OSError(error, os.strerror(error), path)
+        _OPENAT2 = None
+    if path.parent.resolve() != path.parent:
+        raise ValueError('source observation parent is redirected')
+    return os.open(path, flags)
+
+
 def _checked_no_symlink(path):
     """One complete path check; not a lease for subsequent payload I/O.
 

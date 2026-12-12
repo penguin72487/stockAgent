@@ -1,0 +1,20 @@
+{
+  "contract": "explicit-d-workflow-testing-copy-discard-v1",
+  "authority_node_id": "penguin",
+  "origin_node_id": "penguin",
+  "authorization": "User authorized discarding old performance copies. These completed trial CSVs match the retained round78 full_trial_0_baseline file. Preserve all adjacent readback and trial records.",
+  "decision": "discard_without_preservation",
+  "targets": [
+    {"base": "d-workflow-benchmark", "relative": "benchmarks/round78/full_trial_1_candidate/reported_metrics.csv", "kind": "file", "reason": "benchmark"},
+    {"base": "d-workflow-benchmark", "relative": "benchmarks/round78/full_trial_2_candidate/reported_metrics.csv", "kind": "file", "reason": "benchmark"},
+    {"base": "d-workflow-benchmark", "relative": "benchmarks/round142/full_trial_0_baseline/reported_metrics.csv", "kind": "file", "reason": "benchmark"},
+    {"base": "d-workflow-benchmark", "relative": "benchmarks/round142/full_trial_1_candidate/reported_metrics.csv", "kind": "file", "reason": "benchmark"},
+    {"base": "d-workflow-benchmark", "relative": "benchmarks/round142/full_trial_2_candidate/reported_metrics.csv", "kind": "file", "reason": "benchmark"},
+    {"base": "d-workflow-benchmark", "relative": "benchmarks/round142/full_trial_3_baseline/reported_metrics.csv", "kind": "file", "reason": "benchmark"},
+    {"base": "d-workflow-benchmark", "relative": "benchmarks/round142/full_trial_4_candidate/reported_metrics.csv", "kind": "file", "reason": "benchmark"},
+    {"base": "d-workflow-benchmark", "relative": "benchmarks/round142/full_trial_5_baseline/reported_metrics.csv", "kind": "file", "reason": "benchmark"},
+    {"base": "d-workflow-benchmark", "relative": "benchmarks/round142/full_trial_6_baseline/reported_metrics.csv", "kind": "file", "reason": "benchmark"},
+    {"base": "d-workflow-benchmark", "relative": "benchmarks/round142/full_trial_7_candidate/reported_metrics.csv", "kind": "file", "reason": "benchmark"}
+  ],
+  "identity_sha256": "6dda7ce6020bc3c7aa3e714e2229277749d4872a34bf9a4130ff52efa9c9e352"
+}

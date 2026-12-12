@@ -4,11 +4,14 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 template="$repo_root/deploy/systemd/stockagent-openbb-archive.service.in"
 timer_template="$repo_root/deploy/systemd/stockagent-openbb-archive.timer.in"
+path_template="$repo_root/deploy/systemd/stockagent-openbb-archive.path.in"
 target="/etc/systemd/system/stockagent-openbb-archive.service"
 timer_target="/etc/systemd/system/stockagent-openbb-archive.timer"
+path_target="/etc/systemd/system/stockagent-openbb-archive.path"
 temporary="$(mktemp)"
 temporary_timer="$(mktemp)"
-trap 'rm -f "$temporary" "$temporary_timer"' EXIT
+temporary_path="$(mktemp)"
+trap 'rm -f "$temporary" "$temporary_timer" "$temporary_path"' EXIT
 run_now=false
 
 usage() {
@@ -38,8 +41,8 @@ if (( EUID != 0 )); then
   echo "[openbb-archive] root privileges are required" >&2
   exit 2
 fi
-if [[ ! -f "$template" || ! -f "$timer_template" ]]; then
-  echo "[openbb-archive] service or timer template is missing" >&2
+if [[ ! -f "$template" || ! -f "$timer_template" || ! -f "$path_template" ]]; then
+  echo "[openbb-archive] a scheduler unit template is missing" >&2
   exit 2
 fi
 
@@ -47,9 +50,11 @@ escaped_root="${repo_root//\\/\\\\}"
 escaped_root="${escaped_root//&/\\&}"
 sed "s&__REPO_ROOT__&$escaped_root&g" "$template" > "$temporary"
 cp "$timer_template" "$temporary_timer"
+sed "s&__REPO_ROOT__&$escaped_root&g" "$path_template" > "$temporary_path"
 install -m 0644 "$temporary" "$target"
 install -m 0644 "$temporary_timer" "$timer_target"
-systemd-analyze verify "$target" "$timer_target"
+install -m 0644 "$temporary_path" "$path_target"
+systemd-analyze verify "$target" "$timer_target" "$path_target"
 
 source "$repo_root/scripts/runtime_env.sh"
 if [[ -s "$repo_root/data_openBB/_state/monitor_history.jsonl" ]]; then
@@ -59,7 +64,7 @@ fi
 
 systemctl daemon-reload
 systemctl disable stockagent-openbb-archive.service >/dev/null 2>&1 || true
-systemctl enable --now stockagent-openbb-archive.timer
+systemctl enable --now stockagent-openbb-archive.timer stockagent-openbb-archive.path
 if [[ "$run_now" == "true" ]]; then
   systemctl restart stockagent-openbb-archive.service
   ready=false

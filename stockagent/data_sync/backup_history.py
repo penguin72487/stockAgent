@@ -146,12 +146,8 @@ def build_disposition(catalog: dict, *, authorization: str, evidence: list[dict]
     return {**body, "identity_sha256": identity_sha256(body)}
 
 
-def apply_disposition(catalog_body: dict, path: Path | None, *, retirement_journal_root=None,
-                      retirement_root_factory=None) -> dict:
-    """Bind every waiver to original bytes; never waive a new current head."""
-    body = {**catalog_body, "abandoned_releases": [], "abandoned_missing_objects": []}
-    if path is None:
-        return body
+def read_disposition(path: Path) -> tuple[dict, dict]:
+    """Validate the original authorization and the fixed unavailable object descriptors."""
     value = read_json(path)
     claimed = value.get("identity_sha256")
     content = {k: v for k, v in value.items() if k != "identity_sha256"}
@@ -165,7 +161,6 @@ def apply_disposition(catalog_body: dict, path: Path | None, *, retirement_journ
     for proof in value["recovery_evidence"]:
         if not isinstance(proof.get("sha256"), str) or not HASH.fullmatch(proof["sha256"]):
             raise SnapshotError("recovery evidence must be content pinned")
-    known = {(r["dataset"], r["snapshot_id"]): r for r in body["releases"]}
     if (not isinstance(value.get("releases"), list)
             or not isinstance(value.get("unavailable_objects"), list)
             or any(not isinstance(r, dict) or not isinstance(r.get("relative"), str)
@@ -176,6 +171,18 @@ def apply_disposition(catalog_body: dict, path: Path | None, *, retirement_journ
     unavailable = {r["relative"]: r for r in value["unavailable_objects"]}
     if len(unavailable) != len(value["unavailable_objects"]) or not unavailable:
         raise SnapshotError("history disposition needs unique unavailable objects")
+    return value, unavailable
+
+
+def apply_disposition(catalog_body: dict, path: Path | None, *, retirement_journal_root=None,
+                      retirement_root_factory=None) -> dict:
+    """Bind every waiver to original bytes; never waive a new current head."""
+    body = {**catalog_body, "abandoned_releases": [], "abandoned_missing_objects": []}
+    if path is None:
+        return body
+    value, unavailable = read_disposition(path)
+    claimed = value["identity_sha256"]
+    known = {(r["dataset"], r["snapshot_id"]): r for r in body["releases"]}
     abandoned = set()
     absent = []
     for waiver in value["releases"]:

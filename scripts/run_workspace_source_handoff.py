@@ -112,7 +112,7 @@ def main() -> int:
     if any(row['state'] == 'blocked' for row in outcomes):
         return 1
     if any(row['state'] == 'waiting' for row in outcomes):
-        return 1 if args.boot else 75
+        return 75
     return 0
 
 

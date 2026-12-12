@@ -290,7 +290,8 @@ def test_installer_upgrades_only_exact_previous_managed_unit(tmp_path, monkeypat
         install(root, units, apply=True)
 
 
-def test_private_reader_namespace_waits_for_enrolled_data_mount_attempts(tmp_path, monkeypatch):
+@pytest.mark.parametrize('reader', ['stockagent-tw-day-trade-simulation.service', 'stockagent-monitor-source-events.service'])
+def test_private_reader_namespace_waits_for_enrolled_data_mount_attempts(tmp_path, monkeypatch, reader):
     from scripts.install_service_storage_layout import install, UNIT, DATA_MOUNTS
     import scripts.install_service_storage_layout as installer
     root = checkout(tmp_path)
@@ -300,7 +301,6 @@ def test_private_reader_namespace_waits_for_enrolled_data_mount_attempts(tmp_pat
     destination.write_bytes(template.read_bytes())
     units = root / "systemd"
     units.mkdir()
-    reader = "stockagent-tw-day-trade-simulation.service"
     (units / reader).write_text("[Service]\nPrivateMounts=yes\nExecStart=/bin/true\n")
     calls = []
     monkeypatch.setattr(installer.subprocess, "run", lambda args, **_: calls.append(args))
@@ -310,9 +310,85 @@ def test_private_reader_namespace_waits_for_enrolled_data_mount_attempts(tmp_pat
     value = install(root, units, apply=True)
     ordering = (units / (reader + ".d") / "35-service-data-volume-order.conf").read_text()
     assert value["data_readers_ordered"] == 1
-    assert "Wants=" in ordering and "After=" in ordering
+    assert "After=" in ordering
     assert all(name in ordering for name in DATA_MOUNTS)
-    # Broker quotes and the accepted C-backed service cache remain available
-    # if an E mount attempt fails. A missing E volume is not a source fallback.
-    assert "Requires=" not in ordering and "RequiresMountsFor=" not in ordering
+    hook = units / (DATA_MOUNTS[0] + ".d") / "45-source-event-observer-recovery.conf"
+    if reader == installer.SOURCE_OBSERVER:
+        assert "Requires=" in ordering
+        assert reader in hook.read_text()
+    else:
+        # Broker quotes can continue when a data-only volume is missing.
+        assert "Wants=" in ordering and "Requires=" not in ordering
+        assert not hook.exists()
     assert all("restart" not in call for call in calls)
+
+
+def test_e_model_alias_requires_the_workspace_before_systemd_creates_bind_paths(tmp_path, monkeypatch):
+    import scripts.install_service_storage_layout as installer
+
+    root = checkout(tmp_path)
+    template = Path(__file__).resolve().parents[1] / "deploy/systemd" / (installer.UNIT + ".in")
+    destination = root / "deploy/systemd" / template.name
+    destination.parent.mkdir(parents=True)
+    destination.write_bytes(template.read_bytes())
+    units = root / "systemd"
+    units.mkdir()
+    reader = "stockagent-tw-day-trade-simulation.service"
+    (units / reader).touch()
+    (units / installer.DISCORD_GATEWAY).touch()
+    for name in installer.DATA_MOUNTS:
+        (units / name).touch()
+    monkeypatch.setattr(installer.subprocess, "run", lambda *args, **kwargs: None)
+    installer.install(root, units, apply=True)
+    dropins = units / (reader + ".d")
+    order = dropins / "35-service-data-volume-order.conf"
+    gateway = units / (installer.DISCORD_GATEWAY + ".d")
+    gateway_order = gateway / "35-service-data-volume-order.conf"
+    assert order.read_bytes() == installer.DATA_ORDERING
+    assert gateway_order.read_bytes() == installer.DATA_ORDERING
+
+    bundle = dropins / "42-service-model-bundle.conf"
+    bundle.write_text('[Service]\nBindReadOnlyPaths="/models/local:/srv/stockagent-workspace/restore/model"\n')
+    assert installer.install(root, units, apply=True)["discord_model_bundle_shared"]
+    assert order.read_bytes() == installer.E_BUNDLE_ORDERING
+    assert gateway_order.read_bytes() == installer.E_BUNDLE_ORDERING
+    assert (gateway / bundle.name).readlink() == bundle
+    assert b"After=stockagent-e-workspace-mount.service" in order.read_bytes()
+    hook = units / (installer.DATA_MOUNTS[0] + ".d") / "45-source-event-observer-recovery.conf"
+    assert b"Restart=on-failure" in hook.read_bytes() and reader.encode() in hook.read_bytes()
+
+    bundle.write_text('[Service]\nBindReadOnlyPaths=/models/local:/srv/stockagent-workspace-other/model\n')
+    installer.install(root, units, apply=True)
+    assert order.read_bytes() == installer.DATA_ORDERING
+    assert gateway_order.read_bytes() == installer.DATA_ORDERING
+
+
+def test_workspace_writers_and_handoff_wait_for_the_same_boot_dependencies(tmp_path, monkeypatch):
+    import scripts.install_service_storage_layout as installer
+
+    root = checkout(tmp_path)
+    template = Path(__file__).resolve().parents[1] / "deploy/systemd" / (installer.UNIT + ".in")
+    destination = root / "deploy/systemd" / template.name
+    destination.parent.mkdir(parents=True)
+    destination.write_bytes(template.read_bytes())
+    units = root / "systemd"
+    units.mkdir()
+    workspace = installer.DATA_MOUNTS[0]
+    writer = "stockagent-training-history.service"
+    features = "stockagent-registered-data-features.service"
+    for name in (workspace, writer, features, installer.MINUTE_HANDOFF, installer.WORKSPACE_HANDOFF):
+        (units / name).touch()
+    monkeypatch.setattr(installer.subprocess, "run", lambda *args, **kwargs: None)
+
+    result = installer.install(root, units, apply=True)
+    assert result["workspace_writers_ordered"] == 2
+    assert (units / (writer + ".d") / "35-service-data-volume-order.conf").read_bytes() == installer.WORKSPACE_ORDERING
+    assert (units / (features + ".d") / "35-service-data-volume-order.conf").read_bytes() == installer.WORKSPACE_ORDERING
+    minute = units / (installer.MINUTE_HANDOFF + ".d") / "35-priority-minute-retry.conf"
+    assert b"RestartPreventExitStatus=1 2" in minute.read_bytes()
+    handoff = units / (installer.WORKSPACE_HANDOFF + ".d") / "35-priority-minute-order.conf"
+    assert handoff.read_bytes() == installer.HANDOFF_ORDERING
+    recovery = units / (workspace + ".d") / "45-source-event-observer-recovery.conf"
+    assert installer.MINUTE_HANDOFF.encode() in recovery.read_bytes()
+    assert writer.encode() not in recovery.read_bytes()
+    assert installer.install(root, units, apply=True) == result

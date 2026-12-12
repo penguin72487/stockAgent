@@ -107,3 +107,68 @@ def test_invalid_timeout_is_rejected(timeout):
     with pytest.raises(ValueError, match='timeout'):
         with guard.writer_guard('/custom', timeout_seconds=timeout):
             pass
+
+
+def enrolled_outputs(tmp_path,monkeypatch):
+    source=tmp_path/'bybit';source.mkdir();(source/'.download.lock').touch()
+    for part in ('1m','funding','perpetual_daily','public_features'):(source/part).mkdir()
+    monkeypatch.setattr(guard,'SOURCE',source)
+    monkeypatch.setattr(guard,'ALIASES',(source,))
+    monkeypatch.setattr(handoff,'registered_names',lambda:(handoff.BYBIT_NAME,))
+    monkeypatch.setattr(handoff,'guard_path',lambda _path:None)
+    monkeypatch.setattr(handoff,'guard_locked_path',lambda *_a,**_k:None)
+    return source
+
+
+def test_finer_locks_require_legacy_writer_to_drain_and_preserve_original_lock_inode(tmp_path,monkeypatch):
+    from downloader.dataset_lock import DatasetLockTimeout
+    root=enrolled_outputs(tmp_path,monkeypatch);inode=(root/'.download.lock').stat().st_ino
+    with (root/'.download.lock').open('r+') as legacy:
+        fcntl.flock(legacy,fcntl.LOCK_SH)
+        with pytest.raises(DatasetLockTimeout):guard.ensure_dataset_locks('funding',timeout_seconds=0)
+        assert not (root/guard.DATASET_LOCK_MARKER).exists()
+        assert not (root/'funding/.download.lock').exists()
+    guard.ensure_dataset_locks('funding',timeout_seconds=0)
+    assert (root/'.download.lock').stat().st_ino==inode
+    assert guard._enrollment('funding')['legacy_shared_writers_drained'] is True
+
+
+def test_disjoint_outputs_run_concurrently_but_same_output_and_handoff_still_exclude(tmp_path,monkeypatch):
+    from downloader.dataset_lock import DatasetLockTimeout
+    root=enrolled_outputs(tmp_path,monkeypatch);guard.ensure_dataset_locks()
+    with guard.dataset_writer_guard(root/'1m',timeout_seconds=0):
+        with pytest.raises(DatasetLockTimeout):
+            with guard.dataset_writer_guard(root/'1m',timeout_seconds=0):pytest.fail('same output admitted twice')
+        for scope in ('','funding','perpetual_daily','public_features'):
+            with guard.dataset_writer_guard(root/scope,timeout_seconds=0):pass
+        with (root/'.download.lock').open('r+') as handoff_owner,pytest.raises(BlockingIOError):
+            fcntl.flock(handoff_owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+
+
+def test_dataset_guard_rejects_changed_output_inode_before_any_write(tmp_path,monkeypatch):
+    root=enrolled_outputs(tmp_path,monkeypatch);guard.ensure_dataset_locks('funding')
+    path=root/'funding/.download.lock';path.unlink();path.symlink_to(root/'.download.lock')
+    with pytest.raises(SnapshotError,match='redirected'):
+        with guard.dataset_writer_guard(root/'funding',timeout_seconds=0):pytest.fail('redirected output admitted')
+
+
+def test_kernel_waiter_catches_a_short_native_writer_release(tmp_path,monkeypatch):
+    import threading
+    from downloader import dataset_lock
+    root=enrolled_outputs(tmp_path,monkeypatch);guard.ensure_dataset_locks()
+    original=dataset_lock.fcntl.flock;attempted=threading.Event();entered=threading.Event();errors=[]
+    def observed(fd,flags):
+        if flags==fcntl.LOCK_EX|fcntl.LOCK_NB:attempted.set()
+        return original(fd,flags)
+    monkeypatch.setattr(dataset_lock.fcntl,'flock',observed)
+    def maintain():
+        try:
+            with guard.dataset_writer_guard(root/'1m',timeout_seconds=3,kernel_wait=True):entered.set()
+        except Exception as error:errors.append(error)
+    with (root/'1m/.download.lock').open('r+') as writer:
+        original(writer,fcntl.LOCK_EX)
+        thread=threading.Thread(target=maintain);thread.start()
+        assert attempted.wait(2) and not entered.is_set()
+        original(writer,fcntl.LOCK_UN)
+    thread.join(timeout=4)
+    assert not thread.is_alive() and not errors and entered.is_set()

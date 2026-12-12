@@ -32,6 +32,86 @@ class TestGuard:
         pass
 
 
+def test_materialized_pin_scan_preserves_nested_names_without_scanning_ignored_cache(tmp_path, monkeypatch):
+    root = tmp_path/'materialized'; root.mkdir()
+    for relative in ('root.pin.json', 'nested/deep/source.pin.json', 'nested/中文.pin.json'):
+        path = root/relative; path.parent.mkdir(parents=True, exist_ok=True); path.write_text('{}')
+    (root/'malformed.pin.json').mkdir()
+    external = tmp_path/'external'; external.mkdir(); (external/'outside.pin.json').write_text('{}')
+    (root/'directory-link').symlink_to(external, target_is_directory=True)
+    (root/'linked.pin.json').symlink_to(external/'outside.pin.json')
+    (root/'broken.pin.json').symlink_to(tmp_path/'missing')
+    for index in range(20):
+        path = root/'.cache-state/quarantine'/str(index)/'deeper/ignored.pin.json'
+        path.parent.mkdir(parents=True); path.write_text('{}')
+    original = module.os.scandir
+    calls = []
+    def counted(path):
+        calls.append(Path(path))
+        return original(path)
+    monkeypatch.setattr(module.os, 'scandir', counted)
+    previous = {path for path in root.rglob('*.pin.json') if '.cache-state' not in path.parts}
+    old_calls = len(calls); calls.clear()
+    current = set(module._materialized_pin_paths(root))
+    assert current == previous
+    assert all('.cache-state' not in path.parts for path in calls)
+    assert len(calls) == len(set(calls)) < old_calls
+    assert root/'linked.pin.json' in current and root/'malformed.pin.json' in current
+    assert not any(path.is_relative_to(root/'directory-link') for path in current)
+
+
+def test_materialized_scan_keeps_leases_ready_quarantine_and_nested_protections(tmp_path):
+    root = tmp_path/'materialized'; root.mkdir()
+    target = tmp_path/'hot-target'; target.mkdir()
+    rows = {
+        'deep/controls/source.pin.json': {'snapshot_id':'nested'},
+        'dataset/.ready.READY.json': {'snapshot_id':'ready'},
+        '.cache-state/leases/study/lease.json': {'snapshot_id':'lease', 'state':'hot', 'target':str(target)},
+        '.cache-state/deep/ignored.pin.json': {'snapshot_id':'ignored'},
+    }
+    for relative, value in rows.items():
+        path = root/relative; path.parent.mkdir(parents=True, exist_ok=True); path.write_text(json.dumps(value))
+    quarantine = root/'.cache-state/quarantine/dataset/failed-quarantined-copy'
+    quarantine.mkdir(parents=True)
+    protected, evidence, errors = module._local_protected_snapshot_ids(
+        root, {'nested','ready','lease','quarantined'})
+    assert protected == {'nested','ready','lease','quarantined'} and not errors
+    assert len(evidence) == 4
+
+
+def test_canonical_retirement_protects_demand_cache_and_quarantine_on_e(tmp_path, monkeypatch):
+    from stockagent.data_sync import workspace_volume
+    legacy, hot = tmp_path/'C', tmp_path/'E'
+    monkeypatch.setattr(module, 'SERVICE_MATERIALIZED_ROOT', legacy)
+    monkeypatch.setattr(workspace_volume,'demand_archive_root',
+                        lambda authority: None if authority.name=='private-history' else hot)
+    controls={'.cache-state/leases/ds/hot.json':{'state':'hot','snapshot_id':'hot'},
+              '.cache-state/leases/ds/expired.json':{'state':'evicted','snapshot_id':'expired'},
+              'ds/.restored.READY.json':{'snapshot_id':'restored'}}
+    for relative, row in controls.items():
+        file=hot/relative
+        file.parent.mkdir(parents=True,exist_ok=True)
+        file.write_text(json.dumps(row))
+    (hot/'.cache-state/quarantine/ds/quarantined-original').mkdir(parents=True)
+    pins,_,errors=module._local_protected_snapshot_ids(legacy,{'hot','expired','restored','original'})
+    assert not errors and pins=={'hot','restored','original'}
+    (hot/'ds/.restored.READY.json').write_text('{"snapshot_id":"wrong"}')
+    assert module._local_protected_snapshot_ids(legacy,{'restored'})[2]
+
+
+def test_unreadable_pin_namespace_is_not_an_empty_protection_set(tmp_path, monkeypatch):
+    root = tmp_path/'materialized'; root.mkdir()
+    unreadable = root/'unreadable'; unreadable.mkdir()
+    original = module.os.scandir
+    def inaccessible(path):
+        if Path(path) == unreadable:
+            raise PermissionError('protection namespace unavailable')
+        return original(path)
+    monkeypatch.setattr(module.os, 'scandir', inaccessible)
+    protected, _, errors = module._local_protected_snapshot_ids(root, {'original'})
+    assert not protected and len(errors) == 1 and 'cannot enumerate materialized protection' in errors[0]
+
+
 def _peer_proof(*, ok: bool = True) -> dict:
     return {
         "ok": ok,

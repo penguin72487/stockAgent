@@ -90,6 +90,11 @@ def _generation_inventory(root: Path, generation: Path) -> tuple[list[dict], lis
     """Shared manifest/READY contract for the producer and old-cache compactor."""
     with _writer_lock(root / f".{generation.name}.lock"):
         _real_directory(generation)
+        root_device = root.stat().st_dev
+        if generation.stat().st_dev != root_device:
+            # An archived working set can be mounted into the old C path.
+            # Its backing files cannot share hardlinks with this cache root.
+            return [], [], [{"generation": generation.name, "reason": "separate_generation_filesystem"}]
         manifest_path, ready_path = generation / "manifest.json", generation / "READY.json"
         if not manifest_path.exists() or not ready_path.exists():
             return [], [], [{"generation": generation.name, "reason": "incomplete"}]
@@ -119,7 +124,7 @@ def _generation_inventory(root: Path, generation: Path) -> tuple[list[dict], lis
                 raise ValueError("invalid physical cache member")
             path = generation / name
             info = _info(path)
-            if info["device"] != root.stat().st_dev or info["size"] != member["bytes"]:
+            if info["device"] != root_device or info["size"] != member["bytes"]:
                 raise ValueError(f"physical member type/device/size differs: {path}")
             if name in expected_sessions:
                 if info["mode"] & ~0o666 or not info["mode"] & 0o400:

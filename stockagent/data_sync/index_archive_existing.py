@@ -120,19 +120,20 @@ def _locked_head(cold: Path, dataset: str):
     return p.resolve_latest_packed(cold, dataset, require_objects=True)
 
 
-def _locks(cold: Path, dataset: str, install_lock, *, covering_dataset=None, covering_root=None):
+def _locks(cold: Path, dataset: str, install_lock, *, covering_dataset=None, covering_root=None, blocking=False):
     stack = ExitStack()
     try:
+        wait = {'blocking': True} if blocking else {}
         covering_root = cold if covering_root is None else Path(covering_root)
         for owner in sorted({cold, covering_root}, key=str):
-            stack.enter_context(p._try_publication_lock(owner/'.local-state/locks/publish-retention-global.lock', shared=True))
+            stack.enter_context(p._try_publication_lock(owner/'.local-state/locks/publish-retention-global.lock', shared=True, **wait))
         scopes = {(cold, dataset)}
         if covering_dataset is not None:
             scopes.add((covering_root, covering_dataset))
         for owner, name in sorted(scopes, key=lambda item: (str(item[0]), item[1])):
-            stack.enter_context(p._try_publication_lock(owner/f'.local-state/locks/publish-{name}.lock'))
+            stack.enter_context(p._try_publication_lock(owner/f'.local-state/locks/publish-{name}.lock', **wait))
         if install_lock is not None:
-            stack.enter_context(p._try_publication_lock(Path(install_lock)))
+            stack.enter_context(p._try_publication_lock(Path(install_lock), **wait))
         return stack
     except BaseException:
         stack.close()

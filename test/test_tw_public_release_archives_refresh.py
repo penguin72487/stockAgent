@@ -76,7 +76,7 @@ def test_lock_timeout_retries_without_refreshing_sources(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     monkeypatch.setattr(sys, "argv", ["refresh", "--output-dir", str(tmp_path)])
-    monkeypatch.setattr(refresh, "_refresh", lambda *_args: pytest.fail("source called"))
+    monkeypatch.setattr(refresh, "_refresh_strict", lambda *_args: pytest.fail("source called"))
 
     def busy(_root: Path):
         raise refresh.SourceUpdateLockBusy("source lock busy")
@@ -113,6 +113,7 @@ def test_service_waits_inside_producer_before_running_archive() -> None:
     assert "refresh_tw_public_release_archives.py" in service
     assert "After=network-online.target time-sync.target local-fs.target stockagent-tw-public-official-catalogs.service" in service
     assert "RestartForceExitStatus=75" in service
+    assert "SuccessExitStatus=75" in service
     assert "StartLimitIntervalSec=0" in service
     assert "ReadWritePaths=__REPO_ROOT__/artifacts /srv/stockagent-live/data_tw_public /srv/stockagent-live/.locks" in service
 
@@ -126,10 +127,92 @@ def test_archive_refresh_builds_research_after_last_mof_source(
         lambda command, **_kwargs: commands.append(command),
     )
     refresh._refresh(tmp_path, {name: [name] for name in ARCHIVES})
-    assert [Path(command[1]).name for command in commands[-5:]] == [
+    # The opening-window guard runs when each source acquires the writer.
+    publications = [cmd for cmd in commands if len(cmd) > 1 and Path(cmd[1]).name != "run_outside_tw_opening_resource_window.sh"]
+    assert [Path(command[1]).name for command in publications[-5:]] == [
         "download_tw_mof_release_archive.py",
         "build_tw_public_provisional_macro.py",
         "build_tw_public_research_features.py",
         "build_tw_public_research_taifex.py",
         "build_tw_public_research_all_features.py",
     ]
+
+
+def test_strict_publication_releases_lease_before_research_and_rechecks_opening(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+
+    trace = []
+
+    @contextmanager
+    def lease(root):
+        assert root == tmp_path
+        trace.append("admitted")
+        try:
+            yield
+        finally:
+            trace.append("released")
+
+    monkeypatch.setattr(refresh, "_source_update_lock", lease)
+    monkeypatch.setattr(refresh, "_refresh_strict", lambda *a: trace.append("strict"))
+    monkeypatch.setattr(refresh, "_publish_research_features", lambda *a: trace.append("research-generation"))
+    def source(cmd, **kw):
+        assert trace[-1] == "admitted" and "--source-update-lock-held" in cmd
+        trace.append(Path(cmd[1]).name)
+    monkeypatch.setattr(refresh.subprocess,"run",source)
+    refresh._refresh(tmp_path, {})
+    stages = ["strict", "download_tw_mof_macro_release_dates.py", "download_tw_mof_trade_release_values.py",
+              "download_tw_mof_release_archive.py", "research-generation"]
+    assert trace == [step for stage in stages for step in ("admitted", stage, "released")]
+
+
+@pytest.mark.parametrize("returncode", [75, 1])
+def test_archive_cli_forwards_only_exact_capacity_deferral_to_existing_service_retry(monkeypatch, tmp_path, returncode):
+    from contextlib import contextmanager
+
+    trace = []
+
+    @contextmanager
+    def lease(_root):
+        trace.append("locked")
+        try:
+            yield
+        finally:
+            trace.append("released")
+
+    def run(command, **_kwargs):
+        if Path(command[1]).name == "reconcile_tw_public_training_features.py":
+            trace.append("reconcile")
+            raise refresh.subprocess.CalledProcessError(returncode, command)
+
+    monkeypatch.setattr(refresh, "_source_update_lock", lease)
+    monkeypatch.setattr(refresh.subprocess, "run", run)
+    monkeypatch.setattr(refresh, "_refresh_research", lambda *_: pytest.fail("no strict features accepted"))
+    monkeypatch.setattr(refresh.sys, "argv", ["refresh", "--output-dir", str(tmp_path)])
+    if returncode == 75:
+        assert refresh.main() == 75
+    else:
+        with pytest.raises(refresh.subprocess.CalledProcessError) as error:
+            refresh.main()
+        assert error.value.returncode == 1
+    assert trace == ["locked", "reconcile", "released"]
+
+
+@pytest.mark.parametrize(('script', 'code', 'deferred'), [
+    ('build_tw_public_research_features.py', 75, True),
+    ('build_tw_public_research_features.py', 1, False),
+    ('build_tw_public_research_taifex.py', 75, False),
+])
+def test_only_research_capacity_waits_for_regular_timer(monkeypatch, tmp_path, script, code, deferred):
+    from contextlib import nullcontext
+    monkeypatch.setattr(refresh, '_source_update_lock', lambda *_: nullcontext())
+    monkeypatch.setattr(refresh, '_refresh_strict', lambda *_: 0)
+
+    def blocked(_):
+        raise refresh.subprocess.CalledProcessError(code, [refresh.sys.executable, str(refresh.REPO_ROOT/'scripts'/script)])
+
+    monkeypatch.setattr(refresh, '_refresh_research', blocked)
+    if deferred:
+        assert refresh._refresh(tmp_path, {}) == refresh.RESEARCH_CAPACITY_WAIT == 76
+    else:
+        with pytest.raises(refresh.subprocess.CalledProcessError):
+            refresh._refresh(tmp_path, {})

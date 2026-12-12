@@ -1,0 +1,69 @@
+{
+  "contract": "stockagent.frozen_sqlite_compaction_cohort.v1",
+  "members": [
+    {
+      "dataset": "news-fulltext-local-state-805f3ca341f5",
+      "snapshot_id": "news-fulltext-local-state-805f3ca341f5-20261115T184925793116706Z-l0-penguin-f49f8e91cd9a-78e7de9b1ab17229",
+      "manifest_sha256": "08b4efa018ab3222a7c626316d5d293c5843a3bede035b0a61d980e70ff2240a",
+      "sparse_pack_sha256": "8ebe09e8886a08a0b0dca3c5cbb5083db4d377b719f0a17b9eb00bc7d95b2187",
+      "sparse_pack_bytes": 3201816309
+    },
+    {
+      "dataset": "finmind-free-state-4dff4c1b107c",
+      "snapshot_id": "finmind-free-state-4dff4c1b107c-20261115T181012357756252Z-l0-penguin-f49f8e91cd9a-d5d01c7971e73472",
+      "manifest_sha256": "392e9b7decf3c5af94162921f43bb58ddd0af060dfff2178738a2eecf2e5c3be",
+      "sparse_pack_sha256": "acd2c4e5b04233e60095ba6ce77f066e865a54ffea2cdfae270df46d43be9f28",
+      "sparse_pack_bytes": 1020583097
+    },
+    {
+      "dataset": "tej-research-state-805f3ca341f5",
+      "snapshot_id": "tej-research-state-805f3ca341f5-20261116T020154014879631Z-l0-penguin-f49f8e91cd9a-d40aba01b6e25dc1",
+      "manifest_sha256": "1ea00bf76c46e23b02a8c8009fd04c29f8bf88705df129314d4edd4121b6b622",
+      "sparse_pack_sha256": "f504d20ced0b52ab8dd88ab866c2a1c7a8b8847652c97033068f54494ef7877a",
+      "sparse_pack_bytes": 931860481
+    },
+    {
+      "dataset": "finmind-free-state-d72f569f8b42",
+      "snapshot_id": "finmind-free-state-d72f569f8b42-20261116T002047354890011Z-l0-penguin-f49f8e91cd9a-5b48c68807bb2c62",
+      "manifest_sha256": "948a6df42c2e2b8ad10b89eabcf8446174590170487893a487577ba5cd10b0c8",
+      "sparse_pack_sha256": "a184aea4d6b01037910d1aa3b9d18413155c730f64909abb75864e1380cf2e2c",
+      "sparse_pack_bytes": 312959414
+    },
+    {
+      "dataset": "finmind-free-state-c368b1aca9d7",
+      "measured_delta_bytes": 35852126,
+      "snapshot_id": "finmind-free-state-c368b1aca9d7-20261115T180327875852151Z-l0-penguin-f49f8e91cd9a-96f5f2552b0b7dac",
+      "manifest_sha256": "d4be061495e7698c7e043a85ab59bc1c39695507c20c532ba7cd2b1c02d816a0",
+      "sparse_pack_sha256": "abd980e812e2839a87c0f6bf1d491184d49d738088794b79dc9121270d9cb554",
+      "sparse_pack_bytes": 152678750
+    },
+    {
+      "dataset": "finmind-free-state-743680a7ff0d",
+      "snapshot_id": "finmind-free-state-743680a7ff0d-20261116T002120957582299Z-l0-penguin-f49f8e91cd9a-5319260de092c048",
+      "manifest_sha256": "348f608c73a2144b433837427244ecdf8bd16fe3f9b16d58db8ae9609db805ac",
+      "sparse_pack_sha256": "85c9a5d6750d5df1d0ca0d7929eff82211c1aa57dc5c11b2796180c4f8eeddf5",
+      "sparse_pack_bytes": 40932147
+    },
+    {
+      "dataset": "finlab-research-state-c95d68df8f7b",
+      "snapshot_id": "finlab-research-state-c95d68df8f7b-20261115T170551887927442Z-l0-penguin-f49f8e91cd9a-bd7051ca950c733b",
+      "manifest_sha256": "23868df24698bce2eb4aceeedc6c19f22b0537e41914df380aec9251c649e10e",
+      "sparse_pack_sha256": "6bfb8c06fc3e3305668855fecab03327595eca3358619709de8226785689a882",
+      "sparse_pack_bytes": 26689430
+    },
+    {
+      "dataset": "local-taifex-public-history-state-08ba77575f63",
+      "snapshot_id": "local-taifex-public-history-state-08ba77-20261115T203055351011109Z-l0-penguin-f49f8e91cd9a-be69e10774b10f86",
+      "manifest_sha256": "50be2dfe70f76595d36f207bded65fad808f0253662f4b08520ccb9a6bd0019f",
+      "sparse_pack_sha256": "cbdbd977c96e73a791ee326884b4a51b5b55bcc073d46d0387c7a9258f3e1835",
+      "sparse_pack_bytes": 25354348
+    },
+    {
+      "dataset": "taifex-rule-history-state-e9e204e31aa0",
+      "snapshot_id": "taifex-rule-history-state-e9e204e31aa0-20261115T182135100747052Z-l0-penguin-f49f8e91cd9a-49e1760e1a8cfc63",
+      "manifest_sha256": "b101837a6c630503a83958c7dfe149e7e096b219b624ff6bf912078125bb7eb0",
+      "sparse_pack_sha256": "c95f1c69be6580dde4eb6c54f15f6c90b3f7bf0ac7f28e077b141a63a74e7f55",
+      "sparse_pack_bytes": 25317424
+    }
+  ]
+}

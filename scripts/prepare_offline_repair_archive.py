@@ -141,6 +141,8 @@ def main(dataset: str = DATASET) -> None:
 def run_enrolled() -> None:
     """A missing staging receipt means queued work, not a failed archive."""
     items = queue.load_sources()
+    if not any(queue.stream_scope(item) in queue.OFFLINE_REPAIR_SCOPES for item in items):
+        return
     config = workspace_volume.configuration()
     workspace_volume.check(c=config)
     workspace = Path(config['mount_point'])

@@ -133,6 +133,9 @@ def cycle(queue, *, publish: bool = True, wait_for_owner: bool = False) -> dict:
         return {'state': 'private_backup_not_enrolled', 'all_project_sources_NAS_verified': False}
     validate_policy(policy)
     root = queue.cold / policy['source_relative_root']
+    from stockagent.data_sync.remote_archive_format import for_root, policy_identity
+    remote_policy=for_root(root)
+    remote_id=policy_identity(remote_policy) if remote_policy is not None else None
     queue.storage_guard()
     validate_private_root(root, policy)
     # This guard prevents duplicate metadata captures, not another publication
@@ -147,7 +150,8 @@ def cycle(queue, *, publish: bool = True, wait_for_owner: bool = False) -> dict:
         fcntl.flock(capture_owner, fcntl.LOCK_EX | (0 if wait_for_owner else fcntl.LOCK_NB))
         status_path = queue.state / 'private-status.json'
         previous = json.loads(_regular(status_path).read_bytes()) if status_path.exists() else {}
-        if publish and previous.get('state') == 'private_backup_waiting_receiver_readiness':
+        if (publish and previous.get('state') == 'private_backup_waiting_receiver_readiness'
+                and (remote_policy is None or previous.get('remote_archive_format',{}).get('policy_identity_sha256')==remote_id)):
             # A previous real cycle already ingested/recorded its coverage.
             # Revalidate the tiny lease first instead of rereading the large
             # frozen catalog/ledger every timer turn. A fresh lease resumes
@@ -160,7 +164,7 @@ def cycle(queue, *, publish: bool = True, wait_for_owner: bool = False) -> dict:
                           'source_files_deleted': 0, 'all_project_sources_NAS_verified': False}
                 private_json(status_path, result, compact=True)
                 return result  # Preserve observed_at_utc: no new coverage was measured.
-        plan_path = queue.state / 'private-catalog.json'
+        plan_path = queue.state / ('private-catalog-new-format-'+remote_id+'.json' if remote_id else 'private-catalog.json')
         lock = queue.state / 'owner.lock'
         if lock.is_symlink():
             raise SnapshotError('original backup owner is redirected')
@@ -195,7 +199,7 @@ def cycle(queue, *, publish: bool = True, wait_for_owner: bool = False) -> dict:
                 'registered_private_closure_NAS_verified': False,
                 'all_project_sources_NAS_verified': False, 'source_files_deleted': 0})
             catalog = namespace_catalog(capture_catalog(root, Path(queue.config['publication_catalog']),
-                private_backup_policy=policy))
+                private_backup_policy=policy, **({'remote_format_policy':remote_policy} if remote_policy is not None else {})))
             private_json(plan_path, catalog, compact=True)
             private_json(queue.state / 'private-status.json', {
                 'contract': CONTRACT, 'state': 'private_catalog_captured',
@@ -208,6 +212,13 @@ def cycle(queue, *, publish: bool = True, wait_for_owner: bool = False) -> dict:
                 'registered_private_closure_NAS_verified': False,
                 'canonical_private_reconstruction_verified': False,
                 'all_project_sources_NAS_verified': False, 'source_files_deleted': 0}, compact=True)
+        remote_selection=catalog.get('remote_archive_format')
+        if remote_selection is not None and not catalog['releases']:
+            result={'contract':CONTRACT,'state':'waiting_new_format_packages',
+                'remote_archive_format':remote_selection,'observed_at_utc':datetime.now(timezone.utc).isoformat(),
+                'all_project_sources_NAS_verified':False,'source_files_deleted':0}
+            private_json(queue.state/'private-status.json',result,compact=True)
+            return result
         notifications = []
         # Enter the scanner first: its shutdown/join runs after the publication
         # owner releases. A slow notification must not retain that owner.
@@ -233,6 +244,8 @@ def cycle(queue, *, publish: bool = True, wait_for_owner: bool = False) -> dict:
                       'unpublished_sources_included': False, 'all_project_sources_NAS_verified': False,
                       'canonical_private_reconstruction_verified': False,
                       'source_files_deleted': 0, 'shared_publication_changed': False}
+            if remote_selection is not None:
+                result['remote_archive_format']=remote_selection
             retries = ledger.setdefault('private_export_retries', {})
             if publish and not errors and queue.config.get('cold_transport_cache', {}).get('enabled'):
                 result['transport_cache'] = queue.retire_transport_cache(ledger, owner=owner)
@@ -397,6 +410,8 @@ def cycle(queue, *, publish: bool = True, wait_for_owner: bool = False) -> dict:
             if result['registered_private_closure_NAS_verified']:
                 result['state'] = 'registered_private_files_NAS_ACK_verified'
             result['observed_at_utc'] = datetime.now(timezone.utc).isoformat()
+            if remote_selection is not None:
+                result['remote_archive_format']=remote_selection
             # A subsequent activity heartbeat must not erase or freshen this
             # measured coverage. This small original-owner projection carries
             # the exact catalog generation and keeps its actual evidence clock.

@@ -90,6 +90,19 @@ def _completed_forward_dependencies(forward):
             raise ValueError("unsupported nested unconstrained forward dependency")
 
 
+def _resident_preview_only(summary: dict, latency: dict) -> bool:
+    """The live preview branch records resident reuse and no disk cache key."""
+    if (summary.get("execution_mode") != "tw_day_trade" or summary.get("execution_preview_only") is not True
+            or "completed_forward_cache" not in latency or latency["completed_forward_cache"] is not None):
+        return False
+    fields = ("dense_exact_forward_cache", "factorized_exact_forward_cache")
+    if not all(name in latency for name in fields):
+        return False
+    active = [latency[name] for name in fields if latency[name] is not None]
+    return (len(active) == 1 and isinstance(active[0], dict) and set(active[0]) == {"contract", "hit"}
+            and active[0]["contract"] == "completed_tw_signal_values_v1" and type(active[0]["hit"]) is bool)
+
+
 def completed_forward_consumer_pins(repo_root: Path) -> dict:
     """Discover selected current TW day-trade signals without importing Torch.
 
@@ -102,6 +115,7 @@ def completed_forward_consumer_pins(repo_root: Path) -> dict:
     """
     from stockagent.data_sync.node_roles import training_only_node
     from stockagent.live.market_config import load_market_config, resolved_live_output_dir
+    from stockagent.service_layout import canonical_service_path
 
     repo_root = repo_root.resolve()
     controls, consumers, errors, absent, keys = {}, [], [], set(), set()
@@ -128,7 +142,7 @@ def completed_forward_consumer_pins(repo_root: Path) -> dict:
         paths = _market_config_paths(repo_root)
         if len(paths) > MAX_SERVICE_MARKETS:
             raise ValueError("service market inventory exceeds its bound")
-        state_path = repo_root / "artifacts/discord_bot/state.json"
+        state_path = canonical_service_path(repo_root / "artifacts/discord_bot/state.json", repo_root)
         try:
             state = _json_object(read(state_path))
             runtime_markets = state["markets"]
@@ -163,7 +177,7 @@ def completed_forward_consumer_pins(repo_root: Path) -> dict:
                 output = resolved_live_output_dir(cfg)
                 if not output.is_absolute():
                     output = repo_root / output
-                output = Path(os.path.abspath(output))
+                output = canonical_service_path(Path(os.path.abspath(output)), repo_root)
                 pointer_path = output / "latest_signal.json"
                 pointer = _json_object(read(pointer_path))
                 if (type(pointer.get("schema_version")) is not int or pointer["schema_version"] != 2
@@ -174,13 +188,16 @@ def completed_forward_consumer_pins(repo_root: Path) -> dict:
                 summary_path = Path(pointer["summary_path"])
                 if not summary_path.is_absolute():
                     summary_path = repo_root / summary_path
-                summary_path = Path(os.path.abspath(summary_path))
+                summary_path = canonical_service_path(Path(os.path.abspath(summary_path)), repo_root)
                 if output not in summary_path.parents:
                     raise ValueError("summary escapes the selected live output")
                 summary = _json_object(read(summary_path, MAX_SIGNAL_SUMMARY_BYTES))
                 if summary.get("market") != cfg.market or summary.get("signal_id") != pointer["signal_id"]:
                     raise ValueError("latest signal and summary identities differ")
-                forward = (summary.get("live_latency") or {}).get("completed_forward_cache")
+                latency = summary.get("live_latency") or {}
+                if _resident_preview_only(summary, latency):
+                    continue
+                forward = latency.get("completed_forward_cache")
                 for output_kind, key in _completed_forward_dependencies(forward):
                     keys.add(key)
                     consumers.append({"market": cfg.market, "key": key, "output_kind": output_kind,

@@ -165,7 +165,7 @@ def mount_api(name, args, types):
 
 
 @contextmanager
-def prepared_tree(source, flags):
+def prepared_tree(source, flags, *, recursive=False):
     """Export a detached E mount, with permissions applied before attachment.
 
     Older service namespaces do not contain the E filesystem at all. An old
@@ -177,7 +177,9 @@ def prepared_tree(source, flags):
             'noatime': 16, 'strictatime': 32, 'nodiratime': 128}
     if set(flags) - (set(bits) | {'rw', 'relatime'}):
         raise BlockingIOError('sender has unsupported VFS flags; preserve its old mount')
-    fd = mount_api('open_tree', (-100, os.fsencode(source), 1 | os.O_CLOEXEC),
+    if type(recursive) is not bool:
+        raise ValueError('recursive detached mount must be explicit')
+    fd = mount_api('open_tree', (-100, os.fsencode(source), 1 | os.O_CLOEXEC | (0x8000 if recursive else 0)),
                    (ctypes.c_int, ctypes.c_char_p, ctypes.c_uint))
     try:
         attrs = MountAttributes(sum(bits.get(flag, 0) for flag in flags), 0x70, 1 << 18, 0)

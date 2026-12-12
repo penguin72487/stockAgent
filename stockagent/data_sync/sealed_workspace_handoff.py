@@ -7,8 +7,10 @@ it does not claim an independent destination readback or a new NAS backup.
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 from pathlib import Path
+import re
 import stat
 import time
 
@@ -17,6 +19,88 @@ from stockagent.data_sync.desync_snapshots import SnapshotError, atomic_write_js
 from stockagent.data_sync.materialized_cache import process_references_many
 
 CONTRACT = 'stockagent.sealed_workspace_handoff.v1'
+
+
+def _completed_remount(stage, source, expected, checkpoint, journal, *, volume, guard, progress):
+    """Attest a completed copy after Linux renumbers its mounted device.
+
+    Keep both original journals untouched. Only a device-only transition on
+    the enrolled volume is eligible; all destination bytes are hashed once.
+    Later invocations reuse that proof only for the same complete generations.
+    No unfinished C retirement can enter this recovery path.
+    """
+    data = stage/'data'
+    current, previous = _root_identity(data), journal.get('data_identity')
+    if current == previous or volume is None:
+        return checkpoint, journal
+    if (not isinstance(volume, str) or re.fullmatch(r'[a-fA-F0-9-]{36}', volume) is None
+            or journal.get('state') != 'completed' or journal.get('source_deleted') is not True
+            or journal.get('mount_handoff_completed') is not True
+            or journal.get('manifest_sha256') != expected or journal.get('stage') != str(stage)
+            or journal.get('source') != str(source)
+            or journal.get('old') != str(source.with_name('.'+source.name+'.pre-e-'+expected[:16]))
+            or os.path.lexists(journal['old']) or not isinstance(previous, list) or len(previous) != 5
+            or current[0] == previous[0] or current[1:] != previous[1:]):
+        raise SnapshotError('sealed completed remount binding differs')
+    # selection checks the original manifest/READY and exact namespace. Its
+    # descriptors, not a mutable sidecar, establish every expected member SHA.
+    rows, _ = copied.selection(data, expected)
+    signatures = {}
+    for row in rows:
+        name = row['relative']
+        saved = checkpoint.get('files', {}).get(name, {})
+        now = copied._signature(copied._regular(data/name))
+        old = saved.get('destination_signature')
+        if (saved.get('state') != 'completed' or saved.get('sha256') != row['sha256']
+                or saved.get('bytes') != row['bytes'] or not isinstance(old, list)
+                or old[0] != previous[0] or now[0] != current[0] or now[1:] != old[1:]):
+            raise SnapshotError('sealed completed remount member differs')
+        signatures[name] = now
+    checkpoint_raw = copied._document(stage/'copy-checkpoint.json', 32*1024**2)
+    journal_raw = copied._document(stage.parent/'handoff.json', 32*1024**2)
+    if json.loads(checkpoint_raw) != checkpoint or json.loads(journal_raw) != journal:
+        raise SnapshotError('sealed remount control generation changed')
+    binding = {'contract': CONTRACT+'.remount.v1', 'volume_uuid': volume,
+        'manifest_sha256': expected, 'data_identity': current,
+        'checkpoint_sha256': hashlib.sha256(checkpoint_raw).hexdigest(),
+        'journal_sha256': hashlib.sha256(journal_raw).hexdigest(),
+        'destination_signatures': signatures}
+    digest = hashlib.sha256(p._canonical_json_bytes(binding)).hexdigest()
+    receipt = stage/('destination-remount-'+digest+'.json')
+    proof = json.loads(copied._document(receipt, 32*1024**2)) if os.path.lexists(receipt) else None
+    if proof is None:
+        completed, total = 0, sum(row['bytes'] for row in rows)
+        for index, row in enumerate(rows):
+            guard()
+            path = data/row['relative']
+            hasher = hashlib.sha256()
+            with path.open('rb') as stream:
+                if copied._signature(os.fstat(stream.fileno())) != signatures[row['relative']]:
+                    raise SnapshotError('sealed remount member changed before readback')
+                while block := stream.read(4*1024**2):
+                    guard()
+                    hasher.update(block); completed += len(block)
+                    if progress:
+                        progress({'stage': 'revalidating_sealed_E_remount', 'bytes_completed': completed,
+                                  'bytes_total': total, 'files_completed': index, 'files_total': len(rows)})
+                if copied._signature(os.fstat(stream.fileno())) != signatures[row['relative']]:
+                    raise SnapshotError('sealed remount member changed during readback')
+            if hasher.hexdigest() != row['sha256']:
+                raise SnapshotError('sealed remount member SHA differs')
+        proof = {'binding': binding, 'all_member_sha256_verified': True, 'source_names_deleted': 0,
+                 'NAS_acceptance_claimed': False, 'observed_at_epoch': time.time()}
+        atomic_write_json(receipt, proof, durable=True)
+    if (not isinstance(proof, dict) or proof.get('binding') != binding
+            or proof.get('all_member_sha256_verified') is not True or proof.get('source_names_deleted') != 0
+            or proof.get('NAS_acceptance_claimed') is not False):
+        raise SnapshotError('sealed completed remount proof differs')
+    guard()
+    if _root_identity(data) != current or any(copied._signature(copied._regular(data/name)) != sig
+                                             for name, sig in signatures.items()):
+        raise SnapshotError('sealed remount namespace changed after readback')
+    fixed = {**checkpoint, 'files': {name: {**row, 'destination_signature': signatures[name]}
+                                    for name, row in checkpoint['files'].items()}}
+    return fixed, {**journal, 'data_identity': current}
 
 
 def _root_identity(path: Path) -> list[int]:
@@ -60,7 +144,8 @@ def _check_destination(stage: Path, checkpoint: dict, expected: str) -> None:
             raise SnapshotError('sealed handoff destination generation changed')
 
 
-def recover_mount(source: Path, stage: Path, expected: str, *, mount_ensure, mount_matches) -> bool:
+def recover_mount(source: Path, stage: Path, expected: str, *, mount_ensure, mount_matches,
+                  destination_volume_uuid=None, guard=lambda: None) -> bool:
     """Repair only the path binding after reboot; never delete source names."""
     source, stage = Path(source).absolute(), Path(stage).absolute()
     expected = p._validate_hash(expected, 'sealed handoff manifest SHA')
@@ -76,6 +161,8 @@ def recover_mount(source: Path, stage: Path, expected: str, *, mount_ensure, mou
             or journal.get('stage') != str(stage)):
         raise SnapshotError('sealed boot handoff binding differs')
     checkpoint = json.loads((stage/'copy-checkpoint.json').read_bytes())
+    checkpoint, journal = _completed_remount(stage, source, expected, checkpoint, journal,
+        volume=destination_volume_uuid, guard=guard, progress=None)
     _check_destination(stage, checkpoint, expected)
     data = stage/'data'
     if _root_identity(data) != journal.get('data_identity'):
@@ -106,7 +193,8 @@ def recover_mount(source: Path, stage: Path, expected: str, *, mount_ensure, mou
 
 
 def handoff(source: Path, stage: Path, expected: str, *, mount_ensure, mount_matches,
-            references=process_references_many, progress=None, guard=lambda: None) -> dict:
+            references=process_references_many, progress=None, guard=lambda: None,
+            destination_volume_uuid=None) -> dict:
     """Resume a fixed copy, mount its E path and retire only its old C names."""
     source, stage = Path(source).absolute(), Path(stage).absolute()
     expected = p._validate_hash(expected, 'sealed handoff manifest SHA')
@@ -118,13 +206,15 @@ def handoff(source: Path, stage: Path, expected: str, *, mount_ensure, mount_mat
     if checkpoint_path.is_symlink() or not checkpoint_path.is_file():
         raise SnapshotError('sealed handoff copy checkpoint is unavailable')
     checkpoint = json.loads(checkpoint_path.read_bytes())
-    _check_destination(stage, checkpoint, expected)
     data = stage/'data'
     data_identity = _root_identity(data)
     if journal_path.exists() or journal_path.is_symlink():
         if journal_path.is_symlink():
             raise SnapshotError('sealed handoff journal is redirected')
         journal = json.loads(journal_path.read_bytes())
+        checkpoint, journal = _completed_remount(stage, source, expected, checkpoint, journal,
+            volume=destination_volume_uuid, guard=guard, progress=progress)
+        _check_destination(stage, checkpoint, expected)
         if (journal.get('contract') != CONTRACT or journal.get('manifest_sha256') != expected
                 or journal.get('source') != str(source) or journal.get('old') != str(old)
                 or journal.get('stage') != str(stage) or journal.get('data_identity') != data_identity
@@ -137,6 +227,7 @@ def handoff(source: Path, stage: Path, expected: str, *, mount_ensure, mount_mat
                     or type(row.get('allocated_bytes')) is not int or row['allocated_bytes'] < 0):
                 raise SnapshotError('sealed handoff retirement plan differs from the copy')
     else:
+        _check_destination(stage, checkpoint, expected)
         if os.path.lexists(old):
             raise SnapshotError('sealed handoff old path already exists')
         rows, directories = copied.selection(source, expected)

@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import time
 
 from stockagent.data_sync import packed_retention, packed_snapshots as p, repack_retirement as r, stream_repack
@@ -23,6 +24,82 @@ CONTRACT = 'stockagent.superseded_repack_history.v1'
 # One owner pass amortizes the catalog and historical-head census across a
 # useful batch. Reference occurrences remain separately bounded below.
 MAX_VERSIONS = 128
+
+
+def catalog_retirement_proof(cold: Path, workspace: Path, dataset: str, snapshot: str, digest: str):
+    """Recognize an exact closed history decision without asserting recovery."""
+    from stockagent.data_sync.packed_member_stream import read_stable_bytes
+    from stockagent.data_sync.repack_generation_evidence import transition
+
+    p.validate_slug(dataset, 'retired catalog dataset')
+    p.validate_slug(snapshot, 'retired catalog snapshot')
+    p._validate_hash(digest, 'retired catalog manifest')
+    stages = workspace/'migration/stream-source-repack-v1'/dataset
+    if stages.resolve() != stages:
+        raise SnapshotError('catalog retirement evidence is redirected')
+    r._require_not_current_head(cold, dataset, digest, snapshot)
+
+    def completed(selected, sha):
+        relative = f'manifests/{dataset}/{selected}.json'
+        checksum = sha.encode('ascii')
+        if os.path.lexists(cold/relative):
+            return None
+        journals = (path for path in stages.glob('*/*history-retirement-*.json')
+                    if re.fullmatch(r'[a-f0-9]{64}', path.parent.name) and path.resolve() == path)
+        for path in journals:
+            stamp = json.loads(read_stable_bytes(path, maximum=1024**2))
+            if (stamp.get('contract') != CONTRACT or stamp.get('dataset') != dataset
+                    or stamp.get('state') != 'completed'):
+                continue
+            # The common case is an unrelated multi-megabyte sidecar. The
+            # original parser and full plan SHA still decide every match.
+            # Escaped ASCII can encode a digest too; keep the full parser
+            # for those or for layouts outside the original bounded form.
+            ref = stamp.get('plan_ref')
+            if ('plan' not in stamp and isinstance(ref, str) and re.fullmatch(r'retirement-plan-[a-f0-9]{64}\.json', ref)
+                    and ref == 'retirement-plan-'+str(stamp.get('plan_sha256'))+'.json'):
+                sidecar = path.parent/ref
+                size = sidecar.lstat().st_size
+                if 0 < size <= 32*1024**2:
+                    raw = read_stable_bytes(sidecar, maximum=size)
+                    if checksum not in raw and b'\\u00' not in raw:
+                        continue
+            proof = r.load_journal(path)
+            plan = proof['plan']
+            items = plan['items']
+            if (proof.get('state') != 'completed' or proof.get('dataset') != dataset
+                    or proof.get('contract') != CONTRACT or len(proof['removed']) != len(items)
+                    or proof.get('versions_removed') != len(plan['versions'])
+                    or ('plan' in stamp and stream_repack._identity(plan) != proof.get('plan_sha256'))
+                    or not any(item.get('kind') == 'manifest' and item.get('relative') == relative
+                               for item in items)):
+                continue
+            if any(version.get('relative') == relative and version.get('sha256') == sha
+                   and version.get('snapshot_id') == selected for version in plan['versions']):
+                if selected != snapshot:
+                    r._require_not_current_head(cold, dataset, sha, selected)
+                return {'retired_snapshot_id': selected, 'retired_manifest_sha256': sha,
+                        'retirement_plan_sha256': proof['plan_sha256'], 'retirement_journal': str(path)}
+        return None
+
+    direct = completed(snapshot, digest)
+    if direct is None:
+        stage = stages/digest
+        if not (stage/'install.json').is_file():
+            return None
+        installed = json.loads(read_stable_bytes(stage/'install.json', maximum=32*1024**2))
+        replacement = p.validate_slug(installed['snapshot_id'], 'retired catalog successor')
+        replacement_sha = p._validate_hash(installed['new_manifest_sha256'], 'retired catalog successor SHA')
+        direct = completed(replacement, replacement_sha)
+        if direct is None:
+            return None
+        prepared = stream_repack._prepared_metadata(stage, dataset, digest)
+        direct['exact_repack'] = transition(cold, workspace, dataset, old_sha=digest, old_id=snapshot,
+            new_sha=replacement_sha, new_id=replacement, private=False, files=prepared['files'],
+            logical_bytes=prepared['logical_bytes'])
+    return {'contract': 'stockagent.catalog_retired_history_binding.v1',
+            'original_snapshot_id': snapshot, 'original_manifest_sha256': digest,
+            **direct, 'historical_recovery_claimed': False}
 MAX_REFERENCE_OCCURRENCES = 20000
 MAX_WITNESS_MANIFESTS = 4
 MAX_WITNESS_CANDIDATES = 16
@@ -125,7 +202,8 @@ def _protect(materialized, state, known, *, cold=None):
         return packed_retention._local_protected_snapshot_ids(materialized, ids,
             research_pin_root=state/'research-pins', research_pin_marker=state/packed_retention.RESEARCH_PIN_MARKER)
     if cold is not None:
-        known = r.include_other_authority_repack_pins(cold, materialized, known)
+        known = r.include_other_authority_repack_pins(cold, materialized, known,
+            research_pin_root=state/'research-pins')
     protected, _, errors = load(known)
     if errors and cold is not None:
         # A concurrent source build can pin a newer current snapshot that is
@@ -146,7 +224,8 @@ def _protect(materialized, state, known, *, cold=None):
         # A private or training pin may have appeared after the first
         # cross-authority census. Resolve it again using the same exact-pin
         # contract; an unresolvable pin remains an error on the second load.
-        current = r.include_other_authority_repack_pins(cold, materialized, current)
+        current = r.include_other_authority_repack_pins(cold, materialized, current,
+            research_pin_root=state/'research-pins')
         protected, _, errors = load(current)
     if errors:
         raise SnapshotError('history retirement protection metadata unknown')
@@ -276,9 +355,18 @@ def _replacement_successor(cold: Path, stage: Path, dataset: str, old_sha: str, 
     return None, None
 
 
+def prepared_head_matches(cold, dataset, manifest_sha, snapshot_id, prepared):
+    """A cheap rejection before planning; the final owner repeats this check."""
+    current = p.resolve_latest_packed(cold, dataset, require_objects=False)
+    return (current.manifest_sha256 == manifest_sha and current.manifest['snapshot_id'] == snapshot_id
+            and current.manifest['source']['files'] == prepared['files']
+            and current.manifest['source']['logical_bytes'] == prepared['logical_bytes'])
+
+
 def retire(cold: Path, stage: Path, receipt: dict, *, catalog: Path, observation: Path,
            cache: Path, materialized: Path, retention_state: Path,
-           extra_locks=(), guard=lambda: None, apply=False, prepared_only=False):
+           extra_locks=(), guard=lambda: None, apply=False, prepared_only=False,
+           manifest_cache_root=None, manifest_cache_reserve_bytes=0):
     cold, stage = cold.absolute(), stage.absolute()
     dataset = p.validate_slug(receipt.get('dataset'), 'dataset')
     old_sha = p._validate_hash(receipt.get('old_manifest_sha256'), 'old manifest SHA')
@@ -291,6 +379,8 @@ def retire(cold: Path, stage: Path, receipt: dict, *, catalog: Path, observation
         prepared = stream_repack._read_prepared(stage, dataset, old_sha)
         new_sha = old_sha
         new_id = p.validate_slug(prepared.get('old_snapshot_id'), 'prepared snapshot')
+        if not prepared_head_matches(cold, dataset, old_sha, new_id, prepared):
+            raise SnapshotError('prepared history current D head changed')
     else:
         new_sha = p._validate_hash(receipt.get('new_manifest_sha256'), 'new manifest SHA')
         new_id = p.validate_slug(receipt.get('new_snapshot_id'), 'new snapshot')
@@ -405,7 +495,9 @@ def retire(cold: Path, stage: Path, receipt: dict, *, catalog: Path, observation
         guard()
         if _private_catalog_generation(catalog) != generation:
             raise SnapshotError('history retirement catalog changed')
-        known = r.fresh_manifest_references(cold, metadata, old_refs, references)
+        reference_scan = {}
+        known = r.fresh_manifest_references(cold, metadata, old_refs, references,
+            cache_root=manifest_cache_root, reserve_bytes=manifest_cache_reserve_bytes, stats=reference_scan)
         _recheck_shared_witnesses(cold, witnesses)
         known.update(x['snapshot_id'] for x in candidates)
         known.add(new_id)
@@ -413,10 +505,7 @@ def retire(cold: Path, stage: Path, receipt: dict, *, catalog: Path, observation
             # Only older versions may go: the current D head stays readable
             # throughout E preparation and its subsequent D installation.
             prepared = stream_repack._read_prepared(stage, dataset, old_sha)
-            current = p.resolve_latest_packed(cold, dataset, require_objects=False)
-            if (current.manifest_sha256 != old_sha or current.manifest['snapshot_id'] != new_id
-                    or current.manifest['source']['files'] != prepared['files']
-                    or current.manifest['source']['logical_bytes'] != prepared['logical_bytes']):
+            if not prepared_head_matches(cold, dataset, old_sha, new_id, prepared):
                 raise SnapshotError('prepared history current D head changed')
         elif successor is None:
             r.check_replacement(cold, stage, dataset, old_sha, new_sha, new_id, prepared)
@@ -475,6 +564,7 @@ def retire(cold: Path, stage: Path, receipt: dict, *, catalog: Path, observation
                 raise SnapshotError('new historical head appeared during retirement')
         if process_references_many([cold/item['relative'] for item in plan['items']]):
             raise SnapshotError('history candidate is used by a running process')
+        journal['manifest_reference_scan'] = {**reference_scan, 'observed_at_epoch': time.time()}
         if not apply:
             return {**journal, 'apply': False, 'object_bytes': sum(item['bytes'] for item in plan['items']
                                                                    if item['kind'] == 'object')}

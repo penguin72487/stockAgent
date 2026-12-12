@@ -22,13 +22,43 @@ def identity(path):
 _PROC_FD = None
 
 
-def mounts():
-    fd = os.open('self/mountinfo', os.O_RDONLY, dir_fd=_PROC_FD) if _PROC_FD is not None else os.open('/proc/self/mountinfo', os.O_RDONLY)
+def _mountpoints(proc_fd):
+    fd = (os.open('/proc/self/mountinfo', os.O_RDONLY) if proc_fd is None
+          else os.open('self/mountinfo', os.O_RDONLY, dir_fd=proc_fd))
     with os.fdopen(fd, 'rb') as source:
-        raw = source.read(1024**2+1)
-    if len(raw) > 1024**2:
-        raise RuntimeError('namespace mount census exceeds bound')
-    return {line.split()[4].decode() for line in raw.splitlines()}
+        seen = False
+        for line in source:
+            fields = line.split(b' ', 5)
+            if (len(fields) != 6 or not fields[4].startswith(b'/')
+                    or not line.endswith(b'\n') or b' - ' not in fields[5]):
+                raise RuntimeError('incomplete namespace mount record')
+            seen = True
+            yield fields[4]
+        if not seen:
+            raise RuntimeError('empty namespace mount census')
+
+
+def mount_state(target, *, proc_fd=None, exact_only=False):
+    """Read one namespace, retaining only exact-path and descendant matches."""
+    path = os.fsencode(target).replace(b'\\', br'\134').replace(b' ', br'\040')
+    path = path.replace(b'\t', br'\011').replace(b'\n', br'\012')
+    prefix = path.rstrip(b'/') + b'/'
+    mounted = nested = False
+    for point in _mountpoints(proc_fd):
+        if point == path:
+            mounted = True
+        elif not exact_only and point.startswith(prefix):
+            nested = True
+        if mounted and (exact_only or nested):
+            break
+    return mounted, nested
+
+
+def mounts():
+    # Frozen callers enumerated the whole set before target-scoped lookup.
+    return {os.fsdecode(point.replace(br'\040', b' ').replace(br'\011', b'\t')
+                        .replace(br'\012', b'\n').replace(br'\134', b'\\'))
+            for point in _mountpoints(_PROC_FD)}
 
 
 def attach(target, spec, *, placeholder=None):
@@ -38,11 +68,11 @@ def attach(target, spec, *, placeholder=None):
         raise RuntimeError('pinned source directory identity changed')
     if target.resolve(strict=True) != target or not target.is_dir():
         raise RuntimeError('provider alias is absent or redirected')
-    mounted = str(target) in mounts()
+    mounted, nested = mount_state(target, proc_fd=_PROC_FD)
     if not (mounted and identity(target) == spec['identity']):
         if mounted or any(target.iterdir()) or (placeholder is not None and identity(target) != placeholder):
             raise RuntimeError('refuse to hide an occupied/different provider alias')
-        if any(name.startswith(str(target)+'/') for name in mounts()):
+        if nested:
             raise RuntimeError('provider placeholder has an unexpected submount')
         # This is a DETACHED mount FD prepared by the canonical transport API.
         # Ordinary MS_BIND on an outside-namespace directory FD returns EINVAL.
@@ -62,7 +92,7 @@ def attach(target, spec, *, placeholder=None):
     if spec.get('readonly'):
         if not os.statvfs(target).f_flag & os.ST_RDONLY:
             raise RuntimeError('retained unused subtree is not read-only')
-    if str(target) not in mounts() or identity(target) != spec['identity']:
+    if not mount_state(target, proc_fd=_PROC_FD, exact_only=True)[0] or identity(target) != spec['identity']:
         raise RuntimeError('namespace data alias readback differs')
     return {'target': str(target), 'identity': identity(target),
             'readonly': bool(os.statvfs(target).f_flag & os.ST_RDONLY)}

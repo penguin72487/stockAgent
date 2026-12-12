@@ -14,6 +14,604 @@ from stockagent.data_sync.storage_monitor import CONTRACT as STORAGE_CONTRACT, p
 NOW = 1793459000.
 
 
+def test_a_scheduled_upstream_check_is_separate_from_a_migration_finish_estimate():
+    task = ops.task('migration_dependency','us-shioaji-history',state='waiting',
+        phase='waiting_source_directory',reason='source_broker_session_reserved',
+        observed=NOW-3600,metrics={'source_collector_check_epoch':int(NOW)+60})
+    due, _ = ops.estimate(task, {}, now=NOW)
+    assert due['state']=='unknown' and due['reason']=='source_broker_session_reserved'
+    assert due['completion_at_utc'] is None
+    task['eta'] = due
+    task['checked_at_utc'] = ops.iso(NOW)
+    public = ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),'tasks':[task]},now=NOW)
+    assert public['tasks'][0]['eta']['reason']=='source_broker_session_reserved'
+    assert public['tasks'][0]['progress_stale'] is False
+    stale = ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW-3600),'tasks':[task]},now=NOW)
+    assert stale['tasks'][0]['eta']['state']=='stale'
+    overdue, _ = ops.estimate(task, {}, now=NOW+61)
+    assert overdue['state']=='stale' and overdue['completion_at_utc'] is None
+
+
+@pytest.mark.parametrize('scheduler', [None, 'stockagent-shioaji-us-history.timer'])
+def test_missing_us_source_shows_the_broker_error_and_native_retry_time(tmp_path, scheduler):
+    root = tmp_path / 'migration'
+    operation = root / 'operations' / ('a' * 16)
+    name = 'us-shioaji-history'
+    save(root / 'current.json', {'operation_directory': str(operation)})
+    save(operation / 'progress.json', {'contract': 'all_catalog_incremental_migration_v1',
+         'source_count': 1, 'datasets': {name: {'state': 'waiting_source_owner',
+          'publication': {'source_status': {'dataset': name, 'source_exists': False}}, 'retry_at_unix': NOW + 60}}})
+    next_retry = ops.iso(NOW + 3600)
+    save(tmp_path / 'artifacts/data_repair/shioaji_us_history/scheduler.json', {
+        'source': 'shioaji_us_equity_all_sessions_v1', 'scheduler': scheduler, 'state': 'deferred',
+        'reason': 'production_marketdata_login_BadRequestError', 'observed_at_utc': ops.iso(NOW - 10),
+        'next_check_at_utc': next_retry})
+    row, = [row for row in ops.migration_tasks(root, repo=tmp_path, now=NOW) if row.get('subject') == name]
+    assert row['reason'] == 'source_broker_login_deferred' and row['next_attempt_at_utc'] == next_retry
+
+
+def test_finmind_C_stage_shows_only_a_matching_completed_D_reconstruction(tmp_path):
+    from stockagent.data_sync.finmind_history_reader import STATE
+
+    state = tmp_path/'migration'/STATE
+    (state/'D-recovery').mkdir(parents=True)
+    sha = 'a'*64
+    (state/'progress.json').write_text(json.dumps({'contract':STATE, 'snapshot_id':'fixed', 'manifest_sha256':sha,
+        'phase':'comparing_C_history','files_completed':3,'files_total':7,'workers':4,'checkpoint_reused_files':2,
+        'source_files_reclaimed':0,'observed_at_epoch':NOW}))
+    path = state/'D-recovery'/(sha+'.json')
+    proof = {'contract':'all_catalog_incremental_migration_v1','dataset':'finmind-free','snapshot_id':'fixed',
+        'manifest_sha256':sha,'source_files':12,'independently_reconstructed_files':12,
+        'independently_reconstructed_bytes':123,'full_original_file_reconstruction_verified':True}
+    for mutation in ({'snapshot_id':'other'}, {'source_files':13}, {'full_original_file_reconstruction_verified':False}, {}):
+        path.write_text(json.dumps({**proof, **mutation}))
+        row, = ops.finmind_history_handoff_tasks(tmp_path)
+        metrics = row['metrics']
+        assert metrics.get('finmind_history_D_verified_files') == (None if mutation else 12)
+        assert metrics['finmind_history_C_workers'] == 4 and metrics['finmind_history_C_reused_files'] == 2
+        assert row['completed_items'] == 3 and row['total_items'] == 7
+
+
+def test_finmind_history_only_projects_matching_current_D_readback(tmp_path):
+    from stockagent.data_sync.finmind_history_reader import STATE
+
+    state = tmp_path/'migration'/STATE
+    recovery = state/'D-recovery'
+    recovery.mkdir(parents=True)
+    manifest = 'a'*64
+    value = {'contract': STATE, 'phase': 'verifying_D_history', 'work_stage': 'load-packed-inventory',
+             'snapshot_id': 'private-id', 'manifest_sha256': manifest, 'observed_at_epoch': NOW,
+             'files_completed': 20, 'files_total': 20, 'source_files_reclaimed': 0}
+    status = state/'progress.json'
+    status.write_text(json.dumps(value))
+    event = {'updated_at_utc': ops.iso(NOW-1), 'snapshot_id': 'private-id', 'acceptance': False,
+             'stage': 'load-packed-inventory', 'completed_items': 5, 'total_items': 90}
+    path = recovery/(manifest+'.progress.json')
+    path.write_text(json.dumps(event))
+    first, = ops.finmind_history_handoff_tasks(tmp_path)
+    assert (first['phase'], first['completed_items'], first['total_items']) == ('reading_finmind_D_inventory', 5, 90)
+    assert first['observed_at_utc'] == ops.iso(NOW-1)
+    assert first['state'] == 'running' and first['complete_evidence'] is False
+
+    originals = {**event, 'stage':'reconstruct-original-pack-files', 'completed_items':3, 'total_items':70,
+                 'completed_bytes':43, 'total_bytes':196}
+    status.write_text(json.dumps({**value, 'work_stage': originals['stage']}))
+    path.write_text(json.dumps(originals))
+    next_stage, = ops.finmind_history_handoff_tasks(tmp_path)
+    assert next_stage['phase'] == 'verifying_finmind_D_originals'
+    assert next_stage['generation'] != first['generation']
+    assert next_stage['completed_bytes'] == 43 and next_stage['total_items'] == 70
+    assert next_stage['metrics']['finmind_history_C_reclaimed'] == 0
+    packed = {**originals,'total_objects':7,'verified_objects':2,
+              'total_object_bytes':190,'verified_object_bytes':18}
+    path.write_text(json.dumps(packed))
+    pack_readback, = ops.finmind_history_handoff_tasks(tmp_path)
+    assert pack_readback['phase'] == 'verifying_finmind_D_objects'
+    assert (pack_readback['completed_items'],pack_readback['total_items'],pack_readback['completed_bytes']) == (2,7,18)
+    object_read = {**event,'stage':'verify-cold-objects','completed_items':3,
+                   'total_items':7,'completed_bytes':69,'total_bytes':190}
+    status.write_text(json.dumps({**value,'work_stage':object_read['stage']}))
+    path.write_text(json.dumps(object_read))
+    progressed, = ops.finmind_history_handoff_tasks(tmp_path)
+    assert progressed['generation'] == pack_readback['generation']
+    assert progressed['completed_bytes'] == 69
+    status.write_text(json.dumps({**value,'work_stage':originals['stage']}))
+
+    for mismatch in ({'snapshot_id':'another-release'}, {'updated_at_utc':ops.iso(NOW-60)},
+                     {'acceptance':True}, {'stage':'load-packed-inventory'}):
+        path.write_text(json.dumps({**originals, **mismatch}))
+        fallback, = ops.finmind_history_handoff_tasks(tmp_path)
+        assert fallback['phase'] == 'verifying_D_history'
+        assert fallback['completed_items'] is None and fallback['total_items'] is None
+
+
+def test_finmind_D_pack_eta_uses_bytes_across_uneven_pack_sizes():
+    def row(t, size, count):
+        return ops.task('finmind_history_handoff','finmind',observed=t,state='running',
+            generation='fixed',phase='verifying_finmind_D_objects',
+            done_bytes=size,total_bytes=1000,done_items=count,total_items=150)
+
+    _, previous = ops.estimate(row(NOW-60,100,1),{},now=NOW-60)
+    eta, _ = ops.estimate(row(NOW,400,2),previous,now=NOW)
+    assert eta['unit'] == 'bytes'
+    assert eta['completion_at_utc'] == ops.iso(NOW + 120)
+
+
+def test_finmind_E_retirement_does_not_complete_the_C_reader_cutover(tmp_path):
+    from stockagent.data_sync.finmind_history_reader import STATE
+
+    migration = tmp_path/'migration'
+    history = migration/STATE
+    staging = migration/'finmind-c-readonly-us-minute-e-20261120-v1'
+    history.mkdir(parents=True)
+    staging.mkdir()
+    fixed = {'snapshot_id': 'fixed', 'manifest_sha256': 'a'*64}
+    (history/'progress.json').write_text(json.dumps(
+        {**fixed, 'contract': STATE, 'phase': 'waiting_reader_cutover', 'observed_at_epoch': NOW-7200,
+         'source_files_reclaimed': 0}))
+    (staging/'redundant-E-retirement.json').write_text(json.dumps(
+        {**fixed, 'contract': 'stockagent.finmind_redundant_workspace_retirement.v1',
+         'state': 'completed_with_retained', 'source_files_deleted': 0, 'observed_at_epoch': NOW,
+         'reclaimed_allocated_bytes': 4096, 'unmatched': 1,
+         'scope': 'receipts', 'scopes': {'receipts': {'shards_checked': 1, 'shards_total': 1}}}))
+    rows = ops.finmind_history_handoff_tasks(tmp_path)
+    for row in rows:
+        row['checked_at_utc'] = ops.iso(NOW)
+    status = ops.public_status({'contract': ops.CONTRACT, 'observed_at_utc': ops.iso(NOW), 'tasks': rows}, now=NOW)
+    by_kind = {row['kind']: row for row in status['tasks']}
+    assert by_kind['finmind_workspace_reclaim']['metrics']['finmind_history_E_reclaimed_copy_bytes'] == 4096
+    assert by_kind['finmind_workspace_reclaim']['scope']
+    assert by_kind['finmind_history_handoff']['state'] == 'waiting'
+    assert not by_kind['finmind_history_handoff']['complete_evidence']
+
+
+def test_checked_fixed_reader_dependency_keeps_its_original_clock_and_never_borrows_publication_eta():
+    reason = 'finmind_history_deployed_catalog_handoff'
+    item = ops.task('finmind_history_handoff', 'history', state='waiting', phase='waiting_reader_cutover',
+                    observed=NOW-20*86400, reason=reason)
+    item['checked_at_utc'] = ops.iso(NOW)
+    item['eta'], _ = ops.estimate(item, {}, now=NOW)
+    assert (item['eta']['state'], item['eta']['reason']) == ('unknown', reason)
+    record = {'contract':ops.CONTRACT, 'observed_at_utc':ops.iso(NOW), 'tasks':[item]}
+    out, = ops.public_status(record, now=NOW)['tasks']
+    assert out['eta']['reason'] == reason and out['eta']['completion_at_utc'] is None
+    assert out['observed_at_utc'] == ops.iso(NOW-20*86400) and not out['complete_evidence']
+    expired, = ops.public_status(record, now=NOW+2*ops.STALE_SECONDS)['tasks']
+    assert expired['eta']['state'] == 'stale'
+
+
+def test_finmind_remounted_index_progress_does_not_validate_the_reader_cutover(tmp_path):
+    from stockagent.data_sync.finmind_history_reader import MOUNT_PROOF, STATE
+
+    history = tmp_path / 'migration' / STATE
+    history.mkdir(parents=True)
+    fixed = {'snapshot_id': 'fixed', 'manifest_sha256': 'a'*64}
+    (history / 'progress.json').write_text(json.dumps({**fixed, 'contract': STATE,
+        'phase': 'waiting_reader_cutover', 'observed_at_epoch': NOW-60}))
+    (history / 'reader-index-recovery.json').write_text(json.dumps({**fixed,
+        'contract': MOUNT_PROOF+'.progress', 'state': 'running', 'observed_at_epoch': NOW,
+        'files_completed': 48, 'files_total': 100, 'completed_bytes': 128, 'total_bytes': 1024}))
+    row, = ops.finmind_history_handoff_tasks(tmp_path)
+    assert row['phase'] == 'reauthenticating_D_history_index'
+    assert row['state'] == 'running' and row['complete_evidence'] is False
+    assert (row['completed_items'], row['total_items']) == (48, 100)
+    assert (row['completed_bytes'], row['total_bytes']) == (128, 1024)
+
+    (history/'reader-index-recovery.json').unlink()
+    path = history/'scope-comparison-progress.json'
+    for status, expected in [('running', 'running'), ('different', 'blocked')]:
+        path.write_text(json.dumps({'contract':STATE+'.full_head_scope.v1', 'state':status,
+            'anchor':fixed['manifest_sha256'],'head':'b'*64,'observed_at_epoch':NOW,
+            'files_completed':55,'files_total':120}))
+        row, = ops.finmind_history_handoff_tasks(tmp_path)
+        assert row['state']==expected and not row['complete_evidence']
+        assert (row['completed_items'],row['total_items'])==(55,120)
+
+
+def test_drive_history_displays_actual_progress_retry_and_keeps_private_controls_local(tmp_path):
+    (tmp_path/'jobs').mkdir()
+    base = 'stockagent.drive_migration_spool.v1'
+    (tmp_path/'status.json').write_text(json.dumps({'contract':base+'.status','stage':'uploading',
+        'observed_at_epoch':NOW, 'remote':'private-drive:folder'}))
+    job = {'contract':base+'.job','phase':'uploading','dataset':'tw-microstructure-train',
+        'observed_at_epoch':NOW,'started_at_epoch':NOW-20,'completed_bytes':400,'total_bytes':1000,
+        'releases':3,'remote':'private-drive:folder'}
+    job_path = tmp_path/'jobs'/('a'*64+'.json')
+    job_path.write_text(json.dumps(job))
+    rows = ops.drive_history_tasks(tmp_path)
+    assert len(rows) == 2
+    rows[1]['eta'], _ = ops.estimate(rows[1],{},now=NOW)
+    public = ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),'tasks':rows},now=NOW)
+    visible = next(row for row in public['tasks'] if row['kind']=='drive_history_job')
+    assert visible['eta']['remaining_seconds'] == 30
+    assert visible['metrics']['drive_job_versions'] == 3
+    assert 'private-drive' not in json.dumps(public)
+    job_path.write_text(json.dumps({**job,'phase':'waiting','reason':'drive_D_owner_busy',
+                                    'next_retry_at_epoch':NOW+60}))
+    blocked = ops.drive_history_tasks(tmp_path)[1]
+    blocked['eta'], _ = ops.estimate(blocked,{},now=NOW)
+    assert blocked['eta']['completion_at_utc'] is None
+    assert blocked['reason'] == 'drive_D_owner_busy'
+    reconciled = {**job,'phase':'previously_retired','disposition_sha256':'d'*64,'additional_D_bytes_reclaimed':0,
+                  'completed_items':3,'total_items':3}
+    job_path.write_text(json.dumps(reconciled))
+    row = ops.drive_history_tasks(tmp_path)[1]
+    assert row['state']=='completed' and row['complete_evidence']
+    job_path.write_text(json.dumps({**reconciled,'additional_D_bytes_reclaimed':400}))
+    assert len(ops.drive_history_tasks(tmp_path))==1
+
+
+def test_drive_history_projects_fixed_review_counts_and_provider_retry(tmp_path):
+    contract = 'stockagent.drive_migration_spool.v1'
+    (tmp_path/'status.json').write_text(json.dumps({'contract':contract+'.status','stage':'waiting_retry',
+        'observed_at_epoch':NOW,'next_retry_at_epoch':NOW+60,'parked_releases':7}))
+    (tmp_path/'cold-handoff-discovery.json').write_text(json.dumps({
+        'review':{'count':48,'parked':7,'pinned':6,'referenced_by_other_versions':24,
+                  'awaiting_original_verification':11},
+        'reviewed_releases':[{'snapshot_id':'private-fixed-release-identity'}]}))
+    rows = ops.drive_history_tasks(tmp_path)
+    public = ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),'tasks':rows},now=NOW)
+    overview = public['tasks'][0]
+    assert overview['metrics']['drive_review_count'] == 48
+    assert overview['metrics']['drive_review_retained'] == 30
+    assert overview['metrics']['drive_review_verification_pending'] == 11
+    assert overview['next_attempt_at_utc'] == ops.iso(NOW+60)
+    assert overview['eta']['completion_at_utc'] is None
+    assert 'private-fixed-release-identity' not in json.dumps(public)
+
+    (tmp_path/'status.json').write_text(json.dumps({'contract':contract+'.status','stage':'holding_D_history',
+        'observed_at_epoch':NOW,'parked_releases':8}))
+    (tmp_path/'cold-handoff-discovery.json').write_text(json.dumps({
+        'review':{'count':48,'parked':8,'pinned':23,'referenced_by_other_versions':17}}))
+    overview = ops.drive_history_tasks(tmp_path)[0]
+    assert overview['state'] == 'completed' and overview['complete_evidence'] is True
+
+
+def test_drive_direct_projects_verified_progress_and_exact_rate_limit(tmp_path):
+    path = tmp_path/'direct-packs/status.json'
+    status = {'contract':'stockagent.drive_direct_packs.v1.status','stage':'uploading',
+        'observed_at_epoch':NOW,'total_bytes':1000,'verified_bytes':300,'active_bytes':100,
+        'latest_total':2,'latest_completed':1,'history_total':40,'history_completed':1,'history_retired':10,
+        'history_deduplicated_bytes':800,'remote':'private-drive:do-not-publish'}
+    save(path, status)
+    visible = view(*ops.drive_direct_tasks(tmp_path))['tasks'][0]
+    assert visible['progress']['percent'] == 40
+    assert visible['metrics']['drive_direct_verified_bytes'] == 300
+    assert visible['metrics']['drive_direct_history_retired'] == 10
+    assert 'private-drive' not in json.dumps(visible)
+    before, = ops.drive_direct_tasks(tmp_path)
+    _, sample = ops.estimate(before, {}, now=NOW)
+    save(path, {**status,'observed_at_epoch':NOW+60,'active_bytes':200})
+    after, = ops.drive_direct_tasks(tmp_path)
+    eta, _ = ops.estimate(after, sample, now=NOW+60)
+    assert eta['state'] == 'sampling' and eta['completion_at_utc'] is None
+    for count in range(1,4):
+        save(path, {**status, 'observed_at_epoch':NOW+60*count, 'active_bytes':100+100*count})
+        observed, = ops.drive_direct_tasks(tmp_path)
+        eta, sample = ops.estimate(observed, sample, now=NOW+60*count)
+    assert eta['state'] == 'estimated'
+    save(path, {**status, 'observed_at_epoch':NOW+240, 'active_bytes':500,
+                'drive_generation':'dedicated-private-generation'})
+    switched, = ops.drive_direct_tasks(tmp_path)
+    provisional, _ = ops.estimate(switched, sample, now=NOW+240)
+    assert switched['completed_bytes'] == 800
+    assert provisional['state'] == 'sampling' and provisional['completion_at_utc'] is None
+    assert 'dedicated-private-generation' not in json.dumps(view(switched))
+    save(path, {**status,'stage':'waiting','reason':'drive_provider_limit',
+        'provider_detail':'Drive API project request limit reached','next_retry_at_epoch':NOW+60})
+    visible = view(*ops.drive_direct_tasks(tmp_path))['tasks'][0]
+    assert visible['reason_code'] == 'drive_project_request_limit'
+    assert visible['progress']['percent'] == 30 and visible['eta']['completion_at_utc'] is None
+    assert visible['next_attempt_at_utc'] == ops.iso(NOW+60)
+
+
+def test_drive_version_eta_survives_an_unrelated_queue_census(tmp_path):
+    path = tmp_path/'direct-packs/status.json'
+    identity = 'a'*64
+    status = {'contract':'stockagent.drive_direct_packs.v1.status','stage':'uploading',
+        'observed_at_epoch':NOW,'total_bytes':1000,'verified_bytes':300,'active_bytes':100,
+        'generation':'first-queue','active_release':{'dataset':'tw-index-futures',
+            'manifest_sha256':identity,'total_bytes':600,'verified_bytes':100}}
+    save(path, status)
+    aggregate, version = ops.drive_direct_tasks(tmp_path)
+    assert aggregate['total_bytes'] == 1000
+    assert version['subject'] == 'tw-index-futures' and version['completed_bytes'] == 200
+    _, saved = ops.estimate(version, {}, now=NOW)
+
+    status.update(generation='another-queue', observed_at_epoch=NOW+60, active_bytes=200)
+    save(path, status)
+    _, version = ops.drive_direct_tasks(tmp_path)
+    eta, saved = ops.estimate(version, saved, now=NOW+60)
+    assert eta['state'] == 'estimated' and eta['remaining_seconds'] == 180
+    public = view(version)['tasks'][0]
+    assert public['kind'] == 'drive_direct_version' and identity not in json.dumps(public)
+
+    status['active_release']['manifest_sha256'] = 'b'*64
+    status['observed_at_epoch'] = NOW+120
+    save(path, status)
+    _, replacement = ops.drive_direct_tasks(tmp_path)
+    eta, _ = ops.estimate(replacement, saved, now=NOW+120)
+    assert eta['state'] == 'sampling'
+
+
+def test_catalog_seal_publication_has_exact_attempt_and_its_own_reclaim_receipt(tmp_path):
+    operation = tmp_path/'operations'/('a'*20)
+    save(tmp_path/'current.json', {'operation_directory':str(operation)})
+    save(operation/'progress.json', {'contract':'all_catalog_incremental_migration_v1', 'source_count':1,
+        'datasets':{'local-bybit':{'state':'waiting_retry','attempt_id':'current'}}})
+    status = operation/'sealed-installs/local-bybit.json'
+    evidence = {'contract':'stockagent.catalog_sealed_pack_install.v1','state':'installed',
+        'observed_at_epoch':NOW,'completed_bytes':100,'total_bytes':100,'independently_verified_D':True,
+        'E_reclaimed_bytes':128,'unbound_pack_count':2,'unbound_pack_bytes':256}
+    save(status, {**evidence,'attempt_id':'previous'})
+    assert all(row['kind'] != 'migration_sealed_install' for row in ops.migration_tasks(tmp_path,now=NOW))
+    save(status, {**evidence,'attempt_id':'current'})
+    row = next(row for row in ops.migration_tasks(tmp_path,now=NOW) if row['kind']=='migration_sealed_install')
+    visible = view(row)['tasks'][0]
+    assert visible['complete_evidence'] and visible['subject']=='local-bybit'
+    assert visible['metrics']['catalog_seal_E_reclaimed_bytes']==128
+    assert visible['metrics']['catalog_seal_unbound_packs']==2
+
+
+@pytest.mark.parametrize(('receipt_attempt','expected_reason','error'), [
+    ('a'*32, 'sealed_io_resume','OSError'), ('b'*32, 'sealed_io_retry','OSError'),
+    ('a'*32, 'sealed_io_resume','PackedPublicationBusy')])
+def test_interrupted_copy_requires_the_same_attempt_for_public_resume(tmp_path, receipt_attempt, expected_reason, error):
+    name = 'local-bybit'
+    operation = tmp_path/'operations'/('a'*20)
+    attempt, digest = 'a'*32, 'd'*64
+    save(tmp_path/'current.json', {'operation_directory':str(operation)})
+    save(operation/'progress.json', {'contract':'all_catalog_incremental_migration_v1', 'source_count':1,
+        'datasets':{name:{'state':'waiting_retry','domain':'host_private','attempt_id':attempt,
+                          'error_type':error,'error':'[Errno 12] Cannot allocate memory' if error=='OSError' else
+                          'publication owner busy: cold-install-write-owner.lock', **({'pending_D_object_sha256':digest,
+                              'pending_D_object_bytes':100} if error=='PackedPublicationBusy' else {})}}})
+    save(operation/'publication'/(name+'.json'), {'stage':'installing_sealed_source_batch',
+        'attempt_id':attempt,'dataset':name,'acceptance':False,'batch_D_generation':digest,
+        'batch_D_encoded_bytes':100,'completed_bytes':100,'total_bytes':100})
+    save(operation/'sealed-installs'/(name+'.json'), {'contract':'stockagent.catalog_sealed_pack_install.v1',
+        'attempt_id':receipt_attempt,'dataset':name,'independently_verified_D':True,'state':'installed',
+        'encoded_sha256':digest,'bytes':100,'observed_at_epoch':NOW})
+    row = next(row for row in ops.migration_tasks(tmp_path, now=NOW) if row['kind']=='migration_dependency')
+    assert row['state']=='waiting' and row['reason']==expected_reason
+    public, = view(row)['tasks']
+    assert public['reason'] == ops.REASONS[expected_reason] and not public['complete_evidence']
+
+
+def test_catalog_seal_shows_manifest_reconstruction_for_enrolled_sources(tmp_path):
+    dataset = 'local-tw-index-derivatives-ticks'
+    operation = tmp_path/'operations'/('a'*20)
+    save(tmp_path/'current.json', {'operation_directory':str(operation)})
+    save(operation/'progress.json', {'contract':'all_catalog_incremental_migration_v1', 'source_count':1,
+        'datasets':{dataset:{'state':'waiting_retry','attempt_id':'current'}}})
+    identity = 'b'*64
+    status = operation/'sealed-installs'/(dataset+'.json')
+    evidence = {'contract':'stockagent.catalog_sealed_pack_install.v1', 'attempt_id':'current',
+        'observed_at_epoch':NOW, 'completed_bytes':0, 'total_bytes':1000, 'expected_encoded_sha256':identity}
+    save(status, {**evidence, 'state':'reconstructing'})
+    row = next(row for row in ops.migration_tasks(tmp_path,now=NOW) if row['kind']=='migration_sealed_install')
+    visible = view(row)['tasks'][0]
+    assert visible['subject'] == dataset and visible['phase'] == 'catalog_seal_reconstructing'
+    assert row['completed_bytes'] is None and visible['eta']['completion_at_utc'] is None
+    assert identity not in json.dumps(visible)
+
+    save(status, {**evidence, 'state':'waiting', 'reason':'physical_capacity',
+                  'D_available_bytes':1024, 'D_reserve_bytes':512})
+    row = next(row for row in ops.migration_tasks(tmp_path,now=NOW) if row['kind']=='migration_sealed_install')
+    visible = view(row)['tasks'][0]
+    assert row['reason'] == 'physical_capacity' and visible['reason'] == ops.REASONS['physical_capacity']
+    assert visible['metrics']['source_free_bytes'] == 1024 and visible['metrics']['source_reserve_bytes'] == 512
+
+
+def test_drive_oauth_projection_shows_authorization_without_exposing_local_login(tmp_path):
+    path = tmp_path/'oauth-dedicated/status.json'
+    status = {'contract':'stockagent.drive_oauth_cutover.v1.status','observed_at_epoch':NOW,
+              'login_url':'secret-loopback-state','client_id':'private-project-identifier'}
+    save(path,{**status,'stage':'waiting_login'})
+    visible = view(*ops.drive_oauth_tasks(tmp_path))['tasks'][0]
+    assert visible['phase']=='drive_oauth_login' and not visible['complete_evidence']
+    assert 'secret-loopback-state' not in json.dumps(visible)
+    save(path,{**status,'stage':'active','verified_objects':16,'verified_indexes':5})
+    visible = view(*ops.drive_oauth_tasks(tmp_path))['tasks'][0]
+    assert visible['complete_evidence'] and visible['metrics']['drive_oauth_verified_indexes']==5
+    save(path,{**status,'stage':'active_quota_project','verified_objects':16,'verified_indexes':5})
+    visible = view(*ops.drive_oauth_tasks(tmp_path))['tasks'][0]
+    assert visible['phase']=='drive_quota_project_active' and visible['complete_evidence']
+    assert 'private-project-identifier' not in json.dumps(visible)
+
+
+def test_finished_taifex_refresh_uses_matching_nested_recovery_not_prior_wave(tmp_path):
+    name = 'local-taifex-public-history'
+    operation = tmp_path/'operations'/('a'*20)
+    manifest, prior = 'b'*64, 'c'*64
+    previous = operation/'freshness-history'/name/(prior+'.json')
+    receipt = previous.with_suffix('')/'recovery'/(name+'.json')
+    save(previous, {})
+    save(tmp_path/'current.json', {'operation_directory':str(operation)})
+    save(operation/'progress.json', {'contract':'all_catalog_incremental_migration_v1', 'source_count':1,
+        'datasets':{name:{'state':'verified','snapshot_id':'next','manifest_sha256':manifest,
+            'verified_at_utc':ops.iso(NOW), 'freshness_refresh':{
+                'contract':'stockagent.whole_root_refresh.v1','previous_receipt':str(previous)},
+            'owned_scratch_retirement':{'contract':'owned_migration_scratch_retirement_v1',
+                'dataset':name,'state':'retired','allocated_bytes_reclaimed':512}}}})
+    proof = {'dataset':name,'snapshot_id':'next','manifest_sha256':manifest,
+        'full_original_file_reconstruction_verified':True,
+        'independently_reconstructed_files':123,'independently_reconstructed_bytes':456}
+    save(operation/'recovery'/(name+'.json'), {**proof,'snapshot_id':'previous','manifest_sha256':prior})
+    assert not any(row.get('subject')==name for row in ops.migration_tasks(tmp_path,now=NOW))
+    save(receipt, proof)
+    row = next(row for row in ops.migration_tasks(tmp_path,now=NOW) if row.get('subject')==name)
+    assert row['complete_evidence'] and row['phase']=='source_wave_completed'
+    assert row['completed_items']==123 and row['completed_bytes']==456
+
+
+@pytest.mark.parametrize('phase',['censusing_source','discovering_sqlite_states'])
+def test_source_census_reports_measured_rate_without_a_completion_date(phase):
+    if phase=='discovering_sqlite_states':
+        assert ops.publication_counters({'stage':phase,'files_completed':0,'files_examined':700})=={'done_items':700}
+    row = ops.task('migration_publication', 'census', state='running', phase=phase,
+                   generation='fixed-attempt', observed=NOW-60, done_items=100)
+    _, history = ops.estimate(row, {}, now=NOW-60)
+    row.update(observed_at_utc=ops.iso(NOW), completed_items=700)
+    row['eta'], _ = ops.estimate(row, history, now=NOW)
+    visible = ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),
+                                 'tasks':[row]},now=NOW)['tasks'][0]
+    assert visible['eta']['rate_per_second'] == 10
+    assert visible['eta']['completion_at_utc'] is None
+    assert visible['progress']['percent'] is None
+    row['generation'] = 'next-attempt'
+    eta, _ = ops.estimate(row, history, now=NOW)
+    assert eta['rate_per_second'] is None
+
+
+@pytest.mark.parametrize('damage', [None, 'old_attempt', 'changed_scope', 'bad_count', 'outgrew_estimate'])
+@pytest.mark.parametrize('retry', [False, True])
+def test_finmind_census_time_keeps_actual_total_unknown(tmp_path, damage, retry):
+    from stockagent.data_sync.finmind_history_reader import SCOPES
+    operation = tmp_path/'operations'/('a'*20)
+    attempt = 'c'*32
+    prior_attempt = 'd'*32
+    source = '/root/stockAgent/data_finmind'
+    turn = 'e'*64
+    save(tmp_path/'current.json', {'operation_directory':str(operation)})
+    save(operation/'progress.json', {'contract':'all_catalog_incremental_migration_v1',
+        'runtime_owner':{'active_dataset':'finmind-free'}, 'datasets':{'finmind-free':{
+            'state':'processing','attempt_id':attempt,'attempts':25,'source':source,
+            'reader_publication_turn_sha256':turn,'last_failure':{'attempt_id':prior_attempt}}}})
+    if retry and damage!='old_attempt':
+        save(operation/'attempts'/'finmind-free'/(prior_attempt+'.json'), {
+            'state':'waiting_retry','attempt_id':prior_attempt,'attempts':24,'source':source,
+            'reader_publication_turn_sha256':'f'*64 if damage=='changed_scope' else turn})
+    save(operation/'publication/finmind-free.census-reference.json', {
+        'contract':'stockagent.finmind_physical_census_estimate.v1', 'dataset':'finmind-free',
+        'attempt_id':prior_attempt if retry or damage in {'old_attempt','changed_scope'} else attempt,
+        'scopes':list(SCOPES),'anchor_sha256':'a'*64,'checkpoint_sha256':'b'*64,
+        'previous_files':1800,'excluded_files_by_scope':dict.fromkeys(SCOPES,200),
+        'estimated_files':1300 if damage=='bad_count' else 1200,'acceptance':False})
+    def observed(t, count):
+        save(operation/'publication/finmind-free.json', {'stage':'censusing_source','observed_at_utc':ops.iso(t),
+            'attempt_id':attempt,'files_completed':count,'files_total':None})
+        return next(r for r in ops.migration_tasks(tmp_path, now=t) if r['kind']=='migration_publication')
+    _, history = ops.estimate(observed(NOW-60,100), {}, now=NOW-60)
+    row = observed(NOW, 1201 if damage=='outgrew_estimate' else 700)
+    row['eta'], _ = ops.estimate(row, history, now=NOW)
+    shown = ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),'tasks':[row]},now=NOW)['tasks'][0]
+    assert shown['progress']['total_items'] is None and shown['progress']['percent'] is None
+    assert not shown['complete_evidence']
+    if damage:
+        assert shown['eta']['completion_at_utc'] is None
+    else:
+        assert shown['eta']['scope'] == 'finmind_source_census_estimate'
+        assert shown['eta']['remaining_seconds'] == 50 and shown['eta']['rate_per_second'] == 10
+
+
+def test_E_archive_finish_estimate_requires_funded_D_capacity():
+    GiB = 1024**3
+    row = ops.task('archive_workspace_reclaim', 'workspace', state='running',
+        phase='archive_return_verify', observed=NOW, generation='fixed',
+        done_bytes=2*GiB,total_bytes=34*GiB,
+        metrics={'archive_headroom_available_bytes':64*GiB, 'archive_headroom_required_bytes':96*GiB,
+                 'archive_return_pack_bytes':4*GiB})
+    ops._apply_archive_return_capacity([row], {'state':'measured', 'observed_at_epoch':NOW,
+                                               'available_bytes':56*GiB}, now=NOW)
+    assert row['metrics']['archive_return_D_writable_bytes'] == 24*GiB
+    assert row['metrics']['archive_return_D_shortfall_bytes'] == 4*GiB
+    eta, _ = ops.estimate(row, {}, now=NOW)
+    assert eta['state'] == 'unknown' and eta['completion_at_utc'] is None
+    assert eta['reason'] == 'archive_return_D_capacity'
+    row.update(state='waiting', phase='archive_return_wait', reason='archive_return_D_capacity', eta=eta)
+    visible = ops.public_status({'contract':ops.CONTRACT, 'observed_at_utc':ops.iso(NOW),
+                                 'tasks':[row]}, now=NOW)['tasks'][0]
+    assert visible['eta']['reason'] == 'archive_return_D_capacity'
+    assert visible['eta']['completion_at_utc'] is None
+    row['phase'] = 'archive_return_verify'
+    ops._apply_archive_return_capacity([row], {'state':'measured','observed_at_epoch':NOW,
+                                               'available_bytes':60*GiB}, now=NOW)
+    assert row['metrics']['archive_return_D_shortfall_bytes'] == 0
+
+
+def test_D_residency_keeps_the_archive_backlog_after_E_reaches_its_free_target():
+    gib = 1024**3
+    row = ops.task('archive_workspace_reclaim', 'D-residency', state='waiting',
+                   phase='archive_return_wait', observed=NOW, generation='fixed',
+                   done_items=2, total_items=12, done_bytes=10*gib, total_bytes=110*gib,
+                   metrics={'archive_headroom_available_bytes':115*gib, 'archive_headroom_required_bytes':96*gib,
+                            'archive_remaining_bytes':100*gib})
+    ops._apply_archive_return_capacity([row], {'state':'measured','observed_at_epoch':NOW,
+                                               'available_bytes':51*gib}, now=NOW)
+    assert row['metrics']['archive_return_D_shortfall_bytes'] == 81*gib
+    row['eta'],_ = ops.estimate(row,{},now=NOW)
+    public, = ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),
+                                 'tasks':[row]}, now=NOW)['tasks']
+    assert public['metrics']['archive_remaining_bytes'] == 100*gib
+    assert public['progress']['total_items']-public['progress']['completed_items'] == 10
+
+
+@pytest.fixture(autouse=True)
+def isolate_runtime_window_policy(tmp_path,monkeypatch):
+    from scripts import run_bounded_storage_maintenance as bounded
+    monkeypatch.setattr(bounded,'WINDOW_OVERRIDE',tmp_path/'no-user-window-override.json')
+
+
+@pytest.mark.parametrize('state,done', [('running', 1), ('waiting', 1), ('checking', 2)])
+def test_ordinary_generation_recheck_does_not_inherit_old_full_progress(tmp_path, state, done):
+    settings = {'dataset_version_lifecycle': {
+        'ordinary_history_retention': 'current-and-research-pins',
+        'ordinary_history_migration_catchup': True,
+        'daily_merge_window': {'timezone': 'Asia/Taipei', 'start_hour': 3, 'end_hour': 7}}}
+    (tmp_path/'configs').mkdir()
+    (tmp_path/'configs/columnar_storage.json').write_text(json.dumps(settings))
+    owner = tmp_path/'owner'; owner.mkdir()
+    original = {'contract': 'stockagent.ordinary_archive_cycle.v1', 'state': state,
+        'observed_at_epoch': NOW, 'day': 'migration-catchup',
+        'owners': [{'authority': 'private', 'dataset': 'local-openbb'},
+                   {'authority': 'public', 'dataset': 'tw-public'}],
+        'current': {'authority': 'private', 'dataset': 'local-openbb'},
+        'completed': {'private/local-openbb': {'state': 'no_unpinned_history'},
+                      'public/tw-public': {'state': 'no_unpinned_history'}},
+        'totals': {'versions_removed': 7}}
+    path = owner/'status.json'; path.write_text(json.dumps(original)); before = path.read_bytes()
+    row, = ops.ordinary_archive_tasks(tmp_path, owner, now=NOW)
+    assert row['completed_items'] == done and row['total_items'] == 2
+    assert not row['complete_evidence'] and row['metrics']['ordinary_history_versions_removed'] == 7
+    assert path.read_bytes() == before
+
+
+def test_ordinary_reconciliation_preserves_prior_clock_and_reports_zero_new_reclamation(tmp_path):
+    proof = {'contract': 'stockagent.prior_ordinary_retirement.v1', 'dataset': 'yahoo-market',
+        'old_manifest_sha256': 'a'*64, 'completed_at_epoch': NOW-3600,
+        'completion_scope': 'exact_old_manifest_only', 'new_deletions': False,
+        'journal_path': '/private/original-owner/control.json'}
+    save(tmp_path/'migration/source-local-exact-repack/retirement-queue-status.json', {
+        'contract': 'stockagent.source_local_repack_queue.v1.retirement-status', 'observed_at_epoch': NOW,
+        'entries': [{'dataset': 'yahoo-market', 'old_manifest_sha256': 'a'*64, 'mode': 'direct',
+                     'state': 'completed', 'deleted_bytes': 0, 'deleted_objects': 0,
+                     'estimated_reclaimed_bytes': 0, 'prior_ordinary_retirement': proof}]})
+    row, = ops.source_repack_retirement_tasks(tmp_path, workspace_checked=True)
+    assert row['phase'] == 'source_repack_retirement_reconciled' and row['complete_evidence']
+    assert row['observed_at_utc'] == ops.iso(NOW-3600)
+    row['checked_at_utc'] = ops.iso(NOW)
+    public = ops.public_status({'contract': ops.CONTRACT, 'observed_at_utc': ops.iso(NOW),
+                                'tasks': [row]}, now=NOW)
+    actual, = public['tasks']
+    assert actual['state'] == 'completed' and actual['eta']['state'] == 'completed'
+    assert '未新增刪除' in actual['phase_label']
+    assert actual['metrics']['estimated_reclaimed_allocated_bytes'] == 0
+    assert '/private/' not in json.dumps(public)
+
+
+def test_only_current_version_observation_has_its_own_zero_reclaim_phase(tmp_path):
+    path=tmp_path/'migration/source-local-exact-repack/retirement-queue-status.json'
+    path.parent.mkdir(parents=True)
+    row={'state':'completed','dataset':'yahoo-market','mode':'history','old_manifest_sha256':'a'*64,
+         'reason':'no_unpinned_history','completed_direct_plan':'b'*64,
+         'deleted_bytes':0,'deleted_objects':0,'estimated_reclaimed_bytes':0}
+    path.write_text(json.dumps({'contract':'stockagent.source_local_repack_queue.v1.retirement-status',
+                               'observed_at_epoch':NOW,'entries':[row]}))
+    item,=ops.source_repack_retirement_tasks(tmp_path,workspace_checked=True)
+    assert item['phase']=='source_repack_current_head_only' and item['complete_evidence']
+
+
 def test_offline_replay_status_reports_phase_without_private_paths(tmp_path):
     from scripts.run_offline_replay_pair_migration import CONTRACT
     name = 'offline-replay-multibasis22'
@@ -22,7 +620,7 @@ def test_offline_replay_status_reports_phase_without_private_paths(tmp_path):
                 'source': '/private/path', 'source_identity': 'a'*64, 'files': 10, 'logical_bytes': 1000,
                 'progress': {'stage': 'streaming_source_into_E_packs', 'files_completed': 4,
                              'logical_bytes_processed': 200}})
-    first, second, _third = ops.offline_replay_pair_tasks(tmp_path, workspace_checked=True)
+    first, second, *_others = ops.offline_replay_pair_tasks(tmp_path, workspace_checked=True)
     assert (first['state'], first['phase'], first['completed_bytes'], first['total_bytes']) == (
         'running', 'offline_replay_pack', 200, 1000)
     assert second['state'] == 'waiting' and not first['complete_evidence']
@@ -32,6 +630,763 @@ def test_offline_replay_status_reports_phase_without_private_paths(tmp_path):
     assert len(public['tasks']) == 2 and '當沖多基底 22 舊回放' in public['tasks'][0]['label']
     assert '/private/path' not in json.dumps(public, ensure_ascii=False)
     assert public['tasks'][1]['eta']['reason'] == 'staging_queued'
+
+
+def test_offline_capacity_reports_measured_shortfall_without_claiming_an_eta(tmp_path):
+    from scripts.run_offline_replay_pair_migration import CONTRACT
+    name='offline-replay-multibasis22'
+    path=tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json'
+    save(path,{'contract':CONTRACT,'dataset':name,'state':'waiting_retry','observed_at_epoch':NOW,
+        'error':'completed-forward capacity deferred: filesystem_headroom_exhausted',
+        'capacity_deferred':{'reason':'filesystem_headroom_exhausted','available_bytes':100,
+            'reserved_and_requested_growth_bytes':150,'minimum_free_bytes':32}})
+    first,*_=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert first['reason']=='offline_replay_capacity'
+    assert first['metrics']['candidate_E_shortfall_bytes']==82
+    public=ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),
+        'tasks':[first]},now=NOW)
+    assert public['tasks'][0]['metrics']['candidate_E_required_bytes']==182
+    assert not public['tasks'][0]['eta'].get('completion_at_utc')
+
+
+def test_public_offline_projection_uses_one_enrollment_snapshot_for_all_labels(monkeypatch):
+    from stockagent.data_sync import offline_replay_policy as replay
+    from stockagent.data_sync import working_set_policy as policy
+
+    futures_name = policy.futures_dataset('reviewed-research')
+    rows = {
+        'offline-workset-finlab-sdk': {'source': '/root/finlab_db', 'root_inode': 1, 'marker_sha256': 'a'*64},
+        futures_name: {'source': str(policy.FUTURES_ROOT/'reviewed-research'),
+                       'root_inode': 2, 'marker_sha256': 'b'*64},
+    }
+    reads = []
+
+    def enrollments():
+        reads.append(True)
+        return rows
+
+    monkeypatch.setattr(policy, 'enrollments', enrollments)
+    monkeypatch.setattr(policy, 'scope', lambda *_: pytest.fail('public labels must not reopen each root'))
+    monkeypatch.setattr(replay, 'ENROLLED', {})
+    monkeypatch.setattr(replay, 'SINGLE_SOURCES', {})
+    monkeypatch.setattr(replay, 'SOURCE_OVERRIDES', {})
+    monkeypatch.setattr(ops, 'SUBJECTS', dict(ops.SUBJECTS))
+    tasks = [{**ops.task('offline_replay_pair', name, state='waiting', observed=NOW),
+              'subject': name} for name in rows]
+    projection = {'contract': 'stockagent.offline_replay_projection.v1',
+                  'observed_at_utc': ops.iso(NOW), 'tasks': tasks}
+    projection['identity_sha256'] = hashlib.sha256(json.dumps(
+        projection, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
+    public = ops.public_status({'contract': ops.CONTRACT, 'observed_at_utc': ops.iso(NOW),
+                               'tasks': [], 'offline_replay_projection': projection}, now=NOW)
+    assert len(reads) == 1
+    assert {row['subject'] for row in public['tasks']} == set(rows)
+    assert ops.SUBJECTS['offline-workset-finlab-sdk'] == 'FinLab SDK 快取'
+    assert ops.SUBJECTS[futures_name] == '期貨研究 · reviewed-research'
+
+
+@pytest.fixture
+def sdk_workset(monkeypatch):
+    from stockagent.data_sync import offline_replay_policy as worker, working_set_policy
+
+    name = worker.SDK_DATASET
+    rows = {name: {"source": str(working_set_policy.SCOPES[name]), "root_inode": 1,
+                   "marker_sha256": "a" * 64}}
+    monkeypatch.setattr(working_set_policy, "enrollments", lambda: rows)
+    for key in ("ENROLLED", "SINGLE_SOURCES", "SOURCE_OVERRIDES"):
+        monkeypatch.setattr(worker, key, {})
+    monkeypatch.setattr(ops, "SUBJECTS", dict(ops.SUBJECTS))
+    return name
+
+
+def test_offline_capacity_preserves_queued_retry_and_remaining_copy_count(tmp_path, sdk_workset):
+    from scripts.run_offline_replay_pair_migration import CONTRACT
+    name = sdk_workset
+    save(tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json', {
+        'contract':CONTRACT,'dataset':name,'state':'waiting_retry','observed_at_epoch':NOW,
+        'error':'completed-forward capacity deferred: filesystem_headroom_exhausted',
+        'next_retry_at_epoch':NOW+60,'copy_capacity':{'remaining_files':4928195},
+        'capacity_deferred':{'reason':'filesystem_headroom_exhausted','available_bytes':100,
+            'reserved_and_requested_growth_bytes':150,'minimum_free_bytes':32}})
+    row=next(row for row in ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+             if row.get('subject')==name and row['kind']=='offline_replay_pair')
+    assert row['next_attempt_at_utc']==ops.iso(NOW+60)
+    assert row['metrics']['candidate_copy_remaining_files']==4928195
+    assert row['completed_items'] is None and not row['complete_evidence']
+    public=view(row)['tasks'][0]
+    assert public['next_attempt_at_utc']==ops.iso(NOW+60)
+    assert public['metrics']['candidate_copy_remaining_files']==4928195
+    assert public['eta']['remaining_seconds'] is None
+
+
+def test_resumed_SDK_copy_does_not_export_its_old_capacity_deferral(tmp_path,monkeypatch):
+    from stockagent.data_sync import offline_replay_policy as worker
+    name='offline-workset-shioaji-sdk'
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'SOURCE_OVERRIDES',{name:tmp_path/'C'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    save(tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json',{
+        'contract':worker.CONTRACT,'dataset':name,'state':'indexing','observed_at_epoch':NOW,
+        'progress':{'stage':'preparing_E_verified_copy'},
+        'capacity_deferred':{'reason':'filesystem_headroom_exhausted','available_bytes':100,
+            'reserved_and_requested_growth_bytes':150,'minimum_free_bytes':32}})
+    row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert row['metrics']['candidate_E_shortfall_bytes']==0
+    assert row['metrics']['candidate_E_required_bytes']==0
+
+
+@pytest.mark.parametrize('state,expected',[
+    ('verifying_previously_copied_files','offline_working_copy_recheck'),
+    ('copying_and_independent_sha_readback','offline_working_copy'),
+    ('verifying_source_namespace','offline_working_source_check'),
+    ('verifying_destination_namespace','offline_working_destination_check'),
+    ('applying_destination_directory_metadata','offline_working_directory_clocks')])
+def test_SDK_recheck_has_a_separate_phase_and_ETA_generation(tmp_path,monkeypatch,state,expected):
+    from stockagent.data_sync import offline_replay_policy as worker
+    name='offline-workset-shioaji-sdk'
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'SOURCE_OVERRIDES',{name:tmp_path/'C'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    root=tmp_path/'migration/offline-replay-pairs-v1'/name
+    save(root/'status.json',{'contract':worker.CONTRACT,'dataset':name,'state':'indexing',
+        'source':'/original-C','source_root':[1,2],'observed_at_epoch':NOW,
+        'progress':{'stage':'preparing_E_verified_copy'}})
+    save(root/'source-index/intent.json',{'contract':'workspace_exact_relocation_v1','state':'indexed',
+        'source':'/original-C','source_root_signature':[1,2,0,0,0,0,0,0,1]})
+    save(root/'source-index/progress.json',{'state':state,'files_completed':20,'files_total':100,
+        'entries_completed':20,'entries_total':100,
+        'observed_at_epoch':NOW+1})
+    row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert row['phase']==expected and row['completed_items']==20 and row['total_items']==100
+    assert row['observed_at_utc']==ops.iso(NOW+1) and not row['complete_evidence']
+    if expected!='offline_working_copy':
+        from scripts import run_handoff_index_archive_queue as locks
+        monkeypatch.setattr(locks,'lock_owner_pid',lambda _path:123)
+        fresh,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+        assert fresh['generation']!=row['generation']  # Old-owner speed cannot time the new backend.
+
+
+@pytest.mark.parametrize('same_owner',[False,True])
+def test_research_alias_wait_uses_the_actual_shared_lock_owner(tmp_path,monkeypatch,same_owner):
+    from stockagent.data_sync import offline_replay_policy as worker
+    from scripts import run_handoff_index_archive_queue as locks
+    name='offline-workset-futures-97d312faefd2d7a4'
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'SOURCE_OVERRIDES',{name:tmp_path/'C'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    monkeypatch.setattr(locks,'lock_owner_pid',lambda path:
+        123 if path.name=='owner.lock' else (123 if same_owner else 456) if path.name=='research-alias-owner.lock' else None)
+    root=tmp_path/'migration/offline-replay-pairs-v1'/name
+    save(root/'status.json',{'contract':worker.CONTRACT,'dataset':name,'state':'waiting_retry',
+        'observed_at_epoch':NOW,'error_type':'BlockingIOError',
+        'error':'[Errno 11] Resource temporarily unavailable','next_retry_at_epoch':NOW+60})
+    row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert row['state']=='waiting' and not row['complete_evidence']
+    assert row['reason']==('offline_research_alias_turn' if same_owner else 'offline_replay_owner_busy')
+    assert row['next_attempt_at_utc']==ops.iso(NOW+60)
+
+
+def test_offline_stage_plan_uses_each_milestone_without_reusing_upstream_eta():
+    row={'kind':'offline_replay_pair','subject':'offline-workset-shioaji-sdk','state':'running',
+        'phase':'offline_working_copy_recheck','complete_evidence':False,
+        'metrics':{'candidate_working_set':1,'candidate_source_indexed':0,
+            'candidate_D_published':0,'candidate_C_retired':0},
+        'eta':{'state':'estimated','completion_at_utc':'2026-11-17T01:00:00Z'}}
+    assert ops.offline_flow_stage(row,'e_copy')['eta']['state']=='estimated'
+    assert ops.offline_flow_stage(row,'d_new')['state']=='waiting'
+    assert ops.offline_flow_stage(row,'d_new')['eta']['state']=='unknown'
+    assert ops.offline_flow_stage(row,'d_new')['eta']['completion_at_utc'] is None
+    assert row['eta']['state']=='estimated' and row['state']=='running'
+    row.update(phase='offline_replay_retire')
+    row['metrics'].update(candidate_E_sealed=1,candidate_D_published=1,candidate_original_reader_ready=1)
+    for stage in ['repack','d_new','e_handoff']:
+        assert ops.offline_flow_stage(row,stage)['complete_evidence']
+    assert not ops.offline_flow_stage(row,'retire')['complete_evidence']
+    assert ops.offline_flow_stage(row,'retire')['state']=='running'
+    assert not ops.offline_flow_stage(row,'old_gc')['complete_evidence']
+    row['metrics'].update(candidate_C_retired=1)
+    assert ops.offline_flow_stage(row,'retire')['complete_evidence']
+    row['subject']='offline-workset-futures-97d312faefd2d7a4'
+    assert ops.offline_flow_stage(row,'e_copy') is None
+    assert ops.offline_flow_stage(row,'nas') is None
+
+
+@pytest.mark.parametrize('writer_ready',[False,True])
+def test_SDK_writer_receipt_never_means_D_publication_or_C_retirement(tmp_path,monkeypatch,writer_ready):
+    from stockagent.data_sync import offline_replay_policy as worker
+    name='offline-workset-shioaji-sdk'
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'SOURCE_OVERRIDES',{name:tmp_path/'C'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    monkeypatch.setattr(ops,'_sdk_native_wait_reason',lambda _repo:'offline_sdk_native_batch')
+    digest='a'*64
+    value={'contract':worker.CONTRACT,'dataset':name,'state':'waiting_retry','observed_at_epoch':NOW,
+        'progress':{'stage':'waiting_SDK_native_history_batch'},'error_type':'BlockingIOError',
+        'error':'native Shioaji history batch is active; migration waits without restarting it',
+        'verified_E_seed':{'copy_result_sha256':digest},'SDK_writer_handoff':{
+            'contract':'stockagent.shioaji_sdk_writer_placement.v1','state':'mutable_E_writer_C_baseline_retained',
+            'cold_acceptance':False,'C_source_files_deleted':0,
+            'copy_result_sha256':digest if writer_ready else 'b'*64}}
+    save(tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json',value)
+    row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert row['state']=='waiting' and row['reason']=='offline_sdk_native_batch'
+    assert row['phase']=='offline_working_history_boundary' and not row['complete_evidence']
+    assert row['metrics']['candidate_sdk_writer_ready']==int(writer_ready)
+    assert row['metrics']['candidate_D_published']==row['metrics']['candidate_C_retired']==0
+
+
+def test_shioaji_tiny_member_pack_eta_uses_files_without_losing_byte_progress():
+    row=ops.task('offline_replay_pair','offline-workset-shioaji-sdk',state='running',
+        phase='offline_replay_pack',observed=NOW-60,generation='sdk-worker-a',
+        done_items=1000,total_items=10000,done_bytes=100,total_bytes=10**9)
+    row['subject']='offline-workset-shioaji-sdk'
+    _,history=ops.estimate(row,{},now=NOW-60)
+    row.update(observed_at_utc=ops.iso(NOW),completed_items=7000,completed_bytes=200)
+    eta,_=ops.estimate(row,history,now=NOW)
+    assert eta['unit']=='items' and eta['remaining_seconds']==30
+    assert row['completed_bytes']==200 and row['total_bytes']==10**9
+    row['generation']='sdk-worker-b'
+    eta,_=ops.estimate(row,history,now=NOW)
+    assert eta['state']=='sampling' and eta['completion_at_utc'] is None
+
+
+def test_minute_projection_keeps_sdk_whole_forecast_through_public_override(tmp_path,monkeypatch):
+    from test_offline_sdk_forecast import fixture as forecast_fixture
+    from stockagent.data_sync import offline_replay_policy as worker
+    model,_owner,_base=forecast_fixture()
+    name='offline-workset-shioaji-sdk'
+    row=ops.task('offline_replay_pair',name,state='running',phase='offline_replay_pack',
+        observed=NOW,done_items=400,total_items=1000,
+        metrics={'candidate_sdk_writer_ready':1,'candidate_source_indexed':1})
+    row.update(subject=name,_sdk_lifecycle_model=model,_sdk_owner_stage='streaming_source_into_E_packs')
+    monkeypatch.setattr(ops,'offline_replay_pair_tasks',lambda *a,**kw:[dict(row)])
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    projected,_history=ops.offline_replay_projection(tmp_path,{},now=NOW)
+    assert projected['tasks'][0]['lifecycle_forecast']['state']=='estimated'
+    assert not any(key.startswith('_sdk_') for key in projected['tasks'][0])
+    value={'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),'tasks':[],
+           'offline_replay_projection':projected,'schedules':[],'owner_locks':[]}
+    public=ops.public_status(value,now=NOW)
+    assert public['tasks'][0]['lifecycle_forecast']['state']=='estimated'
+    assert public['tasks'][0]['lifecycle_forecast']['scope']=='shioaji_sdk_remaining_lifecycle'
+
+
+@pytest.mark.parametrize('stage,phase',[
+    ('checking_source_namespace','offline_working_inventory'),
+    ('indexing_source_inventory','offline_working_index_metadata'),
+    ('rechecking_source_namespace','offline_working_namespace_recheck'),
+    ('writing_E_inventory','offline_working_archive_inventory'),
+])
+def test_SDK_pack_substages_have_distinct_public_progress_and_estimation_identity(tmp_path,monkeypatch,stage,phase):
+    from stockagent.data_sync import offline_replay_policy as worker
+    name='offline-workset-shioaji-sdk'
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'SOURCE_OVERRIDES',{name:tmp_path/'C'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    value={'contract':worker.CONTRACT,'dataset':name,'state':'running','observed_at_epoch':NOW,
+           'source_identity':'a'*64,'files':90,'namespace_entries':100,'logical_bytes':1000,
+           'progress':{'stage':stage,'inventory_items_completed':30,'inventory_items_total':100}}
+    save(tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json',value)
+    row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert row['phase']==phase
+    public=view(row)['tasks'][0]
+    assert public['phase']==phase and public['progress']['completed_items']==30
+    assert public['progress']['total_items']==100 and public['progress']['metric']=='items'
+    assert ops.offline_flow_stage(row,'repack') is not None
+    value['progress']['stage']=('indexing_source_inventory' if stage=='checking_source_namespace'
+                                else 'checking_source_namespace')
+    save(tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json',value)
+    next_row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert next_row['generation']!=row['generation']
+
+
+@pytest.mark.parametrize('matching_writer',[False,True])
+def test_verified_SDK_metadata_index_uses_file_count_not_payload_bytes(tmp_path,monkeypatch,matching_writer):
+    from stockagent.data_sync import offline_replay_policy as worker
+    name='offline-workset-shioaji-sdk';digest='a'*64
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'SOURCE_OVERRIDES',{name:tmp_path/'C'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    value={'contract':worker.CONTRACT,'dataset':name,'state':'running','observed_at_epoch':NOW,
+        'progress':{'stage':'hashing_source','files_completed':30,'files_total':100,
+            'logical_bytes_processed':900,'logical_bytes_total':1000},
+        'copy_capacity':{'remaining_files':70},'verified_E_seed':{'copy_result_sha256':digest},
+        'SDK_writer_handoff':{'contract':'stockagent.shioaji_sdk_writer_placement.v1',
+            'state':'mutable_E_writer_C_baseline_retained','cold_acceptance':False,
+            'C_source_files_deleted':0,'copy_result_sha256':digest if matching_writer else 'b'*64}}
+    save(tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json',value)
+    row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert row['phase']==('offline_working_index_metadata' if matching_writer else 'offline_replay_hash')
+    public=view(row)['tasks'][0]
+    assert public['progress']['metric']==('items' if matching_writer else 'bytes')
+    assert public['progress']['percent']==(30 if matching_writer else 90)
+    assert row['metrics']['candidate_copy_remaining_files']==(0 if matching_writer else 70)
+    assert row['metrics']['candidate_D_published']==row['metrics']['candidate_C_retired']==0
+    assert ops.offline_flow_stage(row,'repack') is not None
+
+
+@pytest.mark.parametrize('damage',[None,'audit_module','local_daily','hybrid_build','daily_api',
+    'publish','publish_relative','publish_wrong_cwd','publish_wrong_fd','publish_wrong_parent','publish_wrong_group','publish_wrong_dataset',
+    'other_module','other_parent','other_lock','no_lock','other_cgroup'])
+def test_SDK_wait_can_identify_readonly_minute_build_without_claiming_API_activity(tmp_path,monkeypatch,damage):
+    import os
+    from types import SimpleNamespace
+    repo=tmp_path/'repo';proc=tmp_path/'proc';parent=proc/'200';child=proc/'201'
+    lock=repo/'artifacts/data_repair/shioaji_minute_full/runner.lock'
+    lock.parent.mkdir(parents=True);lock.write_bytes(b'');named=lock.stat()
+    for p in [parent/'fd',parent/'fdinfo',parent/'task/200',child]:p.mkdir(parents=True,exist_ok=True)
+    (parent/'cmdline').write_bytes(b'/usr/bin/bash\0'+os.fsencode(repo/'scripts/run_shioaji_minute_full_backfill.sh')+b'\0')
+    target=lock
+    if damage=='other_lock':target=lock.with_name('other.lock');target.write_bytes(b'')
+    (parent/'fd/9').symlink_to(target)
+    identity=f'{os.major(named.st_dev):02x}:{os.minor(named.st_dev):02x}:{named.st_ino}'
+    (parent/'fdinfo/9').write_text('' if damage=='no_lock' else f'lock:\t1: FLOCK ADVISORY WRITE 0 {identity} 0 EOF\n')
+    (parent/'task/200/children').write_text('201')
+    module=b'api_batch' if damage=='other_module' else b'scripts.build_shioaji_tw_minute_dataset'
+    if damage=='audit_module':module=b'scripts.audit_shioaji_tw_minute_dataset'
+    if damage=='hybrid_build':module=b'scripts.build_tw_shioaji_dataset'
+    if damage in {'local_daily','daily_api'}:module=b'downloader.download_shioaji_tw_kbars'
+    command=b'python\0-m\0'+module+b'\0'
+    if damage=='local_daily':command+=b'--local-only\0'
+    publication=damage is not None and damage.startswith('publish')
+    if publication:
+        command=b'bash\0'+os.fsencode(repo/'scripts/run_data_release.sh')+b'\0publish\0tw-minute-source-cold\0--source-lock-fd\09\0'
+        if damage in {'publish_relative','publish_wrong_cwd'}:
+            command=b'bash\0scripts/run_data_release.sh\0publish\0tw-minute-source-cold\0--source-lock-fd\09\0'
+            (child/'cwd').symlink_to(repo if damage=='publish_relative' else tmp_path/'other')
+        (child/'task/201').mkdir(parents=True)
+        (child/'task/201/children').write_text('202')
+        nested=proc/'202';nested.mkdir()
+        dataset=b'other' if damage=='publish_wrong_dataset' else b'tw-minute-source-cold'
+        descriptor=b'8' if damage=='publish_wrong_fd' else b'9'
+        (nested/'cmdline').write_bytes(b'python\0'+os.fsencode(repo/'scripts/publish_data_releases.py')
+            +b'\0publish\0'+dataset+b'\0--source-lock-fd\0'+descriptor+b'\0')
+        (nested/'stat').write_text('202 (python) R '+('199' if damage=='publish_wrong_parent' else '201'))
+        (nested/'cgroup').write_text('0::/system.slice/'+('other.service' if damage=='publish_wrong_group'
+            else 'stockagent-shioaji-minute-backfill.service'))
+    (child/'cmdline').write_bytes(command)
+    (child/'stat').write_text('201 (python) R '+('199' if damage=='other_parent' else '200'))
+    (child/'cgroup').write_text('0::/system.slice/'+('other.service' if damage=='other_cgroup' else 'stockagent-shioaji-minute-backfill.service'))
+    monkeypatch.setattr(ops.subprocess,'run',lambda *_a,**_kw:SimpleNamespace(stdout='ActiveState=active\nMainPID=200\n'))
+    expected=('offline_sdk_minute_publish' if damage in {'publish','publish_relative'} else
+        'offline_sdk_minute_build' if damage in {None,'audit_module','local_daily','hybrid_build'} else 'offline_sdk_native_batch')
+    assert ops._sdk_native_wait_reason(repo,proc=proc)==expected
+
+
+@pytest.mark.parametrize('enrolled,inode_changed',[(True,False),(False,False),(True,True)])
+def test_remounted_unsealed_SDK_shows_only_fresh_enrolled_inode_progress(tmp_path,monkeypatch,enrolled,inode_changed):
+    from stockagent.data_sync import workspace_relocation as relocation, workspace_source_handoff as handoff
+    source=tmp_path/'C';source.mkdir();signature=relocation.signature(source)
+    original=[signature[0]+100,signature[1]+int(inode_changed)]
+    value={'state':'indexing','source':str(source),'source_root':original,
+           'observed_at_epoch':NOW,'progress':{'stage':'preparing_E_verified_copy'}}
+    root=tmp_path/'proof'
+    save(root/'source-index/intent.json',{'contract':'workspace_exact_relocation_v1',
+        'state':'indexed','source':str(source),'source_root_signature':signature})
+    save(root/'source-index/progress.json',{'state':'verifying_previously_copied_files',
+        'files_completed':20,'files_total':100,'observed_at_epoch':NOW+1})
+    monkeypatch.setattr(handoff,'_canonical_c_source',lambda path,device:enrolled and path==source)
+    observed=ops._offline_indexing_observation(root,value)
+    if enrolled and not inode_changed:
+        assert observed['progress']['files_completed']==20
+        assert observed['observed_at_epoch']==NOW+1
+        assert not observed.get('complete_evidence')
+    else:
+        assert observed==value
+
+
+@pytest.mark.parametrize('stage,phase',[
+    ('restoring_E_file_clocks','offline_working_clocks'),
+    ('reclaiming_abandoned_E_copies','offline_working_restore_cleanup')])
+def test_reader_substage_is_not_overwritten_by_the_parent_reader_state(tmp_path,monkeypatch,stage,phase):
+    from stockagent.data_sync import offline_replay_policy as worker
+    from scripts import run_handoff_index_archive_queue as queue
+    name='offline-workset-overnight-research'
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'SOURCE_OVERRIDES',{name:tmp_path/'C'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    monkeypatch.setattr(queue,'lock_owner_pid',lambda _:123)
+    save(tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json',{
+        'contract':worker.CONTRACT,'dataset':name,'state':'preparing_working_set_reader',
+        'observed_at_epoch':NOW,'progress':{'stage':stage,'files_completed':4,'files_total':10}})
+    row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert row['phase']==phase and row['state']=='running'
+    assert row['completed_items']==4 and row['total_items']==10
+
+
+@pytest.mark.parametrize('damage',[None,'stale','wrong_manifest','wrong_snapshot','no_owner'])
+def test_interrupted_restore_cleanup_requires_current_fixed_binding_and_cache_owner(tmp_path,monkeypatch,damage):
+    from stockagent.data_sync import offline_replay_policy as worker
+    from scripts import run_handoff_index_archive_queue as queue
+    name='offline-workset-overnight-research';root=tmp_path/'migration/offline-replay-pairs-v1'/name
+    monkeypatch.setattr(ops.time,'time',lambda:NOW)
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'SOURCE_OVERRIDES',{name:tmp_path/'C'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    monkeypatch.setattr(queue,'lock_owner_pid',lambda path:
+        456 if '.cache-state/locks' in str(path) and damage!='no_owner' else None)
+    save(root/'status.json',{'contract':worker.CONTRACT,'dataset':name,'state':'waiting_retry',
+        'observed_at_epoch':NOW-10,'D_archive_committed':True,
+        'D_manifest_sha256':'a'*64,'D_snapshot_id':'fixed-snapshot',
+        'error':'completed-forward capacity deferred: filesystem_headroom_exhausted'})
+    save(root/'abandoned-copy-cleanup.json',{
+        'contract':'stockagent.abandoned_reader_copy_cleanup.v1','dataset':name,'state':'running',
+        'manifest_sha256':'b'*64 if damage=='wrong_manifest' else 'a'*64,
+        'snapshot_id':'other-snapshot' if damage=='wrong_snapshot' else 'fixed-snapshot',
+        'observed_at_epoch':NOW-121 if damage=='stale' else NOW,
+        'progress':{'stage':'reconstruct-originals','completed_items':4,'total_items':10}})
+    row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert (row['phase']=='offline_working_restore_cleanup')==(damage is None)
+    if damage is None:
+        assert row['state']=='running' and row['completed_items']==4
+        assert not row['complete_evidence']
+
+
+@pytest.mark.parametrize('done,estimated',[(40,True),(100,False),(110,False)])
+def test_live_source_census_can_forecast_from_a_labelled_prior_full_inventory(tmp_path,monkeypatch,done,estimated):
+    from stockagent.data_sync import offline_replay_policy as worker
+    from scripts import run_handoff_index_archive_queue as queue
+    name='offline-workset-shioaji-sdk'
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'SOURCE_OVERRIDES',{name:tmp_path/'C'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    monkeypatch.setattr(queue,'lock_owner_pid',lambda _:123)
+    save(tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json',{
+        'contract':worker.CONTRACT,'dataset':name,'state':'running','namespace_entries':100,
+        'observed_at_epoch':NOW,'progress':{'stage':'checking_source_namespace',
+                                          'inventory_items_completed':done}})
+    row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert row['completed_items']==done and row['total_items']==(100 if estimated else None)
+    assert row['metrics']['candidate_inventory_total_estimated']==int(estimated)
+    assert not row['complete_evidence']
+
+
+@pytest.mark.parametrize('previous_stage',['reclaiming_abandoned_E_copies','preparing_E_working_copy'])
+def test_post_cleanup_capacity_wait_does_not_show_a_finished_cleanup_as_the_blocker(tmp_path,monkeypatch,previous_stage):
+    from stockagent.data_sync import offline_replay_policy as worker
+    name='offline-workset-strategy-research'
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'SOURCE_OVERRIDES',{name:tmp_path/'C'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    save(tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json',{
+        'contract':worker.CONTRACT,'dataset':name,'state':'waiting_retry','observed_at_epoch':NOW,
+        'progress':{'stage':previous_stage,'files_completed':1,'files_total':1},
+        'capacity_deferred':{'reason':'filesystem_headroom_exhausted','available_bytes':100,
+            'reserved_and_requested_growth_bytes':150,'minimum_free_bytes':32}})
+    row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert row['phase']=='offline_working_capacity' and row['state']=='blocked'
+    assert row['metrics']['candidate_E_shortfall_bytes']==82
+    assert row['completed_items'] is None and not row['complete_evidence']
+
+
+@pytest.mark.parametrize('stage,phase',[('verify-materialized-files','offline_working_reader_files'),
+                                      ('verify-materialized-tree','offline_working_reader_tree')])
+def test_working_reader_separates_independent_readback_from_copying(tmp_path,monkeypatch,stage,phase):
+    from stockagent.data_sync import offline_replay_policy as worker
+    from scripts import run_handoff_index_archive_queue as locks
+    name='offline-workset-overnight-research'
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'SOURCE_OVERRIDES',{name:tmp_path/'C'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    monkeypatch.setattr(locks,'lock_owner_pid',lambda _p:123)
+    save(tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json',{
+        'contract':worker.CONTRACT,'dataset':name,'state':'running','observed_at_epoch':NOW,
+        'progress':{'stage':'preparing_E_working_copy','reader_stage':stage,
+                    'files_completed':4,'files_total':10}})
+    row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert row['phase']==phase and row['completed_items']==4 and not row['complete_evidence']
+    row['eta']={'state':'sampling'}
+    assert ops.offline_flow_stage(row,'e_handoff')['state']=='running'
+    assert not ops.offline_flow_stage(row,'retire')['complete_evidence']
+
+
+@pytest.mark.parametrize('completed',[False,True])
+def test_minute_SSD_cache_is_a_separate_step_and_never_C_reclamation(tmp_path,monkeypatch,completed):
+    from scripts import run_handoff_index_archive_queue as queue
+    dataset='offline-workset-minute-parity';manifest='a'*64
+    monkeypatch.setattr(queue,'lock_owner_pid',lambda _:None if completed else 123)
+    save(tmp_path/'migration/offline-replay-pairs-v1'/dataset/'status.json',{
+        'contract':'stockagent.offline_replay_pair_migration.v1','dataset':dataset,
+        'D_archive_committed':True,'D_manifest_sha256':manifest})
+    save(tmp_path/'migration/archived-working-sets'/dataset/'ssd-cache-status.json',{
+        'contract':'stockagent.minute_compressed_working_set.v1.SSD_cache',
+        'manifest_sha256':manifest,'state':'completed' if completed else 'running',
+        'images_completed':2 if completed else 1,'images_total':2,
+        'work_bytes_completed':200 if completed else 120,'work_bytes_total':200,
+        'encoded_bytes_total':100,'C_files_removed':0,'D_objects_removed':0,'observed_at_epoch':NOW})
+    row,=ops.minute_reader_cache_tasks(tmp_path,workspace_checked=True)
+    assert row['state']==('completed' if completed else 'running')
+    assert row['completed_bytes']==(200 if completed else 120) and row['total_bytes']==200
+    assert row['complete_evidence']==completed
+    result=ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),
+        'tasks':[row]},now=NOW)
+    assert result['summary'].get('C_reclaimed_allocated_bytes',0)==0
+    assert '不代表整體遷移完成' in result['tasks'][0]['scope']
+
+
+@pytest.mark.parametrize('stage',['minute_image_batch_committed','routing_and_hashing'])
+def test_minute_image_progress_exports_bounded_budget_aliases_and_batch_counts(tmp_path,monkeypatch,stage):
+    from stockagent.data_sync import offline_replay_policy as worker
+    from scripts import run_handoff_index_archive_queue as queue
+    name='offline-workset-minute-parity'
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'SOURCE_OVERRIDES',{name:tmp_path/'C'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    monkeypatch.setattr(queue,'lock_owner_pid',lambda _:123)
+    save(tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json',{
+        'contract':worker.CONTRACT,'dataset':name,'state':'running','observed_at_epoch':NOW,
+        'minute_compressed_reader_planned':True,'minute_image_batches_total':15,
+        'minute_image_batches_completed':2,'minute_image_maximum_growth_bytes':16500,
+        'minute_image_unique_bytes_committed':20000,
+        'minute_image_plan':{'unique_bytes':173000,'hardlink_aliases':14000},
+        'progress':{'stage':stage,'batches_completed':2,'batches_total':15,
+                    'logical_bytes_processed':20000,'logical_bytes_total':173000}})
+    row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert row['phase']=='offline_minute_images' and row['completed_items']==2
+    public=ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),'tasks':[row]},now=NOW)
+    metric=public['tasks'][0]['metrics']
+    assert metric['candidate_compressed_minute_planned']==1
+    assert metric['candidate_image_batches_total']==15 and metric['candidate_image_batches_completed']==2
+    assert metric['candidate_image_maximum_growth_bytes']==16500
+    assert metric['candidate_image_hardlink_aliases']==14000
+    assert metric['candidate_E_shortfall_bytes']==0
+    assert row['eta_work']['completed_bytes']==20000
+
+
+@pytest.mark.parametrize('observed_owner',[None,123])
+def test_sdk_inventory_queued_behind_another_owner_job_is_not_reported_running(tmp_path,monkeypatch,observed_owner):
+    from stockagent.data_sync import offline_replay_policy as worker
+    from scripts import run_handoff_index_archive_queue as queue
+    name='offline-workset-finlab-sdk'
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'SOURCE_OVERRIDES',{name:tmp_path/'C'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    monkeypatch.setattr(queue,'lock_owner_pid',lambda path:observed_owner if path.name=='owner.lock' else None)
+    save(tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json',{
+        'contract':worker.CONTRACT,'dataset':name,'state':'indexing','observed_at_epoch':NOW,
+        'progress':{'stage':'checking_source_namespace','inventory_items_completed':10,
+                    'inventory_items_total':100}})
+    row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert row['state']=='waiting' and row['reason']=='offline_working_owner_queue'
+    assert row['phase']=='offline_working_inventory'
+    public=ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),
+        'tasks':[row]},now=NOW)
+    assert not public['tasks'][0]['eta'].get('completion_at_utc')
+
+
+@pytest.mark.parametrize('cleaned',[False,True])
+def test_sdk_E_transport_cleanup_does_not_claim_C_retirement_or_service_data_removed(tmp_path,monkeypatch,cleaned):
+    from stockagent.data_sync import offline_replay_policy as worker
+    from scripts import run_handoff_index_archive_queue as queue
+    name='offline-workset-shioaji-sdk'
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'SOURCE_OVERRIDES',{name:tmp_path/'C'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    monkeypatch.setattr(queue,'lock_owner_pid',lambda _:123)
+    save(tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json',{
+        'contract':worker.CONTRACT,'dataset':name,'state':'D_archive_committed',
+        'observed_at_epoch':NOW,'D_archive_committed':True,'source_identity':'a'*64,
+        'reader_handoff':{'state':'fixed_pin_ready'},
+        'working_set_handoff':{'state':'original_path_reads_E'},
+        'E_archive_cleanup':{'state':'completed' if cleaned else 'removing'},
+        'progress':{'stage':'retiring_C_payload' if cleaned else 'releasing_E_published_packs',
+                    'files_completed':5,'files_total':10}})
+    row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert row['phase']==('offline_replay_retire' if cleaned else 'offline_archive_cleanup')
+    public=ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),'tasks':[row]},now=NOW)
+    actual,=public['tasks']
+    assert actual['metrics']['candidate_E_clean']==int(cleaned)
+    assert actual['metrics']['candidate_C_retired']==0
+    assert actual['metrics']['candidate_mutable_E_workspace']==1
+    assert actual['complete_evidence'] is False and actual['eta']['state']!='completed'
+
+
+def test_D_transfer_rate_survives_stream_and_completed_object_events(tmp_path,monkeypatch):
+    from stockagent.data_sync import offline_replay_policy as worker
+    from scripts import run_handoff_index_archive_queue as queue
+    name='offline-workset-shioaji-sdk';owner=[123]
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'SOURCE_OVERRIDES',{name:tmp_path/'C'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    monkeypatch.setattr(queue,'lock_owner_pid',lambda _:owner[0])
+    path=tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json'
+    history={};generations=[]
+    for i,stage in enumerate(('installing_D_objects','streaming_D_object','installing_D_objects')):
+        value={'contract':worker.CONTRACT,'dataset':name,'state':'running','source_identity':'a'*64,
+               'observed_at_epoch':NOW+i*60,
+               'progress':{'stage':stage,'objects_completed':i,'objects_total':10,
+                           'encoded_bytes_installed':100+i*100,'encoded_bytes_total':1000}}
+        if stage=='streaming_D_object':
+            value['progress']['encoded_bytes_streamed']=250
+        save(path,value)
+        row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+        assert row['phase']=='offline_replay_publish' and row['complete_evidence'] is False
+        generations.append(row['generation'])
+        eta,history=ops.estimate(row,history,now=NOW+i*60)
+        if i:
+            assert eta['state']=='estimated' and eta['remaining_seconds']>0
+    assert len(set(generations))==1
+    original=json.loads(path.read_text())
+    for changed in ({'source_identity':'b'*64},{'owner':456},{'inventory':True}):
+        current=json.loads(json.dumps(original))
+        owner[0]=123
+        if changed.get('source_identity'):current['source_identity']=changed['source_identity']
+        if changed.get('owner'):owner[0]=changed['owner']
+        if changed.get('inventory'):
+            current['progress']={'stage':'validating_D_inventory','inventory_items_completed':2,
+                                 'inventory_items_total':10}
+        current['observed_at_epoch']=NOW+180
+        save(path,current)
+        different,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+        assert different['generation']!=generations[0]
+        reset,_=ops.estimate(different,history,now=NOW+180)
+        assert reset['state']=='sampling'
+
+
+@pytest.mark.parametrize('stage',[
+    'retirement_source_namespace','retirement_planning','retirement_plan_recheck'])
+def test_sdk_retirement_recheck_counts_are_not_reported_as_C_unlinks(tmp_path,monkeypatch,stage):
+    from stockagent.data_sync import offline_replay_policy as worker
+    from scripts import run_handoff_index_archive_queue as queue
+    name='offline-workset-finlab-sdk'
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'SOURCE_OVERRIDES',{name:tmp_path/'C'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    monkeypatch.setattr(queue,'lock_owner_pid',lambda _:123)
+    save(tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json',{
+        'contract':worker.CONTRACT,'dataset':name,'state':'running',
+        'observed_at_epoch':NOW,'D_archive_committed':True,'source_identity':'a'*64,
+        'progress':{'stage':stage,'inventory_items_completed':7,'inventory_items_total':10}})
+    row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert row['phase']=='offline_retirement_recheck'
+    assert row['completed_items']==7 and row['total_items']==10
+    public=ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),
+        'tasks':[row]},now=NOW)
+    actual,=public['tasks']
+    assert actual['phase_label']=='核對 C 回收計畫與固定來源索引'
+    assert actual['metrics']['candidate_C_retired']==0 and not actual['complete_evidence']
+
+
+def test_sdk_yield_for_ready_minute_is_a_journalled_wait_not_a_data_failure(tmp_path,monkeypatch):
+    from stockagent.data_sync import offline_replay_policy as worker
+    name='offline-workset-finlab-sdk'
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'SOURCE_OVERRIDES',{name:tmp_path/'C'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    save(tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json',{
+        'contract':worker.CONTRACT,'dataset':name,'state':'waiting_retry',
+        'observed_at_epoch':NOW,'D_archive_committed':True,'source_identity':'a'*64,
+        'E_archive_cleanup':{'state':'completed'},'error_type':'BlockingIOError',
+        'error':'SDK retirement yields to ready minute C handoff; source journal retained',
+        'progress':{'stage':'retiring_C_payload','files_completed':5,'files_total':10}})
+    row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert row['state']=='waiting' and row['reason']=='offline_sdk_yield_minute'
+    assert row['metrics']['candidate_E_clean']==1 and row['metrics']['candidate_C_retired']==0
+
+
+@pytest.mark.parametrize('fresh',[False,True])
+def test_old_sdk_identity_error_requires_newer_original_admission_before_queueing(tmp_path,monkeypatch,fresh):
+    from stockagent.data_sync import offline_replay_policy as worker
+    name='offline-workset-finlab-sdk'
+    monkeypatch.setattr(worker,'ENROLLED',{name:'fixture'})
+    monkeypatch.setattr(worker,'SOURCE_OVERRIDES',{name:tmp_path/'C'})
+    monkeypatch.setattr(worker,'refresh_working_sets',lambda:{})
+    root=tmp_path/'migration/offline-replay-pairs-v1'/name
+    save(root/'status.json',{'contract':worker.CONTRACT,'dataset':name,'state':'waiting_retry',
+        'observed_at_epoch':NOW,'error':'working-set fixed source identity differs'})
+    original=(root/'status.json').read_bytes()
+    save(root/'admission-audit.json',{'contract':worker.CONTRACT+'.admission_audit','dataset':name,
+        'state':'queued','exact_inventory_pending':True,'observed_at_epoch':NOW+(60 if fresh else -60)})
+    row,=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert row['state']==('waiting' if fresh else 'blocked')
+    if fresh:
+        assert row['reason']=='offline_working_readmitted' and not row['complete_evidence']
+    assert (root/'status.json').read_bytes()==original
+
+
+def test_offline_candidate_public_stages_and_shared_ledger_blocker(tmp_path):
+    from stockagent.data_sync.offline_replay_policy import CONTRACT
+    name = 'offline-candidate-close-20261112'
+    path = tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json'
+    save(path, {'contract': CONTRACT, 'dataset': name, 'state': 'waiting_retry',
+                'observed_at_epoch': NOW, 'error': 'offline candidate external hardlinks retain live source names'})
+    row = next(r for r in ops.offline_replay_pair_tasks(tmp_path, workspace_checked=True) if r['subject'] == name)
+    row['checked_at_utc'] = ops.iso(NOW)
+    result = ops.public_status({'contract': ops.CONTRACT, 'observed_at_utc': ops.iso(NOW), 'tasks': [row]}, now=NOW)
+    actual = result['tasks'][0]
+    assert actual['subject'] == name and actual['reason_code'] == 'offline_replay_shared_live'
+    assert actual['metrics']['candidate_C_retired'] == 0
+    assert actual['eta']['completion_at_utc'] is None
+
+
+def test_offline_candidate_large_file_eta_uses_bytes_not_file_count():
+    row = ops.task('offline_replay_pair', 'fixture', state='running', phase='offline_replay_pack',
+                   observed=NOW, generation='g', done_items=4, total_items=10000,
+                   done_bytes=1000, total_bytes=10000)
+    _eta, history = ops.estimate(row, {}, now=NOW)
+    later = {**row, 'completed_bytes': 2000, 'observed_at_utc': ops.iso(NOW+60)}
+    eta, history = ops.estimate(later, history, now=NOW+60)
+    assert eta['unit'] == 'bytes'
+    assert 'items' not in history
+
+
+def test_offline_minute_projection_remains_fresh_during_slow_general_inventory(tmp_path):
+    from stockagent.data_sync.offline_replay_policy import CONTRACT
+    name = 'offline-candidate-recovery-20261111'
+    path = tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json'
+    value = {'contract': CONTRACT, 'dataset': name, 'state': 'running', 'observed_at_epoch': NOW,
+             'source_identity': 'a'*64, 'files': 20, 'logical_bytes': 10000,
+             'progress': {'stage': 'streaming_source_into_E_packs', 'files_completed': 5,
+                          'logical_bytes_processed': 1000}}
+    save(path, value)
+    _projection, history = ops.offline_replay_projection(tmp_path, {}, now=NOW)
+    value['observed_at_epoch'] += 60
+    value['progress']['logical_bytes_processed'] = 2000
+    save(path, value)
+    projection, _history = ops.offline_replay_projection(tmp_path, history, now=NOW+60)
+    old = {'contract': ops.CONTRACT, 'observed_at_utc': ops.iso(NOW-3600),
+           'tasks': [], 'offline_replay_projection': projection}
+    public = ops.public_status(old, now=NOW+60)
+    row = next(r for r in public['tasks'] if r['subject'] == name)
+    assert row['stale'] is False and row['progress']['completed_bytes'] == 2000
+    assert public['observed_at_utc'] == old['observed_at_utc']
+    projection['tasks'][0]['kind'] = 'migration'
+    assert not ops.public_status(old, now=NOW+60)['tasks']
+
+
+@pytest.mark.parametrize('damage',['none','duplicate','wrong_kind','wrong_subject','unknown_task'])
+def test_optional_SSD_cache_projection_preserves_all_current_handoffs_and_its_own_clock(tmp_path,damage):
+    from stockagent.data_sync import offline_replay_policy as worker
+    name='offline-replay-multibasis22'
+    save(tmp_path/'migration/offline-replay-pairs-v1'/name/'status.json',{
+        'contract':worker.CONTRACT,'dataset':name,'state':'running','observed_at_epoch':NOW,
+        'files':20,'logical_bytes':1000,'progress':{'stage':'retiring_C_payload',
+            'files_completed':10,'files_total':20,'logical_bytes_processed':500}})
+    projection,_=ops.offline_replay_projection(tmp_path,{},now=NOW)
+    cache=ops.task('minute_reader_cache','offline-workset-minute-parity',state='completed',
+        phase='minute_reader_cache_ready',observed=NOW,done_items=2,total_items=2,proof=True)
+    cache['subject']='offline-workset-minute-parity'
+    cache['checked_at_utc']=ops.iso(NOW)
+    projection['tasks'].append(cache)
+    if damage=='duplicate':projection['tasks'].append(dict(cache))
+    elif damage=='wrong_kind':cache['kind']='migration'
+    elif damage=='wrong_subject':cache['subject']='offline-workset-finlab-sdk'
+    elif damage=='unknown_task':cache['id']='f'*24
+    projection['identity_sha256']=hashlib.sha256(json.dumps(
+        {k:v for k,v in projection.items() if k!='identity_sha256'},
+        sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
+    old={'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW-3600),
+         'tasks':[],'offline_replay_projection':projection}
+    public=ops.public_status(old,now=NOW)
+    if damage!='none':
+        assert not public['tasks']
+        return
+    row=next(r for r in public['tasks'] if r['subject']==name)
+    assert not row['stale'] and row['progress']['completed_items']==10
+    actual=next(r for r in public['tasks'] if r['kind']=='minute_reader_cache')
+    assert not actual['stale'] and actual['state']=='completed'
+    assert len(public['tasks'])==len(projection['tasks'])
 
 
 def test_offline_replay_completion_requires_D_retirement_and_E_cleanup(tmp_path):
@@ -62,10 +1417,50 @@ def test_offline_replay_blocked_reason_explains_consumer_and_capacity(tmp_path):
     save(path, value)
     first, *_ = ops.offline_replay_pair_tasks(tmp_path, workspace_checked=True)
     assert first['reason'] == 'offline_replay_consumer_busy'
+    value['error'] = 'archived working set has an old C inode consumer'
+    save(path,value)
+    first,*_=ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert first['reason']=='offline_replay_consumer_busy'
     value['error'] = 'D free space is below offline replay install and reserve'
     save(path, value)
     first, *_ = ops.offline_replay_pair_tasks(tmp_path, workspace_checked=True)
     assert first['reason'] == 'offline_replay_capacity'
+    value.update(error='E workspace lacks physical/guest verification headroom', error_type='WorkspaceHeadroom')
+    save(path, value)
+    first, *_ = ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    assert first['reason'] == 'source_workspace_headroom_previous'
+
+
+def test_sdk_retry_keeps_committed_C_counts_and_labels_the_actual_dependency(tmp_path,monkeypatch,sdk_workset):
+    from stockagent.data_sync import offline_replay_policy as worker
+    from scripts import run_handoff_index_archive_queue as queue
+
+    dataset = sdk_workset
+    path = tmp_path/'migration/offline-replay-pairs-v1'/dataset/'status.json'
+    monkeypatch.setattr(queue,'lock_owner_pid',lambda _path: 123)
+    value = {'contract':worker.CONTRACT,'dataset':dataset,'state':'D_archive_committed',
+        'source_identity':'a'*64,'observed_at_epoch':NOW,'progress':{'stage':'releasing_E_published_packs'},
+        'D_archive_committed':True,'E_archive_cleanup':{'state':'completed'},
+        'C_retirement_progress':{'files_completed':1200,'files_total':4000,
+            'allocated_bytes_reclaimed':5242880,'allocated_bytes_total':16777216}}
+    save(path,value)
+    observed = ops.offline_replay_pair_tasks(tmp_path,workspace_checked=True)
+    row = next(row for row in observed if row['subject']==dataset)
+    assert row['phase'] == 'offline_retirement_dependencies'
+    assert row['metrics']['candidate_C_files_reclaimed'] == 1200
+    assert row['metrics']['candidate_C_allocated_bytes_reclaimed'] == 5242880
+    value.update(state='waiting_retry', error='archived working set has an old C inode consumer',
+                 progress={'stage':'waiting_C_inode_references'})
+    save(path,value)
+    projection,_ = ops.offline_replay_projection(tmp_path,{},now=NOW)
+    public = ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),'tasks':[],
+        'offline_replay_projection':projection},now=NOW)
+    row = next(row for row in public['tasks'] if row['subject']==dataset)
+    assert row['phase'] == 'offline_retirement_dependencies'
+    assert row['state'] == 'blocked' and row['reason_code'] == 'offline_replay_consumer_busy'
+    assert row['metrics']['candidate_C_files_reclaimed'] == 1200
+    assert row['lifecycle_forecast']['state'] == 'blocked'
+    assert row['eta']['completion_at_utc'] is None
 
 
 def test_pinned_research_retirements_have_safe_distinct_public_categories(tmp_path):
@@ -205,6 +1600,183 @@ def test_foreign_head_monitor_distinguishes_peer_wait_from_retirement(tmp_path):
     assert len(public['tasks']) == 2 and all(not item['complete_evidence'] for item in public['tasks'])
     assert str(tmp_path) not in json.dumps(public) and 'dataset-a' not in json.dumps(public)
     assert ops.foreign_head_handoff_tasks(tmp_path, workspace_checked=False) == []
+
+
+@pytest.mark.parametrize('age,expected', [(0, 'blocked'), (13*3600, 'waiting'), (-121, 'waiting')])
+def test_zero_exact_handoff_candidates_does_not_hide_other_current_source_heads(tmp_path, age, expected):
+    now = time.time()
+    (tmp_path/'migration/authoritative-head-handoffs').mkdir(parents=True)
+    save(tmp_path/'migration/source-local-exact-repack/foreign-head-handoff-status.json', {
+        'contract': 'stockagent.foreign_head_handoff_queue.v1', 'apply': True,
+        'observed_at_epoch': now, 'candidate_count': 0})
+    layout = {'contract': 'stockagent.d_pack_layout_inventory.v1.presence',
+              'observed_at_utc': ops.iso(now-age), 'dataset_inventory': [
+                  {'authority': 'public', 'dataset': 'private/path/not-for-browser', 'current_layout': 'mixed'}]}
+    row, = ops.foreign_head_handoff_tasks(tmp_path, workspace_checked=True, layout=layout, now=now)
+    assert row['state'] == expected and row['complete_evidence'] is False
+    public = ops.public_status({'contract': ops.CONTRACT, 'observed_at_utc': ops.iso(now),
+                                'tasks': [row]}, now=now)
+    if expected == 'blocked':
+        assert public['tasks'][0]['reason_code'] == 'foreign_head_mixed_sources'
+        assert public['tasks'][0]['eta']['completion_at_utc'] is None
+    assert 'private/path' not in json.dumps(public)
+
+
+def test_every_registered_operation_has_a_public_scope():
+    assert set(ops.LABELS) <= set(ops.SCOPES)
+
+
+def test_interrupted_carrier_native_launch_timeout_retries_without_identity_failure(tmp_path, monkeypatch):
+    from stockagent.data_sync import interrupted_carrier_placement as placement
+    monkeypatch.setattr(placement, 'D', tmp_path/'destination')
+    monkeypatch.setattr(placement, 'OBSERVATION', tmp_path/'observation.json')
+    monkeypatch.setattr(placement, '_journal', lambda: {'state':'copying', 'direction':'to_d',
+        'observed_at_epoch':1, 'bytes':placement.SIZE})
+    save(placement.OBSERVATION, {'state':'deferred','reason':'WSL UtilAcceptVsock: accept4 failed 110'})
+    row, = ops.interrupted_carrier_tasks(now=NOW)
+    assert row['state'] == 'waiting' and row['reason'] == 'interrupted_carrier_native_bridge'
+    assert 'accept4' not in str(view(row))
+    save(placement.OBSERVATION, {'state':'deferred','reason':'interrupted_carrier_source_generation_differs'})
+    row, = ops.interrupted_carrier_tasks(now=NOW)
+    assert row['state'] == 'blocked' and row['reason'] == 'retirement_identity'
+
+
+def test_interrupted_carrier_copy_and_receipt_are_distinct(tmp_path, monkeypatch):
+    from stockagent.data_sync import interrupted_carrier_placement as placement
+
+    target = tmp_path/'carrier'
+    target.with_name('carrier.copying').write_bytes(b'x'*16)
+    monkeypatch.setattr(placement, 'E', target)
+    monkeypatch.setattr(placement, 'OBSERVATION', tmp_path/'observation.json')
+    receipt = {'state':'copying', 'direction':'to_e', 'observed_at_epoch':NOW,
+               'bytes':placement.SIZE, 'private_reference':str(target)}
+    monkeypatch.setattr(placement, '_journal', lambda: receipt)
+    task, = ops.interrupted_carrier_tasks(now=NOW)
+    assert task['completed_bytes'] == 16 and not task['complete_evidence']
+    assert task['phase'] == 'copying_interrupted_carrier_to_E'
+    receipt.update(state='on_E', destination_sha256_verified=True)
+    parked, = ops.interrupted_carrier_tasks(now=NOW)
+    assert parked['completed_bytes'] == placement.SIZE and not parked['complete_evidence']
+    assert placement.pending_return() == 1 and parked['state'] == 'waiting'
+    public = ops.public_status({'contract':ops.CONTRACT, 'observed_at_utc':ops.iso(NOW),
+                                'tasks':[parked]}, now=NOW)
+    assert public['tasks'][0]['phase'] == 'interrupted_carrier_on_E'
+    assert str(tmp_path) not in json.dumps(public)
+    receipt.update(state='returned', direction='to_d')
+    returned, = ops.interrupted_carrier_tasks(now=NOW)
+    assert returned['complete_evidence'] and placement.pending_return() == 0
+
+
+def test_build_retirement_keeps_original_phase_and_allocations_after_the_queue_drains(tmp_path):
+    path=tmp_path/'status.json'
+    receipt=dict(contract='stockagent.expired_build_restore.v1',state='checking_expired_build',eligible_leases=1,
+        observed_at_epoch=NOW, dataset='private-dataset',snapshot_id='private-build-id',
+        progress=dict(stage='verify-cold-objects',completed_bytes=29,total_bytes=37))
+    save(path, receipt)
+    row,=ops.expired_build_restore_tasks(path)
+    assert row['completed_bytes']==29 and row['total_bytes']==37 and not row['complete_evidence']
+    assert 'private-build-id' not in json.dumps(view(row))
+    receipt.update(state='no_expired_build_leases',eligible_leases=0,
+        last_retirement=dict(manifest_sha256='f'*64,encoded_and_E_SHA_checked=True,full_D_decode=False,
+                             observed_at_epoch=NOW-60,reclaimed_single_link_bytes=71))
+    save(path,receipt)
+    row,=ops.expired_build_restore_tasks(path)
+    public,=view(row)['tasks']
+    assert public['complete_evidence'] and public['metrics']['archive_E_reclaimed_bytes']==71
+    assert public['phase']=='build_restore_retired' and public['observed_at_utc']==ops.iso(NOW-60)
+    receipt['last_retirement']['manifest_sha256']='wrong'
+    save(path,receipt)
+    assert not ops.expired_build_restore_tasks(path)
+
+
+def test_idle_research_capacity_receipt_separates_active_readback_from_reclaim(tmp_path):
+    path = tmp_path / 'idle-research.json'
+    receipt = {'contract': 'stockagent.archived_working_sets.v1.idle_research_retirement',
+               'observed_at_epoch': NOW, 'state': 'checking_research_copy', 'target_bytes': 96 * 1024**3,
+               'available_bytes': 81 * 1024**3}
+    save(path, receipt)
+    row, = ops.idle_research_restore_tasks(path)
+    assert row['state'] == 'running' and row['phase'] == 'build_restore_tree'
+    assert not row['complete_evidence'] and row['completed_bytes'] is None
+    event = {'stage': 'verify-cold-objects', 'completed_items': 2, 'total_items': 3,
+             'completed_bytes': 7, 'total_bytes': 9}
+    save(path, {**receipt, 'check_started_at_epoch': NOW-5, 'progress': event})
+    row, = ops.idle_research_restore_tasks(path)
+    assert row['phase'] == 'verify-cold-objects' and row['completed_bytes'] == 7
+    assert row['total_bytes'] == 9 and row['complete_evidence'] is False
+    save(path, {**receipt, 'check_started_at_epoch': NOW-1, 'progress': event})
+    retry, = ops.idle_research_restore_tasks(path)
+    assert retry['generation'] != row['generation']
+    save(path, {**receipt, 'state': 'target_met', 'available_bytes': 100 * 1024**3,
+                'reclaimed_single_link_bytes': 19 * 1024**3})
+    row, = ops.idle_research_restore_tasks(path)
+    assert row['state'] == 'completed' and row['complete_evidence']
+    assert row['metrics']['archive_E_reclaimed_bytes'] == 19 * 1024**3
+
+
+def test_frozen_preparation_status_reports_phases_without_private_paths(tmp_path):
+    path = tmp_path / 'status.json'
+    receipt = dict(contract='stockagent.frozen_preparation_retirement.v1', observed_at_epoch=NOW,
+        state='verifying', completed_items=0, progress={'dataset':'private-state',
+            'stage':'packing-frozen-database','completed_bytes':20,'total_bytes':32})
+    path.write_text(json.dumps(receipt))
+    rows = ops.frozen_preparation_retirement_tasks(path)
+    assert rows[0]['state'] == 'running' and rows[0]['completed_bytes'] == 20
+    assert rows[0]['phase'] == 'encode-and-check-receipts'
+    assert rows[0]['complete_evidence'] is False
+    receipt['completed_items'] = 1
+    path.write_text(json.dumps(receipt))
+    next_batch, = ops.frozen_preparation_retirement_tasks(path)
+    assert next_batch['generation'] != rows[0]['generation']
+    next_batch['eta'] = {'state':'estimated', 'remaining_seconds':60, 'completion_at_utc':ops.iso(NOW+60)}
+    local = ops.public_status({'contract':ops.CONTRACT, 'observed_at_utc':ops.iso(NOW),
+                               'tasks':[next_batch]}, now=NOW)['local_migration_eta']
+    assert local['known_completion_at_utc'] == ops.iso(NOW+60)
+    receipt.update(state='headroom_met', progress=None, reclaimed_allocated_bytes=64,
+                   completed_items=1, completed=[{'state':'retired', 'D_readback':True,
+                       'reclaimed_allocated_bytes':64,'stage':'/private/source-path'}])
+    path.write_text(json.dumps(receipt))
+    public = ops.public_status({'contract':ops.CONTRACT, 'observed_at_utc':ops.iso(NOW),
+                                'tasks':ops.frozen_preparation_retirement_tasks(path)}, now=NOW)
+    row = public['tasks'][0]
+    assert row['complete_evidence'] and row['metrics']['archive_E_reclaimed_bytes'] == 64
+    assert '/private/source-path' not in json.dumps(public)
+
+    receipt.update(completed=[], completed_items=0, reclaimed_allocated_bytes=0,
+                   decision={'state':'headroom_met', 'available_bytes':128, 'target_bytes':96})
+    path.write_text(json.dumps(receipt))
+    row, = ops.frozen_preparation_retirement_tasks(path)
+    assert row['state'] == 'completed' and row['phase'] == 'archive_return_ready'
+    assert row['metrics']['archive_E_reclaimed_bytes'] == 0
+
+
+def test_frozen_retirement_queue_reports_candidate_separately_from_freed_bytes(tmp_path):
+    path = tmp_path/'status.json'
+    save(path, {'contract':'stockagent.frozen_preparation_retirement.v1','observed_at_epoch':NOW,
+        'state':'verifying','reclaimed_allocated_bytes':7,'progress':{'dataset':'news-fulltext-local',
+            'stage':'waiting_catalog_retirement_turn','allocated_bytes':1000}})
+    row, = ops.frozen_preparation_retirement_tasks(path)
+    assert row['state']=='waiting' and row['phase']=='waiting_catalog_retirement_turn'
+    visible, = view(row)['tasks']
+    assert visible['metrics']['archive_E_reclaimed_bytes']==7
+    assert visible['metrics']['archive_E_candidate_bytes']==1000
+    assert not visible['complete_evidence']
+
+
+def test_local_forecast_includes_unattributed_archives_and_reader_handoffs():
+    now = time.time()
+    rows = [ops.task('staged_cold_attribution', 'legacy-objects', state='blocked', observed=now,
+                     reason='staged_cold_unresolved'),
+            ops.task('foreign_head_handoff', 'heads', state='blocked', observed=now,
+                     reason='foreign_head_mixed_sources')]
+    public = ops.public_status({'contract': ops.CONTRACT, 'observed_at_utc': ops.iso(now),
+                                'tasks': rows}, now=now)
+    assert public['local_migration_eta']['blocked_tasks'] == 2
+    assert public['local_migration_eta']['unestimated_tasks'] == 2
+    for stage in public['flow']:
+        if stage['id'] in {'identify_legacy', 'head_handoff'}:
+            assert stage['branch'] == 'local_migration' and stage['required_for_local_migration']
+            assert stage['blocked_tasks'] == 1 and stage['known_current_step_completion_at_utc'] is None
 
 
 @pytest.mark.parametrize(('state', 'phase', 'reason'), [
@@ -1146,7 +2718,12 @@ def test_latest_selection_displays_uncompared_prior_values(tmp_path, name, monke
         assert row()['state'] == 'completed' and row()['phase'] == 'handoff_index_public_fixed_covered'
     comparison['counters']['conflict'] = 1
     save(root/(name+'.diff-status.json'), comparison)
-    assert not row()['complete_evidence'], 'a changed later head still needs its own coverage decision'
+    if name in {'legacy-parquet', 'free-public-context'}:
+        assert not row()['complete_evidence'], 'equal-only selection cannot certify a changed later head'
+    else:
+        assert row()['complete_evidence'] and row()['phase'] == 'handoff_index_public_latest_selected'
+        assert row()['metrics']['uncompared_changed_members'] == 12
+        # Completion certifies the fixed selection, not future value coverage.
     comparison['public_manifest_sha256'] = 'e'*64
     save(root/(name+'.diff-status.json'), comparison)
     promotion['old_historical_value_coverage'] = 'complete'
@@ -1499,6 +3076,18 @@ def test_private_head_retirement_does_not_claim_public_head_recheck(tmp_path):
     assert 'head_transition_recheck' not in view(row)['tasks'][0]['metrics']
 
 
+def test_large_retirement_queue_keeps_active_blocker_visible(tmp_path):
+    path = tmp_path/'migration/source-local-exact-repack/retirement-queue-status.json'
+    history = [{'dataset': None, 'internal_receipt': 'x'*1024}] * 1200
+    active = {'dataset': 'okx', 'old_manifest_sha256': 'a'*64, 'mode': 'direct',
+              'state': 'waiting_retry', 'reason': 'retirement_pinned', 'retry_after_epoch': NOW+60}
+    save(path, {'contract': 'stockagent.source_local_repack_queue.v1.retirement-status',
+                'observed_at_epoch': NOW, 'entries': [*history, active]})
+    row, = ops.source_repack_retirement_tasks(tmp_path, workspace_checked=True)
+    assert row['subject'] == 'okx' and row['state'] == 'blocked'
+    assert row['reason'] == 'retirement_pinned' and not row['complete_evidence']
+
+
 def test_repack_retirement_cards_bind_each_fixed_source_generation(tmp_path):
     root = tmp_path/'migration/source-local-exact-repack'
     name, current, older, newer = 'forex-frankfurter', 'a'*64, 'b'*64, 'c'*64
@@ -1605,6 +3194,102 @@ def test_historical_index_candidates_remain_separate_from_attribution_and_nas_ac
     assert 'staged_index_new_objects' not in row['metrics']
 
 
+def test_staged_lineage_preservation_and_remote_schedule_keep_independent_clocks(tmp_path):
+    from scripts.attribute_staged_manifest_sources import CONTRACT,identity
+    from scripts.staged_source_lineage import CONTRACT as preservation_contract
+    root=tmp_path/'migration/d-cold-object-staging-v1';root.mkdir(parents=True)
+    primary={'contract':'stockagent.staged_cold_orphan_attribution.v1','state':'metadata_attributed',
+        'input_identity_sha256':'a'*64,'payloads_read':False,'complete_dataset_reconstructed':False,
+        'deletion_authorized':False,'object_count':525,'attributed_objects':249,
+        'object_bytes':1000,'attributed_bytes':200,'last_checked_at_epoch':NOW,
+        'inventory_errors':[],'deferred_batches':[]}
+    save(root/'orphan-attribution-v1.json',primary)
+    def fixed(path,value):
+        value['identity_sha256']=identity(value);save(root/path,value)
+    fixed('orphan-manifest-sources-v1.json',{'contract':CONTRACT,'primary_input_identity_sha256':'a'*64,
+        'object_count':525,'deletion_authorized':False,'current_NAS_readback':False,
+        'source_unresolved_objects':247,'source_unresolved_bytes':600,'manifest_mapped_objects':0,
+        'additional_source_mapped_objects':0,'lineage_mapped_objects':29,'lineage_mapped_bytes':200,
+        'source_lookup_request_identity_sha256':'b'*64,'source_lookup_requested_objects':276})
+    fixed('orphan-source-reply-status-v1.json',{'contract':CONTRACT+'.peer-status',
+        'request_identity_sha256':'b'*64,'primary_input_identity_sha256':'a'*64,
+        'current_NAS_readback':False,'deletion_authorized':False,'peer_replies_validated':1,
+        'peer_latest_reply_epoch':NOW-300,'peer_latest_unresolved_objects':276,
+        'peer_resume_cursor':{'candidate_snapshot_ids':['c'*64]*15,'next_candidate_index':0,
+            'reason':'original_repository_exclusive_lock_preflight_previously_failed_exit_11',
+            'scheduler':{'individual_job_next_retry_at_utc':None}}})
+    fixed('closed-owner-preservation-status-v1.json',{'contract':preservation_contract,'NAS_accepted':False,
+        'groups':[{'state':'retired','objects':29,'bytes':200,'reclaimed_allocated_bytes':4096,
+                   'archive_stored_bytes':150,'archive_payload_objects':1}]})
+    row,=ops.staged_cold_attribution_tasks(tmp_path,workspace_checked=True)
+    assert row['completed_items']==29 and row['total_items']==276 and row['observed_at_utc']==ops.iso(NOW)
+    assert ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),'tasks':[row]},now=NOW)[
+        'tasks'][0]['progress']['percent']==round(29/276*100,2)
+    assert row['state']=='blocked' and not row['complete_evidence']
+    m=row['metrics']
+    assert m['staged_lineage_objects']==29 and m['staged_preserved_objects']==29
+    assert m['staged_peer_unresolved']==276 and m['staged_source_unresolved_objects']==247
+    assert m['staged_peer_snapshot_checked']==0 and m['staged_peer_retry_scheduled']==0
+    assert m['staged_peer_reply_epoch']==NOW-300 and m['staged_original_reclaimed_bytes']==4096
+
+
+def test_local_staged_progress_does_not_inherit_an_old_remote_blocker(tmp_path):
+    from scripts.attribute_staged_manifest_sources import CONTRACT, identity
+    from scripts.staged_local_evidence import CONTRACT as local_contract
+    root = tmp_path/'migration/d-cold-object-staging-v1'; root.mkdir(parents=True)
+    primary = {'contract': 'stockagent.staged_cold_orphan_attribution.v1', 'state': 'metadata_attributed',
+        'input_identity_sha256': 'a'*64, 'payloads_read': False, 'complete_dataset_reconstructed': False,
+        'deletion_authorized': False, 'object_count': 525, 'attributed_objects': 249,
+        'object_bytes': 1000, 'attributed_bytes': 200, 'last_checked_at_epoch': NOW,
+        'inventory_errors': [], 'deferred_batches': []}
+    save(root/'orphan-attribution-v1.json', primary)
+    def fixed(name, value):
+        value['identity_sha256'] = identity(value); save(root/name, value)
+    fixed('orphan-manifest-sources-v1.json', {'contract': CONTRACT,
+        'lookup_scope': 'local_only', 'primary_input_identity_sha256': 'a'*64,
+        'object_count': 525, 'deletion_authorized': False, 'current_NAS_readback': False,
+        'source_unresolved_objects': 247, 'source_unresolved_bytes': 600, 'manifest_mapped_objects': 0,
+        'additional_source_mapped_objects': 0, 'lineage_mapped_objects': 29, 'lineage_mapped_bytes': 200,
+        'source_lookup_request_identity_sha256': 'b'*64, 'source_lookup_requested_objects': 276})
+    fixed('orphan-source-reply-status-v1.json', {'contract': CONTRACT+'.peer-status',
+        'request_identity_sha256': 'b'*64, 'primary_input_identity_sha256': 'a'*64,
+        'current_NAS_readback': False, 'deletion_authorized': False, 'peer_replies_validated': 1,
+        'peer_latest_reply_epoch': NOW-300, 'peer_latest_unresolved_objects': 276})
+    fixed('closed-local-evidence-status-v1.json', {'contract': local_contract,
+        'journals_checked': 100, 'journals_total': 100, 'metadata_cache_hits': 99,
+        'bytes_read': 4096, 'elapsed_seconds': 0.5, 'errors': [], 'observed_at_epoch': NOW-10,
+        'source_payloads_read': False, 'deletion_authorized': False})
+    row, = ops.staged_cold_attribution_tasks(tmp_path, workspace_checked=True)
+    assert row['reason'] == 'staged_local_source_unresolved' and not row['complete_evidence']
+    assert row['metrics']['staged_local_lookup_only'] == 1
+    assert row['metrics']['staged_source_unresolved_objects'] == 247
+    assert row['metrics']['staged_evidence_journals_checked'] == 100
+    assert row['metrics']['staged_evidence_checked_epoch'] == NOW-10
+    public = view(row)['tasks'][0]
+    assert public['metrics']['staged_evidence_bytes_read'] == 4096
+    assert public['eta']['completion_at_utc'] is None
+
+
+def test_staged_projection_can_refresh_one_task_without_renewing_a_slow_census(tmp_path):
+    from scripts.attribute_staged_manifest_sources import identity
+    now=NOW
+    source=ops.task('staged_cold_attribution','staged-objects',state='blocked',phase='staged_cold_attributed',
+        observed=now,done_items=278,total_items=525,reason='staged_source_reply_unresolved')
+    source['checked_at_utc']=ops.iso(now)
+    projection={'contract':'stockagent.staged_source_projection.v1','observed_at_utc':ops.iso(now),'tasks':[source]}
+    projection['identity_sha256']=identity(projection)
+    old=ops.task('retirement','other',state='running',observed=now-3600)
+    raw={'contract':ops.CONTRACT,'observed_at_utc':ops.iso(now-3600),'tasks':[old],
+         'staged_source_projection':projection}
+    public=ops.public_status(raw,now=now)
+    staged=next(row for row in public['tasks'] if row['kind']=='staged_cold_attribution')
+    assert not staged['stale'] and staged['progress']['completed_items']==278
+    assert next(row for row in public['tasks'] if row['kind']=='retirement')['stale']
+    assert public['state']=='stale'  # One source did not renew the whole observer.
+    projection['identity_sha256']='f'*64
+    assert not any(row['kind']=='staged_cold_attribution' for row in ops.public_status(raw,now=now)['tasks'])
+
+
 def test_reclaimed_summary_counts_WSL_retirements_without_D_or_vhdx_double_count():
     rows = [ops.task('handoff_source_repack', 'a', state='completed', phase='handoff_source_retired',
                      observed=NOW, proof=True, metrics={'reclaimed_allocated_bytes': 100}),
@@ -1674,6 +3359,85 @@ def _windows_maintenance_fixture(tmp_path):
             'state': 'expanded_and_guest_filesystem_verified', 'readback': 'filesystem verified',
             'after': {'virtual_bytes': 3298534883328}}}
     return preparation, tmp_path / 'receipts', value
+
+
+def test_local_migration_eta_includes_the_current_SDK_queue_phase():
+    row=ops.task('offline_replay_pair','offline-workset-shioaji-sdk',state='running',
+        phase='offline_working_copy',observed=NOW,done_items=50,total_items=100)
+    row['subject']='offline-workset-shioaji-sdk'
+    row['eta']={'state':'estimated','completion_at_utc':ops.iso(NOW+600),
+                'remaining_seconds':600,'rate_per_second':1,'unit':'items'}
+    result=view(row)
+    assert result['local_migration_eta']['estimated_tasks']==1
+    assert result['local_migration_eta']['known_completion_at_utc']==ops.iso(NOW+600)
+    assert result['local_migration_eta']['state']=='partial'
+
+
+@pytest.mark.parametrize('stage,expected',[('waiting_sdk_checkpoint','waiting'),
+    ('graceful_stop_requested','running'),('new_owner_adopted','completed'),('blocked_code_changed','blocked')])
+def test_offline_rollout_receipt_needs_bound_plan_and_new_original_owner(tmp_path,stage,expected):
+    path=tmp_path/'service_data/operations/offline_migration_rollout/status.json'
+    value={'contract':'stockagent.offline_migration_checkpoint_rollout.v1','state':stage,
+        'observed_at_epoch':NOW,'next_check_at_epoch':NOW+60,'force_kill':False,
+        'plan_sha256':'a'*64,'new_python_pid':123}
+    save(path,value);rows=ops.offline_migration_rollout_tasks(tmp_path)
+    assert len(rows)==1 and rows[0]['state']==expected
+    assert rows[0]['complete_evidence']==(expected=='completed')
+    if expected=='completed':
+        value.pop('new_python_pid');save(path,value)
+        assert not ops.offline_migration_rollout_tasks(tmp_path)[0]['complete_evidence']
+    value['force_kill']=True;save(path,value)
+    assert ops.offline_migration_rollout_tasks(tmp_path)==[]
+
+
+@pytest.mark.parametrize('target', [3298534883328, 3435973836800, 3699998982144])
+def test_windows_maintenance_v2_binds_the_selected_E_capacity(tmp_path,target):
+    preparation, receipts, value = _windows_maintenance_fixture(tmp_path)
+    plan = json.loads(preparation.read_text())
+    plan.update(contract='stockagent.windows_c_compaction_e_preparation.v2', data_target_bytes=target)
+    save(preparation,plan)
+    value['data_expansion']['target_bytes']=target
+    value['data_expansion']['after']['virtual_bytes']=target
+    save(receipts/'latest-c-e-maintenance.json',value)
+    rows=ops.windows_storage_tasks(preparation,receipt_root=receipts,now=NOW+60)
+    assert len(rows)==2 and all(row['complete_evidence'] for row in rows)
+    value['data_expansion']['target_bytes']=target-1048576
+    save(receipts/'latest-c-e-maintenance.json',value)
+    assert all(not row['complete_evidence'] for row in ops.windows_storage_tasks(
+        preparation,receipt_root=receipts,now=NOW+60))
+
+
+@pytest.mark.parametrize('target', [3298534883327, 3298534883329, 3700000000000, 4*1024**4])
+def test_windows_maintenance_v2_rejects_outside_or_misaligned_E_capacity(tmp_path,target):
+    preparation, receipts, _value = _windows_maintenance_fixture(tmp_path)
+    plan=json.loads(preparation.read_text())
+    plan.update(contract='stockagent.windows_c_compaction_e_preparation.v2',data_target_bytes=target)
+    save(preparation,plan)
+    assert ops.windows_storage_tasks(preparation,receipt_root=receipts,now=NOW+60)==[]
+
+
+@pytest.mark.parametrize('target', [3699998982144, 3734358720512])
+def test_online_data_growth_requires_exact_guest_proof_and_does_not_claim_C_compaction(tmp_path, target):
+    preparation, receipts, value = _windows_maintenance_fixture(tmp_path)
+    plan = json.loads(preparation.read_text())
+    plan.update(contract='stockagent.windows_c_compaction_e_preparation.v2',
+                mode='ExpandDataOnline', data_target_bytes=target)
+    save(preparation, plan)
+    value.update(mode='ExpandDataOnline', state='online-data-expanded-and-verified', recovery=None)
+    guest = dict(device='/dev/sdf', uuid='enrolled-data-uuid', block_bytes=target,
+                 filesystem_bytes=target, boot_id='fixed-original-boot', reserved_bytes=16*1024**3)
+    value['data_expansion'].update(target_bytes=target, after={'virtual_bytes':target},
+                                  guest_before=dict(guest), readback=dict(guest))
+    save(receipts/'latest-c-e-maintenance.json', value)
+    rows = ops.windows_storage_tasks(preparation, receipt_root=receipts, now=NOW+60)
+    assert len(rows) == 1 and rows[0]['kind'] == 'workspace_e_resize'
+    assert rows[0]['complete_evidence']
+    for key, invalid in [('filesystem_bytes', target-4096), ('uuid', 'different'),
+                         ('boot_id', 'different'), ('device','/dev/sdg'), ('reserved_bytes',0)]:
+        value['data_expansion']['readback'] = dict(guest, **{key: invalid})
+        save(receipts/'latest-c-e-maintenance.json', value)
+        assert not ops.windows_storage_tasks(preparation, receipt_root=receipts,
+                                            now=NOW+60)[0]['complete_evidence']
 
 
 def test_minute_cache_rebind_status_is_scoped_and_never_claims_source_completion(tmp_path):
@@ -1795,7 +3559,26 @@ def test_historical_c_maintenance_failure_does_not_block_current_migration_summa
     assert not result['tasks'][0]['historical_only'] and result['summary']['blocked'] == 1
 
 
-@pytest.mark.parametrize('change', ['uuid', 'capacity', 'filesystem', 'missing_filesystem', 'stale', 'future'])
+def test_current_larger_e_volume_satisfies_old_target_without_accepting_native_maintenance(tmp_path):
+    preparation, receipts, _ = _windows_maintenance_fixture(tmp_path)
+    plan = json.loads(preparation.read_text())
+    target, device, filesystem = 3734358720512, 4003220946944, 3939247210496
+    plan.update(contract='stockagent.windows_c_compaction_e_preparation.v2',
+                mode='ExpandDataOnline', data_target_bytes=target)
+    save(preparation, plan)
+    guest = dict(filesystem_uuid=plan['data_uuid'], virtual_bytes=device,
+                 filesystem_bytes=filesystem, observed_at_epoch=NOW+120)
+    row, = ops.windows_storage_tasks(preparation, receipt_root=receipts, now=NOW+120,
+                                     guest_e_observation=guest)
+    public = view(row, now=NOW+120)['tasks'][0]
+    assert public['complete_evidence'] and public['phase'] == 'windows_storage_capacity_observed'
+    assert public['metrics']['guest_e_capacity_bytes'] == device
+    assert public['metrics']['guest_e_target_bytes'] == target
+    assert public['metrics']['guest_e_filesystem_capacity_bytes'] == filesystem
+
+
+@pytest.mark.parametrize('change', ['uuid', 'capacity', 'filesystem', 'ungrown_filesystem',
+                                   'filesystem_exceeds_device', 'missing_filesystem', 'stale', 'future'])
 def test_live_e_capacity_rejects_unpaired_or_stale_observation(tmp_path, change):
     preparation, receipts, value = _windows_maintenance_fixture(tmp_path)
     value.update(state='needs-attention', errors=['old maintenance failed'], recovery=None)
@@ -1806,6 +3589,8 @@ def test_live_e_capacity_rejects_unpaired_or_stale_observation(tmp_path, change)
     if change == 'uuid': guest['filesystem_uuid'] = 'another-device'
     elif change == 'capacity': guest['virtual_bytes'] = 1024**4
     elif change == 'filesystem': guest['filesystem_bytes'] = 1024**4
+    elif change == 'ungrown_filesystem': guest['virtual_bytes'] = 4*1024**4
+    elif change == 'filesystem_exceeds_device': guest['filesystem_bytes'] = guest['virtual_bytes'] + 1
     elif change == 'missing_filesystem': del guest['filesystem_bytes']
     elif change == 'stale': guest['observed_at_epoch'] = NOW - 1000
     else: guest['observed_at_epoch'] = NOW + 121
@@ -2015,6 +3800,10 @@ def test_worker_handoff_observation_has_no_data_counter_or_acceptance_side_effec
     public = view(handoff)['tasks'][0]
     assert not public['complete_evidence'] and public['eta']['completion_at_utc'] is None
     assert '/private/' not in json.dumps(public) and candidate not in json.dumps(public)
+    for verified, phase in [(False,'workspace_worker_polling'), (True,'workspace_worker_readers_verified')]:
+        save(tmp_path/'worker-reload.json', {**worker,'candidate_polling':True,'polling_readers_verified':verified})
+        running = ops.workspace_transport_tasks(tmp_path)[-1]
+        assert running['phase']==phase and running['state']=='waiting' and not running['complete_evidence']
     worker.update(state='accepted', loaded_code_identity_sha256=candidate,
                   workflow_chains_preserved=True, postgres_and_temporal_server_not_restarted=True)
     save(tmp_path / 'worker-reload.json', worker)
@@ -2479,6 +4268,55 @@ def test_d_cleanup_observes_its_own_fixed_policy_without_counting_wsl(tmp_path):
     assert estimate['state'] == 'unknown' and estimate['reason'] == 'heterogeneous_workloads'
     save(state/'status.json', {'policy_identity_sha256': 'other'})
     assert ops.d_testing_cleanup_tasks(tmp_path, state)[0]['state'] == 'unknown'
+
+
+def test_duplicate_benchmark_dry_run_and_retirement_have_separate_progress(tmp_path):
+    from stockagent.data_sync import benchmark_duplicates
+    root = tmp_path / 'd-workflow-verified-duplicates-20261119'
+    plan = {'contract':benchmark_duplicates.CONTRACT, 'targets':[{'bytes':8193}]}
+    plan['identity_sha256'] = benchmark_duplicates.identity(plan)
+    save(root/'plan.json',plan)
+    receipt = {'contract':benchmark_duplicates.CONTRACT+'.progress','policy_identity_sha256':plan['identity_sha256'],
+               'apply':False,'targets_total':1,'removed':0,'protected':0,'absent_after_intent':0,'qualified':1,
+               'logical_bytes':8193,'processed_logical_bytes':8193,'state':'qualified','reclaimed_allocated_bytes':0,
+               'observed_at_epoch':NOW}
+    save(root/'status.json',receipt)
+    dry, = ops.d_testing_cleanup_tasks(tmp_path,tmp_path/'prior')
+    assert dry['completed_bytes']==8193 and dry['metrics']['discarded_allocated_bytes']==0
+    assert dry['state']=='waiting' and not dry['complete_evidence']
+    save(root/'status.json',{**receipt,'apply':True,'state':'complete','removed':1,'qualified':0,
+                             'reclaimed_allocated_bytes':12288})
+    applied, = ops.d_testing_cleanup_tasks(tmp_path,tmp_path/'prior')
+    assert applied['state']=='completed' and applied['complete_evidence']
+    assert applied['generation'] != dry['generation'] and applied['metrics']['discarded_allocated_bytes']==12288
+    save(root/'status.json',{**receipt,'policy_identity_sha256':'changed'})
+    bad, = ops.d_testing_cleanup_tasks(tmp_path,tmp_path/'prior')
+    assert bad['state']=='unknown'
+
+
+@pytest.mark.parametrize('version', [1, 2, 3])
+def test_E_benchmark_cleanup_is_separate_from_C_reclaimed_space(tmp_path,version):
+    from stockagent.data_sync.testing_disposition import WORKSPACE_TESTING_CONTRACT,identity
+    policy=dict(contract=WORKSPACE_TESTING_CONTRACT,authority_node_id='penguin',origin_node_id='penguin',
+        authorization='old performance copies discarded by user',decision='discard_without_preservation',
+        targets=[dict(base='workspace-benchmark',relative=(
+            'performance_cleanup_20261115/maps_flow' if version==3 else 'performance_upgrade_20261114'),
+                      kind='directory',reason='benchmark')])
+    policy['identity_sha256']=identity(policy)
+    suffix='' if version==1 else f'_v{version}'
+    save(tmp_path/f'configs/data_sync/workspace_benchmark_disposition_20261116{suffix}.json',policy)
+    suffix='' if version==1 else f'-v{version}'
+    state=tmp_path/f'service_data/operations/workspace-benchmark-discard-20261116{suffix}/status.json'
+    save(state,dict(contract='stockagent.local_testing_cleanup.v1',policy_identity_sha256=policy['identity_sha256'],
+        state='completed',observed_at_epoch=NOW,targets_total=1,targets_completed=1,targets_blocked=0,
+        apply=True,preservation_waived_by_user=True,recovery_claimed=False,
+        cold_objects_deleted=False,nas_objects_deleted=False,reclaimed_allocated_bytes=8192))
+    row,=ops.workspace_testing_cleanup_tasks(tmp_path)
+    public=view(row)
+    actual,=public['tasks']
+    assert actual['kind']=='workspace_testing_cleanup' and actual['complete_evidence']
+    assert actual['metrics']['discarded_allocated_bytes']==8192
+    assert 'E ' in actual['label'] and public['summary']['penguin_reclaimed_allocated_bytes']==0
 
 
 def test_backup_retry_observation_does_not_renew_or_relabel_prior_scan(tmp_path):
@@ -3148,6 +4986,189 @@ def test_packing_eta_uses_member_progress_even_when_bucket_count_does_not_change
     assert ops.publication_eta_work(source) is None
 
 
+def test_packing_counts_only_the_current_small_files_when_the_writer_measures_them():
+    source = {'stage':'packing_changed_small_files','files_routed':1000,'files_total':1000,
+              'files_hashed':990,'logical_bytes_processed':90000,'logical_bytes_total':100000,
+              'small_pack_work':{'completed_items':4,'total_items':10,'completed_bytes':200,'total_bytes':1000}}
+    assert ops.publication_counters(source) == {'done_items':4,'total_items':10,'done_bytes':200,'total_bytes':1000}
+    assert ops.publication_eta_work(source) is None
+    source['small_pack_work']['completed_items'] = 11
+    assert ops.publication_counters(source)['done_items'] == 990
+    assert ops.publication_eta_work(source)['completed_items'] == 990
+
+
+def test_loose_publication_uses_observed_bytes_for_unequal_file_sizes():
+    def sample(items, processed, stamp):
+        value = {'stage': 'packing_changed_loose_files',
+                 'phase_completed_items': items, 'phase_total_items': 1000,
+                 'loose_file_work': {'processed_bytes': processed, 'total_bytes': 4000}}
+        return ops.task('migration_publication', 'binance', phase=value['stage'], state='running',
+                        observed=stamp, **ops.publication_counters(value))
+
+    first = sample(1, 1000, NOW-60)
+    _, history = ops.estimate(first, {}, now=NOW-60)
+    second = sample(2, 2000, NOW)
+    eta, _ = ops.estimate(second, history, now=NOW)
+    assert (second['completed_items'], second['total_items']) == (2, 1000)
+    assert (eta['unit'], eta['remaining_seconds']) == ('bytes', 120)
+    assert ops.publication_counters({'stage': 'packing_changed_loose_files', 'phase_completed_items': 2,
+        'phase_total_items': 1000, 'loose_file_work': {'processed_bytes': 5000, 'total_bytes': 4000}}) == {
+            'done_items': 2, 'total_items': 1000}
+
+
+@pytest.mark.parametrize('same_attempt', [True,False])
+def test_staging_wait_preserves_only_its_own_finished_inventory_and_small_pack_counts(tmp_path, same_attempt):
+    op = tmp_path/'operations'/('a'*16)
+    name = 'finmind-free'
+    save(tmp_path/'current.json', {'operation_directory':str(op)})
+    save(op/'progress.json', {'contract':'all_catalog_incremental_migration_v1','source_count':1,
+        'datasets':{name:{'state':'waiting_retry','attempt_id':'active','E_capacity_wait':{
+            'minimum_free_bytes':96,'available_bytes':94,'requested_growth_bytes':2,
+            'reserved_and_requested_growth_bytes':2,'observed_at_utc':ops.iso(NOW)}}}})
+    ident = {'dataset':name,'attempt_id':'active' if same_attempt else 'expired'}
+    save(op/'publication'/(name+'.json'), {**ident,'stage':'packing_changed_small_files','files_routed':20,'new_objects':5,
+        'small_pack_work':{'completed_items':0,'total_items':8,'completed_bytes':0,'total_bytes':120}})
+    save(op/'publication'/(name+'.phases.json'), {**ident,'contract':'stockagent.catalog_publication_phases.v1',
+        'phases':{'packing_changed_small_files':{'first_observed_at_utc':ops.iso(NOW-10)},
+                  'loading_previous_inventory':{'first_observed_at_utc':ops.iso(NOW-40),'counter_completed_at_utc':ops.iso(NOW-20),
+                                                'phase_total_items':17,'phase_completed_items':17}}})
+    row = next(r for r in ops.migration_tasks(tmp_path, now=NOW) if r.get('subject') == name)
+    assert row['state'] == 'blocked' and row['reason'] == 'staging_capacity' and not row['complete_evidence']
+    if same_attempt:
+        assert (row['phase'],row['completed_items'],row['total_items']) == ('packing_changed_small_files',0,8)
+        assert row['metrics']['previous_sealed_objects'] == 5
+        assert (row['metrics']['previous_inventory_rows'],row['metrics']['previous_inventory_seconds']) == (17,20)
+        funding = {'state':'measured','available_bytes':120,'observed_at_utc':ops.iso(NOW+1)}
+        ops._apply_source_capacity_recheck([row], None, now=NOW+1, workspace=funding, backing=funding)
+        assert row['phase'] == 'source_capacity_recheck' and row['total_items'] is None
+        assert row['metrics']['previous_small_pack_total'] == 8
+    else:
+        assert row['phase'] != 'packing_changed_small_files' and 'previous_sealed_objects' not in row['metrics']
+
+
+@pytest.mark.parametrize(('same_attempt', 'wait_seconds'), [(True, -60), (False, 60)])
+def test_control_capture_capacity_uses_bound_phase_and_future_backoff(tmp_path, same_attempt, wait_seconds):
+    name = 'finmind-free'
+    operation = tmp_path/'operations'/('f'*20)
+    save(tmp_path/'current.json', {'operation_directory': str(operation)})
+    save(operation/'progress.json', {'contract': 'all_catalog_incremental_migration_v1',
+        'datasets': {name: {'state': 'waiting_retry', 'attempt_id': 'active',
+            'retry_at_unix': NOW + wait_seconds,
+            'E_capacity_wait': {'minimum_free_bytes': 100, 'available_bytes': 99,
+                'requested_growth_bytes': 1, 'reserved_and_requested_growth_bytes': 1}}}})
+    identity = {'dataset': name, 'attempt_id': 'active' if same_attempt else 'older'}
+    stage = 'freezing_mutable_controls'
+    save(operation/'publication'/(name+'.json'), {**identity, 'stage': stage})
+    save(operation/'publication'/(name+'.phases.json'), {**identity, 'phase': stage,
+                                                        'contract': 'stockagent.catalog_publication_phases.v1'})
+    row = next(row for row in ops.migration_tasks(tmp_path, now=NOW) if row.get('subject') == name)
+    assert row['reason'] == 'staging_capacity'
+    assert row['phase'] == (stage if same_attempt else 'source_dependency')
+    assert row['next_attempt_at_utc'] == (None if wait_seconds < 0 else ops.iso(NOW + wait_seconds))
+
+
+def test_pressure_receipt_keeps_last_verified_action_visible_after_idle_poll(tmp_path):
+    save(tmp_path/'finlab-capture-sharing.json', {'contract':'stockagent.finlab_capture_sharing.v1',
+        'state':'target_met','available_bytes':120,'target_bytes':96,'released_allocation_bytes':0,
+        'last_recovery':{'observed_at_epoch':NOW-60,'candidate_files':8,'examined_files':8,'released_allocation_bytes':25}})
+    row, = ops.capture_relief_tasks(tmp_path)
+    assert row['state'] == 'completed' and row['completed_items'] == row['total_items'] == 8
+    assert row['metrics']['archive_E_reclaimed_bytes'] == 25 and row['observed_at_utc'] == ops.iso(NOW-60)
+
+
+def test_small_file_cycle_keeps_one_clock_while_the_owner_installs_different_D_packs():
+    name = 'finmind-free'
+    phases = {'packing_changed_small_files':{},'packing_changed_loose_files':{
+        'counter_completed_at_utc':ops.iso(NOW),'files_completed':850,'files_total':1000}}
+    milestones = {'contract':'stockagent.catalog_publication_phases.v1','dataset':name,'attempt_id':'a','phases':phases}
+    sample = {'stage':'packing_changed_small_files','attempt_id':'a','files_total':1000,
+              'files_routed':1000,'files_hashed':865,'observed_at_utc':ops.iso(NOW)}
+    publishing = {'state':'running','subject':name}
+    one = ops.small_pack_cycle(name,sample,milestones,publishing)
+    assert (one['completed_items'],one['total_items']) == (15,150)
+    second = {**sample,'stage':'installing_sealed_source_batch','batch_D_generation':'new-pack',
+              'files_hashed':895,'observed_at_utc':ops.iso(NOW+60)}
+    two = ops.small_pack_cycle(name,second,milestones,publishing)
+    assert (one['id'],one['phase'],one['generation']) == (two['id'],two['phase'],two['generation'])
+    _, history = ops.estimate(one,{},now=NOW)
+    eta, _ = ops.estimate(two,history,now=NOW+60)
+    assert eta['remaining_seconds'] == 210
+    exact = {**second,'small_pack_work':{'completed_items':70,'total_items':99,'completed_bytes':123,'total_bytes':127}}
+    result = ops.small_pack_cycle(name,exact,milestones,publishing)
+    assert result['completed_bytes'] == 123 and result['generation'] != two['generation']
+    light = ops.small_pack_cycle(name,{**sample,'logical_bytes_total':100000,'logical_bytes_processed':10000},
+                                 milestones,publishing)
+    heavy = ops.small_pack_cycle(name,{**second,'logical_bytes_total':100000,'logical_bytes_processed':11000},
+                                 milestones,publishing)
+    _, history = ops.estimate(light,{},now=NOW)
+    slow, _ = ops.estimate(heavy,history,now=NOW+60)
+    assert slow['unit']=='bytes' and slow['remaining_seconds']==5340
+    assert heavy['metrics']['source_pack_remaining_logical_bytes']==89000
+    assert (heavy['completed_items'],heavy['total_items'])==(45,150)
+    assert ops.small_pack_cycle(name,second,{**milestones,'attempt_id':'b'},publishing) is None
+    assert ops.small_pack_cycle(name,second,{**milestones,'phases':{**phases,'verifying_complete_file_storage':{}}},publishing) is None
+
+
+def test_frozen_capacity_eta_uses_net_E_availability_including_concurrent_writes(tmp_path):
+    import json
+    receipt, space = tmp_path/'pressure.json', tmp_path/'space.json'
+    receipt.write_text(json.dumps({'contract':'stockagent.frozen_preparation_retirement.v1','observed_at_epoch':NOW,
+                                  'state':'retiring','completed_items':4,'cycle_reclaimed_allocated_bytes':4000}))
+    demand = {'contract':'stockagent.packed_archive_headroom.v1','apply':True,'requested_at_epoch':NOW-900,
+              'required_available_bytes':9600,'available_bytes':8200,'observed_at_epoch':NOW}
+    space.write_text(json.dumps(demand))
+    _, first = ops.frozen_preparation_retirement_tasks(receipt,headroom_path=space,now=NOW)
+    assert first['completed_bytes']==8200 and first['state']=='running'
+    _,history = ops.estimate(first,{},now=NOW)
+    space.write_text(json.dumps({**demand,'available_bytes':8500,'observed_at_epoch':NOW+60}))
+    _, second = ops.frozen_preparation_retirement_tasks(receipt,headroom_path=space,now=NOW+60)
+    eta,_ = ops.estimate(second,history,now=NOW+60)
+    assert eta['remaining_seconds'] == 220
+    space.write_text(json.dumps({**demand,'available_bytes':9700,'observed_at_epoch':NOW+120}))
+    _, final = ops.frozen_preparation_retirement_tasks(receipt,headroom_path=space,now=NOW+120)
+    assert final['complete_evidence'] and final['completed_bytes']==final['total_bytes']==9600
+    assert len(ops.frozen_preparation_retirement_tasks(receipt,headroom_path=space,now=NOW+500))==1
+    space.write_text(json.dumps({**demand,'observed_at_epoch':NOW+500}))
+    _, unattended = ops.frozen_preparation_retirement_tasks(receipt,headroom_path=space,now=NOW+500)
+    assert unattended['state']=='waiting' and not unattended['complete_evidence']
+
+
+def test_e_headroom_target_tracks_live_guest_and_windows_capacity(tmp_path):
+    owner, placement = tmp_path/'owner.json', tmp_path/'placement.json'
+    save(owner,{'contract':'stockagent.frozen_preparation_retirement.v1','state':'headroom_met',
+                'observed_at_epoch':NOW})
+    save(placement,{'contract':'stockagent.packed_archive_headroom.v1','apply':True,'available_bytes':10200,
+                    'required_available_bytes':9600,'requested_at_epoch':NOW-10,'observed_at_epoch':NOW})
+    capacity = {'penguin-workspace':{'state':'measured','observed_at_epoch':NOW,'available_bytes':10500},
+                'penguin-e':{'state':'measured','observed_at_epoch':NOW,'available_bytes':9400}}
+    _,row = ops.frozen_preparation_retirement_tasks(owner,headroom_path=placement,now=NOW,capacities=capacity)
+    assert row['state']=='waiting' and row['completed_bytes']==9400 and not row['complete_evidence']
+    assert row['metrics']['archive_headroom_guest_available_bytes']==10500
+    assert row['metrics']['archive_headroom_physical_available_bytes']==9400
+    capacity['penguin-e']['available_bytes']=10000
+    _,row = ops.frozen_preparation_retirement_tasks(owner,headroom_path=placement,now=NOW,capacities=capacity)
+    assert row['complete_evidence'] and row['completed_bytes']==9600
+
+
+def test_closed_control_cohort_eta_is_for_remaining_E_files_across_waves(tmp_path):
+    receipt=tmp_path/'owner.json'
+    cohort={'stage':'closed_control_cohort','dataset':'finlab-research','manifest_sha256':'c'*64,
+            'scope_sha256':'d'*64,'completed_items':1,'total_items':4,
+            'completed_bytes':100,'total_bytes':400,'observed_at_epoch':NOW}
+    base={'contract':'stockagent.frozen_preparation_retirement.v1','observed_at_epoch':NOW,'state':'retiring'}
+    receipt.write_text(json.dumps({**base,'closed_control_cohort':cohort}))
+    _, first=ops.frozen_preparation_retirement_tasks(receipt,now=NOW)
+    _, history=ops.estimate(first,{},now=NOW)
+    receipt.write_text(json.dumps({**base,'closed_control_cohort':{**cohort,'observed_at_epoch':NOW+60,
+                                 'completed_bytes':200,'completed_items':3}}))
+    _, second=ops.frozen_preparation_retirement_tasks(receipt,now=NOW+60)
+    assert ops.estimate(second,history,now=NOW+60)[0]['remaining_seconds']==120
+    receipt.write_text(json.dumps({**base,'state':'headroom_met','closed_control_cohort':{
+        **cohort,'completed_bytes':400,'completed_items':4}}))
+    _,last=ops.frozen_preparation_retirement_tasks(receipt,now=NOW)
+    assert last['phase']=='closed_control_cohort' and last['complete_evidence']
+
+
 def test_rate_uses_actual_phase_deltas_not_other_phase_elapsed():
     row = work(); row["elapsed_seconds"] = 100000
     eta, history = ops.estimate(row, {}, now=NOW)
@@ -3204,6 +5225,37 @@ def test_waiting_stops_projection_and_resumption_resamples_speed():
     row.update(state='running', observed_at_utc=ops.iso(NOW + 180), completed_bytes=240)
     resumed, _ = ops.estimate(row, history, now=NOW + 180)
     assert resumed['state'] == 'sampling' and resumed['completion_at_utc'] is None
+
+
+@pytest.mark.parametrize('counts,expected', [([0, 9500, 9560, 9620], 1.0), ([0, 9500, 9500, 9500], None)])
+def test_source_routing_eta_tracks_measured_large_file_tail(counts, expected):
+    row = ops.task('migration_publication', 'local-tw-public', state='running', phase='routing_and_hashing',
+                   observed=NOW, generation='attempt')
+    history = {}
+    for index, count in enumerate(counts):
+        at = NOW+60*index
+        row.update(observed_at_utc=ops.iso(at), completed_items=count, total_items=10000)
+        eta, history = ops.estimate(row, history, now=at)
+    assert eta['rate_per_second'] == expected
+    if expected:
+        assert eta['remaining_seconds'] == 380 and eta['completion_at_utc'] == ops.iso(at+380)
+    else:
+        assert eta['state'] == 'sampling' and eta['completion_at_utc'] is None
+
+
+def test_multiday_source_eta_needs_more_than_the_first_two_minutes():
+    row = ops.task('migration_publication','binance',state='running',phase='routing_and_hashing',
+                   observed=NOW,generation='one')
+    history = {}
+    for i in range(4):
+        row.update(completed_items=100*i,total_items=2_700_000,observed_at_utc=ops.iso(NOW+60*i))
+        eta,history = ops.estimate(row,history,now=NOW+60*i)
+        if i in (1,2):
+            assert eta['state']=='sampling' and eta['completion_at_utc'] is None
+    assert eta['state']=='estimated' and eta['slowest_seconds']==eta['fastest_seconds']
+    row['metrics'] = {'processed_source_bytes':120, 'total_source_bytes':950}
+    eta,_ = ops.estimate(row,history,now=NOW+180)
+    assert eta['state']=='sampling' and eta['completion_at_utc'] is None
 
 
 def test_minute_metadata_checks_do_not_replace_progress_clock_or_invent_rate(monkeypatch, tmp_path):
@@ -3334,8 +5386,11 @@ def test_full_counter_does_not_imply_acceptance_or_reclamation():
     assert value["summary"]["completed"] == 0
 
 
-def test_small_file_tail_uses_slower_observed_item_rate_and_bar():
+@pytest.mark.parametrize('benchmark_cohort', [False, True])
+def test_small_file_tail_uses_slower_observed_item_rate_and_bar(benchmark_cohort):
     row = work()
+    if benchmark_cohort:
+        row.update(kind='d_testing_cleanup',_duplicate_benchmark_cohort=True)
     _, history = ops.estimate(row, {}, now=NOW)
     row.update(observed_at_utc=ops.iso(NOW+60), completed_bytes=990, completed_items=3)
     eta, history = ops.estimate(row, history, now=NOW+60)
@@ -3720,7 +5775,10 @@ def test_retirement_publication_uses_same_phase_counters_as_catalog_publication(
     save(tmp_path/'receipts/dataset/publication-progress.json', publication)
     row = ops.retirement_tasks(tmp_path, tmp_path/'config.json')[0]
     assert row['completed_items'] == (25393 if stage == 'routing_and_hashing' else 38)
-    assert row['completed_bytes'] == 463660689 and row['total_bytes'] == 1003317197
+    if stage == 'routing_and_hashing':
+        assert row['completed_bytes'] is None and row['total_bytes'] is None
+    else:
+        assert row['completed_bytes'] == 463660689 and row['total_bytes'] == 1003317197
     assert row['phase'] == stage and row['observed_at_utc'] == ops.iso(NOW)
     assert not row['complete_evidence']
     publication['observed_at_epoch'] = NOW-60
@@ -3804,6 +5862,117 @@ def test_migration_reads_bounded_real_progress_and_rejects_pointer_escape(tmp_pa
     assert ops.migration_tasks(tmp_path)[0]["state"] == "unknown"
 
 
+def test_historical_source_stays_visible_after_E_preparation_requeues_it(tmp_path):
+    op = tmp_path/'operations'/('a'*20)
+    save(tmp_path/'current.json',{'operation_directory':str(op)})
+    save(op/'progress.json',{'contract':'all_catalog_incremental_migration_v1','source_count':2,'datasets':{
+        'finmind-free':{'domain':'host_private','state':'pending','attempt_id':'a'*32,'attempts':6,'retry_at_unix':0},
+        'tej-research':{'domain':'host_private','state':'pending','attempts':0}}})
+    rows = [r for r in ops.migration_tasks(tmp_path,now=NOW) if r['kind']=='migration_publication']
+    assert {(r['subject'],r['phase']) for r in rows} == {
+        ('finmind-free','source_preparation_queued'),('tej-research','source_publication_queued')}
+    assert all(r['state']=='waiting' and not r['complete_evidence'] and r['completed_items'] is None for r in rows)
+
+
+def test_current_refresh_keeps_the_exact_accepted_baseline_visible(tmp_path):
+    from stockagent.data_sync import dataset_migration as migration
+    op=tmp_path/'operations'/('a'*20)
+    name='binance'
+    old={'state':'migration_committed','domain':'shared','source':'data_binance','snapshot_id':'old',
+         'manifest_sha256':'b'*64,'migration_commit_receipt':str(op/'migration-commits'/f'{name}.json')}
+    proof={'contract':migration.MIGRATION_COMMIT_CONTRACT,'dataset':name,'snapshot_id':'old','manifest_sha256':'b'*64,
+           'encoded_members_present_at_expected_size':True,'full_original_file_reconstruction_verified':False}
+    save(Path(old['migration_commit_receipt']),proof)
+    doc={'contract':migration.CONTRACT,'source_count':2,'datasets':{name:old,'finmind-free':{'state':'pending'}}}
+    migration._arm_whole_root_refresh(op,doc,(NOW,name,'data_binance'),observed=NOW)
+    save(op/'progress.json',doc)
+    save(tmp_path/'current.json',{'operation_directory':str(op)})
+    rows=ops.migration_tasks(tmp_path,now=NOW,continuous_migration=True)
+    assert rows[0]['completed_items']==1 and rows[0]['metrics']['catalog_daily_refreshes']==1
+    daily=next(t for t in rows if t.get('subject')==name)
+    assert daily['state']=='waiting' and daily['phase']=='source_daily_refresh_queued' and not daily['complete_evidence']
+    save(Path(old['migration_commit_receipt']),{**proof,'manifest_sha256':'d'*64})
+    assert ops.migration_tasks(tmp_path,now=NOW,continuous_migration=True)[0]['completed_items']==0
+
+
+@pytest.mark.parametrize(('stamp','worker_sha','expected'), [
+    (NOW-2,'a'*64,'archive_reader_ready_retry'), (NOW-20,'a'*64,'archive_reader_rollout'),
+    (NOW-2,'b'*64,'archive_reader_rollout')])
+def test_reader_failure_rechecks_the_accepted_running_generation(tmp_path,monkeypatch,stamp,worker_sha,expected):
+    from stockagent.data_sync import packed_object_placement as placement
+    root=tmp_path/'dataset-versions'
+    op=root/'operations'/('a'*20)
+    save(root/'current.json',{'operation_directory':str(op)})
+    save(root.parent/'worker-ready.json',{'state':'polling','code_identity_sha256':worker_sha})
+    save(op/'progress.json',{'contract':'all_catalog_incremental_migration_v1','source_count':1,'datasets':{
+        'finmind-free':{'state':'waiting_retry','domain':'host_private','started_at_utc':ops.iso(NOW-10),
+            'error_type':'SnapshotError','error':'placed archive reader rollout is missing or changed'}}})
+    monkeypatch.setattr(placement,'load_policy',lambda:{'state_root':str(tmp_path)})
+    monkeypatch.setattr(placement,'require_reader_rollout',lambda _: {
+        'verified_at_epoch':stamp,'loaded_worker_code_identity':'a'*64})
+    row=next(r for r in ops.migration_tasks(root,now=NOW) if r['kind']=='migration_dependency')
+    assert row['reason']==expected and not row['complete_evidence']
+    assert row['state']==('waiting' if expected=='archive_reader_ready_retry' else 'blocked')
+
+
+def test_interrupted_attempt_is_queued_only_with_its_own_recovery_receipt(tmp_path):
+    op = tmp_path/'operations'/('a'*20)
+    name, attempt = 'finlab-research', 'b'*32
+    path = op/'interruptions'/name/('c'*32+'.json')
+    old = {'state':'processing','attempt_id':attempt,'started_at_utc':ops.iso(NOW-50),
+           'detected_at_utc':ops.iso(NOW-10),'reason':'previous_activity_released_exclusive_operation_owner'}
+    save(tmp_path/'current.json',{'operation_directory':str(op)})
+    row = {'domain':'host_private','state':'waiting_retry','attempt_id':attempt,'started_at_utc':old['started_at_utc'],
+           'retry_at_unix':0,'last_interruption':{**old,'receipt':str(path)}}
+    save(op/'progress.json',{'contract':'all_catalog_incremental_migration_v1','source_count':1,'datasets':{name:row}})
+    def projected():
+        return next(v for v in ops.migration_tasks(tmp_path,now=NOW) if v['kind']=='migration_dependency')
+    assert projected()['state']=='blocked'
+    save(path,{**old,'attempt_id':'d'*32,'source_retirement':False})
+    assert projected()['state']=='blocked'
+    save(path,{**old,'source_retirement':False})
+    result = projected()
+    assert (result['state'],result['reason'],result['complete_evidence'])==('waiting','source_interruption_requeued',False)
+    assert result['next_attempt_at_utc'] is None
+
+
+def test_source_sqlite_byte_progress_and_rate_are_scoped_to_one_file_and_pass(tmp_path):
+    op = tmp_path/'operations'/('a'*20)
+    name = 'finmind-free'
+    save(tmp_path/'current.json',{'operation_directory':str(op)})
+    save(op/'progress.json',{'contract':'all_catalog_incremental_migration_v1','source_count':1,
+        'runtime_owner':{'active_dataset':name},'datasets':{name:{'state':'processing','attempt_id':'this-attempt'}}})
+    def projected(identity, substage, done):
+        save(op/'publication'/(name+'.json'),{'attempt_id':'this-attempt','stage':'publishing_sqlite_state',
+            'sqlite_substage':substage,'sqlite_state_identity':identity,'completed_bytes':done,'total_bytes':4096,
+            'observed_at_utc':ops.iso(NOW)})
+        return next(v for v in ops.migration_tasks(tmp_path,now=NOW) if v['kind']=='migration_publication')
+    base, encoding = projected('one','reading_base',2048), projected('one','encoding',1024)
+    next_file = projected('two','encoding',100)
+    assert (base['phase'],base['completed_bytes'],base['total_bytes'])==('source_sqlite_read_base',2048,4096)
+    assert (encoding['phase'],encoding['completed_bytes'],encoding['total_bytes'])==('source_sqlite_encode',1024,4096)
+    sha = projected('one','checking_sqlite_encoded_objects',1024)
+    restored = projected('one','reconstructing_sqlite_blocks',256)
+    assert sha['phase']=='checking_sqlite_encoded_objects' and sha['completed_bytes']==1024
+    assert restored['phase']=='reconstructing_sqlite_blocks' and restored['completed_bytes']==256
+    assert all(v['phase'] in ops.PHASES for v in (base,encoding,sha,restored))
+    assert len({v['generation'] for v in (base,encoding,next_file,sha,restored)})==5
+    assert all(not v['complete_evidence'] for v in (base,encoding,next_file))
+    assert projected('two','encoding',4097)['completed_bytes'] is None
+
+
+def test_armed_daily_publication_remains_visible_between_local_preparation_and_D_install(tmp_path):
+    subject = 'local-taifex-public-history'
+    operation = tmp_path/'operations'/('a'*20)
+    save(tmp_path/'current.json', {'operation_directory': str(operation)})
+    save(operation/'progress.json', {'contract': 'all_catalog_incremental_migration_v1', 'source_count': 1,
+        'updated_at_utc': ops.iso(NOW), 'whole_root_refresh': {'resuming_armed_sources': [subject]},
+        'datasets': {subject: {'state': 'pending', 'freshness_refresh': {'source_root':'data_taifex_public_history'}}}})
+    row = next(row for row in ops.migration_tasks(tmp_path, now=NOW) if row.get('subject') == subject)
+    assert row['kind'] == 'migration_publication' and row['state'] == 'waiting'
+    assert row['reason'] == 'original_owner' and not row['complete_evidence']
+
+
 @pytest.mark.parametrize(('error', 'error_type', 'expected'), [
     ('[Errno 5] Input/output error: /private/source', 'OSError', 'io_error'),
     ('[Errno 50] /private/source', 'OSError', None),
@@ -3839,6 +6008,53 @@ def test_old_source_capacity_failure_needs_a_fresh_matching_measurement_for_rech
         assert row['phase'] == 'source_capacity_recheck'
     assert '_capacity_recheck_minimum' not in row
     assert not row['complete_evidence']
+
+
+def test_funded_source_retry_reports_the_original_workers_live_other_attempt(tmp_path, monkeypatch):
+    operation = tmp_path/'operations'/('a'*20)
+    save(tmp_path/'current.json', {'operation_directory': str(operation)})
+    save(operation/'progress.json', {'contract': 'all_catalog_incremental_migration_v1',
+        'source_count': 2, 'runtime_owner': {'active_dataset': 'finmind-free', 'active_attempt_id': 'live'},
+        'datasets': {'finmind-free': {'state': 'processing', 'attempt_id': 'live'},
+                     'local-bybit': {'state': 'waiting_retry', 'attempt_id': 'old', 'capacity_wait': {
+                         'contract': 'source_publication_capacity_v2', 'available_bytes': 99,
+                         'minimum_write_headroom_bytes': 100, 'pending_D_object_bytes': 20,
+                         'observed_at_utc': ops.iso(NOW-100)}}}})
+    monkeypatch.setattr(ops, '_process_identity_matches', lambda _owner: True)
+    row = next(item for item in ops.migration_tasks(tmp_path, now=NOW) if item.get('subject')=='local-bybit')
+    ops._apply_source_capacity_recheck([row], {'state':'measured', 'available_bytes':110,
+                                               'observed_at_utc':ops.iso(NOW)}, now=NOW)
+    assert row['state']=='waiting' and row['reason']=='capacity_recheck_source_busy'
+    assert not row['complete_evidence'] and '_capacity_recheck_source_busy' not in row
+
+
+@pytest.mark.parametrize('guest, physical, clock, expected', [
+    (130, 120, NOW, 'workspace_capacity_recheck_due'),
+    (99, 120, NOW, 'staging_capacity'),
+    (130, 99, NOW, 'staging_capacity'),
+    (130, 120, NOW - 500, 'staging_capacity'),
+])
+def test_finmind_e_capacity_recheck_keeps_original_index_failure(
+        tmp_path, guest, physical, clock, expected):
+    operation = tmp_path / 'operations' / ('a' * 20)
+    save(tmp_path / 'current.json', {'operation_directory': str(operation)})
+    save(operation / 'progress.json', {'contract': 'all_catalog_incremental_migration_v1',
+        'updated_at_utc': ops.iso(NOW), 'source_count': 1, 'datasets': {'finmind-free': {
+            'state': 'waiting_retry', 'volatile_metadata_limit_reached': True,
+            'E_capacity_wait': {'available_bytes': 90, 'minimum_free_bytes': 90,
+                'reserved_and_requested_growth_bytes': 10, 'observed_at_utc': ops.iso(NOW - 100),
+                'workspace_phase': 'reading_source_census_checkpoint'}}}})
+    row = next(row for row in ops.migration_tasks(tmp_path, now=NOW) if row.get('subject') == 'finmind-free')
+    ops._apply_source_capacity_recheck([row], None, now=NOW,
+        workspace={'state': 'measured', 'available_bytes': guest, 'observed_at_utc': ops.iso(NOW)},
+        backing={'state': 'measured', 'available_bytes': physical, 'observed_at_utc': ops.iso(clock)})
+    assert row['reason'] == expected
+    assert row['state'] == ('blocked' if expected == 'staging_capacity' else 'waiting')
+    public = view(row)['tasks'][0]
+    assert public['previous_source_failure']['code'] == 'finmind_sqlite_memory_limit'
+    if expected == 'staging_capacity':
+        assert public['phase'] == 'reading_source_census_checkpoint'
+    assert not public['complete_evidence']
 
 
 def test_migration_user_deferred_recovery_is_waiting_not_verified(tmp_path):
@@ -4020,6 +6236,60 @@ def test_vast_sealed_copy_status_separates_copy_from_handoff(tmp_path):
     row, = ops.vast_sealed_e_handoff_tasks(tmp_path, workspace_checked=True)
     assert row['state'] == 'completed' and row['complete_evidence']
     assert row['phase'] == 'vast_sealed_completed'
+
+
+def test_interrupted_native_read_displays_the_matching_attempt_and_actual_queue(tmp_path, monkeypatch):
+    operation = tmp_path/'operations'/('a'*20)
+    dataset, attempt = 'finmind-free', 'd'*32
+    save(tmp_path/'current.json', {'operation_directory':str(operation),'updated_at_utc':ops.iso(NOW)})
+    save(operation/'progress.json', {'contract':'all_catalog_incremental_migration_v1','source_count':2,
+        'runtime_owner':{'active_dataset':'another-source','active_attempt_id':'running'},
+        'datasets':{'another-source':{'state':'processing','attempt_id':'running'},
+            dataset:{'state':'waiting_retry','attempt_id':attempt,'retry_at_unix':NOW-60,'error_type':'SnapshotError',
+                     'error':'Native batch failed (startup-eof, output_bytes=0); no metadata sent'}}})
+    monkeypatch.setattr(ops,'_process_identity_matches',lambda _:True)
+    for identity in (attempt, 'e'*32):
+        save(operation/'publication'/(dataset+'.json'), {'dataset':dataset,'attempt_id':identity,
+            'stage':'packing_changed_loose_files','files_completed':12,'files_total':33,
+            'logical_bytes_processed':44,'acceptance':False})
+        row = next(r for r in ops.migration_tasks(tmp_path, now=NOW) if r.get('subject')==dataset)
+        result, = view(row)['tasks']
+        if identity == attempt:
+            assert result['state']=='waiting' and result['reason_code']=='source_catalog_turn_in_progress'
+            assert result['previous_source_failure']['code']=='native_read_interrupted'
+            assert result['metrics']['previous_attempt_files']==12 and result['metrics']['previous_attempt_total']==33
+            assert result['metrics']['previous_attempt_bytes']==44 and result['next_attempt_at_utc'] is None
+        else:
+            assert 'previous_attempt_files' not in result['metrics']
+
+
+def test_failed_sponsor_pack_shows_only_matching_attempt_work(tmp_path,monkeypatch):
+    operation = tmp_path/'operations'/('a'*20)
+    dataset,attempt = 'finmind-free','d'*32
+    save(tmp_path/'current.json',{'operation_directory':str(operation),'updated_at_utc':ops.iso(NOW)})
+    save(operation/'progress.json',{'contract':'all_catalog_incremental_migration_v1','source_count':2,
+        'runtime_owner':{'active_dataset':'another-source','active_attempt_id':'running'},
+        'datasets':{'another-source':{'state':'processing','attempt_id':'running'},
+            dataset:{'state':'waiting_retry','attempt_id':attempt,'retry_at_unix':NOW-60,
+            'error':'source file changed while packing: /private/data_finmind/sponsor/parquet/test/history.parquet.manifest.json'}}})
+    monkeypatch.setattr(ops,'_process_identity_matches',lambda _:True)
+    save(operation/'publication'/(dataset+'.json'),{'attempt_id':attempt,'dataset':dataset,'files_routed':40,'new_objects':3})
+    phases = {'contract':'stockagent.catalog_publication_phases.v1','dataset':dataset,
+              'phases':{'packing_changed_small_files':{'first_observed_at_utc':ops.iso(NOW-80)},
+                        'packing_changed_loose_files':{'first_observed_at_utc':ops.iso(NOW-100)}}}
+    for identity in ('b'*32,attempt):
+        save(operation/'publication'/(dataset+'.phases.json'),{**phases,'attempt_id':identity})
+        row = next(r for r in ops.migration_tasks(tmp_path,now=NOW) if r.get('subject')==dataset)
+        assert row['reason']=='source_catalog_turn_in_progress' and row['observed_at_utc']==ops.iso(NOW)
+        result,=view(row)['tasks']
+        assert result['previous_source_failure']['code']=='finmind_sponsor_manifest_advanced'
+        assert result['state']=='waiting' and result['next_attempt_at_utc'] is None
+        assert '/private' not in json.dumps(result) and not result['complete_evidence']
+        if identity==attempt:
+            assert result['metrics']['previous_packing_started_epoch']==int(NOW-100)
+            assert result['metrics']['previous_routed_files']==40 and result['metrics']['previous_sealed_objects']==3
+        else:
+            assert 'previous_packing_started_epoch' not in result['metrics']
 
 
 def test_migration_public_view_rejects_malformed_prior_error_value():
@@ -4274,6 +6544,49 @@ def test_publication_owner_busy_is_a_retry_not_a_permanent_block(tmp_path):
     assert 'private-lock-name' not in json.dumps(view(row))
 
 
+def test_live_source_progress_with_old_heartbeat_keeps_routed_and_sha_counts_and_suppresses_eta(tmp_path, monkeypatch):
+    operation = tmp_path / 'operations' / ('a' * 20)
+    save(tmp_path / 'current.json', {'operation_directory': str(operation)})
+    save(operation / 'progress.json', {'contract': 'all_catalog_incremental_migration_v1', 'source_count': 1,
+        'runtime_owner': {'active_dataset': 'finmind-free', 'active_attempt_id': 'current'},
+        'datasets': {'finmind-free': {'state': 'processing', 'attempt_id': 'current'}}})
+    save(operation / 'publication/finmind-free.json', {'attempt_id': 'current', 'stage': 'routing_and_hashing',
+        'observed_at_utc': ops.iso(NOW-ops.STALE_SECONDS-1), 'files_total': 3, 'files_routed': 3,
+        'files_completed': 1, 'files_hashed': 1})
+    monkeypatch.setattr(ops, '_process_identity_matches', lambda _: True)
+    row = next(row for row in ops.migration_tasks(tmp_path, now=NOW) if row['kind'] == 'migration_publication')
+    assert row['state'] == 'waiting' and row['completed_items'] == 3
+    assert row['metrics']['processed_source_files'] == 1
+    row['checked_at_utc'] = ops.iso(NOW)
+    public = view(row)['tasks'][0]
+    assert public['eta']['state'] == 'stalled'
+    assert public['eta']['reason'] == 'source_publication_no_heartbeat'
+    assert public['eta']['completion_at_utc'] is None
+    assert public['progress_stale'] and not public['stale']
+
+
+@pytest.mark.parametrize(('waiting', 'active'), [('local-bybit', 'finmind-free'), ('finmind-free', 'local-bybit')])
+def test_live_queue_owner_has_fresh_wait_observation_without_renewing_progress(tmp_path, monkeypatch, waiting, active):
+    operation = tmp_path / 'operations' / ('a' * 20)
+    save(tmp_path / 'current.json', {'operation_directory': str(operation)})
+    progress = {'contract': 'all_catalog_incremental_migration_v1',
+        'updated_at_utc': ops.iso(NOW-900), 'source_count': 2,
+        'runtime_owner': {'active_dataset': active, 'active_attempt_id': 'running'},
+        'datasets': {active: {'state':'processing','attempt_id':'running'}, waiting: {'state':'waiting_retry',
+            'attempt_id':'old', 'error_type':'PackedPublicationBusy',
+            'error':'publication owner busy: source-local-retirement-intent.lock'}}}
+    save(operation / 'progress.json', progress)
+    monkeypatch.setattr(ops, '_process_identity_matches', lambda _owner: True)
+    item = next(row for row in ops.migration_tasks(tmp_path, now=NOW) if row.get('subject') == waiting)
+    assert item['observed_at_utc'] == ops.iso(NOW)
+    assert item['state'] == 'waiting' and item['reason'] == 'source_catalog_turn_in_progress'
+    assert item['completed_items'] is None and not item['complete_evidence']
+    progress['runtime_owner']['active_attempt_id'] = 'stale-attempt'
+    save(operation / 'progress.json', progress)
+    item = next(row for row in ops.migration_tasks(tmp_path, now=NOW) if row.get('subject') == waiting)
+    assert item['reason'] == 'source_publication_owner_busy' and item['observed_at_utc'] == ops.iso(NOW-900)
+
+
 @pytest.mark.parametrize('phase', ['censusing_source', 'routing_and_hashing', 'packing_changed_small_files', 'committing_complete_inventory'])
 def test_current_publication_explains_source_work_without_claiming_reconstruction(tmp_path, phase):
     operation = tmp_path / 'operations' / ('a' * 20)
@@ -4286,7 +6599,7 @@ def test_current_publication_explains_source_work_without_claiming_reconstructio
         'files_completed': 230, 'files_total': None if phase == 'censusing_source' else 300,
         'logical_bytes_processed': 1000, 'logical_bytes_total': None if phase == 'censusing_source' else 2000}
     if phase == 'routing_and_hashing':
-        publication['files_routed'] = 260
+        publication.update(files_routed=260, files_hashed=230)
     if phase in {'committing_complete_inventory', 'packing_changed_small_files'}:
         publication.update(phase_completed_items=9, phase_total_items=10)
     save(operation / 'publication/local-tw-index-futures.json', publication)
@@ -4301,7 +6614,7 @@ def test_current_publication_explains_source_work_without_claiming_reconstructio
         assert row['completed_bytes'] is None
     else:
         assert row['completed_items'] == (260 if phase == 'routing_and_hashing' else 230)
-        assert row['completed_bytes'] == 1000
+        assert row['completed_bytes'] == (None if phase == 'routing_and_hashing' else 1000)
     if phase == 'packing_changed_small_files':
         publication.update(phase_completed_items=10, phase_total_items=10,
                            files_hashed=240, files_routed=300)
@@ -4312,11 +6625,16 @@ def test_current_publication_explains_source_work_without_claiming_reconstructio
         assert public['progress']['percent'] < 100
         assert not public['complete_evidence']
     if phase == 'routing_and_hashing':
+        publication['files_routed'] = 300
+        save(operation / 'publication/local-tw-index-futures.json', publication)
+        routed = next(r for r in ops.migration_tasks(tmp_path) if r['kind'] == 'migration_publication')
+        assert routed['completed_items'] == 300 and routed['metrics']['processed_source_files'] == 230
+        assert ops.estimate(routed, {}, now=NOW)[0]['state'] == 'finalizing'
         publication.pop('files_routed')
         save(operation / 'publication/local-tw-index-futures.json', publication)
         legacy = next(r for r in ops.migration_tasks(tmp_path) if r['kind'] == 'migration_publication')
         assert legacy['completed_items'] is None  # Hash count excludes deferred small files.
-        assert legacy['completed_bytes'] == 1000
+        assert legacy['completed_bytes'] is None  # Bytes belong to content hashing and packing.
     if phase == 'censusing_source':
         eta, _ = ops.estimate(row, {}, now=NOW)
         assert eta['state'] == 'unknown' and eta['reason'] == 'no_counter'
@@ -4330,6 +6648,43 @@ def test_current_publication_explains_source_work_without_claiming_reconstructio
     progress['datasets']['local-tw-index-futures']['snapshot_id'] = 'fixed'
     save(operation / 'progress.json', progress)
     assert not any(row['kind'] == 'migration_publication' for row in ops.migration_tasks(tmp_path))
+
+
+def test_local_capture_observation_keeps_its_actual_lock_and_attempt(tmp_path):
+    from stockagent.data_sync import dataset_migration as migration
+
+    operation = tmp_path/'operations'/('a'*20)
+    save(tmp_path/'current.json', {'operation_directory':str(operation)})
+    save(operation/'progress.json', {'contract':migration.CONTRACT, 'source_count':1,
+        'runtime_owner':{**migration.migration_process_identity(), 'active_dataset':None, 'activity_id':'active'},
+        'datasets':{'finmind-free':{'state':'preparing_local_controls', 'owner_activity_id':'active', 'attempt_id':'a'}}})
+    save(operation/'publication/finmind-free.json', {'attempt_id':'a', 'stage':'freezing_mutable_controls',
+        'observed_at_utc':ops.iso(NOW), 'files_examined':1372810, 'controls_frozen':56, 'control_bytes_frozen':30})
+    with migration._operation_owner(operation):
+        raw = next(row for row in ops.migration_tasks(tmp_path) if row['kind']=='migration_publication')
+        assert raw['phase']=='freezing_mutable_controls' and not raw['complete_evidence']
+        assert raw['metrics']['control_files_examined']==1372810
+        assert view(raw)['tasks'][0]['metrics']['controls_frozen']==56
+    assert all(row['kind']!='migration_publication' for row in ops.migration_tasks(tmp_path))
+
+
+def test_finmind_old_census_offset_needs_the_original_reader_and_matching_inode(tmp_path):
+    from stockagent.data_sync import dataset_migration as migration
+    checkpoint = tmp_path/'census'
+    checkpoint.mkdir(mode=0o700)
+    index = checkpoint/'census.sqlite'
+    index.write_bytes(b'abcdef')
+    save(checkpoint/'census.json', {'state':'sealed','bytes':6,'sha256':hashlib.sha256(b'abcdef').hexdigest()})
+    owner = migration.migration_process_identity()
+    with index.open('rb',buffering=0) as handle:
+        handle.read(2)
+        assert ops._finmind_cached_census_read(owner,checkpoint) is None
+        with migration._operation_owner(checkpoint):
+            assert ops._finmind_cached_census_read(owner,checkpoint) == (2,12)
+            assert ops._finmind_cached_census_read({**owner,'start_ticks':0},checkpoint) is None
+            index.rename(checkpoint/'superseded')
+            index.write_bytes(b'abcdef')
+            assert ops._finmind_cached_census_read(owner,checkpoint) is None
 
 
 def test_live_minute_cache_observation_requires_exact_manifest_and_generation(tmp_path, monkeypatch):
@@ -4747,12 +7102,21 @@ def test_full_schedule_uses_two_queries_and_includes_continuous_owner(monkeypatc
     assert 'completion_at_utc' not in json.dumps(plan)
 
 
-def test_exact_skipped_storage_condition_uses_official_guard_without_promising_completion(monkeypatch):
+def test_start_conditions_and_zero_main_pid_are_not_running_data_work():
+    assert ops._owner_is_working({'ActiveState':'activating','SubState':'condition','MainPID':'0'}) is False
+    assert ops._owner_is_working({'ActiveState':'active','SubState':'exited','MainPID':'0'}) is False
+    assert ops._owner_is_working({'ActiveState':'active','SubState':'running','MainPID':'123'}) is True
+    assert ops._owner_is_working({}) is None
+
+
+@pytest.mark.parametrize('runway',[120,20,10])
+def test_exact_skipped_storage_condition_uses_official_guard_without_promising_completion(monkeypatch,runway):
     from types import SimpleNamespace
-    timer = 'stockagent-staged-cold-attribution.timer'
+    timer = 'stockagent-packed-object-placement.timer' if runway==10 else 'stockagent-staged-cold-attribution.timer'
+    kind = 'packed_archive_placement' if runway==10 else 'staged_cold_attribution'
     service = timer.removesuffix('.timer')+'.service'
     condition = ('{ path=/bin/bash ; argv[]=/bin/bash -c source scripts/runtime_env.sh; run_fintech_python '
-                 'scripts/check_outside_tw_opening_resource_window.py --minimum-runway-minutes 120 '
+                 f'scripts/check_outside_tw_opening_resource_window.py --minimum-runway-minutes {runway} '
                  '--protected-until 13:30 --official-calendar-root data_tw_public ; '
                  'ignore_errors=no ; code=exited ; status=1 }')
     def query(args, **kwargs):
@@ -4761,10 +7125,10 @@ def test_exact_skipped_storage_condition_uses_official_guard_without_promising_c
         return SimpleNamespace(stdout=f'Id={timer}\nActiveState=active\n\n'
             f'Id={service}\nActiveState=inactive\nResult=exec-condition\nExecCondition={condition}\n'
             'ExecCondition={ argv[]=/bin/bash -c other-check ; code=(null) ; status=0/0 }\n')
-    monkeypatch.setattr(ops, 'TIMERS', {timer: ('staged_cold_attribution', 'test')})
+    monkeypatch.setattr(ops, 'TIMERS', {timer: (kind, 'test')})
     monkeypatch.setattr(ops, 'CONTINUOUS', {})
     monkeypatch.setattr(ops.subprocess, 'run', query)
-    monkeypatch.setattr(ops, '_storage_priority_window_end', lambda now: now+3600)
+    monkeypatch.setattr(ops, '_storage_priority_window_end', lambda now, **_kw: now+3600)
     row, = ops.schedules(now=NOW)
     assert row['owner_result'] == 'exec-condition'
     assert row['window_guard_reason'] == 'tw_day_trade_priority_window'
@@ -4775,6 +7139,263 @@ def test_exact_skipped_storage_condition_uses_official_guard_without_promising_c
         'ExecCondition': condition.replace('--protected-until 13:30', '--protected-until 09:10')})
     assert not ops._is_storage_priority_condition({'Result': 'exec-condition',
         'ExecCondition': condition.replace('status=1', 'status=2')})
+
+
+def test_paused_mover_keeps_last_counters_without_live_work_or_a_completion_eta():
+    row=ops.task('packed_archive_placement','fixed',state='running',phase='archive_tier_copy',
+        observed=NOW-1000,done_bytes=40,total_bytes=100)
+    row.update(checked_at_utc=ops.iso(NOW),owner_state='inactive',
+        eta={'state':'estimated','completion_at_utc':ops.iso(NOW+10),'rate_per_second':10})
+    schedule={'id':'packed_archive_placement','registered':True,'timer_active':True,
+        'owner_running':False,'owner_state':'inactive','owner_result':'exec-condition',
+        'window_guard_reason':'tw_day_trade_priority_window','work_not_before_utc':ops.iso(NOW+3600)}
+    value=ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),
+        'tasks':[row],'schedules':[schedule]},now=NOW)
+    actual=value['tasks'][0]
+    assert actual['state']=='waiting' and actual['reason_code']=='tw_day_trade_priority_window'
+    assert actual['observed_at_utc']==ops.iso(NOW-1000) and actual['progress']['completed_bytes']==40
+    assert actual['continuation']['owner_running'] is False
+    assert actual['continuation']['work_not_before_utc']==ops.iso(NOW+3600)
+    assert actual['eta']['completion_at_utc'] is None and actual['eta']['rate_per_second'] is None
+    assert value['summary']['running']==0
+    stage=next(stage for stage in value['flow'] if stage['id']=='d_old_to_e')
+    assert stage['work_not_before_utc']==ops.iso(NOW+3600)
+    # A new admission command has not finished its guard yet. It still has
+    # no data worker, but cannot claim the earlier pause was re-verified.
+    schedule.update(owner_state='activating',owner_result='success',window_guard_reason=None,
+                    work_not_before_utc=None)
+    checking=ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),
+        'tasks':[row],'schedules':[schedule]},now=NOW)['tasks'][0]
+    assert checking['state']=='waiting' and checking['reason_code']=='archive_tier_wait'
+    assert 'work_not_before_utc' not in checking['continuation']
+
+
+def test_bounded_minute_owner_pause_uses_its_exact_wrapper_and_maintenance_calendar(monkeypatch):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from zoneinfo import ZoneInfo
+    from scripts import run_bounded_storage_maintenance as bounded
+    now = datetime(2026, 11, 16, 8, 5, tzinfo=ZoneInfo('Asia/Taipei')).timestamp()
+    end = datetime(2026, 11, 16, 13, 30, tzinfo=ZoneInfo('Asia/Taipei')).timestamp()
+    timer = 'stockagent-offline-replay-pair-migration.timer'
+    start = ('{ path=/bin/bash ; argv[]=/bin/bash -c source scripts/runtime_env.sh; run_fintech_python '
+             'scripts/run_bounded_storage_maintenance.py scripts/run_offline_replay_pair_migration.py ; '
+             'ignore_errors=no ; code=exited ; status=75 }')
+    fields = {'ActiveState':'inactive', 'Result':'success', 'MainPID':'0',
+              'ExecMainStatus':'75', 'ExecStart':start}
+    monkeypatch.setattr(bounded, 'session_requires_protection', lambda _day: True)
+    def query(args, **_kwargs):
+        if 'list-timers' in args:
+            return SimpleNamespace(stdout=json.dumps([{'unit':timer, 'next':(now+60)*1e6}]))
+        assert 'ExecStart' in args
+        return SimpleNamespace(stdout=f'Id={timer}\nActiveState=active\n\n'
+            f'Id={timer.removesuffix(".timer")}.service\n'
+            + '\n'.join(f'{k}={v}' for k,v in fields.items()))
+    monkeypatch.setattr(ops, 'TIMERS', {timer:('offline_replay_pair','test')})
+    monkeypatch.setattr(ops, 'CONTINUOUS', {})
+    monkeypatch.setattr(ops.subprocess, 'run', query)
+    schedule, = ops.schedules(now=now)
+    assert schedule['work_not_before_utc'] == ops.iso(end)
+    assert ops.scheduled_priority_resume('offline_replay_pair',[schedule],now=now) == end
+    row = ops.task('offline_replay_pair', 'offline-workset-minute-parity',
+        state='waiting', phase='offline_minute_images', observed=now-300,
+        done_items=4, total_items=16)
+    row.update(checked_at_utc=ops.iso(now), owner_state='inactive')
+    public = ops.public_status({'contract':ops.CONTRACT, 'observed_at_utc':ops.iso(now),
+        'tasks':[row], 'schedules':[schedule]}, now=now)
+    actual, = public['tasks']
+    assert actual['reason_code'] == 'tw_day_trade_priority_window'
+    assert actual['progress']['completed_items'] == 4
+    assert actual['continuation']['automatic'] is True
+    assert actual['continuation']['work_not_before_utc'] == ops.iso(end)
+    assert actual['eta']['completion_at_utc'] is None
+    assert public['attention'] == []
+    # Neither a timed-out worker nor an unrelated 75 may become a normal pause.
+    for change in ({'ExecMainStatus':'124'}, {'Result':'exit-code'}, {'MainPID':'8'},
+                   {'ExecStart':start.replace('run_bounded_storage_maintenance.py','other.py')},
+                   {'ExecStart':start.replace('status=75','status=124')}):
+        assert ops._bounded_maintenance_pause_end({**fields,**change},'offline_replay_pair',now=now) is None
+    assert ops._bounded_maintenance_pause_end(fields,'other-owner',now=now) is None
+    with monkeypatch.context() as override:
+        override.setattr(bounded,'window_override',lambda _owner:{'enabled':True})
+        assert ops._bounded_maintenance_pause_end(fields,'offline_replay_pair',now=now) is None
+    monkeypatch.setattr(bounded, 'session_requires_protection', lambda _day: False)
+    assert ops._bounded_maintenance_pause_end(fields,'offline_replay_pair',now=now) is None
+
+
+@pytest.mark.parametrize('overridden',[False,True])
+def test_offline_forecast_matches_current_user_window_override(monkeypatch,overridden):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from scripts import run_bounded_storage_maintenance as bounded
+    start=datetime(2026,11,16,10,0,tzinfo=ZoneInfo('Asia/Taipei')).timestamp()
+    monkeypatch.setattr(bounded,'window_override',lambda _owner:{'enabled':True} if overridden else None)
+    monkeypatch.setattr(bounded,'session_requires_protection',lambda _day:True)
+    row=ops.task('offline_replay_pair','fixed',state='running',phase='offline_replay_pack',
+        observed=start,done_bytes=0,total_bytes=100)
+    _,history=ops.estimate(row,{},now=start)
+    row.update(observed_at_utc=ops.iso(start+60),completed_bytes=10)
+    eta,_=ops.estimate(row,history,now=start+60)
+    assert eta['state']=='estimated'
+    expected=datetime(2026,11,16,10,10,tzinfo=ZoneInfo('Asia/Taipei')) if overridden else datetime(
+        2026,11,16,13,39,tzinfo=ZoneInfo('Asia/Taipei'))
+    assert eta['completion_at_utc']==ops.iso(expected.timestamp())
+    assert (row['metrics']['candidate_forecast_pause_seconds']==0) is overridden
+
+
+@pytest.mark.parametrize('kind,schedule_id',[
+    ('packed_archive_placement','packed_archive_placement'),
+    ('ordinary_archive','source_repack_retirement')])
+def test_failed_owner_probe_cannot_reanimate_a_historical_work_receipt(kind,schedule_id):
+    row=ops.task(kind,'fixed',state='running',observed=NOW-1000,done_bytes=40,total_bytes=100)
+    row.update(checked_at_utc=ops.iso(NOW),
+        eta={'state':'estimated','completion_at_utc':ops.iso(NOW+10),'rate_per_second':10})
+    schedule={'id':schedule_id,'registered':True,'timer_active':None,
+        'owner_running':None,'owner_state':'unknown'}
+    result=ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),
+        'tasks':[row],'schedules':[schedule]},now=NOW)
+    actual=result['tasks'][0]
+    assert actual['state']=='unknown' and actual['reason_code']=='archive_owner_unobserved'
+    assert actual['progress']['completed_bytes']==40 and actual['observed_at_utc']==ops.iso(NOW-1000)
+    assert actual['eta']['completion_at_utc'] is None and actual['eta']['rate_per_second'] is None
+    assert actual['continuation']['mode']=='unconfirmed' and not actual['continuation']['automatic']
+    assert 'work_not_before_utc' not in actual['continuation']
+    # The collector may already have downgraded this receipt. A cached ETA
+    # still cannot survive the public boundary or be re-sampled as live work.
+    row.update(state='unknown',reason='archive_owner_unobserved')
+    row['eta'],_=ops.estimate(row,{},now=NOW)
+    assert row['eta']['state']=='unknown' and row['eta']['reason']=='archive_owner_unobserved'
+    row['eta'].update(state='estimated',completion_at_utc=ops.iso(NOW+10),rate_per_second=10)
+    again=ops.public_status({'contract':ops.CONTRACT,'observed_at_utc':ops.iso(NOW),
+        'tasks':[row],'schedules':[schedule]},now=NOW)['tasks'][0]
+    assert again['state']=='unknown' and again['eta']['completion_at_utc'] is None
+
+
+def test_owner_query_budget_fits_the_complete_enrolled_unit_roster(monkeypatch):
+    from types import SimpleNamespace
+    budgets=[]
+    def query(args,**kwargs):
+        budgets.append(kwargs['timeout'])
+        if 'list-timers' in args:
+            return SimpleNamespace(stdout='[]')
+        raise ops.subprocess.TimeoutExpired(args,kwargs['timeout'])
+    monkeypatch.setattr(ops.subprocess,'run',query)
+    plan=ops.schedules(now=NOW)
+    assert budgets==[3,8]
+    assert all(row.get('owner_running') is None for row in plan)
+    assert all(not row.get('work_not_before_utc') for row in plan)
+
+
+def test_one_read_only_collection_shares_workspace_check_but_next_cycle_rechecks(tmp_path,monkeypatch):
+    checks=[]; consumers=[]; available=[True]
+    workspace=tmp_path/'workspace'
+    def checked(path):
+        checks.append(path)
+        return available[0]
+    def observe(*args,**kwargs):
+        if 'workspace_checked' in kwargs:
+            consumers.append(kwargs['workspace_checked'])
+        return []
+    for name,value in list(vars(ops).items()):
+        if name.endswith('_tasks') and callable(value):
+            monkeypatch.setattr(ops,name,observe)
+    monkeypatch.setattr(ops,'_source_local_workspace_checked',checked)
+    monkeypatch.setattr(ops,'receiver_task',lambda *_args,**_kwargs:ops.task('receiver','missing'))
+    monkeypatch.setattr(ops,'schedules',lambda:[])
+    monkeypatch.setattr(ops,'owner_locks',lambda *_args,**_kwargs:[])
+    config={'operations':{'provider_workspace_root':str(workspace)}}
+    ops.collect(tmp_path,config,{},now=NOW)
+    assert checks==[workspace] and len(consumers)>1 and set(consumers)=={True}
+    available[0]=False;consumers.clear()
+    ops.collect(tmp_path,config,{},now=NOW+60)
+    assert checks==[workspace,workspace] and set(consumers)=={False}
+
+
+def test_independent_receipt_sources_overlap_without_waiting_for_a_slow_first_source(tmp_path,monkeypatch):
+    from threading import Event
+    first,second=Event(),Event()
+    for name,value in list(vars(ops).items()):
+        if name.endswith('_tasks') and callable(value):
+            monkeypatch.setattr(ops,name,lambda *_args,**_kwargs:[])
+    def before(*_args,**_kwargs):
+        first.set();assert second.wait(2),'independent source was serialized behind the first'
+        return [ops.task('ordinary_archive','first',observed=NOW)]
+    def after(*_args,**_kwargs):
+        second.set();assert first.wait(2)
+        return [ops.task('packed_archive_placement','second',observed=NOW)]
+    monkeypatch.setattr(ops,'ordinary_archive_tasks',before)
+    monkeypatch.setattr(ops,'packed_archive_placement_tasks',after)
+    monkeypatch.setattr(ops,'receiver_task',lambda *_args,**_kwargs:ops.task('receiver','missing'))
+    monkeypatch.setattr(ops,'schedules',lambda:[])
+    monkeypatch.setattr(ops,'owner_locks',lambda *_args,**_kwargs:[])
+    config={'operations':{'ordinary_archive_state_root':str(tmp_path/'ordinary'),
+        'packed_archive_placement_state_root':str(tmp_path/'placement')}}
+    result,_=ops.collect(tmp_path,config,{},now=NOW)
+    kinds=[row['kind'] for row in result['tasks']]
+    assert first.is_set() and second.is_set()
+    assert kinds.index('ordinary_archive')<kinds.index('packed_archive_placement')
+
+
+def test_background_source_reuse_cannot_refresh_its_metadata_check_clock(tmp_path,monkeypatch):
+    for name,value in list(vars(ops).items()):
+        if name.endswith('_tasks') and callable(value):
+            monkeypatch.setattr(ops,name,lambda *_args,**_kwargs:[])
+    monkeypatch.setattr(ops,'receiver_task',lambda *_args,**_kwargs:ops.task('receiver','missing'))
+    monkeypatch.setattr(ops,'schedules',lambda:[])
+    monkeypatch.setattr(ops,'owner_locks',lambda *_args,**_kwargs:[])
+    old=ops.task('ordinary_archive','cached',state='waiting',observed=NOW-1000)
+    old['_source_metadata_observed_at_utc']=ops.iso(NOW-600)
+    def reader(kind,read,*,now):return [dict(old)] if kind=='ordinary_archive' else []
+    result,_=ops.collect(tmp_path,{'operations':{'ordinary_archive_state_root':str(tmp_path)}},{},
+        now=NOW,source_reader=reader)
+    row=next(row for row in result['tasks'] if row['kind']=='ordinary_archive')
+    assert row['checked_at_utc']==ops.iso(NOW-600) and row['observed_at_utc']==ops.iso(NOW-1000)
+    assert '_source_metadata_observed_at_utc' not in row
+
+
+def test_long_task_list_cannot_hide_current_archive_totals(monkeypatch,tmp_path):
+    monkeypatch.setattr(ops,'MAX_TASKS',12)
+    rows=[ops.task('registered_backup',f'pending-{i}',state='waiting',observed=NOW) for i in range(8)]
+    rows += [ops.task('registered_backup',f'history-{i}',state='completed',observed=NOW,proof=True)
+             for i in range(20)]
+    rows += [ops.task('packed_archive_total','sum',state='completed',phase='archive_tier_totals',
+        observed=NOW,proof=True,done_bytes=100,total_bytes=100,metrics={'archive_D_reclaimed_bytes':8192})]
+    rows += [ops.task('retirement','old-reclaimed',state='completed',observed=NOW,proof=True,
+        metrics={'reclaimed_allocated_bytes':4096})]
+    rows += [ops.task('workspace_e_resize','verified-expansion',state='completed',
+                     phase='windows_storage_verified',observed=NOW,proof=True)]
+    rows += [ops.task('archive_workspace_headroom','verified-SDK-space',state='completed',
+                     phase='archive_return_ready',observed=NOW,proof=True,
+                     metrics={'archive_E_reclaimed_bytes':16384})]
+    bybit = ops.task('source_local_repack_queue', 'bybit-retained', state='completed',
+                     phase='source_local_D_existing_retained', observed=NOW, proof=True)
+    bybit['subject'] = 'local-bybit'
+    rows.append(bybit)
+    missing_manifest = ops.task('migration_dependency', 'free-public-context', state='blocked',
+        phase='source_dependency', observed=NOW, reason='incremental_base_missing')
+    missing_manifest['subject'] = 'free-public-context'
+    migration = ops.task('migration', 'migration', state='waiting', observed=NOW,
+                         done_items=42, total_items=66)
+    monkeypatch.setattr(ops,'backup_tasks',lambda *_args,**_kw:rows)
+    monkeypatch.setattr(ops,'migration_tasks',lambda *_args,**_kw:[migration, missing_manifest])
+    monkeypatch.setattr(ops,'retirement_tasks',lambda *_args,**_kw:[])
+    monkeypatch.setattr(ops,'receiver_task',lambda *_args,**_kw:ops.task('receiver','missing'))
+    monkeypatch.setattr(ops,'schedules',lambda:[])
+    value,_=ops.collect(tmp_path,{}, {},now=NOW)
+    totals=[r for r in value['tasks'] if r['kind']=='packed_archive_total']
+    assert len(totals)==1 and totals[0]['metrics']['archive_D_reclaimed_bytes']==8192
+    assert any(row['kind']=='retirement' and row['metrics']['reclaimed_allocated_bytes']==4096
+               for row in value['tasks'])
+    assert any(row['kind']=='workspace_e_resize' and row['complete_evidence'] for row in value['tasks'])
+    assert any(row['kind']=='archive_workspace_headroom' and row['complete_evidence'] for row in value['tasks'])
+    public_rows = ops.public_status(value,now=NOW)['tasks']
+    assert any(row['kind']=='archive_workspace_headroom' for row in public_rows)
+    assert any(row['phase']=='source_local_D_existing_retained' and row['complete_evidence']
+               for row in public_rows)
+    assert any(row['kind']=='migration' and row['progress']['completed_items']==42 for row in public_rows)
+    assert any(row['subject']=='free-public-context' and row['reason_code']=='incremental_base_missing'
+               and row['state']=='blocked' for row in public_rows)
+    assert value['omitted_task_count']>0 and len(value['tasks'])==12
 
 
 def test_priority_window_schedule_and_task_distinguish_checks_from_work():
@@ -4792,10 +7413,49 @@ def test_priority_window_schedule_and_task_distinguish_checks_from_work():
     assert public['tasks'][0]['continuation']['work_not_before_utc'] == ops.iso(NOW+3600)
     assert public['tasks'][0]['eta']['state'] == 'blocked'
     assert public['tasks'][0]['eta']['completion_at_utc'] is None
+    assert not any(item['id'] == 'staged_cold_attribution' for item in public['attention'])
+    assert any(item['id'] == row['id'] for item in public['attention'])
     schedule['work_not_before_utc'] = ops.iso(NOW+90000)
     assert ops.public_status(raw, now=NOW)['schedules'][0]['work_not_before_utc'] is None
     schedule.update(work_not_before_utc=ops.iso(NOW+3600), owner_running=True)
     assert 'work_not_before_utc' not in ops.public_status(raw, now=NOW)['tasks'][0]['continuation']
+
+
+@pytest.mark.parametrize('change', [
+    {'window_guard_reason': None},
+    {'work_not_before_utc': ops.iso(NOW)},
+    {'work_not_before_utc': ops.iso(NOW+90000)},
+    {'owner_state': 'failed'},
+    {'owner_state': 'unknown'},
+    {'owner_running': True},
+    {'owner_result': 'exit-code'},
+])
+def test_only_current_verified_inactive_priority_pause_suppresses_owner_failure(change):
+    schedule = {'id': 'source_local_repack_queue', 'registered': True, 'timer_active': True,
+        'owner_running': False, 'owner_state': 'inactive', 'owner_result': 'exec-condition',
+        'window_guard_reason': 'tw_day_trade_priority_window', 'work_not_before_utc': ops.iso(NOW+3600)}
+    raw = {'contract': ops.CONTRACT, 'observed_at_utc': ops.iso(NOW), 'tasks': [], 'schedules': [schedule]}
+    assert ops.public_status(raw, now=NOW)['attention'] == []
+    schedule.update(change)
+    issue, = ops.public_status(raw, now=NOW)['attention']
+    skipped = (schedule['owner_state'] == 'inactive' and schedule['owner_running'] is False
+               and schedule['owner_result'] == 'exec-condition')
+    assert issue['id'] == schedule['id'] and issue['level'] == ('waiting' if skipped else 'blocked')
+    if skipped:
+        assert '前置條件未通過' in issue['message'] and '失敗' not in issue['message']
+    else:
+        assert '失敗' in issue['message'] or '未成功' in issue['message']
+
+
+def test_priority_pause_does_not_hide_disabled_timer_or_stale_observer():
+    schedule = {'id': 'source_local_repack_queue', 'registered': True, 'timer_active': False,
+        'owner_running': False, 'owner_state': 'inactive', 'owner_result': 'exec-condition',
+        'window_guard_reason': 'tw_day_trade_priority_window', 'work_not_before_utc': ops.iso(NOW+3600)}
+    raw = {'contract': ops.CONTRACT, 'observed_at_utc': ops.iso(NOW), 'tasks': [], 'schedules': [schedule]}
+    issue, = ops.public_status(raw, now=NOW)['attention']
+    assert issue['id'] == schedule['id'] and '未啟用' in issue['message']
+    issue, = ops.public_status(raw, now=NOW+ops.STALE_SECONDS+1)['attention']
+    assert issue['id'] == 'observer'
 
 
 def test_partial_associated_schedule_cannot_claim_all_work_is_time_gated():

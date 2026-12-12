@@ -42,7 +42,18 @@ for ((arg_index=1; arg_index<=$#; arg_index++)); do
     fi
   fi
 done
-archive_end_date_path="$output_dir/_state/archive_end_date.txt"
+state_dir="$output_dir/_state"
+mkdir -p "$state_dir"
+# A direct download must cooperate with the same writer fence as the
+# supervisor; its child already inherits the locked open description.
+if [[ ! "/proc/$$/fd/9" -ef "$state_dir/supervisor.lock" ]]; then
+  exec 9>>"$state_dir/supervisor.lock"
+fi
+if ! flock -n 9; then
+  echo "Another OpenBB writer already holds $state_dir/supervisor.lock." >&2
+  exit 3
+fi
+archive_end_date_path="$state_dir/archive_end_date.txt"
 pinned_archive_end_date=""
 if [[ -s "$archive_end_date_path" ]]; then
   pinned_archive_end_date="$(tr -d '[:space:]' <"$archive_end_date_path")"
@@ -61,10 +72,11 @@ if [[ ! "$archive_end_date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] \
   echo "Invalid archive end date: $archive_end_date" >&2
   exit 2
 fi
-mkdir -p "$(dirname "$archive_end_date_path")"
-archive_end_date_tmp="$archive_end_date_path.tmp.$$"
-printf '%s\n' "$archive_end_date" >"$archive_end_date_tmp"
-mv -f "$archive_end_date_tmp" "$archive_end_date_path"
+if [[ "$pinned_archive_end_date" != "$archive_end_date" ]]; then
+  archive_end_date_tmp="$archive_end_date_path.tmp.$$"
+  printf '%s\n' "$archive_end_date" >"$archive_end_date_tmp"
+  mv -f "$archive_end_date_tmp" "$archive_end_date_path"
+fi
 
 archive_args=(
   --output-dir "$output_dir"

@@ -78,6 +78,15 @@ python_bin="$(resolve_fintech_python)" || {
   exit 2
 }
 
+# Fence archive state before the first payload write, including the pinned
+# date. An E relocation holds this same lock. Close it in the diagnostic tee
+# below so only the archive owner and its coordinated work keep it alive.
+exec 9>>"$state_dir/supervisor.lock"
+if ! flock -n 9; then
+  echo "[openbb-supervisor] another supervisor already holds $state_dir/supervisor.lock"
+  exit 3
+fi
+
 # A multi-week archive must not silently move its right boundary every time
 # the supervisor restarts after midnight.  Pin the first run date for this
 # output directory. A different boundary belongs to a different output
@@ -103,21 +112,14 @@ if [[ ! "$archive_end_date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] \
   echo "[openbb-supervisor] invalid archive end date: $archive_end_date" >&2
   exit 2
 fi
-archive_end_date_tmp="$archive_end_date_path.tmp.$$"
-printf '%s\n' "$archive_end_date" >"$archive_end_date_tmp"
-mv -f "$archive_end_date_tmp" "$archive_end_date_path"
+if [[ -z "$pinned_archive_end_date" ]]; then
+  archive_end_date_tmp="$archive_end_date_path.tmp.$$"
+  printf '%s\n' "$archive_end_date" >"$archive_end_date_tmp"
+  mv -f "$archive_end_date_tmp" "$archive_end_date_path"
+fi
 
 log_path="$log_dir/supervisor.log"
-exec > >(tee -a "$log_path") 2>&1
-
-# Open the lock only after creating the tee process. Otherwise tee inherits the
-# locked descriptor and can keep the archive permanently locked after the
-# supervisor exits while a background monitor sleep still holds its pipe open.
-exec 9>"$state_dir/supervisor.lock"
-if ! flock -n 9; then
-  echo "[openbb-supervisor] another supervisor already holds $state_dir/supervisor.lock" >&2
-  exit 3
-fi
+exec > >(exec 9>&-; exec tee -a "$log_path") 2>&1
 echo "$$" >"$state_dir/supervisor.pid"
 echo "[openbb-supervisor] pinned archive_end_date=$archive_end_date state=$archive_end_date_path"
 echo "[openbb-supervisor] watchdog_interval=${monitor_interval}s full_monitor_interval=${full_monitor_interval}s idle_full_monitor_interval=${idle_full_monitor_interval}s full_monitor_timeout=${full_monitor_timeout}s stall_timeout=${stall_timeout}s terminate_grace=${terminate_grace}s min_free_bytes=$min_free_bytes"
@@ -257,12 +259,16 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 round=0
+priority_queue_stamp() {
+  stat -c '%i:%y' "$state_dir/public_priority_queue_event.json" 2>/dev/null || true
+}
 download_progress_args=(--no-progress)
 if [[ "${OPENBB_SUPERVISOR_TQDM:-0}" == "1" ]]; then
   download_progress_args=()
 fi
 while true; do
   round=$((round + 1))
+  round_queue_stamp="$(priority_queue_stamp)"
   echo "[openbb-supervisor] round=$round start=$(date --iso-8601=seconds)"
   set +e
   # User arguments come first; supervisor-owned routing and date boundaries
@@ -289,6 +295,7 @@ while true; do
   pending_eligible=1
   running_tasks=0
   stop_reason=""
+  stop_status=2
   while kill -0 "$download_pid" 2>/dev/null; do
     sleep "$monitor_interval" &
     sleep_pid=$!
@@ -304,7 +311,8 @@ while true; do
         )"
         if [[ "$free_bytes" =~ ^[0-9]+$ ]] && ((free_bytes < min_free_bytes)); then
           stop_reason="disk free bytes $free_bytes below safety floor $min_free_bytes"
-          echo "[openbb-supervisor] $stop_reason; stopping without restart" >&2
+          stop_status=75
+          echo "[openbb-supervisor] $stop_reason; download deferred" >&2
           terminate_downloader "$download_pid"
           break
         fi
@@ -478,7 +486,19 @@ while true; do
 
   if [[ -n "$stop_reason" ]]; then
     echo "[openbb-supervisor] stopped: $stop_reason" >&2
-    exit 2
+    exit "$stop_status"
+  fi
+
+  if [[ "$download_rc" == "75" ]]; then
+    echo "[openbb-supervisor] completion writer was busy; reopening the same manifest after a short pause"
+    sleep "$restart_delay" &
+    wait "$!" || true
+    continue
+  fi
+
+  if [[ "$(priority_queue_stamp)" != "$round_queue_stamp" ]]; then
+    echo "[openbb-supervisor] new priority work arrived during this round; reopening the active plan"
+    continue
   fi
 
   post_monitor_ok=0
@@ -489,10 +509,11 @@ while true; do
     echo "[openbb-supervisor] post-exit monitor failed or timed out; forcing another resumable round" >&2
   fi
   # The full monitor scan above already persisted an atomic snapshot. Reading
-  # one field must not repeat the same multi-million-row SQLite audit and add
-  # another minute of dead time before every restart.
+  # its scheduling and structural acceptance must not repeat that query or
+  # scan millions of Parquet files if the source coverage already fails.
+  terminal_candidate=0
   if [[ "$post_monitor_ok" == "1" ]]; then
-    retryable="$(
+    read -r retryable terminal_candidate <<< "$(
       OPENBB_MONITOR_OUTPUT_DIR="$output_dir" "$python_bin" - <<'PY'
 import json
 import os
@@ -501,11 +522,11 @@ from pathlib import Path
 snapshot = Path(os.environ["OPENBB_MONITOR_OUTPUT_DIR"]) / "_state" / "monitor_latest.json"
 try:
     payload = json.loads(snapshot.read_text(encoding="utf-8"))
-    print(max(0, int(payload["retryable_tasks"])))
+    print(max(0, int(payload["retryable_tasks"])), int(payload.get("complete") is True))
 except (OSError, ValueError, TypeError, json.JSONDecodeError, KeyError):
     # Fail open toward another supervised round if the snapshot itself is
     # unavailable; the next monitor pass will preserve the real terminal gate.
-    print(1)
+    print(1, 0)
 PY
     )"
   else
@@ -516,7 +537,42 @@ PY
   fi
   echo "[openbb-supervisor] round=$round exit=$download_rc retryable=$retryable at=$(date --iso-8601=seconds)"
 
+  if [[ "$(priority_queue_stamp)" != "$round_queue_stamp" ]]; then
+    echo "[openbb-supervisor] new priority work arrived during this round; reopening the active plan"
+    continue
+  fi
   if [[ "$retryable" == "0" ]]; then
+    if [[ "$terminal_candidate" != "1" ]]; then
+      echo "[openbb-supervisor] source coverage remains unresolved in the current post-exit monitor receipt" >&2
+      exit 2
+    fi
+    echo "[openbb-supervisor] no retryable task remains; running full Parquet audit"
+    if ! "$python_bin" scripts/monitor_openbb_archive.py \
+      --output-dir "$output_dir" --audit-files --write-snapshot --append-history --fail-on-incomplete; then
+      if [[ "$(priority_queue_stamp)" != "$round_queue_stamp" ]]; then
+        continue
+      fi
+      echo "[openbb-supervisor] terminal unresolved tasks or file-integrity failures remain" >&2
+      exit 2
+    fi
+    if [[ "$(priority_queue_stamp)" != "$round_queue_stamp" ]]; then
+      continue
+    fi
+    ./scripts/run_openbb_archive_compaction.sh --output-dir "$output_dir"
+    echo "[openbb-supervisor] compaction written; running independent compact/view audit"
+    ./scripts/run_openbb_archive_compaction.sh --output-dir "$output_dir" --audit-only
+    echo "[openbb-supervisor] compact audit passed; re-running final source/catalog audit"
+    if ! "$python_bin" scripts/monitor_openbb_archive.py \
+      --output-dir "$output_dir" --audit-files --write-snapshot --append-history --fail-on-incomplete; then
+      if [[ "$(priority_queue_stamp)" != "$round_queue_stamp" ]]; then
+        continue
+      fi
+      echo "[openbb-supervisor] final post-compaction source/catalog audit failed" >&2
+      exit 2
+    fi
+    if [[ "$(priority_queue_stamp)" != "$round_queue_stamp" ]]; then
+      continue
+    fi
     break
   fi
   restart_wait="$restart_delay"
@@ -538,24 +594,5 @@ PY
   wait "$sleep_pid" 2>/dev/null || true
   sleep_pid=""
 done
-
-echo "[openbb-supervisor] no retryable task remains; running full Parquet audit"
-if ! "$python_bin" scripts/monitor_openbb_archive.py \
-  --output-dir "$output_dir" --audit-files --write-snapshot --append-history --fail-on-incomplete; then
-  echo "[openbb-supervisor] terminal unresolved tasks or file-integrity failures remain" >&2
-  exit 2
-fi
-
-./scripts/run_openbb_archive_compaction.sh --output-dir "$output_dir"
-echo "[openbb-supervisor] compaction written; running independent compact/view audit"
-./scripts/run_openbb_archive_compaction.sh \
-  --output-dir "$output_dir" --audit-only
-
-echo "[openbb-supervisor] compact audit passed; re-running final source/catalog audit"
-if ! "$python_bin" scripts/monitor_openbb_archive.py \
-  --output-dir "$output_dir" --audit-files --write-snapshot --append-history --fail-on-incomplete; then
-  echo "[openbb-supervisor] final post-compaction source/catalog audit failed" >&2
-  exit 2
-fi
 
 echo "[openbb-supervisor] download, source/catalog audits, compaction, and compact audit completed at $(date --iso-8601=seconds)"

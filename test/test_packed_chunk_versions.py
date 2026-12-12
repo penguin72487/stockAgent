@@ -154,30 +154,61 @@ def test_native_chunk_pipeline_batches_across_files_and_restores_exact_versions(
         assert (restored / '01.bin').exists() is (not number)
 
 
-def test_native_chunk_pipeline_overlaps_source_work_but_never_admits_early(tmp_path, monkeypatch):
+def test_private_publication_checks_existing_loose_D_blob_in_native_batch(tmp_path, monkeypatch):
+    from stockagent.data_sync import windows_cold_io as native
+    source, cold = tmp_path / 'source', tmp_path / 'cold'
+    source.mkdir()
+    payload = b'new object' * 16
+    (source / 'large.bin').write_bytes(payload)
+    options = dict(node_id='test', loose_file_threshold_bytes=16, pack_buckets=2)
+    publish_packed_snapshot(cold, 'seed', source, **options)
+    blob = next((cold / 'objects/blobs').rglob('*.blob'))
+    read_sha = packed.sha256_file
+    def checked_sha(path, *args, **kwargs):
+        assert path != blob, 'canonical reuse must avoid the mounted D byte stream'
+        return read_sha(path, *args, **kwargs)
+    calls, progress = [], []
+    def hashing(paths, **kwargs):
+        calls.append((paths, kwargs))
+        return {path: read_sha(path) for path in paths}
+    monkeypatch.setattr(packed, 'sha256_file', checked_sha)
+    monkeypatch.setattr(native, 'hash_many', hashing)
+    monkeypatch.setattr(packed, '_check_native_pack_read_authority', lambda _root: None)
+    monkeypatch.setattr(packed, '_NATIVE_IMMUTABLE_ROOTS', {cold})
+    candidate = publish_packed_snapshot(cold, 'candidate', source, **options,
+        d_primary_native_chunk_reuse=True, d_primary_native_chunk_reuse_pipeline=True, progress=progress.append)
+    assert calls == [([blob], {'read_timeout_seconds': 121})]
+    assert [step['phase_completed_items'] for step in progress
+            if step['stage'] == 'packing_changed_loose_files'] == [0, 1]
+    monkeypatch.setattr(packed, 'sha256_file', read_sha)
+    assert verify_packed_snapshot(cold, candidate, reconstruct_all=True)['independently_reconstructed_bytes'] == len(payload)
+
+
+@pytest.mark.parametrize(('native_only', 'members'), [(False, 16), (True, 128)])
+def test_native_chunk_pipeline_overlaps_source_work_but_never_admits_early(tmp_path, monkeypatch, native_only, members):
     from threading import Event
     from stockagent.data_sync import windows_cold_io as native
     entered, release = Event(), Event()
-    def hashing(paths):
+    def hashing(paths, **_options):
         entered.set()
         assert release.wait(5), 'bounded test reader was not released'
         return {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
     monkeypatch.setattr(native, 'hash_many', hashing)
     monkeypatch.setattr(packed, 'MIN_NATIVE_CHUNK_REUSE_BYTES', 0)
     created = {}
-    with packed._PipelinedChunkReuse(created) as pipeline:
+    with packed._PipelinedChunkReuse(created, native_only=native_only) as pipeline:
         try:
-            for index in range(17):
+            for index in range(members+1):
                 path = tmp_path / str(index)
                 path.write_bytes(str(index).encode())
                 digest = hashlib.sha256(path.read_bytes()).hexdigest()
                 pipeline.add(digest, path, path.lstat(), {'sha256': digest})
             assert entered.wait(5)
             assert created == {}
-            assert len(pipeline.inflight[0]) == 16 and len(pipeline.pending) == 1
+            assert len(pipeline.inflight[0]) == members and len(pipeline.pending) == 1
         finally:
             release.set()
-    assert len(created) == 17 and pipeline.inflight is None and pipeline.pending == {}
+    assert len(created) == members+1 and pipeline.inflight is None and pipeline.pending == {}
 
 
 def test_native_chunk_pipeline_drains_on_source_failure_without_admitting_pending_proofs(tmp_path, monkeypatch):
@@ -196,6 +227,147 @@ def test_native_chunk_pipeline_drains_on_source_failure_without_admitting_pendin
             raise SnapshotError('source rejected')
     assert created == {}
     assert all(not thread.is_alive() for thread in pipeline.executor._threads)
+
+
+def test_native_chunk_pipeline_retries_timed_out_window_in_halves(tmp_path, monkeypatch):
+    from stockagent.data_sync import windows_cold_io as native
+
+    calls = []
+
+    def hashing(paths, *, read_timeout_seconds):
+        calls.append(tuple(path.name for path in paths))
+        assert read_timeout_seconds == 121
+        if len(paths) == 4:
+            raise native.NativeHashDeadlineExceeded('native window expired')
+        return {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+
+    monkeypatch.setattr(native, 'hash_many', hashing)
+    monkeypatch.setattr(packed, 'NATIVE_CHUNK_REUSE_BATCH_BYTES', 8)
+    created = {}
+    with packed._PipelinedChunkReuse(created, native_only=True) as pipeline:
+        for number in range(5):
+            path = tmp_path / str(number)
+            data = f'{number:02}'.encode()
+            path.write_bytes(data)
+            digest = hashlib.sha256(data).hexdigest()
+            pipeline.add(digest, path, path.lstat(), {'sha256': digest})
+    assert calls == [('0', '1', '2', '3'), ('0', '1'), ('2', '3'), ('4',)]
+    assert len(created) == 5
+
+
+@pytest.mark.parametrize('bad_digest', [False, True])
+def test_single_native_deadline_uses_an_idle_bounded_full_hash(tmp_path, monkeypatch, bad_digest):
+    from stockagent.data_sync import windows_cold_io as native
+    path = tmp_path/'object'
+    path.write_bytes(b'immutable')
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    calls = []
+    def expired(paths, **kw):
+        assert paths == [path]
+        raise native.NativeHashDeadlineExceeded('wall clock')
+    def stream(member, *, read_idle_timeout):
+        calls.append((member, read_idle_timeout))
+        return '0'*64 if bad_digest else hashlib.sha256(member.read_bytes()).hexdigest()
+    monkeypatch.setattr(native, 'hash_many', expired)
+    monkeypatch.setattr(native, 'hash_file', stream)
+    created = {}
+    def run():
+        with packed._PipelinedChunkReuse(created, native_only=True) as pipeline:
+            pipeline.add(digest, path, path.lstat(), {'sha256':digest})
+    if bad_digest:
+        with pytest.raises(packed.SnapshotError, match='corrupt'):
+            run()
+        assert not created
+    else:
+        run()
+        assert list(created) == [digest]
+    assert calls == [(path,120)]
+
+
+@pytest.mark.parametrize('fail_mode', ['unstarted', 'wrong_digest', 'partial_protocol'])
+def test_cold_batch_startup_failure_keeps_current_source_and_requires_full_D_proof(tmp_path, monkeypatch, fail_mode):
+    from stockagent.data_sync import windows_cold_io as native
+    payloads = [b'first immutable object', b'second immutable object']
+    paths = [tmp_path/str(index) for index in range(2)]
+    for path, data in zip(paths, payloads):
+        path.write_bytes(data)
+    digests = [hashlib.sha256(data).hexdigest() for data in payloads]
+    def batch(*args, **kwargs):
+        if fail_mode == 'partial_protocol':
+            raise packed.SnapshotError('Native batch failed (startup-invalid-marker, output_bytes=2)')
+        raise native.NativeReadStartupUnavailable('Native batch failed (startup-eof, output_bytes=0); no metadata sent')
+    streamed = []
+    def read(path, *, read_idle_timeout):
+        assert read_idle_timeout == 120
+        streamed.append(path)
+        return '0'*64 if fail_mode == 'wrong_digest' else hashlib.sha256(path.read_bytes()).hexdigest()
+    monkeypatch.setattr(native, 'hash_many', batch)
+    monkeypatch.setattr(native, 'hash_file', read)
+    created = {}
+    def verify():
+        with packed._PipelinedChunkReuse(created, native_only=True) as pipeline:
+            for path, digest in zip(paths, digests):
+                pipeline.add(digest, path, path.lstat(), {'sha256': digest})
+    if fail_mode == 'unstarted':
+        verify()
+        assert set(created) == set(digests) and streamed == paths
+    else:
+        with pytest.raises(packed.SnapshotError):
+            verify()
+        assert not created
+        assert streamed == ([] if fail_mode == 'partial_protocol' else paths)
+
+
+def test_finmind_cold_history_prefixes_are_carried_with_normal_source_changes(tmp_path, monkeypatch):
+    from stockagent.data_sync.finmind_history_reader import SCOPES
+
+    source, cold = tmp_path/'data_finmind', tmp_path/'cold/.local-state/private-history'
+    cold.mkdir(parents=True)
+    (cold/'private-history.json').write_text(
+        '{"shared_export":false,"nas_export":false,"source_retirement":false}')
+    for prefix in SCOPES:
+        member = source/prefix/'old'
+        member.parent.mkdir(parents=True)
+        member.write_bytes(prefix.encode())
+    (source/'expired').write_bytes(b'old control')
+    options = {'node_id': 'fixture', 'private_observation_cohort': True,
+               'private_atomic_json_controls': True, 'private_partitioned_heads': True}
+    first = publish_packed_snapshot(cold, 'finmind-free', source, **options)
+    original = packed._index_frozen_previous
+    partitions = []
+    def checked(manifest, rows, current, retained, prefixes):
+        original(manifest,rows,current,retained,prefixes)
+        live = {row['path'] for row in current}
+        fixed = {row.path for row in retained}
+        assert live.isdisjoint(fixed) and all(prefix+'/old' in fixed for prefix in prefixes)
+        assert len(live)+len(fixed) == sum(manifest['source'][key] for key in ('files','directories','symlinks'))
+        partitions.append(len(fixed))
+    monkeypatch.setattr(packed,'_index_frozen_previous',checked)
+    for prefix in SCOPES:
+        (source/prefix/'old').unlink()
+    (source/'expired').unlink()
+    (source/'new').write_bytes(b'new observation')
+    for _ in range(2):
+        result = publish_packed_snapshot(cold, 'finmind-free', source,
+                                         finmind_history_anchor_sha256=first.manifest_sha256, **options)
+        assert result.manifest['source']['selection']['finmind_history_anchor_sha256'] == first.manifest_sha256
+        with packed._open_inventory(cold, result.manifest) as inventory:
+            rows = {row['path']: row for row in inventory}
+        assert 'new' in rows and 'expired' not in rows
+        assert all(rows[prefix+'/old']['sha256'] == hashlib.sha256(prefix.encode()).hexdigest()
+                   for prefix in SCOPES)
+    assert len(partitions) == 2
+
+
+def test_source_pack_budget_tracks_workspace_between_batches():
+    entries = [packed._SourceEntry(path=name, kind='file', mode=0o600, size=700)
+               for name in ('a', 'b', 'c', 'd')]
+    budgets = iter((2450, 1300, 1300))
+    batches = list(packed._changed_pack_batches(entries, layout=packed.SOURCE_DATASET_PACK_LAYOUT,
+                                                target_bytes=0, wave_bytes=8000,
+                                                staging_budget=lambda: next(budgets)))
+    assert [[entry.path for entry in batch] for batch in batches] == [['a', 'b'], ['c'], ['d']]
+    assert sum(map(packed._pack_staging_bytes, batches[0])) <= 2450
 
 
 @pytest.mark.parametrize('enabled,native_reuse', [(1, True), ('true', True), (True, False)])

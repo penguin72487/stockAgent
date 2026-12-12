@@ -150,8 +150,14 @@ def test_private_history_rechecks_dependency_pin_inside_final_owner(tmp_path, mo
     cold, stage, first, receipt, options = setup_history(tmp_path, monkeypatch)
     observed = iter(({}, {first.manifest['snapshot_id']: first.manifest_sha256}))
     monkeypatch.setattr(direct, '_source_link_protections', lambda *_: next(observed))
+    boundary, attempts = history.r._boundary, []
+    def recorded_boundary(*args, **kwargs):
+        attempts.append(kwargs.get('attempts', 1))
+        return boundary(*args, **kwargs)
+    monkeypatch.setattr(history.r, '_boundary', recorded_boundary)
     with pytest.raises(SnapshotError, match='gained a head or research pin'):
         history.retire(cold, stage, receipt, apply=True, **options)
+    assert attempts == [1, 60]
     assert first.manifest_path.exists()
 
 
@@ -207,3 +213,22 @@ def test_private_prepared_history_retires_only_unpinned_old_versions_before_D_in
     assert len(list(stage.glob('private-prepared-history-retirement-*.json'))) == 1
     assert packed.resolve_latest_packed(cold, 'fixture').manifest_sha256 == current.manifest_sha256
     assert stream_repack._read_prepared(stage, 'fixture', current.manifest_sha256)
+
+
+def test_changed_private_prepared_head_rejects_before_global_census(tmp_path,monkeypatch):
+    source,cold,stage,_first=_fixture(tmp_path,monkeypatch)
+    current=packed.resolve_latest_packed(cold,'fixture',require_objects=False)
+    monkeypatch.setattr(stream_repack,'PRIVATE_REPACK_DATASETS',frozenset({'fixture'}))
+    with pytest.raises(SnapshotError,match='D full'):
+        stream_repack.repack(cold,stage,'fixture',current.manifest_sha256,node_id='test',
+            admit_install=lambda *_a:(_ for _ in ()).throw(SnapshotError('D full')))
+    (source/'extra.txt').write_bytes(b'newer current observation')
+    packed.publish_packed_snapshot(cold,'fixture',source,node_id='test')
+    receipt={'contract':'stockagent.source_local_prepared_history.v1','private':True,
+        'state':'source_hashed_E_packages_prepared','dataset':'fixture',
+        'old_manifest_sha256':current.manifest_sha256}
+    monkeypatch.setattr(history.private,'_manifest_census',
+        lambda *_a:pytest.fail('outdated preparation must not scan all private manifests'))
+    with pytest.raises(SnapshotError,match='private prepared history current D head changed'):
+        history.retire(cold,stage,receipt,public_index=None,materialized=tmp_path/'materialized',
+                       retention_state=tmp_path/'retention',apply=False,prepared_only=True)

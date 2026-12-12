@@ -18,6 +18,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -81,11 +82,13 @@ def _priority(path: Path, root: Path) -> tuple[int, str]:
     return 3, relative
 
 
-def make_plan(root: Path, splits=DEFAULT_SPLITS, mounts=None) -> dict:
+def make_plan(root: Path, splits=DEFAULT_SPLITS, mounts=None, *, uncovered_root=False) -> dict:
     root = root.absolute()
     base = root.lstat()
     if not stat.S_ISDIR(base.st_mode) or root.is_symlink():
         raise ValueError('census root must be a real directory')
+    if any(Path(value).is_absolute() or ".." in Path(value).parts for value in splits):
+        raise ValueError("census split must be relative to the scanned filesystem root")
     split_set = {root / value for value in splits}
     split_set.add(root)
     mount_set = {Path(p) for p in (mounts if mounts is not None else _mount_targets())
@@ -123,7 +126,8 @@ def make_plan(root: Path, splits=DEFAULT_SPLITS, mounts=None) -> dict:
             'excluded_mounts_or_devices': excluded,
             'nested_mount_exclusions': [str(p) for p in sorted(mount_set, key=os.fsencode)],
             'planning_errors': errors, 'source_payload_reads': False,
-            'authorizes_retirement': False}
+            'authorizes_retirement': False,
+            **({'uncovered_physical_root': '/'} if uncovered_root else {})}
 
 
 def parse_records(raw: bytes, planned: set[str]) -> tuple[dict[str, int], bool]:
@@ -206,10 +210,10 @@ def _write_new(path: Path, data: bytes) -> None:
         os.fsync(stream.fileno())
 
 
-def scan(root: Path, output: Path, splits=DEFAULT_SPLITS, mounts=None) -> int:
+def scan(root: Path, output: Path, splits=DEFAULT_SPLITS, mounts=None, *, uncovered_root=False) -> int:
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     os.chmod(output, 0o700)
-    plan = make_plan(root, splits, mounts)
+    plan = make_plan(root, splits, mounts, uncovered_root=uncovered_root)
     _write_new(output / 'plan.json', json.dumps(plan, ensure_ascii=True).encode() + b'\n')
     _write_new(output / 'roots.nul', b''.join(os.fsencode(row['path']) + b'\0' for row in plan['roots']))
     command = ['nice', '-n', '19', 'ionice', '-c', '3', 'du', '-x', '-B1', '-s', '--null']
@@ -232,6 +236,29 @@ def scan(root: Path, output: Path, splits=DEFAULT_SPLITS, mounts=None) -> int:
                       'completed_records': report['completed_records'],
                       'planned_roots': report['planned_roots']}), flush=True)
     return 0 if report['state'] == 'complete' else 75
+
+
+def scan_uncovered_root(output: Path, splits) -> int:
+    """Count C payloads hidden underneath live bind mounts, read-only."""
+    if os.geteuid() != 0 or os.path.samefile('/proc/self/ns/mnt', '/proc/1/ns/mnt'):
+        raise OSError("uncovered root inspection requires a private mount namespace")
+    propagation = subprocess.check_output(
+        ["findmnt", "-n", "-o", "PROPAGATION", "-T", "/run"], text=True, timeout=10)
+    if propagation.strip() != "private":
+        raise OSError("uncovered root mount must not propagate to other namespaces")
+    with tempfile.TemporaryDirectory(prefix="stockagent-wsl-census-", dir="/run") as directory:
+        view = Path(directory)
+        subprocess.run(["mount", "--bind", "/", directory], check=True, timeout=10)
+        try:
+            subprocess.run(["mount", "-o", "remount,bind,ro", directory], check=True, timeout=10)
+            if not os.statvfs(view).f_flag & os.ST_RDONLY:
+                raise OSError("uncovered root mount is not read-only")
+            if (view.stat().st_dev != Path("/").stat().st_dev
+                    or any(view in target.parents for target in _mount_targets())):
+                raise OSError("private view does not identify only the root filesystem")
+            return scan(view, output, splits, uncovered_root=True)
+        finally:
+            subprocess.run(["umount", "--", directory], check=True, timeout=15)
 
 
 def progress(output: Path, limit: int, *, under: Path | None = None,
@@ -315,6 +342,12 @@ def main() -> int:
     run = sub.add_parser('scan')
     run.add_argument('--root', type=Path, default=Path('/'))
     run.add_argument('--output', type=Path, required=True)
+    run.add_argument('--split', action='append', default=[],
+                     help="also report direct children of this relative directory")
+    modes = run.add_mutually_exclusive_group()
+    modes.add_argument('--underlying-root', action='store_true',
+                       help="read-only private view of / without its nested mounts")
+    modes.add_argument('--private-underlying-worker', action='store_true', help=argparse.SUPPRESS)
     show = sub.add_parser('progress')
     show.add_argument('--output', type=Path, required=True)
     show.add_argument('--limit', type=int, default=30)
@@ -323,7 +356,19 @@ def main() -> int:
                       help='Limit displayed path depth relative to --under (default 3)')
     args = parser.parse_args()
     if args.command == 'scan':
-        return scan(args.root, args.output)
+        splits = (*DEFAULT_SPLITS, *args.split)
+        if args.underlying_root or args.private_underlying_worker:
+            if args.root != Path('/'):
+                parser.error("underlying root mode only supports /")
+            if args.private_underlying_worker:
+                return scan_uncovered_root(args.output, splits)
+            return subprocess.run([
+                "unshare", "--mount", "--propagation", "private",
+                sys.executable, __file__, "scan", "--private-underlying-worker",
+                "--output", str(args.output.absolute()), *[
+                    argument for value in args.split for argument in ("--split", value)],
+            ], check=False).returncode
+        return scan(args.root, args.output, splits)
     if not 1 <= args.limit <= 500:
         parser.error('--limit must be between 1 and 500')
     if not 1 <= args.max_depth <= 20:

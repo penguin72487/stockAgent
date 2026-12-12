@@ -62,6 +62,8 @@ def policy_roots(path: Path, repo: Path, *, contract: str = CONTRACT) -> list[Pa
     if (not isinstance(roots, list) or not 1 <= len(roots) <= 8
             or any(type(value) is not str for value in roots) or len(set(roots)) != len(roots)):
         raise ValueError("explicit bounded unique cache roots required")
+    from stockagent.data_sync import working_set_policy
+    on_demand = working_set_policy.on_demand_mounts()
     result = []
     for name in roots:
         relative = Path(name)
@@ -71,6 +73,12 @@ def policy_roots(path: Path, repo: Path, *, contract: str = CONTRACT) -> list[Pa
         # Resolve only the enrolled placement alias. Descendant links and
         # unexpected destinations still fail the original directory checks.
         root = canonical_service_path(repo.absolute() / relative, root=repo)
+        # Looking up even the writer lock on a retired C cache can trigger
+        # a full E restore. Its archived reader owns the compressed view.
+        if root in on_demand:
+            if not any(row['source'] == str(root) for row in working_set_policy.enrollments().values()):
+                raise ValueError('unregistered service cache automount')
+            continue
         if root.exists() or root.is_symlink():
             result.append(_real_directory(root))
     return result

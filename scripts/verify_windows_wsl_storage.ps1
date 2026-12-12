@@ -6,6 +6,19 @@ if (-not $WorkerPath) { $WorkerPath = Join-Path $PSScriptRoot 'maintain_windows_
 $tokens=$null; $parseErrors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($WorkerPath,[ref]$tokens,[ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+$transportFunction=@($ast.FindAll({param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'ConvertTo-WslBashCommand'
+},$true))
+if ($transportFunction.Count -ne 1) {throw 'Expected one lossless Bash transport'}
+. ([scriptblock]::Create($transportFunction[0].Extent.Text))
+$quotedScript='test "$(printf ''%s'' ''source value'')" = "source value"; printf ''%s'' "quoted"'
+$transport=ConvertTo-WslBashCommand $quotedScript
+$encoded=($transport -split ' ')[2]
+if ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded)) -cne $quotedScript -or
+    $transport.Contains('"') -or $transport.Contains("'")) {
+    throw 'Nested Bash quotes were not preserved by the ASCII native transport'
+}
 $function=@($ast.FindAll({param($node)
     $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
         $node.Name -eq 'Invoke-WslChecked'
@@ -80,6 +93,46 @@ $rejectedEvent=$false
 try { $null=Test-ShutdownJournalEvent $journalPath $token 'unknown' } catch { $rejectedEvent=$true }
 if (-not $rejectedEvent) {throw 'Unknown shutdown event was admitted'}
 $dataRejections=0
+$cwdFunction=@($ast.FindAll({param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Set-NativeMaintenanceDirectory'
+},$true))
+if ($cwdFunction.Count -ne 1) {throw 'Expected one native maintenance cwd fence'}
+. ([scriptblock]::Create($cwdFunction[0].Extent.Text))
+$priorLocation=Get-Location
+$priorNativeDirectory=[Environment]::CurrentDirectory
+try {
+    Set-NativeMaintenanceDirectory $runRoot
+    if ((Get-Location).Path -ne $runRoot -or [Environment]::CurrentDirectory -ne $runRoot) {
+        throw 'Native process working directory was not pinned'
+    }
+    foreach ($directory in @('.', '\\unavailable\share')) {
+        $rejected=$false
+        try {Set-NativeMaintenanceDirectory $directory} catch {$rejected=$true}
+        if (-not $rejected) {throw 'A relative or UNC maintenance cwd was admitted'}
+    }
+} finally {
+    Set-Location -LiteralPath $priorLocation.Path
+    [Environment]::CurrentDirectory=$priorNativeDirectory
+}
+$dataTargetFunction=@($ast.FindAll({param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Test-DataExpansionTarget'
+},$true))
+if ($dataTargetFunction.Count -ne 1) {throw 'Expected one bounded E target validator'}
+. ([scriptblock]::Create($dataTargetFunction[0].Extent.Text))
+foreach ($target in @(3298534883328L,3435973836800L,3699998982144L)) {
+    if (-not (Test-DataExpansionTarget $target)) {throw "Valid E target rejected: $target"}
+}
+foreach ($target in @(0L,1TB,3298534883329L,3700000000000L,(3699998982144L+1MB),4TB)) {
+    if (Test-DataExpansionTarget $target) {throw "Invalid E target admitted: $target"}
+}
+$onlineTarget = 3699998982144L + 32GB
+if (-not (Test-DataExpansionTarget $onlineTarget -Online) -or
+        (Test-DataExpansionTarget ($onlineTarget + 1L) -Online) -or
+        (Test-DataExpansionTarget 1TB -Online)) {
+    throw 'Online E targets must be explicitly selected, aligned and within the growth branch'
+}
 foreach ($options in @(
     @{DataDistroName='Ubuntu-26.04'},
     @{DataDistroName='unsafe distro'},
@@ -103,6 +156,9 @@ $proof=[ordered]@{contract='stockagent_windows_storage_native_control_verificati
     invalid_companion_scope_rejections=3; disks_modified=$false;
     journal_target_order_and_pid_verified=$true; wrong_token_and_event_rejected=$true;
     whole_target_growth_cases=4; invalid_growth_cases=2; invalid_data_scope_rejections=$dataRejections;
+    valid_data_target_cases=3; invalid_data_target_cases=6; online_data_target_cases=3;
+    native_working_directory_pinned=$true;invalid_working_directories_rejected=2;
+    quoted_bash_transport_roundtrip=$true;
     observed_at_utc=[DateTime]::UtcNow.ToString('o')}
 [IO.File]::WriteAllText((Join-Path $runRoot 'acceptance.json'),($proof | ConvertTo-Json -Depth 8),[Text.UTF8Encoding]::new($false))
 $proof | ConvertTo-Json -Depth 8

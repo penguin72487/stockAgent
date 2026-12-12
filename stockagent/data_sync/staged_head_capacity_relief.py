@@ -27,11 +27,40 @@ from stockagent.data_sync.materialized_cache import process_references_many
 CONTRACT = 'stockagent.staged_current_head_capacity_relief.v1'
 JOURNAL = 'current-head-capacity-relief.json'
 HEADROOM = 256 * 1024**2
+NATIVE_INSTALL_MINIMUM = 12 * 1024**3
 METADATA_WORKERS = 16
 METADATA_BATCH = 128
 
 
-def E_only_pending_generations(workspace: Path) -> set[tuple[str, str]]:
+def committed_install_receipt(workspace, name, expected, *, private):
+    p.validate_slug(name, 'priority dataset')
+    p._validate_hash(expected, 'priority old manifest SHA')
+    directory = workspace/'migration/source-local-exact-repack'/name
+    if not directory.exists():
+        return None
+    if directory.is_symlink() or not directory.is_dir() or directory.resolve(strict=True) != directory:
+        raise SnapshotError('E-first publication receipt namespace redirected')
+    paths = list(directory.glob('*.json'))
+    if len(paths) > 256:
+        raise SnapshotError('E-first publication receipts exceed their bound')
+    for path in paths:
+        if (not re.fullmatch(r'[a-f0-9]{64}\.json', path.name)
+                or path.is_symlink() or not path.is_file() or path.stat().st_size > 128*1024):
+            continue
+        try:
+            body = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if (isinstance(body, dict) and body.get('contract') == 'stockagent.source_local_exact_repack.v1'
+                and body.get('state') == 'new_D_head_committed_from_exact_E_source'
+                and body.get('dataset') == name and body.get('old_manifest_sha256') == expected
+                and body.get('new_manifest_sha256') == path.stem
+                and (body.get('private') is True) == private):
+            return body
+    return None
+
+
+def E_only_pending_generations(workspace: Path, *, committed=None) -> set[tuple[str, str]]:
     """Identify exact E-only generations which need their D writer next.
 
     This checks bounded stage/receipt metadata only, not source payloads. A
@@ -67,33 +96,11 @@ def E_only_pending_generations(workspace: Path) -> set[tuple[str, str]]:
             raise SnapshotError('E-first priority journal invalid')
         if value['state'] == 'planned' and value['removed_count'] == 0 and not value.get('pending'):
             continue  # No old object has been retired yet.
-        receipt_dir = workspace/'migration/source-local-exact-repack'/name
-        if not receipt_dir.exists():
+        published = committed_install_receipt(workspace, name, expected, private=private)
+        if published is None:
             pending.add((name, expected))
-            continue
-        if receipt_dir.is_symlink() or not receipt_dir.is_dir() or receipt_dir.resolve(strict=True) != receipt_dir:
-            raise SnapshotError('E-first publication receipt namespace redirected')
-        receipts = list(receipt_dir.glob('*.json'))
-        if len(receipts) > 256:
-            raise SnapshotError('E-first publication receipts exceed their bound')
-        published = False
-        for receipt in receipts:
-            if (not re.fullmatch(r'[a-f0-9]{64}\.json', receipt.name)
-                    or receipt.is_symlink() or not receipt.is_file() or receipt.stat().st_size > 128*1024):
-                continue
-            try:
-                body = json.loads(receipt.read_text())
-            except (OSError, ValueError):
-                continue
-            if (isinstance(body, dict) and body.get('contract') == 'stockagent.source_local_exact_repack.v1'
-                    and body.get('state') == 'new_D_head_committed_from_exact_E_source'
-                    and body.get('dataset') == name and body.get('old_manifest_sha256') == expected
-                    and body.get('new_manifest_sha256') == receipt.stem
-                    and (body.get('private') is True) == private):
-                published = True
-                break
-        if not published:
-            pending.add((name, expected))
+        elif committed is not None:
+            committed[(name, expected)] = published
     return pending
 
 
@@ -142,8 +149,32 @@ def load(stage: Path, dataset: str, old_sha: str, prepared: dict) -> dict | None
     return value
 
 
+def turnover_reserve(reserve, available, *, allowed):
+    """Preserve the pre-transaction free space when it is already below target."""
+    return min(reserve, max(NATIVE_INSTALL_MINIMUM, available)) if allowed else reserve
+
+
+def completed_turnover_reserve(reserve, relief):
+    """Carry the repayment floor only from an exact completed E-first journal."""
+    if not relief or relief['state'] != 'completed':
+        return reserve
+    plan = relief['plan']
+    recorded = plan.get('D_turnover_reserve_bytes')
+    if recorded is None:
+        return reserve  # Journals created before reserve turnover.
+    available, margin = plan.get('D_free_bytes'), plan.get('D_turnover_control_bytes')
+    enrolled = plan.get('D_reserve_bytes')
+    if (type(available) is not int or available < 0 or type(margin) is not int or margin != HEADROOM
+            or type(recorded) is not int or enrolled != reserve
+            or recorded != turnover_reserve(reserve, available, allowed=True)
+            or recorded >= reserve or not relief.get('removed') or relief.get('pending') is not None):
+        raise SnapshotError('current-head turnover repayment proof differs')
+    return min(reserve, recorded + margin)
+
+
 def _require_only_own_pin(materialized: Path, retention_state: Path, known: set[str],
-                          dataset: str, old_sha: str, old_id: str, stage: Path) -> None:
+                          dataset: str, old_sha: str, old_id: str, stage: Path,
+                          *, locked_public: Path | None = None) -> None:
     pin = materialized/'.stream-repack-pins'/dataset/(old_sha+'.pin.json')
     expected = {'contract': stream_repack.CONTRACT+'.source-pin', 'dataset': dataset,
                 'manifest': {'snapshot_id': old_id}, 'manifest_sha256': old_sha,
@@ -151,9 +182,23 @@ def _require_only_own_pin(materialized: Path, retention_state: Path, known: set[
     if (pin.is_symlink() or not pin.is_file() or pin.stat().st_size > 16384
             or json.loads(pin.read_text()) != expected):
         raise SnapshotError('current-head relief needs its exact source pin')
-    protected, evidence, errors = packed_retention._local_protected_snapshot_ids(
-        materialized, known, research_pin_root=retention_state/'research-pins',
-        research_pin_marker=retention_state/packed_retention.RESEARCH_PIN_MARKER)
+    def read_protection(snapshots):
+        return packed_retention._local_protected_snapshot_ids(
+            materialized, snapshots, research_pin_root=retention_state/'research-pins',
+            research_pin_marker=retention_state/packed_retention.RESEARCH_PIN_MARKER)
+
+    protected, evidence, errors = read_protection(known)
+    if locked_public is not None and errors and all(
+            error.startswith('protected metadata names missing release ') for error in errors):
+        # The private retirement owns both publication fences here. Its
+        # catalog may predate a live public READY or cache lease. Admit only
+        # identities read from the actual, locked public manifest namespace.
+        from stockagent.data_sync.private_handoff_retirement import _manifest_census
+        live = set(known)
+        for relative in _manifest_census(locked_public):
+            if Path(relative).stem not in live:
+                live.add(retirement._read_manifest(locked_public, relative)['snapshot_id'])
+        protected, evidence, errors = read_protection(live)
     if errors:
         raise SnapshotError('current-head relief protection metadata is unknown')
     matches = [entry for entry in evidence if entry.startswith(old_id+':')]
@@ -222,7 +267,7 @@ def _candidates(cold: Path, relatives: set[str]) -> list[dict]:
 def relieve(cold: Path, stage: Path, dataset: str, old_sha: str, *, catalog: Path,
             observation: Path, cache: Path, materialized: Path, retention_state: Path,
             install_lock: Path, reserve_bytes: int, extra_locks=(), guard=lambda: None,
-            apply=False, free_bytes=None, headroom=HEADROOM) -> dict:
+            apply=False, free_bytes=None, headroom=HEADROOM, owner_attempts=1, allow_turnover=False) -> dict:
     """Plan or resume bounded old-object unlinks after source-hashed E sealing.
 
     The regular current D head is deliberately left in place, but may be
@@ -234,7 +279,9 @@ def relieve(cold: Path, stage: Path, dataset: str, old_sha: str, *, catalog: Pat
     old_sha = p._validate_hash(old_sha, 'old manifest SHA')
     if (p._paths_overlap(cold, stage) or stage.is_symlink() or stage.resolve(strict=True) != stage
             or type(reserve_bytes) is not int or reserve_bytes < 0
-            or type(headroom) is not int or headroom < 0 or type(apply) is not bool):
+            or type(headroom) is not int or headroom < 0 or type(apply) is not bool
+            or type(allow_turnover) is not bool or allow_turnover and headroom != HEADROOM
+            or type(owner_attempts) is not int or not 1 <= owner_attempts <= 60):
         raise SnapshotError('invalid current-head relief scope')
     prepared = stream_repack._read_prepared(stage, dataset, old_sha)
     stream_repack.require_content_alias_install(stage, dataset, old_sha, prepared)
@@ -258,7 +305,7 @@ def relieve(cold: Path, stage: Path, dataset: str, old_sha: str, *, catalog: Pat
                     cold, dataset, old_sha, 'penguin', prepared)):
                 raise SnapshotError('retired lab203 current-head relief is not admitted')
     # Avoid scanning a large catalog while a long-lived original owner is busy.
-    with retirement._boundary(cold, extra_locks, attempts=1):
+    with retirement._boundary(cold, extra_locks, attempts=owner_attempts):
         guard()
         latest = p.resolve_latest_packed(cold, dataset, require_objects=False)
         if latest.manifest_sha256 != old_sha or latest.manifest['snapshot_id'] != old_id:
@@ -271,7 +318,7 @@ def relieve(cold: Path, stage: Path, dataset: str, old_sha: str, *, catalog: Pat
     if _private_catalog_generation(catalog) != generation:
         raise SnapshotError('current-head relief catalog changed during census')
     references = retirement.catalog_references(catalog, cold, metadata, old_refs, generation)
-    with retirement._boundary(cold, extra_locks, attempts=1), \
+    with retirement._boundary(cold, extra_locks, attempts=owner_attempts), \
             p._try_publication_lock(cold/'.local-state/locks'/f'publish-{dataset}.lock'), \
             p._try_publication_lock(install_lock), \
             temporary_e_authority.borrow(stage, dataset, old_sha) as view:
@@ -286,7 +333,8 @@ def relieve(cold: Path, stage: Path, dataset: str, old_sha: str, *, catalog: Pat
         require_publisher()
         known = retirement.fresh_manifest_references(cold, metadata, old_refs, references)
         known.add(old_id)
-        known = retirement.include_other_authority_repack_pins(cold, materialized, known)
+        known = retirement.include_other_authority_repack_pins(cold, materialized, known,
+            research_pin_root=retention_state/'research-pins')
         _require_only_own_pin(materialized, retention_state, known, dataset, old_sha, old_id, stage)
         deletable = {ref for ref, owners in references.items() if owners == {old_relative}}
         # Keep the original inventory and manifest so their source identities
@@ -304,7 +352,8 @@ def relieve(cold: Path, stage: Path, dataset: str, old_sha: str, *, catalog: Pat
             available = shutil.disk_usage(cold).free if free_bytes is None else free_bytes
             if type(available) is not int or available < 0:
                 raise SnapshotError('current-head relief free space unknown')
-            shortage = max(0, required+reserve_bytes+headroom-available)
+            settlement = turnover_reserve(reserve_bytes, available, allowed=allow_turnover)
+            shortage = max(0, required+settlement+headroom-available)
             if shortage == 0:
                 return {'contract': CONTRACT, 'dataset': dataset, 'state': 'not_needed',
                         'D_required_bytes': required, 'D_free_bytes': available}
@@ -324,6 +373,8 @@ def relieve(cold: Path, stage: Path, dataset: str, old_sha: str, *, catalog: Pat
                     'catalog_identity_sha256': catalog_identity, 'D_required_bytes': required,
                     'D_free_bytes': available, 'D_reserve_bytes': reserve_bytes,
                     'D_shortfall_bytes': shortage}
+            if settlement < reserve_bytes:
+                plan.update(D_turnover_reserve_bytes=settlement, D_turnover_control_bytes=headroom)
             journal = {'contract': CONTRACT, 'dataset': dataset, 'old_manifest_sha256': old_sha,
                        'prepared_sha256': prepared['identity_sha256'], 'plan': plan,
                        'plan_sha256': stream_repack._identity(plan), 'removed': [], 'state': 'planned',
@@ -362,7 +413,7 @@ def relieve(cold: Path, stage: Path, dataset: str, old_sha: str, *, catalog: Pat
 def relieve_private(cold: Path, stage: Path, dataset: str, old_sha: str, *, public_cold: Path, catalog: Path,
                     observation: Path, cache: Path, materialized: Path, retention_state: Path,
                     install_lock: Path, reserve_bytes: int, extra_locks=(), guard=lambda: None,
-                    apply=False, free_bytes=None, headroom=HEADROOM) -> dict:
+                    apply=False, free_bytes=None, headroom=HEADROOM, owner_attempts=1, allow_turnover=False) -> dict:
     """Free exclusive private D objects only after their fixed E source is sealed.
 
     The private head and manifest remain in place until their original writer
@@ -380,12 +431,18 @@ def relieve_private(cold: Path, stage: Path, dataset: str, old_sha: str, *, publ
             or cold != public_cold/'.local-state/private-history' or p._paths_overlap(public_cold, stage)
             or stage.is_symlink() or stage.resolve(strict=True) != stage
             or type(reserve_bytes) is not int or reserve_bytes < 0
-            or type(headroom) is not int or headroom < 0 or type(apply) is not bool):
+            or type(headroom) is not int or headroom < 0 or type(apply) is not bool
+            or type(allow_turnover) is not bool or allow_turnover and headroom != HEADROOM
+            or type(owner_attempts) is not int or not 1 <= owner_attempts <= 60):
         raise SnapshotError('invalid private current-head relief scope')
     # A public publisher can create a hardlink to a private object. Hold the
     # existing public and private global owners, with only nonblocking lock
     # acquisition, before calculating or unlinking the final private plan.
     extra_locks = (*extra_locks, public_cold/'.local-state/locks/publish-retention-global.lock')
+    # The shared publisher may hold this inode for a long census. Join its
+    # kernel wait queue before recomputing references, without holding any
+    # other lock during the wait. The final transaction takes both namespaces.
+    boundary_options = {'attempts':owner_attempts, 'queue_busy_extra':apply}
     prepared = stream_repack._read_prepared(stage, dataset, old_sha)
     stream_repack.require_content_alias_install(stage, dataset, old_sha, prepared)
     old_id = p.validate_slug(prepared['old_snapshot_id'], 'old private snapshot')
@@ -393,7 +450,7 @@ def relieve_private(cold: Path, stage: Path, dataset: str, old_sha: str, *, publ
     journal = load(stage, dataset, old_sha, prepared)
     if journal is not None and journal.get('private') is not True:
         raise SnapshotError('private current-head relief journal authority differs')
-    with retirement._boundary(cold, extra_locks, attempts=1):
+    with retirement._boundary(cold, extra_locks, **boundary_options):
         guard()
         latest = p.resolve_latest_packed(cold, dataset, require_objects=False)
         publisher = latest.manifest.get('publisher', {}).get('node_id')
@@ -421,7 +478,7 @@ def relieve_private(cold: Path, stage: Path, dataset: str, old_sha: str, *, publ
     if _private_catalog_generation(catalog) != generation:
         raise SnapshotError('private current-head relief catalog changed during census')
     known = {Path(name).stem for name in census} | {Path(name).stem for name in metadata}
-    with retirement._boundary(cold, extra_locks, attempts=1), \
+    with retirement._boundary(cold, extra_locks, **boundary_options), \
             p._try_publication_lock(cold/'.local-state/locks'/f'publish-{dataset}.lock'), \
             p._try_publication_lock(install_lock), \
             temporary_e_authority.borrow(stage, dataset, old_sha) as view:
@@ -437,8 +494,10 @@ def relieve_private(cold: Path, stage: Path, dataset: str, old_sha: str, *, publ
                 or view.manifest['source'] != current.manifest['source']):
             raise SnapshotError('private current-head relief source changed')
         _require_single_private_head(cold, dataset, old_sha, old_id, publisher)
-        known = retirement.include_other_authority_repack_pins(cold, materialized, known | {old_id})
-        _require_only_own_pin(materialized, retention_state, known, dataset, old_sha, old_id, stage)
+        known = retirement.include_other_authority_repack_pins(cold, materialized, known | {old_id},
+            research_pin_root=retention_state/'research-pins')
+        _require_only_own_pin(materialized, retention_state, known, dataset, old_sha, old_id, stage,
+                              locked_public=public_cold)
         deletable = {ref for ref, owners in references.items() if owners == {old_relative}}
         deletable.discard(current.manifest['archive']['inventory']['relpath'])
         if journal is None:
@@ -450,7 +509,8 @@ def relieve_private(cold: Path, stage: Path, dataset: str, old_sha: str, *, publ
             available = shutil.disk_usage(cold).free if free_bytes is None else free_bytes
             if type(available) is not int or available < 0:
                 raise SnapshotError('private current-head relief free space unknown')
-            shortage = max(0, required+reserve_bytes+headroom-available)
+            settlement = turnover_reserve(reserve_bytes, available, allowed=allow_turnover)
+            shortage = max(0, required+settlement+headroom-available)
             if shortage == 0:
                 return {'contract': CONTRACT, 'dataset': dataset, 'private': True, 'state': 'not_needed',
                         'D_required_bytes': required, 'D_free_bytes': available}
@@ -464,6 +524,8 @@ def relieve_private(cold: Path, stage: Path, dataset: str, old_sha: str, *, publ
                     'catalog_identity_sha256': catalog_identity, 'private_publisher': publisher,
                     'D_required_bytes': required, 'D_free_bytes': available,
                     'D_reserve_bytes': reserve_bytes, 'D_shortfall_bytes': shortage}
+            if settlement < reserve_bytes:
+                plan.update(D_turnover_reserve_bytes=settlement, D_turnover_control_bytes=headroom)
             journal = {'contract': CONTRACT, 'dataset': dataset, 'private': True,
                        'old_manifest_sha256': old_sha, 'prepared_sha256': prepared['identity_sha256'],
                        'plan': plan, 'plan_sha256': stream_repack._identity(plan), 'removed': [],

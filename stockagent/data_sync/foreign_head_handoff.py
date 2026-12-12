@@ -38,7 +38,9 @@ def _request(value: dict) -> dict:
     required = {
             'dataset', 'old_manifest_sha256', 'old_snapshot_id',
             'new_manifest_sha256', 'new_snapshot_id'}
-    if not isinstance(value, dict) or set(value) not in (required, required | {'old_publisher'}):
+    history_keys = {'current_manifest_sha256', 'current_snapshot_id'}
+    if not isinstance(value, dict) or set(value) not in (
+            required, required | {'old_publisher'}, required | history_keys):
         raise SnapshotError('foreign-head request identity is invalid')
     result = dict(value)
     result['dataset'] = p.validate_slug(value['dataset'], 'dataset')
@@ -46,6 +48,11 @@ def _request(value: dict) -> dict:
         result[key] = p._validate_hash(value[key], key)
     for key in ('old_snapshot_id', 'new_snapshot_id'):
         result[key] = p.validate_slug(value[key], key)
+    if history_keys.issubset(result):
+        result['current_manifest_sha256'] = p._validate_hash(result['current_manifest_sha256'], 'current manifest SHA')
+        result['current_snapshot_id'] = p.validate_slug(result['current_snapshot_id'], 'current snapshot')
+        if result['current_manifest_sha256'] in (result['old_manifest_sha256'], result['new_manifest_sha256']):
+            raise SnapshotError('historical handoff needs a distinct current winner')
     if result['old_manifest_sha256'] == result['new_manifest_sha256']:
         raise SnapshotError('foreign-head successor is not distinct')
     if ('old_publisher' in result and (result['old_publisher'] != 'lab203'
@@ -114,17 +121,20 @@ def withdraw(cold: Path, materialized: Path, state_root: Path, request: dict, *,
                     or old.manifest['source'] != new.manifest['source']
                     or new.manifest.get('schema_version') not in (1, 2)):
                 raise SnapshotError('foreign-head successor is not the exact reader-compatible repack')
+            historical = 'current_manifest_sha256' in req
+            if historical and new.manifest.get('metadata', {}).get('historical_repack_contract') != 'stockagent.historical_source_repack.v1':
+                raise SnapshotError('foreign-head historical successor is not a retained source version')
             heads = cold/'heads'/name
             if heads.is_symlink() or heads.resolve(strict=True) != heads:
                 raise SnapshotError('foreign-head namespace is redirected')
             old_head, new_head = heads/(old_publisher+'.json'), heads/'penguin.json'
             new_body = json.loads(_regular(new_head))
             if (new_body.get('dataset') != name or new_body.get('node_id') != 'penguin'
-                    or new_body.get('snapshot_id') != new_id
-                    or new_body.get('manifest_sha256') != req['new_manifest_sha256']):
+                    or new_body.get('snapshot_id') != req.get('current_snapshot_id', new_id)
+                    or new_body.get('manifest_sha256') != req.get('current_manifest_sha256', req['new_manifest_sha256'])):
                 raise SnapshotError('foreign-head successor head differs')
             latest = p.resolve_latest_packed(cold, name, require_objects=False)
-            if latest.manifest_sha256 != req['new_manifest_sha256']:
+            if latest.manifest_sha256 != req.get('current_manifest_sha256', req['new_manifest_sha256']):
                 raise SnapshotError('foreign-head successor is not the current winner')
             if old_id in pins(materialized):
                 raise SnapshotError('foreign-head old version is pinned')
@@ -289,7 +299,9 @@ def confirm(cold: Path, materialized: Path, state_root: Path, request: dict, *,
                        != req['old_manifest_sha256']
                     or old.manifest['source'] != new.manifest['source']
                     or new.manifest.get('schema_version') not in (1, 2)
-                    or current.manifest_sha256 != req['new_manifest_sha256']):
+                    or current.manifest_sha256 != req.get('current_manifest_sha256', req['new_manifest_sha256'])
+                    or ('current_manifest_sha256' in req and new.manifest.get('metadata', {}).get(
+                        'historical_repack_contract') != 'stockagent.historical_source_repack.v1')):
                 raise SnapshotError('foreign-head peer successor changed')
             if old_id in pins(materialized):
                 raise SnapshotError('foreign-head old version is pinned')

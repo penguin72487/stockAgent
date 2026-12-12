@@ -6,6 +6,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import sys
 from urllib.request import urlopen
 
@@ -15,6 +16,12 @@ from playwright.sync_api import sync_playwright
 from scripts.probe_browser_runtime import browser_profile_launch_options
 from stockagent.data_sync.storage_monitor import public_status
 from stockagent.data_sync.storage_progress import CONTRACT as OPERATIONS_CONTRACT
+
+
+def screenshot_panel_viewport(page, selector: str, output: Path):
+    """Capture a bounded view without waiting for an entire live tree to settle."""
+    page.locator(selector).evaluate("node => node.scrollIntoView({block: 'start', behavior: 'instant'})")
+    page.screenshot(path=output, full_page=False, animations="disabled")
 
 
 def main():
@@ -41,6 +48,17 @@ def main():
                 with page.expect_response(lambda response: response.url.endswith('/data-monitor/api/storage')) as response:
                     page.goto(args.base + "/data-monitor/#storage-inventory", wait_until="domcontentloaded")
                 native = response.value.json()
+                policy = (native.get('operations') or {}).get('archive_policy') or {}
+                if policy.get('transfer_wave_mode') == 'available_capacity':
+                    page.wait_for_function("() => document.querySelector('#storage-archive-policy')?.textContent.includes('無固定 GiB 上限')")
+                    # The overview intentionally collapses advanced policy.
+                    # Exercise its disclosure before checking visible text.
+                    page.locator('#storage-archive-policy').evaluate("node => { const parents=[]; for(let p=node.parentElement;p;p=p.parentElement) if(p.tagName==='DETAILS') parents.unshift(p); for(const p of parents) if(!p.open) p.querySelector(':scope > summary').click(); }")
+                    text = page.locator('#storage-archive-policy').inner_text()
+                    assert '無固定 GiB 上限' in text
+                    if policy.get('dataset_pack_mode') == 'no_byte_split':
+                        assert '不按固定容量切包' in text and '目標每包約 0' not in text
+                    cases.append({'case':'capacity_driven_archive_policy_is_explicit','width':width})
                 expected_volume_ids = [volume['id'] for node in native['nodes'] for volume in node['volumes']]
                 assert {'penguin-wsl', 'penguin-e', 'penguin-workspace', 'nas-disk'} <= set(expected_volume_ids)
                 page.wait_for_function("expected => document.querySelectorAll('.storage-disk').length === expected",
@@ -52,8 +70,71 @@ def main():
                     "rows => rows.map(row => row.dataset.volume)")) == set(expected_volume_ids)
                 page.locator("#storage-inventory").scroll_into_view_if_needed()
                 assert page.locator("#storage-error").is_hidden()
+                census = (native.get('local_architecture') or {}).get('c_wsl_inventory')
+                if census:
+                    details = page.locator('[data-c-wsl-inventory]')
+                    page.wait_for_function("() => !!document.querySelector('[data-c-wsl-inventory]')")
+                    assert details.get_attribute('open') is None
+                    details.locator('summary').click()
+                    for row in census['rows']:
+                        assert row['label'] in details.inner_text()
+                    details.locator('summary').focus()
+                    with page.expect_response(lambda response: response.url.endswith('/data-monitor/api/storage')):
+                        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+                    page.wait_for_function("() => { const d=document.querySelector('[data-c-wsl-inventory]');"
+                        "return d?.open && document.activeElement === d.querySelector('summary'); }")
+                    details.locator('summary').click()
+                    cases.append({'case': 'recorded_C_census_preserves_expansion_and_focus_on_refresh',
+                                  'width': width, 'categories': len(census['rows'])})
                 assert page.locator(".storage-node").count() == 4
                 assert native.get("operations", {}).get("contract") == OPERATIONS_CONTRACT
+                remaining = (native.get('d_pack_layout') or {}).get('remaining_summary') or []
+                if remaining:
+                    panel = page.locator('#storage-pack-remaining')
+                    assert panel.is_visible()
+                    for row in remaining:
+                        assert row['label'] in panel.inner_text() and row['next_action'] in panel.inner_text()
+                    if any(row['eta_state'] == 'dependency_unknown' for row in remaining):
+                        assert '完成時間待前置條件解除後' in panel.inner_text()
+                    if any(row['eta_state'] == 'not_applicable' for row in remaining):
+                        assert '不列為等待下載的工作' in panel.inner_text()
+                    cases.append({'case': 'remaining_archive_reasons_and_unknown_eta_are_explicit', 'width': width})
+                operations = native['operations']
+                migration_health = operations.get('migration_health')
+                if migration_health and migration_health.get('checks'):
+                    health = page.locator('#storage-migration-health')
+                    health.evaluate("node => { for(let p=node.parentElement;p;p=p.parentElement) if(p.tagName==='DETAILS') p.open=true; }")
+                    health.locator('summary').click()
+                    assert str(migration_health['issues']) + ' 項需處理' in health.locator('summary').inner_text()
+                    for volume, label in (('E', 'E 槽容量目標'), ('D', 'D 槽冷庫寫入容量')):
+                        available, floor, batch = (migration_health.get(f'{volume}_{field}') for field in (
+                            'available_bytes', 'target_bytes', 'next_batch_target_bytes'))
+                        if type(available) is not int or type(floor) is not int:
+                            continue
+                        headroom = health.get_by_text(label, exact=False).inner_text()
+                        assert '可用' in headroom and '保留線' in headroom
+                        target = max(floor, batch) if type(batch) is int else floor
+                        assert ('下一批需求' in headroom) == (target > floor)
+                        assert ('尚差' in headroom) == (available < target)
+                    for check in migration_health['checks']:
+                        assert check['label'] in health.inner_text()
+                    for service in migration_health['services']:
+                        if service['state'] != 'ready':
+                            label = service.get('label', service['id'])
+                            row = health.locator('#storage-migration-health-results li').filter(
+                                has_text=re.compile(r'^' + re.escape(label) + r' · '))
+                            assert row.count() == 1
+                            assert ('下次檢查' in row.inner_text()) == bool(service.get('next_check_at_utc'))
+                    cases.append({'case': 'migration_checks_and_failed_owners_match_live_sample', 'width': width})
+                paused = {item['id'] for item in operations.get('schedules', [])
+                          if item.get('owner_state') == 'inactive' and item.get('owner_running') is False
+                          and item.get('window_guard_reason') == 'tw_day_trade_priority_window'}
+                failed_alerts = {item['id'] for item in operations.get('attention', [])
+                                 if item.get('level') == 'blocked'}
+                assert not paused.intersection(failed_alerts)
+                if paused:
+                    cases.append({'case': 'verified_market_pauses_have_no_false_owner_failure',
+                                  'width': width, 'paused_schedules': len(paused)})
                 assert native.get("runtime", {}).get("contract") == "stockagent.storage_runtime.v1"
                 assert page.locator("[data-runtime-node]").count() == 3
                 assert page.locator('[data-runtime-node="lab203"]').count() == 1
@@ -73,6 +154,51 @@ def main():
                     while more_rows.count():
                         more_rows.click()
                     cases.append({'case': 'native_additional_work_expands_from_summary', 'width': width})
+                for row in native['operations']['tasks']:
+                    if row.get('kind') == 'interrupted_carrier_placement' and row.get('phase') == 'interrupted_carrier_on_D':
+                        card = page.locator(f'[data-operation="{row["id"]}"]')
+                        assert row['complete_evidence'] and card.count() == 1
+                        assert 'D 已回存且核對完成，E 副本已回收' in card.inner_text()
+                        cases.append({'case':'verified_carrier_back_on_D_and_E_copy_retired','width':width})
+                    if row.get('phase') in {'small_pack_cycle','frozen_headroom_target','closed_control_cohort'}:
+                        card = page.locator(f'[data-operation="{row["id"]}"]')
+                        assert card.count() == 1 and row['phase_label'] in card.inner_text()
+                        bar = card.locator('.storage-bar[aria-label]')
+                        assert bar.count() == 1 and '%' in bar.get_attribute('aria-label')
+                        cases.append({'case':row['phase']+'_live_phase_and_progress_visible','width':width})
+                    if row.get('phase') == 'drive_previously_retired':
+                        card = page.locator(f'[data-operation="{row["id"]}"]')
+                        assert card.count() == 1 and row['phase_label'] in card.inner_text()
+                        assert row['complete_evidence'] and row['state']=='completed'
+                        cases.append({'case':'drive_former_retirement_matched','width':width})
+                    if row.get('kind') == 'archive_workspace_headroom':
+                        card = page.locator(f'[data-operation="{row["id"]}"]')
+                        assert card.count() == 1
+                        text = card.text_content()
+                        if row.get('phase') == 'archive_return_sdk_finished':
+                            assert '當時已回收 E 配置' in text
+                        else:
+                            assert 'E 工作卷可用' in text and '已回收 E 配置' in text
+                        assert '接收端可再接納' not in text
+                        cases.append({'case': 'native_sdk_workspace_headroom_is_visible', 'width': width})
+                    if row.get('kind') == 'frozen_preparation_retirement':
+                        card = page.locator(f'[data-operation="{row["id"]}"]')
+                        assert card.count() == 1 and row['phase_label'] in card.text_content()
+                        if row.get('metrics', {}).get('archive_E_reclaimed_bytes', 0) > 0:
+                            assert '回收 E 槽' in card.text_content()
+                        cases.append({'case': 'frozen_preparation_phase_and_reclaim_visible', 'width': width})
+                    if row.get('kind') != 'remote_archive_format':
+                        continue
+                    card = page.locator(f'[data-operation="{row["id"]}"]')
+                    assert card.count() == 1
+                    text = card.text_content()
+                    assert 'Penguin 邊遷移邊回收照常' in text
+                    assert '每分鐘核對政策採用回執' in text
+                    assert row['complete_evidence'] is False
+                    if row.get('metrics', {}).get('remote_format_policy_adopted') == 0:
+                        assert '尚待 lab203 回報採用同一政策' in text
+                    assert 'lab203／NAS 改收新封裝' in page.locator('#storage-remote-format-policy').inner_text()
+                    cases.append({'case': 'remote_legacy_retention_preserves_penguin_retirement', 'width': width})
                 vast_cleanup = [row for row in native['operations']['tasks']
                                 if row.get('kind') == 'vast_testing_cleanup' and row['complete_evidence']]
                 for row in vast_cleanup:
@@ -135,9 +261,25 @@ def main():
                     text = card.text_content() or ''
                     assert 'E 區塊裝置' in text and '檔案系統' in text
                     assert '先前 Windows 維護與服務恢復另計' in text
+                    target = row['metrics'].get('guest_e_target_bytes')
+                    if target:
+                        device = row['metrics']['guest_e_capacity_bytes']
+                        format_tb = lambda size: f'{size / 10**12:.3f}'.rstrip('0').rstrip('.')
+                        assert f'已核對資料卷上限 {format_tb(device)} TB' in text
+                        assert f'計畫目標 {format_tb(target)} TB' in text
                 if e_capacity_rows:
                     cases.append({'case': 'native_e_capacity_separate_from_past_windows_maintenance',
                                   'width': width})
+                verified_e_rows = [row for row in native['operations']['tasks']
+                    if row.get('kind') == 'workspace_e_resize'
+                    and row.get('phase') == 'windows_storage_verified'
+                    and row.get('complete_evidence')]
+                for row in verified_e_rows:
+                    card = page.locator(f'[data-operation="{row["id"]}"]')
+                    assert card.count() == 1 and row['label'] in (card.text_content() or '')
+                    assert '已核對資料卷上限' in (card.text_content() or '')
+                if verified_e_rows:
+                    cases.append({'case':'native_e_verified_limit_uses_actual_owner_label','width':width})
                 return_rows = [row for row in native['operations']['tasks'] if row.get('kind') == 'remote_return']
                 for row in return_rows:
                     card = page.locator(f'[data-operation="{row["id"]}"]')
@@ -185,6 +327,43 @@ def main():
                         assert f"第 {row['metrics']['attempt_number']} 次嘗試" in card.inner_text()
                 if export_rows:
                     cases.append({'case': 'native_catalog_export_retry_is_not_acceptance', 'width': width})
+                minute_images = [row for row in native['operations']['tasks']
+                                 if row.get('metrics',{}).get('candidate_compressed_minute_planned')==1]
+                for row in minute_images:
+                    text=page.locator(f'[data-operation="{row["id"]}"]').text_content() or ''
+                    assert '不建立完整 E 原始副本' in text and '單批工作空間上界' in text
+                    assert '最低餘裕' in text or '安全餘裕' in text
+                    if row['metrics'].get('candidate_image_batches_total') is not None:
+                        assert '封裝交接' in text and '硬連結別名' in text
+                if minute_images:
+                    cases.append({'case':'native_minute_bounded_images_without_full_raw_E_mirror',
+                                  'width':width,'rows':len(minute_images)})
+                sdk_rows = [row for row in native['operations']['tasks']
+                            if row.get('kind') == 'offline_replay_pair'
+                            and row.get('subject') == 'offline-workset-shioaji-sdk']
+                for row in sdk_rows:
+                    card = page.locator(f'[data-operation="{row["id"]}"]')
+                    detail = card.locator('.storage-operation-receipt').filter(
+                        has_text='8 階段排程與完成時間')
+                    assert detail.count() == 1
+                    text = detail.text_content() or ''
+                    assert 'SDK 寫入交接 E；C 基底保留' in text
+                    assert '後續 E 新寫入不代表已進 D' in text
+                    steps = detail.locator('p').all_text_contents()[:8]
+                    assert len(steps) == 8
+                    assert 'E 暫存封包清理' in steps[6] and 'C 舊副本回收' in steps[7]
+                    for index, field in ((0, 'candidate_sdk_writer_ready'),
+                                         (3, 'candidate_D_published'), (6, 'candidate_C_retired')):
+                        assert ('已完成' in steps[index]) == (row['metrics'].get(field) == 1)
+                    assert row['phase_label'] in (card.text_content() or '')
+                    if row.get('reason_code') == 'offline_sdk_minute_build':
+                        assert '分鐘資料集仍在整理' in (card.text_content() or '')
+                        assert '這不是 API 下載' in (card.text_content() or '')
+                        cases.append({'case':'native_SDK_wait_names_the_minute_builder_not_API_traffic',
+                                      'width':width})
+                if sdk_rows:
+                    cases.append({'case':'native_SDK_writer_D_and_C_retirement_are_separate_milestones',
+                                  'width':width,'rows':len(sdk_rows)})
                 provider_rows = [row for row in native['operations']['tasks']
                                  if row.get('kind') == 'provider_workspace']
                 for row in provider_rows:
@@ -206,24 +385,57 @@ def main():
                 for row in generation_rows:
                     card = page.locator(f'[data-operation="{row["id"]}"]')
                     text = card.text_content() or ''
-                    expected_status = ('已選用較新來源；舊世代數值尚未逐筆比較'
+                    expected_status = ('已選用較新來源，後續追新另行排程；舊世代數值尚未逐筆比較'
                         if row['phase'] == 'handoff_index_public_latest_selected' else
                         '公開世代已整合，本機限定來源另保留' if row['complete_evidence'] else '差異尚未合併')
-                    assert '世代清冊' in text and expected_status in text
+                    expected_scope = ('合併前清冊' if row['phase'] == 'handoff_index_public_integrated'
+                                      and row['complete_evidence'] else '世代清冊')
+                    assert expected_scope in text and expected_status in text
                     assert f"內容不同 {row['metrics']['source_conflict_items']:,} 項" in text
                 if generation_rows:
-                    cases.append({'case': 'native_source_generations_show_conflicts_without_merge',
+                    cases.append({'case': 'native_source_generations_distinguish_selection_and_merge',
                                   'width': width, 'rows': len(generation_rows)})
                 attribution_rows = [row for row in native['operations']['tasks']
                                     if row.get('kind') == 'staged_cold_attribution']
                 for row in attribution_rows:
                     card = page.locator(f'[data-operation="{row["id"]}"]')
                     text = card.text_content() or ''
-                    assert '既有清冊引用' in text and '不代表已還原或可刪除' in text
-                    assert row['complete_evidence'] is False
+                    if row['progress']['total_items'] is None:
+                        assert '既有清冊引用' in text and '總數待清點' in text and '不代表已還原或可刪除' in text
+                    elif all(row.get('metrics',{}).get(key) is not None for key in (
+                            'staged_lookup_requested_objects','staged_source_unresolved_objects')):
+                        assert '本次待查' in text and '尚待確認' in text
+                        assert '不代表 NAS 驗收' in text
+                    else:
+                        assert '來源清冊已辨識' in text and '不代表已還原或可刪除' in text
+                    if row['complete_evidence']:
+                        assert row['progress']['completed_items']==row['progress']['total_items']
+                        assert '不代表原資料集或 NAS 完整驗收' in row['scope']
+                    else:
+                        assert row['state']!='completed'
+                    if row.get('metrics',{}).get('staged_preserved_objects',0)>0:
+                        assert '已按台股來源封裝並串流核對' in text and '已回收 E 配置' in text
+                    if row.get('metrics',{}).get('staged_lineage_objects') is not None:
+                        assert '原始 manifest／原路徑仍待補件' in text
+                    if (row.get('metrics',{}).get('staged_peer_replies',0)>0
+                            and row['metrics'].get('staged_local_lookup_only') != 1):
+                        assert '已自動核對' in text and '每分鐘接收後續補件' in text
+                        assert '不是 NAS 還原 ACK' in text
                 if attribution_rows:
                     cases.append({'case': 'native_staged_object_attribution_is_not_reconstruction',
                                   'width': width, 'rows': len(attribution_rows)})
+                shared_histories=[row for row in native['operations']['tasks']
+                    if row.get('kind')=='historical_source_repack'
+                    and row.get('metrics',{}).get('history_shared_verified_files') is not None]
+                for row in shared_histories:
+                    card=page.locator(f'[data-operation="{row["id"]}"]')
+                    text=card.text_content() or ''
+                    assert card.count()==1 and '跨版本共用' in text
+                    assert '所有版本保留' in text and '新封裝與完整清冊' in text
+                    assert row['complete_evidence'] and row['eta']['state']=='completed'
+                if shared_histories:
+                    cases.append({'case':'native_history_sharing_preserves_versions_and_reports_unique_work',
+                                  'width':width,'rows':len(shared_histories)})
                 capacity_rows = [row for row in native['operations']['tasks']
                                  if row.get('kind') in {'source_local_repack_queue', 'handoff_index_D_storage'}
                                  and row.get('metrics', {}).get('D_capacity_observed_epoch') is not None]
@@ -238,6 +450,18 @@ def main():
                 if capacity_rows:
                     cases.append({'case': 'native_prepared_source_shows_measured_D_shortfall',
                                   'width': width, 'rows': len(capacity_rows)})
+                reconciled_rows = [row for row in native['operations']['tasks']
+                                   if row.get('phase') == 'source_repack_retirement_reconciled']
+                for row in reconciled_rows:
+                    text = page.locator(f'[data-operation="{row["id"]}"]').text_content() or ''
+                    assert row['state'] == 'completed' and row['complete_evidence'] is True
+                    assert row['phase_label'] in text and '本輪未新增刪除' in text
+                    assert row['metrics']['estimated_reclaimed_allocated_bytes'] == 0
+                    assert row['progress']['completed_bytes'] == row['progress']['total_bytes'] == 0
+                    assert row['observed_at_utc'] < native['generated_at_utc']
+                if reconciled_rows:
+                    cases.append({'case': 'native_prior_ordinary_completion_preserves_zero_new_bytes',
+                                  'width': width, 'rows': len(reconciled_rows)})
                 history_rows = [row for row in native['operations']['tasks']
                                 if row.get('kind') == 'source_repack_retirement'
                                 and row.get('metrics', {}).get('history_cumulative_reclaimed_bytes') is not None
@@ -620,8 +844,8 @@ def main():
                         assert 'NAS 管線目前' not in page.locator(f'[data-operation="{row["id"]}"]').inner_text()
                     assert page.locator('#storage-operations-focus').inner_text()
                     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-                    page.locator('#storage-operation-tasks').screenshot(
-                        path=args.output/f'native-operations-{width}.png')
+                    screenshot_panel_viewport(page, '#storage-operation-tasks',
+                                              args.output/f'native-operations-{width}.png')
                 capacity_rows = [row for row in native['operations']['tasks']
                                  if row.get('phase') == 'capacity-preflight']
                 for row in capacity_rows:
@@ -660,7 +884,8 @@ def main():
                                       'width': width})
                     cases[-1]['native_WSL_root_coverage'] = {
                         key: group[key] for key in ('roots_completed', 'roots_total', 'state', 'observed_at_utc')}
-                    page.locator('#storage-inventory').screenshot(path=args.output / f'WSL-progress-{width}.png')
+                    screenshot_panel_viewport(page, '#storage-inventory',
+                                              args.output / f'WSL-progress-{width}.png')
                 button = page.locator('[data-storage-select="vastai1T-disk"]')
                 button.click()
                 assert button.get_attribute("aria-expanded") == "true"
@@ -670,12 +895,23 @@ def main():
                 assert page.locator("#storage-breadcrumbs button").count() == 2
                 assert page.locator("#storage-honeycomb").inner_text() != before
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-                page.locator("#storage-explorer > .storage-tree-details > summary").click()
+                tree_details = page.locator("#storage-explorer > .storage-tree-details")
+                initially_open = tree_details.get_attribute("open") is not None
+                if not initially_open:
+                    tree_details.locator(":scope > summary").click()
+                assert tree_details.get_attribute("open") is not None
                 page.wait_for_function("() => document.querySelectorAll('#storage-tree details').length > 0", timeout=10000)
                 page.locator("#storage-tree details > summary").first.click()
                 page.wait_for_function("() => document.querySelector('#storage-tree .storage-tree-children')?.children.length > 0")
-                page.locator("#storage-explorer > .storage-tree-details > summary").click()
-                page.locator("#storage-inventory").screenshot(path=args.output / f"storage-{width}.png")
+                tree_details.locator(":scope > summary").click()
+                assert tree_details.get_attribute("open") is None
+                cases.append({'case': 'native_directory_tree_expand_collapse', 'width': width,
+                              'initially_open': initially_open})
+                # Expanded queues can contain hundreds of asynchronously
+                # rendered rows. Capture the readable overview viewport;
+                # a whole-section image needlessly waits for the entire
+                # dynamic tree to stabilize and can allocate a huge bitmap.
+                screenshot_panel_viewport(page, '#storage-inventory', args.output / f"storage-{width}.png")
                 page.locator("#storage-close").click()
                 assert page.locator("#storage-explorer").is_hidden()
                 assert button.get_attribute("aria-expanded") == "false"
@@ -700,7 +936,8 @@ def main():
                         "schedule": {"start_hour": 3, "end_hour": 7, "stable_after_hours": 6},
                         "last_work_cycle": {"observed_at_utc": actual["generated_at_utc"],
                             "objects_completed": 2, "logical_bytes_processed": 25644291,
-                            "allocation_bytes_saved": 19451139}}
+                            "allocation_bytes_saved": 19451139, "intents_with_missing_members": 2,
+                            "deferred_missing_members": 7}}
                 if mode in {"markup", "partial", "scanning"}:
                     data["nodes"][1]["volumes"][0]["classification"] = {
                         "state": "scanning" if mode == "scanning" else "partial" if mode == "partial" else "complete", "tree": [
@@ -741,6 +978,7 @@ def main():
                     text = page.locator("#storage-tiers").inner_text()
                     assert "03:00–07:00" in text and "2 個物件" in text
                     assert "非全庫壓縮率" in text
+                    assert "2 批中有 7 筆待 D 槽原檔" in text
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 cases.append({"case": mode + "_fixture", "width": 390, "fixture_is_not_live_evidence": True})
                 page.close()
@@ -755,6 +993,9 @@ def main():
                 stamp = datetime.fromisoformat(actual['generated_at_utc']).timestamp()
                 operations['overall_eta'] = {'state': 'partial', 'estimated_tasks': 2, 'unestimated_tasks': 3,
                     'blocked_tasks': 1, 'known_completion_at_utc': datetime.fromtimestamp(stamp+7200, timezone.utc).isoformat()}
+                # The summary now prefers the local migration branch. Do not
+                # accidentally inherit the unrelated live branch in a fixture.
+                operations['local_migration_eta'] = dict(operations['overall_eta'])
                 operations['attention'] = [
                     {'id': 'failure', 'level': 'blocked', 'label': '待處理的原排程',
                      'message': '<img src=x onerror=alert(1)> 原服務失敗，原排程仍啟用。'},
@@ -771,7 +1012,7 @@ def main():
                 assert len(operations["tasks"]) >= 1
                 template = operations["tasks"][0]
                 operations["tasks"] = []
-                for i in range(10):
+                for i in range(11):
                     row = json.loads(json.dumps(template))
                     row.update(id=f"{i:024x}", kind="retirement", state="running", complete_evidence=False,
                         stale=False, progress_stale=False, owner_state='active',
@@ -807,6 +1048,17 @@ def main():
                                 'completion_at_utc': datetime.fromtimestamp(stamp+7200, timezone.utc).isoformat(),
                                 'remaining_seconds': 7200, 'fastest_seconds': 3600, 'slowest_seconds': 14400,
                                 'sample_count': 2, 'confidence': 'low', 'estimated_jobs': 3, 'retry_jobs': 1})
+                        from stockagent.data_sync.offline_sdk_forecast import STAGES
+                        row.update(kind='offline_replay_pair',subject='offline-workset-shioaji-sdk',phase='offline_replay_pack',
+                            metrics={'candidate_working_set':1,'candidate_sdk_writer_ready':1,
+                                'candidate_source_indexed':1,'candidate_sdk_read_workers':8,
+                                'candidate_sdk_cache_enabled':1,'candidate_sdk_cache_hits':123,
+                                'candidate_sdk_cache_fallbacks':4},
+                            lifecycle_forecast={'state':'estimated','completion_at_utc':datetime.fromtimestamp(stamp+14400,timezone.utc).isoformat(),
+                                'remaining_seconds':14400,'fastest_seconds':7200,'slowest_seconds':28800,
+                                'stages':[{'id':key,'state':'completed' if j<2 else 'running' if j==2 else 'queued',
+                                    'completion_at_utc':None if j<2 else datetime.fromtimestamp(stamp+(j+1)*1800,timezone.utc).isoformat()}
+                                    for j,(key,_flag) in enumerate(STAGES)]})
                     if i == 5:
                         row.update(label='預估超時測試', completion_forecast={
                             'state': 'overdue', 'previous_completion_at_utc': '2020-01-02T00:00:00+00:00'})
@@ -837,6 +1089,11 @@ def main():
                         row.update(kind='source_repack_retirement', state='blocked', label='現行版本交接測試',
                             reason_code='retirement_current_head', reason='舊版本仍是現行 head',
                             continuation={'automatic': True, 'owner_running': True})
+                    if i == 10:
+                        row.update(kind='archive_workspace_headroom',label='SDK 工作空間測試',
+                            metrics={'archive_headroom_available_bytes':70*1024**3,
+                                'archive_headroom_required_bytes':100*1024**3,
+                                'archive_E_reclaimed_bytes':2*1024**3})
                     operations["tasks"].append(row)
                 page = browser.new_page(viewport={"width": width, "height": 960})
                 page.clock.install()
@@ -847,7 +1104,7 @@ def main():
                 page.wait_for_function("() => document.querySelectorAll('.storage-operation-card').length === 6")
                 assert page.locator('#storage-operations-more').get_attribute('open') is None
                 page.locator('#storage-operations-more > summary').click()
-                page.wait_for_function("() => document.querySelectorAll('.storage-operation-card').length === 10")
+                page.wait_for_function("() => document.querySelectorAll('.storage-operation-card').length === 11")
                 runtime_detail = page.locator('[data-runtime-detail="penguin"]')
                 runtime_detail.locator("summary").click()
                 assert "當沖服務：執行中" in runtime_detail.inner_text()
@@ -895,7 +1152,18 @@ def main():
                 assert '目前批次預估完成' in forecast_text and '目前可執行佇列預估完成' in forecast_text
                 assert '近期 2 批完整流程' in forecast_text and '可信度低' in forecast_text
                 assert '另有 1 批等待重試' in forecast_text
-                assert '可估工作目前最晚預估' in page.locator('#storage-operations-eta').text_content()
+                assert '永豐 SDK 整體預估完成' in forecast_text and '包含 D 發布、讀取交接及 C 副本回收' in forecast_text
+                assert '8 路預讀' in forecast_text and '回退 C 原件 4 檔' in forecast_text
+                assert '階段完成粗估' in forecast_text
+                assert forecast_text.index('E 暫存封包清理') < forecast_text.index('C 舊副本回收')
+                cases.append({'case':'SDK_scoped_whole_and_stage_forecasts','width':width,'fixture_is_not_live_evidence':True})
+                headroom_text=page.locator(f'[data-operation="{10:024x}"]').text_content()
+                assert 'E 工作卷可用' in headroom_text and '已回收 E 配置' in headroom_text
+                assert '接收端可再接納' not in headroom_text
+                cases.append({'case':'SDK_workspace_return_is_distinct_from_NAS_or_C_retirement',
+                              'width':width,'fixture_is_not_live_evidence':True})
+                overview = page.locator('#storage-operations-eta').text_content()
+                assert '本機遷移可估步驟最晚' in overview and '不是全庫完成時間' in overview
                 assert '已超時' in page.locator(f'[data-operation="{5:024x}"]').text_content()
                 cases.append({'case': 'phase_batch_queue_eta_and_overdue', 'width': width,
                               'fixture_is_not_live_evidence': True})
@@ -944,7 +1212,7 @@ def main():
                 assert runtime_detail.get_attribute("open") is not None
                 assert page.locator("[data-operation-detail]").first.locator("summary").evaluate("node => node === document.activeElement")
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-                page.locator("#storage-operations").screenshot(path=args.output / f"operations-{width}.png")
+                screenshot_panel_viewport(page, '#storage-operations', args.output / f"operations-{width}.png")
                 page.unroute("**/data-monitor/api/storage")
                 page.route("**/data-monitor/api/storage", lambda route: route.abort("failed"))
                 page.locator("#storage-operations").scroll_into_view_if_needed()
@@ -966,6 +1234,37 @@ def main():
                 cases.append({"case": "operations_refresh_schedule_scope_and_expand_state", "width": width,
                               "horizontal_overflow": False, "fixture_is_not_live_evidence": True})
                 page.close()
+                from stockagent.data_sync.d_pack_layout_inventory import DATASET_COUNTERS
+                fixture_groups = [
+                    {'id':'finlab-research','label':'FinLab','datasets':2,
+                     'current_new_datasets':1,'current_old_datasets':0,'current_pending_datasets':0,
+                     'unobserved_datasets':1,**dict.fromkeys(DATASET_COUNTERS,0),
+                     'new_versions':2,'old_versions':3,'D_reference_bytes':123456,'E_reference_bytes':654321},
+                    {'id':'local-tw-minute','label':'台股分鐘','datasets':1,
+                     'current_new_datasets':0,'current_old_datasets':1,'current_pending_datasets':0,
+                     'unobserved_datasets':0,**dict.fromkeys(DATASET_COUNTERS,0),
+                     'old_versions':2,'missing_names':2,'current_missing_names':1}]
+                layout_fixture = {**actual,'d_pack_layout':{
+                    **(actual.get('d_pack_layout') or {}),'observed_at_utc':actual['generated_at_utc'],
+                    'stale':False,'groups':[],'dataset_groups':fixture_groups}}
+                layout_page = browser.new_page(viewport={'width':width,'height':960})
+                layout_errors=[]
+                layout_page.on('pageerror',lambda error:layout_errors.append(str(error)))
+                layout_page.route('**/data-monitor/api/storage',lambda route:route.fulfill(json=layout_fixture))
+                layout_page.goto(args.base+'/data-monitor/#storage-inventory',wait_until='domcontentloaded')
+                layout_page.locator('#storage-pack-datasets > summary').click()
+                layout_page.wait_for_function("() => document.querySelector('#storage-pack-dataset-rows').children.length === 2")
+                summary=layout_page.locator('#storage-pack-datasets-summary').inner_text()
+                assert '主版本新 1、舊 1、待確認 0；未盤點 1' in summary
+                text=layout_page.locator('#storage-pack-datasets').inner_text()
+                assert '2／3／0' in text and '現行引用未定位 1' in text and '尚未盤點 1' in text
+                assert layout_page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+                assert not layout_errors,layout_errors
+                screenshot_panel_viewport(layout_page, '#storage-pack-datasets',
+                                          args.output/f'dataset-layout-{width}.png')
+                cases.append({'case':'dataset_layout_separates_current_history_presence_and_unknown',
+                              'width':width,'fixture_is_not_live_evidence':True,'horizontal_overflow':False})
+                layout_page.close()
         finally:
             browser.close()
     receipt = {"checked_at_utc": datetime.now(timezone.utc).isoformat(), "state": "passed",

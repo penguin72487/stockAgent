@@ -60,15 +60,19 @@ def refresh_recipes(*, repo: Path, sync_root: Path, output_root: Path,
     catalog_path = catalog_path or repo/'configs/data_sync/packed_datasets.json'
     templates = load_templates(templates_path)
     entries = json.loads(catalog_path.read_text())['datasets']
+    selectors = [selector for template in templates for selector in template['inputs'].values()]
+    exact = {selector for selector in selectors if isinstance(selector, str)}
+    prefixes = tuple(selector['prefix'] for selector in selectors if isinstance(selector, dict))
     available: dict[str, dict] = {}
     errors = []
     for entry in entries:
-        if not entry['publish']:
+        dataset = entry['dataset']
+        if not entry['publish'] or (dataset not in exact and not dataset.startswith(prefixes)):
             continue
         try:
-            release = resolve_latest_packed(sync_root, entry['dataset'], require_objects=False)
-            available[entry['dataset']] = {
-                'dataset': entry['dataset'], 'snapshot_id': release.manifest['snapshot_id'],
+            release = resolve_latest_packed(sync_root, dataset, require_objects=False)
+            available[dataset] = {
+                'dataset': dataset, 'snapshot_id': release.manifest['snapshot_id'],
                 'manifest_sha256': release.manifest_sha256,
                 'inventory_sha256': release.manifest['archive']['inventory']['sha256'],
                 'metadata': release.manifest.get('metadata', {}),
@@ -76,7 +80,7 @@ def refresh_recipes(*, repo: Path, sync_root: Path, output_root: Path,
                 'objects_present_not_checked': True,
             }
         except (OSError, ValueError, SnapshotError) as exc:
-            errors.append({'dataset': entry['dataset'], 'reason': str(exc)})
+            errors.append({'dataset': dataset, 'reason': str(exc)})
     code = code_identity(repo)
     statuses = []
     for template in templates:

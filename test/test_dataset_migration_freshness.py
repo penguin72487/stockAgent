@@ -126,6 +126,55 @@ def test_ambiguous_root_is_not_guessed(refresh_setup):
     assert [choice[1] for choice in choices] == ['private']
 
 
+def test_private_service_commits_enter_the_original_daily_queue(refresh_setup, monkeypatch):
+    from stockagent.data_sync.archive_schedule import service_increment_root, SERVICE_INCREMENT_ROOTS
+    repo = refresh_setup[0]
+    name = 'tw-paper-financial-commits'
+    entry = dict(dataset=name, role='private-daily-service-increment', publish=False,
+                 source=SERVICE_INCREMENT_ROOTS[name])
+    monkeypatch.setattr(publisher, '_source_path', lambda e: repo/e['source'])
+    assert service_increment_root(entry) == entry['source']
+    for change in ({'publish': True}, {'source': 'service_data/live'}, {'included_root_files':['state.json']}):
+        with pytest.raises(ValueError):
+            service_increment_root({**entry, **change})
+    rows = {name:{'state':'verified','snapshot_id':'one','manifest_sha256':'a'*64}}
+    choices, ambiguous, closed = migration._whole_root_refresh_schedule(
+        repo, [entry], {'roots':{}}, rows, observed=10000, interval=3600)
+    assert choices == [(10000, name, entry['source'])] and ambiguous == closed == 0
+
+
+def test_closed_service_objects_publish_incrementally_through_native_private_owner(refresh_setup, monkeypatch):
+    import hashlib
+    from stockagent.data_sync.archive_schedule import SERVICE_INCREMENT_ROOTS
+    from stockagent.data_sync.packed_snapshots import _iter_inventory
+    fixture = refresh_setup
+    repo, cold, entries = fixture[:3]
+    name = 'tw-paper-journal-objects'
+    path = repo/SERVICE_INCREMENT_ROOTS[name]
+    path.mkdir(parents=True)
+    body = b'{"source":"sealed journal node"}\n'
+    first_name = hashlib.sha256(body).hexdigest()+'.json'
+    (path/first_name).write_bytes(body)
+    (path/('.pending-'+'c'*32)).write_text('uncommitted writer bytes')
+    catalog = json.loads((Path(__file__).resolve().parents[1]/'configs/data_sync/packed_datasets.json').read_bytes())
+    entry = next(e for e in catalog['datasets'] if e['dataset'] == name)
+    entries.append(entry)
+    monkeypatch.setattr(publisher,'_source_path',lambda e: repo/Path(e['source']))
+    for clock in range(100,104):
+        _run(fixture,clock)
+    private = migration.private_history_root(cold,version_policy(repo))
+    first = resolve_latest_packed(private,name)
+    assert [r['path'] for r in _iter_inventory(private,first.manifest)] == [first_name]
+    assert not (cold/'heads'/name).exists()
+    new_body = b'new sealed event'
+    (path/(hashlib.sha256(new_body).hexdigest()+'.zst')).write_bytes(new_body)
+    for clock in range(3800,3805):
+        _run(fixture,clock)
+    current = resolve_latest_packed(private,name)
+    assert current.manifest['archive']['daily_source_delta']['changed_file_logical_bytes'] == len(b'new sealed event')
+    assert (path/('.pending-'+'c'*32)).is_file()
+
+
 def test_explicitly_closed_historical_root_is_counted_without_daily_rescans(refresh_setup):
     repo, _, entries, _, _, _ = refresh_setup
     policy = version_policy(repo)
@@ -353,6 +402,37 @@ def test_daily_refresh_follows_exact_physical_repack(refresh_setup, tmp_path, mo
     assert proof['manifest_sha256'] == result['new_manifest_sha256']
     assert row['freshness_refresh']['source_freshness_checked'] is True
     assert resolve_latest_packed(f[1], 'public').manifest_sha256 != result['new_manifest_sha256']
+
+
+def test_missing_committed_catalog_manifest_resumes_with_exact_repack(refresh_setup, tmp_path, monkeypatch):
+    from stockagent.data_sync import workspace_volume
+
+    repo, cold, catalog, *_ = refresh_setup
+    _run(refresh_setup, 100)
+    original = resolve_latest_packed(cold, 'public')
+    workspace = tmp_path/'workspace'
+    result, receipt_path = _source_hashed_repack(workspace, cold, 'public', original, monkeypatch, private=False)
+    monkeypatch.setattr(workspace_volume, 'configuration', lambda: {'mount_point': str(workspace)})
+    monkeypatch.setattr(workspace_volume, 'check', lambda **_kwargs: None)
+    entry = next(item for item in catalog if item['dataset'] == 'public')
+    old_id = original.manifest['snapshot_id']
+    (cold/'manifests/public'/f'{old_id}.json').unlink()
+    row = {'snapshot_id': old_id, 'manifest_sha256': original.manifest_sha256,
+        'domain': 'shared', 'missing_committed_manifest': old_id,
+        'publication': {'state': 'fixed_committed_catalog_release',
+            'catalog_entry_sha256': original.manifest['metadata']['catalog_entry_sha256']}}
+    same_row = {**row}
+    sealed_receipt = receipt_path.read_bytes()
+    receipt_path.unlink()
+    assert not migration._rebind_missing_catalog_manifest(repo, cold, entry, row)
+    assert row == same_row
+    receipt_path.write_bytes(sealed_receipt)
+    assert migration._rebind_missing_catalog_manifest(repo, cold, entry, row)
+    assert row['manifest_sha256'] == result['new_manifest_sha256']
+    assert row['publication']['exact_repack_successor']['previous_manifest_sha256'] == original.manifest_sha256
+    proof_path = tmp_path/'migration-commit.json'
+    migration._accept_migration_commit(cold, resolve_latest_packed(cold, 'public'), proof_path, 'a'*64)
+    assert json.loads(proof_path.read_bytes())['full_original_file_reconstruction_verified'] is False
 
 
 def test_waiting_refresh_rebinds_when_repack_receipt_arrives_later(refresh_setup, tmp_path, monkeypatch):

@@ -7,7 +7,7 @@ SCRIPT = (Path(__file__).resolve().parents[1] /
 
 
 def test_no_unsafe_sparse_conversion_or_zero_fill():
-    for forbidden in ("--allow-unsafe", "--set-sparse", "fsutil sparse", "dd if=", "Clear-Disk", "Resize-VHD"):
+    for forbidden in ("--allow-unsafe", "--set-sparse", "fsutil sparse", "dd if=", "Clear-Disk"):
         assert forbidden not in SCRIPT
 
 
@@ -30,6 +30,14 @@ def test_identity_and_native_worker_guard():
     assert "$before.ParentPath" in SCRIPT
     assert "$PSCommandPath.StartsWith('\\\\')" in SCRIPT
     assert "WindowsBuiltInRole]::Administrator" in SCRIPT
+
+
+def test_apply_pins_windows_and_powershell_cwd_before_owning_shutdown():
+    gate = SCRIPT.index("Worker and receipts must survive WSL shutdown")
+    pin = SCRIPT.index('Set-NativeMaintenanceDirectory $PSScriptRoot')
+    assert gate < pin < SCRIPT.index('$mutex =')
+    assert 'Set-Location -LiteralPath $Directory' in SCRIPT
+    assert '[Environment]::CurrentDirectory = [IO.Path]::GetFullPath($Directory)' in SCRIPT
 
 
 def test_shared_single_owner_and_read_only_compaction():
@@ -116,8 +124,10 @@ def test_expansion_reserves_whole_target_after_physical_allocation_not_virtual_d
 
 def test_optional_data_expansion_is_pinned_and_does_not_replace_service_disk():
     assert '[string]$DataDistroName' in SCRIPT
-    assert "$Mode -notin @('Plan', 'Compact')" in SCRIPT
-    assert '$DataTargetSizeBytes -ne 3298534883328' in SCRIPT
+    assert "$Mode -notin @('Plan', 'Compact', 'ExpandDataOnline')" in SCRIPT
+    assert "-not (Test-DataExpansionTarget $DataTargetSizeBytes -Online:($Mode -eq 'ExpandDataOnline'))" in SCRIPT
+    assert '$Online -or $Target -le 3699998982144' in SCRIPT
+    assert '$Target % 1MB -eq 0' in SCRIPT
     assert '$DataDistroName -eq $DistroName' in SCRIPT
     assert '$DataDistroName -in $CompanionDistroNames' in SCRIPT
     assert 'Data VHD physical E volume identity changed' in SCRIPT
@@ -156,3 +166,38 @@ def test_hourly_trim_uses_existing_owner_and_admits_wsl_root_only():
     for text in (timer, service):
         assert "ConditionVirtualization=\nConditionVirtualization=wsl" in text
     assert "ExecStart=\nExecStart=/sbin/fstrim --verbose /\n" in service
+
+
+def test_online_growth_checks_original_scsi_uuid_capacity_and_preserves_running_services():
+    branch = SCRIPT.split("if ($Mode -eq 'ExpandDataOnline') {", 1)[1].split(
+        "    } elseif ($Mode -eq 'CompactIfStopped') {", 1)[0]
+    assert branch.index('Get-OnlineDataProbe $false') < branch.index('Resize-VHD -Path')
+    assert '$dataGrowth + 64GB' in branch
+    assert '$dataCheck.virtual_bytes -gt $DataTargetSizeBytes' in branch
+    assert '$awaitingGuestRescan = $dataCheck.virtual_bytes -eq $DataTargetSizeBytes' in branch
+    assert '$guestBefore.block_bytes -lt $dataCheck.virtual_bytes' in branch
+    assert branch.index('Resize-VHD -Path') < branch.index('Get-OnlineDataProbe $true')
+    assert 'guestAfter.filesystem_bytes -ne $DataTargetSizeBytes' in branch
+    assert 'guestAfter.boot_id -ne $guestBefore.boot_id' in branch
+    assert 'guestAfter.reserved_bytes -ne $guestBefore.reserved_bytes' in branch
+    for forbidden in ('--shutdown', '--terminate', 'Disable-ScheduledTask',
+                      'Compact-StoppedVhd', 'fstrim', 'Stop-Process'):
+        assert forbidden not in branch
+    assert 'online-data-expanded-and-verified' in branch
+
+
+def test_online_probe_requires_writable_whole_ext4_scsi_device_before_growth():
+    probe = SCRIPT.split('function Get-OnlineDataProbe', 1)[1].split(
+        'function Test-ShutdownJournalEvent', 1)[0]
+    assert 'findmnt -no UUID' in probe and 'findmnt -no FSTYPE' in probe
+    assert 'test ! -e "/sys/class/block/$name/partition"' in probe
+    assert '*/host*/target*/*)' in probe
+    assert 'resize2fs "$dev" >&2' in probe
+    assert 'test "$(blockdev --getsize64 "$dev")" -eq __TARGET__' in probe
+
+
+def test_quoted_bash_readbacks_use_utf8_transport_instead_of_lossy_native_quotes():
+    assert 'ToBase64String([Text.Encoding]::UTF8.GetBytes($Script))' in SCRIPT
+    assert "return 'printf %s ' + $encoded" in SCRIPT
+    assert '$receipt.recovery = Invoke-WslBash $DistroName $probe' in SCRIPT
+    assert '$receipt.data_expansion.readback = Invoke-WslBash $DistroName $dataProbe' in SCRIPT

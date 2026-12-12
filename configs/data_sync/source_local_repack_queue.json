@@ -2,6 +2,63 @@
   "contract": "stockagent.source_local_repack_queue.v1",
   "entries": [
     {
+      "dataset": "training-dataset-recipes",
+      "origin": "cold",
+      "source": "/srv/stockagent-workspace/migration/stream-source-repack-v1/training-dataset-recipes/43c1a6bc782b132ee3eee30415e0e1f8be4b21a4f2341c9b066396ca6c02352a",
+      "expected_manifest_sha256": "43c1a6bc782b132ee3eee30415e0e1f8be4b21a4f2341c9b066396ca6c02352a",
+      "historical_snapshot_id": "training-dataset-recipes-20261114T084707527205006Z-l0-penguin-0b7234bf0e8ad92a",
+      "historical_shared_content": true,
+      "files": 15643,
+      "logical_bytes": 2643859652
+    },
+    {
+      "dataset": "training-dataset-recipes",
+      "origin": "cold",
+      "source": "/srv/stockagent-workspace/migration/stream-source-repack-v1/training-dataset-recipes/5bc96355da9649575f88e4421f7ba284ea8a49674a27464c50cba076eb8b20cf",
+      "expected_manifest_sha256": "5bc96355da9649575f88e4421f7ba284ea8a49674a27464c50cba076eb8b20cf",
+      "historical_snapshot_id": "training-dataset-recipes-20261114T090238520902219Z-l0-penguin-8c2b75eec865d9f4",
+      "historical_shared_content": true,
+      "files": 16574,
+      "logical_bytes": 2858963012
+    },
+    {
+      "dataset": "training-dataset-recipes",
+      "origin": "cold",
+      "source": "/srv/stockagent-workspace/migration/stream-source-repack-v1/training-dataset-recipes/fe18fae80ea4d2bd6ccde40916499150e225246b9436bfd9c8b4ee0147da4b48",
+      "expected_manifest_sha256": "fe18fae80ea4d2bd6ccde40916499150e225246b9436bfd9c8b4ee0147da4b48",
+      "historical_snapshot_id": "training-dataset-recipes-20261114T090145149260007Z-l0-penguin-a470a45e922c9e70",
+      "historical_shared_content": true,
+      "files": 16578,
+      "logical_bytes": 2859891913
+    },
+    {
+      "dataset": "training-dataset-recipes",
+      "origin": "cold",
+      "source": "/srv/stockagent-workspace/migration/stream-source-repack-v1/training-dataset-recipes/0bef92fa76ca556b2dc0c66321ba1cb9e336e01b8ad151a8d0f6b817ed335bd3",
+      "expected_manifest_sha256": "0bef92fa76ca556b2dc0c66321ba1cb9e336e01b8ad151a8d0f6b817ed335bd3",
+      "historical_snapshot_id": "training-dataset-recipes-20261115T040131823730996Z-l0-penguin-15fde48eaef71b24",
+      "files": 16906,
+      "logical_bytes": 2936632711
+    },
+    {
+      "dataset": "training-dataset-recipes",
+      "origin": "cold",
+      "source": "/srv/stockagent-workspace/migration/stream-source-repack-v1/training-dataset-recipes/5898fa465df1938de47caa5483eb78fefa94d2c45f66d8de0f4f1459327b3a89",
+      "expected_manifest_sha256": "5898fa465df1938de47caa5483eb78fefa94d2c45f66d8de0f4f1459327b3a89",
+      "historical_snapshot_id": "training-dataset-recipes-20261115T032102501331341Z-l0-penguin-7bf2a56634e29bd7",
+      "files": 16878,
+      "logical_bytes": 2930032352
+    },
+    {
+      "dataset": "tw-futures",
+      "origin": "cold",
+      "source": "/srv/stockagent-workspace/migration/stream-source-repack-v1/tw-futures/011243f6f7c02726a770b01407879cf1473e9828e601ab62381c6a1ccbba3853",
+      "expected_manifest_sha256": "011243f6f7c02726a770b01407879cf1473e9828e601ab62381c6a1ccbba3853",
+      "historical_snapshot_id": "tw-futures-20260902T080259195549444Z-l0-vastai1T-56636129f9090a6c",
+      "files": 14705,
+      "logical_bytes": 6133177467
+    },
+    {
       "dataset": "tw-microstructure-train",
       "source": "/srv/stockagent-workspace/downloads/tw-microstructure-train-e-primary-20261104-v1/data_tw_microstructure/hft_dataset",
       "expected_manifest_sha256": "a754984102d059d0d70712518d4f8c18217c09fc456cf6801aa1fa5f74ae6bc0"

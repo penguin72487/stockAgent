@@ -2,6 +2,16 @@ import fcntl
 import hashlib
 import json
 import os
+from pathlib import Path
+import time
+
+
+def test_retained_historical_generation_does_not_shadow_future_moving_source():
+    from scripts.run_source_local_repack_queue import merge_configured_discovery
+    old={'dataset':'recipes','expected_manifest_sha256':'a'*64,'historical_snapshot_id':'recipes-old'}
+    current={'dataset':'recipes','expected_manifest_sha256':'b'*64}
+    ordinary={'dataset':'ordinary','expected_manifest_sha256':'c'*64}
+    assert merge_configured_discovery([old,ordinary],[current,old,{**ordinary,'expected_manifest_sha256':'d'*64}]) == [old,ordinary,current]
 import subprocess
 import threading
 from types import SimpleNamespace
@@ -12,6 +22,519 @@ from scripts import run_source_local_repack_queue as queue
 from stockagent.data_sync import storage_progress
 from stockagent.data_sync.packed_snapshots import _canonical_json_bytes
 from stockagent.data_sync.desync_snapshots import SnapshotError
+
+
+def test_completed_empty_history_wakes_on_new_manifest_journal_or_changed_proof(tmp_path):
+    import json
+    from stockagent.data_sync import packed_snapshots as packed
+
+    root = tmp_path/'workspace/migration/source-local-exact-repack'
+    name, old, retired = 'test-market', 'a'*64, 'b'*64
+    directory = root/name
+    directory.mkdir(parents=True)
+    cold, source = tmp_path/'cold', tmp_path/'source'
+    source.mkdir()
+    (source/'rows.csv').write_bytes(b'first batch')
+    fixed = packed.publish_packed_snapshot(cold, name, source, node_id='test')
+    current = fixed.manifest_sha256
+    stage = root.parent/'stream-source-repack-v1'/name/old
+    evidence = stage/'missing-anchor-repair'/current/'repair.json'
+    evidence.parent.mkdir(parents=True)
+    repair = {'contract':'stockagent.missing_anchor_exact_coverage_repair.v1','dataset':name,
+              'apply':True,'state':'no_unpinned_history','repair_scope':'remaining_history',
+              'original_release_removed':True,'original_repack_sha256':old,'missing_anchor_manifest_sha256':retired,
+              'fixed_anchor_manifest_sha256':current,'fixed_anchor_snapshot_id':fixed.manifest['snapshot_id']}
+    repair['identity_sha256'] = queue.stream_repack._identity(repair)
+    publication = {'contract':'stockagent.source_local_exact_repack.v1',
+                   'state':'new_D_head_committed_from_exact_E_source','source_mode':'D_streamed_to_E_dataset_pack',
+                   'dataset':name,'old_manifest_sha256':old,'new_manifest_sha256':retired,'old_release_removed':True,
+                   'logical_bytes':100,'history_retirement':{'missing_anchor_repair':repair}}
+    (directory/(retired+'.json')).write_text(json.dumps(publication))
+    evidence.write_text(json.dumps(repair))
+    item, = queue.discover_pending_retirements(root)
+    assert queue.still_empty_repaired_history(root, item, {}, cold=cold)
+    assert not queue.still_empty_repaired_history(root, {**item,'mode':'direct'}, {}, cold=cold)
+    journal = evidence.parent/'exact-history-retirement-work.json'
+    journal.write_text('{"state":"removing"}')
+    assert not queue.still_empty_repaired_history(root, item, {}, cold=cold)
+    journal.write_text('{"state":"completed"}')
+    assert queue.still_empty_repaired_history(root, item, {}, cold=cold)
+    evidence.write_text(json.dumps({**repair,'original_release_removed':False}))
+    assert not queue.still_empty_repaired_history(root, item, {}, cold=cold)
+    evidence.write_text(json.dumps(repair))
+    (source/'rows.csv').write_bytes(b'second batch')
+    packed.publish_packed_snapshot(cold, name, source, node_id='test')
+    assert not queue.still_empty_repaired_history(root, item, {}, cold=cold)
+
+
+def test_only_the_current_committed_generation_can_close_an_empty_history_sweep(tmp_path,monkeypatch):
+    from stockagent.data_sync import packed_snapshots as packed, repack_retirement
+    from stockagent.data_sync.stream_repack import _identity
+    root=tmp_path/'workspace/migration/source-local-exact-repack'
+    cold,source=tmp_path/'cold',tmp_path/'source'
+    source.mkdir()
+    (source/'rows.csv').write_text('first')
+    latest=packed.publish_packed_snapshot(cold,'market',source,node_id='native')
+    old='e'*64
+    row={'mode':'history','dataset':'market','old_manifest_sha256':old,
+         'committed_history_head':{'snapshot_id':latest.manifest['snapshot_id'],'manifest_sha256':latest.manifest_sha256}}
+    stage=root.parent/'stream-source-repack-v1/market'/old
+    stage.mkdir(parents=True)
+    plan={'old_snapshot_id':'market-earlier','new_snapshot_id':latest.manifest['snapshot_id'],
+          'items':[{'relative':'manifests/market/market-earlier.json'}]}
+    journal={'contract':repack_retirement.CONTRACT,'state':'completed','dataset':'market',
+             'old_manifest_sha256':old,'new_manifest_sha256':latest.manifest_sha256,
+             'plan':plan,'plan_sha256':_identity(plan),'removed':[plan['items'][0]['relative']]}
+    repack_retirement.save_journal(stage/'retirement.json',journal)
+    def proof(prior=None):
+        return queue.completed_head_only_sweep(root,row,{},prior,cold=cold)
+    token=proof()
+    assert isinstance(token,str)
+    with monkeypatch.context() as guard:
+        guard.setattr(repack_retirement,'load_journal',lambda *_:pytest.fail('unchanged plan rehashed'))
+        assert proof(token)==token
+    (stage/'history-retirement-pending.json').write_text('{"state":"removing"}')
+    assert proof(token) is None
+    (stage/'history-retirement-pending.json').unlink()
+    (source/'rows.csv').write_text('new')
+    packed.publish_packed_snapshot(cold,'market',source,node_id='native')
+    assert proof(token) is None
+
+
+def test_only_a_live_bound_catalog_attempt_holds_a_second_repack(tmp_path):
+    from stockagent.data_sync import dataset_migration
+
+    root = tmp_path / 'versions'
+    operation = root / 'operations' / 'fixed'
+    operation.mkdir(parents=True)
+    base = {'contract': dataset_migration.CONTRACT, 'plan_sha256': 'fixed'}
+    (root / 'current.json').write_text(json.dumps({**base, 'operation_directory': str(operation)}))
+    name = 'local-taifex-public-history'
+    owner = {**dataset_migration.migration_process_identity(), 'active_dataset': name, 'active_attempt_id': 'A'}
+    source = {'state': 'processing', 'attempt_id': 'A', 'domain': 'host_private'}
+    progress = {**base, 'runtime_owner': owner, 'datasets': {name: source}}
+    path = operation / 'progress.json'
+    path.write_text(json.dumps(progress))
+    assert queue.catalog_source_preparing(tmp_path, root) == name
+    source['attempt_id'] = 'B'
+    path.write_text(json.dumps(progress))
+    assert queue.catalog_source_preparing(tmp_path, root) is None
+
+
+def _history_schedule_fixture(tmp_path):
+    root = tmp_path/'workspace/migration/source-local-exact-repack'
+    stage = root.parent/'stream-source-repack-v1/fixture'/('a'*64)
+    stage.mkdir(parents=True)
+    (root/'fixture').mkdir(parents=True)
+    cold = tmp_path/'cold'
+    (cold/'heads/fixture').mkdir(parents=True)
+    (cold/'manifests/fixture').mkdir(parents=True)
+    (stage/'install.json').write_text(json.dumps({'contract': queue.stream_repack.CONTRACT+'.install',
+        'dataset': 'fixture', 'old_manifest_sha256': 'a'*64, 'new_manifest_sha256': 'b'*64,
+        'snapshot_id': 'fixture-new'}))
+    (root/'fixture'/('b'*64+'.json')).write_text(json.dumps({
+        'contract': 'stockagent.source_local_exact_repack.v1',
+        'state': 'new_D_head_committed_from_exact_E_source', 'dataset': 'fixture',
+        'source_mode': 'D_streamed_to_E_dataset_pack', 'old_manifest_sha256': 'a'*64,
+        'new_manifest_sha256': 'b'*64, 'new_snapshot_id': 'fixture-new',
+        'old_release_removed': True, 'logical_bytes': 100}))
+    row = {'dataset': 'fixture', 'old_manifest_sha256': 'a'*64, 'logical_bytes': 100, 'mode': 'history'}
+    return root, cold, stage, row
+
+
+def test_history_dependency_observation_is_scoped_and_never_reads_payloads(tmp_path, monkeypatch):
+    root, cold, stage, row = _history_schedule_fixture(tmp_path)
+    (stage/'fixed-payload.zip').write_bytes(b'original payload remains unchanged')
+    original_open = os.open
+    def metadata_open(path, *args, **kwargs):
+        assert not str(path).endswith('.zip'), 'a scheduling hint read raw payloads'
+        return original_open(path, *args, **kwargs)
+    monkeypatch.setattr(os, 'open', metadata_open)
+    assert queue.history_anchor_missing(root, row, cold=cold)
+    before = queue.history_dependency_generation(root, row, cold=cold)
+    assert isinstance(before, str) and len(before) == 64
+    assert queue.history_dependency_generation(root, row, cold=cold) == before
+    (cold/'heads/other-dataset').mkdir()
+    (cold/'heads/other-dataset/value.json').write_text('{}')
+    assert queue.history_dependency_generation(root, row, cold=cold) == before
+    (cold/'heads/fixture/current.json').write_text('{"new_generation":true}')
+    assert queue.history_dependency_generation(root, row, cold=cold) != before
+
+
+@pytest.mark.parametrize('defect', ['redirected', 'oversized', 'bad_receipt', 'nonregular'])
+def test_unknown_history_dependencies_never_supply_a_cooldown(tmp_path, defect):
+    root, cold, stage, row = _history_schedule_fixture(tmp_path)
+    if defect == 'redirected':
+        (stage/'untrusted.json').symlink_to(tmp_path/'elsewhere')
+    elif defect == 'oversized':
+        for i in range(1025):
+            (stage/f'{i}.json').touch()
+    elif defect == 'bad_receipt':
+        (root/'fixture'/('b'*64+'.json')).write_text('{}')
+        assert not queue.history_anchor_missing(root, row, cold=cold)
+    else:
+        os.mkfifo(stage/'untrusted-fifo')
+    assert queue.history_dependency_generation(root, row, cold=cold) is None
+
+
+@pytest.mark.parametrize('change', ['head', 'manifest', 'successor', 'install', 'code',
+                                   'periodic', 'corrupt_hint', 'future_retry', 'unknown'])
+def test_history_anchor_retry_waits_for_dependencies_and_always_reopens(tmp_path, monkeypatch, change):
+    root, cold, stage, row = _history_schedule_fixture(tmp_path)
+    real_generation, real_missing = queue.history_dependency_generation, queue.history_anchor_missing
+    monkeypatch.setattr(queue, 'history_dependency_generation',
+                        lambda root, row: real_generation(root, row, cold=cold))
+    monkeypatch.setattr(queue, 'history_anchor_missing',
+                        lambda root, row: real_missing(root, row, cold=cold))
+    clock, children, prefetch = [1000.0], [], []
+    monkeypatch.setattr(queue.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(queue, 'run_observed', lambda *_a, **_kw: children.append(True) or
+        SimpleNamespace(returncode=1, stdout='',
+                        stderr='SnapshotError: replacement release missing without a verified fixed successor'))
+    callback = lambda *_a: prefetch.append(True)
+    assert queue.run_one_retirement(root, on_selected=callback)
+    assert len(children) == 1 and prefetch == []
+    status_path = root/'retirement-queue-status.json'
+    initial = json.loads(status_path.read_text())['entries'][0]
+    assert initial['reason'] == 'history_anchor_missing' and initial['state'] == 'waiting_retry'
+    assert initial['retry_after_epoch'] == 1900 and initial['dependency_recorded_at_epoch'] == 1000
+    clock[0] += 60
+    assert not queue.run_one_retirement(root, on_selected=callback)
+    unchanged = json.loads(status_path.read_text())['entries'][0]
+    assert len(children) == 1 and unchanged['retry_after_epoch'] == 1900
+    assert unchanged['dependency_checked_at_epoch'] == 1060
+    if change == 'head':
+        (cold/'heads/fixture/current.json').write_text('{}')
+    elif change == 'manifest':
+        (cold/'manifests/fixture/fixture-new.json').write_text('{}')
+    elif change == 'successor':
+        proof = root.parent/'handoff-index-archive-v1/fixture/stage/integration-diff-v1/proof.json'
+        proof.parent.mkdir(parents=True); proof.write_text('{}')
+    elif change == 'install':
+        path = stage/'install.json'
+        record = json.loads(path.read_text()); record['other_metadata'] = True
+        path.write_text(json.dumps(record))
+    elif change == 'code':
+        monkeypatch.setattr(queue, 'HISTORY_SCHEDULING_SHA256', '0'*64)
+    elif change == 'periodic':
+        clock[0] = 1901
+    elif change in {'corrupt_hint', 'future_retry'}:
+        status = json.loads(status_path.read_text())
+        status['entries'][0].update({'retirement_dependency_sha256': 'invalid'}
+            if change == 'corrupt_hint' else {'retry_after_epoch': 9999999})
+        status_path.write_text(json.dumps(status))
+    else:
+        (stage/'redirected').symlink_to(tmp_path/'unknown')
+    assert queue.run_one_retirement(root, on_selected=callback)
+    assert len(children) == 2
+    final = json.loads(status_path.read_text())['entries'][0]
+    assert final['state'] == 'waiting_retry' and final.get('deleted_bytes') is None
+    assert (stage/'install.json').exists()  # No retirement, recovery or completion was inferred.
+
+
+def test_history_dependency_wait_does_not_block_other_datasets(tmp_path, monkeypatch):
+    root, cold, stage, row = _history_schedule_fixture(tmp_path)
+    real_generation, real_missing = queue.history_dependency_generation, queue.history_anchor_missing
+    monkeypatch.setattr(queue, 'history_dependency_generation',
+                        lambda root, row: real_generation(root, row, cold=cold))
+    monkeypatch.setattr(queue, 'history_anchor_missing',
+                        lambda root, row: real_missing(root, row, cold=cold))
+    selected = []
+    def execute(command, **_kwargs):
+        name = command[command.index('--dataset')+1]; selected.append(name)
+        return SimpleNamespace(returncode=1, stdout='',
+            stderr='SnapshotError: replacement release missing without a verified fixed successor')
+    monkeypatch.setattr(queue, 'run_observed', execute)
+    assert queue.run_one_retirement(root)
+    other = {**row, 'dataset': 'other', 'old_manifest_sha256': 'c'*64}
+    monkeypatch.setattr(queue, 'discover_pending_retirements', lambda _: [row, other])
+    assert queue.run_one_retirement(root)
+    assert selected == ['fixture', 'other']
+    states = json.loads((root/'retirement-queue-status.json').read_text())['entries']
+    assert states[0]['reason'] == 'history_anchor_missing' and states[0]['state'] == 'waiting_retry'
+
+
+def test_history_dependency_wait_monitor_preserves_failure_and_full_recheck_clock(tmp_path):
+    root = tmp_path/'migration/source-local-exact-repack'; root.mkdir(parents=True)
+    now = queue.time.time()
+    (root/'retirement-queue-status.json').write_text(json.dumps({
+        'contract': queue.CONTRACT+'.retirement-status', 'observed_at_epoch': now,
+        'entries': [{'dataset': 'tw-public', 'old_manifest_sha256': 'a'*64, 'mode': 'history',
+                     'state': 'waiting_retry', 'reason': 'history_anchor_missing',
+                     'retry_after_epoch': now+900}]}))
+    row, = storage_progress.source_repack_retirement_tasks(tmp_path, workspace_checked=True)
+    assert row['phase'] == 'source_repack_history_dependency_wait'
+    assert row['state'] == 'blocked' and not row['complete_evidence']
+    assert row['reason'] == 'history_anchor_missing' and row['next_attempt_at_utc'] is not None
+    assert row['completed_bytes'] is None and row['total_bytes'] is None
+
+
+@pytest.mark.parametrize('name', ['legacy-markets-tw_public-v1', 'Legacy.Markets_tw-public'])
+def test_canonical_dataset_alphabet_survives_discovery_validation_and_repack(tmp_path,monkeypatch,name):
+    from stockagent.data_sync import packed_snapshots as packed
+    cold, workspace, source = tmp_path/'cold', tmp_path/'workspace', tmp_path/'source'
+    source.mkdir();(source/'original.txt').write_bytes(b'fixed archived source')
+    monkeypatch.setattr(packed, '_notify_packed_publication', lambda *_a, **_kw: None)
+    old = packed.publish_packed_snapshot(cold, name, source, node_id='test')
+    rows, _ = queue.discover_other_cold_sources(workspace, cold, catalog=[])
+    row, = queue.validate_entries(rows, workspace)
+    assert row['dataset'] == name and row['expected_manifest_sha256'] == old.manifest_sha256
+    assert queue.dataset_publication_owner_busy('PackedPublicationBusy: publication owner busy: publish-'+name+'.lock', name)
+    queue.stream_repack.repack(cold, Path(row['source']), name, old.manifest_sha256, node_id='test')
+    new = packed.resolve_latest_packed(cold, name)
+    assert new.manifest['source']['portable_fingerprint_sha256'] == old.manifest['source']['portable_fingerprint_sha256']
+    assert packed.verify_packed_snapshot(cold, new, reconstruct_all=True)['independently_reconstructed_files'] == 1
+    assert old.manifest_path.exists() and (source/'original.txt').read_bytes() == b'fixed archived source'
+
+
+@pytest.mark.parametrize('name', [None, 1, '../outside', 'a/b', 'a\\b', '.', '..', ' padded', 'padded ', 'a'*129])
+def test_queue_dataset_identity_rejects_traversal_or_normalization(name):
+    assert not queue.valid_dataset_slug(name)
+
+
+@pytest.mark.parametrize('dataset', ['tw-daytrade-panel-sources-20261004-gaprepair-v1',
+                                   'tw-daytrade-panel-sources-20261004-gaprepair-v3'])
+def test_remaining_private_repack_requires_exact_registered_observation(dataset, monkeypatch):
+    from copy import deepcopy
+    import hashlib
+    stream = queue.stream_repack
+    _, root, role, contents = stream.PRIVATE_FIXED_SOURCE_REPACKS[dataset]
+    manifest = {'source': {'snapshot_root_name': root, 'portable_fingerprint_sha256': contents,
+                          'selection': {'private_observation_cohort': True}},
+                'metadata': {'role': role, 'shared_export': 'false', 'nas_export': 'false'},
+                'archive': {}}
+    expected = hashlib.sha256(stream.p._canonical_json_bytes(manifest)).hexdigest()
+    monkeypatch.setitem(stream.PRIVATE_FIXED_SOURCE_REPACKS, dataset, (expected, root, role, contents))
+    assert dataset in stream.PRIVATE_REPACK_DATASETS
+    assert stream.private_repack_source_allowed(dataset, manifest)
+    for field in ('root', 'role', 'contents', 'cohort', 'export', 'extra_observation'):
+        changed = deepcopy(manifest)
+        if field == 'root': changed['source']['snapshot_root_name'] = 'another-source'
+        elif field == 'role': changed['metadata']['role'] = 'live-ledger'
+        elif field == 'contents': changed['source']['portable_fingerprint_sha256'] = '0'*64
+        elif field == 'cohort': changed['source']['selection']['private_observation_cohort'] = False
+        elif field == 'export': changed['metadata']['shared_export'] = 'true'
+        else: changed['metadata']['another_observation'] = 'not-the-fixed-manifest'
+        assert not stream.private_repack_source_allowed(dataset, changed)
+    successor = deepcopy(manifest)
+    successor['metadata']['physical_repack_original_manifest_sha256'] = expected
+    successor['archive'] = {'new_pack_layout': 'source-dataset-v1', 'reused_files': 0}
+    assert stream.private_repack_source_allowed(dataset, successor)
+    successor['source']['portable_fingerprint_sha256'] = '0'*64
+    assert not stream.private_repack_source_allowed(dataset, successor)
+
+
+def test_private_enrollment_identity_uses_parent_epoch_without_another_head_walk(tmp_path, monkeypatch):
+    stream = queue.stream_repack
+    heads = tmp_path/'private/heads'
+    heads.mkdir(parents=True)
+    monkeypatch.setattr(stream, 'PRIVATE_REPACK_ROOT', heads.parent)
+    monkeypatch.setattr(stream, 'PRIVATE_REPACK_DATASETS', stream._PrivateRepackDatasets())
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError('policy identity must not enumerate heads')
+    monkeypatch.setattr(queue.os, 'scandir', forbidden)
+    original = queue.private_source_enrollment_sha()
+    assert original == queue.private_source_enrollment_sha()
+    (heads/'new-private-observation').mkdir()
+    info = heads.stat()
+    queue.os.utime(heads, ns=(info.st_atime_ns, info.st_mtime_ns + 1000000))
+    changed = queue.private_source_enrollment_sha()
+    assert changed != original
+    # Existing head changes are owned by discovery's per-head proof, not by
+    # namespace policy. No child traversal is needed for either fingerprint.
+    (heads/'new-private-observation/latest.json').write_text('{}')
+    assert queue.private_source_enrollment_sha() == changed
+
+
+def test_private_enrollment_identity_binds_the_registered_manifest_not_only_its_name(monkeypatch):
+    stream = queue.stream_repack
+    monkeypatch.setattr(stream, 'PRIVATE_REPACK_DATASETS', {'one-explicit-policy'})
+    original = queue.private_source_enrollment_sha()
+    expected, root, role, contents = stream.PRIVATE_FIXED_SOURCE_REPACKS['tej-research']
+    monkeypatch.setitem(stream.PRIVATE_FIXED_SOURCE_REPACKS, 'tej-research', ('0'*64, root, role, contents))
+    assert queue.private_source_enrollment_sha() != original
+
+
+@pytest.mark.parametrize('dataset', ['finlab-research','finmind-free','tej-research'])
+def test_fixed_provider_repack_requires_exact_registered_root_role_and_private_cohort(dataset):
+    from copy import deepcopy
+    stream=queue.stream_repack
+    root,role=stream.PRIVATE_PROVIDER_ROOTS[dataset]
+    manifest={'source':{'snapshot_root_name':root,'selection':{'private_observation_cohort':True}},
+              'metadata':{'role':role, 'shared_export':'false', 'nas_export':'false'}}
+    assert dataset in stream.PRIVATE_REPACK_DATASETS
+    assert stream.private_repack_source_allowed(dataset,manifest)
+    for key,value in [('snapshot_root_name','unrelated'),('role','wrong-role'),
+                      ('private_observation_cohort',False),('source_relative','unregistered-provider-root')]:
+        changed=deepcopy(manifest)
+        if key=='snapshot_root_name':changed['source'][key]=value
+        elif key=='private_observation_cohort':changed['source']['selection'][key]=value
+        else:changed['metadata'][key]=value
+        assert not stream.private_repack_source_allowed(dataset,changed)
+    assert 'finlab-unknown-alias' not in stream.PRIVATE_REPACK_DATASETS
+    assert not stream.private_repack_source_allowed('tej-research', {})
+    assert 'factorized-model' not in stream.PRIVATE_REPACK_DATASETS
+
+
+def test_fixed_research_enrollment_is_bound_to_root_role_and_discovery_identity(monkeypatch):
+    from copy import deepcopy
+    name='tw-public-research-finlab-2014-v4'
+    root,role=queue.PUBLIC_RESEARCH_REPACK_COHORTS[name]
+    manifest={'source':{'snapshot_root_name':root},'metadata':{'role':role}}
+    assert queue.immutable_research_repack_allowed(name,manifest)
+    for other in ('finlab-research','tw-public-research-finlab-2014-v5','factorized-research','tej-research'):
+        assert not queue.immutable_research_repack_allowed(other,manifest)
+    for where,key,value in [('source','snapshot_root_name','data_finlab'),('metadata','role','live'),
+                            ('metadata','source_relative_root','data_factorized')]:
+        changed=deepcopy(manifest);changed[where][key]=value
+        assert not queue.immutable_research_repack_allowed(name,changed)
+    before=queue.private_source_enrollment_sha()
+    monkeypatch.setattr(queue,'PUBLIC_RESEARCH_REPACK_COHORTS',{})
+    assert queue.private_source_enrollment_sha()!=before
+
+
+@pytest.mark.parametrize('field', ['dataset', 'root', 'relative', 'content', 'digest'])
+def test_archived_research_enrollment_requires_the_fixed_original_manifest(monkeypatch, field):
+    from copy import deepcopy
+    name = 'legacy-vast-return-2ab4a2480adf5efa49896f8d'
+    relative, _ = queue.PUBLIC_FIXED_ARCHIVE_REPACKS[name]
+    manifest = {'source': {'snapshot_root_name': 'archive', 'logical_bytes': 123},
+                'metadata': {'source_relative_root': relative}}
+    digest = hashlib.sha256(_canonical_json_bytes(manifest)).hexdigest()
+    monkeypatch.setattr(queue, 'PUBLIC_FIXED_ARCHIVE_REPACKS', {name: (relative, digest)})
+    assert queue.immutable_research_repack_allowed(name, manifest)
+    before = queue.private_source_enrollment_sha()
+    changed = deepcopy(manifest)
+    if field == 'dataset': name = 'legacy-vast-return-unregistered'
+    elif field == 'root': changed['source']['snapshot_root_name'] = 'live-preparation'
+    elif field == 'relative': changed['metadata']['source_relative_root'] += '/another-run'
+    elif field == 'content': changed['source']['logical_bytes'] += 1
+    else:
+        monkeypatch.setattr(queue, 'PUBLIC_FIXED_ARCHIVE_REPACKS', {name: (relative, 'f'*64)})
+        assert queue.private_source_enrollment_sha() != before
+    assert not queue.immutable_research_repack_allowed(name, changed)
+
+
+@pytest.mark.parametrize('valid', [False, True])
+@pytest.mark.parametrize('catalogued', [False, True])
+def test_cold_discovery_enrolls_only_exact_fixed_research_without_touching_live_sources(tmp_path,monkeypatch,valid,catalogued):
+    cold,workspace=tmp_path/'cold',tmp_path/'workspace'
+    name='tw-public-research-finlab-2014-v4'
+    for candidate in (name,'finlab-live','tej-research','factorized-workspace'):
+        (cold/'heads'/candidate).mkdir(parents=True)
+    root,role=queue.PUBLIC_RESEARCH_REPACK_COHORTS[name]
+    manifest={'source':{'snapshot_root_name':root if valid else 'data_finlab','logical_bytes':1024,'files':2},
+              'metadata':{'role':role}}
+    calls=[]
+    def resolve(_cold,dataset,**kwargs):
+        calls.append(dataset)
+        return SimpleNamespace(manifest=manifest,manifest_sha256='a'*64)
+    monkeypatch.setattr(queue,'resolve_latest_packed',resolve)
+    monkeypatch.setattr(queue,'source_layout_confirmed',lambda *_a,**_kw:False)
+    monkeypatch.setattr(queue,'source_local_compaction_worthwhile',lambda *_a:False)
+    if catalogued:
+        catalog=[{'dataset':dataset,'publish':True} for dataset in (name,'finlab-live','tej-research')]
+        rows=queue.discover_cold_sources(workspace,cold,catalog=catalog)
+        assert queue.discover_cold_sources(workspace,cold,catalog=[{'dataset':name,'publish':False}])==[]
+    else:
+        rows,_=queue.discover_other_cold_sources(workspace,cold,catalog=[])
+    assert calls==[name]
+    assert [row['dataset'] for row in rows]==([name] if valid else [])
+    if valid:assert rows[0]['origin']=='cold' and rows[0]['expected_manifest_sha256']=='a'*64
+
+
+@pytest.mark.parametrize('kind', ['research', 'archive', 'training'])
+def test_enrolled_research_repack_preserves_fixed_source_and_both_releases(tmp_path,monkeypatch,kind):
+    from stockagent.data_sync import packed_snapshots as packed
+    if kind == 'archive':
+        name = 'legacy-vast-return-2ab4a2480adf5efa49896f8d'
+        relative, _ = queue.PUBLIC_FIXED_ARCHIVE_REPACKS[name]
+        root, metadata = 'archive', {'source_relative_root': relative}
+    elif kind == 'training':
+        name = 'artifact-auto-complete-fold-candidate-318b70f55bc2e3ad'
+        relative, _ = queue.PUBLIC_FIXED_TRAINING_REPACKS[name]
+        root = Path(relative).name
+        metadata = {'artifact_relative_root': relative, 'transport_role': 'cold-full-run',
+                    'completion_contract': 'training-lifecycle-v1'}
+    else:
+        name='tw-public-research-finlab-2014-v4'
+        root,role=queue.PUBLIC_RESEARCH_REPACK_COHORTS[name]
+        metadata={'role':role}
+    source=tmp_path/root;source.mkdir()
+    (source/'features.parquet').write_bytes(b'fixed raw research feature bytes')
+    (source/'manifest.json').write_bytes(b'{"version":"fixed-research"}')
+    cold,workspace=tmp_path/'cold',tmp_path/'workspace'
+    monkeypatch.setattr(packed,'_notify_packed_publication',lambda *_a,**_kw:None)
+    old=packed.publish_packed_snapshot(cold,name,source,node_id='test',metadata=metadata)
+    if kind == 'archive':
+        monkeypatch.setattr(queue, 'PUBLIC_FIXED_ARCHIVE_REPACKS', {name: (relative, old.manifest_sha256)})
+    elif kind == 'training':
+        monkeypatch.setattr(queue, 'PUBLIC_FIXED_TRAINING_REPACKS', {name: (relative, old.manifest_sha256)})
+    before=old.manifest_path.read_bytes()
+    catalog=[{'dataset':name,'publish':True}]
+    row,=queue.discover_cold_sources(workspace,cold,catalog=catalog)
+    queue.stream_repack.repack(cold,Path(row['source']),name,row['expected_manifest_sha256'],node_id='test')
+    new=packed.resolve_latest_packed(cold,name)
+    assert new.manifest['archive']['new_pack_layout']=='source-dataset-v1'
+    assert new.manifest['source']['portable_fingerprint_sha256']==old.manifest['source']['portable_fingerprint_sha256']
+    assert packed.verify_packed_snapshot(cold,new,reconstruct_all=True)['independently_reconstructed_files']==2
+    assert old.manifest_path.read_bytes()==before
+    assert (source/'features.parquet').read_bytes()==b'fixed raw research feature bytes'
+    assert queue.discover_cold_sources(workspace,cold,catalog=catalog)==[]
+
+
+@pytest.mark.parametrize('field', ['dataset', 'root', 'relative', 'role', 'completion', 'content', 'digest'])
+def test_completed_training_repack_requires_fixed_identity_and_lifecycle_contract(monkeypatch, field):
+    from copy import deepcopy
+    name = 'artifact-auto-complete-fold-candidate-318b70f55bc2e3ad'
+    relative, _ = queue.PUBLIC_FIXED_TRAINING_REPACKS[name]
+    manifest = {'source': {'snapshot_root_name': Path(relative).name, 'logical_bytes': 321},
+                'metadata': {'artifact_relative_root': relative, 'transport_role': 'cold-full-run',
+                             'completion_contract': 'training-lifecycle-v1'}}
+    digest = hashlib.sha256(_canonical_json_bytes(manifest)).hexdigest()
+    monkeypatch.setattr(queue, 'PUBLIC_FIXED_TRAINING_REPACKS', {name: (relative, digest)})
+    assert queue.immutable_research_repack_allowed(name, manifest)
+    before = queue.private_source_enrollment_sha()
+    changed = deepcopy(manifest)
+    if field == 'dataset': name = 'factorized-live-unregistered'
+    elif field == 'root': changed['source']['snapshot_root_name'] = 'live-preparation'
+    elif field == 'relative': changed['metadata']['artifact_relative_root'] += '/other-run'
+    elif field == 'role': changed['metadata']['transport_role'] = 'active-training'
+    elif field == 'completion': changed['metadata']['completion_contract'] = 'incomplete'
+    elif field == 'content': changed['source']['logical_bytes'] += 1
+    else:
+        monkeypatch.setattr(queue, 'PUBLIC_FIXED_TRAINING_REPACKS', {name: (relative, 'f'*64)})
+        assert queue.private_source_enrollment_sha() != before
+    assert not queue.immutable_research_repack_allowed(name, changed)
+
+
+@pytest.mark.parametrize('catalogued', [False, True])
+@pytest.mark.parametrize('valid', [False, True])
+def test_completed_training_discovery_never_enrolls_a_mutable_or_different_return(
+        tmp_path, monkeypatch, catalogued, valid):
+    cold, workspace = tmp_path/'cold', tmp_path/'workspace'
+    name = 'artifact-auto-complete-fold-candidate-318b70f55bc2e3ad'
+    relative, _ = queue.PUBLIC_FIXED_TRAINING_REPACKS[name]
+    for candidate in (name, 'factorized-live-unregistered'):
+        (cold/'heads'/candidate).mkdir(parents=True)
+    manifest = {'source': {'snapshot_root_name': Path(relative).name, 'logical_bytes': 12, 'files': 2},
+                'metadata': {'artifact_relative_root': relative, 'transport_role': 'cold-full-run',
+                             'completion_contract': 'training-lifecycle-v1'}}
+    digest = hashlib.sha256(_canonical_json_bytes(manifest)).hexdigest()
+    monkeypatch.setattr(queue, 'PUBLIC_FIXED_TRAINING_REPACKS', {name: (relative, digest if valid else 'f'*64)})
+    calls = []
+    def resolve(_cold, dataset, **_kwargs):
+        calls.append(dataset)
+        return SimpleNamespace(manifest=manifest, manifest_sha256=digest)
+    monkeypatch.setattr(queue, 'resolve_latest_packed', resolve)
+    monkeypatch.setattr(queue, 'source_layout_confirmed', lambda *_a, **_kw: False)
+    monkeypatch.setattr(queue, 'source_local_compaction_worthwhile', lambda *_a: False)
+    if catalogued:
+        rows = queue.discover_cold_sources(workspace, cold, catalog=[{'dataset':name, 'publish':True}])
+    else:
+        rows, _ = queue.discover_other_cold_sources(workspace, cold, catalog=[])
+    assert calls == [name]
+    assert [row['dataset'] for row in rows] == ([name] if valid else [])
 
 
 @pytest.mark.parametrize('outcome', [None, 'retrying', 'blocked_mismatch'])
@@ -225,6 +748,76 @@ def test_prepared_e_stage_survives_discovery_rotation_and_preserves_e_only_prior
     interrupted.pop('E_foreign_head_staged')
     assert queue.carry_prepared_stages([], [interrupted, {'dataset': [], 'expected_manifest_sha256': {}}],
         tmp_path, set(), holds={('fixture', 'a'*64)}) == [carried]
+
+
+@pytest.mark.parametrize('private', [False, True])
+@pytest.mark.parametrize('current', ['a'*64, 'b'*64, None])
+def test_converted_head_absent_from_discovery_does_not_reactivate_old_preparation(
+        tmp_path, monkeypatch, private, current):
+    old = {'dataset': 'fixture', 'expected_manifest_sha256': 'a'*64,
+           'origin': 'private_cold' if private else 'cold', 'state': 'blocked_mismatch',
+           'reason': 'source_or_head_mismatch', 'E_prepared': True, 'files': 2, 'logical_bytes': 100}
+    monkeypatch.setattr(queue.stream_repack, 'PRIVATE_REPACK_DATASETS', frozenset({'fixture'}))
+    monkeypatch.setattr(queue, 'private_history_root', lambda *args, **kwargs: tmp_path/'private')
+    monkeypatch.setattr(queue, 'version_policy', lambda *_: {})
+    calls = []
+    def head(cold, name, **kwargs):
+        calls.append((cold, name, kwargs))
+        if current is None:
+            raise SnapshotError('current head unavailable')
+        return SimpleNamespace(manifest_sha256=current)
+    monkeypatch.setattr(queue, 'resolve_latest_packed', head)
+
+    carried, = queue.carry_prepared_stages([], [old], tmp_path, set(), cold=tmp_path/'cold')
+    assert carried.get('superseded_by_manifest_sha256') == ('b'*64 if current == 'b'*64 else None)
+    assert calls == [(tmp_path/('private' if private else 'cold'), 'fixture', {'require_objects': False})]
+    assert old['reason'] == 'source_or_head_mismatch' and old['E_prepared'] is True
+    # Recovery of an E-only current head takes priority over supersession hints.
+    calls.clear()
+    urgent, = queue.carry_prepared_stages([], [old], tmp_path, {('fixture', 'a'*64)}, cold=tmp_path/'cold')
+    assert 'superseded_by_manifest_sha256' not in urgent and not calls
+
+
+def test_observed_converted_head_is_visible_without_repeated_install_or_e_deletion(tmp_path, monkeypatch):
+    root = tmp_path/'migration/source-local-exact-repack'
+    root.mkdir(parents=True)
+    monkeypatch.setattr(queue.workspace_volume, 'configuration', lambda: {'mount_point': str(tmp_path)})
+    monkeypatch.setattr(queue.workspace_volume, 'check', lambda **kwargs: None)
+    monkeypatch.setattr(queue, 'load_queue', lambda *args: [])
+    monkeypatch.setattr(queue, 'testing_disposition', lambda: None)
+    monkeypatch.setattr(queue, 'private_source_enrollment_sha', lambda: 'f'*64)
+    monkeypatch.setattr(queue.staged_head_capacity_relief, 'E_only_pending_generations', lambda *_: set())
+    monkeypatch.setattr(queue, 'load_generation_holds', lambda: set())
+    monkeypatch.setattr(queue, 'prepared_installer_busy', lambda _: False)
+    monkeypatch.setattr(queue, 'resolve_latest_packed', lambda *args, **kwargs: SimpleNamespace(manifest_sha256='b'*64))
+    monkeypatch.setattr(queue, 'run_observed', lambda *args, **kwargs: pytest.fail('obsolete preparation retried'))
+    now = queue.time.time()
+    (root/'discovered-sources.json').write_text(json.dumps({
+        'contract': queue.DISCOVERY_CONTRACT, 'next_scan_epoch': now+600,
+        'private_source_enrollment_sha256': 'f'*64, 'testing_disposition_identity_sha256': None,
+        'extra_has_more': False, 'entries': [],
+    }))
+    (root/'queue-status.json').write_text(json.dumps({
+        'contract': queue.CONTRACT+'.status', 'entries': [{
+            'dataset': 'fixture', 'expected_manifest_sha256': 'a'*64, 'origin': 'cold',
+            'state': 'blocked_mismatch', 'reason': 'source_or_head_mismatch', 'E_prepared': True,
+            'files': 2, 'logical_bytes': 100, 'prepared_files': 2, 'prepared_logical_bytes': 100,
+        }],
+    }))
+    stage = tmp_path/'migration/stream-source-repack-v1/fixture'/('a'*64)
+    stage.mkdir(parents=True)
+    payload = stage/'sealed.zip'
+    payload.write_bytes(b'original sealed historical generation')
+
+    for _ in range(2):
+        assert queue.main() == 0
+        status = json.loads((root/'queue-status.json').read_text())
+        entry, = status['entries']
+        assert entry['state'] == 'blocked_mismatch' and entry['reason'] == 'source_head_advanced'
+        assert entry['superseded_by_manifest_sha256'] == 'b'*64 and entry['E_prepared'] is True
+        assert payload.read_bytes() == b'original sealed historical generation'
+    visible, = storage_progress.source_local_repack_queue_tasks(tmp_path, workspace_checked=True)
+    assert visible['state'] == 'blocked' and visible['reason'] == 'source_head_advanced'
 
 
 def test_queue_retains_sealed_e_generation_after_discovery_moves_on(tmp_path, monkeypatch):
@@ -778,13 +1371,13 @@ def test_private_busy_owner_does_not_block_public_retirement_and_wakes_immediate
         return SimpleNamespace(returncode=0, stderr='', stdout=json.dumps({
             'dataset': name, 'state': 'completed', 'object_bytes': 1, 'object_count': 1}))
     monkeypatch.setattr(queue, 'run_observed', run)
-    assert queue.run_one_retirement(tmp_path, busy_publication_scopes={'private'})
+    assert queue.run_one_retirement(tmp_path, observe_publication_scopes=lambda: {'private'})
     assert called == ['public-fixture']
     rows = json.loads((tmp_path/'retirement-queue-status.json').read_text())['entries']
     deferred, = [row for row in rows if row['dataset'] == 'private-fixture']
     assert deferred['reason'] == 'd_e_owner_busy' and deferred['owner_lock'] == 'publication_scope_hint'
     pending.remove(public)
-    assert queue.run_one_retirement(tmp_path, busy_publication_scopes=set())
+    assert queue.run_one_retirement(tmp_path, observe_publication_scopes=set)
     assert called == ['public-fixture', 'private-fixture']
 
 
@@ -1062,6 +1655,9 @@ def test_positive_pin_hints_reject_wrong_scope_and_untrusted_clocks():
         assert not queue.positive_pin_hint_applies({'observed_at_epoch': stamp, 'keys': keys}, row, 1000)
     assert not queue.positive_pin_hint_applies({'observed_at_epoch': 1000, 'keys': keys},
                                                {**row, 'private': True}, 1000)
+    assert queue.positive_pin_hint_applies({'observed_at_epoch': 1000, 'private_keys': keys},
+                                           {**row, 'private': True}, 1000)
+    assert not queue.positive_pin_hint_applies({'observed_at_epoch': 1000, 'private_keys': keys}, row, 1000)
     assert not queue.positive_pin_hint_applies({'observed_at_epoch': 1000, 'keys': keys},
                                                {**row, 'mode': 'history'}, 1000)
     assert not queue.positive_pin_hint_applies({'observed_at_epoch': 1000, 'keys': set(keys)}, row, 1000)
@@ -1195,6 +1791,30 @@ def test_queue_monitor_explains_measured_exclusive_space_shortage(tmp_path):
     assert '共用' in public['tasks'][0]['reason'] and not public['tasks'][0]['complete_evidence']
     assert public['tasks'][0]['metrics']['D_exclusive_allocated_bytes'] == 10
     assert public['tasks'][0]['metrics']['relief_observed_at_epoch'] == int(now)-5
+
+
+@pytest.mark.parametrize('priority', [False,True])
+def test_sealed_install_recheck_is_not_reported_as_new_source_packing(tmp_path,priority):
+    root=tmp_path/'migration/source-local-exact-repack';root.mkdir(parents=True)
+    now=queue.time.time();dataset='tw-index-futures';digest='a'*64
+    (root/'queue-status.json').write_text(json.dumps({'contract':queue.CONTRACT+'.status',
+        'observed_at_epoch':now,'entries':[{'dataset':dataset,'expected_manifest_sha256':digest,
+            'origin':'cold','state':'retrying' if priority else 'running',
+            'logical_bytes':1000,'files':100,'E_prepared':True}]}))
+    if priority:
+        (root/'prepared-install-queue-status.json').write_text(json.dumps({
+            'contract':'stockagent.prepared_stream_install_queue.v1','observed_at_epoch':now,
+            'entries':[{'dataset':dataset,'expected_manifest_sha256':digest,'state':'running'}]}))
+    progress=root.parent/'stream-source-repack-v1'/(
+        'prepared-install-'+dataset+'.progress.json' if priority else 'queue-progress.json')
+    progress.parent.mkdir(parents=True)
+    progress.write_text(json.dumps({'contract':'stockagent.stream_source_local_repack.v1.progress',
+        'dataset':dataset,'expected_manifest_sha256':digest,'observed_at_epoch':now,
+        'files_total':100,'logical_bytes_total':1000,'progress':{'stage':'checking_sealed_D_install'}}))
+    row,=storage_progress.source_local_repack_queue_tasks(tmp_path,workspace_checked=True)
+    assert row['state']=='running' and row['phase']=='source_local_D_validating'
+    assert row['completed_items'] is None and row['completed_bytes'] is None
+    assert not row['complete_evidence']
 
 
 def test_queue_monitor_explains_the_retirement_turn(tmp_path):
@@ -1490,6 +2110,39 @@ def test_private_discovery_enrolls_only_explicit_local_histories(tmp_path, monke
         queue.validate_entries(rows, tmp_path/'E')
 
 
+def test_private_discovery_preserves_source_dataset_aliases_and_inflight_work(tmp_path, monkeypatch):
+    dataset, digest = 'local-tw-index-futures', 'a'*64
+    workspace = tmp_path/'E'
+    private = tmp_path/'private'
+    manifest = {'schema_version': queue.ALIAS_SNAPSHOT_SCHEMA_VERSION,
+                'source': {'logical_bytes': 100, 'files': 8},
+                'archive': {'format': queue.ALIAS_ARCHIVE_FORMAT, 'new_pack_layout': 'source-dataset-v1',
+                            'objects': [{'kind': 'pack', 'file_count': 8, 'stored_file_count': 1}]}}
+    monkeypatch.setattr(queue.stream_repack, 'PRIVATE_REPACK_DATASETS', {dataset})
+    monkeypatch.setattr(queue, 'resolve_latest_packed', lambda *_a, **_kw:
+                        SimpleNamespace(manifest_sha256=digest, manifest=manifest))
+    monkeypatch.setattr(queue, 'source_layout_confirmed', lambda *_a, **_kw: False)
+    assert queue.discover_private_sources(workspace, tmp_path/'D', private=private) == []
+    stage = workspace/'migration/stream-source-repack-v1'/dataset/digest
+    stage.mkdir(parents=True)
+    assert queue.discover_private_sources(workspace, tmp_path/'D', private=private)[0]['source'] == str(stage)
+    stage.rmdir()
+    manifest['archive']['objects'][0]['stored_file_count'] = 8
+    assert queue.discover_private_sources(workspace, tmp_path/'D', private=private)[0]['dataset'] == dataset
+
+
+def test_only_exact_sealed_provider_sqlite_is_eligible_for_sparse_compaction():
+    from stockagent.data_sync import stream_repack
+    name = 'finmind-free-state-805f3ca341f5'
+    meta = {'role':'private_consistent_sqlite_state','source_relative':'queue.sqlite3',
+            'shared_export':'false','nas_export':'false'}
+    assert stream_repack.frozen_provider_state(name, {'metadata':meta})
+    assert name not in stream_repack.PRIVATE_REPACK_DATASETS
+    for key, value in [('source_relative','other.sqlite3'),('role','provider'),('nas_export','true')]:
+        assert not stream_repack.frozen_provider_state(name, {'metadata':{**meta,key:value}})
+    assert not stream_repack.frozen_provider_state('factorized-state-805f3ca341f5', {'metadata':meta})
+
+
 def test_private_discovery_rotates_existing_heads_and_excludes_other_owners(tmp_path, monkeypatch):
     private = tmp_path/'private-history'
     heads = private/'heads'
@@ -1510,7 +2163,9 @@ def test_private_discovery_rotates_existing_heads_and_excludes_other_owners(tmp_
     assert [row['dataset'] for row in second] == ['c', 'a']
     assert cursor == 'a' and more
     assert 'redirected' not in set(queue.stream_repack.PRIVATE_REPACK_DATASETS)
-    assert 'finmind-free' not in queue.stream_repack.PRIVATE_REPACK_DATASETS
+    assert 'finmind-free' in queue.stream_repack.PRIVATE_REPACK_DATASETS
+    assert not queue.stream_repack.private_repack_source_allowed('finmind-free',
+        {'source': {'logical_bytes': 100, 'files': 8}, 'metadata': {}})
     assert not queue.stream_repack.private_repack_source_allowed(
         'z-alias', {'metadata': {'source_relative': 'data_finlab/example'}})
     assert not queue.stream_repack.private_repack_source_allowed(
@@ -1525,6 +2180,21 @@ def test_private_new_head_invalidates_cached_discovery_without_manual_enrollment
     (private/'heads'/'second').mkdir()
     assert queue.private_source_enrollment_sha() != original
     assert 'second' in queue.stream_repack.PRIVATE_REPACK_DATASETS
+
+
+def test_advanced_retained_head_reopens_a_capacity_wait_without_replacing_an_old_stage(tmp_path, monkeypatch):
+    from stockagent.data_sync import retained_source_layout
+
+    workspace, cold = tmp_path/'E', tmp_path/'D'
+    name, old, new = 'local-tw-minute', 'a'*64, 'b'*64
+    row = {'dataset':name,'expected_manifest_sha256':old,'reason':'workspace_capacity','origin':'private_cold'}
+    monkeypatch.setattr(queue, 'resolve_latest_packed', lambda *_a, **_kw:
+                        SimpleNamespace(manifest_sha256=new, manifest={}))
+    monkeypatch.setattr(retained_source_layout, 'eligible', lambda *_: True)
+    assert queue.retained_head_changed(workspace, cold, [row])
+    assert not queue.retained_head_changed(workspace, cold, [{**row,'reason':'owner_busy'}])
+    retained_source_layout.stage_path(workspace, name, old).mkdir(parents=True)
+    assert not queue.retained_head_changed(workspace, cold, [row])
 
 
 def test_private_discovery_reports_bad_head_and_continues(tmp_path, monkeypatch):
@@ -1611,6 +2281,30 @@ def test_private_pinned_state_does_not_block_another_dataset(tmp_path, monkeypat
             if item['dataset'] == first['dataset']]
     assert row['reason'] == 'relief_pinned' and row['state'] == 'retrying'
 
+    first.pop('dependency_pin_hint')
+    assert queue.main() == 0
+    assert commands[-1][commands[-1].index('--dataset')+1] == first['dataset']
+
+
+@pytest.mark.parametrize('changed', [None, 'role', 'shared_export', 'nas_export', 'source_relative'])
+def test_discovery_packs_only_identified_frozen_sqlite_despite_parent_pin(tmp_path, monkeypatch, changed):
+    name = 'parent-state-123456789abc'
+    meta = {'role': 'private_consistent_sqlite_state', 'shared_export': 'false',
+            'nas_export': 'false', 'source_relative': 'state/queue.sqlite3'}
+    if changed:
+        meta[changed] = ''
+    manifest = {'metadata': meta, 'source': {'files': 3, 'logical_bytes': 107}, 'archive': {}}
+    monkeypatch.setattr(queue.stream_repack, 'PRIVATE_REPACK_DATASETS', frozenset({name}))
+    monkeypatch.setattr(queue, 'resolve_latest_packed', lambda *_a, **_kw:
+        SimpleNamespace(manifest_sha256='a'*64, manifest=manifest))
+    monkeypatch.setattr(queue, 'source_layout_confirmed', lambda *_a: False)
+    monkeypatch.setattr(queue, 'private_state_pin_hint', lambda *_a: True)
+    rows = queue.discover_private_sources(tmp_path/'E', tmp_path/'D', private=tmp_path/'private')
+    row, = rows
+    assert row.get('dependency_pin_hint', False) is (changed is not None)
+    assert row['expected_manifest_sha256'] == 'a'*64 and row['origin'] == 'private_cold'
+    assert manifest['metadata'] == meta  # No parent rebinding or observation rewrite.
+
 
 def test_private_enrollment_change_invalidates_cached_discovery(monkeypatch):
     first = queue.private_source_enrollment_sha()
@@ -1663,6 +2357,38 @@ def test_uncatalogued_heads_rotate_in_bounded_batches(tmp_path, monkeypatch):
     second, _ = queue.discover_other_cold_sources(workspace, cold, catalog=catalog, cursor=cursor, limit=2)
     assert {row['dataset'] for row in second} == {'c-three', 'a-one'}
     assert all(row['dataset'] not in {'registered', 'finlab-hidden', 'factorized-work'} for row in second)
+
+
+def test_completed_heads_are_scanned_in_bounded_windows_even_without_a_candidate(tmp_path, monkeypatch):
+    cold, workspace = tmp_path/'D', tmp_path/'E'
+    names = [f'dataset-{index:02d}' for index in range(9)]
+    for name in names:
+        (cold/'heads'/name).mkdir(parents=True)
+    calls = []
+    def resolve(_cold, name, **_kwargs):
+        calls.append(name)
+        return SimpleNamespace(manifest_sha256='a'*64,
+            manifest={'source':{'logical_bytes':10, 'files':1}, 'archive':{}})
+    monkeypatch.setattr(queue, 'resolve_latest_packed', resolve)
+    monkeypatch.setattr(queue, 'source_layout_confirmed', lambda *_a, **_kw: True)
+    cursor = ''
+    for turn in range(3):
+        rows, cursor, more = queue.discover_other_cold_sources(workspace, cold,
+            catalog=[], cursor=cursor, max_checked=3, with_cursor=True)
+        assert not rows and len(calls) == 3*(turn+1)
+        assert more is (turn < 2)
+    assert calls == names and cursor == ''
+
+
+def test_fixed_cold_discovery_is_prioritized_without_replacing_a_catalog_exclusion():
+    name = next(iter(queue.PUBLIC_FIXED_TRAINING_REPACKS))
+    catalog = [{'dataset':name, 'publish':False, 'source':'must-remain-private'}]
+    selected = queue.fixed_cold_discovery_catalog(catalog)
+    assert selected[0] == catalog[0] and len(catalog) == 1
+    assert sum(row['dataset'] == name for row in selected) == 1
+    expected = set(queue.PUBLIC_FIXED_ARCHIVE_REPACKS) | set(queue.PUBLIC_FIXED_TRAINING_REPACKS)
+    assert expected <= {row['dataset'] for row in selected}
+    assert all(set(row) == {'dataset','publish'} for row in selected[1:])
 
 
 def test_blocked_batch_rotates_before_later_retries():
@@ -1747,6 +2473,39 @@ def test_capacity_observation_is_bound_to_the_fixed_source_generation():
                      'D_free_bytes': 35, 'D_reserve_bytes': 30}}
     assert queue.capacity_observation(value, 'fixture', 'a'*64)['D_shortfall_bytes'] == 75
     assert queue.capacity_observation(value, 'fixture', 'b'*64) == {}
+
+
+def test_E_capacity_wait_uses_the_fixed_floor_without_other_leases():
+    sample = {'contract': queue.stream_repack.CONTRACT+'.progress', 'dataset': 'fixture',
+              'expected_manifest_sha256': 'a'*64, 'observed_at_epoch': 123,
+              'progress': {'stage': 'waiting_E_capacity', 'E_available_bytes': 40,
+                           'E_required_available_bytes': 120, 'E_base_required_available_bytes': 90,
+                           'E_capacity_contract': queue.stream_repack.WORKSPACE_CAPACITY_CONTRACT}}
+    assert queue.workspace_capacity_observation(sample, 'fixture', 'a'*64, now=130) == {
+        'E_required_available_bytes': 90, 'E_shortfall_bytes': 50,
+        'E_capacity_contract': queue.stream_repack.WORKSPACE_CAPACITY_CONTRACT}
+    sample['progress']['E_migration_scratch_checked'] = True
+    assert queue.workspace_capacity_observation(sample, 'fixture', 'a'*64, now=130)['E_migration_scratch_checked']
+    assert not queue.workspace_capacity_observation(sample, 'fixture', 'b'*64, now=130)
+    assert not queue.workspace_capacity_observation(sample, 'fixture', 'a'*64, now=400)
+    sample['progress']['E_available_bytes'] = 100
+    assert not queue.workspace_capacity_observation(sample, 'fixture', 'a'*64, now=130)
+    sample['progress'].update(E_available_bytes=40, E_capacity_contract='previous')
+    assert not queue.workspace_capacity_observation(sample, 'fixture', 'a'*64, now=130)
+
+
+def test_subset_intent_hands_only_its_bound_stage_to_the_subset_owner(tmp_path):
+    row = {'dataset': 'local-forex-frankfurter', 'origin': 'private_cold',
+           'expected_manifest_sha256': 'a'*64, 'source': str(tmp_path)}
+    path = tmp_path/'intent.json'
+    intent = {'contract': queue.stream_repack.CONTRACT+'.intent', 'dataset': row['dataset'],
+              'old_manifest_sha256': 'a'*64, 'subset_donor': 'forex-frankfurter',
+              'subset_donor_manifest_sha256': 'b'*64}
+    path.write_text(json.dumps(intent))
+    assert queue.source_subset_owns_stage(row)
+    assert not queue.source_subset_owns_stage({**row, 'expected_manifest_sha256': 'c'*64})
+    path.unlink()
+    assert not queue.source_subset_owns_stage(row)
 
 
 def test_E_prepared_capacity_uses_current_D_measurement_and_fixed_metadata(tmp_path):
@@ -2152,6 +2911,64 @@ def test_two_retirement_schedulers_share_one_nonblocking_owner(tmp_path, monkeyp
     assert queue.run_one_retirement(tmp_path) is True and called == [True]
 
 
+def test_prior_ordinary_completion_is_rechecked_without_restarting_deletion(tmp_path, monkeypatch):
+    path = tmp_path/'fixture'/('b'*64+'.json')
+    path.parent.mkdir(parents=True)
+    original = {'contract': 'stockagent.source_local_exact_repack.v1',
+        'state': 'new_D_head_committed_from_exact_E_source', 'source_mode': 'D_streamed_to_E_dataset_pack',
+        'dataset': 'fixture', 'old_manifest_sha256': 'a'*64, 'new_manifest_sha256': 'b'*64,
+        'logical_bytes': 100, 'old_release_removed': False}
+    path.write_text(json.dumps(original));original_bytes = path.read_bytes()
+    proof = {'contract': 'stockagent.prior_ordinary_retirement.v1', 'dataset': 'fixture',
+        'old_manifest_sha256': 'a'*64, 'completion_scope': 'exact_old_manifest_only', 'new_deletions': False}
+    valid, checks, children = [True], [], []
+    def recheck(root, row, *, cached=None):
+        checks.append(cached)
+        return proof if valid[0] else None
+    monkeypatch.setattr(queue, 'prior_ordinary_retirement', recheck)
+    monkeypatch.setattr(queue, 'run_observed', lambda *_a, **_k: children.append(True) or
+        SimpleNamespace(returncode=1, stdout='', stderr='unknown original metadata'))
+    assert not queue.run_one_retirement(tmp_path)
+    result = json.loads((tmp_path/'retirement-queue-status.json').read_text())['entries'][0]
+    assert result['state'] == 'completed' and result['deleted_bytes'] == result['estimated_reclaimed_bytes'] == 0
+    assert result['prior_ordinary_retirement'] == proof and not children
+    assert not queue.run_one_retirement(tmp_path)
+    assert checks[-1] == proof and path.read_bytes() == original_bytes
+    valid[0] = False
+    assert queue.run_one_retirement(tmp_path) and len(children) == 1
+    result = json.loads((tmp_path/'retirement-queue-status.json').read_text())['entries'][0]
+    assert result['state'] == 'waiting_retry' and 'prior_ordinary_retirement' not in result
+
+
+def test_pending_original_repair_remains_visible_during_bounded_retry(tmp_path, monkeypatch):
+    name, old = 'fixture', 'a'*64
+    pending = [{'dataset': name, 'old_manifest_sha256': old, 'logical_bytes': 100,
+                'mode': 'direct', 'private': True}]
+    monkeypatch.setattr(queue, 'discover_pending_retirements', lambda _: pending)
+    monkeypatch.setattr(queue, 'discover_prepared_history_retirements', lambda _: [])
+    repair = {'contract': 'stockagent.missing_anchor_exact_coverage_repair.v1',
+        'dataset': name, 'original_repack_sha256': old, 'original_anchor_recovered': False,
+        'original_release_removed': False, 'apply': True,
+        'coverage_contract': 'stockagent.fixed_inventory_path_coverage.v1.values',
+        'coverage_protected_versions': 1, 'observed_at_epoch': time.time()}
+    repair['identity_sha256'] = queue.stream_repack._identity(repair)
+    calls = []
+    def run(*_args, **_kwargs):
+        calls.append(1)
+        return SimpleNamespace(returncode=0, stderr='', stdout=json.dumps({
+            'dataset': name, 'state': 'retained_unique_history', 'object_bytes': 0,
+            'original_release_removed': False, 'missing_anchor_repair': repair,
+            'coverage_protected_versions': 1, 'protected_versions': 0}))
+    monkeypatch.setattr(queue, 'run_observed', run)
+    assert queue.run_one_retirement(tmp_path)
+    row, = json.loads((tmp_path/'retirement-queue-status.json').read_text())['entries']
+    assert row['state'] == 'waiting_retry' and row['reason'] == 'retirement_original_retained'
+    assert row['missing_anchor_repair'] == repair
+    assert not queue.run_one_retirement(tmp_path) and len(calls) == 1
+    again, = json.loads((tmp_path/'retirement-queue-status.json').read_text())['entries']
+    assert again['missing_anchor_repair'] == repair and again['retained_unique_versions'] == 1
+
+
 def test_retirement_records_the_specific_replication_owner_blocker(tmp_path, monkeypatch):
     path = tmp_path/'fixture'/('b'*64+'.json')
     path.parent.mkdir(parents=True)
@@ -2253,6 +3070,22 @@ def test_direct_retirement_precedes_smaller_historical_sweeps(tmp_path):
     pending = queue.discover_pending_retirements(root)
     assert [(row['dataset'], row['mode']) for row in pending] == [
         ('large-new-duplicate', 'direct'), ('many-small-old-versions', 'history')]
+
+
+def test_verified_shared_history_retirement_gets_a_turn_before_large_unchecked_sources(tmp_path):
+    for name,size,shared in [('large',10**12,False),('shared-history',1024,True)]:
+        directory=tmp_path/name;directory.mkdir()
+        value={'contract':'stockagent.source_local_exact_repack.v1',
+            'state':'historical_D_version_committed_from_exact_E_source' if shared else 'new_D_head_committed_from_exact_E_source',
+            'source_mode':'D_streamed_to_E_dataset_pack','dataset':name,
+            'old_manifest_sha256':'a'*64,'new_manifest_sha256':'b'*64,
+            'logical_bytes':size,'old_release_removed':False}
+        if shared:
+            value.update(packed_format='historical-shared-v1',streaming_D_readback='c'*64)
+        (directory/('b'*64+'.json')).write_text(json.dumps(value))
+    rows=queue.discover_pending_retirements(tmp_path)
+    assert [row['dataset'] for row in rows]==['shared-history','large']
+    assert rows[0]['shared_historical_content'] is True
 
 
 def test_prepared_history_runs_on_retirement_owner_without_blocking_build(tmp_path, monkeypatch):

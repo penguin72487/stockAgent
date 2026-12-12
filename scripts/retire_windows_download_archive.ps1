@@ -8,7 +8,10 @@ param(
     [Parameter(Mandatory=$true)][long]$ExpectedSize,
     [Parameter(Mandatory=$true)][string]$ExpectedLastWriteUtc,
     [ValidateSet('D','E')][string]$DestinationDrive = 'D',
-    [long]$DestinationReserveBytes = 68719476736
+    [long]$DestinationReserveBytes = 68719476736,
+    [string]$VerifiedExistingDestination,
+    [ValidatePattern('^[a-f0-9]{64}$')][string]$ExpectedSha256,
+    [switch]$RequireDefaultDataStream
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -32,15 +35,42 @@ function Assert-NoRedirectedAncestors([string]$Path) {
 }
 Assert-NoRedirectedAncestors ([IO.Path]::GetDirectoryName($sourcePath))
 Assert-NoRedirectedAncestors $destinationPath
+$reuse = -not [string]::IsNullOrWhiteSpace($VerifiedExistingDestination)
+if ($reuse -and [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+    throw 'Existing destination reuse requires the exact source SHA-256'
+}
+$journalBase = Join-Path $destinationPath ([IO.Path]::GetFileName($sourcePath))
+$target = if ($reuse) { [IO.Path]::GetFullPath($VerifiedExistingDestination) } else { $journalBase }
+if ($reuse) {
+    if (-not $target.StartsWith($destinationRoot, [StringComparison]::OrdinalIgnoreCase) -or
+        ($DestinationDrive -eq 'E' -and -not $target.StartsWith('E:\StockAgent\', [StringComparison]::OrdinalIgnoreCase))) {
+        throw 'Verified existing destination is outside the selected archive volume'
+    }
+    Assert-NoRedirectedAncestors ([IO.Path]::GetDirectoryName($target))
+    if (-not [IO.File]::Exists($target) -or
+        (([IO.File]::GetAttributes($target) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw 'Verified existing destination is missing or redirected'
+    }
+}
+if ($RequireDefaultDataStream -or $reuse) {
+    $toCheck = if ($reuse) { @($sourcePath, $target) } else { @($sourcePath) }
+    foreach ($item in $toCheck) {
+        $streams = @(Get-Item -LiteralPath $item -Stream * -ErrorAction Stop)
+        if ($streams.Count -ne 1 -or $streams[0].Stream -cne ':$DATA' -or $streams[0].Length -ne $ExpectedSize) {
+            throw 'Unexpected NTFS stream set or length; archive does not discard metadata'
+        }
+    }
+}
 $disk = [IO.DriveInfo]::new($DestinationDrive)
+$newBytes = if ($reuse) { 0 } else { $ExpectedSize }
 if (-not $disk.IsReady -or $disk.DriveType -ne [IO.DriveType]::Fixed -or
-    $disk.AvailableFreeSpace -lt ($ExpectedSize + $DestinationReserveBytes)) {
+    $disk.AvailableFreeSpace -lt ($newBytes + $DestinationReserveBytes)) {
     throw 'The selected destination does not have the pinned copy size plus its reserve'
 }
-$target = Join-Path $destinationPath ([IO.Path]::GetFileName($sourcePath))
-$pending = $target + '.retirement-pending.json'
-$complete = $target + '.retirement-complete.json'
-if ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $pending) -or (Test-Path -LiteralPath $complete)) {
+$pending = $journalBase + '.retirement-pending.json'
+$complete = $journalBase + '.retirement-complete.json'
+if ((-not $reuse -and (Test-Path -LiteralPath $target)) -or
+    (Test-Path -LiteralPath $pending) -or (Test-Path -LiteralPath $complete)) {
     throw 'Destination or a prior retirement journal already exists; reconcile it first'
 }
 $expectedTime = [DateTime]::Parse($ExpectedLastWriteUtc).ToUniversalTime()
@@ -53,7 +83,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Microsoft.Win32.SafeHandles;
 
-public sealed class StockAgentPinnedArchive : IDisposable {
+public sealed partial class StockAgentPinnedArchive : IDisposable {
     [StructLayout(LayoutKind.Sequential)]
     private struct Info {
         public uint attrs, cLow, cHigh, aLow, aHigh, wLow, wHigh, volume, sizeHigh, sizeLow,
@@ -75,6 +105,23 @@ public sealed class StockAgentPinnedArchive : IDisposable {
     public string FileIdentity { get; private set; }
     public long Size { get; private set; }
     public long LastWriteTicksUtc { get; private set; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Standard { public long allocation, length; public uint links; public byte pending, directory; }
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int kind, out Standard info, uint size);
+    partial void ReleasePrivateDriveStreams();
+    public long AllocationBytes() {
+        Standard info;
+        if (!GetFileInformationByHandleEx(handle, 1, out info, (uint)Marshal.SizeOf(typeof(Standard))))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (info.links != 1 || info.directory != 0 || info.pending != 0 || info.length != Size || info.allocation < 0)
+            throw new IOException("Pinned source no longer has one live file allocation");
+        return info.allocation;
+    }
+    public string Hash() {
+        source.Position = 0;
+        using (var hash = SHA256.Create()) { return Hex(hash.ComputeHash(source)); }
+    }
     private static string Hex(byte[] hash) { return BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant(); }
     private Info ReadInfo() {
         Info info; if (!GetFileInformationByHandle(handle, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -110,15 +157,21 @@ public sealed class StockAgentPinnedArchive : IDisposable {
             return Hex(hash.Hash);
         }
     }
-    public void DeletePinnedSource() {
+    private void CheckPinnedGeneration() {
         var current = ReadInfo();
         if (current.volume != initial.volume || current.indexHigh != initial.indexHigh || current.indexLow != initial.indexLow ||
             current.sizeHigh != initial.sizeHigh || current.sizeLow != initial.sizeLow || current.wHigh != initial.wHigh || current.wLow != initial.wLow)
             throw new IOException("Pinned source changed before retirement");
+    }
+    public void DeletePinnedSource() {
+        CheckPinnedGeneration();
         var disposition = new Disposition { deleteFile = 1 };
         if (!SetFileInformationByHandle(handle, 4, ref disposition, 1)) throw new Win32Exception(Marshal.GetLastWin32Error(), "Handle-based source retirement failed");
     }
-    public void Dispose() { if (source != null) source.Dispose(); else if (handle != null) handle.Dispose(); }
+    public void Dispose() {
+        ReleasePrivateDriveStreams();
+        if (source != null) source.Dispose(); else if (handle != null) handle.Dispose();
+    }
 }
 // Keep the verified destination exclusively open until source retirement and
 // its journal complete. This closes the hash-to-delete replacement window.
@@ -151,14 +204,20 @@ $destinationHandle = $null
 $markedForDeletion = $false
 try {
     $sourceHandle = [StockAgentPinnedArchive]::new($sourcePath, $ExpectedSize, $expectedTime.Ticks)
+    $allocated = $sourceHandle.AllocationBytes()
     $before = [long]([IO.DriveInfo]::new('C')).AvailableFreeSpace
-    $hash = $sourceHandle.CopyToNew($stage)
-    [IO.File]::Move($stage, $target)
+    $hash = if ($reuse) { $sourceHandle.Hash() } else { $sourceHandle.CopyToNew($stage) }
+    if ($ExpectedSha256 -and $hash -cne $ExpectedSha256) { throw 'Pinned source SHA-256 differs' }
+    if (-not $reuse) {
+        [IO.File]::SetLastWriteTimeUtc($stage, $expectedTime)
+        [IO.File]::Move($stage, $target)
+    }
     $destinationHandle = [StockAgentPinnedDestination]::new($target, $ExpectedSize)
     if ($destinationHandle.Hash() -cne $hash) { throw 'Independent destination SHA-256 readback failed' }
     $receipt = [ordered]@{
         contract='stockagent.windows-archive-retirement.v1'; source=$sourcePath; destination=$target;
         bytes=$ExpectedSize; source_identity=$sourceHandle.FileIdentity; source_last_write_utc=$expectedTime.ToString('o');
+        source_allocation_bytes=$allocated; existing_destination_reused=$reuse;
         sha256=$hash; verification='complete_source_hash_and_independent_destination_hash';
         dataset_contents_verified=$false; state='destination_verified_reconcile_source';
         source_delete_requested_at_utc=[DateTime]::UtcNow.ToString('o'); c_free_before_copy=$before;

@@ -17,8 +17,9 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from stockagent.data_sync import packed_snapshots as packed, retirement_turn, source_repack_bloat, staged_head_capacity_relief, stream_repack, workspace_volume
+from stockagent.data_sync.archive_schedule import source_write_budget
 from stockagent.data_sync.cold_primary import _check_d_primary_mount
-from stockagent.data_sync.completed_forward_capacity import reserve_capacity
+from stockagent.data_sync.completed_forward_capacity import CONTROL_HEADROOM_BYTES, CapacityDeferred, reserve_capacity
 from stockagent.data_sync.dataset_migration import private_history_root
 from stockagent.data_sync.dataset_version_layout import version_policy
 from stockagent.data_sync.desync_snapshots import SnapshotError, atomic_write_json
@@ -27,6 +28,35 @@ from scripts.run_bounded_storage_maintenance import TradingPriorityGuard
 
 COLD = Path('/srv/stockagent-packed')
 D_INSTALL_RESERVE = 32 * 1024**3
+SEALED_COMMIT_CONTROL_BYTES = 1024**2
+# Temporary E staging for these exact private C/D/E migration generations.
+# The D predecessor stays available through publish; cleanup returns E scratch.
+# This is not permission for providers, unrelated versions or D-floor changes.
+_PRIVATE_E_SCRATCH_GENERATIONS = frozenset({
+    ('crypto-etf-history', '025c334ecc068e1069f6429d9cec166a44b75605367ceab730426140ef66e7fb'),
+    ('dune-crypto', 'ee7b130d21cbb90677e99b9bdae3e1c358364659eccf5093167f9f482fa60a8f'),
+    ('crypto-reference', 'dadfbde53ac982ac1d9b192efdb06a7bd500506ab856360482c17f207a761901'),
+})
+
+
+def private_E_scratch_scope(dataset, expected, *, private, historical=False):
+    return private and not historical and (dataset, expected) in _PRIVATE_E_SCRATCH_GENERATIONS
+
+def migration_scratch_admission_config(config):
+    # Credit only already-protected ext4 headroom, never enable allocation
+    # from ext4's reserve. The guest writes/leases still use f_bavail; native
+    # NTFS must independently keep the full, possibly higher, catalog floor.
+    return {**config, 'minimum_free_bytes': workspace_volume.catalog_write_reserve(config)}
+
+
+def require_migration_return_headroom(cold, budget, d_reserve, report):
+    available = shutil.disk_usage(cold).free
+    if available < d_reserve + budget:
+        report({'stage': 'waiting_D_capacity', 'encoded_bytes_remaining': budget,
+                'D_free_bytes': available, 'D_reserve_bytes': d_reserve})
+        raise SnapshotError('D needs space for this dataset before borrowing E migration scratch')
+
+
 # The user released the old backup allocation for these exact migrations.
 # Each scoped physical floor is rechecked; all other generations keep 32 GiB.
 _ONE_TIME_D_RESERVE = {
@@ -202,25 +232,53 @@ def cleanup_completed_stage(cold: Path, stage: Path, receipt: dict, *, guard=lam
         receipt['E_temporary_authority_retirement'] = temporary_e_authority.retire(
             cold, stage, receipt, guard=guard)
     else:
-        prior = stage/'temporary-authority-retirement.json'
-        if os.path.lexists(prior):
-            if prior.is_symlink() or not prior.is_file():
-                raise SnapshotError('temporary E authority retirement receipt is redirected')
-            recorded = json.loads(prior.read_text())
-            if (not isinstance(recorded, dict)
-                    or recorded.get('contract') != temporary_e_authority.CONTRACT+'.retirement'
-                    or recorded.get('state') != 'retired'
-                    or recorded.get('dataset') != receipt.get('dataset')
-                    or recorded.get('old_manifest_sha256') != receipt.get('old_manifest_sha256')
-                    or recorded.get('new_manifest_sha256') != receipt.get('new_manifest_sha256')):
-                raise SnapshotError('temporary E authority retirement receipt differs')
+        recorded = temporary_e_authority.read_retirement(stage, receipt)
+        if recorded is not None:
             receipt['E_temporary_authority_retirement'] = recorded
     return stream_repack.cleanup_stage(cold, stage, receipt, guard=guard)
 
 
-def private_publisher(cold: Path, dataset: str, latest) -> str:
+def retain_layout(cold, workspace, stage, dataset, expected, config, *, guard, report):
+    from stockagent.data_sync import retained_source_layout as retained
+    from stockagent.data_sync.windows_cold_io import hash_many
+
+    completed = retained.completion(workspace, dataset, expected)
+    if completed is not None:
+        return completed
+    controls = workspace/'migration/provider-state-temporary-20261103/capacity-leases'
+    # Both inputs are immutable: this turn verifies the existing D encoding
+    # and writes bounded control records. A missing E copy needs no new pack.
+    migration_floor = workspace_volume.scratch_write_reserve(config, migration=True)
+    borrow = migration_floor < config['minimum_free_bytes']
+    reserve = (migration_floor if borrow else workspace_volume.guest_write_reserve(config, sealed_drain=True))
+    with reserve_capacity(controls, key=expected, maximum_growth_bytes=retained.CONTROL_BYTES,
+                          capacity_bytes=2**63-1, minimum_free_bytes=reserve) as lease:
+        workspace_volume.admit(retained.CONTROL_BYTES+lease['other_reserved_growth_bytes'],
+                               c=config, sealed_drain=True, migration=borrow)
+        proof = retained.prepare(cold, workspace, dataset, expected, guard=guard, progress=report,
+                                 hash_batch=lambda paths: hash_many(paths, single_read_admission=True))
+        if proof is None:
+            raise SnapshotError('existing D physical layout cannot be confirmed')
+        receipt = {'contract': retained.CONTRACT, 'state': retained.STATE, 'dataset': dataset,
+                   'old_manifest_sha256': expected, 'new_manifest_sha256': expected,
+                   'new_snapshot_id': proof['snapshot_id'], 'D_layout_sha256': proof['identity_sha256'],
+                   'new_D_payload_bytes': 0, 'old_release_removed': False}
+        if proof['prepared_sha256'] is not None:
+            receipt['E_stage_cleanup'] = cleanup_completed_stage(cold, stage, receipt, guard=guard)
+            root = Path('/srv/stockagent-packed-materialized')
+            pin = root/'.stream-repack-pins'/dataset/stream_repack._repack_pin_name(expected, stage)
+            if os.path.lexists(pin):
+                stream_repack._clear_repack_pin(stream_repack._repack_pin(
+                    root, dataset, expected, proof['snapshot_id'], stage))
+        receipt['observed_at_epoch'] = time.time()
+        atomic_write_json(stage/retained.COMPLETE, receipt, durable=True)
+        return receipt
+
+
+def private_publisher(cold: Path, dataset: str, latest, *, frozen_only=False) -> str:
     """Replace the same private head; never publish a second private owner."""
-    if not stream_repack.private_repack_source_allowed(dataset, latest.manifest):
+    if not (stream_repack.private_repack_source_allowed(dataset, latest.manifest)
+            or frozen_only and stream_repack.frozen_provider_state(dataset, latest.manifest)):
         raise SnapshotError('private streaming dataset belongs to an excluded source owner')
     from stockagent.data_sync.private_handoff_retirement import check_dependency_metadata
     check_dependency_metadata(latest.manifest)
@@ -239,11 +297,11 @@ def private_publisher(cold: Path, dataset: str, latest) -> str:
     return node
 
 
-def remaining_install_bytes(cold: Path, prepared: dict, journal: dict) -> int:
-    """Count only bytes not already committed by this exact transaction."""
-    items = [*prepared['packages'], prepared['inventory']]
+def install_byte_requirements(cold: Path, prepared: dict, journal: dict, *, relief=None) -> tuple[int, int]:
+    """Outstanding payload and the next allocation in the writer's actual order."""
     if not journal:
-        return sum(item['bytes'] for item in items)
+        items = stream_repack.install_members(prepared, journal, relief)
+        return sum(item['bytes'] for item in items), next((item['bytes'] for item in items if item['bytes']), 0)
     if (journal.get('contract') != stream_repack.CONTRACT+'.install'
             or journal.get('dataset') != prepared['dataset']
             or journal.get('old_manifest_sha256') != prepared['old_manifest_sha256']
@@ -254,7 +312,8 @@ def remaining_install_bytes(cold: Path, prepared: dict, journal: dict) -> int:
     if len(installed) != len(journal['installed']):
         raise SnapshotError('streaming install journal has duplicate objects')
     remaining = 0
-    for item in items:
+    next_write = 0
+    for item in stream_repack.install_members(prepared, journal, relief):
         digest = item['sha256']
         suffix = '.jsonl.gz' if item is prepared['inventory'] else '.zip'
         kind = 'inventories' if item is prepared['inventory'] else 'packs'
@@ -271,18 +330,50 @@ def remaining_install_bytes(cold: Path, prepared: dict, journal: dict) -> int:
                 raise SnapshotError('interrupted D install has an invalid final name')
             continue
         remaining += item['bytes']
+        if not next_write:
+            next_write = item['bytes']
     if installed:
         raise SnapshotError('streaming install journal includes an unknown object')
-    return remaining
+    return remaining, next_write
+
+
+def remaining_install_bytes(cold: Path, prepared: dict, journal: dict) -> int:
+    return install_byte_requirements(cold, prepared, journal)[0]
+
+
+def sole_E_install_batch(relief: dict | None, dataset: str, next_bytes: int) -> int | None:
+    # load() authenticated the completed retirement and its exact prepared
+    # generation. Every installed D object is journalled. E remains complete
+    # until the last object and head commit, including across restarts.
+    if relief and relief['state'] == 'completed' and relief.get('removed'):
+        return source_write_budget(dataset, next_bytes) if next_bytes else 0
+    return None
+
+
+def sealed_stage_growth_budget(stage: Path, prepared: dict, *, historical: bool = False) -> int:
+    if (historical or prepared.get('packed_format') == 'historical-shared-v1'
+            or os.path.lexists(stage/'temporary-authority.json')):
+        return 1024**3
+    controls = sum(path.stat().st_size for name in ('prepared.json','install.json','intent.json','cleanup.json')
+                   for path in (stage/name,) if path.is_file())
+    # Cover simultaneous old and new control files and per-object journals.
+    return SEALED_COMMIT_CONTROL_BYTES + 8*controls + 32768*(len(prepared['packages'])+1)
 
 
 def stage_growth_budget(stage: Path, dataset: str, expected: str, logical: int,
-                        files: int, largest_old_pack: int, *, already_committed: bool) -> int:
+                        files: int, largest_old_pack: int, *, already_committed: bool,
+                        historical: bool = False) -> int:
     """Reserve only future E growth; sealed checkpoint packs already occupy E."""
-    if already_committed:
-        return 1024**3
     if (stage/'prepared.json').is_file():
-        stream_repack._read_prepared(stage, dataset, expected)
+        # A sealed ordinary build only writes bounded journal/progress/cleanup
+        # metadata on E. Inventory validation is a streaming D read, and native
+        # object installation allocates its incoming file on D, not E. Do not
+        # strand these reclaiming transactions behind an arbitrary 1-GiB E
+        # request. Metadata discovery is not acceptance: repack still performs
+        # every original prepared-SHA, publication, pin and generation check.
+        prepared = stream_repack._prepared_metadata(stage, dataset, expected)
+        return sealed_stage_growth_budget(stage, prepared, historical=historical)
+    if already_committed:
         return 1024**3
     completed_bytes = completed_files = 0
     if (stage/'checkpoint.sqlite').is_file():
@@ -297,16 +388,83 @@ def stage_growth_budget(stage: Path, dataset: str, expected: str, logical: int,
     return (logical-completed_bytes) + largest_old_pack + (files-completed_files)*1024 + 1024**3
 
 
+def _admit_repack_workspace(capacity, controls, expected, budget, optional_read_scratch, *,
+                           config, sealed_drain, report, migration_scratch=False, borrow_reserve=False):
+    if not sealed_drain:
+        # This owner shares the E leases with catalog publication. A new
+        # historical pack must also leave the enrolled migration headroom.
+        config = {**config, 'minimum_free_bytes': workspace_volume.catalog_write_reserve(config)}
+    guest_reserve = (workspace_volume.scratch_write_reserve(config, migration=True) if borrow_reserve
+                     else workspace_volume.guest_write_reserve(config, sealed_drain=sealed_drain))
+    growth_options = (budget, budget-optional_read_scratch) if optional_read_scratch else (budget,)
+    for growth in growth_options:
+        can_retry_without_scratch = growth != growth_options[-1]
+        with ExitStack() as attempt:
+            try:
+                lease = attempt.enter_context(reserve_capacity(controls, key=expected, maximum_growth_bytes=growth,
+                    capacity_bytes=2**63-1, minimum_free_bytes=guest_reserve))
+                physical_growth = growth + lease['other_reserved_growth_bytes']
+                if migration_scratch:
+                    physical_growth += lease['control_bytes']
+                workspace_volume.admit(physical_growth, c=config, sealed_drain=sealed_drain,
+                                       **({'migration': True} if borrow_reserve else {}))
+            except CapacityDeferred as error:
+                details = error.details
+                if details['reason'] == 'filesystem_headroom_exhausted':
+                    if can_retry_without_scratch:
+                        continue
+                    report({'stage': 'waiting_E_capacity', 'E_available_bytes': details['available_bytes'],
+                            'E_required_available_bytes': guest_reserve+details['reserved_and_requested_growth_bytes'],
+                            'E_base_required_available_bytes': guest_reserve+growth+CONTROL_HEADROOM_BYTES,
+                            'E_capacity_contract': stream_repack.WORKSPACE_CAPACITY_CONTRACT,
+                            **({'E_migration_scratch_checked': True, 'E_migration_scratch_floor_bytes': guest_reserve}
+                               if migration_scratch else {})})
+                raise
+            except workspace_volume.WorkspaceHeadroom as error:
+                if can_retry_without_scratch:
+                    continue
+                available, floor = min(
+                    (error.guest_available_bytes, error.guest_minimum_free_bytes),
+                    (error.physical_available_bytes, error.minimum_free_bytes),
+                    key=lambda space: space[0]-space[1])
+                report({'stage': 'waiting_E_capacity', 'E_available_bytes': available,
+                        'E_required_available_bytes': floor+error.requested_growth_bytes,
+                        'E_base_required_available_bytes': floor+growth+(CONTROL_HEADROOM_BYTES if migration_scratch else 0),
+                        'E_capacity_contract': stream_repack.WORKSPACE_CAPACITY_CONTRACT,
+                        **({'E_migration_scratch_checked': True, 'E_migration_scratch_floor_bytes': floor}
+                           if migration_scratch else {})})
+                raise
+            capacity.enter_context(attempt.pop_all())
+            return growth == budget
+
+
 def main() -> int:
     started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dataset', required=True)
     parser.add_argument('--expected-manifest-sha256', required=True)
     parser.add_argument('--progress-file', type=Path)
+    parser.add_argument('--historical-snapshot-id', help='preserve a fixed source version without advancing latest')
+    parser.add_argument('--historical-shared-content', action='store_true',
+                        help='share equal content with fixed current and retained shared histories')
     parser.add_argument('--private-source', action='store_true',
                         help='repack an explicitly enrolled local-only private D dataset')
+    parser.add_argument('--retain-existing-layout-only', action='store_true',
+                        help='verify an enrolled current D layout and retire its redundant E preparation')
+    parser.add_argument('--retire-superseded-preparation', action='store_true',
+                        help='read back an exact retained D version and reclaim its sealed E preparation')
     args = parser.parse_args()
     dataset = packed.validate_slug(args.dataset, 'dataset')
+    if args.historical_shared_content and (not args.historical_snapshot_id or args.private_source):
+        raise SnapshotError('historical sharing needs an enrolled public historical version')
+    if args.retain_existing_layout_only:
+        from stockagent.data_sync.retained_source_layout import SCOPES
+
+        scope = 'private_cold' if args.private_source else 'cold'
+        if args.historical_snapshot_id or SCOPES.get(dataset) != scope:
+            raise SnapshotError('retaining an existing layout requires its enrolled current source')
+    if args.retire_superseded_preparation and (args.historical_snapshot_id or args.retain_existing_layout_only):
+        raise SnapshotError('historical E retirement cannot run a publication')
     expected = packed._validate_hash(args.expected_manifest_sha256, 'original manifest SHA')
     d_reserve = install_reserve_bytes(dataset, expected, private=args.private_source)
     config = workspace_volume.configuration()
@@ -314,7 +472,8 @@ def main() -> int:
     workspace = Path(config['mount_point'])
     _check_d_primary_mount(COLD)
     cold = private_history_root(COLD, version_policy(ROOT), initialize=False) if args.private_source else COLD
-    if args.private_source and dataset not in stream_repack.PRIVATE_REPACK_DATASETS:
+    frozen_provider = args.private_source and stream_repack.frozen_provider_state(dataset)
+    if args.private_source and dataset not in stream_repack.PRIVATE_REPACK_DATASETS and not frozen_provider:
         raise SnapshotError('private streaming dataset is not enrolled')
     root = workspace_volume.path('migration', create=True)/'stream-source-repack-v1'
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -322,6 +481,12 @@ def main() -> int:
         raise SnapshotError('streaming migration root is redirected')
     stage = root/dataset/expected
     resumed = stage.exists() or stage.is_symlink()
+    if os.path.lexists(stage/staged_head_capacity_relief.JOURNAL):
+        prepared = stream_repack._prepared_metadata(stage, dataset, expected)
+        relief = staged_head_capacity_relief.load(stage, dataset, expected, prepared)
+        if (relief.get('private') is True) != args.private_source:
+            raise SnapshotError('streaming relief journal authority differs')
+        d_reserve = staged_head_capacity_relief.completed_turnover_reserve(d_reserve, relief)
     progress_file = args.progress_file
     permitted_progress = {root/'queue-progress.json', root/('prepared-install-'+dataset+'.progress.json')}
     if progress_file is not None and progress_file.absolute() not in permitted_progress:
@@ -335,9 +500,112 @@ def main() -> int:
         if args.private_source and private_history_root(COLD, version_policy(ROOT), initialize=False) != cold:
             raise SnapshotError('private streaming D authority changed')
 
+    if args.retire_superseded_preparation:
+        from stockagent.data_sync import sealed_history_retirement as retained_history
+        from stockagent.data_sync.windows_cold_io import hash_many
+
+        if retained_history.SCOPES.get(dataset) != ('private_cold' if args.private_source else 'cold'):
+            raise SnapshotError('historical E retirement source scope differs')
+        controls = workspace/'migration/provider-state-temporary-20261103/capacity-leases'
+        reserve = workspace_volume.guest_write_reserve(config, sealed_drain=True)
+        def report_history(event):
+            if progress_file is not None:
+                atomic_write_json(progress_file, {'contract': stream_repack.CONTRACT+'.progress',
+                    'dataset': dataset, 'expected_manifest_sha256': expected, 'state': 'running',
+                    'observed_at_epoch': time.time(), 'progress': event})
+        with reserve_capacity(controls, key=expected, maximum_growth_bytes=retained_history.CONTROL_BYTES,
+                              capacity_bytes=2**63-1, minimum_free_bytes=reserve) as lease:
+            workspace_volume.admit(retained_history.CONTROL_BYTES+lease['other_reserved_growth_bytes'],
+                                   c=config, sealed_drain=True)
+            proof = retained_history.retire(cold, workspace, Path('/srv/stockagent-packed-materialized'), dataset,
+                expected, guard=guard, progress=report_history,
+                hash_batch=lambda paths: hash_many(paths, single_read_admission=True))
+        print(json.dumps(proof))
+        return 0
+
     latest = packed.resolve_latest_packed(cold, dataset, require_objects=False)
-    node_id = private_publisher(cold, dataset, latest) if args.private_source else 'penguin'
+    historical_source_retired = False
+    if args.historical_snapshot_id:
+        if args.private_source:
+            raise SnapshotError('historical publication is enrolled for public source versions only')
+        try:
+            latest = packed.resolve_packed_snapshot_id(cold, dataset, args.historical_snapshot_id, require_objects=False)
+        except SnapshotError:
+            journal = json.loads((stage/'install.json').read_bytes())
+            if (journal.get('contract') != stream_repack.CONTRACT+'.install'
+                    or journal.get('publication_mode') != 'historical' or journal.get('state') != 'history_pending'
+                    or journal.get('dataset') != dataset or journal.get('old_manifest_sha256') != expected
+                    or journal.get('old_snapshot_id') != args.historical_snapshot_id):
+                raise SnapshotError('historical recovery lacks its committed exact successor')
+            latest = packed.resolve_packed_snapshot_id(cold, dataset, journal['snapshot_id'], require_objects=False)
+            if (latest.manifest_sha256 != journal['new_manifest_sha256']
+                    or latest.manifest.get('metadata',{}).get('physical_repack_original_manifest_sha256') != expected):
+                raise SnapshotError('historical recovery successor differs')
+            historical_source_retired = True
+    node_id = (private_publisher(cold, dataset, latest, **({'frozen_only': True} if frozen_provider else {}))
+               if args.private_source else 'penguin')
     old_sha = latest.manifest_sha256
+    meta = latest.manifest.get('metadata', {})
+    sparse_head = any(packed.sparse_pack_reference(item) for item in latest.manifest['archive']['objects'])
+    if (args.private_source and not resumed and not args.historical_snapshot_id
+            and meta.get('role') == 'private_consistent_sqlite_state'
+            and (old_sha == expected and sparse_head or meta.get('physical_repack_original_manifest_sha256') == expected)):
+        from stockagent.data_sync.dataset_migration import MIGRATION_OPERATIONS, compact_frozen_head
+        from stockagent.data_sync import frozen_sqlite_compaction as cohort
+        selected = cohort.members().get(dataset)
+        original = None
+        frame_progress = None
+        if selected and expected == selected['manifest_sha256']:
+            original=packed.resolve_packed_snapshot_id(cold,dataset,selected['snapshot_id'],require_objects=False)
+            if original.manifest_sha256 != expected:
+                raise SnapshotError('SQLite cohort original differs')
+            cohort.reconstruct(cold,original,guard=priority_guard.check)
+            frame_progress=cohort.progress_writer(selected)
+        def admit_compaction(count):
+            guard()
+            from stockagent.data_sync.packed_sqlite_delta import tmpfs_stage
+            if tmpfs_stage(2*1024**2) is None:
+                workspace_volume.admit(count, c=config)
+            if shutil.disk_usage(COLD).free < d_reserve + count:
+                raise SnapshotError('D capacity reserve prevents tiny-member compaction')
+        with cohort.install_turn(workspace,selected if original else None,guard=priority_guard.check), \
+                packed._try_publication_lock(workspace/'migration/cold-install-write-owner.lock'):
+            if frame_progress:
+                frame_progress('encoding',0,original.manifest['source']['logical_bytes'])
+            proof = compact_frozen_head(cold, dataset, expected, operations=MIGRATION_OPERATIONS,
+                                        node_id=node_id, guard=guard, admit=admit_compaction,progress=frame_progress)
+            if proof:
+                if original:
+                    frame_progress('checking_successor',0,original.manifest['source']['logical_bytes'])
+                    successor=packed.resolve_packed_snapshot_id(cold,dataset,proof['snapshot_id'],require_objects=False)
+                    if successor.manifest_sha256 != proof['manifest_sha256']:
+                        raise SnapshotError('SQLite compaction successor differs')
+                    old_rows=packed._load_inventory(cold,original.manifest)
+                    new_rows=packed._load_inventory(cold,successor.manifest)
+                    from stockagent.data_sync import packed_sqlite_delta as delta
+                    if delta._logical(old_rows) != delta._logical(new_rows):
+                        raise SnapshotError('SQLite cohort new and old original inventories differ')
+                    verified=cohort.reconstruct(cold,successor,guard=priority_guard.check)
+                    archive=successor.manifest['archive']
+                    proof.update(old_reconstructed_sha256=original.manifest_sha256,
+                                 new_reconstructed_sha256=verified['manifest_sha256'],
+                                 verified_original_files=verified['files'], verified_original_bytes=verified['logical_bytes'],
+                                 committed_new_encoded_bytes=archive['new_stored_bytes'],
+                                 full_frame_encoded_bytes=archive.get('frame_statistics',{}).get('full_frame_encoded_bytes'),
+                                 codec_schema=successor.manifest['schema_version'])
+                directory = workspace/'migration/source-local-exact-repack'/dataset
+                if directory.resolve() != directory:
+                    raise SnapshotError('frozen SQLite compaction receipt is redirected')
+                directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+                receipt = {**proof, 'contract':'stockagent.frozen_sqlite_compaction.v1',
+                           'dataset':dataset, 'observed_at_epoch':time.time()}
+                if original:
+                    atomic_write_json(cohort.STATE/(expected+'.handoff.json'),receipt,durable=True)
+                atomic_write_json(directory/('compact-'+expected+'.json'), receipt, durable=True)
+                print(json.dumps(receipt))
+                return 0
+    if frozen_provider:
+        raise SnapshotError('original frozen SQLite observation unavailable for exact compaction')
     if old_sha != expected:
         # The stream owner itself reconciles its exact post-head crash; other
         # head changes must not start another bulk read or overwrite history.
@@ -348,7 +616,17 @@ def main() -> int:
     manifest = latest.manifest
     logical = int(manifest['source']['logical_bytes'])
     files = int(manifest['source']['files'])
-    if old_sha == expected:
+    if args.retain_existing_layout_only:
+        def report_retained(event):
+            if progress_file is not None:
+                atomic_write_json(progress_file, {'contract': stream_repack.CONTRACT+'.progress',
+                    'dataset': dataset, 'expected_manifest_sha256': expected, 'state': 'running',
+                    'files_total': files, 'logical_bytes_total': logical, 'observed_at_epoch': time.time(),
+                    'progress': event})
+        print(json.dumps(retain_layout(cold, workspace, stage, dataset, expected, config,
+                                       guard=guard, report=report_retained)))
+        return 0
+    if old_sha == expected and not args.historical_snapshot_id:
         held = source_repack_bloat.auto_holds(workspace)
         if (dataset, expected) in held:
             source_repack_bloat.ensure_stream_intent(workspace, dataset, expected)
@@ -374,11 +652,33 @@ def main() -> int:
                 raise SnapshotError('duplicate source content queued for E dedup candidate')
     largest_old_pack = max((int(item['bytes']) for item in manifest['archive']['objects']
                             if item['kind'] == 'pack'), default=0)
-    # One new E archive set and at most one native read scratch; metadata and
-    # ZIP descriptors get bounded headroom. The canonical writer rechecks D.
+    already_committed = (old_sha != expected or args.historical_snapshot_id
+                         and (stage/'install.json').is_file()
+                         and json.loads((stage/'install.json').read_bytes()).get('state') == 'history_pending')
+    # One new E archive set and at most one native read scratch. The ordinary
+    # source can instead use the already SHA-checked, seekable D pack.
     budget = stage_growth_budget(stage, dataset, expected, logical, files, largest_old_pack,
-                                 already_committed=old_sha != expected)
-    controls = workspace/'migration/provider-state-temporary-20261103/capacity-leases'
+                                 already_committed=already_committed,
+                                 historical=bool(args.historical_snapshot_id))
+    optional_read_scratch = 0 if (args.historical_snapshot_id or already_committed
+                                  or (stage/'prepared.json').is_file()) else largest_old_pack
+    # The sealed payload already occupies E. Do not let a lost seal trigger a rebuild
+    # after admitting only bounded control writes for the install and cleanup.
+    sealed_drain = (not args.historical_snapshot_id and budget <= 1024**3
+                    and (stage/'prepared.json').is_file())
+    borrow_reserve = (not args.historical_snapshot_id and
+                      workspace_volume.scratch_write_reserve(config, migration=True) < config['minimum_free_bytes'])
+    scratch_loan = (not sealed_drain and not already_committed and old_sha == expected and
+                    (borrow_reserve or private_E_scratch_scope(dataset, expected, private=args.private_source,
+                                                               historical=bool(args.historical_snapshot_id))))
+    admit_config = config
+    if scratch_loan and not borrow_reserve:
+        # The older exact-generation allowance only credits protected guest
+        # blocks. Use the seekable D reader within that narrower scope.
+        budget -= optional_read_scratch
+        optional_read_scratch = 0
+        admit_config = migration_scratch_admission_config(config)
+    controls = workspace/workspace_volume.CAPACITY_LEASE_DIRECTORY
     last_report = 0.0
     def report(event):
         nonlocal last_report
@@ -387,7 +687,8 @@ def main() -> int:
             return
         if (time.monotonic() - last_report < 3 and event.get('stage') in
                 {'streaming_source_into_E_packs', 'loading_source_inventory', 'validating_source_inventory',
-                 'indexing_source_inventory', 'writing_E_inventory', 'validating_D_inventory'}):
+                 'indexing_source_inventory', 'writing_E_inventory', 'validating_D_inventory',
+                 'comparing_historical_inventory'}):
             return
         last_report = time.monotonic()
         atomic_write_json(progress_file, {'contract': stream_repack.CONTRACT+'.progress',
@@ -397,35 +698,85 @@ def main() -> int:
     turn_root = workspace/'migration/source-local-exact-repack'
     turn_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     install_turn = ExitStack()
+    single_object_install = False
+
+    def admit_bytes(remaining, batch):
+        available = shutil.disk_usage(COLD).free
+        required = remaining if batch is None else batch
+        if available < required + d_reserve:
+            report({'stage': 'waiting_D_capacity', 'encoded_bytes_remaining': remaining,
+                    'D_free_bytes': available, 'D_reserve_bytes': d_reserve,
+                    **({'D_install_batch_bytes': batch} if batch is not None else {})})
+            raise SnapshotError('D needs space for this dataset and its next physical write reserve; '
+                                'completed E packs and D journal retained')
+
     def admit_install(prepared, journal):
-        if (not args.private_source and defer_foreign_head_install(
+        nonlocal single_object_install
+        if (not args.private_source and not args.historical_snapshot_id and defer_foreign_head_install(
                 cold, stage, dataset, expected, node_id, prepared, journal)):
             report({'stage': 'waiting_D_foreign_head', 'files_completed': prepared['files'],
                     'logical_bytes_processed': prepared['logical_bytes']})
             raise SnapshotError('another publisher current head prevents old-source retirement; E prepared')
         relief = staged_head_capacity_relief.load(stage, dataset, expected, prepared)
-        if relief is None or not (relief.get('removed_count', 0) > 0 or relief.get('pending')):
+        remaining, first = install_byte_requirements(cold, prepared, journal, relief=relief)
+        batch = sole_E_install_batch(relief, dataset, first)
+        single_object_install = batch is not None
+        reserve = install_reserve_bytes(dataset, expected, private=args.private_source)
+        if staged_head_capacity_relief.completed_turnover_reserve(reserve, relief) != d_reserve:
+            raise SnapshotError('streaming D repayment bound changed before install')
+        if remaining and (relief is None or not (relief.get('removed_count', 0) > 0 or relief.get('pending'))):
             # The original global and physical-write locks remain the actual
             # authority. A pressured retirement owner can request a brief turn;
-            # E-only recovery must never wait behind this scheduling hint.
+            # E-only recovery and an all-installed metadata commit must never
+            # wait behind this payload-write scheduling hint. The original
+            # publication and physical-install locks are already held in both
+            # cases; D signatures and its reserve are still checked below.
             install_turn.enter_context(retirement_turn.turn(turn_root, retirement=False))
-        remaining = remaining_install_bytes(cold, prepared, journal)
-        available = shutil.disk_usage(COLD).free
-        if available < remaining + d_reserve:
-            report({'stage': 'waiting_D_capacity', 'encoded_bytes_remaining': remaining,
-                    'D_free_bytes': available, 'D_reserve_bytes': d_reserve})
-            raise SnapshotError('D needs space for this dataset plus its physical write reserve '
-                                f'(E prepared; remaining={remaining}; free={available})')
+        admit_bytes(remaining, batch)
     def admit_next(item):
-        available = shutil.disk_usage(COLD).free
-        if available < item['bytes'] + d_reserve:
-            report({'stage': 'waiting_D_capacity', 'encoded_bytes_remaining': item['bytes'],
-                    'D_free_bytes': available, 'D_reserve_bytes': d_reserve})
-            raise SnapshotError('D reserve reached during install; completed E packs and D journal retained')
-    with install_turn, reserve_capacity(controls, key=expected, maximum_growth_bytes=budget,
-            capacity_bytes=2**63-1, minimum_free_bytes=config['minimum_free_bytes']) as lease:
-        workspace_volume.admit(budget+lease['other_reserved_growth_bytes'], c=config)
-        report({'stage': 'streaming_source_into_E_packs', 'files_completed': 0, 'logical_bytes_processed': 0})
+        remaining = item.get('install_bytes_remaining', item['bytes'])
+        batch = None
+        if single_object_install:
+            batch = source_write_budget(dataset, item['bytes']) if item['bytes'] else 0
+        admit_bytes(remaining, batch)
+    with ExitStack() as capacity, install_turn, workspace_volume.migration_scratch(borrow_reserve):
+        if scratch_loan and not borrow_reserve:
+            require_migration_return_headroom(cold, budget, d_reserve, report)
+        allow_disk_scratch = _admit_repack_workspace(capacity, controls, expected, budget, optional_read_scratch,
+                                                    config=admit_config, sealed_drain=sealed_drain or scratch_loan,
+                                                    report=report, migration_scratch=scratch_loan or sealed_drain and borrow_reserve,
+                                                    borrow_reserve=borrow_reserve)
+        allow_disk_scratch = allow_disk_scratch and (borrow_reserve or not scratch_loan)
+        if scratch_loan:
+            # Recheck D after the native E admission. Keep the original D
+            # install-lock and per-object checks for the eventual return.
+            if not borrow_reserve:
+                require_migration_return_headroom(cold, budget, d_reserve, report)
+            guest_floor = (workspace_volume.scratch_write_reserve(admit_config, migration=True) if borrow_reserve
+                           else workspace_volume.guest_write_reserve(admit_config, sealed_drain=True))
+            credited_bytes = admit_config['minimum_free_bytes'] - guest_floor
+            report({'stage': 'migration_scratch_loan_admitted', 'E_peak_reserved_growth_bytes': budget,
+                    'E_guest_reserve_loan_limit_bytes': credited_bytes,
+                    'E_native_physical_floor_bytes': guest_floor if borrow_reserve else admit_config['minimum_free_bytes']})
+        comparison = None
+        if args.historical_snapshot_id:
+            from stockagent.data_sync import historical_repack as history
+            comparison_root=workspace/'migration/historical-source-comparison-v1'/dataset/expected
+            if historical_source_retired:
+                comparison=json.loads((comparison_root/'historical-comparison.json').read_bytes())
+                if comparison.get('bindings',{}).get('source_manifest_sha256') != expected:
+                    raise SnapshotError('historical recovery comparison binding differs')
+            else:
+                with packed._try_publication_lock(cold/'.local-state/locks/publish-retention-global.lock', shared=True), \
+                        packed._try_publication_lock(cold/'.local-state/locks'/f'publish-{dataset}.lock'):
+                    comparison = history.compare(cold, latest,
+                        packed.resolve_latest_packed(cold, dataset, require_objects=False),
+                        comparison_root, guard=guard, progress=report)
+        if (stage/'prepared.json').is_file():
+            report({'stage':'checking_sealed_D_install'})
+        else:
+            report({'stage': 'streaming_source_into_E_packs', 'files_completed': 0, 'logical_bytes_processed': 0,
+                    'input_disk_scratch_reserved': bool(allow_disk_scratch and largest_old_pack)})
         native_reserve = ({'native_write_reserve_bytes': d_reserve}
                           if d_reserve != D_INSTALL_RESERVE else {})
         def check_retired_lab203_before_commit(prepared):
@@ -436,33 +787,56 @@ def main() -> int:
         result = stream_repack.repack(cold, stage, dataset, expected, node_id=node_id,
                                       native=True, guard=guard, progress=report, admit_install=admit_install,
                                       admit_next=admit_next,
+                                      sealed_only=sealed_drain,
+                                      allow_disk_scratch=allow_disk_scratch,
+                                      **({'adaptive_inventory_memory': True} if scratch_loan else {}),
                                       install_lock=workspace/'migration/cold-install-write-owner.lock',
                                       materialized_pin_root=(Path('/srv/stockagent-packed-materialized')
                                           if COLD == Path('/srv/stockagent-packed') else None),
+                                      **({'historical_snapshot_id': args.historical_snapshot_id,
+                                          'historical_retention_state': Path('/var/lib/stockagent-packed-retention'),
+                                          **({'historical_shared_donors':'auto'} if args.historical_shared_content else {})}
+                                         if args.historical_snapshot_id else {}),
                                       **native_reserve, **commit_guard)
-    receipt_root = workspace/'migration/source-local-exact-repack'/dataset
-    receipt_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    receipt = {'contract': 'stockagent.source_local_exact_repack.v1',
-        'state': 'new_D_head_committed_from_exact_E_source', 'dataset': dataset,
-        'old_manifest_sha256': expected, 'new_snapshot_id': result['snapshot_id'],
-        'new_manifest_sha256': result['new_manifest_sha256'], 'files': result['files'],
-        'logical_bytes': result['logical_bytes'], 'new_object_count': result['objects'],
-        'pack_layout': 'source-dataset-v1', 'old_release_removed': False,
-        'independent_D_readback': False, 'NAS_accepted': False,
-        'source_mode': 'D_streamed_to_E_dataset_pack', 'private': args.private_source,
-        'observed_at_epoch': time.time()}
-    prepared = stream_repack._prepared_metadata(stage, dataset, expected)
-    if prepared.get('packed_format') == 'content-alias-v3':
-        receipt.update(packed_format='content-alias-v3', unique_content_sha_streamed=True,
-                       all_original_occurrences_reread=False,
-                       candidate_sha256=prepared['candidate_identity_sha256'])
-    # The E copies are temporary after D publication. Keep the exact journal
-    # and receipt; the queue retries cleanup if interrupted before its receipt.
-    cleanup = cleanup_completed_stage(cold, stage, receipt, guard=guard)
-    receipt['E_stage_cleanup'] = cleanup
-    receipt['resumed_existing_stage'] = resumed
-    receipt['single_run_duration_seconds'] = None if resumed else round(time.monotonic()-started, 3)
-    atomic_write_json(receipt_root/(result['new_manifest_sha256']+'.json'), receipt, durable=True)
+        install_turn.close()  # Finish the E cleanup under its capacity lease.
+        receipt_root = workspace/'migration/source-local-exact-repack'/dataset
+        receipt_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        receipt = {'contract': 'stockagent.source_local_exact_repack.v1',
+            'state': 'new_D_head_committed_from_exact_E_source', 'dataset': dataset,
+            'old_manifest_sha256': expected, 'new_snapshot_id': result['snapshot_id'],
+            'new_manifest_sha256': result['new_manifest_sha256'], 'files': result['files'],
+            'logical_bytes': result['logical_bytes'], 'new_object_count': result['objects'],
+            'pack_layout': 'source-dataset-v1', 'old_release_removed': False,
+            'independent_D_readback': False, 'NAS_accepted': False,
+            'source_mode': 'D_streamed_to_E_dataset_pack', 'private': args.private_source,
+            'observed_at_epoch': time.time()}
+        prepared = stream_repack._prepared_metadata(stage, dataset, expected)
+        if args.historical_snapshot_id:
+            from stockagent.data_sync import historical_repack as history
+            receipt.update(state=history.RECEIPT_STATE, moving_head_updated=False,
+                           historical_protection=result['historical_protection'], comparison=comparison)
+        if prepared.get('packed_format') == 'content-alias-v3':
+            receipt.update(packed_format='content-alias-v3', unique_content_sha_streamed=True,
+                           all_original_occurrences_reread=False,
+                           candidate_sha256=prepared['candidate_identity_sha256'])
+        if prepared.get('packed_format') == 'historical-shared-v1':
+            shared = json.loads((stage/'shared-content.json').read_bytes())
+            receipt.update(packed_format=prepared['packed_format'],shared_content={key:shared[key] for key in
+                ('identity_sha256','reused_files','reused_logical_bytes','new_unique_files','new_unique_logical_bytes')},
+                streaming_D_readback=json.loads((stage/'shared-readback.json').read_bytes())['identity_sha256'])
+        # The E copies are temporary after D publication. Keep the exact journal
+        # and receipt; the queue retries cleanup if interrupted before its receipt.
+        cleanup = (stream_repack.cleanup_stage(cold, stage, receipt, guard=guard,
+                       historical_retention_state=Path('/var/lib/stockagent-packed-retention'))
+                   if args.historical_snapshot_id else cleanup_completed_stage(cold, stage, receipt, guard=guard))
+        receipt['E_stage_cleanup'] = cleanup
+        if scratch_loan:
+            receipt['E_scratch_loan'] = {'reserved_peak_bytes': budget,
+                                        'guest_limit_bytes': credited_bytes,
+                                        'native_physical_floor_bytes': admit_config['minimum_free_bytes']}
+        receipt['resumed_existing_stage'] = resumed
+        receipt['single_run_duration_seconds'] = None if resumed else round(time.monotonic()-started, 3)
+        atomic_write_json(receipt_root/(result['new_manifest_sha256']+'.json'), receipt, durable=True)
     print(json.dumps(receipt, ensure_ascii=False))
     return 0
 

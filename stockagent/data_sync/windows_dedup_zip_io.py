@@ -17,13 +17,15 @@ from stockagent.data_sync.desync_snapshots import SnapshotError
 
 SCRIPT = Path(__file__).resolve().parents[2]/'scripts/windows_dedup_zip_io.ps1'
 _CAS = re.compile(r'^D:\\stockagent-cold-primary\\packed\\objects\\packs\\([0-9a-f]{2})\\([0-9a-f]{64})\.zip$', re.I)
-_FIXTURE = re.compile(r'^D:\\stockagent-completed-benchmark-scratch\\stockagent-zip-reader-probe-[a-z0-9_]{8}\\pack-[0-9]+\.zip$', re.I)
+_FIXTURE = re.compile(r'^D:\\(?:stockagent-cold-primary\\)?stockagent-completed-benchmark-scratch\\'
+                      r'stockagent-zip-reader-probe-[a-z0-9_]{8}\\pack-[0-9]+\.zip$', re.I)
 
 
 @contextmanager
-def binary_zip_members(groups, *, allow_fixture=False):
+def binary_zip_members(groups, *, allow_fixture=False, maximum_bytes=128 * 1024**2):
     """Stream bounded selected entries; source ZIP encoded SHA is not reread."""
-    if (type(allow_fixture) is not bool or not isinstance(groups, list) or not 1 <= len(groups) <= 16):
+    if (type(allow_fixture) is not bool or not isinstance(groups, list) or not 1 <= len(groups) <= 16
+            or type(maximum_bytes) is not int or not 0 < maximum_bytes <= 2 * 1024**3):
         raise SnapshotError('native ZIP group bound is invalid')
     _check_d_primary_mount(Path('/srv/stockagent-packed'))
     configs, signatures, total, member_count, seen_paths = [], [], 0, 0, set()
@@ -52,7 +54,7 @@ def binary_zip_members(groups, *, allow_fixture=False):
             name, size = item.get('name'), item.get('size')
             if (not isinstance(name, str) or '\x00' in name
                     or p._safe_relative_path(name, 'native ZIP member').as_posix() != name
-                    or name in names or type(size) is not int or not 0 <= size <= 128*1024**2):
+                    or name in names or type(size) is not int or not 0 <= size <= maximum_bytes):
                 raise SnapshotError('native ZIP member descriptor is invalid')
             names.add(name)
             selected.append({'name': name, 'size': size})
@@ -60,7 +62,7 @@ def binary_zip_members(groups, *, allow_fixture=False):
             member_count += 1
         signatures.append((path, before))
         configs.append({'path': native, 'expected_bytes': expected, 'members': selected, 'fixture': fixture})
-    if member_count > 2048 or total > 128*1024**2:
+    if member_count > 2048 or total > maximum_bytes:
         raise SnapshotError('native ZIP member batch exceeds its size or count bound')
     encoded = base64.b64encode(SCRIPT.read_text().encode('utf-16le')).decode('ascii')
     environment = w._windows_process_environment()
@@ -70,6 +72,7 @@ def binary_zip_members(groups, *, allow_fixture=False):
         process = subprocess.Popen([w.POWERSHELL, '-NoLogo', '-NoProfile', '-NonInteractive',
                                     '-EncodedCommand', encoded], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=errors, env=environment)
+        w._expand_native_stdout_pipe(process.stdout)
         process.stdin.write(json.dumps({'groups': configs}, ensure_ascii=True).encode('utf-8')+b'\n')
         process.stdin.close()
         reader = w._IdleBoundedReader(process.stdout, 120)

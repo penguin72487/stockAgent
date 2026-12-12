@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import sqlite3
 import zipfile
 from contextlib import contextmanager
@@ -214,6 +215,72 @@ def test_handoff_retirement_rejects_substituted_equal_size_journal_member(tmp_pa
         handoff.retire(source, stage, 'fixture', old.manifest_sha256, index,
                        **kwargs, process_check=lambda _paths: [])
     assert (source/'nested/a.parquet').exists() and (source/'nested/b.bin').exists()
+
+
+def test_retirement_planning_anchored_parents_preserve_order_and_complete_metadata(tmp_path):
+    source = tmp_path/'source'
+    rows = []
+    expected = []
+    for number in range(520):
+        # Interleaved parents cross both the grouping and 256-row boundaries.
+        target = source/f'group-{number % 3}'/f'{number:04}.bin'
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(bytes([number % 251]) * (number % 17))
+        row = (target.relative_to(source).as_posix(), 'retained signature', target.stat().st_size)
+        rows.append(row)
+        expected.append((row, workspace_relocation.signature(target), target.stat().st_blocks))
+    actual = [(row, workspace_relocation.signature_from_stat(info), info.st_blocks)
+              for row, info in handoff._retirement_planning_rows(source, iter(rows))]
+    assert actual == expected
+
+
+@pytest.mark.parametrize('replacement', ['directory', 'symlink'])
+def test_retirement_planning_rejects_parent_replacement_before_journal_or_unlink(
+        tmp_path, monkeypatch, replacement):
+    source, cold, stage, index, old, kwargs = fixture(tmp_path, monkeypatch)
+    handoff.prepare(cold, source, stage, 'fixture', old.manifest_sha256, index, **kwargs)
+    original_stat = os.stat
+    moved = False
+    def changed_parent(path, *args, **options):
+        nonlocal moved
+        result = original_stat(path, *args, **options)
+        if options.get('dir_fd') is not None and path == 'a.parquet' and not moved:
+            moved = True
+            (source/'nested').rename(source/'retained-original')
+            if replacement == 'symlink':
+                (source/'nested').symlink_to(source/'retained-original', target_is_directory=True)
+            else:
+                (source/'nested').mkdir()
+        return result
+    monkeypatch.setattr(os, 'stat', changed_parent)
+    with pytest.raises(SnapshotError, match='planning parent changed'):
+        handoff.retire(source, stage, 'fixture', old.manifest_sha256, index,
+                       **kwargs, process_check=lambda _paths: [])
+    assert moved
+    assert not (stage/'C-payload-retirement.sqlite').exists()
+    assert (source/'retained-original/a.parquet').read_bytes() == b'first-value'*4
+    assert (source/'retained-original/b.bin').read_bytes() == b'second-value'*4
+    assert (source/'.download.lock').is_file()
+    assert packed.resolve_latest_packed(cold, 'fixture').manifest_sha256 == old.manifest_sha256
+
+
+def test_retirement_rechecks_current_leaf_after_anchored_readonly_planning(tmp_path, monkeypatch):
+    source, cold, stage, index, old, kwargs = fixture(tmp_path, monkeypatch)
+    handoff.prepare(cold, source, stage, 'fixture', old.manifest_sha256, index, **kwargs)
+    changed = False
+    def guard():
+        nonlocal changed
+        if (stage/'C-payload-retirement.sqlite').exists() and not changed:
+            changed = True
+            (source/'nested/a.parquet').write_bytes(b'new unique value')
+    with pytest.raises(SnapshotError, match='changed before unlink'):
+        handoff.retire(source, stage, 'fixture', old.manifest_sha256, index,
+                       **kwargs, process_check=lambda _paths: [], guard=guard)
+    assert changed
+    assert (source/'nested/a.parquet').read_bytes() == b'new unique value'
+    assert (source/'nested/b.bin').read_bytes() == b'second-value'*4
+    with sqlite3.connect(stage/'C-payload-retirement.sqlite') as db:
+        assert db.execute('SELECT count(*) FROM files WHERE state=2').fetchone()[0] == 0
 
 
 @pytest.mark.parametrize('retire', [False, True])

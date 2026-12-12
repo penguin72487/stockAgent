@@ -7,8 +7,9 @@ The published projection contains neither connection details nor absolute paths.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, wait as wait_futures
 import contextlib
+import copy
 from datetime import datetime, time as datetime_time, timezone
 import fcntl
 import hashlib
@@ -26,6 +27,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from stockagent.data_sync.desync_snapshots import SnapshotError, atomic_write_json
+from stockagent.data_sync.storage_progress import MAX_METADATA_BYTES as OPERATION_METADATA_LIMIT
 from stockagent.data_sync.storage_progress import public_status as public_operations
 from stockagent.data_sync.storage_progress import metadata as operation_metadata
 from stockagent.data_sync.storage_runtime import REMOTE_RUNTIME, public_status as public_runtime
@@ -391,6 +393,13 @@ def resolve_roots(config: dict, repo: Path) -> list[dict]:
     unique = []
     for row in sorted(roots, key=lambda r: (len(Path(r["path"]).parts), r["path"])):
         path = Path(row["path"])
+        from stockagent.data_sync import working_set_policy
+        if (path == working_set_policy.C_ROOT_VIEW
+                and path.exists() and path.samefile(working_set_policy.C_REFERENCE_ROOT)):
+            # Nonrecursive retirement view of the same C home inodes, not a
+            # second store. Scanning it repeats all SDK metadata and competes
+            # with the source index that is required for actual reclamation.
+            continue
         if any(path == Path(r["path"]) or Path(r["path"]) in path.parents for r in unique):
             continue
         if path.is_dir() and not path.is_symlink():
@@ -429,7 +438,7 @@ def census_root_order(roots: list[dict], previous: dict | None) -> list[dict]:
 
 
 def census_fingerprint(config: dict, volume: dict, remote: dict | None) -> str:
-    scope = {"version": 2, "volume": volume, "depth": config["classification_depth"]}
+    scope = {"version": 3, "volume": volume, "depth": config["classification_depth"]}
     if volume.get('id') in {'penguin-wsl', 'penguin-workspace'}:
         options = config.get('operations', {})
         path = options.get('provider_workspace_registry') if isinstance(options, dict) else None
@@ -758,6 +767,52 @@ def public_efficiency(value: dict) -> dict | None:
         "production_codec_changed": value.get("production_codec_changed") is True}
 
 
+def public_return_capacity(value, *, now):
+    """Project one local, bounded physical allocation receipt without revealing object identities."""
+    if not isinstance(value, dict) or value.get("contract") != "stockagent.archive_return_capacity_recovery.v1":
+        return None
+    stamp, verified = value.get("observed_at_epoch"), value.get("last_verified_epoch")
+    states = {"inventory_scanning","awaiting_eligible_object","waiting_owner","encoding",
+              "retry_scheduled","temporary_space_in_use","verified","changed","excluded",
+              "queue_drained","runway_funded","waiting_return_observation","intent_reconciled","stable_skipped"}
+    if (value.get("state") not in states or value.get("codec") != "XPRESS16K"
+            or type(value.get("source_objects_deleted")) is not int or value["source_objects_deleted"] != 0
+            or type(stamp) not in (float,int) or not 0 < stamp <= now+120):
+        return None
+    metrics = {k:nonnegative(value.get(k)) for k in
+               ("verified_objects","verified_logical_bytes","reclaimed_D_allocated_bytes","active_object_bytes",
+                "already_encoded_objects")}
+    if any(metrics[k] is None for k in ("verified_objects","verified_logical_bytes","reclaimed_D_allocated_bytes")):
+        return None
+    if metrics["verified_objects"] and (type(verified) not in (float,int) or not 0 < verified <= stamp+1):
+        return None
+    as_utc = lambda value: datetime.fromtimestamp(value, timezone.utc).isoformat()
+    low,high = (value.get(k) for k in ("overlapping_finish_epoch","serial_finish_epoch"))
+    eta = ({"overlap_at_utc":as_utc(low),"serial_at_utc":as_utc(high)}
+           if all(type(v) in (int,float) for v in (low,high)) and now-stamp<=300
+           and stamp<=low<=high<=stamp+20*366*86400 else None)
+    blockers = {"dataset_versions","source_replication","catalog","public_publisher","private_publisher",
+                "active_object_reader","windows_transport","native_readback","prepared_writer"}
+    shortfall = nonnegative(value.get("prepared_shortfall_bytes"))
+    required = nonnegative(value.get("prepared_required_free_bytes"))
+    prepared = ({"prepared_install": {"shortfall_bytes": shortfall, "required_available_bytes": required}}
+                if shortfall is not None and required is not None and 0 <= shortfall <= required else {})
+    source = value.get('D_source_dataset')
+    source_publication = {}
+    from stockagent.data_sync.archive_schedule import RESUMABLE_SOURCE_PUBLICATIONS
+    if isinstance(source, str) and source in RESUMABLE_SOURCE_PUBLICATIONS:
+        required = nonnegative(value.get('D_source_target_bytes'))
+        shortfall = nonnegative(value.get('D_source_shortfall_bytes'))
+        estimate = value.get('D_source_eta_epoch')
+        if required is not None and shortfall is not None and shortfall <= required:
+            source_publication['source_publication'] = {'dataset':source, 'shortfall_bytes':shortfall,
+                'required_available_bytes':required, 'eta_at_utc':as_utc(estimate)
+                if type(estimate) in (float,int) and now-stamp<=300 and stamp<estimate<=stamp+366*86400 else None}
+    return {**metrics, **prepared, **source_publication, "state":value["state"],"observed_at_utc":as_utc(stamp),"stale":now-stamp>300,
+            "last_verified_at_utc":as_utc(verified) if metrics["verified_objects"] else None,
+            "blocker":value.get("blocker") if value.get("blocker") in blockers else None,"eta":eta}
+
+
 def public_cold_tiers(value, *, now: float) -> dict | None:
     if not isinstance(value, dict) or value.get("contract") != "stockagent.cold_tiers.v1":
         return None
@@ -765,7 +820,7 @@ def public_cold_tiers(value, *, now: float) -> dict | None:
     if type(observed) not in (int, float) or not 0 < observed <= now + 300:
         return None
     allowed = {"outside_daily_window", "waiting_d_capacity", "waiting_publication_window", "waiting_migration_priority",
-               "bounded_cycle_complete", "partial_failures_preserved", "existing_tier_owner_busy"}
+               "bounded_cycle_complete", "partial_failures_preserved", "existing_tier_owner_busy", "waiting_local_objects"}
     state = value.get("state") if value.get("state") in allowed else "unknown"
     schedule = value.get("schedule") if isinstance(value.get("schedule"), dict) else {}
     start, end, stable = (schedule.get(key) for key in
@@ -783,10 +838,12 @@ def public_cold_tiers(value, *, now: float) -> dict | None:
             and 0 < last["observed_at_epoch"] <= now + 300):
         work = {"observed_at_utc": datetime.fromtimestamp(last["observed_at_epoch"], timezone.utc).isoformat(),
                 **{key: nonnegative(last.get(key)) for key in
-                   ("objects_completed", "logical_bytes_processed", "allocation_bytes_saved", "failed_intents")}}
+                   ("objects_completed", "logical_bytes_processed", "allocation_bytes_saved", "failed_intents",
+                    "deferred_missing_members", "intents_with_missing_members")}}
     return {"state": state, "observed_at_utc": datetime.fromtimestamp(observed, timezone.utc).isoformat(),
             "stale": now - observed > 900, "schedule": schedule, "last_work_cycle": work,
-            "scope": "last_bounded_cycle_not_whole_lake_or_NAS", "original_objects_deleted": 0}
+            "scope": "last_bounded_cycle_not_whole_lake_or_NAS", "original_objects_deleted": 0,
+            "return_capacity_recovery":public_return_capacity(value.get("return_capacity_recovery"),now=now)}
 
 
 def public_status(value: dict, *, now: float | None = None) -> dict:
@@ -798,7 +855,7 @@ def public_status(value: dict, *, now: float | None = None) -> dict:
     from stockagent.data_sync.d_backup_inventory import public_progress as public_d_backup_progress
     from stockagent.data_sync.d_backup_inventory import public_status as public_d_backup_inventory
     from stockagent.data_sync.d_backup_inventory import public_pack_trial as public_d_pack_trial
-    from stockagent.data_sync.d_pack_layout_inventory import public_status as public_d_pack_layout
+    from stockagent.data_sync.d_pack_layout_inventory import public_status as public_d_pack_layout, public_progress as public_d_pack_progress
     now = time.time() if now is None else now
     if value.get("contract") != CONTRACT:
         value = {}
@@ -851,7 +908,8 @@ def public_status(value: dict, *, now: float | None = None) -> dict:
             'transport_relocation_owner_active',
             'source_local_migration_active',
             'provider_workspace_owner_active', 'provider_workspace_observation_unavailable',
-            'tw_opening_guard_active', 'tw_opening_guard_unknown'} else None
+            'tw_opening_guard_active', 'tw_opening_guard_unknown',
+            'tw_trading_guard_active', 'tw_trading_guard_unknown'} else None
         nodes[owner]["volumes"].append({"id": identity, "label": label, "role": role, "capacity": projected_cap,
             "classification": classification, "contained_in": row.get("contained_in") if row.get("contained_in") in VOLUMES else None})
     projected = {row["id"]: row for node in nodes.values() for row in node["volumes"]}
@@ -877,17 +935,53 @@ def public_status(value: dict, *, now: float | None = None) -> dict:
         windows_wsl_accounting(rows.get(backing['id'], {}).get('capacity', {}))
         if backing is not None and fresh(backing['capacity']) and fresh(guest['capacity'])
         else {'state': 'unknown'})
+    workspace = projected['penguin-workspace']
+    workspace_backing = projected['penguin-e']
+    workspace_available = (min(workspace['capacity']['available_bytes'], workspace_backing['capacity']['available_bytes'])
+        if workspace.get('contained_in') == 'penguin-e' and fresh(workspace['capacity'])
+        and fresh(workspace_backing['capacity']) else None)
+    workspace['writable_headroom'] = {
+        'state': 'measured' if workspace_available is not None else 'unknown',
+        'available_bytes': workspace_available, 'backing_volume_id': 'penguin-e',
+        'basis': 'minimum_guest_and_backing_available_bytes', 'conservative': True,
+        'includes_application_reserve': False}
+    from stockagent.data_sync.archive_footprint import public_daily_activity
+    operations = public_operations(value.get('operations'), now=now)
+    layout = public_d_pack_layout(value.get('d_pack_layout'), now=now)
+    if layout and (layout.get('encoded_footprint') is None or layout.get('stale')):
+        from stockagent.data_sync.archive_footprint import public_footprint
+        cached = value.get('cached_archive_footprint')
+        if isinstance(cached, dict) and cached.get('basis') == 'individual_namespace_receipts':
+            first, last = epoch(cached.get('earliest_observation_utc')), epoch(cached.get('observed_at_utc'))
+            newer = not layout.get('encoded_footprint') or (last and last > epoch(layout['observed_at_utc']))
+            if (newer and first and last and first <= last <= now+120
+                    and cached.get('roster_observed_at_utc') == value['d_pack_layout'].get('observed_at_utc')):
+                estimate = public_footprint(cached, observed_at=cached['observed_at_utc'],
+                                            incomplete=cached.get('incomplete_datasets'))
+                if estimate is not None:
+                    layout['encoded_footprint'] = {**estimate, 'basis':'individual_namespace_receipts',
+                        'earliest_observation_utc':datetime.fromtimestamp(first, timezone.utc).isoformat(),
+                        'stale':now-first > 12*3600}
+    from stockagent.data_sync.frozen_sqlite_status import public as public_frozen_sqlite
+    from stockagent.data_sync.archive_return_progress import public as public_archive_return
     return {"contract": CONTRACT, "read_only": True, "production_control_possible": False,
+        "archive_return":public_archive_return(value.get("archive_return"),now=now),
+        "frozen_sqlite":public_frozen_sqlite(value.get('frozen_sqlite')),
         "generated_at_utc": value.get("generated_at_utc") if epoch(value.get("generated_at_utc")) else None,
         "capacity_interval_seconds": 60, "classification_interval_seconds": interval,
         "nodes": list(nodes.values()), "aggregate_capacity_bytes": None,
         "efficiency": public_efficiency(value.get("efficiency")) if isinstance(value.get("efficiency"), dict) else None,
         "cold_tiers": public_cold_tiers(value.get("cold_tiers"), now=now),
         "d_backup_inventory": public_d_backup_inventory(value.get("d_backup_inventory"), now=now),
-        "d_pack_layout": public_d_pack_layout(value.get("d_pack_layout"), now=now),
+        "d_pack_layout": layout,
+        "source_daily_activity": public_daily_activity(value.get('source_daily_capacity'), now=now),
+        "d_pack_layout_progress": public_d_pack_progress(value.get("d_pack_layout_progress"), now=now),
         "d_backup_inventory_progress": public_d_backup_progress(value.get("d_backup_inventory_progress"), now=now),
         "d_pack_trial": public_d_pack_trial(value.get("d_pack_trial")),
-        "operations": public_operations(value.get("operations"), now=now),
+        "operations": operations,
+        "local_architecture": local_architecture(projected, operations, layout,
+            value.get('metadata_scratch_maintenance'), now=now,
+            c_inventory=value.get('c_wsl_inventory')),
         "runtime": public_runtime(value.get("runtime"), now=now),
         "definitions": {"capacity": "磁碟整體實測容量；NAS 可能與他人共享。未量測不當作零。",
             "classification": "已登錄專案目錄的實際配置空間；單次掃描內 hardlink 只算一次。部分清點的 ≥ 是已量測下限，未掃描不當作零；掃描不是原子快照。",
@@ -895,6 +989,190 @@ def public_status(value: dict, *, now: float | None = None) -> dict:
             "writable_headroom": "保守寫入餘量取近期客體與 Windows 實體磁碟可用空間的較小值；未估算 VHD 內已配置區塊可重用量，未扣各服務保留量，也不保證其他程式不會同時寫入。缺少近期任一量測時不推測。",
             "host_storage_accounting": "按原生 VHD 實體配置區分 WSL、其他 WSL 及 Windows／其他檔案。WSL 配置上限包含既有占用，不是額外可用空間；客體可用與主機新增配置空間分開呈現。",
             "retirement": "目錄大小與壓縮率不是可刪除空間；需另通過引用、恢復、收據及來源保護檢查。"}}
+
+
+C_WSL_INVENTORY_LABELS = {
+    'old-live-candidates': '舊當沖、YTD 與復原候選',
+    'minute-parity-cache': '分鐘交易驗證快取',
+    'tw-public-source': '現行台股來源及規則資料',
+    'futures-v8-preparation': '期貨 v8 準備資料',
+    'service-code-releases': '服務程式固定版本',
+    'overnight-history': '隔夜策略歷史維運資料',
+    'strategy-switch': '策略切換與回滾證據',
+    'finlab-local-db': 'FinLab 本機資料快取',
+    'shioaji-sdk-cache': '永豐 SDK 分鐘與逐筆資料快取',
+    'cold-materialized': '冷庫按需還原工作副本',
+    'legacy-hot': '舊 hot 目錄',
+    'python-environments': 'Python／Mamba 環境與套件',
+    'codex-history': 'Codex 工作紀錄',
+    'temporary-test-workspaces': '暫存測試、診斷與工作目錄',
+}
+C_WSL_INVENTORY_REASONS = {
+    'automatic_migration': '已核對引用，沿原 E 封裝、D 發布及回收排程逐份接續',
+    'active_service': '現行服務設定或程序仍引用，保留服務所需資料',
+    'fixed_source_required': '需先固定完整資料集版本與讀取交接，尚未通過回收檢查',
+    'runtime_versions': '保留現行服務與救援版本，舊版本待逐項引用核對',
+    'source_cache': '來源快取與下載器讀取尚需交接，不能僅由大小判定可刪',
+    'cache_original_owner': '沿原快取租約、版本 pin、冷庫完整性及程序檢查決定回收',
+    'shared_or_unclassified': '包含共用 inode 或尚待來源確認的內容，保留後續清查',
+    'runtime_environment': '程式執行環境，本批資料集封存不搬移環境',
+    'user_work_history': '工作與對話紀錄，本批資料封存保留',
+    'temporary_review': '需逐個辨認測試副本與仍需保留的診斷／救援內容，不整根刪除',
+}
+
+C_DATA_ROOTS = {
+    'data_news_fulltext': ('news-fulltext-local',),
+    'data_openBB': ('local-openbb', 'openbb-state', 'openbb-compact'),
+    'data_tw_futures': ('local-tw-futures', 'tw-futures', 'tw-futures-margin-sources'),
+    'data_tw_index_derivatives_ticks': ('local-tw-index-derivatives-ticks', 'tw-index-derivatives-ticks'),
+    'data_tw_index_futures': ('tw-futures-prepared', 'tw-index-futures'),
+    'data_tw_index_options_daily': ('tw-index-options-daily',),
+    'data_tw_microstructure': ('local-tw-microstructure', 'tw-microstructure-captures-cold'),
+    'data_tw_minute': ('local-tw-minute', 'tw-minute-research', 'tw-minute-source'),
+    'data_tw_public': ('local-tw-public', 'tw-public'),
+    'data_tw_shioaji_history': ('tw-shioaji-history',),
+}
+
+
+def _public_c_data_roots(value, tasks, now):
+    if not isinstance(value, dict) or value.get('contract') != 'stockagent.c_data_roots.v1':
+        return None
+    stamped = value.get('observed_at_utc')
+    observed = epoch(stamped)
+    if observed is None or observed > now + 120:
+        return None
+    records = value.get('roots')
+    if not isinstance(records, dict) or len(records) > len(C_DATA_ROOTS):
+        return None
+    rows = []
+    for name, subjects in C_DATA_ROOTS.items():
+        record = records.get(name, {})
+        if not isinstance(record, dict):
+            record = {}
+        scan = record.get('scan_state')
+        scan = scan if scan in ('complete', 'partial', 'running') else 'unmeasured'
+        # These tasks already passed the public operation sanitizer. Prefer live
+        # work over standing queue entries, while keeping the dataset separate
+        # from the size of the directory that happens to contain it.
+        linked = [item for item in tasks if item.get('subject') in subjects
+                  and not item.get('progress_stale') and item.get('state') in ('running','blocked','waiting')]
+        states = ('running', 'blocked', 'waiting')
+        selected = min(linked, key=lambda item: states.index(item['state']), default={})
+        cold_at = record.get('D_manifest_at_utc')
+        cold_epoch = epoch(cold_at)
+        reason = record.get('retention_reason')
+        rows.append({'id': name, 'scan_state': scan,
+                     'allocated_bytes': nonnegative(record.get('allocated_bytes')) if scan != 'unmeasured' else None,
+                     'parts_measured': nonnegative(record.get('parts_measured')),
+                     'parts_total': nonnegative(record.get('parts_total')),
+                     'previous_E_handoffs': nonnegative(record.get('previous_E_handoffs')),
+                     'D_manifest_at_utc': cold_at if cold_epoch is not None and cold_epoch <= now+120 else None,
+                     'retention_reason': C_WSL_INVENTORY_REASONS.get(reason) if isinstance(reason, str) else None,
+                     'task': {key: selected.get(key) for key in ('state','phase_label','reason','eta')} if selected else None})
+    return {'observed_at_utc': stamped, 'stale': now-observed>86400, 'rows': rows}
+
+
+def public_c_wsl_inventory(value, operations, *, now):
+    """Display a bounded recorded census; HTTP does not scan or authorize GC."""
+    if not isinstance(value, dict) or value.get('contract') != 'stockagent.c_wsl_inventory.v1':
+        return None
+    stamp = epoch(value.get('observed_at_utc'))
+    if stamp is None or stamp > now+120:
+        return None
+    raw = value.get('rows')
+    if not isinstance(raw, list) or len(raw)>len(C_WSL_INVENTORY_LABELS):
+        return None
+    tasks = operations.get('tasks', [])
+    candidates = [r for r in tasks if str(r.get('subject', '')).startswith('offline-candidate-oct')]
+    worksets = {
+        'minute-parity-cache': 'offline-workset-minute-parity',
+        'finlab-local-db': 'offline-workset-finlab-sdk',
+        'shioaji-sdk-cache': 'offline-workset-shioaji-sdk',
+        'futures-v8-preparation': 'offline-workset-futures-',
+        'overnight-history': 'offline-workset-overnight-research',
+        'strategy-switch': 'offline-workset-strategy-research',
+    }
+    rows, seen = [], set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        identity, reason = item.get('id'), item.get('reason')
+        if identity not in C_WSL_INVENTORY_LABELS or identity in seen or reason not in C_WSL_INVENTORY_REASONS:
+            continue
+        seen.add(identity)
+        row = {'id': identity, 'label': C_WSL_INVENTORY_LABELS[identity],
+               'allocated_bytes': nonnegative(item.get('allocated_bytes')),
+               'reason_code': reason, 'reason': C_WSL_INVENTORY_REASONS[reason]}
+        if identity == 'old-live-candidates':
+            row.update(enrolled_datasets=len(candidates), completed_datasets=sum(r.get('complete_evidence') is True for r in candidates),
+                reclaimed_allocated_bytes=sum(r.get('metrics', {}).get('reclaimed_allocated_bytes', 0)
+                    for r in candidates if r.get('complete_evidence')))
+        elif identity in worksets:
+            subject=worksets[identity]
+            selected=[r for r in tasks if (str(r.get('subject','')).startswith(subject)
+                if identity=='futures-v8-preparation' else r.get('subject')==subject)]
+            if selected:
+                row.update(enrolled_datasets=len(selected),completed_datasets=sum(r.get('complete_evidence') is True for r in selected),
+                    reclaimed_allocated_bytes=sum(r.get('metrics',{}).get('reclaimed_allocated_bytes',0) or 0
+                        for r in selected if r.get('complete_evidence')),
+                    E_working_copies=sum(r.get('metrics',{}).get('candidate_mutable_E_workspace')==1 for r in selected),
+                    reason_code='automatic_migration',reason='原工作集排程逐份封裝與交接；E 新寫入另行保護，不以舊 D 版本授權刪除')
+        rows.append(row)
+    return {'contract': value['contract'], 'observed_at_utc': value['observed_at_utc'],
+            'stale': now-stamp>86400, 'scope': 'selected_C_roots_non_atomic',
+            'full_scan_complete': value.get('full_scan_complete') is True,
+            'rows': rows, 'source_roots': _public_c_data_roots(value.get('source_roots'), tasks, now),
+            'addition_permitted': False, 'deletion_authorized': False}
+
+
+def local_architecture(volumes, operations, layout, scratch, *, now, c_inventory=None):
+    """Small source-backed local plan; no new scan, capacity sum or GC authority."""
+    roles = []
+    for key, label, purpose in (
+        ('penguin-wsl', 'C／WSL 服務', '程式、現行帳本、控制庫及服務必要工作集'),
+        ('penguin-workspace', 'E SSD 增量與工作集', '接收下載與服務增量，整理封包，按需從 D 解出工作集'),
+        ('penguin-d', 'D HDD 冷庫正本', '每個資料集按來源集中封裝，相同內容由固定版本清冊共用')):
+        volume = volumes[key]; cap = volume['capacity']; group = volume['classification']
+        fresh = cap['state'] == 'measured' and cap['complete']
+        headroom = volume.get('writable_headroom', {}).get('available_bytes') if key != 'penguin-d' else (
+            cap['available_bytes'] if fresh else None)
+        roles.append({'id': key, 'label': label, 'purpose': purpose,
+            'used_bytes': cap['used_bytes'] if fresh else None,
+            'available_bytes': headroom, 'capacity_observed_at_utc': cap['observed_at_utc'],
+            'classified_bytes': group['allocated_bytes'], 'classification_state': group['state'],
+            'classification_stale': group['stale'], 'classification_observed_at_utc': group['observed_at_utc'],
+            'classification_is_lower_bound': group['allocated_bytes_is_lower_bound']})
+    tasks = operations.get('tasks', [])
+    staged = next((row for row in tasks if row.get('kind') == 'staged_cold_attribution'), {})
+    metrics = staged.get('metrics', {})
+    counters = {state: sum(row.get('state') == state for row in tasks
+        if row.get('kind') in {'source_repack_retirement', 'source_local_repack_queue',
+            'historical_source_repack', 'workspace_source_handoff', 'handoff_private_retirement'})
+        for state in ('running', 'waiting', 'blocked')}
+    empty = {'state': 'unknown', 'allocated_bytes_reclaimed': None, 'observed_at_utc': None}
+    if (isinstance(scratch, dict) and scratch.get('contract') == 'stockagent.empty_metadata_maintenance.v1'
+            and scratch.get('source_data_files_deleted') == 0 and scratch.get('cold_objects_deleted') == 0
+            and type(scratch.get('observed_at_epoch')) in (int, float)
+            and math.isfinite(scratch['observed_at_epoch']) and 0 <= now-scratch['observed_at_epoch'] <= 86400):
+        empty = {'state': scratch.get('state') if scratch.get('state') in {'checking', 'checked'} else 'unknown',
+            'allocated_bytes_reclaimed': nonnegative(scratch.get('allocated_bytes_reclaimed')),
+            'cumulative_allocated_bytes_reclaimed': nonnegative(scratch.get('cumulative_allocated_bytes_reclaimed')),
+            'retired_indexes_total': nonnegative(scratch.get('retired_indexes_total')),
+            'observed_at_utc': datetime.fromtimestamp(scratch['observed_at_epoch'], timezone.utc).isoformat()}
+    return {'contract': 'stockagent.local_storage_architecture.v1', 'roles': roles,
+        'scope': 'penguin_local', 'capacity_addition_permitted': False, 'deletion_authorized': False,
+        'operations_observed_at_utc': operations.get('observed_at_utc'),
+        'operations_stale': operations.get('state') == 'stale', 'queued_work': counters,
+        'unknown_objects': nonnegative(metrics.get('staged_source_unresolved_objects')),
+        'unknown_bytes': nonnegative(metrics.get('staged_source_unresolved_bytes')),
+        'local_only_lookup': metrics.get('staged_local_lookup_only') == 1,
+        'general_raw_retirement_enabled': (operations.get('archive_policy') or {}).get('general_raw_retirement_enabled') is True,
+        'layout_observed_at_utc': layout.get('observed_at_utc') if layout else None,
+        'encoded_footprint': layout.get('encoded_footprint') if layout else None,
+        'empty_metadata_maintenance': empty,
+        'c_wsl_inventory': public_c_wsl_inventory(c_inventory, operations, now=now),
+        'completion_at_utc': None,
+        'completion_reason': 'pending_source_identity_and_active_reference_handoffs'}
 
 
 def load_config(path: Path) -> dict:
@@ -1012,6 +1290,84 @@ def trading_opening_census_reason(repo: Path, *, now: datetime | None = None) ->
     return 'tw_opening_guard_unknown' if in_fallback_window else None
 
 
+def trading_storage_census_reason(repo: Path, *, now: datetime | None=None) -> str | None:
+    """Penguin's optional recursive scans share the maintenance trading gate."""
+    if repo.resolve() != Path(__file__).resolve().parents[2]:
+        return None
+    observed=now or datetime.now(timezone.utc)
+    if observed.tzinfo is None:
+        raise ValueError('storage_guard_clock_requires_timezone')
+    local=observed.astimezone(ZoneInfo('Asia/Taipei'))
+    if not datetime_time(8,0) <= local.time().replace(tzinfo=None) < datetime_time(13,30):
+        return None
+    try:
+        from stockagent.data_sync.storage_progress import _storage_priority_window_end
+        return ('tw_trading_guard_active' if _storage_priority_window_end(
+            observed.timestamp(),minimum_runway_minutes=20) is not None else None)
+    except (OSError,ValueError,RuntimeError,TypeError,KeyError):
+        return 'tw_trading_guard_unknown'
+
+
+def _selected_dataset_operation(root: Path):
+    from stockagent.data_sync.dataset_migration import CONTRACT as MIGRATION
+
+    current = operation_metadata(root/'current.json')
+    directory = current.get('operation_directory')
+    if current.get('contract') != MIGRATION or not isinstance(directory, str):
+        return None
+    directory = Path(directory)
+    if (directory.parent != root/'operations' or directory.is_symlink()
+            or directory.resolve(strict=True) != directory):
+        return None
+    return current, directory
+
+
+def _dataset_owner_source_on_e(volume: dict) -> bool:
+    """Read-only device separation for C du; never publication/GC authority."""
+    if volume.get('id')!='penguin-wsl' or not isinstance(volume.get('path'),str):
+        return False
+    from stockagent.data_sync.dataset_migration import CONTRACT as MIGRATION, migration_owner_observation
+    from stockagent.data_sync import workspace_volume
+    try:
+        selection = _selected_dataset_operation(DATASET_VERSION_OWNER_DIRECTORY)
+        if selection is None:
+            return False
+        current, directory = selection
+        progress=operation_metadata(directory/'progress.json', limit=4*OPERATION_METADATA_LIMIT)
+        owner=progress.get('runtime_owner')
+        if (progress.get('contract')!=MIGRATION or progress.get('plan_sha256')!=current.get('plan_sha256')
+                or not isinstance(owner,dict) or not isinstance(owner.get('active_dataset'),str)):
+            return False
+        observed=migration_owner_observation(directory,owner)
+        if not observed.get('lock_held') or not observed.get('process_matches'):
+            return False
+        datasets=progress.get('datasets')
+        if not isinstance(datasets,dict):return False
+        row=datasets.get(owner['active_dataset'],{})
+        if not isinstance(row,dict):return False
+        source=Path(row.get('source',''))
+        if (row.get('state')!='processing' or row.get('attempt_id')!=owner.get('active_attempt_id')
+                or not source.is_absolute() or source.is_symlink() or source.resolve(strict=True)!=source):
+            return False
+        config=workspace_volume.configuration();workspace_volume.check(c=config)
+        return source.stat().st_dev==Path(config['mount_point']).stat().st_dev!=Path(volume['path']).stat().st_dev
+    except (OSError,ValueError,TypeError,KeyError,RuntimeError,subprocess.SubprocessError):
+        return False
+
+
+def _c_census_separate_from_workspace(volume: dict) -> bool:
+    """Only C's du -x may run beside a registered E/D-only queue."""
+    if volume.get('id') != 'penguin-wsl' or not isinstance(volume.get('path'), str):
+        return False
+    from stockagent.data_sync import workspace_volume
+    try:
+        config = workspace_volume.configuration()
+        workspace_volume.check(c=config)
+        return Path(config['mount_point']).stat().st_dev != Path(volume['path']).stat().st_dev
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
 def local_census_priority_reason(volume: dict, repo: Path) -> str | None:
     """Keep optional recursive metadata scans out of a live publication's way.
 
@@ -1023,6 +1379,9 @@ def local_census_priority_reason(volume: dict, repo: Path) -> str | None:
     if opening:
         return opening
     if volume.get('id') in {'penguin-wsl', 'penguin-d', 'penguin-workspace'}:
+        trading=trading_storage_census_reason(repo)
+        if trading:
+            return trading
         # A recursive du competes with the exact readback/retirement needed
         # to release D. Reuse bounded owner observations, never walk payloads
         # to decide whether another payload walk should start.
@@ -1036,6 +1395,19 @@ def local_census_priority_reason(volume: dict, repo: Path) -> str | None:
             # Their tiny heartbeat files are observations, not leases: never
             # stop an owner, and let stale/missing observations expire.
             migration = Path(workspace_root)/'migration'
+            replay_owner=migration/'offline-replay-pairs-v1/owner.lock'
+            try:
+                info=replay_owner.lstat()
+                if (not replay_owner.is_symlink() and stat.S_ISREG(info.st_mode)
+                        and info.st_uid==os.geteuid() and info.st_nlink==1):
+                    from stockagent.data_sync.storage_progress import _staging_owner_pid
+                    with Path('/proc/locks').open('rb') as stream:
+                        held=stream.read(4*1024**2+1)
+                    if (len(held)<=4*1024**2 and _staging_owner_pid(held.decode('ascii'),
+                            (os.major(info.st_dev),os.minor(info.st_dev)),info.st_ino)):
+                        return 'source_local_migration_active'
+            except (FileNotFoundError,ProcessLookupError):
+                pass
             statuses = (
                 ('source-local-exact-repack/queue-status.json', 'stockagent.source_local_repack_queue.v1.status'),
                 ('source-local-exact-repack/prepared-install-queue-status.json', 'stockagent.prepared_stream_install_queue.v1'),
@@ -1044,6 +1416,12 @@ def local_census_priority_reason(volume: dict, repo: Path) -> str | None:
                 ('handoff-source-repack-v1/queue-status.json', 'stockagent.handoff_source_repack_queue.v1'),
                 ('handoff-source-repack-v1/D-queue-status.json', 'stockagent.handoff_private_D_queue.v1'),
             )
+            e_d_only = {
+                'source-local-exact-repack/queue-status.json',
+                'source-local-exact-repack/prepared-install-queue-status.json',
+                'handoff-index-archive-v1/D-queue-status.json',
+                'handoff-source-repack-v1/D-queue-status.json',
+            }
             for relative, contract in statuses:
                 status = operation_metadata(migration/relative)
                 stamp, entries = status.get('observed_at_epoch'), status.get('entries')
@@ -1051,6 +1429,8 @@ def local_census_priority_reason(volume: dict, repo: Path) -> str | None:
                         and -60 <= time.time()-stamp <= 180 and isinstance(entries, list)
                         and len(entries) <= 1024
                         and any(isinstance(item, dict) and item.get('state') == 'running' for item in entries)):
+                    if relative in e_d_only and _c_census_separate_from_workspace(volume):
+                        continue
                     return 'source_local_migration_active'
         registry = options.get('provider_workspace_registry')
         if volume.get('id') in {'penguin-wsl', 'penguin-workspace'} and isinstance(registry, str):
@@ -1097,13 +1477,22 @@ def local_census_priority_reason(volume: dict, repo: Path) -> str | None:
                     return 'retirement_wave_lock_unobservable'
     if priority_retirement_wave_pending(repo):
         return 'retirement_wave_pending'
-    if volume.get('id') in {'penguin-wsl', 'penguin-d'}:
+    if volume.get('id') in {'penguin-wsl', 'penguin-d', 'penguin-workspace'}:
+        # Catalog publication may spill its census or seal batches on E even
+        # when the enrolled source files are on C.
         from stockagent.data_sync.dataset_migration import migration_owner_observation
         try:
-            observation = migration_owner_observation(DATASET_VERSION_OWNER_DIRECTORY, None)
+            root = DATASET_VERSION_OWNER_DIRECTORY
+            observation = migration_owner_observation(root, None)
+            # The source may yield the global D turn while retaining the
+            # operation lock for a long C/E inventory or pack.
+            if not observation['lock_held'] and (selection := _selected_dataset_operation(root)) is not None:
+                observation = migration_owner_observation(selection[1], None)
         except (OSError, ValueError):
             return 'dataset_version_owner_unobservable'
         if observation['lock_held']:
+            if _dataset_owner_source_on_e(volume):
+                return None
             return 'dataset_version_owner_active'
     return None
 
@@ -1219,13 +1608,172 @@ class SingleFlightCapacityProbe:
                     return
 
 
+class SingleFlightOperationsProbe:
+    """A slow receipt census must not block capacity/runtime publication.
+
+    Only one read-only collection runs, with its own immutable input context.
+    Until it finishes, both metadata and rate history keep their original
+    clocks. Checkpoint history only when a new complete result is harvested.
+    """
+    def __init__(self, executor, repo, config, operations, history, *, collect):
+        self.executor, self.repo, self.config = executor, repo, config
+        self.operations, self.history = operations, history
+        self.collect, self.future = collect, None
+        self.lock = Lock()
+
+    def _harvest_locked(self):
+        changed = False
+        if self.future is not None and self.future.done():
+            try:
+                operations, history = self.future.result()
+                if not isinstance(operations, dict) or not isinstance(history, dict):
+                    raise ValueError('operations_probe_result_not_mapping')
+                self.operations, self.history = operations, history
+                changed = True
+            except Exception as exc:
+                print(json.dumps({'state':'operations_observer_unavailable',
+                                  'error_code':type(exc).__name__}), flush=True)
+            finally:
+                self.future = None
+        return self.operations, self.history, changed
+
+    def _submit_if_idle(self, runtime, capacities):
+        if self.future is None:
+            self.future = self.executor.submit(self.collect, self.repo, self.config,
+                self.history, runtime=runtime, capacities=capacities)
+
+    def harvest(self):
+        with self.lock:
+            return self._harvest_locked()
+
+    def poll(self, *, runtime, capacities):
+        with self.lock:
+            operations, history, changed = self._harvest_locked()
+            if not changed:
+                self._submit_if_idle(runtime, capacities)
+            return operations, history, changed
+
+    def prefetch(self, *, runtime, capacities):
+        with self.lock:
+            try:
+                self._submit_if_idle(runtime, capacities)
+            except RuntimeError:
+                return  # Shutdown can race a daemon timer.
+
+    def wait_pending(self, *, timeout):
+        """Use time between scheduled publications for a sample already in flight."""
+        with self.lock:
+            pending = self.future
+        if pending is not None:
+            wait_futures((pending,), timeout=timeout)
+        return self.harvest()
+
+
+def _merge_operations_projection(snapshot, operations):
+    offline = snapshot.get('operations', {}).get('offline_replay_projection')
+    snapshot['operations'] = dict(operations)
+    if offline is not None:
+        snapshot['operations']['offline_replay_projection'] = offline
+    health = operations.get('migration_health')
+    if isinstance(health, dict) and snapshot.get('volumes'):
+        from stockagent.data_sync.storage_migration_health import project_capacity
+
+        samples = {row['id']: row.get('capacity') for row in snapshot['volumes']
+                   if row['id'] in {'penguin-workspace', 'penguin-e', 'penguin-d'}}
+        snapshot['operations']['migration_health'] = project_capacity(health, samples)
+
+
+def _write_operations_history(path, history):
+    try:
+        atomic_write_json(path, history)
+    except (OSError, ValueError, TypeError) as exc:
+        print(json.dumps({"state": "operations_history_unavailable", "error_code": type(exc).__name__}), flush=True)
+
+
+class SingleFlightSourceProbes:
+    """Isolate deep D metadata reads from the live C/E progress roster.
+
+    One outstanding future per enrolled family; a hung filesystem read never
+    adds more work to that family. Cached rows keep their own validation clock.
+    These results never authorize lifecycle work or retirement.
+    """
+    # E maintenance reads only bounded C control JSON and local mount metadata.
+    # Keep it on the current minute's wave instead of queuing it behind deep
+    # D inventories; saturated cold readers must not hide completed capacity.
+    KINDS=frozenset({'private_subset_reuse','handoff_index_archive','workspace_cold_inventory',
+                     'tw_rescue_original_manifests','training_rescue_manifests'})
+    FAMILY_KINDS={'handoff_index_archive':frozenset({'handoff_index_archive','handoff_index_D_storage','handoff_index_D'})}
+    # Fixed-source stage receipts are bounded control data, not a recursive
+    # census. Submit their next single-flight read on the next minute poll.
+    # Deep cold inventories retain the five-minute observation cadence.
+    EACH_POLL_KINDS=frozenset({'private_subset_reuse','handoff_index_archive','workspace_cold_inventory'})
+    def __init__(self,executor,operations=None):
+        self.executor,self.entries,self.lock=executor,{},Lock()
+        value=operations if isinstance(operations,dict) else {}
+        rows=value.get('tasks') if isinstance(value.get('tasks'),list) else []
+        for kind in self.KINDS:
+            family=self.FAMILY_KINDS.get(kind,{kind})
+            cached=[copy.deepcopy(row) for row in rows if isinstance(row,dict) and row.get('kind') in family][:256]
+            stamp=value.get('observed_at_utc') if epoch(value.get('observed_at_utc')) else None
+            self.entries[kind]={'rows':cached,'observed_at_utc':stamp,'future':None,'next_at':0.,'failed':False}
+
+    @staticmethod
+    def observe(read,submitted_at):
+        rows=list(read())
+        if len(rows)>256 or any(not isinstance(row,dict) for row in rows):
+            raise ValueError('cold_metadata_family_result_exceeds_bound')
+        return rows,submitted_at
+
+    def read(self,kind,read,*,now):
+        if kind not in self.KINDS:
+            return list(read())
+        from stockagent.data_sync.storage_progress import task,iso
+        with self.lock:
+            item=self.entries[kind]
+            future=item['future']
+            if future is not None and future.done():
+                try:
+                    rows,stamp=future.result()
+                    item.update(rows=rows,observed_at_utc=iso(stamp),failed=False)
+                except Exception as exc:
+                    item['failed']=True
+                    print(json.dumps({'state':'cold_metadata_observer_unavailable',
+                        'family':kind,'error_code':type(exc).__name__}),flush=True)
+                item.update(future=None,next_at=now+(
+                    0. if kind in self.EACH_POLL_KINDS and not item['failed'] else 300.))
+            if item['future'] is None and now>=item['next_at']:
+                item.update(future=self.executor.submit(self.observe,read,now),started_at=now)
+            result=copy.deepcopy(item['rows'])
+            for row in result:
+                # Both the receipt's counter clock and the earlier metadata
+                # check survive reuse. Fresh fast sources cannot renew them.
+                row['_source_metadata_observed_at_utc']=row.get('checked_at_utc') or item['observed_at_utc']
+            if ((item['future'] is not None and (kind not in self.EACH_POLL_KINDS
+                    or not result or now-item.get('started_at',now)>=60)) or item['failed']):
+                status=task('cold_metadata_observation',kind,state='waiting',phase='cold_metadata_probe',
+                    observed=item.get('started_at',now),reason='cold_metadata_probe_failed'
+                    if item['failed'] else 'cold_metadata_probe_pending')
+                status['subject']='cold-check-'+kind
+                if item['future'] is None:
+                    status['next_attempt_at_utc']=iso(item['next_at'])
+                result.append(status)
+            return result
+
+
 def merge_independent_local_capacity(slow, local):
     """Use fresh guest measurements without attaching old native allocation."""
     result = dict(slow) if isinstance(slow, dict) else {}
     for identity, current in (local.items() if isinstance(local, dict) else []):
+        if not isinstance(current, dict):
+            continue
         if identity in {'penguin-wsl', 'penguin-workspace'}:
-            result[identity] = current
-        elif identity in {'penguin-c', 'penguin-d', 'penguin-e'} and isinstance(current, dict):
+            prior = result.get(identity, {})
+            prior_time = (epoch(prior.get('observed_at_utc'))
+                          if isinstance(prior, dict) and prior.get('state') == 'measured' else None)
+            current_time = epoch(current.get('observed_at_utc')) if current.get('state') == 'measured' else None
+            if prior_time is None or current_time is not None and current_time >= prior_time:
+                result[identity] = current
+        elif identity in {'penguin-c', 'penguin-d', 'penguin-e'}:
             native = result.get(identity)
             native_time = epoch(native.get('observed_at_utc')) if isinstance(native, dict) else None
             local_time = epoch(current.get('observed_at_utc'))
@@ -1243,6 +1791,29 @@ def receiver_aligned_delay(receiver, *, now):
     first = stamp + 12
     cycles = max(0, math.ceil((now + 1 - first) / 60))
     return max(1., min(60., first + cycles * 60 - now))
+
+
+def observe_archive_return(capacity, history, now):
+    """Read the enrolled return owners without waiting for the operations census."""
+    from stockagent.data_sync import archive_return_progress as ar, packed_object_placement as placement
+
+    stamp = epoch(capacity.get("observed_at_utc"))
+    if capacity.get("state") == "measured" and stamp is not None and -5 <= now - stamp <= 90:
+        free = capacity.get("available_bytes")
+    else:
+        from stockagent.data_sync.cold_primary import _check_d_primary_mount
+
+        _check_d_primary_mount(placement.AUTHORITY)
+        fs = os.statvfs(placement.AUTHORITY)
+        free = fs.f_bavail * fs.f_frsize
+    current, history = ar.observe(
+        ar.document(placement.STATE / "workspace-headroom.json"),
+        ar.document(Path("/var/lib/stockagent-cold-tiers/return-capacity.json")),
+        ar.document(placement.STATE / ar.REFERENCE), history, now=now, free=free,
+    )
+    if current is not None:
+        ar.holders(current)
+    return current, history
 
 
 def monitor(config_path: Path, output: Path, repo: Path, *, watch=False):
@@ -1274,6 +1845,14 @@ def monitor(config_path: Path, output: Path, repo: Path, *, watch=False):
                     and nonnegative(group.get('allocated_bytes')) is not None
                     else {'state': 'not_scanned', 'reason': 'previous_census_interrupted', 'tree': []})
         tier_status = previous.get("cold_tiers")
+        return_enrolled = config['observer_node_id'] == 'penguin' and any(
+            volume['id'] == 'penguin-d' for volume in config['volumes'])
+        return_observation = previous.get("archive_return") if return_enrolled else None
+        return_history_path=output.with_name("archive-return-minute-history.json")
+        try:
+            return_history=read_snapshot(return_history_path) if return_enrolled else {}
+        except (OSError,ValueError):
+            return_history={}
         operations = previous.get("operations")
         runtime = previous.get("runtime")
         receiver_runtime = {}  # Private in-memory CPU delta; never serialized into a receipt.
@@ -1282,15 +1861,36 @@ def monitor(config_path: Path, output: Path, repo: Path, *, watch=False):
             operation_history = read_snapshot(history_path)
         except (OSError, ValueError):
             operation_history = {}
+        offline_history_path = output.with_name('storage_offline_candidates_history.json')
+        try:
+            offline_history = read_snapshot(offline_history_path)
+        except (OSError, ValueError):
+            offline_history = {}
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="storage-census") as pool, \
                 ThreadPoolExecutor(max_workers=1, thread_name_prefix="storage-capacity") as capacity_pool, \
-                ThreadPoolExecutor(max_workers=1, thread_name_prefix="storage-local-capacity") as local_capacity_pool:
+                ThreadPoolExecutor(max_workers=1, thread_name_prefix="storage-local-capacity") as local_capacity_pool, \
+                ThreadPoolExecutor(max_workers=1, thread_name_prefix="storage-operations") as operations_pool, \
+                ThreadPoolExecutor(max_workers=2, thread_name_prefix="storage-cold-metadata") as cold_metadata_pool:
             initial_capacities = {identity: row['capacity'] for identity, row in rows.items()
                                   if isinstance(row.get('capacity'), dict)}
             capacity_probe = SingleFlightCapacityProbe(capacity_pool, config, initial_capacities) if watch else None
             local_capacity_probe = (SingleFlightCapacityProbe(local_capacity_pool, config, initial_capacities,
                                      observe=observe_local_capacities)
                                     if watch and config.get('independent_local_capacity') is True else None)
+
+            def prefetch_capacities():
+                capacity_probe.prefetch()
+                if local_capacity_probe is not None:
+                    local_capacity_probe.prefetch()
+
+            operations_probe = None
+            if watch and config['observer_node_id']=='penguin' and isinstance(config.get('operations'),dict):
+                from stockagent.data_sync.storage_progress import collect
+                cold_metadata=SingleFlightSourceProbes(cold_metadata_pool,operations)
+                def observe_operations(repo,config,history,**kwargs):
+                    return collect(repo,config,history,source_reader=cold_metadata.read,**kwargs)
+                operations_probe = SingleFlightOperationsProbe(operations_pool,repo,config,
+                    operations,operation_history,collect=observe_operations)
             job = None
             job_progress = None
             specs = [(r, None) for r in config["volumes"]]
@@ -1375,7 +1975,14 @@ def monitor(config_path: Path, output: Path, repo: Path, *, watch=False):
                         break
                 snapshot = {"contract": CONTRACT, "observer_node_id": config["observer_node_id"], "generated_at_utc": utc(),
                             "classification_interval_seconds": config["classification_interval_seconds"], "volumes": list(rows.values())}
+                operations_changed = False
                 if config["observer_node_id"] == "penguin":
+                    from stockagent.data_sync.frozen_sqlite_status import collect as collect_frozen_sqlite
+                    try:
+                        snapshot['frozen_sqlite']=collect_frozen_sqlite(Path('/srv/stockagent-workspace'),
+                            Path('/var/lib/stockagent/packed-object-placement'))
+                    except (OSError,ValueError,KeyError,TypeError,RuntimeError):
+                        snapshot['frozen_sqlite']=None
                     from stockagent.data_sync.storage_runtime import collect as collect_runtime
                     try:
                         receiver = receiver_snapshot(Path(config["receipt_root"])) if config.get("receipt_root") else None
@@ -1386,15 +1993,32 @@ def monitor(config_path: Path, output: Path, repo: Path, *, watch=False):
                     if isinstance(config.get("operations"), dict):
                         from stockagent.data_sync.storage_progress import collect
                         try:
-                            operations, operation_history = collect(repo, config, operation_history,
-                                runtime=runtime, capacities=observations)
-                            atomic_write_json(history_path, operation_history)
+                            if operations_probe is not None:
+                                operations, operation_history, operations_changed = operations_probe.poll(
+                                    runtime=runtime,capacities=observations)
+                            else:
+                                operations, operation_history = collect(repo, config, operation_history,
+                                    runtime=runtime, capacities=observations)
+                                operations_changed = True
                         except (OSError, ValueError, TypeError) as exc:
                             # Don't hide capacity or refresh an old progress clock.
                             print(json.dumps({"state": "operations_observer_unavailable",
                                               "error_code": type(exc).__name__}), flush=True)
                     if isinstance(operations, dict):
-                        snapshot["operations"] = operations
+                        _merge_operations_projection(snapshot, operations)
+                    if isinstance(config.get('operations'), dict):
+                        try:
+                            from stockagent.data_sync import workspace_volume
+                            from stockagent.data_sync.storage_progress import offline_replay_projection, CONTRACT as OPS_CONTRACT
+                            workspace_config = workspace_volume.configuration()
+                            workspace_volume.check(c=workspace_config)
+                            projected, offline_history = offline_replay_projection(
+                                Path(workspace_config['mount_point']), offline_history)
+                            snapshot.setdefault('operations', {'contract': OPS_CONTRACT})['offline_replay_projection'] = projected
+                            atomic_write_json(offline_history_path, offline_history)
+                        except (OSError, ValueError, TypeError, SnapshotError) as exc:
+                            print(json.dumps({'state': 'offline_candidates_observer_unavailable',
+                                              'error_code': type(exc).__name__}), flush=True)
                     try:
                         candidate = read_snapshot(Path("/var/lib/stockagent-cold-tiers/status.json"))
                         if public_cold_tiers(candidate, now=time.time()) is not None:
@@ -1402,11 +2026,39 @@ def monitor(config_path: Path, output: Path, repo: Path, *, watch=False):
                     except (OSError, ValueError):
                         pass  # Missing tier metadata does not hide disk capacity.
                     if isinstance(tier_status, dict):
+                        try:
+                            recovery = read_snapshot(Path("/var/lib/stockagent-cold-tiers/return-capacity.json"))
+                            if public_return_capacity(recovery, now=time.time()) is not None:
+                                tier_status = {**tier_status, "return_capacity_recovery":recovery}
+                        except (OSError, ValueError):
+                            pass
                         snapshot["cold_tiers"] = tier_status
+                    if return_enrolled:
+                        try:
+                            current, next_history = observe_archive_return(
+                                rows.get("penguin-d", {}).get("capacity", {}), return_history, time.time())
+                            if current is not None:
+                                return_observation = current
+                                if next_history != return_history:
+                                    atomic_write_json(return_history_path, next_history)
+                                return_history = next_history
+                        except (OSError, ValueError, SnapshotError) as error:
+                            print(json.dumps({"state": "archive_return_sample_unavailable",
+                                              "error_code": type(error).__name__}), flush=True)
+                    if return_observation is not None:
+                        snapshot["archive_return"]=return_observation
                 elif config["observer_node_id"] == "lab203":
                     from stockagent.data_sync.storage_runtime import receiver_host_observation
                     receiver_runtime, snapshot["host_runtime"] = receiver_host_observation(
                         receiver_runtime, now=time.time())
+                if operations_probe is not None:
+                    latest, latest_history, changed = operations_probe.harvest()
+                    if changed:
+                        operations_changed = True
+                        operations, operation_history = latest, latest_history
+                        _merge_operations_projection(snapshot, operations)
+                if operations_changed:
+                    _write_operations_history(history_path, operation_history)
                 if config.get("pairing"):
                     from scripts.backup_delivery_receipt import signed
                     snapshot = signed({**snapshot, "pairing": config["pairing"]})
@@ -1429,12 +2081,29 @@ def monitor(config_path: Path, output: Path, repo: Path, *, watch=False):
                     if aligned is not None:
                         remaining = aligned
                         aligned_to_receiver = True
+                next_publication = time.monotonic() + remaining
                 if capacity_probe is not None and remaining > 8:
-                    # Most native/SSH probes take a few seconds. Starting the
-                    # next sample six seconds before the regular publication
-                    # avoids showing a routinely one-cycle-old remote value;
-                    # slow/failing probes still retain their true old clock.
-                    timer = Timer(remaining - 6, capacity_probe.prefetch)
+                    # Prepare native and independent local samples before the
+                    # next minute. Slow probes keep their true observation time.
+                    timer = Timer(remaining - 6, prefetch_capacities)
                     timer.daemon = True
                     timer.start()
-                time.sleep(remaining)
+                if operations_probe is not None and remaining > 10:
+                    # Give the asynchronous receipt collector a head start.
+                    # The next publication harvests a recent sample without
+                    # waiting for storage or duplicating the previous cycle.
+                    timer = Timer(remaining - 8, operations_probe.prefetch,
+                                  kwargs={'runtime': runtime, 'capacities': observations})
+                    timer.daemon = True
+                    timer.start()
+                if operations_probe is not None and not config.get('pairing'):
+                    # A sample that missed the regular publish can refresh the
+                    # same local projection as soon as it completes. This main
+                    # thread is still the sole writer of the dashboard file.
+                    latest, latest_history, changed = operations_probe.wait_pending(timeout=remaining)
+                    if changed:
+                        operations, operation_history = latest, latest_history
+                        _merge_operations_projection(snapshot, operations)
+                        _write_operations_history(history_path, operation_history)
+                        atomic_write_json(output, snapshot)
+                time.sleep(max(0., next_publication-time.monotonic()))

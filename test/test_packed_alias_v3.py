@@ -13,6 +13,17 @@ from stockagent.data_sync import dedup_stream_candidate as candidate, packed_ded
 from stockagent.data_sync.desync_snapshots import SnapshotError
 
 
+def test_small_restore_uses_only_bounded_index_memory_and_preserves_fallback_rows():
+    from stockagent.data_sync.packed_alias_v3 import _small_alias_index
+    row = {'kind':'file','path':'a','storage':{'kind':'pack','member':'a'}}
+    small, rows = _small_alias_index({'source':{'files':1}}, iter([row]))
+    assert small and list(rows) == [row]
+    inflated = {**row,'path':'a'*262145}
+    small, rows = _small_alias_index({'source':{'files':2}}, iter([inflated,row]))
+    assert not small and list(rows) == [inflated,row]
+    small, rows = _small_alias_index({'source':{'files':2}}, iter([row]*129))
+    assert not small and list(rows) == [row]*129
+
 @pytest.fixture
 def alias_inventory(tmp_path, monkeypatch):
     source, cold, reports, stage = (tmp_path/name for name in ('source', 'cold', 'reports', 'candidate'))
@@ -38,6 +49,17 @@ def alias_inventory(tmp_path, monkeypatch):
     manifest['archive'] = {'format': aliases.ARCHIVE_FORMAT, 'objects': objects,
                            'inventory': {'relpath': inv['name'], 'sha256': inv['sha256'], 'bytes': inv['bytes']}}
     return manifest, list(packed._iter_inventory(stage, manifest)), stage, old
+
+
+def test_fused_alias_inventory_retains_the_alias_validation_contract(alias_inventory):
+    manifest, expected, stage, _ = alias_inventory
+    with packed._open_inventory(stage, manifest, validate=True) as rows:
+        assert list(rows) == expected
+    broken = copy.deepcopy(manifest)
+    broken['source']['logical_bytes'] += 1
+    with pytest.raises(SnapshotError):
+        with packed._open_inventory(stage, broken, validate=True):
+            pytest.fail('invalid alias totals must not expose an index')
 
 
 def test_alias_inventory_preserves_logical_counts_and_unique_physical_members(alias_inventory):
@@ -101,6 +123,34 @@ def test_alias_reader_rejects_changed_encoded_object(alias_inventory):
     resolved = SimpleNamespace(manifest=manifest, manifest_sha256=old.manifest_sha256)
     with pytest.raises(SnapshotError, match='object SHA differs'):
         aliases.verify_inventory(stage, resolved, rows, reconstruct_all=True)
+
+
+def test_full_alias_verification_decodes_in_payload_offset_order(alias_inventory,monkeypatch):
+    import zipfile
+    manifest,rows,stage,old=alias_inventory
+    item=manifest['archive']['objects'][0]
+    target=stage/item['relpath']
+    with zipfile.ZipFile(target) as source:
+        values={name:source.read(name) for name in source.namelist()}
+    with zipfile.ZipFile(target,'w') as output:
+        for name in reversed(sorted(values)):
+            output.writestr(name,values[name])
+        output.filelist.sort(key=lambda entry:entry.filename)
+    old_sha=item['sha256'];item['sha256']=hashlib.sha256(target.read_bytes()).hexdigest()
+    item['bytes']=target.stat().st_size
+    for row in rows:
+        if row['kind']=='file' and row['storage'].get('object_sha256')==old_sha:
+            row['storage']['object_sha256']=item['sha256']
+    opened=[];original=zipfile.ZipFile.open
+    def observe(self,name,*args,**kwargs):
+        if 'r' in (args[0] if args else kwargs.get('mode','r')):
+            opened.append(self.getinfo(name).header_offset)
+        return original(self,name,*args,**kwargs)
+    monkeypatch.setattr(zipfile.ZipFile,'open',observe)
+    proof=aliases.verify_inventory(stage,SimpleNamespace(manifest=manifest,manifest_sha256=old.manifest_sha256),
+                                   rows,reconstruct_all=True)
+    assert opened==sorted(opened)
+    assert proof['independently_reconstructed_files']==3
 
 
 def test_alias_materialization_keeps_independent_files_and_modes(alias_inventory, tmp_path, monkeypatch):
@@ -239,8 +289,19 @@ def test_canonical_v3_resolve_verify_read_restore_and_incremental_publish(alias_
     assert (restored/'one/a').read_bytes() == (restored/'two/b').read_bytes() == b'content'
     assert (restored/'two/link').is_symlink()
     assert (restored/'one/a').stat().st_ino != (restored/'two/b').stat().st_ino
-    with pytest.raises(SnapshotError, match='explicit v3 reader capability'):
-        packed.publish_packed_snapshot(cold, 'fixture', tmp_path/'source', node_id='test')
+    # Reader/configuration rejection must precede any source walk. On a native
+    # multi-million-file source, late rejection wastes the entire census.
+    with monkeypatch.context() as context:
+        def forbidden(*args, **kwargs):
+            raise AssertionError('unsupported publication must not traverse the source')
+        context.setattr(packed,'_collect_entries',forbidden)
+        with pytest.raises(SnapshotError, match='explicit v3 reader capability'):
+            packed.publish_packed_snapshot(cold, 'fixture', tmp_path/'source', node_id='test')
+        for options in ({'recover_missing_base_objects':True},
+                        {'repack_exact_manifest_sha256':current.manifest_sha256}):
+            with pytest.raises(SnapshotError,match='does not support'):
+                packed.publish_packed_snapshot(cold,'fixture',tmp_path/'source',node_id='test',
+                                               allow_content_alias_v3=True,**options)
     unchanged = packed.publish_packed_snapshot(cold, 'fixture', tmp_path/'source', node_id='test',
                                                allow_content_alias_v3=True,
                                                loose_file_threshold_bytes=8, file_chunk_bytes=4,
@@ -335,6 +396,50 @@ def test_candidate_adoption_uses_existing_E_and_D_install_without_extra_copy(ali
     assert current.manifest['schema_version'] == 3
     assert packed.verify_packed_snapshot(cold, current, reconstruct_all=True)['independently_reconstructed_files'] == 3
     assert (cold/old.manifest['archive']['inventory']['relpath']).exists()
+
+
+@pytest.mark.parametrize('incremental', [False, True])
+def test_ordinary_repack_of_v3_source_preserves_values_and_resumes_sealed_install(
+        alias_inventory,tmp_path,monkeypatch,incremental):
+    from stockagent.data_sync import stream_repack,packed_metadata
+    # This portable codec/readback test must not use the host's enrolled E
+    # volume or Windows bridge for its tiny SQLite materialization scratch.
+    monkeypatch.setattr(packed_metadata,'_metadata_scratch_location',lambda:(tmp_path,0,False))
+    _manifest,_rows,stage,old=alias_inventory
+    cold=old.manifest_path.parents[2]
+    candidate.prepare_stream_adoption(cold,stage,'fixture',old.manifest_sha256)
+    stream_repack.activate_content_alias_install(stage,'fixture',old.manifest_sha256,
+                                                reader_contract='packed-v3-content-alias')
+    stream_repack.repack(cold,stage,'fixture',old.manifest_sha256,node_id='test')
+    if incremental:
+        (tmp_path/'source/two/d').write_bytes(b'new content')
+        packed.publish_packed_snapshot(cold,'fixture',tmp_path/'source',node_id='test',
+                                      allow_content_alias_v3=True)
+    before=packed.resolve_latest_packed(cold,'fixture')
+    assert before.manifest['schema_version']==3
+    ordinary=tmp_path/'ordinary-repack'
+    def interrupt(_prepared):
+        raise SnapshotError('stop before changing the original head')
+    with pytest.raises(SnapshotError,match='stop before changing'):
+        stream_repack.repack(cold,ordinary,'fixture',before.manifest_sha256,node_id='test',
+                            before_head_commit=interrupt)
+    assert packed.resolve_latest_packed(cold,'fixture').manifest_sha256==before.manifest_sha256
+    assert json.loads((ordinary/'install.json').read_bytes())['installed']
+    monkeypatch.setattr(stream_repack,'_stream_inputs',
+                        lambda *_args,**_kwargs:pytest.fail('sealed source must not be rebuilt'))
+    result=stream_repack.repack(cold,ordinary,'fixture',before.manifest_sha256,node_id='test')
+    after=packed.resolve_latest_packed(cold,'fixture')
+    assert after.manifest_sha256==result['new_manifest_sha256']
+    assert after.manifest['schema_version']==3
+    assert after.manifest['source']==before.manifest['source']
+    assert after.manifest['archive']['alias_policy']=='incremental-shared-v1'
+    proof=packed.verify_packed_snapshot(cold,after,reconstruct_all=True)
+    assert proof['independently_reconstructed_files']==(4 if incremental else 3)
+    restored=packed.fetch_packed_snapshot(cold,tmp_path/'restored-ordinary',after)
+    assert (restored/'one/a').read_bytes()==(restored/'two/b').read_bytes()==b'content'
+    assert (restored/'one/a').stat().st_ino!=(restored/'two/b').stat().st_ino
+    assert (restored/'two/link').is_symlink()
+    assert before.manifest_path.is_file()
 
 
 def test_candidate_adoption_rejects_tampered_binding_before_head_change(alias_inventory):

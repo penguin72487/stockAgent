@@ -16,6 +16,12 @@ import sys
 
 import polars as pl
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from stockagent.data.partitioned_parquet import ParquetSource, resolve_source  # noqa: E402
+
 
 ARCHIVES = ("dgbas_release_vintages", "cbc_fx_reserve_release_vintages",
             "cbc_money_release_vintages")
@@ -61,12 +67,10 @@ def audit_one(root: Path, name: str) -> dict[str, object]:
                 if len(anchors) != 1:
                     raise ValueError("receipt path has no unique archive anchor")
                 candidate = root.joinpath(*receipt_path.parts[anchors[0]:])
-                if label == "parquet":
-                    raise ValueError("parquet receipt cannot be relocated")
             path = candidate.resolve(strict=True)
             if not path.is_relative_to(root):
                 raise ValueError("receipt path escapes the archive root")
-            if label != "parquet" and receipt_path.is_absolute() and not receipt_path.is_relative_to(root):
+            if receipt_path.is_absolute() and not receipt_path.is_relative_to(root):
                 if not path.is_relative_to(root / "raw" / name):
                     raise ValueError("relocated receipt escapes its dataset archive")
             if not path.is_file():
@@ -77,9 +81,19 @@ def audit_one(root: Path, name: str) -> dict[str, object]:
         except (OSError, ValueError) as exc:
             errors.append(f"{label}: {type(exc).__name__}: {exc}")
 
-    verify(str(parquet_path), state.get("parquet_sha256"), "parquet")
     try:
-        frame = pl.read_parquet(parquet_path)
+        selected = resolve_source(parquet_path).resolve(strict=True)
+        if not selected.is_relative_to(root):
+            raise ValueError("Parquet source escapes the archive root")
+        with ParquetSource(parquet_path, verify_cache=False) as source:
+            if source.path != selected:
+                raise ValueError("Parquet source changed during selection")
+            digest = source.byte_sha256 or _digest(source.path)
+            if digest != state.get("parquet_sha256"):
+                errors.append("parquet: ValueError: SHA-256 differs from receipt")
+            else:
+                verified_files.add(str(source.path))
+            frame = pl.from_arrow(source.read())
     except Exception as exc:
         errors.append(f"parquet unreadable: {type(exc).__name__}: {exc}")
         frame = pl.DataFrame()

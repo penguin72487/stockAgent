@@ -220,8 +220,13 @@ def public_progress(value: object, *, now: float) -> dict | None:
         return None
     state = value.get("state")
     stamp = _time(value.get("observed_at_utc"), now)
-    if state not in {"current", "scanning", "failed"} or stamp is None:
+    if state not in {"current", "scanning", "failed", "waiting_priority"} or stamp is None:
         return None
+    resume=_time(value.get('work_not_before_utc'),now+86400) if state=='waiting_priority' else None
+    if resume is not None and datetime.fromisoformat(resume).timestamp()<=now:
+        resume=None
+    if state=='waiting_priority' and resume is None:
+        state='waiting_retry'
     stale = now - datetime.fromisoformat(stamp).timestamp() > 180 and state == "scanning"
     done, total = value.get("processed_bytes"), value.get("total_bytes")
     valid = type(done) is int and type(total) is int and 0 <= done <= total <= 2**53 - 1 and total > 0
@@ -232,7 +237,7 @@ def public_progress(value: object, *, now: float) -> dict | None:
             "catalog_observed_at_utc": _time(value.get("catalog_observed_at_utc"), now),
             "processed_bytes": done if valid and state == "scanning" else None,
             "total_bytes": total if valid and state == "scanning" else None,
-            "completion_at_utc": eta, "scope": "catalog_classification_only"}
+            "completion_at_utc": eta, "work_not_before_utc":resume,"scope": "catalog_classification_only"}
 
 
 def public_pack_trial(value: object) -> dict | None:

@@ -5,11 +5,13 @@ Bounded streaming avoids a second in-memory million-file inventory. Copy+SHA
 shares one source read; a separate destination read verifies persisted bytes.
 """
 from collections import OrderedDict
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
+from contextlib import closing, contextmanager
 from functools import partial
 from itertools import islice
 import hashlib
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import sqlite3
@@ -75,29 +77,52 @@ def _scope(excluded_subtrees):
     return values
 
 
-def walk(root, *, excluded_subtrees=(), preserve_symlinks=False):
+def _directory_metadata(entries, pool):
+    if pool is None:
+        for item in entries:
+            yield item, signature_from_stat(item.stat(follow_symlinks=False))
+        return
+    def observe(batch):
+        return [(item,signature_from_stat(item.stat(follow_symlinks=False))) for item in batch]
+    # map() preserves the original scandir order. Never submit an entire
+    # million-file directory: only 256 entries can be pending. Grouping sixteen
+    # stats avoids allocating a Future/Condition for every individual file.
+    while batch := list(islice(entries,256)):
+        for observed in pool.map(observe,(batch[i:i+16] for i in range(0,len(batch),16))):
+            yield from observed
+
+
+def walk(root, *, excluded_subtrees=(), preserve_symlinks=False, metadata_workers=1):
+    if type(metadata_workers) is not int or not 1<=metadata_workers<=16:
+        raise ValueError('namespace metadata workers must be between one and sixteen')
     excluded = set(_scope(excluded_subtrees))
-    pending = [root]
-    while pending:
-        parent = pending.pop()
-        with os.scandir(parent) as entries:
-            for item in entries:
-                p = Path(item.path)
-                s = signature(p)
-                relative = p.relative_to(root).as_posix()
-                if stat.S_ISDIR(s[2]):
-                    if relative not in excluded:
-                        pending.append(p)
-                    kind = "directory"
-                elif stat.S_ISREG(s[2]):
-                    kind = "file"
-                elif stat.S_ISLNK(s[2]) and preserve_symlinks:
-                    kind = "symlink"
-                else:
-                    raise ValueError("relocation preserves sources and rejects redirected/special transport entries")
-                if relative in excluded and kind != 'directory':
-                    raise ValueError('relocation exclusion is not an original real directory')
-                yield relative, kind, s
+    # Carry the relative namespace beside scandir's native path. Constructing
+    # Path/parents/relative_to for every tiny member costs CPU without proving
+    # another byte or inode; DirEntry's first no-follow stat is the same lstat.
+    pending = [(os.fspath(root), "")]
+    pool = ThreadPoolExecutor(max_workers=metadata_workers,thread_name_prefix='source-metadata') if metadata_workers>1 else None
+    try:
+        while pending:
+            parent, prefix = pending.pop()
+            with os.scandir(parent) as entries:
+                for item,s in _directory_metadata(entries,pool):
+                    relative = prefix + item.name
+                    if stat.S_ISDIR(s[2]):
+                        if relative not in excluded:
+                            pending.append((item.path, relative + "/"))
+                        kind = "directory"
+                    elif stat.S_ISREG(s[2]):
+                        kind = "file"
+                    elif stat.S_ISLNK(s[2]) and preserve_symlinks:
+                        kind = "symlink"
+                    else:
+                        raise ValueError("relocation preserves sources and rejects redirected/special transport entries")
+                    if relative in excluded and kind != 'directory':
+                        raise ValueError('relocation exclusion is not an original real directory')
+                    yield relative, kind, s
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True,cancel_futures=True)
 
 
 def index(source, destination, evidence, *, excluded_subtrees=(), preserve_symlinks=False):
@@ -183,10 +208,31 @@ class _InodeProofCache:
                 self.values.popitem(last=False)
 
 
+@contextmanager
+def _cancelled_copy_temporary(source, temporary, expected, stream):
+    """Discard only this attempt's unpublished bytes when C is unchanged.
+
+    Changed sources and ordinary I/O/readback failures retain their partial
+    evidence. Cancellation never removes a completed destination or a source.
+    """
+    owned=os.fstat(stream.fileno())
+    try:
+        yield
+    except (BlockingIOError,KeyboardInterrupt):
+        try:
+            if signature(source)==expected and os.path.samestat(owned,temporary.lstat()):
+                temporary.unlink()
+        except OSError:
+            pass  # Keep any uncertain name and the original cancellation.
+        raise
+
+
 def _copy(row, source, destination, *, native_read=False, progress=None, defer_sync=False, proof_cache=None):
     relative, sig_text, size = row
     expected = json.loads(sig_text)
     origin, target = source / relative, destination / relative
+    if progress is not None:
+        progress(relative,'copy',0,size)  # Empty files also honor cooperative cancellation.
     if signature(origin) != expected:
         raise ValueError("source member changed after inventory")
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -214,7 +260,7 @@ def _copy(row, source, destination, *, native_read=False, progress=None, defer_s
     else:
         descriptor = os.open(origin, os.O_RDONLY | os.O_NOFOLLOW)
         reader = os.fdopen(descriptor, "rb")
-    with reader as r, temporary.open("xb") as w:
+    with reader as r, temporary.open("xb") as w, _cancelled_copy_temporary(origin,temporary,expected,w):
         chunk = min(8 * 1024**2, max(1, size))
         for block in iter(lambda: r.read(chunk), b""):
             h.update(block)
@@ -225,15 +271,15 @@ def _copy(row, source, destination, *, native_read=False, progress=None, defer_s
         w.flush()
         if not defer_sync:
             os.fsync(w.fileno())
-    observed = digest(temporary, progress=(lambda count: progress(relative, 'readback', count, size))
-                      if progress is not None else None)
-    if count != size or signature(origin) != expected or observed != h.hexdigest():
-        raise ValueError("full relocation readback or source generation differs; partial retained")
-    os.chmod(temporary, stat.S_IMODE(expected[2]))
-    os.chown(temporary, expected[6], expected[7])
-    os.utime(temporary, ns=(expected[4], expected[4]))
-    os.link(temporary, target, follow_symlinks=False)
-    temporary.unlink()
+        observed = digest(temporary, progress=(lambda count: progress(relative, 'readback', count, size))
+                          if progress is not None else None)
+        if count != size or signature(origin) != expected or observed != h.hexdigest():
+            raise ValueError("full relocation readback or source generation differs; partial retained")
+        os.chmod(temporary, stat.S_IMODE(expected[2]))
+        os.chown(temporary, expected[6], expected[7])
+        os.utime(temporary, ns=(expected[4], expected[4]))
+        os.link(temporary, target, follow_symlinks=False)
+        temporary.unlink()
     if not defer_sync:
         fd = os.open(target.parent, os.O_DIRECTORY)
         try:
@@ -243,10 +289,16 @@ def _copy(row, source, destination, *, native_read=False, progress=None, defer_s
     return relative, h.hexdigest(), count
 
 
-def _bounded_as_ready(rows, worker, *, workers):
+def _bounded_as_ready(rows, worker, *, workers, processes=False):
     """Keep bounded work in flight without a large file blocking the next batch."""
     rows = iter(rows)
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="workspace-copy") as pool:
+    options={'max_workers':workers}
+    if processes:
+        # Never fork a multi-threaded storage owner or inherit its locks/FDs.
+        options['mp_context']=multiprocessing.get_context('spawn')
+    else:
+        options['thread_name_prefix']='workspace-copy'
+    with (ProcessPoolExecutor if processes else ThreadPoolExecutor)(**options) as pool:
         in_flight = set()
         exhausted = False
         while in_flight or not exhausted:
@@ -343,9 +395,14 @@ def _namespace_batches(entries, size):
         yield batch
 
 
+class SourceNamespaceChanged(ValueError):
+    """Copy bytes are durable, but the original source namespace moved."""
+
+
 def copy(source: Path, destination: Path, evidence: Path, *, workers=4, native_read=False, progress=None,
          excluded_subtrees=(), preserve_symlinks=False, sync_batch_files=0, verify_workers=1,
-         deduplicate_hardlink_verification=False):
+         deduplicate_hardlink_verification=False, sync_interval_seconds=1, namespace_extension=None,
+         verify_processes=False):
     source, destination = source.absolute(), destination.absolute()
     if type(workers) is not int or workers < 1:
         raise ValueError("relocation needs at least one worker")
@@ -357,36 +414,128 @@ def copy(source: Path, destination: Path, evidence: Path, *, workers=4, native_r
         raise ValueError('relocation verification workers must be 1..128')
     if type(deduplicate_hardlink_verification) is not bool:
         raise ValueError('hardlink verification reuse must be explicitly boolean')
+    if type(verify_processes) is not bool or verify_processes and deduplicate_hardlink_verification:
+        raise ValueError('process verification needs an explicit flag and independent per-file proofs')
+    if type(sync_interval_seconds) not in (int,float) or not 0 < sync_interval_seconds <= 30:
+        raise ValueError('relocation sync interval must be positive and at most 30 seconds')
+    if namespace_extension is not None and not callable(namespace_extension):
+        raise ValueError('unsealed namespace extension must be a callable')
     if (source.is_symlink() or destination.is_symlink() or source.resolve() != source
             or destination.parent.resolve() != destination.parent or destination.is_relative_to(source)):
         raise ValueError("relocation requires unredirected, disjoint roots")
     db = index(source, destination, evidence, excluded_subtrees=excluded_subtrees,
                preserve_symlinks=preserve_symlinks)
     try:
-        return _copy_indexed(db, source, destination, evidence, workers=workers, native_read=native_read,
-                             progress=progress, sync_batch_files=sync_batch_files, verify_workers=verify_workers,
-                             proof_cache=_InodeProofCache() if deduplicate_hardlink_verification else None)
+        proofs = _InodeProofCache() if deduplicate_hardlink_verification else None
+        for attempt in range(4):
+            try:
+                return _copy_indexed(db, source, destination, evidence, workers=workers, native_read=native_read,
+                    progress=progress, sync_batch_files=sync_batch_files, verify_workers=verify_workers,
+                    sync_interval_seconds=sync_interval_seconds, proof_cache=proofs,
+                    verify_retained=attempt == 0, verify_processes=verify_processes)
+            except SourceNamespaceChanged:
+                # Reuse only THIS invocation's completed SHA/readback. A new
+                # process still checks all retained E files. The original
+                # caller must journal strictly append-only members, admit their
+                # growth and retain all old rows/payloads before returning True.
+                if namespace_extension is None or attempt == 3 or namespace_extension() is not True:
+                    raise
     finally:
         db.close()
 
 
+_COPY_GROWTH_ESTIMATES = OrderedDict()
+_COPY_GROWTH_ESTIMATES_LOCK = threading.Lock()
+
+
+def _copy_growth_generation(index):
+    generations = []
+    for position,name in enumerate((index, Path(str(index)+'-wal'), Path(str(index)+'-journal'))):
+        try:
+            info = name.lstat()
+        except FileNotFoundError:
+            generations.append(None)
+            continue
+        if not stat.S_ISREG(info.st_mode) or name.resolve() != name:
+            raise ValueError('copy capacity index or journal is redirected')
+        identity=signature_from_stat(info)
+        if position==1 and info.st_size==0:
+            # SQLite fchmod()s an empty WAL even for a mode=ro SELECT. This
+            # changes ctime without changing any row bytes. A nonempty WAL
+            # retains its full signature; append, replacement or checkpoint
+            # still changes size/inode/mtime or the main database generation.
+            identity[5]=None
+        generations.append(tuple(identity))
+    return tuple(generations)
+
+
+def remaining_copy_growth(index: Path, *, allocation_block_bytes=4096) -> dict:
+    """Estimate NEW destination blocks from the retained original copy journal.
+
+    Verified E files already occupy disk_usage(). Counting their source blocks
+    again strands resumable copies. Round each remaining file separately (also
+    covering sparse sources), then include pending metadata/index overhead.
+    This is admission arithmetic, never a source/readback/retirement proof.
+    """
+    if type(allocation_block_bytes) is not int or allocation_block_bytes<512 or allocation_block_bytes & (allocation_block_bytes-1):
+        raise ValueError('destination allocation block must be a positive native power of two')
+    index=Path(index)
+    if index.is_symlink() or not index.is_file():
+        raise ValueError('copy capacity index is unavailable or redirected')
+    index=index.absolute()
+    generation=_copy_growth_generation(index)
+    cache_key=(str(index),allocation_block_bytes,generation)
+    with _COPY_GROWTH_ESTIMATES_LOCK:
+        cached=_COPY_GROWTH_ESTIMATES.get(cache_key)
+        if cached is not None:
+            _COPY_GROWTH_ESTIMATES.move_to_end(cache_key)
+            if generation==_copy_growth_generation(index):
+                return dict(cached)
+    with closing(sqlite3.connect(f'file:{index}?mode=ro',uri=True)) as db:
+        pending,payload,dirs,invalid=db.execute(
+            "SELECT coalesce(sum(kind='file' AND state!='verified'),0),"
+            "coalesce(sum(CASE WHEN kind='file' AND state!='verified' THEN "
+            "((bytes+?-1)/?)*? ELSE 0 END),0),coalesce(sum(kind='directory'),0),"
+            "coalesce(sum(kind NOT IN ('file','directory') OR bytes<0),0) FROM files",
+            (allocation_block_bytes,)*3).fetchone()
+        if invalid:
+            raise ValueError('copy capacity index has unsupported members')
+    result={'remaining_files':pending,'remaining_payload_allocation_bytes':payload,
+            'maximum_growth_bytes':payload+(pending+dirs)*2048+64*1024**2,
+            'verified_E_bytes_reserved_again':0}
+    # Waiting for E space must not rescan a multi-GiB, unchanged SDK index
+    # every minute. This is admission arithmetic only. Any index/WAL/rollback
+    # journal generation change invalidates it; a live writer is never cached.
+    if generation==_copy_growth_generation(index) and generation[-1] is None:
+        with _COPY_GROWTH_ESTIMATES_LOCK:
+            _COPY_GROWTH_ESTIMATES[cache_key]=dict(result)
+            _COPY_GROWTH_ESTIMATES.move_to_end(cache_key)
+            while len(_COPY_GROWTH_ESTIMATES)>64:
+                _COPY_GROWTH_ESTIMATES.popitem(last=False)
+    return result
+
+
 def _copy_indexed(db, source, destination, evidence, *, workers, native_read, progress=None, sync_batch_files=0,
-                  verify_workers=1, proof_cache=None):
+                  verify_workers=1, proof_cache=None, sync_interval_seconds=1, verify_retained=True,
+                  verify_processes=False):
     c = json.loads((evidence / "intent.json").read_bytes())
     walk_options = {'excluded_subtrees': c.get('excluded_subtrees', ()),
                     'preserve_symlinks': c.get('preserve_symlinks', False)}
     # Keep previous committed full-file proofs, but reject corrupt destinations.
-    verified = db.execute("SELECT path,sha,sig FROM files WHERE kind='file' AND state='verified'")
+    verified = db.execute("SELECT path,sha,sig FROM files WHERE kind='file' AND state='verified' AND ?",
+                          (verify_retained,))
     count = 0
     verified_total = db.execute("SELECT count(*) FROM files WHERE kind='file' AND state='verified'").fetchone()[0]
     verify_started, report_at = time.monotonic(), 0.0
     batches = _verification_batches(verified)
     worker = partial(_verify_batch, destination=destination, proof_cache=proof_cache)
     checks = (map(worker, batches) if verify_workers == 1 else
-              _bounded_as_ready(batches, worker, workers=verify_workers))
+              _bounded_as_ready(batches, worker, workers=verify_workers, processes=verify_processes))
     try:
         for completed in checks:
             count += completed
+            if progress is not None:
+                progress('', 'verify_retained', count, verified_total)
             if time.monotonic() - report_at >= 5:
                 elapsed = time.monotonic() - verify_started
                 rate = count / elapsed if elapsed else 0
@@ -431,6 +580,7 @@ def _copy_indexed(db, source, destination, evidence, *, workers, native_read, pr
             "bytes_per_second": rate, "files_per_second": file_rate,
             "eta_seconds": max(remaining) if remaining else None,
             "sync_batch_files": sync_batch_files, "completed_sync_batches": sync_batches,
+            "sync_interval_seconds":sync_interval_seconds,
             "observed_at_epoch": time.time(), "source_files_deleted": 0})
 
     commit_progress()
@@ -442,7 +592,7 @@ def _copy_indexed(db, source, destination, evidence, *, workers, native_read, pr
             completed_bytes += count
             completed_files += 1
             pending_commits += 1
-            if pending_commits >= (sync_batch_files or workers * 2) or time.monotonic() - last_commit >= 1:
+            if pending_commits >= (sync_batch_files or workers * 2) or time.monotonic() - last_commit >= sync_interval_seconds:
                 commit_progress()
                 pending_commits, last_commit = 0, time.monotonic()
     finally:
@@ -489,15 +639,17 @@ def _copy_indexed(db, source, destination, evidence, *, workers, native_read, pr
         for relative, kind, sig in batch:
             row = indexed.get(relative)
             if not row or row[:2] != (kind, json.dumps(sig)) or (kind in {"file", "symlink"} and row[2] != "verified"):
-                raise ValueError("source namespace changed after relocation")
+                raise SourceNamespaceChanged("source namespace changed after relocation")
             seen += 1
         if time.monotonic() - scan_report >= 5:
+            if progress is not None:
+                progress('', 'verify_source_namespace', seen, c['entries'])
             atomic_write_json(evidence/'progress.json', {'state':'verifying_source_namespace',
                 'entries_completed':seen, 'entries_total':c['entries'],
                 'observed_at_epoch':time.time(), 'source_files_deleted':0})
             scan_report = time.monotonic()
     if seen != c["entries"] or signature(source) != c["source_root_signature"]:
-        raise ValueError("source exact entry set or root generation differs")
+        raise SourceNamespaceChanged("source exact entry set or root generation differs")
     directory_total = db.execute("SELECT count(*) FROM files WHERE kind='directory'").fetchone()[0]
     directories = db.execute("SELECT path,sig FROM files WHERE kind='directory' ORDER BY length(path) DESC")
     directory_done, directory_report = 0, 0.0
@@ -535,6 +687,8 @@ def _copy_indexed(db, source, destination, evidence, *, workers, native_read, pr
                 raise ValueError("destination contains unverified names; preserve them")
             target_count += 1
         if time.monotonic() - scan_report >= 5:
+            if progress is not None:
+                progress('', 'verify_destination_namespace', target_count, c['entries'])
             atomic_write_json(evidence/'progress.json', {'state':'verifying_destination_namespace',
                 'entries_completed':target_count, 'entries_total':c['entries'],
                 'observed_at_epoch':time.time(), 'source_files_deleted':0})
@@ -551,6 +705,7 @@ def _copy_indexed(db, source, destination, evidence, *, workers, native_read, pr
               "source_namespace_unchanged": True,
               "durability": 'filesystem_barrier_before_verified_commit' if sync_batch_files else 'individual_file_and_directory_fsync',
               "sync_batch_files": sync_batch_files,
+              "sync_interval_seconds":sync_interval_seconds,
               "observed_at_epoch": time.time()}
     if proof_cache is not None:
         result['hardlink_generation_proof_cache_hits'] = proof_cache.hits

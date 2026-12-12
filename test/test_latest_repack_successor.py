@@ -46,7 +46,7 @@ def test_latest_successor_requires_completed_fixed_chain(tmp_path, monkeypatch, 
     monkeypatch.setattr(retirement.r, 'catalog_references', lambda _c, _root, _m, targets, _g:
                         {value: {old_ref} for value in targets})
     monkeypatch.setattr(retirement.r, 'fresh_manifest_references', lambda *_a: set())
-    monkeypatch.setattr(retirement.r, 'include_other_authority_repack_pins', lambda _c, _m, known: known)
+    monkeypatch.setattr(retirement.r, 'include_other_authority_repack_pins', lambda _c, _m, known, **_kw: known)
     monkeypatch.setattr(retirement.r, '_histories', lambda *_a: [])
     monkeypatch.setattr(retirement.packed_retention, '_local_protected_snapshot_ids',
                         lambda *_a, **_kw: (set(), {}, []))

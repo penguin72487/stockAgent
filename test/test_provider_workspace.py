@@ -65,13 +65,47 @@ def test_namespace_bridge_rejects_occupied_placeholder_before_mount(tmp_path):
         os.close(fd)
 
 
+def test_large_pinned_mount_census_finds_late_escaped_targets_and_nested_mounts(tmp_path):
+    from scripts import provider_workspace_namespace as bridge
+
+    proc_self = tmp_path/'self'
+    proc_self.mkdir()
+    raw = proc_self/'mountinfo'
+    def record(point):
+        return b'41 1 0:11 / ' + point + b' rw,relatime - ext4 /dev/e rw\n'
+    target = Path('/data set') / 'tab\tnewline\nliteral\\040'
+    encoded = br'/data\040set/tab\011newline\012literal\134040'
+    prefix = record(b'/another') * 23000
+    assert len(prefix) > 1024**2
+    descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        raw.write_bytes(prefix + record(encoded + b'-other'))
+        assert bridge.mount_state(target, proc_fd=descriptor) == (False, False)
+        with raw.open('ab') as writer:
+            writer.write(record(encoded + b'/child'))
+        assert bridge.mount_state(target, proc_fd=descriptor) == (False, True)
+        with raw.open('ab') as writer:
+            writer.write(record(encoded))
+        assert bridge.mount_state(target, proc_fd=descriptor) == (True, True)
+        assert bridge.mount_state(target, proc_fd=descriptor, exact_only=True)[0]
+        with raw.open('ab') as writer:
+            writer.write(b'41 1 0:11 / /incomplete')
+        with pytest.raises(RuntimeError, match='incomplete'):
+            bridge.mount_state('/absent', proc_fd=descriptor)
+        raw.write_bytes(b'')
+        with pytest.raises(RuntimeError, match='empty'):
+            bridge.mount_state(target, proc_fd=descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def test_namespace_bridge_preserves_mount_errno_and_identifies_target(tmp_path, monkeypatch):
     import errno
     from scripts import provider_workspace_namespace as bridge
     source = tmp_path/'source'; source.mkdir()
     target = tmp_path/'target'; target.mkdir()
     fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
-    monkeypatch.setattr(bridge, 'mounts', lambda: set())
+    monkeypatch.setattr(bridge, 'mount_state', lambda *a, **kw: (False, False))
     monkeypatch.setattr(bridge.os, 'statvfs', lambda path: type('VFS', (), {'f_flag': 0})())
     def fail(*args):
         raise OSError(errno.ENOENT, 'move_mount')
@@ -113,6 +147,63 @@ def test_only_vanished_namespace_may_skip_identified_missing_mount(monkeypatch):
     assert not mover.vanished_namespace_after_missing_attach(42, error)
     monkeypatch.setattr(mover, 'namespaces', lambda: pytest.fail('unrelated errors cannot be skipped'))
     assert not mover.vanished_namespace_after_missing_attach(41, RuntimeError('permission denied'))
+
+
+@pytest.mark.parametrize('denials', [1, 2])
+def test_namespace_permission_race_repeats_a_complete_census_or_fails(monkeypatch, denials):
+    from scripts import relocate_provider_workspace as mover
+
+    attempts = []
+    def snapshot(with_roots):
+        attempts.append(with_roots)
+        if len(attempts) <= denials:
+            raise PermissionError(13, 'Permission denied', '/proc/1007/ns/mnt')
+        return {33: (7, 8)}
+    monkeypatch.setattr(mover, '_namespace_snapshot', snapshot)
+    monkeypatch.setattr(mover.time, 'sleep', lambda _: None)
+    if denials == 1:
+        assert mover.namespaces(with_roots=True) == {33: (7, 8)}
+    else:
+        with pytest.raises(PermissionError):
+            mover.namespaces(with_roots=True)
+    assert attempts == [True, True]
+
+
+def test_namespace_selection_rechecks_the_pinned_root_after_chroot(tmp_path, monkeypatch):
+    from scripts import relocate_provider_workspace as mover
+
+    repo, invisible = tmp_path/'repository', tmp_path/'isolated-root'
+    repo.mkdir()
+    invisible.mkdir()
+    processes = [tmp_path/'first', tmp_path/'second']
+    for process in processes:
+        (process/'ns').mkdir(parents=True)
+        (process/'ns/mnt').symlink_to('/proc/self/ns/mnt')
+        (process/'root').symlink_to('/')
+    monkeypatch.setattr(mover, 'ROOT', repo)
+    monkeypatch.setattr(mover, 'process_rows', lambda: [(process, None) for process in processes])
+    actual_open = os.open
+    opened = []
+
+    def pin(path, *args, **kwargs):
+        target = invisible if path == processes[0]/'root' else path
+        descriptor = actual_open(target, *args, **kwargs)
+        opened.append(descriptor)
+        return descriptor
+
+    monkeypatch.setattr(mover.os, 'open', pin)
+    pinned = mover.namespaces(with_roots=True)
+    assert len(opened) == 4  # The invisible root must not veto the next process in the same namespace.
+    assert set(pinned) == {os.stat('/proc/self/ns/mnt').st_ino}
+    namespace_fd, root_fd = next(iter(pinned.values()))
+    try:
+        assert os.path.samestat(repo.stat(), os.stat(str(repo).lstrip('/'), dir_fd=root_fd))
+    finally:
+        os.close(namespace_fd)
+        os.close(root_fd)
+    for descriptor in set(opened):
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
 
 
 def test_namespace_program_uses_canonical_detached_mount_primitives():
@@ -201,14 +292,23 @@ def test_tej_interactive_relay_enters_service_mount_namespace_without_changing_a
 def test_same_device_bind_requires_real_mount_and_same_inode(tmp_path, monkeypatch):
     source = tmp_path/'source'; source.mkdir()
     alias = tmp_path/'alias'; alias.mkdir()
-    monkeypatch.setattr(placement.volume, '_mount_info', lambda p: {'target': str(p)})
+    mount_ids = {alias: 2, alias.parent: 1}
+    monkeypatch.setattr(placement, '_mount_id', mount_ids.__getitem__)
+    monkeypatch.setattr(placement.volume, '_mount_info', lambda p: pytest.fail('known mount IDs need no subprocess'))
     assert placement.exact_mount(alias, source) is False
     original = Path.samefile
     monkeypatch.setattr(Path, 'samefile', lambda p, other: True if (p, other) == (alias, source) else original(p, other))
     assert alias.is_mount() is False
     assert placement.exact_mount(alias, source) is True
-    monkeypatch.setattr(placement.volume, '_mount_info', lambda p: {'target': '/'})
+    mount_ids[alias] = mount_ids[alias.parent]
     assert placement.exact_mount(alias, source) is False
+
+
+def test_exact_mount_retains_findmnt_when_kernel_mount_ids_are_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(placement, '_mount_id', lambda path: None)
+    monkeypatch.setattr(placement.volume, '_mount_info', lambda path: {'target': str(tmp_path)})
+    assert placement.exact_mount(tmp_path, tmp_path)
+    assert not placement.exact_mount(tmp_path.parent, tmp_path.parent)
 
 
 def test_incomplete_copy_and_missing_mount_cannot_fall_back_to_c(tmp_path, monkeypatch):

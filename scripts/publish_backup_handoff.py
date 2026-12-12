@@ -29,7 +29,7 @@ FILES = (
     "stockagent/__init__.py", "stockagent/runtime_identity.py", "stockagent/data_sync/__init__.py",
     "stockagent/data_sync/offhost_backup.py", "stockagent/data_sync/packed_backup.py",
     "stockagent/data_sync/packed_snapshots.py", "stockagent/data_sync/desync_snapshots.py",
-    "stockagent/data_sync/packed_metadata.py",
+    "stockagent/data_sync/packed_metadata.py", "stockagent/data_sync/kernel_locks.py",
     "stockagent/data_sync/backup_auxiliary.py", "stockagent/data_sync/backup_recovery.py",
     "stockagent/control/__init__.py", "stockagent/control/backup.py", "stockagent/control/recovery.py",
     "downloader/__init__.py", "downloader/artifact_io.py", "configs/data_sync/backup_receipts.json",
@@ -59,6 +59,9 @@ STORAGE_OBSERVER_FILES = (
     "stockagent/data_sync/packed_metadata.py", "stockagent/data_sync/packed_backup.py", "stockagent/data_sync/nas_target.py",
     "stockagent/data_sync/storage_monitor.py", "stockagent/data_sync/storage_progress.py",
     "stockagent/data_sync/storage_runtime.py", "stockagent/service_layout.py", "stockagent/storage_layout.py",
+    "stockagent/data_sync/kernel_locks.py",
+    "stockagent/data_sync/working_set_policy.py",
+    "stockagent/data_sync/offline_sdk_forecast.py",
 )
 STORAGE_RELAY_NAME = "storage-relay-20261026-v1"
 STORAGE_RELAY_FILES = (*STORAGE_OBSERVER_FILES,
@@ -138,10 +141,15 @@ STORAGE_CONTENT_ALIAS_FILES = (
     "stockagent/data_sync/workspace_volume.py", "stockagent/data_sync/windows_cold_io.py",
     "stockagent/data_sync/immutable_cache_files.py", "stockagent/data_sync/materialized_cache.py",
     "stockagent/data_sync/cache_capacity.py", "stockagent/data_sync/completed_forward_capacity.py",
+    "configs/data_sync/cache_capacity.json",
     "stockagent/data_sync/packed_verification.py", "stockagent/data_sync/packed_backup.py",
     "stockagent/data_sync/retained_source.py", "stockagent/data_sync/closed_source.py",
     "stockagent/data_sync/temporary_e_authority.py", "stockagent/data_sync/staged_head_capacity_relief.py",
     "stockagent/data_sync/repack_retirement.py", "stockagent/data_sync/packed_retention.py",
+    "stockagent/data_sync/packed_object_placement.py", "stockagent/data_sync/historical_repack.py",
+    "stockagent/data_sync/historical_shared_repack.py",
+    "stockagent/data_sync/windows_startup_probe.py",
+    "stockagent/data_sync/manifest_reference_cache.py",
     "stockagent/data_sync/backup_stream.py", "stockagent/data_sync/offhost_backup.py",
     "stockagent/data_sync/transport_capacity.py",
     "downloader/__init__.py", "downloader/artifact_io.py", "test/test_packed_alias_v3.py",
@@ -154,12 +162,42 @@ NEWS_PRIVATE_FILES = (
 # Explicit source-only packages grew with the complete recovery verifier and
 # runbook. This bound admits those bytes, never raw data or private controls.
 MAX_CONTROL_HANDOFF_BYTES = 2 * 1024**2
+STORAGE_ORPHAN_LOOKUP_NAME = 'storage-orphan-source-lookup-20261114-v1'
+STORAGE_ORPHAN_LOOKUP_FILES = (
+    'docs/lab203_staged_object_source_lookup_2026-11-14.md',
+    'artifacts/operations/storage-single-authority-20261025/staged-object-source-lookup-20261114-v1.json',
+)
+STORAGE_ORPHAN_CONTINUATION_NAME = 'storage-orphan-source-continuation-20261115-v1'
+STORAGE_ORPHAN_CONTINUATION_FILES = (
+    'docs/lab203_staged_object_source_continuation_2026-11-15.md',
+    'artifacts/operations/storage-single-authority-20261025/staged-object-source-continuation-20261115-v1.json',
+)
+STORAGE_YAHOO_RECOVERY_NAME = 'storage-yahoo-history-lookup-20261117-v1'
+STORAGE_YAHOO_RECOVERY_FILES = (
+    'docs/lab203_yahoo_history_lookup_2026-11-17.md',
+    'artifacts/data_quality/source_working_continuation_2026-11-17/yahoo-history-lookup-request.json',
+)
+STORAGE_YAHOO_INVENTORY_NAME = 'storage-yahoo-inventory-lookup-20261118-v2'
+STORAGE_YAHOO_INVENTORY_FILES = (
+    'docs/lab203_yahoo_inventory_lookup_2026-11-18.md',
+    'artifacts/data_quality/source_working_repair_2026-11-18/yahoo-inventory-lookup-request.json',
+)
+YAHOO_LOOKUP_NAMES = (STORAGE_YAHOO_RECOVERY_NAME, STORAGE_YAHOO_INVENTORY_NAME)
+
+
+def control_handoff_limit(name: str) -> int:
+    # These fixed source-only dependency closures now exceed 2 MiB. Preserve
+    # previously sealed packages; this only admits a future, exact file set.
+    # Metadata-only queries and all other profiles retain the original cap.
+    return (3*1024**2 if name in {STORAGE_OFFLINE_NAME,STORAGE_REVISED_NAME,STORAGE_BOOTSTRAP_NAME,
+                                STORAGE_INCREMENTAL_NAME, STORAGE_CANONICAL_NAME, STORAGE_RUNTIME_NAME}
+            else MAX_CONTROL_HANDOFF_BYTES)
 
 
 def publish_handoff(queue: BackupStream, name: str, *, source_root: Path = ROOT,
                     wait_for_owner: bool = False, publish_recovery_tasks: bool = False,
                     physical_transport_alias: Path | None = None) -> dict:
-    if name not in {STORAGE_CONTENT_ALIAS_NAME, STORAGE_OPERATIONS_NAME, STORAGE_OPERATIONS_V2_NAME, NEWS_PRIVATE_NAME, STORAGE_RETIRED_SCAN_NAME, STORAGE_CAPSULE_BINDING_NAME, STORAGE_SOURCE_EVIDENCE_NAME, STORAGE_OBSERVER_NAME, STORAGE_RELAY_NAME, STORAGE_RESCUE_NAME, STORAGE_OFFLINE_NAME, STORAGE_REVISED_NAME, STORAGE_BOOTSTRAP_NAME, STORAGE_INCREMENTAL_NAME, STORAGE_CANONICAL_NAME, STORAGE_RUNTIME_NAME, "continuous-backup-20261004-v1", "continuous-backup-20261004-v2", "continuous-backup-20261004-v3",
+    if name not in {*YAHOO_LOOKUP_NAMES, STORAGE_ORPHAN_CONTINUATION_NAME, STORAGE_ORPHAN_LOOKUP_NAME, STORAGE_CONTENT_ALIAS_NAME, STORAGE_OPERATIONS_NAME, STORAGE_OPERATIONS_V2_NAME, NEWS_PRIVATE_NAME, STORAGE_RETIRED_SCAN_NAME, STORAGE_CAPSULE_BINDING_NAME, STORAGE_SOURCE_EVIDENCE_NAME, STORAGE_OBSERVER_NAME, STORAGE_RELAY_NAME, STORAGE_RESCUE_NAME, STORAGE_OFFLINE_NAME, STORAGE_REVISED_NAME, STORAGE_BOOTSTRAP_NAME, STORAGE_INCREMENTAL_NAME, STORAGE_CANONICAL_NAME, STORAGE_RUNTIME_NAME, "continuous-backup-20261004-v1", "continuous-backup-20261004-v2", "continuous-backup-20261004-v3",
                     "continuous-backup-20261004-v4", "continuous-backup-20261004-v5", "continuous-backup-20261004-v6",
                     "continuous-backup-20261004-v7", "continuous-backup-20261004-v8", "continuous-backup-20261004-v9",
                     "continuous-backup-20261004-v10"}:
@@ -181,7 +219,10 @@ def publish_handoff(queue: BackupStream, name: str, *, source_root: Path = ROOT,
             raise ValueError("control handoff needs the exact enrolled physical transport alias")
         if alias.stat().st_dev != queue.transport.stat().st_dev:
             raise ValueError("control handoff alias belongs to another filesystem")
-        outside_staging = alias.parent / "stockagent-control-handoff-staging"
+        staging_parent = alias.parent
+        if staging_parent == Path('/srv/stockagent-d-volume'):
+            staging_parent /= 'stockagent-cold-primary'
+        outside_staging = staging_parent / "stockagent-control-handoff-staging"
         if any(p.is_symlink() for p in (outside_staging,*outside_staging.parents)):
             raise ValueError("independent control staging is redirected")
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -189,7 +230,11 @@ def publish_handoff(queue: BackupStream, name: str, *, source_root: Path = ROOT,
     with (queue.state / lock_name).open("a") as owner:
         fcntl.flock(owner, fcntl.LOCK_EX | (0 if wait_for_owner else fcntl.LOCK_NB))
         queue.storage_guard()
-        files = (STORAGE_CONTENT_ALIAS_FILES if name == STORAGE_CONTENT_ALIAS_NAME else
+        files = (STORAGE_YAHOO_INVENTORY_FILES if name == STORAGE_YAHOO_INVENTORY_NAME else
+                 STORAGE_YAHOO_RECOVERY_FILES if name == STORAGE_YAHOO_RECOVERY_NAME else
+                 STORAGE_ORPHAN_CONTINUATION_FILES if name == STORAGE_ORPHAN_CONTINUATION_NAME else
+                 STORAGE_ORPHAN_LOOKUP_FILES if name == STORAGE_ORPHAN_LOOKUP_NAME else
+                 STORAGE_CONTENT_ALIAS_FILES if name == STORAGE_CONTENT_ALIAS_NAME else
                  STORAGE_OPERATIONS_FILES if name == STORAGE_OPERATIONS_NAME else
                  STORAGE_OPERATIONS_V2_FILES if name == STORAGE_OPERATIONS_V2_NAME else
                  NEWS_PRIVATE_FILES if name == NEWS_PRIVATE_NAME else
@@ -208,9 +253,11 @@ def publish_handoff(queue: BackupStream, name: str, *, source_root: Path = ROOT,
                  (*FILES, *PIPELINE_FILES) if name.endswith(("-v8","-v9","-v10")) else FILES)
         identities = {name: stable_source_sha256(source_root, name) for name in files}
         payload_bytes=sum((source_root/name).stat().st_size for name in files)
-        if control_only and (payload_bytes > MAX_CONTROL_HANDOFF_BYTES
-                             or shutil.disk_usage(alias).free < queue.config["reserve_bytes"] + 2 * MAX_CONTROL_HANDOFF_BYTES):
-            raise ValueError("immutable control handoff exceeds its two MiB budget or disk reserve")
+        limit = control_handoff_limit(name)
+        if control_only and (payload_bytes > limit
+                             or shutil.disk_usage(alias).free < queue.config["reserve_bytes"] + 2 * limit):
+            label = 'two MiB' if limit == MAX_CONTROL_HANDOFF_BYTES else 'reviewed source-only'
+            raise ValueError(f"immutable control handoff exceeds its {label} budget or disk reserve")
         staging_parent = outside_staging if control_only else queue.transport / ".staging"
         staging = staging_parent / ("handoff-" + uuid.uuid4().hex)
         staging.mkdir(mode=0o700, parents=True)
@@ -293,7 +340,7 @@ def main() -> None:
     parser.add_argument("--publish-recovery-requests", action="store_true")
     parser.add_argument("--physical-transport-alias",type=Path,
         help="Publish only a bounded immutable control package independently of the long data owner")
-    parser.add_argument("--name", choices=(STORAGE_CONTENT_ALIAS_NAME, STORAGE_OPERATIONS_NAME, STORAGE_OPERATIONS_V2_NAME, NEWS_PRIVATE_NAME, STORAGE_RETIRED_SCAN_NAME, STORAGE_CAPSULE_BINDING_NAME, STORAGE_SOURCE_EVIDENCE_NAME, STORAGE_OBSERVER_NAME, STORAGE_RELAY_NAME, STORAGE_RESCUE_NAME, STORAGE_OFFLINE_NAME, STORAGE_REVISED_NAME, STORAGE_BOOTSTRAP_NAME, STORAGE_INCREMENTAL_NAME, STORAGE_CANONICAL_NAME, STORAGE_RUNTIME_NAME, "continuous-backup-20261004-v1", "continuous-backup-20261004-v2",
+    parser.add_argument("--name", choices=(*YAHOO_LOOKUP_NAMES, STORAGE_ORPHAN_CONTINUATION_NAME, STORAGE_ORPHAN_LOOKUP_NAME, STORAGE_CONTENT_ALIAS_NAME, STORAGE_OPERATIONS_NAME, STORAGE_OPERATIONS_V2_NAME, NEWS_PRIVATE_NAME, STORAGE_RETIRED_SCAN_NAME, STORAGE_CAPSULE_BINDING_NAME, STORAGE_SOURCE_EVIDENCE_NAME, STORAGE_OBSERVER_NAME, STORAGE_RELAY_NAME, STORAGE_RESCUE_NAME, STORAGE_OFFLINE_NAME, STORAGE_REVISED_NAME, STORAGE_BOOTSTRAP_NAME, STORAGE_INCREMENTAL_NAME, STORAGE_CANONICAL_NAME, STORAGE_RUNTIME_NAME, "continuous-backup-20261004-v1", "continuous-backup-20261004-v2",
                                          "continuous-backup-20261004-v3", "continuous-backup-20261004-v4",
                                          "continuous-backup-20261004-v5", "continuous-backup-20261004-v6",
                                          "continuous-backup-20261004-v7", "continuous-backup-20261004-v8", "continuous-backup-20261004-v9", "continuous-backup-20261004-v10"),

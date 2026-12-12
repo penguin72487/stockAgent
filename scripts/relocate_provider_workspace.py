@@ -15,6 +15,7 @@ import json
 import os
 import multiprocessing
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -36,9 +37,10 @@ SYSTEMD_RUNTIME_ROOT = Path('/run/systemd/system')
 TIMERS = ('stockagent-finlab-daytrade-priority.timer', 'stockagent-finlab-daytrade-projection.timer',
           'stockagent-finlab-quota-snapshot.timer', 'stockagent-finmind-quota-snapshot.timer',
           'stockagent-tej-api-trial.timer')
+FINMIND_HISTORY_SERVICES = ('stockagent-finmind-free.service', 'stockagent-finmind-sponsor.service',
+                           'stockagent-finmind-complement.service')
 SERVICES = tuple(name.replace('.timer', '.service') for name in TIMERS) + (
-    'stockagent-tej-history.service', 'stockagent-finmind-free.service',
-    'stockagent-finmind-sponsor.service', 'stockagent-finmind-complement.service')
+    'stockagent-tej-history.service', *FINMIND_HISTORY_SERVICES)
 FINITE_SCRIPTS = ('scripts/run_finlab_finite_priority_handoff.py',
                   'scripts/run_finmind_option_corrected_product_backlog.py',
                   'scripts/run_finmind_option_conflict_wait.py')
@@ -159,13 +161,26 @@ def lock_paths(name):
 
 def namespaces(*, with_roots=False):
     """Pin each relevant namespace before changing any aliases; no PID reuse."""
+    try:
+        return _namespace_snapshot(with_roots)
+    except PermissionError as error:
+        # exec/exit can briefly revoke access after the repository root check.
+        # Discard all pinned descriptors, then require a complete fresh census.
+        if not re.fullmatch(r'/proc/[0-9]+/ns/mnt', str(error.filename)):
+            raise
+        time.sleep(0.05)
+        return _namespace_snapshot(with_roots)
+
+
+def _namespace_snapshot(with_roots):
     result = {}
     identity = ROOT.stat()
+    repository = str(ROOT).lstrip('/')
     try:
         for proc, _ in process_rows():
             try:
-                s = (proc/'root'/str(ROOT).lstrip('/')).stat()
-                if (s.st_dev, s.st_ino) != (identity.st_dev, identity.st_ino):
+                s = (proc/'root'/repository).stat()
+                if not os.path.samestat(s, identity):
                     continue
                 fd = os.open(proc/'ns/mnt', os.O_RDONLY)
                 inode = os.fstat(fd).st_ino
@@ -176,7 +191,10 @@ def namespaces(*, with_roots=False):
                         root_fd = None
                         try:
                             root_fd = os.open(proc/'root', os.O_RDONLY | os.O_DIRECTORY)
-                            if os.stat(proc/'ns/mnt').st_ino != inode:
+                            # chroot changes the process root independently of
+                            # its mount namespace. Authorize the pinned view.
+                            pinned = os.stat(repository, dir_fd=root_fd)
+                            if not os.path.samestat(pinned, identity) or os.stat(proc/'ns/mnt').st_ino != inode:
                                 os.close(root_fd)
                                 os.close(fd)
                                 continue
@@ -447,12 +465,20 @@ def move_locked(name, workers, locks, verify_workers=1):
 
 
 def _provider_parent_mount_unit(entry, child_units):
-    """Re-enqueue retained children when a delayed parent mount recovers."""
+    """Re-enqueue children and original FinMind owners after a late mount.
+
+    A failed boot dependency cancels a service start without invoking its
+    Restart policy. Retrying the parent must therefore enqueue these enrolled
+    continuous collectors too. FinLab's disabled general history and TEJ's
+    independent Windows lifecycle retain their existing scheduling owners.
+    """
     children = 'Wants=' + ' '.join(child_units) + '\n' if child_units else ''
+    collectors = ('Wants=' + ' '.join(FINMIND_HISTORY_SERVICES) + '\n'
+                  if entry['alias'] == str(ROOT / 'data_finmind') else '')
     return ('[Unit]\nDescription=Verified temporary E provider state\n'
             'DefaultDependencies=no\nBefore=umount.target\nConflicts=umount.target\n'
             'Requires=stockagent-e-workspace-mount.service\nAfter=stockagent-e-workspace-mount.service\n'
-            + children + '[Mount]\nWhat=' + entry['destination'] + '\nWhere=' + entry['alias'] +
+            + children + collectors + '[Mount]\nWhat=' + entry['destination'] + '\nWhere=' + entry['alias'] +
             '\nType=none\nOptions=bind\n[Install]\nWantedBy=multi-user.target\n')
 
 

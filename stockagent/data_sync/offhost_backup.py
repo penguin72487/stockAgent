@@ -330,7 +330,8 @@ NATIVE_COPY_MIN_BYTES = 8 * 1024**2  # Penguin full copy/flush/SHA comparison, 2
 
 def copy_verified_bytes(source: Path | None, destination: Path, *, expected_sha256: str,
                         expected_bytes: int, payload: bytes | None = None,
-                        native_windows_io: bool = False, native_reserve_bytes: int | None = None) -> None:
+                        native_windows_io: bool = False, native_reserve_bytes: int | None = None,
+                        progress: Callable[[int], None] | None = None) -> None:
     """One source read/hash while copying, then stable inode proof and fsync.
 
     The closed-delivery verifier independently hashes the destination. Avoid
@@ -357,17 +358,25 @@ def copy_verified_bytes(source: Path | None, destination: Path, *, expected_sha2
     destination.parent.mkdir(parents=True, exist_ok=True)
     hashed = hashlib.sha256()
     count = 0
+    last_report = time.monotonic()
+    if progress is not None:
+        progress(0)
     with stream as reader, destination.open("xb") as writer:
         destination.chmod(0o600)
         for block in iter(lambda: reader.read(8 * 1024**2), b""):
             hashed.update(block)
             count += len(block)
             writer.write(block)
+            if progress is not None and time.monotonic()-last_report >= 5:
+                progress(count)
+                last_report = time.monotonic()
         writer.flush()
         os.fsync(writer.fileno())
     if (hashed.hexdigest() != expected_sha256 or count != expected_bytes or destination.stat().st_size != expected_bytes
             or (source is not None and signature(source) != before)):
         raise SnapshotError("incremental source bytes differ from the canonical selection")
+    if progress is not None:
+        progress(count)
 
 
 def copy_verified_many(members, *, native_windows_io: bool = False, native_reserve_bytes: int | None = None):

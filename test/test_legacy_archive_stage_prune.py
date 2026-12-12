@@ -15,6 +15,43 @@ from stockagent.data_sync.legacy_artifact_archive import (
 from stockagent.data_sync.packed_snapshots import resolve_latest_packed
 
 
+def test_reviewed_retirement_keeps_original_receipt_for_exact_physical_repack(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    receipt = tmp_path / 'retired.json'
+    receipt.write_text('{"snapshot_id":"before"}')
+    spec = SimpleNamespace(relative_root='markets/demo')
+    binding = {
+        'snapshot_id': 'after', 'manifest_sha256': 'a' * 64,
+        'retirement_receipt_sha256': hashlib.sha256(receipt.read_bytes()).hexdigest(),
+        'retired_parent_snapshot_id': 'before', 'retired_parent_manifest_sha256': 'b' * 64,
+    }
+    monkeypatch.setattr(module, 'reviewed_retired_stage', lambda _: binding)
+    manifest = {'snapshot_id': 'after', 'metadata': {
+        'physical_repack_original_manifest_sha256': 'b' * 64, 'source_relative_root': 'markets/demo',
+    }}
+    resolved = SimpleNamespace(manifest=manifest, manifest_sha256='a' * 64)
+    assert module._check_reviewed_retired_stage(spec, resolved, receipt) == 'before'
+    manifest['metadata']['physical_repack_original_manifest_sha256'] = 'c' * 64
+    with pytest.raises(SnapshotError, match='physical repack lineage differs'):
+        module._check_reviewed_retired_stage(spec, resolved, receipt)
+    manifest['metadata']['physical_repack_original_manifest_sha256'] = 'b' * 64
+    receipt.write_text('{"snapshot_id":"after"}')
+    with pytest.raises(SnapshotError, match='retirement receipt changed'):
+        module._check_reviewed_retired_stage(spec, resolved, receipt)
+
+
+def test_native_stage_read_checks_enrollment_for_registered_underscore_slug(monkeypatch):
+    dataset = 'legacy-markets-tw_benchmark'
+    enrolled = object()
+    monkeypatch.setattr(module, 'load_legacy_specs', lambda _path: {dataset: enrolled})
+    monkeypatch.setattr(module, 'reviewed_retired_stage', lambda spec: {} if spec is enrolled else None)
+    root = module.LEGACY_D_STAGE_ROOT
+    assert module.reviewed_retired_stage_path(root / dataset / 'archive/payload/data.raw')
+    assert not module.reviewed_retired_stage_path(root / 'unregistered' / 'archive/payload/data.raw')
+    assert not module.reviewed_retired_stage_path(root / dataset / 'receipts/archive.json')
+
+
 @pytest.mark.parametrize('workers', [1, 8])
 @pytest.mark.parametrize('mutation', ['replace-same-size-mtime', 'mode', 'mtime',
     'add', 'delete', 'symlink-file', 'symlink-directory', 'fifo'])

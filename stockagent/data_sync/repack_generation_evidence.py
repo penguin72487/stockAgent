@@ -10,11 +10,100 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from stockagent.data_sync import packed_snapshots as p, private_subset_reuse as subset, stream_repack as s
 from stockagent.data_sync.desync_snapshots import SnapshotError
 from stockagent.data_sync.packed_member_stream import read_stable_bytes
+
+
+def source_layout_confirmed(cold: Path, dataset: str, manifest: dict, *, limit=32,
+                            workspace=Path('/srv/stockagent-workspace'), resolve_snapshot=None) -> bool:
+    """Prove reused objects originate in source-layout generations, metadata only.
+
+    A current manifest's write policy describes newly created objects, not the
+    old packs it still references. Missing history is unknown and remains a
+    repack candidate; the fixed-source owner still checks every member.
+    """
+    from stockagent.data_sync import packed_sqlite_delta as delta
+    if manifest.get('schema_version')==delta.SCHEMA:
+        return manifest['archive'].get('format')==delta.FORMAT and delta.eligible(dataset,manifest.get('metadata'))
+    resolve_snapshot = p.resolve_packed_snapshot_id if resolve_snapshot is None else resolve_snapshot
+    active, seen = None, set()
+    for _ in range(limit):
+        try:
+            archive = manifest['archive']
+            objects = archive.get('objects')
+            if active is not None:
+                if not isinstance(objects, list):
+                    return False
+                references = {item['sha256'] for item in objects if isinstance(item, dict) and 'sha256' in item}
+                if len(references) != len(objects):
+                    return False
+                active &= references
+                if not active:
+                    return True
+            if archive.get('new_pack_layout') != 'source-dataset-v1':
+                return False
+            if archive.get('external_reused_files', 0):
+                # The ordinary zero-reuse shortcut cannot establish the
+                # physical origin of another dataset's objects. Follow the
+                # durable, fixed, same-private-authority comparison instead.
+                from stockagent.data_sync import private_subset_reuse as subset
+                old = manifest.get('metadata', {}).get('physical_repack_original_manifest_sha256')
+                if (cold != s.PRIVATE_REPACK_ROOT or dataset not in subset.REVIEWED_PAIRS
+                        or not isinstance(old, str) or re.fullmatch(r'[a-f0-9]{64}', old) is None):
+                    return False
+                stage = Path(workspace)/'migration/stream-source-repack-v1'/dataset/old
+                prepared = s._prepared_metadata(stage, dataset, old)
+                return (prepared.get('packed_format') == subset.FORMAT
+                        and prepared.get('donor_source_layout_confirmed') is True
+                        and prepared.get('archive') == archive)
+            reused = archive.get('reused_files')
+            if type(reused) is not int or reused < 0:
+                return False
+            selection = manifest.get('source', {}).get('selection') or {}
+            if not isinstance(selection, dict):
+                return False
+            has_virtual_sources = bool(selection.get('retained_source_contract') or selection.get('incremental_base'))
+            if reused == 0 and not has_virtual_sources:
+                return True
+            if reused == 0 and has_virtual_sources:
+                # Exact repacks keep the original source-selection provenance,
+                # even though all physical objects were rebuilt. The sealed
+                # original-owner transaction proves their layout independently
+                # of an older manifest that retention may already have removed.
+                from stockagent.data_sync.dataset_migration import _exact_repack_refresh_successor
+                original = manifest.get('metadata', {}).get('physical_repack_original_manifest_sha256')
+                if isinstance(original, str) and re.fullmatch('[a-f0-9]{64}', original):
+                    stage = Path(workspace)/'migration/stream-source-repack-v1'/dataset/original
+                    prepared = s._prepared_metadata(stage, dataset, original)
+                    private = cold == s.PRIVATE_REPACK_ROOT
+                    proof = _exact_repack_refresh_successor(cold, Path(workspace),
+                        {'dataset': dataset, 'publish': not private},
+                        {'domain': 'host_private' if private else 'shared',
+                         'snapshot_id': prepared['old_snapshot_id'], 'manifest_sha256': original})
+                    if proof is not None:
+                        from stockagent.data_sync import packed_snapshots as packed
+                        if proof['manifest_sha256'] == hashlib.sha256(packed._canonical_json_bytes(manifest)).hexdigest():
+                            return True
+            if not isinstance(objects, list):
+                return False
+            references = {item['sha256'] for item in objects if isinstance(item, dict) and 'sha256' in item}
+            if len(references) != len(objects):
+                return False
+            active = references if active is None else active & references
+            if not active:
+                return True
+            base = archive.get('base_snapshot_id')
+            if not isinstance(base, str) or base in seen:
+                return False
+            seen.add(base)
+            manifest = resolve_snapshot(cold, dataset, base, require_objects=False).manifest
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+            return False
+    return False
 
 
 def transition(cold: Path, workspace: Path, dataset: str, *, old_sha: str, old_id: str,

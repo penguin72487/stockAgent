@@ -21,6 +21,9 @@ import time
 from zoneinfo import ZoneInfo
 
 from stockagent.service_layout import canonical_service_path
+from stockagent.data_sync.desync_snapshots import SnapshotError
+from stockagent.data_sync.kernel_locks import exclusive_flock_owner as _staging_owner_pid
+from stockagent.data_sync import offline_sdk_forecast
 
 CONTRACT = "stockagent.storage_operations.v1"
 HISTORY_CONTRACT = "stockagent.storage_operations_history.v1"
@@ -46,9 +49,21 @@ LEGACY_ARCHIVE_OWNER_WALL_LIMITS = {
     '3ba6b0d940b2eae39ac63cd0989f2b74b937eac2cb4be353b77e52d178a289ee': 105*60,
 }
 LABELS = {
+    'personal_drive_offload': 'D 槽 · 私人 Drive 上傳與回收',
+    'personal_drive_wave': '私人 Drive · 本批進度',
+    'drive_history': 'D 槽 · Google Drive 歷史封裝暫存',
+    'drive_history_job': 'D → E → Google Drive · 舊版共用封裝',
+    'drive_direct_packs': 'Google Drive · 新封裝與歷史版本去重',
+    'drive_direct_version': 'Google Drive · 本次傳輸版本',
+    'drive_oauth_cutover': 'Google Drive · StockAgent 專用授權',
+    'migration_sealed_install': '封裝完成的物件先回存 D 槽',
+    'cold_metadata_observation': '儲存 · 固定紀錄背景觀測',
     "ordinary_archive": "D／E · 每日增量合併與研究版本保留",
     "packed_archive_total": "D → E · 已交接封存累計",
     "packed_archive_placement": "D → E · 常用資料集封存分流",
+    'archive_workspace_headroom': '永豐 SDK · 釋放 E 槽封裝空間',
+    'archive_workspace_reclaim': 'E 工作卷 · 固定封包回存 D',
+    'offline_sdk_acceptance': '永豐 SDK · D 封存及 E 讀取驗收',
     "d_mount_repair": "D 冷庫 · 掛載狀態與自動修復",
     "minute_validation_cache_rebind": "永豐分鐘 · 既有驗證快取續用",
     "bulk_return": "Vast 歷史封存回傳與原件驗證",
@@ -71,6 +86,7 @@ LABELS = {
     "source_object_dedup": "D 冷庫 · 同內容封包去重",
     "private_subset_reuse": "D 冷庫 · 同來源資料集共用封包",
     "source_replication_pause": "來源備份複寫 · 搬遷期間暫停",
+    "remote_archive_format": "Penguin → lab203 · 新封裝同步與遠端舊版保留",
     "catalog_maintenance": "D 冷庫 · 資料集清冊登錄",
     "whole_root_refresh": "E → D · 資料來源每日增量追新",
     "handoff_source_repack": "C → E · 已交接來源封裝及舊副本回收",
@@ -78,7 +94,7 @@ LABELS = {
     "handoff_private_retirement": "D 冷庫 · 私有舊封裝回收",
     "handoff_index_archive": "C → E · 不同世代來源封裝及舊副本回收",
     "offline_repair_archive": "C → E · 當沖歷史資料封裝",
-    "offline_replay_pair": "C → E → D · 已確認舊當沖回放",
+    "offline_replay_pair": "C → E → D · 固定舊資料封存與回收",
     "offline_repair_handoff": "WSL → E · 當沖歷史資料交接與回收",
     "offline_repair_D": "E → D · 當沖歷史資料冷庫發布",
     "handoff_index_coverage": "E → D · 既有期貨版本清冊比對",
@@ -88,13 +104,17 @@ LABELS = {
     "d_cold_e_handoff": "D → E · 已封裝物件分批搬移",
     "d_cold_e_total": "D → E · 暫無 release 引用物件的整體進度",
     "staged_cold_attribution": "E 暫存 · 舊冷庫物件來源比對",
+    "historical_source_repack": "歷史版本 · 保留獨有資料與配方後重新封裝",
     "workspace_symlink_closure": "WSL → E · 複製後連結目標核對",
     "workspace_cold_inventory": "E → D · 固定清冊差異比對",
     "futures_725_projection": "E 工作區 · 期貨 725 子資料集清冊",
     "futures_765_projection": "E 工作區 · 期貨 765 子資料集清冊",
     "workspace_cold_inventory_snapshot": "E → D · 固定時間清冊差異",
+    "finmind_history_handoff": "FinMind · 美股分鐘歷史按需讀取",
+    "finmind_workspace_reclaim": "FinMind · E 槽舊搬移副本回收",
     "provider_originals": "WSL · E 交接後的 C 回復副本",
-    "workspace_e_resize": "E 資料卷 · 擴容至 3 TiB",
+    "workspace_e_resize": "E 資料卷 · 擴容與容量核對",
+    "offline_migration_rollout": "本機遷移 · 索引修正與原執行者交接",
     "workspace_c_compaction": "C 服務卷 · 前次 VHDX 離線維護",
     "workspace_transport": "D → E · 備份傳輸暫存搬移",
     "workspace_transport_comparison": "D → E · 已複製檔案差異比對",
@@ -113,8 +133,8 @@ LABELS = {
     "receiver": "lab203 → NAS 接收與獨立讀回",
     "lake_relay": "lab203 · 冷庫資料表還原驗證",
     "catalog_export": "D 冷庫 · 控制清冊封裝與交付",
-    "migration": "D 槽冷庫 · 原始資料還原驗證",
-    "migration_publication": "D 槽冷庫 · 來源清點與封存",
+    "migration": "D 槽冷庫 · 資料集封存驗收",
+    "migration_publication": "D 槽冷庫 · 資料集遷移",
     "migration_dependency": "D 槽冷庫 · 待處理來源",
     "cooperative": "Penguin／Vast · 分工驗證 packs",
     "retained_verification": "沿用固定版本的驗證證據",
@@ -122,7 +142,12 @@ LABELS = {
     "encoding_stage_retirement": "D 槽 · 已退休版本的編碼副本回收",
     "lifecycle_backup": "控制資料庫 · 加密 NAS 備份",
     "local_testing_cleanup": "WSL · 已授權刪除的舊效能測試副本",
+    "frozen_preparation_retirement": "E 槽 · 清理已封存的 SQLite 與 Parquet 暫存",
+    "expired_build_restore": "E 槽 · 過期研究工作集回收",
+    "interrupted_carrier_placement": "D／E 槽 · 舊傳輸檔暫存與回存",
     "d_testing_cleanup": "D 槽 · 已授權刪除的舊效能試驗副本",
+    "workspace_testing_cleanup": "E 工作區 · 已完成的舊效能測試副本回收",
+    "minute_reader_cache": "分鐘快取 · SSD 壓縮工作副本",
     "vast_testing_cleanup": "Vast · 已授權刪除的舊容量測試副本",
     "tw_rescue_original_manifests": "D 冷庫 · 台股原始續訓來源清冊",
     "training_rescue_capture": "Vast → D · 續訓 checkpoint 保全",
@@ -130,20 +155,130 @@ LABELS = {
     "training_rescue_manifests": "D 冷庫 · 已登錄續訓來源清冊",
 }
 PHASES = {
+    'waiting_source_directory':'等候下載器首次寫入已登錄目錄',
+    'personal_drive_cycle': '固定清單的上傳、核對與本機回收',
+    'personal_drive_upload': '上傳至私人資料夾',
+    'personal_drive_verify': '核對雲端與本機檔案 SHA-256',
+    'personal_drive_retire': '回收已核對的 D 槽檔案',
+    'personal_drive_folders': '保留其餘空資料夾的結構',
+    'copying_interrupted_carrier_to_E': '循序搬移至 E 實體卷，騰出 D 槽發布空間',
+    'copying_interrupted_carrier_to_D': '循序回存精確原檔至 D',
+    'verifying_interrupted_carrier': '核對目的檔 SHA-256 與原檔身分',
+    'interrupted_carrier_on_E': 'E 暫存已核對。實體 E 需要空間或本機遷移收尾時，排程會在 D 預留其他寫入後回存',
+    'interrupted_carrier_on_D': 'D 已回存且核對完成，E 副本已回收',
+    'indexing_D_history': '從 D 固定清冊建立 E 歷史索引',
+    'reauthenticating_D_history_index': '重新核對 FinMind 固定清冊與現有索引',
+    'readback_D_sample': '從 D 按需讀到 E，核對 C 原檔樣本',
+    'verifying_D_history': '準備讀回 D 固定歷史版本',
+    'reading_finmind_D_inventory': '逐項讀取 D 固定歷史清冊',
+    'validating_finmind_D_inventory': '核對 D 固定歷史清冊的成員',
+    'verifying_finmind_D_objects': '讀回 D 冷庫封包並核對雜湊',
+    'verifying_finmind_D_originals': '從 D 封包解碼並逐檔核對原值',
+    'waiting_D_reader_lock': '等待 D 冷庫原讀取鎖',
+    'waiting_D_coverage': '等待包含全部歷史檔案的 D 固定版本',
+    'waiting_full_scope_verification': '等待歷史三個子樹逐檔對帳與完整讀回',
+    'comparing_C_history': '逐檔核對 C 歷史原件與 D 固定 SHA-256',
+    'waiting_reader_cutover': '歷史資料已核對，等待按需讀取交接',
+    'checking_finmind_readers': '驗證下載器與網站的歷史讀取',
+    'switching_finmind_readers': '切換三棵歷史目錄到 E 按需讀取',
+    'verifying_finmind_readers': '核對服務切換後實際讀到的內容',
+    'retiring_finmind_history_C': '逐批回收已有固定 D 版本的 C 槽歷史副本',
+    'C_history_retired': '三棵歷史目錄已交接，C 槽副本回收完成',
+    'waiting_E_history_capacity': '等待 E 歷史索引或讀取所需空間',
+    'history_readback_failed': '固定歷史索引或樣本讀回遇到錯誤',
+    'history_source_difference': 'C 歷史與固定 D 版本有差異',
+    'drive_discovery': '核對 D 槽清冊、現行版本與釘選',
+    'drive_verifying_local': '循序核對 D 槽舊版的原始檔案',
+    'drive_verified_local': 'D 槽舊版原始檔案已核對',
+    'drive_sealing': '從 D 順序讀取，將共用物件封裝至 E',
+    'drive_uploading': '上傳固定封裝並核對 Drive 的檔案身分、大小與 SHA-256',
+    'drive_uploaded': 'Drive 固定封裝已核對，等待 D 槽回收',
+    'drive_checking_references': '在原 D 回收流程重新核對引用與讀取者',
+    'drive_reclaiming_D': '依固定清冊回收 D 槽物件',
+    'drive_parked': '已釋出 D 槽空間，固定版本可按需回存',
+    'drive_previously_retired': 'Drive 封包已核對，原 D 槽回收收據已對帳',
+    'drive_history_retained': '核對完畢，目前沒有可獨立回收的物件',
+    'drive_waiting': '等待原排程接續',
+    'drive_downloading': '按需下載原封裝至 E',
+    'drive_returning_D': '核對完整封裝與物件 SHA-256 並回存 D',
+    'drive_returned': '原始固定版本已回存 D',
+    'drive_direct_uploading': '依內容 SHA-256 共用封裝並上傳，核對 Drive 檔案身分',
+    'drive_direct_indexing': '在 Drive 核對固定版本的還原清冊',
+    'drive_direct_current': '有證據且已排入的固定版本均已同步',
+    'drive_direct_evidence': '同步已核對範圍，等待其他版本的清冊或還原收據',
+    'drive_oauth_credentials': '等待專用 Desktop app 的 OAuth 憑證',
+    'drive_oauth_login': '等待 Google 帳號登入並同意授權',
+    'drive_oauth_verify': '核對原資料夾、舊封裝和還原索引',
+    'drive_oauth_write': '核對原暫存資料夾的寫入權限',
+    'drive_oauth_handoff': '等待現行封包收尾後套用新設定',
+    'drive_oauth_active': '已採用 StockAgent 專用 OAuth 專案',
+    'drive_quota_project_active': '已採用 StockAgent 專用配額專案，沿用 Google 核准的授權',
+    'catalog_seal_reconstructing': '循序補建 E 槽封包的成員清冊',
+    'catalog_seal_installing': '循序寫入已封裝物件至 D 槽',
+    'catalog_seal_verifying': '獨立讀回 D 槽物件 SHA-256',
+    'catalog_seal_installed': 'D 槽核對通過，已回收可安全釋出的 E 槽封包',
+    'offline_working_history_boundary': '等待原永豐歷史批次完成，再接手 SDK 快取',
+    'offline_working_writer_handoff': '將後續 SDK 寫入交接至 E；C 基底仍保留',
+    'offline_working_source_check': '核對完整 C 來源清冊與原始檔案世代',
+    'offline_working_destination_check': '核對完整 E 副本清冊',
+    'offline_working_directory_clocks': '套用 E 副本目錄權限與原始時間',
+    "offline_rollout_checkpoint": "等待原執行者的可接續保存點；先完成目前讀取交接",
+    "offline_rollout_adopting": "由原執行者保存進度後載入修正",
+    "offline_rollout_done": "原遷移執行者已載入修正並取得原隊列鎖",
+    "offline_rollout_blocked": "交接條件變更；保留原資料與原執行者",
+    'historical_comparing': '比較舊版與固定新版的完整清冊',
+    'historical_preserved': '歷史版本已封裝並保護；現行主版本不變',
+    'historical_committing': '登錄固定歷史版本，不切換現行 head',
+    'historical_shared_index': '建立跨版本內容索引，相同 SHA 與長度共用物件',
+    'historical_shared_verify': '串流核對共用物件的全部原值，不建立解壓樹',
+    'historical_shared_preserved': '歷史版本已共用內容並保留獨有資料',
+    'foreign_head_idle': '交接佇列目前沒有候選；背景監測中',
+    'remote_format_selection': '只排入新封裝；Penguin 仍邊遷移邊回收',
+    'cold_metadata_probe': '固定紀錄背景核對，其他來源繼續更新',
     "ordinary_archive_wait": "等待每日 03:00–07:00 合併時段",
     "ordinary_archive_check": "核對原清冊、研究引用與可回收的舊版本",
     "archive_tier_totals": "累計已完成交接的封包，其他批次繼續排程",
     "archive_tier_check": "正在核對歷史封包清冊，尚未開始本批複製",
     "archive_tier_copy": "循序複製封包至 E，同時計算來源 SHA",
+    'archive_return_copy': '循序回存固定封包至 D，完整讀回後回收 E 副本',
+    'archive_return_verify': '獨立讀回 D 槽本批封包並核對 SHA-256',
+    'archive_return_retire': '核對 E 槽引用、切換讀取位置並回收副本',
+    'archive_return_wait': '等待原封存 owner 或 D 槽可用空間',
+    'archive_return_ready': 'E 工作卷已達可用空間目標',
+    'archive_return_sdk_finished': '永豐 SDK 的封裝工作空間需求已結束',
+    'sdk_acceptance_wait': '等待 C 回收提交及本機讀回驗收',
+    'sdk_acceptance_D': '依固定版本循序讀回 D 封包並逐件核對 SHA-256',
+    'sdk_acceptance_E': '從永豐原路徑解讀 E 槽分鐘與逐筆樣本',
+    'sdk_acceptance_done': 'D 封包與 E 原路徑樣本均已驗收',
     "archive_tier_handoff": "登錄 E 位置並回收原 D 名稱",
     "archive_tier_wait": "等待資料集 owner、容量或讀取程式就緒",
     "archive_tier_done": "本批 E 封存交接完成",
+    "archive_head_done": "此固定封存版本的封包已交接至 E",
     "offline_replay_hash": "核對固定舊回放並計算來源 SHA",
+    'offline_working_index_metadata': '整理已核對來源的封裝索引；依項目數估算，未重新抓取資料',
+    'offline_working_namespace_recheck': '封裝後再次核對完整來源清冊，確認來源未變',
+    'offline_working_archive_inventory': '寫入 E 封裝清冊；完成後才提交 D',
     "offline_replay_pack": "依原資料夾順序封裝至 E",
+    'offline_minute_images':'分鐘快取依硬連結群組封裝並交接 D，逐批清理 E 中介影像',
+    'offline_archive_cleanup':'回收已交接 D 的 E 封裝中介檔；保留服務工作副本與 C 回收日誌',
     "offline_replay_publish": "將新封包寫入 D 冷庫",
-    "offline_replay_retire": "依固定清冊回收 C 上兩個硬連結名稱",
+    "offline_replay_retire": "依固定清冊回收 C 上舊資料名稱",
+    "offline_retirement_recheck": "核對 C 回收計畫與固定來源索引",
+    "offline_retirement_dependencies": "核對 D 封存、E 讀取及舊 C 檔案引用",
     "offline_replay_wait": "等待下一次排程或必要條件",
     "offline_replay_done": "D 已發布，C 舊回放副本已回收",
+    'offline_working_reader':'從固定 D 版本準備 E 工作副本與原路徑讀取',
+    'offline_working_reader_files':'E 工作副本完整 SHA 讀回核對',
+    'offline_working_reader_tree':'E 工作副本完整檔案清冊核對',
+    'offline_working_copy':'C → E 複製、SHA 與 E 讀回核對；同一索引接續封裝',
+    'offline_working_copy_recheck':'核對已有 E 副本，之後接續剩餘複製',
+    'offline_working_capacity':'等待 E 工作副本容量；來源與既有進度保留',
+    'minute_reader_cache_copy':'循序準備 SSD 壓縮影像，保持既有讀者及核對進度',
+    'minute_reader_cache_ready':'本次 SSD 壓縮影像工作副本已就緒',
+    'offline_working_inventory':'核對資料集的完整來源清冊；尚未代表封裝或搬移完成',
+    'offline_working_repair':'查驗 SDK 來源變動並保留舊值；新舊版本分開保存',
+    'offline_working_clocks':'還原 SDK 原始檔案時間，避免舊快取被當成新資料',
+    'offline_working_restore_cleanup':'核對並回收中斷的 E 還原副本；原始資料與固定 D 版本保留',
     "d_mount_monitoring": "每分鐘檢查 D 槽掛載及容量入口",
     "foreign_head_queue": "逐批核對遠端使用狀態與新舊版本",
     "foreign_head_peer_wait": "舊版本已受保護，等待 Vast 同步確認",
@@ -172,6 +307,13 @@ PHASES = {
     "source_local_candidate_ready": "固定版本封裝並獨立還原完成",
     "source_local_candidate_building": "固定版本候選封裝與還原",
     "source_local_D_published": "以資料集為單位封裝並發布至 D",
+    "source_local_D_existing_waiting": "等待核對 D 現行封裝",
+    "source_local_D_existing_validating": "核對 D 現行清冊與原封包",
+    "source_local_D_existing_retained": "D 現行封裝已核對並沿用",
+    "source_local_history_waiting": "等候固定歷史版本讀回",
+    "source_local_history_readback": "讀回 D 固定歷史版本",
+    "source_local_history_retiring": "依日誌回收 E 暫存",
+    "source_local_history_retired": "D 歷史版本已驗收，E 暫存已回收",
     "source_local_repack_working": "封裝來源並提交新 D 版本",
     "source_local_E_packing": "將來源資料串流封裝到 E",
     "source_local_D_installing": "將 E 新封包寫入 D",
@@ -187,6 +329,7 @@ PHASES = {
     "source_local_dedup_inventory": "寫入保留全部路徑的候選清冊",
     "source_local_dedup_compressing": "壓縮並封閉候選清冊",
     "vast_sealed_copy": "依固定清冊串流複製並核對來源 SHA",
+    "vast_sealed_remount": "循序核對已完成 E 封包，恢復重掛載後的交接證明",
     "vast_sealed_copy_ready": "E 已複製，等待原路徑交接與 C 回收",
     "vast_sealed_retirement": "E 路徑已交接，回收原 C 封包",
     "vast_sealed_completed": "E 路徑交接與原 C 封包回收完成",
@@ -243,6 +386,9 @@ PHASES = {
     "handoff_index_C_retired_D": "C 舊來源已回收，固定來源世代已保存 D",
     "source_local_repack_waiting": "等待固定來源封裝執行者",
     "source_repack_retirement_working": "核對版本引用與執行逐物件回收",
+    "source_repack_retirement_reconciled": "此舊清冊已由原日常回收處理，本輪未新增刪除",
+    "source_repack_current_head_only": "D 槽只剩已核對的現行版本，本輪釋放 0 位元組",
+    "source_repack_history_dependency_wait": "等待固定後繼證據；依賴有變動就重新核對",
     "source_repack_retirement_unlink": "依固定計畫回收舊名稱",
     "source_repack_history_unlink": "依固定計畫回收本批歷史名稱",
     "source_repack_retirement_wait_writer": "已保留下個回收時段，等待原寫入完成",
@@ -255,10 +401,14 @@ PHASES = {
     "private_subset_published": "共用封包的新資料集版本已發布；舊版本回收另計",
     "source_latest_retirement_working": "核對引用並回收較舊版本；歷史值差異尚未比較",
     "source_repack_history_working": "清理未保留的歷史版本與未共用物件",
+    "source_repack_history_retained": "已重建覆蓋證據；舊版獨有內容保留",
+    "source_repack_history_repaired": "已重建本機接續證據；本輪核對完成",
     "scratch_copy": "複製固定快照至 E",
     "scratch_readback": "獨立讀回 E 並核對 SHA",
     "scratch_binding": "核對引用、綁定並回收 WSL 準備副本",
     "scratch_completed": "固定準備快照已移至 E",
+    "finmind_reclaiming_E_stage": "逐分區核對並回收 E 舊暫存",
+    "finmind_reclaimed_E_stage": "已處理本批 E 舊暫存",
     "workspace_inventory": "建立固定搬移清冊；總量待清點",
     "workspace_copy": "複製並獨立讀回完整 SHA",
     "workspace_source_stream_copy": "來源單次讀取並寫入 E；進度可含寫入中資料，未提交不算完成",
@@ -311,6 +461,7 @@ PHASES = {
     "windows_storage_failed": "前次磁碟維護未通過完整核對",
     "windows_storage_capacity_observed": "E 現行容量已量測；舊維護收據仍待核對",
     "minute_validation_cache_rebinding": "依固定清冊續用舊驗證快取",
+    "reconciling_SDK_remounted_index": "核對重新掛載後的 SDK 索引；保留原數值與雜湊",
     "minute_validation_cache_rebound": "本世代可續用的快取已處理",
     "workspace_retirement": "回收已核對 E 副本的 D 舊傳輸暫存",
     "workspace_comparison": "讀取 E 副本並與固定清冊逐檔比對 SHA",
@@ -328,6 +479,8 @@ PHASES = {
     "workspace_completed": "E 傳輸路徑切換及 D 舊副本回收完成",
     "workspace_transport_files_retired": "E 傳輸路徑已接手；舊檔案已回收，空目錄保留",
     "workspace_worker_wait": "等待原發布工作釋放完整交接鎖",
+    "workspace_worker_polling": "新版 worker 已執行，等待目前批次釋出交接鎖",
+    "workspace_worker_readers_verified": "新版 worker 與讀取器已核對，等待目前批次交鎖",
     "workspace_worker_ready": "新版本 worker 已載入，原工作流程保留",
     "checking_exact_targets": "清點固定效能測試副本",
     "checking_consumers": "檢查現行程序、服務及引用",
@@ -357,6 +510,10 @@ PHASES = {
     "sealed_pack_staging": "傳輸封閉壓縮包並預先核對原值",
     "waiting_new_sealed_packs": "目前候選已預驗證；等待來源封閉下一包",
     "preparing_source": "準備來源與固定控制資料",
+    "source_preparation_queued": "E 準備階段已回排，等待原工作者接續封存",
+    "source_publication_queued": "已排入原封存程序，等待輪到這個資料集",
+    "source_daily_refresh_queued": "歷史版本已封存，本次日更已排隊",
+    "catalog_history_coverage": "歷史來源已封存進度",
     "source_semantic_validation": "來源語義檢查：已核對或可重用的分鐘分區",
     "bootstrapping_public_objects": "準備可重用的公開來源物件",
     "discovering_sqlite_states": "清點需要固定的 SQLite 控制狀態",
@@ -365,12 +522,20 @@ PHASES = {
     "checking_sqlite_snapshot": "檢查 SQLite 快照結構",
     "hashing_sqlite_snapshot": "計算 SQLite 快照識別",
     "publishing_sqlite_state": "封裝並發布 SQLite 快照",
+    "source_sqlite_read_base": "循序讀取上版 SQLite 封包",
+    "source_sqlite_encode": "比對並編碼這一份 SQLite 快照的變動區塊",
+    "checking_sqlite_encoded_objects": "核對 SQLite 封包的長度與 SHA-256",
+    "reconstructing_sqlite_blocks": "逐區塊還原並核對 SQLite 原始內容",
     "freezing_mutable_controls": "固定仍可變更的控制資料",
     "censusing_source": "清點來源檔案與大小；尚未驗證內容",
     "loading_previous_inventory": "讀取前一版本的固定清冊",
+    "loading_sealed_pack_hints": "讀取已封存批次的續跑清冊",
     "validating_previous_inventory": "核對前一版本的固定清冊",
     "routing_and_hashing": "核對來源內容並重用既有物件",
+    "grouping_changed_files": "彙整本輪變動檔案與待寫入資料量",
+    "packing_changed_loose_files": "核對及安裝新增或變更的大型原檔",
     "packing_changed_small_files": "壓縮新增或變更的小檔案",
+    "small_pack_cycle": "小檔封裝與分批寫入 D 槽",
     "verifying_complete_file_storage": "核對完整檔案的儲存綁定",
     "computing_portable_cohort_fingerprint": "整理來源清冊與計算版本識別",
     "counting_inventory_object_references": "整理清冊中的封包引用",
@@ -384,6 +549,8 @@ PHASES = {
     "catalog_export": "固定清冊封裝與原生檔案核對",
     "catalog_copy": "複製固定清冊資料並核對可重用檔案",
     "dataset_reconstruction": "逐資料集驗證原始資料可還原",
+    "migration_commit_only": "D 槽封存已提交，依本次遷移設定略過獨立還原",
+    "migration_commit_scratch_wait": "D 槽封存已提交，等待 E 槽暫存回收",
     "verify-owned-preparation-scratch": "核對本次作業的準備暫存檔",
     "check-owned-scratch-process-references": "核對準備暫存是否仍有程序使用",
     "unlink-owned-preparation-scratch": "回收已驗證的本次準備暫存檔",
@@ -392,6 +559,30 @@ PHASES = {
     "source_dependency": "等待來源條件或修復",
     "source_refresh_trading_wait": "來源追新暫緩，等待當沖優先時段結束",
     "source_capacity_recheck": "等待原排程重新檢查空間與來源",
+    "reading_source_census_checkpoint": "讀回 E 已封閉的來源清冊",
+    "sealing_source_census_checkpoint": "將來源清冊封存到 E 以便續跑",
+    "reading_cached_source_census": "沿用已固定的來源清冊，從原進度接續",
+    "saving_cached_source_census": "保存來源清冊的續跑索引",
+    "saving_cached_source_hashes": "保存已核對檔案的 SHA-256 供重試使用",
+    "validating_frozen_controls": "核對已固定的分片與控制檔",
+    "reclaiming_superseded_source_census": "核對並回收 E 槽已失效的來源清冊",
+    "verifying_frozen_preparation": "串流核對 D 槽固定內容與 E 槽副本",
+    "waiting_catalog_retirement_turn": "已找到可回收的 E 副本，等原作業交還鎖",
+    "frozen_headroom_target": "E 工作卷可用空間達標進度",
+    "build_restore_handoff": "核對研究工作集的固定版本及讀取引用",
+    "build_restore_retired": "D 槽固定版本與 E 槽內容核對完成，已回收工作副本",
+    "build_restore_tree": "核對 E 槽目錄與清冊的成員",
+    "closed_control_cohort": "FinLab 舊分區暫存清理進度",
+    "finlab_sealed_parts_sharing": "核對 FinLab 年度分片並合併 E 槽副本",
+    "checking_closed_refresh_captures": "比對 FinLab 歷史工作目錄與固定 D 槽清冊",
+    "hash-E-preparation": "核對 E 槽暫存的 SHA-256",
+    "frozen_preparation_retired": "已固定 D 槽還原入口並回收 E 槽副本",
+    "waiting_D_publication_turn": "E 清冊已準備，等待原 D 發布鎖",
+    "waiting_D_source_capacity": "已保留本輪封包與核對進度，等待 D 槽騰出本包所需空間",
+    "waiting_E_staging_turn": "本批放得下，等其他寫入者交還已預留的 E 槽空間",
+    "installing_sealed_source_batch": "將已封閉封包順序寫入 D",
+    "source_wave_completed": "D 封存與原始內容驗證完成，本批 E 暫存已回收",
+    "source_wave_retirement_wait": "D 原始內容已驗證，等待 E 暫存回收",
     "encode-and-check-receipts": "壓縮原檔並核對逐檔收據",
     "pack_reconstruction": "驗證封閉 pack 的原始內容",
     "waiting_preflight": "等待原回收程序與前置檢查",
@@ -455,15 +646,68 @@ PRUNE_PHASES = {
     "apply-unlink-quarantine": "apply-encoding-stage-prune",
 }
 REASONS = {
+    'finmind_history_D_shortfall': '現有 D 清冊的歷史檔數少於 C 的固定來源清冊，原來源仍由現行讀取入口保留。',
+    'finmind_history_full_readback_pending': '固定清冊和按需讀取可先準備，完整三樹讀回及 C 交接尚待驗收。',
+    'finmind_history_index_blocked': '已保留三棵來源；需核對固定 D 清冊、E 工作空間及樣本讀回。',
+    'finmind_history_conflict': 'C 的成員身分或內容與本次固定 D 版本有差異，原來源仍可讀取。',
+    'finmind_history_reader_acceptance': '來源逐檔核對完成，等待現行讀取入口交接驗收。',
+    'finmind_history_catalog_handoff': 'E 按需讀取已通過預檢。等待原發布器提交保留三個歷史目錄的 D 槽清冊，再切換現行讀取。',
+    'finmind_history_deployed_catalog_handoff': '下載器與網站已在隔離舊 C 目錄時讀回固定資料。FinMind 新版 D 清冊提交後，原排程會切換三棵目錄並逐批回收。',
+    'finmind_cutover_consumer': '原服務的按需讀取尚未通過核對。保留 C 副本並由原排程重試。',
+    'finmind_cutover_namespace': '等待已登錄的歷史掛載和 E 讀取目錄完成交接。',
+    'finmind_cutover_reference': '回收批次有使用中的引用或成員身分差異，保留原件並重試。',
+    'drive_D_owner_busy': '原 D 發布或備份持鎖，釋鎖後自動重試。',
+    'drive_capacity': '現有實體可用空間未達本批工作需求，待容量釋出後重試。',
+    'drive_provider_limit': 'Google Drive 的配額或授權暫緩傳輸，原排程會重試。',
+    'personal_copy_retained': '部分檔案的內容、引用或 NTFS 資料流仍需處理，本機副本已保留。',
+    'personal_copy_retry': '原排程將重新確認來源與雲端檔案狀態。',
+    'personal_copy_windows_bridge': '正在重試 WSL 與 Windows 的本機連線，以核對來源並回收檔案。',
+    'personal_copy_source_check': 'Windows 尚未確認本機來源及私人雲端目錄，原排程稍後重查。',
+    'personal_copy_unconfirmed_retirement':'連續批次尚未確認本機回收，原排程分別重試並讓其他檔案接續。',
+    'source_directory_pending':'已登錄的來源目錄尚未出現。下載器寫入後會由封存排程接手。',
+    'source_broker_session_reserved':'行情連線正由原排程預留，待下載器首次寫入後開始封存。',
+    'source_broker_login_deferred':'永豐正式行情登入被退回，原下載器將依排程再次檢查。',
+    'drive_project_request_limit': 'Google Drive API 專案請求達上限。原排程會降低請求速率後重試。',
+    'drive_live_reader': '仍有程序讀取此批物件，釋放引用後重試。',
+    'drive_history_reference': '依現行版本、研究與續訓釘選及其他歷史版本的引用保留物件。',
+    'drive_shared_manifest': '另一份 D 槽固定清冊仍引用這個封包。原排程會重查該清冊，引用解除後接續回收。',
+    'drive_current_reference': '現行版本仍引用同一份封包，保留 D 槽讀取路徑。',
+    'drive_history_pin': '與續訓救援或研究釘選共用封包，保留 D 槽讀取路徑。',
+    'drive_retry': '此批尚未取得提交或回收證據，原排程會重試。',
+    'drive_authorization': '等待原 Google Drive 授權恢復。',
+    'drive_direct_evidence': '缺固定清冊或原始還原收據的封裝會保留，原排程定期重新核對。',
+    'drive_oauth_check_again': '等待新授權通過原檔案核對，現行同步照常。',
+    'catalog_seal_evidence': '候選封包尚缺來源綁定收據，保留 E 槽檔案，來源由原排程接續。',
+    'offline_sdk_native_batch': '原歷史或分鐘下載器仍持有來源互斥鎖；目前批次釋放後由原封存程序接續，完成 E 寫入交接就自動恢復。即時交易與串流照常。',
+    'offline_sdk_minute_build': '分鐘資料集仍在整理，原程序持有來源鎖；這不是 API 下載。保留整理工作與來源，釋放鎖後封存自動接續，研究資料繼續並行。',
+    'offline_sdk_minute_publish': '分鐘資料已進入本機冷封存核對與發布，原程序仍持有來源鎖；目前不是 API 下載。發布釋鎖後永豐 SDK 遷移自動接續，其他研究封裝繼續。',
+    'offline_research_alias_turn': '這份研究與正在封裝的研究共用原始硬連結；等待該份交接與回收完成後接續，永豐獨立作業照常。',
+    'offline_reload_checkpoint': '先保留目前的讀取交接；原封存執行者在已授權的純 metadata、等待原生寫入或完整 E 保存點自動交接。不中斷原生下載程序，保留索引，新程序仍完整核對 E。',
+    'offline_reload_blocked': '交接所綁定的程式或執行者身分已改變；保留原資料與原工作，等待核對後接續。',
+    'historical_protection_pending': '固定歷史版本尚未取得完整安裝與保留 pin 證據，舊資料持續保留',
+    'prepared_history_head_changed': '這份準備封裝的來源版本已更新；保留舊準備與來源，原整合／一般歷史回收須重新核對現行版本，舊計畫不會取得刪除權限。',
+    'remote_format_adoption_pending': 'Penguin 已設定只新增新封裝；尚未收到 lab203 採用同一政策的配對回執。遠端完整驗收前保留舊封裝，本機回收照常。',
+    'remote_format_migration_pending': 'lab203 已回報採用保留政策；逐資料集傳輸與 NAS 驗收仍沿原排程，完整遷移尚未驗收，遠端舊封裝不刪除。',
+    'cold_metadata_probe_pending': '固定清冊或原生維護紀錄探測尚未回傳；不阻塞其他來源，也不代表資料遺失。',
+    'cold_metadata_probe_failed': '固定清冊或原生維護紀錄本輪無法核對，保留原時間與紀錄；其他來源繼續更新。',
     'ordinary_archive_window': '一般資料每日 03:00–07:00 合併；研究固定版本與使用中的來源繼續保留。',
     'ordinary_archive_protected': '舊版本含目前版本沒有的原始路徑，或仍有研究／服務引用；保留並等待原來源補齊。',
     'ordinary_archive_retry': '原回收執行者保留錯誤證據；此資料集等待重試，其他資料集繼續輪流處理。',
     'ordinary_archive_owner_busy': '原封裝／備份執行者仍持有引用保護；回收器等待其提交，其他資料集繼續輪轉，不重掃負載或強制解鎖。',
     'archive_retirement_turn': '已讓原回收執行者優先取得下一輪；既有波次保留原進度，回收輪次結束後自動繼續搬移。',
     'archive_reader_rollout': '固定讀取程式尚未載入，保留 D 原物件並自動重試',
+    'archive_reader_ready_retry': '新版讀取器已通過驗收，資料集已排回原程序等候提交到 D。',
+    'source_interruption_requeued': '原程序已記錄中斷位置並排回佇列，下次輪到此資料集時會接續。',
     'archive_tier_wait': '等待原資料集 owner 或下一批排程；原件與中斷紀錄保留',
+    'archive_owner_unobserved': '本輪未取得執行者狀態，保留原進度；不能確認仍在執行，完成時間待重新取樣。',
     'archive_tier_failed': '本批分流尚有錯誤，原始原因保留於本機收據，由原排程重試',
     'archive_tier_capacity': 'E 槽容量或保留空間不足，保留原件並等待空間回收',
+    'archive_return_owner': '原封存 owner、D 寫入或備份交接仍在作用；原排程每批釋鎖後自動接續，保留 E 副本',
+    'archive_return_failed': '固定封包、D 讀回或交接證據未通過，保留 E 副本並由原排程重試',
+    'archive_return_D_capacity': 'D 冷庫實際可用空間扣除保留後，裝不下待回存的固定封包',
+    'archive_return_E_reader': 'D 封包已核對，E 副本仍有讀者；原排程保留這份副本並處理其他封包',
+    'd_e_wait_E_reclaim': '等待 E 工作卷有額外空間，再排新的 D → E 搬移',
+    'sdk_acceptance_retry': 'D 封包或 E 原路徑樣本讀回未通過，由原排程接續',
     'catalog_owner_busy': '清冊原執行者仍在工作，稍後自動重試',
     'catalog_cold_capacity': 'D 槽空間不足，保留上次清冊並自動重試',
     'catalog_refresh_failed': '清冊登錄失敗，原錯誤保留在服務日誌並由原排程重試',
@@ -495,6 +739,7 @@ REASONS = {
     'foreign_head_peer_pending': '舊版仍有保護 pin；確認遠端已同步後才交給原回收程序',
     'foreign_head_recovery_pending': '原交接程序會核對交易與舊版保護後繼續',
     'foreign_head_release_pin_pending': '遠端確認已持久記錄，原程序完成交接後再交給回收程序',
+    'foreign_head_mixed_sources': '現行新舊 head 尚未完成來源交接；保留舊版獨有資料，不能把零個相同來源交接候選當作完成',
     'v3_reader_unavailable': 'Vast 讀取程式或固定版本清冊無法確認，原排程會重試',
     'v3_reader_no_pending': '目前沒有可啟用的新候選；後續來源仍由原排程檢查',
     'handoff_archive_legacy_timeout': '目前這輪使用舊版固定總時限；到期會由原排程續跑，完成時間需重新估算。',
@@ -524,6 +769,10 @@ REASONS = {
     'subset_pending_turn': '等待這個資料集的下一個排程時段。',
     'subset_owner_busy': '原資料集或版本 owner 正在執行，稍後自動重試。',
     'subset_lifecycle_wait': '原資料集的日更版本尚未對上現行 head；先保留所有版本並重試。',
+    'subset_source_window': '原來源正在等日更時段，開窗時會重新核對新版與容量。',
+    'subset_source_capacity': '前次來源發布缺少 E 工作餘量。原來源程序重試時會再量測。',
+    'subset_source_stable': '前次來源讀取期間有檔案換版，等原發布程序完成新固定版本。',
+    'subset_source_publication_turn': '原來源正在等 D 發布時段，固定前置資料可接續。',
     'subset_donor_unproven': '共用來源封包的目前檔案世代與原收據不同；保留原版並持續核對。',
     'subset_capacity_wait': 'E 工作區或 D 冷庫的寫入條件尚未滿足；稍後自動重試。',
     'subset_source_mismatch': '固定版本或來源清冊不符；保留原版，其他資料集繼續。',
@@ -549,7 +798,17 @@ REASONS = {
     'handoff_source_queued': '等待前一個已登錄資料集完成，或等待排程再次嘗試',
     'handoff_source_retry': '上一輪處理未完成；排程會等待後重試，其他資料集仍可先處理',
     'offline_replay_consumer_busy': '舊回放仍被程式、服務或研究使用；保留原檔並自動重試',
+    'offline_working_owner_queue':'尚未觀測到此資料的原工作鎖；保留已完成索引與副本，等原排程接續或確認',
+    'offline_working_readmitted':'上次來源入口辨識失敗後，原 owner 已重新核對入口；仍待完整清冊與封裝',
+    'offline_replay_shared_live': '候選與資料集外的檔案共用硬連結；現行帳本仍需保留，其他獨立候選照常遷移',
+    'offline_replay_owner_busy': 'E 封包保留，等待原 D 發布／回收鎖；既有工作完成後由原排程優先接續，其他資料集繼續',
+    'offline_sdk_yield_minute': '分鐘快取已完成 reader 交接；SDK 暫讓共用回收鎖，沿原日誌自動接續',
+    'offline_replay_native_bridge': 'WSL 原生容量查核通道暫時無回應；保留來源雜湊及 E 封包，下個排程重新查核後接續',
+    'interrupted_carrier_native_bridge': 'WSL 呼叫 Windows 搬移程序時連線逾時。原排程會重新確認磁碟、來源與續傳位置。',
+    'offline_replay_partial_remaining': '獨立舊檔已另行封存；剩餘來源須連同固定部分版本交接，不能當成完整回滾資料',
     'offline_replay_capacity': 'E 或 D 可用容量不足；保留來源與已封裝內容，排程會重試',
+    'offline_workset_source_changed':'SDK 或工作集在建立清冊時仍有更新；保留 C，沿來源鎖與原索引恢復流程重試',
+    'offline_workset_namespace':'原路徑交接遇到不同的執行命名空間版本；C 保留，交接程式會重新核對既有 mount',
     'handoff_source_owner_busy': '原 owner 或來源鎖正忙；保留封包及原檔，下一次排程會繼續回收',
     'handoff_source_external_hardlinks': '來源檔案有範圍外 hardlink；封包與原路徑均保留，需先確認共用連結的回收方式',
     'handoff_source_D_unpublished': 'E 已封裝、C 舊副本已回收；新版尚未發布到 D，原 D 版本仍保留',
@@ -565,12 +824,18 @@ REASONS = {
     'handoff_index_binding_unavailable': '目前無法核對 D 現行版本或資料集設定；保留既有收據，稍後自動再查。',
     'staged_cold_unresolved': '僅辨識既有清冊引用；其餘物件及資料集身分仍待確認，E 暫存持續保留',
     'staged_cold_partial': '部分搬移批次尚未核對；下列數字只是已清點範圍，總數仍未知，E 暫存持續保留',
+    'staged_source_lookup_pending': '本機及已到達封閉傳輸的 manifest 查找已完成；等待 lab203 原 owner 回覆固定歷史來源清冊，物件仍保留在 E',
+    'staged_source_reply_unresolved': 'lab203 固定回執已核對；未確認物件保留在 E，已確認原件按資料集封裝；原始 manifest 查找持續等待遠端補件',
+    'staged_local_source_unresolved': '本輪只查本機來源證據；未確認物件保留在 E，其他已確認資料繼續封裝與回收',
     'retirement_current_head': '舊版本仍是現行 head；暫時保留並繼續其他批次',
     'handoff_index_D_capacity': '上次嘗試時 D 可用空間不足；E 封裝持續保留，排程會再嘗試',
     'handoff_index_D_owner_busy': 'D 封裝寫入 owner 正在執行其他資料集；本批會自動重試',
     'handoff_index_integration_owner_busy': '來源比對或整合 owner 正在處理其他工作；本批會自動重試',
     'retirement_pinned': '舊版本仍被研究或服務保留，暫不回收此版本',
+    'retirement_workspace_capacity': 'E 可用空間不足以建立引用核對索引，原排程會重查，其餘已具回收條件的項目可接續',
     'retirement_metadata_retry': '舊版本引用或回收記錄尚無法核對，排程保留資料並稍後重試',
+    'retirement_original_retained': '已重建現行內容比對；原版本仍有獨有內容或保護引用，保留並每小時重查，其他工作繼續',
+    'history_anchor_missing': '原回收基準缺少可驗證的後繼版本；相關依賴有變動就重試，未變動最遲 15 分鐘完整重查，其他工作照常執行',
     'repack_timeout': '封裝超時，來源保留並等待重試',
     'source_local_candidate_unverified': '候選尚未通過固定版本及獨立還原核對；不授權 D 切換或回收',
     'd_e_handoff_interrupted': '此批中斷或條件不符；保留 E 與現有 D 名稱，其他獨立批次可繼續',
@@ -596,6 +861,7 @@ REASONS = {
     'scratch_error': '固定快照核對或搬移失敗，保留來源並由原排程重試',
     'worker_reload_failed': '儲存 worker 交接或版本驗收失敗；保留原錯誤並由原排程有限重試',
     'heterogeneous_workloads': '已處理與剩餘項目的大小差異過大，暫時無法可靠外推完成時間',
+    'personal_copy_sampling': '正在分別量測小檔、中型檔、大檔與空資料夾的完整處理時間',
     "retirement_source_changed": "來源檔案世代與原收據不同；原回收程序會核對可重驗的 metadata 差異，內容不符時保留副本",
     "retirement_file_missing": "回收所需的來源或傳輸檔案缺失；保留副本並等待原流程補齊",
     "retirement_process_references": "仍有程序引用這批傳輸副本；引用解除後由原排程接續",
@@ -606,6 +872,7 @@ REASONS = {
     "retirement_retry": "原回收程序已排定重試；每分鐘更新等待狀態，尚未到實際重試時間",
     "metadata_unavailable": "目前無法讀取有效的原程序收據",
     "receipt_stale": "保留上次收據；等待新的進度觀測",
+    "source_publication_no_heartbeat": "原工作者仍持有這筆作業；五分鐘內未收到階段進度，暫停估算完成時間",
     "progress_pending": "本次已檢查；等待原工作回報新計數，完成時間暫停估算",
     "clock_ahead": "來源時鐘超前，暫不計算速度與完成時間",
     "sampling": "同一階段的速度取樣中",
@@ -618,18 +885,23 @@ REASONS = {
     "vast_sealed_copy_retry": "固定封包複製尚未完成；保留原件並由排程重試。",
     "source_link": "原始來源連結無效，等待原產生器修復",
     "source_changed": "上次來源在封裝時發生變更；保留副本並等待原程序重新核對",
+    "source_changed_retry_due": "已到重試時間，等待原排程取得來源並重新封裝。",
     "source_coordination_previous": "上次嘗試等待來源寫入鎖逾時；原排程會重試，舊紀錄不能證明目前仍鎖定",
     "source_native_bridge_previous": "上次 Windows 與 WSL 的 E 槽容量查詢失敗；原資料保留並等待重試，舊紀錄不代表目前掛載失效",
     "source_exact_pin_missing": "原固定版本清冊目前找不到；保留版本引用並等待查找原始副本",
     "source_exact_pin_repaired_retry": "原固定版本修復收據已對上來源，等待原排程重新嘗試；這不代表來源發布已完成",
+    "sealed_io_resume": "這批資料已由原程序核對並提交到 D。資料集清冊等待原排程接續。",
+    "sealed_io_retry": "上次寫入中斷，E 上已封好的批次由原安裝程序核對後接續。",
     "source_sqlite_binding_previous": "上次發布引用的 SQLite 固定版本已換代；原排程將核對精確封裝收據後修復引用",
     "source_dependencies_repaired_retry": "固定版本引用已修復，等待原來源排程接續；上次失敗紀錄保留，尚未完成新的來源發布",
     "refresh_priority_boundary": "預估跨過當沖優先時段；來源更新將先讓出，待接續後重新估算",
     "fred_pin_retry": "原固定版本尚未完整恢復；保留來源與既有 pin，排程將自動重試",
     "source_access_during_handoff": "交接核對期間偵測到來源或 E 檔案被開啟或變動；保留原檔並由原排程重試",
     "source_workspace_mount": "上次來源工作區掛載未通過檢查；原程序需重新確認目前掛載後重試",
+    "source_workspace_headroom_previous": "上次驗證的 E 槽可用空間或 Windows 實體空間不足，原排程會按下一批需要重新量測。",
     "source_predecessor": "等待前一份來源完成原遷移程序",
     "source_publication_owner_busy": "上次嘗試時冷庫發布 owner 正忙；原排程會在工作空檔重試，記載的時間不是保證開始時間。",
+    "source_catalog_turn_in_progress": "原遷移工作者正在處理另一份資料集。到達交接點後，原排程會重新派工。",
     "upstream_publication": "目前已發現的封閉包已完成預驗證；新包封閉後由原排程自動接續，整份來源是否完成仍以原驗收為準",
     "original_owner": "由原程序執行；下次檢查時間不是開始時間",
     "tw_day_trade_priority_window": "大型來源核對配合當沖優先時段；盤後才開始，開始時間不是完成時間",
@@ -645,7 +917,7 @@ REASONS = {
     "provider_originals_pending": "目前只確認 C 回復入口的存在狀態，尚無本輪 C 回收驗收；由原資料 owner 核對還原、引用與刪除資格，不套用 E 複製完成時間",
     "windows_storage_administrator": "固定維護入口已準備；須在 Windows 管理員 PowerShell 執行，期間暫停已登錄 WSL，完成後恢復原服務。分鐘觀測不會自行停機或代替維護驗收。",
     "windows_storage_failed": "原 Windows 維護尚未通過完整容量／服務恢復讀回；保留原狀態，需核對原生維護收據。",
-    "windows_storage_e_capacity_observed": "目前已量到固定 E 資料卷為 3 TiB；先前 Windows 維護與服務恢復的收據仍待核對，兩者分開計算。",
+    "windows_storage_e_capacity_observed": "目前量到的 E 資料卷容量已達計畫目標。先前 Windows 維護與服務恢復仍依原生收據核對。",
     "provider_source_drift": "原搬移工作未通過來源清冊或世代核對；檔案計數達標不代表驗收通過。既有副本保留，等待原接手器重核差異",
     "provider_namespace_registry": "原搬移子程序在舊 namespace 讀取登錄資訊失敗；複製收據保留，等待已排定的新接手器完成路徑交接",
     "transport_capacity": "傳輸暫存已達在途容量邊界，等待原 ACK 與暫存回收",
@@ -657,19 +929,30 @@ REASONS = {
     "staging_capacity": "編碼／複製暫存空間不足，等待原暫存處理及回收",
     "physical_capacity": "實體磁碟寫入餘量不足，保留原服務及驗證空間",
     "capacity_recheck_due": "最新 D 槽可用空間已高於上次檢查門檻；等待原排程重新檢查其他條件。",
+    "capacity_recheck_source_busy": "D 槽容量已達下一包門檻，原版本工作者正在處理另一個資料集，交接後會重新核對並續跑。",
+    "workspace_capacity_recheck_due": "E 工作卷與實體 E 槽已達上次所需的容量，等待原排程核對並接續。",
+    "workspace_capacity_recheck_source_busy": "E 工作卷與實體 E 槽已有足夠容量，原工作者完成手上的資料集後會重新檢查。",
     "finalizing": "計數已到目標，等待這個階段的正式驗收",
     "scope_incomplete": "只涵蓋已登錄固定版本；不代表全部專案歷史",
     "remaining_phases": "後續階段尚無完整工作量或速度，總完成時間待估",
 }
 PREVIOUS_SOURCE_FAILURES = {
+    'finmind_sponsor_manifest_advanced': '上次封裝讀到不同版本的 Sponsor 分片清冊，該次 D 槽提交未完成。',
+    'tw_daily_manifest_advanced': '上次封裝讀到不同版本的台股日資料清冊，該次 D 槽提交未完成。',
     'io_error': '上次來源處理曾遇到 I/O 錯誤；空間恢復後仍需重新檢查，不能認定錯誤已解除。',
     'native_command_rejected': '上次控制清冊封裝的 Windows 原生讀取遭拒；目前仍需成功的封裝收據。',
     'catalog_export_other': '上次控制清冊封裝未完成；原程序保留失敗證據，仍需成功的封裝收據。',
+    'native_write_interrupted': '上次 D 原生寫入中斷，等待原程序完成新封包寫入。',
+    'native_read_interrupted': '上次 D 槽讀取中斷，原排程會重新核對尚未取得完整雜湊的物件。',
+    'bybit_symbols_changed': '上次 Bybit 已進入封裝，更新中的交易對清冊使該次中止。',
+    'bybit_legacy_working_head': '上次 Bybit 分鐘尾段清冊未通過來源驗證。原工作者會沿原排程重試。',
+    'finmind_sqlite_memory_limit': '上次 FinMind 來源核對時，SQLite 記憶體索引已用完。原排程會重新檢查索引與暫存空間。',
 }
 BOOT_AUDIT_FAILURES = {
     'finmind_inactive': 'FinMind 下載服務有未運行項目',
     'finmind_disabled': '原稽核列出的 FinMind 常駐服務目前停用；有限任務的執行狀態需另看原排程',
     'lakehouse_receipts_stale': '儲存控制回執過期',
+    'lakehouse_required_owner_unavailable': '儲存控制或控制備份排程尚未啟用／可用',
     'lakehouse_worker_version_unverified': '儲存工作者載入版本尚未核對一致',
     'lakehouse_queries_unverified': '儲存工作流程查詢尚未驗證',
 }
@@ -678,9 +961,24 @@ PUBLICATION_FAILURES = {
     'stale_feature_build_receipt': '特徵建置收據與來源不一致，需由原建置器更新後再發布',
 }
 SCOPES = {
+    'personal_drive_offload': '針對一次登錄的 D 槽私人工作副本。累計釋放量取自已完成回收的 Windows 檔案配置。',
+    'personal_drive_wave': '依同一資料夾分批上傳，核對 Google 回報的 SHA-256、大小及檔案身分後逐檔回收。',
+    'finmind_history_handoff': '固定 FinMind 美股分鐘歷史，涵蓋 Parquet、現行收據與收據歷史。',
+    'finmind_workspace_reclaim': '以固定 D 版本核對 SHA-256 後，回收本批 E 舊搬移副本。',
+    'drive_history': '原有版本清冊留在 D。暫存進度與 D 槽實際回收分開計量。',
+    'drive_history_job': '只處理固定歷史版本。同一物件只封裝一次，回存時驗證完整 SHA-256。',
+    'drive_direct_packs': '以 Drive 的 SHA-256、大小及檔案身分核對內容。D 槽回收仍依本機引用與提交收據。',
+    'drive_direct_version': '固定清冊的編碼 bytes。上傳進度包含傳輸中物件，完成仍以雲端 SHA-256 和還原清冊收據為準。',
+    'drive_oauth_cutover': '核對原資料夾內的固定檔案身分、索引內容與寫入權限後，由原排程切換。',
+    'migration_sealed_install': '已封閉物件可先寫入 D 並核對。完整來源清冊與讀取交接由原排程接續。',
+    'historical_source_repack': '固定舊版完整重封裝於原資料集並以研究 pin 保留；不切換現行主版本。原 head 交接、舊編碼回收與 NAS 驗收各自核對。',
+    'cold_metadata_observation': '原儲存觀測器的有界背景併行探測；D 清冊或 Windows 維護紀錄等待 I/O 時其他來源繼續更新。原核對時鐘保留，不授權回收或代表 NAS 驗收。',
     'ordinary_archive': '只整理已登錄完整來源目錄的本機普通歷史；保留研究固定版本、原引用與現行服務。完成一次檢查不代表全部遷移或 NAS 驗收。',
     'packed_archive_total': '依原位置索引顯示目前仍在 E 的已交接封包，以及歷來 D 名稱配置回收量。E 舊副本後續回收不會扣回已釋放的 D 空間；不是整個資料集已遷移或 NAS 驗收。物件按最初交接資料集計一次。',
     'packed_archive_placement': '只搬移已封存的常用資料集；本批進度不代表全部遷移完成。D 保留原清冊，E 保存原 SHA 封包；不解壓、不宣稱 NAS 驗收。',
+    'archive_workspace_headroom': '僅將已登錄的固定封包由 E 回存 D；完整 SHA 讀回、原位置索引及引用核對後回收 E 副本。此進度為釋放 SDK 工作空間，不代表 SDK 已發布 D 或已回收 C；247 個未確認物件及可變動工作集保留。',
+    'archive_workspace_reclaim': '原排程逐件回存已登錄的固定封包至 D，讀回與索引交接後回收 E 配置。E 可用量也受並行下載及寫入影響。',
+    'offline_sdk_acceptance': 'C 回收提交後，由原排程核對 D 固定版的每個封包，並實際開啟 E 上的原路徑分鐘與逐筆資料。',
     'd_mount_repair': '僅觀察並在空閒時修復 D 入口掛載；不重新啟動當沖、不執行 TRIM，也不代表資料已驗收。',
     'edge_reader_recovery': '只核對並在缺失時恢復固定程式與 v3 清冊讀取能力；不下載或驗證市場內容，也不代表 D 還原或 NAS 驗收。',
     'cold_scan_notification': '這是 D 端掃描通知佇列及最近一輪數量；通知被接受不表示 Vast 已同步內容或 NAS 已驗收。新增版本會使佇列增加。',
@@ -689,6 +987,7 @@ SCOPES = {
     'minute_validation_cache_rebind': '只調整固定來源驗證快取的裝置編號；原驗證器仍核對目前檔案世代。這不是分鐘資料完成、來源交接或冷庫驗收。',
     'remote_return': '僅顯示原成果回傳 owner 的最近一次掃描及當前階段；發布 D、遠端原件保留及 NAS 驗收各自獨立。',
     "source_replication_pause": "只反映來源複寫的暫停要求及 worker 回報；不代表其他備份工作或既有 NAS 收據已變更。",
+    "remote_archive_format": "保留舊封裝的要求只適用 lab203／NAS；Penguin 邊遷移邊回收不變。候選數是已確認新格式的來源版本，並非已傳送數或遠端舊包總數。政策採用、傳輸及 NAS 驗收分開核對。",
     "catalog_maintenance": "只顯示原 worker 的清冊執行及等待狀態；心跳不是已處理資料量、獨立還原或 NAS 驗收。",
     "whole_root_refresh": "每個已登錄 data 根目錄選一個不含排除範圍的原 owner；統計是本輪嘗試前的排程觀測，不是全部資料完整、NAS 驗收或已刪除。",
     "handoff_source_repack": "只處理已交接的固定 C 舊來源；E 封裝時核對原始 SHA，保留服務目錄及鎖。尚不代表新 D 封裝或 NAS 驗收。",
@@ -696,14 +995,15 @@ SCOPES = {
     "handoff_private_retirement": "僅回收已有新版的私人 D 舊編碼；保留研究固定版本及其他清冊仍使用的物件。",
     "handoff_index_archive": "依固定原始清冊將 C 世代封裝到 E，並保留現行服務的來源鎖。",
     "offline_repair_archive": "封裝固定歷史修復候選並串流核對來源 SHA；這不代表 WSL 原件已回收、D 已發布或 NAS 已驗收。",
-    "offline_replay_pair": "僅處理已確認無現行服務或研究引用的固定舊回放；保留現行當沖帳本，D 與 E 寫入時核對來源，未新增獨立 D 讀回或 NAS 驗收。",
+    "offline_replay_pair": "固定舊回放通過引用檢查才回收；已登錄工作集另須原路徑 E reader 與執行命名空間交接。現行帳本與未保存的 E 新寫入保留，不代表 NAS 驗收。",
+    "offline_migration_rollout": "沿原服務自然結束、完整 E 驗收或明確授權的唯讀核對保存點交接；不強制終止或取得資料刪除權限，也不代表全部遷移完成。",
     "offline_repair_handoff": "原歷史路徑改指向 E，並逐檔回收原 C 副本；不是當沖現行帳本，也不代表 NAS 已驗收。",
     "offline_repair_D": "固定 E 封包經原有私人冷庫發布器寫入 D；不另做目的端獨立讀回或聲稱 NAS 驗收。",
     "handoff_index_coverage": "只比對 E 與固定 D 版本的名稱、模式、大小、SHA 和連結；不解壓資料、不刪來源，也不是 D／NAS 獨立讀回。",
     "handoff_index_D_storage": "將固定來源世代保存至 D；若既有版本清冊相符則重用該版本，否則發布私人封裝。完成後回收 E 暫存，不會變更公開資料集 head；清冊比對不是 D／NAS 獨立讀回。",
     "handoff_index_D": "固定來源世代與 D 公開資料按資料集整合；本機限定來源及舊封包回收另列。",
     "fred_pin_recovery": "僅從既有固定資料樹重建與原 pin 摘要完全一致的封包及清冊；不改現行版本或刪除來源，也不是 NAS 驗收。",
-    "staged_cold_attribution": "只讀既有清冊，比對 E 暫存物件身分；不讀取來源資料內容、不代表完整資料集或授權刪除。",
+    "staged_cold_attribution": "固定清冊辨識來源；已確認原件須封裝、逐原件串流 SHA 驗證及保護 pin 通過後才回收 E。未確認者保留，不代表原資料集或 NAS 完整驗收。",
     "source_local_candidate": "僅限指定固定版本的 E 候選；不是 D 新版本、NAS 驗收或來源回收授權。",
     "source_local_promotion": "依發布收據顯示此固定資料集；未獨立讀回 D 或 NAS，舊版可能仍被服務或研究使用。",
     "source_local_repack_queue": "包含已登錄來源與分批輪巡的其他 D 資料集；本批不是整庫清冊。來源與新封裝在處理時核對，未獨立讀回 D 或 NAS；失敗項目不阻塞其他資料集。",
@@ -737,7 +1037,12 @@ SCOPES = {
     "workspace_transport_retirement": "只回收固定清冊中的舊 D 傳輸副本；保留舊目錄、來源觀測、D 冷庫和 NAS，與 WSL 釋放量分開計算",
     "workspace_worker_handoff": "只核對 E 切換後的 worker 載入版本與持久工作流程；等待觀測不會更新資料進度或 NAS 驗收時間",
     "local_testing_cleanup": "使用者明確授權直接刪除的固定舊測試副本；保留精簡結果，不代表冷庫或 NAS 驗收，外部連結目標及正式資料不刪除",
+    "frozen_preparation_retirement": "以固定清冊追蹤仍占 E 槽的暫存。清理進度按原始檔案大小計算，實際釋放空間以回收收據計算。",
+    "expired_build_restore": "依研究工作集的使用期限與讀取引用核對 D 槽封包，並記錄 E 槽實際回收量。",
+    "interrupted_carrier_placement": "逐位元保留唯一的舊傳輸原檔。目的檔 SHA-256 相符、原執行者及檔案引用核對通過後回收前一位置。",
     "d_testing_cleanup": "只刪固定舊效能試驗的工作副本；比較結果、正式冷庫物件與 NAS 保留，這不是備份驗收。",
+    "workspace_testing_cleanup": "只清點並回收已登錄的 E 舊效能測試副本；保留小型驗收結果、原始資料及 247 個未確認物件。回收量屬於 E，不計入 WSL 或備份驗收。",
+    "minute_reader_cache": "D 保留固定正本；相同 SHA 的壓縮影像放 E 供目前讀者使用。此階段不刪除 C 或 D，不代表整體遷移完成。",
     "vast_testing_cleanup": "只計算三組指定 Vast 舊容量測試副本的實際回收；這不是 WSL、D 或 NAS 的回收或驗收。",
     "tw_rescue_original_manifests": "僅檢查這份原始台股續訓規格的固定 D manifest 及其 SHA；不檢查內容物、其他版本、E／NAS 副本、runtime 或模型能否續訓。",
     "training_rescue_capture": "只顯示原續訓保全 owner 的單次排程及 D 容量限制；不代表遠端已停止、最新 checkpoint 已回傳或可成功續訓。",
@@ -752,7 +1057,7 @@ SCOPES = {
     "receiver": "lab203 當次管線與接收佇列；空佇列不代表完整備份",
     "lake_relay": "lab203 原冷庫 relay 的固定工作失敗觀測；先前檔案讀回與資料表語義驗收分開，不代表 NAS 完整驗收或來源可刪除。",
     "catalog_export": "每分鐘查詢原工作流程的控制清冊封裝；狀態不是內容進度、D 還原或 NAS 驗收。",
-    "migration": "已登錄固定 D 槽版本的原始資料還原；不代表 NAS 或來源已刪除",
+    "migration": "依各批收據統計 D 槽封存驗收，獨立還原與遷移提交分開標示",
     "migration_publication": "本次來源清點、內容核對與封存；清點大小不是傳輸量，不代表冷庫還原完成或可刪除來源",
     "migration_dependency": "已登錄來源的前置問題；沿用原遷移程序重試",
     "cooperative": "pack 原始內容驗證；與資料集還原進度重疊，不加總",
@@ -764,6 +1069,9 @@ SCOPES = {
 TIMERS = {
     "stockagent-wsl-retirement-queue.timer": ("retirement", "WSL 回收佇列"),
     "stockagent-private-cold-backup.timer": ("private_backup", "私有冷庫備份"),
+    'stockagent-drive-migration-spool.timer': ('drive_history', 'Google Drive 舊封裝暫存與按需回存'),
+    'stockagent-personal-drive-offload.timer': ('personal_drive_offload', '私人 Drive 上傳與 D 槽回收'),
+    'stockagent-drive-oauth-cutover.timer': ('drive_oauth_cutover', 'Google Drive 專用授權驗收'),
     "stockagent-backup-stream.timer": ("registered_backup", "冷庫備份與收據對帳"),
     "stockagent-backup-notify.timer": ("transport", "封閉批次同步通知"),
     "stockagent-cold-tiers.timer": ("cold_tiers", "增量區併入冷區"),
@@ -810,7 +1118,7 @@ TIMERS = {
     'stockagent-d-benchmark-discard.timer': ('d_testing_cleanup', 'D 槽固定舊效能試驗副本回收'),
     "stockagent-d-cold-e-handoff.timer": ("d_cold_e_handoff", "D → E 冷物件分批交接"),
     "stockagent-source-local-repack.timer": ("source_local_repack_queue", "E → D 資料集封裝排程"),
-    "stockagent-packed-object-placement.timer": ("packed_archive_placement", "常用封存分批搬移至 E"),
+    "stockagent-packed-object-placement.timer": ("packed_archive_placement", "D／E 封包分批交接"),
     "stockagent-prepared-stream-install.timer": ("prepared_stream_install", "已封裝資料優先寫入 D 排程"),
     "stockagent-dedup-candidate.timer": ("dedup_candidate", "E 資料集內容去重候選排程"),
     "stockagent-vast-sealed-e-handoff.timer": ("vast_sealed_e_handoff", "Vast 救援封包 C → E 排程"),
@@ -830,25 +1138,42 @@ TIMERS = {
     "stockagent-handoff-index-integration.timer": ("handoff_index_D", "固定來源世代差異比較排程"),
     "stockagent-fred-exact-pin-recovery.timer": ("fred_pin_recovery", "FRED 原固定版本修復排程"),
     "stockagent-staged-cold-attribution.timer": ("staged_cold_attribution", "E 舊冷庫物件清冊比對"),
+    "stockagent-d-backup-inventory.timer": ("d_backup_inventory", "D 新舊封裝清冊盤點"),
 }
-CONTINUOUS = {"stockagent-storage-lifecycle.service": ("lakehouse", "冷庫發布、還原與來源複寫")}
+CONTINUOUS = {"stockagent-storage-lifecycle.service": ("lakehouse", "冷庫發布、還原與來源複寫"),
+    'stockagent-storage-monitor.service': ('cold_metadata_observation','固定清冊唯讀背景觀測')}
 SCHEDULE_LABELS = dict((*TIMERS.values(), *CONTINUOUS.values()))
-# These installed owners use the same 120-minute runway and 13:30 gate.
-# Each observation also verifies the exact current ExecCondition and calendar.
+# Observations verify the installed guard and its calendar. Most owners use
+# ExecCondition runway guards; the bounded replay owner uses 08:00--13:30.
 PRIORITY_GUARDED_SCHEDULES = frozenset({
-    'offline_repair_archive', 'offline_repair_handoff', 'opening_perf_cleanup', 'd_cold_e_handoff',
+    'offline_repair_archive', 'offline_repair_handoff', 'offline_replay_pair', 'opening_perf_cleanup', 'd_cold_e_handoff',
     'source_local_repack_queue', 'prepared_stream_install', 'dedup_candidate', 'vast_sealed_e_handoff',
     'source_repack_retirement', 'private_subset_reuse', 'foreign_head_handoff', 'foreign_head_recovery', 'v3_reader_activation',
     'handoff_source_repack', 'handoff_private_d', 'handoff_private_retirement', 'handoff_index_archive',
     'handoff_index_prepack', 'handoff_index_coverage', 'handoff_index_D_storage', 'handoff_index_D',
-    'staged_cold_attribution', 'fred_pin_recovery',
+    'staged_cold_attribution', 'fred_pin_recovery', 'packed_archive_placement',
 })
 TASK_SCHEDULES = {
+    'personal_drive_offload': ('personal_drive_offload',),
+    'personal_drive_wave': ('personal_drive_offload',),
+    'drive_history': ('drive_history',),
+    'drive_history_job': ('drive_history',),
+    'drive_direct_packs': ('drive_history',),
+    'drive_direct_version': ('drive_history',),
+    'drive_oauth_cutover': ('drive_oauth_cutover',),
+    'migration_sealed_install': ('prepared_stream_install',),
+    'historical_source_repack': ('source_local_repack_queue', 'source_repack_retirement', 'foreign_head_handoff'),
+    'remote_archive_format': ('registered_backup', 'private_backup', 'lakehouse'),
+    'cold_metadata_observation': ('cold_metadata_observation',),
     'ordinary_archive': ('source_repack_retirement',),
     'packed_archive_total': ('packed_archive_placement',),
     'packed_archive_placement': ('packed_archive_placement',),
+    'archive_workspace_headroom': ('packed_archive_placement',),
+    'archive_workspace_reclaim': ('packed_archive_placement',),
+    'offline_sdk_acceptance': ('offline_replay_pair',),
     'catalog_maintenance': ('lakehouse',),
     'whole_root_refresh': ('lakehouse',),
+    'finmind_history_handoff': ('lakehouse',),
     'd_mount_repair': ('d_mount_repair',),
     'edge_reader_recovery': ('edge_reader_recovery',),
     'cold_scan_notification': ('cold_scan',),
@@ -903,6 +1228,9 @@ TASK_SCHEDULES = {
     'migration_dependency': ('lakehouse',), 'cooperative': ('lakehouse',),
     'retained_verification': ('lakehouse',), 'retirement': ('retirement',),
     'local_testing_cleanup': ('retirement',),
+    'frozen_preparation_retirement': ('storage_pressure',),
+    'expired_build_restore': ('storage_pressure',),
+    'interrupted_carrier_placement': ('storage_pressure',),
     'd_testing_cleanup': ('d_testing_cleanup',),
     'vast_spool': ('vast_spool',),
     'lifecycle_backup': ('lifecycle_backup',),
@@ -912,6 +1240,10 @@ OWNER_STATES = {"active", "activating", "inactive", "failed", "deactivating"}
 LOCK_LABELS = {"backup_owner": "備份寫入與收據對帳", "dataset_owner": "來源發布與完整還原",
                "catalog_owner": "冷庫清冊登錄", "replication_owner": "來源複寫"}
 FOLLOW_UP = {
+    'staged_source_lookup_pending': '請 lab203 原 owner 沿固定控制包查詢；原每分鐘排程自動核對配對回執。未確認物件持續保留，其他封裝與回收照常執行。',
+    'staged_source_reply_unresolved': '已自動接收本次回覆；等待更完整的原始來源清冊。每分鐘自動核對新回執；查找未完成不是刪除授權。',
+    'staged_local_source_unresolved': '每分鐘核對本機新清冊及封閉交易，重用未變的搜尋結果；只有確認歸屬的原件才會封裝並按原 gate 回收。',
+    'historical_protection_pending': '沿原封裝 owner 核對固定 install、歷史版本及 research pin，完整證據到齊後再回收；不覆寫現行主版本。',
     "edge_reader_base_missing": "由原 Vast 節點流程恢復既有 edge owner、索引與連線；固定讀取器排程才會接續。",
     "edge_reader_identity_changed": "核對遠端現行程式、控制檔與登錄版本，不自動覆寫未辨識的狀態。",
     "edge_reader_runtime_wait": "確認遠端索引與 Python 執行環境；程式完整時排程只觀察，不重複安裝。",
@@ -944,6 +1276,10 @@ FOLLOW_UP = {
     "windows_storage_e_capacity_observed": "目前容量量測會繼續更新；若要驗收先前的 Windows 維護與服務恢復，仍需核對原生收據。",
 }
 FLOW = (
+    ("identify_legacy", "E：舊封裝來源歸屬與待確認物件", (), "staged_cold_attribution",
+     "比對固定來源清冊與既有歷史索引；未歸屬物件保留在 E，不影響其他資料集封裝與回收。"),
+    ('preserve_history', '舊版獨有資料與配方：比較、保留及重新封裝', (), 'historical_source_repack',
+     '完整保留固定舊版於原資料集，不覆蓋現行主版本；原 head 交接和舊編碼回收另外列示。'),
     ("e_copy", "C → E：已登錄來源工作區", (), "workspace_source_staging",
      "沿用各來源已存在的固定複製與核對證據；不新增解壓或獨立讀回作為本次搬移前置。"),
     ("e_links", "WSL → E：已登錄來源連結核對", ("e_copy",), "workspace_symlink_closure",
@@ -952,12 +1288,16 @@ FLOW = (
      "逐來源顯示已登錄交接及尚未登錄交接的固定 E 複本；複製完成不代表原路徑已切換。"),
     ("publish", "來源追新與首次封存", (), "migration_publication",
      "逐資料集由原下載與發布執行者固定來源；這裡的任務數不是全庫資料量。"),
+    ('finmind_history', 'FinMind 歷史封存及按需讀取交接', ('publish',), 'finmind_history_handoff',
+     '逐棵核對固定 D 清冊，解出選定成員到 E 驗證；完整讀回和讀取交接確認後回收 C 副本。'),
     ("d_old_to_e", "D → E：優先移出舊封裝", (), "packed_archive_placement",
      "每批來源 SHA、E 持久位置及原引用檢查通過後回收 D 名稱；目前涵蓋已登錄資料集，其他舊包沿原重新封裝排程處理。"),
     ("repack", "E：同資料集去重與循序封裝", ("d_old_to_e",), "source_local_repack_queue",
      "保留來源資料夾邊界，重用相同內容；來源已在 E 的版本可直接處理，不必等整個 D 搬空。"),
     ("d_new", "E → D：提交新封裝", ("repack",), "source_local_promotion",
      "新封裝持久提交到 D；空間不足時，已登錄的 E 固定封裝保留原位置並自動等待。"),
+    ("head_handoff", "來源／reader：現行新舊版本指標交接", ("d_new",), "foreign_head_handoff",
+     "原 owner 確認來源覆蓋與 reader 使用狀態後才交接；保留舊版獨有研究資料，不以零候選宣稱完成。"),
     ("old_gc", "D／E：回收無引用的舊編碼與版本", ("d_new",), "source_repack_retirement",
      "沿原回收輪替檢查引用與日誌；保留研究版本、服務依賴及最新版缺少的舊資料，不依資料夾名稱直接刪除。"),
     ("daily_merge", "每日增量合併與研究版本保留", (), "whole_root_refresh",
@@ -978,6 +1318,8 @@ METRICS = {"whole_root_registered", "whole_root_eligible", "whole_root_due", "wh
            "remote_pending_confirmation", "remote_confirmation_limit", "remote_deferred_recovery", "remote_summary_epoch",
            "remote_cache_available_bytes", "remote_cache_threshold_bytes", "remote_cache_reclaimed_bytes", "remote_cache_observed_epoch", "remote_cache_profile_issues", "remote_cache_failure_epoch",
            "namespace_pass", "namespace_passes_total",
+           "subset_E_peak_bytes", "subset_D_growth_bytes", "subset_D_gap_bytes", "subset_committed_epoch",
+           "control_files_examined", "controls_frozen", "control_bytes_frozen",
            "staging_e_write_bytes", "seed_transferred_bytes", "seed_source_logical_bytes",
            "seed_checkpoint_files", "seed_checkpoint_bytes", "seed_checkpoint_epoch",
            "seed_checkpoint_total_files", "seed_checkpoint_total_bytes",
@@ -1005,14 +1347,38 @@ METRICS = {"whole_root_registered", "whole_root_eligible", "whole_root_due", "wh
            "queued_jobs", "last_cycle_accepted_jobs", "retry_jobs", "rejected_jobs",
            "planned_reclaim_allocated_bytes", "planned_source_files",
            "processed_source_files", "total_source_files", "processed_source_bytes", "total_source_bytes",
+           "catalog_current_accepted", "catalog_daily_refreshes",
+           "producer_seal_reused_files", "producer_seal_reused_bytes",
+           "prepared_control_reused_files", "prepared_control_reused_bytes",
+           "source_hash_reused_files", "source_hash_reused_bytes",
            "sqlite_state_index", "sqlite_states_total",
            "source_free_bytes", "source_reserve_bytes", "inflight_streamed_bytes", "durable_streamed_bytes",
-           "guest_e_capacity_bytes", "guest_e_filesystem_capacity_bytes", "guest_e_capacity_observed_epoch", "validation_cache_rebound",
+           "guest_e_capacity_bytes", "guest_e_target_bytes", "guest_e_filesystem_capacity_bytes", "guest_e_capacity_observed_epoch", "validation_cache_rebound",
            "validation_cache_raced"}
-SUBJECTS = {"legacy-artifact-markets-crypto": "加密貨幣研究產物",
+SUBJECTS = {'cold-check-private_subset_reuse':'私人共用封包固定版本',
+            'tw-paper-journal-objects':'當沖帳本歷史物件',
+            'cold-check-workspace_e_resize':'Windows 前次原生維護紀錄',
+            'cold-check-handoff_index_archive':'來源世代整合固定版本',
+            'cold-check-tw_rescue_original_manifests':'台股原始續訓清冊',
+            'cold-check-training_rescue_manifests':'已登錄續訓清冊',
+            "legacy-artifact-markets-crypto": "加密貨幣研究產物",
             "offline-replay-multibasis22": "當沖多基底 22 舊回放",
             "offline-replay-multibasis22-final": "當沖多基底 22 最終舊回放",
             "offline-replay-multibasis22-postclose": "當沖多基底 22 舊盤後回放",
+            "offline-candidate-recovery-20261111": "C 舊當沖復原候選（11/11）",
+            "offline-candidate-mgda-addition-20261103": "C 舊 MGDA 研究候選",
+            "offline-candidate-close-20261112": "C 收盤回滾候選（與現行帳本共用）",
+            "offline-candidate-close-independent-20261112": "C 收盤回滾候選 · 獨立舊檔",
+            "offline-candidate-oct21-mgda-rollback": "C 舊 MGDA 帳戶候選（10/21）",
+            "offline-candidate-oct18-recovery": "C 舊復原候選（10/18）",
+            "offline-candidate-oct18-ytd-sources": "C 舊 YTD 五模式來源候選",
+            "offline-candidate-oct18-ytd-verified": "C 舊 YTD 五模式比較候選",
+            "offline-candidate-oct13-factorized-a": "C 舊分解模型加入候選 A",
+            "offline-candidate-oct13-factorized-b": "C 舊分解模型加入候選 B",
+            "offline-candidate-oct13-factorized-c": "C 舊分解模型加入候選 C",
+            "offline-candidate-oct18-ytd-five": "C 舊 YTD 五模式回放",
+            "offline-candidate-oct18-ytd-v2": "C 舊 YTD 候選 v2",
+            "offline-candidate-oct18-ytd-v3": "C 舊 YTD 候選 v3",
             "tw-daytrade-offline-repair": "當沖歷史修復候選（非現行帳本）",
             "tw-daytrade-close-rollback": "當沖收盤修復回復副本（非現行帳本）",
             "other-cold-dataset": "其他冷庫資料集",
@@ -1057,6 +1423,7 @@ SUBJECTS = {"legacy-artifact-markets-crypto": "加密貨幣研究產物",
             "tw-daytrade-panel-sources-20261004-gaprepair-v2": "當沖面板補缺來源 v2",
             "tw-daytrade-panel-sources-20261004-gaprepair-v4": "當沖面板補缺來源 v4",
             "tw-shioaji-history": "永豐台股歷史",
+            "us-shioaji-history": "永豐美股歷史",
             "tw-minute-source-cold": "台股分鐘原始資料冷庫",
             "tw-microstructure-captures-cold": "台股微結構來源冷庫",
             "tw-futures": "台灣期貨歷史",
@@ -1077,7 +1444,7 @@ SUBJECTS = {"legacy-artifact-markets-crypto": "加密貨幣研究產物",
             "provider-originals": "FinLab／FinMind／TEJ",
             "source-originals": "已交接的一般來源",
             "finlab": "FinLab", "finmind": "FinMind", "tej": "TEJ",
-            "finlab-research": "FinLab 研究資料", "finmind-free": "FinMind 免費來源",
+            "finlab-research": "FinLab 研究資料", "finmind-free": "FinMind 免費來源", "tej-research": "TEJ 研究資料",
             "local-tw-index-derivatives-ticks": "台灣期權逐筆與即時報價",
             "legacy-artifact-markets-us": "美股研究產物",
             "local-openbb": "OpenBB 本機歷史", "cftc-legacy-pre2000": "CFTC 2000 年以前歷史",
@@ -1096,11 +1463,107 @@ SUBJECTS = {"legacy-artifact-markets-crypto": "加密貨幣研究產物",
             "news-training-state": "新聞訓練狀態快照"}
 
 
+METRICS.update({'candidate_source_indexed', 'candidate_E_sealed', 'candidate_D_published',
+               'candidate_reader_ready', 'candidate_C_retired', 'candidate_E_clean',
+               'candidate_partial_source', 'candidate_retained_shared_files', 'candidate_retained_shared_bytes',
+               'candidate_working_set','candidate_original_reader_ready','candidate_source_logical_bytes',
+               'candidate_mutable_E_workspace','candidate_retained_control_bytes','candidate_sdk_writer_ready',
+               'candidate_sdk_read_workers','candidate_sdk_cache_enabled',
+               'candidate_sdk_cache_hits','candidate_sdk_cache_fallbacks',
+               'candidate_E_available_bytes','candidate_E_required_bytes','candidate_E_shortfall_bytes'})
+METRICS.update({'candidate_saved_sdk_versions','candidate_saved_sdk_beforeimages',
+                'candidate_copy_remaining_files'})
+METRICS.update({'candidate_C_files_reclaimed', 'candidate_C_files_total',
+                'candidate_C_allocated_bytes_reclaimed', 'candidate_C_allocated_bytes_total'})
+METRICS.add('minute_SSD_image_bytes')
+METRICS.update({'candidate_compressed_minute_planned','candidate_image_batches_total',
+                'candidate_image_batches_completed','candidate_image_maximum_growth_bytes',
+                'candidate_image_encoded_bytes','candidate_image_unique_bytes','candidate_image_hardlink_aliases',
+                'candidate_forecast_pause_seconds','candidate_window_override_active'})
+from stockagent.data_sync import working_set_policy as _working_set_policy
+_working_set_labels = {
+    'offline-workset-self-test':'封存與 reader 交接自測（非金融資料）',
+    'offline-workset-self-test-copy':'E 複製索引重用自測（非金融資料）',
+    'offline-workset-minute-parity':'分鐘交易驗證快取',
+    'offline-workset-finlab-sdk':'FinLab SDK 快取',
+    'offline-workset-shioaji-sdk':'永豐 SDK 分鐘與逐筆快取',
+    'offline-workset-futures-research':'期貨研究產物',
+    'offline-workset-overnight-research':'隔夜研究與歷史帳本產物',
+    'offline-workset-strategy-research':'策略切換與回滾研究產物',
+}
+def _working_set_subjects(rows):
+    """Label one already-validated enrollment snapshot without reopening it."""
+    return {name:_working_set_labels.get(name,'期貨研究 · '+Path(row['source']).name[:72])
+            for name,row in rows.items()}
+
+
+SUBJECTS.update(_working_set_subjects(_working_set_policy.enrollments()))
+METRICS.update({'archive_headroom_required_bytes', 'archive_headroom_available_bytes', 'archive_E_reclaimed_bytes',
+                'archive_E_candidate_bytes'})
+METRICS.update({'source_D_required_bytes', 'source_D_observed_bytes', 'source_D_planned_bytes',
+                'source_D_exact_plan', 'source_batch_D_encoded_bytes', 'source_batch_E_growth_bytes',
+                'source_E_required_bytes', 'source_E_observed_bytes',
+                'previous_attempt_files', 'previous_attempt_total', 'previous_attempt_bytes'})
+METRICS.update({'archive_return_low_bytes_per_second', 'archive_return_high_bytes_per_second'})
+METRICS.add('source_pack_remaining_logical_bytes')
+METRICS.update({'drive_reclaimed_D_bytes', 'drive_parked_versions', 'drive_job_versions',
+                'drive_provider_checksum', 'drive_verified_history_versions', 'drive_reclaimable_history_bytes'})
+METRICS.update({'drive_review_count', 'drive_review_parked', 'drive_review_enrolled',
+                'drive_review_retained', 'drive_review_verification_pending', 'drive_review_identity_unavailable'})
+METRICS.update({'drive_direct_latest_total', 'drive_direct_latest_completed', 'drive_direct_latest_pending',
+                'drive_direct_history_total', 'drive_direct_history_completed', 'drive_direct_history_retired',
+                'drive_direct_history_already_staged', 'drive_direct_history_recovery_waived',
+                'drive_direct_history_identity_pending', 'drive_direct_deduplicated_bytes',
+                'drive_direct_history_deduplicated_bytes', 'drive_direct_verified_bytes',
+                'catalog_seal_E_reclaimed_bytes', 'catalog_seal_unbound_packs', 'catalog_seal_unbound_bytes'})
+METRICS.update({'drive_oauth_verified_objects','drive_oauth_verified_indexes'})
+METRICS.update({'personal_copy_cloud_bytes','personal_copy_released_bytes','personal_copy_held',
+                'personal_copy_uncounted','personal_copy_cloud_files','personal_copy_sampled_classes',
+                'personal_copy_pending_classes'})
+METRICS.update({'personal_copy_retire_retries','personal_copy_upload_retries','personal_copy_last_closed_epoch',
+                'personal_copy_stalled_waves','source_collector_check_epoch','source_collector_eligible_epoch'})
+METRICS.update({'archive_E_history_groups','archive_E_history_files','archive_E_history_allocated_bytes'})
+METRICS.update({'archive_headroom_guest_available_bytes','archive_headroom_physical_available_bytes'})
+METRICS.update({'previous_packing_started_epoch', 'previous_routed_files', 'previous_sealed_objects'})
+METRICS.update({'previous_inventory_rows', 'previous_inventory_seconds', 'previous_small_pack_done', 'previous_small_pack_total'})
+METRICS.update({'finmind_history_readback_samples', 'finmind_history_missing_members',
+                'finmind_history_C_reclaimed', 'finmind_history_empty_staging',
+                'finmind_history_D_verified_files', 'finmind_history_D_verified_bytes',
+                'finmind_history_C_workers', 'finmind_history_C_reused_files',
+                'finmind_history_C_verified_files', 'finmind_history_E_preflight_files',
+                'finmind_history_E_reclaimed_copy_bytes', 'finmind_history_E_unmatched_copies',
+                'finmind_previous_inventory_completed_epoch', 'finmind_census_previous_files',
+                'finmind_census_excluded_files', 'finmind_census_estimated_files'})
+METRICS.update({'archive_return_D_available_bytes','archive_return_D_reserve_bytes',
+                'archive_return_D_writable_bytes','archive_return_D_shortfall_bytes',
+                'archive_return_pack_bytes','archive_return_pack_copied_bytes'})
+METRICS.update({'sdk_readback_D_done', 'sdk_readback_E_done', 'sdk_readback_E_samples'})
 METRICS.update({'archive_head_bytes', 'archive_placed_bytes', 'archive_remaining_bytes',
                 'archive_shared_D_objects', 'archive_D_reclaimed_bytes',
                 'archive_selected_historical',
                 'ordinary_history_versions_removed', 'ordinary_history_reclaimed_bytes',
                 'ordinary_history_coverage_protected'})
+METRICS.update({'remote_format_policy_adopted', 'remote_format_public_new_versions',
+                'remote_format_private_new_versions', 'remote_format_public_deferred_versions',
+                'remote_format_private_deferred_versions', 'remote_format_public_selection_epoch',
+                'remote_format_private_selection_epoch'})
+METRICS.update({'history_old_only_files','history_old_only_bytes','history_changed_payload',
+                'history_metadata_only','history_old_retired','history_comparison_epoch',
+                'staged_manifest_mapped_objects','staged_manifest_new_objects','staged_source_unresolved_objects',
+                'staged_source_unresolved_bytes','staged_manifest_checked','staged_manifest_total','staged_manifest_errors',
+                'staged_lookup_published','staged_lookup_requested_objects','staged_peer_source_matches',
+                'staged_peer_replies','staged_peer_reply_epoch','staged_peer_unresolved',
+                'staged_lineage_objects','staged_lineage_bytes','staged_preserved_objects','staged_preserved_bytes',
+                'staged_original_reclaimed_bytes','staged_preservation_stored_bytes','staged_preservation_payload_objects',
+                'staged_preservation_deferred','staged_peer_snapshot_candidates','staged_peer_snapshot_checked',
+                'staged_peer_retry_scheduled','staged_peer_next_retry_epoch','staged_peer_previous_lock_failure',
+                'staged_local_scan_epoch','staged_next_local_scan_epoch','staged_local_scan_reused',
+                'staged_local_lookup_only','staged_evidence_journals_checked','staged_evidence_journals_total',
+                'staged_evidence_cache_hits','staged_evidence_bytes_read','staged_evidence_elapsed_ms',
+                'staged_evidence_checked_epoch','staged_evidence_errors',
+                'history_anchor_rebuilt','history_unique_versions_retained','history_repair_checked_epoch',
+                'history_shared_reused_files','history_shared_reused_bytes','history_shared_new_files',
+                'history_shared_new_bytes','history_shared_new_stored_bytes','history_shared_verified_files'})
 
 
 def number(value):
@@ -1129,7 +1592,9 @@ def source_subject(name):
         'artifact-tw-day-trade-v8-combined-annual-log-cash-v5',
     }:
         return 'tw-daytrade-research-artifact'
-    return 'other-cold-dataset' if re.fullmatch(r'[a-z0-9][a-z0-9-]{0,127}', name) else None
+    # Canonical dataset slugs include underscores, dots and capitals. Unknown
+    # registered names still map only to this broad label, never their identity.
+    return 'other-cold-dataset' if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', name) else None
 
 
 def choice(value, allowed, default=None):
@@ -1206,6 +1671,9 @@ def key(value) -> str:
     return hashlib.sha256(str(value).encode()).hexdigest()[:24]
 
 
+STAGED_SOURCE_TASK_ID=key(('staged_cold_attribution','staged-objects'))
+
+
 def task(kind, identity, *, node="penguin", state="unknown", phase="working", observed=None,
          generation="", done_bytes=None, total_bytes=None, done_items=None, total_items=None,
          proof=False, reason=None, activity=None, metrics=None, batch_number=None):
@@ -1216,11 +1684,61 @@ def task(kind, identity, *, node="penguin", state="unknown", phase="working", ob
             "reason": reason, "metrics": metrics or {}, "batch_number": batch_number}
 
 
+def _small_pack_work(value):
+    work = value.get('small_pack_work')
+    if (isinstance(work, dict) and (value.get('stage') == 'packing_changed_small_files'
+            or value.get('stage') == 'publishing_sqlite_state' and value.get('sqlite_substage') == 'packing_changed_small_files')
+            and all(number(work.get(key)) is not None for key in ('completed_items','total_items','completed_bytes','total_bytes'))
+            and work['completed_items'] <= work['total_items'] and work['completed_bytes'] <= work['total_bytes']):
+        return work
+    return None
+
+
+SQLITE_BYTE_PHASES = {
+    'reading_base':'source_sqlite_read_base', 'encoding':'source_sqlite_encode',
+    'checking_sqlite_encoded_objects':'checking_sqlite_encoded_objects',
+    'reconstructing_sqlite_blocks':'reconstructing_sqlite_blocks',
+}
+
+
 def publication_counters(value: dict) -> dict:
     """Map a source publication's counters to the phase that produced them."""
+    if value.get('stage') == 'discovering_sqlite_states':
+        return {'done_items':number(value.get('files_examined'))}
+    if value.get('stage') == 'freezing_mutable_controls' and value.get('control_scan_total') is not None:
+        done, total = number(value.get('files_examined')), number(value['control_scan_total'])
+        if done is not None and total is not None and done <= total:
+            return {'done_items':done,'total_items':total}
+    if value.get('stage') == 'routing_and_hashing':
+        # New small files enter later packing without a content read here.
+        # Whole-source SHA counts and bytes understate how much routing is done.
+        return {'done_items': value.get('files_routed'), 'total_items': value.get('files_total')}
+    if value.get('stage') == 'grouping_changed_files':
+        return {}  # The source-routing denominator ended before this metadata query.
+    if value.get('stage') == 'publishing_sqlite_state' and value.get('sqlite_substage') in SQLITE_BYTE_PHASES:
+        done, total = number(value.get('completed_bytes')), number(value.get('total_bytes'))
+        return {'done_bytes':done, 'total_bytes':total} if done is not None and total is not None and done <= total else {}
+    if value.get('stage') in {'reading_source_census_checkpoint', 'sealing_source_census_checkpoint',
+                              'reclaiming_superseded_source_census',
+                              'reading_cached_source_census', 'saving_cached_source_census', 'saving_cached_source_hashes',
+                              'installing_sealed_source_batch'}:
+        return {'done_bytes':value.get('completed_bytes'), 'total_bytes':value.get('total_bytes')}
+    if value.get('stage') in {'waiting_D_publication_turn', 'waiting_D_source_capacity','waiting_E_staging_turn'}:
+        return {}
+    if value.get('stage') == 'packing_changed_loose_files':
+        work = value.get('loose_file_work')
+        if isinstance(work, dict):
+            done, total = number(work.get('processed_bytes')), number(work.get('total_bytes'))
+            if done is not None and total and done <= total:
+                return {'done_items': number(value.get('phase_completed_items')),
+                        'total_items': number(value.get('phase_total_items')),
+                        'done_bytes': done, 'total_bytes': total}
     if (value.get('stage') == 'packing_changed_small_files'
             or value.get('stage') == 'publishing_sqlite_state'
             and value.get('sqlite_substage') == 'packing_changed_small_files'):
+        if (work := _small_pack_work(value)) is not None:
+            return {'done_items':work['completed_items'],'total_items':work['total_items'],
+                    'done_bytes':work['completed_bytes'],'total_bytes':work['total_bytes']}
         # Older producers reported a bucket complete after each sub-pack.
         # Source byte/member work is counted independently and stays usable
         # throughout the final bucket, including before that producer reloads.
@@ -1230,8 +1748,7 @@ def publication_counters(value: dict) -> dict:
                 'total_bytes': value.get('logical_bytes_total')}
     if number(value.get('phase_completed_items')) is not None:
         return {'done_items': value['phase_completed_items'], 'total_items': value.get('phase_total_items')}
-    return {'done_items': (value.get('files_routed') if value.get('stage') == 'routing_and_hashing'
-                           else value.get('files_completed')),
+    return {'done_items': value.get('files_completed'),
             'total_items': value.get('files_total'),
             'done_bytes': value.get('logical_bytes_processed'),
             'total_bytes': value.get('logical_bytes_total')}
@@ -1244,6 +1761,8 @@ def publication_eta_work(value: dict):
     member/byte deltas in this packing phase; later publication/recovery is
     outside this ETA. Earlier routing observations are not speed samples.
     """
+    if _small_pack_work(value) is not None:
+        return None  # The ordinary phase counters already measure the exact encoding work.
     total, done = number(value.get('files_total')), number(value.get('files_hashed'))
     packing = (value.get('stage') == 'packing_changed_small_files'
                or value.get('stage') == 'publishing_sqlite_state'
@@ -1254,6 +1773,59 @@ def publication_eta_work(value: dict):
                 'completed_bytes': number(value.get('logical_bytes_processed')),
                 'total_bytes': number(value.get('logical_bytes_total'))}
     return None
+
+
+def small_pack_cycle(name, publication, milestones, publishing):
+    """Keep the source-work clock continuous across individual D installs."""
+    phase = publication.get('stage')
+    if phase not in {'packing_changed_small_files', 'installing_sealed_source_batch',
+                     'waiting_D_source_capacity', 'waiting_D_publication_turn'}:
+        return None
+    attempt = publication.get('attempt_id')
+    if (not attempt or milestones.get('contract') != 'stockagent.catalog_publication_phases.v1'
+            or milestones.get('dataset') != name or milestones.get('attempt_id') != attempt):
+        return None
+    phases = milestones.get('phases')
+    if (not isinstance(phases, dict) or not isinstance(phases.get('packing_changed_small_files'), dict)
+            or 'verifying_complete_file_storage' in phases):
+        return None
+    work = _small_pack_work({**publication, 'stage':'packing_changed_small_files'})
+    if work is not None:
+        if work['total_items'] == 0:
+            return None
+        counters = {'done_items':work['completed_items'], 'total_items':work['total_items'],
+                    'done_bytes':work['completed_bytes'], 'total_bytes':work['total_bytes']}
+        clock_scope = 'encoded_members'
+    else:
+        loose = phases.get('packing_changed_loose_files')
+        if name != 'finmind-free' or not isinstance(loose, dict) or not loose.get('counter_completed_at_utc'):
+            return None
+        baseline = number(loose.get('files_completed'))
+        total = number(publication.get('files_total'))
+        done = number(publication.get('files_hashed'))
+        if (None in (baseline,total,done) or number(loose.get('files_total')) != total
+                or number(publication.get('files_routed')) != total or not baseline <= done <= total or baseline == total):
+            return None
+        counters = {'done_items':done-baseline, 'total_items':total-baseline}
+        clock_scope = 'unhashed_source_members'
+    result = task('migration_publication',(name,'small-file-cycle'), phase='small_pack_cycle',
+                  state=publishing['state'], reason=publishing.get('reason'), observed=clock(publication),
+                  generation=(attempt,clock_scope), **counters)
+    if clock_scope=='unhashed_source_members':
+        size = number(publication.get('logical_bytes_total'))
+        processed = number(publication.get('logical_bytes_processed'))
+        if size and processed is not None and processed<=size:
+            # The legacy owner omitted a stage byte baseline. Its global
+            # byte remainder is still exact after routing and large-file
+            # packing: only these unhashed source members remain. Keep the
+            # stage's actual file bar and use both rates across D installs.
+            result['eta_work'] = {'completed_items':counters['done_items'],'total_items':counters['total_items'],
+                                  'completed_bytes':processed,'total_bytes':size}
+            result['metrics']['source_pack_remaining_logical_bytes'] = size-processed
+    else:
+        result['metrics']['source_pack_remaining_logical_bytes'] = counters['total_bytes']-counters['done_bytes']
+    result['subject'] = publishing.get('subject')
+    return result
 
 
 def cold_scan_notification_tasks(retry_path: Path) -> list[dict]:
@@ -1628,7 +2200,12 @@ def _dependency_reference_repair_applies(operation: Path, dataset: str, data: di
         refresh = data.get('freshness_refresh')
         return (len(bindings) == 1 and isinstance(refresh, dict)
                 and refresh.get('previous_manifest_sha256') == bindings[dataset])
-    preparation = metadata(operation/'preparations'/(dataset+'.json'), limit=32*1024**2)
+    from stockagent.data_sync.archive_schedule import source_refresh_control_root as _source_refresh_control_root
+    try:
+        control = _source_refresh_control_root(operation, dataset, data.get('freshness_refresh'))
+    except (OSError, ValueError, SnapshotError):
+        return False
+    preparation = metadata(control/'preparations'/(dataset+'.json'), limit=32*1024**2)
     states = preparation.get('sqlite_states')
     return (preparation.get('contract') == 'all_catalog_incremental_migration_v1'
         and preparation.get('dataset') == dataset and isinstance(states, list) and len(states) == len(bindings)
@@ -1637,7 +2214,71 @@ def _dependency_reference_repair_applies(operation: Path, dataset: str, data: di
         and len({row['dataset'] for row in states}) == len(bindings))
 
 
-def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace: Path | None = None, now=None) -> list[dict]:
+def _source_interruption_requeued(operation: Path, dataset: str, row: dict) -> bool:
+    attempt = row.get('attempt_id')
+    interrupted = row.get('last_interruption')
+    if (row.get('retry_at_unix') != 0 or row.get('error') or row.get('error_type')
+            or not isinstance(interrupted, dict) or not isinstance(attempt, str)
+            or re.fullmatch('[a-f0-9]{32}', attempt) is None or interrupted.get('attempt_id') != attempt
+            or interrupted.get('reason') != 'previous_activity_released_exclusive_operation_owner'):
+        return False
+    path = Path(str(interrupted.get('receipt', '')))
+    if path.parent != operation/'interruptions'/dataset or re.fullmatch(r'[a-f0-9]{32}\.json', path.name) is None:
+        return False
+    receipt = metadata(path)
+    return (receipt.get('source_retirement') is False and receipt.get('state') in {'processing', 'recovery'}
+            and all(receipt.get(k) == interrupted.get(k) for k in ('attempt_id','reason','state','detected_at_utc'))
+            and timestamp(receipt.get('started_at_utc')) is not None
+            and receipt['started_at_utc'] == row.get('started_at_utc') == interrupted.get('started_at_utc'))
+
+
+def _finmind_cached_census_read(owner, root=None):
+    """Observe the old worker's sequential SHA pass before its first SQLite-copy heartbeat."""
+    from scripts.run_handoff_index_archive_queue import lock_owner_pid
+    if not _process_identity_matches(owner):
+        return None
+    root = Path('/dev/shm')/f'stockagent-finmind-source-census-{os.geteuid()}' if root is None else root
+    index = root/'census.sqlite'
+    try:
+        pid = owner['pid']
+        if (root.resolve(strict=True) != root or stat.S_IMODE(root.stat().st_mode) != 0o700
+                or root.stat().st_uid != os.geteuid() or lock_owner_pid(root/'owner.lock') != pid):
+            return None
+        proof = metadata(root/'census.json', limit=16384)
+        info = index.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                or info.st_size != proof.get('bytes') or proof.get('state') != 'sealed'
+                or not re.fullmatch('[a-f0-9]{64}', str(proof.get('sha256')))):
+            return None
+        process = Path('/proc')/str(pid)
+        offsets = []
+        with os.scandir(process/'fd') as handles:
+            for number_seen, fd in enumerate(handles, 1):
+                if number_seen > 4096:
+                    return None
+                try:
+                    if os.readlink(fd.path) != str(index) or not os.path.samestat(info, os.stat(fd.path)):
+                        continue
+                    fields = dict(line.split(':',1) for line in (process/'fdinfo'/fd.name).read_text().splitlines())
+                    pos = int(fields['pos'])
+                    if (0 < pos < info.st_size and int(fields['flags'],8) & os.O_ACCMODE == os.O_RDONLY
+                            and os.path.samestat(info, os.stat(fd.path))):
+                        offsets.append(pos)
+                except FileNotFoundError:
+                    continue
+        if len(offsets) == 1 and _process_identity_matches(owner):
+            return offsets[0], 2*info.st_size
+    except (KeyError, ValueError, OSError):
+        pass
+    return None
+
+
+def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace: Path | None = None, now=None,
+                    continuous_migration=False) -> list[dict]:
+    from stockagent.data_sync.archive_schedule import SOURCE_PUBLICATION_RUNWAY
+    from stockagent.data_sync.archive_schedule import (pending_local_preparation as _pending_local_preparation,
+        source_refresh_control_root as _source_refresh_control_root)
+
     current = metadata(root / "current.json")
     directory = current.get("operation_directory")
     operation = Path(directory) if isinstance(directory, str) else root / "missing"
@@ -1651,11 +2292,37 @@ def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace:
     datasets = progress.get("datasets", {})
     datasets = datasets if isinstance(datasets, dict) and len(datasets) <= 256 else {}
     total = number(progress.get("source_count"))
-    verified = sum(isinstance(v, dict) and v.get("state") == "verified" for v in datasets.values())
-    complete = bool(total and len(datasets) == total and verified == total)
+    from stockagent.data_sync.local_migration_window import catalog_baseline_coverage
+    accepted, daily = catalog_baseline_coverage(operation, datasets)
+    covered = len(accepted) + len(daily)
+    # Legacy independent-recovery journals recorded verified counts before
+    # they carried fixed snapshot IDs. Keep their observed progress; final
+    # baseline acceptance still requires the evidence checked above.
+    journal_verified = {name for name, row in datasets.items() if isinstance(row,dict) and row.get('state')=='verified'}
+    committed = any(datasets[name].get('state') == 'migration_committed' for name in accepted)
+    complete = bool(total and len(datasets) == total and covered == total)
     owner = progress.get("runtime_owner") or {}
     active = owner.get("active_dataset") if isinstance(owner, dict) else None
-    remaining = [v for v in datasets.values() if isinstance(v, dict) and v.get("state") != "verified"]
+    active_row = datasets.get(active) if isinstance(active, str) else None
+    live_catalog_turn = (isinstance(active_row, dict) and active_row.get('state') in {'processing', 'recovery'}
+                         and isinstance(owner.get('active_attempt_id'), str) and bool(owner['active_attempt_id'])
+                         and owner['active_attempt_id'] == active_row.get('attempt_id')
+                         and _process_identity_matches(owner))
+    preparing = {'preparing_local_controls', 'preparing_local_sqlite'}
+    local_owner = False
+    if (any(isinstance(row, dict) and row.get('state') in preparing for row in datasets.values())
+            and _process_identity_matches(owner)):
+        from scripts.run_handoff_index_archive_queue import lock_owner_pid
+
+        local_owner = lock_owner_pid(operation/'owner.lock') == owner['pid']
+        if local_owner and not live_catalog_turn:
+            callbacks = [name for name, row in datasets.items() if isinstance(row, dict)
+                         and row.get('state') in preparing and owner.get('activity_id')
+                         and row.get('owner_activity_id') == owner['activity_id']]
+            if len(callbacks) == 1:
+                active, live_catalog_turn = callbacks[0], True
+    remaining = [v for v in datasets.values() if isinstance(v, dict)
+                 and v.get('state') not in {'verified', 'migration_committed'}]
     waiting = bool(remaining) and all(v.get("state") in {
         "waiting_retry", "recovery_deferred_user_migration"} for v in remaining)
     recovery_active = (isinstance(active, str) and isinstance(datasets.get(active), dict)
@@ -1663,17 +2330,23 @@ def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace:
     deferred = any(v.get('state') == 'recovery_deferred_user_migration' for v in remaining)
     # Source packaging uses the same parent operation as independent recovery.
     # Its processing state is not evidence that a recovery is running.
-    deferred_wait = deferred and not recovery_active
+    deferred_wait = deferred and not recovery_active and not continuous_migration
     rows = [task("migration", "migration", state="completed" if complete else "running" if recovery_active
         else "waiting" if deferred_wait else "blocked" if waiting else "waiting" if progress else "unknown",
-        phase="recovery_deferred_user_migration" if deferred_wait else "dataset_reconstruction",
+        phase=("catalog_history_coverage" if daily or continuous_migration and not complete else
+               "migration_commit_only" if complete and committed else
+               "recovery_deferred_user_migration" if deferred_wait else "dataset_reconstruction"),
         observed=clock(progress) or clock(current),
-        generation=current.get("plan_sha256"), done_items=verified if progress else None,
+        generation=current.get("plan_sha256"), done_items=len(accepted | daily | journal_verified) if progress else None,
+        metrics={"catalog_current_accepted":len(accepted), "catalog_daily_refreshes":len(daily)} if progress else {},
         total_items=total, proof=complete, reason="recovery_deferred_user_migration" if deferred_wait
         else "dependency" if waiting else "remaining_phases")]
     refresh = progress.get('whole_root_refresh')
+    armed = refresh.get('resuming_armed_sources', ()) if isinstance(refresh, dict) else ()
+    armed = armed if isinstance(armed, (list, tuple)) else ()
     priority_resume = (_storage_priority_window_end(time.time() if now is None else now)
-                       if isinstance(refresh, dict) and refresh.get('contract') == 'stockagent.whole_root_refresh_queue.v1'
+                       if not continuous_migration and isinstance(refresh, dict)
+                       and refresh.get('contract') == 'stockagent.whole_root_refresh_queue.v1'
                        and refresh.get('window_allowed') is False else None)
     if (isinstance(refresh, dict) and refresh.get('contract') == 'stockagent.whole_root_refresh_queue.v1'
             and refresh.get('scope') == 'one_unexcluded_owner_per_registered_data_root'
@@ -1688,6 +2361,7 @@ def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace:
                 <= refresh['registered_roots']):
         ambiguous, due = refresh['ambiguous_roots'], refresh['due_roots']
         reason = ('root_refresh_ambiguous' if ambiguous else
+                  'original_owner' if continuous_migration and refresh.get('daily_merge_window_allowed') is False else
                   'ordinary_archive_window' if refresh.get('daily_merge_window_allowed') is False else
                   'tw_day_trade_priority_window' if due and not refresh['window_allowed'] else
                   'root_refresh_due' if due else 'root_refresh_scheduled')
@@ -1700,7 +2374,7 @@ def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace:
                        'whole_root_closed': refresh.get('closed_roots', 0)})
         next_due = timestamp(refresh.get('next_due_epoch'))
         if refresh.get('daily_merge_window_allowed') is False:
-            next_due = timestamp(refresh.get('next_daily_merge_epoch'))
+            next_due = None if continuous_migration else timestamp(refresh.get('next_daily_merge_epoch'))
             row['next_attempt_at_utc'] = iso(next_due)
         if not due and next_due is not None:
             row['next_attempt_at_utc'] = iso(next_due)
@@ -1709,6 +2383,73 @@ def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace:
         if not isinstance(data, dict) or not re.fullmatch(r"[a-z0-9_-]{1,96}", name):
             continue
         refresh_state = data.get('freshness_refresh')
+        scoped_wave = name in SOURCE_PUBLICATION_RUNWAY
+        if scoped_wave and name in armed and data.get('state') == 'pending' and isinstance(refresh_state, dict):
+            row = task('migration_publication', name, state='waiting', phase='preparing_source',
+                       observed=clock(progress), generation=data.get('attempt_id'), reason='original_owner')
+            row['subject'] = name
+            rows.append(row)
+        elif name in SUBJECTS and data.get('state') == 'pending' and data.get('domain') in {'shared','host_private'}:
+            phase = ('source_daily_refresh_queued' if name in daily else
+                     'source_preparation_queued' if _pending_local_preparation(data) else 'source_publication_queued')
+            row = task('migration_publication', name, state='waiting', phase=phase, observed=clock(progress),
+                       generation=data.get('attempt_id'), reason='original_owner')
+            row['subject'] = name
+            if (retry := timestamp(data.get('retry_at_unix'))) and retry > (time.time() if now is None else now):
+                row['next_attempt_at_utc'] = iso(retry)
+            rows.append(row)
+        if scoped_wave and data.get('state') in {'verified', 'verified_scratch_retirement_pending'}:
+            scratch = data.get('owned_scratch_retirement')
+            try:
+                control = _source_refresh_control_root(operation, name, refresh_state)
+                recovery_receipt = control/'recovery'/(name+'.json')
+                proof = metadata(recovery_receipt)
+            except (OSError, ValueError, SnapshotError):
+                proof = {}
+            if not proof and refresh_state:
+                proof = metadata(operation/'recovery'/(name+'.json'))
+            if (isinstance(scratch, dict) and scratch.get('contract') == 'owned_migration_scratch_retirement_v1'
+                    and scratch.get('dataset') == name and proof.get('dataset') == name
+                    and proof.get('snapshot_id') == data.get('snapshot_id')
+                    and proof.get('manifest_sha256') == data.get('manifest_sha256')
+                    and proof.get('full_original_file_reconstruction_verified') is True):
+                completed = (data['state'] == 'verified' and scratch.get('state') == 'retired'
+                             and bool(data.get('manifest_sha256')))
+                row = task('migration_publication', name, state='completed' if completed else 'waiting',
+                    phase='source_wave_completed' if completed else 'source_wave_retirement_wait',
+                    observed=timestamp(data.get('verified_at_utc')) if completed else clock(progress),
+                    generation=data.get('manifest_sha256'), proof=completed,
+                    done_items=number(proof.get('independently_reconstructed_files')),
+                    total_items=number(proof.get('independently_reconstructed_files')),
+                    done_bytes=number(proof.get('independently_reconstructed_bytes')),
+                    total_bytes=number(proof.get('independently_reconstructed_bytes')),
+                    metrics={'archive_E_reclaimed_bytes': scratch.get('allocated_bytes_reclaimed')} if completed else {})
+                row['subject'] = name
+                if not completed:
+                    row['next_attempt_at_utc'] = iso(timestamp(data.get('retry_at_unix')))
+                rows.append(row)
+        if data.get('state') in {'migration_committed', 'migration_committed_scratch_retirement_pending'}:
+            from stockagent.data_sync.archive_schedule import MIGRATION_COMMIT_CONTRACT
+
+            proof_path = Path(str(data.get('migration_commit_receipt', '')))
+            proof = metadata(proof_path) if proof_path.is_relative_to(operation) else {}
+            if (proof.get('contract') == MIGRATION_COMMIT_CONTRACT and proof.get('dataset') == name
+                    and proof.get('snapshot_id') == data.get('snapshot_id')
+                    and proof.get('manifest_sha256') == data.get('manifest_sha256')
+                    and proof.get('encoded_members_present_at_expected_size') is True
+                    and proof.get('full_original_file_reconstruction_verified') is False):
+                complete_commit = data['state'] == 'migration_committed'
+                row = task('migration_publication', name, state='completed' if complete_commit else 'waiting',
+                           phase='migration_commit_only' if complete_commit else 'migration_commit_scratch_wait',
+                           observed=timestamp(proof.get('accepted_at_utc')), proof=complete_commit,
+                           generation=proof['manifest_sha256'],
+                           done_items=number(proof.get('source_files')), total_items=number(proof.get('source_files')),
+                           done_bytes=number(proof.get('source_logical_bytes')),
+                           total_bytes=number(proof.get('source_logical_bytes')),
+                           metrics={'archive_E_reclaimed_bytes':
+                                    (data.get('owned_scratch_retirement') or {}).get('allocated_bytes_reclaimed')})
+                row['subject'] = name if name in SUBJECTS else None
+                rows.append(row)
         rebinding = refresh_state.get('base_rebinding') if isinstance(refresh_state, dict) else None
         if (isinstance(rebinding, dict) and
                 rebinding.get('contract') == 'stockagent.refresh_latest_successor_binding.v1' and
@@ -1720,20 +2461,57 @@ def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace:
                 generation=rebinding.get('manifest_sha256'), reason='latest_successor_history_not_compared')
             history['subject'] = name if name in SUBJECTS else None
             rows.append(history)
+        pub = data.get('publication') or {}
+        status = pub.get('source_status') or {} if isinstance(pub,dict) else {}
+        if (data.get('state')=='waiting_source_owner' and isinstance(status,dict)
+                and status.get('dataset')==name and status.get('source_exists') is False and not status.get('active_blockers')):
+            metrics={}
+            reason='source_directory_pending'
+            if name=='us-shioaji-history' and repo is not None:
+                upstream=metadata(repo/'artifacts/data_repair/shioaji_us_history/scheduler.json', limit=16384)
+                login_deferred = (upstream.get('state') == 'deferred' and (
+                    str(upstream.get('reason', '')).startswith('production_marketdata_login_')
+                    or upstream.get('reason') in {'production_login_signature_timeout',
+                        'production_marketdata_permission_rejected', 'production_api_key_rejected',
+                        'production_ip_rejected'}))
+                scheduler = upstream.get('scheduler')
+                if (upstream.get('source')=='shioaji_us_equity_all_sessions_v1'
+                        and (scheduler=='stockagent-shioaji-us-history.timer' or scheduler is None and login_deferred)):
+                    clock_now=time.time() if now is None else now
+                    observed=timestamp(upstream.get('observed_at_utc'))
+                    if observed is not None and clock_now-7200 <= observed <= clock_now+120:
+                        for field,metric in (('next_check_at_utc','source_collector_check_epoch'),('next_eligible_timer_at_utc','source_collector_eligible_epoch')):
+                            deadline=timestamp(upstream.get(field))
+                            if deadline is not None and clock_now-60<=deadline<=clock_now+2*86400:
+                                metrics[metric]=int(deadline)
+                        if upstream.get('state') in ('tw_opening_reservation','live_connection_reservation','higher_priority_history_waiting'):
+                            reason='source_broker_session_reserved'
+                        elif login_deferred:
+                            reason='source_broker_login_deferred'
+            row=task('migration_dependency',name,state='waiting',phase='waiting_source_directory',reason=reason,
+                     observed=timestamp(pub.get('last_path_check_epoch')) or clock(progress),metrics=metrics)
+            next_check = metrics.get('source_collector_check_epoch') or timestamp(data.get('retry_at_unix'))
+            row.update(subject=source_subject(name),next_attempt_at_utc=iso(next_check))
+            rows.append(row)
         if data.get('state') == 'recovery_deferred_user_migration':
-            row = task('migration_dependency', name, state='waiting', phase='recovery_deferred_user_migration',
+            row = task('migration_dependency', name, state='waiting',
+                phase='dataset_reconstruction' if continuous_migration else 'recovery_deferred_user_migration',
                 observed=clock(progress) or clock(current), generation=data.get('manifest_sha256'),
-                reason='recovery_deferred_user_migration')
+                reason='original_owner' if continuous_migration else 'recovery_deferred_user_migration')
             row['subject'] = name if name in SUBJECTS else None
             rows.append(row)
+        seal = metadata(operation/'sealed-installs'/(name+'.json'), limit=4096) if name in SUBJECTS else {}
         if data.get("state") == "waiting_retry":
             error = data.get("error", "")
             dependency = data.get('dependency_wait')
             capacity_wait = data.get('capacity_wait')
+            workspace_wait = data.get('E_capacity_wait')
             owner_busy = (data.get('error_type') == 'PackedPublicationBusy'
                           and isinstance(error, str) and error.startswith('publication owner busy:'))
             reason = ('physical_capacity' if isinstance(capacity_wait, dict)
-                      and capacity_wait.get('contract') == 'source_publication_capacity_v1' else
+                      and capacity_wait.get('contract') in {'source_publication_capacity_v1','source_publication_capacity_v2'} else
+                      'staging_capacity' if isinstance(workspace_wait, dict) else
+                      'incremental_base_missing' if data.get('missing_committed_manifest') else
                       'source_publication_owner_busy' if owner_busy else
                       "source_predecessor" if isinstance(dependency, dict)
                       and dependency.get('dataset') == 'local-tw-index-futures' else
@@ -1754,10 +2532,18 @@ def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace:
                            "control file changed during bounded freeze")) else
                       "source_workspace_mount" if isinstance(error, str) and
                       "E workspace is not its enrolled shared ext4 mount" in error else
+                      "source_workspace_headroom_previous" if data.get('error_type') == 'SnapshotError'
+                      and error == 'E workspace lacks physical/guest verification headroom' else
                       "source_predecessor" if isinstance(error, str) and "original migration" in error else "dependency")
             repaired = _dependency_reference_repair_applies(operation, name, data)
             if repaired:
                 reason = 'source_dependencies_repaired_retry'
+            elif reason == 'dependency' and _source_interruption_requeued(operation, name, data):
+                repaired, reason = True, 'source_interruption_requeued'
+            if data.get('error_type') == 'SnapshotError' and error == 'placed archive reader rollout is missing or changed':
+                from stockagent.data_sync.packed_object_placement import reader_rollout_confirms_retry
+                repaired = reader_rollout_confirms_retry(root.parent, data.get('started_at_utc'), now=now)
+                reason = 'archive_reader_ready_retry' if repaired else 'archive_reader_rollout'
             if (reason == 'source_exact_pin_missing' and name == 'fred-crypto-macro'
                     and repo is not None and recovery_workspace is not None):
                 repair_root = recovery_workspace/'migration/fred-exact-pin-recovery-v1'
@@ -1774,48 +2560,297 @@ def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace:
                     and clock(repair) > timestamp(data['started_at_utc']))
                 if repaired:
                     reason = 'source_exact_pin_repaired_retry'
-            trading_deferred = priority_resume is not None and bool(data.get('freshness_refresh')) and 'snapshot_id' not in data
+            interrupted_io = data.get('error_type') in ('OSError','BlockingIOError','InterruptedError')
+            if name in SUBJECTS and (interrupted_io or owner_busy or data.get('pending_D_object_sha256')
+                                     or data.get('installed_D_seal')):
+                from stockagent.data_sync.sealed_install_evidence import bind_interrupted_catalog_seal, catalog_seal_waiting
+                bound = bind_interrupted_catalog_seal(operation, name, data)
+                expected = size = None
+                if catalog_seal_waiting(bound):
+                    expected, size = bound.get('pending_D_object_sha256'), bound.get('pending_D_object_bytes')
+                saved = data.get('installed_D_seal')
+                attempt = data.get('attempt_id')
+                if (isinstance(attempt, str) and re.fullmatch('[a-f0-9]{32}', attempt)
+                        and isinstance(saved, dict) and saved.get('attempt_id') == attempt):
+                    expected, size = saved.get('encoded_sha256'), saved.get('bytes')
+                if isinstance(expected,str) and re.fullmatch('[a-f0-9]{64}',expected) and type(size) is int and size > 0:
+                    installed = (seal.get('contract') == 'stockagent.catalog_sealed_pack_install.v1'
+                        and seal.get('dataset') == name and seal.get('attempt_id') == attempt
+                        and seal.get('state') == 'installed' and seal.get('independently_verified_D') is True
+                        and seal.get('encoded_sha256') == expected and seal.get('bytes') == size)
+                    if installed or interrupted_io and bound.get('sealed_io_attempt'):
+                        reason = 'sealed_io_resume' if installed else 'sealed_io_retry'
+                        repaired = True
+            trading_deferred = (priority_resume is not None and name not in armed
+                                and bool(data.get('freshness_refresh')) and 'snapshot_id' not in data)
             row = task("migration_dependency", name, state="waiting" if owner_busy or repaired or trading_deferred else "blocked",
                 phase='source_refresh_trading_wait' if trading_deferred else "source_dependency",
                 observed=clock(progress) or clock(current), generation=data.get("attempt_id"), reason=reason)
-            if reason == 'physical_capacity' and not error and not isinstance(dependency, dict):
+            if reason in {'physical_capacity', 'staging_capacity'} and not isinstance(dependency, dict):
+                row['_capacity_recheck_source_busy'] = active != name and live_catalog_turn
+            if reason == 'physical_capacity' and not isinstance(dependency, dict):
                 row['_capacity_recheck_minimum'] = number(capacity_wait.get('minimum_write_headroom_bytes'))
                 row['_capacity_recheck_observed'] = timestamp(capacity_wait.get('observed_at_utc'))
+                if scoped_wave:
+                    row['metrics'].update(source_D_required_bytes=row['_capacity_recheck_minimum'],
+                        source_D_observed_bytes=capacity_wait.get('available_bytes'),
+                        source_D_planned_bytes=capacity_wait.get('planned_write_bytes'),
+                        source_D_exact_plan=int(capacity_wait['contract'] == 'source_publication_capacity_v2'
+                                                and bool(capacity_wait.get('pending_D_object_bytes'))))
+            if reason == 'staging_capacity':
+                workspace_phase = workspace_wait.get('workspace_phase')
+                if workspace_phase in ('reading_source_census_checkpoint', 'committing_complete_inventory'):
+                    row['phase'] = workspace_phase
+                floor = number(workspace_wait.get('minimum_free_bytes'))
+                requested = number(workspace_wait.get('reserved_and_requested_growth_bytes'))
+                minimum = floor+requested if floor is not None and requested is not None else None
+                row['_capacity_recheck_minimum'] = minimum
+                row['_capacity_recheck_observed'] = timestamp(workspace_wait.get('observed_at_utc'))
+                row['metrics'].update(source_E_required_bytes=minimum,
+                    source_E_observed_bytes=workspace_wait.get('available_bytes'),
+                    source_batch_E_growth_bytes=workspace_wait.get('requested_growth_bytes'))
+                event = metadata(operation / 'publication' / (name + '.json'))
+                phases = metadata(operation / 'publication' / (name + '.phases.json'))
+                attempt = data.get('attempt_id')
+                bound_observation = (
+                    isinstance(attempt, str) and attempt
+                    and event.get('attempt_id') == phases.get('attempt_id') == attempt
+                    and phases.get('contract') == 'stockagent.catalog_publication_phases.v1'
+                    and event.get('dataset') == phases.get('dataset') == name)
+                if (bound_observation and not workspace_phase
+                        and event.get('stage') == phases.get('phase') == 'freezing_mutable_controls'):
+                    row['phase'] = event['stage']
+                if bound_observation and event.get('stage') == 'packing_changed_small_files' and _small_pack_work(event):
+                    work = event['small_pack_work']
+                    started = timestamp(phases.get('phases', {}).get('packing_changed_small_files', {}).get('first_observed_at_utc'))
+                    if started is not None:
+                        row.update(phase=event['stage'], completed_items=work['completed_items'], total_items=work['total_items'],
+                                   completed_bytes=work['completed_bytes'], total_bytes=work['total_bytes'])
+                        row['metrics'].update(previous_packing_started_epoch=int(started),
+                            previous_routed_files=number(event.get('files_routed')), previous_sealed_objects=number(event.get('new_objects')),
+                            previous_small_pack_done=work['completed_items'], previous_small_pack_total=work['total_items'])
+                        inventory = phases['phases'].get('loading_previous_inventory') or {}
+                        begin = timestamp(inventory.get('first_observed_at_utc'))
+                        end = timestamp(inventory.get('counter_completed_at_utc'))
+                        total = number(inventory.get('phase_total_items'))
+                        if (total and inventory.get('phase_completed_items') == total and begin is not None
+                                and end is not None and begin <= end <= started):
+                            row['metrics'].update(previous_inventory_rows=total, previous_inventory_seconds=round(end-begin))
+            if scoped_wave and 'snapshot_id' not in data and data.get('attempt_id'):
+                previous = metadata(operation / 'publication' / (name + '.json'))
+                if previous.get('attempt_id') == data['attempt_id']:
+                    row['metrics'].update(previous_attempt_files=previous.get('files_hashed', previous.get('files_completed')),
+                        previous_attempt_total=previous.get('files_total'),
+                        previous_attempt_bytes=previous.get('logical_bytes_processed'))
+                    if owner_busy and previous.get('stage') == 'waiting_D_publication_turn':
+                        row['phase'] = 'waiting_D_publication_turn'
             retry_at = timestamp(data.get('retry_at_unix'))
             if trading_deferred:
                 retry_at = max(priority_resume, retry_at or 0)
-            if repaired and retry_at is not None and retry_at <= (time.time() if now is None else now):
-                retry_at = None  # An expired backoff is not an actual future start time.
-            row['next_attempt_at_utc'] = iso(retry_at)
-            if (data.get('error_type') == 'OSError' and isinstance(error, str)
+            retry_due = retry_at is not None and retry_at <= (time.time() if now is None else now)
+            waits_for_capacity = reason in {'physical_capacity', 'staging_capacity'}
+            row['next_attempt_at_utc'] = None if retry_due and (repaired or waits_for_capacity) else iso(retry_at)
+            if reason == 'source_changed' and isinstance(error,str) and error.startswith('source file changed while packing: '):
+                if name == 'finmind-free' and '/data_finmind/sponsor/parquet/' in error and error.endswith('.parquet.manifest.json'):
+                    row['previous_source_failure'] = 'finmind_sponsor_manifest_advanced'
+                elif name == 'local-tw-public' and '/data_tw_public/_working_incremental_v1/' in error and error.endswith('.parquet.manifest.json'):
+                    row['previous_source_failure'] = 'tw_daily_manifest_advanced'
+                if row.get('previous_source_failure') and data.get('attempt_id'):
+                    attempt = data['attempt_id']
+                    if retry_due and not repaired:
+                        row.update(state='waiting',reason='source_changed_retry_due',next_attempt_at_utc=None)
+                    phases = metadata(operation/'publication'/(name+'.phases.json'))
+                    event = metadata(operation/'publication'/(name+'.json'))
+                    if (phases.get('contract') == 'stockagent.catalog_publication_phases.v1'
+                            and phases.get('dataset') == event.get('dataset') == name
+                            and phases.get('attempt_id') == event.get('attempt_id') == attempt):
+                        history = phases.get('phases')
+                        stamps = [stamp_epoch for key in ('packing_changed_loose_files','packing_changed_small_files')
+                                  if isinstance(history,dict) and isinstance(item := history.get(key),dict)
+                                  and (stamp_epoch := timestamp(item.get('first_observed_at_utc'))) is not None]
+                        if stamps:
+                            row['metrics'].update(previous_packing_started_epoch=int(min(stamps)),
+                                previous_routed_files=number(event.get('files_routed')),
+                                previous_sealed_objects=number(event.get('new_objects')))
+            if name == 'finmind-free' and data.get('volatile_metadata_limit_reached') is True:
+                row['previous_source_failure'] = 'finmind_sqlite_memory_limit'
+            elif (data.get('error_type') == 'OSError' and isinstance(error, str)
                     and re.match(r'^\[Errno 5\](?:\s|$)', error)):
                 # This is the previous attempt, not proof of a current I/O
                 # failure. Never publish the original error or private path.
                 row['previous_source_failure'] = 'io_error'
+            elif scoped_wave and isinstance(error, str):
+                if data.get('error_type') == 'NativeWriterNotStarted' or error.startswith('Native Windows writer pipe failed'):
+                    row['previous_source_failure'] = 'native_write_interrupted'
+                elif (data.get('error_type') == 'NativeReadStartupUnavailable'
+                      or error.startswith('Native read-only hash deadline exceeded')):
+                    row['previous_source_failure'] = 'native_read_interrupted'
+                elif name == 'local-bybit' and error.startswith('source file changed while packing:') and error.endswith('/1m/symbols.csv'):
+                    row['previous_source_failure'] = 'bybit_symbols_changed'
+                elif name == 'local-bybit' and error.startswith('invalid partitioned head 1m/_hot_tail/') and error.endswith('head contract/identity mismatch'):
+                    row['previous_source_failure'] = 'bybit_legacy_working_head'
+            if name == 'finmind-free' and isinstance(error, str) and (
+                    data.get('error_type') == 'NativeReadStartupUnavailable' or error.startswith('Native batch failed (startup-')):
+                from stockagent.data_sync.archive_schedule import interrupted_finmind_object_read
+                event = metadata(operation/'publication/finmind-free.json')
+                if interrupted_finmind_object_read(data, event):
+                    row['previous_source_failure'] = 'native_read_interrupted'
+                    row['metrics'].update(previous_attempt_files=number(event.get('files_completed')),
+                                          previous_attempt_total=number(event.get('files_total')),
+                                          previous_attempt_bytes=number(event.get('logical_bytes_processed')))
+                    row.update(state='waiting', reason='source_catalog_turn_in_progress'
+                               if live_catalog_turn and active != name else 'original_owner',
+                               next_attempt_at_utc=None if retry_due else iso(retry_at),
+                               observed_at_utc=iso(time.time() if now is None else now))
+            prior_bybit_head = reason == 'dependency' and row.get('previous_source_failure') == 'bybit_legacy_working_head'
+            if (live_catalog_turn and active != name and
+                    (row['reason'] in {'source_publication_owner_busy', 'source_changed_retry_due'} or prior_bybit_head)):
+                # This row observes the queue conflict, with no current file
+                # counters. Prior source progress retains its receipt clock.
+                row.update(state='waiting', reason='source_catalog_turn_in_progress',
+                           observed_at_utc=iso(time.time() if now is None else now))
             row["subject"] = name if name in SUBJECTS else None
             rows.append(row)
-        if name == active:
+        if name in SUBJECTS:
+            step = seal.get('state')
+            stages = {'waiting':'waiting_D_publication_turn', 'reconstructing':'catalog_seal_reconstructing',
+                      'installing':'catalog_seal_installing', 'verifying':'catalog_seal_verifying',
+                      'installed':'catalog_seal_installed'}
+            if (seal.get('contract') == 'stockagent.catalog_sealed_pack_install.v1'
+                    and seal.get('attempt_id') == data.get('attempt_id')
+                    and isinstance(step, str) and step in stages):
+                complete = step == 'installed' and seal.get('independently_verified_D') is True
+                reasons = {'owner_busy':'source_publication_owner_busy', 'physical_capacity':'physical_capacity',
+                           'integrity_retry':'drive_retry','sealed_io_retry':'sealed_io_retry',
+                           'missing_seal_evidence':'catalog_seal_evidence'}
+                install = task('migration_sealed_install', name, observed=clock(seal),
+                    generation=(data['attempt_id'], seal.get('encoded_sha256') or seal.get('expected_encoded_sha256')),
+                    state='completed' if complete else 'waiting' if step == 'waiting' else 'running',
+                    phase=stages[step], reason=reasons.get(choice(seal.get('reason'), reasons)), proof=complete,
+                    done_bytes=number(seal.get('completed_bytes')) if step not in {'reconstructing','verifying'} else None,
+                    total_bytes=number(seal.get('total_bytes')), metrics={
+                        'source_free_bytes':number(seal.get('D_available_bytes')),
+                        'source_reserve_bytes':number(seal.get('D_reserve_bytes')),
+                        'catalog_seal_E_reclaimed_bytes':number(seal.get('E_reclaimed_bytes')),
+                        'catalog_seal_unbound_packs':number(seal.get('unbound_pack_count')),
+                        'catalog_seal_unbound_bytes':number(seal.get('unbound_pack_bytes'))})
+                install['subject'] = name
+                rows.append(install)
+        local_capture = (local_owner and data.get('state') in preparing
+                         and data.get('owner_activity_id') is not None
+                         and data['owner_activity_id'] == owner.get('activity_id'))
+        if name == active or local_capture:
             publication = metadata(operation / 'publication' / (name + '.json'))
             publication_stage = publication.get('stage')
-            if ('snapshot_id' not in data and data.get('state') == 'processing'
+            if (name == 'finmind-free' and live_catalog_turn and data.get('state') == 'processing'
+                    and publication_stage == 'validating_frozen_controls'
+                    and data.get('attempt_id') == publication.get('attempt_id') == owner.get('active_attempt_id')
+                    and publication.get('phase_completed_items') and
+                    publication['phase_completed_items'] == publication.get('phase_total_items')):
+                advance = _finmind_cached_census_read(owner)
+                if advance:
+                    publication_stage = 'reading_cached_source_census'
+                    publication = {'dataset':name, 'attempt_id':data['attempt_id'], 'acceptance':False,
+                                   'stage':publication_stage, 'completed_bytes':advance[0],
+                                   'total_bytes':advance[1], 'observed_at_utc':iso(time.time() if now is None else now)}
+            if ('snapshot_id' not in data and (data.get('state') == 'processing' or local_capture)
                     and isinstance(data.get('attempt_id'), str) and data['attempt_id']
                     and publication.get('attempt_id') == data.get('attempt_id')
                     and isinstance(publication_stage, str) and publication_stage in PHASES):
                 counters = publication_counters(publication)
-                # New small files are routed now and hashed while packing in
-                # the next phase. files_completed counts only files already
-                # hashed; its denominator here is NOT the whole source tree.
-                # Version the counter interpretation so old ETA samples reset.
-                publishing = task('migration_publication', name, state='running', phase=publication_stage,
-                    observed=clock(publication), generation=(data.get('attempt_id'), 'source_phase_counters_v4',
-                        publication.get('sqlite_state_identity'), publication.get('sqlite_substage')),
+                # Small files can be assigned to packs before their first SHA.
+                # Retain the source clock when only the observer is advancing.
+                observed = clock(publication)
+                checked = time.time() if now is None else now
+                no_heartbeat = (observed is not None and checked - observed > STALE_SECONDS
+                    and owner.get('active_attempt_id') == data.get('attempt_id') and _process_identity_matches(owner))
+                waiting_for_writer = publication_stage == 'waiting_D_publication_turn'
+                waiting_for_space = publication_stage == 'waiting_D_source_capacity'
+                waiting_for_E = publication_stage == 'waiting_E_staging_turn'
+                phase_state = 'waiting' if waiting_for_writer or waiting_for_space or waiting_for_E or no_heartbeat else 'running'
+                display_phase = publication_stage
+                if publication_stage == 'publishing_sqlite_state':
+                    display_phase = SQLITE_BYTE_PHASES.get(publication.get('sqlite_substage'), publication_stage)
+                publishing = task('migration_publication', name, state=phase_state, phase=display_phase,
+                    observed=observed, reason=('source_publication_no_heartbeat' if no_heartbeat else
+                        'source_publication_owner_busy' if waiting_for_writer else 'physical_capacity' if waiting_for_space
+                        else 'staging_capacity' if waiting_for_E else None),
+                    generation=(data.get('attempt_id'), 'source_phase_counters_v5',
+                        publication.get('sqlite_state_identity'), publication.get('sqlite_substage'),
+                        publication.get('batch_D_generation')),
                     metrics={'processed_source_files': publication.get('files_completed'),
                              'total_source_files': publication.get('files_total'),
                              'processed_source_bytes': publication.get('logical_bytes_processed'),
                              'total_source_bytes': publication.get('logical_bytes_total'),
+                             'producer_seal_reused_files': publication.get('producer_seal_reused_files'),
+                             'producer_seal_reused_bytes': publication.get('producer_seal_reused_bytes'),
+                             'prepared_control_reused_files': publication.get('prepared_control_reused_files'),
+                             'prepared_control_reused_bytes': publication.get('prepared_control_reused_bytes'),
+                             'source_hash_reused_files': publication.get('source_hash_reused_files'),
+                             'source_hash_reused_bytes': publication.get('source_hash_reused_bytes'),
+                             'source_batch_D_encoded_bytes':publication.get('batch_D_encoded_bytes'),
+                             'source_batch_E_growth_bytes':publication.get('batch_E_growth_bytes'),
                              'sqlite_state_index': publication.get('sqlite_state_index'),
                              'sqlite_states_total': publication.get('sqlite_states_total')}, **counters)
                 publishing['_whole_root_refresh_yields'] = bool(data.get('freshness_refresh'))
+                if name == 'finmind-free':
+                    if publication_stage == 'censusing_source' and counters.get('total_items') is None:
+                        from stockagent.data_sync.finmind_history_reader import SCOPES
+                        reference = metadata(operation/'publication'/'finmind-free.census-reference.json', limit=8192)
+                        excluded = reference.get('excluded_files_by_scope')
+                        total, projected = reference.get('previous_files'), reference.get('estimated_files')
+                        reference_attempt = reference.get('attempt_id')
+                        matching_attempt = reference_attempt == data['attempt_id']
+                        last_failure = data.get('last_failure')
+                        if (not matching_attempt and re.fullmatch(r'[a-f0-9]{32}', str(reference_attempt))
+                                and isinstance(last_failure, dict) and last_failure.get('attempt_id') == reference_attempt):
+                            # An invalidated index is no longer usable for publication. Its already
+                            # measured size can still forecast the immediate retry of the same scope.
+                            prior = metadata(operation/'attempts'/name/(reference_attempt+'.json'), limit=128*1024)
+                            turn = data.get('reader_publication_turn_sha256')
+                            source = data.get('source')
+                            matching_attempt = (
+                                prior.get('state') == 'waiting_retry' and prior.get('attempt_id') == reference_attempt
+                                and type(data.get('attempts')) is int and prior.get('attempts') == data['attempts']-1
+                                and isinstance(source, str) and Path(source).name == 'data_finmind'
+                                and source == prior.get('source')
+                                and re.fullmatch(r'[a-f0-9]{64}', str(turn)) is not None
+                                and prior.get('reader_publication_turn_sha256') == turn)
+                        if (reference.get('contract') == 'stockagent.finmind_physical_census_estimate.v1'
+                                and reference.get('dataset') == name and matching_attempt
+                                and reference.get('acceptance') is False and reference.get('scopes') == list(SCOPES)
+                                and all(re.fullmatch(r'[a-f0-9]{64}', str(reference.get(k))) for k in
+                                        ('checkpoint_sha256', 'anchor_sha256'))
+                                and isinstance(excluded, dict) and set(excluded) == set(SCOPES)
+                                and all(type(v) is int and v >= 0 for v in excluded.values())
+                                and type(projected) is int and type(total) is int and 0 < projected <= total
+                                and projected + sum(excluded.values()) == total):
+                            publishing['metrics'].update(finmind_census_previous_files=total,
+                                finmind_census_excluded_files=total-projected, finmind_census_estimated_files=projected)
+                    milestone = metadata(operation/'publication'/f'{name}.phases.json', limit=64*1024)
+                    phases = milestone.get('phases')
+                    previous = phases.get('loading_previous_inventory') if isinstance(phases, dict) else None
+                    if (milestone.get('contract') == 'stockagent.catalog_publication_phases.v1'
+                            and milestone.get('dataset') == name and milestone.get('attempt_id') == data['attempt_id']
+                            and isinstance(previous, dict) and observed is not None):
+                        completed_at = timestamp(previous.get('counter_completed_at_utc'))
+                        if completed_at is not None and 0 < completed_at <= observed:
+                            publishing['metrics']['finmind_previous_inventory_completed_epoch'] = int(completed_at)
+                if waiting_for_space:
+                    size, floor = publication.get('batch_D_encoded_bytes'), publication.get('D_reserve_bytes')
+                    if type(size) is int and size > 0 and type(floor) is int and floor >= 0:
+                        publishing['metrics'].update(source_D_required_bytes=floor + (size+65535)//65536*65536,
+                            source_D_observed_bytes=publication.get('D_available_bytes'), source_D_exact_plan=1)
+                if waiting_for_E:
+                    floor = number(publication.get('minimum_free_bytes'))
+                    needed = number(publication.get('reserved_and_requested_growth_bytes'))
+                    if floor is not None and needed is not None:
+                        publishing['metrics'].update(source_E_required_bytes=floor+needed,
+                            source_E_observed_bytes=number(publication.get('available_bytes')),
+                            source_batch_E_growth_bytes=number(publication.get('requested_growth_bytes')))
+                if local_capture and publication_stage == 'freezing_mutable_controls':
+                    publishing['metrics'].update(control_files_examined=publication.get('files_examined'),
+                        controls_frozen=publication.get('controls_frozen'), control_bytes_frozen=publication.get('control_bytes_frozen'))
                 publishing['subject'] = name if name in SUBJECTS else None
                 publishing['eta_work'] = publication_eta_work(publication)
                 if name == 'tw-minute-train' and publication_stage == 'preparing_source' and repo is not None:
@@ -1828,15 +2863,29 @@ def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace:
                                             observed['validator_sha256'], observed['auditor_start_ticks'])),
                             completed_items=observed['completed'], total_items=observed['total'],
                             completed_bytes=None, total_bytes=None)
-                rows.append(publishing)
-            p = metadata(operation / "recovery" / (name + ".progress.json"))
+                cycle = None
+                if publication_stage in {'packing_changed_small_files','installing_sealed_source_batch',
+                                         'waiting_D_source_capacity','waiting_D_publication_turn'}:
+                    milestone = metadata(operation/'publication'/(name+'.phases.json'))
+                    cycle = small_pack_cycle(name, publication, milestone, publishing)
+                if cycle is not None:
+                    rows.append(cycle)
+                if cycle is None or publication_stage != 'packing_changed_small_files':
+                    rows.append(publishing)
+            try:
+                control = _source_refresh_control_root(operation, name, data.get('freshness_refresh'))
+                p = metadata(control / 'recovery' / (name + '.progress.json'))
+            except (OSError, ValueError, SnapshotError):
+                p = {}
+            if not p and data.get('freshness_refresh'):
+                p = metadata(operation / 'recovery' / (name + '.progress.json'))  # Original in-flight worker.
             if p and p.get("attempt_id") == data.get("attempt_id"):
                 nodes = p.get('worker_nodes') if isinstance(p.get('worker_nodes'), dict) else {}
                 cooperative = p.get('stage') == 'parallel-pack-reconstruction'
                 remote_work = cooperative and ((number(nodes.get('vast')) or 0) > 0
                     or (number(p.get('pending_remote_packs')) or 0) > 0)
                 pending = [number(p.get(key)) for key in ('pending_local_packs', 'pending_remote_packs')]
-                rows.append(task("migration", "active-recovery", state="running",
+                recovery = task("migration", "active-recovery", state="running",
                     node='penguin_vast' if remote_work else 'penguin',
                     phase='pack_reconstruction' if cooperative else
                           p.get("stage") if p.get("stage") in PHASES else "working", observed=clock(p),
@@ -1852,7 +2901,10 @@ def migration_tasks(root: Path, *, repo: Path | None = None, recovery_workspace:
                     total_items=None if p.get('stage') == 'check-owned-scratch-process-references'
                                 else p.get("total_items"),
                     metrics={'penguin_packs': nodes.get('local'), 'vast_packs': nodes.get('vast'),
-                             'active_jobs': sum(pending) if None not in pending else None} if cooperative else {}))
+                             'active_jobs': sum(pending) if None not in pending else None} if cooperative else {})
+                if scoped_wave:
+                    recovery['subject'] = name
+                rows.append(recovery)
     # A full reconstruction receipt binds the cooperative counts. Do not infer
     # success from process liveness, an empty queue or a pack counter alone.
     for name, data in datasets.items():
@@ -2003,6 +3055,242 @@ def retirement_tasks(repo: Path, config_path: Path) -> list[dict]:
             row.update(state="unknown", reason="metadata_unavailable")
         rows.append(row)
     return rows
+
+
+def expired_build_restore_tasks(path: Path) -> list[dict]:
+    value = metadata(path, limit=64 * 1024)
+    if value.get('contract') != 'stockagent.expired_build_restore.v1':
+        return []
+    rows = []
+    proof = value.get('last_retirement')
+    if (isinstance(proof, dict) and proof.get('encoded_and_E_SHA_checked') is True
+            and proof.get('full_D_decode') is False
+            and re.fullmatch('[a-f0-9]{64}', str(proof.get('manifest_sha256')))
+            and number(proof.get('reclaimed_single_link_bytes')) is not None
+            and timestamp(proof.get('observed_at_epoch')) is not None):
+        rows.append(task('expired_build_restore', 'last-retired', state='completed', phase='build_restore_retired',
+                         observed=clock(proof), generation=proof['manifest_sha256'], proof=True,
+                         metrics={'archive_E_reclaimed_bytes':proof['reclaimed_single_link_bytes']}))
+    state = value.get('state')
+    if state not in ('checking_expired_build', 'deferred', 'interrupted_handoff') or (
+            not value.get('eligible_leases') and not value.get('deferred') and not value.get('reason')):
+        return rows
+    phases = {'load-packed-inventory':'load-packed-inventory', 'validate-packed-inventory':'validate-packed-inventory',
+              'verify-cold-objects':'verify-cold-objects', 'verify-materialized-files':'verify-materialized-files',
+              'verify-materialized-tree':'build_restore_tree','waiting_catalog_retirement_turn':'waiting_catalog_retirement_turn'}
+    event = value.get('progress') if isinstance(value.get('progress'), dict) else {}
+    phase = phases.get(str(event.get('stage')), 'build_restore_handoff')
+    running = state == 'checking_expired_build' and phase != 'waiting_catalog_retirement_turn'
+    reasons = value.get('deferred')
+    waiting_owner = phase == 'waiting_catalog_retirement_turn' or (isinstance(reasons, list)
+        and any(r in ('PackedPublicationBusy', 'BlockingIOError', 'in-use','pinned') for r in reasons))
+    rows.append(task('expired_build_restore', 'active', state='running' if running else 'waiting', phase=phase,
+                     observed=clock(value), activity=clock(value) if running else None,
+                     generation=(value.get('snapshot_id'), phase), done_items=number(event.get('completed_items')),
+                     total_items=number(event.get('total_items')), done_bytes=number(event.get('completed_bytes')),
+                     total_bytes=number(event.get('total_bytes')),
+                     metrics={'archive_headroom_available_bytes':number(value.get('available_bytes')),
+                              'archive_headroom_required_bytes':number(value.get('target_bytes'))},
+                     reason=None if running else 'scratch_owner_busy' if waiting_owner else 'dependency'))
+    return rows
+
+
+def idle_research_restore_tasks(path: Path) -> list[dict]:
+    value = metadata(path, limit=64 * 1024)
+    if value.get('contract') != 'stockagent.archived_working_sets.v1.idle_research_retirement':
+        return []
+    state = value.get('state')
+    phases = {'checking_research_copy': 'build_restore_tree', 'retiring_research_copy': 'build_restore_handoff'}
+    running = state in phases
+    reclaimed = number(value.get('reclaimed_single_link_bytes'))
+    complete = state == 'target_met' and reclaimed is not None and reclaimed > 0
+    if not running and not complete and state != 'deferred':
+        return []
+    phase = phases.get(state, 'build_restore_retired' if complete else 'build_restore_handoff')
+    observed, started = clock(value), timestamp(value.get('check_started_at_epoch'))
+    counters = {}
+    event = value.get('progress')
+    if (state == 'checking_research_copy' and isinstance(event, dict)
+            and started is not None and observed is not None and 0 < started <= observed):
+        stage = event.get('stage')
+        if stage in ('load-packed-inventory', 'validate-packed-inventory', 'hash-cold-blobs',
+                     'verify-cold-objects', 'reconstruct-original-files', 'verify-materialized-files'):
+            phase = stage
+            for unit in ('items', 'bytes'):
+                done, total = (number(event.get(key + '_' + unit)) for key in ('completed', 'total'))
+                if done is not None and total is not None and 0 <= done <= total:
+                    counters.update({f'done_{unit}': done, f'total_{unit}': total})
+    results = value.get('results')
+    busy = isinstance(results, dict) and any(isinstance(result, str) and (
+        'reference' in result or 'job' in result or result.startswith('research cache changed'))
+        for result in results.values())
+    return [task('expired_build_restore', 'idle-original-path-research',
+                 state='running' if running else 'completed' if complete else 'waiting', phase=phase,
+                 observed=observed, activity=observed if running else None,
+                 generation=(value.get('dataset'), phase, started), proof=complete, **counters,
+                 reason=None if running or complete else 'scratch_owner_busy' if busy else 'physical_capacity',
+                 metrics={'archive_headroom_available_bytes': number(value.get('available_bytes')),
+                          'archive_headroom_required_bytes': number(value.get('target_bytes')),
+                          'archive_E_reclaimed_bytes': reclaimed})]
+
+
+def capture_relief_tasks(directory: Path) -> list[dict]:
+    rows = []
+    for filename, contract, subject, phase in (
+            ('finlab-capture-sharing.json','stockagent.finlab_capture_sharing.v1','finlab-research','finlab_sealed_parts_sharing'),
+            ('replaced-finmind-census.json','stockagent.replaced_finmind_census.v1','finmind-free','reclaiming_superseded_source_census')):
+        event = metadata(directory/filename, limit=64*1024)
+        if event.get('contract') != contract:
+            continue
+        state = event.get('state')
+        running = state in ('sharing','checking_successor')
+        waiting = state in ('deferred','waiting_source_owner')
+        work = event if running or waiting else event.get('last_recovery') or event
+        reclaimed = number(work.get('released_allocation_bytes'))
+        if not running and not waiting and not reclaimed:
+            continue
+        completed = not running and not waiting
+        stamp = clock(work)
+        row = task('frozen_preparation_retirement', contract, state='running' if running else 'waiting' if waiting else 'completed',
+                   phase=phase, observed=stamp, activity=stamp if running else None,
+                   generation=(contract, work.get('candidate_bytes'), work.get('retired_sha256')),
+                   done_items=number(work.get('examined_files')), total_items=number(work.get('candidate_files')),
+                   done_bytes=reclaimed, total_bytes=reclaimed if completed else number(work.get('candidate_bytes')),
+                   proof=completed, reason='scratch_owner_busy' if state == 'waiting_source_owner' else 'dependency' if waiting else None,
+                   metrics={'archive_E_reclaimed_bytes':reclaimed, 'archive_headroom_available_bytes':number(event.get('available_bytes')),
+                            'archive_headroom_required_bytes':number(event.get('target_bytes'))})
+        row['subject'] = subject
+        rows.append(row)
+    return rows
+
+
+def _current_volume_capacity(volume, now):
+    if isinstance(volume,dict) and volume.get('state') == 'measured':
+        stamp, available = clock(volume), number(volume.get('available_bytes'))
+        if stamp is not None and available is not None and now-STALE_SECONDS <= stamp <= now+120:
+            return stamp, available
+    return None
+
+
+def frozen_preparation_retirement_tasks(path: Path, *, headroom_path=None, now=None, capacities=None) -> list[dict]:
+    value = metadata(path, limit=128*1024)
+    if value.get('contract') != 'stockagent.frozen_preparation_retirement.v1':
+        return []
+    progress = value.get('progress') if isinstance(value.get('progress'), dict) else {}
+    rows = value.get('completed')
+    proven = (value.get('completed_evidence_truncated') is not True and isinstance(rows, list) and bool(rows)
+              and all(isinstance(row, dict) and row.get('state') == 'retired'
+                      and (row.get('D_readback') is True or row.get('D_readback') is False
+                           and re.fullmatch('[a-f0-9]{64}', str(row.get('migration_restore_waiver'))))
+                      and number(row.get('reclaimed_allocated_bytes'))
+                      for row in rows))
+    state = value.get('state')
+    decision = value.get('decision')
+    decision = decision if isinstance(decision, dict) else {}
+    available, target = number(decision.get('available_bytes')), number(decision.get('target_bytes'))
+    at_target = (decision.get('state') == 'headroom_met' and available is not None
+                 and target is not None and available >= target > 0)
+    resolved = state == 'headroom_met' and (proven or at_target)
+    phase = progress.get('stage')
+    lock_wait = phase == 'waiting_catalog_retirement_turn' and state == 'verifying'
+    candidate = progress if lock_wait else decision.get('waiting_catalog_retirement')
+    if not isinstance(candidate,dict):
+        candidate = {}
+    running = isinstance(state, str) and state in {'verifying', 'retiring'} and not lock_wait
+    stage = ('encode-and-check-receipts' if phase == 'packing-frozen-database'
+             else choice(phase, PHASES, 'verifying_frozen_preparation'))
+    errors = decision.get('deferred_error_counts')
+    errors = errors if isinstance(errors, dict) else {}
+    blocker = ('repack_D_capacity' if '_PublicationObjectCapacity' in errors
+               else 'scratch_owner_busy' if lock_wait or 'PackedPublicationBusy' in errors or 'BlockingIOError' in errors
+               else 'dependency')
+    rows = [task('frozen_preparation_retirement', 'local-pressure',
+        state='completed' if resolved else 'running' if running else 'waiting',
+        observed=clock(value), activity=clock(value) if running else None,
+        generation=f"{progress.get('dataset', 'completed')}:{value.get('completed_items', 0)}:{stage}",
+        phase=('waiting_catalog_retirement_turn' if candidate and not resolved else
+               'frozen_preparation_retired' if proven and not running
+               else 'archive_return_ready' if resolved else stage),
+        done_bytes=progress.get('completed_bytes'), total_bytes=progress.get('total_bytes'),
+        done_items=progress.get('completed_items') if running else value.get('completed_items'),
+        total_items=progress.get('total_items'), proof=bool(resolved),
+        reason=blocker if not running and not resolved and state != 'headroom_met' else None,
+        metrics={'archive_E_reclaimed_bytes': value.get('reclaimed_allocated_bytes'),
+                 'archive_headroom_available_bytes': available, 'archive_headroom_required_bytes': target})]
+    if candidate.get('dataset') in SUBJECTS and not resolved:
+        rows[0]['subject'] = candidate['dataset']
+        rows[0]['metrics']['archive_E_candidate_bytes'] = number(candidate.get('allocated_bytes'))
+    if headroom_path is not None:
+        demand = metadata(headroom_path)
+        stamp = clock(demand)
+        available = number(demand.get('available_bytes'))
+        target = number(demand.get('required_available_bytes'))
+        current_time = time.time() if now is None else now
+        owner_stamp = clock(value)
+        active = running and owner_stamp is not None and -120 <= current_time - owner_stamp <= 300
+        if (demand.get('contract') == 'stockagent.packed_archive_headroom.v1' and demand.get('apply') is True
+                and target and available is not None and stamp is not None and -120 <= current_time - stamp <= 300):
+            volumes = capacities if isinstance(capacities,dict) else {}
+            guest = _current_volume_capacity(volumes.get('penguin-workspace'),current_time)
+            physical = _current_volume_capacity(volumes.get('penguin-e'),current_time)
+            # The target concerns space that can actually be used by the enrolled VHD.
+            # Prefer the current observer's independent guest and Windows readings to an earlier reclaim receipt.
+            if guest and physical:
+                stamp, available = min(guest[0],physical[0]), min(guest[1],physical[1])
+            reached = available >= target
+            metrics = {'archive_headroom_available_bytes':available, 'archive_headroom_required_bytes':target}
+            if guest and physical:
+                metrics.update(archive_headroom_guest_available_bytes=guest[1],
+                               archive_headroom_physical_available_bytes=physical[1])
+            rows.append(task('frozen_preparation_retirement','E-headroom-target', phase='frozen_headroom_target',
+                state='completed' if reached else 'running' if active else 'waiting', proof=reached, observed=stamp,
+                activity=stamp if active and not reached else None, generation=(demand.get('requested_at_epoch'),target),
+                done_bytes=min(available,target),total_bytes=target, reason=blocker if not active and not reached else None,
+                metrics=metrics))
+    cohort = value.get('closed_control_cohort')
+    if isinstance(cohort,dict) and cohort.get('dataset')=='finlab-research' and cohort.get('stage')=='closed_control_cohort':
+        identity = (cohort.get('manifest_sha256'),cohort.get('scope_sha256'))
+        done, total, count, files = (number(cohort.get(k)) for k in ('completed_bytes','total_bytes','completed_items','total_items'))
+        stamp = clock(cohort)
+        if (all(re.fullmatch('[a-f0-9]{64}',str(k)) for k in identity) and stamp is not None
+                and None not in (done,total,count,files) and 0<=done<=total and 0<=count<=files and files>0):
+            complete = done==total and count==files
+            row = task('frozen_preparation_retirement','closed-FinLab-E-cohort',phase='closed_control_cohort',
+                       state='completed' if complete else 'running' if running else 'waiting',
+                       proof=complete,generation=identity,observed=stamp,activity=stamp if running else None,
+                       done_bytes=done,total_bytes=total,done_items=count,total_items=files,
+                       reason=blocker if not complete and not running else None)
+            if complete and cohort.get('terminal_receipts_reconciled') is True:
+                for field in ('groups','files','allocated_bytes'):
+                    value = number(cohort.get('confirmed_history_'+field))
+                    if value is not None:
+                        row['metrics']['archive_E_history_'+field] = value
+            rows.append({**row,'subject':'finlab-research'})
+    return rows
+
+
+def interrupted_carrier_tasks(*, now) -> list[dict]:
+    from stockagent.data_sync.interrupted_carrier_placement import status
+
+    receipt = status()
+    if not receipt or receipt.get('state') == 'discarded':
+        return []
+    state, direction = receipt['state'], receipt['direction']
+    total, done = receipt['bytes'], receipt['copied_bytes']
+    returned = state == 'returned' and receipt.get('destination_sha256_verified') is True
+    waiting = state == 'on_E'
+    failure = receipt.get('failure')
+    phase = ('interrupted_carrier_on_D' if returned else 'interrupted_carrier_on_E' if waiting
+             else 'verifying_interrupted_carrier' if state == 'ready_to_retire' or done == total
+             else 'copying_interrupted_carrier_to_E' if direction == 'to_e'
+             else 'copying_interrupted_carrier_to_D')
+    return [task('interrupted_carrier_placement', 'local-pressure',
+        state='completed' if returned else 'waiting' if failure == 'interrupted_carrier_native_bridge'
+              else 'blocked' if failure else 'waiting' if waiting else 'running',
+        phase=phase, generation=(direction, phase, receipt.get('started_at_epoch')),
+        observed=now if not returned and not waiting else clock(receipt), done_bytes=done,
+        total_bytes=total, proof=returned,
+        reason=failure or ('dependency' if waiting else None))]
 
 
 def local_testing_cleanup_tasks(repo: Path, workspace: Path | None = None) -> list[dict]:
@@ -2287,6 +3575,35 @@ def training_rescue_operational_tasks(state_root=Path('/var/lib/stockagent-train
     return rows
 
 
+def remote_archive_format_tasks(repo: Path, state_root: Path, *, now=None) -> list[dict]:
+    """Observe remote policy adoption without granting local or NAS deletion."""
+    from stockagent.data_sync import remote_archive_format as remote
+    policy_path = repo / 'configs/data_sync/lab203_archive_format.json'
+    policy = metadata(policy_path, limit=64*1024)
+    if policy.get('enabled') is not True:
+        return []
+    remote.validate_policy(policy)
+    identity = remote.policy_identity(policy)
+    config = metadata(repo / 'configs/data_sync/backup_stream.json', limit=128*1024)
+    adopted = remote.adoption(config, policy)
+    rows = []
+    for source, filename in (('public', 'status.json'), ('private', 'private-status.json')):
+        value = metadata(state_root / filename)
+        selection = value.get('remote_archive_format', {})
+        if not isinstance(selection, dict) or selection.get('policy_identity_sha256') != identity:
+            continue
+        rows.append((source, selection, clock(value)))
+    measurements = {'remote_format_policy_adopted': int(adopted['receiver_policy_adopted'])}
+    for source, selection, observed in rows:
+        measurements[f'remote_format_{source}_new_versions'] = number(selection.get('eligible_new_format_releases'))
+        measurements[f'remote_format_{source}_deferred_versions'] = number(selection.get('legacy_releases_not_rescheduled'))
+        measurements[f'remote_format_{source}_selection_epoch'] = int(observed) if observed is not None else None
+    return [task('remote_archive_format', identity, node='lab203', state='waiting',
+        phase='remote_format_selection', observed=now, generation=identity, metrics=measurements,
+        reason='remote_format_migration_pending' if adopted['receiver_policy_adopted']
+               else 'remote_format_adoption_pending')]
+
+
 def source_replication_pause_tasks(state_root: Path) -> list[dict]:
     marker = metadata(state_root/'source-replication-migration-pause.json', limit=4096)
     if not marker:
@@ -2327,6 +3644,9 @@ def catalog_maintenance_tasks(state_root: Path) -> list[dict]:
 
 
 def _D_progress_counters(progress: dict) -> dict:
+    if progress.get('stage') == 'verifying_retained_D_objects' and 'encoded_bytes_total' in progress:
+        return {'done_bytes': number(progress.get('encoded_bytes_validated')),
+                'total_bytes': number(progress.get('encoded_bytes_total'))}
     if progress.get('stage') == 'comparing_D_existing_inventory':
         return {'done_items': number(progress.get('files_completed')),
                 'total_items': number(progress.get('files_total')),
@@ -2378,7 +3698,8 @@ def vast_sealed_e_handoff_tasks(workspace: Path, *, workspace_checked=False) -> 
     if state in {'copying', 'retiring'} and _process_identity_matches(value.get('owner_identity')):
         event = value.get('progress') if isinstance(value.get('progress'), dict) else {}
         return [task('vast_sealed_e_handoff', 'fixed-vast-rescue', state='running',
-            phase='vast_sealed_retirement' if state == 'retiring' else 'vast_sealed_copy',
+            phase='vast_sealed_retirement' if state == 'retiring' else 'vast_sealed_remount'
+                  if event.get('stage') == 'revalidating_sealed_E_remount' else 'vast_sealed_copy',
             observed=observed, generation='vast-rescue-fixed-v1',
             done_bytes=number(event.get('bytes_completed')), total_bytes=number(event.get('bytes_total')),
             done_items=number(event.get('files_completed')), total_items=number(event.get('files_total')))]
@@ -2582,11 +3903,116 @@ def staged_cold_attribution_tasks(workspace: Path, *, workspace_checked=False) -
                 'staged_index_observed_epoch': int(index_observed), 'staged_index_unavailable': 0 if available else 1}
     except (ImportError, OSError, ValueError, TypeError, KeyError):
         pass
-    row = task('staged_cold_attribution', 'staged-objects', state='blocked',
+    source_map = metadata(base/'orphan-manifest-sources-v1.json')
+    source_metrics = {}
+    source_count, source_bytes = matched, matched_bytes
+    try:
+        from scripts.attribute_staged_manifest_sources import CONTRACT as source_contract, identity
+        if (source_map.get('contract') == source_contract
+                and source_map.get('identity_sha256') == identity({k:v for k,v in source_map.items() if k != 'identity_sha256'})
+                and source_map.get('primary_input_identity_sha256') == value.get('input_identity_sha256')
+                and source_map.get('object_count') == total and source_map.get('deletion_authorized') is False
+                and source_map.get('current_NAS_readback') is False):
+            unresolved = number(source_map.get('source_unresolved_objects'))
+            unresolved_bytes = number(source_map.get('source_unresolved_bytes'))
+            if unresolved is not None and unresolved <= total-matched and unresolved_bytes is not None and unresolved_bytes <= total_bytes-matched_bytes:
+                source_count, source_bytes = total-unresolved, total_bytes-unresolved_bytes
+                source_metrics = {'staged_manifest_mapped_objects':number(source_map.get('manifest_mapped_objects')),
+                    'staged_local_lookup_only':int(source_map.get('lookup_scope') == 'local_only'),
+                    'staged_lineage_objects':number(source_map.get('lineage_mapped_objects')),
+                    'staged_lineage_bytes':number(source_map.get('lineage_mapped_bytes')),
+                    'staged_manifest_new_objects':number(source_map.get('additional_source_mapped_objects')),
+                    'staged_source_unresolved_objects':unresolved,'staged_source_unresolved_bytes':unresolved_bytes,
+                    'staged_manifest_checked':number(source_map.get('manifests_checked')),
+                    'staged_manifest_total':number(source_map.get('manifests_total')),
+                    'staged_manifest_errors':len(source_map.get('errors',[])),
+                    'staged_local_scan_epoch':number(int(source_map['local_full_scan_epoch'])) if number(
+                        int(source_map.get('local_full_scan_epoch',-1))) is not None else None,
+                    'staged_next_local_scan_epoch':number(int(source_map['next_local_scan_epoch'])) if number(
+                        int(source_map.get('next_local_scan_epoch',-1))) is not None else None,
+                    'staged_local_scan_reused':int(source_map.get('local_scan_reused') is True),
+                    'staged_lookup_requested_objects':number(source_map.get('source_lookup_requested_objects')),
+                    'staged_peer_source_matches':number(source_map.get('peer_manifest_matched_objects')),
+                    'staged_peer_replies':number(source_map.get('peer_replies_validated')),
+                    'staged_peer_reply_epoch':(int(timestamp(source_map.get('peer_latest_reply_epoch')))
+                        if timestamp(source_map.get('peer_latest_reply_epoch')) is not None else None),
+                    'staged_peer_unresolved':number(source_map.get('peer_latest_unresolved_objects'))}
+                published_request = metadata(Path('/srv/stockagent-backup-ingress-lab203/tools/storage-orphan-source-lookup-20261114-v1')/
+                    'artifacts/operations/storage-single-authority-20261025/staged-object-source-lookup-20261114-v1.json')
+                source_metrics['staged_lookup_published'] = int(bool(source_map.get('source_lookup_request_identity_sha256'))
+                    and published_request.get('identity_sha256') == source_map['source_lookup_request_identity_sha256']
+                    and published_request.get('identity_sha256') == identity({k:v for k,v in published_request.items() if k != 'identity_sha256'}))
+                peer_status=metadata(base/'orphan-source-reply-status-v1.json')
+                if (not source_metrics['staged_local_lookup_only'] and peer_status.get('contract') == source_contract+'.peer-status'
+                        and peer_status.get('identity_sha256') == identity({k:v for k,v in peer_status.items() if k != 'identity_sha256'})
+                        and peer_status.get('request_identity_sha256') == source_map.get('source_lookup_request_identity_sha256')
+                        and peer_status.get('primary_input_identity_sha256') == value.get('input_identity_sha256')
+                        and peer_status.get('current_NAS_readback') is False and peer_status.get('deletion_authorized') is False):
+                    source_metrics.update(staged_peer_replies=number(peer_status.get('peer_replies_validated')),
+                        staged_peer_reply_epoch=(int(timestamp(peer_status.get('peer_latest_reply_epoch')))
+                            if timestamp(peer_status.get('peer_latest_reply_epoch')) is not None else None),
+                        staged_peer_unresolved=number(peer_status.get('peer_latest_unresolved_objects')))
+                    cursor=peer_status.get('peer_resume_cursor')
+                    if isinstance(cursor,dict) and isinstance(cursor.get('candidate_snapshot_ids'),list):
+                        schedule=cursor.get('scheduler') or {}
+                        next_retry=timestamp(schedule.get('individual_job_next_retry_at_utc'))
+                        source_metrics.update(staged_peer_snapshot_candidates=len(cursor['candidate_snapshot_ids']),
+                            staged_peer_snapshot_checked=number(cursor.get('next_candidate_index')),
+                            staged_peer_retry_scheduled=int(next_retry is not None),
+                            staged_peer_next_retry_epoch=int(next_retry) if next_retry is not None else None,
+                            staged_peer_previous_lock_failure=int(cursor.get('reason')==
+                                'original_repository_exclusive_lock_preflight_previously_failed_exit_11'))
+    except (ImportError, OSError, ValueError, TypeError, KeyError):
+        pass
+    preservation=metadata(base/'closed-owner-preservation-status-v1.json')
+    local_evidence = metadata(base/'closed-local-evidence-status-v1.json', limit=4*MAX_METADATA_BYTES)
+    try:
+        from scripts.staged_local_evidence import CONTRACT as local_contract
+        if (local_evidence.get('contract') == local_contract
+                and local_evidence.get('identity_sha256') == identity({k:v for k,v in local_evidence.items() if k!='identity_sha256'})
+                and local_evidence.get('source_payloads_read') is False
+                and local_evidence.get('deletion_authorized') is False):
+            elapsed = local_evidence.get('elapsed_seconds')
+            source_metrics.update(staged_evidence_journals_checked=number(local_evidence.get('journals_checked')),
+                staged_evidence_journals_total=number(local_evidence.get('journals_total')),
+                staged_evidence_cache_hits=number(local_evidence.get('metadata_cache_hits')),
+                staged_evidence_bytes_read=number(local_evidence.get('bytes_read')),
+                staged_evidence_elapsed_ms=number(int(elapsed*1000)) if type(elapsed) in (int,float) and math.isfinite(elapsed) else None,
+                staged_evidence_checked_epoch=int(local_evidence['observed_at_epoch']),
+                staged_evidence_errors=len(local_evidence.get('errors', [])))
+    except (ImportError, OSError, ValueError, TypeError, KeyError):
+        pass
+    preservation_progress=metadata(base/'closed-owner-preservation-progress-v1.json')
+    try:
+        from scripts.staged_source_lineage import CONTRACT as preservation_contract
+        if (preservation.get('contract')==preservation_contract
+                and preservation.get('identity_sha256')==identity({k:v for k,v in preservation.items() if k!='identity_sha256'})
+                and preservation.get('NAS_accepted') is False):
+            groups=preservation['groups']
+            if all(row.get('state')=='retired' for row in groups):
+                source_metrics.update(staged_preserved_objects=sum(row['objects'] for row in groups),
+                    staged_preserved_bytes=sum(row['bytes'] for row in groups),
+                    staged_original_reclaimed_bytes=sum(row.get('reclaimed_allocated_bytes',0) for row in groups),
+                    staged_preservation_stored_bytes=sum(row.get('archive_stored_bytes',0) for row in groups),
+                    staged_preservation_payload_objects=sum(row.get('archive_payload_objects',0) for row in groups))
+        if preservation_progress.get('contract')==preservation_contract+'.progress':
+            source_metrics['staged_preservation_deferred']=int(preservation_progress.get('state')=='deferred')
+    except (ImportError,OSError,ValueError,TypeError,KeyError):
+        pass
+    source_complete = not deferred_count and source_count == total
+    requested=number(source_metrics.get('staged_lookup_requested_objects'))
+    scoped=not deferred_count and requested is not None and 0<requested<=total-matched
+    row = task('staged_cold_attribution', 'staged-objects', state='completed' if source_complete else 'blocked',
                phase='staged_cold_attributed', observed=timestamp(value.get('last_checked_at_epoch')) or clock(value),
-               done_items=matched, total_items=None if deferred_count else total,
-               done_bytes=matched_bytes, total_bytes=None if deferred_count else total_bytes,
-               reason='staged_cold_partial' if deferred_count else 'staged_cold_unresolved',
+               done_items=source_count-matched if scoped else source_count,
+               total_items=requested if scoped else None if deferred_count else total,
+               done_bytes=source_bytes-matched_bytes if scoped else source_bytes,
+               total_bytes=total_bytes-matched_bytes if scoped else None if deferred_count else total_bytes,
+               proof=source_complete,
+               reason=None if source_complete else 'staged_cold_partial' if deferred_count else
+                      'staged_local_source_unresolved' if source_metrics.get('staged_local_lookup_only') else
+                      'staged_source_reply_unresolved' if source_metrics.get('staged_peer_replies') else
+                      'staged_source_lookup_pending' if source_metrics.get('staged_lookup_published') else 'staged_cold_unresolved',
                metrics={'attributed_objects': matched,
                    'unattributed_objects': total-matched, 'attributed_bytes': matched_bytes,
                    'attribution_errors': error_count, 'staged_deferred_batches': deferred_count,
@@ -2594,8 +4020,133 @@ def staged_cold_attribution_tasks(workspace: Path, *, workspace_checked=False) -
                    'archive_prefix_candidates': number(value.get('archive_prefix_candidates')),
                    'archive_mixed_or_unknown': number(value.get('archive_mixed_or_unknown')),
                    'archive_errors': len(archive_errors) if isinstance(archive_errors, list) else None,
-                   **index_metrics})
+                   **index_metrics, **source_metrics})
     return [row]
+
+
+def staged_source_projection(workspace: Path, *, now=None) -> dict:
+    """Small projection produced by the original owner, independent of du."""
+    now=time.time() if now is None else now
+    rows=staged_cold_attribution_tasks(workspace,workspace_checked=True)
+    for row in rows:
+        row.update(checked_at_utc=iso(now),owner_state='unknown',
+                   eta={'state':'blocked' if row['state']=='blocked' else 'unknown',
+                        'reason':row.get('reason'),'scope':'current_phase_only','unit':'items'})
+    result={'contract':'stockagent.staged_source_projection.v1','observed_at_utc':iso(now),'tasks':rows}
+    result['identity_sha256']=hashlib.sha256(json.dumps(result,sort_keys=True,separators=(',',':'),
+                                                      ensure_ascii=False).encode()).hexdigest()
+    return result
+
+
+def historical_source_repack_tasks(workspace: Path, *, workspace_checked=False,
+                                   cold=Path('/srv/stockagent-packed'),
+                                   retention=Path('/var/lib/stockagent-packed-retention')) -> list[dict]:
+    if not workspace_checked:
+        return []
+    from stockagent.data_sync import historical_repack as history, stream_repack, repack_retirement, packed_snapshots as packed
+    cfg = metadata(Path(__file__).resolve().parents[2]/'configs/data_sync/source_local_repack_queue.json')
+    status = metadata(workspace/'migration/source-local-exact-repack/queue-status.json')
+    entries = cfg.get('entries', []) + status.get('entries', []) if isinstance(cfg.get('entries', []),list) and isinstance(status.get('entries', []),list) else []
+    if len(entries) > 2048:
+        return []
+    progress = metadata(workspace/'migration/stream-source-repack-v1/queue-progress.json')
+    result, seen = [], set()
+    for entry in entries:
+        if not isinstance(entry,dict):
+            continue
+        name, digest = entry.get('dataset'), entry.get('expected_manifest_sha256')
+        if (not entry.get('historical_snapshot_id') or source_subject(name) is None
+                or not isinstance(digest,str) or re.fullmatch('[a-f0-9]{64}',digest) is None or (name,digest) in seen):
+            continue
+        seen.add((name,digest))
+        stage = workspace/'migration/stream-source-repack-v1'/name/digest
+        install = metadata(stage/'install.json')
+        receipt = metadata(workspace/'migration/source-local-exact-repack'/name/(str(install.get('new_manifest_sha256'))+'.json'))
+        comparison = receipt.get('comparison') if isinstance(receipt.get('comparison'),dict) else metadata(
+            workspace/'migration/historical-source-comparison-v1'/name/digest/'historical-comparison.json')
+        observed, state, phase, proof, reason = clock(status), 'waiting', 'source_local_repack_waiting', False, None
+        counters = {}; metrics = {}
+        if comparison.get('contract') == history.CONTRACT+'.comparison' and comparison.get('bindings',{}).get('source_manifest_sha256') == digest:
+            metrics = {'history_old_only_files':number(comparison.get('old_only_files')),
+                       'history_old_only_bytes':number(comparison.get('old_only_bytes')),
+                       'history_changed_payload':number(comparison.get('changed_payload')),
+                       'history_metadata_only':number(comparison.get('metadata_only')),
+                       'history_comparison_epoch':int(clock(comparison)) if clock(comparison) is not None else None}
+        if (receipt.get('contract') == 'stockagent.source_local_exact_repack.v1'
+                and receipt.get('state') == history.RECEIPT_STATE and receipt.get('dataset') == name
+                and receipt.get('old_manifest_sha256') == digest and receipt.get('moving_head_updated') is False):
+            try:
+                prepared = stream_repack._prepared_metadata(stage,name,digest)
+                # A completed preservation can later receive an exact shared
+                # physical encoding. Follow only our canonical source pin and
+                # the original successor's own installation journal; frozen
+                # earlier receipts retain their original meaning and clocks.
+                effective_receipt, effective_stage, effective_digest = receipt,stage,digest
+                source_pin=history.pin_path(retention,name,digest)
+                if source_pin.is_file():
+                    fixed=packed.resolve_packed_pin(cold,source_pin,expected_dataset=name)
+                    if fixed.manifest_sha256 != receipt['new_manifest_sha256']:
+                        meta=fixed.manifest.get('metadata',{})
+                        from stockagent.data_sync.historical_shared_repack import CONTRACT as shared_contract
+                        if (meta.get('historical_shared_contract') != shared_contract or
+                                meta.get('historical_source_manifest_sha256') != digest):
+                            raise ValueError('historical shared successor lineage differs')
+                        effective_digest=meta['physical_repack_original_manifest_sha256']
+                        effective_stage=workspace/'migration/stream-source-repack-v1'/name/effective_digest
+                        effective_receipt=metadata(workspace/'migration/source-local-exact-repack'/name/(fixed.manifest_sha256+'.json'))
+                        if (effective_receipt.get('state') != history.RECEIPT_STATE or
+                                effective_receipt.get('old_manifest_sha256') != effective_digest or
+                                effective_receipt.get('new_manifest_sha256') != fixed.manifest_sha256):
+                            raise ValueError('historical shared successor receipt missing')
+                        prepared=stream_repack._prepared_metadata(effective_stage,name,effective_digest)
+                repack_retirement.check_replacement(cold,effective_stage,name,effective_digest,
+                    effective_receipt['new_manifest_sha256'],effective_receipt['new_snapshot_id'],prepared)
+                history.require_protection(cold,retention,name,effective_digest,
+                    effective_receipt['new_manifest_sha256'],effective_receipt['new_snapshot_id'])
+                state, phase, proof, observed = 'completed','historical_preserved',True,clock(receipt)
+                counters = {'done_items':number(receipt.get('files')),'total_items':number(receipt.get('files')),
+                            'done_bytes':number(receipt.get('logical_bytes')),'total_bytes':number(receipt.get('logical_bytes'))}
+                metrics['history_old_retired'] = int(receipt.get('old_release_removed') is True)
+                shared=effective_receipt.get('shared_content',{})
+                if effective_receipt.get('packed_format') == 'historical-shared-v1' and isinstance(shared,dict):
+                    readback=metadata(effective_stage/'shared-readback.json')
+                    phase='historical_shared_preserved'
+                    metrics.update(history_shared_reused_files=number(shared.get('reused_files')),
+                        history_shared_reused_bytes=number(shared.get('reused_logical_bytes')),
+                        history_shared_new_files=number(shared.get('new_unique_files')),
+                        history_shared_new_bytes=number(shared.get('new_unique_logical_bytes')),
+                        history_shared_new_stored_bytes=number(prepared['archive'].get('new_stored_bytes')),
+                        history_shared_verified_files=number(readback.get('result',{}).get('independently_reconstructed_files')))
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                state, reason = 'blocked','historical_protection_pending'
+        elif (progress.get('dataset') == name and progress.get('expected_manifest_sha256') == digest
+              and progress.get('state') == 'running'):
+            event = progress.get('progress', {}); observed=clock(progress);state='running'
+            if event.get('stage') == 'comparing_historical_inventory':
+                phase = 'historical_comparing'
+                counters={'done_items':number(event.get('items_completed', event.get('source_members',0)+event.get('current_members',0))),
+                          'total_items':number(event.get('items_total'))}
+            elif event.get('stage') in {'indexing_shared_content','validating_shared_inventory'}:
+                phase='historical_shared_index'
+                counters={'done_items':number(event.get('items_completed')),'total_items':number(event.get('items_total'))}
+            elif event.get('stage') == 'verifying_shared_original_values':
+                phase='historical_shared_verify'
+                counters=({'done_bytes':number(event.get('logical_bytes_verified')),
+                           'total_bytes':number(event.get('logical_bytes_total')),
+                           'done_items':number(event.get('files_verified')),
+                           'total_items':number(event.get('files_total'))}
+                          if number(event.get('logical_bytes_total')) is not None else _D_progress_counters(event))
+            elif event.get('stage') in {'installing_D_objects','streaming_D_object','validating_D_inventory','committing_D_head'}:
+                phase = 'historical_committing' if event['stage'] == 'committing_D_head' else 'source_local_D_installing'
+                counters=_D_progress_counters(event)
+            else:
+                phase = 'source_local_E_packing'
+                counters={'done_bytes':number(event.get('logical_bytes_processed')),'total_bytes':number(progress.get('logical_bytes_total')),
+                          'done_items':number(event.get('files_completed')),'total_items':number(progress.get('files_total'))}
+        row = task('historical_source_repack',(name,digest),generation=digest,observed=observed,
+                   state=state,phase=phase,proof=proof,reason=reason,metrics=metrics,**counters)
+        row['subject']=source_subject(name);result.append(row)
+    return result
 
 
 def _index_archive_remaining(stage: Path, dataset: str, expected: str, prepared_sha: str):
@@ -2703,51 +4254,332 @@ def handoff_index_coverage_tasks(workspace: Path, *, workspace_checked=False) ->
     return rows
 
 
+def _offline_indexing_observation(root: Path, value: dict) -> dict:
+    """Project the original SQLite inventory counter while SHA work waits.
+
+    Only tiny control JSON is read. It must name this exact transaction's
+    source inode and path; no recursive filesystem scan runs in an observer.
+    """
+    if value.get('source_identity') or not isinstance(value.get('source_root'),list):
+        return value
+    intent=metadata(root/'source-index/intent.json')
+    progress=metadata(root/'source-index/progress.json')
+    recorded=intent.get('source_root_signature')
+    stamp=clock(progress)
+    same_root=isinstance(recorded,list) and len(recorded)==9 and recorded[:2]==value['source_root']
+    if (not same_root and isinstance(recorded,list) and len(recorded)==9
+            and len(value['source_root'])==2 and recorded[1]==value['source_root'][1]
+            and recorded[0]!=value['source_root'][0]
+            and isinstance(value.get('source'),str) and intent.get('source')==value['source']):
+        # Display-only remount observation. The original writer's index now
+        # binds the fresh C device; its parent still preserves the original
+        # root pair. Require the same inode, enrolled C mount and complete
+        # fresh root signature. This grants no copy/retirement acceptance.
+        from stockagent.data_sync import workspace_source_handoff as handoff, workspace_relocation
+        source=Path(value['source'])
+        try:
+            same_root=(handoff._canonical_c_source(source,recorded[0])
+                       and workspace_relocation.signature(source)==recorded)
+        except (OSError,ValueError):
+            same_root=False
+    if (intent.get('contract')=='workspace_exact_relocation_v1'
+            and intent.get('state') in {'indexing','indexed'} and intent.get('source')==value.get('source')
+            and same_root
+            and stamp is not None and stamp>=(clock(value) or 0)):
+        if progress.get('state')=='inventory' and number(progress.get('entries')) is not None:
+            observed={'stage':'indexing_source_inventory','inventory_items_completed':progress['entries'],
+                      'inventory_items_total':number(value.get('namespace_entries'))}
+        elif progress.get('state') in {'copying_and_independent_sha_readback','verifying_previously_copied_files'}:
+            observed={'stage':'verifying_previous_E_copy' if progress['state']=='verifying_previously_copied_files'
+                      else 'preparing_E_verified_copy','files_completed':number(progress.get('files_completed')),
+                'files_total':number(progress.get('files_total')),'logical_bytes_processed':number(progress.get('bytes_completed')),
+                'logical_bytes_total':number(progress.get('bytes_total'))}
+        elif progress.get('state') in {'verifying_source_namespace','verifying_destination_namespace',
+                                       'applying_destination_directory_metadata'}:
+            observed={'stage':progress['state'],'inventory_items_completed':number(progress.get('entries_completed')),
+                      'inventory_items_total':number(progress.get('entries_total'))}
+        else:
+            return value
+        return {**value,'observed_at_epoch':stamp,'progress':observed}
+    return value
+
+
+def _sdk_native_wait_reason(repo: Path, *, proc=Path('/proc')) -> str:
+    """Distinguish original offline preparation/publication from an API batch.
+
+    Shell flock owners can appear as PID zero. Inspect its actual source FD,
+    canonical wrapper and direct child instead; this never acquires a lock.
+    """
+    default = 'offline_sdk_native_batch'
+    unit = 'stockagent-shioaji-minute-backfill.service'
+    try:
+        result = subprocess.run(['systemctl', 'show', unit, '--property=ActiveState,MainPID'],
+                                check=True, capture_output=True, text=True, timeout=3)
+        fields = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+        if fields.get('ActiveState') != 'active' or not fields.get('MainPID', '').isdigit():
+            return default
+        pid = int(fields['MainPID'])
+        if pid <= 0:
+            return default
+        parent = proc/str(pid)
+        args = parent.joinpath('cmdline').read_bytes().split(b'\0')[:-1]
+        wrapper = repo/'scripts/run_shioaji_minute_full_backfill.sh'
+        lock = repo/'artifacts/data_repair/shioaji_minute_full/runner.lock'
+        named = lock.lstat()
+        if (len(args) != 2 or Path(os.fsdecode(args[1])) != wrapper or lock.is_symlink()
+                or not stat.S_ISREG(named.st_mode) or named.st_uid != os.geteuid()
+                or named.st_nlink != 1 or not os.path.samestat(named, parent.joinpath('fd/9').stat())):
+            return default
+        identity = f'{os.major(named.st_dev):02x}:{os.minor(named.st_dev):02x}:{named.st_ino}'
+        if not any('FLOCK' in line and 'WRITE' in line and identity in line
+                   for line in parent.joinpath('fdinfo/9').read_text().splitlines() if line.startswith('lock:')):
+            return default
+        group = '/system.slice/'+unit
+        def owned_child(base, parent_pid):
+            return (base.joinpath('stat').read_text().split(') ', 1)[1].split()[1] == str(parent_pid)
+                and any(line.partition('::')[2] == group for line in base.joinpath('cgroup').read_text().splitlines()))
+
+        def source_publication(command):
+            return (len(command) >= 4 and command[2] == b'publish'
+                and command[3] in {b'tw-minute-source-cold', b'tw-minute-train'}
+                and any(flag == b'--source-lock-fd' and value == b'9'
+                        for flag, value in zip(command[4:], command[5:])))
+
+        for child in parent.joinpath('task', str(pid), 'children').read_text().split():
+            if not child.isdigit():
+                return default
+            base = proc/child
+            command = base.joinpath('cmdline').read_bytes().split(b'\0')[:-1]
+            if not owned_child(base, pid):
+                continue
+            if (len(command) >= 3 and command[1] == b'-m' and command[2] in {
+                        b'scripts.build_shioaji_tw_minute_dataset', b'scripts.audit_shioaji_tw_minute_dataset',
+                        b'scripts.build_tw_shioaji_dataset', b'scripts.audit_tw_shioaji_dataset'}):
+                return 'offline_sdk_minute_build'
+            if (len(command) >= 3 and command[1:3] == [b'-m', b'downloader.download_shioaji_tw_kbars']
+                    and b'--local-only' in command[3:]):
+                return 'offline_sdk_minute_build'
+            if (source_publication(command) and (
+                    Path(os.fsdecode(command[1])) == repo/'scripts/run_data_release.sh'
+                    or (command[1] == b'scripts/run_data_release.sh'
+                        and base.joinpath('cwd').readlink() == repo))):
+                children = base.joinpath('task', child, 'children').read_text().split()
+                if len(children) > 64:
+                    return default
+                for nested in children:
+                    if not nested.isdigit():
+                        return default
+                    worker = proc/nested
+                    args = worker.joinpath('cmdline').read_bytes().split(b'\0')[:-1]
+                    if (owned_child(worker, child) and source_publication(args)
+                            and Path(os.fsdecode(args[1])) == repo/'scripts/publish_data_releases.py'):
+                        return 'offline_sdk_minute_publish'
+    except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError):
+        pass
+    return default
+
+
 def offline_replay_pair_tasks(workspace: Path, *, workspace_checked=False) -> list[dict]:
     """Project explicitly enrolled replay transactions without reading payloads."""
     if not workspace_checked:
         return []
     from stockagent.data_sync import offline_replay_policy as worker
+    from scripts.run_bounded_storage_maintenance import window_override,OFFLINE_OWNER
+    override_active = window_override(OFFLINE_OWNER) is not None
+    rows_enrolled = worker.refresh_working_sets()
+    SUBJECTS.update(_working_set_subjects(rows_enrolled))
     root = workspace/'migration/offline-replay-pairs-v1'
     rows = []
+    from scripts.run_handoff_index_archive_queue import lock_owner_pid
+    from stockagent.data_sync import research_hardlink_generation as research_alias
+    active_owner=lock_owner_pid(root/'owner.lock')
+    alias_owner=lock_owner_pid(root/'research-alias-owner.lock')
     for dataset in worker.ENROLLED:
         value = metadata(root/dataset/'status.json')
+        stage = None
+        if dataset in worker.SOURCE_OVERRIDES and value:
+            value = _offline_indexing_observation(root/dataset,value)
         if not value:
-            row = task('offline_replay_pair', dataset, state='waiting', phase='offline_replay_wait',
-                       reason='staging_queued')
+            audit = metadata(root/dataset/'admission-audit.json')
+            valid_audit = (audit.get('contract') == worker.CONTRACT+'.admission_audit'
+                           and audit.get('dataset') == dataset and audit.get('deletion_authorized') is False)
+            shared = valid_audit and 'external hardlinks retain live source names' in str(audit.get('error', ''))
+            row = task('offline_replay_pair', dataset, state='blocked' if shared else 'waiting',
+                       phase='offline_replay_wait', reason='offline_replay_shared_live' if shared else 'staging_queued',
+                       observed=clock(audit) if valid_audit else None,
+                       total_bytes=number(audit.get('logical_bytes')) if valid_audit else None,
+                       total_items=number(audit.get('files')) if valid_audit else None)
         elif value.get('contract') != worker.CONTRACT or value.get('dataset') != dataset:
             row = task('offline_replay_pair', dataset, state='blocked', phase='offline_replay_wait',
                        reason='source_or_copy_recheck_required')
         else:
+            cleanup = metadata(root/dataset/'abandoned-copy-cleanup.json')
+            cleanup_valid = (cleanup.get('contract')=='stockagent.abandoned_reader_copy_cleanup.v1'
+                and cleanup.get('dataset')==dataset
+                and isinstance(value.get('D_manifest_sha256'),str)
+                and re.fullmatch('[0-9a-f]{64}',value['D_manifest_sha256']) is not None
+                and isinstance(value.get('D_snapshot_id'),str) and bool(value['D_snapshot_id'])
+                and cleanup.get('manifest_sha256')==value.get('D_manifest_sha256')
+                and cleanup.get('snapshot_id')==value.get('D_snapshot_id')
+                and value.get('D_archive_committed') is True)
+            cleanup_active = (cleanup_valid and cleanup.get('state')=='running'
+                and clock(cleanup) is not None and 0<=time.time()-clock(cleanup)<=120
+                and lock_owner_pid(workspace/'restore/offline-candidates/.cache-state/locks'/f'{dataset}.lock') is not None)
+            if cleanup_active:
+                event=cleanup.get('progress') if isinstance(cleanup.get('progress'),dict) else {}
+                value={**value, 'state':'running', 'observed_at_epoch':clock(cleanup),
+                    'progress':{'stage':'reclaiming_abandoned_E_copies','cleanup_stage':event.get('stage'),
+                        'files_completed':event.get('completed_items'),'files_total':event.get('total_items'),
+                        'logical_bytes_processed':event.get('completed_bytes'),'logical_bytes_total':event.get('total_bytes')}}
             progress = value.get('progress') if isinstance(value.get('progress'), dict) else {}
             stage = progress.get('stage')
-            complete = (value.get('state') == 'completed' and value.get('D_archive_committed') is True
-                        and value.get('C_payload_retired') is True
-                        and isinstance(value.get('D_manifest_sha256'), str)
-                        and re.fullmatch('[0-9a-f]{64}', value['D_manifest_sha256']) is not None
-                        and isinstance(value.get('C_retirement'), dict)
-                        and value['C_retirement'].get('state') == 'paired_payload_retired'
-                        and isinstance(value.get('E_archive_cleanup'), dict)
-                        and value['E_archive_cleanup'].get('state') == 'completed')
+            closed_composite = (dataset == 'offline-candidate-close-20261112'
+                                and value.get('source_scope') == 'closed_ledger_alias_payload')
+            retired_metrics = {}
+            if dataset == 'offline-workset-shioaji-sdk' or closed_composite:
+                journal = value.get('C_retirement_progress')
+                if isinstance(journal, dict):
+                    done, total = (number(journal.get(field)) for field in ('files_completed', 'files_total'))
+                    allocated, allocation_total = (number(journal.get(field)) for field in
+                        ('allocated_bytes_reclaimed', 'allocated_bytes_total'))
+                    if (done is not None and total is not None and 0 <= done <= total
+                            and allocated is not None and allocation_total is not None
+                            and 0 <= allocated <= allocation_total):
+                        retired_metrics = {'candidate_C_files_reclaimed':done, 'candidate_C_files_total':total,
+                            'candidate_C_allocated_bytes_reclaimed':allocated,
+                            'candidate_C_allocated_bytes_total':allocation_total}
+                if value.get('C_payload_retired') is True:
+                    retired = value.get('C_retirement') or {}
+                    files = number(retired.get('files_removed'))
+                    allocated = number(retired.get('estimated_allocated_bytes_reclaimed'))
+                    retired_metrics = {'candidate_C_files_reclaimed':files, 'candidate_C_files_total':files,
+                        'candidate_C_allocated_bytes_reclaimed':allocated,
+                        'candidate_C_allocated_bytes_total':allocated}
+            if dataset == 'offline-workset-shioaji-sdk':
+                # An older owner restarted the completed E cleanup before
+                # entering the C reference gate. Show the current dependency.
+                if (stage == 'releasing_E_published_packs'
+                        and (value.get('E_archive_cleanup') or {}).get('state') == 'completed'):
+                    stage = 'checking_C_retirement_dependencies'
+            pending_capacity=value.get('capacity_deferred')
+            if (value.get('state')=='waiting_retry' and isinstance(pending_capacity,dict)
+                    and pending_capacity.get('reason')=='filesystem_headroom_exhausted'):
+                stage='waiting_E_working_copy_capacity'
+            if (value.get('state') == 'preparing_working_set_reader'
+                    and stage not in {'restoring_E_file_clocks','reclaiming_abandoned_E_copies'}):
+                stage = 'preparing_E_working_copy'
+            inventory_total_estimated = (stage=='checking_source_namespace'
+                and dataset in worker.SOURCE_OVERRIDES
+                and number(progress.get('inventory_items_total')) is None
+                and number(progress.get('inventory_items_completed')) is not None
+                and number(value.get('namespace_entries')) is not None
+                and 0<=progress['inventory_items_completed']<value['namespace_entries'])
+            if inventory_total_estimated:
+                progress={**progress,'inventory_items_total':value['namespace_entries']}
+            complete = worker.completed(value, dataset)
+            image_pipeline=(dataset=='offline-workset-minute-parity'
+                and value.get('minute_compressed_reader_planned') is True
+                and number(value.get('minute_image_batches_total')) is not None
+                and not value.get('D_archive_committed'))
             phase = ('offline_replay_done' if complete else
+                     'offline_working_history_boundary' if stage=='waiting_SDK_native_history_batch' else
+                     'offline_working_writer_handoff' if stage=='handing_off_SDK_writer_to_E' else
+                     'offline_working_source_check' if stage=='verifying_source_namespace' else
+                     'offline_working_destination_check' if stage=='verifying_destination_namespace' else
+                     'offline_working_directory_clocks' if stage=='applying_destination_directory_metadata' else
+                     'reconciling_SDK_remounted_index' if stage=='reconciling_SDK_remounted_index' else
+                     'offline_working_restore_cleanup' if stage=='reclaiming_abandoned_E_copies' else
+                     'offline_working_repair' if stage in {'preserving_SDK_beforeimages','reconciling_SDK_changed_files',
+                                                          'reconciling_SDK_appended_history'} else
+                     'offline_working_index_metadata' if stage=='indexing_source_inventory'
+                         and dataset in worker.SOURCE_OVERRIDES else
+                     'offline_working_namespace_recheck' if stage=='rechecking_source_namespace'
+                         and dataset in worker.SOURCE_OVERRIDES else
+                     'offline_working_archive_inventory' if stage=='writing_E_inventory'
+                         and dataset in worker.SOURCE_OVERRIDES else
+                     'offline_working_inventory' if stage=='checking_source_namespace'
+                         and dataset in worker.SOURCE_OVERRIDES else
+                     'offline_working_capacity' if stage=='waiting_E_working_copy_capacity' else
+                     'offline_working_copy_recheck' if stage=='verifying_previous_E_copy' else
+                     'offline_working_copy' if stage=='preparing_E_verified_copy' else
+                     'offline_working_reader_files' if stage == 'preparing_E_working_copy'
+                         and progress.get('reader_stage')=='verify-materialized-files' else
+                     'offline_working_reader_tree' if stage == 'preparing_E_working_copy'
+                         and progress.get('reader_stage')=='verify-materialized-tree' else
+                     'offline_working_reader' if stage == 'preparing_E_working_copy' else
+                     'offline_working_clocks' if stage == 'restoring_E_file_clocks' else
+                     'offline_archive_cleanup' if stage == 'releasing_E_published_packs' else
+                     'offline_replay_pack' if stage in {'encoding_minute_image','minute_image_batch_committed'} else
+                     'offline_replay_publish' if stage=='publishing_minute_image' else
+                     'offline_working_reader' if stage=='verifying_minute_compressed_reader' else
+                     'source_local_history_readback' if stage=='verifying_D_closed_ledger_aliases' else
                      'offline_replay_hash' if stage == 'hashing_source' else
                      'offline_replay_pack' if stage in {'streaming_source_into_E_packs', 'checking_source_namespace',
                          'indexing_source_inventory', 'rechecking_source_namespace', 'writing_E_inventory'} else
                      'offline_replay_publish' if stage in {'installing_D_objects', 'streaming_D_object',
                          'validating_D_inventory', 'committing_D_head'} else
-                     'offline_replay_retire' if stage == 'retiring_C_pair' else 'offline_replay_wait')
+                     'offline_replay_retire' if stage in {'retiring_C_pair', 'retiring_C_payload'} else
+                     'offline_retirement_recheck' if stage in {
+                         'retirement_source_namespace', 'retirement_planning', 'retirement_plan_recheck'}
+                     else 'offline_retirement_dependencies' if stage in {
+                         'checking_C_retirement_dependencies', 'waiting_C_inode_references'}
+                     else 'offline_replay_wait')
+            if image_pipeline:phase='offline_minute_images'
             state = ('completed' if complete else 'blocked' if value.get('state') == 'waiting_retry'
                      else 'running' if value.get('state') in {'running', 'indexing', 'indexed',
                                                                'E_archive_sealed', 'D_archive_committed',
-                                                               'C_payload_retired'} else 'waiting')
-            if complete:
+                                                               'C_payload_retired','preparing_working_set_reader'} else 'waiting')
+            waiting_original_owner=(state=='running' and dataset in worker.SOURCE_OVERRIDES
+                and not cleanup_active
+                and (active_owner is None
+                     or lock_owner_pid(worker.SOURCE_OVERRIDES[dataset]/'.download.lock')!=active_owner))
+            if (state=='blocked' and dataset in worker.SOURCE_OVERRIDES
+                    and value.get('error')=='storage maintenance cancelled at a safe boundary; source retained'):
+                waiting_original_owner=True
+            if waiting_original_owner:
+                state='waiting'
+            owner_wait=(value.get('error_type')=='BlockingIOError'
+                        and str(value.get('error','')).startswith('[Errno 11] Resource temporarily unavailable'))
+            alias_wait=(dataset in research_alias.DATASETS and active_owner is not None and alias_owner==active_owner
+                and (owner_wait or 'sealed shared-alias research handoff pending' in str(value.get('error',''))))
+            native_batch_wait=(value.get('error_type')=='BlockingIOError'
+                and str(value.get('error','')).startswith('native Shioaji history batch is active;'))
+            minute_priority_yield=(value.get('error_type')=='BlockingIOError'
+                and value.get('error')=='SDK retirement yields to ready minute C handoff; source journal retained')
+            if owner_wait or minute_priority_yield or alias_wait or native_batch_wait:state='waiting'
+            if alias_wait:phase='offline_replay_wait'
+            readmitted=False
+            if (state=='blocked' and dataset in worker.SOURCE_OVERRIDES
+                    and value.get('error')=='working-set fixed source identity differs'
+                    and not value.get('source_identity') and not value.get('D_archive_committed')):
+                audit=metadata(root/dataset/'admission-audit.json')
+                readmitted=(audit.get('contract')==worker.CONTRACT+'.admission_audit'
+                    and audit.get('dataset')==dataset and audit.get('state')=='queued'
+                    and audit.get('exact_inventory_pending') is True
+                    and clock(audit) is not None and clock(value) is not None
+                    and clock(audit)>clock(value))
+                if readmitted:
+                    state,phase='waiting','offline_replay_wait'
+            if image_pipeline:
+                counters={'done_items':number(value.get('minute_image_batches_completed')) or 0,
+                          'total_items':number(value.get('minute_image_batches_total')),
+                          'done_bytes':number(value.get('minute_image_unique_bytes_committed')) or 0,
+                          'total_bytes':number((value.get('minute_image_plan') or {}).get('unique_bytes'))}
+            elif complete:
                 counters = {'done_items': number(value['C_retirement'].get('files_removed')),
                             'total_items': number(value['C_retirement'].get('files_removed'))}
-            elif stage == 'hashing_source':
+            elif stage in {'hashing_source','preparing_E_working_copy','restoring_E_file_clocks','preparing_E_verified_copy',
+                           'verifying_previous_E_copy','reclaiming_abandoned_E_copies',
+                           'verifying_minute_compressed_reader', 'verifying_D_closed_ledger_aliases'}:
                 counters = {'done_items': number(progress.get('files_completed')),
                             'total_items': number(progress.get('files_total')),
                             'done_bytes': number(progress.get('logical_bytes_processed')),
                             'total_bytes': number(progress.get('logical_bytes_total'))}
+            elif stage in {'encoding_minute_image','minute_image_batch_committed'}:
+                counters={'done_items':number(progress.get('batches_completed')),
+                          'total_items':number(progress.get('batches_total')),
+                          'done_bytes':number(progress.get('logical_bytes_processed')),
+                          'total_bytes':number(progress.get('logical_bytes_total'))}
             elif stage == 'streaming_source_into_E_packs':
                 count = number(value.get('files'))
                 counters = {'done_items': number(progress.get('files_completed')),
@@ -2759,29 +4591,238 @@ def offline_replay_pair_tasks(workspace: Path, *, workspace_checked=False) -> li
                             'total_items': number(progress.get('objects_total')),
                             'done_bytes': number(progress.get('encoded_bytes_streamed', progress.get('encoded_bytes_installed'))),
                             'total_bytes': number(progress.get('encoded_bytes_total'))}
-            elif stage == 'retiring_C_pair':
+            elif stage in {'retiring_C_pair', 'retiring_C_payload'}:
                 counters = {'done_items': number(progress.get('files_completed')),
                             'total_items': number(progress.get('files_total'))}
             elif stage in {'checking_source_namespace', 'indexing_source_inventory',
-                           'rechecking_source_namespace', 'writing_E_inventory', 'validating_D_inventory'}:
+                           'verifying_source_namespace','verifying_destination_namespace',
+                           'applying_destination_directory_metadata',
+                           'reconciling_SDK_remounted_index','reconciling_SDK_appended_history','reconciling_SDK_changed_files',
+                           'rechecking_source_namespace', 'writing_E_inventory', 'validating_D_inventory',
+                           'retirement_source_namespace', 'retirement_planning', 'retirement_plan_recheck'}:
                 counters = {'done_items': number(progress.get('inventory_items_completed')),
                             'total_items': number(progress.get('inventory_items_total'))}
             else:
                 counters = {}
             error = str(value.get('error', '')).lower()
-            blocked_reason = ('offline_replay_consumer_busy' if 'active ' in error and 'reference' in error
-                              or 'active process consumer' in error else
+            blocked_reason = ('offline_workset_source_changed' if 'sdk expiry metadata writer active' in error
+                              or dataset in worker.SOURCE_OVERRIDES and ('source root changed' in error or 'source changed since' in error) else
+                              'offline_workset_namespace' if 'reader namespace contains another source generation' in error else
+                              'offline_replay_shared_live' if 'external hardlinks retain live source names' in error else
+                              'offline_replay_owner_busy' if 'publication owner busy:' in error else
+                              'offline_replay_native_bridge' if ('utilacceptvsock' in error and 'failed 110' in error)
+                                  or 'no verified local wsl interop bridge' in error
+                                  or (value.get('error_type') == 'TimeoutExpired' and 'powershell.exe' in error) else
+                              'offline_replay_partial_remaining' if 'partial archive requires composite source handoff' in error else
+                              'offline_replay_consumer_busy' if 'active ' in error and 'reference' in error
+                              or any(text in error for text in ('active process consumer', 'old c inode consumer',
+                                  'offline close composite has an active inode consumer')) else
+                              'source_workspace_headroom_previous' if value.get('error_type') == 'WorkspaceHeadroom'
+                              or 'e workspace lacks physical/guest verification headroom' in error else
                               'offline_replay_capacity' if 'capacity' in error or 'free space' in error
                               or 'reserve reached' in error else 'handoff_source_retry')
+            capacity=value.get('capacity_deferred')
+            if (value.get('state')!='waiting_retry' or not isinstance(capacity,dict)
+                    or capacity.get('reason')!='filesystem_headroom_exhausted'):
+                capacity={}
+            required=(number(capacity.get('reserved_and_requested_growth_bytes')) or 0)+(number(capacity.get('minimum_free_bytes')) or 0)
+            available=number(capacity.get('available_bytes')) or 0
+            copy_capacity=value.get('copy_capacity')
+            copy_capacity=copy_capacity if isinstance(copy_capacity,dict) else {}
+            writer=value.get('SDK_writer_handoff') or {}
+            seed=value.get('verified_E_seed') or {}
+            sdk_writer_ready=(dataset=='offline-workset-shioaji-sdk' and isinstance(writer,dict)
+                and isinstance(seed,dict) and writer.get('contract')=='stockagent.shioaji_sdk_writer_placement.v1'
+                and writer.get('state')=='mutable_E_writer_C_baseline_retained'
+                and writer.get('cold_acceptance') is False and writer.get('C_source_files_deleted')==0
+                and re.fullmatch('[0-9a-f]{64}',str(writer.get('copy_result_sha256',''))) is not None
+                and writer['copy_result_sha256']==seed.get('copy_result_sha256'))
+            if stage=='hashing_source' and sdk_writer_ready:
+                # Exact C/E readback left every source row verified. This
+                # pass checks signatures and retained SHA references, so its
+                # work scales with file count rather than logical byte size.
+                phase='offline_working_index_metadata'
+                counters={'done_items':number(progress.get('files_completed')),
+                          'total_items':number(progress.get('files_total'))}
             row = task('offline_replay_pair', dataset, state=state, phase=phase, observed=clock(value),
-                       generation=(value.get('source_identity'), stage), proof=complete, **counters,
+                       generation=((value.get('source_identity'),stage,progress.get('cleanup_stage'))
+                                   if stage=='reclaiming_abandoned_E_copies' else
+                                   (value.get('source_identity'),stage,progress.get('reader_stage'),active_owner)
+                                   if stage=='preparing_E_working_copy' else
+                                   (value.get('source_identity'),stage,active_owner,
+                                    progress.get('source_read_workers'),progress.get('source_byte_cache_enabled'))
+                                   if dataset=='offline-workset-shioaji-sdk' and stage=='streaming_source_into_E_packs' else
+                                   (value.get('source_identity'),stage,active_owner)
+                                   if phase in {'offline_working_inventory','offline_working_copy_recheck','offline_working_index_metadata',
+                                                'offline_working_namespace_recheck','offline_working_archive_inventory',
+                                                'offline_working_source_check','offline_working_destination_check',
+                                                'offline_working_directory_clocks'} else
+                                   (value.get('source_identity'),stage)),
+                       proof=complete, **counters,
                        reason=None if state in {'running', 'completed'} else
-                              blocked_reason if state == 'blocked' else 'staging_queued',
-                       metrics={'reclaimed_allocated_bytes': number(value.get('C_retirement', {}).get(
-                           'estimated_allocated_bytes_reclaimed'))} if complete else {})
+                              _sdk_native_wait_reason(_working_set_policy.ROOT) if native_batch_wait else
+                              'offline_research_alias_turn' if alias_wait else
+                              'offline_sdk_yield_minute' if minute_priority_yield else
+                              'offline_replay_owner_busy' if owner_wait else
+                              blocked_reason if state == 'blocked' else
+                              'offline_working_readmitted' if readmitted else
+                              'offline_working_owner_queue' if waiting_original_owner else 'staging_queued',
+                       metrics={**retired_metrics, 'reclaimed_allocated_bytes': number(value.get('C_retirement', {}).get(
+                           'estimated_allocated_bytes_reclaimed')),
+                           'candidate_partial_source': int(value.get('source_scope') == 'independent_files_only'),
+                           'candidate_retained_shared_files': number(value.get('retained_shared_files')),
+                           'candidate_retained_shared_bytes': number(value.get('retained_shared_bytes')),
+                           'candidate_source_indexed': int(bool(value.get('source_identity'))),
+                           'candidate_inventory_total_estimated':int(inventory_total_estimated),
+                           'candidate_E_sealed': int(bool(value.get('prepared_sha256'))
+                               or value.get('compressed_minute_cache') is True
+                               and (number(value.get('minute_image_batches_total')) or 0)>0
+                               and (number(value.get('minute_image_batches_completed')) or 0)
+                                   >=value['minute_image_batches_total']),
+                           'candidate_D_published': int(value.get('D_archive_committed') is True),
+                           'candidate_reader_ready': int(worker.close_composite_reader_matches(value) if closed_composite
+                               else isinstance(value.get('reader_handoff'), dict)
+                               and value['reader_handoff'].get('state') == 'fixed_pin_ready'),
+                           'candidate_C_retired': int(value.get('C_payload_retired') is True),
+                           'candidate_E_clean': int(isinstance(value.get('E_archive_cleanup'), dict)
+                               and value['E_archive_cleanup'].get('state') == 'completed'),
+                           'candidate_working_set':int(dataset in worker.SOURCE_OVERRIDES),
+                           'candidate_sdk_writer_ready':int(sdk_writer_ready),
+                           'candidate_sdk_read_workers':number(progress.get('source_read_workers',value.get('source_read_workers'))),
+                           'candidate_sdk_cache_enabled':int(progress.get('source_byte_cache_enabled',value.get('source_byte_cache_enabled')) is True),
+                           'candidate_sdk_cache_hits':number(progress.get('source_cache_hits')),
+                           'candidate_sdk_cache_fallbacks':number(progress.get('source_cache_fallbacks')),
+                           'candidate_original_reader_ready':int(isinstance(value.get('working_set_handoff'),dict)
+                               and value['working_set_handoff'].get('state')=='original_path_reads_E'),
+                           'candidate_source_logical_bytes':number(value.get('logical_bytes')),
+                           'candidate_compressed_minute_planned':int(value.get('minute_compressed_reader_planned') is True),
+                           'candidate_image_batches_total':number(value.get('minute_image_batches_total')),
+                           'candidate_image_batches_completed':number(value.get('minute_image_batches_completed')),
+                           'candidate_image_maximum_growth_bytes':number(value.get('minute_image_maximum_growth_bytes')),
+                           'candidate_image_encoded_bytes':number(value.get('minute_image_encoded_bytes')),
+                           'candidate_image_unique_bytes':number((value.get('minute_image_plan') or {}).get('unique_bytes')),
+                           'candidate_image_hardlink_aliases':number((value.get('minute_image_plan') or {}).get('hardlink_aliases')),
+                           'candidate_saved_sdk_versions':len(value.get('source_repair_histories') or []),
+                           'candidate_saved_sdk_beforeimages':sum(n.get('changed_files',0)
+                               for n in value.get('source_repair_histories') or [] if isinstance(n,dict)
+                               and type(n.get('changed_files')) is int),
+                           'candidate_copy_remaining_files':0 if sdk_writer_ready else number(copy_capacity.get('remaining_files')),
+                           'candidate_E_available_bytes':available,
+                           'candidate_E_required_bytes':required,
+                           'candidate_E_shortfall_bytes':max(0,required-available),
+                           'candidate_retained_control_bytes':sum(n for n in
+                               (value['retained_SDK_controls'] if isinstance(value.get('retained_SDK_controls'),dict)
+                                else {}).values()
+                               if type(n) is int and n>=0),
+                           'candidate_mutable_E_workspace':int(dataset in worker.SOURCE_OVERRIDES
+                               and bool(value.get('working_set_handoff')))})
+            if stage in {'installing_D_objects','streaming_D_object'}:
+                # A streamed prefix and its completed object share one
+                # monotone encoded-byte counter. Per-object event names must
+                # not discard the transfer's rate at every pack boundary.
+                # A new source or owner still starts an independent sample.
+                row['generation']=key((value.get('source_identity'),'D_object_transfer_v1',active_owner))
+            if image_pipeline:
+                # Encoding, D publication and E cleanup are one measured batch
+                # pipeline. Keep its generation/clock stable across substeps;
+                # otherwise every committed batch resets the ETA's only delta.
+                row['generation']=key((value.get('source_identity'),'minute_image_pipeline_v1'))
+                row['eta_work']={'phase':'offline_minute_images',
+                    'completed_bytes':number(value.get('minute_image_unique_bytes_committed')) or 0,
+                    'total_bytes':number((value.get('minute_image_plan') or {}).get('unique_bytes')),
+                    'completed_items':None,'total_items':None}
+            if not complete and value.get('state') == 'waiting_retry':
+                row['next_attempt_at_utc'] = iso(timestamp(value.get('next_retry_at_epoch')))
         row['subject'] = dataset
+        if dataset=='offline-workset-shioaji-sdk':
+            model=metadata(_working_set_policy.ROOT/'service_data/operations/offline_migration_forecast/shioaji-sdk.json')
+            row['_sdk_lifecycle_model']=offline_sdk_forecast.bound_model(model,value,
+                boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),now=time.time())
+            row['_sdk_owner_stage']=stage
+        if override_active:
+            row.setdefault('metrics',{})['candidate_window_override_active'] = 1
+        if dataset in worker.SOURCE_OVERRIDES:
+            row.setdefault('metrics', {})['candidate_working_set'] = 1
         rows.append(row)
+        if dataset == worker.SDK_DATASET and worker.completed(value, dataset):
+            proof = metadata(root/dataset/'local-acceptance.json')
+            if not worker.sdk_acceptance_matches(proof, value):
+                proof = {}
+            d_done = proof.get('D_verified') is True and proof.get('D_inventory_verified') is True
+            e_done = proof.get('E_verified') is True
+            accepted = d_done and e_done and proof.get('state') == 'completed'
+            reading = proof.get('state') == 'running' and active_owner is not None
+            phase = ('sdk_acceptance_done' if accepted else 'sdk_acceptance_E' if d_done
+                     else 'sdk_acceptance_D' if reading else 'sdk_acceptance_wait')
+            check = task('offline_sdk_acceptance', dataset,
+                state='completed' if accepted else 'running' if reading else 'waiting',
+                phase=phase, observed=clock(proof) or clock(value),
+                generation=(value['D_manifest_sha256'], proof.get('attempt_started_at_epoch')),
+                done_items=number(proof.get('D_objects_read')), total_items=number(proof.get('D_total_objects')),
+                done_bytes=number(proof.get('D_bytes_read')), total_bytes=number(proof.get('D_total_bytes')),
+                proof=accepted, reason='sdk_acceptance_retry' if proof.get('state') == 'waiting_retry'
+                      else None if accepted or reading else 'original_owner',
+                metrics={'sdk_readback_D_done': int(d_done), 'sdk_readback_E_done': int(e_done),
+                         'sdk_readback_E_samples': len(proof.get('E_samples') or [])})
+            check['subject'] = dataset
+            if proof.get('state') == 'waiting_retry':
+                check['next_attempt_at_utc'] = iso(timestamp(proof.get('next_retry_at_epoch')))
+            rows.append(check)
+    rows.extend(minute_reader_cache_tasks(workspace,workspace_checked=workspace_checked))
     return rows
+
+
+def minute_reader_cache_tasks(workspace,*,workspace_checked=False):
+    """Observe the existing minute reader's bounded SSD copy, without payload I/O."""
+    if not workspace_checked:return []
+    dataset='offline-workset-minute-parity'
+    state=workspace/'migration/archived-working-sets'/dataset
+    value=metadata(state/'ssd-cache-status.json')
+    if not value:return []
+    parent=metadata(workspace/'migration/offline-replay-pairs-v1'/dataset/'status.json')
+    done=number(value.get('images_completed'));total=number(value.get('images_total'))
+    if (value.get('contract')!='stockagent.minute_compressed_working_set.v1.SSD_cache'
+            or parent.get('contract')!='stockagent.offline_replay_pair_migration.v1'
+            or parent.get('dataset')!=dataset or parent.get('D_archive_committed') is not True
+            or value.get('manifest_sha256')!=parent.get('D_manifest_sha256')
+            or done is None or total is None or not 0<=done<=total<=256
+            or value.get('C_files_removed')!=0 or value.get('D_objects_removed')!=0):
+        return [{**task('minute_reader_cache',dataset,reason='metadata_unavailable'),'subject':dataset}]
+    from scripts.run_handoff_index_archive_queue import lock_owner_pid
+    owner=lock_owner_pid(state/'ssd-cache-owner.lock')
+    complete=value.get('state')=='completed' and done==total
+    return [{**task('minute_reader_cache',dataset,
+        state='completed' if complete else 'running' if owner else 'waiting',
+        phase='minute_reader_cache_ready' if complete else 'minute_reader_cache_copy',
+        observed=clock(value),generation=(value['manifest_sha256'],total,value.get('encoded_bytes_total')),
+        done_items=done,total_items=total,done_bytes=number(value.get('work_bytes_completed')),
+        total_bytes=number(value.get('work_bytes_total')),proof=complete,
+        metrics={'minute_SSD_image_bytes':number(value.get('encoded_bytes_total'))},
+        reason=None if complete or owner else 'original_owner'),'subject':dataset}]
+
+
+def offline_replay_projection(workspace: Path, history: dict, *, now=None) -> tuple[dict, dict]:
+    """Minute control-file projection, independent of deep cold-store scans."""
+    now = time.time() if now is None else now
+    rows = offline_replay_pair_tasks(workspace, workspace_checked=True)
+    old = history.get('tasks', {}) if isinstance(history, dict) else {}
+    old = old if isinstance(old, dict) else {}
+    updated = {}
+    for row in rows:
+        row.update(checked_at_utc=iso(now), owner_state='unknown')
+        row['eta'], updated[row['id']] = estimate(row, old.get(row['id'], {}), now=now)
+        _attach_sdk_lifecycle_forecast(row,now=now)
+    result = {'contract': 'stockagent.offline_replay_projection.v1', 'observed_at_utc': iso(now), 'tasks': rows}
+    result['identity_sha256'] = hashlib.sha256(json.dumps(result, sort_keys=True,
+        separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
+    return result, {'contract': result['contract'], 'tasks': updated}
+
+
+def _attach_sdk_lifecycle_forecast(row,*,now):
+    """Both minute projection and broad census use the same scoped model."""
+    if '_sdk_lifecycle_model' in row:
+        row['lifecycle_forecast']=offline_sdk_forecast.estimate(row,row.pop('_sdk_lifecycle_model'),
+            owner_stage=row.pop('_sdk_owner_stage'),now=now)
 
 
 def offline_repair_archive_tasks(workspace: Path, *, workspace_checked=False, dataset=None) -> list[dict]:
@@ -3211,7 +5252,8 @@ def handoff_index_archive_tasks(workspace: Path, *, workspace_checked=False,
                             if (promoted.get('contract') == 'stockagent.latest_fixed_link_promotion.v1'
                                     and promoted.get('state') == 'committed'
                                     and (promoted.get('new_manifest_sha256') == comparison.get('public_manifest_sha256')
-                                         or current_covers_fixed)
+                                         or current_covers_fixed or name not in semantic_link_promotion.EXACT_EQUAL_DATASETS
+                                         and iqueued.get('state') == 'completed')
                                     and promoted.get('private_manifest_sha256') == publication.get('new_manifest_sha256')
                                     and promoted.get('changed_member_values_compared') is False
                                     and promoted.get('old_historical_value_coverage') == 'not_compared'
@@ -3222,6 +5264,24 @@ def handoff_index_archive_tasks(workspace: Path, *, workspace_checked=False,
                                                else comparison)
                                 metrics['uncompared_changed_members'] = number(promoted.get('uncompared_changed_members'))
                                 metrics['duplicate_encoded_bytes_pending'] = number(promoted.get('duplicate_encoded_bytes_pending'))
+                                break
+                union_receipt = None
+                if name == 'binance-public-archive' and committed:
+                    base = root/name
+                    receipts = list(base.glob('latest-union-*.json')) if base.is_dir() and not base.is_symlink() else []
+                    if len(receipts) <= 64:
+                        from stockagent.data_sync.stream_repack import _identity
+                        for path in receipts:
+                            merged = metadata(path)
+                            if (merged.get('contract') == 'stockagent.latest_source_union.v1'
+                                    and merged.get('identity_sha256') == _identity(merged)
+                                    and merged.get('state') == 'committed'
+                                    and merged.get('private_original_manifest_sha256') == publication.get('new_manifest_sha256')
+                                    and merged.get('semantic_merge_complete') is True
+                                    and merged.get('overlap_precedence') == 'current_public'
+                                    and iqueued.get('state') == 'completed'):
+                                union_receipt = merged
+                                integrated, integration = True, merged
                                 break
                 selected = integrated or latest_selected
                 pending_d = task('handoff_index_D', name, state='completed' if selected else
@@ -3246,6 +5306,50 @@ def handoff_index_archive_tasks(workspace: Path, *, workspace_checked=False,
                            'handoff_index_equal_pending' if bound and exact_match else 'handoff_index_compared' if bound else
                            'handoff_index_D_archived' if committed else 'handoff_index_D_waiting')
                 pending_d['subject'] = name
+                if union_receipt is not None:
+                    count = number(union_receipt.get('members_to_merge'))
+                    if count is not None:
+                        pending_d.update(completed_items=count, total_items=count)
+                if running and name == 'binance-public-archive' and iqueued.get('work') == 'archive_latest_union':
+                    merge = metadata(root/name/'latest-union-status.json')
+                    stamp = clock(merge)
+                    if (merge.get('contract') == 'stockagent.latest_source_union.v1'
+                            and merge.get('state') == 'running' and stamp is not None
+                            and -60 <= time.time()-stamp <= 180
+                            and merge.get('comparison_identity_sha256') == comparison.get('comparison_identity_sha256')
+                            and merge.get('private_original_manifest_sha256') == publication.get('new_manifest_sha256')
+                            and merge.get('public_original_manifest_sha256') == comparison.get('public_manifest_sha256')
+                            and current_generation(name, comparison) == 'current'):
+                        reading = merge.get('stage') in {'reading_fixed_private', 'reading_fixed_public'}
+                        publishing = (merge.get('stage') == 'publishing_latest_union'
+                            or merge.get('stage') in PHASES and not reading
+                            and merge.get('stage') != 'merging_latest_members')
+                        publication_progress = (merge.get('publication_progress')
+                            if isinstance(merge.get('publication_progress'), dict) else merge)
+                        if publishing:
+                            phase = publication_progress.get('stage')
+                            counters = publication_counters(publication_progress)
+                            pending_d.update(phase=phase if phase in PHASES else 'handoff_source_D_validating',
+                                completed_items=number(counters.get('done_items')),
+                                total_items=number(counters.get('total_items')),
+                                completed_bytes=number(counters.get('done_bytes')),
+                                total_bytes=number(counters.get('total_bytes')),
+                                observed_at_utc=iso(stamp), activity_at_utc=iso(stamp),
+                                generation=key(('latest_union_publication', merge.get('comparison_identity_sha256'), phase)))
+                            done, total = None, None
+                        else:
+                            done = number(merge.get('stage_files_completed') if reading else merge.get('files_completed'))
+                            total = number(merge.get('stage_files_total') if reading else merge.get('files_total'))
+                        if done is not None and total is not None and 0 <= done <= total:
+                            pending_d.update(phase='handoff_index_'+merge['stage'] if reading
+                                else 'handoff_index_comparing_fixed_members', completed_items=done, total_items=total,
+                                observed_at_utc=iso(stamp), activity_at_utc=iso(stamp),
+                                generation=key(('latest_union', merge.get('comparison_identity_sha256'), merge.get('stage'))))
+                            if reading:
+                                completed = number(merge.get('stage_bytes_completed'))
+                                size = number(merge.get('stage_bytes_total'))
+                                if completed is not None and size is not None and 0 <= completed <= size:
+                                    pending_d.update(completed_bytes=completed, total_bytes=size)
                 # Show a bounded, phase-local counter only when it belongs to
                 # the currently running queue and both fixed generations. A
                 # previous attempt's progress cannot prove current activity.
@@ -3316,21 +5420,21 @@ def fred_pin_recovery_tasks(workspace: Path, *, workspace_checked=False, now=Non
     return [row]
 
 
-def d_testing_cleanup_tasks(repo: Path, state_root=Path('/var/lib/stockagent/d-workflow-benchmark-cleanup-cohorts-20261106')) -> list[dict]:
-    """Observe the single fixed D working-copy disposition and its own owner."""
-    from stockagent.data_sync.testing_disposition import D_WORKFLOW_TESTING_CONTRACT, identity
-    policy = metadata(repo / 'configs/data_sync/d_workflow_trial_directories_disposition_20261106.json')
+def _fixed_testing_cleanup_tasks(repo,state_root,*,kind,policy_path,contract):
+    """Observe one exact disposition without scanning any payload tree."""
+    from stockagent.data_sync.testing_disposition import identity
+    policy = metadata(repo / policy_path)
     if not policy:
         return []
     value = metadata(state_root / 'status.json')
     targets = policy.get('targets')
-    bound_policy = (policy.get('contract') == D_WORKFLOW_TESTING_CONTRACT
+    bound_policy = (policy.get('contract') == contract
         and policy.get('identity_sha256') == identity({k:v for k,v in policy.items() if k != 'identity_sha256'})
         and isinstance(targets, list) and bool(targets))
     if not bound_policy:
-        return [task('d_testing_cleanup', 'fixed', reason='metadata_unavailable')]
+        return [task(kind, 'fixed', reason='metadata_unavailable')]
     if not value:
-        return [task('d_testing_cleanup', policy['identity_sha256'], state='waiting',
+        return [task(kind, policy['identity_sha256'], state='waiting',
                      reason='staging_queued', total_items=len(targets))]
     bound = (value.get('contract') == 'stockagent.local_testing_cleanup.v1'
         and value.get('policy_identity_sha256') == policy['identity_sha256']
@@ -3339,18 +5443,98 @@ def d_testing_cleanup_tasks(repo: Path, state_root=Path('/var/lib/stockagent/d-w
         and value.get('cold_objects_deleted') is False and value.get('nas_objects_deleted') is False
         and number(value.get('targets_total')) == len(targets))
     if not bound:
-        return [task('d_testing_cleanup', 'fixed', reason='metadata_unavailable')]
+        return [task(kind, 'fixed', reason='metadata_unavailable')]
     completed = value.get('state') == 'completed' and number(value.get('targets_completed')) == len(targets)
     blocked = value.get('state') == 'waiting_protected_targets'
     phase = 'disposable_cleanup_completed' if completed else value.get('state')
-    return [task('d_testing_cleanup', policy['identity_sha256'],
+    return [task(kind, policy['identity_sha256'],
         state='completed' if completed else 'blocked' if blocked else 'running',
         phase=phase if phase in PHASES else 'working', observed=clock(value),
-        generation=(policy['identity_sha256'], 'd_workflow_copies_v1'),
+        generation=(policy['identity_sha256'], 'd_workflow_copies_v1'
+            if kind=='d_testing_cleanup' else 'workspace_testing_copies_v1'),
         done_items=number(value.get('targets_completed')), total_items=len(targets), proof=completed,
         reason='dependency' if blocked else None,
         metrics={'discarded_allocated_bytes': number(value.get('reclaimed_allocated_bytes')),
                  'blocked_items': number(value.get('targets_blocked'))})]
+
+
+def d_testing_cleanup_tasks(repo: Path, state_root=Path('/var/lib/stockagent/d-workflow-benchmark-cleanup-cohorts-20261106')) -> list[dict]:
+    from stockagent.data_sync.testing_disposition import D_WORKFLOW_TESTING_CONTRACT
+    rows = _fixed_testing_cleanup_tasks(repo,state_root,kind='d_testing_cleanup',
+        policy_path='configs/data_sync/d_workflow_trial_directories_disposition_20261106.json',
+        contract=D_WORKFLOW_TESTING_CONTRACT)
+    rows.extend(_fixed_testing_cleanup_tasks(repo, state_root.parent/'d-workflow-metrics-donor-20261118',
+        kind='d_testing_cleanup', policy_path='configs/data_sync/d_workflow_trial_metrics_disposition_20261118.json',
+        contract=D_WORKFLOW_TESTING_CONTRACT))
+    rows.extend(_benchmark_duplicate_tasks(state_root.parent / 'd-workflow-verified-duplicates-20261119'))
+    return rows
+
+
+def _benchmark_duplicate_tasks(state_root):
+    from stockagent.data_sync.benchmark_duplicates import CONTRACT as contract, identity
+    plan = metadata(state_root / 'plan.json')
+    if not plan:
+        return []
+    digest = plan.get('identity_sha256')
+    targets = plan.get('targets')
+    receipt = metadata(state_root / 'status.json')
+    if (plan.get('contract') != contract or not isinstance(targets, list) or not targets
+            or digest != identity({k:v for k,v in plan.items() if k != 'identity_sha256'})
+            or receipt.get('contract') != contract+'.progress' or receipt.get('policy_identity_sha256') != digest
+            or receipt.get('targets_total') != len(targets)):
+        return [task('d_testing_cleanup', 'content-duplicates', reason='metadata_unavailable')]
+    counts = [number(receipt.get(k)) for k in ('removed','absent_after_intent','qualified','protected')]
+    apply = receipt.get('apply')
+    if (None in counts or sum(counts) > len(targets) or type(apply) is not bool
+            or any(not isinstance(r,dict) or type(r.get('bytes')) != int or r['bytes'] <= 0 for r in targets)
+            or receipt.get('logical_bytes') != sum(r['bytes'] for r in targets)):
+        return [task('d_testing_cleanup', 'content-duplicates', reason='metadata_unavailable')]
+    removed, uncertain_allocation, qualified, protected = counts
+    phase = receipt.get('state')
+    complete = apply and phase == 'complete' and removed + uncertain_allocation == len(targets)
+    lock = state_root / 'owner.lock'
+    owner = None
+    if phase in {'verifying','retiring'}:
+        try:
+            info = lock.lstat()
+            if stat.S_ISREG(info.st_mode):
+                with Path('/proc/locks').open('rb') as stream:
+                    locks = stream.read(4 * 1024**2 + 1)
+                if len(locks) <= 4 * 1024**2:
+                    owner = _staging_owner_pid(locks.decode('ascii'), (os.major(info.st_dev),os.minor(info.st_dev)), info.st_ino)
+        except (OSError,ValueError):
+            pass
+    row = task('d_testing_cleanup', digest, state='completed' if complete else 'blocked' if protected
+               else 'running' if owner else 'waiting',
+        phase='disposable_cleanup_completed' if complete else 'discarding_exact_target' if apply else 'checking_consumers',
+        generation=(digest, apply), observed=clock(receipt),
+        done_items=removed + uncertain_allocation + (0 if apply else qualified), total_items=len(targets),
+        done_bytes=number(receipt.get('processed_logical_bytes')), total_bytes=receipt['logical_bytes'],
+        reason='source_or_copy_recheck_required' if protected else None if complete or owner else 'staging_queued',
+        metrics={'discarded_allocated_bytes':number(receipt.get('reclaimed_allocated_bytes')), 'blocked_items':protected},
+        proof=complete)
+    row['_duplicate_benchmark_cohort'] = True
+    row['_duplicate_benchmark_owner'] = bool(owner)
+    return [row]
+
+
+def workspace_testing_cleanup_tasks(repo):
+    from stockagent.data_sync.testing_disposition import WORKSPACE_TESTING_CONTRACT
+    rows = _fixed_testing_cleanup_tasks(repo,repo/'service_data/operations/workspace-benchmark-discard-20261116',
+        kind='workspace_testing_cleanup',policy_path='configs/data_sync/workspace_benchmark_disposition_20261116.json',
+        contract=WORKSPACE_TESTING_CONTRACT)
+    rows.extend(_fixed_testing_cleanup_tasks(repo,repo/'service_data/operations/workspace-benchmark-discard-20261116-v2',
+        kind='workspace_testing_cleanup',policy_path='configs/data_sync/workspace_benchmark_disposition_20261116_v2.json',
+        contract=WORKSPACE_TESTING_CONTRACT))
+    rows.extend(_fixed_testing_cleanup_tasks(repo,repo/'service_data/operations/workspace-benchmark-discard-20261116-v3',
+        kind='workspace_testing_cleanup',policy_path='configs/data_sync/workspace_benchmark_disposition_20261116_v3.json',
+        contract=WORKSPACE_TESTING_CONTRACT))
+    if repo.resolve() == Path(__file__).resolve().parents[2]:
+        for name in ('monitor-captures-20261108', 'monitor-captures-20261103-06'):
+            captures = Path('/var/lib/stockagent-storage-pressure')/name
+            rows.extend(_fixed_testing_cleanup_tasks(repo, captures/'cleanup', kind='workspace_testing_cleanup',
+                policy_path=captures/'disposition.json', contract=WORKSPACE_TESTING_CONTRACT))
+    return rows
 
 
 def receiver_owner_diagnostic(root: Path, *, now: float) -> dict:
@@ -3485,9 +5669,12 @@ def _storage_priority_window_end(now: float, *, minimum_runway_minutes=120) -> f
     """Evaluate the same official-calendar gate used by storage services."""
     from datetime import time as wall_time
     from scripts.check_outside_tw_opening_resource_window import evaluate
+    from scripts.storage_priority_cache import evaluate_for_runway
     local = datetime.fromtimestamp(now, ZoneInfo('Asia/Taipei'))
-    decision = evaluate(local, minimum_runway_minutes=minimum_runway_minutes, protected_until=wall_time(13, 30),
-                        official_calendar_root=Path(__file__).resolve().parents[2]/'data_tw_public')
+    calendar = Path(__file__).resolve().parents[2]/'data_tw_public'
+    decision = evaluate_for_runway(local, calendar,
+        lambda:evaluate(local, minimum_runway_minutes=120, protected_until=wall_time(13, 30),
+                        official_calendar_root=calendar), minimum_runway_minutes=minimum_runway_minutes)
     if decision.get('protected') is not True:
         return None
     end = local.replace(hour=13, minute=30, second=0, microsecond=0).timestamp()
@@ -3499,7 +5686,7 @@ def _storage_priority_condition_runway(fields: dict) -> int | None:
     conditions = fields.get('_exec_conditions', [fields.get('ExecCondition', '')])
     if fields.get('Result') != 'exec-condition' or not isinstance(conditions, list):
         return None
-    for runway in (120, 20):
+    for runway in (120, 20, 10):
         exact = (f'scripts/check_outside_tw_opening_resource_window.py --minimum-runway-minutes {runway} '
                  '--protected-until 13:30 --official-calendar-root data_tw_public')
         if any(isinstance(condition, str) and condition.count('argv[]=') == 1
@@ -3512,7 +5699,79 @@ def _is_storage_priority_condition(fields: dict) -> bool:
     return _storage_priority_condition_runway(fields) is not None
 
 
-def schedules(*, now=None) -> list[dict]:
+def _owner_is_working(fields: dict) -> bool | None:
+    """An ExecCondition with no main process is admission, not data work."""
+    if not fields:
+        return None
+    return fields.get('ActiveState') in {'active','activating'} and fields.get('MainPID') != '0'
+
+
+def _bounded_maintenance_pause_end(fields: dict, kind: str, *, now: float) -> float | None:
+    """Recognize the enrolled wrapper's successful 75, never a killed worker.
+
+    Its 08:00 boundary differs from the older ExecCondition runway. Keep the
+    exact installed invocation and actual maintenance calendar as evidence.
+    """
+    command = ('argv[]=/bin/bash -c source scripts/runtime_env.sh; run_fintech_python '
+               'scripts/run_bounded_storage_maintenance.py scripts/run_offline_replay_pair_migration.py ;')
+    start = fields.get('ExecStart', '')
+    if (kind != 'offline_replay_pair' or fields.get('Result') != 'success'
+            or fields.get('ActiveState') != 'inactive' or fields.get('MainPID') != '0'
+            or fields.get('ExecMainStatus') != '75' or start.count('argv[]=') != 1
+            or command not in start or '; code=exited ; status=75 }' not in start):
+        return None
+    from scripts.run_bounded_storage_maintenance import allowed_seconds,window_override,OFFLINE_OWNER
+    if window_override(OFFLINE_OWNER) is not None:
+        return None
+    local = datetime.fromtimestamp(now, ZoneInfo('Asia/Taipei'))
+    if allowed_seconds(local) != 0:
+        return None
+    end = local.replace(hour=13, minute=30, second=0, microsecond=0).timestamp()
+    return end if end > now else None
+
+
+def _verified_priority_pause(entry: dict) -> bool:
+    return (entry.get('owner_running') is False
+            and entry.get('window_guard_reason') == 'tw_day_trade_priority_window'
+            and (entry.get('owner_result') == 'exec-condition'
+                 or entry.get('id') == 'offline_replay_pair'
+                 and entry.get('owner_state') == 'inactive'
+                 and entry.get('owner_result') == 'success' and entry.get('exit_code') == 75))
+
+
+def scheduled_priority_resume(kind, plan, *, now):
+    """Require every associated owner to confirm its actual skipped guard."""
+    required = set(TASK_SCHEDULES.get(kind, ()))
+    associated = [entry for entry in plan if entry.get('id') in required]
+    if not required or {entry['id'] for entry in associated} != required:
+        return None
+    ends = []
+    for entry in associated:
+        end = timestamp(entry.get('work_not_before_utc'))
+        if (entry.get('mode', 'timer') != 'timer' or entry.get('timer_active') is not True
+                or not _verified_priority_pause(entry)
+                or end is None or not now < end <= now+86400):
+            return None
+        ends.append(end)
+    return max(ends)
+
+
+def scheduled_archive_idle_reason(kind, plan):
+    """Old copy/GC receipts do not prove liveness after a failed owner probe."""
+    if kind not in {'packed_archive_placement','ordinary_archive'}:
+        return None
+    required=set(TASK_SCHEDULES[kind])
+    associated=[entry for entry in plan if entry.get('id') in required]
+    if associated and any(entry.get('owner_running') is None for entry in associated):
+        return 'archive_owner_unobserved'
+    if (required != {entry['id'] for entry in associated}
+            or not all(entry.get('owner_running') is False for entry in associated)
+            or any(entry.get('owner_state')=='failed' for entry in associated)):
+        return None
+    return 'archive_tier_wait' if kind=='packed_archive_placement' else 'staging_queued'
+
+
+def schedules(*, now=None, continuous_migration=False) -> list[dict]:
     """Two bounded local queries per observer cycle; never called by HTTP."""
     try:
         result = subprocess.run(["systemctl", "list-timers", "--all", "--output=json", "--no-pager"],
@@ -3529,8 +5788,12 @@ def schedules(*, now=None) -> list[dict]:
         units.extend(CONTINUOUS)
         result = subprocess.run(["systemctl", "show", *units, "-p", "Id", "-p", "ActiveState", "-p", "SubState",
                                  "-p", "LoadState", "-p", "Result", "-p", "ExecMainStatus", "-p", "MainPID",
-                                 "-p", "ExecCondition", "--no-pager"],
-                                capture_output=True, text=True, timeout=3, check=True)
+                                 "-p", "ExecCondition", "-p", "ExecStart", "--no-pager"],
+                                # 139 enrolled unit blocks took 2.37 seconds
+                                # locally. A 3-second deadline intermittently
+                                # erased every owner under ordinary load.
+                                # This remains bounded inside the minute tick.
+                                capture_output=True, text=True, timeout=8, check=True)
         for block in result.stdout.strip().split("\n\n"):
             fields = {}
             for line in block.splitlines():
@@ -3554,8 +5817,7 @@ def schedules(*, now=None) -> list[dict]:
     plan = [{"id": kind, "registered": unit in indexed,
              "mode": "timer",
              "timer_active": states[unit].get("ActiveState") == "active" if unit in states else None,
-             "owner_running": states[unit.removesuffix(".timer") + ".service"].get("ActiveState") in {"active", "activating"}
-                 if unit.removesuffix(".timer") + ".service" in states else None,
+             "owner_running": _owner_is_working(states.get(unit.removesuffix(".timer") + ".service", {})),
              "owner_state": choice(states.get(unit.removesuffix(".timer") + ".service", {}).get("ActiveState"),
                                    OWNER_STATES, "unknown"),
              "next_check_at_utc": iso(finite(indexed.get(unit, {}).get("next")) / 1e6)
@@ -3567,25 +5829,37 @@ def schedules(*, now=None) -> list[dict]:
         owner = states.get(unit, {})
         plan.append({"id": kind, "mode": "continuous", "registered": owner.get('LoadState') == 'loaded',
                      "owner_state": choice(owner.get('ActiveState'), OWNER_STATES, 'unknown'),
-                     "owner_running": owner.get('ActiveState') in {'active', 'activating'} if owner else None})
+                     "owner_running": _owner_is_working(owner)})
     by_kind = {**{kind: unit.removesuffix('.timer') + '.service' for unit, (kind, _) in TIMERS.items()},
                **{kind: unit for unit, (kind, _) in CONTINUOUS.items()}}
+    from stockagent.data_sync.local_migration_window import UNITS
     for entry in plan:
-        owner = states.get(by_kind[entry['id']], {})
+        unit = by_kind[entry['id']]
+        owner = states.get(unit, {})
+        window_applies = not (continuous_migration and unit in UNITS)
         entry_priority_end = priority_end
-        if _storage_priority_condition_runway(owner) == 20:
+        runway = _storage_priority_condition_runway(owner)
+        if runway in {20, 10}:
             try:
                 entry_priority_end = _storage_priority_window_end(
-                    time.time() if now is None else now, minimum_runway_minutes=20)
+                    time.time() if now is None else now, minimum_runway_minutes=runway)
             except (OSError, ValueError, TypeError, KeyError, RuntimeError):
                 entry_priority_end = None
         entry['owner_result'] = choice(owner.get('Result'),
             {'success', 'exit-code', 'exec-condition', 'signal', 'core-dump', 'timeout', 'watchdog', 'resources', 'start-limit-hit'}, 'unknown')
-        if (entry['id'] in PRIORITY_GUARDED_SCHEDULES and entry_priority_end is not None
+        if (window_applies and entry['id'] in PRIORITY_GUARDED_SCHEDULES and entry_priority_end is not None
                 and _is_storage_priority_condition(owner)
                 and entry.get('owner_running') is False):
             entry['window_guard_reason'] = 'tw_day_trade_priority_window'
             entry['work_not_before_utc'] = iso(entry_priority_end)
+        try:
+            bounded_end = _bounded_maintenance_pause_end(owner, entry['id'],
+                now=time.time() if now is None else now) if window_applies else None
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            bounded_end = None
+        if bounded_end is not None:
+            entry['window_guard_reason'] = 'tw_day_trade_priority_window'
+            entry['work_not_before_utc'] = iso(bounded_end)
         entry['owner_pid'] = int(owner['MainPID']) if owner.get('MainPID', '').isdigit() else None
         entry['exit_code'] = int(owner['ExecMainStatus']) if owner.get('ExecMainStatus', '').isdigit() else None
     return plan
@@ -3656,6 +5930,23 @@ def owner_locks(config: dict, plan: list[dict], *, proc=Path('/proc')) -> list[d
     return result
 
 
+def _scheduled_source_check(row, now):
+    metrics = row.get('metrics')
+    if (row.get('kind') != 'migration_dependency' or row.get('phase') != 'waiting_source_directory'
+            or row.get('state') != 'waiting' or not isinstance(metrics,dict)):
+        return False
+    deadline = number(metrics.get('source_collector_check_epoch'))
+    return deadline is not None and now <= deadline <= now + 2*86400
+
+
+def _finmind_waiting_for_catalog(row, now):
+    checked = timestamp(row.get('checked_at_utc'))
+    return (row.get('kind') == 'finmind_history_handoff'
+            and row.get('phase') == 'waiting_reader_cutover' and row.get('state') == 'waiting'
+            and row.get('reason') in {'finmind_history_catalog_handoff', 'finmind_history_deployed_catalog_handoff'}
+            and checked is not None and -120 <= now - checked <= STALE_SECONDS)
+
+
 def _estimate_counter(row: dict, previous: dict, *, now: float) -> tuple[dict, dict]:
     """Use observed counter deltas, not elapsed time from a different stage."""
     previous = previous if isinstance(previous, dict) else {}
@@ -3670,10 +5961,17 @@ def _estimate_counter(row: dict, previous: dict, *, now: float) -> tuple[dict, d
     points = [p for p in points[-24:] if isinstance(p, list) and len(p) == 2
               and finite(p[0]) is not None and number(p[1]) is not None
               and now - 1800 <= p[0] <= now + 120]
+    drive_started = timestamp(row.get('_drive_phase_started_epoch'))
+    if (row.get('kind') == 'drive_history_job' and not points and stamp is not None
+            and drive_started is not None and now-1800 <= drive_started < stamp):
+        points = [[drive_started, 0]]
     eta = {"state": "unknown", "reason": "no_counter", "scope": "current_phase_only",
            "remaining_seconds": None, "fastest_seconds": None, "slowest_seconds": None,
            "completion_at_utc": None, "rate_per_second": None, "unit": metric}
-    if done is not None and total is not None and 0 <= done <= total and stamp is not None and stamp <= now + 120:
+    census_rate = (total is None and row.get('kind') == 'migration_publication'
+                   and row.get('phase') in {'censusing_source','discovering_sqlite_states'} and row.get('state') == 'running')
+    if (done is not None and (census_rate or total is not None and 0 <= done <= total)
+            and stamp is not None and stamp <= now + 120):
         if points and (stamp < points[-1][0] or done < points[-1][1]):
             points = []
         if not points or stamp > points[-1][0]:
@@ -3684,6 +5982,8 @@ def _estimate_counter(row: dict, previous: dict, *, now: float) -> tuple[dict, d
     history = {"signature": signature, "points": points}
     if row.get("complete_evidence") is True and row.get("state") == "completed":
         eta.update(state="completed", reason=None, remaining_seconds=0)
+    elif row.get('state') == 'unknown' and row.get('reason') == 'archive_owner_unobserved':
+        eta.update(state='unknown', reason='archive_owner_unobserved')
     elif row.get('phase') == 'source_refresh_trading_wait' and row.get('state') == 'waiting':
         eta.update(state='unknown', reason='tw_day_trade_priority_window')
     elif row.get('phase') == 'spool_paused_user' and row.get('reason') == 'user_paused_extra_verification':
@@ -3694,6 +5994,12 @@ def _estimate_counter(row: dict, previous: dict, *, now: float) -> tuple[dict, d
         eta["reason"] = "metadata_unavailable"
     elif stamp > now + 120:
         eta.update(state="unknown", reason="clock_ahead")
+    elif _scheduled_source_check(row,now):
+        eta.update(state='unknown', reason=row.get('reason') or 'source_directory_pending')
+    elif _finmind_waiting_for_catalog(row, now):
+        # The fixed reader preflight can be weeks old. The minute observer
+        # just checked its dependency. The C retirement clock starts at cutover.
+        eta.update(state='unknown', reason=row['reason'])
     elif (row.get('state') == 'waiting' and row.get('phase') == 'waiting_new_sealed_packs'
           and (now - stamp <= STALE_SECONDS or
                (timestamp(row.get('activity_at_utc')) is not None
@@ -3705,10 +6011,20 @@ def _estimate_counter(row: dict, previous: dict, *, now: float) -> tuple[dict, d
         eta.update(state="blocked", reason=row.get("reason") or "dependency")
     elif row.get("state") == "waiting":
         eta.update(state="unknown", reason="progress_pending")
+    elif census_rate and len(points) >= 2 and points[-1][0] - points[0][0] >= 15:
+        rate = (points[-1][1] - points[0][1]) / (points[-1][0] - points[0][0])
+        eta['rate_per_second'] = round(rate, 4) if rate > 0 else None
     elif done is None or total is None or total <= 0 or done > total:
         pass
     elif done == total:
         eta.update(state="finalizing", reason="finalizing")
+    elif row.get('kind') == 'drive_direct_packs' and (
+            len(points) < 3 or points[-1][0] - points[0][0] < 120 or
+            sum(number(row['metrics'].get(key)) or 0 for key in (
+                'drive_direct_latest_completed', 'drive_direct_history_completed')) < 2):
+        # One large transfer excludes metadata, version indexing and quota
+        # pauses. It cannot estimate the elapsed time of the remaining queue.
+        eta.update(state='sampling', reason='sampling')
     elif len(points) < 2 or points[-1][0] - points[0][0] < 15:
         eta.update(state="sampling", reason="sampling")
     else:
@@ -3720,9 +6036,28 @@ def _estimate_counter(row: dict, previous: dict, *, now: float) -> tuple[dict, d
             duration = points[-1][0] - points[0][0]
             rate = (points[-1][1] - points[0][1]) / duration
             rates = [(b[1]-a[1])/(b[0]-a[0]) for a, b in zip(points, points[1:]) if b[0] > a[0]]
+            if (row.get('kind') == 'migration_publication' and row.get('phase') == 'routing_and_hashing'
+                    and total and done >= 0.9*total and len(rates) >= 3 and points[-1][0]-points[-3][0] >= 60
+                    and max(rates[-2:]) < rate/3):
+                # Ordered small files can finish before a long tail of large ones.
+                # Use measured tail throughput for the remaining files and bounds.
+                rate = (points[-1][1]-points[-3][1])/(points[-1][0]-points[-3][0])
+                rates = rates[-2:]
             if rate > 0:
                 remaining = total - done
                 seconds = math.ceil(remaining / rate)
+                if (row.get('kind') == 'migration_publication' and row.get('phase') == 'routing_and_hashing'
+                        and done < 0.001*total and seconds > 86400):
+                    metrics = row.get('metrics') or {}
+                    processed = number(metrics.get('processed_source_bytes'))
+                    logical = number(metrics.get('total_source_bytes'))
+                    heavy_prefix = (logical and processed is not None and logical <= 20*processed
+                                    and processed*total >= 10*done*logical)
+                    if heavy_prefix or duration < 180 or sum(item > 0 for item in rates) < 3:
+                        # Large leading files can account for a substantial
+                        # fraction of the bytes but almost none of the paths.
+                        eta.update(state='sampling', reason='sampling', rate_per_second=round(rate, 4))
+                        return eta, history
                 # Work was measured at the source observation, not at this
                 # minute's metadata refresh. Re-reading one receipt must not
                 # slide its absolute deadline forward by another minute.
@@ -3739,6 +6074,22 @@ def _estimate_counter(row: dict, previous: dict, *, now: float) -> tuple[dict, d
     return eta, history
 
 
+def _finmind_census_projection(row, counters):
+    if (row.get('kind') != 'migration_publication' or row.get('subject') != 'finmind-free'
+            or row.get('phase') != 'censusing_source' or counters.get('total_items') is not None):
+        return None
+    metrics = row.get('metrics')
+    if not isinstance(metrics, dict):
+        return None
+    baseline, excluded, projected = (metrics.get('finmind_census_' + k) for k in
+                                    ('previous_files', 'excluded_files', 'estimated_files'))
+    done = counters.get('completed_items')
+    if (all(type(n) is int for n in (baseline, excluded, projected, done)) and excluded >= 0
+            and projected + excluded == baseline and 0 <= done < projected):
+        return projected
+    return None
+
+
 def estimate(row: dict, previous: dict, *, now: float) -> tuple[dict, dict]:
     """Account for both byte work and per-file work within the same phase.
 
@@ -3746,6 +6097,37 @@ def estimate(row: dict, previous: dict, *, now: float) -> tuple[dict, dict]:
     work. Use the slower observed projection, never sum two overlapping costs.
     An unmeasured item rate cannot invent a finite item completion estimate.
     """
+    if row.get('kind')=='personal_drive_offload':
+        eta,history=_estimate_counter({**row,'total_items':None},previous,now=now)
+        if row.get('state')!='running' or eta.get('state')=='stale':
+            return eta,history
+        if (row.get('metrics',{}).get('personal_copy_stalled_waves',0)>=2
+                and row.get('metrics',{}).get('personal_copy_retire_retries',0)>0):
+            eta.update(state='blocked',reason='personal_copy_unconfirmed_retirement',remaining_seconds=None,
+                       fastest_seconds=None,slowest_seconds=None,completion_at_utc=None,rate_per_second=None)
+            return eta,history
+        bounds=row.get('_personal_copy_finish')
+        if (isinstance(bounds,list) and len(bounds)==3 and all(finite(b) is not None for b in bounds)
+                and bounds[0]<=bounds[1]<=bounds[2] and bounds[1]>now and not row['metrics'].get('personal_copy_held')):
+            low,mid,high=[max(1,math.ceil(b-now)) for b in bounds]
+            eta.update(state='estimated',reason=None,remaining_seconds=mid,fastest_seconds=low,slowest_seconds=high,
+                       completion_at_utc=iso(bounds[1]),rate_per_second=None)
+        else:
+            eta.update(state='sampling',reason='personal_copy_retained' if row['metrics'].get('personal_copy_held')
+                       else 'personal_copy_sampling',remaining_seconds=None,fastest_seconds=None,slowest_seconds=None,
+                       completion_at_utc=None,rate_per_second=None)
+        return eta,history
+    if row.get('kind') == 'archive_workspace_reclaim':
+        eta, history = _estimate_counter({**row, 'phase': 'archive_return_cycle', 'total_items': None}, previous, now=now)
+        if not row.get('complete_evidence') and (row.get('metrics', {}).get('archive_return_D_shortfall_bytes') or 0) > 0:
+            eta.update(state='unknown', reason='archive_return_D_capacity', completion_at_utc=None,
+                       remaining_seconds=None, fastest_seconds=None, slowest_seconds=None)
+        return eta, history
+    if (row.get('kind')=='offline_replay_pair' and row.get('subject')=='offline-workset-shioaji-sdk'
+            and row.get('phase') in {'offline_replay_pack', 'offline_replay_retire'}):
+        # File opens, ZIP framing and journalled unlinks scale by file count.
+        # Continue showing bytes, but forecast from actual file completions.
+        return _estimate_counter({**row,'total_bytes':None,'completed_bytes':None},previous,now=now)
     if row.get('kind') in {'d_cold_e_handoff', 'd_cold_e_total'} and number(row.get('total_bytes')):
         # These waves contain a few multi-GiB packs and many tiny objects.
         # Extrapolating their early item rate over the tail invents hours of
@@ -3773,7 +6155,10 @@ def estimate(row: dict, previous: dict, *, now: float) -> tuple[dict, dict]:
         # single-file benchmark outputs. Its item delta measures the complete
         # per-file consumer check and unlink, not just a byte-copy rate.
         return _estimate_counter({**row, 'completed_bytes': None, 'total_bytes': None}, previous, now=now)
-    if row.get('kind') in {'local_testing_cleanup', 'd_testing_cleanup', 'workspace_transport_retirement'} and row.get('complete_evidence') is not True:
+    # The duplicate cohort counts bytes and individual files in a fixed phase,
+    # so it can use the byte and per-file estimates below, including the small-file tail.
+    if (row.get('kind') in {'local_testing_cleanup', 'd_testing_cleanup', 'workspace_transport_retirement'}
+            and not row.get('_duplicate_benchmark_cohort') and row.get('complete_evidence') is not True):
         # A 20-GiB file and an 800k-entry tree are one target each. Their
         # completion count is a useful bar, never a comparable speed sample.
         eta, history = _estimate_counter({**row, 'total_bytes': None, 'total_items': None},
@@ -3784,6 +6169,11 @@ def estimate(row: dict, previous: dict, *, now: float) -> tuple[dict, dict]:
             eta['unit'] = 'bytes'
         if eta['state'] == 'unknown':
             eta['reason'] = 'heterogeneous_workloads'
+        return eta, history
+    projected = _finmind_census_projection(row, row)
+    if projected is not None:
+        eta, history = _estimate_counter({**row, 'total_items':projected, 'total_bytes':None}, previous, now=now)
+        eta['scope'] = 'finmind_source_census_estimate'
         return eta, history
     content = row.get('eta_work')
     if isinstance(content, dict):
@@ -3801,12 +6191,19 @@ def estimate(row: dict, previous: dict, *, now: float) -> tuple[dict, dict]:
     # Encoding content and metadata have separate explicit phases. File-count
     # extrapolation during decoding charges a large file's cost to every tiny
     # receipt. Preserve the general small-file-tail guard for other owners.
-    content_decoding = ((row.get('kind') == 'encoding_stage_retirement'
+    content_decoding = ((row.get('kind') == 'migration_publication'
+                         and row.get('phase') == 'packing_changed_loose_files')
+                        or (row.get('kind') == 'encoding_stage_retirement'
                          and row.get('phase') in {'verify-encoding-stage-files', 'reconstruct-encoding-stage-files'})
+                        or (row.get('kind') == 'offline_replay_pair'
+                            and row.get('phase') in {'offline_replay_hash', 'offline_working_index_metadata', 'offline_replay_pack',
+                                                     'offline_replay_publish'})
                         or (row.get('kind') in {'handoff_source_repack', 'handoff_index_archive', 'offline_repair_archive'}
                             and row.get('phase') == 'handoff_source_packing')
                         or (row.get('kind') in {'handoff_private_d', 'handoff_index_D_storage'}
                             and row.get('phase') == 'handoff_source_D_installing')
+                        or (row.get('kind') == 'finmind_history_handoff'
+                            and row.get('phase') == 'verifying_finmind_D_objects')
                         or (row.get('kind') == 'source_local_repack_queue'
                             and row.get('phase') in {'source_local_E_packing', 'source_local_dedup_packing',
                                                      'source_local_D_installing'}))
@@ -3817,6 +6214,8 @@ def estimate(row: dict, previous: dict, *, now: float) -> tuple[dict, dict]:
         byte_seconds, item_seconds = eta.get('remaining_seconds'), item_eta.get('remaining_seconds')
         if ((number(row.get('completed_bytes')) is None
              and number(row.get('completed_items')) is not None)
+                or (row.get('_duplicate_benchmark_cohort') and eta.get('reason') == 'forecast_overdue'
+                    and item_eta['state'] == 'estimated')
                 or (eta['state'] == 'estimated' and item_eta['state'] == 'estimated'
              and item_seconds > byte_seconds)
                 or (eta['state'] == 'finalizing'
@@ -3881,6 +6280,29 @@ def estimate(row: dict, previous: dict, *, now: float) -> tuple[dict, dict]:
             elif (item_eta.get('state') == 'estimated'
                     and item_eta['remaining_seconds'] > eta['remaining_seconds']):
                 eta = item_eta
+    if row.get('kind')=='offline_replay_pair' and eta.get('state')=='estimated':
+        from scripts.run_bounded_storage_maintenance import (
+            maintenance_work_completion,session_requires_protection,window_override,OFFLINE_OWNER)
+        ignore_window = row.get('_continuous_migration') is True or window_override(OFFLINE_OWNER) is not None
+        days={}
+        def session(day):
+            if day not in days:days[day]=session_requires_protection(day)
+            return days[day]
+        observed=datetime.fromtimestamp(now,timezone.utc)
+        work=eta.get('remaining_seconds')
+        finish=maintenance_work_completion(observed,work,session_on=session,ignore_trading_window=ignore_window)
+        if finish is None:
+            eta.update(state='unknown',reason='progress_pending',remaining_seconds=None,
+                       fastest_seconds=None,slowest_seconds=None,completion_at_utc=None,rate_per_second=None)
+        else:
+            duration=math.ceil(finish.timestamp()-now)
+            eta.update(remaining_seconds=duration,completion_at_utc=iso(finish.timestamp()))
+            for field in ('fastest_seconds','slowest_seconds'):
+                bound=eta.get(field)
+                projected=maintenance_work_completion(observed,bound,session_on=session,
+                    ignore_trading_window=ignore_window) if bound is not None else None
+                eta[field]=math.ceil(projected.timestamp()-now) if projected is not None else None
+            row.setdefault('metrics',{})['candidate_forecast_pause_seconds']=max(0,duration-work)
     return eta, history
 
 
@@ -4221,9 +6643,13 @@ def workspace_transport_tasks(root: Path) -> list[dict]:
                     and worker.get('publication_owner_boundary_verified') is True)
         failed = worker.get('state') == 'worker_reload_failed'
         waiting = worker.get('state') == 'waiting_for_original_owner'
+        phase = 'workspace_worker_ready' if accepted else 'workspace_worker_wait'
+        if waiting and worker.get('candidate_polling') is True:
+            phase = ('workspace_worker_readers_verified' if worker.get('polling_readers_verified') is True
+                     else 'workspace_worker_polling')
         rows.append(task('workspace_worker_handoff', 'E-worker',
             state='completed' if accepted else 'blocked' if failed else 'waiting' if waiting else 'unknown',
-            phase='workspace_worker_ready' if accepted else 'workspace_worker_wait',
+            phase=phase,
             observed=clock(worker), generation=candidate, proof=accepted,
             reason=('owner_retry_limit' if (number(worker.get('failures')) or 0) >= 3
                     else 'worker_reload_failed') if failed else 'original_owner' if waiting else None))
@@ -4749,28 +7175,12 @@ def boot_audit_observation(path: Path) -> dict:
     if isinstance(lake, dict) and lake.get('required') is True:
         for field, code in (
                 ('receipts_fresh', 'lakehouse_receipts_stale'),
+                ('owners_ready', 'lakehouse_required_owner_unavailable'),
                 ('loaded_worker_matches_current_code', 'lakehouse_worker_version_unverified'),
                 ('workflow_queries_verified', 'lakehouse_queries_unverified')):
             if lake.get(field) is False:
                 reasons.append(code)
     return {'observed_at_utc': iso(clock(value)), 'reason_codes': reasons}
-
-
-def _staging_owner_pid(lock_rows: str, device: tuple[int, int], inode: int) -> int | None:
-    """Resolve only one exclusive flock for the exact registered owner inode."""
-    matches = []
-    for line in lock_rows.splitlines():
-        fields = line.split()
-        if len(fields) != 8 or fields[1:4] != ['FLOCK', 'ADVISORY', 'WRITE'] or fields[6:] != ['0', 'EOF']:
-            continue
-        try:
-            major, minor, observed_inode = fields[5].split(':')
-            owner = int(fields[4])
-            if (int(major, 16), int(minor, 16), int(observed_inode)) == (*device, inode) and owner > 0:
-                matches.append(owner)
-        except (ValueError, TypeError):
-            continue
-    return matches[0] if len(matches) == 1 else None
 
 
 def _staging_cgroup_path(group: str) -> str | None:
@@ -5597,6 +8007,164 @@ def workspace_cold_inventory_tasks(repo: Path, workspace: Path) -> list[dict]:
     return [row]
 
 
+def finmind_history_handoff_tasks(workspace: Path) -> list[dict]:
+    from stockagent.data_sync.finmind_history_reader import MOUNT_PROOF, STATE
+
+    state_root = workspace/'migration'/STATE
+    value = metadata(state_root/'progress.json', limit=64*1024)
+    phase = value.get('phase')
+    if (value.get('contract') != STATE or phase not in {
+            'indexing_D_history', 'readback_D_sample', 'verifying_D_history', 'waiting_D_reader_lock',
+            'waiting_D_coverage', 'waiting_full_scope_verification', 'comparing_C_history', 'waiting_reader_cutover',
+            'waiting_E_history_capacity', 'history_readback_failed', 'history_source_difference',
+            'checking_finmind_readers','switching_finmind_readers','verifying_finmind_readers',
+            'retiring_finmind_history_C','C_history_retired'}):
+        return []
+    active = phase in {'indexing_D_history', 'readback_D_sample', 'verifying_D_history', 'comparing_C_history',
+                       'checking_finmind_readers','switching_finmind_readers','verifying_finmind_readers',
+                       'retiring_finmind_history_C'}
+    reasons = {'waiting_D_reader_lock': 'source_publication_owner_busy',
+               'waiting_D_coverage': 'finmind_history_D_shortfall',
+               'waiting_full_scope_verification': 'finmind_history_full_readback_pending',
+               'waiting_reader_cutover': 'finmind_history_reader_acceptance',
+               'waiting_E_history_capacity': 'finmind_history_index_blocked',
+               'history_readback_failed': 'finmind_history_index_blocked',
+               'history_source_difference': 'finmind_history_conflict'}
+    shortfall = value.get('D_count_shortfall')
+    blocked = phase in {'history_readback_failed', 'history_source_difference', 'waiting_E_history_capacity'}
+    cause = value.get('cutover_blocker')
+    if cause in ('finmind_cutover_consumer','finmind_cutover_namespace','finmind_cutover_reference'):
+        reasons[phase] = cause
+        active, blocked = False, True
+    observed, manifest = clock(value), value.get('manifest_sha256')
+    generation = manifest
+    counters = {'done_items': number(value.get('files_completed')), 'total_items': number(value.get('files_total'))}
+    verified = {}
+    if isinstance(manifest, str) and re.fullmatch('[a-f0-9]{64}', manifest):
+        proof = metadata(state_root/'D-recovery'/(manifest+'.json'), limit=64*1024)
+        count = number(proof.get('independently_reconstructed_files'))
+        if (proof.get('contract') == 'all_catalog_incremental_migration_v1'
+                and proof.get('dataset') == 'finmind-free' and proof.get('manifest_sha256') == manifest
+                and isinstance(value.get('snapshot_id'), str) and proof.get('snapshot_id') == value['snapshot_id']
+                and proof.get('full_original_file_reconstruction_verified') is True
+                and count is not None and count == number(proof.get('source_files'))):
+            verified = {'finmind_history_D_verified_files': count,
+                        'finmind_history_D_verified_bytes': number(proof.get('independently_reconstructed_bytes'))}
+    workers = number(value.get('workers'))
+    if phase == 'comparing_C_history' and workers and workers <= 8:
+        generation = (manifest, phase, workers)
+        verified.update(finmind_history_C_workers=workers,
+                        finmind_history_C_reused_files=number(value.get('checkpoint_reused_files')))
+    if value.get('scoped_C_reconstruction') and verified.get('finmind_history_D_verified_files'):
+        scoped = value.get('scoped_C_reconstruction')
+        if isinstance(scoped, dict) and set(scoped) == {'parquet', 'receipts', 'receipt_history'}:
+            amounts = [number(item.get('files')) for item in scoped.values() if isinstance(item,dict)]
+            if len(amounts) == 3 and all(amount is not None for amount in amounts):
+                verified['finmind_history_C_verified_files'] = sum(amounts)
+        ready = metadata(state_root/'reader-handoff.json', limit=64*1024)
+        if (ready.get('contract') == 'stockagent.finmind_fixed_cold_reader_preflight.v1'
+                and ready.get('manifest_sha256') == manifest and ready.get('snapshot_id') == value.get('snapshot_id')
+                and ready.get('compared_originals') == verified.get('finmind_history_C_verified_files')
+                and ready.get('E_lease_released') is True and ready.get('files_verified') == 3):
+            verified['finmind_history_E_preflight_files'] = 3
+            if phase == 'waiting_reader_cutover':
+                reasons[phase] = 'finmind_history_catalog_handoff'
+                deployed = metadata(state_root/'deployed-reader-preflight.json',limit=16384)
+                readers = deployed.get('readers') or {}
+                if (deployed.get('contract') == 'stockagent.finmind_deployed_reader_preflight.v1'
+                        and deployed.get('manifest_sha256') == manifest and deployed.get('isolated_mounts') is True
+                        and deployed.get('reader_activated') is False and isinstance(readers,dict)
+                        and all(isinstance(readers.get(key),dict) and readers[key].get('checked') == count
+                                for key,count in (('downloader',1),('research',3)))):
+                    reasons[phase] = 'finmind_history_deployed_catalog_handoff'
+    if phase == 'verifying_D_history':
+        counters = {}
+        stages = {'load-packed-inventory': 'reading_finmind_D_inventory',
+                  'validate-packed-inventory': 'validating_finmind_D_inventory',
+                  'verify-cold-objects': 'verifying_finmind_D_objects',
+                  'reconstruct-original-pack-files': 'verifying_finmind_D_originals',
+                  'reconstruct-original-files': 'verifying_finmind_D_originals',
+                  'parallel-pack-reconstruction': 'verifying_finmind_D_originals'}
+        if isinstance(manifest, str) and re.fullmatch(r'[a-f0-9]{64}', manifest) and observed is not None:
+            event = metadata(state_root/'D-recovery'/(manifest+'.progress.json'), limit=64*1024)
+            stage, checked = event.get('stage'), clock(event)
+            if (isinstance(stage, str) and stage in stages and stage == value.get('work_stage')
+                    and isinstance(value.get('snapshot_id'), str) and event.get('snapshot_id') == value['snapshot_id']
+                    and event.get('acceptance') is False and checked is not None and 0 <= observed-checked <= 5):
+                phase, generation, observed = stages[stage], (manifest, stage), checked
+                counters = {'done_items': number(event.get('completed_items')),
+                            'total_items': number(event.get('total_items')),
+                            'done_bytes': number(event.get('completed_bytes')),
+                            'total_bytes': number(event.get('total_bytes'))}
+                if stage == 'reconstruct-original-pack-files' and number(event.get('total_objects')):
+                    # These originals are decoded within the enclosing pack
+                    # readback. Keep its measured rate across ZIP member events.
+                    phase = 'verifying_finmind_D_objects'
+                    generation = (manifest, 'verify-cold-objects')
+                    counters = {'done_items': number(event.get('verified_objects')),
+                                'total_items': number(event.get('total_objects')),
+                                'done_bytes': number(event.get('verified_object_bytes')),
+                                'total_bytes': number(event.get('total_object_bytes'))}
+    if phase == 'waiting_reader_cutover':
+        recovery = metadata(state_root/'reader-index-recovery.json', limit=16*1024)
+        state, stamp = recovery.get('state'), clock(recovery)
+        if (recovery.get('contract') == MOUNT_PROOF+'.progress' and recovery.get('manifest_sha256') == manifest
+                and recovery.get('snapshot_id') == value.get('snapshot_id') and state in {'running','waiting','failed'}
+                and stamp is not None and (observed is None or stamp >= observed)):
+            phase, observed, generation = 'reauthenticating_D_history_index', stamp, (manifest, 'mount_reauthentication')
+            active, blocked = state == 'running', state == 'failed'
+            if state != 'running':
+                reasons[phase] = ('source_publication_owner_busy' if recovery.get('error_type') == 'PackedPublicationBusy'
+                                  else 'finmind_history_index_blocked')
+            counters = {'done_items': number(recovery.get('files_completed')),
+                        'total_items': number(recovery.get('files_total')),
+                        'done_bytes': number(recovery.get('completed_bytes')),
+                        'total_bytes': number(recovery.get('total_bytes'))}
+    if phase == 'waiting_reader_cutover':
+        scope = metadata(state_root/'scope-comparison-progress.json', limit=16*1024)
+        stamp, head = clock(scope), scope.get('head')
+        if (scope.get('contract') == STATE+'.full_head_scope.v1' and scope.get('anchor') == manifest
+                and isinstance(head, str) and re.fullmatch('[a-f0-9]{64}', head) and head != manifest
+                and stamp is not None and (observed is None or stamp >= observed)
+                and scope.get('state') in {'running','different'}):
+            active = scope['state'] == 'running'
+            phase = 'checking_finmind_readers' if active else 'history_source_difference'
+            observed, generation, blocked = stamp, (manifest, head), not active
+            counters = {'done_items': number(scope.get('files_completed')), 'total_items': number(scope.get('files_total'))}
+    finished = phase == 'C_history_retired' and value.get('reader_activated') is True and value.get('retirement_complete') is True
+    row = task('finmind_history_handoff', STATE, state='completed' if finished else
+        'running' if active else 'blocked' if blocked else 'waiting',
+        observed=observed, generation=generation, phase=phase, reason=reasons.get(phase), proof=finished, **counters,
+        metrics={**verified, 'finmind_history_readback_samples': number(value.get('samples_readback_verified')),
+                 'finmind_history_missing_members': sum(number(shortfall.get(key)) or 0 for key in
+                      ('parquet', 'receipts', 'receipt_history')) if isinstance(shortfall, dict) else None,
+                 'finmind_history_C_reclaimed': number(value.get('source_files_reclaimed')),
+                 'finmind_history_empty_staging': number(value.get('empty_uncommitted_staging_files'))})
+    retry = number(value.get('next_check_seconds'))
+    if observed is not None and retry is not None and 0 < retry <= 60:
+        row['next_attempt_at_utc'] = iso(observed + retry)
+    rows = [row]
+    staging = metadata(workspace/'migration/finmind-c-readonly-us-minute-e-20261120-v1/redundant-E-retirement.json',
+                       limit=64*1024)
+    stage_state, scope = staging.get('state'), staging.get('scope')
+    if (staging.get('contract') == 'stockagent.finmind_redundant_workspace_retirement.v1'
+            and staging.get('manifest_sha256') == manifest and staging.get('snapshot_id') == value.get('snapshot_id')
+            and stage_state in ('running','completed','completed_with_retained','blocked')
+            and type(staging.get('source_files_deleted')) is int and staging['source_files_deleted'] == 0):
+        scope_rows = staging.get('scopes')
+        counts = scope_rows.get(scope, {}) if isinstance(scope_rows, dict) and isinstance(scope, str) else {}
+        completed = stage_state.startswith('completed')
+        rows.append(task('finmind_workspace_reclaim', STATE, observed=clock(staging),
+            state='completed' if completed else stage_state, proof=completed,
+            phase='finmind_reclaimed_E_stage' if completed else 'finmind_reclaiming_E_stage',
+            generation=(manifest,scope,staging.get('started_at_epoch')),
+            done_items=number(counts.get('shards_checked')), total_items=number(counts.get('shards_total')),
+            reason='source_or_copy_recheck_required' if stage_state == 'blocked' else None,
+            metrics={'finmind_history_E_reclaimed_copy_bytes': number(staging.get('reclaimed_allocated_bytes')),
+                     'finmind_history_E_unmatched_copies': number(staging.get('unmatched'))}))
+    return rows
+
+
 def workspace_cold_comparison_snapshot_tasks(repo: Path, workspace: Path) -> list[dict]:
     """Expose only this fixed, read-only Binance inventory comparison."""
     from scripts import run_workspace_source_staging as queue
@@ -5699,6 +8267,70 @@ def _observe_guest_e_capacity(*, now=None) -> dict:
         return {}
 
 
+OFFLINE_FLOW_STAGES = {
+    'e_copy':('candidate_source_indexed',frozenset({'offline_working_inventory','offline_working_copy',
+        'offline_working_copy_recheck','offline_working_source_check','offline_working_destination_check',
+        'offline_working_directory_clocks','offline_working_repair','reconciling_SDK_remounted_index'})),
+    'e_handoff':('candidate_original_reader_ready',frozenset({'offline_working_reader','offline_working_clocks',
+        'offline_working_reader_files','offline_working_reader_tree'})),
+    'repack':('candidate_E_sealed',frozenset({'offline_working_inventory','offline_replay_hash','offline_working_index_metadata','offline_replay_pack',
+                                         'offline_working_namespace_recheck','offline_working_archive_inventory',
+                                         'offline_minute_images'})),
+    'd_new':('candidate_D_published',frozenset({'offline_replay_publish','offline_minute_images','source_local_history_readback'})),
+    'retire':('candidate_C_retired',frozenset({'offline_replay_retire','offline_retirement_recheck',
+                                              'offline_retirement_dependencies'})),
+    'old_gc':('candidate_E_clean',frozenset({'offline_archive_cleanup'})),
+}
+
+
+def offline_flow_stage(row, identity):
+    """Project existing SDK/research receipts into the same local stage plan.
+
+    A D milestone cannot finish C retirement. Upstream activity cannot promise
+    a downstream ETA. This is display-only and never changes the source task.
+    """
+    if row.get('kind')!='offline_replay_pair':
+        return None
+    metrics=row.get('metrics',{})
+    if identity=='e_copy' and row.get('subject') not in {'offline-workset-finlab-sdk','offline-workset-shioaji-sdk'}:
+        return None
+    if identity=='e_handoff' and metrics.get('candidate_working_set')!=1:
+        return None
+    if identity not in OFFLINE_FLOW_STAGES:
+        return None
+    flag,phases=OFFLINE_FLOW_STAGES[identity]
+    complete=(row['complete_evidence'] or metrics.get(flag)==1
+              or identity=='e_copy' and metrics.get('candidate_sdk_writer_ready')==1)
+    state='completed' if complete else row['state'] if row['state']=='blocked' or row['phase'] in phases else 'waiting'
+    projected={**row,'complete_evidence':bool(complete),'state':state}
+    if complete or row['phase'] not in phases:
+        projected['eta']={**row['eta'],'state':'completed' if complete else 'unknown','completion_at_utc':None}
+    return projected
+
+
+def offline_migration_rollout_tasks(repo: Path) -> list[dict]:
+    value = metadata(repo/'service_data/operations/offline_migration_rollout/status.json')
+    if (value.get('contract') != 'stockagent.offline_migration_checkpoint_rollout.v1'
+            or value.get('force_kill') is not False or clock(value) is None
+            or re.fullmatch('[0-9a-f]{64}', str(value.get('plan_sha256', ''))) is None):
+        return []
+    stage = value.get('state')
+    done = (stage == 'new_owner_adopted' and type(value.get('new_python_pid')) is int
+            and value['new_python_pid'] > 0)
+    waiting = stage == 'waiting_sdk_checkpoint'
+    adopting = stage in {'graceful_stop_requested', 'waiting_owner_exit',
+                         'starting_original_owner', 'waiting_new_owner_lock'}
+    row = task('offline_migration_rollout', value['plan_sha256'],
+        state='completed' if done else 'waiting' if waiting else 'running' if adopting else 'blocked',
+        phase='offline_rollout_done' if done else 'offline_rollout_checkpoint' if waiting
+              else 'offline_rollout_adopting' if adopting else 'offline_rollout_blocked',
+        observed=clock(value), proof=done, done_items=1 if done else None, total_items=1,
+        reason=None if done or adopting else 'offline_reload_checkpoint' if waiting else 'offline_reload_blocked')
+    if not done:
+        row['next_attempt_at_utc'] = iso(timestamp(value.get('next_check_at_epoch')))
+    return [row]
+
+
 def windows_storage_tasks(preparation: Path, *, receipt_root=None, now=None, guest_e_observation=None) -> list[dict]:
     """Observe the pinned native owner; never stop WSL or run a Windows command."""
     now = time.time() if now is None else now
@@ -5707,11 +8339,21 @@ def windows_storage_tasks(preparation: Path, *, receipt_root=None, now=None, gue
     sources = plan.get('native_sources')
     source = sources.get('worker', {}) if isinstance(sources, dict) else {}
     source = source if isinstance(source, dict) else {}
-    target = 3298534883328
+    contract = plan.get('contract')
+    target = plan.get('data_target_bytes')
+    mode = plan.get('mode', 'Compact')
+    legacy_plan = (contract == 'stockagent.windows_c_compaction_e_3tib_preparation.v1'
+                   and target == 3298534883328)
+    current_plan = (contract == 'stockagent.windows_c_compaction_e_preparation.v2'
+                    and type(target) is int and target >= 3298534883328
+                    and target % 1048576 == 0
+                    and (mode == 'ExpandDataOnline' or target <= 3699998982144))
+    online = current_plan and mode == 'ExpandDataOnline'
     sha = source.get('sha256')
     stamp = clock(native) if isinstance(native, dict) else None
     prepared_at = stamp
-    if (plan.get('contract') != 'stockagent.windows_c_compaction_e_3tib_preparation.v1'
+    if (not (legacy_plan or current_plan) or mode not in {'Compact', 'ExpandDataOnline'}
+            or (legacy_plan and mode != 'Compact')
             or plan.get('state') != 'native_semantic_tests_passed_apply_requires_administrator'
             or plan.get('data_target_bytes') != target or not isinstance(sha, str)
             or re.fullmatch(r'[0-9a-f]{64}', sha) is None
@@ -5731,7 +8373,7 @@ def windows_storage_tasks(preparation: Path, *, receipt_root=None, now=None, gue
     data = value.get('data_expansion', {})
     when = clock(value)
     valid = (value.get('contract') == 'stockagent-wsl-storage-maintenance-v1'
-             and value.get('distro') == 'Ubuntu-26.04' and value.get('mode') == 'Compact'
+             and value.get('distro') == 'Ubuntu-26.04' and value.get('mode') == mode
              and str(value.get('script_sha256', '')).lower() == sha
              and isinstance(data, dict) and data.get('distribution') == 'StockAgentData'
              and data.get('target_bytes') == target
@@ -5745,14 +8387,29 @@ def windows_storage_tasks(preparation: Path, *, receipt_root=None, now=None, gue
                     and latest['recovery'])
     data = latest.get('data_expansion', {}) if latest else {}
     data_after = data.get('after')
+    online_readback = data.get('readback')
+    online_before = data.get('guest_before')
+    online_verified = bool(online and latest and latest.get('errors') == []
+        and isinstance(online_readback, dict) and isinstance(online_before, dict)
+        and online_readback.get('uuid') == plan.get('data_uuid')
+        and online_readback.get('block_bytes') == target
+        and online_readback.get('filesystem_bytes') == target
+        and online_readback.get('device') == online_before.get('device')
+        and online_readback.get('boot_id') == online_before.get('boot_id')
+        and bool(online_before.get('boot_id')) and bool(online_before.get('device'))
+        and type(online_before.get('reserved_bytes')) is int
+        and online_readback.get('reserved_bytes') == online_before['reserved_bytes'])
     phase_stamp = clock(data)
     phase_clock_valid = ('observed_at_utc' not in data or
                          (phase_stamp is not None and prepared_at <= phase_stamp <= stamp + 1
                           and phase_stamp <= now + 120))
-    e_done = bool(latest and latest.get('state') in {'compacted-and-boot-verified', 'needs-attention'}
+    e_done = bool(latest and latest.get('state') in {'compacted-and-boot-verified', 'needs-attention',
+                                                   'online-data-expanded-and-verified'}
                   and data.get('state') == 'expanded_and_guest_filesystem_verified'
                   and isinstance(data_after, dict) and data_after.get('virtual_bytes') == target
-                  and isinstance(data.get('readback'), str) and data['readback'] and phase_clock_valid)
+                  and ((online and online_verified) or
+                       (not online and isinstance(data.get('readback'), str) and data['readback']))
+                  and phase_clock_valid)
     before, after = (latest.get('before', {}), latest.get('after', {})) if latest else ({}, {})
     before = before if isinstance(before, dict) else {}
     after = after if isinstance(after, dict) else {}
@@ -5774,15 +8431,19 @@ def windows_storage_tasks(preparation: Path, *, receipt_root=None, now=None, gue
     reason = ('windows_storage_failed' if latest else 'windows_storage_administrator')
     guest = guest_e_observation if isinstance(guest_e_observation, dict) else {}
     guest_at = clock(guest)
+    device_bytes = guest.get('virtual_bytes')
     filesystem_bytes = guest.get('filesystem_bytes')
     guest_capacity = bool(guest.get('filesystem_uuid') == plan.get('data_uuid')
-                          and isinstance(plan.get('data_uuid'), str)
-                          and guest.get('virtual_bytes') == target
+                          and isinstance(plan.get('data_uuid'), str) and plan['data_uuid']
+                          and type(device_bytes) is int and device_bytes >= target
                           and type(filesystem_bytes) is int
-                          and target * 95 // 100 <= filesystem_bytes <= target
+                          and device_bytes * 95 // 100 <= filesystem_bytes <= device_bytes
                           and guest_at is not None and 0 <= now - guest_at <= STALE_SECONDS)
     rows = []
-    for kind, receipt_done in (('workspace_e_resize', e_done), ('workspace_c_compaction', c_done)):
+    phases = [('workspace_e_resize', e_done)]
+    if not online:
+        phases.append(('workspace_c_compaction', c_done))
+    for kind, receipt_done in phases:
         current_guest = kind == 'workspace_e_resize' and guest_capacity
         # A current paired block device and mounted filesystem establish the
         # requested capacity, independently of whether an older maintenance
@@ -5792,7 +8453,8 @@ def windows_storage_tasks(preparation: Path, *, receipt_root=None, now=None, gue
         metrics = ({'reclaimed_allocated_bytes': max(0, before['allocated_bytes'] - measured_after['allocated_bytes'])}
                    if c_done and kind == 'workspace_c_compaction' else {})
         if current_guest:
-            metrics.update(guest_e_capacity_bytes=target, guest_e_filesystem_capacity_bytes=filesystem_bytes,
+            metrics.update(guest_e_capacity_bytes=device_bytes, guest_e_target_bytes=target,
+                           guest_e_filesystem_capacity_bytes=filesystem_bytes,
                            guest_e_capacity_observed_epoch=int(guest_at))
         rows.append(task(kind, sha, state='completed' if done else 'running' if active else 'blocked',
             phase=('windows_storage_capacity_observed' if current_only else 'windows_storage_verified' if done
@@ -5925,7 +8587,8 @@ def d_cold_e_handoff_tasks(workspace: Path, *, workspace_checked=False, now=None
     public_state = ('running' if state in {'copying', 'handoff', 'resuming_handoff'} else
                     'blocked' if state in {'blocked', 'interrupted_batches'} else 'waiting')
     reason = ('d_e_handoff_interrupted' if public_state == 'blocked' else
-              'd_e_owner_busy' if state == 'waiting_original_owner' else None)
+              'd_e_owner_busy' if state == 'waiting_original_owner' else
+              'd_e_wait_E_reclaim' if state == 'waiting_E_headroom' else None)
     if phase == 'd_e_object_handoff':
         journal = metadata(root/(str(generation)+'.handoff.json'))
         removed = journal.get('removed') if isinstance(journal.get('removed'), list) else []
@@ -6103,6 +8766,8 @@ def private_subset_reuse_tasks(workspace: Path, *, workspace_checked=False,
         return []
     reasons = {'pending_turn':'subset_pending_turn', 'original_owner_busy':'subset_owner_busy',
         'waiting_lifecycle':'subset_lifecycle_wait', 'waiting_lifecycle_refresh':'subset_lifecycle_wait',
+        'waiting_source_window':'subset_source_window', 'waiting_source_capacity':'subset_source_capacity',
+        'waiting_source_stable':'subset_source_stable', 'waiting_source_publication_turn':'subset_source_publication_turn',
         'donor_generation_unproven':'subset_donor_unproven', 'capacity_or_volume':'subset_capacity_wait',
         'target_or_donor_changed':'subset_source_mismatch', 'comparison_or_source_error':'subset_error',
         'donor_not_covering_target':'subset_not_covered'}
@@ -6138,6 +8803,7 @@ def private_subset_reuse_tasks(workspace: Path, *, workspace_checked=False,
                 pass
         generation, new_sha = item.get('generation'), item.get('new_manifest_sha256')
         valid_generation = isinstance(generation, str) and re.fullmatch(r'[a-f0-9]{64}', generation) is not None
+        own_layout = item.get('own_layout') is True
         if state == 'published':
             try:
                 if not valid_generation or not isinstance(new_sha, str) or re.fullmatch(r'[a-f0-9]{64}', new_sha) is None:
@@ -6147,12 +8813,14 @@ def private_subset_reuse_tasks(workspace: Path, *, workspace_checked=False,
                         or receipt.get('state') != 'new_D_head_committed_from_exact_E_source'
                         or receipt.get('dataset') != name or receipt.get('private') is not True
                         or receipt.get('old_manifest_sha256') != generation or receipt.get('new_manifest_sha256') != new_sha
-                        or receipt.get('source_mode') != subset.SOURCE_MODE
-                        or receipt.get('source_inventory_sha_compared') is not True
-                        or receipt.get('source_member_sha_streamed') is not False):
+                        or receipt.get('source_mode') != ('D_streamed_to_E_dataset_pack' if own_layout else subset.SOURCE_MODE)
+                        or (not own_layout and (receipt.get('source_inventory_sha_compared') is not True
+                                               or receipt.get('source_member_sha_streamed') is not False))):
                     raise ValueError('publication receipt differs')
                 stage = workspace/'migration/stream-source-repack-v1'/name/generation
                 prepared = stream_repack._prepared_metadata(stage, name, generation)
+                if own_layout and prepared.get('source_member_sha_streamed') is not True:
+                    raise ValueError('independent archive lacks its original source checksum')
                 repack_retirement.check_replacement(cold, stage, name, generation, new_sha,
                                                     receipt['new_snapshot_id'], prepared)
                 current = packed_snapshots.resolve_latest_packed(cold, name, require_objects=False)
@@ -6169,7 +8837,7 @@ def private_subset_reuse_tasks(workspace: Path, *, workspace_checked=False,
         else:
             reason = None if state == 'running' else reasons.get(item.get('reason'))
         progress = item.get('progress') if isinstance(item.get('progress'), dict) else {}
-        phase = ('private_subset_published' if state == 'published' else
+        phase = (('source_local_D_published' if own_layout else 'private_subset_published') if state == 'published' else
                  phases.get(progress.get('stage'), 'private_subset_preparing'))
         if progress.get('stage') in {'installing_D_objects', 'streaming_D_object',
                                      'validating_D_inventory', 'committing_D_head'}:
@@ -6180,12 +8848,19 @@ def private_subset_reuse_tasks(workspace: Path, *, workspace_checked=False,
         done, total = counters.get('done_items'), counters.get('total_items')
         if done is not None and total is not None and done > total:
             counters['done_items'] = counters['total_items'] = None
+        dispatch = {'subset_E_peak_bytes':number(item.get('E_peak_growth_bytes')),
+                    'subset_D_growth_bytes':number(item.get('D_growth_bytes')),
+                    'subset_D_gap_bytes':number(item.get('D_gap_bytes'))}
+        if state == 'published':
+            dispatch.update(source_logical_bytes=number(item.get('logical_bytes')),
+                            subset_committed_epoch=number(clock(receipt)))
         row = task('private_subset_reuse', (name, 'same-root'),
             state='completed' if state == 'published' else state, phase=phase,
             observed=clock(value), generation=(str(generation)+':'+phase) if valid_generation else phase,
             **counters, proof=state == 'published', reason=reason,
-            metrics={'source_logical_bytes':number(item.get('logical_bytes'))} if state == 'published' else None)
+            metrics=dispatch)
         row['subject'] = source_subject(name)
+        row['next_attempt_at_utc'] = iso(timestamp(item.get('retry_at_epoch')))
         rows.append(row)
     return rows
 
@@ -6236,6 +8911,24 @@ def source_local_repack_queue_tasks(workspace: Path, *, workspace_checked=False,
             identities.add((name, expected))
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         pass  # A missing or invalid observation must not block the dashboard.
+    from stockagent.data_sync import packed_snapshots, retained_source_layout, sealed_history_retirement
+    retained_done = {}
+    for name in sorted(retained_source_layout.DATASETS):
+        try:
+            current = packed_snapshots.resolve_latest_packed(Path(cold)/'.local-state/private-history',
+                                                              name, require_objects=False)
+            expected = current.manifest_sha256
+            receipt = retained_source_layout.completion(workspace, name, expected)
+            if receipt is None:
+                continue
+            retained_done[(name, expected)] = (receipt, len(current.manifest['archive']['objects']) + 1)
+            if not any(isinstance(item, dict) and (item.get('dataset'), item.get('expected_manifest_sha256'))
+                       == (name, expected) for item in entries):
+                source = current.manifest['source']
+                entries.append({'dataset': name, 'expected_manifest_sha256': expected, 'origin': 'private_cold',
+                                'state': 'published', 'logical_bytes': source['logical_bytes'], 'files': source['files']})
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            continue
     names, repeated = set(), set()
     for entry in entries:
         if isinstance(entry, dict) and isinstance(entry.get('dataset'), str):
@@ -6269,6 +8962,46 @@ def source_local_repack_queue_tasks(workspace: Path, *, workspace_checked=False,
         is_cold = item.get('origin') in ('cold', 'private_cold')
         priority_clock, priority_fresh = base_priority_clock, base_priority_fresh
         priority_item = priority_rows.get((name, item.get('expected_manifest_sha256')), {})
+        expected_history = item.get('expected_manifest_sha256')
+        if (name in sealed_history_retirement.SCOPES and isinstance(expected_history, str)
+                and re.fullmatch('[a-f0-9]{64}', expected_history)):
+            try:
+                history_done = sealed_history_retirement.completion(workspace, name, expected_history)
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                history_done = None
+            if history_done or priority_fresh and priority_item.get('retire_historical_E') is True:
+                history_state, history_phase, history_reason = 'waiting', 'source_local_history_waiting', 'staging_queued'
+                observed_history, history_counters = priority_clock, {}
+                if history_done:
+                    history_state, history_phase, history_reason = 'completed', 'source_local_history_retired', None
+                    count = number(history_done.get('E_cleanup', {}).get('files_removed'))
+                    history_counters = {'done_items': count, 'total_items': count}
+                    observed_history = timestamp(history_done.get('completed_at_epoch'))
+                elif priority_item.get('state') == 'running':
+                    history_state, history_phase, history_reason = 'running', 'source_local_history_readback', None
+                    event = metadata(workspace/'migration/stream-source-repack-v1'/('prepared-install-'+name+'.progress.json'))
+                    step = event.get('progress')
+                    if (event.get('expected_manifest_sha256') == expected_history and event.get('dataset') == name
+                            and isinstance(step, dict) and clock(event) is not None
+                            and clock(event) >= (timestamp(priority_item.get('started_at_epoch')) or 0)):
+                        observed_history = clock(event)
+                        if step.get('stage') == 'retiring_historical_E':
+                            history_phase = 'source_local_history_retiring'
+                        elif step.get('stage') == 'verifying_historical_D':
+                            history_counters = {'done_bytes':number(step.get('encoded_bytes_validated')),
+                                                'total_bytes':number(step.get('encoded_bytes_total'))}
+                elif priority_item.get('state') == 'waiting_historical_proof':
+                    history_state, history_reason = 'blocked', 'repack_source_integrity'
+                elif priority_item.get('error') in {'owner_busy','relief_reader_busy'}:
+                    history_reason = 'd_e_owner_busy'
+                identity = (name, expected_history) if name in repeated else name
+                row = task('source_local_repack_queue', identity, state=history_state, phase=history_phase,
+                    observed=observed_history, generation=expected_history, proof=history_done is not None,
+                    reason=history_reason, **history_counters)
+                row['subject'] = source_subject(name)
+                row['next_attempt_at_utc'] = iso(timestamp(priority_item.get('retry_after_epoch')))
+                rows.append(row)
+                continue
         if (state == 'retrying' and item.get('reason') == 'repack_foreign_head_wait'
                 and item.get('origin') == 'cold' and item.get('E_prepared') is True
                 and not (priority_fresh and priority_item.get('state') in {'running', 'running_relief'})):
@@ -6277,6 +9010,7 @@ def source_local_repack_queue_tasks(workspace: Path, *, workspace_checked=False,
             if observed_ready is not None:
                 priority_item, priority_clock, priority_fresh = observed_ready, time.time(), True
         priority_live = priority_fresh and priority_item.get('state') == 'running'
+        retain_check = priority_fresh and priority_item.get('retain_existing_layout') is True
         relief_live = priority_fresh and priority_item.get('state') == 'running_relief'
         priority_capacity = (priority_fresh and state in {'waiting', 'retrying'}
                              and priority_item.get('state') in {'waiting_capacity', 'waiting_relief',
@@ -6343,10 +9077,10 @@ def source_local_repack_queue_tasks(workspace: Path, *, workspace_checked=False,
                         'done_items': number(running_progress.get('files_completed')),
                         'total_items': number(progress.get('files_total') if is_cold
                                               else running_progress.get('files_total'))}
-            if is_cold and running_progress.get('stage') in {'installing_D_objects', 'streaming_D_object',
+            if is_cold and running_progress.get('stage') in {'checking_sealed_D_install','installing_D_objects', 'streaming_D_object',
                                                               'validating_D_inventory', 'committing_D_head'}:
                 phase = ('source_local_D_committing' if running_progress['stage'] == 'committing_D_head' else
-                         'source_local_D_validating' if running_progress['stage'] == 'validating_D_inventory' else
+                         'source_local_D_validating' if running_progress['stage'] in {'checking_sealed_D_install','validating_D_inventory'} else
                          'source_local_D_installing')
                 counters = _D_progress_counters(running_progress)
             elif is_cold and running_progress.get('stage') in {'loading_source_inventory',
@@ -6357,6 +9091,10 @@ def source_local_repack_queue_tasks(workspace: Path, *, workspace_checked=False,
                          'writing_E_inventory': 'source_local_E_inventory'}[running_progress['stage']]
                 counters = {'done_items': number(running_progress.get('inventory_items_completed')),
                             'total_items': number(running_progress.get('inventory_items_total'))}
+            elif is_cold and running_progress.get('stage') == 'comparing_historical_inventory':
+                phase = 'historical_comparing'
+                counters = {'done_items':number(running_progress.get('items_completed')),
+                            'total_items':number(running_progress.get('items_total'))}
             elif is_cold and running_progress.get('stage') == 'streaming_source_into_E_packs':
                 phase = 'source_local_E_packing'
                 # An already-running old producer may not report its output
@@ -6370,18 +9108,33 @@ def source_local_repack_queue_tasks(workspace: Path, *, workspace_checked=False,
                     observed = max(observed or 0, inventory_clock)
             elif is_cold and running_progress.get('stage') == 'retiring_prepared_history':
                 phase, counters = 'source_local_prepared_history', {}
-        if priority_live:
+        retained = retained_done.get((name, expected))
+        if retained is not None:
+            retained_receipt, verified_objects = retained
+            state, phase, observed = 'published', 'source_local_D_existing_retained', clock(retained_receipt)
+            counters = {'done_items': verified_objects, 'total_items': verified_objects}
+            priority_live = relief_live = False
+        elif priority_live:
             state, phase = 'running', 'source_local_D_installing'
             selected_progress = metadata(workspace/'migration/stream-source-repack-v1'/('prepared-install-'+name+'.progress.json'))
             current = selected_progress.get('progress')
-            if (selected_progress.get('contract') == 'stockagent.stream_source_local_repack.v1.progress'
+            if retain_check:
+                phase, counters = 'source_local_D_existing_validating', {}
+                started = timestamp(priority_item.get('started_at_epoch'))
+                sampled = clock(selected_progress)
+                if (isinstance(current, dict) and current.get('stage') == 'verifying_retained_D_objects'
+                        and selected_progress.get('dataset') == name
+                        and selected_progress.get('expected_manifest_sha256') == expected
+                        and started is not None and sampled is not None and sampled >= started):
+                    observed, counters = sampled, _D_progress_counters(current)
+            elif (selected_progress.get('contract') == 'stockagent.stream_source_local_repack.v1.progress'
                     and selected_progress.get('dataset') == name
                     and selected_progress.get('expected_manifest_sha256') == item.get('expected_manifest_sha256')
                     and isinstance(current, dict) and current.get('stage') in
-                    {'installing_D_objects', 'streaming_D_object', 'validating_D_inventory', 'committing_D_head'}):
+                    {'checking_sealed_D_install','installing_D_objects', 'streaming_D_object', 'validating_D_inventory', 'committing_D_head'}):
                 observed = clock(selected_progress)
                 phase = ('source_local_D_committing' if current['stage'] == 'committing_D_head' else
-                         'source_local_D_validating' if current['stage'] == 'validating_D_inventory' else
+                         'source_local_D_validating' if current['stage'] in {'checking_sealed_D_install','validating_D_inventory'} else
                          'source_local_D_installing')
                 counters = _D_progress_counters(current)
             else:
@@ -6406,6 +9159,8 @@ def source_local_repack_queue_tasks(workspace: Path, *, workspace_checked=False,
                         'total_bytes': number(item.get('logical_bytes')),
                         'done_items': number(item.get('prepared_files', item.get('files'))),
                         'total_items': number(item.get('files'))}
+            if retain_check:
+                phase, counters = 'source_local_D_existing_waiting', {}
         elif priority_owner_wait:
             state, phase, observed = 'retrying', 'source_local_E_prepared_ready', priority_clock
             item = {**item, 'reason': 'd_e_owner_busy'}
@@ -6413,6 +9168,8 @@ def source_local_repack_queue_tasks(workspace: Path, *, workspace_checked=False,
                         'total_bytes': number(item.get('logical_bytes')),
                         'done_items': number(item.get('prepared_files', item.get('files'))),
                         'total_items': number(item.get('files'))}
+            if retain_check:
+                phase, counters = 'source_local_D_existing_waiting', {}
         elif priority_exclusive_wait:
             state = 'retrying'
             phase = ('source_local_E_local_ready' if priority_item.get('E_temporary_authority_ready') is True
@@ -6687,7 +9444,7 @@ def source_local_promotion_tasks(workspace: Path, *, workspace_checked=False) ->
     return rows
 
 
-def ordinary_archive_tasks(repo: Path, state_root: Path, *, now: float) -> list[dict]:
+def ordinary_archive_tasks(repo: Path, state_root: Path, *, now: float, window_mode='scheduled') -> list[dict]:
     """Read the original retirement owner's small receipt, never its payloads."""
     from stockagent.data_sync import archive_schedule
     settings = metadata(repo/'configs/columnar_storage.json').get('dataset_version_lifecycle', {})
@@ -6698,7 +9455,8 @@ def ordinary_archive_tasks(repo: Path, state_root: Path, *, now: float) -> list[
         return []
     value = metadata(state_root/'status.json', limit=4*1024**2)
     allowed = (archive_schedule.allows_start(now, window)
-               or settings.get('ordinary_history_migration_catchup') is True)
+               or window_mode == 'continuous' or window_mode == 'scheduled'
+               and settings.get('ordinary_history_migration_catchup') is True)
     enrolled = value.get('contract') == 'stockagent.ordinary_archive_cycle.v1'
     completed = value.get('completed', {}) if enrolled else {}
     owners = value.get('owners', []) if enrolled else []
@@ -6706,14 +9464,24 @@ def ordinary_archive_tasks(repo: Path, state_root: Path, *, now: float) -> list[
     protected = sum(number(row.get('coverage_protected_versions')) or 0
                     for row in completed.values() if isinstance(row, dict))
     running = allowed and enrolled and value.get('state') == 'running'
+    # The original owner retains a previous generation's completion while it
+    # validates a changed head. That old cache entry is not this pass's finish.
+    current = value.get('current')
+    rechecking = (isinstance(current, dict) and value.get('state') in {'running', 'waiting'}
+                  and current.get('authority') in {'public', 'private'}
+                  and isinstance(current.get('dataset'), str)
+                  and current['authority']+'/'+current['dataset'] in completed)
     row = task('ordinary_archive', 'whole-source-roots',
         state='running' if running else 'waiting',
         phase='ordinary_archive_check' if allowed else 'ordinary_archive_wait',
         observed=clock(value) if enrolled else None, generation=value.get('day'),
-        done_items=len(completed) if enrolled else None, total_items=len(owners) if enrolled else None,
-        reason='ordinary_archive_window' if not allowed else 'ordinary_archive_protected' if protected
-               else 'ordinary_archive_owner_busy' if str(value.get('reason','')).startswith('retirement owner busy:')
-               else 'ordinary_archive_retry' if value.get('state') == 'waiting' else None,
+        done_items=max(0, len(completed)-int(rechecking)) if enrolled else None,
+        total_items=len(owners) if enrolled else None,
+        reason='ordinary_archive_window' if not allowed
+               else 'ordinary_archive_owner_busy' if value.get('state') == 'waiting'
+                    and str(value.get('reason','')).startswith('retirement owner busy:')
+               else 'ordinary_archive_retry' if value.get('state') == 'waiting' and value.get('reason')
+               else 'ordinary_archive_protected' if protected else None,
         metrics={'ordinary_history_versions_removed':number(totals.get('versions_removed')),
                  'ordinary_history_reclaimed_bytes':number(totals.get('estimated_allocated_bytes_reclaimed')),
                  'ordinary_history_coverage_protected':protected})
@@ -6724,16 +9492,121 @@ def ordinary_archive_tasks(repo: Path, state_root: Path, *, now: float) -> list[
 
 def packed_archive_placement_tasks(state_root: Path) -> list[dict]:
     """Use only the bounded local owner receipt; never stat archive payloads."""
+    rows = []
+    from stockagent.data_sync import packed_object_placement as placement, packed_archive_headroom as reclaim
+    policy = placement.load_policy() if state_root == placement.STATE else None
+    request = reclaim.workspace_request(policy) if policy else None
+    drain = policy is not None and reclaim.single_cold_volume(policy)
+    if drain and request is None:
+        request = {'requested_at_epoch': 0, 'available_bytes': policy['reserve_bytes']}
+    if request is not None:
+        current = metadata(state_root/'workspace-headroom.json')
+        target = request['available_bytes']
+        if (current.get('contract') != reclaim.CONTRACT
+                or current.get('requested_at_epoch') != request['requested_at_epoch']
+                or current.get('required_available_bytes') != target
+                or drain and current.get('cold_residency') != 'D'):
+            current = {}
+        try:
+            fs = os.statvfs(policy['workspace_root'])
+            available = fs.f_bavail*fs.f_frsize
+        except OSError:
+            available = None
+        stage = current.get('state')
+        active_stage = choice(current.get('return_stage'), {'copying_D','verifying_D','retiring_E'})
+        reclaimed = number(current.get('reclaimed_E_allocated_bytes')) or 0
+        ready = stage == 'headroom_ready' and available is not None and available >= target
+        remaining = number(current.get('remaining_archive_bytes'))
+        remaining_items = number(current.get('remaining_archive_objects'))
+        if drain:
+            ready = stage == 'cold_resident' and remaining == remaining_items == 0
+        completed = number(current.get('completed_bytes')) if drain else reclaimed
+        completed_items = number(current.get('completed_objects'))
+        if drain:
+            total_bytes = completed+remaining if None not in (completed,remaining) else None
+        else:
+            total_bytes = reclaimed if ready else reclaimed+max(0,target-available) if available is not None else None
+        running = stage in {'checking','returning'}
+        calibration = metadata(state_root/'workspace-headroom-calibration.json')
+        low = number(calibration.get('low_bytes_per_second'))
+        high = number(calibration.get('high_bytes_per_second'))
+        stamp = clock(calibration)
+        if (calibration.get('contract') != reclaim.CONTRACT+'.calibration'
+                or calibration.get('requested_at_epoch') != request['requested_at_epoch']
+                or stamp is None or not 0 <= time.time()-stamp <= 86400
+                or low is None or high is None or not 0 < low <= high):
+            low = high = None
+        phase = ('archive_return_ready' if ready else 'archive_return_wait' if not running
+                 else {'verifying_D':'archive_return_verify', 'retiring_E':'archive_return_retire'}
+                 .get(active_stage, 'archive_return_copy'))
+        row = task('archive_workspace_reclaim','D-residency' if drain else 'workspace',
+            state='completed' if ready else 'running' if running else 'blocked' if stage == 'blocked' else 'waiting',
+            phase=phase,
+            generation=(request['requested_at_epoch'], target),
+            observed=clock(current) or request['requested_at_epoch'] or None,
+            done_bytes=completed, total_bytes=total_bytes,
+            done_items=completed_items, total_items=(completed_items+remaining_items
+                if drain and completed_items is not None and remaining_items is not None else None), proof=ready,
+            reason=None if ready or running else 'archive_return_D_capacity'
+                if current.get('error_type') == 'D_capacity' else 'archive_return_E_reader'
+                if current.get('error_type') == 'E_reader' else 'archive_return_failed'
+                if stage == 'blocked' else 'archive_return_owner',
+            metrics={'archive_headroom_available_bytes':available,
+                     'archive_remaining_bytes':remaining if drain else None,
+                     'archive_headroom_required_bytes':target,'archive_E_reclaimed_bytes':reclaimed,
+                     'archive_return_pack_bytes':number(current.get('active_object_bytes')) if running else None,
+                     'archive_return_pack_copied_bytes':number(current.get('active_object_copied_bytes')) if running else None,
+                     'archive_return_low_bytes_per_second':low, 'archive_return_high_bytes_per_second':high})
+        if drain:
+            from stockagent.data_sync.storage_monitor import public_return_capacity
+            recovery = public_return_capacity(metadata(Path('/var/lib/stockagent-cold-tiers/return-capacity.json')),
+                                              now=time.time())
+            if recovery is not None:
+                row['metrics']['archive_D_reclaimed_bytes'] = recovery['reclaimed_D_allocated_bytes']
+        rows.append(row)
+    headroom = metadata(state_root/'headroom.json')
+    if headroom.get('contract') == 'stockagent.packed_archive_headroom.v1':
+        phase = headroom.get('state')
+        sdk_done = False
+        if policy:
+            from stockagent.data_sync.offline_replay_policy import completed
+            sdk = metadata(Path(policy['workspace_root'])/'migration/offline-replay-pairs-v1'/reclaim.SDK/'status.json')
+            sdk_done = completed(sdk, reclaim.SDK) and sdk.get('source_identity') == headroom.get('sdk_source_identity')
+        ready = phase == 'headroom_ready' or sdk_done
+        running = phase in {'checking', 'returning'}
+        row = task('archive_workspace_headroom', 'shioaji-sdk',
+            state='completed' if ready else 'running' if running else 'blocked' if phase == 'blocked' else 'waiting',
+            phase='archive_return_sdk_finished' if sdk_done else 'archive_return_ready' if ready
+                else 'archive_return_copy' if running else 'archive_return_wait',
+            observed=clock(sdk) if sdk_done else clock(headroom), generation=headroom.get('sdk_source_identity'),
+            done_bytes=number(headroom.get('streaming_bytes', headroom.get('completed_bytes'))),
+            total_bytes=number(headroom.get('total_bytes')),
+            done_items=number(headroom.get('completed_objects')), proof=ready,
+            reason=None if running or ready else 'offline_replay_native_bridge'
+                if 'no verified local wsl interop bridge' in str(headroom.get('reason','')).lower()
+                else 'archive_return_owner' if phase in {'waiting','waiting_next_wave'} else 'archive_return_failed',
+            metrics={'archive_headroom_available_bytes':number(headroom.get('available_bytes')),
+                     'archive_headroom_required_bytes':number(headroom.get('required_available_bytes')),
+                     'archive_E_reclaimed_bytes':number(headroom.get('reclaimed_E_allocated_bytes'))})
+        row['subject']='offline-workset-shioaji-sdk'
+        rows.append(row)
+    if drain:
+        return rows
     value = metadata(state_root/'status.json')
     if value.get('contract') != 'stockagent.packed_object_placement.v1.queue':
-        return []
-    rows = []
+        return rows
     if value.get('state') == 'waiting_reader_rollout':
         rows.append(task('packed_archive_placement', 'reader-rollout', state='waiting',
                          phase='archive_tier_wait', observed=clock(value), reason='archive_reader_rollout'))
     entries = value.get('entries')
     if not isinstance(entries, list):
         entries = []
+    current = {entry.get('dataset'): entry for entry in entries
+               if isinstance(entry, dict) and isinstance(entry.get('dataset'),str)}
+    retained = value.get('dataset_observations')
+    if isinstance(retained, dict):
+        entries = [entry for name,entry in list(retained.items())[:128]
+                   if isinstance(entry,dict) and entry.get('dataset')==name and name not in current] + entries
     totals = value.get('totals', {}).get('datasets', []) if isinstance(value.get('totals'), dict) else []
     for entry in entries[:128]:
         if not isinstance(entry, dict) or source_subject(entry.get('dataset')) is None:
@@ -6745,8 +9618,22 @@ def packed_archive_placement_tasks(state_root: Path) -> list[dict]:
         total_items = number(progress.get('total_objects', entry.get('objects_in_wave')))
         completed = (entry.get('state') == 'wave_completed' and total is not None and total > 0
                      and done == total and done_items == total_items)
+        head_done = (entry.get('state') == 'current_head_placed_or_shared'
+            and number(entry.get('current_head_objects')) not in {None,0}
+            and number(entry.get('already_placed_objects')) == number(entry.get('current_head_objects'))
+            and number(entry.get('already_placed_bytes')) == number(entry.get('current_head_bytes'))
+            and all(number(entry.get(key)) == 0 for key in
+                    ('remaining_objects','remaining_bytes','pending_handoffs','shared_D_names_retained',
+                     'oversized_objects_retained','historical_missing_objects')))
+        if head_done:
+            done=total=number(entry['current_head_bytes'])
+            done_items=total_items=number(entry['current_head_objects'])
+            completed=True
         checking = entry.get('state') == 'checking'
-        running = checking or entry.get('state') == 'running'
+        # A previous interrupted cohort is not live merely because the same
+        # owner now processes another dataset. Retain counters and its clock.
+        historical_observation = entry.get('dataset') not in current
+        running = not historical_observation and (checking or entry.get('state') == 'running')
         reason = None if running or completed else (
             'archive_retirement_turn' if entry.get('wait_kind') == 'retirement_turn' else
             'archive_tier_capacity' if entry.get('error_type') == 'CapacityDeferred'
@@ -6756,10 +9643,10 @@ def packed_archive_placement_tasks(state_root: Path) -> list[dict]:
         row = task('packed_archive_placement', entry['dataset'],
             state='completed' if completed else 'running' if running else
                   'blocked' if entry.get('state') == 'blocked' else 'waiting',
-            phase='archive_tier_check' if checking else 'archive_tier_done' if completed else 'archive_tier_handoff'
+            phase='archive_head_done' if head_done else 'archive_tier_check' if checking and running else 'archive_tier_done' if completed else 'archive_tier_handoff'
                   if progress.get('stage') == 'E_archive_registered_D_name_retired'
                   else 'archive_tier_copy' if running else 'archive_tier_wait',
-            observed=clock(value), generation=(entry.get('manifest_sha256'), progress.get('wave_identity')),
+            observed=clock(entry) or clock(value), generation=(entry.get('manifest_sha256'), progress.get('wave_identity')),
             done_bytes=done, total_bytes=total, done_items=done_items, total_items=total_items,
             proof=completed, reason=reason,
             metrics={'archive_head_bytes': number(entry.get('current_head_bytes')),
@@ -6886,7 +9773,7 @@ def v3_reader_activation_tasks(workspace: Path, *, workspace_checked=False) -> l
                  metrics=metrics, proof=False)]
 
 
-def foreign_head_handoff_tasks(workspace: Path, *, workspace_checked=False) -> list[dict]:
+def foreign_head_handoff_tasks(workspace: Path, *, workspace_checked=False, layout=None, now=None) -> list[dict]:
     """Project bounded handoff journals; never treat them as D retirement."""
     if not workspace_checked:
         return []
@@ -6922,6 +9809,20 @@ def foreign_head_handoff_tasks(workspace: Path, *, workspace_checked=False) -> l
                'foreign_head_completed': completed, 'foreign_head_pending': len(pending)}
     summary = task('foreign_head_handoff', 'bounded-current', state='waiting', phase='foreign_head_queue',
                    observed=clock(status), metrics=metrics, proof=False)
+    stamp = clock(layout) if isinstance(layout, dict) else None
+    now = time.time() if now is None else now
+    inventory = layout.get('dataset_inventory') if isinstance(layout, dict) else None
+    if (isinstance(layout, dict) and layout.get('contract') == 'stockagent.d_pack_layout_inventory.v1.presence'
+            and stamp is not None and -120 <= now-stamp <= 12*3600
+            and isinstance(inventory, list) and len(inventory) <= 20000
+            and any(isinstance(row, dict) and row.get('authority') == 'public'
+                    and row.get('current_layout') == 'mixed' for row in inventory)):
+        # The handoff queue handles exact physical successors only. Other
+        # current source heads cannot disappear from the plan because that
+        # narrower queue is empty. This is observation, never head retirement.
+        summary.update(state='blocked', reason='foreign_head_mixed_sources', inventory_at_utc=iso(stamp))
+    elif not pending and metrics['foreign_head_candidates'] == 0:
+        summary['phase'] = 'foreign_head_idle'  # Queue liveness, never a claim that every head is covered.
     rows = [summary]
     recovered = status.get('recovered') if isinstance(status.get('recovered'), list) else []
     checked = {(row.get('dataset'), row.get('old_manifest_sha256')) for row in recovered if isinstance(row, dict)
@@ -7060,16 +9961,38 @@ def _retirement_turn_observation(workspace: Path) -> dict | None:
                 else 'retirement_turn_interrupted', proof=False)
 
 
+def _history_repair_metrics(value, dataset, original_sha):
+    repair = value.get('missing_anchor_repair') if isinstance(value, dict) else None
+    if not isinstance(repair, dict):
+        return {}
+    from stockagent.data_sync.stream_repack import _identity
+    if (repair.get('contract') != 'stockagent.missing_anchor_exact_coverage_repair.v1'
+            or repair.get('identity_sha256') != _identity(repair)
+            or repair.get('dataset') != dataset or repair.get('original_repack_sha256') != original_sha
+            or repair.get('coverage_contract') != 'stockagent.fixed_inventory_path_coverage.v1.values'
+            or repair.get('original_anchor_recovered') is not False or repair.get('apply') is not True):
+        return {}
+    count = number(repair.get('coverage_protected_versions'))
+    observed = timestamp(repair.get('observed_at_epoch'))
+    if count is None or observed is None:
+        return {}
+    return {'history_anchor_rebuilt': 1, 'history_unique_versions_retained': count,
+            'history_repair_checked_epoch': int(observed)}
+
+
 def source_repack_retirement_tasks(workspace: Path, *, workspace_checked=False) -> list[dict]:
     from stockagent.data_sync.semantic_link_promotion import FAST_LATEST_DATASETS
     if not workspace_checked:
         return []
     turn = _retirement_turn_observation(workspace)
-    status = metadata(workspace/'migration/source-local-exact-repack/retirement-queue-status.json')
+    # Match the retirement owner's bounded queue. The browser limit applies
+    # after prioritizing active rows, so closed history cannot hide blockers.
+    status = metadata(workspace/'migration/source-local-exact-repack/retirement-queue-status.json',
+                      limit=4 * MAX_METADATA_BYTES)
     if status.get('contract') != 'stockagent.source_local_repack_queue.v1.retirement-status':
         return [turn] if turn else []
     entries = status.get('entries')
-    if not isinstance(entries, list) or len(entries) > 1024:
+    if not isinstance(entries, list) or len(entries) > 4096:
         return [turn] if turn else []
     rows, represented = ([turn] if turn else []), {}
     for item in entries:
@@ -7101,7 +10024,21 @@ def source_repack_retirement_tasks(workspace: Path, *, workspace_checked=False) 
         # Dataset and mode alone collapse different fixed generations into the
         # same browser card. Bind the task ID to the immutable old manifest.
         key = (name, disposition, old)
-        phase = ('source_shared_object_completed' if dedup and state == 'completed' else
+        prior_retirement = item.get('prior_ordinary_retirement')
+        reconciled = (state == 'completed' and isinstance(prior_retirement, dict)
+            and prior_retirement.get('contract') == 'stockagent.prior_ordinary_retirement.v1'
+            and prior_retirement.get('dataset') == name and prior_retirement.get('old_manifest_sha256') == old
+            and prior_retirement.get('completion_scope') == 'exact_old_manifest_only'
+            and prior_retirement.get('new_deletions') is False)
+        empty_sweep = (history and state=='completed' and item.get('reason')=='no_unpinned_history'
+                       and item.get('deleted_bytes')==item.get('deleted_objects')==0
+                       and (re.fullmatch('[a-f0-9]{64}',str(item.get('completed_direct_plan')))
+                            or isinstance(item.get('empty_history_repair'),dict)))
+        phase = ('source_repack_current_head_only' if empty_sweep else
+                 'source_repack_history_dependency_wait' if state == 'waiting_retry'
+                 and item.get('reason') == 'history_anchor_missing' else
+                 'source_repack_retirement_reconciled' if reconciled else
+                 'source_shared_object_completed' if dedup and state == 'completed' else
                  'source_shared_object_working' if dedup else 'source_local_prepared_history' if prepared_history else
                  'source_repack_history_working' if history else 'source_latest_retirement_working' if latest
                  else 'source_repack_retirement_working')
@@ -7111,7 +10048,8 @@ def source_repack_retirement_tasks(workspace: Path, *, workspace_checked=False) 
         if cursor:
             phase = 'source_repack_retirement_unlink' if disposition == 'direct' else 'source_repack_history_unlink'
         row = task('source_object_dedup' if dedup else 'source_repack_retirement', key, state=public_state,
-                   phase=phase, observed=cursor.get('observed', clock(status)),
+                   phase=phase, observed=timestamp(prior_retirement.get('completed_at_epoch')) if reconciled
+                       else cursor.get('observed', clock(status)),
                    generation=old+':'+cursor['plan_generation'] if cursor else old, proof=state == 'completed',
                    reason=item.get('reason') if state == 'waiting_retry' else
                           'staging_queued' if state == 'waiting' else None,
@@ -7130,6 +10068,11 @@ def source_repack_retirement_tasks(workspace: Path, *, workspace_checked=False) 
                             **({'duplicate_encoded_bytes_pending': number(item.get('logical_bytes'))}
                                if dedup and state != 'completed' else {})})
         row['subject'] = source_subject(name)
+        repaired_metrics = _history_repair_metrics(item, name, old)
+        if repaired_metrics:
+            row['metrics'].update(repaired_metrics)
+            row['phase'] = ('source_repack_history_retained' if repaired_metrics['history_unique_versions_retained']
+                            else 'source_repack_history_repaired')
         row['next_attempt_at_utc'] = iso(timestamp(item.get('retry_after_epoch')))
         rows.append(row)
         represented[(name, old, disposition)] = row
@@ -7169,6 +10112,8 @@ def source_repack_retirement_tasks(workspace: Path, *, workspace_checked=False) 
                         history_key = (directory.name, value['old_manifest_sha256'], 'history')
                         anchor_note = ({'history_anchor_missing': 1}
                             if history_result.get('original_anchor_missing_without_successor') is True else {})
+                        anchor_note.update(_history_repair_metrics(history_result, directory.name,
+                                                                   value['old_manifest_sha256']))
                         if history_key in represented:
                             represented[history_key]['metrics'].update({
                                 'history_cumulative_reclaimed_bytes': number(history_result.get('estimated_allocated_bytes_reclaimed')),
@@ -7176,7 +10121,9 @@ def source_repack_retirement_tasks(workspace: Path, *, workspace_checked=False) 
                                 'history_cumulative_observed_epoch': int(history_stamp), **anchor_note})
                         else:
                             history_row = task('source_repack_retirement', (directory.name, 'history', value['old_manifest_sha256']), state='completed',
-                                phase='source_repack_history_working', observed=history_stamp,
+                                phase=('source_repack_history_retained' if anchor_note.get('history_unique_versions_retained')
+                                       else 'source_repack_history_repaired' if anchor_note.get('history_anchor_rebuilt')
+                                       else 'source_repack_history_working'), observed=history_stamp,
                                 generation=str(value['old_manifest_sha256']), proof=True,
                                 done_bytes=size, total_bytes=size, done_items=count, total_items=count,
                                 metrics={'estimated_reclaimed_allocated_bytes': number(history_result.get('estimated_allocated_bytes_reclaimed')),
@@ -7355,19 +10302,35 @@ def _apply_stream_D_capacity(rows, cold, *, now):
                         row['phase'] = 'source_local_E_prepared_ready'
 
 
-def _apply_source_capacity_recheck(rows, cold, *, now):
+def _apply_source_capacity_recheck(rows, cold, *, now, workspace=None, backing=None):
     """Keep an old capacity failure distinct from a fresh scheduler admission."""
-    stamp = clock(cold) if isinstance(cold, dict) else None
-    available = number(cold.get('available_bytes')) if isinstance(cold, dict) else None
-    fresh = (isinstance(cold, dict) and cold.get('state') == 'measured' and available is not None
-             and stamp is not None and now-STALE_SECONDS <= stamp <= now+120)
+    observations = {'physical_capacity': _current_volume_capacity(cold,now)}
+    guest, physical = _current_volume_capacity(workspace,now), _current_volume_capacity(backing,now)
+    if guest is not None and physical is not None:
+        observations['staging_capacity'] = min(guest[0], physical[0]), min(guest[1], physical[1])
     for row in rows:
         minimum = row.pop('_capacity_recheck_minimum', None)
         previous = row.pop('_capacity_recheck_observed', None)
-        if (fresh and row.get('kind') == 'migration_dependency' and row.get('reason') == 'physical_capacity'
-                and minimum is not None and minimum > 0 and previous is not None
-                and stamp > previous and available >= minimum):
-            row.update(state='waiting', phase='source_capacity_recheck', reason='capacity_recheck_due')
+        source_busy = row.pop('_capacity_recheck_source_busy', False)
+        reason = row.get('reason')
+        observation = observations.get(reason)
+        if (observation is not None and row.get('kind') == 'migration_dependency'
+                and minimum is not None and minimum > 0 and previous is not None and observation[0] > previous):
+            stamp, available = observation
+            staging = reason == 'staging_capacity'
+            tier = 'E' if staging else 'D'
+            if f'source_{tier}_required_bytes' in row['metrics']:
+                row['metrics'][f'source_{tier}_observed_bytes'] = available
+                row['observed_at_utc'] = iso(stamp)
+            if available >= minimum:
+                next_reason = 'capacity_recheck_source_busy' if source_busy else 'capacity_recheck_due'
+                if row.get('phase') == 'packing_changed_small_files':
+                    row.update(completed_items=None, total_items=None, completed_bytes=None, total_bytes=None)
+                row.update(state='waiting', phase='source_capacity_recheck',
+                           reason='workspace_'+next_reason if staging else next_reason)
+                retry_at = timestamp(row.get('next_attempt_at_utc'))
+                if retry_at is not None and retry_at <= now:
+                    row['next_attempt_at_utc'] = None
 
 
 def apply_legacy_archive_deadline(row: dict):
@@ -7417,14 +10380,311 @@ def apply_refresh_priority_boundary(row: dict, *, now: float, repo: Path):
                    fastest_seconds=None, slowest_seconds=None, completion_at_utc=None, rate_per_second=None)
 
 
+def _apply_archive_return_capacity(rows, cold, *, now):
+    """Apply the observer's bounded D sample to the same E reclaim snapshot."""
+    if not isinstance(cold, dict) or cold.get('state') != 'measured':
+        return
+    stamp = clock(cold)
+    D_available = number(cold.get('available_bytes'))
+    if D_available is None or stamp is None or not now-STALE_SECONDS <= stamp <= now+120:
+        return
+    from stockagent.data_sync.packed_archive_headroom import D_RESERVE_BYTES, D_return_budget
+    budget = D_return_budget(D_available)
+    for row in rows:
+        if row['kind'] != 'archive_workspace_reclaim':
+            continue
+        metrics = row['metrics']
+        E_available = number(metrics.get('archive_headroom_available_bytes'))
+        target = number(metrics.get('archive_headroom_required_bytes'))
+        # Once the current pack is installed on D, its source still contributes
+        # to the E gap. Deduct it provisionally while its readback is in flight.
+        installed = (number(metrics.get('archive_return_pack_bytes')) or 0
+                     if row['phase'] in {'archive_return_verify','archive_return_retire'} else 0)
+        remaining = number(metrics.get('archive_remaining_bytes'))
+        if remaining is None and None not in (target, E_available):
+            remaining = max(0, target-E_available)
+        shortage = max(0,remaining-budget-installed) if remaining is not None else None
+        metrics.update(archive_return_D_available_bytes=D_available,archive_return_D_reserve_bytes=D_RESERVE_BYTES,
+                       archive_return_D_writable_bytes=budget,archive_return_D_shortfall_bytes=shortage)
+        if shortage and budget == 0 and row['state'] == 'waiting' and row.get('reason') == 'archive_return_owner':
+            row['reason'] = 'archive_return_D_capacity'
+
+
+def personal_drive_tasks(root: Path) -> list[dict]:
+    data = metadata(root/'status.json', limit=8192)
+    if data.get('contract') != 'stockagent.personal_googlesync_offload.v1.status':
+        return []
+    # Only bounded counters enter the public snapshot. The private SQLite
+    # manifest, Drive IDs, paths, names and raw error strings stay local.
+    counts = data.get('states')
+    states = {'queued','uploaded','intent','retired','absent_after_intent','held','retry'}
+    stages = {'uploading','verifying','retiring','scheduled','waiting','held','folders','completed'}
+    stamp = timestamp(data.get('observed_at_epoch'))
+    stage = data.get('stage')
+    if (not isinstance(counts,dict) or set(counts)-states or stage not in stages or stamp is None
+            or any(not isinstance(v,dict) or any(number(v.get(k)) is None for k in ('bytes','count','allocated'))
+                   for v in counts.values())):
+        return []
+    def total(field, selection):
+        return sum(counts.get(s,{}).get(field,0) for s in selection)
+    size, files = number(data.get('total_bytes')), number(data.get('total_files'))
+    if size != total('bytes',states) or files != total('count',states):
+        return []
+    closed = ('retired','absent_after_intent')
+    cloud = (*closed,'uploaded','intent')
+    metrics = {'personal_copy_cloud_bytes':total('bytes',cloud), 'personal_copy_cloud_files':total('count',cloud),
+               'personal_copy_released_bytes':total('allocated',('retired',)),
+               'personal_copy_held':total('count',('held',)), 'personal_copy_uncounted':total('count',('absent_after_intent',))}
+    finished = stage=='completed' and files==total('count',closed)
+    state = ('completed' if finished else 'blocked' if stage in {'waiting','held'} else
+             'waiting' if stage=='scheduled' else 'running')
+    waiting_reason = {'provider_quota':'drive_provider_limit','windows_bridge_startup':'personal_copy_windows_bridge',
+                      'native_source_check_unconfirmed':'personal_copy_source_check'}
+    reason = ('personal_copy_retained' if stage=='held' else
+              waiting_reason.get(data.get('reason'),'personal_copy_retry') if stage=='waiting' else None)
+    generation = timestamp(data.get('started_at_epoch'))
+    row = task('personal_drive_offload','fixed',state=state,phase='personal_drive_cycle',reason=reason,
+               generation=generation,observed=stamp,proof=finished,metrics=metrics,done_bytes=total('bytes',closed),
+               total_bytes=size,done_items=total('count',closed),total_items=files)
+    projection=metadata(root/'forecast.json',limit=4096)
+    sample_stamp=timestamp(projection.get('observed_at_epoch'))
+    classes=[number(projection.get(k)) for k in ('sampled_classes','pending_classes')]
+    if (generation is not None and projection.get('started_at_epoch')==generation and sample_stamp is not None
+            and generation<=sample_stamp<=stamp+120 and all(c is not None and c<=4 for c in classes)
+            and sum(classes)<=4):
+        metrics.update(personal_copy_sampled_classes=classes[0],personal_copy_pending_classes=classes[1])
+        for field,key_name in (('pending_retire_retries','personal_copy_retire_retries'),('pending_upload_retries','personal_copy_upload_retries'),
+                               ('last_closed_epoch','personal_copy_last_closed_epoch'),('stalled_retire_waves','personal_copy_stalled_waves')):
+            amount=number(projection.get(field))
+            if amount is not None:
+                metrics[key_name]=amount
+        seconds=projection.get('remaining_seconds')
+        if (classes[1]==0 and isinstance(seconds,list) and len(seconds)==3
+                and all(number(n) is not None for n in seconds) and seconds[0]<=seconds[1]<=seconds[2]):
+            row['_personal_copy_finish']=[sample_stamp+n for n in seconds]
+    row['next_attempt_at_utc'] = iso(timestamp(data.get('next_attempt_at_epoch')))
+    phases = {'uploading':'personal_drive_upload','verifying':'personal_drive_verify','retiring':'personal_drive_retire'}
+    if stage not in phases:
+        return [row]
+    wave_bytes = number(data.get('wave_bytes'))
+    done = number(data.get('active_upload_bytes' if stage=='uploading' else 'wave_checked_bytes'))
+    if wave_bytes is None or done is None or done>wave_bytes:
+        return [row]
+    return [row, task('personal_drive_wave','current',state='running',phase=phases[stage],observed=stamp,
+                      generation=(generation,timestamp(data.get('wave_started_at_epoch')),stage,wave_bytes),
+                      done_bytes=done,total_bytes=wave_bytes,done_items=number(data.get('wave_checked_files'))
+                      if stage!='uploading' else None,total_items=number(data.get('wave_files')))]
+
+
+def drive_history_tasks(root: Path) -> list[dict]:
+    """Read only the original owner's small local projections."""
+    contract = 'stockagent.drive_migration_spool.v1'
+    status = metadata(root/'status.json', limit=4096)
+    if status.get('contract') != contract+'.status':
+        return []
+    discovery = metadata(root/'cold-handoff-discovery.json')
+    candidates = discovery.get('candidates')
+    candidates = [row for row in candidates if isinstance(row,dict)] if isinstance(candidates,list) else []
+    review = discovery.get('review')
+    retained = {'current_head', 'pinned', 'referenced_by_other_versions', 'no_exclusive_D_allocation'}
+    review_states = retained | {'parked', 'enrolled', 'identity_unavailable', 'waiting_live_reader',
+                               'verified_for_admission', 'awaiting_original_verification'}
+    if (not isinstance(review, dict) or not set(review) <= review_states | {'count'}
+            or any(type(n) is not int or not 0 <= n <= 256 for n in review.values())
+            or review.get('count') != sum(review.get(key, 0) for key in review_states)):
+        review = {}
+    closed = (bool(review.get('count'))
+              and review['count'] == sum(review.get(key, 0) for key in retained | {'parked'}))
+    stage = status.get('stage')
+    state,phase,reason = 'waiting','drive_waiting',None
+    if stage == 'discovering_D_history':
+        state,phase = 'running','drive_discovery'
+    elif stage == 'verifying_D_history':
+        state,phase = 'running','drive_verifying_local'
+    elif stage == 'waiting_drive_authorization':
+        state,reason = 'blocked','drive_authorization'
+    elif stage == 'waiting_drive':
+        state,reason = 'blocked','drive_provider_limit'
+    elif stage in {'waiting_retry','waiting_D_handoff'}:
+        state,reason = 'blocked','drive_retry'
+    elif (stage == 'holding_D_history' and number(discovery.get('D_runway_shortfall_bytes'))
+          and discovery.get('reclaimable_candidates') == 0):
+        state,phase = 'blocked','drive_history_retained'
+        reason = 'staging_capacity' if discovery.get('E_stage_growth_budget_bytes') == 0 else 'drive_history_reference'
+    elif stage == 'holding_D_history' and closed:
+        state,phase = 'completed','drive_history_retained'
+    elif stage == 'holding_D_history' and (review.get('awaiting_original_verification') or review.get('enrolled')):
+        reason = 'original_owner'
+    elif (stage == 'holding_D_history' and candidates and discovery.get('reclaimable_candidates') == 0):
+        state,phase,reason = 'blocked','drive_history_retained','drive_history_reference'
+    rows = [task('drive_history','overview',observed=clock(status),state=state,phase=phase,reason=reason,
+        proof=state=='completed',
+        metrics={'drive_reclaimed_D_bytes':number(status.get('reclaimed_D_allocated_bytes')),
+                 'drive_parked_versions':number(status.get('parked_releases')),
+                 'drive_verified_history_versions':number(discovery.get('complete_historical_candidates')),
+                 'drive_reclaimable_history_bytes':number(discovery.get('reclaimable_D_allocated_bytes'))})]
+    rows[0]['next_attempt_at_utc'] = iso(timestamp(status.get('next_retry_at_epoch')))
+    if review:
+        rows[0]['metrics'].update(drive_review_count=review['count'],
+            drive_review_parked=review.get('parked',0),
+            drive_review_enrolled=review.get('enrolled',0) + review.get('verified_for_admission',0),
+            drive_review_retained=sum(review.get(key,0) for key in retained | {'waiting_live_reader'}),
+            drive_review_verification_pending=review.get('awaiting_original_verification',0),
+            drive_review_identity_unavailable=review.get('identity_unavailable',0))
+    retained_subjects = {}
+    for row in candidates:
+        owners = row.get('owners')
+        owners = [value for value in owners if isinstance(value,dict)] if isinstance(owners,list) else []
+        dataset = choice(row.get('dataset'),SUBJECTS)
+        if dataset is None:
+            continue
+        if any(owner.get('current') is True for owner in owners):
+            retained_subjects[dataset] = 'drive_current_reference'
+        elif row.get('pinned') is True or any(owner.get('pinned') is True for owner in owners):
+            retained_subjects.setdefault(dataset,'drive_history_pin')
+    for dataset,reason in retained_subjects.items():
+        row = task('drive_history_job', 'retained-'+dataset, observed=clock(discovery),state='blocked',
+                   phase='drive_history_retained',reason=reason)
+        rows.append({**row,'subject':dataset})
+    phases = {'verifying_local':'running', 'verified_local':'completed',
+              'sealing':'running', 'uploading':'running', 'uploaded':'waiting',
+              'checking_references':'running', 'reclaiming_D':'running',
+              'parked':'completed', 'waiting':'blocked', 'downloading':'running',
+              'returning_D':'running', 'returned':'completed', 'previously_retired':'completed'}
+    for path in sorted((root/'jobs').glob('*.json'))[:MAX_TASKS]:
+        job = metadata(path, limit=4096)
+        phase = choice(job.get('phase'),phases)
+        stamp = clock(job)
+        if job.get('contract') != contract+'.job' or phase is None or stamp is None:
+            continue
+        if phase == 'previously_retired' and not (
+                re.fullmatch('[a-f0-9]{64}',str(job.get('disposition_sha256')))
+                and type(job.get('additional_D_bytes_reclaimed')) is int and job['additional_D_bytes_reclaimed']==0
+                and number(job.get('releases')) and job.get('completed_items')==job['releases']==job.get('total_items')):
+            continue
+        started = timestamp(job.get('started_at_epoch'))
+        row = task('drive_history_job',path.stem,observed=stamp,state=phases[phase],
+            phase='drive_'+phase,generation=(path.stem,started),proof=phases[phase]=='completed',
+            done_bytes=number(job.get('completed_bytes')),total_bytes=number(job.get('total_bytes')),
+            done_items=number(job.get('completed_items')),total_items=number(job.get('total_items')),
+            reason=choice(job.get('reason'),REASONS),metrics={
+                'drive_job_versions':number(job.get('releases')) if phase != 'verified_local' else None,
+                'drive_provider_checksum':1 if job.get('verification')=='provider_sha256' else None})
+        rows.append({**row,'subject':choice(job.get('dataset'),SUBJECTS),
+                     'next_attempt_at_utc':iso(timestamp(job.get('next_retry_at_epoch'))),
+                     '_drive_phase_started_epoch':started})
+    return rows
+
+
+def drive_direct_tasks(root: Path) -> list[dict]:
+    status = metadata(root/'direct-packs/status.json', limit=8192)
+    if status.get('contract') != 'stockagent.drive_direct_packs.v1.status':
+        return []
+    wait_reason = ('drive_project_request_limit' if status.get('reason') == 'drive_provider_limit'
+                   and status.get('provider_detail') == 'Drive API project request limit reached'
+                   else choice(status.get('reason'), REASONS))
+    phases = {
+        'uploading':('running', 'drive_direct_uploading', None),
+        'verifying_index':('running', 'drive_direct_indexing', None),
+        'waiting_turn':('waiting', 'drive_waiting', 'original_owner'),
+        'waiting':('blocked', 'drive_waiting', wait_reason),
+        'waiting_evidence':('blocked', 'drive_direct_evidence', 'drive_direct_evidence'),
+        'caught_up':('completed', 'drive_direct_current', None),
+    }
+    stage = choice(status.get('stage'), phases)
+    if stage is None:
+        return []
+    state, phase, reason = phases[stage]
+    metrics = {f'drive_direct_{name}':number(status.get(name,0)) for name in (
+        'latest_total', 'latest_completed', 'history_total', 'history_completed', 'history_retired',
+        'history_already_staged', 'history_recovery_waived',
+        'history_identity_pending', 'deduplicated_bytes', 'history_deduplicated_bytes')}
+    metrics['drive_direct_latest_pending'] = sum(number(status.get(field)) or 0 for field in
+        ('latest_waiting_proof', 'latest_identity_pending'))
+    verified = number(status.get('verified_bytes'))
+    total = number(status.get('total_bytes'))
+    metrics['drive_direct_verified_bytes'] = verified
+    done = min(total, verified+(number(status.get('active_bytes')) or 0)) if (
+        stage == 'uploading' and total is not None and verified is not None) else verified
+    row = task('drive_direct_packs', 'scope', observed=clock(status), state=state,
+        phase=phase, reason=reason, proof=state=='completed', metrics=metrics,
+        generation=(status.get('generation'), status.get('drive_generation', 'shared')),
+        done_bytes=done, total_bytes=total)
+    row['next_attempt_at_utc'] = iso(timestamp(status.get('next_retry_at_epoch')))
+    result = [row]
+    active = status.get('active_release')
+    if isinstance(active, dict):
+        dataset = choice(active.get('dataset'), SUBJECTS)
+        digest = active.get('manifest_sha256')
+        checked, size = number(active.get('verified_bytes')), number(active.get('total_bytes'))
+        if (dataset and isinstance(digest, str) and re.fullmatch('[a-f0-9]{64}', digest)
+                and checked is not None and size is not None and 0 <= checked <= size):
+            open_bytes = (number(status.get('active_bytes')) or 0) if stage == 'uploading' else 0
+            release = task('drive_direct_version', (dataset, digest), observed=clock(status),
+                state=state, phase=phase, reason=reason, proof=False,
+                generation=(digest,status.get('drive_generation', 'shared')),
+                done_bytes=min(size, checked+open_bytes), total_bytes=size)
+            release.update(subject=dataset, next_attempt_at_utc=row['next_attempt_at_utc'])
+            result.append(release)
+    return result
+
+
+def drive_oauth_tasks(root: Path) -> list[dict]:
+    status = metadata(root/'oauth-dedicated/status.json',limit=4096)
+    if status.get('contract') != 'stockagent.drive_oauth_cutover.v1.status':
+        return []
+    steps = {
+        'waiting_credentials':('waiting','drive_oauth_credentials',None),
+        'waiting_login':('waiting','drive_oauth_login',None),
+        'login_incomplete':('blocked','drive_oauth_login','drive_oauth_check_again'),
+        'authorized':('waiting','drive_oauth_verify',None),
+        'verifying':('running','drive_oauth_verify',None),
+        'testing_write':('running','drive_oauth_write',None),
+        'waiting_handoff':('waiting','drive_oauth_handoff','original_owner'),
+        'active':('completed','drive_oauth_active',None),
+        'active_quota_project':('completed','drive_quota_project_active',None),
+        'waiting_verification':('blocked','drive_oauth_verify','drive_provider_limit'
+                                if status.get('reason') == 'provider_limit' else 'drive_oauth_check_again'),
+    }
+    step = choice(status.get('stage'),steps)
+    if step is None:
+        return []
+    state,phase,reason = steps[step]
+    row = task('drive_oauth_cutover','oauth',observed=clock(status),state=state,phase=phase,reason=reason,
+        proof=step in {'active','active_quota_project'},metrics={'drive_oauth_verified_objects':number(status.get('verified_objects')),
+                                       'drive_oauth_verified_indexes':number(status.get('verified_indexes'))})
+    row['next_attempt_at_utc'] = iso(timestamp(status.get('next_retry_at_epoch')))
+    return [row]
+
+
 def collect(repo: Path, config: dict, history: dict, *, now=None, runtime=None,
-            capacities=None) -> tuple[dict, dict]:
-    now = time.time() if now is None else now
+            capacities=None, source_reader=None) -> tuple[dict, dict]:
+    live_clock = now is None
+    now = time.time() if live_clock else now
     options = config.get("operations") if isinstance(config.get("operations"), dict) else {}
+    from stockagent.data_sync import local_migration_window
+    ordinary_state = Path(options.get('ordinary_archive_state_root', local_migration_window.STATE))
+    migration_state = Path(options.get('migration_state_root', local_migration_window.VERSION_STATE))
+    window_policy = (local_migration_window.policy(ordinary_state)
+                     if repo.resolve() == Path(__file__).resolve().parents[2] else {'mode':'scheduled'})
+    continuous = window_policy['mode'] == 'continuous'
+    @lru_cache(maxsize=1)
+    def workspace_ready():
+        # One non-atomic read-only observation shares its E mount identity.
+        # The next collection rechecks; this is never writer/retirement proof.
+        return _source_local_workspace_checked(Path(options['provider_workspace_root']))
+
     queue = Path(options.get("retirement_queue_config", "configs/data_sync/wsl_retirement_queue.json"))
+    drive_state = Path(options.get('drive_history_state_root', '/var/lib/stockagent/drive-migration'))
     sources = [
-        ('ordinary_archive', lambda: ordinary_archive_tasks(repo,
-            Path(options.get('ordinary_archive_state_root', '/var/lib/stockagent/ordinary-archive')), now=now)
+        ('personal_drive_offload', lambda: personal_drive_tasks(Path(options.get('personal_drive_state_root',
+               '/var/lib/stockagent/personal-drive-offload-v1')))
+            if options.get('personal_drive_state_root') or repo.resolve()==Path(__file__).resolve().parents[2] else []),
+        ('drive_history', lambda: [*drive_history_tasks(drive_state), *drive_direct_tasks(drive_state),
+                                   *drive_oauth_tasks(drive_state)]
+            if options.get('drive_history_state_root') or repo.resolve() == Path(__file__).resolve().parents[2] else []),
+        ('offline_migration_rollout', lambda: offline_migration_rollout_tasks(repo)),
+        ('ordinary_archive', lambda: ordinary_archive_tasks(repo, ordinary_state, now=now, window_mode=window_policy['mode'])
             if options.get('ordinary_archive_state_root')
             or repo.resolve() == Path(__file__).resolve().parents[2] else []),
         ('packed_archive_placement', lambda: packed_archive_placement_tasks(
@@ -7436,20 +10696,38 @@ def collect(repo: Path, config: dict, history: dict, *, now=None, runtime=None,
             Path(options.get('cold_scan_retry_receipt', '/var/lib/stockagent-d-cold-scan-retry/latest.json')))
             if options.get('cold_scan_retry_receipt') or repo.resolve() == Path(__file__).resolve().parents[2] else []),
         ("vast_spool", lambda: spool_tasks(repo)),
+        ('remote_archive_format', lambda: remote_archive_format_tasks(repo,
+            Path(options.get('backup_state_root', '/var/lib/stockagent/backup-stream')), now=now)),
         ("registered_backup", lambda: backup_tasks(Path(options.get("backup_state_root", "/var/lib/stockagent/backup-stream")),
             Path(options.get('cold_scan_retry_receipt', '/var/lib/stockagent-d-cold-scan-retry/latest.json')))),
-        ("migration", lambda: migration_tasks(Path(options.get("migration_state_root", "/var/lib/stockagent/lakehouse-control/dataset-versions")),
+        ("migration", lambda: migration_tasks(migration_state,
             repo=repo, recovery_workspace=(Path(options['provider_workspace_root']) if options.get('provider_workspace_root')
-                and _source_local_workspace_checked(Path(options['provider_workspace_root'])) else None), now=now)),
+                and workspace_ready() else None), now=now, continuous_migration=continuous)),
         ("lake_transport_retirement", lambda: lake_transport_tasks(Path(options.get("transport_gc_state_root", "/var/lib/stockagent/lakehouse-control")))),
         ("lifecycle_backup", lambda: lifecycle_backup_tasks(Path(options.get("control_backup_state_root", "/var/lib/stockagent/lakehouse-control")))),
         ("retirement", lambda: retirement_tasks(repo, queue if queue.is_absolute() else repo / queue)),
+        ('frozen_preparation_retirement', lambda: frozen_preparation_retirement_tasks(
+            Path(options.get('frozen_preparation_retirement', '/var/lib/stockagent-storage-pressure/frozen-preparation-retirement.json')),
+            headroom_path=Path(options.get('packed_archive_placement_state_root','/var/lib/stockagent/packed-object-placement'))/'workspace-headroom.json',
+            now=now, capacities=capacities)
+            if options.get('frozen_preparation_retirement') or repo.resolve() == Path(__file__).resolve().parents[2] else []),
+        ('expired_build_restore', lambda: expired_build_restore_tasks(Path(options.get('expired_build_restore',
+            '/var/lib/stockagent-storage-pressure/expired-build-restores.json')))
+            if options.get('expired_build_restore') or repo.resolve() == Path(__file__).resolve().parents[2] else []),
+        ('idle_research_restore', lambda: idle_research_restore_tasks(Path(options.get('idle_research_restore',
+            '/var/lib/stockagent-storage-pressure/idle-research-restores.json')))
+            if options.get('idle_research_restore') or repo.resolve() == Path(__file__).resolve().parents[2] else []),
+        ('capture_relief', lambda: capture_relief_tasks(Path(options.get('capture_relief_directory',
+            '/var/lib/stockagent-storage-pressure')))
+            if options.get('capture_relief_directory') or repo.resolve() == Path(__file__).resolve().parents[2] else []),
+        ('interrupted_carrier_placement', lambda: interrupted_carrier_tasks(now=now)
+            if repo.resolve() == Path(__file__).resolve().parents[2] else []),
         ('local_testing_cleanup', lambda: local_testing_cleanup_tasks(repo,
             Path(options['provider_workspace_root']) if options.get('provider_workspace_root')
-            and _source_local_workspace_checked(Path(options['provider_workspace_root'])) else None)),
+            and workspace_ready() else None)),
         ('vast_testing_cleanup', lambda: vast_testing_cleanup_tasks(
             Path(options['provider_workspace_root']) if options.get('provider_workspace_root')
-            and _source_local_workspace_checked(Path(options['provider_workspace_root'])) else None)),
+            and workspace_ready() else None)),
         ('tw_rescue_original_manifests', lambda: tw_rescue_original_manifest_tasks(now=now)
             if repo.resolve() == Path(__file__).resolve().parents[2] else []),
         ('training_rescue_manifests', lambda: training_rescue_registered_manifest_tasks(now=now)
@@ -7463,6 +10741,7 @@ def collect(repo: Path, config: dict, history: dict, *, now=None, runtime=None,
             Path(options.get('transport_gc_state_root', '/var/lib/stockagent/lakehouse-control')))
             if repo.resolve() == Path(__file__).resolve().parents[2] else []),
         ('d_testing_cleanup', lambda: d_testing_cleanup_tasks(repo)),
+        ('workspace_testing_cleanup',lambda:workspace_testing_cleanup_tasks(repo)),
         ('encoding_stage_retirement', lambda: encoding_stage_tasks(repo,
             Path(options.get('legacy_stage_pruning_root', '/var/lib/stockagent-legacy-artifacts/stage-pruning')))),
         ("receiver", lambda: [receiver_task(Path(config.get("receipt_root", "/srv/stockagent-backup-receipts-lab203")), now=now)]),
@@ -7480,23 +10759,26 @@ def collect(repo: Path, config: dict, history: dict, *, now=None, runtime=None,
     if options.get('workspace_source_staging_config') and options.get('provider_workspace_root'):
         config_path = Path(options['workspace_source_staging_config'])
         config_path = config_path if config_path.is_absolute() else repo / config_path
-        sources.insert(0, ('offline_repair_archive', lambda: offline_repair_archive_tasks(
-            Path(options['provider_workspace_root']),
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
-        sources.insert(0, ('offline_repair_handoff', lambda: offline_repair_followup_tasks(
-            Path(options['provider_workspace_root']),
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
         from scripts import prepare_offline_repair_archive as offline_archive, run_workspace_source_staging as staging_queue
         configured = metadata(config_path).get('sources', [])
+        if (isinstance(configured, list) and any(isinstance(item, dict)
+                and staging_queue.stream_scope(item) == staging_queue.OFFLINE_REPAIR_SCOPE
+                for item in configured)):
+            sources.insert(0, ('offline_repair_archive', lambda: offline_repair_archive_tasks(
+                Path(options['provider_workspace_root']),
+                workspace_checked=workspace_ready())))
+            sources.insert(0, ('offline_repair_handoff', lambda: offline_repair_followup_tasks(
+                Path(options['provider_workspace_root']),
+                workspace_checked=workspace_ready())))
         if (isinstance(configured, list) and any(isinstance(item, dict)
                 and staging_queue.stream_scope(item) == staging_queue.OFFLINE_ROLLBACK_SCOPE
                 for item in configured)):
             sources.insert(0, ('offline_repair_archive_rollback', lambda: offline_repair_archive_tasks(
                 Path(options['provider_workspace_root']), dataset=offline_archive.ROLLBACK_DATASET,
-                workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
+                workspace_checked=workspace_ready())))
             sources.insert(0, ('offline_repair_handoff_rollback', lambda: offline_repair_followup_tasks(
                 Path(options['provider_workspace_root']), dataset=offline_archive.ROLLBACK_DATASET,
-                workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
+                workspace_checked=workspace_ready())))
         sources.insert(0, ('workspace_source_staging', lambda: workspace_source_staging_tasks(
             repo, config_path, Path(options['provider_workspace_root']), now=now)))
         sources.insert(0, ('workspace_source_handoff', lambda: workspace_source_handoff_tasks(repo)))
@@ -7513,56 +10795,61 @@ def collect(repo: Path, config: dict, history: dict, *, now=None, runtime=None,
     if options.get('source_local_candidates') and options.get('provider_workspace_root'):
         sources.insert(0, ('source_local_candidate', lambda: source_local_candidate_tasks(
             Path(options['provider_workspace_root']), options['source_local_candidates'],
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
+            workspace_checked=workspace_ready())))
     if options.get('provider_workspace_root'):
+        sources.insert(0, ('finmind_history_handoff', lambda: finmind_history_handoff_tasks(
+            Path(options['provider_workspace_root'])) if workspace_ready() else []))
         sources.insert(0, ('fred_pin_recovery', lambda: fred_pin_recovery_tasks(
             Path(options['provider_workspace_root']),
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])), now=now)))
+            workspace_checked=workspace_ready(), now=now)))
         sources.insert(0, ('offline_replay_pair', lambda: offline_replay_pair_tasks(
             Path(options['provider_workspace_root']),
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
+            workspace_checked=workspace_ready())))
         sources.insert(0, ('private_subset_reuse', lambda: private_subset_reuse_tasks(
             Path(options['provider_workspace_root']),
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
+            workspace_checked=workspace_ready())))
         sources.insert(0, ('vast_sealed_e_handoff', lambda: vast_sealed_e_handoff_tasks(
             Path(options['provider_workspace_root']),
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
+            workspace_checked=workspace_ready())))
         sources.insert(0, ('staged_cold_attribution', lambda: staged_cold_attribution_tasks(
             Path(options['provider_workspace_root']),
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
+            workspace_checked=workspace_ready())))
+        sources.insert(0, ('historical_source_repack', lambda: historical_source_repack_tasks(
+            Path(options['provider_workspace_root']), workspace_checked=workspace_ready())))
         sources.insert(0, ('handoff_index_archive', lambda: handoff_index_archive_tasks(
             Path(options['provider_workspace_root']),
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
+            workspace_checked=workspace_ready())))
         sources.insert(0, ('handoff_index_coverage', lambda: handoff_index_coverage_tasks(
             Path(options['provider_workspace_root']),
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
+            workspace_checked=workspace_ready())))
         sources.insert(0, ('handoff_source_repack', lambda: handoff_source_repack_tasks(
             Path(options['provider_workspace_root']),
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
+            workspace_checked=workspace_ready())))
         sources.insert(0, ('source_repack_retirement', lambda: source_repack_retirement_tasks(
             Path(options['provider_workspace_root']),
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
+            workspace_checked=workspace_ready())))
         sources.insert(0, ('foreign_head_handoff', lambda: foreign_head_handoff_tasks(
             Path(options['provider_workspace_root']),
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
+            workspace_checked=workspace_ready(),
+            layout=metadata(repo/'artifacts/live/data_monitor/d_pack_layout.json'), now=now)))
         sources.insert(0, ('v3_reader_activation', lambda: v3_reader_activation_tasks(
             Path(options['provider_workspace_root']),
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
+            workspace_checked=workspace_ready())))
         sources.insert(0, ('edge_reader_recovery', lambda: edge_reader_recovery_tasks(
             Path(options['provider_workspace_root']),
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
+            workspace_checked=workspace_ready())))
         sources.insert(0, ('source_local_dedup_legacy_cleanup', lambda: source_local_dedup_legacy_cleanup_tasks(
             Path(options['provider_workspace_root']),
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
+            workspace_checked=workspace_ready())))
         sources.insert(0, ('source_local_repack_queue', lambda: source_local_repack_queue_tasks(
             Path(options['provider_workspace_root']),
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
+            workspace_checked=workspace_ready())))
         sources.insert(0, ('source_local_promotion', lambda: source_local_promotion_tasks(
             Path(options['provider_workspace_root']),
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])))))
+            workspace_checked=workspace_ready())))
         sources.insert(0, ('d_cold_e_handoff', lambda: d_cold_e_handoff_tasks(
             Path(options['provider_workspace_root']),
-            workspace_checked=_source_local_workspace_checked(Path(options['provider_workspace_root'])), now=now)))
+            workspace_checked=workspace_ready(), now=now)))
     if options.get('workspace_relocation_state_root'):
         sources.insert(0,('workspace_transport',lambda:workspace_transport_tasks(Path(options['workspace_relocation_state_root']))))
         sources.insert(0, ('workspace_partial_name_restore', lambda: workspace_partial_name_restore_tasks(
@@ -7594,12 +10881,25 @@ def collect(repo: Path, config: dict, history: dict, *, now=None, runtime=None,
         sources.insert(0, ('d_mount_repair', lambda: d_mount_repair_tasks(Path(options['d_mount_repair_status']))))
     if options.get('remote_return_status'):
         sources.insert(0, ('remote_return', lambda: remote_return_tasks(Path(options['remote_return_status']))))
-    rows = []
-    for kind, read in sources:
+    # The enrolled families only observe independent metadata. Warm this
+    # shared guard before fan-out so concurrent cache misses never duplicate
+    # the same E mount query. Writers and retirement do not use this cache.
+    if options.get('provider_workspace_root'):
+        workspace_ready()
+    def read_source(entry):
+        kind,read=entry
         try:
-            rows.extend(read())
+            return list(source_reader(kind,read,now=now) if source_reader is not None else read())
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
-            rows.append(task(kind, kind, reason="metadata_unavailable"))
+            return [task(kind,kind,reason='metadata_unavailable')]
+    from concurrent.futures import ThreadPoolExecutor
+    rows = []
+    # The fixed roster is bounded; preserve its publication order while four
+    # low-priority readers overlap filesystem/guard latency. No raw payload,
+    # source request or lifecycle mutation is dispatched here.
+    with ThreadPoolExecutor(max_workers=4,thread_name_prefix='storage-receipts') as pool:
+        for observed in pool.map(read_source,sources):
+            rows.extend(observed)
     if options.get('workspace_source_staging_config') and options.get('provider_workspace_root'):
         try:
             from scripts import run_workspace_source_staging as source_queue
@@ -7616,7 +10916,10 @@ def collect(repo: Path, config: dict, history: dict, *, now=None, runtime=None,
     stamp = clock(cold) if isinstance(cold, dict) else None
     available = number(cold.get('available_bytes')) if isinstance(cold, dict) else None
     _apply_stream_D_capacity(rows, cold, now=now)
-    _apply_source_capacity_recheck(rows, cold, now=now)
+    _apply_source_capacity_recheck(rows, cold, now=now,
+                                   workspace=capacities.get('penguin-workspace') if isinstance(capacities, dict) else None,
+                                   backing=capacities.get('penguin-e') if isinstance(capacities, dict) else None)
+    _apply_archive_return_capacity(rows, cold, now=now)
     # Cold-tier compaction writes on D. Backup-stream reserves apply to the
     # enrolled transport filesystem, which can be E; never project those
     # transport limits onto D merely because the backup source is there.
@@ -7639,7 +10942,7 @@ def collect(repo: Path, config: dict, history: dict, *, now=None, runtime=None,
                 row['capacity_checked_at_utc'] = iso(stamp)
     old = history.get("tasks", {}) if history.get("contract") == HISTORY_CONTRACT else {}
     old = old if isinstance(old, dict) else {}
-    plan = schedules()
+    plan = schedules(continuous_migration=True) if continuous else schedules()
     apply_spool_user_pause(rows, metadata(Path('/var/lib/stockagent/cleanup-user-20261107/vast-speculative-spool-pause.json')),
                            plan)
     apply_spool_user_removal(rows,
@@ -7675,11 +10978,21 @@ def collect(repo: Path, config: dict, history: dict, *, now=None, runtime=None,
     owners['workspace_worker_handoff'] = owners.get('workspace_transport', 'unknown')
     owners['d_cold_e_total'] = owners.get('d_cold_e_handoff', 'unknown')
     owners['packed_archive_total'] = owners.get('packed_archive_placement', 'unknown')
+    owners['archive_workspace_reclaim'] = owners.get('packed_archive_placement', 'unknown')
+    owners['offline_sdk_acceptance'] = owners.get('offline_replay_pair', 'unknown')
+    owners['frozen_preparation_retirement'] = owners.get('storage_pressure', 'unknown')
+    owners['expired_build_restore'] = owners.get('storage_pressure', 'unknown')
+    owners['interrupted_carrier_placement'] = owners.get('storage_pressure', 'unknown')
     retirement_owners = [owners.get(kind, 'unknown') for kind in ('source_repack_retirement', 'source_local_repack_queue')]
     owners['source_repack_retirement'] = next((state for state in retirement_owners if state in {'active', 'activating'}),
                                              retirement_owners[0] if retirement_owners[0] != 'unknown' else retirement_owners[1])
     owners['source_object_dedup'] = owners['source_repack_retirement']
     owners['ordinary_archive'] = owners['source_repack_retirement']
+    owners['drive_history_job'] = owners.get('drive_history', 'unknown')
+    owners['drive_direct_packs'] = owners.get('drive_history', 'unknown')
+    owners['personal_drive_wave'] = owners.get('personal_drive_offload', 'unknown')
+    owners['drive_direct_version'] = owners.get('drive_history', 'unknown')
+    owners['migration_sealed_install'] = owners.get('prepared_stream_install', 'unknown')
     owners['offline_repair_D'] = owners.get('handoff_index_D_storage', 'unknown')
     owners['source_replication_pause'] = owners.get('migration', 'unknown')
     owners['catalog_maintenance'] = owners.get('migration', 'unknown')
@@ -7689,12 +11002,41 @@ def collect(repo: Path, config: dict, history: dict, *, now=None, runtime=None,
     # Stable sorting preserves the existing order within each group and the
     # omitted count remains explicit in the response.
     if len(rows) > MAX_TASKS:
-        rows.sort(key=lambda row: row.get('state') == 'completed')
+        cumulative_kinds={'retirement','handoff_source_repack','handoff_index_archive',
+                          'local_testing_cleanup','d_testing_cleanup','workspace_testing_cleanup',
+                          'source_local_dedup_legacy_cleanup','offline_replay_pair'}
+        from stockagent.data_sync.archive_schedule import RESUMABLE_SOURCE_PUBLICATIONS
+        def display_priority(row):
+            if row['kind'] == 'finmind_history_handoff':
+                return -1  # Gateway also inserts its bounded working-set projections.
+            metrics=row.get('metrics') if isinstance(row.get('metrics'),dict) else {}
+            cumulative=(row.get('kind') in cumulative_kinds and row.get('complete_evidence') is True
+                and any((number(metrics.get(key)) or 0)>0 for key in
+                        ('reclaimed_allocated_bytes','discarded_allocated_bytes','E_legacy_reclaimed_allocated_bytes')))
+            important_cache=(row.get('kind')=='minute_reader_cache' or row.get('kind')=='offline_replay_pair'
+                and row.get('subject') in {'offline-workset-minute-parity','offline-workset-finlab-sdk',
+                                          'offline-workset-shioaji-sdk'})
+            catalog_pending = (row.get('kind') in {'migration', 'migration_publication', 'migration_dependency'}
+                               and row.get('state') in {'running', 'waiting', 'blocked'})
+            focused_wave = (row.get('kind') in {'migration_publication','migration_dependency','migration',
+                                                'source_local_repack_queue'}
+                            and row.get('subject') in RESUMABLE_SOURCE_PUBLICATIONS)
+            return (0 if row.get('kind') in {'packed_archive_total','d_cold_e_total',
+                                            'workspace_e_resize','workspace_c_compaction',
+                                            'offline_migration_rollout','archive_workspace_headroom',
+                                            'offline_sdk_acceptance','archive_workspace_reclaim',
+                                            'frozen_preparation_retirement','expired_build_restore',
+                                            'private_subset_reuse','drive_history','drive_history_job','personal_drive_offload','personal_drive_wave',
+                                            'drive_direct_packs','drive_direct_version','drive_oauth_cutover',
+                                            'migration_sealed_install'}
+                    or cumulative or important_cache or catalog_pending or focused_wave
+                    else 1 if row.get('state')!='completed' else 2)
+        rows.sort(key=display_priority)
     updated = {}
     for row in rows[:MAX_TASKS]:
         # This is a fresh metadata read, not a new counter sample, heartbeat
         # from the worker or acceptance proof. Keep the source clock intact.
-        row['checked_at_utc'] = iso(now)
+        row['checked_at_utc'] = row.pop('_source_metadata_observed_at_utc',iso(now))
         row['owner_state'] = (owners.get('opening_perf_cleanup', 'unknown') if row.get('_opening_perf_timer')
                               else owners.get('handoff_index_prepack', 'unknown') if row.pop('_handoff_prepack_owner', False)
                               else owners.get('prepared_stream_install', 'unknown') if row.get('_priority_install_owner')
@@ -7704,6 +11046,14 @@ def collect(repo: Path, config: dict, history: dict, *, now=None, runtime=None,
                 and row['owner_state'] in {'inactive', 'failed'}):
             row['state'] = 'blocked' if row['owner_state'] == 'failed' else 'waiting'
             row['reason'] = 'remote_return_failed' if row['owner_state'] == 'failed' else 'staging_queued'
+        if (row['kind'] == 'archive_workspace_reclaim' and row['state'] == 'running'
+                and row['owner_state'] in {'inactive', 'failed'}):
+            row['state'] = 'waiting'
+            row['reason'] = 'archive_return_failed' if row['owner_state'] == 'failed' else 'archive_return_owner'
+        if (row['kind'] == 'interrupted_carrier_placement' and row['state'] == 'running'
+                and row['owner_state'] in {'inactive', 'failed'}):
+            row['state'] = 'blocked' if row['owner_state'] == 'failed' else 'waiting'
+            row['reason'] = 'archive_return_failed' if row['owner_state'] == 'failed' else 'archive_return_owner'
         if (row['kind'] == 'minute_validation_cache_rebind' and row['state'] == 'running'
                 and row['owner_state'] not in {'active', 'activating'}):
             row['state'] = 'blocked' if row['owner_state'] == 'failed' else 'waiting'
@@ -7760,27 +11110,64 @@ def collect(repo: Path, config: dict, history: dict, *, now=None, runtime=None,
             # The same executor may still be owned by the initial bounded
             # handoff run. An idle timer unit does not establish an idle job.
             row['owner_state'] = 'unknown'
+        duplicate_owner = row.pop('_duplicate_benchmark_owner', False)
+        if duplicate_owner:
+            row['owner_state'] = 'active'
         if row['kind'] == 'd_testing_cleanup' and row['state'] == 'running' and row['owner_state'] not in {'active', 'activating'}:
             row['state'] = 'blocked' if row['owner_state'] == 'failed' else 'waiting'
             row['reason'] = 'dependency' if row['owner_state'] == 'failed' else 'staging_queued'
+        idle_reason=scheduled_archive_idle_reason(row['kind'],plan)
+        if row['state']=='running' and idle_reason is not None and not row.get('complete_evidence'):
+            row.update(state='unknown' if idle_reason=='archive_owner_unobserved' else 'waiting',reason=idle_reason)
+        if (not duplicate_owner and row['state'] in {'running','waiting'} and not row.get('complete_evidence')
+                and scheduled_priority_resume(row['kind'], plan, now=now) is not None):
+            row.update(state='waiting', reason='tw_day_trade_priority_window')
+        if continuous and row['kind'] == 'offline_replay_pair':
+            row['_continuous_migration'] = True
         row["eta"], updated[row["id"]] = estimate(row, old.get(row["id"], {}), now=now)
+        row.pop('_continuous_migration', None)
+        row.pop('_duplicate_benchmark_cohort', None)
+        _attach_sdk_lifecycle_forecast(row,now=now)
         apply_legacy_archive_deadline(row)
-        apply_refresh_priority_boundary(row, now=now, repo=repo)
+        if not continuous:
+            apply_refresh_priority_boundary(row, now=now, repo=repo)
         row.pop("generation", None)  # Private generation binding stays server-side.
     # Kernel PIDs help identify a wrapper's child locally; never persist them
     # into this observer's shared/public snapshot.
     for entry in plan:
         entry.pop('owner_pid', None)
     audit_path = Path(options.get('boot_audit_receipt', '/var/lib/stockagent/boot-recovery/latest.json'))
+    from stockagent.data_sync import archive_schedule
     from stockagent.data_sync.archive_plan import from_config
     from stockagent.data_sync.stream_repack import TARGET_BYTES
     try:
+        if continuous and options.get('provider_workspace_root') and workspace_ready():
+            window_policy['pending'] = local_migration_window.pending_requirements(repo,
+                Path(options['provider_workspace_root']), metadata(ordinary_state/'status.json', limit=4*1024**2),
+                version_state=migration_state, now=now)
+            window_policy['observed_at_epoch'] = now
         archive_policy = from_config(metadata(repo/'configs/columnar_storage.json'),
-            metadata(repo/'configs/data_sync/packed_object_placement.json'), pack_target_bytes=TARGET_BYTES)
+            metadata(repo/'configs/data_sync/packed_object_placement.json'), pack_target_bytes=TARGET_BYTES,
+            migration_window=window_policy)
     except (TypeError, ValueError, KeyError):
         archive_policy = None
+    dispatch = archive_schedule.observe_prepared_dispatch(Path(options['provider_workspace_root']), now) \
+        if options.get('provider_workspace_root') and workspace_ready() else None
+    if dispatch is not None:
+        dispatch['next_check_at_utc'] = next((entry.get('next_check_at_utc') for entry in plan
+            if entry.get('id') == 'prepared_stream_install' and entry.get('timer_active')), None)
+    migration_health = None
+    if (config.get('observer_node_id') == 'penguin' and options.get('provider_workspace_root')
+            and repo.resolve() == Path(__file__).resolve().parents[2]):
+        from stockagent.data_sync import storage_migration_health
+        # Health reads systemd and capacity receipts at this point. The slower
+        # earlier operation census must retain its own start/evidence clocks.
+        migration_health = storage_migration_health.collect(repo, rows, capacities or {}, now=None if live_clock else now,
+                                                            window_policy=window_policy)
     return ({"contract": CONTRACT, "observed_at_utc": iso(now), "tasks": rows[:MAX_TASKS],
              'archive_policy': archive_policy,
+             'prepared_dispatch': dispatch,
+             'migration_health': migration_health,
              "cold_capacity_check": capacity_check,
              "omitted_task_count": max(0, len(rows) - MAX_TASKS),
              "schedules": plan, "owner_locks": locks,
@@ -7834,10 +11221,50 @@ def public_status(value, *, now=None) -> dict:
     observer_stale = generated is None or generated > now + 120 or now - generated > STALE_SECONDS
     rows = []
     raw = value.get("tasks", [])
+    source_generated=None
+    offline_generated=None
+    offline=value.get('offline_replay_projection')
+    if isinstance(offline,dict) and offline.get('contract')=='stockagent.offline_replay_projection.v1':
+        from stockagent.data_sync.offline_replay_policy import ENROLLED, refresh_working_sets
+        rows_enrolled=refresh_working_sets()
+        SUBJECTS.update(_working_set_subjects(rows_enrolled))
+        digest=hashlib.sha256(json.dumps({k:v for k,v in offline.items() if k!='identity_sha256'},
+            sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
+        projected=offline.get('tasks');stamp=timestamp(offline.get('observed_at_utc'))
+        expected={task('offline_replay_pair', name)['id'] for name in ENROLLED}
+        allowed={task('offline_replay_pair',name)['id']:('offline_replay_pair',name) for name in ENROLLED}
+        cache_id=task('minute_reader_cache','offline-workset-minute-parity')['id']
+        allowed[cache_id]=('minute_reader_cache','offline-workset-minute-parity')
+        sdk_id=task('offline_sdk_acceptance','offline-workset-shioaji-sdk')['id']
+        allowed[sdk_id]=('offline_sdk_acceptance','offline-workset-shioaji-sdk')
+        if (offline.get('identity_sha256')==digest and stamp is not None and -120<=now-stamp<=STALE_SECONDS
+                and isinstance(projected,list) and len(expected)<=len(projected)<=len(allowed)
+                and all(isinstance(row,dict) and row.get('id') in allowed
+                        and (row.get('kind'),row.get('subject'))==allowed[row['id']] for row in projected)
+                and len({row['id'] for row in projected})==len(projected)
+                and expected<={row['id'] for row in projected}):
+            projected_ids={row['id'] for row in projected}
+            raw=[*projected,*[row for row in raw if isinstance(row,dict) and row.get('id') not in projected_ids]] if isinstance(raw,list) else projected
+            offline_generated=stamp
+    projection=value.get('staged_source_projection')
+    if isinstance(projection,dict) and projection.get('contract')=='stockagent.staged_source_projection.v1':
+        digest=hashlib.sha256(json.dumps({k:v for k,v in projection.items() if k!='identity_sha256'},
+            sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
+        projected=projection.get('tasks');stamp=timestamp(projection.get('observed_at_utc'))
+        expected=STAGED_SOURCE_TASK_ID
+        if (projection.get('identity_sha256')==digest and stamp is not None and -120<=now-stamp<=STALE_SECONDS
+                and isinstance(projected,list) and len(projected)==1 and isinstance(projected[0],dict)
+                and projected[0].get('kind')=='staged_cold_attribution' and projected[0].get('id')==expected):
+            raw=[projected[0],*[row for row in raw if isinstance(row,dict) and row.get('id')!=expected]] if isinstance(raw,list) else projected
+            source_generated=stamp
     for item in raw[:MAX_TASKS] if isinstance(raw, list) else []:
         if not isinstance(item, dict) or not choice(item.get("kind"), LABELS) or not re.fullmatch(r"[a-f0-9]{24}", str(item.get("id", ""))):
             continue
         kind = item["kind"]
+        row_generated=(source_generated if kind=='staged_cold_attribution' and source_generated is not None
+                       else offline_generated if kind in {'offline_replay_pair','minute_reader_cache','offline_sdk_acceptance'}
+                       and offline_generated is not None else generated)
+        row_observer_stale=(row_generated is None or row_generated>now+120 or now-row_generated>STALE_SECONDS)
         phase = choice(item.get("phase"), PHASES, "working")
         state = choice(item.get("state"), {"running", "waiting", "blocked", "completed", "unknown"}, "unknown")
         proof = item.get("complete_evidence") is True and state == "completed"
@@ -7856,9 +11283,9 @@ def public_status(value, *, now=None) -> dict:
             progress_stale = False
         # Older snapshots have no per-row observation clock. Preserve their
         # conservative behavior until the original observer is upgraded.
-        check_stale = (checked is None or checked > now + 120 or generated is None
-                       or checked > generated + 120 or now - checked > STALE_SECONDS)
-        stale = observer_stale or (check_stale if 'checked_at_utc' in item else progress_stale)
+        check_stale = (checked is None or checked > now + 120 or row_generated is None
+                       or checked > row_generated + 120 or now - checked > STALE_SECONDS)
+        stale = row_observer_stale or (check_stale if 'checked_at_utc' in item else progress_stale)
         if not stale and kind in {'vast_spool', 'bulk_return'} and phase == 'spool_removed_user':
             progress_stale = False  # The confirmed absence has no running counter.
         if (not stale and kind == 'provider_workspace' and state == 'waiting'
@@ -7874,6 +11301,13 @@ def public_status(value, *, now=None) -> dict:
             progress_stale = False
         if not stale and kind == 'provider_originals' and state == 'waiting':
             progress_stale = False  # Fresh root observation, no retirement worker counter yet.
+        source_check_scheduled = not stale and _scheduled_source_check(item, now)
+        if source_check_scheduled:
+            progress_stale = False
+        if not stale and kind == 'finmind_history_handoff' and state in {'waiting', 'blocked'}:
+            # The fixed wait/coverage receipt still diagnoses this exact phase.
+            # A new dashboard check does not advance its last actual work time.
+            progress_stale = False
         if not stale and kind == 'offline_replay_pair' and state == 'waiting' and phase == 'offline_replay_wait':
             progress_stale = False  # A queued future transaction has not emitted its first receipt.
         if (not stale and kind == 'workspace_partial_name_restore' and state == 'waiting'
@@ -7885,7 +11319,8 @@ def public_status(value, *, now=None) -> dict:
             if a is not None and b is not None and a > b:
                 counters["completed_" + metric] = None
         eta_raw = item.get("eta") if isinstance(item.get("eta"), dict) else {}
-        metric = ("bytes" if (kind in {'workspace_controls', 'workspace_transport_retirement', 'provider_workspace',
+        metric = ("items" if kind=='staged_cold_attribution' and counters['total_items'] else
+                  "bytes" if (kind in {'workspace_controls', 'workspace_transport_retirement', 'provider_workspace',
                                        'd_cold_e_handoff', 'd_cold_e_total'}
                               or (kind in {'handoff_source_repack', 'handoff_index_archive', 'offline_repair_archive'}
                                   and phase == 'handoff_source_packing')
@@ -7908,6 +11343,13 @@ def public_status(value, *, now=None) -> dict:
         reason = choice(eta_raw.get("reason"), REASONS, "no_counter")
         if proof:
             eta_state, reason = "completed", None
+        elif source_check_scheduled:
+            source_reason = item.get('reason')
+            eta_state, reason = 'unknown', (source_reason if source_reason in
+                {'source_directory_pending','source_broker_session_reserved','source_broker_login_deferred'}
+                else 'source_directory_pending')
+        elif not stale and _finmind_waiting_for_catalog(item, now):
+            eta_state, reason = 'unknown', item['reason']
         elif (kind == 'vast_spool' and phase == 'spool_paused_user'
               and item.get('reason') == 'user_paused_extra_verification'):
             eta_state, reason = ('stale', 'receipt_stale') if stale else ('unknown', 'user_paused_extra_verification')
@@ -7952,6 +11394,9 @@ def public_status(value, *, now=None) -> dict:
             # is a real closed copy, checked in this observation; do not call
             # the absent future handoff receipt a broken metadata read.
             eta_state, reason = ('stale', 'receipt_stale') if stale else ('unknown', 'provider_workspace_handoff')
+        elif (kind == 'migration_publication' and state == 'waiting'
+              and item.get('reason') == 'source_publication_no_heartbeat' and not stale):
+            eta_state, reason = 'stalled', 'source_publication_no_heartbeat'
         elif (kind == 'workspace_source_staging' and phase == 'workspace_seed_copy' and not stale
               and activity is not None and 0 <= now - activity <= STALE_SECONDS
               and isinstance(item.get('metrics'), dict)
@@ -7970,6 +11415,8 @@ def public_status(value, *, now=None) -> dict:
             eta_state, reason = "blocked", choice(item.get("reason"), REASONS, "dependency")
         elif progress_stale:
             eta_state, reason = "stale", "progress_pending"
+        elif kind == 'archive_workspace_reclaim' and item.get('reason') == 'archive_return_D_capacity':
+            eta_state, reason = 'unknown', 'archive_return_D_capacity'
         elif state == "waiting":
             # Do not present a cached running-rate projection as a finish
             # time while the owner is waiting on an unmeasured dependency.
@@ -7982,7 +11429,10 @@ def public_status(value, *, now=None) -> dict:
         # The byte progress bar and the slower file-tail ETA can have different
         # units. Validate/rate-label the ETA against its own actual counters.
         estimate_metric = choice(eta_raw.get('unit'), {'bytes', 'items'}, metric)
-        estimate_counters = content if content_scope else counters
+        census_total = (_finmind_census_projection(item, counters)
+                        if eta_raw.get('scope') == 'finmind_source_census_estimate' and estimate_metric == 'items' else None)
+        estimate_counters = ({**counters, 'total_items':census_total} if census_total is not None
+                             else content if content_scope else counters)
         estimate_done = number(estimate_counters.get('completed_' + estimate_metric))
         estimate_total = number(estimate_counters.get('total_' + estimate_metric))
         estimated = eta_state == "estimated" and estimate_done is not None and estimate_total and estimate_done < estimate_total
@@ -7996,21 +11446,26 @@ def public_status(value, *, now=None) -> dict:
             estimated, eta_state, reason = False, "sampling", "forecast_overdue"
         elif estimated:
             reason = None
-        age = max(0., now - generated) if generated is not None else 0.
+        age = max(0., now - row_generated) if row_generated is not None else 0.
         def remaining_bound(field):
             seconds = number(eta_raw.get(field))
             return math.ceil(max(0., seconds-age)) if estimated and seconds is not None else None
-        eta_scope = ('remaining_source_content' if content_scope else
+        eta_scope = ('finmind_source_census_estimate' if census_total is not None else
+                     'remaining_source_content' if content_scope else
                      'rsync_filelist_estimate' if kind == 'workspace_source_staging'
                      and phase == 'workspace_seed_copy' and eta_raw.get('scope') == 'rsync_filelist_estimate'
                      else 'current_phase_only')
+        visible_census_rate = (kind == 'migration_publication' and phase in {'censusing_source','discovering_sqlite_states'}
+                               and state == 'running' and not stale and not progress_stale
+                               and stamp is not None and stamp <= now+120)
         eta = {"state": eta_state, "reason": reason, "message": REASONS.get(reason),
                "scope": eta_scope,
                "remaining_seconds": math.ceil(completion-now) if estimated else 0 if proof else None,
                "fastest_seconds": remaining_bound("fastest_seconds"),
                "slowest_seconds": remaining_bound("slowest_seconds"),
                "completion_at_utc": iso(completion) if estimated else None,
-               "rate_per_second": finite(eta_raw.get("rate_per_second")) if estimated else None, "unit": estimate_metric}
+               "rate_per_second": finite(eta_raw.get("rate_per_second")) if estimated or visible_census_rate else None,
+               "unit": estimate_metric}
         metrics = item.get("metrics") if isinstance(item.get("metrics"), dict) else {}
         metrics = {k: number(metrics.get(k)) for k in METRICS if number(metrics.get(k)) is not None}
         if not proof:
@@ -8023,12 +11478,21 @@ def public_status(value, *, now=None) -> dict:
                  f"WSL → E · {control_names[batch]}準備副本" if kind == 'workspace_controls' and batch in control_names else
                  ('C 舊副本回收' if kind == 'handoff_index_archive' else 'D 既有版本') if direct_minute_coverage else
                  LABELS[kind])
+        capture_scope = None
+        if kind == 'frozen_preparation_retirement' and phase == 'finlab_sealed_parts_sharing':
+            label = 'E 槽 · 年度分片去重'
+            capture_scope = '已封閉的年度分片與暫存逐檔核對 SHA-256。兩個路徑共用同一份內容，回收量按舊副本已配置的區塊計算。'
+        elif kind == 'frozen_preparation_retirement' and phase == 'reclaiming_superseded_source_census':
+            label = 'E 槽 · 舊掃描索引回收'
+            capture_scope = '核對本輪與舊輪次的索引身分和 SHA-256，保留現行封裝使用的索引。'
         if choice(item.get("subject"), SUBJECTS):
             label += " · " + SUBJECTS[item["subject"]]
             if item.get('subject') in {'other-cold-dataset', 'tw-forward-research', 'tw-daytrade-research-artifact',
                                        'fred-history-copy', 'openbb-state', 'taifex-state', 'futures-state',
                                        'news-fulltext-state', 'news-training-state'}:
                 label += ' #' + item['id'][:8]
+        if kind == 'historical_source_repack':
+            label += ' #' + item['id'][:8]
         lease = item.get('receiver_readiness')
         lease = ({'state': choice(lease.get('state'), {'expired', 'future'}),
                   **{k: iso(timestamp(lease.get(k))) for k in ('observed_at_utc', 'valid_until_utc', 'checked_at_utc')}}
@@ -8043,10 +11507,11 @@ def public_status(value, *, now=None) -> dict:
                            and phase == 'windows_storage_failed'
                            and item.get('reason') == 'windows_storage_failed')
         rows.append({"id": item["id"], "kind": kind, "node_id": choice(item.get("node_id"), {"penguin", "nas", "lab203", "penguin_vast", "vastai1T"}, "penguin"),
+            "subject": choice(item.get('subject'), SUBJECTS),
             "label": label, "state": state, "phase": phase, "phase_label": PHASES[phase],
             "historical_only": historical_only,
             "scope": ('服務來源已切至 E；沿用逐項比對相符並固定的 D 封裝，回收 C 舊副本。此步不代表獨立還原或 NAS 驗收。'
-                      if direct_minute_coverage else SCOPES[kind]),
+                      if direct_minute_coverage else capture_scope or SCOPES.get(kind)),
             "complete_evidence": proof, "stale": stale, "checked_at_utc": iso(checked),
             "progress_stale": progress_stale and not proof,
             "owner_state": choice(item.get('owner_state'), {'active', 'activating', 'inactive', 'failed', 'deactivating'}, 'unknown') if not stale else 'unknown',
@@ -8078,6 +11543,9 @@ def public_status(value, *, now=None) -> dict:
             'started_at_utc': iso(timestamp(item.get('started_at_utc'))),
             'completion_forecast': public_forecast(item.get('completion_forecast'), now=now,
                 stale=stale or progress_stale, blocked=state == 'blocked'),
+            'lifecycle_forecast':(offline_sdk_forecast.public(item.get('lifecycle_forecast'),now=now,
+                stale=stale or progress_stale,blocked=state=='blocked')
+                if kind=='offline_replay_pair' and item.get('subject')=='offline-workset-shioaji-sdk' else None),
             'queue_forecast': public_forecast(item.get('queue_forecast'), now=now,
                 stale=stale or progress_stale and not proof, blocked=state == 'blocked')})
     schedule_labels = SCHEDULE_LABELS
@@ -8091,8 +11559,7 @@ def public_status(value, *, now=None) -> dict:
         guard_end = timestamp(entry.get('work_not_before_utc'))
         guarded = (not observer_stale and generated is not None
             and entry['id'] in PRIORITY_GUARDED_SCHEDULES
-            and entry.get('window_guard_reason') == 'tw_day_trade_priority_window'
-            and entry.get('owner_result') == 'exec-condition' and entry.get('owner_running') is False
+            and _verified_priority_pause(entry)
             and guard_end is not None and now < guard_end <= generated + 86400)
         public_plan.append({"id": entry["id"], "label": schedule_labels[entry["id"]],
             "mode": choice(entry.get('mode'), {'timer', 'continuous'}, 'timer'),
@@ -8125,6 +11592,15 @@ def public_status(value, *, now=None) -> dict:
             # source; a fresh monitor observation is not automatic cutover.
             associated = []
         current = not observer_stale and not row['stale']
+        idle_reason=scheduled_archive_idle_reason(row['kind'],associated)
+        if current and row['state'] in {'running','unknown'} and idle_reason is not None and not row['complete_evidence']:
+            row.update(state='unknown' if idle_reason=='archive_owner_unobserved' else 'waiting',
+                       reason_code=idle_reason,reason=REASONS[idle_reason])
+            row['eta'].update(state='unknown',reason=idle_reason,message=REASONS[idle_reason],
+                remaining_seconds=None,fastest_seconds=None,slowest_seconds=None,
+                completion_at_utc=None,rate_per_second=None)
+            for key in ('completion_forecast','queue_forecast'):
+                row[key]=public_forecast(None,now=now)
         enabled = current and any(p['timer_active'] is True or
             p['mode'] == 'continuous' and p['owner_running'] is True for p in associated)
         if row['kind'] in {'workspace_source_staging', 'workspace_symlink_closure', 'catalog_maintenance',
@@ -8153,6 +11629,14 @@ def public_status(value, *, now=None) -> dict:
             row['continuation']['window_guard_reason'] = 'tw_day_trade_priority_window'
             row['continuation']['work_not_before_utc'] = iso(max(
                 timestamp(p['work_not_before_utc']) for p in eligible))
+            if row['state'] in {'running','waiting'} and not row['complete_evidence']:
+                row.update(state='waiting',reason_code='tw_day_trade_priority_window',
+                           reason=REASONS['tw_day_trade_priority_window'],progress_stale=False)
+                row['eta'].update(state='unknown',reason='tw_day_trade_priority_window',
+                    message=REASONS['tw_day_trade_priority_window'],remaining_seconds=None,
+                    fastest_seconds=None,slowest_seconds=None,completion_at_utc=None,rate_per_second=None)
+                for key in ('completion_forecast','queue_forecast'):
+                    row[key] = public_forecast(None, now=now)
         remote = next((item.get('receiver_schedule') for item in raw
                        if isinstance(item, dict) and item.get('id') == row['id']), None) if row['kind'] == 'receiver' else None
         remote_stamp = timestamp(remote.get('observed_at_utc')) if isinstance(remote, dict) else None
@@ -8185,7 +11669,15 @@ def public_status(value, *, now=None) -> dict:
                           'message': '保留上次工作與收據時間，需檢查原觀測服務；目前不能確認即時運行狀態。'})
     else:
         for entry in public_plan:
-            if entry['owner_state'] == 'failed' or entry['owner_result'] not in {'success', 'unknown'}:
+            # systemd uses exec-condition for a skipped activation, not a
+            # failed main job. A known current market veto needs no alert;
+            # other/expired vetoes remain visible as unmet prerequisites.
+            admission_skipped = (entry['owner_state'] == 'inactive'
+                and entry['owner_running'] is False and entry['owner_result'] == 'exec-condition')
+            priority_paused = (admission_skipped
+                and entry['window_guard_reason'] == 'tw_day_trade_priority_window')
+            if (entry['owner_state'] == 'failed'
+                    or entry['owner_result'] not in {'success', 'unknown'} and not admission_skipped):
                 audit = value.get('boot_audit') if entry['id'] == 'boot_recovery' else None
                 audit = audit if isinstance(audit, dict) else {}
                 audit_time = timestamp(audit.get('observed_at_utc'))
@@ -8216,6 +11708,11 @@ def public_status(value, *, now=None) -> dict:
                     or (entry['mode'] == 'continuous' and entry['owner_running'] is False)):
                 attention.append({'id': entry['id'], 'level': 'blocked', 'label': entry['label'],
                     'message': '原排程或常駐執行者未啟用；需核對是否為預期停用，不能保證自動接續。'})
+            elif admission_skipped and not priority_paused:
+                attention.append({'id': entry['id'], 'level': 'waiting', 'label': entry['label'],
+                    'message': '前置條件未通過，原工作尚未開始；'
+                        + ('原排程會再次檢查，原因與下次時間見完整排程。' if entry['timer_active']
+                           else '自動接續尚未確認，需核對原前置條件與排程。')})
         capacity = value.get('cold_capacity_check')
         if isinstance(capacity, dict):
             capacity_stamp = timestamp(capacity.get('observed_at_utc'))
@@ -8268,6 +11765,8 @@ def public_status(value, *, now=None) -> dict:
                     or kind == 'migration_publication' and r['kind'] == 'migration_dependency'
                     or kind == 'source_repack_retirement' and r['kind'] == 'ordinary_archive'
                     or kind == 'transport_retirement' and r['kind'] == 'lake_transport_retirement']
+        matching.extend(projected for row in rows
+                        if (projected:=offline_flow_stage(row,identity)) is not None)
         status = ('unknown' if not matching or observer_stale else
                   'completed' if all(r['complete_evidence'] for r in matching) else
                   'blocked' if any(r['state'] == 'blocked' for r in matching) else
@@ -8291,6 +11790,10 @@ def public_status(value, *, now=None) -> dict:
         checks = [timestamp(row['continuation']['next_check_at_utc']) for row in pending_stage
                   if row['continuation']['next_check_at_utc']]
         checks = [value for value in checks if value is not None and value >= now]
+        paused_until=[timestamp(row['continuation'].get('work_not_before_utc')) for row in pending_stage
+                      if row['state']=='waiting' and row['continuation'].get('window_guard_reason')=='tw_day_trade_priority_window'
+                      and not row['stale']]
+        paused_until=[stamp for stamp in paused_until if stamp is not None and stamp>now]
         flow.append({'id': identity, 'label': label, 'depends_on': list(dependencies),
                      'branch': archive_plan.branch(identity),
                      'required_for_local_migration': identity != 'recover' and identity not in archive_plan.REPLICATION_STAGES,
@@ -8303,7 +11806,16 @@ def public_status(value, *, now=None) -> dict:
                      'unassessed_source_labels': sorted(SUBJECTS[item] for item in staged_subjects - handoff_subjects)
                          if identity == 'e_handoff' and not observer_stale else [],
                      'known_current_step_completion_at_utc': iso(max(known_steps)) if known_steps else None,
+                     'work_not_before_utc':iso(max(paused_until)) if pending_stage
+                         and len(paused_until)==len(pending_stage) else None,
                      'next_check_at_utc': iso(min(checks)) if checks else None})
+    # SDK/research continuation has its own canonical queue rather than the
+    # older per-provider flow rows. It is still local migration work; omitting
+    # it can display an earlier local ETA than the currently running SDK card.
+    local_task_ids.update(row['id'] for row in rows if row['kind'] in {
+        'offline_replay_pair','minute_reader_cache','offline_migration_rollout',
+        'offline_sdk_acceptance','archive_workspace_reclaim','frozen_preparation_retirement','expired_build_restore',
+        'interrupted_carrier_placement'})
     pending = [row for row in rows if not row['complete_evidence'] and not row['historical_only']
                and row['phase'] != 'waiting_accepted_transport'
                and not (row['kind'] == 'd_mount_repair' and row['state'] == 'waiting'
@@ -8328,11 +11840,15 @@ def public_status(value, *, now=None) -> dict:
     policy = archive_plan.public_policy(value.get('archive_policy'))
     if policy is not None:
         window = policy['daily_merge_window']
+        continuous = (policy.get('migration_window') or {}).get('mode') == 'continuous'
         policy['daily_window_open'] = archive_schedule.allows_start(now, window) if not observer_stale else None
         policy['next_daily_merge_start_at_utc'] = (iso(archive_schedule.next_due(None, now, window))
-            if not observer_stale and not policy['daily_window_open'] else None)
+            if not observer_stale and not continuous and not policy['daily_window_open'] else None)
+    from stockagent.data_sync import storage_migration_health
     return {"contract": CONTRACT, "read_only": True, "observed_at_utc": iso(generated),
         'archive_policy': policy,
+        'prepared_dispatch': archive_schedule.public_prepared_dispatch(value.get('prepared_dispatch'), now),
+        'migration_health': storage_migration_health.public_status(value.get('migration_health'), now=now),
         "sample_interval_seconds": 60, "state": "stale" if observer_stale else "available",
         "summary": {"running": sum(r["state"] == "running" and not r["stale"] for r in rows),
             "waiting": sum(r["state"] == "waiting" and not r['historical_only'] for r in rows),

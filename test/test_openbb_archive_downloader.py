@@ -1316,6 +1316,25 @@ def test_quarantine_stale_atomic_parquet_temps_keeps_live_writers(
     assert unrelated.read_bytes() == b"keep"
 
 
+@pytest.mark.parametrize('maintenance', [False, True])
+def test_archive_resume_reaches_provider_bootstrap_without_automatic_full_tree_scan(tmp_path, monkeypatch, maintenance):
+    from downloader import download_openbb_archive as archive
+    calls = []
+    class BootstrapReached(Exception):
+        pass
+    def bootstrap(*args, **kwargs):
+        raise BootstrapReached
+    monkeypatch.setattr(archive, '_load_openbb', bootstrap)
+    monkeypatch.setattr(archive, 'quarantine_stale_atomic_parquet_temps',
+                        lambda root: calls.append(root) or [])
+    args = ['--output-dir', str(tmp_path), '--resume-existing-plan', '--no-progress']
+    if maintenance:
+        args.append('--quarantine-stale-temporaries')
+    with pytest.raises(BootstrapReached):
+        archive.run(args)
+    assert calls == ([tmp_path] if maintenance else [])
+
+
 def test_atomic_parquet_preserves_fields_introduced_after_first_row(
     tmp_path: Path,
 ) -> None:
@@ -8663,6 +8682,16 @@ def test_verified_existing_plan_resume_is_fail_closed(tmp_path: Path) -> None:
             plan_generation="generation-1",
         )
         manifest.reconcile_initial_plan(plan_token, "generation-1")
+        assert manifest.has_active_tasks(plan_token)
+        assert not manifest.has_active_tasks('missing-plan')
+        assert not manifest.has_active_tasks_outside_plan(plan_token)
+        for operator in ('<', '>'):
+            query_plan = manifest.connection.execute(
+                'EXPLAIN QUERY PLAN SELECT 1 FROM tasks WHERE active=1 '
+                f'AND plan_token{operator}? LIMIT 1', (plan_token,)).fetchall()
+            assert all('SEARCH' in row[-1] and 'plan_token' in row[-1] for row in query_plan)
+        # Resuming the exact plan must not aggregate every historical task.
+        manifest.active_task_count = lambda *_: pytest.fail('full historical count on resume admission')
         resumed = _load_resumable_plan(
             tmp_path,
             manifest,
@@ -11823,7 +11852,13 @@ def test_external_queue_event_wakes_idle_worker_before_unrelated_quota_reset(
             return
         sleeps.append(seconds)
         assert len(sleeps) == 1, "worker slept again instead of accepting newly committed work"
-        manifest.upsert_tasks([added], plan_token="wake")
+        # A separate planner process cannot clear the worker instance's
+        # already populated schedule cache as an in-process upsert would.
+        external = Manifest(tmp_path / "_state/openbb_archive.sqlite3")
+        try:
+            external.upsert_tasks([added], plan_token="wake")
+        finally:
+            external.close()
         (context.output_dir / "_state/public_priority_queue_event.json").write_text('{"tasks":1}')
 
     try:
@@ -12673,6 +12708,40 @@ def test_completed_future_persistence_is_batched_before_provider_refill(
         assert complete_calls == 40
     finally:
         manifest.close()
+
+
+def test_manifest_writer_contention_keeps_one_provider_result_and_attempt(tmp_path: Path):
+    import sqlite3
+    path = tmp_path / "manifest.sqlite3"
+    owner = Manifest(path)
+    task = make_task(_context(tmp_path), "economy.timing", "US", {}, ("fast_provider",))
+    owner.upsert_tasks([task], plan_token="writer-contention")
+    owner.connection.execute("PRAGMA busy_timeout=5")
+    peer = sqlite3.connect(path, check_same_thread=False)
+    peer.execute("BEGIN IMMEDIATE")
+    attempts = []
+    release = threading.Event()
+    def trace(sql):
+        if sql == "BEGIN IMMEDIATE":
+            attempts.append(sql)
+            if len(attempts) == 2:
+                release.set()
+    def unlock():
+        release.wait(3)
+        peer.rollback()
+    thread = threading.Thread(target=unlock)
+    thread.start()
+    try:
+        owner.connection.set_trace_callback(trace)
+        with owner.completion_batch():
+            owner.complete(TaskResult(task, "empty", "fast_provider", 0, None, 1))
+        assert len(attempts) >= 2
+        assert tuple(owner.connection.execute("select status,attempts from tasks").fetchone()) == ("empty",1)
+    finally:
+        release.set()
+        thread.join()
+        peer.close()
+        owner.close()
 
 
 def test_manifest_completion_batch_uses_one_durable_commit(tmp_path: Path) -> None:

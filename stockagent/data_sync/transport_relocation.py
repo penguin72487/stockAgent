@@ -19,6 +19,7 @@ import uuid
 
 from downloader.artifact_io import atomic_write_json
 from stockagent.data_sync import transport_placement as placement
+from stockagent.data_sync.desync_snapshots import SnapshotError
 from stockagent.data_sync.transport_namespace_handoff import exited_only
 from stockagent.data_sync import workspace_relocation as files
 from stockagent.data_sync import workspace_volume as volume
@@ -206,6 +207,76 @@ def previous_completion_reconciliation(evidence, phase, destination):
     return value
 
 
+def _completed_empty_directory_retirement(evidence, phase, observed):
+    """Use the recorded local directory cleanup without reopening retired D payloads."""
+    receipt_path = evidence / 'empty-d-directory-retirement.json'
+    if not os.path.lexists(receipt_path):
+        return None
+    if (receipt_path.is_symlink() or receipt_path.stat().st_size > 4096
+            or receipt_path.stat().st_mode & 0o077):
+        raise ValueError('D directory retirement proof is redirected or not private')
+    receipt = json.loads(receipt_path.read_bytes())
+    result_bytes = (evidence / 'retirement-receipt.json').read_bytes()
+    original = json.loads(result_bytes)
+    source = placement.D_BACKING.with_name(placement.D_BACKING.name + '.relocated-to-E-v1')
+    if (receipt.get('contract') != 'stockagent.transport_empty_d_directory_retirement.v1'
+            or receipt.get('quarantine') != str(source) or phase.get('quarantine') != str(source)
+            or receipt.get('original_retirement_sha256') != hashlib.sha256(result_bytes).hexdigest()
+            or original.get('state') != 'registered_files_retired'
+            or original.get('old_root_and_empty_directories_retained') is not True
+            or original.get('files_completed') != original.get('files_total')
+            or original.get('files_held') != 0
+            or type(receipt.get('directories_retired')) is not int or receipt['directories_retired'] <= 0
+            or receipt.get('files_deleted') != 0 or receipt.get('windows_root_absence_verified') is not True):
+        raise ValueError('D directory retirement proof differs from the original retirement')
+    if (observed['old_D_candidate_lookups_present'] or observed['old_D_candidate_lookup_errors']
+            or not observed['syncthing_alias_verified'] or not observed['namespace_inspection_complete']
+            or observed['stale_mount_namespaces'] != 0 or observed['reachable_stale_mount_namespaces'] != 0):
+        return observed
+    completed = {**observed, 'state': 'completed', 'reason_code': None,
+                 'old_D_copy_retirement_verified': True, 'old_D_source_absent_confirmed': True,
+                 'consumer_aliases_verified': True, 'empty_D_directories_retired': receipt['directories_retired']}
+    atomic_write_json(evidence / 'reconciliation.json', completed)
+    return completed
+
+
+def _polling_worker_pid(candidate):
+    """The sender and the lakehouse use different locked Mamba roles."""
+    if not isinstance(candidate, str) or not re.fullmatch('[0-9a-f]{64}', candidate):
+        raise ValueError('invalid lakehouse candidate identity')
+    probe = (
+        "import sys\n"
+        "from scripts.rollout_lakehouse_source_policy import configuration, polling_candidate\n"
+        "print(polling_candidate(configuration(), sys.argv[1]) or '0')\n"
+    )
+    result = subprocess.run(
+        ['bash', str(volume.ROOT / 'scripts/run_lakehouse_control.sh'), 'python', '-B', '-c', probe, candidate],
+        cwd=volume.ROOT, capture_output=True, text=True, timeout=30, check=True,
+    )
+    current = result.stdout.strip()
+    if not re.fullmatch('0|[1-9][0-9]*', current):
+        raise RuntimeError('lakehouse polling probe returned an invalid PID')
+    return current if current != '0' else None
+
+
+def _accepted_worker_still_running(receipt, candidate):
+    from stockagent.data_sync import packed_object_placement as objects
+
+    # A probe failure is not permission to start a new rollout. Let the
+    # original timer retry while retaining the last accepted receipt.
+    current = _polling_worker_pid(candidate)
+    if current is None or str(receipt.get('current_pid')) != current:
+        return False
+    try:
+        policy = objects.load_policy()
+        if policy is None:
+            return receipt.get('placement_readers', {}).get('state') == 'not_enrolled'
+        reader = objects.require_reader_rollout(Path(policy['state_root']))
+        return reader.get('worker_pid') == int(current) and reader['loaded_worker_code_identity'] == candidate
+    except (OSError, ValueError, KeyError, SnapshotError):
+        return False
+
+
 def finish_worker_handoff(evidence, *, restart_active_owner=False):
     """Reuse the canonical drained rollout after placement, once per E cutover.
 
@@ -213,27 +284,35 @@ def finish_worker_handoff(evidence, *, restart_active_owner=False):
     restart uses the same code-only transaction, preserving policy and journals.
     """
     from scripts.manage_lakehouse import worker_code_identity
+    from stockagent.data_sync.packed_object_placement import reader_code_identity
     if type(restart_active_owner) is not bool:
         raise ValueError('active restart requires an explicit boolean selection')
     path = evidence / 'worker-reload.json'
     previous = json.loads(path.read_bytes()) if path.exists() else {}
     candidate = worker_code_identity()
+    reader_candidate = reader_code_identity()
+    previous_reader = previous.get('candidate_reader_code_identity_sha256',
+        previous.get('placement_readers', {}).get('reader_code_sha256', reader_candidate))
+    same_readers = previous_reader == reader_candidate
     if (previous.get('state') == 'accepted'
-            and previous.get('loaded_code_identity_sha256') == candidate):
+            and previous.get('loaded_code_identity_sha256') == candidate and same_readers
+            and _accepted_worker_still_running(previous, candidate)):
         return previous
     phase = json.loads((evidence / 'handoff.json').read_bytes())
     if phase.get('state') != 'completed':
         return {'state': 'waiting_for_transport_placement'}
     placement.check_transport(physical=True)
     failures = previous.get('failures', 0)
-    if failures >= 3 and previous.get('candidate_code_identity_sha256') == candidate:
+    same_candidate = previous.get('candidate_code_identity_sha256') == candidate and same_readers
+    if failures >= 3 and same_candidate:
         return previous
-    if previous.get('candidate_code_identity_sha256') != candidate:
+    if not same_candidate:
         failures = 0
     output = evidence / ('worker-reload-' + uuid.uuid4().hex + '.json')
     atomic_write_json(path, {'contract': 'stockagent.workspace_worker_handoff.v1',
         'state': 'waiting_for_original_owner', 'failures': failures,
         'candidate_code_identity_sha256': candidate, 'observed_at_epoch': time.time(),
+        'candidate_reader_code_identity_sha256': reader_candidate,
         'authorized_active_owner_restart': restart_active_owner,
         'publication_progress_renewed': False, 'original_active_owner_forced': False})
     command = ['bash', str(volume.ROOT / 'scripts/run_lakehouse_control.sh'), 'python',
@@ -255,15 +334,29 @@ def finish_worker_handoff(evidence, *, restart_active_owner=False):
                 or not accepted.get('publication_owner_boundary_verified')):
             raise ValueError('canonical worker rollout did not prove the exact E cutover')
         accepted['failures'] = failures
+        accepted['candidate_reader_code_identity_sha256'] = reader_candidate
         atomic_write_json(path, accepted)
         return accepted
     # Preserve the exact failure privately; only a bounded reason is published.
     (evidence / (output.stem + '.log')).write_bytes(result.stdout + b'\n' + result.stderr)
     busy = b'PublicationOwnerBusy: publication owner has not reached its handoff boundary' in result.stderr
+    if any(message in result.stderr for message in (
+            b'ValueError: worker handoff observation belongs to another candidate',
+            b'ValueError: worker candidate changed while waiting for the owner boundary')):
+        latest = worker_code_identity()
+        if latest != candidate:
+            # The child rejected this version before worker shutdown. Keep
+            # its log and let the timer admit the newer code as a fresh turn.
+            candidate, failures, busy = latest, 0, True
+    latest_readers = reader_code_identity()
+    if latest_readers != reader_candidate:
+        # A changed reader was not the generation that failed validation.
+        reader_candidate, failures, busy = latest_readers, 0, True
     value = {'contract': 'stockagent.workspace_worker_handoff.v1',
              'state': 'waiting_for_original_owner' if busy else 'worker_reload_failed',
              'failures': failures if busy else failures + 1,
              'candidate_code_identity_sha256': candidate,
+             'candidate_reader_code_identity_sha256': reader_candidate,
              'observed_at_epoch': time.time(), 'original_active_owner_forced': False}
     atomic_write_json(path, value)
     return value
@@ -326,6 +419,9 @@ def run(evidence):
                                                'consumer_aliases_verified')):
             return phase
         result = previous_completion_reconciliation(evidence, phase, destination)
+        finished = _completed_empty_directory_retirement(evidence, phase, result)
+        if finished is not None:
+            return finished
         # The comparison is read-only and does not acquire the sender's
         # publication locks. Persist checkpoints so a service restart resumes.
         from stockagent.data_sync.transport_relocation_audit import compare_fixed_copy

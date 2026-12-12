@@ -6,7 +6,7 @@ one minute. This never supplies a calendar to the trading services themselves.
 """
 from __future__ import annotations
 
-from datetime import datetime, time as wall_time
+from datetime import datetime, time as wall_time, timedelta
 import errno
 import fcntl
 import hashlib
@@ -23,6 +23,19 @@ LOCK_WAIT_SECONDS = 0.75
 CONTRACT = 'stockagent.storage_priority_session_cache.v1'
 HOLIDAY = 'twse_api_holidayschedule_holidayschedule.parquet'
 ACTUAL = 'twse_taiex_ohlc.parquet'
+
+
+def evaluate_for_runway(local: datetime, calendar_root: Path, compute, *, minimum_runway_minutes: int):
+    """Share session evidence; independently evaluate each enrolled start time."""
+    if minimum_runway_minutes not in {10, 20, 120}:
+        raise ValueError('storage runway is not enrolled')
+    value = evaluate_cached(local, calendar_root, compute)
+    start = (datetime.combine(local.date(), wall_time(8, 20))
+             - timedelta(minutes=minimum_runway_minutes)).time()
+    protected = bool(value['stock_session'] and start <= local.time().replace(tzinfo=None) < wall_time(13, 30))
+    return {**value, 'minimum_runway_minutes':minimum_runway_minutes,
+            'protected_start':start.isoformat(timespec='seconds'),
+            'protected':protected,'allowed':not protected}
 
 
 def _signature(path: Path):

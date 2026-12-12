@@ -10,6 +10,17 @@ from scripts import publish_handoff_index_archive as publisher, run_handoff_inde
 from stockagent.data_sync import offline_repair_handoff, packed_snapshots, source_stream_staging, storage_progress
 
 
+def test_retired_workspaces_not_rescheduled_or_materialized(monkeypatch):
+    configured = worker.queue.load_sources()
+    assert configured and not any(worker.queue.stream_scope(item) in worker.queue.OFFLINE_REPAIR_SCOPES
+                                  for item in configured)
+    monkeypatch.setattr(worker.workspace_volume, 'check', lambda **kw: pytest.fail('retired job requested E'))
+    monkeypatch.setattr(worker, 'main', lambda *args: pytest.fail('retired job requested packing'))
+    monkeypatch.setattr(retire, 'main', lambda *args: pytest.fail('retired job requested handoff'))
+    worker.run_enrolled()
+    retire.run_enrolled()
+
+
 @pytest.fixture
 def prepared_source(tmp_path, monkeypatch):
     repo, workspace = tmp_path/'repo', tmp_path/'workspace'

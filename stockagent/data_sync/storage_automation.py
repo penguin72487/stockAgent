@@ -5,10 +5,13 @@ receipts separately from live transport and exact data-recovery acceptance.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
+import sqlite3
 import stat
 import subprocess
 import time
@@ -34,6 +37,7 @@ PENGUIN_JOBS = {
 }
 DAEMON_JOBS = {'temporal_server', 'lake_lifecycle'}
 RECEIPT_LIMIT = 16 * 1024 * 1024
+WORKER_ROLLOUT = Path('/var/lib/stockagent/workspace-volume/transport-relocation-v1/worker-reload.json')
 
 
 def bounded_receipt(path: Path, fields: tuple[str, ...], *, now: float) -> dict[str, Any]:
@@ -57,32 +61,183 @@ def bounded_receipt(path: Path, fields: tuple[str, ...], *, now: float) -> dict[
         return {**result, "read_state": "unreadable-or-invalid"}
 
 
-def systemd_observations(jobs: dict[str, str]) -> dict[str, dict[str, Any]]:
-    properties = ("Id", "LoadState", "ActiveState", "SubState", "UnitFileState", "Result",
-                  "ExecMainStatus", "StateChangeTimestamp", "NextElapseUSecRealtime")
-    units = [base + suffix for base in jobs.values() for suffix in (".timer", ".service")]
+def _next_systemd_timer_epochs(timers):
+    if not timers:
+        return {}
     try:
-        output = subprocess.run(["systemctl", "show", *units, "--property=" + ",".join(properties)],
-                                text=True, capture_output=True, timeout=10).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        output = ""
+        listing = subprocess.run(['systemctl', 'list-timers', '--all', '--output=json', '--no-pager', *timers],
+                                 check=True, text=True, capture_output=True, timeout=3)
+        rows = json.loads(listing.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    if not isinstance(rows, list):
+        return {}
+    return {row['unit']: row['next'] / 1_000_000 for row in rows
+            if isinstance(row, dict) and isinstance(row.get('unit'), str) and row['unit'] in timers
+            and type(row.get('next')) is int and 0 < row['next'] < 2**53}
+
+
+def failed_local_owners():
+    try:
+        result = subprocess.run(
+            ['systemctl', 'list-units', '--type=service', '--state=failed', '--plain', '--no-legend', '--no-pager'],
+            check=True, capture_output=True, text=True, timeout=5,
+        )
+        return [row.split()[0] for row in result.stdout.splitlines() if row.split()]
+    except subprocess.TimeoutExpired:
+        # On a busy PID 1, ask the manager for just the failed service rows.
+        # A timed-out client or malformed reply is never an empty inventory.
+        result = subprocess.run([
+            'busctl', '--system', '--timeout=5s', '--json=short', 'call', 'org.freedesktop.systemd1',
+            '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager',
+            'ListUnitsByPatterns', 'asas', '1', 'failed', '1', '*.service',
+        ], check=True, capture_output=True, text=True, timeout=6)
+        reply = json.loads(result.stdout)
+        if not isinstance(reply, dict) or reply.get('type') != 'a(ssssssouso)':
+            raise ValueError('unexpected failed-unit list signature')
+        data = reply.get('data')
+        if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], list):
+            raise ValueError('incomplete failed-unit list')
+        names = []
+        for row in data[0]:
+            if (not isinstance(row, list) or len(row) != 10 or row[3] != 'failed'
+                    or not isinstance(row[0], str) or not row[0].endswith('.service')):
+                raise ValueError('invalid failed service observation')
+            names.append(row[0])
+        return sorted(names)
+
+
+def systemd_unit_properties(units, *, properties=None, timeout=10):
+    units = set(units)
+    if not units:
+        return {}
+    if properties is None:
+        properties = ("LoadState", "ActiveState", "SubState", "UnitFileState", "Result",
+                      "ExecMainStatus", "ExecMainExitTimestamp", "TriggeredBy", "StateChangeTimestamp",
+                      "NextElapseUSecRealtime", "NextElapseUSecMonotonic")
+    properties = tuple(dict.fromkeys(('Id', *properties)))
+    try:
+        output = subprocess.run(["systemctl", "show", *sorted(units), "--property=" + ",".join(properties), "--no-pager"],
+                                text=True, capture_output=True, timeout=timeout).stdout
+    except subprocess.TimeoutExpired as error:
+        # systemctl emits a blank line between units. A partial last record
+        # is unusable, but a slow unit cannot invalidate a completed one.
+        output = error.stdout or b""
+        if isinstance(output, bytes):
+            output = output.decode(errors="replace")
+        output = output.rpartition("\n\n")[0]
+    except OSError:
+        return {}
     observed = {}
     for block in output.strip().split("\n\n"):
         row = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
         if row.get("Id") in units:
             observed[row["Id"]] = row
+    return observed
+
+
+def systemd_observations(jobs: dict[str, str], *, timer_overrides=None,
+                         include_next=False) -> dict[str, dict[str, Any]]:
+    overrides = timer_overrides or {}
+    timers = {name: overrides.get(base, base) + '.timer' for name, base in jobs.items()}
+    services = {name: base + '.service' for name, base in jobs.items()}
+    if include_next:
+        # Looking up a nonexistent timer makes PID 1 search its unit paths.
+        # On-demand mounts and dated one-shots often have no timer at all.
+        # Observe the services first, then query only their real schedules.
+        observed = systemd_unit_properties(services.values())
+        requested = set()
+        for name, service in services.items():
+            triggers = [unit for unit in observed.get(service, {}).get("TriggeredBy", "").split()
+                        if unit.endswith(".timer")]
+            if timers[name] in triggers or jobs[name] in overrides:
+                requested.add(timers[name])
+            elif len(triggers) == 1:
+                timers[name] = triggers[0]
+                requested.add(triggers[0])
+        observed.update(systemd_unit_properties(requested))
+    else:
+        observed = systemd_unit_properties([*services.values(), *timers.values()])
+    next_epochs = _next_systemd_timer_epochs(sorted({timer for timer in timers.values()
+        if observed.get(timer, {}).get('ActiveState') == 'active'})) if include_next else {}
     result = {}
     for name, base in jobs.items():
-        timer = observed.get(base + ".timer", {})
+        timer = observed.get(timers[name], {})
         service = observed.get(base + ".service", {})
         result[name] = {"owner": base, "scheduler": "systemd",
                         "scheduler_active": timer.get("ActiveState") == "active",
                         "scheduler_enabled": timer.get("UnitFileState") == "enabled",
                         "timer": timer, "service": service}
+        if timers[name] in next_epochs:
+            result[name]['next_timer_epoch'] = next_epochs[timers[name]]
         if name in DAEMON_JOBS:
             result[name].update(scheduler='systemd-service', scheduler_active=service.get('ActiveState') == 'active',
                                 scheduler_enabled=service.get('UnitFileState') == 'enabled')
     return result
+
+
+def source_replication_pause_confirmed(base: Path, source: dict, *, now: float) -> bool:
+    """An operator pause and the source owner must acknowledge the same fence."""
+    from datetime import datetime
+
+    pause = bounded_receipt(base / 'source-replication-migration-pause.json',
+        ('contract', 'paused', 'requested_at_epoch'), now=now).get('values', {})
+    requested = pause.get('requested_at_epoch')
+    try:
+        stamp = datetime.fromisoformat(source.get('observed_at_utc', ''))
+        return (stamp.tzinfo is not None and 0 <= now-stamp.timestamp() <= 900
+                and pause.get('contract') == 'stockagent.source_replication_migration_pause.v1'
+                and pause.get('paused') is True and type(requested) in (int, float)
+                and 0 < requested <= stamp.timestamp()
+                and source.get('state') == 'paused_for_user_migration')
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def source_observer_checkpoint(repo_root):
+    """Check the attested local index head without scanning any source rows."""
+    from contextlib import closing
+
+    from stockagent import private_json
+    from stockagent.live.source_event_bootstrap import boot_id, physical_boot_receipt
+    from stockagent.data_sync.packed_member_stream import read_stable_bytes
+    from stockagent.data_sync.desync_snapshots import SnapshotError
+
+    path = repo_root/'artifacts/live/data_monitor/source_events.sqlite3'
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            return 'invalid'
+        with closing(sqlite3.connect(path.absolute().as_uri()+'?mode=ro', uri=True, timeout=0.25)) as connection:
+            row = connection.execute('SELECT body,sha256 FROM source_head WHERE id=1').fetchone()
+        if row is None or not isinstance(row[0], bytes) or hashlib.sha256(row[0]).hexdigest() != row[1]:
+            return 'invalid'
+        head = private_json.loads(row[0])
+        if (not isinstance(head, dict) or head.get('policy') != 'local-source-events-v1'
+                or head.get('repository') != str(repo_root)):
+            return 'invalid'
+        if head.get('valid') is not True:
+            pending = {'enrolling', 'source opened during process qualification; retry barrier',
+                       'source changed during identity validation',
+                       'source descriptors temporarily unavailable; retry barrier',
+                       'source shared writable mapping requires a new canonical artifact identity'}
+            return 'pending' if head.get('reason') in pending else 'invalid'
+        pid, started = head['observer']
+        if type(pid) is not int or pid <= 0:
+            return 'invalid'
+        process = Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
+        if process[19] != started or process[0] in {'Z', 'X'}:
+            return 'invalid'
+        receipt = private_json.loads(read_stable_bytes(physical_boot_receipt(path), maximum=16384))
+        body = receipt['body']
+        if (not isinstance(body, dict) or body.get('policy') != 'cold-host-metadata-enrollment-v1'
+                or body.get('boot_id') != boot_id()
+                or hashlib.sha256(private_json.compact_sorted_bytes(body)).hexdigest() != receipt.get('sha256')):
+            return 'invalid'
+        return ('valid' if all(body.get(key) == head.get(key) for key in ('epoch', 'observer', 'implementation'))
+                else 'pending')
+    except (OSError, ValueError, KeyError, IndexError, TypeError, sqlite3.Error, SnapshotError):
+        return 'unknown'
 
 
 def lakehouse_readiness(*, policy=Path('/etc/stockagent/lakehouse-control.json'), repo_root=None,
@@ -90,7 +245,8 @@ def lakehouse_readiness(*, policy=Path('/etc/stockagent/lakehouse-control.json')
     """Selected control health; backlog and full archive coverage stay separate."""
     if not policy.exists() and not policy.is_symlink():
         return {'required': False, 'ready': True}
-    now = time.time() if now is None else now
+    live_clock = now is None
+    now = time.time() if live_clock else now
     try:
         info = policy.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
@@ -106,11 +262,27 @@ def lakehouse_readiness(*, policy=Path('/etc/stockagent/lakehouse-control.json')
         relay = bounded_receipt(Path(c['receipt_root']) / 'relay-status.json', ('state', 'observed_at_utc', 'producer_device_id', 'receiver_device_id',
                          'nas_mount_guard_verified', 'single_owner_verified', 'runtime_lock_verified'), now=now)
         from datetime import datetime, timezone
+        def observed(receipt):
+            try:
+                stamp = datetime.fromisoformat(receipt.get('values', {}).get('observed_at_utc', ''))
+                return stamp.timestamp() if stamp.tzinfo is not None else None
+            except (ValueError, TypeError, OverflowError):
+                return None
         def fresh(receipt):
-            value = receipt.get('values', {})
-            timestamp = datetime.fromisoformat(value.get('observed_at_utc', ''))
-            return timestamp.tzinfo is not None and 0 <= now - timestamp.timestamp() <= 900
-        receipts_fresh = all(fresh(r) for r in (catalog, source, relay))
+            stamp = observed(receipt)
+            return stamp is not None and 0 <= now-stamp <= 900
+        catalog_fresh, source_fresh, relay_fresh = (fresh(r) for r in (catalog, source, relay))
+        source_value = source.get('values', {})
+        paused = source_replication_pause_confirmed(base, source_value, now=now)
+        catalog_value = catalog.get('values', {})
+        closed_catalog = (catalog_value.get('state') == 'registered'
+                          and type(catalog_value.get('snapshot_id')) is int and catalog_value['snapshot_id'] > 0
+                          and observed(catalog) is not None and observed(catalog) <= now+120)
+        # A confirmed user pause intentionally stops source registration. Its
+        # older fixed catalog is coverage evidence, not a failed worker pulse.
+        # Keep its age visible; source, relay and actual workflow/code queries
+        # must still be fresh and valid. Nothing here resumes the source wave.
+        receipts_fresh = source_fresh and relay_fresh and (catalog_fresh or paused and closed_catalog)
         relay_value = relay.get('values', {})
         relay_identity = (all(relay_value.get(k) == c[k] for k in ('producer_device_id', 'receiver_device_id'))
                           and all(relay_value.get(k) is True for k in ('nas_mount_guard_verified', 'single_owner_verified', 'runtime_lock_verified')))
@@ -121,17 +293,39 @@ def lakehouse_readiness(*, policy=Path('/etc/stockagent/lakehouse-control.json')
             live = json.loads(command.stdout.splitlines()[-1])
         else:
             live = probe()
-        worker = bounded_receipt(base / 'worker-ready.json', ('code_identity_sha256',), now=now)
-        same_code = worker.get('values', {}).get('code_identity_sha256') == live.get('worker_code_identity_sha256')
+        worker = bounded_receipt(base / 'worker-ready.json', ('state', 'code_identity_sha256'), now=now).get('values', {})
+        loaded, candidate = worker.get('code_identity_sha256'), live.get('worker_code_identity_sha256')
+        same_code = bool(loaded) and loaded == candidate
         root = repo_root or Path(__file__).resolve().parents[2]
         version_settings = json.loads((root / 'configs/columnar_storage.json').read_bytes()).get('dataset_version_lifecycle', {})
         versions_ready = (version_settings.get('enabled') is not True
                           or live.get('dataset_version_workflow', {}).get('status') == 'RUNNING')
         workflows_ready = (live.get('status') == 'RUNNING' and live.get('source_replication_workflow', {}).get('status') == 'RUNNING'
                            and versions_ready
-                           and bool(live.get('worker_code_identity_sha256')) and same_code)
+                           and same_code)
+        rollout = bounded_receipt(WORKER_ROLLOUT,
+            ('contract', 'state', 'observed_at_epoch', 'candidate_code_identity_sha256', 'failures'), now=now).get('values', {})
+        checked_at = time.time() if live_clock else now
+        observed_wait = rollout.get('observed_at_epoch')
+        update_pending = (worker.get('state') == 'polling'
+                          and isinstance(loaded, str) and re.fullmatch('[a-f0-9]{64}', loaded) is not None
+                          and rollout.get('contract') == 'stockagent.workspace_worker_handoff.v1'
+                          and rollout.get('state') == 'waiting_for_original_owner'
+                          and rollout.get('candidate_code_identity_sha256') == candidate
+                          and rollout.get('failures') == 0 and type(observed_wait) in (int,float)
+                          and 0 <= checked_at-observed_wait <= 180)
+        local_owners_ready = all(owners.get(name, {}).get('scheduler_active') is True
+                                 and owners.get(name, {}).get('scheduler_enabled') is True
+                                 for name in ('temporal_server', 'lake_lifecycle'))
+        local_ready = (local_owners_ready and live.get('status') == 'RUNNING' and versions_ready
+                       and (same_code or update_pending))
         return {'required': True, 'ready': owners_ready and receipts_fresh and relay_identity and workflows_ready,
+                'local_ready': local_ready, 'local_owners_ready': local_owners_ready,
+                'worker_update_pending': update_pending,
                 'owners_ready': owners_ready, 'receipts_fresh': receipts_fresh, 'relay_pairing_and_guards_verified': relay_identity,
+                'all_status_receipts_fresh': catalog_fresh and source_fresh and relay_fresh,
+                'catalog_status_fresh': catalog_fresh, 'catalog_freshness_required': not paused,
+                'source_pause_confirmed': paused,
                 'workflow_queries_verified': workflows_ready, 'loaded_worker_matches_current_code': same_code,
                 'dataset_version_workflow_ready': versions_ready,
                 'owners': owners, 'catalog': catalog, 'source_replication': source, 'relay': relay, 'live': live,

@@ -152,6 +152,91 @@ def test_stale_other_authority_index_resolves_only_a_valid_exact_training_pin(tm
         assert not known and not protected and errors
 
 
+@pytest.mark.parametrize('location', ['root', 'pins', 'research'])
+@pytest.mark.parametrize('defect', [None, 'digest', 'manifest', 'missing_object', 'symlink', 'top_level_id'])
+def test_fixed_and_research_pins_resolve_across_authorities_without_removal(
+        tmp_path, monkeypatch, location, defect):
+    source, public, _stage, _fixed = _fixture(tmp_path, monkeypatch)
+    private = public/'.local-state/private-history'
+    selected = packed.publish_packed_snapshot(private, 'private-fixture', source, node_id='test')
+    materialized = tmp_path/'materialized'
+    materialized.mkdir()
+    research = tmp_path/'retention/research-pins'
+    research.mkdir(parents=True)
+    marker = research.parent/repack_retirement.packed_retention.RESEARCH_PIN_MARKER
+    marker.write_text(json.dumps({'contract': repack_retirement.packed_retention.RESEARCH_PIN_CONTRACT,
+                                 'schema_version': 1}))
+    pin = (materialized/'source.pin.json' if location == 'root' else
+           materialized/'pins/study/source.pin.json' if location == 'pins' else
+           research/'study/source.pin.json')
+    pin.parent.mkdir(parents=True, exist_ok=True)
+    packed.write_packed_pin(pin, selected)
+    if defect in {'digest', 'manifest', 'top_level_id'}:
+        value = json.loads(pin.read_bytes())
+        if defect == 'digest':
+            value['manifest_sha256'] = '0'*64
+        elif defect == 'manifest':
+            value['manifest']['metadata']['unexpected'] = True
+        else:
+            value['snapshot_id'] = 'unrelated-identity'
+        pin.write_text(json.dumps(value))
+    elif defect == 'missing_object':
+        (private/selected.manifest['archive']['objects'][0]['relpath']).unlink()
+    elif defect == 'symlink':
+        donor = tmp_path/'redirected-pin.json'
+        pin.rename(donor)
+        pin.symlink_to(donor)
+    before = pin.read_bytes()
+    known = repack_retirement.include_other_authority_repack_pins(public, materialized, set(),
+        research_pin_root=research)
+    protected, _evidence, errors = repack_retirement.packed_retention._local_protected_snapshot_ids(
+        materialized, known, research_pin_root=research, research_pin_marker=marker)
+    if defect is None:
+        assert known == protected == {selected.manifest['snapshot_id']} and not errors
+    else:
+        assert not known and errors
+    assert pin.read_bytes() == before  # Valid and invalid pins both remain intact.
+
+
+@pytest.mark.parametrize('kind', ['compact', 'ready'])
+@pytest.mark.parametrize('defect', [None, 'manifest_sha', 'inventory_sha', 'name', 'extra_field'])
+def test_legacy_cross_authority_records_only_add_exact_manifest_protection(
+        tmp_path, monkeypatch, kind, defect):
+    _source, public, _stage, selected = _fixture(tmp_path, monkeypatch)
+    private = public/'.local-state/private-history'
+    private.mkdir(parents=True)
+    materialized = tmp_path/'materialized'
+    if kind == 'compact':
+        pin = materialized/'pins/study.pin.json'
+        record = {'schema_version': 1, 'purpose': 'pending_tw_day_trade_strategy_deployment',
+            'dataset': selected.manifest['dataset'], 'manifest': {'snapshot_id': selected.manifest['snapshot_id']},
+            'manifest_sha256': selected.manifest_sha256}
+    else:
+        pin = materialized/selected.manifest['dataset']/('.'+selected.manifest['snapshot_id']+'.READY.json')
+        record = {'snapshot_id': selected.manifest['snapshot_id'], 'manifest_sha256': selected.manifest_sha256,
+            'inventory_sha256': selected.manifest['archive']['inventory']['sha256'], 'verified_at': 'old-clock'}
+    if defect == 'manifest_sha':
+        record['manifest_sha256'] = '0'*64
+    elif defect == 'inventory_sha':
+        record['inventory_sha256'] = '0'*64  # An unrecognized compact schema also fails closed.
+    elif defect == 'name':
+        if kind == 'compact':
+            record['dataset'] = 'unrelated'
+        else:
+            pin = pin.with_name('.wrong.READY.json')
+    elif defect == 'extra_field':
+        record['unreviewed'] = True
+    pin.parent.mkdir(parents=True)
+    pin.write_text(json.dumps(record))
+    # Missing payload is separate from the exact metadata identity and does
+    # not make it safe to remove any protected or same-authority object.
+    (public/selected.manifest['archive']['objects'][0]['relpath']).unlink()
+    known = repack_retirement.include_other_authority_repack_pins(private, materialized, set())
+    assert known == ({selected.manifest['snapshot_id']} if defect is None else set())
+    assert not repack_retirement.include_other_authority_repack_pins(public, materialized, set())
+    assert json.loads(pin.read_bytes()) == record
+
+
 def _setup(tmp_path, monkeypatch, *, shared=False):
     _source, cold, stage, old = _fixture(tmp_path, monkeypatch)
     result = stream_repack.repack(cold, stage, 'fixture', old.manifest_sha256, node_id='test')
@@ -183,6 +268,80 @@ def _setup(tmp_path, monkeypatch, *, shared=False):
     return cold, stage, old, receipt, kwargs, refs
 
 
+@pytest.mark.parametrize('shared', [False, True])
+def test_original_E_publication_uses_exact_pair_and_existing_retirement_gates(tmp_path,monkeypatch,shared):
+    from scripts.run_source_local_repack_queue import discover_pending_retirements
+    cold,_,original,receipt,options,refs=_setup(tmp_path,monkeypatch,shared=shared)
+    receipt.pop('source_mode')
+    receipt.update(old_snapshot_id=original.manifest['snapshot_id'],files=original.manifest['source']['files'],
+                   logical_bytes=original.manifest['source']['logical_bytes'],pack_layout='source-dataset-v1',old_release_removed=False)
+    pair=(original.manifest_sha256,receipt['new_manifest_sha256'])
+    monkeypatch.setattr(repack_retirement,'LEGACY_E_PAIRS',{'fixture':pair})
+    state=tmp_path/'owner'/'fixture';state.mkdir(parents=True)
+    (state/(pair[1]+'.json')).write_text(json.dumps(receipt))
+    assert [r['old_manifest_sha256'] for r in discover_pending_retirements(state.parent)]==[pair[0]]
+    stage=tmp_path/'legacy';stage.mkdir(mode=0o700)
+    def run(apply):return repack_retirement.retire(cold,stage,receipt,apply=apply,**options)
+    assert run(False)['state']=='planned' and original.manifest_path.exists()
+    assert (stage/'legacy-pair.json').exists() and not (stage/'install.json').exists()
+    with monkeypatch.context() as blocked:
+        blocked.setattr(repack_retirement,'process_references_many',lambda *_a,**_kw:[123])
+        with pytest.raises(SnapshotError,match='running process'):run(True)
+    with monkeypatch.context() as blocked:
+        blocked.setattr(repack_retirement.packed_retention,'_local_protected_snapshot_ids',
+                        lambda *_a,**_k:({original.manifest['snapshot_id']},[],[]))
+        with pytest.raises(SnapshotError,match='pinned'):run(True)
+    assert original.manifest_path.exists() and run(True)['state']=='completed' and not original.manifest_path.exists()
+    assert run(True)['state']=='completed'
+    if shared:assert all((cold/obj['relpath']).is_file() for obj in refs)
+    new=packed.resolve_packed_snapshot_id(cold,'fixture',receipt['new_snapshot_id'])
+    assert packed.verify_packed_snapshot(cold,new,reconstruct_all=True)['independently_reconstructed_files']==receipt['files']
+
+
+def test_legacy_E_proof_rejects_same_size_corruption_before_retiring(tmp_path,monkeypatch):
+    cold,_,original,receipt,options,_=_setup(tmp_path,monkeypatch)
+    receipt.pop('source_mode')
+    receipt.update(old_snapshot_id=original.manifest['snapshot_id'],files=original.manifest['source']['files'],
+                   logical_bytes=original.manifest['source']['logical_bytes'],pack_layout='source-dataset-v1')
+    monkeypatch.setattr(repack_retirement,'LEGACY_E_PAIRS',{'fixture':(original.manifest_sha256,receipt['new_manifest_sha256'])})
+    new=packed.resolve_packed_snapshot_id(cold,'fixture',receipt['new_snapshot_id'])
+    obj=cold/new.manifest['archive']['objects'][0]['relpath'];obj.write_bytes(b'?'*obj.stat().st_size)
+    stage=tmp_path/'legacy';stage.mkdir(mode=0o700)
+    with pytest.raises(SnapshotError,match='encoded D identity'):
+        repack_retirement.retire(cold,stage,receipt,apply=True,**options)
+    assert original.manifest_path.exists() and not (stage/'retirement.json').exists()
+
+
+def test_legacy_pair_requires_same_content_even_when_file_and_byte_totals_match(tmp_path, monkeypatch):
+    source, cold, stage, original = _fixture(tmp_path, monkeypatch)
+    (source / 'small.txt').write_bytes(b'other file')
+    replacement = packed.publish_packed_snapshot(
+        cold, 'fixture', source, node_id='test', pack_buckets=1,
+        loose_file_threshold_bytes=12, file_chunk_bytes=16,
+    )
+    receipt = {
+        'contract': 'stockagent.source_local_exact_repack.v1',
+        'state': 'new_D_head_committed_from_exact_E_source',
+        'dataset': 'fixture',
+        'pack_layout': 'source-dataset-v1',
+        'old_snapshot_id': original.manifest['snapshot_id'],
+        'new_snapshot_id': replacement.manifest['snapshot_id'],
+        'old_manifest_sha256': original.manifest_sha256,
+        'new_manifest_sha256': replacement.manifest_sha256,
+        'files': original.manifest['source']['files'],
+        'logical_bytes': original.manifest['source']['logical_bytes'],
+    }
+    assert replacement.manifest['source']['logical_bytes'] == receipt['logical_bytes']
+    monkeypatch.setattr(repack_retirement, 'LEGACY_E_PAIRS', {
+        'fixture': (original.manifest_sha256, replacement.manifest_sha256),
+    })
+    stage.mkdir(mode=0o700)
+    with pytest.raises(SnapshotError, match='original member metadata or SHA'):
+        repack_retirement.legacy_pair_preparation(cold, stage, receipt, lambda: None)
+    assert original.manifest_path.is_file()
+    assert not (stage / 'legacy-pair.json').exists()
+
+
 def test_target_reference_cache_matches_full_catalog_scan(tmp_path, monkeypatch):
     cold, _stage, _old, _receipt, options, rows = _setup(tmp_path, monkeypatch, shared=True)
     metadata, _, identity = repack_retirement.old_retirement.catalog_index()
@@ -196,6 +355,30 @@ def test_target_reference_cache_matches_full_catalog_scan(tmp_path, monkeypatch)
                         lambda *_a: pytest.fail('a matching cache should avoid a second catalog pass'))
     assert repack_retirement.catalog_references(options['catalog'], cold, metadata, targets, generation,
         reference_cache=cache, catalog_identity=identity) == expected
+
+
+@pytest.mark.parametrize('gate', ['new-shared-owner', 'pin', 'process'])
+def test_warm_final_reference_cache_preserves_independent_retirement_gates(tmp_path, monkeypatch, gate):
+    cold, stage, old, receipt, options, rows = _setup(tmp_path, monkeypatch)
+    options['manifest_cache_root'] = tmp_path/'final-reference-cache'
+    dry = repack_retirement.retire(cold, stage, receipt, **options)
+    assert dry['state'] == 'planned'
+    if gate == 'new-shared-owner':
+        path = cold/'manifests/other/other-new.json'
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({**old.manifest, 'dataset': 'other', 'snapshot_id': path.stem}))
+        result = repack_retirement.retire(cold, stage, receipt, **options, apply=True)
+        assert result['state'] == 'completed' and not old.manifest_path.exists()
+    else:
+        if gate == 'pin':
+            monkeypatch.setattr(repack_retirement.packed_retention, '_local_protected_snapshot_ids',
+                                lambda *_a, **_kw: ({old.manifest['snapshot_id']}, [], []))
+        else:
+            monkeypatch.setattr(repack_retirement, 'process_references_many', lambda *_a, **_kw: [{'pid': 123}])
+        with pytest.raises(SnapshotError, match='pinned|process'):
+            repack_retirement.retire(cold, stage, receipt, **options, apply=True)
+        assert old.manifest_path.exists()
+    assert all((cold/row['relpath']).exists() for row in rows)
 
 
 def test_target_cache_revisits_omitted_manifest_that_reappears(tmp_path, monkeypatch):
@@ -435,6 +618,36 @@ def test_changed_new_object_blocks_old_release_retirement(tmp_path, monkeypatch)
     with pytest.raises(SnapshotError, match='replacement object generation changed'):
         repack_retirement.retire(cold, stage, receipt, **kwargs, apply=True)
     assert old.manifest_path.exists()
+
+
+@pytest.mark.parametrize('corrupted', [False, True])
+def test_replacement_ctime_drift_rechecks_exact_sha_before_retirement(tmp_path, monkeypatch, corrupted):
+    cold, stage, old, receipt, kwargs, _refs = _setup(tmp_path, monkeypatch)
+    latest = packed.resolve_latest_packed(cold, 'fixture')
+    obj = cold/latest.manifest['archive']['objects'][0]['relpath']
+    original = obj.stat()
+    if corrupted:
+        obj.write_bytes(b'x' * original.st_size)
+    os.utime(obj, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert obj.stat().st_ctime_ns != original.st_ctime_ns
+    exact_hash = packed._installed_object_sha256
+    checked = []
+    def hash_object(root, path):
+        checked.append(path)
+        return exact_hash(root, path)
+
+    monkeypatch.setattr(packed, '_installed_object_sha256', hash_object)
+    run = lambda: repack_retirement.retry_with_replacement_recheck(
+        repack_retirement.retire, cold, stage, receipt, **{'guard':lambda:None, **kwargs}, apply=True)
+    if corrupted:
+        for _ in range(2):
+            with pytest.raises(SnapshotError, match='exact SHA-256 differs'):
+                run()
+        assert old.manifest_path.exists()
+    else:
+        assert run()['state'] == 'completed'
+        assert not old.manifest_path.exists()
+    assert checked == [obj]
 
 
 def test_retirement_lock_retry_releases_partial_boundary(tmp_path, monkeypatch):

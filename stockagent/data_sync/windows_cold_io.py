@@ -23,6 +23,7 @@ import threading
 import time
 
 from stockagent.data_sync.desync_snapshots import SnapshotError
+from stockagent.data_sync.windows_startup_probe import STARTUP_GRACE_SECONDS, run as _interop_probe
 
 
 class WorkspaceCapacityDeferred(SnapshotError):
@@ -32,6 +33,22 @@ class WorkspaceCapacityDeferred(SnapshotError):
         super().__init__(message)
         self.physical_free_bytes = physical_free_bytes
         self.required_bytes = required_bytes
+
+
+class NativeReadStartupUnavailable(SnapshotError):
+    """No native readback proof was received from the WSL transport."""
+
+
+class NativeBridgeUnavailable(SnapshotError):
+    """No WSL bridge passed the empty startup check."""
+
+
+class NativeHashDeadlineExceeded(SnapshotError):
+    """A bounded native hash batch started but did not finish in time."""
+
+
+class NativeWriterNotStarted(SnapshotError):
+    """The empty native startup failed and the exact fresh destination is still absent."""
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,25 +65,43 @@ ALIASES = (
     (Path('/srv/stockagent-d-volume/stockagent-completed-offline-scratch'), 'stockagent-completed-offline-scratch'),
     (Path('/srv/stockagent-d-volume/stockagent-legacy-archive-stage'), 'stockagent-legacy-archive-stage'),
 )
-READ_ONLY_STAGE_PREFIXES = (
-    'D:\\stockagent-completed-benchmark-scratch\\',
-    'D:\\stockagent-completed-offline-scratch\\',
-    'D:\\stockagent-legacy-archive-stage\\',
-)
+_COLD_DIRECTORY = 'stockagent-cold-primary'
+_PRIMARY_DATA = ('packed', 'remote-artifact-incoming', '.local-state')
+_STAGE_DIRECTORIES = ('stockagent-completed-benchmark-scratch',
+                      'stockagent-completed-offline-scratch', 'stockagent-legacy-archive-stage')
+
+
+def _role_prefixes(directory):
+    return tuple(str(PureWindowsPath('D:/', parent, directory)) + '\\'
+                 for parent in ('', _COLD_DIRECTORY))
+
+
+READ_ONLY_STAGE_PREFIXES = tuple(prefix for name in _STAGE_DIRECTORIES for prefix in _role_prefixes(name))
+_LEGACY_STAGE_PREFIXES = _role_prefixes('stockagent-legacy-archive-stage')
+_IMMUTABLE_LAKE_PREFIXES = _role_prefixes('stockagent-immutable-lake')
+_PRIMARY_DATA_PREFIXES = tuple(str(PureWindowsPath('D:/', _COLD_DIRECTORY, name)) + '\\'
+                               for name in _PRIMARY_DATA)
 
 _INTEROP_DIRECTORY = Path('/run/WSL')
 _INTEROP_LOCK = threading.Lock()
 _INTEROP_CACHE = None
 _INTEROP_MARKER = b'stockagent-cold-interop-v1'
+_NO_INTEROP_MESSAGE = 'No verified local WSL interop bridge; native file I/O not started'
 # A larger read pipe reduces native-to-WSL handoffs for long sequential
 # streams. It is an optional transport hint, not a write/readback policy.
 NATIVE_STDOUT_PIPE_BYTES = 1024 * 1024
-# The admission executes an empty batch only. A busy Windows host can need
+# The admission executes a fixed marker handshake only. A busy Windows host can need
 # over 10 s to start an otherwise healthy bridge; do not classify that as a
 # failed endpoint before allowing a bounded startup interval.
 _INTEROP_PROBE_TIMEOUT_SECONDS = 15
 MAX_HASH_BATCH_MEMBERS = 128
+MAX_HASH_BATCH_BYTES = 16 * 1024**3
 HASH_METADATA_WORKERS = 16
+_NATIVE_HASH_MEMBER_BYTES = 8 * 1024**3
+_IMMUTABLE_PACK_PATH = re.compile(
+    r'D:\\stockagent-cold-primary\\packed\\(?:\.local-state\\private-history\\)?'
+    r'objects\\packs\\([0-9a-f]{2})\\\1[0-9a-f]{62}\.zip\Z'
+)
 
 
 def _interop_socket(path):
@@ -94,11 +129,63 @@ def _interop_socket(path):
         return None
 
 
-def _windows_process_environment():
+def forget_interop_admission():
+    """Forget a failed startup handshake; captured writer envs stay unchanged.
+
+    This never retries an operation. Read-only callers may separately retry
+    their fixed metadata program after acquiring a fresh qualified bridge.
+    """
+    global _INTEROP_CACHE
+    with _INTEROP_LOCK:
+        _INTEROP_CACHE = None
+        try:_shared_interop_path().unlink(missing_ok=True)
+        except OSError:pass
+
+
+def _shared_interop_path():
+    """Share only the empty marker admission, never native capacity or bytes."""
+    directory=Path(tempfile.gettempdir())/f'stockagent-interop-probes-{os.geteuid()}'
+    directory.mkdir(mode=0o700,exist_ok=True)
+    info=directory.lstat()
+    if (directory.is_symlink() or not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid()
+            or info.st_mode & 0o077):
+        raise OSError('shared interop admission directory differs')
+    key=hashlib.sha256(os.fsencode(_INTEROP_DIRECTORY)).hexdigest()
+    return directory/('qualified-'+key+'.json')
+
+
+def _shared_interop_admission(now):
+    try:
+        path=_shared_interop_path();info=path.lstat()
+        if (path.is_symlink() or not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
+                or info.st_mode & 0o077 or info.st_size>2048):return None
+        value=json.loads(path.read_bytes());signature=tuple(value['signature'])
+        checked=value['checked_monotonic']
+        if (value.get('contract')!='stockagent.empty_interop_admission.v1'
+                or value.get('marker')!=_INTEROP_MARKER.decode()
+                or value.get('boot_id')!=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+                or not isinstance(checked,(int,float)) or not 0<=now-checked<60
+                or len(signature)!=3 or _interop_socket(signature[0])!=signature):return None
+        return signature,checked
+    except (OSError,ValueError,KeyError,TypeError):return None
+
+
+def _publish_interop_admission(signature,checked):
+    try:
+        from stockagent.data_sync.desync_snapshots import atomic_write_bytes
+        value={
+            'contract':'stockagent.empty_interop_admission.v1','signature':list(signature),
+            'checked_monotonic':checked,'marker':_INTEROP_MARKER.decode(),
+            'boot_id':Path('/proc/sys/kernel/random/boot_id').read_text().strip()}
+        atomic_write_bytes(_shared_interop_path(),json.dumps(value).encode(),mode=0o600,durable=True)
+    except OSError:pass  # The original exact handshake remains valid locally.
+
+
+def _windows_process_environment(*, retry_after=None):
     """Validate a bridge before opening bytes; never replay a failed write.
 
     A socket's existence does not prove its Windows process context still
-    works. Run the canonical encoded batch with an empty member list, then
+    works. Run a fixed encoded handshake with an empty member list, then
     require its exact marker, at most eight probes across trusted init endpoints.
     A timed-out empty admission can retry within that same budget; no target
     file configuration has been sent. Cache that
@@ -111,24 +198,51 @@ def _windows_process_environment():
         return None
     with _INTEROP_LOCK:
         now = time.monotonic()
+        # An empty marker can succeed on a bridge which fails the subsequent
+        # native program. Prefer another qualified bridge on that one retry.
+        def qualified_shared(stamp):
+            item = _shared_interop_admission(stamp)
+            return item if item is not None and item[0][0] != retry_after else None
+
+        shared=qualified_shared(now)
+        if shared is not None:
+            _INTEROP_CACHE=shared
         previous_verified = None
         if _INTEROP_CACHE is not None:
             signature, checked = _INTEROP_CACHE
             if _interop_socket(signature[0]) == signature:
                 previous_verified = Path(signature[0])
-                if now - checked < 60:
+                if now - checked < 60 and signature[0] != retry_after:
                     return {**os.environ, 'WSL_INTEROP': signature[0]}
         preferred = os.environ.get('WSL_INTEROP')
         paths = [previous_verified] if previous_verified is not None else []
-        if preferred:
+        bootstrap = preferred and Path(preferred).name in {'1_interop','2_interop'}
+        if preferred and not bootstrap:
             paths.append(Path(preferred))
         paths.extend(sorted(_INTEROP_DIRECTORY.glob('*_interop'),
                             key=lambda p: int(p.name.split('_', 1)[0])
                             if re.fullmatch(r'[1-9][0-9]*_interop', p.name) else -1,
                             reverse=True))
-        probe = _native_command([], batched=True) + "\n[Console]::Write('stockagent-cold-interop-v1')"
+        # The service manager commonly inherits the boot init alias. Prefer
+        # a newer trusted /init session before this fallback: a surviving
+        # boot socket can repeatedly fail native startup after host resume.
+        # Every candidate still passes the same ownership, /init and exact
+        # empty-marker handshake; an explicit non-bootstrap context wins.
+        if bootstrap:
+            paths.append(Path(preferred))
+        if retry_after is not None:
+            # Even a sole surviving bridge can be used after a fresh empty
+            # admission. Avoid discarding any other process's cached result.
+            paths.sort(key=lambda p: (sig := _interop_socket(p)) is not None and sig[0] == retry_after)
+        # Transport admission has no target paths. Do not parse the entire
+        # binary-I/O program merely to execute an empty loop. Actual file
+        # operations still launch that unchanged program after this handshake.
+        probe = ("$ErrorActionPreference='Stop'\n"
+                 "if ([Console]::In.ReadLine() -cne '[]') { exit 2 }\n"
+                 "[Console]::Write('stockagent-cold-interop-v1')")
         encoded_probe = base64.b64encode(probe.encode('utf-16le')).decode()
         seen, candidates, attempts = set(), [], 0
+        busy_since = None
         for path in paths:
             signature = _interop_socket(path)
             if signature is None or signature in seen:
@@ -138,10 +252,18 @@ def _windows_process_environment():
             if len(candidates) == 8:
                 break
         for delay in (0, .25, 1.0):
+            shared=qualified_shared(time.monotonic())
+            if shared is not None:
+                _INTEROP_CACHE=shared
+                return {**os.environ,'WSL_INTEROP':shared[0][0]}
             if not candidates or attempts >= 8:
                 break
             if delay:
                 time.sleep(delay)
+                shared=qualified_shared(time.monotonic())
+                if shared is not None:
+                    _INTEROP_CACHE=shared
+                    return {**os.environ,'WSL_INTEROP':shared[0][0]}
             pending, candidates = candidates, []
             for signature in pending:
                 if _interop_socket(signature[0]) != signature:
@@ -149,7 +271,7 @@ def _windows_process_environment():
                 attempts += 1
                 env = {**os.environ, 'WSL_INTEROP': signature[0]}
                 try:
-                    result = subprocess.run([POWERSHELL, '-NoLogo', '-NoProfile', '-NonInteractive',
+                    result = _interop_probe([POWERSHELL, '-NoLogo', '-NoProfile', '-NonInteractive',
                         '-EncodedCommand', encoded_probe], input=b'[]\n',
                         env=env, capture_output=True, timeout=_INTEROP_PROBE_TIMEOUT_SECONDS)
                 except subprocess.TimeoutExpired as error:
@@ -159,16 +281,43 @@ def _windows_process_environment():
                     if not error.output:
                         candidates.append(signature)
                     result = None
+                except BlockingIOError:
+                    # Another process owns this empty startup probe. Preserve
+                    # its lease; retry only admission or consume its qualified
+                    # marker after the existing bounded backoff. No target
+                    # file configuration has been sent.
+                    candidates.append(signature)
+                    if busy_since is None:
+                        busy_since = time.monotonic()
+                    result = None
                 except OSError:
                     result = None
                 if (result is not None and result.returncode == 0 and result.stdout == _INTEROP_MARKER
                         and _interop_socket(signature[0]) == signature):
                     _INTEROP_CACHE = signature, time.monotonic()
+                    _publish_interop_admission(*_INTEROP_CACHE)
                     return env
                 if attempts == 8:
                     break
+        if busy_since is not None:
+            # A peer's legitimate empty handshake can take 15s plus capsule
+            # grace, longer than the 1.25s retry backoff above. Wait only for
+            # its fully qualified shared marker, within that first busy
+            # capsule's original startup bound. Never send another probe or
+            # any file configuration, and never release the peer's lease.
+            deadline = busy_since + _INTEROP_PROBE_TIMEOUT_SECONDS + STARTUP_GRACE_SECONDS
+            for _ in range(_INTEROP_PROBE_TIMEOUT_SECONDS + STARTUP_GRACE_SECONDS + 1):
+                now = time.monotonic()
+                shared = qualified_shared(now)
+                if shared is not None:
+                    _INTEROP_CACHE = shared
+                    return {**os.environ, 'WSL_INTEROP': shared[0][0]}
+                remaining = deadline - now
+                if remaining <= 0:
+                    break
+                time.sleep(min(1.0, remaining))
         _INTEROP_CACHE = None
-        raise SnapshotError('No verified local WSL interop bridge; native file I/O not started')
+        raise NativeBridgeUnavailable(_NO_INTEROP_MESSAGE)
 
 
 def admit_workspace(path: Path, required_bytes: int, *, windows_distribution: str | None = None) -> dict:
@@ -264,6 +413,9 @@ def windows_path(path):
             continue
         if not relative.parts or any(part in {'', '.', '..'} for part in relative.parts):
             raise SnapshotError('Unsafe native D binary I/O path')
+        if (prefix == _COLD_DIRECTORY and relative.parts[0] not in
+                (*_PRIMARY_DATA, *_STAGE_DIRECTORIES, 'stockagent-immutable-lake')):
+            return None
         if path.parent.resolve() != path.parent or path.is_symlink():
             raise SnapshotError('Redirected native D binary I/O path')
         return str(PureWindowsPath('D:/') / prefix / relative.as_posix())
@@ -276,6 +428,13 @@ def _configuration(path, **options):
     from stockagent.data_sync.cold_primary import _check_d_primary_mount
     _check_d_primary_mount(Path('/srv/stockagent-packed'))
     return _configuration_on_checked_mount(path, **options)
+
+
+def native_hash_member_limit(native_path: str | None) -> int:
+    """A canonical large pack can use the existing full native batch envelope."""
+    if native_path is not None and _IMMUTABLE_PACK_PATH.fullmatch(native_path):
+        return MAX_HASH_BATCH_BYTES
+    return _NATIVE_HASH_MEMBER_BYTES
 
 
 def _configuration_on_checked_mount(
@@ -292,7 +451,7 @@ def _configuration_on_checked_mount(
         if (mounted_volume(Path('/srv/stockagent-d-volume'))[2] != 'D:'
                 or not physical.samefile(Path('/srv/stockagent-backup-ingress-lab203'))):
             raise SnapshotError('Native transport differs from its enrolled D backing volume')
-    if native.startswith('D:\\stockagent-immutable-lake\\'):
+    if native.startswith(_IMMUTABLE_LAKE_PREFIXES):
         from stockagent.data_sync.packed_backup import mounted_volume
         mount = Path('/srv/stockagent-d-volume')
         if mode != 'hash' or mounted_volume(mount)[2] != 'D:' or Path(path).stat().st_dev != mount.stat().st_dev:
@@ -300,7 +459,7 @@ def _configuration_on_checked_mount(
     if native.startswith(READ_ONLY_STAGE_PREFIXES):
         from stockagent.data_sync.packed_backup import mounted_volume
         mount = Path('/srv/stockagent-d-volume')
-        legacy_encoding = native.startswith('D:\\stockagent-legacy-archive-stage\\')
+        legacy_encoding = native.startswith(_LEGACY_STAGE_PREFIXES)
         if (mode not in (('read', 'hash') if legacy_encoding else ('read',)) or mounted_volume(mount)[2] != 'D:'
                 or Path(path).stat().st_dev != mount.stat().st_dev):
             raise SnapshotError('Native completed-stage read requires its actual D volume and read-only mode')
@@ -310,18 +469,18 @@ def _configuration_on_checked_mount(
                 raise SnapshotError('Native legacy-stage read requires an exact reviewed retired encoding')
     config = {'path': native, 'mode': mode, 'offset': offset,
               'prefix_sha256': prefix_sha256, 'reserve_bytes': reserve_bytes}
-    if mode == 'write' and not native.startswith('D:\\stockagent-cold-primary\\'):
+    if mode == 'write' and not native.startswith(_PRIMARY_DATA_PREFIXES):
         raise SnapshotError('Native stream writes remain within cold incoming storage')
     if mode == 'copy':
         origin = windows_path(source)
-        if (origin is None or not origin.startswith('D:\\stockagent-cold-primary\\')
+        if (origin is None or not origin.startswith(_PRIMARY_DATA_PREFIXES)
                 or not native.startswith('D:\\stockagent-backup-ingress-lab203\\.staging\\')
                 or type(expected_bytes) is not int or not 0 <= expected_bytes <= 8 * 1024**3
                 or not isinstance(expected_sha256, str) or not re.fullmatch('[0-9a-f]{64}', expected_sha256)):
             raise SnapshotError('Native copy must preserve an exact cold source into fresh transport staging')
         config.update(source=origin, expected_sha256=expected_sha256, expected_bytes=expected_bytes)
     if mode == 'hash':
-        if type(expected_bytes) is not int or not 0 <= expected_bytes <= 8 * 1024**3:
+        if type(expected_bytes) is not int or not 0 <= expected_bytes <= native_hash_member_limit(native):
             raise SnapshotError('Native full hash exceeds its exact member bound')
         config['expected_bytes'] = expected_bytes
     if mode == 'read' and expected_bytes is not None:
@@ -375,10 +534,11 @@ def _expand_native_stdout_pipe(stream):
         pass
 
 
-def _launch(configs, *, batched=False, startup_token=None):
+def _launch(configs, *, batched=False, startup_token=None, retry_after=None):
     encoded = base64.b64encode(_native_command(configs, batched=batched,
         startup_token=startup_token).encode('utf-16le')).decode()
-    environment = _windows_process_environment()
+    environment = (_windows_process_environment(retry_after=retry_after) if retry_after
+                   else _windows_process_environment())
     errors = tempfile.TemporaryFile()
     try:
         process = subprocess.Popen([POWERSHELL, '-NoLogo', '-NoProfile', '-NonInteractive',
@@ -387,12 +547,14 @@ def _launch(configs, *, batched=False, startup_token=None):
     except BaseException:
         errors.close()
         raise
+    process.stockagent_interop_endpoint = (environment or {}).get('WSL_INTEROP')
     _expand_native_stdout_pipe(process.stdout)
     return process, errors
 
 
-def _process(path, **kwargs):
-    return _launch([_configuration(path, **kwargs)])
+def _process(path, *, retry_after=None, **kwargs):
+    configs = [_configuration(path, **kwargs)]
+    return _launch(configs, retry_after=retry_after) if retry_after else _launch(configs)
 
 
 class _BatchNotReady(Exception):
@@ -423,43 +585,63 @@ def _await_batch_ready(process, token, *, timeout=15.0):
                 raise _BatchNotReady('invalid-marker', received)
 
 
-def _communicate_cancellable_hash(process, payload, cancel_event):
+def _communicate_cancellable_hash(process, payload, cancel_event, timeout_seconds=3600):
     """Stop only a read-only peer after another verifier has failed.
 
     Repeated communicate calls after TimeoutExpired retain the already sent
-    input and buffered output. The original one-hour I/O deadline is unchanged.
+    input and buffered output.
     """
-    deadline = time.monotonic() + 3600
+    deadline = time.monotonic() + timeout_seconds
     while True:
         if cancel_event.is_set():
             raise SnapshotError('Native read-only batch cancelled after peer verification failed')
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise subprocess.TimeoutExpired(process.args, 3600)
+            raise subprocess.TimeoutExpired(process.args, timeout_seconds)
         try:
             return process.communicate(payload, timeout=min(1.0, remaining))
         except subprocess.TimeoutExpired:
             payload = None
 
 
-def _batch(configs, *, cancel_event=None):
+def _batch(configs, *, cancel_event=None, single_read_admission=False, read_timeout_seconds=None):
     read_only = bool(configs) and all(c['mode'] in {'hash', 'hash-chunks'} for c in configs)
     member_limit = MAX_HASH_BATCH_MEMBERS if read_only else 16
     if (not 1 <= len(configs) <= member_limit or any(c['mode'] not in {'copy', 'hash', 'hash-chunks'} for c in configs)
-            or sum(c['expected_bytes'] for c in configs) > 16 * 1024**3):
+            or sum(c['expected_bytes'] for c in configs) > MAX_HASH_BATCH_BYTES):
         raise SnapshotError('Native batch exceeds its immutable I/O bounds')
     if cancel_event is not None and not read_only:
         raise SnapshotError('Cancellation is supported only for read-only native batches')
+    if single_read_admission and not read_only:
+        raise SnapshotError('alternative readback admission is read-only')
+    if read_timeout_seconds is not None and (not read_only or type(read_timeout_seconds) is not int
+                                             or not 1 <= read_timeout_seconds <= 3600):
+        raise SnapshotError('Native read-only batch has an invalid deadline')
+    timeout_seconds = read_timeout_seconds if read_timeout_seconds is not None else 3600
+    retry_after = None
     for attempt in range(3):
         if cancel_event is not None and cancel_event.is_set():
             raise SnapshotError('Native read-only batch cancelled after peer verification failed')
         token = os.urandom(16).hex()
-        process, errors = _launch(configs, batched=True, startup_token=token)
+        retry_context = {'retry_after': retry_after} if retry_after else {}
+        try:
+            process, errors = _launch(configs, batched=True, startup_token=token, **retry_context)
+        except SnapshotError as error:
+            if read_only and (single_read_admission or attempt == 2) and str(error)==_NO_INTEROP_MESSAGE:
+                raise NativeReadStartupUnavailable(_NO_INTEROP_MESSAGE) from error
+            if not read_only or str(error) != _NO_INTEROP_MESSAGE or attempt == 2:
+                raise
+            time.sleep((0.2, 1.0)[attempt])
+            continue
         retry = False
         try:
             try:
                 _await_batch_ready(process, token)
             except _BatchNotReady as failure:
+                if (read_only and (single_read_admission or attempt == 2)
+                        and not failure.received and failure.reason in {'timeout', 'eof'}):
+                    raise NativeReadStartupUnavailable(
+                        f'Native batch failed (startup-{failure.reason}, output_bytes=0); no metadata sent') from failure
                 # No metadata has left Python. Only a read-only operation
                 # with zero startup bytes may be retried, at most twice.
                 if (read_only and not failure.received
@@ -470,13 +652,23 @@ def _batch(configs, *, cancel_event=None):
                         f'output_bytes={len(failure.received)}); no metadata sent') from failure
             if not retry:
                 payload = json.dumps(configs, ensure_ascii=True).encode() + b'\n'
-                if cancel_event is None:
-                    output, _ = process.communicate(payload, timeout=3600)
-                else:
-                    output, _ = _communicate_cancellable_hash(process, payload, cancel_event)
+                try:
+                    if cancel_event is None:
+                        output, _ = process.communicate(payload, timeout=timeout_seconds)
+                    else:
+                        output, _ = _communicate_cancellable_hash(process, payload, cancel_event, timeout_seconds)
+                except subprocess.TimeoutExpired as error:
+                    if read_timeout_seconds is None:
+                        raise
+                    raise NativeHashDeadlineExceeded(
+                        f'Native read-only hash deadline exceeded after {timeout_seconds}s') from error
                 if process.returncode or len(output) > max(16 * 1024, len(configs) * 512):
                     errors.seek(0)
                     failure = errors.read(4096)
+                    if (read_only and (single_read_admission or attempt == 2) and process.returncode
+                            and not output and retryable_interop_startup(failure)):
+                        raise NativeReadStartupUnavailable(
+                            'Native batch failed (interop-startup-timeout); no readback received') from None
                     if (read_only and process.returncode and not output and attempt < 2
                             and retryable_interop_startup(failure)):
                         retry = True
@@ -497,6 +689,7 @@ def _batch(configs, *, cancel_event=None):
                 process.stdin.close()
             process.stdout.close();errors.close()
         if retry:
+            retry_after = getattr(process, 'stockagent_interop_endpoint', None)
             time.sleep((0.2, 1.0)[attempt])
 
 
@@ -534,7 +727,7 @@ def copy_many(members, *, reserve_bytes=64 * 1024**3):
         destination.chmod(0o600)
 
 
-def hash_many(paths, *, cancel_event=None):
+def hash_many(paths, *, cancel_event=None, single_read_admission=False, read_timeout_seconds=None):
     paths = [Path(p) for p in paths]
     if not 1 <= len(paths) <= MAX_HASH_BATCH_MEMBERS or len(set(paths)) != len(paths):
         raise SnapshotError('Native hash batch members are repeated or unbounded')
@@ -557,7 +750,12 @@ def hash_many(paths, *, cancel_event=None):
         prepared = list(pool.map(prepare, paths))
         signatures = [before for before, _ in prepared]
         configs = [config for _, config in prepared]
-        proofs = _batch(configs) if cancel_event is None else _batch(configs, cancel_event=cancel_event)
+        options={'single_read_admission':True} if single_read_admission else {}
+        if cancel_event is not None:
+            options['cancel_event']=cancel_event
+        if read_timeout_seconds is not None:
+            options['read_timeout_seconds'] = read_timeout_seconds
+        proofs = _batch(configs,**options)
         _check_d_primary_mount(Path('/srv/stockagent-packed'))
         after = list(pool.map(Path.lstat, paths))
     result = {}
@@ -712,9 +910,21 @@ def binary_reader(path, *, expected_bytes=None, read_idle_timeout=None):
         with path.open('rb') as stream:
             yield stream
         return
+    retry_after = None
     for attempt in range(3):
-        process, errors = _process(path, mode='read',
-            **({'expected_bytes': expected_bytes} if expected_bytes is not None else {}))
+        try:
+            process, errors = _process(path, mode='read',
+                **({'retry_after': retry_after} if retry_after else {}),
+                **({'expected_bytes': expected_bytes} if expected_bytes is not None else {}))
+        except SnapshotError as error:
+            # Admission sent only an empty marker, before creating a native
+            # file reader. A transient bridge loss must not discard every
+            # previously verified object in a large restore. Never replay a
+            # reader that already yielded bytes, or any write operation.
+            if str(error) != _NO_INTEROP_MESSAGE or attempt == 2:
+                raise
+            time.sleep((0.2, 1.0)[attempt])
+            continue
         process.stdin.close()
         retry = False
         reader = None
@@ -745,23 +955,24 @@ def binary_reader(path, *, expected_bytes=None, read_idle_timeout=None):
                 process.wait(timeout=30)
             process.stdout.close()
             errors.close()
+        retry_after = getattr(process, 'stockagent_interop_endpoint', None)
         time.sleep((0.2, 1.0)[attempt])
 
 
-def hash_file(path):
+def hash_file(path, *, read_idle_timeout=None):
     path = Path(path)
     # The immutable DuckLake namespace deliberately permits native SHA only,
     # never an arbitrary byte stream. Route this API through the existing
     # read-only full-hash contract instead of requesting forbidden read mode.
     native = windows_path(path)
-    if native is not None and native.startswith('D:\\stockagent-immutable-lake\\'):
+    if native is not None and native.startswith(_IMMUTABLE_LAKE_PREFIXES):
         return hash_many([path])[path]
     before = path.lstat()
     if not stat.S_ISREG(before.st_mode):
         raise SnapshotError('Native full SHA requires a regular non-redirected file')
     value = hashlib.sha256()
     size = 0
-    with binary_reader(path) as stream:
+    with binary_reader(path, **({'read_idle_timeout': read_idle_timeout} if read_idle_timeout is not None else {})) as stream:
         while block := stream.read(4 * 1024 * 1024):
             value.update(block)
             size += len(block)
@@ -806,14 +1017,17 @@ class BinaryWriter:
         self.result = None
         self.finish_failed = False
         fresh = offset == 0 and not self.path.exists() and not self.path.is_symlink()
+        retry_endpoint = None
         for attempt in range(3):
             self.process, self.errors = _process(path, mode='write', offset=offset,
-                                                prefix_sha256=prefix_sha256, reserve_bytes=reserve_bytes)
+                                                prefix_sha256=prefix_sha256, reserve_bytes=reserve_bytes,
+                                                **({'retry_after':retry_endpoint} if retry_endpoint else {}))
             ready = b''
             try:
                 ready = _writer_readiness_line(self.process, timeout=startup_timeout)
                 record = json.loads(ready)
-                if record.get('state') != 'native_writer_ready' or record.get('offset') != offset:
+                if (not isinstance(record, dict) or record.get('state') != 'native_writer_ready'
+                        or type(record.get('offset')) is not int or record['offset'] != offset):
                     raise SnapshotError('Native writer readiness differs; no input sent')
                 break
             except (ValueError, SnapshotError, _BatchNotReady) as error:
@@ -821,30 +1035,41 @@ class BinaryWriter:
                     ready = error.received
                 if self.process.poll() is None:
                     self.process.terminate()
-                code = self.process.wait(timeout=30)
+                try:
+                    code = self.process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    code = self.process.wait(timeout=10)
                 self.errors.seek(0)
                 stderr = self.errors.read(4096)
                 self.process.stdin.close()
                 self.process.stdout.close()
                 self.errors.close()
-                # The known WSL startup failure occurs before the script and
-                # before any input. Retry only an absent fresh destination;
-                # never replay an append, created partial or started writer.
-                if (attempt < 2 and fresh and not ready and code and not isinstance(error, _BatchNotReady)
-                        and retryable_interop_startup(stderr)
-                        and not self.path.exists() and not self.path.is_symlink()):
+                # EOF with empty stderr also occurs when WSL loses startup.
+                # The child is reaped, no payload was sent and the exclusive
+                # fresh name must still be absent. Never replay an append.
+                absent = fresh and not ready and not os.path.lexists(self.path)
+                quiet_eof = not stderr and isinstance(error, json.JSONDecodeError)
+                interop = bool(code) and retryable_interop_startup(stderr)
+                if attempt < 2 and absent and (quiet_eof or interop and not isinstance(error, _BatchNotReady)):
+                    retry_endpoint = getattr(self.process, 'stockagent_interop_endpoint', None)
                     time.sleep((0.2, 1.0)[attempt])
                     continue
-                raise SnapshotError('Native Windows writer not ready: '
-                                    + stderr.decode(errors='replace')) from error
+                exception = NativeWriterNotStarted if absent and (quiet_eof or interop) else SnapshotError
+                detail = stderr.decode(errors='replace') or (
+                    'empty startup EOF' if quiet_eof else 'readiness timeout' if isinstance(error, _BatchNotReady)
+                    else 'invalid readiness record')
+                raise exception('Native Windows writer not ready: '+detail) from error
 
     def write(self, block):
         try:
             self.process.stdin.write(block)
         except BrokenPipeError as error:
-            self.process.wait(timeout=30)
+            code = self.process.wait(timeout=30)
             self.errors.seek(0)
-            raise SnapshotError('Native Windows writer pipe failed: ' + self.errors.read(4096).decode(errors='replace')) from error
+            detail = self.errors.read(4096).decode(errors='replace').strip()
+            raise SnapshotError(f'Native Windows writer pipe failed (exit {code}, received {self.appended} bytes)'
+                                + (f': {detail}' if detail else '')) from error
         self.appended += len(block)
 
     def finish(self, *, timeout=120):

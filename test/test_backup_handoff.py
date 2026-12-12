@@ -32,6 +32,50 @@ def test_news_copy_handoff_is_closed_control_only_and_never_changes_worker(hando
     verify(root, proof['envelope_identity_sha256'])
 
 
+@pytest.mark.parametrize('continuation',[False,True])
+def test_orphan_lookup_package_contains_only_fixed_metadata_and_never_mutates_ledger(handoff_queue,tmp_path,continuation):
+    import json
+    from scripts.publish_backup_handoff import STORAGE_ORPHAN_LOOKUP_FILES,STORAGE_ORPHAN_LOOKUP_NAME
+    if continuation:
+        from scripts.publish_backup_handoff import STORAGE_ORPHAN_CONTINUATION_FILES,STORAGE_ORPHAN_CONTINUATION_NAME
+        STORAGE_ORPHAN_LOOKUP_FILES,STORAGE_ORPHAN_LOOKUP_NAME=STORAGE_ORPHAN_CONTINUATION_FILES,STORAGE_ORPHAN_CONTINUATION_NAME
+    source=tmp_path/'controls'
+    for name in STORAGE_ORPHAN_LOOKUP_FILES:
+        path=source/name;path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text('{}' if name.endswith('.json') else '# Fixed source metadata lookup')
+    proof=publish_handoff(handoff_queue,STORAGE_ORPHAN_LOOKUP_NAME,source_root=source,
+                          physical_transport_alias=handoff_queue.transport)
+    root=Path(proof['source_path']);manifest=json.loads((root/'handoff-manifest.json').read_bytes())
+    assert {r['relative'] for r in manifest['files']}==set(STORAGE_ORPHAN_LOOKUP_FILES)
+    assert len(manifest['files'])==2 and not manifest['automatic_execution_from_syncthing']
+    assert not handoff_queue.ledger_path.exists() and proof['source_ledger_modified'] is False
+    verify(root,proof['envelope_identity_sha256'])
+
+
+@pytest.mark.parametrize('profile', ['STORAGE_YAHOO_RECOVERY', 'STORAGE_YAHOO_INVENTORY'])
+def test_yahoo_history_lookup_is_a_closed_metadata_request_without_worker_or_ledger_changes(handoff_queue,tmp_path,profile):
+    import json
+    from scripts import publish_backup_handoff as publisher
+    name=getattr(publisher,profile+'_NAME')
+    files=getattr(publisher,profile+'_FILES')
+    source=tmp_path/'lookup-source'
+    for relative in files:
+        path=source/relative;path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text('{}' if name.endswith('.json') else '# Yahoo fixed historical lookup')
+    with (handoff_queue.state/'owner.lock').open('a') as owner:
+        fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        result=publish_handoff(handoff_queue,name,source_root=source,
+                               physical_transport_alias=handoff_queue.transport)
+    root=Path(result['source_path']);manifest=json.loads((root/'handoff-manifest.json').read_bytes())
+    assert {row['relative'] for row in manifest['files']}==set(files)
+    assert not manifest['replace_existing_worker'] and not manifest['automatic_execution_from_syncthing']
+    assert result['source_ledger_modified'] is False and not handoff_queue.ledger_path.exists()
+    verify(root,result['envelope_identity_sha256'])
+    with pytest.raises(ValueError,match='previously frozen'):
+        publish_handoff(handoff_queue,name,source_root=source,
+                        physical_transport_alias=handoff_queue.transport)
+
+
 def test_content_alias_reader_handoff_is_closed_and_passes_isolated_contract(handoff_queue):
     import json
     import os
@@ -42,7 +86,8 @@ def test_content_alias_reader_handoff_is_closed_and_passes_isolated_contract(han
     manifest = json.loads((root / 'handoff-manifest.json').read_bytes())
     assert {row['relative'] for row in manifest['files']} == set(STORAGE_CONTENT_ALIAS_FILES)
     assert len(STORAGE_CONTENT_ALIAS_FILES) == len(set(STORAGE_CONTENT_ALIAS_FILES))
-    assert all(name.endswith(('.py', '.md')) for name in STORAGE_CONTENT_ALIAS_FILES)
+    assert all(name.endswith(('.py', '.md')) or name=='configs/data_sync/cache_capacity.json'
+               for name in STORAGE_CONTENT_ALIAS_FILES)
     assert not manifest['replace_existing_worker'] and not manifest['automatic_execution_from_syncthing']
     assert not queue.ledger_path.exists() and not proof['receiver_adapter_deployed']
     verify(root, proof['envelope_identity_sha256'])
@@ -193,13 +238,13 @@ def test_rescue_handoff_is_metadata_only_complete_and_keeps_original_owner(hando
 
 def test_offline_rescue_handoff_is_fixed_stdlib_dependency_closure(handoff_queue):
     import json
-    from scripts.publish_backup_handoff import STORAGE_OFFLINE_FILES, STORAGE_OFFLINE_NAME, MAX_CONTROL_HANDOFF_BYTES
+    from scripts.publish_backup_handoff import STORAGE_OFFLINE_FILES, STORAGE_OFFLINE_NAME, control_handoff_limit
     queue = handoff_queue
     proof = publish_handoff(queue, STORAGE_OFFLINE_NAME, physical_transport_alias=queue.transport)
     root = Path(proof['source_path'])
     manifest = json.loads((root / 'handoff-manifest.json').read_bytes())
     assert proof['source_files'] == len(STORAGE_OFFLINE_FILES) == len(set(STORAGE_OFFLINE_FILES))
-    assert sum(row['bytes'] for row in manifest['files']) <= MAX_CONTROL_HANDOFF_BYTES
+    assert sum(row['bytes'] for row in manifest['files']) <= control_handoff_limit(STORAGE_OFFLINE_NAME)
     assert not manifest['replace_existing_worker'] and not manifest['automatic_execution_from_syncthing']
     assert not queue.ledger_path.exists()
     assert not any(row['relative'].startswith(('artifacts/', 'data/', '.env')) for row in manifest['files'])
@@ -433,13 +478,15 @@ def test_incremental_package_is_complete_offline_and_preserves_original_backup_o
     verify(root, proof['envelope_identity_sha256'])
 
 
-def test_control_package_bound_rejects_oversize_before_publication(handoff_queue, monkeypatch, tmp_path):
+@pytest.mark.parametrize('profile',['STORAGE_REVISED','STORAGE_YAHOO_RECOVERY'])
+def test_control_package_bound_rejects_oversize_before_publication(handoff_queue, monkeypatch, tmp_path,profile):
     from scripts import publish_backup_handoff as command
     source = tmp_path / 'oversize-source'
     source.mkdir()
-    (source / 'too-large.txt').write_bytes(b'x' * (command.MAX_CONTROL_HANDOFF_BYTES + 1))
-    monkeypatch.setattr(command, 'STORAGE_REVISED_FILES', ('too-large.txt',))
-    with pytest.raises(ValueError, match='two MiB'):
-        publish_handoff(handoff_queue, command.STORAGE_REVISED_NAME, source_root=source,
+    name=getattr(command,profile+'_NAME')
+    (source / 'too-large.txt').write_bytes(b'x' * (command.control_handoff_limit(name) + 1))
+    monkeypatch.setattr(command,profile+'_FILES',('too-large.txt',))
+    with pytest.raises(ValueError, match='budget'):
+        publish_handoff(handoff_queue,name,source_root=source,
                         physical_transport_alias=handoff_queue.transport)
-    assert not (handoff_queue.transport / 'tools' / command.STORAGE_REVISED_NAME).exists()
+    assert not (handoff_queue.transport / 'tools' / name).exists()

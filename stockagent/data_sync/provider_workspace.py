@@ -61,11 +61,33 @@ def load():
     return value
 
 
-def exact_mount(target, source):
-    """Recognize bind mounts on the SAME device, where Path.is_mount is false."""
+def _mount_id(path):
+    """Ask the kernel about the exact opened directory, including bind mounts."""
+    if not hasattr(os, 'O_PATH'):
+        return None
+    fd = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        return (target.resolve(strict=True) == target and source.resolve(strict=True) == source
-                and target.samefile(source) and volume._mount_info(target)['target'] == str(target))
+        with open(f'/proc/self/fdinfo/{fd}', encoding='ascii') as info:
+            for line in info:
+                if line.startswith('mnt_id:'):
+                    return int(line.split()[1])
+    except (FileNotFoundError, PermissionError):
+        return None
+    finally:
+        os.close(fd)
+    return None
+
+
+def exact_mount(target, source):
+    """Recognize same-device bind mounts without a findmnt process per alias."""
+    try:
+        if (target.resolve(strict=True) != target or source.resolve(strict=True) != source
+                or not target.samefile(source)):
+            return False
+        target_mount, parent_mount = _mount_id(target), _mount_id(target.parent)
+        if target_mount is not None and parent_mount is not None and target != target.parent:
+            return target_mount != parent_mount
+        return volume._mount_info(target)['target'] == str(target)
     except (OSError, SnapshotError):
         return False
 

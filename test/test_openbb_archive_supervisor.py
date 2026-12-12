@@ -139,6 +139,18 @@ def test_user_entry_ignores_stale_or_recycled_pid_files(tmp_path) -> None:
     assert "preflight completed" in result.stdout
 
 
+def test_user_entry_defers_capacity_before_loading_downloader(tmp_path) -> None:
+    result = _run(USER_ENTRY, env={
+        'OPENBB_OUTPUT_DIR': str(tmp_path),
+        'OPENBB_MIN_FREE_BYTES': str(2**62),
+        'OPENBB_PREFLIGHT_ONLY': '1',
+    })
+
+    assert result.returncode == 75
+    assert 'download deferred' in result.stderr
+    assert not (tmp_path / '_state' / 'archive_end_date.txt').exists()
+
+
 def test_user_entry_refuses_duplicate_kernel_lock_holder(tmp_path) -> None:
     state_dir = tmp_path / "_state"
     state_dir.mkdir()
@@ -154,6 +166,18 @@ def test_user_entry_refuses_duplicate_kernel_lock_holder(tmp_path) -> None:
 
     assert result.returncode == 3
     assert "another supervisor already holds" in result.stdout
+    assert not (state_dir / "archive_end_date.txt").exists()
+
+
+def test_standalone_archive_download_honors_the_same_writer_lock(tmp_path) -> None:
+    state_dir = tmp_path / "_state"
+    state_dir.mkdir()
+    with (state_dir / "supervisor.lock").open("w") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = _run(DOWNLOAD_ENTRY, "--output-dir", str(tmp_path))
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "already holds" in result.stderr
+    assert not (state_dir / "archive_end_date.txt").exists()
 
 
 def test_user_entry_preflight_does_not_start_downloader(tmp_path) -> None:

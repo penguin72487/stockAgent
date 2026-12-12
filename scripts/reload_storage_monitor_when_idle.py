@@ -13,12 +13,15 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
 import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0,str(ROOT))
 CODE = ROOT/'stockagent/data_sync/storage_progress.py'
 LOCK = Path('/run/lock/stockagent-wsl-retirement-wave-scheduler.lock')
 MONITOR = 'stockagent-storage-monitor.service'
@@ -57,6 +60,48 @@ def census_running() -> bool:
         if name in {'du', 'ssh', 'sshpass'}:
             return True
     return False
+
+
+def preempt_owned_local_census(expected_pid: int) -> list[dict]:
+    """Stop only the observer's optional local du, using a generation-bound FD.
+
+    No SSH, storage writer, service process or lock is killed. The original
+    monitor reaps its child and retains the previous measurement; normal idle
+    admission still decides whether the observer itself can be restarted.
+    """
+    from scripts.reload_finmind_at_idle import _pidfd_open, _pidfd_signal
+    if unit_pid(MONITOR) != expected_pid:
+        return []
+    group = '/system.slice/'+MONITOR
+    pids = (Path('/sys/fs/cgroup')/group.lstrip('/')/'cgroup.procs').read_text().split()
+    if len(pids)>1024 or any(not pid.isdigit() for pid in pids):
+        raise ValueError('observer cgroup process list differs')
+    stopped=[]
+    for pid in pids:
+        process=Path('/proc')/pid
+        try:
+            if (process/'comm').read_text().strip() != 'du':
+                continue
+            descriptor=_pidfd_open(int(pid))
+            try:
+                fields=(process/'stat').read_text().split(') ',1)[1].split()
+                command=(process/'cmdline').read_bytes().split(b'\0')[:-1]
+                if (int(fields[1])!=expected_pid or len(command)<7 or command[1:4]!=[b'-x',b'-B1',b'--null']
+                        or not command[4].startswith(b'--max-depth=') or command[5]!=b'--'
+                        or not all(value.startswith(b'/') for value in command[6:])
+                        or Path(os.readlink(process/'exe')).name!='du'
+                        or not any(line.partition('::')[2]==group for line in (process/'cgroup').read_text().splitlines())
+                        or unit_pid(MONITOR)!=expected_pid):
+                    raise ValueError('optional observer census identity differs')
+                _pidfd_signal(descriptor,signal.SIGTERM)
+                stopped.append({'pid':int(pid),'start_ticks':fields[19],
+                    'command_sha256':hashlib.sha256(b'\0'.join(command)).hexdigest(),
+                    'scope':'owned_optional_readonly_local_du'})
+            finally:
+                os.close(descriptor)
+        except (FileNotFoundError,ProcessLookupError):
+            continue
+    return stopped
 
 
 def attempt(expected_sha: str, expected_pids: dict[str, int], *, code: Path = CODE, lock: Path = LOCK,
@@ -106,11 +151,18 @@ def main() -> int:
     parser.add_argument('--gateway-pid', required=True, type=int)
     parser.add_argument('--monitor-only', action='store_true',
                         help='load collection-only changes without restarting the dashboard gateway')
+    parser.add_argument('--preempt-owned-local-census', action='store_true',
+                        help='stop only the original observer optional du before waiting for idle admission')
     parser.add_argument('--wait-seconds', type=int, default=8*3600)
     args = parser.parse_args()
     if not 1 <= args.wait_seconds <= 12*3600:
         raise ValueError('invalid rollout wait bound')
     expected = {MONITOR: args.monitor_pid, GATEWAY: args.gateway_pid}
+    if args.preempt_owned_local_census:
+        if hashlib.sha256(CODE.read_bytes()).hexdigest()!=args.code_sha256:
+            raise ValueError('observer code changed before census preemption')
+        print(json.dumps({'contract':CONTRACT,'preempted_optional_scans':
+            preempt_owned_local_census(args.monitor_pid),'storage_writers_stopped':False}),flush=True)
     deadline = time.monotonic()+args.wait_seconds
     while True:
         result = attempt(args.code_sha256, expected, monitor_only=args.monitor_only)

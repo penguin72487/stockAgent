@@ -1,0 +1,13 @@
+{
+  "contract": "stockagent.lab203_archive_format_policy.v1",
+  "enabled": true,
+  "receiver": "lab203",
+  "new_deliveries": "verified_source_dataset_packages_only",
+  "legacy_remote_archives": "retain_until_complete_migration_and_paired_NAS_acceptance",
+  "delete_legacy_remote_archives": false,
+  "penguin_local_retirement": "unchanged",
+  "existing_deliveries": "retain_original_identity_and_receipts",
+  "control_and_SQL_backups": "unchanged",
+  "policy_date": "2026-11-11",
+  "reason": "User clarified that only lab203/NAS keeps old packages until full migration; Penguin continues migration and retirement concurrently."
+}

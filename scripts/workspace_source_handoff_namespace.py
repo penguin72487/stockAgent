@@ -19,7 +19,6 @@ from stockagent.data_sync.workspace_relocation import digest
 
 
 def attach(request):
-    common._PROC_FD = request['proc_fd']
     root = Path(request['repository_root'])
     target = Path(request['target'])
     reviewed_body_target = target == root / 'data_news_fulltext/bodies'
@@ -49,17 +48,20 @@ def attach(request):
     if not request.get('isolated_probe') and namespace != request['namespace_inode']:
         raise RuntimeError('source handoff namespace identity changed')
     tree = request['tree_fd']
-    info = os.fstat(tree)
-    if not stat.S_ISDIR(info.st_mode) or [info.st_dev, info.st_ino] != request['destination_identity']:
-        raise RuntimeError('source handoff detached tree identity differs')
-    mounts = common.mounts()
-    if str(target) in mounts:
+    if not request.get('verify_only'):
+        info = os.fstat(tree)
+        if not stat.S_ISDIR(info.st_mode) or [info.st_dev, info.st_ino] != request['destination_identity']:
+            raise RuntimeError('source handoff detached tree identity differs')
+    mounted, nested = common.mount_state(target, proc_fd=request['proc_fd'])
+    if mounted:
         if common.identity(target) != request['destination_identity']:
             raise RuntimeError('source handoff found a different existing mount')
     else:
+        if request.get('verify_only'):
+            raise RuntimeError('source mount attachment needs the writer lock')
         if target.resolve(strict=True) != target or common.identity(target) != request['placeholder_identity']:
             raise RuntimeError('source handoff placeholder identity differs')
-        if any(name.startswith(str(target) + '/') for name in mounts):
+        if nested:
             raise RuntimeError('source handoff placeholder contains a submount')
         if {p.name for p in target.iterdir()} != {'.download.lock'}:
             raise RuntimeError('source handoff placeholder contains unexpected names')
@@ -78,7 +80,8 @@ def attach(request):
             attach_tree(tree, target)
         except OSError as error:
             raise OSError(error.errno, f'provider alias attach failed: {target}') from error
-    if str(target) not in common.mounts() or common.identity(target) != request['destination_identity']:
+    if (not common.mount_state(target, proc_fd=request['proc_fd'], exact_only=True)[0]
+            or common.identity(target) != request['destination_identity']):
         raise RuntimeError('source handoff mounted inode differs')
     expected_marker = ('annual/2001_opt.zip' if reviewed_options_raw
                        else 'financial_all_twd_v8/requested_universe.csv' if reviewed_futures_765

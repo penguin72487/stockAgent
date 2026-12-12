@@ -34,6 +34,30 @@ def test_invalid_size_and_unrecognized_policy_are_not_published(policy):
     assert archive_plan.public_policy(value) is None
 
 
+def test_no_byte_split_and_capacity_wave_are_explicit_and_survive_public_projection(policy):
+    value={**policy,'dataset_pack_target_bytes':0,'maximum_transfer_wave_bytes':None,
+           'transfer_wave_mode':'available_capacity'}
+    clean=archive_plan.public_policy(value)
+    assert clean['dataset_pack_target_bytes']==0 and clean['dataset_pack_mode']=='no_byte_split'
+    assert clean['maximum_transfer_wave_bytes'] is None and clean['transfer_wave_mode']=='available_capacity'
+    assert archive_plan.public_policy(clean)==clean
+    public=snapshot(clean,datetime.now().timestamp())['archive_policy']
+    assert public['dataset_pack_mode']=='no_byte_split' and public['transfer_wave_mode']=='available_capacity'
+    # An unknown or malformed limit cannot silently become unlimited.
+    value.pop('transfer_wave_mode')
+    assert archive_plan.public_policy(value)['transfer_wave_mode'] is None
+    value.update(dataset_pack_target_bytes=False,maximum_transfer_wave_bytes=True,transfer_wave_mode='available_capacity')
+    clean=archive_plan.public_policy(value)
+    assert clean['dataset_pack_mode'] is None and clean['transfer_wave_mode'] is None
+
+
+def test_actual_large_policy_sizes_are_not_hidden_by_old_display_ceiling(policy):
+    clean=archive_plan.public_policy({**policy,'dataset_pack_target_bytes':32*1024**3,
+        'maximum_transfer_wave_bytes':256*1024**3})
+    assert clean['dataset_pack_target_bytes']==32*1024**3
+    assert clean['maximum_transfer_wave_bytes']==256*1024**3
+
+
 def snapshot(policy,now,rows=()):
     return progress.public_status({'contract':progress.CONTRACT,
         'observed_at_utc':progress.iso(now),'archive_policy':policy,'tasks':list(rows)},now=now)
@@ -46,6 +70,20 @@ def test_next_merge_slot_is_eligibility_not_a_completion_prediction(policy):
     assert progress.timestamp(value['archive_policy']['next_daily_merge_start_at_utc'])==expected
     assert value['archive_policy']['daily_window_open'] is False
     assert value['local_migration_eta']['known_completion_at_utc'] is None
+
+
+def test_continuous_migration_removes_daily_gate_and_private_request_fields(policy):
+    now = datetime.fromisoformat('2026-11-23T10:00:00+08:00').timestamp()
+    policy['migration_window'] = {'mode':'continuous','pending':{'catalog':7},
+                                  'request_sha256':'private-authority','observed_at_epoch':now}
+    active = snapshot(policy, now)['archive_policy']
+    assert active['next_daily_merge_start_at_utc'] is None
+    assert active['migration_window']['pending']['catalog'] == 7
+    assert 'private-authority' not in json.dumps(active)
+    policy['migration_window']['mode'] = 'incremental_only'
+    done = snapshot(policy, now)['archive_policy']
+    assert done['migration_catchup'] is False
+    assert done['next_daily_merge_start_at_utc'] == '2026-11-23T19:00:00+00:00'
 
 
 def test_open_window_and_stale_observation_do_not_invent_future_start(policy):

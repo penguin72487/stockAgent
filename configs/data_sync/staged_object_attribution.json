@@ -1,0 +1,5 @@
+{
+  "schema_version": 1,
+  "lookup_scope": "local_only",
+  "local_scan_interval_seconds": 600
+}

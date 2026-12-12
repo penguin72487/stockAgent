@@ -14,10 +14,44 @@ PLAN_KEY = ('key',)
 LIFECYCLE_KEY = ('market', 'symbol')
 
 
+def natural_key(path: str) -> tuple[str, ...]:
+    """The registered source grain, never every column or row order."""
+    if path.startswith('partitions/') and path.endswith('.parquet'):
+        return CANDLE_KEY
+    if path == 'archive_plan.parquet':
+        return PLAN_KEY
+    if path == 'instrument_lifecycle.parquet':
+        return LIFECYCLE_KEY
+    raise SnapshotError('unregistered Binance archive parquet path')
+
+
+def merge_parquet_latest(path: str, older: bytes, latest: bytes) -> tuple[bytes, dict]:
+    """Keep latest rows verbatim, including nulls; add only older unique keys.
+
+    A sealed archive's publication time is not a vendor release clock. The
+    caller must bind which source is latest before invoking this operation.
+    """
+    checked = compare_parquet(path, older, latest)
+    if checked['old_only_rows'] == 0:
+        return latest, {**checked, 'retained_older_rows': 0,
+                        'merged_rows': checked['new_rows'], 'latest_bytes_reused': True}
+    key = list(natural_key(path))
+    try:
+        old, new = pl.read_parquet(io.BytesIO(older)), pl.read_parquet(io.BytesIO(latest))
+        retained = old.join(new.select(key), on=key, how='anti')
+        merged = pl.concat([new, retained]).sort(key)
+        output = io.BytesIO()
+        merged.write_parquet(output, compression='zstd', compression_level=3)
+        return output.getvalue(), {**checked, 'retained_older_rows': retained.height,
+                                  'merged_rows': merged.height, 'latest_bytes_reused': False}
+    except (OSError, pl.exceptions.PolarsError) as error:
+        raise SnapshotError('Binance source parquet cannot be merged') from error
+
+
 def compare_parquet(path: str, original: bytes, newer: bytes) -> dict:
     """Count missing and conflicting observations without rewriting either file."""
     if path.startswith('partitions/') and path.endswith('.parquet'):
-        key, values, category = CANDLE_KEY, CANDLE_VALUES, 'candles'
+        key, values, category = natural_key(path), CANDLE_VALUES, 'candles'
     elif path == 'archive_plan.parquet':
         key, values, category = PLAN_KEY, (), 'plan'
     elif path == 'instrument_lifecycle.parquet':

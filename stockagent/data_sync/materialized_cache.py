@@ -9,6 +9,7 @@ expired, manifest-backed trees that are not pinned or in use.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 import errno
 import itertools
 import json
@@ -19,7 +20,7 @@ import stat
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from stockagent.data_sync.desync_snapshots import (
     ResolvedSnapshot,
@@ -34,6 +35,7 @@ from stockagent.data_sync.desync_snapshots import (
     validate_slug,
 )
 from stockagent.data_sync.packed_snapshots import (
+    _NATIVE_IMMUTABLE_ROOTS,
     _open_inventory,
     _validate_inventory,
     _verify_materialized,
@@ -271,6 +273,10 @@ def use_materialized_snapshot(
     preserve_existing_links: bool = False,
     verify_existing: bool = False,
     now_ns: int | None = None,
+    write_admission: Callable[[], AbstractContextManager] | None = None,
+    d_primary_native_pack_reads: bool = False,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+    paper_binding: dict | None = None,
 ) -> dict[str, Any]:
     """Materialize a packed release and renew its local hot-cache lease."""
 
@@ -278,17 +284,35 @@ def use_materialized_snapshot(
         raise SnapshotError("cache ttl_days must be positive")
     if type(preserve_existing_links) is not bool:
         raise SnapshotError("preserve_existing_links must be boolean")
+    if write_admission is not None and not callable(write_admission):
+        raise SnapshotError('materialized write admission must be a context factory')
+    if type(d_primary_native_pack_reads) is not bool:
+        raise SnapshotError('native packed cache reads must be an explicit boolean')
+    fetch_options = {'d_primary_native_pack_reads': True} if d_primary_native_pack_reads else {}
+    if progress is not None:
+        if not callable(progress):
+            raise SnapshotError('materialized progress must be a callback')
+        fetch_options['progress'] = progress
     sync_root = sync_root.resolve()
     materialized_root = materialized_root.resolve()
     if _paths_overlap(sync_root, materialized_root):
         raise SnapshotError("materialized root must be outside the packed sync root")
     dataset = validate_slug(dataset, "dataset")
     current_ns = time.time_ns() if now_ns is None else int(now_ns)
+    demand = materialized_root.parent == Path("/srv/stockagent-workspace/restore/packed-releases")
+    if demand:
+        from stockagent.data_sync.workspace_volume import demand_archive_root
+        if demand_archive_root(sync_root) != materialized_root:
+            raise SnapshotError("on-demand cache does not match its source authority")
+    resolve_options = {"require_objects": False} if demand else {}
     requested_snapshot_id = snapshot_id
+    if snapshot_id and sync_root == Path('/srv/stockagent-packed'):
+        from scripts.run_drive_migration_spool import return_for_reader
+        return_for_reader(sync_root, dataset, snapshot_id)
     resolved = (
-        resolve_packed_snapshot_id(sync_root, dataset, snapshot_id)
+        resolve_packed_snapshot_id(sync_root, dataset, snapshot_id, **resolve_options)
         if snapshot_id
-        else resolve_latest_packed(sync_root, dataset, now_ns=current_ns)
+        else resolve_latest_packed(sync_root, dataset, now_ns=current_ns, **resolve_options)
     )
     if requested_snapshot_id is None and not _ready_matches(
         materialized_root, resolved
@@ -302,12 +326,33 @@ def use_materialized_snapshot(
         str(resolved.manifest["snapshot_id"]), "snapshot_id"
     )
     target = _target_path(materialized_root, dataset, snapshot_id)
+    if paper_binding is not None:
+        from stockagent.data_sync import offline_candidate, paper_candidate_stream as paper
+        if (paper_binding.get('dataset')!=dataset or paper_binding.get('snapshot_id')!=snapshot_id
+                or resolved.manifest.get('metadata',{}).get('storage_contract')!=paper.CONTRACT
+                or materialized_root.name!='offline-candidates'):
+            raise SnapshotError('paper source cache is not the requested original generation')
+        offline_candidate.require_reader(sync_root,dataset,paper_binding,resolved=resolved)
+    elif resolved.manifest.get('metadata',{}).get('storage_contract')=='offline_paper_source_parts_v1':
+        raise SnapshotError('paper originals require the enrolled offline candidate reader')
+    def fetch():
+        if paper_binding is not None:
+            return paper.materialize(sync_root,materialized_root,resolved,paper_binding,progress=progress)
+        return fetch_packed_snapshot(sync_root,materialized_root,resolved,**fetch_options)
     requested_links = materialized_link_targets(
         materialized_root, dataset, snapshot_id, links=links, subtree_links=subtree_links,
         preserve_existing_links=preserve_existing_links,
     )
 
-    with _exclusive_lock(_lock_path(materialized_root, dataset)):
+    with _exclusive_lock(_lock_path(materialized_root, dataset)), ExitStack() as cold_reader:
+        if demand:
+            from stockagent.data_sync.packed_snapshots import _try_publication_lock
+            locks = sync_root/".local-state/locks"
+            for name in ("publish-retention-global.lock", f"publish-{dataset}.lock"):
+                cold_reader.enter_context(_try_publication_lock(locks/name, shared=True))
+            fixed = resolve_packed_snapshot_id(sync_root, dataset, snapshot_id, require_objects=False)
+            if fixed.manifest_sha256 != resolved.manifest_sha256:
+                raise SnapshotError("fixed archive changed before cache lease handoff")
         if preserve_existing_links:
             for link, linked_target in requested_links.items():
                 _check_preserved_link(link, linked_target)
@@ -324,24 +369,29 @@ def use_materialized_snapshot(
                 if preserve_existing_links:
                     raise
         ready_reused = _ready_matches(materialized_root, resolved)
+        if ready_reused and paper_binding is not None and (
+                _read_json(_ready_path(materialized_root,dataset,snapshot_id)).get('representation')!=paper.CONTRACT):
+            raise SnapshotError('cached paper catalog is not an original-tree READY')
         recovered_corruption: dict[str, str] | None = None
         if verify_existing and ready_reused:
             try:
-                verify_packed_snapshot(
-                    sync_root, resolved, materialized_path=target
-                )
+                if paper_binding is not None:paper.check_materialization(sync_root,paper_binding,target)
+                else:verify_packed_snapshot(sync_root, resolved, materialized_path=target)
             except SnapshotError:
-                recovered_corruption = _quarantine_corrupt_materialization(
-                    materialized_root, dataset, snapshot_id
-                )
-                target = fetch_packed_snapshot(
-                    sync_root, materialized_root, resolved
-                )
+                with write_admission() if write_admission is not None else nullcontext():
+                    recovered_corruption = _quarantine_corrupt_materialization(
+                        materialized_root, dataset, snapshot_id
+                    )
+                    target = fetch()
             verification = "full"
         elif ready_reused:
             verification = "ready-marker"
         else:
-            target = fetch_packed_snapshot(sync_root, materialized_root, resolved)
+            # Admission is inside the original cache lock. An earlier READY
+            # hint can race with eviction; only this final check may skip the
+            # write budget. Existing callers retain their original admission.
+            with write_admission() if write_admission is not None else nullcontext():
+                target = fetch()
             verification = "full"
 
         installed_links: list[str] = []
@@ -391,6 +441,9 @@ def use_materialized_snapshot(
         }
         if all_subtrees:
             lease["link_subtrees"] = all_subtrees
+        if paper_binding is not None:
+            cat=paper.load_catalog(sync_root,paper_binding)
+            lease.update(representation=paper.CONTRACT,source_files=cat['files'],source_logical_bytes=cat['logical_bytes'])
         if recovered_corruption is not None:
             lease["recovered_corrupt_materialization"] = recovered_corruption
         atomic_write_json(lease_path, lease)
@@ -491,8 +544,40 @@ def _maps_could_reference(maps: str, lines: list[str], common: str | None) -> bo
     return prefix in maps or any(line.endswith(" " + common) for line in lines)
 
 
+def _mapped_target_names(lines, targets, common):
+    """Match possible map paths once, preserving exact positive evidence."""
+    marker = " " + common.rstrip(os.sep)
+    found = set()
+    for line in lines:
+        offset = line.find(marker)
+        while offset != -1:
+            start = offset + 1
+            tail = line[start:]
+            if tail in targets:
+                found.add(tail)
+            separator = line.find(os.sep, start + len(common))
+            while separator != -1:
+                ancestor = line[start:separator]
+                if ancestor in targets:
+                    found.add(ancestor)
+                separator = line.find(os.sep, separator + 1)
+            offset = line.find(marker, offset + 1)
+    return sorted(found, key=targets.__getitem__)
+
+
+def _mapped_inode_keys(lines):
+    for line in lines:
+        columns = line.split(maxsplit=5)
+        try:
+            major, minor = (int(part, 16) for part in columns[3].split(':'))
+            yield os.makedev(major, minor), int(columns[4])
+        except (IndexError, ValueError):
+            continue
+
+
 def process_references_many(targets: Iterable[Path], *, limit: int = 20,
-                            inode_keys: set[tuple[int, int]] | None = None,
+                            inode_keys: set[tuple[int, int]] | frozenset[tuple[int,int]] | None = None,
+                            inode_matches=None,
                             include_current_process: bool = False,
                             immutable_regular_paths: bool = False) -> list[str]:
     """Return bounded positive references; unreadable live scope raises, not [].
@@ -505,7 +590,14 @@ def process_references_many(targets: Iterable[Path], *, limit: int = 20,
         raise ValueError("process-reference limit must be a positive integer")
     if type(immutable_regular_paths) is not bool:
         raise ValueError('immutable regular path mode must be an explicit boolean')
-    inode_keys = set(inode_keys or ())
+    if inode_matches is not None and (not callable(inode_matches) or inode_keys is not None
+                                      or immutable_regular_paths):
+        raise ValueError('inode predicate requires an exclusive reference lookup')
+    # A generation-bound caller may provide millions of immutable inode
+    # keys. Membership-only checks can share that frozenset; adding regular
+    # path keys still gets its own mutable copy below.
+    if not isinstance(inode_keys,frozenset) or immutable_regular_paths:
+        inode_keys = set(inode_keys or ())
     if immutable_regular_paths:
         # Large packed-object plans commonly contain thousands of files in a
         # few hundred shared directories. Resolve each parent once, while
@@ -529,14 +621,32 @@ def process_references_many(targets: Iterable[Path], *, limit: int = 20,
                 inode_keys.update(pool.map(identity, batch))
     else:
         targets = tuple(sorted({target.resolve() for target in targets}))
-    if not targets and not inode_keys:
+    if inode_matches is None and inode_keys:
+        inode_matches = inode_keys.__contains__
+    if not targets and inode_matches is None:
         return []
     frontier = _reference_path_frontier(targets)
     common = os.path.commonpath(tuple(frontier)) if frontier else None
+    only = next(iter(frontier)) if len(frontier) == 1 and common != os.sep else None
+    prefix = only + os.sep if only else None
     def matches_path(value):
+        if only:
+            name = value.removesuffix(" (deleted)")
+            return name == only or name.startswith(prefix)
         return _reference_path_matches(value, frontier)
 
     references: list[str] = []
+    # For a few exact inodes, Linux maps must contain their decimal inode
+    # text to match, including deleted names and mappings through other links.
+    # A textual hit is only a candidate: the normal device/inode parser still
+    # decides it. An arbitrary inode predicate still scans every mapping.
+    short_inodes = (tuple(str(inode) for _, inode in inode_keys)
+                    if type(inode_keys) in (set, frozenset) and 0 < len(inode_keys) <= 8 else ())
+    path_marker = " " + common.rstrip(os.sep) if common else None
+    target_names = tuple(map(str, targets))
+    indexed_targets = ({name: index for index, name in enumerate(target_names)}
+                       if len(target_names) >= 16 and all(name.splitlines() == [name] for name in target_names)
+                       else None)
     own_pid = os.getpid()
     for process in _process_directories():
         try:
@@ -552,10 +662,10 @@ def process_references_many(targets: Iterable[Path], *, limit: int = 20,
                 _reference_read_error(process / name, error)
                 continue
             matches = matches_path(value)
-            if inode_keys and not matches:
+            if inode_matches is not None and not matches:
                 try:
                     info = (process / name).stat()
-                    matches = (info.st_dev, info.st_ino) in inode_keys
+                    matches = inode_matches((info.st_dev, info.st_ino))
                 except OSError as error:
                     _reference_read_error(process / name, error)
             if matches:
@@ -574,10 +684,10 @@ def process_references_many(targets: Iterable[Path], *, limit: int = 20,
                 _reference_read_error(descriptor, error)
                 continue
             matches = matches_path(value)
-            if inode_keys and not matches:
+            if inode_matches is not None and not matches:
                 try:
                     info = descriptor.stat()
-                    matches = (info.st_dev, info.st_ino) in inode_keys
+                    matches = inode_matches((info.st_dev, info.st_ino))
                 except OSError as error:
                     _reference_read_error(descriptor, error)
             if matches:
@@ -591,29 +701,27 @@ def process_references_many(targets: Iterable[Path], *, limit: int = 20,
         except OSError as error:
             _reference_read_error(process / "maps", error)
             maps = ""
+        possible_inode = inode_matches is not None and (not short_inodes or any(s in maps for s in short_inodes))
+        if not possible_inode and (path_marker is None or path_marker not in maps):
+            continue
         map_lines = maps.splitlines()
-        if inode_keys:
-            for line in map_lines:
-                try:
-                    columns = line.split(maxsplit=5)
-                    major, minor = columns[3].split(":")
-                    key = (os.makedev(int(major, 16), int(minor, 16)), int(columns[4]))
-                except (IndexError, ValueError):
-                    continue
-                if key in inode_keys:
+        if possible_inode:
+            for key in _mapped_inode_keys(map_lines):
+                if inode_matches(key):
                     references.append(f"pid={pid}:maps-inode:{key[0]}:{key[1]}")
                     if len(references) >= limit:
                         return references
         if not _maps_could_reference(maps, map_lines, common):
             continue
-        for target in targets:
-            target_text = str(target)
-            if f" {target_text}/" in maps or any(
-                line.endswith(f" {target_text}") for line in map_lines
-            ):
-                references.append(f"pid={pid}:maps:{target_text}")
-                if len(references) >= limit:
-                    return references
+        if indexed_targets is not None:
+            names = _mapped_target_names(map_lines, indexed_targets, common)
+        else:
+            names = (name for name in target_names
+                     if f" {name}/" in maps or any(line.endswith(f" {name}") for line in map_lines))
+        for name in names:
+            references.append(f"pid={pid}:maps:{name}")
+            if len(references) >= limit:
+                return references
     return references
 
 
@@ -630,48 +738,92 @@ def prune_partial_materialization(
     manual_immediate: bool = False,
     d_primary_native_reads: bool = False,
 ) -> dict[str, Any]:
-    """Manually prune proven redundant files in one abandoned fetch staging tree.
+    """Prune one explicitly selected staging tree through the batch owner."""
+    return prune_partial_materializations(
+        sync_root, materialized_root, dataset, snapshot_id, [partial_name],
+        receipt_dir=receipt_dir, apply=apply, min_age_days=min_age_days,
+        manual_immediate=manual_immediate, d_primary_native_reads=d_primary_native_reads,
+    )["results"][0]
+
+
+def prune_partial_materializations(
+    sync_root: Path,
+    materialized_root: Path,
+    dataset: str,
+    snapshot_id: str,
+    partial_names: Iterable[str],
+    *,
+    receipt_dir: Path,
+    apply: bool = False,
+    min_age_days: float = 7.0,
+    manual_immediate: bool = False,
+    d_primary_native_reads: bool = False,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Prune explicit abandoned copies of ONE fixed release with one cold proof.
 
     Unlike lease GC this never discovers targets automatically. Unknown,
-    changed, young and mismatched files stay. The entire cold release is checked,
-    then every selected ZIP member/blob is independently decoded and hashed.
-    No source, pin, complete materialization or cold object may be removed.
+    changed, young and mismatched files stay. The original cache/fetch locks
+    exclude restorers and the shared publication owner protects the fixed cold
+    release throughout verification and unlink. Multiple interrupted attempts
+    do not require repeatedly decoding the same immutable archive. No caller
+    can supply a previous proof or delete sources, pins or complete readers.
     """
     import fcntl
     import stat
     from contextlib import ExitStack
 
     from stockagent.data_sync.desync_snapshots import sha256_file
-    from stockagent.data_sync.packed_snapshots import _load_inventory
+    from stockagent.data_sync.packed_snapshots import (
+        _existing_packed_publication_owner, _load_inventory,
+    )
 
-    if type(manual_immediate) is not bool or type(d_primary_native_reads) is not bool:
+    if any(type(value) is not bool for value in (apply, manual_immediate, d_primary_native_reads)):
         raise SnapshotError("manual partial cleanup and native D reads require explicit booleans")
+    if progress is not None and not callable(progress):
+        raise SnapshotError("partial cleanup progress must be a callback")
+    callback = progress
+    last_report = 0.0
+    last_stage = None
+    def report(event):
+        nonlocal last_report, last_stage
+        now = time.monotonic()
+        total = event.get("total_items")
+        completed = event.get("completed_items")
+        final = (isinstance(total, (int, float)) and total > 0
+                 and isinstance(completed, (int, float)) and completed >= total)
+        if event.get("stage") != last_stage or now-last_report >= 1 or final:
+            callback(event)
+            last_report, last_stage = now, event.get("stage")
+    progress = report if callback is not None else None
     dataset = validate_slug(dataset, "dataset")
     snapshot_id = validate_slug(snapshot_id, "snapshot_id")
     prefix = f".{snapshot_id}.partial."
-    suffix = partial_name.removeprefix(prefix)
-    if (
-        not partial_name.startswith(prefix)
-        or len(suffix) != 32
-        or any(c not in "0123456789abcdef" for c in suffix)
-    ):
-        raise SnapshotError("not a canonical fetch staging name")
+    if isinstance(partial_names, (str, bytes)):
+        raise SnapshotError("partial cleanup requires explicit unique staging names")
+    names = list(partial_names)
+    if (not names or any(not isinstance(name, str) for name in names)
+            or len(set(names)) != len(names)):
+        raise SnapshotError("partial cleanup requires explicit unique staging names")
+    for name in names:
+        suffix = name.removeprefix(prefix) if isinstance(name, str) else ""
+        if (not isinstance(name, str) or not name.startswith(prefix)
+                or len(suffix) != 32 or any(c not in "0123456789abcdef" for c in suffix)):
+            raise SnapshotError("not a canonical fetch staging name")
     if not math.isfinite(min_age_days) or min_age_days < 7:
         raise SnapshotError("partial cleanup requires at least seven days")
     sync_root = sync_root.absolute()
     materialized_root = materialized_root.absolute()
-    target = materialized_root / dataset / partial_name
-    if (
-        _paths_overlap(sync_root.resolve(), materialized_root.resolve())
-        or materialized_root.resolve() != materialized_root
-        or target.resolve() != target
-        or not target.is_dir()
-    ):
+    targets = [materialized_root / dataset / name for name in names]
+    if (_paths_overlap(sync_root.resolve(), materialized_root.resolve())
+            or materialized_root.resolve() != materialized_root
+            or any(target.resolve() != target or not target.is_dir() for target in targets)):
         raise SnapshotError("unsafe or redirected fetch staging target")
     if snapshot_id in _pinned_snapshot_ids(materialized_root):
         raise SnapshotError("staging release is pinned")
-    if process_references(target):
-        raise SnapshotError("staging tree is currently in use")
+    for target in targets:
+        if process_references(target):
+            raise SnapshotError("staging tree is currently in use")
     effective_age_days = 0.0 if manual_immediate else min_age_days
     cutoff = time.time_ns() - int(effective_age_days * 86400 * 1e9)
     with ExitStack() as stack:
@@ -683,10 +835,10 @@ def prune_partial_materialization(
             lock_path.parent.mkdir(parents=True, exist_ok=True)
             handle = stack.enter_context(lock_path.open("a+b"))
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        stack.enter_context(_existing_packed_publication_owner(sync_root, shared=True))
         resolved = resolve_packed_snapshot_id(sync_root, dataset, snapshot_id)
         entries = _load_inventory(sync_root, resolved.manifest)
         by_path = {row["path"]: row for row in entries}
-        selected, kept = [], []
 
         def signature(info):
             return (
@@ -695,117 +847,142 @@ def prune_partial_materialization(
                 info.st_size,
                 info.st_mtime_ns,
                 info.st_ctime_ns,
+                info.st_nlink,
+                info.st_mode,
             )
 
-        for directory, dirs, files in os.walk(target, followlinks=False):
-            dirs[:] = sorted(
-                name for name in dirs if not (Path(directory) / name).is_symlink()
-            )
-            for name in sorted(files):
-                path = Path(directory) / name
-                relative = path.relative_to(target).as_posix()
-                info = path.lstat()
-                row = by_path.get(relative)
-                reason = None
-                if not stat.S_ISREG(info.st_mode) or not row or row["kind"] != "file":
-                    reason = "unknown-or-non-regular-preserve"
-                elif info.st_nlink != 1:
-                    reason = "shared-inode-preserve"
-                elif info.st_mtime_ns > cutoff:
-                    reason = "younger-than-seven-days"
-                elif info.st_size != int(row["size"]):
-                    reason = "size-mismatch-preserve"
-                elif sha256_file(path) != row["sha256"]:
-                    reason = "hash-mismatch-preserve"
-                elif signature(path.lstat()) != signature(info):
-                    reason = "changed-during-audit"
-                if reason:
-                    kept.append({"path": relative, "reason": reason})
-                else:
-                    selected.append(
-                        {
-                            "path": relative,
-                            "sha256": row["sha256"],
-                            "size": info.st_size,
-                            "allocated_bytes": info.st_blocks * 512,
-                            "signature": signature(info),
-                        }
-                    )
+        plans = []
+        for target in targets:
+            if target.resolve() != target or not target.is_dir() or process_references(target):
+                raise SnapshotError("staging tree changed or became referenced")
+            root_info = target.lstat()
+            selected, kept = [], []
+            for directory, dirs, files in os.walk(target, followlinks=False):
+                dirs[:] = sorted(
+                    name for name in dirs if not (Path(directory) / name).is_symlink()
+                )
+                for name in sorted(files):
+                    path = Path(directory) / name
+                    relative = path.relative_to(target).as_posix()
+                    info = path.lstat()
+                    row = by_path.get(relative)
+                    reason = None
+                    if not stat.S_ISREG(info.st_mode) or not row or row["kind"] != "file":
+                        reason = "unknown-or-non-regular-preserve"
+                    elif info.st_nlink != 1:
+                        reason = "shared-inode-preserve"
+                    elif info.st_mtime_ns > cutoff:
+                        reason = "younger-than-seven-days"
+                    elif info.st_size != int(row["size"]):
+                        reason = "size-mismatch-preserve"
+                    elif sha256_file(path) != row["sha256"]:
+                        reason = "hash-mismatch-preserve"
+                    elif signature(path.lstat()) != signature(info):
+                        reason = "changed-during-audit"
+                    if reason:
+                        kept.append({"path": relative, "reason": reason})
+                    else:
+                        selected.append({"path": relative, "sha256": row["sha256"],
+                            "size": info.st_size, "allocated_bytes": info.st_blocks * 512,
+                            "signature": signature(info)})
+            plans.append((target, (root_info.st_dev, root_info.st_ino), selected, kept))
+            if progress is not None:
+                progress({"stage": "partial-copy-audit", "completed_items": len(plans),
+                          "total_items": len(targets)})
         # Mandatory even for the dry run: payload availability/manifest presence
         # alone isn't recoverability. This verifies SHA-256 and ZIP decoding.
+        reconstruction = ({"reconstruct_all": True} if len(targets) > 1 else
+                          {"reconstruct_paths": [item["path"] for item in plans[0][2]]})
         cold_proof = verify_packed_snapshot(
-            sync_root, resolved, reconstruct_paths=[item["path"] for item in selected],
+            sync_root, resolved, **reconstruction,
             d_primary_native_blob_reads=d_primary_native_reads,
             d_primary_native_pack_reads=d_primary_native_reads,
+            **({"progress": progress} if progress is not None else {}),
         )
         decoded_files = cold_proof["independently_reconstructed_files"]
-        observed = time.time_ns()
         receipt_dir.mkdir(parents=True, exist_ok=True)
-        audit_path = receipt_dir / f"partial-audit-{observed}.json"
-        result = {
-            "schema_version": 1,
-            "target": str(target),
-            "dataset": dataset,
-            "snapshot_id": snapshot_id,
-            "apply": apply,
-            "manual_immediate": manual_immediate,
-            "configured_min_age_days": min_age_days,
-            "effective_min_age_days": effective_age_days,
-            "checked_at": _utc_iso_from_ns(observed),
-            "manifest_sha256": resolved.manifest_sha256,
-            "cold_proof": cold_proof,
-            "independently_decoded_files": decoded_files,
-            "selected": selected,
-            "kept": kept,
-            "would_free_allocated_bytes": sum(
-                row["allocated_bytes"] for row in selected
-            ),
-            "deleted_files": 0,
-            "deleted_allocated_bytes": 0,
-            "cold_files_removed": 0,
-            "source_files_removed": 0,
-        }
-        atomic_write_json(audit_path, {**result, "apply": False})
-        if apply:
-            if process_references(target) or snapshot_id in _pinned_snapshot_ids(
-                materialized_root
-            ):
-                raise SnapshotError("staging tree became referenced or pinned")
-            if sha256_file(resolved.manifest_path) != resolved.manifest_sha256:
-                raise SnapshotError("cold manifest changed")
-            for item in selected:
-                path = target / item["path"]
-                if (
-                    path.resolve() != path
-                    or signature(path.lstat()) != tuple(item["signature"])
-                    or sha256_file(path) != item["sha256"]
-                ):
-                    result["kept"].append(
-                        {"path": item["path"], "reason": "changed-before-unlink"}
-                    )
-                    continue
-                # No broad recursive delete: unlink only exact audited files.
-                path.unlink()
-                result["deleted_files"] += 1
-                result["deleted_allocated_bytes"] += item["allocated_bytes"]
-            for directory, dirs, files in os.walk(
-                target, topdown=False, followlinks=False
-            ):
-                directory_path = Path(directory)
-                relative = directory_path.relative_to(target).as_posix()
-                if directory_path != target and by_path.get(relative, {}).get("kind") != "directory":
-                    continue  # Keep even empty unknown evidence directories.
-                try:
-                    directory_path.rmdir()
-                except OSError:
-                    pass  # Nonempty/unknown evidence remains.
-        result["audit_receipt"] = str(audit_path)
-        result_path = (
-            receipt_dir / f"partial-{'apply' if apply else 'result'}-{observed}.json"
-        )
-        result["receipt"] = str(result_path)
-        atomic_write_json(result_path, result)
-        return result
+        results = []
+        retirement_files = sum(len(selected) for _, _, selected, _ in plans)
+        retirement_bytes = sum(item["size"] for _, _, selected, _ in plans for item in selected)
+        checked_files = checked_bytes = 0
+        for target, root_key, selected, kept in plans:
+            observed = time.time_ns()
+            audit_path = receipt_dir / f"partial-audit-{observed}.json"
+            result = {
+                "schema_version": 1,
+                "target": str(target),
+                "dataset": dataset,
+                "snapshot_id": snapshot_id,
+                "apply": apply,
+                "manual_immediate": manual_immediate,
+                "configured_min_age_days": min_age_days,
+                "effective_min_age_days": effective_age_days,
+                "checked_at": _utc_iso_from_ns(observed),
+                "manifest_sha256": resolved.manifest_sha256,
+                "cold_proof": cold_proof,
+                "independently_decoded_files": decoded_files,
+                "selected": selected,
+                "kept": kept,
+                "would_free_allocated_bytes": sum(row["allocated_bytes"] for row in selected),
+                "deleted_files": 0,
+                "deleted_allocated_bytes": 0,
+                "cold_files_removed": 0,
+                "source_files_removed": 0,
+            }
+            atomic_write_json(audit_path, {**result, "apply": False})
+            if apply:
+                current = target.lstat()
+                if (target.resolve() != target or (current.st_dev, current.st_ino) != root_key
+                        or process_references(target)
+                        or snapshot_id in _pinned_snapshot_ids(materialized_root)):
+                    raise SnapshotError("staging tree became redirected, referenced or pinned")
+                if sha256_file(resolved.manifest_path) != resolved.manifest_sha256:
+                    raise SnapshotError("cold manifest changed")
+                if progress is not None:
+                    progress({"stage": "partial-copy-file-retirement",
+                              "completed_items": checked_files, "total_items": retirement_files,
+                              "completed_bytes": checked_bytes, "total_bytes": retirement_bytes})
+                for item in selected:
+                    path = target / item["path"]
+                    if (path.resolve() != path or signature(path.lstat()) != tuple(item["signature"])
+                            or sha256_file(path) != item["sha256"]):
+                        result["kept"].append({"path": item["path"], "reason": "changed-before-unlink"})
+                    else:
+                        path.unlink()  # Exact audited names only; never recursive deletion.
+                        result["deleted_files"] += 1
+                        result["deleted_allocated_bytes"] += item["allocated_bytes"]
+                    checked_files += 1
+                    checked_bytes += item["size"]
+                    if progress is not None:
+                        progress({"stage": "partial-copy-file-retirement",
+                                  "completed_items": checked_files, "total_items": retirement_files,
+                                  "completed_bytes": checked_bytes, "total_bytes": retirement_bytes})
+                for directory, dirs, files in os.walk(target, topdown=False, followlinks=False):
+                    directory_path = Path(directory)
+                    relative = directory_path.relative_to(target).as_posix()
+                    if directory_path != target and by_path.get(relative, {}).get("kind") != "directory":
+                        continue  # Preserve even empty unknown evidence directories.
+                    try:
+                        directory_path.rmdir()
+                    except OSError:
+                        pass  # Nonempty/unknown evidence remains.
+            result["audit_receipt"] = str(audit_path)
+            result_path = receipt_dir / f"partial-{'apply' if apply else 'result'}-{observed}.json"
+            result["receipt"] = str(result_path)
+            atomic_write_json(result_path, result)
+            results.append(result)
+            if progress is not None:
+                progress({"stage": "partial-copy-retirement", "completed_items": len(results),
+                          "total_items": len(targets)})
+        batch = {"schema_version": 1, "dataset": dataset, "snapshot_id": snapshot_id,
+                 "manifest_sha256": resolved.manifest_sha256, "apply": apply,
+                 "cold_verification_passes": 1, "results": results,
+                 "deleted_files": sum(row["deleted_files"] for row in results),
+                 "deleted_allocated_bytes": sum(row["deleted_allocated_bytes"] for row in results)}
+        batch_path = receipt_dir / f"partial-batch-{time.time_ns()}.json"
+        batch["receipt"] = str(batch_path)
+        atomic_write_json(batch_path, batch)
+        return batch
 
 
 def _validated_lease_identity(
@@ -916,6 +1093,8 @@ def _evict_one(
     pinned: set[str],
     external_cold_proof: Mapping[str, Any] | None,
     max_ttl_days: float | None,
+    build_migration_waiver: str | None = None,
+    build_progress: Callable[[dict], None] | None = None,
 ) -> dict[str, Any]:
     dataset, snapshot_id, target, ready_path = _validated_lease_identity(
         materialized_root, lease
@@ -949,6 +1128,16 @@ def _evict_one(
     if resolved.manifest_sha256 != lease.get("manifest_sha256"):
         result["reason"] = "manifest-hash-mismatch"
         return result
+    if build_migration_waiver:
+        from stockagent.data_sync import build_restore_pressure as build
+        if (lease.get('sync_root') != str(sync_root)
+                or resolved.manifest.get('metadata',{}).get('storage_contract') == 'offline_paper_source_parts_v1'):
+            result["reason"] = "outside-build-cache-contract"
+            return result
+        if not dry_run:
+            resumed = build.resume(sync_root, materialized_root, resolved, lease_path, lease, build_migration_waiver)
+            if resumed is not None:
+                return resumed
     if external_cold_proof is not None:
         result["cold_proof"] = dict(external_cold_proof)
 
@@ -980,6 +1169,9 @@ def _evict_one(
                 atomic_write_json(lease_path, lease)
 
     if not target.exists():
+        if build_migration_waiver:
+            result["reason"] = "build-source-already-absent"
+            return result
         result["action"] = "would-mark-cold" if dry_run else "marked-cold"
         result["reason"] = "already-absent"
         if not dry_run:
@@ -1029,13 +1221,32 @@ def _evict_one(
         return result
     try:
         before_recovery = scan_tree(target)["stability_fingerprint_sha256"]
-        if external_cold_proof is None:
-            native = (sync_root.resolve() == Path("/srv/stockagent-packed")
-                      and (sync_root / ".stockagent-d-primary").is_file()
-                      and bool(os.environ.get("WSL_DISTRO_NAME"))
-                      and shutil.which("powershell.exe") is not None)
-            verify_packed_snapshot(sync_root, resolved, reconstruct_all=True, materialized_path=target,
-                                   d_primary_native_blob_reads=native, d_primary_native_pack_reads=native)
+        if resolved.manifest.get('metadata',{}).get('storage_contract')=='offline_paper_source_parts_v1':
+            from stockagent.data_sync import paper_candidate_stream as paper
+            from stockagent.data_sync.offline_replay_policy import APPROVED_PAPER_REPAIR_CANDIDATES
+            if (external_cold_proof is not None or dataset not in APPROVED_PAPER_REPAIR_CANDIDATES
+                    or lease.get('representation')!=paper.CONTRACT):
+                raise SnapshotError('paper originals require local D reconstruction before eviction')
+            binding={'dataset':dataset,'snapshot_id':snapshot_id,'manifest_sha256':resolved.manifest_sha256}
+            paper.restore_pin(sync_root,dataset,snapshot_id,resolved.manifest_sha256)
+            fence=paper.dependencies(sync_root,binding)
+            paper.decode(sync_root,binding,guard=lambda:None,progress=lambda _:None)
+            paper.check_materialization(sync_root,binding,target)
+            paper.check_fence(fence)
+        elif external_cold_proof is None:
+            from stockagent.data_sync.windows_cold_io import POWERSHELL
+
+            # The scheduled owner has no interactive WSL environment. Both
+            # enrolled D roots use the same guarded native byte adapter.
+            native = sync_root in _NATIVE_IMMUTABLE_ROOTS and Path(POWERSHELL).is_file()
+            if build_migration_waiver:
+                checked = build.verify(sync_root, materialized_root, resolved, target, before_recovery,
+                                       build_migration_waiver, native=native, progress=build_progress)
+                result.update(full_D_decode=False, verified_object_bytes=checked['verified_object_bytes'])
+            else:
+                verify_packed_snapshot(sync_root, resolved, reconstruct_all=True, materialized_path=target,
+                                       d_primary_native_blob_reads=native, d_primary_native_pack_reads=native,
+                                       adaptive_inventory_memory=native, progress=build_progress)
         else:
             # Index-only edges retain their controller's durable-peer proof;
             # they must ALSO prove that no unique hot edits would be removed.
@@ -1065,6 +1276,8 @@ def _evict_one(
     result["reason"] = "forced" if force else "lease-expired"
     if dry_run:
         return result
+    if build_migration_waiver:
+        return build.retire(sync_root, materialized_root, resolved, lease_path, lease, checked, build_migration_waiver)
 
     removed_links = _unlink_registered_links(lease, target)
     shutil.rmtree(target)
@@ -1094,6 +1307,8 @@ def evict_materialized_snapshots(
     now_ns: int | None = None,
     external_cold_proof: Mapping[str, Any] | None = None,
     max_ttl_days: float | None = None,
+    build_migration_waiver: str | None = None,
+    build_progress: Callable[[dict], None] | None = None,
 ) -> dict[str, Any]:
     """Evict expired leases, or one explicitly selected lease with ``force``.
 
@@ -1102,6 +1317,11 @@ def evict_materialized_snapshots(
     packed object presence remains a fail-closed deletion prerequisite.
     """
 
+    if build_migration_waiver is not None:
+        from stockagent.data_sync import build_restore_pressure as build
+        if not dataset or not snapshot_id or force or external_cold_proof is not None or max_ttl_days is not None:
+            raise SnapshotError('build pressure requires one expired local lease and its original expiry')
+        build.check_scope(sync_root, materialized_root, build_migration_waiver)
     sync_root = sync_root.resolve()
     materialized_root = materialized_root.resolve()
     if _paths_overlap(sync_root, materialized_root):
@@ -1137,29 +1357,40 @@ def evict_materialized_snapshots(
         for path, lease in _load_leases(materialized_root)
         if (dataset is None or lease.get("dataset") == dataset)
         and (snapshot_id is None or lease.get("snapshot_id") == snapshot_id)
-        and lease.get("state") != "cold-only"
+        and (lease.get("state") != "cold-only" or build_migration_waiver and build.is_retiring(materialized_root, lease))
     ]
     if force and dataset is not None and not candidates:
         raise SnapshotError(f"no hot cache lease found for dataset {dataset}")
     results: list[dict[str, Any]] = []
     for lease_path, lease in candidates:
         lease_dataset = validate_slug(str(lease.get("dataset", "")), "dataset")
-        with _exclusive_lock(_lock_path(materialized_root, lease_dataset)):
-            latest_lease = _read_json(lease_path)
-            results.append(
-                _evict_one(
-                    sync_root,
-                    materialized_root,
-                    lease_path,
-                    latest_lease,
-                    now_ns=current_ns,
-                    force=force,
-                    dry_run=dry_run,
-                    pinned=pinned,
-                    external_cold_proof=external_cold_proof,
-                    max_ttl_days=max_ttl_days,
-                )
-            )
+        lock_path = _lock_path(materialized_root, lease_dataset)
+        lease_window = _exclusive_lock(lock_path)
+        if build_migration_waiver:
+            from stockagent.data_sync.packed_snapshots import _source_publication_boundary
+            wait = None
+            if not dry_run and build_progress and build.has_checked_handoff(materialized_root, lease, build_migration_waiver):
+                def wait():
+                    build_progress({'stage':'waiting_catalog_retirement_turn'})
+            # Acquisition retries release both locks. A proved build gets a short
+            # turn instead of rescanning its tree on every contested lock attempt.
+            lease_window = _source_publication_boundary(
+                sync_root/'.local-state/locks/publish-retention-global.lock',lock_path,
+                nonblocking=True,waiting=wait,wait_seconds=45)
+        with lease_window:
+            def check_lease(*, plan):
+                return _evict_one(sync_root, materialized_root, lease_path, _read_json(lease_path),
+                    now_ns=current_ns, force=force, dry_run=plan, pinned=pinned,
+                    external_cold_proof=external_cold_proof, max_ttl_days=max_ttl_days,
+                    build_migration_waiver=build_migration_waiver, build_progress=build_progress)
+            if build_migration_waiver and not dry_run and not build.is_retiring(materialized_root, _read_json(lease_path)):
+                # Keep the same D and dataset turns between the real dry run and
+                # the atomic switch. The second pass rechecks the lease and files.
+                decision = check_lease(plan=True)
+                if decision['action'] != 'would-evict':
+                    results.append(decision)
+                    continue
+            results.append(check_lease(plan=dry_run))
     return {
         "schema_version": 1,
         "checked_at": _utc_iso_from_ns(current_ns),

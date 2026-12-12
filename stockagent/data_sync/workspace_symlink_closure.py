@@ -5,6 +5,7 @@ Dangling or externally resolved links remain present and explicitly unresolved.
 """
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -48,7 +49,27 @@ def _source_device_mapping(source: Path, expected, repo: Path):
     return mapping
 
 
-def _active_futures_725_boundary(source: Path, destination: Path, expected, repo: Path):
+def _additional_futures_directories(source, index, expected, actual):
+    """Explain a changed parent link count using names absent from the fixed C index."""
+    if expected[8] < 2 or actual[8] <= expected[8]:
+        return False
+    stable_index = relocation.signature(index)
+    added = original = 0
+    with closing(sqlite3.connect(index.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+        for child in source.iterdir():
+            recorded = db.execute('SELECT kind FROM files WHERE path=?', (child.name,)).fetchone()
+            info = child.lstat()
+            if recorded is None:
+                if not stat.S_ISDIR(info.st_mode) or info.st_dev != actual[0]:
+                    return False
+                added += 1
+            elif recorded[0] == 'directory' and stat.S_ISDIR(info.st_mode):
+                original += 1
+    return (original == expected[8] - 2 and added == actual[8] - expected[8]
+            and relocation.signature(index) == stable_index and relocation.signature(source) == actual)
+
+
+def _active_futures_725_boundary(source: Path, destination: Path, expected, repo: Path, index: Path):
     """Recognize the one child alias that legitimately changes this root.
 
     This boundary only permits checking indexed links outside the moved child;
@@ -61,7 +82,8 @@ def _active_futures_725_boundary(source: Path, destination: Path, expected, repo
             or source.is_symlink() or source.resolve(strict=True) != source
             or actual[0] != repo.stat().st_dev
             or any(type(value) is not int or value < 0 for value in expected+actual)
-            or any(expected[i] != actual[i] for i in (1, 2, 6, 7, 8))):
+            or any(expected[i] != actual[i] for i in (1, 2, 6, 7))
+            or (expected[8] != actual[8] and not _additional_futures_directories(source, index, expected, actual))):
         raise SnapshotError('fixed symlink parent identity differs after child handoff')
     with handoff.selected_source(handoff.FUTURES_725_NAME):
         scope = handoff._scope()
@@ -269,6 +291,11 @@ def check_item(item, workspace: Path) -> dict:
     empty = _active_taifex_without_links(item, workspace, source, destination, evidence, report_path, report)
     if empty is not None:
         return empty
+    if index.is_symlink() or not index.is_file():
+        raise SnapshotError('fixed symlink index is unavailable')
+    wal = evidence / 'files.sqlite-wal'
+    if wal.exists() and wal.stat().st_size:
+        raise BlockingIOError('fixed symlink index still has an uncheckpointed WAL')
     partial = None
     second_child = None
     try:
@@ -277,13 +304,8 @@ def check_item(item, workspace: Path) -> dict:
         if item.get('name') != 'tw-futures-prepared-e-primary-20261104-v1':
             raise
         device_mapping, partial = _active_futures_725_boundary(
-            source, destination, intent.get('source_root_signature'), queue.ROOT)
+            source, destination, intent.get('source_root_signature'), queue.ROOT, index)
         second_child = _active_futures_765_boundary(source, destination)
-    if index.is_symlink() or not index.is_file():
-        raise SnapshotError('fixed symlink index is unavailable')
-    wal = evidence / 'files.sqlite-wal'
-    if wal.exists() and wal.stat().st_size:
-        raise BlockingIOError('fixed symlink index still has an uncheckpointed WAL')
     report_sha = relocation.digest(report_path, no_follow=True)
     result_path = evidence / ('symlink-closure-after-725-765.json' if second_child is not None else
                               'symlink-closure-after-725.json' if partial is not None
@@ -334,7 +356,7 @@ def check_item(item, workspace: Path) -> dict:
         raise SnapshotError('fixed symlink evidence changed during readback')
     if partial is not None:
         mapping_after, binding_after = _active_futures_725_boundary(
-            source, destination, intent.get('source_root_signature'), queue.ROOT)
+            source, destination, intent.get('source_root_signature'), queue.ROOT, index)
         if mapping_after != device_mapping or binding_after != partial:
             raise SnapshotError('fixed symlink child handoff changed during verification')
         if _active_futures_765_boundary(source, destination) != second_child:

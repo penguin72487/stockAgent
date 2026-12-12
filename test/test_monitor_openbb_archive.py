@@ -29,6 +29,38 @@ def test_file_audit_parallel_cli_is_explicit_bounded_and_optional() -> None:
             monitor.parse_args(["--file-audit-workers", value])
 
 
+def test_ownership_audit_uses_enrolled_scratch_outside_source(tmp_path, monkeypatch):
+    from contextlib import closing
+    import sqlite3
+    from stockagent.data_sync import packed_sqlite_delta, workspace_volume
+
+    output = tmp_path/'data_openBB'
+    (output/'_state').mkdir(parents=True)
+    verify = tmp_path/'verify'
+    verify.mkdir()
+    enrollment = tmp_path/'enrollment.json'
+    enrollment.touch()
+    checks = []
+    monkeypatch.setattr(monitor, '__file__', str(tmp_path/'scripts/monitor_openbb_archive.py'))
+    monkeypatch.setattr(packed_sqlite_delta, 'tmpfs_stage', lambda _: None)
+    monkeypatch.setattr(workspace_volume, 'ENROLLMENT', enrollment)
+    monkeypatch.setattr(workspace_volume, 'admit', checks.append)
+    monkeypatch.setattr(workspace_volume, 'path', lambda kind, *, create: verify)
+    temporary = monitor.tempfile.TemporaryDirectory
+
+    def scoped_scratch(*, prefix, dir):
+        assert dir == verify
+        return temporary(prefix=prefix, dir=dir)
+
+    monkeypatch.setattr(monitor.tempfile, 'TemporaryDirectory', scoped_scratch)
+    with closing(sqlite3.connect(':memory:')) as source:
+        source.execute('CREATE TABLE tasks(active INTEGER, status TEXT, output_path TEXT)')
+        result = monitor._audit_parquet_ownership(source, output_dir=output, plan_token=None, show_progress=False)
+    assert result['ownership_indexed_tasks'] == 0
+    assert checks == [4 * 1024**3]
+    assert not list(verify.iterdir()) and not list((output/'_state').iterdir())
+
+
 def test_batch_ownership_paths_match_reference_and_do_not_cache_across_calls(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -757,6 +789,32 @@ def test_ownership_audit_streams_all_batches_and_bounds_issue_samples(
     assert len(audit["issue_samples"]) == min(task_count, 50)
     assert audit["ownership_batch_size"] == 512
     assert not list((tmp_path / "_state").glob("file-audit-*"))
+
+
+def test_canonical_ownership_audit_uses_bounded_volatile_scratch(tmp_path, monkeypatch):
+    from stockagent.data_sync import packed_sqlite_delta, workspace_volume
+
+    source = tmp_path / 'data_openBB'
+    scratch = tmp_path / 'memory'
+    scratch.mkdir()
+    manifest = Manifest(source / '_state' / 'openbb_archive.sqlite3')
+    manifest.close()
+    enrollment = tmp_path / 'enrollment.json'
+    enrollment.touch()
+    monkeypatch.setattr(monitor, '__file__', str(tmp_path / 'scripts' / 'monitor_openbb_archive.py'))
+    monkeypatch.setattr(workspace_volume, 'ENROLLMENT', enrollment)
+    monkeypatch.setattr(workspace_volume, 'admit', lambda *_: pytest.fail('the volatile index needs no E write'))
+    requested = []
+    monkeypatch.setattr(packed_sqlite_delta, 'tmpfs_stage', lambda limit: requested.append(limit) or scratch)
+    connection = monitor._open_read_only(source / '_state' / 'openbb_archive.sqlite3')
+    try:
+        result = monitor._audit_parquet_ownership(connection, output_dir=source, plan_token=None, show_progress=False)
+    finally:
+        connection.close()
+    assert requested == [4 * 1024**3]
+    assert result['ownership_index_storage'] == 'bounded_tmpfs_sqlite'
+    assert result['scanned_parquet_files'] == 0
+    assert not list(scratch.iterdir())
 
 
 def test_ownership_audit_rejects_foreign_active_success_and_unknown_output(

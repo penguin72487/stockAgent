@@ -13,6 +13,59 @@ from stockagent.data_sync import storage_monitor as storage
 _trading_opening_census_reason = storage.trading_opening_census_reason
 
 
+@pytest.mark.parametrize('monitor',[True,False])
+def test_authority_wrapper_only_skips_windows_lookup_for_read_only_monitor(tmp_path,monitor):
+    import shlex
+    scripts=tmp_path/'scripts';scripts.mkdir()
+    original=Path(__file__).parents[1]/'scripts/run_authority_storage_operation.sh'
+    body=original.read_text()
+    environment='/etc/stockagent/remote-cold-artifact-ingress.env'
+    assert body.count(environment)==1
+    wrapper=scripts/original.name
+    wrapper.write_text(body.replace(environment,str(tmp_path/'absent.env')))
+    marker=tmp_path/'windows-lookup'
+    (scripts/'runtime_env.sh').write_text('''
+exec_fintech_python() { printf 'direct:%s\n' "$*"; exit 0; }
+run_fintech_python() { printf 'legacy:%s\n' "$*"; }
+command() {
+  if [[ "${1:-}" == -v && "${2:-}" == powershell.exe ]]; then
+    printf 'lookup\n' > '''+shlex.quote(str(marker))+'''; return 0
+  fi
+  builtin command "$@"
+}
+''')
+    binaries=tmp_path/'bin';binaries.mkdir()
+    readlink=binaries/'readlink'
+    readlink.write_text('''#!/bin/bash
+if [[ "${1:-}" == /proc/self/ns/mnt || "${1:-}" == /proc/1/ns/mnt ]]; then
+  printf 'mnt:[fixture]\n'
+else
+  exec /usr/bin/readlink "$@"
+fi
+''');readlink.chmod(0o755)
+    arguments=['scripts/audit_node_storage_roles.py','--monitor','--watch'] if monitor else ['scripts/data_cache.py','status']
+    result=subprocess.run(['/bin/bash',str(wrapper),*arguments],capture_output=True,text=True,timeout=10,
+        env={**os.environ,'PATH':str(binaries)+':'+os.environ['PATH']})
+    assert result.returncode==0,result.stderr
+    assert result.stdout.startswith('direct:' if monitor else 'legacy:')
+    assert marker.exists() is (not monitor)
+
+
+def test_public_storage_keeps_the_separate_layout_phase_clock():
+    from stockagent.data_sync import d_pack_layout_inventory as layout
+    now = datetime(2026, 11, 11, 1, 30, tzinfo=timezone.utc).timestamp()
+    phase = {'contract': layout.CONTRACT+'.progress', 'state': 'waiting_priority',
+             'phase': 'metadata', 'observed_at_utc': '2026-11-11T01:25:00+00:00',
+             'work_not_before_utc': '2026-11-11T05:30:00+00:00'}
+    result = storage.public_status({'contract': storage.CONTRACT,
+        'generated_at_utc': '2026-11-11T01:30:00+00:00',
+        'd_pack_layout_progress': phase}, now=now)
+    assert result['d_pack_layout'] is None
+    assert result['d_pack_layout_progress']['state'] == 'waiting_priority'
+    assert result['d_pack_layout_progress']['observed_at_utc'] == phase['observed_at_utc']
+    assert result['d_pack_layout_progress']['completion_at_utc'] is None
+
+
 def test_slow_capacity_probe_keeps_original_clock_and_never_overlaps(monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
@@ -54,6 +107,252 @@ def test_prefetched_capacity_is_published_without_an_extra_probe():
     assert executor.calls == 2
     assert probe.poll() == {'sample': 2}
     assert executor.calls == 2  # no immediate second SSH/native request
+
+
+def test_slow_operations_share_one_job_and_keep_previous_observation_until_complete():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    entered,release=Event(),Event()
+    calls=[]
+    old={'observed_at_utc':'2026-11-11T00:00:00+00:00'}
+    def collect(repo,config,history,**kwargs):
+        calls.append((history,kwargs));entered.set()
+        assert release.wait(3)
+        return {'observed_at_utc':'2026-11-11T00:01:00+00:00'},{'generation':2}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        probe=storage.SingleFlightOperationsProbe(pool,Path('/unused'),{},old,{'generation':1},collect=collect)
+        try:
+            assert probe.poll(runtime={},capacities={})==(old,{'generation':1},False)
+            assert entered.wait(1)
+            assert probe.poll(runtime={},capacities={})==(old,{'generation':1},False)
+            assert len(calls)==1
+            assert probe.wait_pending(timeout=0)==(old,{'generation':1},False)
+            release.set()
+            operations,history,changed=probe.wait_pending(timeout=2)
+            assert changed and operations['observed_at_utc']=='2026-11-11T00:01:00+00:00'
+            assert history=={'generation':2}
+            assert probe.wait_pending(timeout=0)==(operations,history,False)
+            assert len(calls)==1
+            assert probe.poll(runtime={'new':True},capacities={})==(operations,history,False)
+            probe.future.result(timeout=2)
+            assert len(calls)==2 and calls[1][0]==history
+        finally:release.set()
+
+
+def test_operations_failure_preserves_previous_clock_and_history():
+    from concurrent.futures import ThreadPoolExecutor
+    old={'observed_at_utc':'2026-11-11T00:00:00+00:00'}
+    def fail(*_args,**_kwargs):raise OSError('private path must not replace evidence')
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        probe=storage.SingleFlightOperationsProbe(pool,Path('/unused'),{},old,{'retained':True},collect=fail)
+        probe.poll(runtime={},capacities={})
+        with pytest.raises(OSError):probe.future.result(timeout=2)
+        assert probe.poll(runtime={},capacities={})==(old,{'retained':True},False)
+
+
+def test_prefetched_operations_are_published_once_with_their_actual_clock():
+    from concurrent.futures import ThreadPoolExecutor
+
+    samples = []
+    def collect(_repo, _config, history, **kwargs):
+        samples.append((history, kwargs))
+        return {'observed_at_utc': '2026-11-28T00:00:52+00:00'}, {'sequence': 2}
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        probe = storage.SingleFlightOperationsProbe(pool, Path('/unused'), {}, {}, {'sequence': 1}, collect=collect)
+        probe.prefetch(runtime={'captured': True}, capacities={})
+        probe.prefetch(runtime={}, capacities={})
+        probe.future.result(timeout=2)
+        actual, history, changed = probe.poll(runtime={}, capacities={})
+        assert changed and actual['observed_at_utc'] == '2026-11-28T00:00:52+00:00'
+        assert history == {'sequence': 2} and probe.future is None
+        assert probe.harvest() == (actual, history, False)
+        assert samples == [({'sequence': 1}, {'runtime': {'captured': True}, 'capacities': {}})]
+
+
+@pytest.mark.parametrize('kind',['private_subset_reuse','workspace_cold_inventory'])
+def test_stalled_cold_family_keeps_one_probe_and_cannot_block_fast_sources(kind):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from stockagent.data_sync import storage_progress as ops
+    entered,release=Event(),Event();calls=[]
+    now=datetime(2026,11,11,2,tzinfo=timezone.utc).timestamp()
+    old=ops.task(kind,'fixed',state='completed',observed=now-1000,proof=True)
+    old['checked_at_utc']=ops.iso(now-600)
+    def slow():
+        calls.append(1);entered.set();assert release.wait(3)
+        return [ops.task(kind,'new',state='waiting',observed=now)]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        probe=storage.SingleFlightSourceProbes(pool,{'observed_at_utc':ops.iso(now-600),'tasks':[old]})
+        try:
+            first=probe.read(kind,slow,now=now)
+            assert entered.wait(1)
+            second=probe.read(kind,slow,now=now+60)
+            assert len(calls)==1
+            assert second[0]['observed_at_utc']==old['observed_at_utc']
+            assert second[0]['_source_metadata_observed_at_utc']==old['checked_at_utc']
+            if kind in probe.EACH_POLL_KINDS:
+                assert all(r.get('reason')!='cold_metadata_probe_pending' for r in first)
+            else:
+                assert first[-1]['reason']=='cold_metadata_probe_pending'
+            assert second[-1]['reason']=='cold_metadata_probe_pending'
+            assert probe.read('packed_archive_total',lambda:[{'fast':True}],now=now+60)==[{'fast':True}]
+            release.set();probe.entries[kind]['future'].result(timeout=2)
+            complete=probe.read(kind,slow,now=now+61)
+            assert complete[0]['_source_metadata_observed_at_utc']==ops.iso(now)
+            assert len(complete)==1
+            if kind in probe.EACH_POLL_KINDS:
+                assert probe.entries[kind]['future'] is not None
+            else:
+                assert len(calls)==1
+        finally:release.set()
+
+
+def test_failed_cold_probe_keeps_last_proof_clock_and_waits_before_retry():
+    from concurrent.futures import ThreadPoolExecutor
+    from stockagent.data_sync import storage_progress as ops
+    now=datetime(2026,11,11,2,tzinfo=timezone.utc).timestamp();calls=[]
+    old=ops.task('training_rescue_manifests','fixed',observed=now-600)
+    def fail():calls.append(1);raise OSError('private source')
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        probe=storage.SingleFlightSourceProbes(pool,{'observed_at_utc':ops.iso(now-600),'tasks':[old]})
+        probe.read('training_rescue_manifests',fail,now=now)
+        with pytest.raises(OSError):probe.entries['training_rescue_manifests']['future'].result(timeout=2)
+        rows=probe.read('training_rescue_manifests',fail,now=now+1)
+        assert len(calls)==1 and rows[0]['_source_metadata_observed_at_utc']==ops.iso(now-600)
+        assert rows[-1]['reason']=='cold_metadata_probe_failed'
+        assert rows[-1]['next_attempt_at_utc']==ops.iso(now+301)
+        probe.read('training_rescue_manifests',fail,now=now+300)
+        assert len(calls)==1
+
+
+@pytest.mark.parametrize('family,kinds',[
+    ('handoff_index_archive',('handoff_index_archive','handoff_index_D_storage','handoff_index_D'))])
+def test_pending_cold_family_keeps_its_previously_installed_child_stage(family,kinds):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from stockagent.data_sync import storage_progress as ops
+    release=Event();now=datetime(2026,11,11,2,tzinfo=timezone.utc).timestamp()
+    rows=[ops.task(kind,'fixed',state='completed',proof=True,observed=now-1000)
+          for kind in kinds]
+    def slow():assert release.wait(3);return []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        probe=storage.SingleFlightSourceProbes(pool,{'observed_at_utc':ops.iso(now-600),'tasks':rows})
+        try:
+            observed=probe.read(family,slow,now=now)
+            assert {r['kind'] for r in observed}==set(kinds)|(
+                set() if family in probe.EACH_POLL_KINDS else {'cold_metadata_observation'})
+            assert all(r['_source_metadata_observed_at_utc']==ops.iso(now-600) for r in observed[:2])
+        finally:release.set()
+
+
+@pytest.mark.parametrize('kind,row_kind',[('handoff_index_archive','handoff_index_D')])
+def test_fixed_source_receipts_refresh_on_each_minute_poll_without_duplicate_scans(kind,row_kind):
+    from concurrent.futures import ThreadPoolExecutor
+    from stockagent.data_sync import storage_progress as ops
+    from threading import Event
+    now=datetime(2026,11,11,2,tzinfo=timezone.utc).timestamp()
+    calls=[];release=Event()
+    old=ops.task(row_kind,'fixed',state='waiting',observed=now-600)
+    def read():
+        calls.append(1)
+        if len(calls)>1:
+            assert release.wait(3)
+        return [ops.task(row_kind,'fixed',state='completed',proof=True,observed=now)]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        probe=storage.SingleFlightSourceProbes(pool,{'observed_at_utc':ops.iso(now-600),'tasks':[old]})
+        try:
+            first=probe.read(kind,read,now=now)
+            assert first[0]['kind']==row_kind
+            probe.entries[kind]['future'].result(timeout=2)
+            second=probe.read(kind,read,now=now+60)
+            assert len(second)==1 and second[0]['complete_evidence']
+            assert second[0]['_source_metadata_observed_at_utc']==ops.iso(now)
+            pending=probe.entries[kind]['future']
+            assert pending is not None, 'the next fixed-source check must not wait five minutes'
+            probe.read(kind,read,now=now+61)
+            assert probe.entries[kind]['future'] is pending
+            release.set();pending.result(timeout=2)
+            assert len(calls)==2
+        finally:release.set()
+
+
+def test_E_maintenance_is_current_each_minute_while_cold_reader_is_occupied():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from stockagent.data_sync import storage_progress as ops
+    release=Event();calls=[]
+    def slow():
+        assert release.wait(3)
+    def read():
+        calls.append(1)
+        return [ops.task('workspace_e_resize','fixed',state='completed',proof=True,observed=1)]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        blocked=pool.submit(slow)
+        probe=storage.SingleFlightSourceProbes(pool,{})
+        try:
+            for now in (100,160):
+                rows=probe.read('workspace_e_resize',read,now=now)
+                assert len(rows)==1 and rows[0]['complete_evidence']
+            assert len(calls)==2 and not blocked.done()
+        finally:
+            release.set();blocked.result(timeout=2)
+
+
+@pytest.mark.parametrize('finish_between_cycles', [False, True])
+def test_watch_publishes_capacity_while_receipt_collection_is_still_pending(tmp_path, monkeypatch,
+                                                                            finish_between_cycles):
+    from concurrent.futures import wait
+    from threading import Event
+    from stockagent.data_sync import storage_progress,storage_runtime
+    from stockagent.data_sync import workspace_volume
+    monkeypatch.setattr(workspace_volume, 'configuration', lambda: {'mount_point': str(tmp_path/'E')})
+    monkeypatch.setattr(workspace_volume, 'check', lambda **_kwargs: None)
+    monkeypatch.setenv('WSL_DISTRO_NAME','test-distro')
+    config={'schema_version':1,'observer_node_id':'penguin','capacity_interval_seconds':60,
+        'classification_interval_seconds':21600,'classification_timeout_seconds':60,
+        'classification_depth':2,'operations':{},
+        'volumes':[{'id':'penguin-wsl','path':str(tmp_path),'roots':[]}]}
+    config_path,output=tmp_path/'config.json',tmp_path/'status.json'
+    config_path.write_text(json.dumps(config))
+    old={'contract':storage_progress.CONTRACT,'observed_at_utc':'2026-11-11T00:00:00+00:00','tasks':[]}
+    output.write_text(json.dumps({'contract':storage.CONTRACT,'operations':old,'volumes':[]}))
+    entered,release=Event(),Event();calls=[];snapshots=[]
+    def slow(*_args,**_kwargs):
+        calls.append(1);entered.set();assert release.wait(30)
+        return {'contract':storage_progress.CONTRACT,'observed_at_utc':storage.utc(),'tasks':[]},{}
+    class Finished(Exception):pass
+    def await_pending(futures, *, timeout):
+        if not finish_between_cycles:
+            return wait(futures, timeout=0)
+        assert entered.wait(1) and timeout > 0
+        snapshots.append(json.loads(output.read_text()))
+        release.set()
+        return wait(futures, timeout=2)
+    def tick(_):
+        assert entered.wait(1)
+        snapshots.append(json.loads(output.read_text()))
+        if len(snapshots)==2:
+            release.set();raise Finished
+    monkeypatch.setattr(storage,'observe_capacities',lambda _:{'penguin-wsl':measured(observed_at_utc=storage.utc())})
+    monkeypatch.setattr(storage,'local_census_priority_reason',lambda *_:'tw_trading_guard_active')
+    monkeypatch.setattr(storage_runtime,'collect',lambda *_args,**_kwargs:{})
+    monkeypatch.setattr(storage_progress,'collect',slow)
+    monkeypatch.setattr(storage, 'wait_futures', await_pending)
+    monkeypatch.setattr(storage.time,'sleep',tick)
+    try:
+        with pytest.raises(Finished):storage.monitor(config_path,output,tmp_path,watch=True)
+    finally:release.set()
+    assert len(calls)==1 and len(snapshots)==2
+    assert (snapshots[0]['generated_at_utc']==snapshots[1]['generated_at_utc']) == finish_between_cycles
+    operations = [{k:v for k,v in snapshot['operations'].items() if k!='offline_replay_projection'}
+                  for snapshot in snapshots]
+    assert operations[0] == old
+    assert (operations[1] != old) == finish_between_cycles
+    projections=[s['operations']['offline_replay_projection'] for s in snapshots]
+    assert all(p['contract']=='stockagent.offline_replay_projection.v1' for p in projections)
+    assert (projections[0]['observed_at_utc']==projections[1]['observed_at_utc']) == finish_between_cycles
+    assert output.with_name('storage_operations_history.json').exists() == finish_between_cycles
 
 
 def test_receiver_cadence_waits_for_delivery_without_refreshing_old_evidence():
@@ -124,12 +423,17 @@ def test_independent_local_capacity_never_relabels_old_native_allocation():
     current_native = {**native, 'observed_at_utc': '2026-11-04T00:01:30+00:00'}
     assert storage.merge_independent_local_capacity({'penguin-c': current_native},
                                                      {'penguin-c': local})['penguin-c'] == current_native
+    assert storage.merge_independent_local_capacity({'penguin-workspace': local},
+                                                     {'penguin-workspace': native})['penguin-workspace'] == local
+    assert storage.merge_independent_local_capacity({'penguin-workspace': local},
+        {'penguin-workspace': {'state': 'unavailable'}})['penguin-workspace'] == local
 
 
 @pytest.fixture(autouse=True)
-def independent_of_live_trading_clock(monkeypatch):
-    """Only explicit guardian tests use a clock, never the machine's current time."""
+def isolated_production_observations(monkeypatch, tmp_path):
+    """Guardian tests provide their own clock and catalog owner."""
     monkeypatch.setattr(storage, 'trading_opening_census_reason', lambda *_: None)
+    monkeypatch.setattr(storage, 'DATASET_VERSION_OWNER_DIRECTORY', tmp_path/'catalog-owner')
 
 
 @pytest.mark.parametrize(('session', 'protected', 'age', 'expected'), [
@@ -165,6 +469,28 @@ def test_opening_guard_defers_optional_census_before_owner_observation(tmp_path,
         pytest.fail('opening guard must short-circuit optional scans')
     monkeypatch.setattr(storage, 'priority_retirement_wave_pending', forbidden)
     assert storage.local_census_priority_reason({'id': 'penguin-wsl'}, tmp_path) == 'tw_opening_guard_active'
+
+
+@pytest.mark.parametrize('protected',[True,False])
+def test_optional_penguin_scans_share_the_full_trading_window_without_changing_capacity_checks(monkeypatch,protected):
+    from stockagent.data_sync import storage_progress
+    repo=Path(storage.__file__).resolve().parents[2]
+    now=datetime(2026,11,11,2,0,tzinfo=timezone.utc)
+    monkeypatch.setattr(storage_progress,'_storage_priority_window_end',
+        lambda *_a,**_kw:now.timestamp()+3600 if protected else None)
+    assert storage.trading_storage_census_reason(repo,now=now)==('tw_trading_guard_active' if protected else None)
+    assert storage.trading_storage_census_reason(repo,now=now.replace(hour=6)) is None
+
+
+def test_unknown_trading_calendar_defers_only_optional_penguin_scans(monkeypatch,tmp_path):
+    from stockagent.data_sync import storage_progress
+    repo=Path(storage.__file__).resolve().parents[2]
+    def unavailable(*_a,**_kw):
+        raise RuntimeError('calendar unavailable')
+    monkeypatch.setattr(storage_progress,'_storage_priority_window_end',unavailable)
+    now=datetime(2026,11,11,2,0,tzinfo=timezone.utc)
+    assert storage.trading_storage_census_reason(repo,now=now)=='tw_trading_guard_unknown'
+    assert storage.trading_storage_census_reason(tmp_path,now=now) is None
 
 
 def test_opening_guard_interrupts_owned_scan_after_it_starts(tmp_path, monkeypatch):
@@ -229,6 +555,36 @@ def test_cold_tier_projection_separates_schedule_poll_and_last_real_work():
     assert storage.public_status(raw, now=now)["cold_tiers"]["state"] == "waiting_migration_priority"
     raw["cold_tiers"]["observed_at_epoch"] = now - 1800
     assert storage.public_status(raw, now=now)["cold_tiers"]["stale"] is True
+
+
+def test_prepared_install_capacity_projection_keeps_numbers_and_hides_private_identities():
+    measured = {"contract": "stockagent.archive_return_capacity_recovery.v1", "state": "waiting_owner",
+                "observed_at_epoch": 1000, "codec": "XPRESS16K", "source_objects_deleted": 0,
+                "verified_objects": 0, "verified_logical_bytes": 0, "reclaimed_D_allocated_bytes": 0,
+                "blocker": "dataset_versions", "prepared_dataset": "secret-dataset",
+                "prepared_manifest_sha256": "a"*64, "prepared_shortfall_bytes": 30,
+                "prepared_required_free_bytes": 80}
+    value = storage.public_return_capacity(measured, now=1001)
+    assert value["prepared_install"] == {"shortfall_bytes": 30, "required_available_bytes": 80}
+    assert value["state"] == "waiting_owner" and value["eta"] is None
+    assert "secret-dataset" not in json.dumps(value) and "a"*64 not in json.dumps(value)
+    assert "prepared_install" not in storage.public_return_capacity(
+        {**measured, "prepared_shortfall_bytes": 90}, now=1001)
+
+
+def test_source_capacity_forecast_is_bound_to_registered_dataset_and_fresh_observation():
+    measured = {'contract': 'stockagent.archive_return_capacity_recovery.v1', 'state': 'waiting_owner',
+                'observed_at_epoch': 1000, 'codec': 'XPRESS16K', 'source_objects_deleted': 0,
+                'verified_objects': 0, 'verified_logical_bytes': 0, 'reclaimed_D_allocated_bytes': 0,
+                'D_source_dataset': 'local-taifex-public-history', 'D_source_target_bytes': 100,
+                'D_source_shortfall_bytes': 12, 'D_source_eta_epoch': 1370, 'D_private_path': '/private/e'}
+    result = storage.public_return_capacity(measured, now=1001)
+    assert result['source_publication']['shortfall_bytes'] == 12
+    assert storage.epoch(result['source_publication']['eta_at_utc']) == 1370
+    assert '/private/e' not in json.dumps(result)
+    assert storage.public_return_capacity(measured, now=1301)['source_publication']['eta_at_utc'] is None
+    assert 'source_publication' not in storage.public_return_capacity(
+        {**measured, 'D_source_dataset': 'private-data'}, now=1001)
 
 
 @pytest.mark.parametrize("bad", [None, [], {"contract": "unknown"},
@@ -343,6 +699,76 @@ def test_storage_partial_nas_does_not_invent_total_used_or_occupancy():
     assert row["capacity"]["used_bytes"] is None
     assert row["capacity"]["complete"] is False
     assert row["classification"]["allocated_bytes"] is None
+
+
+def test_local_architecture_keeps_containment_partial_census_and_unknown_eta():
+    stamp = '2026-11-15T05:50:00+00:00'; now = storage.epoch(stamp)
+    def cap(used, available):
+        return {'state': 'measured', 'observed_at_utc': stamp, 'source': 'statvfs',
+            'total_bytes': used+available, 'used_bytes': used, 'free_bytes': available,
+            'available_bytes': available, 'reserved_free_bytes': 0}
+    raw = {'contract': storage.CONTRACT, 'generated_at_utc': stamp, 'volumes': [
+        {'id': 'penguin-wsl', 'contained_in': 'penguin-c', 'capacity': cap(100, 500)},
+        {'id': 'penguin-c', 'capacity': cap(900, 100)},
+        {'id': 'penguin-workspace', 'contained_in': 'penguin-e', 'capacity': cap(400, 200),
+         'classification': {'state': 'partial', 'allocated_bytes': 123,
+                           'allocated_bytes_is_lower_bound': True, 'observed_at_utc': stamp}},
+        {'id': 'penguin-e', 'capacity': cap(600, 300)},
+        {'id': 'penguin-d', 'capacity': cap(800, 50)}],
+        'metadata_scratch_maintenance': {'contract': 'stockagent.empty_metadata_maintenance.v1',
+            'state': 'checked', 'observed_at_epoch': now-30, 'allocated_bytes_reclaimed': 1234,
+            'source_data_files_deleted': 0, 'cold_objects_deleted': 0,
+            'results': [{'candidate': '/private/path', 'reason': 'private-error'}]}}
+    public = storage.public_status(raw, now=now)
+    layout = public['local_architecture']; roles = layout['roles']
+    assert [row['available_bytes'] for row in roles] == [100, 200, 50]
+    assert roles[1]['classification_is_lower_bound'] and roles[1]['classified_bytes'] == 123
+    assert layout['capacity_addition_permitted'] is False and layout['completion_at_utc'] is None
+    assert layout['empty_metadata_maintenance']['allocated_bytes_reclaimed'] == 1234
+    assert '/private' not in json.dumps(layout) and 'private-error' not in json.dumps(layout)
+    assert volume(public, 'penguin-workspace')['writable_headroom']['available_bytes'] == 200
+    stale = storage.public_status(raw, now=now+600)['local_architecture']
+    assert all(row['available_bytes'] is None for row in stale['roles'])
+    raw['metadata_scratch_maintenance']['source_data_files_deleted'] = 1
+    assert storage.public_status(raw, now=now)['local_architecture']['empty_metadata_maintenance']['state'] == 'unknown'
+
+
+def test_C_wsl_census_is_bounded_private_fields_removed_and_live_completion_is_separate():
+    now = datetime(2026, 11, 15, 15, tzinfo=timezone.utc).timestamp()
+    value = {'contract': 'stockagent.c_wsl_inventory.v1', 'observed_at_utc': storage.utc(),
+             'full_scan_complete': False, 'private_path': '/root/private', 'rows': [
+                 {'id': 'old-live-candidates', 'allocated_bytes': 1000, 'reason': 'automatic_migration',
+                  'private_path': '/root/private'},
+                 {'id': 'minute-parity-cache', 'allocated_bytes': 5000, 'reason': 'active_service'},
+                 {'id': 'unknown-private-namespace', 'allocated_bytes': 9000, 'reason': 'active_service'}]}
+    value['observed_at_utc'] = datetime.fromtimestamp(now, timezone.utc).isoformat()
+    value['source_roots'] = {'contract': 'stockagent.c_data_roots.v1',
+        'observed_at_utc': value['observed_at_utc'], 'roots': {
+            'data_openBB': {'allocated_bytes': 768, 'scan_state': 'running',
+                            'parts_measured': 2, 'parts_total': 5, 'path': '/root/private'},
+            'unknown-private-root': {'allocated_bytes': 1, 'scan_state': 'complete'},
+        }}
+    operations = {'tasks': [
+        {'subject': 'offline-candidate-oct21-test', 'complete_evidence': True,
+         'metrics': {'reclaimed_allocated_bytes': 700}},
+        {'subject': 'offline-candidate-oct18-test', 'complete_evidence': False,
+         'metrics': {'reclaimed_allocated_bytes': 999}},
+        {'subject': 'other-task', 'complete_evidence': True, 'metrics': {'reclaimed_allocated_bytes': 999}}]}
+    operations['tasks'].append({'subject': 'local-openbb', 'state': 'waiting',
+                                'phase_label': 'Wait for writer', 'reason': 'Capacity'})
+    public = storage.public_c_wsl_inventory(value, operations, now=now)
+    assert len(public['rows']) == 2 and '/root/private' not in json.dumps(public)
+    first = public['rows'][0]
+    assert first['allocated_bytes'] == 1000 and first['reclaimed_allocated_bytes'] == 700
+    assert first['completed_datasets'] == 1 and first['enrolled_datasets'] == 2
+    assert public['full_scan_complete'] is False and public['deletion_authorized'] is False
+    sources = public['source_roots']['rows']
+    assert len(sources) == 10 and 'unknown-private-root' not in json.dumps(sources)
+    assert next(row for row in sources if row['id'] == 'data_openBB')['task']['state'] == 'waiting'
+    assert next(row for row in sources if row['id'] == 'data_tw_futures')['allocated_bytes'] is None
+    assert storage.public_c_wsl_inventory(value, operations, now=now+86401)['stale'] is True
+    value['rows'] *= 20
+    assert storage.public_c_wsl_inventory(value, operations, now=now) is None
 
 
 @pytest.mark.parametrize("cap", [[], 2, {"total_bytes": -1}, measured(used_bytes=9000), measured(total_bytes=True)])
@@ -601,6 +1027,20 @@ def test_root_discovery_excludes_symlink_interfaces_and_overlapping_roots(tmp_pa
                                    "discover_worktrees": True}, repo)
     assert len(specs) == 1
     assert specs[0]["path"] == str(repo)
+
+
+def test_root_discovery_does_not_rescan_exact_retirement_home_view(tmp_path, monkeypatch):
+    from stockagent.data_sync import working_set_policy
+    repo=tmp_path/'stockAgent';repo.mkdir()
+    alias=tmp_path/'srv/stockagent-c-retirement-root';alias.mkdir(parents=True)
+    other=alias.parent/'stockagent-unique';other.mkdir()
+    monkeypatch.setattr(working_set_policy,'C_ROOT_VIEW',alias)
+    monkeypatch.setattr(working_set_policy,'C_REFERENCE_ROOT',alias)
+    config={'path':str(tmp_path),'roots':[],
+            'discover_project_parents':[{'path':str(alias.parent),'prefix':'stockagent'}]}
+    assert [row['path'] for row in storage.resolve_roots(config,repo)] == [str(other)]
+    monkeypatch.setattr(working_set_policy,'C_REFERENCE_ROOT',repo)
+    assert len(storage.resolve_roots(config,repo)) == 2  # Similar name alone is not an alias proof.
 
 
 def test_remote_failure_is_bounded_and_never_exposes_command_details(monkeypatch):
@@ -901,6 +1341,38 @@ def test_optional_census_yields_to_fresh_migration_heartbeat_without_stale_starv
     assert storage.local_census_priority_reason({'id': 'penguin-workspace'}, tmp_path) is None
 
 
+@pytest.mark.parametrize('queue,contract,separate', [
+    ('source-local-exact-repack/queue-status.json', 'stockagent.source_local_repack_queue.v1.status', True),
+    ('source-local-exact-repack/prepared-install-queue-status.json', 'stockagent.prepared_stream_install_queue.v1', True),
+    ('handoff-index-archive-v1/D-queue-status.json', 'stockagent.handoff_index_private_D_queue.v1', True),
+    ('handoff-source-repack-v1/D-queue-status.json', 'stockagent.handoff_private_D_queue.v1', True),
+    ('handoff-index-archive-v1/queue-status.json', 'stockagent.handoff_index_archive_queue.v1', False),
+    ('handoff-source-repack-v1/queue-status.json', 'stockagent.handoff_source_repack_queue.v1', False),
+])
+def test_c_census_only_parallelizes_reviewed_e_d_queues(tmp_path, monkeypatch, queue, contract, separate):
+    import time
+    from stockagent.data_sync import dataset_migration
+    config = tmp_path/'configs/data_sync/storage_monitor.json'
+    config.parent.mkdir(parents=True)
+    workspace = tmp_path/'E'
+    status = workspace/'migration'/queue
+    status.parent.mkdir(parents=True)
+    status.write_text(json.dumps({'contract': contract, 'observed_at_epoch': time.time(),
+                                 'entries': [{'dataset': 'fixture', 'state': 'running'}]}))
+    config.write_text(json.dumps({'operations': {'provider_workspace_root': str(workspace)}}))
+    monkeypatch.setattr(storage, 'trading_opening_census_reason', lambda _: None)
+    monkeypatch.setattr(storage, 'trading_storage_census_reason', lambda _: None)
+    monkeypatch.setattr(storage, 'priority_retirement_wave_pending', lambda _: False)
+    monkeypatch.setattr(storage, '_c_census_separate_from_workspace', lambda v: v['id'] == 'penguin-wsl')
+    monkeypatch.setattr(dataset_migration, 'migration_owner_observation', lambda *_: {'lock_held': False})
+    assert storage.local_census_priority_reason({'id': 'penguin-wsl', 'path': '/'}, tmp_path) == (
+        None if separate else 'source_local_migration_active')
+    assert storage.local_census_priority_reason({'id': 'penguin-d'}, tmp_path) == 'source_local_migration_active'
+    assert storage.local_census_priority_reason({'id': 'penguin-workspace'}, tmp_path) == 'source_local_migration_active'
+    monkeypatch.setattr(storage, '_c_census_separate_from_workspace', lambda _: False)
+    assert storage.local_census_priority_reason({'id': 'penguin-wsl', 'path': '/'}, tmp_path) == 'source_local_migration_active'
+
+
 def test_census_fingerprint_rechecks_changed_provider_layout_without_tracking_heartbeats(tmp_path):
     registry = tmp_path / 'provider-placement.json'
     config = {'classification_depth': 3, 'operations': {'provider_workspace_registry': str(registry)}}
@@ -953,13 +1425,33 @@ def test_local_census_observes_existing_dataset_owner_lock_without_disturbing_it
         fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert storage.local_census_priority_reason({'id': 'penguin-d'}, tmp_path) == 'dataset_version_owner_active'
         assert storage.local_census_priority_reason({'id': 'penguin-wsl'}, tmp_path) == 'dataset_version_owner_active'
+        assert storage.local_census_priority_reason({'id': 'penguin-workspace'}, tmp_path) == 'dataset_version_owner_active'
         assert storage.local_census_priority_reason({'id': 'penguin-c'}, tmp_path) is None
         with lock.open('r+') as contender, pytest.raises(BlockingIOError):
             fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
     assert storage.local_census_priority_reason({'id': 'penguin-d'}, tmp_path) is None
+    assert storage.local_census_priority_reason({'id': 'penguin-workspace'}, tmp_path) is None
     lock.unlink()
     assert storage.local_census_priority_reason({'id': 'penguin-d'}, tmp_path) is None
     assert not lock.exists(), 'a monitoring probe must not create an owner lock'
+
+
+def test_local_census_yields_when_only_the_selected_catalog_operation_is_locked(tmp_path, monkeypatch):
+    from stockagent.data_sync.dataset_migration import CONTRACT
+
+    operation = tmp_path/'operations'/'current-operation'
+    operation.mkdir(parents=True)
+    (tmp_path/'current.json').write_text(json.dumps({
+        'contract': CONTRACT, 'operation_directory': str(operation)}))
+    monkeypatch.setattr(storage, 'DATASET_VERSION_OWNER_DIRECTORY', tmp_path)
+    monkeypatch.setattr(storage, 'priority_retirement_wave_pending', lambda _: False)
+    with (operation/'owner.lock').open('w') as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for volume in ('penguin-wsl', 'penguin-workspace', 'penguin-d'):
+            assert storage.local_census_priority_reason({'id': volume}, tmp_path) == 'dataset_version_owner_active'
+        (tmp_path/'current.json').unlink()
+        assert storage.local_census_priority_reason({'id': 'penguin-workspace'}, tmp_path) is None
+    assert not (tmp_path/'owner.lock').exists()
 
 
 def test_d_census_defers_if_dataset_owner_cannot_be_observed(tmp_path, monkeypatch):
@@ -970,7 +1462,48 @@ def test_d_census_defers_if_dataset_owner_cannot_be_observed(tmp_path, monkeypat
     monkeypatch.setattr(dataset_migration, 'migration_owner_observation', inaccessible)
     assert storage.local_census_priority_reason({'id': 'penguin-d'}, tmp_path) == 'dataset_version_owner_unobservable'
     assert storage.local_census_priority_reason({'id': 'penguin-wsl'}, tmp_path) == 'dataset_version_owner_unobservable'
+    assert storage.local_census_priority_reason({'id': 'penguin-workspace'}, tmp_path) == 'dataset_version_owner_unobservable'
     assert storage.local_census_priority_reason({'id': 'penguin-c'}, tmp_path) is None
+
+
+def test_e_publication_can_yield_only_the_independent_C_census(tmp_path,monkeypatch):
+    from stockagent.data_sync import dataset_migration
+    monkeypatch.setattr(storage,'trading_opening_census_reason',lambda _r:None)
+    monkeypatch.setattr(storage,'priority_retirement_wave_pending',lambda _r:False)
+    monkeypatch.setattr(dataset_migration,'migration_owner_observation',lambda *_a:{'lock_held':True})
+    monkeypatch.setattr(storage,'_dataset_owner_source_on_e',lambda volume:volume['id']=='penguin-wsl')
+    assert storage.local_census_priority_reason({'id':'penguin-wsl'},tmp_path) is None
+    assert storage.local_census_priority_reason({'id':'penguin-d'},tmp_path)=='dataset_version_owner_active'
+    assert storage.local_census_priority_reason({'id':'penguin-workspace'},tmp_path)=='dataset_version_owner_active'
+
+
+def test_device_separation_requires_bound_operation_and_live_original_owner(tmp_path,monkeypatch):
+    from stockagent.data_sync import dataset_migration as migration, workspace_volume
+    root=tmp_path/'owner';operation=root/'operations'/'fixed';operation.mkdir(parents=True)
+    source=tmp_path/'e-data';source.mkdir();e_root=tmp_path/'e';e_root.mkdir()
+    c_root=tmp_path/'c';c_root.mkdir()
+    owner={**migration.migration_process_identity(),'active_dataset':'finmind-free','active_attempt_id':'attempt'}
+    (root/'current.json').write_text(json.dumps({'contract':migration.CONTRACT,'operation_directory':str(operation),'plan_sha256':'a'*64}))
+    progress={'contract':migration.CONTRACT,'plan_sha256':'a'*64,'runtime_owner':owner,
+              'datasets':{'finmind-free':{'source':str(source),'state':'processing','attempt_id':'attempt'}},
+              'historical_evidence':'x'*(1024*1024)}
+    path=operation/'progress.json';path.write_text(json.dumps(progress))
+    monkeypatch.setattr(storage,'DATASET_VERSION_OWNER_DIRECTORY',root)
+    monkeypatch.setattr(migration,'migration_owner_observation',lambda *_a:{'lock_held':True,'process_matches':True})
+    monkeypatch.setattr(workspace_volume,'configuration',lambda:{'mount_point':str(e_root)})
+    monkeypatch.setattr(workspace_volume,'check',lambda **_kw:None)
+    original=storage.os.stat
+    def devices(path,*args,**kwargs):
+        value=original(path,*args,**kwargs)
+        if Path(path) in (source,e_root):
+            changed=list(value);changed[2]=value.st_dev+1
+            return os.stat_result(changed)
+        return value
+    monkeypatch.setattr(storage.os,'stat',devices)
+    assert storage._dataset_owner_source_on_e({'id':'penguin-wsl','path':str(c_root)})
+    assert not storage._dataset_owner_source_on_e({'id':'penguin-d','path':str(c_root)})
+    progress['datasets']['finmind-free']['attempt_id']='changed';path.write_text(json.dumps(progress))
+    assert not storage._dataset_owner_source_on_e({'id':'penguin-wsl','path':str(c_root)})
 
 
 @pytest.mark.parametrize('emit_record', [True, False])

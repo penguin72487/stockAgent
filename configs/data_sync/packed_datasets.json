@@ -15,6 +15,33 @@
   ],
   "datasets": [
     {
+      "dataset": "tw-paper-journal-objects",
+      "note": "Closed immutable paper journal chunks and lineage nodes. The live service keeps its current pointers and writer.",
+      "source": "service_data/live/tw_day_trade_simulation/journal_objects",
+      "role": "private-daily-service-increment",
+      "reader_contract": "packed-v2-chunks", "file_chunk_bytes": 8388608,
+      "publish": false, "pack_buckets": 1, "loose_threshold_mib": 8,
+      "pack_layout": "source-dataset-v1", "pack_target_bytes": 0
+    },
+    {
+      "dataset": "tw-paper-mode-objects",
+      "note": "Closed content-addressed paper state and decision objects needed by committed service references.",
+      "source": "service_data/live/tw_day_trade_simulation/mode_snapshots",
+      "role": "private-daily-service-increment",
+      "reader_contract": "packed-v2-chunks", "file_chunk_bytes": 8388608,
+      "publish": false, "pack_buckets": 1, "loose_threshold_mib": 8,
+      "pack_layout": "source-dataset-v1", "pack_target_bytes": 0
+    },
+    {
+      "dataset": "tw-paper-financial-commits",
+      "note": "Completed paper financial decision receipts. A full service restore also needs its matching journal, state and pointers.",
+      "source": "service_data/live/tw_day_trade_simulation/financial_commits",
+      "role": "private-daily-service-increment",
+      "reader_contract": "packed-v2-chunks", "file_chunk_bytes": 8388608,
+      "publish": false, "pack_buckets": 1, "loose_threshold_mib": 8,
+      "pack_layout": "source-dataset-v1", "pack_target_bytes": 0
+    },
+    {
       "dataset": "training-dataset-recipes",
       "reader_contract": "packed-v2-chunks",
       "file_chunk_bytes": 8388608,
@@ -648,7 +675,7 @@
     },
     {
       "dataset": "coinmetrics-community",
-      "reader_contract": "packed-v2-chunks",
+      "reader_contract": "packed-v3-content-alias",
       "file_chunk_bytes": 8388608,
       "source": "data_coinmetrics_community",
       "role": "local-analytics-and-vintage-audit",
@@ -835,6 +862,18 @@
         "download_cftc_legacy_pre2000.py"
       ],
       "note": "Official CFTC legacy futures-only 1986-1999 and futures-plus-options 1995-1999 gap only; OpenBB compact remains canonical from 2000 onward."
+    },
+    {
+      "dataset": "us-shioaji-history",
+      "source": "data_us_shioaji/parts",
+      "role": "training-and-source-audit",
+      "reader_contract": "packed-v2-chunks",
+      "file_chunk_bytes": 8388608,
+      "publish": false,
+      "pack_buckets": 64,
+      "loose_threshold_mib": 8,
+      "active_process_substrings": ["downloader.download_shioaji_us_history"],
+      "note": "Local US equity K-bar ranges, regular-session daily aggregates, full-tick pages and payload receipts. Authoritative publication is separate from local acquisition."
     },
     {
       "dataset": "tw-shioaji-history",

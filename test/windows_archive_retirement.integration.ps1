@@ -9,7 +9,7 @@ $destinationParent=if ($DestinationDrive -eq 'E') { 'E:\StockAgent' } else { 'D:
 $dstDir=Join-Path $destinationParent ('stockagent-archive-selftest-'+$id)
 [void][IO.Directory]::CreateDirectory($srcDir)
 [void][IO.Directory]::CreateDirectory($dstDir)
-function Invoke-Worker($source,$size,$stamp) {
+function Invoke-Worker($source,$size,$stamp,$existing=$null,$expectedSha=$null,$requireDefaultStream=$false) {
     $output=Join-Path $srcDir ('process-'+[Guid]::NewGuid().ToString('N')+'.log')
     $errors=$output+'.err'
     $arguments=@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"'+$worker+'"'),
@@ -18,6 +18,9 @@ function Invoke-Worker($source,$size,$stamp) {
         '-DestinationReserveBytes','0')
     # Keep exercising the worker's original implicit D: behavior as well.
     if ($DestinationDrive -ne 'D') { $arguments+=@('-DestinationDrive',$DestinationDrive) }
+    if ($null -ne $existing) { $arguments+=@('-VerifiedExistingDestination',('"'+$existing+'"')) }
+    if ($null -ne $expectedSha) { $arguments+=@('-ExpectedSha256',$expectedSha) }
+    if ($requireDefaultStream) { $arguments+='-RequireDefaultDataStream' }
     $p=Start-Process -FilePath powershell.exe -ArgumentList $arguments -Wait -PassThru -NoNewWindow -RedirectStandardOutput $output -RedirectStandardError $errors
     return $p.ExitCode
 }
@@ -44,7 +47,20 @@ try {
     $info=Get-Item -LiteralPath $linked; $stamp=$info.LastWriteTimeUtc.ToString('o')
     if ((Invoke-Worker $linked $info.Length $stamp) -eq 0 -or -not (Test-Path -LiteralPath $linked) -or
         -not (Test-Path -LiteralPath $alias)) { throw 'Hardlinked source was not preserved' }
-    Write-Output ('{"test":"windows_archive_retirement","destination_drive":"'+$DestinationDrive+'","success":true,"cases":["verified_retirement","exclusive_lock","size_pin","destination_collision","hardlink_refusal"]}')
+    $duplicate=Join-Path $srcDir 'duplicate.bin'; [IO.File]::WriteAllBytes($duplicate,$bytes)
+    $info=Get-Item -LiteralPath $duplicate; $stamp=$info.LastWriteTimeUtc.ToString('o')
+    $digest=$expectedHash.ToLowerInvariant()
+    if ((Invoke-Worker $duplicate $info.Length $stamp $target ('0'*64)) -eq 0 -or
+        !(Test-Path -LiteralPath $duplicate)) { throw 'Wrong existing copy hash was not rejected' }
+    if ((Invoke-Worker $duplicate $info.Length $stamp $target $digest) -ne 0 -or
+        (Test-Path -LiteralPath $duplicate) -or (Test-Path -LiteralPath (Join-Path $dstDir 'duplicate.bin')) -or
+        (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $expectedHash) { throw 'Reused copy readback failed' }
+    $named=Join-Path $srcDir 'named-stream.bin'; [IO.File]::WriteAllBytes($named,$bytes)
+    Set-Content -LiteralPath $named -Stream Zone.Identifier -Value '[ZoneTransfer]' -ErrorAction Stop
+    $info=Get-Item -LiteralPath $named; $stamp=$info.LastWriteTimeUtc.ToString('o')
+    if ((Invoke-Worker $named $info.Length $stamp $null $null $true) -eq 0 -or
+        !(Test-Path -LiteralPath $named)) { throw 'Additional security stream was not protected' }
+    Write-Output ('{"test":"windows_archive_retirement","destination_drive":"'+$DestinationDrive+'","success":true,"cases":["verified_retirement","exclusive_lock","size_pin","destination_collision","hardlink_refusal","verified_existing_copy","wrong_existing_hash_refusal","named_stream_refusal"]}')
 } finally {
     if ($srcDir -like (Join-Path $env:TEMP 'stockagent-archive-selftest-*') -and (Test-Path -LiteralPath $srcDir)) { Remove-Item -LiteralPath $srcDir -Recurse -Force }
     if ($dstDir -eq (Join-Path $destinationParent ('stockagent-archive-selftest-'+$id)) -and (Test-Path -LiteralPath $dstDir)) { Remove-Item -LiteralPath $dstDir -Recurse -Force }

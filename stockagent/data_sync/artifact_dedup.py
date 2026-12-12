@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Iterable
 
 from stockagent.data_sync.desync_snapshots import _fsync_directory, sha256_file
+from stockagent.data_sync.working_set_policy import on_demand_mounts
 
 
 DEFAULT_EXCLUDED_TOP = frozenset(
@@ -264,6 +265,9 @@ def _iter_files(
         return
     completed = set(completed_roots or ())
     blocked = set(blocked_roots)
+    cold = on_demand_mounts()
+    if root in cold or any(parent in cold for parent in root.parents):
+        return
     # A branch without a complete owner or a complete descendant cannot yield
     # eligible files. Keep prefixes so a complete child of a blocked parent
     # remains reachable, preserving the existing most-specific-marker rule.
@@ -284,6 +288,8 @@ def _iter_files(
 
     for directory, dirnames, filenames in os.walk(root, followlinks=False):
         directory_path = Path(directory)
+        if cold:
+            dirnames[:] = [name for name in dirnames if directory_path / name not in cold]
         relative_directory = directory_path.relative_to(root).parts
         if directory_path == root:
             dirnames[:] = sorted(name for name in dirnames if name not in excluded_top)
@@ -324,6 +330,9 @@ def _artifact_completion_roots(
     completed: list[tuple[str, ...]] = []
     blocked: list[tuple[str, ...]] = []
     root_name = os.fspath(root)
+    cold = {os.fspath(path) for path in on_demand_mounts()}
+    if root_name in cold or any(os.fspath(parent) in cold for parent in root.parents):
+        return (), ()
     pending = [root_name]
     while pending:
         directory = pending.pop()
@@ -339,6 +348,8 @@ def _artifact_completion_roots(
             # needed; all nested markers stay fresh on every audit.
             with os.scandir(directory) as entries:
                 for entry in entries:
+                    if entry.path in cold:
+                        continue
                     try:
                         is_directory = entry.is_dir(follow_symlinks=False)
                     except OSError:

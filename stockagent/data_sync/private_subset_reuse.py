@@ -174,6 +174,13 @@ def _stable_document(path: Path, *, limit=32*1024**2) -> dict:
     return value
 
 
+def target_exceeds_donor(target: dict, donor: dict) -> bool:
+    source, available = target['source'], donor['source']
+    return (bool(source.get('snapshot_root_name'))
+            and source['snapshot_root_name'] == available.get('snapshot_root_name')
+            and any(source[key] > available[key] for key in ('files', 'logical_bytes')))
+
+
 def _committed_link_proof(cold: Path, workspace: Path, donor, refs, installed) -> dict:
     """Follow the original committed cross-authority hardlink transaction.
 
@@ -328,6 +335,10 @@ def prepare(cold: Path, stage: Path, original, donor, *, guard=lambda: None, don
     if stage.is_symlink() or stage.resolve(strict=True) != stage or not stage.is_dir():
         raise SnapshotError('subset reuse stage is unavailable or redirected')
     guard()
+    # An injective path match cannot cover more target files or bytes than
+    # the fixed donor holds. Preserve the original mismatch receipt path.
+    if target_exceeds_donor(target, candidate):
+        raise SnapshotError('fixed donor does not cover every target path')
     def report_validation(label):
         def report(event):
             guard()

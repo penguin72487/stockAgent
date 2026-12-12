@@ -10,7 +10,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from stockagent.data_sync import packed_snapshots, private_repack_history, stream_repack, superseded_repack_history, workspace_volume
+from stockagent.data_sync import (packed_snapshots, private_repack_history, repack_retirement,
+                                  stream_repack, superseded_repack_history, workspace_volume)
 from stockagent.data_sync.cold_primary import _check_d_primary_mount
 from stockagent.data_sync.dataset_migration import private_history_root
 from stockagent.data_sync.dataset_version_layout import version_policy
@@ -69,14 +70,24 @@ def main():
                               Path('/var/lib/stockagent/lakehouse-control/source-replication-owner.lock')),
               'guard': guard, 'apply': args.apply, 'prepared_only': args.prepared_only}
     if args.private_source:
-        outcome = private_repack_history.retire(cold, stage, receipt,
+        outcome = repack_retirement.retry_with_replacement_recheck(private_repack_history.retire, cold, stage, receipt,
             public_index=workspace/'migration/d-cold-object-staging-v1/catalog-index-cache.json', **common)
     else:
-        outcome = superseded_repack_history.retire(cold, stage, receipt,
-            catalog=Path('/var/lib/stockagent/backup-stream/catalog.json'),
-            observation=Path('/var/lib/stockagent/backup-stream/catalog-observation.json'),
-            cache=workspace/'migration/d-cold-object-staging-v1/catalog-index-cache.json', **common)
+        try:
+            outcome = repack_retirement.retry_with_replacement_recheck(superseded_repack_history.retire, cold, stage, receipt,
+                catalog=Path('/var/lib/stockagent/backup-stream/catalog.json'),
+                observation=Path('/var/lib/stockagent/backup-stream/catalog-observation.json'),
+                manifest_cache_root=workspace_volume.path('verify', create=True)/'retirement-manifest-references-v1',
+                manifest_cache_reserve_bytes=workspace_volume.scratch_write_reserve(config, migration=True),
+                cache=workspace/'migration/d-cold-object-staging-v1/catalog-index-cache.json', **common)
+        except SnapshotError as error:
+            if args.prepared_only or str(error) != 'replacement release missing without a verified fixed successor':
+                raise
+            outcome = private_repack_history.repair_missing_anchor(cold, stage, receipt,
+                public_index=workspace/'migration/d-cold-object-staging-v1/catalog-index-cache.json',
+                **{key: value for key, value in common.items() if key != 'prepared_only'})
     result = {'dataset': name, 'state': outcome['state'], 'apply': args.apply,
+              'manifest_reference_scan': outcome.get('manifest_reference_scan'),
               'old_manifest_sha256': old, 'new_manifest_sha256': outcome.get(
                   'effective_new_manifest_sha256', outcome.get('new_manifest_sha256', new)),
               'versions_removed': outcome.get('versions_removed', len(outcome.get('plan', {}).get('versions', []))),
@@ -85,10 +96,13 @@ def main():
                   sum(item.get('allocated_bytes', 0) for item in outcome.get('plan', {}).get('items', [])
                       if item.get('kind') == 'object')),
               'protected_versions': outcome.get('protected_versions', 0),
+              'coverage_protected_versions': outcome.get('coverage_protected_versions', 0),
               'historical_versions_independently_recovered': False, 'NAS_accepted': False,
               'current_D_head_preserved': (args.prepared_only
                                            or outcome.get('original_anchor_missing_without_successor') is True),
               'observed_at_epoch': time.time()}
+    if outcome.get('missing_anchor_repair') is not None:
+        result.update(missing_anchor_repair=outcome['missing_anchor_repair'], current_D_head_preserved=True)
     if outcome.get('semantic_successor') is not None:
         result.update(semantic_successor=outcome['semantic_successor'], original_new_manifest_sha256=new)
     if outcome.get('latest_fixed_successor') is not None:
@@ -114,6 +128,9 @@ def main():
                                                       for v in completed),
             'protected_versions': result['protected_versions'], 'observed_at_epoch': time.time(),
             'historical_versions_independently_recovered': False}
+        if outcome.get('missing_anchor_repair') is not None:
+            receipt['history_retirement'].update(result)
+            receipt['history_retirement']['object_bytes_removed'] = result['object_bytes']
         if result.get('original_anchor_missing_without_successor') is True:
             receipt['history_retirement'].update(original_anchor_missing_without_successor=True,
                 observed_current_head=result['observed_current_head'])

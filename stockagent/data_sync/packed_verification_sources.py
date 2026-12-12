@@ -13,8 +13,9 @@ SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
 class PackSources:
-    def __init__(self, root, packs, *, native):
+    def __init__(self, root, packs, *, native, allow_disk_scratch=True):
         self.root, self.native = root, native
+        self.allow_disk_scratch = allow_disk_scratch
         self.pending = {item['sha256']: item for item in packs}
         self.buffers = {}
         self.batches = self.members = self.bytes = 0
@@ -89,7 +90,8 @@ class PackSources:
             if len(items) > 1 and packed._native_pack_buffer_allowed(path, size):
                 self._fill(items)
         if key not in self.buffers:
-            with packed._native_pack_source(path, item, enabled=self.native) as source:
+            with packed._native_pack_source(path, item, enabled=self.native,
+                                            allow_disk_scratch=self.allow_disk_scratch) as source:
                 yield source
             return
         buffer, signature = self.buffers.pop(key)

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from stockagent.data.partitioned_parquet import resolve_source
+
+from stockagent.data.working_parquet import path_exists
+
 from datetime import date
 import hashlib
 import json
 from pathlib import Path
 import sys
 
-import polars as pl
+from stockagent.data import polars_io as pl
 import pytest
 
 from downloader.download_tw_cbc_money_release_archive import parse_detail, parse_listing
@@ -248,8 +252,8 @@ def test_first_acquisition_cannot_publish_incomplete_listing(
     with pytest.raises(ValueError):
         money.main()
     assert all("/lp-302-" in url for url in requests)
-    assert not (tmp_path / f"{money.OUTPUT_NAME}.parquet").exists()
-    failed = json.loads((tmp_path / "state" / f"{money.OUTPUT_NAME}.json").read_bytes())
+    assert not path_exists(tmp_path / f"{money.OUTPUT_NAME}.parquet")
+    failed = json.loads(resolve_source(tmp_path / "state" / f"{money.OUTPUT_NAME}.json").read_bytes())
     assert failed["status"] == "degraded" and failed["complete"] is False
     assert "resume_checkpoint" not in failed
 
@@ -265,7 +269,7 @@ def test_invalid_listing_preserves_archive_and_checkpoint_before_details(
     bodies, requests = money_listing_source
     good = money.collect(tmp_path, workers=1, refresh_recent=0)
     parquet = tmp_path / f"{money.OUTPUT_NAME}.parquet"
-    original = parquet.read_bytes()
+    original = resolve_source(parquet).read_bytes()
     if damage == "first_wrong_page":
         bodies[1] = bodies[1].replace("第1/3頁".encode(), "第2/3頁".encode())
     elif damage == "second_wrong_page":
@@ -296,8 +300,8 @@ def test_invalid_listing_preserves_archive_and_checkpoint_before_details(
     with pytest.raises(expected):
         money.main()
     assert requests and all("/lp-302-" in url for url in requests)
-    assert parquet.read_bytes() == original
-    failed = json.loads((tmp_path / "state" / f"{money.OUTPUT_NAME}.json").read_bytes())
+    assert resolve_source(parquet).read_bytes() == original
+    failed = json.loads(resolve_source(tmp_path / "state" / f"{money.OUTPUT_NAME}.json").read_bytes())
     assert failed["status"] == "degraded" and failed["complete"] is False
     assert failed["resume_checkpoint"]["completed_state"] == good
 
@@ -309,7 +313,7 @@ def test_recent_prefix_is_validated_without_claiming_new_full_scan(
     bodies, requests = money_listing_source
     good = money.collect(tmp_path, workers=1, refresh_recent=0)
     parquet = tmp_path / f"{money.OUTPUT_NAME}.parquet"
-    original = parquet.read_bytes()
+    original = resolve_source(parquet).read_bytes()
     if damage == "wrong_page":
         bodies[2] = bodies[1]
     elif damage == "short_prefix":
@@ -331,8 +335,8 @@ def test_recent_prefix_is_validated_without_claiming_new_full_scan(
             money.main()
     assert money.LIST_URL.format(page=3) not in requests
     assert all("/lp-302-" in url for url in requests)
-    assert parquet.read_bytes() == original
-    state = json.loads((tmp_path / "state" / f"{money.OUTPUT_NAME}.json").read_bytes())
+    assert resolve_source(parquet).read_bytes() == original
+    state = json.loads(resolve_source(tmp_path / "state" / f"{money.OUTPUT_NAME}.json").read_bytes())
     if damage is None:
         assert state["complete"] is True and state["scan_scope"] == "recent_pages"
         assert state["scanned_pages"] == 2 and state["index_total_pages"] == 3
@@ -349,7 +353,7 @@ def test_legacy_twenty_row_cache_is_rejected_without_online_fallback(
     _bodies, requests = money_listing_source
     good = money.collect(tmp_path, workers=1, refresh_recent=0)
     parquet = tmp_path / f"{money.OUTPUT_NAME}.parquet"
-    original = parquet.read_bytes()
+    original = resolve_source(parquet).read_bytes()
     legacy = _money_listing_html(1, total_rows=41, raw_rows=20).replace(
         b'value="60"', b'value="20"',
     )
@@ -361,8 +365,8 @@ def test_legacy_twenty_row_cache_is_rejected_without_online_fallback(
     with pytest.raises(ValueError, match="page size"):
         money.main()
     assert requests == []
-    assert parquet.read_bytes() == original
-    failed = json.loads((tmp_path / "state" / f"{money.OUTPUT_NAME}.json").read_bytes())
+    assert resolve_source(parquet).read_bytes() == original
+    failed = json.loads(resolve_source(tmp_path / "state" / f"{money.OUTPUT_NAME}.json").read_bytes())
     assert failed["status"] == "degraded" and failed["complete"] is False
     assert failed["resume_checkpoint"]["completed_state"] == good
 
@@ -374,7 +378,7 @@ def test_legacy_resume_listing_bytes_need_completeness_beyond_matching_sha(
     _bodies, requests = money_listing_source
     good = money.collect(tmp_path, workers=1, refresh_recent=0)
     parquet = tmp_path / f"{money.OUTPUT_NAME}.parquet"
-    original = parquet.read_bytes()
+    original = resolve_source(parquet).read_bytes()
     # Model a pre-fix successful receipt: its exact hash is valid, but it has
     # no new metadata fields and can pin an intrinsically wrong historical page.
     for receipt in good["listing_receipts"]:
@@ -383,10 +387,10 @@ def test_legacy_resume_listing_bytes_need_completeness_beyond_matching_sha(
     tail = good["listing_receipts"][2]
     path = Path(tail["path"])
     if damage == "wrong_tail_page":
-        path.write_bytes(path.read_bytes().replace("第3/3頁".encode(), "第2/3頁".encode()))
+        path.write_bytes(resolve_source(path).read_bytes().replace("第3/3頁".encode(), "第2/3頁".encode()))
     elif damage == "missing_tail_rows":
         path.write_bytes(_money_listing_html(3, raw_rows=0))
-    tail["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    tail["sha256"] = hashlib.sha256(resolve_source(path).read_bytes()).hexdigest()
     state_path = tmp_path / "state" / f"{money.OUTPUT_NAME}.json"
     state_path.write_text(json.dumps(good))
     monkeypatch.setattr(sys, "argv", [
@@ -397,21 +401,21 @@ def test_legacy_resume_listing_bytes_need_completeness_beyond_matching_sha(
     if damage is None:
         money.main()
         assert requests == [money.LIST_URL.format(page=page) for page in (1, 2)]
-        assert json.loads(state_path.read_bytes())["complete"] is True
+        assert json.loads(resolve_source(state_path).read_bytes())["complete"] is True
     else:
         with pytest.raises(ValueError):
             money.main()
         assert requests == []
-        failed = json.loads(state_path.read_bytes())
+        failed = json.loads(resolve_source(state_path).read_bytes())
         assert failed["status"] == "degraded" and failed["complete"] is False
         assert failed["resume_checkpoint"]["completed_state"] == good
-    assert parquet.read_bytes() == original
+    assert resolve_source(parquet).read_bytes() == original
 
 
 def test_resume_listing_pages_allow_valid_mixed_generations(tmp_path, money_listing_source):
     bodies, requests = money_listing_source
     good = money.collect(tmp_path, workers=1, refresh_recent=0)
-    original = (tmp_path / f"{money.OUTPUT_NAME}.parquet").read_bytes()
+    original = resolve_source(tmp_path / f"{money.OUTPUT_NAME}.parquet").read_bytes()
     # The two newly observed pages have a larger total; the pinned older tail
     # still proves its own last-page count from the earlier full-index scan.
     for page in (1, 2):
@@ -424,4 +428,4 @@ def test_resume_listing_pages_allow_valid_mixed_generations(tmp_path, money_list
     assert resumed["complete"] is True and resumed["scan_scope"] == "recent_pages"
     assert resumed["last_full_index_scan_at_utc"] == good["last_full_index_scan_at_utc"]
     assert resumed["listing_receipts"][2] == good["listing_receipts"][2]
-    assert (tmp_path / f"{money.OUTPUT_NAME}.parquet").read_bytes() == original
+    assert resolve_source(tmp_path / f"{money.OUTPUT_NAME}.parquet").read_bytes() == original

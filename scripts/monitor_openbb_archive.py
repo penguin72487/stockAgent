@@ -17,7 +17,7 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -338,6 +338,8 @@ def _fred_release_pagination_gaps(
         """,
             (*active_parameters, FRED_RELEASE_PAGE_SIZE),
         ).fetchall()
+        if not rows:
+            return 0, []
         scopes = {
             str(row[0])
             for row in connection.execute(
@@ -414,6 +416,8 @@ def _fmp_manifest_pagination_gaps(
         """,
             (*active_parameters, *endpoints),
         ).fetchall()
+        if not rows:
+            return 0, []
         scopes = {
             (str(row["endpoint"]), str(row["scope_key"]))
             for row in connection.execute(
@@ -919,6 +923,8 @@ def _declared_limit_saturations(
     if not DECLARED_LIMIT_STRICTLY_BELOW_CONTRACTS:
         return []
     active_where, active_parameters = _active_where(plan_token)
+    endpoints = tuple(sorted({endpoint for endpoint, _ in DECLARED_LIMIT_STRICTLY_BELOW_CONTRACTS}))
+    endpoint_placeholders = ",".join("?" for _ in endpoints)
     clauses = " OR ".join(
         "(endpoint=? AND selected_provider=?)"
         for _ in DECLARED_LIMIT_STRICTLY_BELOW_CONTRACTS
@@ -939,7 +945,7 @@ def _declared_limit_saturations(
                    CAST(json_extract(kwargs_json,'$.limit') AS INTEGER) AS cap
             FROM tasks
             WHERE {active_where}
-              AND status='success'
+              AND status='success' AND endpoint IN ({endpoint_placeholders})
               AND ({clauses})
               AND json_type(kwargs_json,'$.limit') IN ('integer','real')
               AND CAST(json_extract(kwargs_json,'$.limit') AS INTEGER)>0
@@ -947,7 +953,7 @@ def _declared_limit_saturations(
             ORDER BY endpoint,scope_key
             LIMIT 50
             """,
-            (*active_parameters, *contract_parameters),
+            (*active_parameters, *endpoints, *contract_parameters),
         ).fetchall()
     return [
         {
@@ -1319,14 +1325,37 @@ def _audit_parquet_ownership(
     output_dir: Path,
     plan_token: str | None,
     show_progress: bool,
+    record_issue: Callable[[dict[str, str]], None] | None = None,
 ) -> dict[str, Any]:
     """Check every shard without retaining millions of resolved Path objects.
 
     The source manifest stays read-only and in the caller's snapshot. The
-    private index lives beside it, not in /tmp (which can be a RAM filesystem).
+    disposable index stays outside the enrolled source tree so a concurrent
+    cold publisher can census that tree while the audit creates or removes it.
     Only inactive, manifest-success owners are retained historical artifacts;
     unowned, pending/failed and foreign-active outputs still fail the audit.
     """
+    from stockagent.data_sync import workspace_volume
+
+    scratch_parent = output_dir / '_state'
+    scratch_limit = None
+    storage = 'private_filesystem_sqlite'
+    canonical_output = Path(__file__).resolve().parents[1] / 'data_openBB'
+    if (output_dir.resolve() == canonical_output.resolve()
+            and (workspace_volume.ENROLLMENT.exists() or workspace_volume.ENROLLMENT.is_symlink())):
+        from stockagent.data_sync.packed_sqlite_delta import tmpfs_stage
+
+        # This index contains only path and ownership flags. The measured
+        # 7.5-million-task archive used 1.51 GiB. Bound the private tmpfs index
+        # so the hardened monitor can run without any Windows process.
+        scratch_limit = 4 * 1024**3
+        ram = tmpfs_stage(scratch_limit)
+        if ram is not None:
+            scratch_parent = ram
+            storage = 'bounded_tmpfs_sqlite'
+        else:
+            workspace_volume.admit(scratch_limit)
+            scratch_parent = workspace_volume.path('verify', create=True)
     active_where, parameters = _active_where(plan_token)
     batch_size = 512
     indexed_tasks = 0
@@ -1336,7 +1365,7 @@ def _audit_parquet_ownership(
     samples: list[dict[str, str]] = []
     started = time.perf_counter()
     with tempfile.TemporaryDirectory(
-        prefix="file-audit-", dir=output_dir / "_state"
+        prefix="file-audit-", dir=scratch_parent
     ) as scratch_dir:
         index_path = Path(scratch_dir) / "owners.sqlite3"
         index = sqlite3.connect(index_path)
@@ -1344,10 +1373,14 @@ def _audit_parquet_ownership(
             # These settings apply ONLY to disposable scratch, never to the
             # durable task manifest. A crash discards this index and re-audits.
             index.execute("PRAGMA journal_mode=OFF")
+            index.execute("PRAGMA locking_mode=EXCLUSIVE")
             index.execute("PRAGMA synchronous=OFF")
             index.execute("PRAGMA cache_size=-8192")
             index.execute("PRAGMA mmap_size=0")
             index.execute("PRAGMA temp_store=FILE")
+            if scratch_limit is not None:
+                page_size = index.execute("PRAGMA page_size").fetchone()[0]
+                index.execute(f"PRAGMA max_page_count={scratch_limit // page_size}")
             index.execute(
                 "CREATE TABLE owners(path TEXT PRIMARY KEY, ownership INTEGER NOT NULL) "
                 "WITHOUT ROWID"
@@ -1391,14 +1424,16 @@ def _audit_parquet_ownership(
                         inactive_files += 1
                         continue
                     non_success_files += 1
-                    if len(samples) < 50:
-                        samples.append(
-                            {
-                                "task_id": "",
-                                "path": str(path),
-                                "issue": "parquet_exists_for_non_success_task",
-                            }
-                        )
+                    if record_issue is not None or len(samples) < 50:
+                        issue = {
+                            "task_id": "",
+                            "path": str(path),
+                            "issue": "parquet_exists_for_non_success_task",
+                        }
+                        if len(samples) < 50:
+                            samples.append(issue)
+                        if record_issue is not None:
+                            record_issue(issue)
 
             data_dir = output_dir / "data"
             progress = tqdm(
@@ -1432,7 +1467,7 @@ def _audit_parquet_ownership(
         "retained_inactive_success_parquet_files": inactive_files,
         "scanned_parquet_files": scanned_files,
         "ownership_indexed_tasks": indexed_tasks,
-        "ownership_index_storage": "private_filesystem_sqlite",
+        "ownership_index_storage": storage,
         "ownership_index_bytes": index_bytes,
         "ownership_index_build_seconds": round(build_seconds, 6),
         "ownership_scan_seconds": round(time.perf_counter() - started - build_seconds, 6),
@@ -1727,6 +1762,7 @@ def collect_status(
 ) -> dict[str, Any]:
     state_dir = output_dir / "_state"
     manifest_path = state_dir / "openbb_archive.sqlite3"
+    manifest_identity = manifest_path.stat()
     connection = _open_read_only(manifest_path)
     connection.execute("BEGIN")
     task_columns = {
@@ -1838,6 +1874,13 @@ def collect_status(
         )
         stale_parameters = (stale_before,)
     try:
+        from scripts.openbb_monitor_aggregate_proof import MonitorQueryResults, query_cache_path
+
+        query_results = MonitorQueryResults(
+            connection, query_cache_path(manifest_path), now,
+            database_identity=(manifest_identity.st_dev, manifest_identity.st_ino), reuse=not audit_files,
+            legacy_path=state_dir/'.monitor-status-queries-v1.json',
+        )
         # Keep the read snapshot short while the downloader is rapidly writing
         # millions of plan rows.  One grouped scan replaces the previous set of
         # status/attempt/time scans, which otherwise pinned a very large WAL for
@@ -1848,7 +1891,7 @@ def collect_status(
             "monitor:aggregate manifest",
             enabled=show_progress,
         ):
-            aggregate_rows = connection.execute(
+            aggregate_rows = query_results.fetchall(
                 """
             SELECT
                 status,
@@ -2024,7 +2067,8 @@ def collect_status(
                     recent_cutoff,
                     *active_parameters,
                 ),
-            ).fetchall()
+                timeless_scope=[plan_token, max_total_attempts, stale_running_minutes, list(cooldown_provider_names)],
+            )
         status_progress.update(1)
         status_progress.set_postfix(stage="summarize statuses", refresh=False)
         status_counts: dict[str, int] = {}
@@ -2051,6 +2095,7 @@ def collect_status(
         tasks_with_unavailable_provider_outcomes = 0
         tasks_with_permanent_provider_outcomes = 0
         permanent_provider_outcomes_by_endpoint: dict[str, int] = {}
+        permanent_outcome_groups = set()
         provider_capacity_deferred = 0
         fmp_only_pending = 0
         fmp_quota_deferred = 0
@@ -2149,6 +2194,7 @@ def collect_status(
             )
             tasks_with_permanent_provider_outcomes += row_permanent_outcomes
             if row_permanent_outcomes:
+                permanent_outcome_groups.add((row["status"], row["endpoint"]))
                 permanent_provider_outcomes_by_endpoint[endpoint_name] = (
                     permanent_provider_outcomes_by_endpoint.get(endpoint_name, 0)
                     + row_permanent_outcomes
@@ -2354,18 +2400,35 @@ def collect_status(
         ]
         permanent_provider_outcome_samples: list[dict[str, Any]] = []
         if tasks_with_permanent_provider_outcomes:
-            sample_rows = connection.execute(
+            source = "tasks"
+            group_filter = ""
+            group_parameters: tuple[str, ...] = ()
+            if (plan_token is not None
+                    and all(isinstance(value, str) for pair in permanent_outcome_groups for value in pair)
+                    and any(row[1] == 'idx_tasks_active_plan' and not row[4]
+                            for row in connection.execute('PRAGMA index_list(tasks)'))
+                    and [row[2] for row in connection.execute('PRAGMA index_info(idx_tasks_active_plan)')]
+                        == ['active', 'plan_token', 'status', 'endpoint']):
+                # These groups come from the same transaction's complete
+                # aggregate and its identical LIKE predicate. Restrict the
+                # sample to exact ranges of the existing plan index.
+                source = 'json_each(?) AS scope CROSS JOIN tasks INDEXED BY idx_tasks_active_plan'
+                group_filter = ("AND status IS json_extract(scope.value,'$[0]') "
+                                "AND endpoint IS json_extract(scope.value,'$[1]')")
+                group_parameters = (json.dumps(sorted(permanent_outcome_groups)),)
+            sample_rows = query_results.fetchall(
                 f"""
                 SELECT endpoint,scope_key,status,selected_provider,attempts,
                        provider_outcomes_json,error,updated_at
-                FROM tasks
+                FROM {source}
                 WHERE {active_where}
                   AND provider_outcomes_json LIKE '%:"permanent"%'
+                  {group_filter}
                 ORDER BY updated_at DESC,task_id
                 LIMIT 50
                 """,
-                active_parameters,
-            ).fetchall()
+                (*group_parameters, *active_parameters),
+            )
             for row in sample_rows:
                 try:
                     outcomes = json.loads(row["provider_outcomes_json"] or "{}")
@@ -2402,19 +2465,13 @@ def collect_status(
             "monitor:check plan boundaries",
             enabled=show_progress,
         ):
-            inactive_tasks = int(
-                connection.execute(
-                    f"SELECT COUNT(*) FROM tasks WHERE NOT ({active_where})",
-                    active_parameters,
-                ).fetchone()[0]
-            )
+            inactive_tasks = int(query_results.fetchall(
+                f"SELECT COUNT(*) AS count FROM tasks WHERE NOT ({active_where})", active_parameters,
+            )[0]["count"])
             active_other_plan_tasks = (
-                int(
-                    connection.execute(
-                        "SELECT COUNT(*) FROM tasks WHERE active=1 AND plan_token!=?",
-                        (plan_token,),
-                    ).fetchone()[0]
-                )
+                int(query_results.fetchall(
+                    "SELECT COUNT(*) AS count FROM tasks WHERE active=1 AND plan_token!=?", (plan_token,),
+                )[0]["count"])
                 if plan_token is not None
                 else 0
             )
@@ -3583,6 +3640,7 @@ def collect_status(
         )
         status["complete"] = complete
         status_progress.update(1)
+        query_results.publish()
         return status
     finally:
         status_progress.close()

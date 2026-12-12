@@ -2,6 +2,9 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ "$(readlink /proc/self/ns/mnt)" != "$(readlink /proc/1/ns/mnt)" ]]; then
+  exec nsenter -t 1 -m -- /bin/bash "$repo_root/scripts/run_storage_pressure_maintenance.sh" "$@"
+fi
 cd "$repo_root"
 
 if [[ -r /etc/environment ]]; then
@@ -27,4 +30,4 @@ exec nice -n 19 ionice -c3 "$python_bin" scripts/maintain_storage_pressure.py \
   --min-age-days "${STOCKAGENT_CACHE_MIN_AGE_DAYS:-14}" \
   --high-watermark-percent "${STOCKAGENT_STORAGE_HIGH_WATERMARK_PERCENT:-89}" \
   --target-percent "${STOCKAGENT_STORAGE_TARGET_PERCENT:-88}" \
-  "${scope_args[@]}" --apply
+  "${scope_args[@]}" --empty-metadata-scratch --apply

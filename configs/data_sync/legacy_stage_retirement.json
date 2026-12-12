@@ -2,8 +2,152 @@
   "schema_version": 1,
   "contract": "reviewed_retired_legacy_d_encoding_v1",
   "authority_node_id": "penguin",
-  "stage_root": "/srv/stockagent-d-volume/stockagent-legacy-archive-stage",
+  "stage_root": "/srv/stockagent-d-volume/stockagent-cold-primary/stockagent-legacy-archive-stage",
   "datasets": {
+    "legacy-markets-tw_day_trade_10m_free_mix_projection_l-afbe1b024743": {
+      "relative_root": "markets/tw_day_trade_10m_free_mix_projection_l1_v1",
+      "snapshot_id": "legacy-markets-tw_day_trade_10m_free_mix-20261113T054106649486592Z-l0-penguin-8fd8ca10e6576eff",
+      "manifest_sha256": "a25d0028b029939d72f0b465edbf15ee976c50af2179524966f52e77820bab88",
+      "retirement_receipt_sha256": "cc0eb18b112c828135b84688346cc3657c88b8d1984b5c1517b27b5ab0c6c214",
+      "retired_parent_snapshot_id": "legacy-markets-tw_day_trade_10m_free_mix-20261001T162550143481943Z-l0-penguin-a1607e89bfeb172e",
+      "retired_parent_manifest_sha256": "ef5f709214e81f82ad780dcaa00c114e2eacf57b8dcc94fac6e58df42a9dda26"
+    },
+    "legacy-markets-tw_day_trade_10m_free_mix_raw_l1_v1-ef30bd4930a3": {
+      "relative_root": "markets/tw_day_trade_10m_free_mix_raw_l1_v1",
+      "snapshot_id": "legacy-markets-tw_day_trade_10m_free_mix-20261113T053902442871544Z-l0-penguin-62f221b0d765a680",
+      "manifest_sha256": "ba9ba3812e3441e5d7407b84050f6b18b7d09ee568bba2f1e79cc1b3051fa134",
+      "retirement_receipt_sha256": "3357942ee8336b97b8fef8ddd001595cd39b9f431675bb196366f15532dac023",
+      "retired_parent_snapshot_id": "legacy-markets-tw_day_trade_10m_free_mix-20261001T162554348484558Z-l0-penguin-d55475a6f35f1ae8",
+      "retired_parent_manifest_sha256": "8fd7652a1df04924f964790f20a401aca0f0a356ed43b02758659bef125d063f"
+    },
+    "legacy-markets-tw_day_trade_daily_multi_basis_raw_ohl-e188d70b5f3c": {
+      "relative_root": "markets/tw_day_trade_daily_multi_basis_raw_ohlcv_v1",
+      "snapshot_id": "legacy-markets-tw_day_trade_daily_multi_-20261113T053541387183606Z-l0-penguin-f5707ff5ddea009e",
+      "manifest_sha256": "c3cd39466909193f703deb7c807526beaf79ad0ef43e10c91c371f1924774340",
+      "retirement_receipt_sha256": "dc3af8fdc38bf8b452c3cb780f5ded076cd3bead15c24efef822127e176270ee",
+      "retired_parent_snapshot_id": "legacy-markets-tw_day_trade_daily_multi_-20261001T162756246670496Z-l0-penguin-ab1f281983e27312",
+      "retired_parent_manifest_sha256": "f09cb65c2a091cd9b9e6d2523e12cad903b0193c6337d8d1d44f0c9148b9ed8c"
+    },
+    "legacy-markets-tw_index_futures_day-e99c9e311151": {
+      "relative_root": "markets/tw_index_futures_day",
+      "snapshot_id": "legacy-markets-tw_index_futures_day-e99c-20261113T054237694532040Z-l0-penguin-8b9ba4ee67d6b304",
+      "manifest_sha256": "2a6a41257b3d267c16eee5e4032505a09203e187df817a2bfcba564eb52e3af4",
+      "retirement_receipt_sha256": "f0c8c3234a49dc3d7e43af6c72884c74657405e0db23740234770a9a0a762212",
+      "retired_parent_snapshot_id": "legacy-markets-tw_index_futures_day-e99c-20261001T162935357514051Z-l0-penguin-d1ea2aa6b8243c17",
+      "retired_parent_manifest_sha256": "28752d7c1d3f463b3780fda586291ac6afc867e346f83550047ac8248bf65247"
+    },
+    "legacy-markets-tw_minute-1f4190c194e8": {
+      "relative_root": "markets/tw_minute",
+      "snapshot_id": "legacy-markets-tw_minute-1f4190c194e8-20261113T053848480029440Z-l0-penguin-cc3685f49bd678bc",
+      "manifest_sha256": "50ebca521adfcff19ee0c260648e1f0b1c379adca5a477dc5830c91befe52669",
+      "retirement_receipt_sha256": "c36ed4701483fdb820448f3d77c7b89e5017da1d5be5e7ef1f6d839a0c85e2c3",
+      "retired_parent_snapshot_id": "legacy-markets-tw_minute-1f4190c194e8-20261001T162941942078385Z-l0-penguin-798577b9688d083d",
+      "retired_parent_manifest_sha256": "b6605eee26e07bbe7ebff45254b1f0a160d71df5ee50e1beeb0a98e9b3b667f3"
+    },
+    "legacy-markets-tw_overnight_1320_close_fallback_next_-d027ca5af80a": {
+      "relative_root": "markets/tw_overnight_1320_close_fallback_next_open_multi_basis_22_projection_l1_capital10m_v1",
+      "snapshot_id": "legacy-markets-tw_overnight_1320_close_f-20261113T053459117497880Z-l0-penguin-058af5b0cf2a0b1f",
+      "manifest_sha256": "d6144f1e1554aafc4b9d91a38bd22b33c03cb303c90b4618b8ce22d8365bf335",
+      "retirement_receipt_sha256": "11ad0796c42db323503a2b1aadd3ef660a7bf97694ec36bcfe88539762c0cfeb",
+      "retired_parent_snapshot_id": "legacy-markets-tw_overnight_1320_close_f-20261001T162944144634446Z-l0-penguin-9c5aa9d3dc14a1e9",
+      "retired_parent_manifest_sha256": "e1f033c12a46cd99bc4acb95baeb649107cc8eced1dcdf3a9d9dcaed585e6f3b"
+    },
+    "legacy-markets-tw_public_candles_full_gross_naive_dua-ffe1e72d98a8": {
+      "relative_root": "markets/tw_public_candles_full_gross_naive_dual5090_all_folds",
+      "snapshot_id": "legacy-markets-tw_public_candles_full_gr-20261113T054251467199155Z-l0-penguin-f1bd493585de9d14",
+      "manifest_sha256": "442ba2c2ea43e7ce898387d946d4cf62390d9712e26cf9471b62c8834086c6fd",
+      "retirement_receipt_sha256": "1dea9b161402ea81448f06f7c42981ca4817042367154a3e8e724b08cd1bbe52",
+      "retired_parent_snapshot_id": "legacy-markets-tw_public_candles_full_gr-20261001T162947009776276Z-l0-penguin-9ce1aa546849d1a1",
+      "retired_parent_manifest_sha256": "a8ae0c6773d04f4ce27b3a6401e6339e6519bef1755c14e677f7bdceaa5d6e0f"
+    },
+    "legacy-markets-tw_public_candles_multi_basis_lookback-4c5fbfca5044": {
+      "relative_root": "markets/tw_public_candles_multi_basis_lookback32_v1",
+      "snapshot_id": "legacy-markets-tw_public_candles_multi_b-20261113T054046616715361Z-l0-penguin-97d54c9af6f883c0",
+      "manifest_sha256": "3a2ea2b02e8712882e16857297888e0d6c3dd30de0e3ef5527cf290870a16513",
+      "retirement_receipt_sha256": "fe471dad37c85faaa2139a438d956f20819fe7502c3dd5bdb47d92f418787933",
+      "retired_parent_snapshot_id": "legacy-markets-tw_public_candles_multi_b-20261001T162952517863419Z-l0-penguin-0e169d8eee2efe18",
+      "retired_parent_manifest_sha256": "8dd7e8df6215bb2872de3b99d9fdceab878b0e0ba41ed7258776e3c8d299c1f7"
+    },
+    "legacy-markets-tw_public_lanten_market_candles_tw_cas-42ee0e37ca24": {
+      "relative_root": "markets/tw_public_lanten_market_candles_tw_cash_gradfix_v2",
+      "snapshot_id": "legacy-markets-tw_public_lanten_market_c-20261113T060050421868739Z-l0-penguin-9e85ae81254a8d7e",
+      "manifest_sha256": "84bf9f9cd03608fdbc77839f100c73bb98582476e0e8aa50f021b373d44c14aa",
+      "retirement_receipt_sha256": "460dd8c8c107c46d64e273c6b4f9591dc5bd524cd22569a0b1881a821eedc957",
+      "retired_parent_snapshot_id": "legacy-markets-tw_public_lanten_market_c-20261001T165626163428897Z-l0-penguin-af05becf407e4d51",
+      "retired_parent_manifest_sha256": "235449a5f1e7a12987c46fb1ad0d042f8a72101f53affcb79a34472f661bcb64"
+    },
+    "legacy-markets-tw_public_official_2005_all_available_-f367fd7f4707": {
+      "relative_root": "markets/tw_public_official_2005_all_available_v1",
+      "snapshot_id": "legacy-markets-tw_public_official_2005_a-20261113T053442208254584Z-l0-penguin-71d0da810d867dae",
+      "manifest_sha256": "7b27a38576e54faa7e442a1b0fb41f7825852be85722b9fb8d30517a1186ec2b",
+      "retirement_receipt_sha256": "2e3f64897d048f1f247e91e043bd071b8d61a4b5ba91947e219b699c96e6607c",
+      "retired_parent_snapshot_id": "legacy-markets-tw_public_official_2005_a-20261001T170332690761867Z-l0-penguin-d3bdf5e5b130a593",
+      "retired_parent_manifest_sha256": "d57dc374ce14f9574c92c0d6082898b44fb66ed87942b2dbe582f648160c1847"
+    },
+    "legacy-markets-tw_public_preopen_all_observed_researc-4faa09b68fd7": {
+      "relative_root": "markets/tw_public_preopen_all_observed_research_2014_v3",
+      "snapshot_id": "legacy-markets-tw_public_preopen_all_obs-20261113T053835624615618Z-l0-penguin-5bd53d76881bc0e6",
+      "manifest_sha256": "6ece71064a898601ffb107f526d8f624c21aabc9d22e4c21394087e75ae3be32",
+      "retirement_receipt_sha256": "286156046f0cbb602f29f78c5e93bcae357453b54043fff3238d9724a693d90e",
+      "retired_parent_snapshot_id": "legacy-markets-tw_public_preopen_all_obs-20261001T170334515060935Z-l0-penguin-6470376355b94ee7",
+      "retired_parent_manifest_sha256": "2159a7bd3d4861c610fb2d71a217d325830a7f173effff665cfedb0b55795810"
+    },
+    "legacy-markets-tw_public_preopen_pit_pinned_20260916-f6211f50fbfd": {
+      "relative_root": "markets/tw_public_preopen_pit_pinned_20260916",
+      "snapshot_id": "legacy-markets-tw_public_preopen_pit_pin-20261113T055343161472675Z-l0-penguin-8798daf034f546bd",
+      "manifest_sha256": "d455f29c2933eded68d89655e75d4e06b57773af5a404070a278b0290619f287",
+      "retirement_receipt_sha256": "a052bf184ae769bd683090725fb686e1c8fd0e0ab84274f0134ddc52ba701e6a",
+      "retired_parent_snapshot_id": "legacy-markets-tw_public_preopen_pit_pin-20261001T170338385503723Z-l0-penguin-bfad4a60e5af9678",
+      "retired_parent_manifest_sha256": "8d5f17596aace018f93b0ac90b113896e3c8dc4cbca43155af47ca1b9ec7f602"
+    },
+    "legacy-markets-tw_public_preopen_pit-b235fbdcd669": {
+      "relative_root": "markets/tw_public_preopen_pit",
+      "snapshot_id": "legacy-markets-tw_public_preopen_pit-b23-20261113T053516360711683Z-l0-penguin-ec96a62fc327bfc9",
+      "manifest_sha256": "ae4217f417b64454831e76138f65ba64bd3d6b0b396819d41ba4c5183d3e2be4",
+      "retirement_receipt_sha256": "b32232ac040cd1dbf3664d21367cc2ae9b52f42558215d5056d85937887e0028",
+      "retired_parent_snapshot_id": "legacy-markets-tw_public_preopen_pit-b23-20261001T170336399429565Z-l0-penguin-29d6052430810a39",
+      "retired_parent_manifest_sha256": "67faba914e871a9432dfe5c5808e19a06fae3657c45e092f91efd87e556041cb"
+    },
+    "legacy-markets-tw_public_preopen_raw_2014_v1-b4e8af22fd18": {
+      "relative_root": "markets/tw_public_preopen_raw_2014_v1",
+      "snapshot_id": "legacy-markets-tw_public_preopen_raw_201-20261113T055818725432452Z-l0-penguin-4b94443be172c524",
+      "manifest_sha256": "d2c8d886b49e7b562f943b8ef7c1195eea575505db51a80581e8b99fc0302ea5",
+      "retirement_receipt_sha256": "f7ae7c4e7a7b580f0f5ff8ecbee31ae59816d4fd36d348526675893ba274768e",
+      "retired_parent_snapshot_id": "legacy-markets-tw_public_preopen_raw_201-20261001T170340197541975Z-l0-penguin-765a8945e64bb918",
+      "retired_parent_manifest_sha256": "65a2c99545851a447c97a48ceb5134d00f6aecc2b8c4e25d716d7dba5a45bb4f"
+    },
+    "legacy-markets-tw_public_preopen_raw_long_history_v1-a5cc6f58d6d2": {
+      "relative_root": "markets/tw_public_preopen_raw_long_history_v1",
+      "snapshot_id": "legacy-markets-tw_public_preopen_raw_lon-20261113T055412158186228Z-l0-penguin-1e5b52ce8c9071e9",
+      "manifest_sha256": "ca2352bee52cd33314a4a7245b24c3d8323aec965c16a25854b967ed2c2f0dc5",
+      "retirement_receipt_sha256": "6e220300a994a575bcaf602f8a5b35efc3a09dafa0f0f4d0f39776b1652b1250",
+      "retired_parent_snapshot_id": "legacy-markets-tw_public_preopen_raw_lon-20261001T170342112780596Z-l0-penguin-36eedb5390728cd3",
+      "retired_parent_manifest_sha256": "b80ca2b7df05eea3cbee17136e15925eb803299640a0b83adcac5d01beea957c"
+    },
+    "legacy-markets-tw_public_preopen_raw_v1-cfb476f16459": {
+      "relative_root": "markets/tw_public_preopen_raw_v1",
+      "snapshot_id": "legacy-markets-tw_public_preopen_raw_v1--20261113T055214638345586Z-l0-penguin-0c9ea389afa9e4a2",
+      "manifest_sha256": "2e2297901926b22adefe0ca327013ea49a9c1f06f8efb367edb554ec239444dc",
+      "retirement_receipt_sha256": "c62d50598408016eff56faa2c4dc8e7611d6891fb9b3355d4a5c7a42b5b86c2c",
+      "retired_parent_snapshot_id": "legacy-markets-tw_public_preopen_raw_v1--20261001T170343915566939Z-l0-penguin-901964b27134e866",
+      "retired_parent_manifest_sha256": "86136bc657f820b7bafe5e9b85f8a926eb1383af3d15c2ce78d80010696eb658"
+    },
+    "legacy-markets-tw_public_preopen_wide_research_2014_v-7ea847d41e04": {
+      "relative_root": "markets/tw_public_preopen_wide_research_2014_v1",
+      "snapshot_id": "legacy-markets-tw_public_preopen_wide_re-20261113T055632615070701Z-l0-penguin-7176831f724c1c99",
+      "manifest_sha256": "9622656f4e21eacfb44281271c5ec241221118b06538d03d53c8af16728e1a2e",
+      "retirement_receipt_sha256": "03d09df9ea7e34a18a03c35882efd57ad2722f2e7e23d5efb7710026878e96b7",
+      "retired_parent_snapshot_id": "legacy-markets-tw_public_preopen_wide_re-20261001T170345921394848Z-l0-penguin-5b691fde20ef2d84",
+      "retired_parent_manifest_sha256": "ac73e52c4410a709fee9f8cc8a3cc0bb0fba597ef375b61606affbdae0f9ae23"
+    },
+    "legacy-markets-tw_public_preopen_wide_research_taifex-2854893718ee": {
+      "relative_root": "markets/tw_public_preopen_wide_research_taifex_2014_v2",
+      "snapshot_id": "legacy-markets-tw_public_preopen_wide_re-20261113T055615337671269Z-l0-penguin-0f8d02334df1acc3",
+      "manifest_sha256": "539e8cdcb48d0e792a8b2e338043f5ef5b2c5863d96b7cf0a5fafe3f6efa4a8c",
+      "retirement_receipt_sha256": "f6569152af74fc8def5db8d8952c59c0458d5bb785a59c99462b409afd9d2920",
+      "retired_parent_snapshot_id": "legacy-markets-tw_public_preopen_wide_re-20261001T170347735593008Z-l0-penguin-d576790c2c4d1294",
+      "retired_parent_manifest_sha256": "75740cea4d6ab1541c910e41ed215c6190626ac62a5f7a522d8ebdd8c289569e"
+    },
     "legacy-artifact-markets-crypto": {
       "relative_root": "markets/crypto",
       "snapshot_id": "legacy-artifact-markets-crypto-20260925T032650303217098Z-l0-penguin-a800ae30d6514bde",
@@ -15,6 +159,38 @@
       "snapshot_id": "legacy-artifact-markets-us-20261001T101733338869894Z-l0-penguin-05f3c6701de61b23",
       "manifest_sha256": "5ee819cbd57621876f9c19376caa4dfdfc0d62fbddfb881f854b5ade5746af57",
       "retirement_receipt_sha256": "0d5577db4bb8f7b59c9a68998962247ac7338e653e78d5999be3df9b06523ce9"
+    },
+    "legacy-markets-tw_public_lanten_market_candles_tw_cas-23fb39efe7fa": {
+      "relative_root": "markets/tw_public_lanten_market_candles_tw_cash_all_available",
+      "snapshot_id": "legacy-markets-tw_public_lanten_market_c-20261113T060327722698265Z-l0-penguin-3ddafc62474c5e3f",
+      "manifest_sha256": "e7ad652db26207a0bed663d5b32f4cebd6f49d1a26768270d806d5f0787e5394",
+      "retirement_receipt_sha256": "2b84f7b6ec4939feccfb1648ac6a5b8981804840b2bd1c950a286fb85cec7ae7",
+      "retired_parent_snapshot_id": "legacy-markets-tw_public_lanten_market_c-20261001T165248132192940Z-l0-penguin-f0e4c0c65375a866",
+      "retired_parent_manifest_sha256": "35299acbe8f195ac184cb213f96d81dccfbc74de7b38edba7253fd2e0fb112bd"
+    },
+    "legacy-markets-tw_public_candles_snapshot_safe99_open-5440d1ee26a2": {
+      "relative_root": "markets/tw_public_candles_snapshot_safe99_open_aware_gross_tw_day_trade_2014plus",
+      "snapshot_id": "legacy-markets-tw_public_candles_snapsho-20261113T060019805741938Z-l0-penguin-aa0d3223893e36c3",
+      "manifest_sha256": "e66ba31b0a14de07d551d8d892ab7bb40f3059a3cf930b511e58d67cca8e15b6",
+      "retirement_receipt_sha256": "933ba6e53a22e3220f56217aa2c223e9afe5083cc3540fd59538f40e19e1e55a",
+      "retired_parent_snapshot_id": "legacy-markets-tw_public_candles_snapsho-20261001T163543173758270Z-l0-penguin-2fb11e0ab5fa092d",
+      "retired_parent_manifest_sha256": "b8d8493e43120106e5ac5a512f675c3a2e5599ff1a999d209ec22c92ff564180"
+    },
+    "legacy-markets-tw_public_lanten_market_token_all_avai-96caaab6722e": {
+      "relative_root": "markets/tw_public_lanten_market_token_all_available",
+      "snapshot_id": "legacy-markets-tw_public_lanten_market_t-20261113T054506421809447Z-l0-penguin-900ab78f87488686",
+      "manifest_sha256": "bd9e65ce90eee97f758c2f7c0a585e4da3316059395868fc519ad78dbae44a2a",
+      "retirement_receipt_sha256": "181a0357762f6704eeb237019365c6f2019c8f0e82608a236c065d68a561ba01",
+      "retired_parent_snapshot_id": "legacy-markets-tw_public_lanten_market_t-20261001T170153691488978Z-l0-penguin-d7bcc5ed0c54c759",
+      "retired_parent_manifest_sha256": "4304429d1330a714da527fabb37659af9bd456f9f5d33aa9192e0f3faed4906d"
+    },
+    "legacy-markets-tw_boost-c1ce61281a06": {
+      "relative_root": "markets/tw_boost",
+      "snapshot_id": "legacy-markets-tw_boost-c1ce61281a06-20261113T054335104308962Z-l0-penguin-20964d69ba4f950b",
+      "manifest_sha256": "15a6cffe6ef65e7056630272e7fb30ee346aaf2c9a6189215d86e762170dc9a8",
+      "retirement_receipt_sha256": "898da1eec87d7de866c68d9a9c506572d204607bf0f73d98bbffc3bf02cc9f81",
+      "retired_parent_snapshot_id": "legacy-markets-tw_boost-c1ce61281a06-20261001T162454942743540Z-l0-penguin-a8f1dfdf88b2192c",
+      "retired_parent_manifest_sha256": "170cf8fb3f235ed7636cab61c166052c98d78ce170c4447ddebfb432043fa6d9"
     }
   }
 }

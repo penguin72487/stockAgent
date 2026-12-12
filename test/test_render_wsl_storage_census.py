@@ -64,6 +64,27 @@ def test_root_does_not_list_itself_as_its_own_child():
     assert renderer._children(rows, Path('/')) == [{'path': '/srv'}]
 
 
+def test_render_maps_uncovered_reports_to_disk_paths_without_authorizing_retirement(tmp_path):
+    root = tmp_path / 'private-view'
+    (root / 'root' / 'stockAgent').mkdir(parents=True)
+    (root / 'root' / 'stockAgent' / 'covered-input').write_bytes(b'example')
+    output = tmp_path / 'census'
+    assert census.scan(root, output, splits=('root', 'root/stockAgent'), mounts=[], uncovered_root=True) == 0
+    result = renderer.render(output, observed_run_state='succeeded')
+    summary = (output / 'inventory_summary.md').read_text()
+    csv = (output / 'path_usage.csv').read_text()
+    assert '可能被日常掛載覆蓋' in summary and '不會重複計入 D/E' in summary
+    assert '/root/stockAgent/covered-input,' in csv and str(root) not in csv
+    assert result['state'] == 'complete'
+    assert json.loads((output / 'result.json').read_text())['authorizes_retirement'] is False
+
+
+@pytest.mark.parametrize('split', ['/absolute', '../../escaped'])
+def test_census_rejects_splits_outside_the_volume(tmp_path, split):
+    with pytest.raises(ValueError, match='relative'):
+        census.make_plan(tmp_path, splits=(split,), mounts=[])
+
+
 def test_watcher_requires_exact_supervised_census_output(tmp_path, monkeypatch):
     output = tmp_path / 'census'
     run = {'run_id': 'scan-1', 'repo_root': str(renderer.ROOT), 'state': 'running',

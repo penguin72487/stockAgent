@@ -8,6 +8,7 @@ original path, mode and symlink in its ordered logical inventory.
 from __future__ import annotations
 
 import hashlib
+from itertools import chain
 import json
 import os
 import shutil
@@ -16,7 +17,7 @@ import stat
 import tempfile
 import time
 import zipfile
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -210,7 +211,13 @@ def verify_inventory(sync_root: Path, resolved, entries, *, materialized_path=No
                             or (item.get('member_selection') != 'subset' and names != expected_names)):
                         raise SnapshotError('content-alias ZIP members differ from the fixed inventory')
                     if reconstruct_all:
-                        for name in names:
+                        # Central-directory names are canonical path order;
+                        # payloads can have a different physical order after
+                        # incremental merges. Decode by offset to keep HDD and
+                        # staged SSD reads sequential without changing values.
+                        last_progress = time.monotonic()
+                        for info in sorted(archive.infolist(),key=lambda entry:entry.header_offset):
+                            name=info.filename
                             member = validation['alias_members'].get((item['sha256'], name))
                             with archive.open(name) as stream:
                                 if member is None:
@@ -224,6 +231,11 @@ def verify_inventory(sync_root: Path, resolved, entries, *, materialized_path=No
                                 unique_files += 1
                                 logical_files += count
                                 logical_bytes += count*size
+                            if progress is not None and time.monotonic()-last_progress >= 5:
+                                last_progress=time.monotonic()
+                                progress({'stage':'verify-cold-members','completed_items':logical_files,
+                                    'total_items':manifest['source']['files'],'completed_bytes':logical_bytes,
+                                    'total_bytes':manifest['source']['logical_bytes']})
                     else:
                         bad = archive.testzip()
                         if bad is not None:
@@ -296,6 +308,28 @@ def verify_inventory(sync_root: Path, resolved, entries, *, materialized_path=No
     return result
 
 
+def _small_alias_index(manifest, entries):
+    """Bound a disposable RAM index by actual metadata. Replay a larger prefix into the normal SSD index."""
+    files = manifest['source']['files']
+    if type(files) is not int or not 0 <= files <= 128:
+        return False, entries
+    rest = iter(entries)
+    prefix = []
+    size = 0
+    for row in rest:
+        if row['kind'] != 'file':
+            continue
+        prefix.append(row)
+        # Chunk vectors can be arbitrarily large and already have a separate
+        # streaming route. Do not serialize them just to size this index.
+        if len(prefix) > 128 or row['storage']['kind'] == 'chunks':
+            return False, chain(prefix, rest)
+        size += len(json.dumps(row, ensure_ascii=True, separators=(',', ':')))
+        if size > 256 * 1024:
+            return False, chain(prefix, rest)
+    return True, prefix
+
+
 def materialize(sync_root: Path, manifest: Mapping[str, Any], entries: Iterable[dict],
                 destination_for, *, native_pack_reads: bool, durable: bool, native_blob_reads: bool = False,
                 on_copy=None, durability_queue=None, consume_file=None) -> None:
@@ -351,20 +385,25 @@ def materialize(sync_root: Path, manifest: Mapping[str, Any], entries: Iterable[
 
     if destination_for is None:
         raise SnapshotError('content-alias materialization needs an explicit destination')
-    scratch, reserve, workspace_scratch = _metadata_scratch_location()
+    in_memory, entries = _small_alias_index(manifest, entries)
+    if in_memory:
+        index_directory = nullcontext(None)
+    else:
+        scratch, reserve, workspace_scratch = _metadata_scratch_location()
+        index_directory = tempfile.TemporaryDirectory(prefix='stockagent-alias-index-', dir=scratch)
     next_capacity_check = 0.0
-    with tempfile.TemporaryDirectory(prefix='stockagent-alias-index-', dir=scratch) as directory, \
-            closing(sqlite3.connect(str(Path(directory)/'index.sqlite'))) as db:
+    with index_directory as directory, \
+            closing(sqlite3.connect(':memory:' if in_memory else str(Path(directory)/'index.sqlite'))) as db:
         db.execute('PRAGMA journal_mode=OFF')
         db.execute('PRAGMA synchronous=OFF')
-        db.execute('PRAGMA temp_store=FILE')
+        db.execute('PRAGMA temp_store=MEMORY' if in_memory else 'PRAGMA temp_store=FILE')
         db.execute('CREATE TABLE aliases (object_sha TEXT NOT NULL, member BLOB NOT NULL, '
                    'path BLOB NOT NULL, body TEXT NOT NULL, PRIMARY KEY(object_sha,member,path)) WITHOUT ROWID')
         count = copied_files = 0
         for row in entries:
             if row.get('kind') != 'file':
                 continue
-            if count % 8192 == 0:
+            if not in_memory and count % 8192 == 0:
                 if shutil.disk_usage(scratch).free < reserve:
                     raise SnapshotError('content-alias metadata scratch is below its reserve')
                 if workspace_scratch and time.monotonic() >= next_capacity_check:

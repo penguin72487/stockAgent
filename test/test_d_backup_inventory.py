@@ -84,6 +84,21 @@ def test_observer_reuses_identity_without_relabeling_scan_time(tmp_path):
     assert output.stat().st_mode & 0o777 == 0o600
 
 
+def test_catalog_classification_checks_trading_priority_before_reading_the_large_catalog(tmp_path,monkeypatch):
+    from scripts import observe_d_backup_inventory as observer
+    from stockagent.data_sync.desync_snapshots import SnapshotError
+    path,_=catalog(tmp_path)
+    status=tmp_path/'status.json'
+    status.write_text(json.dumps({'catalog_identity_sha256':IDENTITY,'available_file_count':2,'available_bytes':140}))
+    monkeypatch.setattr(observer,'classify',lambda *_a,**_kw:pytest.fail('large catalog read during protected window'))
+    def protected():
+        raise SnapshotError('Taiwan day-trade priority window; maintenance deferred')
+    progress=tmp_path/'progress.json';output=tmp_path/'output.json'
+    with pytest.raises(SnapshotError,match='day-trade priority'):
+        observe(path,status,output,progress,guard=protected)
+    assert not output.exists() and json.loads(progress.read_text())['state']=='waiting_priority'
+
+
 def test_public_projection_hides_unknown_fields_and_stale_observation(tmp_path):
     path, _ = catalog(tmp_path)
     result = classify(path, expected_identity=IDENTITY)

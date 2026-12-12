@@ -19,15 +19,26 @@ def release(tmp_path, monkeypatch):
     return root, fixed
 
 
-def test_stream_consumes_exact_selected_originals_and_scopes_proof(release):
+def test_stream_consumes_exact_selected_originals_and_scopes_proof(release, monkeypatch):
     root, fixed = release
     values = {}
+    monkeypatch.setattr(packed, '_open_inventory', lambda *_a, **_kw: pytest.fail('spilled the full inventory'))
     result = stream.stream_members(root, fixed, names=['b', 'a'],
         consume=lambda path, value: values.update({path: value}), maximum_file_bytes=64,
         maximum_total_bytes=64)
     assert values == {'a': b'alpha', 'b': b'bravo'}
     assert result == {'files': 2, 'logical_bytes': 10, 'original_member_sha256_verified': True,
                       'whole_encoded_object_sha256_verified': False, 'independent_recovery_verified': False}
+
+
+def test_stream_validates_unselected_rows_before_delivering_selected_bytes(release, monkeypatch):
+    root, fixed = release
+    rows = list(packed._iter_inventory(root, fixed.manifest))
+    rows[-1]['size'] += 1
+    monkeypatch.setattr(packed, '_iter_inventory', lambda *_a: iter(rows))
+    with pytest.raises(SnapshotError):
+        stream.stream_members(root, fixed, names=['a'], consume=lambda *_a: pytest.fail('delivered before validation'),
+                              maximum_file_bytes=64, maximum_total_bytes=64)
 
 
 @pytest.mark.parametrize('names,limit', [(['missing'], 64), (['a', 'a'], 64), (['a'], 4)])

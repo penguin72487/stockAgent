@@ -2,6 +2,7 @@
 """Drain bounded fixed E or D-source repacks through the original owner."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import hashlib
 import json
@@ -9,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -21,14 +23,209 @@ from stockagent.data_sync import semantic_link_promotion, source_repack_bloat, s
 from stockagent.data_sync.cold_primary import _check_d_primary_mount
 from stockagent.data_sync.dataset_migration import private_history_root
 from stockagent.data_sync.dataset_version_layout import version_policy
-from stockagent.data_sync.desync_snapshots import SnapshotError, atomic_write_json
-from stockagent.data_sync.packed_snapshots import resolve_latest_packed, resolve_packed_snapshot_id
+from stockagent.data_sync.desync_snapshots import SnapshotError, atomic_write_json, validate_slug
+from stockagent.data_sync.packed_snapshots import (
+    ALIAS_ARCHIVE_FORMAT, ALIAS_SNAPSHOT_SCHEMA_VERSION, SOURCE_DATASET_PACK_LAYOUT,
+    _canonical_json_bytes, resolve_latest_packed, resolve_packed_snapshot_id,
+)
 from scripts.publish_data_releases import DEFAULT_CATALOG, _load_catalog, _source_path
 
 CONFIG = ROOT/'configs/data_sync/source_local_repack_queue.json'
 GENERATION_HOLDS = ROOT/'configs/data_sync/source_local_repack_generation_holds.json'
 CONTRACT = 'stockagent.source_local_repack_queue.v1'
-DISCOVERY_CONTRACT = CONTRACT+'.discovery-v7'
+DISCOVERY_CONTRACT = CONTRACT+'.discovery-v15'
+# Fixed archived research is distinct from mutable provider workspaces. Only
+# these exact dataset/root/role triples may cross the broad provider-name filter.
+PUBLIC_RESEARCH_REPACK_COHORTS = {
+    'tw-public-research-finlab-2014-v4': (
+        'data_tw_public_research_finlab_2014_v4', 'private-owner-research-training-not-live-or-strict-pit'),
+}
+# These are already-archived, immutable research outputs, not preparation
+# workspaces. Bind the exact original manifest as well as its source folder.
+# The original writer still fences the current head and preserves every pin.
+PUBLIC_FIXED_ARCHIVE_REPACKS = {'legacy-vast-return-0107af147fc2a62f9f821470': ('markets/tw_day_trade_factorized_values_20261006_no_basis_flat_bf16_tf32_b128_v1',
+                                                 'b7b324b857d9df16094d4111dd939d66f5c941cff0a075ba84f2e1aafb7700df'),
+ 'legacy-vast-return-021695194f7408cd4350880e': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-release-v12',
+                                                 'f796e93a334efc03548707bbf0a4ea3fc0f903e64dac259712d3e9ce7da0874e'),
+ 'legacy-vast-return-0b1cec405d28d1a1e9eb05dd': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-release-v5',
+                                                 '675b52c60346afe1c2d48c02747b2be3d44247a6c5ca33061f43b592453e8a4d'),
+ 'legacy-vast-return-21a8ba4da886ffb400598126': ('markets/tw_day_trade_factorized_values_20261005_gaprepair_v4',
+                                                 'c0535e587e6ba3e9b53f021a287bbc75035cdf089a22ec69e0d64946c6500168'),
+ 'legacy-vast-return-24fd9f9c77df5e6a31d905ee': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-gaprepair-v14',
+                                                 'dbc88d11420631d6f6ac956e597a1cfe12e61da533f6da0f32004933f2649ee4'),
+ 'legacy-vast-return-2ab4a2480adf5efa49896f8d': ('markets/tw_day_trade_factorized_panel_20261004_v1/prepared-v5',
+                                                 '600a186cd1c774fb00a10f555d78832846457ab266452bd34ff6088462e29ffb'),
+ 'legacy-vast-return-2c67083efc3664ad7dc75b46': ('markets/tw_day_trade_factorized_panel_20261004_v1/runtime-cache',
+                                                 '55ad7cac63252844b7d490945860436590f90dcd03e5a7b87ae6dc11e7ad7a95'),
+ 'legacy-vast-return-2e5193db3bb2a3635ee427e6': ('markets/tw_day_trade_factorized_panel_20261004_v1/prepared-v1',
+                                                 'fc91f607b1e50e323cfe784b601f56a53f19970b113289176a8d0b639707a6b3'),
+ 'legacy-vast-return-313ab43ee3d6d9c4ae9e00f9': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-v3',
+                                                 '386275c4e94530b890415a1fb5626706f6dbef2f3b671cddf3d08b23381f258a'),
+ 'legacy-vast-return-326d3469d5ec40394b66fcd4': ('markets/tw_day_trade_factorized_panel_20261004_v1/prepared-v3',
+                                                 'b17ae9baa029b0fffad935210b065f09c7897043b1ac85b6232b95034def23e2'),
+ 'legacy-vast-return-331b0138ec4b15f33a4bfce2': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-v13',
+                                                 '2220889b0d17c16e1e8992e504f2913944282759f2d516d5a214ed07441cb1c1'),
+ 'legacy-vast-return-335932ae06bf17c5bf2a0940': ('markets/tw_day_trade_factorized_panel_20261004_v1/training-operation-dtype-v3',
+                                                 'baf7ee85690e03d2ed096cc3d5f97043d30611b0611d36a313830fdad15875d0'),
+ 'legacy-vast-return-339f2768b3eec059c8d80b38': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-v12',
+                                                 '0aab5d29cc5618953bad8b02e315bbe0448541fee7c226b17790ddddbd27d349'),
+ 'legacy-vast-return-46bca53f59b072f228080105': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-v2',
+                                                 '340dc13ba1fb52b73d6fddb2751f658a4f67c323073347abfc9571f32093da17'),
+ 'legacy-vast-return-57a1e28378d8c4c2b46760ab': ('markets/tw_day_trade_factorized_values_20261005_no_basis_saved_activations_v1',
+                                                 'a06043de56d6fbd8811348154a5c0ecea3f9b09291b55f63635c288e1e002968'),
+ 'legacy-vast-return-5926eb54b2a35d1fdef2c28a': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-release-v1',
+                                                 '4373f99d5e64a23464ded3e44924d8a92d0182021b036e7d4e70bd9667a4ef8a'),
+ 'legacy-vast-return-5f9f067bd0b1ee051f99bcdf': ('markets/tw_day_trade_factorized_panel_20261005_gaprepair_v4',
+                                                 '4815115a63b2fc6370f524b206e807ce7fa64b9d071626c0a2a204a8d343e57e'),
+ 'legacy-vast-return-5fd9307877de59671a1c3e32': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-v4',
+                                                 '80d9c5330476780e00cb14563f1983674dd8e83a2f0733d0e7adbe37abbaa379'),
+ 'legacy-vast-return-66daa4e0af6efbfc9a5658e2': ('markets/tw_day_trade_factorized_values_20261005_no_basis_v1',
+                                                 '3e46e235c26b0321c1e7ebf503a0b42e5c7a8dd92e847235b25977ff8ab13f0a'),
+ 'legacy-vast-return-6bc70ac29a978fda46ac7052': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-release-v9',
+                                                 'ee3de9f34dd550c37d386f286163803ad7e95a0734786d9fa2c6d61ed27bbb92'),
+ 'legacy-vast-return-6d0524566b2bfebb3b32972c': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-v9',
+                                                 '945511ab39553a758a9fd9e697fedc4cd4f6c0b433567a24ea0bd5cea5a616fa'),
+ 'legacy-vast-return-70e9e38598e00a21ea6c7406': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-v10',
+                                                 '156d4b393939fe3c6b3c88d321adfae6542b6cd04135339f99935d1cb11679dd'),
+ 'legacy-vast-return-77b91b59ac61838cfbcd99c3': ('markets/tw_day_trade_factorized_panel_20261004_v1/prepared-v2',
+                                                 '7c9250cba57f8179157f1d4c0405059e1029156d9b79fd018df0d1b482298bb6'),
+ 'legacy-vast-return-792509b6568d1a195f171315': ('markets/tw_day_trade_factorized_panel_20261004_v1/accepted-code-v1',
+                                                 'a50d309ad814b4436037764474fa264adc610378076ec8e00b9e1cef084e1a2c'),
+ 'legacy-vast-return-9041aa2e79f9c07f6e7dab67': ('markets/tw_day_trade_factorized_panel_20261004_v1/training',
+                                                 '35c000ad72c7d6ef59e087cbc82590256850653d36d29d8b01ee7fbd948991e7'),
+ 'legacy-vast-return-98149296f41bd86c2bbaa564': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-release-v10',
+                                                 '231462c8da5b54f897a873098a6d8c17104f9e26c3aa76578b5e548a99bc0f0e'),
+ 'legacy-vast-return-a0a49ea68a9c38126fba4dc5': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-release-v13',
+                                                 '33760cd967467bae5b3838b6b09d13b1c9936828c50fe60c5ee0cf534f71f57b'),
+ 'legacy-vast-return-a5401ddf91214224f2be78f1': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-v5',
+                                                 '3ccc57dba539a49adaf8773fdee03d57316c57c2d005a2a7ed9c1644ed1fc84d'),
+ 'legacy-vast-return-ac3f720fc38c4ce29f23852a': ('markets/tw_day_trade_factorized_values_20261005_no_basis_v2',
+                                                 'b65d058c09c1f7613e2acfe0bb3f777c059da0eb33aa2bd068819922861ea4a1'),
+ 'legacy-vast-return-affde1fcdf1c5e267b6d353f': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-v6',
+                                                 'b3222635ec9e4618f6266e395091a2693af5d139ba63d58e2492f58f0046ac67'),
+ 'legacy-vast-return-b21ae5980e0de224584d52f8': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-release-v4',
+                                                 '25650ff26530ab3273e75059dae5e769ee33cfab78e4d12e1e837abd882d7c25'),
+ 'legacy-vast-return-bf16a7c244b0091206cb5d7c': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-release-v2',
+                                                 'd28c0894512ee6c6422cc7ea2d5ea06beec9052f173209a697bebfcc6b33d447'),
+ 'legacy-vast-return-c63645aae5fb229e91b8164f': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-release-gaprepair-v14',
+                                                 'cedda03fa7ce7275d07bf0b310be569fb1530d120dd566bbdc4a2fbf787c8a05'),
+ 'legacy-vast-return-c8778c5898d80ceaf3ecfe7e': ('markets/tw_day_trade_factorized_values_20261006_no_basis_flat_bf16_tf32_b128_scale_separated_cash_v1',
+                                                 '18227f6a6ea172d98b22e33fdb02eeae1f0fcb9ca630f98d01cff3a6f4582015'),
+ 'legacy-vast-return-ca77234d81076faf50c4448c': ('markets/tw_day_trade_factorized_panel_20261004_v1/training-operation-dtype-v2',
+                                                 'd66e8059a8ac6e5f7a62de98ebe4e8d735fefa9c67a0c1c21f7becc25c6fa99d'),
+ 'legacy-vast-return-e6f813e915ecbce65f5c4717': ('markets/tw_day_trade_factorized_panel_20261004_v1/training-operation-dtype-v4',
+                                                 '6a2d88f38d44b3069d5a6a4bd1b36ba4794778e6a37f9e41eeffa87bfbfb80ac'),
+ 'legacy-vast-return-ea00c001706d21dd1290c171': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-v7',
+                                                 '27e001ef070706054faa842c91b6e46e8d2e4eafc47c89b93842d997828eb178'),
+ 'legacy-vast-return-ee1dab806e7da0b37c2f69b5': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-release-v3',
+                                                 '390220753da3d72d898db179af0c9992834c72606e68299447cdbf0e25b3b1a4'),
+ 'legacy-vast-return-efe8ef0543f2be38409fe3cf': ('markets/tw_day_trade_factorized_values_20261007_no_basis_scale_separated_cash_annual_v1',
+                                                 'cbf04e6aff89133a8312bb7362e12c5ed1d468666d72348174ec8c5d7f0a73a7'),
+ 'legacy-vast-return-f23e1e701d48f51865e34a7f': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-v11',
+                                                 'ebb33d5ce60bfe22668093f1d97a18af778e4071a8bc32a99c1471a222a6d75e'),
+ 'legacy-vast-return-f36ad240682e817cdcaf7464': ('markets/tw_day_trade_factorized_values_20261005_no_basis_v3',
+                                                 '208986a1577246ebf260c40a438d4a87c6ca1a760c12aace00ee8a22327b84ec'),
+ 'legacy-vast-return-fa8a5950ff1249394ab024ce': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-release-v6',
+                                                 '68d3126c32c9fc8e3de6c7b7ca210f5c85c38a43420aa5a2f98b3f378c4e8de9'),
+ 'legacy-vast-return-fb16f54ae9ca29efef1bd400': ('markets/tw_day_trade_factorized_values_20261005_svd32_v1',
+                                                 '15f0b3a0009df11874b3217dce7130329360de95427e3cbe8392bb564e5cca29'),
+ 'legacy-vast-return-fc9f8ed330fb74d64d7c5893': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-release-v7',
+                                                 'e3cfa898b875cdcd1d63b20919e14921a7c6cd599919a6729e5c2d06495ebd41'),
+ 'legacy-vast-return-fed7f1fafa08f4361ab4f4b0': ('markets/tw_day_trade_factorized_panel_20261004_v1/code-release-v11',
+                                                 '5adaea4ec124a442bae4414134d7b161a65dc64371991abd87f7d16edbbe289c'),
+ 'legacy-wsl-offline-6c8cda729fad5843d1be837c': (
+     'benchmarks/running_services_20261013/factorized-block-reuse-20261016a',
+     '5b3ecfbf34ee0c60a3fdfeff178b30a0a1ff978447ff21ea9bef56b319316271'),
+ 'legacy-wsl-offline-7365654ac777f12d8b847ba5': (
+     'benchmarks/finlab-finmind-throughput-20261018/reservation',
+     '3df72ab6cd419c83ebed66afc1034b563585647e721a13a97cd8bd7ce3b62a27'),
+ 'legacy-wsl-offline-929955edbf9d4b282cc02d0c': (
+     'benchmarks/running_services_20261013/finmind_release_reserve_20261015.3tw97C',
+     '90a52fdac7d566b92b7cb4824b32ac88b53311a837172ace1007b7b7353a4061'),
+ 'legacy-wsl-offline-ee749013dfa13e7dae5a446d': (
+     'benchmarks/running_services_20261013/finmind-group-status-abba-v2-20261015-fixture',
+     '7f3e684a0ec6dc3006b495fa1b5a711b1e3a9d7470e9425b6f11047077a05ee4')}
+
+# These exact completed cold returns are immutable too, but use their original
+# training-root/role contract rather than the legacy archive wrapper above.
+PUBLIC_FIXED_TRAINING_REPACKS = {
+    'artifact-auto-complete-fold-candidate-318b70f55bc2e3ad': (
+        'markets/tw_day_trade_factorized_values_20261006_no_basis_runtime_optimized_v1/complete-fold-candidate',
+        '327e4cd9631827602a152f1ba7319b7bb114c4f934d860358bee96cd34d25243'),
+    'artifact-auto-complete-fold-candidate-6ea8a674cfb1f1ee': (
+        'markets/tw_day_trade_factorized_values_20261005_no_basis_payload_cache_v1/complete-fold-candidate',
+        '99a85582467d3b3feb3ac3da4dc00abad136ca1a744038c83e3cc964688b27db'),
+    'artifact-auto-complete-fold-control-5c5513187d4945b9': (
+        'markets/tw_day_trade_factorized_values_20261005_no_basis_payload_cache_v1/complete-fold-control',
+        '0577b48d5c3457b0d3f123b9e2a14ab086c71a2c798942e76ad8aa66d51f9d5e'),
+    'artifact-auto-engineering-fold11-3e-62c565ec2e10b49b': (
+        'markets/tw_day_trade_factorized_values_20261005_no_basis_v3/engineering-fold11-3e',
+        '115ce0bc6f4e34ef27163902ce6a9efc5e5e793fdeeab4a14d44a8d898a767c3'),
+    'artifact-auto-smoke-bf16-v4-4d372a90653f6b5d': (
+        'markets/tw_day_trade_factorized_values_20261005_gaprepair_v4/smoke-bf16-v4',
+        'b27624a9205a58435365c3474f5e582f9282155e740cb1b87c0fd09697006a0b'),
+    'artifact-auto-training-bf16-22d78a855c3a9835': (
+        'markets/tw_day_trade_factorized_values_20261006_no_basis_flat_bf16_tf32_b128_scale_separated_cash_v1/training-bf16',
+        '64d488f051d82e499aa4a5763aebb8988efb3f2ac6c337a930f888aab0420066'),
+    'artifact-auto-training-bf16-6054a9ca8cef1ec9': (
+        'markets/tw_day_trade_factorized_values_20261006_no_basis_flat_bf16_tf32_b128_v1/training-bf16',
+        '1dc3cec69ff080c7e69079b2447df018f257a1ba6357191c564f04dae57a3d0d'),
+    'artifact-auto-training-bf16-7095c3c9328488ff': (
+        'markets/tw_day_trade_factorized_values_20261007_no_basis_scale_separated_cash_annual_v1/training-bf16',
+        'e10b5b17ab0795b74f965695a8908975f0d6d953292c699136f3974dacc09cd5'),
+}
+
+
+def immutable_research_repack_registered(name: str) -> bool:
+    return (name in PUBLIC_RESEARCH_REPACK_COHORTS or name in PUBLIC_FIXED_ARCHIVE_REPACKS
+            or name in PUBLIC_FIXED_TRAINING_REPACKS)
+
+
+def fixed_cold_discovery_catalog(catalog: list[dict]) -> list[dict]:
+    """Prioritize exact immutable enrollments without changing export policy.
+
+    These ephemeral entries select the public cold authority only. They are
+    never published as a catalog, and an explicit catalog exclusion wins.
+    """
+    present = {item.get('dataset') for item in catalog}
+    fixed = set(PUBLIC_RESEARCH_REPACK_COHORTS) | set(PUBLIC_FIXED_ARCHIVE_REPACKS) | set(PUBLIC_FIXED_TRAINING_REPACKS)
+    return list(catalog) + [{'dataset': name, 'publish': True} for name in sorted(fixed-present)]
+
+
+def immutable_research_repack_allowed(name: str, manifest: dict) -> bool:
+    expected = PUBLIC_RESEARCH_REPACK_COHORTS.get(name)
+    source, metadata = manifest.get('source'), manifest.get('metadata')
+    if not isinstance(source, dict) or not isinstance(metadata, dict):
+        return False
+    fixed = PUBLIC_FIXED_ARCHIVE_REPACKS.get(name)
+    if fixed is not None:
+        relative, digest = fixed
+        return (source.get('snapshot_root_name') == 'archive'
+                and metadata.get('source_relative_root') == relative
+                and hashlib.sha256(_canonical_json_bytes(manifest)).hexdigest() == digest)
+    training = PUBLIC_FIXED_TRAINING_REPACKS.get(name)
+    if training is not None:
+        relative, digest = training
+        return (source.get('snapshot_root_name') == Path(relative).name
+                and metadata.get('artifact_relative_root') == relative
+                and metadata.get('transport_role') == 'cold-full-run'
+                and metadata.get('completion_contract') == 'training-lifecycle-v1'
+                and hashlib.sha256(_canonical_json_bytes(manifest)).hexdigest() == digest)
+    if expected is None:
+        return False
+    root, role = expected
+    return (source.get('snapshot_root_name') == root and metadata.get('role') == role
+            and all(metadata.get(key) in (None, root) for key in ('source_relative_root', 'artifact_relative_root')))
+
+
+def valid_dataset_slug(value) -> bool:
+    """Use the canonical archive alphabet without normalizing an identity."""
+    if not isinstance(value, str):
+        return False
+    try:
+        return validate_slug(value, 'dataset') == value
+    except SnapshotError:
+        return False
 
 
 def missing_cold_inventory(stderr: str) -> bool:
@@ -41,7 +238,7 @@ def missing_cold_inventory(stderr: str) -> bool:
 
 def dataset_publication_owner_busy(stderr: str, dataset: str) -> bool:
     """Identify only this dataset's canonical lock, never a shared lock."""
-    if not isinstance(dataset, str) or re.fullmatch(r'[a-z0-9][a-z0-9-]{0,127}', dataset) is None:
+    if not valid_dataset_slug(dataset):
         return False
     if dataset == 'retention-global':
         return False  # Its generated name collides with the shared owner.
@@ -52,8 +249,31 @@ def dataset_publication_owner_busy(stderr: str, dataset: str) -> bool:
 
 
 def private_source_enrollment_sha() -> str:
-    values = [stream_repack.PRIVATE_REPACK_POLICY, *stream_repack.PRIVATE_REPACK_EXCLUDED_TOKENS,
-              *sorted(stream_repack.PRIVATE_REPACK_DATASETS)]
+    datasets = stream_repack.PRIVATE_REPACK_DATASETS
+    if isinstance(datasets, stream_repack._PrivateRepackDatasets):
+        # Policy identity is not another head census. The original discovery
+        # owner still enumerates/validates candidates and their head generations.
+        # Creating/removing/replacing a dataset directory changes this parent
+        # epoch; rewriting a head inside it was never a policy change.
+        import stat
+        try:
+            info = (stream_repack.PRIVATE_REPACK_ROOT/'heads').lstat()
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError('private head namespace is redirected')
+            namespace = ['directory-epoch-v1', info.st_dev, info.st_ino, info.st_mode,
+                         info.st_uid, info.st_gid, info.st_mtime_ns, info.st_ctime_ns]
+        except (OSError, ValueError) as error:
+            namespace = ['unavailable', type(error).__name__]  # Discovery separately preserves its error.
+    else:
+        namespace = ['explicit-policy', *sorted(datasets)]
+    values = ['policy-and-namespace-epoch-v1', stream_repack.PRIVATE_REPACK_POLICY,
+              *stream_repack.PRIVATE_REPACK_EXCLUDED_TOKENS,
+              json.dumps(namespace, separators=(',', ':')),
+              json.dumps(stream_repack.PRIVATE_PROVIDER_ROOTS, sort_keys=True, separators=(',', ':')),
+              json.dumps(stream_repack.PRIVATE_FIXED_SOURCE_REPACKS, sort_keys=True, separators=(',', ':')),
+              json.dumps(PUBLIC_RESEARCH_REPACK_COHORTS, sort_keys=True, separators=(',', ':')),
+              json.dumps(PUBLIC_FIXED_ARCHIVE_REPACKS, sort_keys=True, separators=(',', ':')),
+              json.dumps(PUBLIC_FIXED_TRAINING_REPACKS, sort_keys=True, separators=(',', ':'))]
     return hashlib.sha256('\n'.join(values).encode()).hexdigest()
 
 
@@ -77,10 +297,40 @@ def discovery_is_fresh(value, now: float, *, disposition=None) -> bool:
             and type(next_scan) in (int, float) and math.isfinite(next_scan) and next_scan > now)
 
 
+def retained_head_changed(workspace: Path, cold: Path, queued: list[dict]) -> bool:
+    """Wake a space-blocked queue when its current D head can be kept in place."""
+    from stockagent.data_sync import retained_source_layout as retained
+
+    for row in queued:
+        if not isinstance(row, dict) or row.get('reason') != 'workspace_capacity':
+            continue
+        name = row.get('dataset')
+        if not isinstance(name, str):
+            continue
+        scope = retained.SCOPES.get(name)
+        if scope is None or scope != row.get('origin') or row.get('historical_snapshot_id'):
+            continue
+        try:
+            expected = row['expected_manifest_sha256']
+            if os.path.lexists(retained.stage_path(workspace, name, expected)):
+                continue  # The exact old journal still has its own owner.
+            authority = cold/'.local-state/private-history' if scope == 'private_cold' else cold
+            current = resolve_latest_packed(authority, name, require_objects=False)
+            if (current.manifest_sha256 != expected
+                    and retained.eligible(retained.stage_path(workspace, name, current.manifest_sha256),
+                                          name, current.manifest)):
+                return True
+        except (OSError, KeyError, TypeError, ValueError, SnapshotError):
+            continue
+    return False
+
+
 # Large immutable catalogs can legitimately exceed 15 minutes on the HDD.
 # The systemd maintenance window remains the outer bound; a shorter child
 # timeout caused complete scans to restart without ever reaching deletion.
 RETIRE_CHILD_TIMEOUT_SECONDS = 6900
+HISTORY_ANCHOR_RECHECK_SECONDS = 15*60
+HISTORY_SCHEDULING_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 MAX_CONSECUTIVE_DIRECT_RETIREMENTS = 4
 # A positive observation only delays the exact pinned item; missing or stale
 # hints always return to the original owner and its full locked checks.
@@ -94,8 +344,13 @@ RETIRE_IMPLEMENTATION_SHA256 = hashlib.sha256(b''.join(path.read_bytes() for pat
     ROOT/'stockagent/data_sync/semantic_link_retirement.py', ROOT/'stockagent/data_sync/semantic_link_promotion.py',
     ROOT/'stockagent/data_sync/latest_repack_successor.py',
     ROOT/'stockagent/data_sync/repack_retirement.py', ROOT/'stockagent/data_sync/superseded_repack_history.py',
+    ROOT/'stockagent/data_sync/manifest_reference_cache.py',
     ROOT/'stockagent/data_sync/private_handoff_retirement.py',
     ROOT/'stockagent/data_sync/private_repack_history.py',
+    ROOT/'stockagent/data_sync/ordinary_archive.py',
+    ROOT/'stockagent/data_sync/packed_metadata.py',
+    ROOT/'stockagent/data_sync/packed_snapshots.py',
+    ROOT/'stockagent/data_sync/retained_source_layout.py',
 ))).hexdigest()
 
 
@@ -207,86 +462,22 @@ def source_local_compaction_worthwhile(manifest: dict) -> bool:
 
 def source_layout_confirmed(cold: Path, dataset: str, manifest: dict, *, limit=32,
                             workspace=Path('/srv/stockagent-workspace')) -> bool:
-    """Prove reused objects originate in source-layout generations, metadata only.
+    """Use the shared format proof, independent of request scheduling policy."""
+    from stockagent.data_sync.repack_generation_evidence import source_layout_confirmed as prove
+    return prove(cold, dataset, manifest, limit=limit, workspace=workspace,
+                 resolve_snapshot=resolve_packed_snapshot_id)
 
-    A current manifest's write policy describes newly created objects, not the
-    old packs it still references. Missing history is unknown and remains a
-    repack candidate; the fixed-source owner still checks every member.
-    """
-    active, seen = None, set()
-    for _ in range(limit):
-        try:
-            archive = manifest['archive']
-            objects = archive.get('objects')
-            if active is not None:
-                if not isinstance(objects, list):
-                    return False
-                references = {item['sha256'] for item in objects if isinstance(item, dict) and 'sha256' in item}
-                if len(references) != len(objects):
-                    return False
-                active &= references
-                if not active:
-                    return True
-            if archive.get('new_pack_layout') != 'source-dataset-v1':
-                return False
-            if archive.get('external_reused_files', 0):
-                # The ordinary zero-reuse shortcut cannot establish the
-                # physical origin of another dataset's objects. Follow the
-                # durable, fixed, same-private-authority comparison instead.
-                from stockagent.data_sync import private_subset_reuse as subset
-                old = manifest.get('metadata', {}).get('physical_repack_original_manifest_sha256')
-                if (cold != stream_repack.PRIVATE_REPACK_ROOT or dataset not in subset.REVIEWED_PAIRS
-                        or not isinstance(old, str) or re.fullmatch(r'[a-f0-9]{64}', old) is None):
-                    return False
-                stage = Path(workspace)/'migration/stream-source-repack-v1'/dataset/old
-                prepared = stream_repack._prepared_metadata(stage, dataset, old)
-                return (prepared.get('packed_format') == subset.FORMAT
-                        and prepared.get('donor_source_layout_confirmed') is True
-                        and prepared.get('archive') == archive)
-            reused = archive.get('reused_files')
-            if type(reused) is not int or reused < 0:
-                return False
-            selection = manifest.get('source', {}).get('selection') or {}
-            if not isinstance(selection, dict):
-                return False
-            has_virtual_sources = bool(selection.get('retained_source_contract') or selection.get('incremental_base'))
-            if reused == 0 and not has_virtual_sources:
-                return True
-            if reused == 0 and has_virtual_sources:
-                # Exact repacks keep the original source-selection provenance,
-                # even though all physical objects were rebuilt. The sealed
-                # original-owner transaction proves their layout independently
-                # of an older manifest that retention may already have removed.
-                from stockagent.data_sync.dataset_migration import _exact_repack_refresh_successor
-                original = manifest.get('metadata', {}).get('physical_repack_original_manifest_sha256')
-                if isinstance(original, str) and re.fullmatch('[a-f0-9]{64}', original):
-                    stage = Path(workspace)/'migration/stream-source-repack-v1'/dataset/original
-                    prepared = stream_repack._prepared_metadata(stage, dataset, original)
-                    private = cold == stream_repack.PRIVATE_REPACK_ROOT
-                    proof = _exact_repack_refresh_successor(cold, Path(workspace),
-                        {'dataset': dataset, 'publish': not private},
-                        {'domain': 'host_private' if private else 'shared',
-                         'snapshot_id': prepared['old_snapshot_id'], 'manifest_sha256': original})
-                    if proof is not None:
-                        from stockagent.data_sync import packed_snapshots as packed
-                        if proof['manifest_sha256'] == hashlib.sha256(packed._canonical_json_bytes(manifest)).hexdigest():
-                            return True
-            if not isinstance(objects, list):
-                return False
-            references = {item['sha256'] for item in objects if isinstance(item, dict) and 'sha256' in item}
-            if len(references) != len(objects):
-                return False
-            active = references if active is None else active & references
-            if not active:
-                return True
-            base = archive.get('base_snapshot_id')
-            if not isinstance(base, str) or base in seen:
-                return False
-            seen.add(base)
-            manifest = resolve_packed_snapshot_id(cold, dataset, base, require_objects=False).manifest
-        except (OSError, ValueError, RuntimeError, KeyError, TypeError):
-            return False
-    return False
+
+def source_alias_already_shared(manifest: dict) -> bool:
+    """An automatic path-by-path repack must not expand a co-located alias encoding."""
+    if manifest.get('schema_version') != ALIAS_SNAPSHOT_SCHEMA_VERSION:
+        return False
+    archive = manifest['archive']
+    if (archive.get('format') != ALIAS_ARCHIVE_FORMAT
+            or archive.get('new_pack_layout') != SOURCE_DATASET_PACK_LAYOUT):
+        return False
+    return any(item['kind'] == 'pack' and item['stored_file_count'] < item['file_count']
+               for item in archive['objects'])
 
 
 def discover_cold_sources(workspace: Path, cold: Path, *, catalog=None) -> list[dict]:
@@ -303,11 +494,15 @@ def discover_cold_sources(workspace: Path, cold: Path, *, catalog=None) -> list[
     for item in catalog:
         name = item.get('dataset')
         if (item.get('publish') is False or not isinstance(name, str)
-                or any(token in name.lower() for token in ('finlab', 'finmind', 'tej'))):
+                or (not immutable_research_repack_registered(name)
+                    and any(token in name.lower() for token in ('finlab', 'finmind', 'tej')))):
             continue
         try:
             latest = resolve_latest_packed(cold, name, require_objects=False)
             manifest = latest.manifest
+            if (immutable_research_repack_registered(name)
+                    and not immutable_research_repack_allowed(name, manifest)):
+                continue
             if (not source_local_compaction_worthwhile(manifest)
                     and source_layout_confirmed(cold, name, manifest)):
                 continue
@@ -364,6 +559,21 @@ def private_state_pin_hint(private: Path, name: str, latest, cache: dict) -> boo
     return False
 
 
+def frozen_sqlite_layout_can_advance(name: str, manifest: dict) -> bool:
+    """A parent binds an immutable observation, not its publisher's moving head.
+
+    The original streaming owner may publish a physical successor while the
+    parent's exact old release remains protected. This grants neither parent
+    rebinding nor retirement, and never captures a new live database state.
+    """
+    meta = manifest.get('metadata', {})
+    return (re.fullmatch(r'[a-z0-9][a-z0-9-]*-state-[a-f0-9]{12}', name) is not None
+            and isinstance(meta, dict)
+            and meta.get('role') == 'private_consistent_sqlite_state'
+            and meta.get('shared_export') == 'false' and meta.get('nas_export') == 'false'
+            and isinstance(meta.get('source_relative'), str) and bool(meta['source_relative']))
+
+
 def discover_private_sources(workspace: Path, cold: Path, *, private=None, cursor='', limit=128,
                              with_cursor=False, on_error=lambda _error: None):
     """Rotate bounded private heads under their original local-only owner."""
@@ -387,7 +597,12 @@ def discover_private_sources(workspace: Path, cold: Path, *, private=None, curso
             on_error({'dataset': None, 'reason': 'private_authority_unavailable'})
             return ([], cursor, False) if with_cursor else []
     from stockagent.data_sync.private_handoff_retirement import check_dependency_metadata
-    names = sorted(stream_repack.PRIVATE_REPACK_DATASETS)
+    names = set(stream_repack.PRIVATE_REPACK_DATASETS)
+    if isinstance(stream_repack.PRIVATE_REPACK_DATASETS, stream_repack._PrivateRepackDatasets):
+        with os.scandir(heads) as entries:
+            names.update(entry.name for entry in entries if stream_repack.frozen_provider_state(entry.name)
+                         and entry.is_dir(follow_symlinks=False))
+    names = sorted(names)
     start = next((index for index, name in enumerate(names) if name > cursor), 0)
     ordered = names[start:]+names[:start]
     result, parent_cache = [], {}
@@ -399,19 +614,33 @@ def discover_private_sources(workspace: Path, cold: Path, *, private=None, curso
         try:
             latest = resolve_latest_packed(private, name, require_objects=False)
             manifest = latest.manifest
-            if not stream_repack.private_repack_source_allowed(name, manifest):
+            provider_state = stream_repack.frozen_provider_state(name, manifest)
+            if not provider_state and not stream_repack.private_repack_source_allowed(name, manifest):
                 continue
             check_dependency_metadata(manifest)
-            if source_layout_confirmed(private, name, manifest):
+            from stockagent.data_sync.packed_snapshots import sparse_pack_reference
+            sparse_frozen = frozen_sqlite_layout_can_advance(name, manifest) and any(
+                sparse_pack_reference(obj) for obj in manifest.get('archive', {}).get('objects', ()))
+            stage = workspace/'migration/stream-source-repack-v1'/name/latest.manifest_sha256
+            from stockagent.data_sync.retained_source_layout import completion
+            if completion(workspace, name, latest.manifest_sha256) is not None:
+                continue
+            # A fixed or in-flight transaction still uses its existing owner.
+            # Discovery alone must not schedule deduplicated packs to be
+            # expanded into one member per logical path when base metadata ages out.
+            if source_alias_already_shared(manifest) and not os.path.lexists(stage):
+                continue
+            if not sparse_frozen and (provider_state or source_layout_confirmed(private, name, manifest)):
                 continue
             logical, files = manifest['source']['logical_bytes'], manifest['source']['files']
             if type(logical) is not int or logical < 0 or type(files) is not int or files < 0:
                 raise SnapshotError('invalid private source counts')
             row = {'dataset': name,
-                'source': str(workspace/'migration/stream-source-repack-v1'/name/latest.manifest_sha256),
+                'source': str(stage),
                 'expected_manifest_sha256': latest.manifest_sha256, 'origin': 'private_cold',
                 'logical_bytes': logical, 'files': files}
-            if private_state_pin_hint(private, name, latest, parent_cache):
+            if (private_state_pin_hint(private, name, latest, parent_cache)
+                    and not frozen_sqlite_layout_can_advance(name, manifest)):
                 row['dependency_pin_hint'] = True
             result.append(row)
             if len(result) >= limit:
@@ -424,7 +653,7 @@ def discover_private_sources(workspace: Path, cold: Path, *, private=None, curso
 
 
 def discover_other_cold_sources(workspace: Path, cold: Path, *, catalog, cursor='', limit=16,
-                                disposition=None):
+                                disposition=None, max_checked=128, with_cursor=False):
     """Rotate a bounded batch through other immutable D heads.
 
     This includes older per-folder and study releases without repeatedly
@@ -432,6 +661,9 @@ def discover_other_cold_sources(workspace: Path, cold: Path, *, catalog, cursor=
     separate retirement owner before any old name is removed.
     """
     from stockagent.data_sync.testing_disposition import manifest_discarded
+    if (type(max_checked) is not int or not 1 <= max_checked <= 128
+            or type(limit) is not int or not 1 <= limit <= 1024 or type(with_cursor) is not bool):
+        raise SnapshotError('invalid cold discovery bounds')
     registered = {item.get('dataset') for item in catalog}
     root = cold/'heads'
     if root.is_symlink() or not root.is_dir() or root.resolve(strict=True) != root:
@@ -439,13 +671,17 @@ def discover_other_cold_sources(workspace: Path, cold: Path, *, catalog, cursor=
     names = sorted(item.name for item in root.iterdir() if not item.is_symlink() and item.is_dir())
     if len(names) > 100000:
         raise SnapshotError('cold head namespace exceeds the bounded sweep')
-    start = next((index for index, name in enumerate(names) if name > cursor), 0)
-    ordered = names[start:] + names[:start]
-    result, last = [], cursor
-    for name in ordered:
+    start = next((index for index, name in enumerate(names) if name > cursor), len(names))
+    if start == len(names):
+        start = 0
+    ordered = names[start:] if with_cursor else names[start:] + names[:start]
+    result, last, checked = [], cursor, 0
+    for name in ordered[:max_checked]:
+        checked += 1
         last = name
-        if (name in registered or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,127}', name)
-                or any(token in name.lower() for token in ('finlab', 'finmind', 'tej', 'factorized'))):
+        if (name in registered or not valid_dataset_slug(name)
+                or (not immutable_research_repack_registered(name) and
+                    any(token in name.lower() for token in ('finlab', 'finmind', 'tej', 'factorized')))):
             continue
         try:
             latest = resolve_latest_packed(cold, name, require_objects=False)
@@ -457,8 +693,9 @@ def discover_other_cold_sources(workspace: Path, cold: Path, *, catalog, cursor=
                 manifest.get('source', {}).get('snapshot_root_name', ''),
                 manifest.get('metadata', {}).get('source_relative_root', ''),
                 manifest.get('metadata', {}).get('artifact_relative_root', '')))
+            restricted = any(token in (name+' '+origin).lower() for token in ('finlab', 'finmind', 'tej', 'factorized'))
             if (source_layout_confirmed(cold, name, manifest)
-                    or any(token in origin for token in ('finlab', 'finmind', 'tej', 'factorized'))
+                    or (restricted and not immutable_research_repack_allowed(name, manifest))
                     or type(logical) is not int or logical < 0 or type(files) is not int or files < 0):
                 continue
             result.append({'dataset': name,
@@ -469,7 +706,11 @@ def discover_other_cold_sources(workspace: Path, cold: Path, *, catalog, cursor=
                 break
         except (OSError, ValueError, RuntimeError, KeyError, TypeError):
             continue
-    return sorted(result, key=lambda row: (row['logical_bytes'], row['files'], row['dataset'])), last
+    result.sort(key=lambda row: (row['logical_bytes'], row['files'], row['dataset']))
+    if with_cursor:
+        more = checked < len(ordered)
+        return result, last if more else '', more
+    return result, last
 
 
 def validate_entries(rows, workspace: Path, *, allow_generations=False) -> list[dict]:
@@ -480,7 +721,7 @@ def validate_entries(rows, workspace: Path, *, allow_generations=False) -> list[
         if not isinstance(row, dict):
             raise SnapshotError('invalid exact-repack queue member')
         name, sha, source = (row.get(k) for k in ('dataset', 'expected_manifest_sha256', 'source'))
-        if (not isinstance(name, str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,127}', name)
+        if (not valid_dataset_slug(name)
                 or not isinstance(sha, str) or not re.fullmatch(r'[a-f0-9]{64}', sha)
                 or not isinstance(source, str) or not Path(source).is_absolute()
                 or not Path(source).is_relative_to(workspace) or '..' in Path(source).parts):
@@ -494,12 +735,20 @@ def validate_entries(rows, workspace: Path, *, allow_generations=False) -> list[
             expected_path = workspace/'migration/stream-source-repack-v1'/name/sha
             if (Path(source) != expected_path
                     or row.get('origin') == 'private_cold' and name not in stream_repack.PRIVATE_REPACK_DATASETS
+                        and not stream_repack.frozen_provider_state(name)
                     or any(type(row.get(key)) is not int or row[key] < 0
                            for key in ('logical_bytes', 'files'))):
                 raise SnapshotError('invalid streaming-repack queue member')
         if ('dependency_pin_hint' in row and
                 (row['dependency_pin_hint'] is not True or origin != 'private_cold')):
             raise SnapshotError('invalid private dependency hint')
+        if 'historical_snapshot_id' in row:
+            if origin != 'cold':
+                raise SnapshotError('historical source is not a public fixed cold generation')
+            validate_slug(row['historical_snapshot_id'], 'historical snapshot')
+        if 'historical_shared_content' in row and (row['historical_shared_content'] is not True
+                or origin != 'cold' or not row.get('historical_snapshot_id')):
+            raise SnapshotError('historical shared content is not a fixed public version')
         superseded = row.get('superseded_by_manifest_sha256')
         if superseded is not None and (not isinstance(superseded, str)
                 or re.fullmatch(r'[a-f0-9]{64}', superseded) is None or superseded == sha):
@@ -513,13 +762,54 @@ def load_queue(path: Path, workspace: Path) -> list[dict]:
     value = json.loads(path.read_text())
     if not isinstance(value, dict) or value.get('contract') != CONTRACT:
         raise SnapshotError('invalid exact-repack queue')
-    return validate_entries(value.get('entries'), workspace)
+    rows = validate_entries(value.get('entries'), workspace, allow_generations=True)
+    ordinary = [row['dataset'] for row in rows if not row.get('historical_snapshot_id')]
+    if len(set(ordinary)) != len(ordinary):
+        raise SnapshotError('multiple moving-source generations in configured queue')
+    return rows
+
+
+def merge_configured_discovery(rows: list[dict], found: list[dict]) -> list[dict]:
+    """A retained historical version never shadows future moving-source work."""
+    moving = {row['dataset'] for row in rows if not row.get('historical_snapshot_id')}
+    existing = {(row['dataset'],row['expected_manifest_sha256']) for row in rows}
+    return rows+[row for row in found if row['dataset'] not in moving
+                 and (row['dataset'],row['expected_manifest_sha256']) not in existing]
 
 
 def prior_published(root: Path, row: dict) -> bool:
+    from stockagent.data_sync import retained_source_layout, sealed_history_retirement
+    if (row['dataset'] in sealed_history_retirement.SCOPES
+            and sealed_history_retirement.SCOPES[row['dataset']] == row.get('origin')
+            and not row.get('historical_snapshot_id')
+            and sealed_history_retirement.completion(root.parent.parent, row['dataset'], row['expected_manifest_sha256'])):
+        return True
+    if (retained_source_layout.SCOPES.get(row['dataset']) == row.get('origin')
+            and not row.get('historical_snapshot_id')):
+        if retained_source_layout.completion(root.parent.parent, row['dataset'], row['expected_manifest_sha256']) is not None:
+            return True
     directory = root/row['dataset']
     if not directory.is_dir() or directory.is_symlink():
         return False
+    if row.get('origin') == 'private_cold' and not row.get('historical_snapshot_id'):
+        digest = row['expected_manifest_sha256']
+        compact = directory/('compact-'+digest+'.json')
+        if re.fullmatch(r'[a-f0-9]{64}', digest) and compact.is_file() and not compact.is_symlink():
+            proof = json.loads(compact.read_bytes())
+            from stockagent.data_sync import frozen_sqlite_compaction as frozen
+            member=frozen.members().get(row['dataset'])
+            if member and member['manifest_sha256']==digest and (
+                    proof.get('old_reconstructed_sha256')!=digest or
+                    proof.get('new_reconstructed_sha256')!=proof.get('manifest_sha256') or
+                    not (frozen.STATE/(digest+'.handoff.json')).is_file()):
+                return False
+            if (proof.get('contract') == 'stockagent.frozen_sqlite_compaction.v1'
+                    and proof.get('dataset') == row['dataset'] and proof.get('old_manifest_sha256') == digest
+                    and proof.get('original_consistent_state_unchanged') is True
+                    and proof.get('old_release_removed') is False
+                    and re.fullmatch('[a-f0-9]{64}', str(proof.get('manifest_sha256','')))
+                    and proof['manifest_sha256'] != digest):
+                return True
     receipts = list(directory.glob('*.json'))
     if len(receipts) > 256:
         raise SnapshotError('too many repack receipts for one dataset')
@@ -533,7 +823,9 @@ def prior_published(root: Path, row: dict) -> bool:
         if not isinstance(receipt, dict):
             continue
         if (receipt.get('contract') == 'stockagent.source_local_exact_repack.v1'
-                and receipt.get('state') == 'new_D_head_committed_from_exact_E_source'
+                and receipt.get('state') in ('new_D_head_committed_from_exact_E_source',
+                    'historical_D_version_committed_from_exact_E_source')
+                and (receipt.get('moving_head_updated') is False) == ('historical_snapshot_id' in row)
                 and receipt.get('dataset') == row['dataset']
                 and (receipt.get('private') is True) == (row.get('origin') == 'private_cold')
                 and receipt.get('old_manifest_sha256') == row['expected_manifest_sha256']
@@ -560,10 +852,12 @@ def discover_pending_retirements(root: Path) -> list[dict]:
                     continue
                 old = value.get('old_manifest_sha256')
                 size = value.get('logical_bytes')
-                from stockagent.data_sync import private_subset_reuse as subset
+                from stockagent.data_sync import private_subset_reuse as subset, repack_retirement
+                legacy = repack_retirement.legacy_e_pair(value)
                 if (value.get('contract') != 'stockagent.source_local_exact_repack.v1'
-                        or value.get('state') != 'new_D_head_committed_from_exact_E_source'
-                        or value.get('source_mode') not in {'D_streamed_to_E_dataset_pack', subset.SOURCE_MODE}
+                        or value.get('state') not in ('new_D_head_committed_from_exact_E_source',
+                            'historical_D_version_committed_from_exact_E_source')
+                        or (not legacy and value.get('source_mode') not in {'D_streamed_to_E_dataset_pack', subset.SOURCE_MODE})
                         or (value.get('source_mode') == subset.SOURCE_MODE
                             and (value.get('private') is not True or directory.name not in subset.REVIEWED_PAIRS))
                         or (value.get('private') is True and directory.name not in stream_repack.PRIVATE_REPACK_DATASETS)
@@ -571,9 +865,11 @@ def discover_pending_retirements(root: Path) -> list[dict]:
                         or not isinstance(old, str) or not re.fullmatch(r'[a-f0-9]{64}', old)
                         or type(size) is not int or size < 0):
                     continue
-                if value.get('old_release_removed') is False:
+                if value.get('old_release_removed') is False or (legacy and value.get('old_release_removed') is True):
                     mode = 'direct'
                 elif value.get('old_release_removed') is True:
+                    if value.get('state') == 'historical_D_version_committed_from_exact_E_source':
+                        continue  # Retained research history is deliberately pinned, not a moving sweep anchor.
                     next_epoch = value.get('history_sweep_next_epoch', 0)
                     if type(next_epoch) not in (int, float) or next_epoch > time.time():
                         continue
@@ -582,6 +878,28 @@ def discover_pending_retirements(root: Path) -> list[dict]:
                     continue
                 row = {'dataset': directory.name, 'old_manifest_sha256': old,
                        'logical_bytes': size, 'mode': mode}
+                if mode == 'history':
+                    if valid_dataset_slug(value.get('new_snapshot_id')):
+                        row['committed_history_head'] = {'snapshot_id':value['new_snapshot_id'],
+                                                         'manifest_sha256':path.stem}
+                    sweep = value.get('history_retirement') or {}
+                    repair = sweep.get('missing_anchor_repair') if isinstance(sweep, dict) else None
+                    if (isinstance(repair, dict) and repair.get('contract') ==
+                            'stockagent.missing_anchor_exact_coverage_repair.v1'
+                            and repair.get('apply') is True and repair.get('state') == 'no_unpinned_history'
+                            and repair.get('repair_scope') == 'remaining_history'
+                            and repair.get('original_release_removed') is True
+                            and repair.get('dataset') == directory.name and repair.get('original_repack_sha256') == old
+                            and repair.get('missing_anchor_manifest_sha256') == path.stem
+                            and repair.get('identity_sha256') == stream_repack._identity(repair)
+                            and valid_dataset_slug(repair.get('fixed_anchor_snapshot_id'))
+                            and re.fullmatch('[a-f0-9]{64}', str(repair.get('fixed_anchor_manifest_sha256')))):
+                        row['empty_history_repair'] = {key:repair[key] for key in (
+                            'identity_sha256', 'fixed_anchor_manifest_sha256', 'fixed_anchor_snapshot_id')}
+                if (mode == 'direct' and value.get('state') == 'historical_D_version_committed_from_exact_E_source'
+                        and value.get('packed_format') == 'historical-shared-v1'
+                        and re.fullmatch('[a-f0-9]{64}',str(value.get('streaming_D_readback','')))):
+                    row['shared_historical_content'] = True
                 if value.get('private') is True:
                     row['private'] = True
                 result.append(row)
@@ -592,6 +910,7 @@ def discover_pending_retirements(root: Path) -> list[dict]:
     # individual owner still checks actual shared objects, heads and pins.
     # Older histories keep ascending order for their round-robin cursor.
     return sorted(result, key=lambda row: (row['mode'] != 'direct',
+        not row.get('shared_historical_content',False),
         -row['logical_bytes'] if row['mode'] == 'direct' else row['logical_bytes'],
         row['dataset'], row['old_manifest_sha256']))
 
@@ -624,7 +943,7 @@ def discover_prepared_history_retirements(root: Path) -> list[dict]:
             continue
         try:
             name, digest = item.get('dataset'), item.get('expected_manifest_sha256')
-            if (not isinstance(name, str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,127}', name)
+            if (not valid_dataset_slug(name)
                     or not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest)
                     or item['origin'] == 'private_cold' and name not in stream_repack.PRIVATE_REPACK_DATASETS):
                 raise SnapshotError('invalid prepared history identity')
@@ -769,7 +1088,7 @@ def discover_latest_shared_objects(root: Path) -> list[dict]:
 
 
 def run_one_retirement(root: Path, *, on_selected=None, positive_pin_hints=None,
-                       busy_publication_scopes=None) -> bool:
+                       observe_publication_scopes=None) -> bool:
     """Let either scheduler attempt one retirement under the same local owner."""
     root = Path(root).absolute()
     if root.is_symlink() or not root.is_dir() or root.resolve(strict=True) != root:
@@ -783,7 +1102,7 @@ def run_one_retirement(root: Path, *, on_selected=None, positive_pin_hints=None,
             return False
         return _run_one_retirement_owned(root, on_selected=on_selected,
                                          positive_pin_hints=positive_pin_hints,
-                                         busy_publication_scopes=busy_publication_scopes)
+                                         observe_publication_scopes=observe_publication_scopes)
     finally:
         os.close(descriptor)
 
@@ -825,9 +1144,10 @@ def positive_pin_hint_applies(hints, row: dict, now: float) -> bool:
     """Use a fresh exact positive only for scheduling, never as deletion proof."""
     if not isinstance(hints, dict):
         return False
-    stamp, keys = hints.get('observed_at_epoch'), hints.get('keys')
+    scope = 'private_keys' if row.get('private') is True else 'keys'
+    stamp, keys = hints.get('observed_at_epoch'), hints.get(scope)
     if (type(stamp) not in (int, float) or not isinstance(keys, frozenset) or len(keys) > 4096
-            or row.get('mode') != 'direct' or row.get('private') is True):
+            or row.get('mode') != 'direct'):
         return False
     try:
         if not math.isfinite(stamp) or not 0 <= now-stamp <= PIN_HINT_MAX_AGE_SECONDS:
@@ -897,12 +1217,262 @@ def _retirement_publication_scopes(row: dict) -> frozenset[str]:
     return frozenset({'private' if row.get('private') is True else 'public'})
 
 
+def prior_ordinary_retirement(root: Path, row: dict, *, cached=None):
+    """Read a prior owner's exact completion; never authorize new deletion."""
+    if row.get('mode') != 'direct':
+        return None
+    try:
+        from scripts.retire_stream_repacked_release import completed_ordinary_retirement
+        cold = Path('/srv/stockagent-packed')
+        private = row.get('private') is True
+        if private:
+            cold = cold/'.local-state/private-history'
+        stage = root.parent/'stream-source-repack-v1'/row['dataset']/row['old_manifest_sha256']
+        return completed_ordinary_retirement(cold, stage, row['dataset'], row['old_manifest_sha256'],
+                                            private=private, cached=cached)
+    except (OSError, ValueError, KeyError, TypeError, SnapshotError):
+        # An absent/unverified proof restores the original full owner path.
+        return None
+
+
+def _empty_history_namespace(stage, authority, name, expected, heads):
+    from stockagent.data_sync import superseded_repack_history
+    from stockagent.data_sync.packed_object_placement import regular_document
+    key = (authority,name)
+    if key not in heads:
+        directories = (authority/'heads'/name,authority/'manifests'/name)
+        before = [stream_repack._signature(d) for d in directories]
+        sole = superseded_repack_history._sole_current_head(authority,name)
+        heads[key] = sole if before==[stream_repack._signature(d) for d in directories] else None
+    if heads[key] != expected or stage.resolve(strict=True) != stage:
+        return False
+    repairs = stage/'missing-anchor-repair'
+    if repairs.is_symlink():
+        return False
+    for directory in (stage, *(sorted(repairs.iterdir()) if repairs.exists() else ())):
+        if directory.is_symlink() or not directory.is_dir():
+            return False
+        for journal in directory.glob('*retirement*.json'):
+            if not journal.name.startswith('retirement-plan-') and regular_document(journal).get('state') != 'completed':
+                return False
+    return True
+
+
+def completed_head_only_sweep(root,row,heads,prior,*,cold=Path('/srv/stockagent-packed')):
+    """Recheck the D namespace, reusing only a fully verified, unchanged direct retirement plan."""
+    from stockagent.data_sync import repack_retirement
+    from stockagent.data_sync.packed_object_placement import regular_document
+
+    head = row.get('committed_history_head')
+    if row.get('mode')!='history' or not isinstance(head,dict) or row.get('empty_history_repair'):
+        return None
+    try:
+        name = validate_slug(row['dataset'],'history dataset')
+        old, new = row['old_manifest_sha256'], head['manifest_sha256']
+        if (not all(re.fullmatch('[a-f0-9]{64}',sha) for sha in (old,new)) or old==new
+                or not valid_dataset_slug(head['snapshot_id'])):
+            return None
+        stage = root.parent/'stream-source-repack-v1'/name/old
+        authority = cold/'.local-state/private-history' if row.get('private') is True else cold
+        if not _empty_history_namespace(stage,authority,name,head,heads):
+            return None
+        journal = stage/'retirement.json'
+        stamp = regular_document(journal)
+        sha = stamp.get('plan_sha256')
+        if (stamp.get('contract')!=repack_retirement.CONTRACT or stamp.get('state')!='completed'
+                or stamp.get('dataset')!=name or stamp.get('old_manifest_sha256')!=old
+                or stamp.get('new_manifest_sha256')!=new or not re.fullmatch('[a-f0-9]{64}',str(sha))
+                or stamp.get('plan_ref')!='retirement-plan-'+sha+'.json'):
+            return None
+        plan = stage/stamp['plan_ref']
+        if plan.resolve(strict=True)!=plan:
+            return None
+        signatures = [stream_repack._signature(p) for p in (journal,plan)]
+        token = stream_repack._identity({'dataset':name,'old':old,'head':head,'plan':sha,'files':signatures})
+        if token!=prior:
+            full = repack_retirement.load_journal(journal)
+            if (full.get('plan_sha256')!=sha or full['plan'].get('new_snapshot_id')!=head['snapshot_id']
+                    or not valid_dataset_slug(full['plan'].get('old_snapshot_id'))
+                    or full['plan']['old_snapshot_id']==head['snapshot_id']
+                    or len(full['removed'])!=len(full['plan']['items'])
+                    or signatures!=[stream_repack._signature(p) for p in (journal,plan)]):
+                return None
+        return token
+    except (OSError,ValueError,TypeError,KeyError,SnapshotError):
+        return None
+
+
+def still_empty_repaired_history(root, row, heads, *, cold=Path('/srv/stockagent-packed')):
+    """Reuse a completed empty sweep only while the single D generation still agrees."""
+    from stockagent.data_sync import packed_snapshots
+    from stockagent.data_sync.packed_object_placement import regular_document
+
+    binding = row.get('empty_history_repair')
+    if row.get('mode') != 'history' or not isinstance(binding, dict):
+        return False
+    try:
+        name = validate_slug(row['dataset'], 'empty history dataset')
+        old = packed_snapshots._validate_hash(row['old_manifest_sha256'], 'empty history original')
+        expected = packed_snapshots._validate_hash(binding['fixed_anchor_manifest_sha256'], 'empty history head')
+        snapshot = validate_slug(binding['fixed_anchor_snapshot_id'], 'empty history snapshot')
+        stage = root.parent/'stream-source-repack-v1'/name/old
+        fixed = stage/'missing-anchor-repair'/expected
+        if fixed.resolve(strict=True) != fixed:
+            return False
+        proof = regular_document(fixed/'repair.json')
+        if (proof.get('identity_sha256') != binding['identity_sha256']
+                or stream_repack._identity(proof) != binding['identity_sha256']
+                or proof.get('fixed_anchor_manifest_sha256') != expected
+                or proof.get('fixed_anchor_snapshot_id') != snapshot or proof.get('original_repack_sha256') != old
+                or proof.get('dataset') != name or proof.get('state') != 'no_unpinned_history'):
+            return False
+        # A manifest may already be gone while a transaction still has object
+        # unlinks to finish. Its original owner must drain that journal first.
+        authority = cold/'.local-state/private-history' if row.get('private') is True else cold
+        return _empty_history_namespace(stage,authority,name,{'snapshot_id':snapshot,'manifest_sha256':expected},heads)
+    except (OSError, ValueError, KeyError, TypeError, SnapshotError):
+        return False
+
+
+def _reconcile_completed_retirements(root, pending, prior):
+    """Check independent D namespaces concurrently before choosing one retirement."""
+    groups = {}
+    for index, row in enumerate(pending):
+        if row['mode'] in {'direct', 'history'}:
+            groups.setdefault((row['dataset'], row.get('private') is True), []).append((index, row))
+
+    def check_group(entries):
+        heads = {}
+        complete = {}
+        for index, row in entries:
+            previous = prior.get((row['dataset'], row['old_manifest_sha256'], row['mode']), {})
+            if row['mode'] == 'direct':
+                cached = previous.get('prior_ordinary_retirement')
+                proof = prior_ordinary_retirement(root, row, cached=cached if isinstance(cached, dict) else None)
+                if proof is not None:
+                    complete[index] = reconciled_retirement_state(row, proof)
+                continue
+            plan = completed_head_only_sweep(root, row, heads, previous.get('completed_direct_plan'))
+            if plan or still_empty_repaired_history(root, row, heads):
+                complete[index] = {**row, 'state': 'completed', 'reason': 'no_unpinned_history',
+                                   **({'completed_direct_plan': plan} if plan else {}),
+                                   'deleted_bytes': 0, 'deleted_objects': 0, 'estimated_reclaimed_bytes': 0}
+        return complete
+
+    if len(groups) < 2:
+        return check_group(next(iter(groups.values()), ()))
+    from stockagent.data_sync.repack_retirement import MANIFEST_STAT_WORKERS
+    # A dataset and its authority stay together so repeated receipts share
+    # the same observation. Child retirement and its owner checks stay serial.
+    with ThreadPoolExecutor(max_workers=MANIFEST_STAT_WORKERS, thread_name_prefix='retirement-history') as pool:
+        return {index: row for completed in pool.map(check_group, groups.values())
+                for index, row in completed.items()}
+
+
+def reconciled_retirement_state(row: dict, proof: dict) -> dict:
+    return {**row, 'state': 'completed', 'prior_ordinary_retirement': proof,
+            'deleted_bytes': 0, 'deleted_objects': 0, 'estimated_reclaimed_bytes': 0}
+
+
+def _history_anchor_metadata(root: Path, row: dict, *, cold=Path('/srv/stockagent-packed')):
+    """Bind one public history request for scheduling only, never for unlink."""
+    if row.get('mode') != 'history' or row.get('private') is True:
+        return None
+    from stockagent.data_sync.packed_member_stream import read_stable_bytes
+    name = validate_slug(row.get('dataset'), 'history dataset')
+    old = row.get('old_manifest_sha256')
+    if not isinstance(old, str) or re.fullmatch('[a-f0-9]{64}', old) is None:
+        raise SnapshotError('history scheduling generation differs')
+    stage = root.parent/'stream-source-repack-v1'/name/old
+    if stage.is_symlink() or stage.resolve(strict=True) != stage:
+        raise SnapshotError('history scheduling stage redirected')
+    install = json.loads(read_stable_bytes(stage/'install.json', maximum=1024**2))
+    new = install.get('new_manifest_sha256') if isinstance(install, dict) else None
+    if (not isinstance(new, str) or re.fullmatch('[a-f0-9]{64}', new) is None
+            or install.get('contract') != stream_repack.CONTRACT+'.install'
+            or install.get('dataset') != name or install.get('old_manifest_sha256') != old):
+        raise SnapshotError('history scheduling install identity differs')
+    path = root/name/(new+'.json')
+    receipt = json.loads(read_stable_bytes(path, maximum=1024**2))
+    if (not isinstance(receipt, dict) or receipt.get('contract') != 'stockagent.source_local_exact_repack.v1'
+            or receipt.get('state') != 'new_D_head_committed_from_exact_E_source'
+            or receipt.get('dataset') != name or receipt.get('old_manifest_sha256') != old
+            or receipt.get('new_manifest_sha256') != new or receipt.get('old_release_removed') is not True):
+        raise SnapshotError('history scheduling receipt identity differs')
+    snapshot = validate_slug(receipt.get('new_snapshot_id'), 'history replacement')
+    if install.get('snapshot_id') != snapshot:
+        raise SnapshotError('history scheduling replacement differs')
+    return {'stage': stage, 'cold': Path(cold), 'dataset': name, 'old_sha': old,
+            'anchor': Path(cold)/'manifests'/name/(snapshot+'.json')}
+
+
+def history_anchor_missing(root: Path, row: dict, *, cold=Path('/srv/stockagent-packed')) -> bool:
+    """A positive missing-name hint can avoid prefetch; unknown retains fallback."""
+    try:
+        bound = _history_anchor_metadata(root, row, cold=cold)
+        return bound is not None and not os.path.lexists(bound['anchor'])
+    except (OSError, ValueError, KeyError, TypeError, SnapshotError):
+        return False
+
+
+def history_dependency_generation(root: Path, row: dict, *, cold=Path('/srv/stockagent-packed')):
+    """Observe bounded metadata dependencies, not raw data or recovery evidence.
+
+    Head/name and original successor-proof changes wake an unchanged failure.
+    A periodic full retry also covers dependencies outside this observation.
+    Unknown, busy, redirected or oversized namespaces never extend the wait.
+    """
+    try:
+        bound = _history_anchor_metadata(root, row, cold=cold)
+        if bound is None:
+            return None
+        name, stage = bound['dataset'], bound['stage']
+        paths = [(bound['cold']/'manifests'/name, 0), (bound['cold']/'heads'/name, 0),
+                 (stage, 0), (root/name, 0),
+                 (root.parent/'handoff-index-archive-v1'/name, 2)]
+        observed, count = [], 0
+        def visit(path, depth, descend=True):
+            nonlocal count
+            count += 1
+            if count > 1024:
+                raise SnapshotError('history scheduling metadata exceeds bounds')
+            try:
+                before = path.lstat()
+            except FileNotFoundError:
+                observed.append([str(path), None]); return
+            if path.is_symlink() or path.resolve(strict=True) != path:
+                raise SnapshotError('history scheduling dependency redirected')
+            signature = [before.st_dev, before.st_ino, before.st_mode, before.st_size,
+                         before.st_mtime_ns, before.st_ctime_ns]
+            observed.append([str(path), signature])
+            if stat.S_ISDIR(before.st_mode) and descend:
+                with os.scandir(path) as entries:
+                    children = []
+                    for entry in entries:
+                        if len(children)+count >= 1024:
+                            raise SnapshotError('history scheduling namespace exceeds bounds')
+                        children.append(Path(entry.path))
+                for child in sorted(children):
+                    visit(child, depth-1, descend=depth > 0)
+            elif not stat.S_ISDIR(before.st_mode) and not stat.S_ISREG(before.st_mode):
+                raise SnapshotError('history scheduling dependency is not metadata')
+            after = path.lstat()
+            if [after.st_dev, after.st_ino, after.st_mode, after.st_size,
+                    after.st_mtime_ns, after.st_ctime_ns] != signature:
+                raise SnapshotError('history scheduling dependency changed during observation')
+        for path, depth in paths:
+            visit(path, depth)
+        value = {'contract': CONTRACT+'.history-retry-dependency.v1', 'dataset': name,
+                 'old_manifest_sha256': bound['old_sha'], 'metadata': observed,
+                 'scheduling_sha256': HISTORY_SCHEDULING_SHA256}
+        return hashlib.sha256(_canonical_json_bytes(value)).hexdigest()
+    except (OSError, ValueError, KeyError, TypeError, SnapshotError):
+        return None
+
+
 def _run_one_retirement_owned(root: Path, *, on_selected=None, positive_pin_hints=None,
-                              busy_publication_scopes=None) -> bool:
+                              observe_publication_scopes=None) -> bool:
     """Perform one exact retirement using the canonical storage owners."""
-    if busy_publication_scopes is not None and (not isinstance(busy_publication_scopes, (set, frozenset))
-            or not busy_publication_scopes.issubset({'public', 'private'})):
-        raise SnapshotError('invalid retirement publication scheduling hint')
     pending = (discover_latest_retirements(root) + discover_latest_shared_objects(root)
                + discover_semantic_retirements(root) + discover_pending_retirements(root)
                + discover_prepared_history_retirements(root))
@@ -919,7 +1489,6 @@ def _run_one_retirement_owned(root: Path, *, on_selected=None, positive_pin_hint
     prior = {(row.get('dataset'), row.get('old_manifest_sha256'), row.get('mode', 'direct')): row
              for row in previous_entries if isinstance(row, dict) and isinstance(row.get('dataset'), str)
              and isinstance(row.get('old_manifest_sha256'), str) and isinstance(row.get('mode', 'direct'), str)}
-    now = time.time()
     states = []
     last_history = previous.get('last_history_sort_key')
     if (not isinstance(last_history, list) or len(last_history) != 3
@@ -929,10 +1498,29 @@ def _run_one_retirement_owned(root: Path, *, on_selected=None, positive_pin_hint
     direct_streak = previous.get('consecutive_direct_attempts', 0)
     if type(direct_streak) is not int or not 0 <= direct_streak <= MAX_CONSECUTIVE_DIRECT_RETIREMENTS:
         direct_streak = 0
-    for row in pending:
+    completed_sweeps = _reconcile_completed_retirements(root, pending, prior)
+    # The public or private writer may have changed during the D census.
+    busy_publication_scopes = observe_publication_scopes() if observe_publication_scopes is not None else None
+    if busy_publication_scopes is not None and (not isinstance(busy_publication_scopes, (set, frozenset))
+            or not busy_publication_scopes.issubset({'public', 'private'})):
+        raise SnapshotError('invalid retirement publication scheduling hint')
+    now = time.time()
+    for index, row in enumerate(pending):
+        if index in completed_sweeps:
+            states.append(completed_sweeps[index])
+            continue
         old = prior.get((row['dataset'], row['old_manifest_sha256'], row['mode']), {})
         retry = old.get('retry_after_epoch')
         cooling = retirement_cooldown_active(old, now)
+        dependency = None
+        if cooling and old.get('reason') == 'history_anchor_missing':
+            recorded = old.get('dependency_recorded_at_epoch')
+            bounded = (type(recorded) in (int, float) and math.isfinite(recorded)
+                       and 0 <= now-recorded < HISTORY_ANCHOR_RECHECK_SECONDS
+                       and retry <= recorded+HISTORY_ANCHOR_RECHECK_SECONDS)
+            dependency = history_dependency_generation(root, row) if bounded else None
+            if dependency is None or dependency != old.get('retirement_dependency_sha256'):
+                cooling = False
         hinted_scopes = _retirement_publication_scopes(row)
         if (cooling and old.get('reason') == 'd_e_owner_busy'
                 and old.get('owner_lock') == 'publication_scope_hint'
@@ -958,10 +1546,17 @@ def _run_one_retirement_owned(root: Path, *, on_selected=None, positive_pin_hint
         if cooling:
             item = {**row, 'state': 'waiting_retry', 'reason': old.get('reason', 'repack_temporary_failure'),
                     'retry_after_epoch': retry, 'execution_sha256': RETIRE_IMPLEMENTATION_SHA256}
+            if isinstance(old.get('missing_anchor_repair'), dict):
+                item.update(missing_anchor_repair=old['missing_anchor_repair'],
+                    retained_unique_versions=old.get('retained_unique_versions', 0),
+                    protected_versions=old.get('protected_versions', 0))
             if isinstance(old.get('handoff_recheck_identity'), str):
                 item['handoff_recheck_identity'] = old['handoff_recheck_identity']
             if old.get('owner_lock') in {'publish_retention_global', 'publication_scope_hint'}:
                 item['owner_lock'] = old['owner_lock']
+            if dependency is not None:
+                item.update(retirement_dependency_sha256=dependency, dependency_checked_at_epoch=now,
+                            dependency_recorded_at_epoch=old['dependency_recorded_at_epoch'])
         elif busy_publication_scopes is not None and hinted_scopes & busy_publication_scopes:
             # Other authority domains remain runnable; never repeatedly spawn
             # children that all need the same currently occupied owner.
@@ -1022,7 +1617,13 @@ def _run_one_retirement_owned(root: Path, *, on_selected=None, positive_pin_hint
     elif chosen['mode'] == 'direct':
         direct_streak = min(MAX_CONSECUTIVE_DIRECT_RETIREMENTS, direct_streak+1)
     save()
-    if on_selected is not None:
+    proof = prior_ordinary_retirement(root, chosen)
+    if proof is not None:
+        chosen.update(reconciled_retirement_state(chosen, proof))
+        last_attempt = {key: chosen[key] for key in ('dataset', 'old_manifest_sha256', 'mode', 'state')}
+        save()
+        return True
+    if on_selected is not None and not history_anchor_missing(root, chosen):
         try:
             _selected_prefetch_with_heartbeat(on_selected, chosen, save)
         except (OSError, ValueError, KeyError, TypeError, SnapshotError) as error:
@@ -1047,7 +1648,7 @@ def _run_one_retirement_owned(root: Path, *, on_selected=None, positive_pin_hint
         result = run_observed(command, on_heartbeat=save, timeout=RETIRE_CHILD_TIMEOUT_SECONDS)
         if result.returncode == 0:
             value = json.loads(result.stdout)
-            if (value.get('state') not in {'completed', 'no_unpinned_history'}
+            if (value.get('state') not in {'completed', 'no_unpinned_history', 'retained_unique_history'}
                     or value.get('dataset') != chosen['dataset']
                     or chosen['mode'] in {'latest', 'semantic', 'dedup'} and (
                         value.get('state') != 'completed' or value.get('apply') is not True
@@ -1062,13 +1663,38 @@ def _run_one_retirement_owned(root: Path, *, on_selected=None, positive_pin_hint
             chosen.update(state='completed', deleted_bytes=value['object_bytes'],
                           deleted_objects=value.get('object_count', value.get('versions_removed', 0)),
                           estimated_reclaimed_bytes=value.get('estimated_allocated_bytes_reclaimed'))
+            if value.get('missing_anchor_repair') is not None:
+                repair = value['missing_anchor_repair']
+                if (chosen['mode'] not in {'history', 'direct'} or not isinstance(repair, dict)
+                        or repair.get('contract') != 'stockagent.missing_anchor_exact_coverage_repair.v1'
+                        or repair.get('identity_sha256') != stream_repack._identity(repair)
+                        or repair.get('dataset') != chosen['dataset']
+                        or repair.get('original_repack_sha256') != chosen['old_manifest_sha256']
+                        or repair.get('original_anchor_recovered') is not False or repair.get('apply') is not True
+                        or repair.get('coverage_contract') != 'stockagent.fixed_inventory_path_coverage.v1.values'
+                        or chosen['mode'] == 'direct' and (
+                            type(repair.get('original_release_removed')) is not bool
+                            or value.get('original_release_removed') is not repair['original_release_removed'])):
+                    raise ValueError('missing-anchor repair result scope differs')
+                chosen.update(missing_anchor_repair=repair,
+                    retained_unique_versions=value.get('coverage_protected_versions', 0),
+                    protected_versions=value.get('protected_versions', 0))
+                if chosen['mode'] == 'direct' and repair.get('original_release_removed') is False:
+                    chosen.update(state='waiting_retry', reason='retirement_original_retained',
+                        retry_after_epoch=time.time()+3600, execution_sha256=RETIRE_IMPLEMENTATION_SHA256)
         else:
             stderr = result.stderr[-2048:]
             reason = ('retirement_source_replication_busy' if 'source-replication-owner.lock' in stderr else
                       'retirement_backup_cycle_busy' if 'cycle.lock' in stderr else
                       'retirement_process_references' if 'running process' in stderr else
                       'retirement_current_head' if 'still a current head' in stderr else
+                      'history_anchor_missing' if chosen['mode'] == 'history'
+                          and 'replacement release missing without a verified fixed successor' in stderr else
+                      'prepared_history_head_changed' if 'prepared history current D head changed' in stderr else
                       'retirement_pinned' if 'pinned' in stderr else
+                      'retirement_workspace_capacity' if any(text in stderr for text in
+                          ('E workspace lacks physical/guest verification headroom',
+                           'packed metadata scratch is below its free-space reserve')) else
                       'd_e_owner_busy' if any(text in stderr.lower() for text in
                           ('busy', 'lock', 'blockingioerror', 'temporarily unavailable')) else
                       'retirement_metadata_retry')
@@ -1082,6 +1708,14 @@ def _run_one_retirement_owned(root: Path, *, on_selected=None, positive_pin_hint
             chosen.update(state='waiting_retry', reason=reason,
                           retry_after_epoch=time.time()+retry_delay,
                           execution_sha256=RETIRE_IMPLEMENTATION_SHA256)
+            if reason == 'history_anchor_missing':
+                dependency = history_dependency_generation(root, chosen)
+                if dependency is not None:
+                    recorded = time.time()
+                    chosen.update(retirement_dependency_sha256=dependency,
+                                  dependency_checked_at_epoch=recorded,
+                                  dependency_recorded_at_epoch=recorded,
+                                  retry_after_epoch=recorded+HISTORY_ANCHOR_RECHECK_SECONDS)
             if chosen['mode'] == 'direct' and reason == 'retirement_pinned' and chosen.get('private') is not True:
                 identity = handoff_completed_identity(root.parent.parent, chosen['dataset'], chosen['old_manifest_sha256'])
                 if identity:
@@ -1150,6 +1784,8 @@ def run_prepared_history_retirement(row, *, on_heartbeat):
 
 def capacity_observation(value: dict, dataset: str, expected: str) -> dict:
     """Keep the last actual D admission figures, separate from current free space."""
+    if not isinstance(value, dict):
+        return {}
     progress = value.get('progress')
     if (value.get('contract') != 'stockagent.stream_source_local_repack.v1.progress'
             or value.get('dataset') != dataset or value.get('expected_manifest_sha256') != expected
@@ -1161,8 +1797,56 @@ def capacity_observation(value: dict, dataset: str, expected: str) -> dict:
     if (any(type(item) is not int or item < 0 for item in (required, free, reserve))
             or type(stamp) not in (int, float) or stamp < 0):
         return {}
+    extra = {}
+    if 'D_install_batch_bytes' in progress:
+        batch = progress['D_install_batch_bytes']
+        if type(batch) is not int or not 0 < batch <= (required+65535)//65536*65536:
+            return {}
+        extra = {'D_install_batch_bytes': batch, 'encoded_bytes_remaining': required}
+        required = batch
     return {'D_required_bytes': required, 'D_observed_free_bytes': free, 'D_reserve_bytes': reserve,
-            'D_shortfall_bytes': max(0, required+reserve-free), 'D_capacity_observed_epoch': stamp}
+            'D_shortfall_bytes': max(0, required+reserve-free), 'D_capacity_observed_epoch': stamp, **extra}
+
+
+def workspace_capacity_observation(value: dict, dataset: str, expected: str, *, now: float) -> dict:
+    progress = value.get('progress')
+    stamp = value.get('observed_at_epoch')
+    if (value.get('contract') != stream_repack.CONTRACT+'.progress' or value.get('dataset') != dataset
+            or value.get('expected_manifest_sha256') != expected or type(stamp) not in (int, float)
+            or not -5 <= now-stamp <= 180 or not isinstance(progress, dict)
+            or progress.get('stage') != 'waiting_E_capacity'):
+        return {}
+    # A lease can end before the next turn. Cache the fixed lower bound only.
+    required = progress.get('E_base_required_available_bytes')
+    available = progress.get('E_available_bytes')
+    if progress.get('E_capacity_contract') != stream_repack.WORKSPACE_CAPACITY_CONTRACT:
+        return {}
+    if type(required) is not int or type(available) is not int or not 0 <= available < required < 2**63:
+        return {}  # Transient concurrent leases are not a persistent floor.
+    return {'E_required_available_bytes': required, 'E_shortfall_bytes': required-available,
+            'E_capacity_contract': stream_repack.WORKSPACE_CAPACITY_CONTRACT,
+            **({'E_migration_scratch_checked': True}
+               if progress.get('E_migration_scratch_checked') is True else {}),
+            **({'E_migration_scratch_floor_bytes': floor}
+               if type(floor := progress.get('E_migration_scratch_floor_bytes')) is int and 0 < floor <= required
+               else {})}
+
+
+def source_subset_owns_stage(row: dict) -> bool:
+    from stockagent.data_sync import private_subset_reuse as subset
+
+    donor = subset.REVIEWED_PAIRS.get(row['dataset'])
+    if donor is None or row.get('origin') != 'private_cold':
+        return False
+    try:
+        intent = subset._stable_document(Path(row['source'])/'intent.json', limit=16384)
+        fixed = intent.get('subset_donor_manifest_sha256')
+        return (isinstance(fixed, str) and re.fullmatch(r'[a-f0-9]{64}', fixed) is not None
+                and intent == {'contract': stream_repack.CONTRACT+'.intent', 'dataset': row['dataset'],
+                               'old_manifest_sha256': row['expected_manifest_sha256'], 'subset_donor': donor,
+                               'subset_donor_manifest_sha256': fixed})
+    except (OSError, ValueError, SnapshotError):
+        return False
 
 
 def prepared_source_observation(row: dict) -> dict:
@@ -1324,7 +2008,8 @@ def prioritize_E_only(rows: list[dict], states: list[dict], E_only: set[tuple[st
 
 
 def carry_prepared_stages(rows: list[dict], previous_entries, workspace: Path,
-                          E_only: set[tuple[str, str]], *, holds=frozenset()) -> list[dict]:
+                          E_only: set[tuple[str, str]], *, holds=frozenset(),
+                          cold: Path | None = None) -> list[dict]:
     """Keep recorded sealed or dedup-planned generations across D scan rotation."""
     if not isinstance(previous_entries, list) or len(previous_entries) > 1024:
         return rows
@@ -1358,8 +2043,55 @@ def carry_prepared_stages(rows: list[dict], previous_entries, workspace: Path,
             if (current is not None and current.get('origin') == candidate['origin']
                     and (name, digest) not in E_only):
                 candidate['superseded_by_manifest_sha256'] = current['expected_manifest_sha256']
+            elif current is None and cold is not None and (name, digest) not in E_only:
+                # A converted current head exits discovery. Its old sealed E
+                # stage must not become installable again merely because no
+                # replacement remains in that work list. Read only canonical
+                # head metadata; this grants no historical retirement proof.
+                try:
+                    authority = (private_history_root(cold, version_policy(ROOT), initialize=False)
+                                 if candidate['origin'] == 'private_cold' else cold)
+                    latest = resolve_latest_packed(authority, name, require_objects=False)
+                    if latest.manifest_sha256 != digest:
+                        candidate['superseded_by_manifest_sha256'] = latest.manifest_sha256
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+                    pass  # Unknown heads return to the original locked worker.
             carried.append(candidate)
     return carried
+
+
+def catalog_source_preparing(workspace: Path, version_root=None) -> str | None:
+    """Avoid a second E build for a source its original catalog owner is publishing."""
+    from scripts.run_private_subset_reuse_queue import LIFECYCLE, _current_operation
+    from stockagent.data_sync.archive_schedule import RESUMABLE_SOURCE_PUBLICATIONS
+    from stockagent.data_sync.dataset_migration import migration_process_identity
+
+    if version_root is None and workspace != Path('/srv/stockagent-workspace'):
+        return None
+    try:
+        _, progress = _current_operation(version_root if version_root is not None else LIFECYCLE)
+        owner = progress['runtime_owner']
+        name, attempt = owner['active_dataset'], owner['active_attempt_id']
+        if name not in RESUMABLE_SOURCE_PUBLICATIONS or not attempt:
+            return None
+        source = progress['datasets'][name]
+        if (source.get('state') == 'processing' and source.get('attempt_id') == attempt
+                and source.get('domain') == 'host_private'
+                and all(owner.get(k) == v for k, v in migration_process_identity(owner['pid']).items())):
+            return name
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, SnapshotError):
+        pass
+    return None
+
+
+def _approved_scratch_row(row, *, borrow_reserve=False):
+    from scripts.run_stream_packed_repack import private_E_scratch_scope
+
+    if row.get('historical_snapshot_id'):
+        return False
+    return (borrow_reserve and row.get('origin') in {'cold', 'private_cold'}
+            or private_E_scratch_scope(row['dataset'], row['expected_manifest_sha256'],
+                                       private=row.get('origin') == 'private_cold'))
 
 
 def main(*, on_result=None) -> int:
@@ -1382,13 +2114,25 @@ def main(*, on_result=None) -> int:
         # build wait through several full retirement retry windows.
         discovery_path = root/'discovered-sources.json'
         disposition = testing_disposition()
+        cold = Path('/srv/stockagent-packed')
+        state_path = root/'queue-status.json'
+        try:
+            old = json.loads(state_path.read_text()) if not state_path.is_symlink() else {}
+        except (OSError, ValueError):
+            old = {}
+        if not isinstance(old, dict):
+            old = {}
+        old_entries = old.get('entries')
+        if (old.get('contract') != CONTRACT+'.status'
+                or not isinstance(old_entries, list) or len(old_entries) > 1024):
+            old_entries = []
         try:
             discovery = json.loads(discovery_path.read_text()) if not discovery_path.is_symlink() else {}
-            if not discovery_is_fresh(discovery, time.time(), disposition=disposition):
+            if (not discovery_is_fresh(discovery, time.time(), disposition=disposition)
+                    or retained_head_changed(workspace, cold, old_entries)):
                 raise ValueError('refresh discovery')
             found = validate_entries(discovery.get('entries'), workspace)
         except (OSError, ValueError, SnapshotError):
-            cold = Path('/srv/stockagent-packed')
             catalog = _load_catalog(DEFAULT_CATALOG)
             fixed = discover_fixed_sources(workspace, cold, catalog=catalog)
             private_errors = []
@@ -1398,27 +2142,35 @@ def main(*, on_result=None) -> int:
             private_names = {row['dataset'] for row in private}
             found = private + [row for row in fixed if row['dataset'] not in private_names]
             fixed_names = {row['dataset'] for row in found}
-            found += [row for row in discover_cold_sources(workspace, cold, catalog=catalog)
+            cold_catalog = fixed_cold_discovery_catalog(catalog)
+            found += [row for row in discover_cold_sources(workspace, cold, catalog=cold_catalog)
                              if row['dataset'] not in fixed_names]
-            others, cursor = discover_other_cold_sources(workspace, cold, catalog=catalog,
+            others, cursor, extra_more = discover_other_cold_sources(workspace, cold, catalog=cold_catalog,
                                                         cursor=str(discovery.get('extra_cursor', '')),
-                                                        disposition=disposition)
+                                                        disposition=disposition, with_cursor=True)
             present = {row['dataset'] for row in found}
             found = validate_entries(found + [row for row in others if row['dataset'] not in present], workspace)
             atomic_write_json(discovery_path, {'contract': DISCOVERY_CONTRACT, 'entries': found,
                 'private_source_enrollment_sha256': private_source_enrollment_sha(),
                 'testing_disposition_identity_sha256': disposition.get('identity_sha256') if disposition else None,
-                'extra_cursor': cursor, 'extra_has_more': len(others) == 16,
+                'extra_cursor': cursor, 'extra_has_more': extra_more,
                 'private_cursor': private_cursor, 'private_has_more': private_more,
                 'private_errors': private_errors,
                 'observed_at_epoch': time.time(), 'next_scan_epoch': time.time()+900}, durable=True)
-            discovery = {'extra_cursor': cursor, 'extra_has_more': len(others) == 16,
+            discovery = {'extra_cursor': cursor, 'extra_has_more': extra_more,
                          'private_cursor': private_cursor, 'private_has_more': private_more,
                          'private_errors': private_errors, 'next_scan_epoch': time.time()+900}
-        configured = {row['dataset'] for row in rows}
-        rows = validate_entries(rows + [row for row in found if row['dataset'] not in configured], workspace)
+        rows = validate_entries(merge_configured_discovery(rows,found), workspace,
+                                allow_generations=True)
         discovered = {(row['dataset'], row['expected_manifest_sha256']) for row in rows}
         E_only = staged_head_capacity_relief.E_only_pending_generations(workspace)
+        from stockagent.data_sync import frozen_sqlite_compaction as frozen
+        for fixed in frozen.pending_selections(workspace):
+            identity=fixed['dataset'],fixed['expected_manifest_sha256']
+            if identity not in discovered:
+                validate_entries([fixed],workspace)
+                rows.append(fixed)
+                discovered.add(identity)
         # A bounded discovery cursor may have moved past an interrupted
         # generation. Recover its exact original prepared identity directly.
         for name, digest in sorted(E_only):
@@ -1448,20 +2200,9 @@ def main(*, on_result=None) -> int:
             # hold. Do not infer supersession from its cached generation; the
             # canonical publisher checks the current head before any change.
             rows.append(planned)
-        state_path = root/'queue-status.json'
-        try:
-            old = json.loads(state_path.read_text()) if not state_path.is_symlink() else {}
-        except (OSError, ValueError):
-            old = {}
-        if not isinstance(old, dict):
-            old = {}
-        old_entries = old.get('entries')
-        if not isinstance(old_entries, list) or len(old_entries) > 1024:
-            old_entries = []
-        if old.get('contract') != CONTRACT+'.status':
-            old_entries = []
         holds = effective_generation_holds(workspace)
-        rows = validate_entries(carry_prepared_stages(rows, old_entries, workspace, E_only, holds=holds), workspace,
+        rows = validate_entries(carry_prepared_stages(rows, old_entries, workspace, E_only, holds=holds,
+                                cold=Path('/srv/stockagent-packed')), workspace,
                                 allow_generations=True)
         queue_identity = hashlib.sha256(json.dumps({'rows': rows, 'holds': sorted(holds),
             'private_errors': discovery.get('private_errors', [])},
@@ -1477,12 +2218,32 @@ def main(*, on_result=None) -> int:
         states = []
         chosen = None
         now = time.time()
+        catalog_source = catalog_source_preparing(workspace)
         installer_busy = prepared_installer_busy(root)
+        scratch_floor = (workspace_volume.scratch_write_reserve(config, migration=True)
+                         if workspace == Path('/srv/stockagent-workspace') else None)
+        borrow_reserve = scratch_floor is not None and scratch_floor < config['minimum_free_bytes']
+        E_available = shutil.disk_usage(workspace).free
+        physical_E = Path('/mnt/e')
+        if (workspace == Path('/srv/stockagent-workspace') and not physical_E.is_symlink()
+                and physical_E.is_mount()):
+            E_available = min(E_available, shutil.disk_usage(physical_E).free)
         for row in rows:
             name, expected = row['dataset'], row['expected_manifest_sha256']
             prior = reusable_prior(previous, name, expected)
+            scratch_candidate = _approved_scratch_row(row, borrow_reserve=borrow_reserve)
             if prior_published(root, row):
                 item = {'dataset': name, 'expected_manifest_sha256': expected, 'state': 'published'}
+            elif (name, expected) not in E_only and source_subset_owns_stage(row):
+                item = {'dataset': name, 'expected_manifest_sha256': expected, 'state': 'retrying',
+                        'reason': 'subset_pending_turn', 'retry_after_epoch': now+60}
+            elif (name == catalog_source and row.get('origin') == 'private_cold'
+                  and not row.get('historical_snapshot_id') and (name, expected) not in E_only
+                  and not (Path(row['source'])/'prepared.json').is_file()):
+                # Closing an existing sealed generation can still free E. Only
+                # defer another unprepared encoding of the same working source.
+                item = {'dataset': name, 'expected_manifest_sha256': expected, 'state': 'retrying',
+                        'reason': 'source_publication_owner_busy', 'retry_after_epoch': now+60}
             elif (row.get('dependency_pin_hint') is True and (name, expected) not in E_only
                   and prior.get('E_prepared') is not True):
                 # A positive fixed-parent hint prevents writing a duplicate
@@ -1490,7 +2251,7 @@ def main(*, on_result=None) -> int:
                 # hint never authorizes deletion, and discovery refreshes it.
                 item = {'dataset': name, 'expected_manifest_sha256': expected, 'state': 'retrying',
                         'reason': 'relief_pinned', 'retry_after_epoch': now+900}
-            elif row.get('superseded_by_manifest_sha256') and (name, expected) not in E_only:
+            elif row.get('superseded_by_manifest_sha256') and (name, expected) not in E_only and not row.get('historical_snapshot_id'):
                 # Preserve the old sealed source and work on the newly
                 # discovered head. It is never installed over a newer head.
                 item = {'dataset': name, 'expected_manifest_sha256': expected, 'state': 'blocked_mismatch',
@@ -1498,7 +2259,7 @@ def main(*, on_result=None) -> int:
                         'superseded_by_manifest_sha256': row['superseded_by_manifest_sha256']}
             elif (name, expected) not in E_only and (deferred := generation_hold(row, holds, now=now)):
                 item = deferred
-            elif prior.get('reason') == 'source_head_advanced' and (name, expected) in discovered:
+            elif prior.get('reason') == 'source_head_advanced' and ((name, expected) in discovered or row.get('historical_snapshot_id')):
                 # A future discovery may select this exact generation again.
                 # Let the canonical worker check the current head immediately.
                 item = {'dataset': name, 'expected_manifest_sha256': expected, 'state': 'waiting'}
@@ -1507,6 +2268,14 @@ def main(*, on_result=None) -> int:
             elif prior.get('reason') == 'source_duplicate_bloat':
                 # Removing the exact hold is the release signal, not its old
                 # five-minute display clock. Never delete its E checkpoint.
+                item = {'dataset': name, 'expected_manifest_sha256': expected, 'state': 'waiting'}
+                if chosen is None:
+                    chosen = row
+            elif (prior.get('reason') == 'relief_pinned' and row.get('origin') == 'private_cold'
+                  and row.get('dependency_pin_hint') is not True and (name, expected) in discovered):
+                # A fresh exact discovery has removed the scheduling hint.
+                # Do not keep sleeping on its old fifteen-minute display
+                # deadline; the child still fences the source and all owners.
                 item = {'dataset': name, 'expected_manifest_sha256': expected, 'state': 'waiting'}
                 if chosen is None:
                     chosen = row
@@ -1526,6 +2295,28 @@ def main(*, on_result=None) -> int:
                   and isinstance(prior.get('retry_after_epoch'), (int, float))
                   and prior['retry_after_epoch'] > now):
                 item = prior
+            elif (prior.get('reason') == 'workspace_capacity' and scratch_candidate
+                  and (prior.get('E_migration_scratch_floor_bytes') != scratch_floor if borrow_reserve
+                       else prior.get('E_migration_scratch_checked') is not True)
+                  and type(prior.get('E_required_available_bytes')) is int):
+                # Ordinary-floor evidence (including floor + measured growth)
+                # cannot veto a scoped loan. The exact child measures D return
+                # and E admission again; a dynamic denial retains its cooldown.
+                item = {'dataset': name, 'expected_manifest_sha256': expected, 'state': 'waiting'}
+                if chosen is None:
+                    chosen = row
+            elif (prior.get('reason') == 'workspace_capacity' and (name, expected) not in E_only
+                  and not (not borrow_reserve and prior.get('E_migration_scratch_checked') is True and scratch_candidate)
+                  and (row.get('origin') not in ('cold', 'private_cold')
+                       or prior.get('E_capacity_contract') == stream_repack.WORKSPACE_CAPACITY_CONTRACT)
+                  and type(required := prior.get('E_required_available_bytes')) is int
+                  and 0 < required < 2**63 and not (Path(row['source'])/'prepared.json').is_file()):
+                if E_available < required:
+                    item = {**prior, 'E_shortfall_bytes': required-E_available, 'retry_after_epoch': now+60}
+                else:
+                    item = {'dataset': name, 'expected_manifest_sha256': expected, 'state': 'waiting'}
+                    if chosen is None:
+                        chosen = row
             elif isinstance(prior.get('retry_after_epoch'), (int, float)) and prior['retry_after_epoch'] > now:
                 item = prior
             elif deferred := defer_sealed_install(row, prior, installer_busy=installer_busy, now=now):
@@ -1542,9 +2333,16 @@ def main(*, on_result=None) -> int:
                     item['E_foreign_head_staged'] = True
             if prior.get('E_dedup_planned') is True and item.get('state') != 'published':
                 item['E_dedup_planned'] = True
-            item.update({key: row[key] for key in ('origin', 'logical_bytes', 'files') if key in row})
+            item.update({key: row[key] for key in ('origin', 'logical_bytes', 'files', 'historical_snapshot_id',
+                                                  'historical_shared_content') if key in row})
             states.append(item)
-        chosen = prioritize_E_only(rows, states, E_only, installer_busy=installer_busy, current=chosen)
+        frozen_choice=frozen.prioritized(rows,states)
+        scratch_choice = min((row for row, status in zip(rows, states)
+                              if _approved_scratch_row(row, borrow_reserve=borrow_reserve)
+                              and status['state'] == 'waiting'),
+                             key=lambda row: row.get('logical_bytes', 2**63), default=None)
+        chosen = prioritize_E_only(rows, states, E_only, installer_busy=installer_busy,
+                                   current=frozen_choice or scratch_choice or chosen)
         def save(*, next_scan_epoch=None):
             atomic_write_json(state_path, {'contract': CONTRACT+'.status', 'entries': states,
                 'observed_at_epoch': time.time(), 'scope': 'registered_and_bounded_other_D_heads',
@@ -1567,9 +2365,21 @@ def main(*, on_result=None) -> int:
             else:
                 save(next_scan_epoch=min(retries, default=now+900))
             return 0
-        workspace_volume.admit(0, c=config)
         item = next(value for value in states if value['dataset'] == chosen['dataset']
                     and value['expected_manifest_sha256'] == chosen['expected_manifest_sha256'])
+        if (chosen is not frozen_choice and not _approved_scratch_row(chosen, borrow_reserve=borrow_reserve)
+                and not (Path(chosen['source'])/'prepared.json').is_file()):
+            try:
+                workspace_volume.admit(0, c=config)
+            except workspace_volume.WorkspaceHeadroom as error:
+                required = error.minimum_free_bytes + error.requested_growth_bytes
+                available = min(error.guest_available_bytes, error.physical_available_bytes)
+                item.update(state='retrying', reason='workspace_capacity',
+                            E_required_available_bytes=required, E_shortfall_bytes=required-available,
+                            E_capacity_contract=stream_repack.WORKSPACE_CAPACITY_CONTRACT,
+                            retry_after_epoch=time.time()+60)
+                save()
+                return 0
         item['state'] = 'running'
         save()
         if chosen.get('origin') in ('cold', 'private_cold'):
@@ -1579,6 +2389,10 @@ def main(*, on_result=None) -> int:
                        '--progress-file', str(workspace/'migration/stream-source-repack-v1/queue-progress.json')]
             if chosen.get('origin') == 'private_cold':
                 command.append('--private-source')
+            if chosen.get('historical_snapshot_id'):
+                command.extend(['--historical-snapshot-id', chosen['historical_snapshot_id']])
+            if chosen.get('historical_shared_content'):
+                command.append('--historical-shared-content')
         else:
             command = [sys.executable, str(ROOT/'scripts/repack_fixed_release_on_e.py'),
                        '--dataset', chosen['dataset'], '--source', chosen['source'],
@@ -1622,20 +2436,35 @@ def main(*, on_result=None) -> int:
                         if not progress_path.is_symlink() and progress_path.is_file():
                             item.update(capacity_observation(json.loads(progress_path.read_text()),
                                                             chosen['dataset'], chosen['expected_manifest_sha256']))
-                        prepared = stream_repack._prepared_metadata(Path(chosen['source']), chosen['dataset'],
-                                                                    chosen['expected_manifest_sha256'])
-                        item.update(E_prepared=True, prepared_files=prepared['files'],
-                                    prepared_logical_bytes=prepared['logical_bytes'])
-                        # The separate retirement timer sees the sealed source
-                        # in this status after save(). It takes the very same
-                        # retirement owner and does not hold up the next build.
-                        item['prepared_history_queued'] = True
+                        if (Path(chosen['source'])/'prepared.json').is_file():
+                            prepared = stream_repack._prepared_metadata(Path(chosen['source']), chosen['dataset'],
+                                                                        chosen['expected_manifest_sha256'])
+                            item.update(E_prepared=True, prepared_files=prepared['files'],
+                                        prepared_logical_bytes=prepared['logical_bytes'])
+                            # The separate retirement timer sees the sealed source
+                            # in this status after save(). It takes the very same
+                            # retirement owner and does not hold up the next build.
+                            item['prepared_history_queued'] = True
                     except (OSError, ValueError, SnapshotError, KeyError, subprocess.TimeoutExpired) as error:
                         print('prepared history deferred: '+str(error), file=sys.stderr)
             elif 'day-trade priority window' in stderr.lower():
                 item.update(state='retrying', reason='tw_day_trade_priority_window', retry_after_epoch=time.time()+60)
-            elif any(text in stderr.lower() for text in ('no space left', 'capacity reserve', 'insufficient capacity')):
+            elif any(text in stderr.lower() for text in ('placed archive reader rollout','sqlite block decoder awaits')):
+                item.update(state='retrying',reason='repack_reader_rollout',retry_after_epoch=time.time()+60)
+            elif 'd capacity reserve prevents' in stderr.lower():
+                item.update(state='retrying',reason='frozen_D_capacity',retry_after_epoch=time.time()+60)
+            elif 'packed metadata scratch is below its free-space reserve' in stderr.lower():
+                item.update(state='retrying', reason='repack_metadata_capacity', retry_after_epoch=time.time()+120)
+            elif any(text in stderr.lower() for text in ('no space left', 'capacity reserve', 'insufficient capacity',
+                     'filesystem_headroom_exhausted', 'e workspace lacks physical/guest verification headroom')):
                 item.update(state='retrying', reason='workspace_capacity', retry_after_epoch=time.time()+300)
+                try:
+                    from stockagent.data_sync.packed_object_placement import regular_document
+                    observed = regular_document(workspace/'migration/stream-source-repack-v1/queue-progress.json')
+                    item.update(workspace_capacity_observation(observed, chosen['dataset'],
+                                                                chosen['expected_manifest_sha256'], now=time.time()))
+                except (OSError, ValueError, SnapshotError):
+                    pass
             elif any(text in stderr.lower() for text in ('checksum mismatch', 'sha-256 mismatch', 'digest mismatch')):
                 item.update(state='blocked_mismatch', reason='repack_source_integrity',
                             retry_after_epoch=time.time()+1800)

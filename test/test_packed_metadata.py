@@ -29,6 +29,66 @@ def isolated_scratch(tmp_path, monkeypatch):
     return root
 
 
+def test_volatile_index_preserves_rows_and_enforces_page_limit(isolated_scratch):
+    rows = [{'path': f'sample/{index:03d}', 'kind': 'file', 'size': index} for index in range(80)]
+    with MetadataRows(dict, dict, memory_rows=1, volatile_index_bytes=128*1024) as metadata:
+        metadata.extend(reversed(rows))
+        assert list(metadata) == rows
+        assert metadata.lookup('sample/040') == rows[40]
+        assert metadata.census_index() is None
+        assert metadata.serialized_rows_bound() >= sum(len(json.dumps(row)) for row in rows)
+        assert not list(isolated_scratch.iterdir())
+        with pytest.raises(sqlite3.Error) as failure:
+            metadata.append({'path':'extra', 'kind':'file', 'payload':'x'*(256*1024)})
+        assert failure.value.sqlite_errorcode == sqlite3.SQLITE_FULL
+
+
+def test_bybit_public_metadata_budget_admits_both_bound_indexes(monkeypatch):
+    from stockagent.data_sync import packed_sqlite_delta
+
+    gib = 1024**3
+    assert packed.local_migration_metadata_plan('bybit') == (8*gib, 4*gib)
+    monkeypatch.setattr(packed_sqlite_delta, 'resident_memory_headroom', lambda: 24*gib-1)
+    assert not packed.local_migration_metadata_ram_ready('bybit')
+    assert packed.local_migration_metadata_ram_ready('binance')
+    monkeypatch.setattr(packed_sqlite_delta, 'resident_memory_headroom', lambda: 24*gib)
+    assert packed.local_migration_metadata_ram_ready('bybit')
+    assert not packed.local_migration_metadata_ram_ready('unknown')
+
+
+@pytest.mark.parametrize('limit', [1, 32768])
+def test_path_kind_index_matches_full_projection_without_json_work(monkeypatch, limit):
+    from stockagent.data_sync import packed_metadata as metadata
+    values = [{'path': path, 'kind': kind} for path, kind in [
+        ('root', 'directory'), ('root/a', 'file'), ('root/link', 'symlink'),
+        ('雪', 'file'), ('é', 'directory'), ('surrogate\udcff', 'file'), ('Case', 'file')]]
+    with MetadataRows(dict, dict, memory_rows=limit) as original:
+        original.extend(values)
+        expected = {row['path']: original.lookup(row['path']) for row in values}
+    with monkeypatch.context() as patch:
+        patch.setattr(metadata.json, 'dumps', lambda *_a, **_kw: pytest.fail('path/type encoded JSON'))
+        patch.setattr(metadata.json, 'loads', lambda *_a, **_kw: pytest.fail('path/type decoded JSON'))
+        with metadata.PathKindIndex(memory_rows=limit) as indexed:
+            indexed.extend(iter(values))
+            assert len(indexed) == len(values)
+            assert {row['path']: indexed.lookup(row['path']) for row in values} == expected
+            assert indexed.lookup('case') is None and indexed.lookup('missing') is None
+            assert indexed.lookup('root/link')['kind'] != 'file'
+            scratch = Path(indexed._rows._scratch.name) if indexed._rows.spilled else None
+    if scratch is not None:
+        assert not scratch.exists()
+
+
+@pytest.mark.parametrize('bad', [{'path': 'x', 'kind': 'file', 'size': 2},
+                                  {'path': 'x', 'kind': 'unknown'},
+                                  {'path': b'x', 'kind': 'file'}, {}])
+def test_path_kind_index_never_claims_to_store_full_source_metadata(bad):
+    from stockagent.data_sync.packed_metadata import PathKindIndex
+    with PathKindIndex(memory_rows=1) as indexed:
+        with pytest.raises(ValueError, match='exact projection'):
+            indexed.extend([bad])
+
+
 def test_spill_uses_enrolled_e_and_retains_native_reserve(tmp_path, monkeypatch):
     from stockagent.data_sync import workspace_volume
     enrollment = tmp_path / 'enrollment.json'
@@ -52,7 +112,33 @@ def test_spill_uses_enrolled_e_and_retains_native_reserve(tmp_path, monkeypatch)
         rows._next_physical_check = 0
         rows._check_space()
         assert admissions == [0, 0]
+        from stockagent.data_sync import packed_metadata as metadata
+        from types import SimpleNamespace
+        allocated = (scratch / "index.sqlite").stat().st_blocks * 512
+        monkeypatch.setattr(metadata.shutil, "disk_usage", lambda _: SimpleNamespace(free=reserve - 1))
+        with pytest.raises(metadata.MetadataWorkspaceCapacity) as error:
+            rows._check_space()
+        assert error.value.minimum_free_bytes == reserve
+        assert error.value.available_bytes == reserve - 1
+        assert error.value.requested_growth_bytes > allocated
     assert not scratch.exists()
+
+
+def test_compact_spill_preserves_legacy_rows_and_escaped_paths():
+    values = [{'path':name, 'kind':'file', 'census_order':index, 'size':1}
+              for index, name in enumerate(('ordinary', 'quote"', 'new\nline', '日期', 'byte\udcff'))]
+    legacy = values[0]
+    with MetadataRows(lambda entry: entry, dict, memory_rows=1) as rows:
+        rows.extend(values)
+        assert 'path' not in json.loads(rows._db.execute('SELECT data FROM entries WHERE path=?',
+                                  (b'ordinary',)).fetchone()[0])
+        assert rows.lookup('ordinary') == legacy
+        assert rows.lookup('byte\udcff') == values[-1]
+        rows._db.execute('UPDATE entries SET data=? WHERE path=?', (json.dumps(legacy), b'ordinary'))
+        assert list(rows.in_census_order()) == values
+        expected = sorted(values, key=lambda row: row['path'])
+        assert list(rows.in_publication_order()) == list(rows.in_portable_walk_order()) == expected
+        assert rows.take_file_hint('ordinary') == legacy
 
 
 @pytest.mark.parametrize('broken_enrollment', [False, True])
@@ -240,6 +326,59 @@ def test_empty_index_mode_never_adopts_a_populated_census(failed_metadata_index)
     assert scratch.exists() and not receipt.exists()
 
 
+def test_empty_committed_scope_does_not_read_or_claim_discarded_tail(empty_metadata_index, monkeypatch):
+    metadata, scratch, _attempt, receipt = empty_metadata_index
+    from stockagent.data_sync import immutable_cache_files
+    (scratch/'index.sqlite').chmod(0o644)  # Legacy sqlite default under owned 0700 parent.
+    monkeypatch.setattr(immutable_cache_files, 'stable_payload_hash',
+        lambda *_a: pytest.fail('a discarded uncommitted tail was reread'))
+    plan = metadata.plan_failed_metadata_scratch(scratch, empty_index=True, committed_only=True)
+    assert plan['contract'] == 'empty_metadata_index_retirement_v2'
+    assert plan['hash_bytes'] == plan['empty_index_reconstruction']['committed_database_bytes']
+    assert plan['hash_bytes'] <= 65536 and plan['uncommitted_tail_payload_verified'] is False
+    assert metadata.retire_failed_metadata_scratch(plan, receipt)['state'] == 'retired'
+    assert not scratch.exists()
+
+
+@pytest.mark.parametrize('mode', [0o620, 0o660, 0o666])
+def test_empty_metadata_still_rejects_group_or_other_writers(empty_metadata_index, mode):
+    metadata, scratch, _attempt, _receipt = empty_metadata_index
+    (scratch/'index.sqlite').chmod(mode)
+    with pytest.raises(ValueError, match='not private'):
+        metadata.plan_failed_metadata_scratch(scratch, empty_index=True, committed_only=True)
+
+
+def test_original_empty_index_cycle_preserves_unknown_and_recent_then_reclaims_exact(empty_metadata_index):
+    metadata, scratch, _attempt, receipt = empty_metadata_index
+    # The cycle considers disk-backed abandoned tails, not ordinary tiny indexes.
+    with (scratch/'index.sqlite').open('ab') as stream:
+        stream.write(b'abandoned metadata only'*4096)
+    root = scratch.parent
+    unknown = root/'stockagent-packed-metadata-ijklmnop'
+    unknown.mkdir(mode=0o700); (unknown/'index.sqlite').write_bytes(b'unique non-SQLite data'*8192)
+    state = receipt.parent/'maintenance'
+    now = max((scratch/'index.sqlite').stat().st_ctime, (unknown/'index.sqlite').stat().st_ctime)
+    result = metadata.maintain_empty_metadata_scratch(root, state, apply=True, now=now)
+    assert result['candidate_count'] == 0 and scratch.exists() and unknown.exists()
+    result = metadata.maintain_empty_metadata_scratch(root, state, now=now+7200)
+    assert scratch.exists() and any(row['state']=='eligible' for row in result['results'])
+    result = metadata.maintain_empty_metadata_scratch(root, state, apply=True, now=now+7200)
+    assert not scratch.exists() and unknown.exists() and result['allocated_bytes_reclaimed'] > 0
+    assert result['source_data_files_deleted'] == result['cold_objects_deleted'] == 0
+    assert any(row['state']=='retained' for row in result['results'])
+
+
+def test_empty_index_cycle_never_unlinks_a_live_empty_database(empty_metadata_index):
+    metadata, scratch, _attempt, receipt = empty_metadata_index
+    with (scratch/'index.sqlite').open('ab') as handle:
+        handle.write(b'empty trailing pages'*8192)
+    with (scratch/'index.sqlite').open('rb'):
+        result = metadata.maintain_empty_metadata_scratch(scratch.parent, receipt.parent/'maintenance',
+            apply=True, now=(scratch/'index.sqlite').stat().st_ctime+7200)
+    assert scratch.exists() and result['allocated_bytes_reclaimed'] == 0
+    assert 'process reference' in result['results'][0]['reason']
+
+
 @pytest.mark.parametrize('defect', ['other-table', 'application-id', 'user-version', 'freelist', 'corrupt', 'shared', 'extra-member'])
 def test_empty_index_proof_rejects_other_state_and_unknown_bytes(empty_metadata_index, defect):
     metadata, scratch, _attempt, receipt = empty_metadata_index
@@ -388,6 +527,63 @@ def test_index_preserves_sorted_rows_mutations_groups_and_hints(limit, isolated_
         assert not scratch.exists()
 
 
+@pytest.mark.parametrize('limit',[1,32768])
+def test_buffered_publication_keeps_order_and_every_updated_member(limit):
+    values=[record(f'root/{n:05d}',size=n) for n in range(900)]
+    values.extend(record(path) for path in ('root/é','root/雪','root/\udcff'))
+    with MetadataRows(dict,dict,memory_rows=limit) as rows:
+        rows.extend(values);rows.sort(key=lambda row:row['path'])
+        paths=[]
+        for row in rows.in_publication_order():
+            paths.append(row['path']);row['sha256']='a'*64
+            row['storage']={'kind':'pack','object_sha256':'b'*64}
+            rows.update(row,changed_bucket=0)
+        assert paths==sorted(row['path'] for row in values)
+        assert len(paths)==len(set(paths))==len(values)
+        assert all(row.get('sha256')=='a'*64 and row['storage']['object_sha256']=='b'*64 for row in rows)
+        assert not rows._cursors
+
+
+@pytest.mark.parametrize('limit',[1,32768])
+def test_ordered_hints_match_indexed_lookup_and_close_early(limit):
+    values=[record(path) for path in ('a','c','é','雪','\udcff')]
+    values.insert(1,{'path':'b','kind':'directory','mode':0o755})
+    with MetadataRows(dict,dict,memory_rows=limit) as rows:
+        rows.extend(values);rows.sort(key=lambda row:row['path'])
+        paths=['0','a','b','c','d','é','雪','\udcff','\uffff']
+        expected=[rows.take_file_hint(path) for path in paths] if rows.spilled else [
+            next((r for r in values if r['path']==path and r['kind']=='file'),None) for path in paths]
+        with rows.ordered_file_hints() as lookup:
+            assert [lookup(path) for path in paths]==expected
+        assert not rows._cursors
+        with rows.ordered_file_hints() as lookup:
+            lookup('a')
+            with pytest.raises(ValueError,match='strictly increasing'):lookup('a')
+        assert not rows._cursors
+
+
+def test_publisher_dense_spilled_route_and_full_readback(tmp_path,monkeypatch):
+    source=tmp_path/'source';source.mkdir()
+    for n in range(280):(source/f'{n:04d}.bin').write_bytes(f'original-{n}'.encode())
+    cold=tmp_path/'cold'
+    original=packed.MetadataRows
+    class SpilledMetadataRows(original):
+        def __init__(self,*args,**kwargs):
+            super().__init__(*args,**{**kwargs,'memory_rows':1})
+    monkeypatch.setattr(packed,'MetadataRows',SpilledMetadataRows)
+    first=packed.publish_packed_snapshot(cold,'routing-parity',source,node_id='test')
+    (source/'0000.bin').write_bytes(b'new source value')
+    (source/'0001.bin').unlink()
+    (source/'new.bin').write_bytes(b'new member')
+    second=packed.publish_packed_snapshot(cold,'routing-parity',source,node_id='test')
+    assert second.manifest_sha256!=first.manifest_sha256
+    assert packed.verify_packed_snapshot(cold,second,reconstruct_all=True)['independently_reconstructed_files']==280
+    restored=packed.fetch_packed_snapshot(cold,tmp_path/'restored',second)
+    assert {p.name:p.read_bytes() for p in restored.iterdir() if p.is_file()}=={
+        p.name:p.read_bytes() for p in source.iterdir()}
+    packed.verify_packed_snapshot(cold,first,reconstruct_all=True)
+
+
 @pytest.mark.parametrize('limit', [1, 100])
 def test_routed_group_bulk_update_preserves_buckets_sizes_objects_and_order(limit):
     with MetadataRows(dict, dict, memory_rows=limit) as rows:
@@ -420,6 +616,49 @@ def test_spilled_bulk_updates_reject_missing_census_members():
         with pytest.raises(ValueError, match='every census member'):
             rows.update_many(iter([record('a'), record('unknown')]))
         assert len(rows) == 2  # Never insert a missing source to hide failure.
+
+
+def test_incremental_routing_groups_only_current_changes_and_reuses_legacy_index():
+    with MetadataRows(dict, dict, memory_rows=1) as rows:
+        rows.extend(record(f'p{i:03d}') for i in range(250))
+        by_name = {row['path']: row for row in rows}
+        rows.update(by_name['p240'], changed_bucket=9)  # A prior routed census.
+        rows.clear_changed_groups()
+        rows.begin_incremental_routing()
+        rows.update(by_name['p240'], changed_bucket=1)
+        rows.update(by_name['p240'], changed_bucket=-1)
+        rows.update(by_name['p004'], changed_bucket=-1)
+        rows.update(by_name['p008'], changed_bucket=2)
+        by_name['p240']['size'] = 99
+        rows.update_many([by_name['p240']])
+        trace = []
+        rows._db.set_trace_callback(trace.append)
+        assert rows.changed_groups() == [(-1, 2, 106), (2, 1, 7)]
+        assert [item['path'] for item in rows.changed(-1)] == ['p004', 'p240']
+        groups_sql = next(sql for sql in trace if 'GROUP BY' in sql)
+        plan = [entry[3] for entry in rows._db.execute('EXPLAIN QUERY PLAN ' + groups_sql)]
+        assert plan == ['SCAN publication_changes']
+        rows.clear_changed_groups()
+        assert rows.changed_groups() == [] and list(rows.changed(-1)) == []
+
+    with MetadataRows(dict, dict, memory_rows=1) as legacy:
+        legacy.extend([record('a'), record('b')])
+        legacy._db.execute('CREATE INDEX changed_entries ON entries(bucket,path) WHERE bucket IS NOT NULL')
+        legacy.begin_incremental_routing()
+        legacy.update(next(iter(legacy)), changed_bucket=0)
+        assert legacy.changed_groups() == [(0, 1, 7)]
+        assert not legacy._tracking_changes
+
+
+def test_dense_incremental_routing_falls_back_under_an_open_source_cursor():
+    with MetadataRows(dict, dict, memory_rows=1) as rows:
+        rows.extend(record(f'row-{i:04d}') for i in range(400))
+        rows.begin_incremental_routing()
+        for item in rows.in_publication_order():
+            rows.update(item, changed_bucket=1)
+        assert not rows._tracking_changes
+        assert rows.changed_groups() == [(1, 400, 2800)]
+        assert [item['path'] for item in rows.changed(1)] == [f'row-{i:04d}' for i in range(400)]
 
 
 def test_storage_only_sql_does_not_rewrite_the_routing_index():
@@ -518,6 +757,69 @@ def test_memory_pressure_spills_admitted_index_without_losing_any_rows():
         rows.extend(record(f'{number:05}') for number in range(8200))
         assert rows.spilled and len(rows) == 8200
         assert [row['path'] for row in rows] == [f'{number:05}' for number in range(8200)]
+
+
+@pytest.mark.parametrize('limit', [1, 20000])
+@pytest.mark.parametrize('count', [0, 8191, 8192, 8193])
+def test_fused_inventory_validates_all_rows_before_exposing_the_index(monkeypatch, limit, count):
+    manifest = {'schema_version': 1,
+                'source': {'files': 0, 'directories': count, 'symlinks': 0, 'logical_bytes': 0},
+                'archive': {'objects': []}}
+    def values(*_):
+        for number in range(count):
+            yield {'path': f'directory-{number:06}', 'kind': 'directory', 'mode': 0o755}
+    monkeypatch.setattr(packed, '_iter_inventory', values)
+    monkeypatch.setattr(packed, 'METADATA_MEMORY_ROWS', limit)
+    original = packed._validate_inventory
+    checked = []
+    def validate(manifest, entries, **kwargs):
+        # The original validator sees the input stream, not a second decode
+        # of a completed temporary SQLite index.
+        assert not isinstance(entries, MetadataRows)
+        result = original(manifest, entries, **kwargs)
+        checked.append(result['counts'])
+        return result
+    monkeypatch.setattr(packed, '_validate_inventory', validate)
+    with packed._open_inventory(Path('/unused'), manifest, validate=True) as rows:
+        assert checked == [manifest['source']]
+        assert len(rows) == count
+        assert list(rows) == list(values())
+        assert rows.spilled is (count > limit)
+
+
+@pytest.mark.parametrize('failure', ['row_mode', 'aggregate_count', 'source_read'])
+def test_fused_inventory_rejects_invalid_stream_and_releases_scratch(monkeypatch, isolated_scratch, failure):
+    manifest = {'schema_version': 1,
+                'source': {'files': 0, 'directories': 8194, 'symlinks': 0, 'logical_bytes': 0},
+                'archive': {'objects': []}}
+    def values(*_):
+        for number in range(8193):
+            yield {'path': f'directory-{number:06}', 'kind': 'directory',
+                   'mode': 0o10000 if failure == 'row_mode' and number == 8192 else 0o755}
+        if failure == 'source_read':
+            raise SnapshotError('source changed while reading')
+    monkeypatch.setattr(packed, '_iter_inventory', values)
+    monkeypatch.setattr(packed, 'METADATA_MEMORY_ROWS', 1)
+    with pytest.raises(SnapshotError):
+        with packed._open_inventory(Path('/unused'), manifest, validate=True):
+            pytest.fail('a rejected inventory must never be exposed')
+    assert not list(isolated_scratch.iterdir())
+
+
+def test_fused_inventory_retains_encoded_checksum_and_original_rows(tmp_path, monkeypatch):
+    original = source(tmp_path / 'source')
+    cold = tmp_path / 'cold'
+    release = packed.publish_packed_snapshot(cold, 'test', original, node_id='test', pack_buckets=1)
+    monkeypatch.setattr(packed, 'METADATA_MEMORY_ROWS', 1)
+    expected = packed._load_inventory(cold, release.manifest)
+    with packed._open_inventory(cold, release.manifest, validate=True) as rows:
+        assert list(rows) == expected
+    descriptor = release.manifest['archive']['inventory']
+    inventory = cold / descriptor['relpath']
+    inventory.write_bytes(b'x' * descriptor['bytes'])
+    with pytest.raises(SnapshotError, match='checksum mismatch'):
+        with packed._open_inventory(cold, release.manifest, validate=True):
+            pytest.fail('a changed inventory must never be exposed')
 
 
 def test_adaptive_inventory_has_identical_full_recovery_and_visible_loading_progress(tmp_path, monkeypatch):

@@ -71,10 +71,11 @@ COMPRESSION_PROFILES = {DEFAULT_COMPRESSION_PROFILE, ADAPTIVE_COMPRESSION_PROFIL
                         ZSTD_COMPRESSION_PROFILE, ZSTD3_COMPRESSION_PROFILE}
 CODEC_SUFFIXES = {"raw": "raw", "gzip": "gz", "zstd": "zst"}
 C_TEMP_STAGE_ROOT = Path("/var/lib/stockagent-legacy-archive-stage")
-D_BENCHMARK_STAGE_ROOT = Path("/srv/stockagent-d-volume/stockagent-completed-benchmark-scratch")
-D_OFFLINE_STAGE_ROOT = Path("/srv/stockagent-d-volume/stockagent-completed-offline-scratch")
+D_COLD_PARENT = Path('/srv/stockagent-d-volume/stockagent-cold-primary')
+D_BENCHMARK_STAGE_ROOT = D_COLD_PARENT / 'stockagent-completed-benchmark-scratch'
+D_OFFLINE_STAGE_ROOT = D_COLD_PARENT / 'stockagent-completed-offline-scratch'
 REVIEWED_STAGE_POLICY = Path(__file__).resolve().parents[2] / 'configs/data_sync/legacy_stage_retirement.json'
-LEGACY_D_STAGE_ROOT = Path('/srv/stockagent-d-volume/stockagent-legacy-archive-stage')
+LEGACY_D_STAGE_ROOT = D_COLD_PARENT / 'stockagent-legacy-archive-stage'
 MANUAL_WSL_CAPTURE_CONTRACT = "manual-wsl-artifact-preservation-v1"
 MANUAL_WSL_SCOPES = {"cache", "replays", "audits", "datasets", "data_repair", "maintenance", "operations", "benchmarks"}
 MANUAL_OFFLINE_SIMULATION_CONTRACT = "manual-wsl-offline-simulation-preservation-v1"
@@ -1846,22 +1847,40 @@ def reviewed_retired_stage(spec: LegacyArchiveSpec) -> dict | None:
     selected = rows.get(spec.dataset)
     if selected is None:
         return None
-    if (not isinstance(selected, dict) or set(selected) != {
-            'relative_root', 'snapshot_id', 'manifest_sha256', 'retirement_receipt_sha256'}
+    required = {'relative_root', 'snapshot_id', 'manifest_sha256', 'retirement_receipt_sha256'}
+    parent = {'retired_parent_snapshot_id', 'retired_parent_manifest_sha256'}
+    if (not isinstance(selected, dict) or set(selected) not in (required, required | parent)
             or selected.get('relative_root') != spec.relative_root
             or not isinstance(selected.get('snapshot_id'), str)
             or any(not isinstance(selected.get(key), str) or not re.fullmatch('[a-f0-9]{64}', selected[key])
-                   for key in ('manifest_sha256', 'retirement_receipt_sha256'))):
+                   for key in ('manifest_sha256', 'retirement_receipt_sha256'))
+            or (parent <= selected.keys() and (
+                not isinstance(selected['retired_parent_snapshot_id'], str)
+                or selected['retired_parent_snapshot_id'] == selected['snapshot_id']
+                or not re.fullmatch('[a-f0-9]{64}', str(selected['retired_parent_manifest_sha256']))))):
         raise SnapshotError('reviewed legacy-stage dataset binding differs')
     return selected
 
 
 def _check_reviewed_retired_stage(spec, resolved, state_path):
+    """Return the source retirement ID after checking the exact cold lineage."""
     binding = reviewed_retired_stage(spec)
-    if binding is not None and (binding['snapshot_id'] != resolved.manifest['snapshot_id']
+    snapshot_id = resolved.manifest['snapshot_id']
+    if binding is None:
+        return snapshot_id
+    if (binding['snapshot_id'] != snapshot_id
             or binding['manifest_sha256'] != resolved.manifest_sha256
             or state_path.is_symlink() or sha256_file(state_path) != binding['retirement_receipt_sha256']):
         raise SnapshotError('reviewed legacy-stage fixed release or retirement receipt changed')
+    if 'retired_parent_snapshot_id' not in binding:
+        return snapshot_id
+    metadata = resolved.manifest.get('metadata', {})
+    if (metadata.get('physical_repack_original_manifest_sha256') != binding['retired_parent_manifest_sha256']
+            or metadata.get('source_relative_root') != spec.relative_root):
+        raise SnapshotError('reviewed legacy-stage physical repack lineage differs')
+    # Complete current payload recovery and stage identity are still checked
+    # in plan_archive_stage_prune and again during the retirement transaction.
+    return binding['retired_parent_snapshot_id']
 
 
 def reviewed_retired_stage_path(path: Path) -> bool:
@@ -1876,7 +1895,10 @@ def reviewed_retired_stage_path(path: Path) -> bool:
     suffix = f'.pruning-{os.getpid()}'
     if dataset.startswith('.') and dataset.endswith(suffix):
         dataset = dataset[1:-len(suffix)]
-    if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,127}', dataset):
+    try:
+        if validate_slug(dataset, 'legacy dataset') != dataset:
+            return False
+    except SnapshotError:
         return False
     specs = load_legacy_specs(Path(__file__).resolve().parents[2] / 'configs/data_sync/legacy_artifact_archives.json')
     spec = specs.get(dataset)
@@ -1945,12 +1967,12 @@ def plan_archive_stage_prune(
         raise SnapshotError("encoding stage is missing or redirected")
     state = json.loads((state_root / "retirements" / f"{spec.dataset}.json").read_text())
     resolved = resolve_latest_packed(sync_root, spec.dataset)
-    _check_reviewed_retired_stage(spec, resolved, state_root / 'retirements' / (spec.dataset + '.json'))
+    retired_id = _check_reviewed_retired_stage(spec, resolved, state_root / 'retirements' / (spec.dataset + '.json'))
     if (state.get("state") != "cold-only" or state.get("dataset") != spec.dataset
         or state.get("relative_root") != spec.relative_root
-        or state.get("snapshot_id") != resolved.manifest["snapshot_id"]):
+        or state.get("snapshot_id") != retired_id):
         raise SnapshotError("encoding stage retirement state differs from the selected cold release")
-    if str(resolved.manifest["snapshot_id"]) in _pinned_snapshot_ids(Path("/srv/stockagent-packed-materialized")):
+    if {retired_id, resolved.manifest['snapshot_id']} & _pinned_snapshot_ids(Path('/srv/stockagent-packed-materialized')):
         raise SnapshotError("encoding stage release is pinned")
     generation = _stage_cold_generation(sync_root, spec)
     archive = stage / "archive"
@@ -2173,8 +2195,8 @@ def _check_stage_plan_binding(spec, sync_root, artifact_root, state_root, plan, 
         raise SnapshotError("owned encoding stage full verification expired or its generation changed")
     state = json.loads((state_root / "retirements" / f"{spec.dataset}.json").read_text())
     selected = resolve_latest_packed(sync_root, spec.dataset)
-    _check_reviewed_retired_stage(spec, selected,
-                                state_root / 'retirements' / (spec.dataset + '.json'))
+    retired_id = _check_reviewed_retired_stage(spec, selected,
+                                              state_root / 'retirements' / (spec.dataset + '.json'))
     if proof.get('contract') == 'owned-archive-stage-verification-v2':
         cold = proof.get('complete_cold_reconstruction', {})
         if (reviewed_retired_stage(spec) is None or proof.get('encoding_stage_fingerprint') != expected_fingerprint
@@ -2186,11 +2208,11 @@ def _check_stage_plan_binding(spec, sync_root, artifact_root, state_root, plan, 
     source = artifact_root.resolve() / spec.relative_root
     if (state.get("state") != "cold-only" or state.get("dataset") != spec.dataset
             or state.get("relative_root") != spec.relative_root
-            or state.get("snapshot_id") != plan["snapshot_id"]
+            or state.get("snapshot_id") != retired_id
             or proof["cold_generation"]["manifest_sha256"] != plan["manifest_sha256"]
             or proof["cold_generation"]["snapshot_id"] != plan["snapshot_id"]
             or source.exists() or source.is_symlink()
-            or plan["snapshot_id"] in _pinned_snapshot_ids(Path("/srv/stockagent-packed-materialized"))):
+            or {retired_id, plan['snapshot_id']} & _pinned_snapshot_ids(Path('/srv/stockagent-packed-materialized'))):
         raise SnapshotError("owned encoding stage retirement, source or pin gate changed")
 
 

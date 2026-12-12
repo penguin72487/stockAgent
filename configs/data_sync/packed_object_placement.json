@@ -6,6 +6,7 @@
   "workspace_root": "/srv/stockagent-workspace",
   "state_root": "/var/lib/stockagent/packed-object-placement",
   "default_tier": "D",
+  "cold_residency": "D",
   "warm_private_datasets": [
     "local-tw-minute",
     "local-tw-microstructure",
@@ -19,6 +20,6 @@
     "finlab-research",
     "finmind-free"
   ],
-  "maximum_wave_bytes": 8589934592,
+  "maximum_wave_bytes": null,
   "reserve_bytes": 68719476736
 }

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import sys
@@ -13,7 +14,7 @@ def test_protection_fallback_rechecks_cross_authority_pins(tmp_path, monkeypatch
     cold = tmp_path/'cold'
     (cold/'manifests/public').mkdir(parents=True)
     calls = []
-    def include(_cold, _materialized, known):
+    def include(_cold, _materialized, known, **_kwargs):
         calls.append(True)
         return set(known) | ({'private-snapshot'} if len(calls) > 1 else set())
     def load(_materialized, known, **_kwargs):
@@ -30,7 +31,7 @@ def test_protection_fallback_still_rejects_unresolved_pins(tmp_path, monkeypatch
     cold = tmp_path/'cold'
     (cold/'manifests/public').mkdir(parents=True)
     monkeypatch.setattr(repack_retirement, 'include_other_authority_repack_pins',
-                        lambda _cold, _materialized, known: set(known))
+                        lambda _cold, _materialized, known, **_kwargs: set(known))
     monkeypatch.setattr(superseded_repack_history.packed_retention, '_local_protected_snapshot_ids',
                         lambda *_a, **_kw: (set(), [], ['unresolved pin']))
     with pytest.raises(SnapshotError, match='protection metadata unknown'):
@@ -82,12 +83,29 @@ def _fixture(tmp_path, monkeypatch):
 
 def test_history_retirement_removes_only_unpinned_superseded_versions(tmp_path, monkeypatch):
     cold, stage, older, receipt, kwargs, refs, _ = _fixture(tmp_path, monkeypatch)
+    retired_sha = hashlib.sha256(older.read_bytes()).hexdigest()
     plan = superseded_repack_history.retire(cold, stage, receipt, **kwargs)
     assert plan['state'] == 'planned' and len(plan['plan']['versions']) == 1
     result = superseded_repack_history.retire(cold, stage, receipt, **kwargs, apply=True)
     assert result['state'] == 'completed' and result['versions_removed'] == 1 and not older.exists()
     assert result['object_bytes_removed'] > 0 and all(not (cold/ref['relpath']).exists() for ref in refs)
     assert packed.resolve_latest_packed(cold, 'fixture').manifest_sha256 == receipt['new_manifest_sha256']
+    journal_stage = tmp_path/'migration/stream-source-repack-v1/fixture'/receipt['old_manifest_sha256']
+    journal_stage.parent.mkdir(parents=True)
+    stage.rename(journal_stage)
+    recovered = superseded_repack_history.catalog_retirement_proof(cold, tmp_path, 'fixture', older.stem, retired_sha)
+    assert recovered['retirement_plan_sha256'] == result['plan_sha256']
+    assert recovered['historical_recovery_claimed'] is False
+    with monkeypatch.context() as guard:
+        guard.setattr(repack_retirement,'load_journal',lambda *_:pytest.fail('unrelated plan fully parsed'))
+        assert superseded_repack_history.catalog_retirement_proof(cold,tmp_path,'fixture',older.stem,'a'*64) is None
+    sidecar = journal_stage/('retirement-plan-'+result['plan_sha256']+'.json')
+    raw = sidecar.read_bytes()
+    escaped = (retired_sha[:32] + ('\\u%04x' % ord(retired_sha[32])) + retired_sha[33:]).encode()
+    sidecar.write_bytes(raw.replace(retired_sha.encode(),escaped))
+    assert retired_sha.encode() not in sidecar.read_bytes()
+    assert superseded_repack_history.catalog_retirement_proof(
+        cold,tmp_path,'fixture',older.stem,retired_sha)['retirement_plan_sha256'] == result['plan_sha256']
 
 
 def test_shared_manifest_witness_reduces_catalog_targets_and_retains_objects(tmp_path, monkeypatch):
@@ -315,8 +333,10 @@ def test_cli_keeps_missing_anchor_observation_distinct_in_the_receipt(tmp_path, 
     receipt_path.write_text(json.dumps({'old_manifest_sha256': old}))
     before = receipt_path.read_bytes()
     observed = {'snapshot_id': 'fixture-newer', 'manifest_sha256': 'c'*64}
-    monkeypatch.setattr(cli.workspace_volume, 'configuration', lambda: {'mount_point': str(workspace)})
+    monkeypatch.setattr(cli.workspace_volume, 'configuration',
+                        lambda: {'mount_point': str(workspace), 'minimum_free_bytes': 32*1024**3})
     monkeypatch.setattr(cli.workspace_volume, 'check', lambda **_k: None)
+    monkeypatch.setattr(cli.workspace_volume, 'path', lambda role, **_k: workspace/role)
     monkeypatch.setattr(cli, '_check_d_primary_mount', lambda *_a: None)
     monkeypatch.setattr(cli.superseded_repack_history, 'retire', lambda *_a, **_k: {
         'state': 'no_unpinned_history', 'versions_removed': 0, 'object_bytes_removed': 0,
@@ -492,6 +512,8 @@ def test_prepared_history_refuses_changed_current_head(tmp_path, monkeypatch):
     cold, stage, older, receipt, kwargs, _refs, _retention, _current = _prepared_fixture(tmp_path, monkeypatch)
     (tmp_path/'source'/'new.txt').write_bytes(b'new current source')
     packed.publish_packed_snapshot(cold, 'fixture', tmp_path/'source', node_id='test')
+    monkeypatch.setattr(superseded_repack_history.r, 'catalog_references',
+                        lambda *_a, **_k: pytest.fail('stale preparation must reject before catalog scan'))
     with pytest.raises(SnapshotError, match='current D head changed'):
         superseded_repack_history.retire(cold, stage, receipt, **kwargs, apply=True, prepared_only=True)
     assert older.is_file()

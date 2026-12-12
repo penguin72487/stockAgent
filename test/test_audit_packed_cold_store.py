@@ -58,6 +58,10 @@ def test_reachability_distinguishes_current_history_and_orphans(tmp_path: Path) 
     assert fast_result["unreferenced_object_bytes"] == 1
     assert fast_result["missing_current_object_count"] == 0
     assert "not checked" in fast_result["proof_level"]
+    assert "unreferenced_candidates" not in fast_result
+    detailed = audit(root, fast=True, list_unreferenced=True)
+    assert detailed["unreferenced_candidates"] == [{"relpath": "objects/blobs/dd/d", "bytes": 1}]
+    assert detailed["deletion_authorized"] is False
 
 
 def test_missing_current_object_is_separate_from_historical_gap(tmp_path: Path) -> None:

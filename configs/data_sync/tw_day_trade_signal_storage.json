@@ -1,0 +1,5 @@
+{
+  "schema_version": 1,
+  "contract": "tw_day_trade_signal_storage_v1",
+  "capacity_mode": "physical_only"
+}
