@@ -1344,6 +1344,9 @@ $wslStorageTarget = 3221225472000L # 3000 GiB；先選定明確 bytes，不混�
 開機讀回同時驗裝置 bytes、ext4 block count × block size、原 UUID 及原服務稽核。
 收據在 `%LOCALAPPDATA%\StockAgent\WslStorage\receipts\<time>-<mode>\status.json`，
 `needs-attention` 需查同目錄 `wsl.log`；不能把排程啟動視為擴容或業務恢復完成。
+E 資料卷可在同一個 `Compact` 維護流程使用已登錄的 data 參數擴容；2026-11-17
+明確選定十進位 3.7 TB 時，`DataTargetSizeBytes=3699998982144`（向下 MiB 對齊）。
+E 仍需承擔完整未來實體增長及 64 GiB reserve；C 不縮小、不變更虛擬容量。
 維護程序中斷時用同目錄 task XML／`tasks` 原狀態恢復排程，勿啟用舊 filesystem-repair
 或原本 disabled 的備份任務。詳見 [本次清理與維護紀錄](docs/penguin_storage_cleanup_2026-10-15.md)。
 
@@ -1740,6 +1743,12 @@ run_fintech_python scripts/manage_gpu_jobs.py stop us crypto
 單一 job 直接使用多 GPU 時，可由市場 config 的
 `training.multi_gpu_strategy: auto` 配合可見 GPU 數自動選單卡或 DDP。不要另外建立第二套
 loss/backtest executor。
+
+### Vast 私有換機模板
+
+[新機模板與操作步驟](docs/vast_worker_template.md)提供固定的官方 PyTorch 映像、
+可貼進 Vast 的 On-start Script 和 CUDA 實算驗證。模板只驗機，不需先搬資料、
+安裝舊環境或開訓。通過後再依本次任務交付固定程式、資料與 checkpoint。
 
 ### Vast 故障後換機續訓
 

@@ -168,6 +168,208 @@ SHA-verified off-node and checkpoints CPU-loaded. The shell now selects the
 independent fused v12 root, bound to source prototype v19. Current formal launch
 proof and remaining recurrence/rank-tail boundaries are in the ledger report.
 
+### Full-history dated futures carry on 2026-11-22
+
+The 08:45 Fold 1 control used dual RTX 5090, global batch 128, d32, lookback32,
+and Muon. The median complete maximum-rank epoch over epochs 7–26 was 3.739 s.
+Per-batch model forward, account loss and autograd medians were 21.9, 464.7
+and 510.3 ms. Fuse the daily funding candidate frontier and the two-sided
+position constraints while retaining the original sum for the funding test.
+On a fixed synthetic 128-day, 2,816-slot tape, the control took 747.3 ms and
+the fused account took 566.8 ms including its adjoint. Every recorded account
+tensor and the full action gradient matched exactly. Whole-fold throughput is
+measured separately. The same real 08:45 Fold 1 workload measured 3.106 s
+per complete maximum-rank epoch over epochs 3–6 with fusion enabled. This
+was 16.95% less time than the earlier control. The saved-selector Entmax
+adjoint uses the forward allocation and owns a separate optimizer checkpoint
+contract.
+
+On the original Fold 1 report, private CUDA graph pools and a growing sparse
+cache exhausted GPU memory during the 3,353-day scan. Release idle epoch
+graphs, keep only the overlapping sparse blocks resident during final reporting
+and stage policy packets in pinned host memory. The repaired run completed the
+model scan and all fourteen chronological ledger chunks from the epoch 109
+checkpoint. Dated artifact readers accept legacy midnight timestamps only
+after a lossless conversion to trading days and the pinned calendar check.
+Stitched replay reads closed-loop model inputs from the owned deployment
+archive and verifies its source, universe and calendar. The run and fold
+manifests publish the same prepared ledger and metrics contract. Resume
+reused the saved model and produced a verified 246-session stitched prefix.
+The raw CSR host cache preserves source coordinates across normalizers, while
+each fold still computes its own feature scales and affine row statistics.
+On two real 32-day blocks with 22 immutable source shards each, identical raw
+CSR hashes accompanied 2.468 s with one worker and 1.427 s with eight. A follow-up
+sweep observed 1.303 s at 16 and 1.325 s at 22, so the next dual-card run selects
+16 within its CPU quota. One-shot replay consumes overlapping warmed records
+and bounds its GPU cache and pinned transfer staging independently of training.
+
+Cold I/O on the same Vast instance was isolated with private copies of two
+real 22-shard blocks. A balanced comparison read a median 28.6 MB from
+storage per sample on both paths. Reading NumPy members from the decompressed
+Arrow buffer and building CSR directly from ordered, disjoint rectangles
+reduced median elapsed time from 3.409 s to 1.616 s. The raw CSR row offsets,
+feature indices and FP32 values matched byte for byte. Only transient codec
+copies and sorting work were removed.
+
+The row-normalization screen used the actual fitted Fold 1 scales and mask on
+those same blocks. The native row loop fuses scaling and FP64 reductions with
+the original addition order, preserving the full-schema LayerNorm correction.
+NumPy took a median 1.743 s per block. The native loop measured 0.132 s with
+one worker and 0.024 s with sixteen, with identical normalized values and
+zero-column corrections. The CUDA trainer activates the optional native loop
+only with a release-bound compiler binary and the full fixed-checkpoint
+replay gate.
+
+The dated stitched report can reuse the prior verified chronological prefix
+when its requested policy packets, account source, code and archive hash
+match. The suffix starts from the stored real whole-contract book, equity and
+alive state. On the real 246-session Fold 1 prefix, regenerating the complete
+report took 7.51 s with replay and 3.52 s with reuse. Policy, whole-contract
+book, risk/account values and the one-contract TX funding CSV matched on
+readback. The regression also covers a holiday account event immediately
+before the next fold and falls back to full replay when the prefix hash is
+invalid.
+
+The fixed epoch-6 checkpoint replayed all 3,353 Fold 1 test decisions and
+the six dated account events on the dual RTX 5090 node. The full model scan
+and fourteen ledger chunks took 215.0 s after I/O and CPU normalization
+changes, versus 1,242.1 s for the original fused run. All fields of the
+independent and stitched backtest archives matched. The Entmax backward
+trial also completed both reports and measured 2.878 s per steady complete
+epoch, compared with 3.106 s for fusion. Its different optimization trajectory
+remains an engineering comparison, independent of the selected full run.
+
+The original margin manifest contains 82,392 official receipt entries.
+Verification with eight native SHA-256 processes reduced the paired median
+from 11.16 s to 2.59 s. Every file is still read and checked against its
+expected digest. The successor cold-start release independently prepared all
+3,850 decisions for each clock and retained all six extra account dates.
+The Fold 14 queue uses the successor when both completed control histories
+match its pinned event and execution-tape fingerprints.
+
+The 2026-11-23 dual-RTX-5090 screen used Fold 14 with 3,430 training, 243
+validation and 177 test sessions. Its two decision clocks separately admitted
+all 3,850 stock sessions and six account-only events. Building the sealed
+array snapshots through the canonical attachment took 187.21 s for 08:45
+and 143.58 s for 09:00. Cold ABBA replay preserved all 35 sidecar fields,
+including the source, calendar and execution-tape identities. Prepared
+attachment and runtime setup moved from 58.89 to 5.57 s at 08:45 and from
+58.14 to 5.68 s at 09:00. The independent margin preflight ABBA moved from 24.01
+to 2.34 s and from 22.91 to 2.30 s. The fast preflight verifies the pinned
+source inventory and its current metadata. A changed source falls back to
+the canonical checks. The queued comparisons will use the faster preflight.
+
+On the actual 09:00 Fold 14 snapshot, two physical reads of 3.277 GB without
+checksums took 1.46 s each. Per-file parallel SHA-256 did not improve over
+serial verification. Mapping the bytes directly lowered the diagnostic
+median from 3.03 to 2.87 s, and the container filesystem rejected fs-verity
+on a scratch inode. The admitted snapshots retain verified SHA-256 reads.
+
+Both controls exhausted memory in Fold 6 during attention backward. Fold 14
+also exhausted memory in epoch 2 with a 3 GiB sparse CUDA cache. Limiting
+sparse residency to 2 GiB and the ledger to two training CUDA Graphs, with
+eager evaluation, completed two 08:45 epochs in 275.89 and 123.91 s. The
+full 527.62 s run produced its normal reports and checkpoints. The original
+Fold 14 epoch 1 took 415.27 s. All these knobs are runtime-only. The successful screen released
+the full-history resume gate. CUDA Graph recapture and sparse input misses
+remained observable in the control epoch trace after the memory fix.
+
+The next 08:45 Fold 14 screen compared two fresh two-epoch runs with the same
+electronic commission and delivery fees, data, seed, and dual-RTX-5090 lease.
+Using 16-bit host column coordinates widened to 32-bit on the device and a
+20 GiB verified host cache eliminated repeated source builds in the warm scan.
+The frequency-based graph cache kept the two common shapes and ran the rare
+shape eagerly. Rank 0 went from three warm captures (64.31 s) to zero, and
+the full scan uploaded 79.96 GB across both ranks versus 107.44 GB in control.
+The slower rank's complete second epoch, including synchronous curves and
+checkpointing, fell from 119.22 to 32.78 s (3.64x). The complete two-epoch
+fold including startup, test, and reporting fell from 458.01 to 338.14 s.
+Eight fixed real-action slices (67 rows) produced identical account outputs
+and action gradients. Independently trained weights diverged slightly, so the
+timing screen establishes runtime behavior rather than converged performance.
+Cold CSR construction and eager validation replay still have measurable cost.
+
+The follow-up uses only Fold 14 for timing. The original row assembly built
+temporary coordinates for each shard and repeated shared observations across
+symbols before scattering to CSR. The native builder counts verified entries
+by row, writes the three ordered column bands directly, and packs shared
+observations once per date before copying them into the rows. The lossless
+index transport also covers chronological replay blocks that bypass the host
+cache. On four physical 32-session blocks from Fold 14 and 16 alternating
+samples, the median decode-and-assembly time dropped from 0.742 to 0.418 s.
+All three raw CSR arrays matched their original byte digests. This screen
+started with empty derived caches and the running node's operating-system
+page cache.
+
+For repeated evaluation, a separate single-slot CUDA graph replays eight
+sessions at a time. It carries integer inventory and absolute FP32 equity
+between internal blocks to avoid rounding through the public scale. Tail
+padding has an explicit no-advance mask. A fixed replay of the 177 Fold 14
+decision sessions and one account-only event measured 0.884 to 0.130 s median
+after capture. All returned account fields matched, including history when
+requested. The normal full-history artifact writer retains its canonical
+replay path. The complete three-epoch fold measures the effect in training.
+
+The paired 08:45 Fold 14 run on the same two RTX 5090 GPUs took 227.93 to
+154.70 s for the first complete epoch and 31.55 to 27.85 s for epoch 3.
+Elapsed time through the complete three-epoch run, including final testing,
+charts and checkpoint files, fell from 372.90 to 289.62 s. Neither trial
+recorded an allocator OOM. Independent validation losses can differ across
+the separately trained checkpoints. The source bytes and fixed-action
+execution are the correctness controls. The qualified release resumed the
+formal 08:45 job at Fold 10 epoch 190 using the saved epoch-189 checkpoint.
+
+Across 236 cold source submissions in the optimized fold, median host
+wall times were 0.351 s for verified decode and assembly, 0.020 s for the
+affine normalization, and 0.203 s for pinned staging and copy submission.
+These timings locate remaining software work. They include host and driver
+waits and do not establish a device or memory bandwidth ceiling.
+An alternating source-verification screen covered all 3,204 Fold 14
+members and 6.643 GB per pass. One worker took a median 4.507 s and eight
+took 1.610 s. Every digest was verified on each pass. The pending eight
+Fold 14 comparisons use the eight-worker setting.
+
+On 2026-11-24 the completed continuous-TX controls admitted the sixteen Fold 14
+successors after a queue path type fix. Changing the report comparator had
+also invalidated compatible dated-account arrays. Restore only the two archived
+report reference fields for the identity check and retain fresh verification of
+the snapshot, inventory and every array. The accepted runtime reuses sparse
+decode workers and coalesces row pointers, values and affine corrections into
+one pinned transfer. The measured 08:45 three-epoch workflow fell from 363.80
+to 288.16 seconds, with preparation 87.44 to 16.70 seconds and epoch 3 maximum
+rank 30.66 to 28.11 seconds. A device-side finite guard trial completed in 292.44
+seconds with epoch 3 at 28.64 seconds. The accepted runtime used the original
+finite guard. The full-fold result compares the combined pipeline. Removing the
+per-packet pin or cold graph cost remains measurable work. See the
+[Fold 14 readback](../tw_futures_unit_mgda_projection_l1_fold14_2026-11-24.md#2026-11-24-排程修復與第-14-折實測).
+
+For a prior-only futures L1 policy with account score feedback disabled, project
+the margin requests across the batch and carry the two-field version-5 packet.
+The exact ledger still gates requests by eligibility, survival and account events.
+Feedback-dependent policies need their full decision packet. Compare fixed inputs
+and derivatives as well as complete epoch wall time. In the dual-5090 09:00 Fold 14
+screen on December 2 the steady complete-epoch median fell from 18.73 to 16.91 s,
+while four-epoch wall time fell 3.70% on average. See the
+[matched curves, cash reconciliation and benchmark](../../artifacts/markets/tw_futures_fold14_inventory_alpha_20261202_v1/research/report.md).
+
+### Independent account replays on 2026-12-09
+
+Frozen 08:45 and 09:00 requests allow independent accounts to share an immutable
+market tape. Preserve each account's chronological carry. A group can be skipped
+only when its whole-run requests and incoming inventory are zero and its policy
+cannot create new demand. Restore its zero lanes before the original global
+funding sum, since a changed reduction order can move a position across a
+whole-contract threshold.
+
+On the dual RTX 5090 Vast node, the CPU score of seven strategies on the last
+fold covered 177 decisions and 178 accounting dates. Sharing two identical
+books and running the remaining twelve in clean worker processes reduced median
+launch-to-exit time from 63.66 to 13.25 seconds in an A/B/B/A comparison.
+All 560 ledger-field comparisons and the daily statistics matched exactly.
+This measurement starts with model requests already computed. The independent
+neural training timer includes training, validation, test curves and checkpoints.
+[Financial equality and process timings](../../artifacts/markets/tw_futures_clock_laboratory_20261209_v1/research/parallel-replay.json)
+
 ## Remote node selection
 
 The user's 2026-10-03 instruction requires every remote build to use that node's
@@ -197,6 +399,15 @@ complete source-build implementation is
 are in [Remote build workflow](../remote_build_workflow.md). Other workloads keep
 their canonical builders and require their own measurements and parity proof;
 the TW source result is not a universal training/installation recommendation.
+
+On Vast instance #62787038, six fresh processes copied the identical 177-day
+final-fold futures execution tape. NumPy huge-page advice on this fragmented
+host took 46.61–94.20 seconds in the kernel for 75,761,664 bytes. With
+`NUMPY_MADVISE_HUGEPAGE=0` the copy took 0.047–0.059 seconds and produced the
+same SHA-256. The two native one-lot jobs set this variable in their supervisor
+before Python starts. Recheck both page policies on the destination host and
+measure full epochs separately.
+[Paired results and normal training-entry checks](../../artifacts/markets/tw_futures_fold14_one_lot_value_20261208_v1/research/report.md)
 
 ## Epoch-Level Timing And Throughput
 

@@ -1,5 +1,9 @@
 # StockAgent 優化方案 - 架構圖解
 
+> **歷史提案**　下圖的耗時與加速比只供回溯。`train_parallel.py` 與
+> `configs/baseline.yaml` 是當時的示例。多 GPU 啟動方式見[執行指南](RUN_GUIDE.md)，
+> 跨硬體比較請依[效能契約](agents/performance.md)重新量測完整工作量。
+
 ## 系統瓶頸分析
 
 ```

@@ -11,9 +11,16 @@ Use the section for the service being changed. Operational acceptance requires f
   upgrades unrelated CUDA/data packages to make a candidate pass.
 - Install with `source scripts/runtime_env.sh` followed by
   `run_fintech_python scripts/install_shioaji_sdk_maintenance.py`. The canonical
-  timer checks hourly at `:40` and runs daily at 05:30 Asia/Taipei. Promotion is
-  allowed only 05:15–06:30, after the night session and before preopen; a late
-  boot catch-up checks versions without restarting trading owners.
+  timer wakes hourly at `:40` and daily at 05:30 Asia/Taipei. A scheduled
+  open-market wake preserves the previous official observation in `status.json`
+  and records the deferral in `schedule.json`. Validated promotion is allowed
+  at 05:15–07:25 Taipei or after Saturday 05:15 and on Sunday, outside the
+  US regular session. The trading control lease and rollback checks still apply.
+- The same installer with `--with-us-history` also enrolls the read-only US
+  market-data worker. Its timer checks hourly at `:05` and at 05:00:20 Taipei.
+  It uses the shared history login lock and quote limiter, and yields the slot
+  to existing priority collectors. US field semantics and coverage are in the
+  [dataset guide](../../data_us_shioaji/README.md).
 - Native SDKs are process-local. Stop reviewed existing SDK owners before
   replacing the package, then restore only previously active services/timers.
   Coordinate with the existing paper-service control lease; an unmanaged SDK
@@ -25,6 +32,47 @@ Use the section for the service being changed. Operational acceptance requires f
   successful owner restart, real login/quotes and market readiness are distinct
   proofs. Use existing source/owner receipts and preopen gates for the latter;
   offline compatibility tests never imply a broker fill or complete live data.
+
+## Taiwan stock broker-first simulation
+
+- The only network writer is the leased day-trade engine using its existing,
+  authenticated `simulation=True` quote client. A date-scoped trial requires
+  `STOCKAGENT_TW_STOCK_BROKER_FIRST_DATE`, the pinned engine, all eight selected
+  modes, a verified session and a preopen report-cache/account reconciliation.
+  A restart must reconcile the originally admitted session; a new process or
+  an ACK never authorizes resending a prior order. No production order is allowed.
+- The installation-specific daily opt-in, `STOCKAGENT_TW_STOCK_BROKER_FIRST_DAILY_FROM`,
+  allows the pinned eight-mode engine to **attempt** admission on an officially
+  verified trading day on/after its authorized date (2026-12-14 here). It
+  never carries forward the previous day's readiness. Fresh admission is
+  08:30 ≤ Taipei time < 08:59; after the cutoff only an already sealed session
+  may resume. With no valid daily opt-in the original named-date policy remains.
+  Do not set this on general workers, CLI runs, a public gateway, or a real account.
+- Refresh and verify the selected simulation stock account only. Shioaji's
+  `list_trades()` cache spans accounts; skip only rows with a proven different
+  account identity. Unknown ownership, nonflat inventory, unconfirmed orders,
+  or unhealthy reports still block admission. Keep the preopen cause and clock
+  in its original receipt; an intraday resume has a separate component, and a
+  date without a durable preopen admission cannot be admitted after the cutoff.
+- Persist the strategy intent before submitting. A `StockDeal` consumes the
+  intent's shares before paper pricing is considered. At failure or cutoff only
+  its remaining shares can use a proved paper result; unresolved native risk is
+  still shown. Post the share, fee and P&L changes to the canonical ledger. A
+  late attributable report replaces only its own paper coverage by a monetary
+  adjustment; do not rewrite fill rows or backdate historical marks.
+- Same-direction reductions on one symbol may overlap across modes only against
+  their independently proved inventory. Same-mode overlap, opposite sides and
+  unknown native sends remain fenced. Use a working-stock-report proof, canonical
+  readback and the public source labels for acceptance; a flat legacy book,
+  offline fixtures or a public HTTP 200 do not establish broker-first readiness.
+- Original public phase receipts have different meanings: 08:00 rolls the
+  display date with prior-close references, 08:30 and 08:45 are references,
+  09:00 is executable. Join the original four same-document browser
+  observations and the native simulation receipt via `audit_tw_broker_first_trial
+  --join-opening-audit ... --opening-trial-receipt ... --include-public-phases`.
+  A partial/paper target, an unposted late report, an ACK, a reload or a missing
+  receipt cannot qualify broker-to-screen latency. Preserve component clocks
+  even when the combined acceptance fails.
 
 ## Discord Service Reliability Contract
 
@@ -98,6 +146,60 @@ Use the section for the service being changed. Operational acceptance requires f
   retain their full validation. Scoped maintenance installation must not restart
   Gateway, source, quote or execution owners. Measurements and native evidence
   are in [the running-service report](../running_service_optimization_2026-10-13.md).
+- TW day-trade has independent publication clocks. The bounded
+  post-close worker uses the completed-session receipt and official close
+  panel, not live quotes, formal history, or next-session eligibility. It
+  publishes each verified mode as a dated close reference. From 08:30 on a
+  verified exchange session, the resident model owner runs a separate
+  panel-close inference only for the current accepted source revision. It
+  retries missing modes independently, uses idle model admission after
+  native preparation, and stops new reference work before final opening
+  arm. A source change discards the new candidate; a failed attempt does
+  not erase the last good version. The 09:00 scheduler and intraday
+  revisions remain the only owners of the executable opening pointer.
+  A separate 08:45 stock/ETF futures reference can replace only the last
+  opening-gap feature for symbols with a verified regular-session first
+  print and the preceding regular-session real close of that same physical
+  contract. The model uses their log return, not the raw futures price or
+  settlement. This phase reuses the 08:30 accepted panel and only an existing
+  idle quote session; it never opens a second login, polls history, repairs a
+  cold model, submits an order, changes cash execution, or writes the ledger.
+  Retained prior-session paper lots do not by themselves hold this idle lane
+  when all local intents are terminal. Unverified clocks or intents,
+  divergence, current cash subscriptions or a native order owner still veto
+  it. Retry early provider failures before 08:42 without shifting the cut.
+  The prior anchor day comes from the receipt-verified completed cash
+  calendar, not the browser rollover clock or an unobserved weekday. The
+  accepted partition manifest must be supported by the running release.
+  Record a native attempt separately from the frozen price cut; an attempt,
+  failure reason or zero observed prints does not prove model readiness.
+  The first eight seconds are captured once; only an idle model may start
+  before 08:51 and publication closes at 08:53. Missing/ambiguous evidence
+  leaves the 08:30 inputs unchanged. The dashboard shows the count of symbols
+  used, not the private Shioaji prices, and stops using this phase at 09:00.
+  All reference heads are non-executable, even when they contain targets;
+  display the price date, actual calculation clock and distinct phase.
+  Daily acceptance checks the official calendar, close and 08:30 receipts,
+  per-mode readback, the opening revision/engine ACK and public rendering
+  separately. A missing upstream receipt is a reported deadline miss, not
+  permission to substitute or backdate a calculation. See the
+  [daily signal service map](../tw_day_trade_daily_signal_phases_2026-11-18.md).
+- The unattended guardian distinguishes original phase paint, external API readability,
+  due per-mode minute coverage, and prior-session inventory. Preserve the original
+  missed deadline when a later attempt recovers. Reuse the shared source roster
+  validator; a healthy process, equal counts or an old public frame are not proofs.
+  The public hot-path readback covers status, notifications, published signals,
+  live snapshot/events, signal and position detail, and minute history. Judge
+  payload/session/roster separately from availability, and the 270-clock grid
+  separately from both. A committed previous generation may keep the display
+  usable during a newer write; it is not a new signal or a current close.
+  Check physical Windows backing capacity before launching a new full official
+  refresh. A proven shortfall is a dated deferral, not source acceptance; keep
+  the last accepted generation and let the native schedule retry. Preserved
+  close references and actual-time non-executable calculations do not count
+  toward the original phase. Eligible read-only calculation modes come from
+  the enabled formal paper roster, not from a static list of past incidents.
+  See the [recurring-incident and recovery map](../tw_day_trade_unattended_reliability.md).
 - Set the outer systemd watchdog above measured legitimate event-loop stalls.
   Keep the tighter opening path protected by its progress-aware hot/cold
   watchdog so relaxing the outer process watchdog does not relax 09:00 recovery.
@@ -119,6 +221,15 @@ Use the section for the service being changed. Operational acceptance requires f
   Reports/chat run in their original delivery order after immutable publication,
   outside the input-retry loop. See the measured
   [opening dispatch and execution boundaries](../tw_opening_latency_stages_2026-10-14.md).
+- TW paper publication has separate heads: `latest_signal.json` is an eligible
+  session-open decision/revision; completed-close/manual references use
+  `latest_reference.json`. Classify by the full opening contract, not
+  `execution_preview_only` alone (real paper opening targets also set it).
+  Rich-artifact completion must update the same channel under the short shared
+  publication lease and original identity fence. The executor never consumes
+  the reference head. Recovery uses acknowledged original artifacts, retains
+  their clocks and records a separate reindex clock; it cannot invent a fill.
+  See [publication separation and native readback](../tw_opening_latency_review_2026-11-13.md#2026-11-15-開盤盤後發布分流與搶先看恢復).
 - GPU residency follows the same verified session/preparation window as model
   warmup, not a separate hard-coded 07:00 retention rule. Successful serialized
   idle eviction invalidates the process-hot flag; it does not change signals,
@@ -145,6 +256,18 @@ Use the section for the service being changed. Operational acceptance requires f
   snapshots past heartbeat TTL. Journal proof binds one invocation and filters
   startup, fatal and warm-ready separately before taking bounded results; a
   successful marker or fatal must not disappear behind ordinary progress logs.
+- A native `.env` file bind retains its old inode after an atomic manager-file
+  replacement; restoring equal bytes alone does not restore namespace identity.
+  For the non-secret `STOCKAGENT_DEPLOYMENT_WARMUP_UNTIL` key only, offhours
+  `service_code_release.rebind_deployment_warm_env_view` admits an exact owner,
+  unchanged other env bytes and the restored manager SHA. It prepares a detached
+  read-only/private mount in the **source** namespace, then atomically reveals
+  it beneath the old file bind in the target namespace. Do not clone a foreign
+  namespace FD or mount over an unlinked old root. Recheck full source/live-input
+  identities and unchanged owner PIDs afterward. Credentials or other env changes
+  still require their separately authorized normal deployment; this narrow
+  operation never rewrites them, restarts trading, or touches the ledger. See
+  [the 11/15 deployment readback](../tw_opening_latency_review_2026-11-13.md#2026-11-15-七模式效能續修與部署).
 - Inference code identity follows the transitive repository imports of the
   canonical inference/cache entrypoints, including lazy imports, package
   initializers and literal dynamic imports. Do not fingerprint entire data or
@@ -195,6 +318,50 @@ Use the section for the service being changed. Operational acceptance requires f
   an engine pin is neither a strategy switch nor immutable-journal enrollment.
   Use the engine-specific verified drop-in for replacement/rollback; never
   copy the Discord drop-in or silently reload a pinned engine from the workspace.
+- An explicitly authorized off-session engine **failure recovery**, not a
+  strategy/replay promotion, can use the same controller's
+  `--preserve-open-inventory` with its distinct OS lease/startup hold. Stop only
+  at an exact acknowledged state/journal boundary, retain a complete checkpoint,
+  independently restore all mode values and verify all six journal prefixes.
+  Keep the loaded engine out of its loop until native namespace, unchanged
+  financial values, protected owners and fresh Gateway/ACK proofs pass; stop it
+  before releasing the hold if post-start acceptance fails. No model inputs are
+  consumed by this cutover, so do not equate code recovery with source/GPU or
+  fill readiness. Normal flat and opening-window gates are unchanged. See
+  [the 11/13 recovery evidence](../tw_opening_latency_review_2026-11-13.md#2000-持倉保留的故障復原授權與驗收計畫).
+  A restored mode dict and unchanged original prefixes do not prove that later
+  order/fill rows were financially committed. Require the independent audit's
+  `--require-committed` journal/projection fence and preserve unknown appended
+  outcomes for reconciliation. Do not batch a settlement's orders/fills through
+  an order-only context: its recovery boundary needs a financial transaction.
+  Live post-release watchdog and browser/API checks remain separate acceptance;
+  a failed one must not be relabeled by the earlier code-preservation result.
+  Terminal paper close uses `paper_mode_financial_decision_v1`: compute the
+  unchanged mode accounting privately, durably retain before/after mode objects
+  and exact journal parents/rows, then materialize one batch per journal before
+  publishing the checkpoint. Native owner redo consumes only that recorded
+  decision; unknown tails or checkpoints fail closed, and read-only callers do
+  not append fills. Keep financial decision objects, published commit receipts
+  and recognized-row indexes as recovery references, not disposable caches.
+  Explicit legacy recognition uses `reconcile_tw_day_trade_terminal_commit.py`;
+  its v2 tool recomputes source/accounting under the writer lease before apply.
+  Preserve all raw duplicates, project only the approved duplicate clocks, and
+  retain the mode's recognition scope across normal session registration.
+  Other `Wants=` dependencies can re-start an inactive failed engine even when
+  the guardian timer is stopped; a temporary recovery inhibit must remain until
+  the qualified code is installed and the control lease owns startup. A stopped
+  source's exact financial receipt is not a fresh native heartbeat. See the
+  report for measured native/benchmark distinctions and remaining failure cases.
+- WSL schedule-clock verification distinguishes the platform PHC-driven chronyd
+  servo command from measured host-relative drift. Keep the 500ms offset bound,
+  uncertainty, same-boot identity and five-sample recovery. A kernel correction
+  above 500ppm remains inadmissible without independent Hyper-V PHC tracking:
+  v2 requires a 30–600s same-boot interval whose offset change plus BOTH sample
+  uncertainties bounds drift to 500ppm. Failed sources or other offset failures
+  cannot be cleared by that proof; do not stop an unseen root chronyd merely
+  because distributions cannot see its PID. Preserve v1 faults during migration.
+  The 2026-11-14 section of `docs/tw_opening_latency_review_2026-11-13.md` records
+  the source, regression tests and native receipts separately from opening SLOs.
 - Healthy FinMind opening retries have a bounded wake clock inside the shared
   fan-in, not behind slow MIS/broker completion or the scheduler's next pass.
   Keep shared snapshot single-flight, request-start cadence, accepted facts,
@@ -283,6 +450,15 @@ Use the section for the service being changed. Operational acceptance requires f
   fixed count are not current market-membership authorities. Keep the complete
   checkpoint symbol axis, report official symbols absent from each model, and
   never backdate a midday registry observation into a historical signal.
+  Generic halt/financial-stop feeds do not cover every ETF split suspension.
+  The same preopen registry collector can use reviewed locations in
+  `configs/tw_official_fund_suspensions.json`: require the actual TWSE notice
+  body to confirm the symbol and stop/resume dates, archive its bytes/hash and
+  bind the additive notice manifest to the existing registry fingerprint.
+  Keep the listing, mark only the dated `[stop, resume)` interval halted, and
+  expire it on resumption. Do not infer a halt from zero volume, missing quotes
+  or old closes; do not rewrite past registries/ledgers or claim all future fund
+  notices have been discovered. See the 2026-11-14 opening review.
   The owner accepts incremental batches and persists verified
   inputs before releasing the existing quorum. Slow/failed providers cannot
   cancel winners or hold the model mutex; later attempts reuse accepted facts
@@ -329,6 +505,131 @@ Use the section for the service being changed. Operational acceptance requires f
 - Subscription rotation must respect the provider's subscription cap. Faster
   reconciliation is not proof of complete executable-price coverage. Preserve
   missed opening SLO and missing minute-curve evidence after service recovery.
+- The opt-in native paper entry contract
+  `paper_entry_observed_open_subscription_capacity_v1` uses a current,
+  officially rostered, verified real opening observation only for a pending
+  entry excluded by the current subscription capacity. The engine flag is
+  `STOCKAGENT_TW_CAPACITY_OPEN_ENTRY_PROXY=1`; the default is disabled. A
+  fresh book, unknown capacity, source/roster conflict, halt, trial quote,
+  or an active/unresolved broker intent must not take this path. Preserve
+  risk, whole lots, tick limits and strict TP/SL interior checks. Use the
+  actual paper booking time, record the separate open observation/availability
+  bounds and source generation, and do not export the private proof or count
+  it as a best-quote fill. No substitute quote for marks, reductions, exits,
+  or the broker path. Stage the gateway redaction before enabling the engine.
+- An original-session research short blocked on terminal evidence can use
+  `settle_tw_day_trade_official_close.py --only-market ... --research-residual-symbol ...`
+  to prepare a scoped plan. Maintain the original session, native 7% research
+  expense calculation and original execution rows. A 13:30 explicit collector
+  zero is evidence of zero capacity; an absent/malformed bar is not. The
+  independent verifier checks the original source/receipt and explicit raw
+  zero for the exceptional case. Apply only through the original engine/curve
+  leases and rollback/readback workflow; a source-verified candidate is not
+  evidence of a completed apply or complete interior minute history.
+- For a sparse paper before-image, size the verified fixed representation, not
+  a second copy of the live raw signal tail. [The capacity estimator](../../scripts/audit_tw_day_trade_fixed_restore.py)
+  charges the other members, per-entry metadata and scratch overhead. [The independent restore](../../scripts/verify_tw_day_trade_d_restore.py)
+  verifies the entire logical stream and raw tail before detaching it, then
+  discards the local carrier and verifies a physical D generation and isolated
+  restart. The fixed D verifier captures the native SQLite database and WAL
+  together inside the same short, before/after-checked paper ACK read-set. It
+  carries the immutable member SHA/size, original revision, engine identity,
+  and commit ID rather than copying a later live WAL or preserving process
+  locks in SHM. Read it independently in normal SQLite read-only mode so
+  uncheckpointed committed rows count. A legacy restoration without this
+  proof does not verify the paired generation. All remaining journal and
+  membership checks still apply. A temporary guest percentage exception is exclusive to auto-cleaned
+  private scratch; it does not waive backing-volume, RAM, E or D admission,
+  change the live ledger, or authorize promotion. [The coverage check](../../scripts/check_tw_day_trade_recovery_scopes.py)
+  joins signed positions by original session, mode and position identity;
+  passing it does not establish a Shioaji fill or replace a fresh commit fence.
+- Minute-curve upkeep uses the existing `stockagent-tw-day-trade-minute-curves`
+  timer/path owner. Automatic repair targets only the latest completed stock
+  session, pins the native opening roster and calendar, and yields throughout
+  the next stock live-priority window. Midnight, weekends and a busy evening
+  cutover do not discard a due repair. Do not insert earlier executions behind
+  a later completed session.
+  A latest-session retained **valuation** may need a verified earlier chart.
+  Only its postclose owner may rebuild one earliest missing marks-only prerequisite
+  per pass, recheck the source/committed inventory and then retry the target.
+  A registered source request or an independently verified chart never updates
+  the financial account. Unknown subscription elections stay unresolved.
+  See the [12/11 evidence and repeatable public checks](../tw_day_trade_dashboard_acceptance_2026-12-11.md).
+  The independently confirmed session is also checked when no account
+  recorded a close; ledger activity is not the denominator for detecting a
+  fully missed session. The census checks all 270 regular clocks, separately
+  reporting missing marks, cash-only observations and unverified valuations.
+  Never rerun the opening of an account with accepted fills. Route a complete
+  account to retained-book revaluation. For an interrupted intraday account
+  with retained inventory or working orders, the same postclose owner may
+  stage a **private** continuation from the last committed targets using
+  `scripts/replay_tw_day_trade_interrupted_session.py`. Use the original day's
+  downloader minutes, transaction tape for an interrupted partial minute, and
+  the actual publication clock; do not treat an artifact without an execution
+  pointer as a sent order. Preserve original fills and every prefix revision.
+  Require independently checked quantities, fees, NAV, 270 points and a
+  generation-bound restore before booking. A private candidate is not a
+  published curve or a broker fill. Independently rebuild its source-backed mark delta;
+  append it with the normal guarded exchange without changing the financial
+  account or accepted close. Carried valuations remain explicitly marked.
+  A receipt-backed pre-record-date halt for a pure loss-reduction share replacement can
+  instead produce only a non-executable chart of the retained old-share book.
+  Require the issuer's original pre-halt filing and later share-exchange record
+  date, the verified prior stock session, a matching positive-volume old-share
+  minute close and official close, and no contradictory print in any intervening
+  official trading session. Cash dividends need the dated source for the
+  instrument (company disclosure for a stock, distribution report for an ETF).
+  Never apply the new share ratio, book a distribution, infer a fill or change
+  the account. A live quote/mark timestamp alone does not invalidate that
+  chart, but any position, basis, fee, price or financial-journal change does.
+  It consumes the canonical downloader output without another broker login.
+  Start at the end of the stock live-priority window. Receipt changes wake the
+  same owner immediately; only an unchanged input generation is throttled.
+  When an official opening print is unresolved, the native public downloader
+  can request just the exact completed session's two TWSE odd-lot reports.
+  A regular board-lot nontrade requires all four daily OHLC cells to explicitly
+  report no trade and exact reconciliation of shares, trades and TWD across
+  both odd-lot reports and the daily aggregate. Odd-lot prices are never fills.
+  First reuse exact upper/lower prices explicitly published in TPEx's prior
+  completed session for the next verified stock session. The due day's official
+  range must lie inside both bounds; never synthesize a missing reference price.
+  Other whole-lot targets missing dated price limits are queued with the
+  existing FinMind owner using a deterministic session/scoped request. The
+  private projection must verify every exact-session finite boundary before
+  replay resumes; pending, unknown, and no-limit responses remain blockers.
+  For primary-source symbol gaps, a private projection can reuse the retained
+  FinMind day receipt only with same-day official price/volume and share-unit
+  validation. A selected sparse tape can prove that an empty minute has no
+  board-lot trades only after reconciling the whole day's shares and OHLC, with
+  official traded amount inside the summed observed price bounds and separate
+  odd-lot and fixed-price phases accounted for. This proves no fill opportunity
+  for the absent clock; it does not insert a bar or export private prices.
+  The worker publishes only independently verified paper candidates with the flat ledger,
+  capacity reservation and atomic exchange guards, and retains the prior ledger.
+  Check for a competing cutover before allocating a private successor; recheck
+  under the final control lease before touching the native owner.
+  `postclose_recovery/DATE/latest.json` (next to the minute-curve status) keeps
+  attempted modes, the next retry and exact apply receipt. A `waiting` receipt
+  is not a completed repair. Do not apply a missed execution to an account
+  that has advanced to a later session. Install the schedule without starting
+  trading owners via `scripts/install_tw_day_trade_simulation_service.sh --minute-curves-only`.
+- The continuous TX comparison owns a separate dated, physical-contract
+  frontier. An explicitly failed/stopped live capture may be replaced for a
+  closed session by the canonical historical TXFR1 receipt, provided its data
+  hash and resolved physical contract agree with independent expiry evidence
+  and all retained identity claims. A contradictory manifest, missing first
+  book or absent receipt remains a gap. Extend only the contiguous verified
+  prefix of the official calendar: a newest-day gap does not block earlier
+  ready dates, and a missing middle session cannot be skipped. The minute owner
+  re-reads exact comparison points after publication; no strategy fills are
+  written by this benchmark path.
+- The public carried-valuation view reuses bounded private economic-window
+  proofs by market, verified ledger-index lineage, exact selected date/byte
+  spans and decoder ABI. A late row in a selected session or an unproved
+  rewrite restores the original exact dated read. Do not union different
+  windows before decoding legacy receipt inputs: native schema inference can
+  change the canonical JSON digest. An object/hash or accepted financial
+  source recheck is still required, even when the derived proof is cached.
 - Evidence and regression commands: [2026-10-01 web-service repair](../tw_day_trade_web_service_repair_2026-10-01.md).
 
 ## TAIFEX Live Strategy Dashboard Contract

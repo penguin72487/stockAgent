@@ -30,6 +30,14 @@ ongoing run-scoped control keys cannot execute shell commands. Old GPU loss is
 not Stop proof; lease/generation fencing and strict target CUDA are separate
 acceptance boundaries. See [Vast training rescue](../vast_training_rescue_2026-10-13.md).
 
+The live, queue and history dashboard collectors can share the enrolled SSH
+connection managed by [the observer transport unit](../../deploy/systemd/stockagent-training-observer-transport.service.in).
+Its private client profile uses `ControlMaster no` and
+`ControlPath /run/stockagent-training-observer-transport/connection`. An
+enrolled Vast relay can use the same instance host key, and each observer
+command checks the container ID. Check the remote job ID and the timestamps of
+both the node sample and the trainer update when diagnosing a stale page.
+
 The isolated cross-node engineering role is documented in
 [Control workflow](../control_plane_workflow.md). Its PostgreSQL and Mamba Python role
 are independent of acquisition, CUDA and intraday services. Penguin's registered
@@ -46,6 +54,16 @@ survive interruption. Source replication and transport GC have independent
 owners. Readiness requires fresh paired NAS guards, both running workflows and
 loaded-code identity. Process crash acceptance does not prove physical cold
 boot. See [measured recovery](../ducklake_temporal_replication_2026-10-05.md).
+The one-shot catalog export observer uses its own hash-pinned Temporal 1.37
+packages on the existing Python interpreter. Install them with
+`scripts/install_lakehouse_services.py --catalog-observer-only --apply`.
+This confines the short-lived native client shutdown fix to the read-only
+observer. [Temporal 1.37 release notes](https://github.com/temporalio/sdk-python/releases/tag/1.37.0)
+The hardened OpenBB observer builds its disposable shard-ownership SQLite
+index in admitted tmpfs. The measured 7.5-million-task archive used 1.51 GiB.
+The production index has a 4-GiB page limit, with E scratch available through
+the original capacity guard. The catalog inputs and task database stay in
+their original locations.
 Runtime discovery
 recognizes a venv's `pyvenv.cfg` before resolving its Python symlink to the base
 interpreter, so an explicitly selected legacy role keeps its own dependency set.
@@ -120,7 +138,10 @@ remaining work in [the CPU/disk report](../cpu_disk_load_2026-10-25.md).
 
 Boot recovery uses the existing Windows S4U supervisor and named systemd owners.
 The foreground WSL holder is independent of gateway dispatch; systemd services
-alone do not keep WSL alive. Install bounded retry and the automatic observer
+alone do not keep WSL alive. After a supervisor relaunch, reuse the existing
+holder only when its Windows owner, WSL executable, launch arguments and
+process creation time match. This prevents a surviving holder from creating a
+second long-lived client during the next scheduled start. Install bounded retry and the automatic observer
 with `scripts/install_boot_recovery_policies.py`; current evidence and limits are
 in [Boot recovery](../all_services_boot_recovery_2026-10-05.md).
 For the boot observer, use `scripts/run_boot_recovery_audit.sh`: it runs the whole
@@ -128,6 +149,36 @@ check in PID 1's mount namespace. WSL interactive sessions may expose a differen
 DrvFs view; a check in another namespace cannot establish the caller's storage
 readiness. The observer preserves market/source/settlement blockers and never
 restarts or liquidates a trading process to manufacture a ready status.
+
+`bash scripts/run_boot_recovery_audit.sh --service-health --windows --local-http --json`
+inventories current WSL units, their triggers and printed diagnoses alongside
+selected canonical business receipts and C/E/D capacity. `--runtime-only`
+skips the installed unit-file and auxiliary schedule catalogs and reads extra
+exit properties only for failed or named readiness owners. It does not reuse
+cached install state. `--census PATH` reads a pre-existing capacity
+census without traversing data directories. Empty or stale evidence, access-
+restricted routes, and a stopped Wazuh distribution are distinct from observed
+success. The check does not change units, start a stopped distribution, access
+providers, send orders, or clean files; exit 75 indicates issues or missing
+evidence. StockAgentData's distro state is separate from its E ext4 mount.
+
+For provider E aliases after a reboot, compare PID 1's mount namespace before
+treating an interactive C placeholder as missing source data. A late successful
+parent mount must enqueue the original enabled FinMind collectors as well as
+its retained child mounts: `Restart=on-failure` does not retry a start cancelled
+by a failed mount dependency. Keep the original provider placement proof,
+UUID, capacity and owner checks; never initialize a replacement queue in that
+placeholder. See the [reboot and acquisition readback](../finmind_incremental_workspaces_2026-11-11.md).
+
+Before systemd creates bind destinations for a model alias inside the E
+workspace, require the enrolled E mount to finish. The model bytes can still
+come from the fixed C service bundle. The Discord Gateway shares the trading
+unit's enrolled read-only binding because both artifact maintenance and the
+deadline observer enter the Gateway's mount namespace. A failed E mount must
+keep its C-content guard and retry with backoff. A successful E mount requeues
+the enabled alias readers. Start the priority minute alias before the whole-source boot handoff
+to sequence acquisition of their shared lock. Exit 75 marks a temporary wait
+and preserves the original journal.
 
 Shell entrypoints that initialize WSL native I/O use
 `ensure_enrolled_wsl_identity` from the existing runtime wrapper. Sourcing

@@ -2,7 +2,7 @@
 
 <!-- stockagent:data-readme:v1 -->
 
-目前逐一說明專案根目錄的 **33 個 `data_*` 資料目錄**，含符號連結；每個目錄都有自己的 README。
+目前逐一說明專案根目錄的 **34 個 `data_*` 資料目錄**，含符號連結；每個目錄都有自己的 README。
 這是資料用途與讀取入口索引，不是下載進度、完整歷史宣告，也不代表所有資料已注入訓練。
 
 ## 先從研究問題選入口
@@ -27,8 +27,13 @@
 | [data_tw_index_options_daily](../data_tw_index_options_daily/README.md) | 台指選日行情、月週選全鏈與 ATM 配對 | 官方日行情正規化與選擇權槽位視圖 |
 | [data_tw_index_derivatives_ticks](../data_tw_index_derivatives_ticks/README.md) | 台指期與台指選逐筆成交及事件研究表 | 官方逐筆原件、TX／TXO 分區與串流補充 |
 | [data_finlab](../data_finlab/README.md) | FinLab 原始表、分鐘／逐筆與研究正規化 | 授權來源的不可變表版本與可追溯研究資料 |
-| [data_finmind](../data_finmind/README.md) | FinMind 台股、衍生品、總體與新聞資料 | 分資料集的來源分區、配額與增量／修正證據 |
 | [data_tej](../data_tej/README.md) | TEJ Smart Wizard 與試用 API 歷史資料 | 授權表格原值、查詢範圍與雙路徑取得證據 |
+
+## 台股、海外市場與衍生品
+
+| 資料目錄／個別說明 | 內容 | 角色 |
+| --- | --- | --- |
+| [data_finmind](../data_finmind/README.md) | FinMind 台股、海外市場、衍生品、總體與新聞資料 | 分資料集的來源分區、配額與增量／修正證據 |
 
 ## 新聞
 
@@ -55,6 +60,7 @@
 
 | 資料目錄／個別說明 | 內容 | 角色 |
 | --- | --- | --- |
+| [data_us_shioaji](../data_us_shioaji/README.md) | 永豐美股分鐘、逐筆與正規盤日 K | 來源行情、增量查詢與驗證收據 |
 | [data_fred_crypto_macro](../data_fred_crypto_macro/README.md) | FRED 初次發布版本的金融與流動性總體指標 | 發布日期版本與明確的日界可用政策 |
 | [data_cftc_legacy](../data_cftc_legacy/README.md) | CFTC 2000 年前 Legacy 交易人部位歷史 | 官方壓縮年史補充與分報告類型視圖 |
 | [data_forex_frankfurter](../data_forex_frankfurter/README.md) | Frankfurter 官方參考匯率與來源分離的長期歷史 | 日參考匯率，相容 OHLC 外觀但非盤中成交行情 |
@@ -63,7 +69,7 @@
 | [data_public_economic](../data_public_economic/README.md) | BEA、Census 與台灣實價登錄歷史原值 | 官方經濟觀測與逐批可追溯的不動產資料 |
 | [data_keyed_public_catalogs](../data_keyed_public_catalogs/README.md) | 需金鑰公開來源的目錄、範圍與當前快照 | 發現／容量規劃資料，部分端點為實際前瞻快照 |
 | [data_yahoo](../data_yahoo/README.md) | Yahoo 股票、外匯與加密資產行情 | 供應商行情、公司行動與相容特徵 |
-| [data_peperstone](../data_peperstone/README.md) | Pepperstone 名單分組的 Yahoo 行情 | 分組研究清單的行情代理，不是券商原生交易紀錄 |
+| [data_peperstone](../data_peperstone/README.md) | Pepperstone 名單分組的 Yahoo 行情 | 已停止更新的分組研究行情封存 |
 
 ## 舊版相容資料
 

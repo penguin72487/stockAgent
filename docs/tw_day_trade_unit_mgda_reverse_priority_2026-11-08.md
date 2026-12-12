@@ -324,3 +324,36 @@ observer 每 10 秒觀察完成 marker／summary；四個 view 的狀態、實�
 `report-owner-old-descendants-stopped.json`。更動前原件保存在
 `controller-revisions/report-suite-20261110-v1/` 與
 `controller-revisions/report-suite-owner-20261110-v1/`。
+
+## 2026-11-18 剩餘實驗續跑
+
+同一 Vast 實例於 11/14 重開。舊排程在非阻塞 GPU 租約取得階段以 1 退出。
+這次重新以原策略順序和正式完成標記求待跑集合，驗過 89 筆已完成 fold、
+34 份生成設定及 baseline 第 8 個 fold 的第 14 回合 checkpoint。
+待跑清單的第一組為 baseline 的 8→1，之後依原排序補 27 組的 9→1，共 251 筆。
+每一筆都列在 `_operations/remaining-plan-20261118.json`。
+
+第 11 版控制器沿用原雙卡 kernel lock，將鎖競用與已啟動工作的返回碼分開。
+取得鎖前遇競用時等待再試，保留原 runner、策略順序、倒序 fold、單組雙 GPU、
+1000 epoch 上限與 100 回合早停。已完成的單一 fold 排程移出開機啟動，
+倒序排程和同一報表服務繼續由原 Supervisor 管理。
+
+本次重開前後 GPU UUID、驅動、記憶體、套件、CPU affinity 和 cgroup 限額相符。
+三份資料原件以固定 manifest 和完整檔案核對接受。嚴格雙卡 CUDA、分散式空 rank、
+快取、固定動作帳務與 sparse adjoint 等檢查通過。採用的設定重新完成四回合完整
+fold 工作流，耗時 431.18 秒，後兩個回合最大 rank 計時的中位數 8.94 秒。
+此次測量驗證原設定在新開機的可用性，數字適用一層時間 Transformer 的 fold 9。
+驗收保留於新的 `performance-selection.json`，前版原件保留於
+`_operations/controller-revisions/reboot-resume-20261118-v1/`。
+
+遠端當時有約 61 GiB 可用空間，剩餘正常產物按六個已完整案例估算約 59 GiB，
+另需暫存、編譯快取及容納不同策略尺寸。既有回傳與空間管理機制繼續觀察；
+容量餘裕仍需補足。D 槽當時約 32.5 GiB，可回存 checkpoint 的 64 GiB 保留門檻
+仍生效。原 D 槽第 14 回合保存點有效，本次開機的保存登錄已建立，待容量回復後
+由原救援排程接續。
+
+20:25 台北時間，正式 worker 已重用 6 組完整結果。baseline 兩個 ranks 均自原
+第 14 回合 checkpoint 恢復，已提交第 16 回合 checkpoint 及同回合曲線。
+另以 CPU 讀回 optimizer、scheduler、scaler、兩個 ranks 的 RNG 和有效 batch 128，
+並再次核對 89 個完成標記與 34 份設定的 SHA。四組報表服務已讀入全部 89 筆。
+驗收記錄位於 `_operations/remaining-plan-20261118-resume-readback.json`。

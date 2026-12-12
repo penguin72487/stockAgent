@@ -20,29 +20,22 @@ description: "操作 StockAgent 四節點架構：penguin authority、D immutabl
 | 節點／位置 | 保存與工作責任 |
 | --- | --- |
 | penguin C WSL ext4／SSD | 程式、正式服務、PostgreSQL／下單 ledger、控制索引、網站必要 projection／模型；舊 raw 在正式切換及還原驗收前仍保護，不代表已遷移 |
-| penguin E NVMe 原生 ext4 工作卷 | 下載增量、封裝、還原及備份中轉；D 不足時保存已登錄的封存。核對原生 volume GUID、VHD 登錄、ext4 UUID、實體與 guest 空間，不回退 C |
-| penguin D HDD，packed 及 guarded immutable lake | 預設主冷庫與固定邏輯清冊；不可變 CAS／packs／manifests／heads、Parquet/ZSTD registry 與封閉版本；已登錄常用封包可由同一索引定位 E，mutable PG 放 SSD |
+| penguin E NVMe 原生 ext4 工作卷 | 下載增量、封裝與備份中轉、按需解碼讀取；已登錄暫留封存由原 owner 回存 D。核對 volume GUID、VHD 登錄、ext4 UUID 與實體／guest 空間 |
+| penguin D HDD，packed 及 guarded immutable lake | 唯一本機永久冷庫；保留完整版本、獨有資料與原來源身分，等價封裝共用內容。核對固定邏輯清冊、原值讀回和實際配置空間 |
 | lab203 | Receive Only 封閉 ingress、中繼 NAS、獨立驗證及回傳機器收據；不承接網站或訓練 |
 | NAS | immutable archive 保存 lake/source 版本；Restic 保存 code/config/SQL 與原歷史；保留／prune 是獨立政策 |
 | Vastai1T | 非持久訓練節點；cold index、當期 exact source、遠端生成的工作集／cache、尚未驗證回傳的結果 |
 
-同日最新要求為 C 服務、E 備份與中轉、D 少檔案壓縮備份；普通增量每日
-03:00–07:00 合併，研究固定版本共用未變的物件。沿原回收 owner 保留當前、研究、
-服務與救援引用；最新版缺少的舊路徑繼續保留。已登錄私有封存優先搬舊包到 E，
-不另做全量備份或先解出歷史。見 `docs/storage_daily_deduplicated_archives_2026-11-10.md`。
-完整本機階段、每日時段與未知 ETA 由原觀測器每分鐘投影；搬移加入原回收輪替，
-固定已驗證錨點與所有當前 head 的保留證據見
-`docs/storage_archive_plan_and_fair_retirement_2026-11-10.md`。
+2026-11-18 的本機配置取代 11-10 的 E 長期暖封存安排。先查 `docs/agents/storage.md`
+開頭的配置與容量條件，再由原收據核對已回存、仍在 E、未知清冊與空間水位。
+E 名稱回收需要固定 D 封裝、resolver 交接與來源引用重查。獨立讀回遵循
+儲存契約的常規驗收，僅在原遷移申請有使用者授權的暫時略過設定時採封裝提交收據。
+離機備份與本機 placement 各依自己的責任與收據驗收。
 
-2026-11-10 使用者補充 D 空間不足時，常用資料與服務封存可留 E；依
-`docs/storage_warm_archive_placement_2026-11-10.md` 沿原 owner、固定物件 SHA 與
-唯一位置索引交接，不產生第二份正本，也不代表 NAS 驗收。2026-10-25 使用者原指定 D
-為本機 immutable raw history 正本；2026-11-02
-補充 C 留服務／控制，進冷庫前的工作資料使用 E，實作與已完成範圍見
-`docs/storage_c_e_d_layout_2026-11-02.md`。沿用原 owner 逐項遷移，不以角色表或 symlink
-代替 reader／writer、完整恢復及退休驗收。增量／穩定冷區保持同一 CAS 位元組與路徑，
-每日有界透明壓縮，不產生第二套正本；實作與目前未解範圍見
-`docs/storage_roles_and_tiers_2026-10-25.md`。
+排程、來源合併、封裝規格及納入範圍查儲存契約的適用段落與原 owner 設定。
+保留現行與舊版獨有鍵、所有指定版本與未知物件。來源版本／發布時間沿原收據，
+封裝時間另記。偶發空間或鎖等待先查哪個原 owner 能釋出下一批容量；以固定清冊
+跟進已完成量及阻礙，仍有容量或引用未知的部分維持待查。
 
 ## 按任務載入
 

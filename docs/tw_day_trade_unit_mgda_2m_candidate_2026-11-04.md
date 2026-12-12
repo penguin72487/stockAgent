@@ -1,4 +1,311 @@
-# Unit MGDA 200 萬獨立模擬候選（尚未上架）
+# Unit MGDA 200 萬：既有當沖模式上架與驗收紀錄
+
+## 2026-11-11 晚間：年度讀取與五尺寸 UI 已恢復；今日財務仍隔離
+
+**v5 已部署，正式來源的當日／全年訊號與估值已恢復；v7 五尺寸公網
+年度 UI 通過，今天財務隔離未解除。** v3 真正年度按鈕驗收重現過訊號 503：首日邊界
+已約 0.77 秒，但選到 11/11 時，另一模式的異常實體行讓精確已提交版本
+讀取也失敗。原始失敗與下述修正、固定來源測試、部署／瀏覽器證據分開保存。
+
+今年功能異常不能只歸因於模型或前端。依因果順序，必須分別確認
+「來源已上架 → 原生帳本可恢復 → 公網可達 → 選定年度可讀 → 畫面完成」。
+200 萬模式仍在既有七模式內，沒有重新上架、重放成交或變更模型。
+原 promotion SHA 保持
+`175fab962c2ed3dd939f51e8b4dff3fb12bfa07bf6c8a2bcf775e7bcfdac9e5a`。
+
+### 本輪根因、修正與驗收邊界
+
+- **恢復判斷錯把裝置編號當永久身分**：WSL 重新掛載後，已封存的
+  orders／fills 記錄 `st_dev=2096`，實際為 `2112`；inode、大小、mtime、
+  ctime 全部相同。既有恢復程式將其判為 foreign projection，原生引擎
+  已累計 796 次重啟。新增的 canonical startup 路徑只接受裝置編號改變，
+  逐塊驗證 immutable object 的 hash，並和原始檔每一個 byte 比較。
+  通過後只更新 head 的 generation metadata；來源、內容 head、intent、
+  原成交與 ACK 都不由修復程式改寫，仍由原生引擎正常稽核及發布 ACK。
+- **已恢復原生提交，不代表財務全部就緒**：正式來源共核對
+  1,124,352,166 bytes；兩個原始內容 head 不變。19:23:32 原生引擎發布新
+  commit，原生 owner 程式只覆蓋 `paper_journal.py`，其餘經濟程式 AST
+  不變。當時 Discord、網站與期貨 owner PID 不變，原備份與失敗收據保留。
+  工作樹 156 項測試通過；實際引擎版本膠囊 102 通過、2 項工具相依案例
+  排除，這兩項另在工作樹通過。集合重疊，不相加當全庫測試。
+- **對外隧道漏入自動恢復範圍**：本機狀態已回 200，公網仍為
+  Cloudflare 530／1033。既有 tunnel unit 已啟用但 inactive；經既有
+  control lease 與 guardian 的單一 unit 恢復流程重啟，未變更 DNS、
+  憑證或安全標頭。之後觀察到四條隧道連線與公網狀態 200。
+  原 guardian 只觀察 loopback gateway；現在也觀察已設定的 ingress。
+  未安裝、明確停用或 masked 的部署不擅自啟用；unknown／轉換中不盲目
+  重啟，維護 lease、冷卻期與下一輪 readiness 驗證均保留。121 項同版
+  回歸測試通過，原生下一輪收據也已列入 tunnel。
+- **觀察到獨立重啟**：19:39:30 主機另行重啟，不是本輪命令觸發。
+  重啟後引擎、Discord、網站與 tunnel 均為 active，觀察時 NRestarts
+  為 0。這是此次重啟的觀測，不是任意未來開機、開盤或來源完整性的保證。
+- **年度 cold index 仍是實際障礙**：隧道恢復後，真正公網的 01/02
+  邊界查詢仍在約 90.42 秒回 504。訊號來源已達 116,311,710,321 bytes；
+  舊 session index 含 110,270,591,234 bytes 的完整前綴 SHA，但原 reader
+  因裝置編號改變直接丟掉，重新解析全部歷史。修正版僅把它當候選，必須
+  完整前綴 hash／immutable ancestor 證明相同後才保留 lineage 與舊日期
+  spans，只解析追加部分；同大小的 device drift 也不能走 metadata
+  快取捷徑。缺 hash、hash 不同、inode 不同及舊內容改寫仍完整重建。
+  新增語意測試與固定版本 405 項回歸通過。正式來源重測完整核對
+  110,270,591,234 bytes 的舊前綴，只解析新增的 6,041,119,087 bytes
+  （1,562,996 行），保留原 lineage，索引涵蓋 206 個日期。
+  實測總計 353.57 秒，包含完整前綴證明，不能稱為秒級原始來源冷建置；
+  降低的是重新解析的資料量，不能在沒有完整舊版同工況時冒稱相同倍數
+  的耗時加速。第一個工程測速誤用另一個日期解析設定而全掃，已僅正常
+  停止該測速、保留失敗並改從正式索引讀取政策；正常停止曾回 0 但沒有
+  完整收據，已明確更正為未驗收，未影響 405 項同版測試結果。
+- **保留並行工作後才更新網站**：首次部署在任何變更前被 base-pin CAS
+  擋下；另一項工作已更新正式公網的三個 FinMind 檔案。沒有覆蓋它們，
+  改在當前正式版本上只疊加 reader，重跑同一個固定測試膠囊，405 項
+  再次通過（79.14 秒；與先前集合重疊、不相加）。之後由 canonical
+  cache owner 原子交付通過完整前綴證明的索引，只更新網站，獨立讀回
+  新 PID、只讀掛載及七模式。engine、Discord、tunnel、期貨 PID 不變；
+  原始帳本與 promotion 未改動。公網年度畫面仍需另行通過。
+- **年度再驗收找到精確版本讀取污染**：正式資料最後 512 MiB 中，
+  138,858 行可解析、一行異常；這是限定尾端抽驗，不是全檔完整性宣告。
+  異常位於 byte `116237793828`：Factorized 的 1,500 字元未完整前綴後，
+  接上一筆 1 億模式的完整 JSON。去掉實體換行後的 SHA 與 API 失敗文件
+  完全相同，因此不是單純前端錯誤或反向讀取假象。沒有把前綴補成交易，
+  也沒有刪除／改寫該行。修正版先排除不可能含查詢 ID 的無 escape 行，
+  只在每個選定 ID 的宣告筆數完整時返回；含選定 ID、escape 或不明 header
+  的損壞仍嚴格拒絕。原始完整修訂來源尚未修復、財務 gate 不放寬。
+  正式 2m 目標的 2,757／2,757 筆已提交版本唯讀取得約 2.89 秒。
+- **持倉的跨模式阻塞**：實際程序 stack 顯示，選單模式的持倉請求會等
+  全模式歷史索引的全域鎖，包括另一個索引的 gzip 持久化。改用既有
+  query-key lock 按來源根目錄／模式 single-flight；同 key 仍單一 builder，
+  不同模式與根目錄互不等待。新增同步事件測試驗證此性質，沒有刪除持倉。
+  這兩項新 reader 修正的 54 項重點測試，以及既有 decoder 的 2 項
+  extensions／corruption 測試通過；固定公網版本與畫面仍另外驗收。
+- **第二次獨立重啟**：20:23:37 再觀察到主機重啟，既有測試終端中斷，
+  沒有把中斷當通過。引擎、Discord、網站與 tunnel 重新自行啟動，
+  後續測試重新驗證；該重啟不是本輪命令觸發。
+- **完整前綴證明需傳遞到逐日投影**：修正後的 ledger index 已保留同一
+  lineage，但舊逐日 Parquet 收據仍因 `source_identity[0]` 的 mount-local
+  device 不同而被丟棄，讓工程查詢又解析全歷史。沒有放棄內容驗證：
+  只有同 lineage／inode、完全相同 spans、有效 Parquet SHA、合法來源
+  範圍與當前 source-generation fence 才重用。完整前綴 SHA／immutable
+  ancestry 驗證是保留 lineage 的前提；內容改寫的新 lineage 仍拒絕舊
+  shard。新的測試明確禁止重讀舊來源，並驗證改寫後不得重用。
+  v4 僅正常停止該工程讀取，原生服務沒停，零退出但缺完成收據仍判失敗。
+- **v5 實際驗證與部署**：固定當前公網依賴版本，419 項測試通過；
+  正式 11/11 非零目標 37 筆約 2.44 秒，01/01～11/11 年度為 2,373 筆、
+  首頁 100 筆約 7.52 秒，其中 37 筆已成交歷史訊號均附帳本估值。
+  這包含今天最新「已提交」版本，並不等於今日較晚的所有發布與交易均
+  已完成，也不是原始來源冷啟動或行情到模擬成交的開盤 SLA。
+  本測試使用既有且已驗證的逐日投影，沒有刪快取冒稱冷建置。
+  已僅更新網站至 `20261111T124957Z-44f8823e245c`，原生掛載讀回通過；
+  engine／Discord／tunnel／期貨 owner 及 promotion 均未變。
+- **最終公網唯讀年度驗收**：v7 在 1366 筆電、1280／DPR2 筆電、2560
+  桌機、820 平板、390 手機全部通過真正「今年」按鈕。選取範圍是
+  01/01～11/11，不是用手填較短日期替代。訊號 2,373 筆、持倉／生命週期
+  681 筆（各首頁 100 筆），37／37 筆已成交歷史訊號有精確估值；測過
+  持倉 100→200 分頁、6620 股票篩選（10 訊號／4 持倉）、已出場篩選
+  671 筆及恢復，圖例與私人特徵／研究告示也核對實際點選的該筆政策。
+  五尺寸皆無頁面橫向溢出、無應用程式或 HTTP 錯誤；主 agent 實際看過
+  筆電及手機的曲線、訊號、持倉截圖。CSP 未放寬。
+  本輪已有驗證索引／逐日快取，按鈕到曲線與訊號顯示分別為
+  4.71／5.50／5.41／5.53／5.18 秒，不能稱為原始來源冷建置。
+  初次 v5 公網讀取為 13.34 秒。v5／v6 的驗收器失敗原樣保留：前者
+  誤把 epoch-minute 整數當字串，後者未等待該筆研究告示完成即斷言；
+  修正的是測試工具，並未變更網站時間軸、降低分鐘檢查或隱藏錯誤。
+  正確換算時區後，確認 01/02～11/09 的 204 個交易日各有完整、無重複
+  的 09:01～13:30 共 55,080 點。實際年度 55,141 點的其餘 61 點是
+  今天至 10:01 的部分紀錄，**不是已補齊今年每個交易日**。
+
+### 尚未解除的 gate 與完成順序
+
+1. 已完成 reader 同版回歸、正式前綴核對、delta 測速、cache handoff 與
+   網站部署；不能把這些視為瀏覽器全部功能通過。
+2. 七模式、200 萬 checkpoint、204 個已驗收交易日的 55,080 分鐘點、
+   逐筆歷史估值、持倉、明細、篩選與五尺寸年度 UI 已通過。這是
+   `historical_ui_passed_live_readiness_not_accepted`，不是正式財務 readiness。
+3. 今天的七模式各有未完成／與 state 不符的訊號提交。2m 為
+   `signal_commit_started_without_registration`；1 億與原 Unit MGDA 則是
+   `registered_ledger_missing_from_state`。這是正常稽核新揭露的財務
+   隔離，不能因 API 恢復而刪除 marker、偽造 registration 或修改成交。
+   今日恢復需逐版對帳、可追溯價格、獨立候選與 canonical 驗證後套用。
+4. WSL 時鐘與來源／盤後殘倉告警仍另列；完整正式 verifier 仍會因原生
+   integrity 未就緒而拒絕。歷史 UI 的唯讀測試可另外描述可用範圍，
+   但不得宣稱完整上線／下一次開盤就緒或一秒 SLA 已通過。
+
+本輪證據：
+`artifacts/operations/mgda2m-device-recovery-20261111-v3-admission.json`、
+`artifacts/operations/mgda2m-device-recovery-20261111-v3-source-audit.json`、
+`artifacts/operations/mgda2m-device-recovery-20261111-apply.json`、
+`artifacts/operations/mgda2m-existing-tunnel-recovery-20261111.json`、
+`artifacts/operations/mgda2m-public-ingress-guardian-admission-20261111.json`、
+`artifacts/operations/mgda2m-remount-reader-admission-20261111-v2.json`、
+`artifacts/operations/mgda2m-remount-reader-admission-20261111-v3.json`、
+`artifacts/operations/mgda2m-remount-reader-real-source-20261111-v2.json`、
+`artifacts/operations/mgda2m-remount-reader-website-deployment-20261111.json`、
+`artifacts/operations/mgda2m-current-session-signal-json-diagnosis-20261111.json`、
+`artifacts/operations/mgda2m-raw-signal-tail-json-audit-512mb-20261111.json`、
+`artifacts/operations/mgda2m-broken-record-scope-20261111.json`、
+`artifacts/operations/mgda2m-broken-record-prefix-market-20261111.json`、
+`artifacts/operations/mgda2m-scoped-reader-v5-acceptance-20261111.json`、
+`artifacts/operations/mgda2m-scoped-reader-v5-real-queries-20261111.json`、
+`artifacts/operations/mgda2m-evening-year-ui-20261111-v7/receipt.json`、
+`artifacts/operations/mgda2m-evening-year-public-readback-20261111-v7.json`、
+`artifacts/operations/mgda2m-year-functional-recovery-final-20261111.json`、
+`artifacts/operations/mgda2m-evening-year-ui-20261111-v3/receipt.json`、
+`artifacts/operations/mgda2m-evening-formal-gate-recheck-20261111-v2/receipt.json`、
+`artifacts/operations/mgda2m-evening-year-ui-20261111-v2/receipt.json`。
+
+## 2026-11-11：年度讀取修正版已部署；盤中全鏈路尚未通過
+
+本次不能宣稱「年度頁已恢復可用」。v63 已部署、固定來源的實際掛載已驗證，
+913 項 Python 與 90 項 Node 測試通過；但新的公網 Chromium 驗收仍在
+`public_status` 收到 HTTP 503。原始失敗、修正、同版測試與公網讀回分開保存。
+原生當沖／Discord MainPID 仍為 1087121／1089206，未重新上架、未寫帳本、
+未修改原成交，也沒有券商訂單；promotion SHA 仍為
+`175fab962c2ed3dd939f51e8b4dff3fb12bfa07bf6c8a2bcf775e7bcfdac9e5a`。
+
+### 剩餘根因與維護邊界
+
+- 目前 `orders.jsonl`、`fills.jsonl` 已是 managed journal，但 `signals.jsonl`、
+  `events.jsonl`、`marks.jsonl`、`benchmark_marks.jsonl` 尚未完成遷移。
+  訊號檔已約 113 GB，盤中仍持續增加；這是七模式共用的來源，不是新模式
+  今年沒產生回放。舊式來源的前綴驗證／重建成本及全來源提交 fence 會讓
+  網站讀取跨越下一筆提交，反覆拒絕混合版本。
+- 三次唯讀 metadata 抽驗曾觀察到 public 的 signals/events 領先已 ACK 收據；
+  稍後 engine 與工作樹的三次抽驗又完全相符。這證明提交窗口會變動，
+  **不是已證明帳本內容損壞**，也不能用挑一次相符的抽驗取代公網驗收。
+- 約 714 MB 的獨立開盤診斷紀錄也是阻塞來源。已把診斷讀取放在快取
+  miss 之後、財務 admission 之前；持續 append 時，完整重驗讀到的前綴
+  後才保存舊 generation 的 as-of 快取。改寫仍拒絕；fresh cache 不再
+  每位訪客重讀診斷。此修正與單元測試通過，不代表全部 legacy journal
+  成本已消除。當沖與隔日沖的同類讀取端一起修正。
+- v63 首次部署後的程序身分檢查撞到啟動轉換，沒有盲目再重啟。
+  等原服務穩定後，新唯讀收據已驗證相同 PID／cgroup 與只讀來源掛載，
+  再重跑公網；仍得到真正 503，未忽略或改寫成成功。TEJ 唯讀監控缺少
+  的 incremental 相依與 Node 子測試／靜態資產已補入驗收閉包。
+- 後續依既有 owner 流程準備剩餘 journal 的受控切換，先確認帳本、未平倉、
+  容量、回復及原生消費端契約，再操作寫入端。已詢問盤後維護授權，
+  本次沒有盤中停止執行器、搶鎖、放寬一致性 gate 或直接改寫財務紀錄。
+
+最新證據：
+`artifacts/operations/mgda2m-year-reader-v63-admission-20261111.json`、
+`artifacts/operations/mgda2m-year-reader-v63-node-tests-20261111.json`、
+`artifacts/operations/mgda2m-year-reader-v63-public-readback-v2-20261111.json`、
+`artifacts/operations/mgda2m-year-reader-v63-public-browser-v2-20261111/receipt.json`、
+`artifacts/operations/mgda2m-year-reader-v63-public-journal-fence-diagnosis-20261111.json`、
+`artifacts/operations/mgda2m-year-reader-v63-engine-journal-fence-diagnosis-20261111.json`、
+`artifacts/operations/mgda2m-year-reader-remaining-writer-blocker-20261111.json`。
+
+### 已完成的讀取修正與先前驗收
+
+本次問題不是再上架或重算帳本。真正的「今年」按鈕選擇 01/01 到全域
+最新交易日；先前上架驗收只手動選 01/02～11/09，沒有覆蓋這條 UI 路徑。
+實際 Chromium 重現年度訊號第一次請求在 30.11 秒被前端取消，重試後
+才出現 2,336 筆訊號／670 筆持倉。部分已成交訊號卻顯示「估值未取得」：
+歷史訊號按權重排序，持倉另按日期分頁，原讀取端沒有帶入歷史精確估值。
+
+- 共用訊號讀取端按交易日、模式、股票、原訊號 ID 連結 canonical
+  逐日持倉；帶入該筆帳本的估值，不依賴持倉表第一頁。未平倉快照沿用
+  既有去重索引追到後續生命週期；缺少、版本不符及重複來源不任意拼湊。
+  當日開盤仍只讀目前狀態，不觸發歷史掃描。歷史快照更新採 generation
+  fence，只刷新相關頁估值，不重新解碼全部訊號。
+- 持倉查詢可按選定模式建立／重用既有 compact locator index，不讀其他
+  模式 payload。年度訊號、持倉與分鐘曲線使用歷史讀取期限；當日訊號
+  與持倉仍為 15 秒，切換選擇／owner 仍取消過期請求。
+- 年度曲線較晚到達時，同步刷新訊號的區間權益分母。HTML 的 app.js
+  指紋更新；不是以定期重載整頁恢復畫面。移除網站啟動時未被要求的
+  全歷史／全持倉／合併訊號行數預建，完整歷史 API 保留按需讀取。
+- 新的瀏覽器驗收會實際點擊「今年」，核對選定年度的曲線、區間會計與
+  首頁每筆已成交訊號的精確估值，而非只看見任何 canvas。增加訊號截圖。
+- 正式來源唯讀探針：2,336 筆訊號、670 筆持倉；首頁 37/37 筆已成交訊號
+  帶入原訊號 ID 的估值。首次訊號查詢 21.300 秒，持倉 3.242 秒；已存在
+  持久索引，不能稱為原始來源冷建置或秒級服務驗收。原帳本與 promotion
+  SHA 不變，沒有重放成交、二次交換或券商訂單。
+- 讀取端固定版本 649 項 Python、90 項 Node 通過；實際網站相依版本另
+  有 262 項 Python 通過，集合重疊不相加。兩項 runner 測試沒有傳入
+  promoted-research 收據，因而正確拒絕非零研究成本；保留原失敗，另外
+  在實際 v14 引擎版本傳入 canonical 上架收據，驗證七模式、200 萬資本
+  與 7% 研究成本均符合正式契約，未移除安全檢查。
+- 公網部署前發現其他工作修改 FinMind 共用檔案，原 v60 部署在重啟前被
+  擋下。改沿用既有 code-release owner 新增 public 角色：只讀固定
+  stockagent/downloader/scripts，不掛入 Discord 憑證、模型、帳戶或
+  可寫資料；固定版本機制的 130 項測試通過。網站更新與下載器程式修改
+  因而可分離，交易引擎／Discord 保持原 owner 與原生 pin。
+
+進度與原失敗保留在
+`artifacts/operations/mgda2m-year-button-before-20261111/receipt.json`、
+`artifacts/operations/mgda2m-year-reader-v59-real-source-probe-20261111.json`、
+`artifacts/operations/mgda2m-year-reader-v59-formal-native-context-20261111.json`、
+`artifacts/operations/mgda2m-year-reader-v60-actual-gateway-20261111.json`、
+`artifacts/operations/mgda2m-year-reader-v60-public-acceptance-20261111.json`、
+`artifacts/operations/mgda2m-year-reader-v61-admission-20261111.json`。
+新的公網年度按鈕／五尺寸驗收仍未通過；不能以離線測試替代使用者可用性。
+
+## 2026-11-11：依既有流程正式上架；資料缺口與冷啟動成本保留
+
+06:46:37，獨立切換驗證與五尺寸公網驗收均通過；結果為
+`formally_added_with_disclosed_data_gaps`，不是來源完整或全部服務健康的宣告。
+本節取代下方各階段「設定停用／尚未交換／公網待驗收」的歷史狀態。
+
+正式名稱為「台股・參數空間 Unit MGDA 當沖研究模擬（初始 200 萬）」，
+已在[既有當沖面板](https://penguin72487.dpdns.org/tw-day-trade/)與 1,000 萬
+Unit MGDA 並列，沒有建立另一個預覽網站。stable market ID 為
+`tw_day_trade_unit_mgda_2m_20261103`，checkpoint 為 `af0ff5dd49c1`。
+
+- 02:58:27 完成唯一一次 canonical addition 原子交換；原六模式帳戶、
+  訊號及執行前綴驗證通過，原目錄保留供回復。後續網站修正沒有再次
+  交換、重新回放、改造成交或送出券商訂單。
+- 新模式歷史範圍為 2026/01/02～11/09，共 204 個交易日。已直接核對
+  實際 UI 使用的 `minute_columns_v2` 回應：七模式各 55,080 點，每日
+  09:01～13:30 恰為 270 個不重複分鐘，共 385,560 點。分鐘格點完整
+  不等於每分鐘皆有獨立成交來源；估值延用及缺漏仍揭露。原六模式的
+  範圍外後續資料沒有刪除，也沒有刪除原始行情或舊帳本。
+- 原生引擎啟用七模式、帳本 integrity 就緒；Discord 同版本七模式暖機
+  通過並 ACK 同一引擎。初次冷暖機總共 157.84 秒，新模式 2.212 秒；
+  這不是開盤輸入、推論、模擬成交到公網呈現的一秒驗收。
+- 修正最新事件讀取端不相容 immutable journal 的 503：改讀 canonical
+  verified chunks，前後核對同一 durable commit／heads／generations；
+  損壞、競態及未 ACK 一律拒絕，不退回未驗證 raw projection。
+  正式來源唯讀抽驗 150 筆約 0.541 秒；實際 API 也已回傳 200。
+- 年度訊號曾超過一般代理的 20 秒期限而真實回傳 504，失敗收據保留。
+  Windows Caddy 已驗證、原生 reload 並從 admin API 讀回；只有當沖／
+  隔日沖的 history、signals 路徑使用 90 秒，其餘仍 20 秒。安全標頭、
+  loopback 綁定及私有路徑不變，兩次設定前像均保留。
+- 1366 筆電、1280/DPR2 筆電、2560 桌機、820 平板、390 手機全部通過：
+  七模式身分、日期選擇、首末日訊號、全年有效目標 2,336 筆／100 筆分頁、
+  私有特徵與研究聲明、圖例切換、實際 canvas 及無頁面橫向溢出。
+  主 agent 已實際看過筆電與手機截圖。CSP 沒有放寬；只將完整既有
+  Cloudflare wrapper 指紋內的精確 iframe bootstrap 阻擋另列為安全證據，
+  未知腳本或應用程式錯誤仍使驗收失敗。
+- 上架 operator 相關測試 713 通過／4 跳過；3 項既有失敗在 v50 已重現並
+  保留排除，另 1 項跨服務測試移至實際網站相依膠囊執行。網站相依測試
+  57 通過，新增代理路徑測試 7 通過；這些集合重疊，不相加冒稱全庫數目。
+  實際唯讀 namespace fixture 另驗證 manager `.env` 原子 CAS、舊 reader
+  保留及過期更新拒絕；測試沒有寫入正式憑證或帳本。
+
+### 尚未宣稱完成的事
+
+- 來源不完整的暫定回放、3 筆非成交假設帳面結算與研究成本仍明確標示，
+  結果可能變動；資料健康維持真實狀態，沒有改成正常。
+- 本輪重啟網站後，第一個全年 v2 回應約 25.57 MB、124.48 秒；當時已存在
+  來源／逐日索引，不能稱為原始來源冷建置，也不能用後續瀏覽器通過冒充
+  秒級冷啟動。此時間仍高於 90 秒代理期限：重啟後立即查全年仍有逾時風險，
+  須再以非同步建置或可驗證的持久輸出等方式處理，未宣稱這項效能問題已根除。
+  舊 110.27 GB 合併訊號來源的冷索引／年度物化耗時分別保留原收據；
+  健康 builder 不再因 HTTP 等待逾時而被重新啟動。
+- 下一交易日真實 09:00 開盤端到端、物理冷重啟、全庫測試及所有其他服務
+  健康仍是分開的驗收，不能由這次研究模式上架與 HTTP 200 代替。
+- 額外 Python urllib 公網探針收到 403，直連亦同，原失敗 run 保留；確切
+  防護規則未獨立稽核。交付已另用真正 Chromium 頁面與同 context API
+  完成公網讀回，再與本機七模式核對，沒有偽裝 User-Agent 或放寬防護。
+  此結果不代表任意自動 HTTP client 都獲允許。
+
+主要證據：
+`service_data/live/tw_day_trade_simulation/promotion_receipt.json`、
+`artifacts/operations/mgda2m-v56-final-public-acceptance-20261111.json`、
+`artifacts/operations/mgda2m-v56-independent-canonical-verify-20261111.json`、
+`artifacts/operations/mgda2m-v56-public-browser-20261111/receipt.json`、
+`artifacts/operations/mgda2m-public-panels-v55-tests-20261111.json`、
+`artifacts/operations/mgda2m-public-runtime-v55-tests-20261111.json`、
+`artifacts/operations/mgda2m-v56-caddy-scope-tests-20261111.json`、
+`artifacts/operations/mgda2m-native-caddy-v2-acceptance-20261111.json`、
+`artifacts/operations/mgda2m-formal-listing-handoff-20261111.json`。
 
 ## 2026-11-10 12:25：最新規則改用當日第一個成交棒
 
@@ -1834,3 +2141,221 @@ V8 全歷史維護仍在原服務執行；沒有手改健康欄位或清除失�
 `mgda2m-benchmark-tail-rebuild-20261110.json`、
 `mgda2m-benchmark-tail-accepted-20261110.json`。此節仍不是原生七模式
 暖機或公網上架完成，正式接續以切換器收據及瀏覽器讀回為準。
+
+### 11/11 00:26：修正端點時鐘，縮短同次驗證的重複讀取
+
+11/10 23:04 的正式續跑在交換前拒絕，原六模式沒有停止或被替換。
+端點診斷找到五個保留模式、17 個開盤點、28 個帳務欄位差異：
+重建器使用原生端點 `09:01:31–59` 的持倉，但把 `recorded_at` 寫回
+`09:01:00`，使獨立驗證採用不同的事件截止點。這不是價格或成交消失。
+
+- 共用重建器現在保留原觀測時間，另以
+  `retained_endpoint_recorded_clock_v1` 區分回放估值與原生秒級時鐘精度。
+  獨立驗證由不可變 before-image 決定事件前綴，不信任衍生行自行聲明
+  的時鐘；明確小數秒不擴大、模擬時鐘不能冒充原生秒區間、帳務篡改
+  仍拒絕。原版以相同 fixture 重現兩項失敗；固定 v45 **434 項通過**。
+- 既有候選只恢復時間中繼資料：79 筆補齊時鐘來源、29 筆恢復原時間。
+  原曲線及收據 before-image 保留；財務數值、原六模式成交／訊號、
+  帳戶及新 200 萬的獨立分鐘組件不變。尚未正式交換。
+- 查明驗證重複讀取約 103 GiB 訊號帳本，且舊流程在停止引擎後仍再次
+  計算完整雜湊。新增僅在同一次 canonical promoter 呼叫內的 SHA 重用；
+  首次仍讀取完整原件，保留前綴 digest 在同一 byte pass 計算。
+  由 inode／size／mtime／ctime／link count 比對讀取世代；managed journal
+  不使用此 memo，而是每次走既有驗證 reader。沒有持久快取取代驗收。
+- 取消另一個完全重複的 validate-only 子程序；canonical promoter 本身
+  仍完整驗證，通過才呼叫 writer-drain，並在兩個寫入鎖內重查所有
+  輸入、模式及來源。驗證、回復目錄與原子交換沒有略過。
+- 固定 v46 的 **445 項相關測試通過**，含同長度寫入後還原 mtime、
+  inode 替換、讀取中變更、真實 journal 追加、前綴 SHA 精確相同、
+  原子交換及失敗不進入 writer-drain。較廣的 journal 測試需要尚未納入
+  的新 service-sync 介面，其收集失敗另存；未挾帶該無關介面變更，
+  也不宣稱整庫測試通過。新 operator 尚待真實部署流程驗收。
+- 接續工作先做同一候選的原件綁定與完整保留帳務／曲線語意預驗，
+  再走正式 apply、原生七模式暖機與公網五種 viewport。背景年度 owner
+  已自然失敗退出；本次沒有強搶鎖、強停 Gateway 或修改原始成交。
+
+證據：`artifacts/operations/mgda2m-retained-endpoint-diagnosis-20261110.json`、
+`mgda2m-endpoint-clock-v45-original-regression-20261110.json`、
+`mgda2m-endpoint-clock-v45-tests-20261110.json`、
+`mgda2m-retained-clock-metadata-restored-20261110.json`、
+`mgda2m-validation-v46-admission-tests-20261111.json`。
+目前接續 run 為 `mgda2m-v46-guarded-canonical-for-20261110T162351-02f283ad`；
+進度見 `artifacts/operations/mgda2m-v46-formal-resume-20261111.json`。
+
+### 11/11 01:50：跨日就緒投影不是帳戶變動
+
+v46 完成新模式獨立回放、原六模式端點／現金／首棒估值、七模式分鐘
+完整性及正式來源 journal 前綴比對；但最後切換檢查拒絕
+`retained live accounts changed after the additive snapshot`。未停止引擎、
+未交換帳本、未啟用 200 萬，不能把這次驗證當成正式上架。
+
+- 逐欄核對確認六模式的現金、損益、持倉、訊號及待執行意圖沒有變；
+  只有跨午夜後由原生引擎重算的 `engine_status` 與
+  `current_eligibility_coverage` 改變：由已平倉轉為等待 09:00，資格的
+  目標日期改為 11/11，而官方檔仍到 11/10，因此覆蓋如實為 false。
+  舊檢查只允許同日 `last_mark_at`，誤將此就緒投影視為財務變更。
+- v47 只在已平倉、次日盤前、相同原交易日與來源身分的明確情況，
+  使用 `flat_next_day_preopen_readiness_projection_v1` 獨立證明兩個
+  即時欄位；未知欄位、來源／錯誤變更、倒退或未來日期、盤中時鐘、
+  一分錢差異、訊號／未完成委託／持倉變更仍拒絕。候選與原始
+  before-image 的逐值相等完全不放寬，沒有改寫候選狀態來通過檢查。
+- 在兩個寫入鎖內重查來源後，原子交換收據另記錄原本及目前的就緒
+  投影。這不是當日資格備妥的證明；原生引擎重啟後仍必須重新計算，
+  再通過七模式同步、帳本 integrity 與 Discord 暖機驗收。
+- 固定 v47 的 **474 項相關測試通過**（74.07 秒），包含真實目錄
+  原子交換、原帳本回復位置、候選被修改必須拒絕，以及缺資格仍為
+  false。原生隔離 namespace 實際讀回六帳戶也僅上述投影不同；
+  `candidate_written=false`、`journals_written=false`。
+- 首次封裝診斷工具遭既有 verification roots 防護拒絕，已改回僅封裝
+  `test`，操作診斷腳本另綁 SHA，不放寬允許根目錄。原封存 v45
+  用相同測試膠囊也重現新版 journal fixture 缺少
+  `committed_paper_history_read_guard` 的收集失敗；sync／journal
+  原始碼 bytes 相同。保留這個基線差異，不把收集失敗稱為測試通過，
+  也不挾帶無關的 service-sync 介面遷移。
+- 新正式接續已通過唯讀計畫；目前等待原生年度背景維護 owner
+  自然退出，已知 active timer 有界暫停，另有四小時恢復保護。
+  原六模式與 Gateway 仍持續運行；正式完整來源重驗、晚期切換、
+  七模式原生暖機及公網五尺寸瀏覽器驗收仍待完成。
+
+證據：`artifacts/operations/mgda2m-v46-preopen-projection-failure-preserved-20261111.json`、
+`mgda2m-readiness-v47-tests-20261111.json`、
+`mgda2m-readiness-rollover-diagnosis-20261111.json`、
+`mgda2m-journal-future-fixture-baseline-20261111.json`。
+接續 run：`mgda2m-v47-proven-quiescent-form-20261110T174606-3b04609f`；
+進度見 `artifacts/operations/mgda2m-v47-formal-resume-20261111.json`。
+
+### 11/11 帳本中斷修復：七模式財務完成，11/12 00:07 公網讀回
+
+本節取代前述「候選尚未上架」作為目前部署進度：200 萬模式已於
+11/11 02:58 依原有新增流程正式加入第七模式；本輪不再次新增模式或
+替換模型。11/11 的後續中斷修復僅接續原有持倉，不重建遺失的開盤決策。
+
+- 原始七模式有 419 個殘留部位，分屬 388 檔股票；460 筆原始模擬成交
+  與持倉、費用、已實現損益逐項對帳。中斷的提案與實際成交分開處理，
+  只有全執行 journal 證明未執行的提案才能標記為已對帳；不補造成交。
+- 正式主機的 mount namespace 能讀到 11/11 的本機分鐘 Parquet；原本
+  agent 視圖看不到該來源不等於沒有資料。已找到全部 388 檔所需來源，
+  不新開永豐連線、不呼叫付費下載。零量格不當作成交證據。
+- 只使用最後保留狀態之後的完整分鐘，取消尚未執行的增減倉意圖，
+  依既有嚴格穿越 TP／SL、13:20／13:24／13:25 與終場研究模擬契約
+  接續沖銷；新增 462 筆模擬出場，419 個殘留部位全部歸零。
+  原始進場價、股數、訊號權重、進場時鐘及原有費用保持不變。
+- 每模式均有唯一且完整的 09:01～13:30、270 個分鐘點，七模式共
+  1,890 點。缺少新成交價時的估值延用保持標示；本輪有 1,097 個
+  延用估值點，不把這些分鐘說成觀測到成交。
+- 11/11 以前的 388,362 筆策略分鐘、171,768 筆基準資料與原執行
+  journal bytes 前綴均獨立核對一致。原始 116.31 GB 訊號檔完整複製、
+  來源與目的 SHA 一致，205 個已驗證的衍生分區保留原 lineage 後交接，
+  沒有藉切換重解析／改寫全歷史。
+
+| 模式 | 修復殘留部位 | 11/11 終值（TWD） | 分鐘點 |
+| --- | ---: | ---: | ---: |
+| 1 億 | 366 | 99,599,646.96 | 270 |
+| Factorized | 4 | 21,003,351.19 | 270 |
+| Multi-Basis | 9 | 17,062,242.47 | 270 |
+| 多基底22 | 6 | 15,036,118.76 | 270 |
+| Unit MGDA 1,000 萬 | 14 | 27,267,348.79 | 270 |
+| Unit MGDA 200 萬 | 10 | 4,970,072.62 | 270 |
+| V8 | 8 | 13,866,864.98 | 270 |
+
+11/11 23:48 完成受控原子交換及新原生執行器 ACK；帳本 integrity 為
+ready、divergence=0，七模式全平。原整份帳本仍保留在
+`service_data/live/tw_day_trade_simulation.recovery-20261111.candidate`：
+**交換後這個名稱實際指向舊帳本回復點，不可再當新候選覆寫。**
+Discord、期貨行情收集、Cloudflare 程序未重啟。
+
+網站另固定讀取版本，將「原始進場」與「出場修復回放」分開：保留
+原始 `simulation_replay=false`，只對本次真正接續的出場顯示修復記錄
+11/11 23:15:53 與歷史有效出場時間；不把修復時間倒填成當時發布。
+中斷前已平倉的部位不會被重新標示。訊號內嵌持倉、生命週期與事件
+共用此語意，不公開內部訊號 ID、來源路徑或憑證。
+
+驗收：財務執行器固定 namespace 331 項通過（37 項新版網站讀模型測試
+未混入舊原生財務圖）；先前工作區相關集合 598 項通過；本輪最終網站
+固定 namespace 91 項 Python 與 91 項 Node 測試通過。公網實際切換
+七模式，本機 API 逐頁讀全持倉，每分鐘曲線與財務端點已核對；五尺寸初驗及最終
+筆電／平板／手機修復標示驗收通過，並目視截圖，未放寬 CSP。
+一般網站較廣集合另有 285 項通過、1 項 FinLab pipeline 卡片等待逾時，
+未把它隱藏或宣稱全 repository 測試全過。
+
+仍未解：原始訊號 archive 有一行截斷／串接損壞，原 bytes 保留；不能
+推測缺失提案的欄位，`source_archive_complete=false`。本次完成的是
+可追溯既有持倉、費率、沖銷與分鐘曲線，不保證所有歷史提案版本可讀。
+面板整體仍如實為 degraded；原始開盤時效驗收不被晚間修復改寫，
+11/12 真正開盤、資料／模型就緒及一秒目標仍需獨立驗收。
+
+證據位於 `artifacts/operations/today-ledger-repair-20261111/`：
+`cutover.json`、`independent-financial-audit-v4.json`、
+`final-candidate-acceptance.json`、`completed-ledger-readback.json`、
+`public-recovery-disclosure-admission-v2.json`、
+`public-recovery-disclosure-acceptance-v2.json`、
+`public-browser-v4/receipt.json` 與 `public-all-seven-final/` 截圖。
+
+### 11/12：原始訊號歸檔補齊、全檔驗證與公網版本配對修復
+
+本節更新上一節「原始訊號檔仍有破損」的現況：該破損已修復，且全檔驗證
+通過。原始委託欄位未成功記錄的部分仍明示未知，並不假造成交或回寫財務。
+
+- 來源不是行情 API 缺檔，而是 11/11 Factorized 第 95 版的訊號歸檔中斷。
+  該版原始 `summary.json`／`execution_weights.json` 仍完整保留；原始模型
+  2,757 列中只歸檔 295 列，補回其餘 **2,462 列**。2,757 是這個模型產物
+  的列數，不是交易所可交易清冊的分母。另救回串接在破損片段後方的一筆
+  完整 1 億模式紀錄，所有有效原值保持不變。
+- 原始缺少的三個非零目標為 1802、1815、2454；權重、分數與動作取自原始
+  發布產物，與已留存的 295 列逐值相符，沒有重新跑模型，也沒有供應商呼叫。
+  原消費訊號時鐘仍是 11/11 10:20:02.409714；補登 `recorded_at` 為實際
+  11/12 01:07:24.938141，保留原始模型發布時鐘與來源 SHA。
+- 全部執行 journal 的對帳及逐行參照檢查，證明中斷版本沒有模擬成交。
+  補回列標示 `recovered_unexecuted`，`filled_shares=0`，原始委託數量
+  `requested_shares=null`；不把未知數量寫成零目標，不重新送出委託。
+- 在既有 control／engine／journal 鎖與停止讀寫 owner 的維護窗口內，先保存
+  5,399-byte 原始破損行、來源 pin、完整預期追加與復原計畫。以等長空白隔離
+  1,500-byte 無法解析前綴，保留後方完整 JSON 及原有 offsets，再由 canonical
+  journal writer 追加來源已證實的目標。原始壞 bytes 仍保留，沒有丟棄唯一資料。
+- 只修正訊號歸檔；成交、持倉、費用、損益、策略分鐘與基準資料未變。
+  205 個不相交、來源範圍與 Parquet SHA 相符的舊日期 projection 交接至新
+  source lineage，只有受影響的 11/11 分區重建。全版本首次重建實測
+  61.69 秒，後續 250 筆查詢約 1.46 秒；不把它宣稱成毫秒級來源冷建置。
+
+11/12 01:13:38 原生執行器新版本 ACK 接受、七模式全平、ledger integrity
+ready；Discord、期貨行情收集及 Cloudflare owner 未重啟。修復若中斷，
+canonical startup 會拒絕將未完成 intent 當作 ready；明確續作會先核對
+預期 prefix／tail，外來資料不截斷。實際子程序中斷與來源驗證失敗的回復
+都有測試，這不是 Windows 實體斷電／冷開機驗收。
+
+全檔只讀掃描於 **01:32:44** 完成：
+
+- 116,315,212,940 bytes，**32,395,189 筆**，破損紀錄 **0**，非法／非有限
+  `target_weight` **0**，缺少 `target_weight` **0**；耗時 802.63 秒。
+- 將宣告修復處還原、忽略新追加後，全檔原始 SHA 恰為
+  `1f6f16d5108b16876349bc125fe45b07e7815fd87532e338de5c5e4052244a30`，
+  與前輪來源及獨立副本一致，證明其他原始 bytes 沒有改動。
+- 修復後全檔 SHA 為
+  `7e1ab819be4d4125030749130859d1a9ab46169c442c653f7351f505b4f3e757`。
+  此為語法、訊號權重欄位與 byte-preservation 證明，不等於舊訊號所有原始
+  委託細節都存在，也不代替逐筆成交、策略效果或開盤 SLO 驗收。
+
+公網目視驗收另外找到同類顯示根因：內部 `signal_id` 被清除後，舊前端把
+空 ID 當相同版本，會將同股票舊部位的盈虧錯配到未執行訊號。現改以
+日期＋模式＋股票＋公開不透明訊號 key（私人模式才用原 ID）配對；缺少
+識別碼或多 cohort 歧義時不猜配，已嵌入的 canonical valuation 仍優先。
+補回且未執行的訊號也不接收舊持倉 fallback。使用當沖／隔日沖的共用元件，
+沒有另建第二套帳務邏輯。
+
+最終公網已實際操作「全部版本」、分頁讀完 252 個非零目標版本，核對補回的
+三筆目標、原時鐘、未知委託數量，以及不掛上舊部位損益；1366、1280、2560、
+820、390 CSS 寬度均無整頁溢出，筆電與手機截圖已目視確認。這是 Chromium
+`cpu-2d` 驗收，不冒稱實體裝置或 GPU／WebGL 驗收。最初自動檢查未捕捉到的
+錯誤 fallback 證據保留為 `public-readback.json`，最終為 `public-readback-v2.json`。
+
+驗證範圍：固定原生版本 **104 項 Python** 通過（1 項新版離線 benchmark
+不屬該原生圖，保留未執行說明）；完整串流與邊界測試 **14 項** 通過；
+固定網站測試輸入 **93 項 Node** 通過。測試有重疊，不相加宣稱全庫全過。
+其餘原始開盤／上游資料健康告警不因修好歸檔而被改成正常。
+
+證據：`artifacts/operations/signal-archive-recovery-20261112/` 的
+`inventory.json`、`plan.json`、`source-repair.json`、`cutover.json`、
+`projection-handoff.json`、`full-archive-audit.json`、`frontend-v2-admission.json`、
+`public-readback-v2.json` 及 `public-v2/` 截圖。原壞片段與可續作計畫另在
+`service_data/live/tw_day_trade_simulation/signal_archive_recovery/`；前輪整份舊
+帳本回復點也繼續保留，不能拿它覆蓋現在已修好的正式帳本。

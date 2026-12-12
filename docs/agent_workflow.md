@@ -47,6 +47,25 @@ Git remote refs、遠端節點、載入的服務程式版本、來源 freshness�
 與收據寫入仍要求當前 host 和 checkout 完全一致。原收據不改寫，
 格式損壞的本機紀錄也不因這個分類被略過。
 
+## 每日技能與手冊稽核
+
+penguin 的 `stockagent-prompt-audit.timer` 每天台灣時間 20:00 觸發。
+若機器當時離線，計時器在恢復後補跑一次。手動可在 StockAgent 對話呼叫
+`$check-prompt-audit`。兩種入口都依現行需求與可讀對話核對技能及操作手冊，
+按證據修改、合併、新增或淘汰過時內容，保留前版和引用對照。
+
+查下一次排程、上次執行及實際結果時，從專案根目錄執行：
+
+```bash
+systemctl list-timers stockagent-prompt-audit.timer --no-pager
+journalctl -u stockagent-prompt-audit.service --no-pager -n 30
+cat artifacts/prompt_audit/recurring/latest.md
+```
+
+以摘要指向的當次報告核對完成時間、變更與驗收。各節點從自己的有效基線接續；
+Vastai1T 離線時，報告列出本機成果與待同步項目。跨機同步只涵蓋自訂技能。
+本機稽核目錄中的前版、差異與收據供追溯及還原。
+
 ## 接手、執行與交付
 
 實作／維運的多步任務先查相關現況並建立紀錄。小型文字修改可直接完成，

@@ -14,6 +14,20 @@ worker before launch. Scope and commands: [Vast training rescue](../vast_trainin
 
 ## Trainer Executor Boundaries
 
+- Append new experiments after all previously scheduled work, including already
+  enrolled engineering comparisons. An explicit priority or insertion request
+  sets a different order. The queue owner and the training page must agree on
+  the order and on the predecessor that releases the new jobs.
+- For a repair to an enrolled queue, resolve the running and waiting owners'
+  pinned executable, source and runtime. Record which generations receive the
+  repair and verify the effective trainer's release on the node. Change owners
+  at a durable training boundary and preserve the original experiment requests.
+- Final dated-futures reports reuse compatible compiled graphs. A compile-cache
+  miss can take the same eager ledger path. After a recognized late compiler
+  failure, a terminal checkpoint can supply a report-only resume. Verify the
+  original weights, optimizer state, epoch curve, daily account and published
+  fold before marking the case complete. The [recovery helper](../../stockagent/training/final_report_recovery.py)
+  and [guard regression](../../test/test_futures_final_artifact_compiler.py) exercise these boundaries.
 - Never guard a distributed phase rendezvous with a mutable shared-file
   existence check. Rank 0 owns checkpoint archival; every pending-fold rank
   enters the same phase even if the file is absent or was already moved by

@@ -6,6 +6,7 @@
 
 - [來源、API、工作與群組清冊](../artifacts/data_quality/acquisition_restoration_2026-11-10/README.md) 由既有資料監控快照輸出，含 2,759 筆登錄項目與 45 筆憑證目錄。包含別名及參考項，不能加總為獨立資料集數或當作全市場完整證據；憑證存在也不等於權限已驗證。
 - [程式候選清冊](../artifacts/data_quality/acquisition_restoration_2026-11-10/collector_program_candidates.csv) 有 370 個下載、修復與支援程式候選，附檔案雜湊；其中不是每個都是獨立下載服務。
+- [服務現況清冊](../artifacts/data_quality/acquisition_restoration_2026-11-10/service_units_2026-11-11.csv) 記錄 11 月 11 日 00:20 左右系統中 152 個 `stockagent-*` systemd service 單元及已載入 timer 的關係，按名稱標示 46 個可能涉及資料抓取的候選；服務名分類、單元啟動及 timer 關係均不等於來源抓取成功，清單也不涵蓋非 systemd 或其他名稱的程序。
 - [資料根目錄](../artifacts/data_quality/acquisition_restoration_2026-11-10/data_roots.csv) 列出 33 個 `data_*` 目錄及其實際路徑與檔案系統；不遞迴宣稱涵蓋所有子目錄或所有版本。
 - FinLab、FinMind、TEJ 的現行來源工作檔位於 E 工作區；原始檔、Parquet、來源收據與 SQLite 任務佇列依 provider 各自管理。FinLab 寬表仍可能以整表內容識別檔保存，不能說全部來源工作檔已是只存差異。
 - D 是既有不可變封裝與冷資料層，E 也存放已登錄的常用封裝；manifest、內容識別、位置索引及備份 owner 的分工見 [儲存配置](storage_warm_archive_placement_2026-11-10.md)。來源工作區寫入不等於冷庫或 NAS 驗收。
@@ -35,24 +36,34 @@
 
 現場 Python stack 顯示更正核對反覆以 Polars 掃描同一組期權 Parquet。本輪以檔案裝置／inode／大小／mtime／ctime、原始 SHA 及預期契約鍵的雜湊綁定快取，只保存核對結果與數量，不保存原始值。任一世代或條件改變即重新核對，並在讀取前後再檢查；未通過仍維持未通過。本機實際樣本首次 0.399 秒、相同證據再核對 0.001 秒；不是全管線效能或完成時間測量。
 
-23:xx 的原 Complement 仍在下載；[抽樣](../artifacts/data_quality/acquisition_restoration_2026-11-10/receipt_readback.json) 的 UKStockPrice 收據 SHA 與 Parquet 2,219 列吻合。上述新 FinMind 程式尚未被長駐 owner 載入：原安全重載器一次因自訂 SIGTERM 防護拒絕，後續 [十分鐘安全重載](../artifacts/data_quality/acquisition_restoration_2026-11-10/finmind_final_reload.json) 未找到可核對的空檔，未送出重啟。已加強拒絕時的狀態回報，且凍結準備期的檢查新增一般 in-flight 任務；不刪鎖或強制中斷來源。工作流程指令正常結束不等於重載成功，須以重載收據及新版本來源收據為準。
+23:xx 的原 Complement 仍在下載；[抽樣](../artifacts/data_quality/acquisition_restoration_2026-11-10/receipt_readback.json) 的 UKStockPrice 收據 SHA 與 Parquet 2,219 列吻合。上述新 FinMind 程式尚未被長駐 owner 載入：原安全重載器一次因自訂 SIGTERM 防護拒絕，後續 [十分鐘安全重載](../artifacts/data_quality/acquisition_restoration_2026-11-10/finmind_final_reload.json) 未找到可核對的空檔，未送出重啟。已加強拒絕時的狀態回報，且凍結準備期的檢查新增一般 in-flight 任務；不刪鎖或強制中斷來源。11 日 00:57 另啟動一次限時十分鐘的原安全重載觀察，只有自然排空後才換版；截止本文件更新尚未有結果。工作流程指令正常結束不等於重載成功，須以重載收據及新版本來源收據為準。
+
+23:32 的補充觀察顯示每小時 115 次來源請求；排程算出 2,723 次已到期及 17 次近期追新，其中 Complement 約 2,737 次、Sponsor 3 次。現在帳號共用預留的嚴格追新優先會讓 Sponsor 背景回補等待，即使預留之後還有可用額度。平行背景派工若要加速，仍須設計跨 owner 的請求順序與配額留存，不能只取消優先條件而使追新被背景請求擠住。同時抽測既有實體容量檢查三次各耗 14.514、9.362、3.694 秒；守衛必須核對真實 backing，不能單純略過。11 日 00:16 另以 15 秒取樣運行中的 Complement：60 個非閒置堆疊樣本中 55 個在 Polars 核對來源更正時的資料掃描。這支持優先部署本輪已測試的核對快取，但不是總 CPU 時間占比。這些是現場樣本，不能推定固定耗時或已達網路極限。
 
 ### TEJ
 
-[TEJ 試用 API 官方文件](https://api.tej.com.tw/documents.html) 的額度包括每日 500 次、50,000 列、每頁最多 10,000 列及每查詢最多 50,000 列。23 點附近本機保守帳本為 36 次、50,000 列，剩餘 464 次但列額度為零；官方快照早於之後下載，不能用舊快照覆蓋較新的本機流量。原 timer 按既有保守日界及滾動 24 小時規則重試，非保證官方重置時間。API 本地有 760 頁、1,849,997 儲存列，工作為 complete 570、pending 819、blocked 55；均不代表全史完成。55 個 blocked 均為 HTTP 400 `query_rejected`，分布於 `TAIM1A` 40、`TAFUTR` 14、`TASALE` 1；抽樣工作都有分頁 cursor，但目前沒有來源錯誤本文，不能僅據此斷言 cursor 已過期，也不能無條件重置並重抓。
+[TEJ 試用 API 官方文件](https://api.tej.com.tw/documents.html) 的額度包括每日 500 次、50,000 列、每頁最多 10,000 列及每查詢最多 50,000 列；[帳號資訊文件](https://api.tej.com.tw/document_rest.html)將 `todayRows`、`todayReqCount` 定義為本日用量。11 日 00:26 的[官方帳號查詢](../artifacts/data_quality/acquisition_restoration_2026-11-10/tej_api_account_probe_20261111.json)顯示今日 0 列，前一批 50,000 列則是前一天 17:26 前取得，當時本機沒有結果不明的保留請求。原先一律取滾動 24 小時的規則因此錯誤擋住新額度。
 
-依當下本機帳本推算，既有保守規則首次釋出可用列約為 11 月 11 日 17:25:50 台北時間。已另設一次性 timer 在 17:25:52 喚醒**同一個** API service，以減少原 15 分鐘輪詢的等待；[推算證據](../artifacts/data_quality/acquisition_restoration_2026-11-10/tej_api_quota_wake.json)不代表來源實際重置時間。這個 transient timer 不跨重開機，原固定 timer 仍保留。
+現在只有官方日計數與統計時間夠新、當地日期一致、沒有較早的未知請求，且本機最新資料請求早於統計時間時，才用官方用量加上取樣後本機請求，並與本機當日總數取較保守者。缺少這些證據時仍維持舊的滾動保留；未取得來源重置證據，不假設任一時區的午夜必然重置。原 timer 現於台北 00:00:05 查詢來源，未重置時仍按 15 分鐘週期重查；原先依保守滾動規則推算的 17:25 一次性 timer 已移除。00:47 左右本機帳本為今日 46 次、50,000 列，剩 454 次但列額度為零。
 
-23:27 對照原工作、失敗 request 與已保存分頁後，已從三張出現 HTTP 400 的表各挑選一筆工作，保留游標、既有列數和原始證據，交回原 API owner 一次性查證；當下未呼叫來源。佇列現為 52 筆原樣 blocked、3 筆 retry，後者仍須等待列配額及原有工作優先順序。程式會為之後的 HTTP 錯誤保存長度受限且去識別化的來源本文；若再被拒絕仍標記 blocked，不能先把這三筆當成已修復或已下載。
+恢復後實際新增 50,000 列來源頁面，[其中一頁](../artifacts/data_quality/acquisition_restoration_2026-11-10/tej_api_page_readback_2026-11-11.json)的 3,120 列、原始檔與 Parquet 雜湊均已獨立讀回。最新佇列快照有 complete 604、pending 793、retry 52、已分割的原範圍 5；796 頁、1,899,997 列是已儲存來源頁面的累加，含後述必要重抓，不能作為去重筆數或完整歷史。來源回覆 `PARM01` 明確表示部分 cursor 已失效。現在只對核對到該精確來源回覆、原請求、前頁收據及雜湊的工作切成不重疊子範圍；日期以 `<`／`>=` 交界保留日內時間，保留父範圍頁面，不把父範圍標成完整。因來源未提供可證明唯一的原生鍵，子範圍需要完整重抓，會和原部分頁重複；未取得明確來源錯誤的 52 項只排回一次查證，不預先認定原因。[五項拆分讀回](../artifacts/data_quality/acquisition_restoration_2026-11-10/tej_expired_cursor_readback_2026-11-11.json)的範圍與證據雜湊均吻合，其中四個子工作已完成、六個待抓。
 
-Smart Wizard 的原查詢於 2026-11-10 結果不明。第一層障礙是原 WSL relay 的 socket 雖存在但曾無法啟動 Windows；現在只在原 relay 未取得執行許可時嘗試另一條，同時要求原互動工作階段，並由 native bridge 再驗證視窗與工作簿。另一條 relay 有時即使 session 相同也不能取得 Excel COM，故不能僅憑 session 相同就認定可操作。
+單一明確的 HTTP 400／404 只封存其範圍並繼續其他工作；連續三次未能自動辨識的範圍拒絕會暫停該輪，避免浪費整日配額。gzip 錯誤本文會在解壓大小上限內去識別化保存。API 不再持有自身鎖重複掃描各來源清冊，而是沿用 Smart Wizard 背景更新後已提交的排序；排程器不可用時會沿用最後排序，而不是宣稱排序即時。
 
-第二層障礙是原有排程要求桌面已就緒才檢查使它不就緒的對話框。修正後只允許原工作簿與有效 relay 的**無新資料查詢**核對，未就緒時仍禁止重放。23:07 實際核對到 TEJ 原視窗回報 `查無此DB(wscap)`；目前保留原 request、query stage、未知結果、對話框與檢查收據，標示 `vendor_database_wscap_unavailable`，並未偽造空資料或重送原查詢。因來源錯誤及原查詢未決，Smart Wizard 尚未恢復新增下載；API 的獨立佇列不因此冒稱已完成。
+Smart Wizard 的原查詢於 2026-11-10 結果不明。原 WSL relay 雖存在，部分通道卻無法取得 Excel COM；同一個 Windows session 不足以證明可操作。修正後會在來源動作取得不可撤銷的 permit 前，先核對 Windows session、指定的 Excel 工作簿及其視窗；原通道不合格才檢查其他同 session 通道。permit 發出後仍不自動換通道重送來源動作。介面本身另核對原工作簿、視窗及程序。
+
+第二層障礙是原有排程要求桌面已就緒才檢查使它不就緒的對話框。無新資料查詢的核對發現原視窗回報 `查無此DB(wscap)`。依使用者已允許重啟與重排，先核對原查詢、同一外掛程序、來源對話框、工作簿與磁碟容量，再重啟精確程序。開啟動作雖已提交，原程式的 12 秒等待未能取得新視窗；後續以不重送開啟動作的方式核對新程序出生時間、映像、視窗及工作簿，再接手介面並只重排原工作一次。
+
+[獨立讀回](../artifacts/data_quality/acquisition_restoration_2026-11-10/tej_recovery_readback_2026-11-11.json)顯示原嘗試仍保留 `unknown_outcome`，新嘗試於 2026-11-11 00:00 前回報來源明示空範圍、0 列；原始檔和 Parquet SHA 均符合收據。這只證實單一查詢的來源回應，不能當作全部歷史已下載或資料已發布。隨後自動執行者發現另一個中繼資料準備錯誤，已經用原有復原程序檢查並排入重試，並且接續完成其他工作。[一筆自動工作獨立讀回](../artifacts/data_quality/acquisition_restoration_2026-11-10/tej_automatic_readback_2026-11-11.json)有 13 列、364 個非空儲存格，來源與 Parquet 雜湊及 Parquet 列數吻合；仍需以持續收據驗證長期續抓。
+
+原排程在持有下載鎖時重算本機來源優先級，現場一次全流程耗時 361 秒，其中清冊計算約 341 秒。現在重算在背景只讀執行，主排程沿用先前順序繼續派工；完成後只有現行快照未改變才在原鎖內提交優先級。若快照已變更則捨棄舊結果，不改來源值或漏掉工作。這消除鎖等待，並沒有宣稱已消除清冊掃描本身的運算成本。Excel 焦點無關核對也已換入運行服務：[正常退場及新版本讀回](../artifacts/data_quality/acquisition_restoration_2026-11-10/tej_graceful_reload_20261111.json)顯示換版前進行中的工作完成並有收據，換版後新工作有 13 列、364 個非空儲存格，原始檔及 Parquet 雜湊和 Parquet 列數吻合；這是兩筆工作證據，不是全部歷史完成證明。
+
+安裝 API 計時器時，systemd 檢查發現 TEJ 的舊 E 工作區 bind mount 和 `local-fs.target` 存在排序環。已將該單元改成既有 `relocate_provider_workspace.py` 產生的相同 `DefaultDependencies=no` 與卸載排序，保存舊單元後只執行 daemon-reload，未重掛載。事後 mount 仍 active、provider 路徑核對通過，相關 unit 再次 `systemd-analyze verify` 無排序警告；尚未實測實體重開機。
 
 ## 驗證及未完成事項
 
-- FinLab 85 項、FinMind 393 項、TEJ Smart Wizard 236 項及 TEJ API 58 項針對性測試通過；這些不是全庫覆蓋測試。FinLab 另以 250 組模擬情境比對舊版預估，非來源驗收。
+- FinLab 85 項、FinMind 393 項、TEJ API 80 項及 provider 掛載 3 項通過；TEJ 恢復與通道 577 項、後續焦點及非阻塞排程 213 項通過（測試組有重疊）；這些不是全庫覆蓋測試。FinLab 另以 250 組模擬情境比對舊版預估，非來源驗收。
 - 已抽樣驗證兩個新收據，並更新程式與來源清冊；未驗證每一個來源全部歷史、修正公告、PIT 或模型訓練契約。
 - FinMind 的容量與更正核對優化仍等待安全重載和新的來源收據；當前追新會使 Sponsor 背景工作等待，未達 20,000 次／小時。
-- TEJ `wscap` 錯誤的真正原因可能是來源資料庫、權限或本機來源設定，尚不能單憑錯誤判定哪一個。原結果仍需核對，Smart Wizard 不能宣稱已恢復。
+- TEJ `wscap` 錯誤的真正原因可能是來源資料庫、權限或本機來源設定，尚不能單憑錯誤判定哪一個；單次空範圍回應與自動派工並不證明後續每個範圍都可下載。
 - TAIFEX 既有訓練面板最近一次報固定 1,936 槽不足、至少需要 1,937 槽；不能直接更動舊模型 ABI 冒充修復。其他服務重新排程後仍需逐來源驗證新成果。

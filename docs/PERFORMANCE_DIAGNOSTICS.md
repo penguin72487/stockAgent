@@ -5,6 +5,10 @@
 
 ---
 
+> **歷史分析**　圖中的配置、效能預測與修復範例僅供回溯。現行量測與驗收見[效能契約](agents/performance.md)。
+
+<a id="-完整數據流圖"></a>
+
 ## 1️⃣ 完整數據流圖
 
 ```
@@ -176,6 +180,8 @@
 
 ---
 
+<a id="-性能分析批次-vs-vram"></a>
+
 ## 2️⃣ 性能分析：批次 vs VRAM
 
 ### 當前配置 (Batch=32, Lookback=1)
@@ -345,6 +351,8 @@ Experiment：experiment_baseline.yaml
 
 ---
 
+<a id="-特徵標準化的重要性"></a>
+
 ## 6️⃣ 特徵標準化的重要性
 
 ### Transformer 注意力穩定性
@@ -385,6 +393,8 @@ print(features.mean(), features.std())  # 應近似 (0, 1)
 ```
 
 ---
+
+<a id="-訓練循環優化前後對比"></a>
 
 ## 7️⃣ 訓練循環優化前後對比
 

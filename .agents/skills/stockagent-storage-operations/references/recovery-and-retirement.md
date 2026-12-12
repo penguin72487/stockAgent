@@ -1,9 +1,14 @@
 # 恢復與回收判準
 
-2026-11-06 使用者要求遷移優先、暫停備份與解壓驗證；D 上目前不被任何
-release 引用的物件可依 `docs/agents/storage.md` 的限定例外逐批移至 E，
-來源寫入時算 SHA，完成後在原鎖與引用檢查下回收精確 D 名稱。E 是中介
-資料而非另一次備份或獨立讀回；這不涵蓋仍被引用的物件與其他清理工作。
+查 2026-11-06 遷移紀錄時，備份暫停與未引用物件移往 E 是該批的限定例外。
+依 `docs/agents/storage.md` 核對當次授權與收據。E 回存 D 的常規驗收沿原
+placement owner 的 D 獨立讀回、resolver 交接與 E 引用重查。
+
+2026-11-26 的連續遷移驗證例外限原請求 SHA、有效的 waiver 與其精確範圍。
+查原 install receipt、manifest、預期大小、依賴和讀者交接，分開記錄
+`migration_committed` 與 `verified`。Drive 暫存沿已登錄 owner 核對 file ID、大小
+和完整 SHA，再查原退役日誌；原請求只剩追新時恢復常規驗證。未套用紙上候選另按
+其固定 D 根快照和完整可重現 SHA 核對，見 `docs/wsl_paper_candidate_bounded_recovery_2026-11-29.md`。
 
 先讀本次 checkout 的 `docs/agents/storage.md` 中 exact recovery、consumer、
 lease／pin、transport 和 quarantine 契約；此檔教如何找證據，不能替代工具的 gate。
@@ -58,7 +63,7 @@ process 引用時重複複製；未知／改變／redirected 成員保留，不�
    `evict` 是特定版本的立即候選審核，不免除 pins／active use／cold proof。
    dry run 無候選便保留原因，不能以 `rm`、清 pin、backdate lease 或降低 timer
    retention 繞過。已授權的 apply 繼續走同一 canonical 入口及當前核對，不另建清理器。
-4. exact D／NAS recovery、來源前後全 SHA／metadata、當前 consumer／pin／lease、
+4. 當次契約所需的 D／NAS recovery 或原遷移交接收據、來源前後全 SHA／metadata、當前 consumer／pin／lease、
    當前本機及適用 peer convergence、mount／空間、明確 scope／policy 全部通過後，
    才由同一 owner 做 journal／私人 quarantine，再檢查並 unlink 精確名單。
 5. 核對逐項 apply 結果、拒絕／保留項、allocated bytes、cold objects 未受影響與

@@ -54,6 +54,11 @@ status 可能落後反向 ACK，查接收端 heartbeat／收據年齡及既有 o
 畫面另起 writer。上方腳本在 penguin 的 cold mount namespace 不同時可能無法完整
 讀取 D 進度；依儲存契約到正式 owner namespace 核對，不把空清單當無資料。
 
+追蹤 E 回存與 D 空間時，使用同一批清冊的開始量、目前剩餘項及實際交接收據。
+分別讀 D 原 owner 的配置釋出、E 回存與最後連結回收、目前實體可用空間。
+鎖／容量等候以目前持有者、進展時鐘與下次檢查呈現；有實際容量授予和完成樣本
+才更新牆鐘 ETA。重掛或中斷後沿原 journal 接續，維持容量底線與每件核對。
+
 Syncthing 完成須同時核對 paired device／folder 正確、connected、`idle`、100%、
 need bytes／items／deletes 為零，folder／system errors 為零，valid／remote proof
 符合該流程。`scanning` 即使 need 為零也未收斂。冷索引、payload demand、備份 ingress
@@ -158,6 +163,10 @@ bash scripts/run_authority_storage_operation.sh scripts/audit_node_storage_roles
 容量 guard，成功才清自己的暫存，失敗保留證據。
 `stockagent-data status`／`automation-status` 在 penguin 已由 canonical wrapper
 自動切到正式 namespace；其餘腳本仍按各自 owner 契約操作，不能自行忽略 guard。
+
+Penguin 的全天遷移由原普通封存 owner 的 `continuous-migration.json` 與同一次
+已驗收收據決定。原單元在全天模式於週末、休市和開盤都可派工。核對面板上本機模式、
+各原 owner 的容量／鎖狀態與待驗收清單。全部核對通過時自動回到例行增量。[工作窗口與部署](../../../../docs/penguin_storage_runway_2026-11-20.md#1122-本機全天遷移)
 
 ## 4. lab203／NAS 全自動鏈
 

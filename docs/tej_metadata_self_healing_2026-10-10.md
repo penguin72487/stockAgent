@@ -1442,3 +1442,19 @@ scope／負載不同，不能相除當加速或退化率，也不能用 SQL 微�
 這次交付的是已驗證的停滯恢復、重試分流、喚醒及面板相容性修正。接下來的效能
 驗收應固定完整 scope，針對 context／source binding 與 guards 做 ABBA，並保留
 查詢、全量讀回、值驗證和落地；5 個期間隔離及低密度 Key=3 的完整歷史仍未解決。
+
+## 2026-11-22：日期選取期間退出的原查詢
+
+11/20 的下載最後一次原生進度位於日期選取。同一 request 的 Windows permit、
+已結束傳輸紀錄、原始 bridge SHA、失敗 traffic 和空 stderr 均保留。已核對的
+bridge 版本會在呼叫 Preview 前原子發布 stage。復原要求沒有原 stage、結果或
+outcome，並在原工作簿讀回無通知且無殘留 Preview 的介面。舊 attempt 仍是
+unknown。新查詢沿用既有授權、使用量上限和同一下載器。
+
+臺北時間 10:32，原 owner 的一次重排取得 43 列，舊 attempt 保留、新 attempt
+已入庫。接續的選擇權研究要求由原生 Type／SmartID 選單逐名核對，18 筆有 10 筆
+目前可見，8 筆舊下市分段未出現在帳戶選單。可見工作依原下載器的首位入口派工，
+大於本機完整清點上限的選單可沿既有分段讀回取得有限來源。原生選單與欄位讀回
+各有收據，來源表名可見不代表有歷史行情或帳務資料。
+
+[18 筆原生選單讀回](../artifacts/markets/tw_futures_full_history_v22_official10_20261030_v1/v5-tej-native-18-menu-reconciliation-20261122-v1.json)

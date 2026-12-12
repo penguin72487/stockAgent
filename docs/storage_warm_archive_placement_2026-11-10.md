@@ -22,7 +22,8 @@ D 原 manifest、head、物件相對路徑及 SHA 不變；C 的單一 SQLite �
 的精確物件位置及原 D／新 E 檔案世代。沒有以 symlink 假裝原 D 檔仍在。
 
 E 位置為 `archives/<dataset>/<source-manifest-SHA>/<wave-SHA>/cold/objects/...`。
-每批最多 8 GiB／512 個既有封包，並保留原封裝的資料夾與資料集邊界；不把不同
+11/12 最新政策取消固定 GiB 上限；每批依 E 實體／guest 空間扣除預留量與其他
+寫入 lease 決定，最多 512 個既有封包以維持有界控制資料。保留原封裝的資料夾與資料集邊界；不把不同
 資料集重新混成同一個資料包。原資料集封裝器仍負責把舊細碎物件轉成循序大包。
 
 1. 持有原資料集 owner 與不可變來源讀取 lease，先建立固定搬移計畫。
@@ -50,8 +51,9 @@ E 位置為 `archives/<dataset>/<source-manifest-SHA>/<wave-SHA>/cold/objects/..
 
 ## 自動排程及觀測
 
-`stockagent-packed-object-placement.timer` 每批結束後 20 秒重試；每次只做一個
-有界波次並釋放原鎖，輪流處理資料集，避免大資料集讓其他服務封存飢餓。
+`stockagent-packed-object-placement.timer` 閒置或等待時每批結束後 20 秒重試；
+有實際位元組進展時，同一程序可接續最多四波，啟動下一波的預算為 180 秒。
+每波釋放原鎖並輪流處理資料集；已開始的一波可正常完成，不是 180 秒完成承諾。
 全域讀取 lease 保護全域 GC，特定資料集 owner 為獨占；短交接只額外取得原
 backup／replication owner，不要求其他資料集的長時間讀取 lease 全數退出。
 已完成的 E 寫入只重新核對原 copier 的固定 metadata，不再複製，也不重複預留

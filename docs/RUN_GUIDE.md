@@ -10,7 +10,6 @@
 ```bash
 cd /path/to/stockAgent
 source scripts/runtime_env.sh
-run_fintech_python scripts/check_environment.py --require-cuda --strict
 ```
 
 `run_fintech_python` 會尋找 `fintech` Conda/Mamba 環境並把該環境的 `bin`
@@ -23,7 +22,9 @@ source scripts/runtime_env.sh
 # 或改用：export PYTHON_BIN=/path/to/python
 ```
 
-訓練設定要求 CUDA 時，檢查失敗就應修復環境，不應靜默改用 CPU。
+昂貴的 GPU 工作開始前，執行 `run_fintech_python scripts/check_environment.py --require-cuda --strict`。
+當訓練設定要求 CUDA，檢查失敗時先修復環境。其他工作依[執行環境契約](agents/runtime.md)
+選擇相應驗證。
 
 ## 2. 管理台股官方資料層
 
@@ -248,9 +249,11 @@ curve、plot、checkpoint 與 reporting。常見處理：
 
 ## 9. 驗證
 
+先選與變更相關的驗證。文字與技能調整核對結構、連結和實際入口。
+以下為程式語法檢查與完整測試的入口。
+
 ```bash
 source scripts/runtime_env.sh
-run_fintech_python scripts/check_environment.py --require-cuda --strict
 run_fintech_python -m py_compile \
   stockagent/config.py \
   stockagent/training/trainer.py \
@@ -259,5 +262,6 @@ run_fintech_python -m py_compile \
 run_fintech_python -m pytest -q -s test
 ```
 
-正式測試應限定在維護中的 `test/` 目錄。涉及 compile 或 DDP 的變更，還
-需要以實際 GPU、固定 shape 與至少第二個 epoch 的數據驗證。
+涉及 compile 或 DDP 的變更，在實際 GPU 上核對工作量與 shape。
+Vastai1T 台股當沖的穩態驗收取第 3 個 epoch 起最慢 rank 的牆鐘時間，
+搭配完整 fold 產物，詳見[效能契約](agents/performance.md)。

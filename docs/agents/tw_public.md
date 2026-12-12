@@ -21,6 +21,16 @@ Use for Taiwan official downloaders, parsers, price precision, listing lifecycle
   remain separately bounded. Numeric validation does not establish a dated
   product's listing, physical month, adjustment, margin or execution capacity.
   See [2011 stock-futures preparation](../tw_stock_futures_history2011_2026-10-21.md).
+- The v8 dated grid adds I5F from 2016-11-07 through its last trading
+  date of 2019-09-26. Its ordinary session ends at 18:15, its expiring
+  contract stops at 18:00, and its official final cash settlement has its
+  own date. FinMind ordinary-session recovery may examine the longer
+  disjoint session only when the common session failed. It requires exact
+  original outright quantity and independent official high, low and close.
+  Compute VWAP from the retained trade prices and quantities.
+  [I5F launch rules](https://www.taifex.com.tw/chinese/10/I5F_pamphle.pdf)
+  [TAIFEX delisting notice](https://www.taifex.com.tw/cht/11/newsDetail?idx=9241&newsType=2)
+  [TAIFEX regular and after-hours boundaries](https://www.taifex.com.tw/chinese/event/afterhourstrading/)
 - Market labels from the broker are not a point-in-time listing-status proof:
   `tpex` minute KBars include emerging issues. The emerging-stock tick was
   fixed at TWD 0.01 before 2020-03-23 and follows six regular-stock bands

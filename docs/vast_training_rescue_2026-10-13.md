@@ -765,6 +765,74 @@ generation，輸出 offline-readback v3；不複製另一份 payload。舊全量
 入口維持相容。歷史 ACK 只減少傳輸，不能省掉本次完整還原，也不證明 GPU
 optimizer resume、NAS 語義還原或可刪原件。
 
+## 2026-11-12–13：Unit MGDA 不中止原程序的遷移保全
+
+使用者要求保留目前運算、隨時準備換機。此次沒有停止／重啟原訓練、
+重設 GPU、改驅動、租機或啟動目的機。來源仍為 instance `57313961`、
+boot `910a0cff-52d2-4043-a020-ca8a7fa8f0a4`，SSH
+`114.34.26.236:43269`。CPU 可讀的實際進度為 baseline capacity attempt 00、
+fold 8／epoch 15 validation；最後更新為 2026-11-12 03:14:23 台北，
+已提交的最新完整 checkpoint 是 epoch 14。原 CUDA ranks 處於核心 D 等待，
+另有大量同狀態的 NVIDIA 查詢；Supervisor RUNNING 不能作為訓練前進證明。
+
+原 `health()` 使用 `subprocess.run(timeout=8)`；Python 在 timeout 後 kill／
+等待不可中斷的查詢程序，實際仍可能無界等待，連 CPU checkpoint 保存也被擋住。
+現先只讀 `/proc` 的 comm／state，已有 D-state `nvidia-smi` 時回報
+`gpu_fault / nvml_probe_kernel_wait`，不再增加查詢；首次查詢改以 Popen、
+有界 communicate／kill 後再有界 communicate，不等待核心一定退出。
+這不修復宿主 GPU，也不把 CUDA allocation 或停止證明判為通過。
+
+共用救援 adapter 的有限環境名單也納入實際使用的 graph、sparse adjoint、
+來源／傳輸快取、編譯器和 allocator 控制；保留 44 個已觀察的公開設定。
+`STOCKAGENT_DDP_LAUNCHED`、舊 run ID／啟動時鐘與憑證仍拒絕，避免把舊程序的
+relaunch sentinel 搬到新 worker。訓練 frozen source
+`39718788cc36d17dcdf297b6676f1822796676ee212925da83daef159cc19a00`
+及現行模型／設定未修改。核心救援與 bootstrap binding 共 158 項回歸通過；
+Ruff 和差異空白檢查通過。
+
+第一次緊急保全登錄為 `tw-unit-mgda-10m-baseline-reverse-20261112`。
+102 檔、76,602,491 bytes 已完成 D 原值回讀和 commit ACK：
+`452373ae8fcb6c26b06ad9da18eeeeae657afc49746b372393ff15b05d997472`。
+三個 group-last checkpoint 為 fold 10 epoch 172、fold 9 epoch 304、
+fold 8 epoch 14，保留 optimizer／scheduler／scaler／每 rank RNG、normalizer、
+early-stop 與同回合曲線；不是 weights-only transfer。
+
+完整啟動保全使用另一份明確固定的 enrollment
+`tw-unit-mgda-10m-reverse-baseline-full-20261112`，沒有改寫首次緊急登錄。
+它綁定原 world size 2、effective global batch 128、原 canonical resume argv、
+訓練／engine／現行報表三份 code release，以及三份已登記的固定 raw 來源與
+原路徑 aliases。兩份本機 portable YAML 均與歷史宣告 SHA 相同，原遠端副本缺失
+時只保存到獨立 migration controls，不新增或修改 frozen source 成員。
+34 組原設定／排序和控制檔共 74 個成員封成單一有 SHA 的控制包；所有原
+launch-file hashes 與現況一致。舊環境 capsule 的全檔身分檢查失敗，失敗證據保留；
+新 capsule 重新封閉現行 prefix，壓縮後 4,665,983,881 bytes。
+
+第一次 owner admission 的 exit 75 只代表既有 owner 正在工作，沒有解除鎖；
+其後沿原有界等待完成登錄。完整 checkpoint／bootstrap D 保存由同一 rescue owner
+執行，外層以 agent workflow run `migration-bootstrap-20261112T160328-472ea1f3`
+監督，不依靠對話或 SSH session 存活。既有 timer 持續保存正式 checkpoint。
+
+本次證據集中於
+`artifacts/operations/training-rescue/unit-mgda-readiness-20261112/`；payload 仍在
+受保護的 D `.local-state/training-rescue`，不是 C 常駐訓練工作集。
+checkpoint commit、bootstrap D 回讀、固定 raw 完整解碼、原 prepared 工作集的
+精確重建、新機 CUDA 與更後 checkpoint、NAS 驗收各自記錄，不把任一階段
+當全部恢復。尚未指定目的機，切換時仍需原來源停止證明、原輸入／ABI 驗收，
+以及新機產生更後 checkpoint 並回讀 D；禁止同時啟動兩個同 run writer。
+
+11/13 00:12 台北獨立讀回：上述 workflow 已 exit 0；完整 enrollment 的 checkpoint
+commit 為 `04c3a2b394d6e0a98f9e4d106122b993cea8e68dd6c820fd7b8407467e3c6b11`，
+bootstrap 為 `1dfb896cad49e7a2196db72b1f96e5d0c1a0bf9ff77030e992153933b4289076`，
+全部已通過 D 原值回讀。另從 D 載入三個 checkpoint，確認 CPU 可解碼、world size 2、
+global batch 128 及 `rng_state.by_rank`；控制包也從 D 完整解碼，逐一核對 74 個
+原件的 SHA／大小與集合。來源兩個 CUDA ranks 的 PID／start ticks 均保留，
+進度仍停在同一回合；新 health census 約 0.014 秒返回，沒有新增 GPU 查詢。
+正式保全 timer enabled／active。實測證據為同目錄的
+`standby-preservation-readback.private.json`、
+`independent-checkpoint-cpu-readback.private.json` 與
+`source-continuity-readback.private.json`。本次沒有執行 fixed raw 的重新全量解碼或
+原 prepared 的獨立重建，不能把程式／環境／checkpoint 保存完成宣稱為新機已可續訓。
+
 依據：[Vast instance readback](https://docs.vast.ai/api-reference/instances/show-instance)、
 [OpenSSH authorized_keys](https://man.openbsd.org/sshd.8#AUTHORIZED_KEYS_FILE)、
 [PyTorch reproducibility boundary](https://docs.pytorch.org/docs/2.11/notes/randomness.html)。

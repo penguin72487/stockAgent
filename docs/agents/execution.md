@@ -21,9 +21,14 @@ Guidelines:
   while the paper transaction is recorded at 09:01 from that completed
   right-labelled minute. Prefer `Amount / volume_shares`; when no usable tick or
   VWAP exists, use the same source-published 09:01 KBar `Close`. Missing ticks
-  alone must not create a no-fill. Only an entirely missing/invalid 09:01 bar
-  remains a visible price gap; never substitute the 09:00 open, a carried last
-  price, Bid/Ask, or an adverse tick. Record whether the method was
+  alone must not create a no-fill. An entirely missing/invalid 09:01 bar
+  remains a visible **09:01** price gap; never substitute the 09:00 open, a carried last
+  price, Bid/Ask, or an adverse tick. The still-unfilled opening target may
+  first enter at a later completed minute only when that minute independently
+  supplies a valid price and enough observed volume under the original
+  whole-lot participation limit. Record that actual simulated minute (for
+  example 09:03), not 09:01, and keep the 09:00 model input and original signal
+  publication clock separate. Record whether the method was
   `minute_vwap` or `minute_close`, and never relabel either as live execution,
   an exchange fill, queue acknowledgement, or guaranteed real fill.
 
@@ -172,6 +177,23 @@ Guidelines:
   never use linear interpolation. The dashboard's full-minute mode must retain
   every available minute, including multi-month selections, and rebase each
   series at its first selected valid mark without modifying absolute equity.
+
+- The live stock scheduler owns a separate wall-clock cash observation even
+  when the mode never admitted today's execution decision. Only a durable,
+  reconciled paper account with a matching flat terminal NAV, no working
+  orders or unresolved cash/commit evidence can emit
+  `observed_paper_cash_waiting_execution_v1`. Preserve the actual observation
+  timestamp and original execution session. The cash point is never an
+  accepted entry/close execution endpoint and cannot suppress a verified
+  same-session replay or manufacture minutes missed during downtime.
+
+- The automated retained-fill valuation repair is a separate append-only
+  mark delta. Reconcile the filled shares, fees, realized PnL and accepted
+  13:30 balance first; independently reconstruct the same 270-point read
+  model from the pinned local source. Retain the original fills, orders,
+  original mark prefix and account economics. Last observed prices may
+  support valuation only; disclose carried prices and the real recovery
+  time, never claim that an absent trade occurred or was proven nonexistent.
 
 - `proven_recorded_paper_cash_session_valuation_v1` recovers **valuations only**
   for a wholly absent, completed interior paper session. The complete retained
@@ -361,6 +383,17 @@ Guidelines:
   capacity ceiling based on the selected contract's completed preceding-
   session volume valued at the actual declared entry price. Cash-stock fees,
   price limits, and short inventory do not govern this futures execution path.
+- The dated all-TWD carrying study can opt into
+  `sinopac_network_order_by_product_v1` for integer commissions. Use the official
+  product family even when a corporate adjustment changes its multiplier or
+  the source has a generic fee label. Each filled contract side and each cash
+  delivery use that product's configured network fee. The statutory amount is
+  rounded on the dated trade or settlement base before it is added. A legal
+  inventory transfer has no fill fee. The screenshot omits the two retired
+  interest-rate products, which retain the explicit NT$40 study assumption.
+  The fee contract and amount groups are checkpoint inputs. The corresponding
+  TX account report uses NT$60 per ordinary side and cash delivery, with
+  external margin deposits excluded from trading returns.
 - The 09:00 model and its 08:45 minute successor use raw long/short scores with no cross-sectional
   de-meaning, divides by the active causal-futures count, and projects onto the
   unit L1 ball. Therefore gross exposure is learned in `[0,1]` and residual
@@ -488,6 +521,11 @@ Rules:
   minimum-cash capacity-feasible basket also exceeds equity.  Fixed fees and
   reversals can make the discrete frontier non-monotone, so the search must
   retain that minimum-cash fallback and recheck the final account inequality.
+- The prior-capacity candidate mask is available for receipt-bound dated
+  margin carry with the previous-session entry-capacity policy. Compute it from
+  the completed prior session before applying the execution-clock observations.
+  It constrains requests. The signed ledger retains existing inventory,
+  applies trade and settlement permissions, and reports whole-contract positions.
 - A dated futures account may opt into `tw_futures_holiday_account_dates_source`
   only with the existing source-bound holiday notice loader. A 2011 or 2012
   closure crosses its calendar gate only when the reviewed notice identifies
@@ -504,6 +542,25 @@ Rules:
   accounting-only preparation (`--holiday-valuation-source`), with new source
   fingerprints; training never patches marks. Calendar, final cash, historical
   layout compatibility and publication remain independent acceptance steps.
+- `tw_futures_existing_source_clock_sha256` pins the reviewed strict execution
+  manifest for a study using public or already entitled data. The attachment
+  and checkpoint both require that digest and full execution evidence for each
+  fill. For a sparse recovery, `scripts/derive_tw_futures_existing_source_clocks.py`
+  updates the paired clocks from verified contract-days and receipt-backed
+  window prices. Unresolved days retain zero order capacity, official carry
+  accounting and their exact quarantine records. The decision calendar and the
+  account-only calendar are checked separately. Use a fresh artifact root and
+  pass the independent holiday, valuation and benchmark gates before training.
+- The explicit `tw_futures_flat_holiday_scope_path` and SHA-256 select
+  verified-terminal research eligibility. The pinned scope enumerates closed
+  account dates between adjacent real decisions. In each bounded period,
+  opening capacity requires an earlier listing observation, a contiguous
+  physical-slot life and verified cash retirement by the last market session.
+  Inventory that can transfer to another physical generation before retirement
+  is ineligible. The normal whole-contract executor verifies the terminal
+  event and maintains the same cash account and absorbing default. All market
+  decisions remain in the panel. This opt-in establishes flat exposure over the
+  missing valuations and has its own execution fingerprint and TX report plan.
 - For exact futures, live account equity is the sole owner of hard denomination
   rounding.  The model may encode denomination/cost features, but a fixed-
   reference-capital model projection followed by executor rounding is forbidden

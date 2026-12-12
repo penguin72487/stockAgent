@@ -20,13 +20,17 @@ Use for split ownership, model horizons, benchmark returns and stitched reportin
   close and compute the new row from that new contract's own preceding close;
   never book the old/new calendar-spread price gap as return. Persist the fold
   roll path in `futures_benchmark_audit.npz`.
-- For the explicitly requested TX one-contract continuously rolled margin
-  account, record external margin top-ups separately from trading profit and
-  chain returns at the actual funding boundaries. An independent evaluation
-  fold starts a new account with its own sourced entry and funding; a stitched
-  deployment keeps one continuous account. Do not derive independent-fold
-  returns by slicing another account's equity or concatenate reset accounts as
-  a continuous position. Exact source, calendar, costs, benchmark adapter and
+  Rank regular monthly TX contracts by delivery month. A far month's last
+  print in a bounded release only establishes its price coverage. A missing
+  final-day quote can otherwise move it ahead of the current month. On the
+  December 2026 price extension, replay of the 3,873 earlier sessions
+  preserved every close, roll and return. [Source comparison](../../artifacts/markets/tw_futures_clock_laboratory_20261209_v1/research/tx-price-input.json)
+- For the TX one-contract continuously rolled margin account, record external
+  margin top-ups separately from trading profit and chain returns at the
+  funding boundaries. The strategy can reset for independent evaluation
+  while the benchmark carries one continuous position and cash balance across
+  test folds. Separate benchmark reset experiments start their own accounts
+  and retain their own scope. Exact source, calendar, costs, benchmark adapter and
   report admission remain separate from the arithmetic primitive. This selected
   contract does not retroactively relabel the legacy 1x gross comparator.
   The optional `tx_one_contract_account_calendar_replay_v1` report input
@@ -46,9 +50,59 @@ Use for split ownership, model horizons, benchmark returns and stitched reportin
   The `tx_verified_continuous_report_segment_v1` adapter derives a segment
   only after checking the whole source-pinned continuous tape. It preserves the
   incoming account's dated return and funding history, including account-only
-  nodes before the first owned decision; it is not an independent-reset replay
-  or a complete physical state for restarting the executor. The current
-  trainer does not yet wire this adapter into its persisted reports.
+  nodes before the first owned decision.
+  The dated futures trainer accepts an independently pinned
+  `tw_futures_tx_account_report_plan_v1` through
+  `trading.tw_futures_tx_account_report_plan_path` and
+  `trading.tw_futures_tx_account_report_plan_sha256`. The plan includes
+  `decision_time`, `independent_folds` keyed by decimal fold ID, and one
+  `continuous` source. Each source includes the replay `path`, `sha256`,
+  and the independently supplied `TxOneContractReplayContext` as `context`.
+  Data preflight checks the configured decision clock, test dates, and dated
+  account calendar. Independent test metrics and curves use the reset replay.
+  Stitched curves and owned deployment segments use the continuous account
+  from the first scheduled fold and include the original funding table.
+  The report plan SHA identifies the comparison in artifact contracts.
+  Use a compatible artifact root when selecting new report semantics.
+  The `tw_futures_tx_continuous_initial_margin_report_plan_v1` uses one
+  source with `fold_windows` decision offsets for both independent strategy
+  tests and stitched deployment. Start with one physical TX contract and its
+  effective initial margin. Keep gains in the account and top up the shortfall
+  to one contract's full initial margin at dated research booking events.
+  At expiry hold only the replacement exposure and reserve one margin during
+  the modeled transition. Pay the configured order fee on entry and again at
+  final cash settlement, and apply tax using each event's date. Hold through
+  holidays and book variation at the next published daily mark. Account-only
+  alignment rows carry the position, with zero cash movements. The timing of
+  mark posting and reserve release is a research assumption.
+  The report-only `scripts/refresh_equity_calendar_report.py` accepts an
+  independently SHA-pinned strategy account context plus a separately pinned
+  TX replay and context. It replays the tape, requires identical account and
+  decision calendars, and passes that same result to the daily CSV, curves,
+  metrics and annual report. Its optional decision bounds select a verified
+  continuous account segment. A separate reset benchmark uses its own replay.
+  It writes a separate `source_bound_tx_one_contract_account_session_display_v1`
+  report receipt and funding table without rewriting the source backtest or
+  claiming source/clock admission. Do not derive the expected contexts from
+  the archive being checked. This report entrypoint does not select a new
+  training benchmark mode or complete its missing historical event sources.
+  `scripts/build_tx_account_mark_reference.py --account-event-plan` prepares an
+  explicit scoped replay and its separate context. It checks the event-plan
+  SHA and its source pins, computes whole-TWD tax on each trade and final cash
+  settlement using its Taipei date, and records traded-volume reference prices,
+  funding and mark events separately. The builder reports research replay
+  validation. Historical published fees, broker cutoffs and holiday valuations
+  must have their own evidence before attaching a formal training benchmark.
+  The separate `tw_futures_tx_flat_holiday_account_report_plan_v1` research
+  plan keeps one cash account with one TX between excluded intervals. The
+  last eligible morning clock before each interval closes the held contract,
+  and the matching reopening clock buys one contract. Both use verified
+  outright prints for the exact physical contract. The plan must match the
+  same pinned exclusions as the strategy, including the absence of exposure
+  on account-only dates. Fixed research fees and modeled posting order remain
+  explicit. Each fold replays its own opening and top-ups, and the stitched
+  reference keeps its original cash balance. Research reports label this
+  comparator as flat over excluded holidays.
 - The active exact TX/MTX/TMF integer audit capital is TWD 100,000,000. Keep it
   in the mode-specific checkpoint contract and use a fresh artifact root when
   changing it. Do not force a minimum one-contract trade to hide granularity;

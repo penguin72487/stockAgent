@@ -34,8 +34,13 @@
   journal 記錄 `fixed-validated-anchor-and-all-current-heads-v2`。
 - 覆蓋索引只存 path／kind，舊清冊串流比較，保留來源壓縮 SHA、路徑、類型與排序檢查。
   不將整份 SHA／chunk extents 再序列化到臨時 SQLite；原 guard 也在逐段解碼期間執行。
+- 核對後的覆蓋布林結果可按固定兩份 manifest／inventory SHA、inventory 檔案世代及
+  已載入 validator 身分重用。快取只保存小型 metadata；最終原回收邊界再次核對世代。
+  新 pin、程序引用與物件參照仍重新檢查，不把快取當成刪除許可。
+  這針對 TEJ 本輪約 8 分 53 秒核對後遇發布鎖的重算浪費；尚未宣稱整庫加速倍率。
 - 搬移器在挑選歷史清冊前先寫 checking 狀態，掃描時最多每 15 秒更新一次心跳。
   尚未開始複製時沒有 byte counter 或完成預估，不再沿用上一輪等待鎖的顯示。
+  普通歷史回收也沿原 guard 回報同樣的心跳，沒有新增虛構的完成計數。
 - 目前 E 保存量與歷來 D 配置回收量分開。E 的舊副本之後按原 journal 回收，
   不會讓已釋放的 D 空間從累計數字消失，也不重複計算同一物件。
 
@@ -57,13 +62,16 @@ path／kind 索引 9,760,768 bytes，約減少 66.7%。兩次平均建立時間�
 4.77 秒，CPU 約 1.79 秒與 1.12 秒。這只量到索引建立，不是整個 GC 或整庫搬移速度。
 證據：`artifacts/data_quality/archive_coverage_projection_benchmark_20261110.json`。
 
-本輪核心與監控 611 項測試通過，共用前端 47 項 Node 測試通過；各次驗收範圍有重疊。
-最後的清冊心跳、當前／累計分離與公開投影另通過 447 項相關測試。
+本輪最終核心、清冊快取、回收、搬移與公開投影共 **624 項測試通過**；
+共用前端 47 項 Node 測試通過。較早 447 項驗收與最後測試有重疊，不能相加。
 桌面 1,440 px 與手機 390 px 的正式網站讀回、七個本機階段、三個角色卡、
 直接錨點展開與無頁面例外，證據在
 `artifacts/data_quality/storage_archive_plan_ui_20261110/`。
 worker 的原流程、PostgreSQL／Temporal 與 journal 保留，程式載入證據為
-`artifacts/data_quality/archive_plan_projection_worker_reload_20261110.json`。
+`artifacts/data_quality/archive_plan_owner_heartbeat_worker_reload_20261110.json`，
+最終 reader gate 為 `artifacts/data_quality/archive_plan_final_owner_reader_rollout_20261110.json`。
+正式網站兩次快照前進約 180 秒，設定及進度均為每分鐘取樣；獨立公開讀回證據為
+`artifacts/data_quality/archive_plan_public_refresh_acceptance_20261110.json`。
 
 ## 未完成範圍
 

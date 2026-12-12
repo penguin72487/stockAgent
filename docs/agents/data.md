@@ -46,10 +46,72 @@ US/UK/Japan ID-history renewal reservation may yield to a ready finite read;
 dated releases and upcoming reservations are retained. FinMind JSON admission
 and selection use the same view. See the [guide and reusable skill](../provider_priority_scheduling_2026-10-27.md).
 
+For an explicit request to run a finite TEJ desktop query first, use
+`scripts/request_provider_data.py first --request-id <registered_id>`. It puts
+the exact active request ahead of other ready TEJ desktop tasks. Native retry,
+table isolation, quota, and the in-flight reconciliation gate still apply.
+When the selected request has no eligible task, the owner uses its normal
+priority order. This operation writes only the native queue preference.
+
 TEJ incremental cycles retain the initial history cutoff and unfinished lazy
 plan. Native query splits retain cycle lineage. A `checked` cycle proves the
 bounded source queries ended, including explicit empty responses; it does not
 prove the source published all values or certify historical revision coverage.
+
+The option research source scope uses `tw_option_existing_source_research_scope_v1`
+and the exact date, product, series, strike and right from the official/FinMind
+comparison. Use the catalog's pinned `option_contract_day_scope` before
+selecting option candidates. Keep the original receipts and missing-key audit
+as provenance. An exclusion is a research universe decision. It cannot stand
+in for a prior trade, an exit fill, a settlement or a held-position valuation.
+
+The futures research catalog pins `tw_futures_existing_source_clock_research_scope_v1`.
+Its availability filter uses the exact trading date and physical contract,
+including the contract's generation. Both prepared entry views retain all
+decision dates and contain only verified, positive execution windows. The
+original financial calendar, quarantined entries and source receipts remain
+the evidence for held positions and unresolved clocks.
+
+The v5 account review binds the exact financial release behind both clock
+manifests. Its separate research entry view requires an observation on an
+earlier trade date for each physical generation. Holiday calendar notices
+may add account-only dates, with market dates and cash-event provenance
+retained. The holiday valuation worklist contains potential nonterminal
+futures positions on those dates and carries no inferred prices or fills.
+
+FinMind history phases describe acquisition priority, not dependencies between
+independent datasets. Dispatch uses admissible work: refill a drained core
+frontier before later history, but use later ready work while an earlier
+source's retry clock prevents progress. Preserve the earlier source's unfinished
+debt, retry deadline, actual capacity checks and shared provider cooldown. A
+priority-zero release or finite query still preempts normally; a local derived
+table still requires its actual parent. History-order v2 separates the first
+unfinished phase from the first dispatchable phase. See the
+[source and scheduling repair](../finmind_incremental_workspaces_2026-11-11.md).
+
+FinMind's recurring evidence check uses the existing quota timer. The
+[reliability runbook](../finmind_reliability_2026-12-02.md) documents how to
+recheck all six services, validate receipt bytes, and distinguish current
+quota from estimated work and source discrepancies.
+
+For per-day sources, the newest eligible release date has one exact head per
+known identifier, separate from the bounded historical frontier. Preserve the
+older/newer continuity cursors and completed keys; a restart must not redownload
+an accepted head or lose intervening dates. A still-empty whole-market day after
+the nonempty watermark remains a provisional publication observation: the
+canonical owner rechecks the eligible head at five minutes, earlier unpublished
+dates at one hour, and never before the source clock. Preserve prior queue
+clocks in the migration journal and keep historical empties, terminal states
+and per-ID unknown-series retries distinct. An empty response is not zero
+trades or a proof of historical completeness.
+
+Large latest-day heads must not be re-sorted for each request. The canonical
+owner installs the exact priority-zero expression index; the selector seeks
+the six error/state lanes in one SQLite statement and sorts only the bounded
+dataset winners. Preserve deadline, ID/partition order, retry and derived-parent
+checks and the legacy path for missing/unrecognized indexes. Qualify this on
+the native queue: a faster in-memory result alone previously hid a live
+multi-statement regression. A selector speedup is not whole-cycle throughput.
 
 ## Data Panel Backend Contract
 
@@ -145,6 +207,16 @@ generations and missing/corrupt historical members fail closed. Reader support,
 offline full-value parity and formal runtime admission remain separate gates;
 the formal writer does not switch merely because a reader supports manifests.
 See [implementation and measured boundaries](../dashboard_daily_incremental_2026-10-20.md#第六階段1021-研究發布身分與驗收恢復).
+
+The TW public feature reader declares the consumed table names and globs, and
+rejects other known tables in the canonical downloader registry at its table
+boundary. Their original bytes stay in the archive inventory and its acceptance. Model
+readiness and event routing apply this scope only to a receipt from the exact
+current reader, and the strict feature audit reports archive lag separately.
+At the identical cutoff, updates confined to that scope may refresh receipts
+without rewriting verified feature values. This does not certify an older
+implementation or an unknown input. Dated corrections must bind their proof
+to the exact manifest lineage or legacy file SHA before reusing history.
 
 ### News native copy-on-write
 
@@ -419,3 +491,13 @@ retains canonical post-decision execution and carrying margin accounting.
 Historical minute endpoints are availability bounds, not invented tick or
 receive timestamps. Use a fresh artifact/source/checkpoint identity. See
 [paired futures experiments](../daytrade_research_closeout_futures_2026-10-21.md).
+
+The optional `futures_reference_return_basis: previous_session_close` uses the
+observed session open known at the decision clock and the same physical
+generation's observed traded close on the immediately preceding exchange
+session. Both official close values, positive outright volume and the source
+hash must agree with the prior record. The model receives a log price ratio
+and a paired-observation flag. `previous_session_close_presence` shares the
+flag and zeros the ratio for a matched control. Each basis binds its own
+snapshot and checkpoint identity. The original opening reference, previous
+trade evidence, executable prices and margin tape retain their source values.

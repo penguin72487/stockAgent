@@ -65,3 +65,39 @@ source scripts/runtime_env.sh
 run_fintech_python -m pytest -q test/test_finlab* test/test_derive_finlab_minute.py test/test_stock_volume_units.py test/test_acquisition_policy.py test/test_public_dashboards.py
 run_fintech_python scripts/verify_finlab_stage_dashboard.py
 ```
+
+## 2026-11-24　一般表續抓與分鐘估時
+
+- FinLab SDK 的四張事件表含秒級時間戳。Parquet 讀回採毫秒型別，原本的
+  schema 驗證會拒絕提交。FinLab 入口先做可逆的精確轉型，再依實際 schema
+  寫入增量版本。原服務在台北 10:38:57 至 10:39:13 寫出四張新收據，
+  用 SDK 本機讀取及相同欄位正規化獨立核對全部 603,778 列的內容雜湊。
+  [讀回收據](../artifacts/operations/finlab-scheduler-20261124/live-repair-readback.json)
+- 同一派工快照中的已驗證物件可供排程與准入重用。下一次掃描重新核對。
+  固定 1,721 鍵、相同收據與優先清單的測量中，驗證入口從 3,440 次降至
+  1,721 次，兩次規劃合計 12.09 秒降至 6.06 秒，派工順序及預留額度一致。
+- 整數來源索引直接走 Arrow，索引範圍只納入至少有一欄有值的列。
+  一百萬列的隔離比較中，序列化的中位數從 0.884 秒降至 0.092 秒，
+  typed digest 和統計值完全一致。這項測量涵蓋本機序列化階段。
+- 券商分點明細於 11:13:16 完成這次來源查核。113,102,321 列中，
+  113,016,832 列重用原有 Parquet 分部，85,489 列落在變動分部，
+  新寫入的分部共 656,739 bytes。供應商整表傳輸約 378 MB，
+  網路流量與本機增量寫入分開計量。
+- 大表切換後，完整性快取的實際檔案達 9,673,393 bytes，超過讀取端的
+  8 MiB。改為以實際寫入的 UTF-8 位元組決定保留的完整證明。
+  既有 1,995 項證明壓縮為 7,109,509 bytes。原分鐘服務從逾時恢復，
+  11:19 和 11:20 的工作量快照分別耗時 12.16 和 10.10 秒。
+- 一般表 ETA 沿用實際 FinLab timer 或下載程序身分。來源筆數優先讀已核驗的
+  寫入收據，舊收據才在既有預算內讀 Parquet footer。當前單鍵超過歷史耗時
+  時，用該次嘗試的剩餘截止窗口做條件式推估。
+- 財報逾期天數表於 11:31:37 依原排程重查。原件 114 列 × 2,920 欄中
+  沒有非空值，已保存可核對 SHA-256 的來源證據。變更交易開始日亦有
+  全空原件證據。兩張表保留來源等待和重查時間。
+- 分鐘階段接續同一情境的一般表完成時間，並採相同設定的已完成批次。
+  時間上限到達且所有派出查詢都已收尾的批次也可量測。近七天實收樣本不足
+  時，最多往前取十四天並顯示最近實收日期。已知未發布的分區另列；
+  Tick 仍等待分鐘與一般表的准入證據。
+- 唯讀 gateway 使用固定版本，只包含 FinLab 的估時與讀取投影改動。
+  站內 API 及桌面、手機瀏覽器已讀回；下載程序沿用原帳號鎖繼續追新。
+  [部署收據](../artifacts/operations/finlab-scheduler-20261124/public-release-adopted.json)
+  [瀏覽器讀回](../artifacts/operations/finlab-scheduler-20261124/member-browser-readback.json)
