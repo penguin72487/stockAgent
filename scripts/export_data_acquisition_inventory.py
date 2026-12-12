@@ -10,9 +10,13 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 import csv
+from datetime import UTC, datetime
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 from typing import Any, Mapping
 
@@ -55,6 +59,10 @@ def quota_scope(source: Mapping[str, Any]) -> str:
         return "finlab_account_daily_bytes; observed_provider_reset"
     if provider.startswith("FinMind") or name.startswith("finmind:"):
         return "finmind-v4-data; shared_token_hourly_and_provider_cooldown"
+    if name.startswith(('tej-api:', 'tej_api:')) or provider.startswith('TEJ API'):
+        return 'tej_api_account_daily_calls_and_rows; per_page_and_query_row_bounds'
+    if name.startswith('tej:') or provider == 'TEJ':
+        return 'tej_smart_wizard_single_desktop; vendor_limits_not_inferred_from_trial_API'
     if "Shioaji" in provider:
         return "shioaji_person_connections_quote_requests_daily_bytes"
     if provider.startswith("OpenBB") or name.startswith("openbb:"):
@@ -73,7 +81,7 @@ def validation_admission(source: Mapping[str, Any]) -> str:
     if name.startswith("finmind:sponsor:"):
         return "enforced_in_Sponsor_next_for_priority8_API_only"
     if name.startswith("finlab:"):
-        return "enforced_in_FinLab_sync_for_secondary_price_refresh_only"
+        return "current_finlab_active_keys_follow_the_licensed_acquisition_queue"
     return "not_wired_as_optional_validation; independent_required_acquisition"
 
 
@@ -86,7 +94,7 @@ def acquisition_role(source: Mapping[str, Any]) -> str:
     if name == "finmind:sponsor:TaiwanStockPrice":
         return "early_history_and_gap_fill_then_validation"
     if name == "finlab:price:收盤價":
-        return "first_acquisition_then_surplus_validation"
+        return "licensed_downstream_dependency_and_validation_candidate"
     if provider.startswith(("TWSE", "TPEx", "MOPS", "TAIFEX", "TDCC")):
         return "official_primary_for_own_fields"
     if provider == "永豐 Shioaji":
@@ -307,6 +315,109 @@ def write_csv(path: Path, rows: list[dict[str, Any]], fields: tuple[str, ...] | 
     atomic_write_text(path, stream.getvalue())
 
 
+def write_runtime_inventory(directory: Path, root: Path) -> dict:
+    """Join maintained roots and source files to live units without reading payloads.
+
+    Unit state, entrypoint candidates and source completion are independent.
+    Never enumerate Environment/command arguments, SDK sessions or .env values.
+    Missing mounts and unsupported systemd remain visible rather than zero work.
+    """
+    import yaml
+    from dataclasses import asdict
+    from downloader.common import PROVIDER_RATE_LIMITS
+    from downloader.download_openbb_archive import PROVIDER_RATE_POLICIES
+    directory.mkdir(parents=True, exist_ok=True)
+    observed = datetime.now(UTC).isoformat()
+    descriptions = yaml.safe_load((root / 'configs/data_readmes.yaml').read_text())['datasets']
+    storage = read_object(root/'configs/columnar_storage.json').get('source_versioning',{})
+    roots, programs = [], {}
+    for name, spec in descriptions.items():
+        path = root / name
+        row = {'dataset_root': name, 'role': spec.get('role'), 'category': spec.get('category'),
+               'declared_layout': spec.get('layout'), 'sources': spec.get('sources'),
+               'observed_at_utc': observed, 'exists': path.exists(),
+               'resolved_path': str(path.resolve()), 'storage_acceptance': 'metadata_only_not_delta_or_recovery_proof'}
+        native = storage.get('roots',{}).get(name,{})
+        row.update(declared_native_layout=native.get('native_layout'),
+                   declared_incremental_grain=native.get('target_grain'),
+                   version_reader_contract=storage.get('reader_contract'),
+                   all_native_incremental_verified=False)
+        try:
+            info = path.stat(); space = os.statvfs(path)
+            row.update(device=f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}', inode=info.st_ino,
+                       filesystem_available_bytes=space.f_bavail*space.f_frsize,
+                       read_only=bool(space.f_flag & os.ST_RDONLY))
+        except OSError as error:
+            row.update(observation_error=type(error).__name__)
+        roots.append(row)
+        for source in spec.get('sources', []):
+            if source.endswith(('.py', '.sh', '.ps1')):
+                programs.setdefault(source, set()).add(name)
+    # Include Git-visible downloader/program candidates outside the readme map;
+    # names classify candidates, not independent owners or proven deployment.
+    known = subprocess.run(['git','ls-files','--cached','--others','--exclude-standard','-z',
+                            '--','downloader','scripts'], cwd=root, check=True, capture_output=True).stdout
+    for source in known.decode().split('\0'):
+        if source and source.endswith(('.py','.sh','.ps1')) and any(
+                token in Path(source).stem for token in ('download','fetch','crawl','stream','backfill','refresh')):
+            programs.setdefault(source, set())
+    candidates = []
+    for name, datasets in sorted(programs.items()):
+        path = root / name
+        candidates.append({'program': name, 'declared_dataset_roots': sorted(datasets),
+            'sha256': hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None,
+            'scope': 'declared_source' if datasets else 'filename_candidate_not_proven_collector'})
+    units = []
+    listing = subprocess.run(['systemctl','list-unit-files','--no-legend','--no-pager','stockagent-*'],
+                             capture_output=True,text=True,timeout=15)
+    if listing.returncode == 0:
+        names = sorted({line.split()[0] for line in listing.stdout.splitlines()
+                        if line.split() and line.split()[0].endswith(('.service','.timer'))})
+        templates = [name for name in names if '@.' in name]
+        units.extend({'Id':name, 'LoadState':'template_not_instantiated',
+                      'observed_at_utc':observed, 'scope':'template_has_no_runtime_instance'} for name in templates)
+        names = [name for name in names if name not in templates]
+        fields = ('Id','LoadState','UnitFileState','ActiveState','SubState','Result','MainPID','Job',
+                  'ExecMainStatus','ExecMainStartTimestamp','ExecMainExitTimestamp','NRestarts',
+                  'ExecMainStartTimestampMonotonic','ExecMainExitTimestampMonotonic',
+                  'Triggers','TriggeredBy','NextElapseUSecRealtime','NextElapseUSecMonotonic',
+                  'LastTriggerUSec','LastTriggerUSecMonotonic')
+        clock_fields = {'ExecMainStartTimestamp', 'ExecMainExitTimestamp', 'NextElapseUSecRealtime', 'LastTriggerUSec'}
+        for start in range(0,len(names),64):
+            result = subprocess.run(['systemctl','show',*names[start:start+64],
+                '--timestamp=unix',
+                '--property='+','.join(fields)],capture_output=True,text=True,timeout=15,check=True)
+            for block in result.stdout.strip().split('\n\n'):
+                unit = {key: value for line in block.splitlines() if '=' in line
+                        for key, value in [line.split('=',1)] if key in fields}
+                if unit.get('Id'):
+                    for key in clock_fields & unit.keys():
+                        value = unit[key]
+                        if value.startswith('@') and value[1:].isdecimal():
+                            unit[key] = datetime.fromtimestamp(int(value[1:]), UTC).isoformat()
+                    units.append({**unit,'observed_at_utc':observed,
+                                  'scope':'all_stockagent_units_including_non_acquisition'})
+    write_csv(directory/'data_roots.csv', roots)
+    write_csv(directory/'collector_program_candidates.csv', candidates)
+    write_csv(directory/'service_units.csv', units)
+    limits = []
+    for owner, policies in [('downloader/common.py', PROVIDER_RATE_LIMITS),
+                            ('downloader/download_openbb_archive.py', PROVIDER_RATE_POLICIES)]:
+        for bucket, policy in sorted(policies.items()):
+            limits.append({'configuration_owner': owner, 'bucket': bucket, **asdict(policy),
+                           'requests_per_second': policy.requests_per_second,
+                           'scope': 'declared_policy; account_and_response_limits_may_override; not_independent_additive_quota'})
+    write_csv(directory/'rate_limit_buckets.csv', limits)
+    summary = {'observed_at_utc':observed,'dataset_roots':len(roots),'program_candidates':len(candidates),
+               'systemd_units':len(units),'rate_limit_policies':len(limits),
+               'systemd_observation':'available' if listing.returncode==0 else 'unavailable',
+               'mount_namespace':os.readlink('/proc/self/ns/mnt'),'pid1_mount_namespace':os.readlink('/proc/1/ns/mnt'),
+               'provider_calls':0,'payload_scans':0,'service_mutations':0,
+               'all_native_incremental_or_complete_claim':False}
+    atomic_write_json(directory/'runtime_summary.json', summary)
+    return summary
+
+
 def write_bundle(directory: Path, rows: list[dict[str, Any]], *, credentials: Mapping[str, Any],
                  registry: Mapping[str, Any], taifex: Mapping[str, Any],
                  evidence_root: Path | None = None) -> dict[str, Any]:
@@ -373,6 +484,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--policy-output", type=Path,
                         help="Optional local provider/admission summary JSON; no provider API")
     parser.add_argument("--bundle-dir", type=Path, help="Write API/data/schedule CSVs and an evidence guide")
+    parser.add_argument('--runtime-dir', type=Path,
+                        help='Read-only live units, declared storage roots and Git-visible collector candidates')
     parser.add_argument("--credentials", type=Path, default=ROOT / "artifacts/data_credentials/status.json")
     parser.add_argument("--source-registry", type=Path, default=ROOT / "configs/free_public_data_sources.json")
     parser.add_argument("--taifex-inventory", type=Path,
@@ -381,6 +494,8 @@ def main(argv: list[str] | None = None) -> int:
     snapshot = json.loads(args.snapshot.read_text(encoding="utf-8"))
     rows = rows_from_snapshot(snapshot)
     enrich_finmind_receipts(rows, ROOT)
+    if args.runtime_dir:
+        print(json.dumps(write_runtime_inventory(args.runtime_dir, ROOT), ensure_ascii=False))
     if args.bundle_dir:
         summary = write_bundle(args.bundle_dir, rows, credentials=read_object(args.credentials),
                                registry=read_object(args.source_registry), taifex=read_object(args.taifex_inventory),

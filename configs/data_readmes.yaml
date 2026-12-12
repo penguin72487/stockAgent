@@ -1,6 +1,35 @@
 version: 1
 # Maintained human descriptions; no credentials, provider calls or acquisition policy.
 datasets:
+  data_us_shioaji:
+    title: 永豐美股分鐘、逐筆與正規盤日 K
+    category: 全球金融、總體與公共資料
+    role: 來源行情、增量查詢與驗證收據
+    purpose: >-
+      由永豐正式行情 API 取得美股商品清單，保存每檔可查的分鐘 K 與完整逐筆，並從正規盤分鐘 K 彙總日 K。
+      官方歷史起點為 2026-10-27，每檔實際日期和可讀筆數可查商品分區與收據。
+    grains:
+      - 商品主鍵包含 US、市場與永豐原始代碼。保留曾見商品以及最近一次是否在官方清單中。
+      - 分鐘 K 的一列是該時段的一根 K 棒。逐筆的一列是一筆來源成交，同一奈秒可有多筆。日 K 的一列是一個美東正規交易日。
+    layout:
+      - ["history.sqlite3", "contracts 登記已見商品，work 記錄查詢範圍與分頁游標，pages 記錄已驗收分區、筆數與 SHA-256。"]
+      - ["parts/kbars、parts/regular、parts/extended", "已完成全時段、提前取得的正規盤及後續補入的其他時段。daily.parquet 是衍生的正規盤日表。"]
+      - ["parts/ticks、summary.json", "逐交易日與 offset 保存全部成交，摘要列出工作數、實存列數和時戳範圍。"]
+    fields:
+      - ["ts、Session／session", "ts 是 UTC Unix 奈秒。分鐘 K 時戳是棒末，時段碼 1 為盤前、2 正規、3 盤後、4 夜盤。"]
+      - ["Open、High、Low、Close、Volume、Amount", "美元價、成交股數與來源估算成交額。衍生日 K 只彙總該日已取得的正規盤分鐘。"]
+      - ["close、volume、bid_price／ask_price、odd_lot、updates_last", "逐筆成交股數、隨成交回傳的報價、零股與更新最後成交價標記。缺報價保留空值。"]
+    timing:
+      - 美股使用 America/New_York 日曆，涵蓋夏令時間、休市與提早收盤。逐筆交易日以請求使用的永豐美東交易日為準。
+      - 每小時檢查，讓即時行情與既有優先查詢先使用連線和流量。正規盤可先取得已收盤的 K 棒，其餘時段依當日完整資料排程。
+    cautions:
+      - 原始來源時戳、下載觀測時刻和訓練可用時間各自保留。看到合約或有一次空回，不能據此判定該股票全歷史無交易。
+      - 讀取時以 SQLite pages 對應的 JSON 收據列出有效檔案。修復舊分區會保留原證據，直接掃全部 Parquet 可能重算過去版本或混入日 K。
+    sources: [downloader/download_shioaji_us_history.py, stockagent/live/shioaji_schedule.py, configs/finmind_us_cash_calendar.json]
+    evidence: [summary.json, history.sqlite3]
+    samples: ["parts/kbars/**/*.parquet", "parts/ticks/**/*.parquet"]
+    related: [data_finmind, data_yahoo]
+
   data_tw_public:
     title: 台灣股票與總體公開資料
     category: 台股與台灣衍生品
@@ -327,17 +356,19 @@ datasets:
     related: [data_finmind, data_tw_public, data_news]
 
   data_finmind:
-    title: FinMind 台股、衍生品、總體與新聞資料
-    category: 台股與台灣衍生品
+    title: FinMind 台股、海外市場、衍生品、總體與新聞資料
+    category: 台股、海外市場與衍生品
     role: 分資料集的來源分區、配額與增量／修正證據
     purpose: >-
-      補充台股與衍生品的歷史行情、財務、籌碼、事件、總體及新聞清單。
+      補充台股、海外市場與衍生品的歷史行情、財務、籌碼、事件、總體及新聞清單。
       不同 dataset 是不同資料模型：日價格、財報項目、五秒指標、逐筆與股票－新聞關聯不能當作同一種列加總。
     grains:
       - 日價格常是一日一檔；法人、經紀商、財報與事件還有類別、分點、期間或項目等鍵。
       - TaiwanStockNews 是股票與新聞的關聯觀測，不是每列一篇獨立全文。
     layout:
       - ["sponsor/parquet/、complement/parquet/", "兩個既有工作分工的資料集／查詢範圍／版本物件；不是兩份可直接串接的獨立市場。"]
+      - ["complement/parquet/*/*/history/*.manifest.json.parts/", "已採用 storage v3 的歷史以不可變 512 列分片及固定 generation manifest 保存；收據指向固定世代，未變分片共用。用 stockagent.data.partitioned_parquet.read_table 讀取，不能直接當單一 Parquet。"]
+      - ["complement/working_incremental_v1/", "美股分鐘線的新物件、收據與收據歷史；由原 owner 寫入 E。舊美股分鐘原件仍為唯讀保留，讀者依 task.receipt_path 選擇目前來源，不跨版本加總。"]
       - ["receipts/、snapshots/、versions/", "來源回應及版本；快照名單與歷史成分須分開。"]
       - ["market_intraday/、futures_intraday/", "五秒市場指標與衍生品盤中資料，保留原生頻率。"]
       - ["announcements/、update_observations.sqlite3", "來源更正公告與實際更新時間觀測。"]
@@ -970,7 +1001,7 @@ datasets:
   data_peperstone:
     title: Pepperstone 名單分組的 Yahoo 行情
     category: 全球金融、總體與公共資料
-    role: 分組研究清單的行情代理，不是券商原生交易紀錄
+    role: 已停止更新的分組研究行情封存
     purpose: >-
       這個目錄保留既有拼字 data_peperstone。它依 Pepperstone 分組名單管理標的，但目前
       download_pepperstone.py 實際委派 download_yahoo_ohlcv.py，因此內容是 Yahoo 行情，不是 Pepperstone 帳戶、成交或可執行 bid/ask。
@@ -987,7 +1018,7 @@ datasets:
       - ["Trading_Volume（若有）", "是否提供與單位依資產／來源，不可拿缺量估 broker 流動性。"]
       - ["Dividends、Stock Splits（若有）", "Yahoo 通用欄，不表示外匯或 CFD 真有股利／分割事件。"]
     timing:
-      - 隨既有分組下載器執行增量／修復；實際頻率與可查歷史受 Yahoo 來源和標的類別限制。
+      - 2026-11-24 起退出自動下載排程，保留歷史資料及其收據供研究回讀。
       - 最早日期以實際檔案／收據為準；清單設定開始年份不是每個標的都有的歷史。
     cautions:
       - 不可用此資料宣稱已取得 Pepperstone 逐筆、歷史點差、融資費率或實際成交。

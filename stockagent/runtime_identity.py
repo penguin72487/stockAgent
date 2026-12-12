@@ -7,6 +7,8 @@ which revision a previously started service loaded.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 from functools import lru_cache
 import hashlib
 from importlib import metadata
@@ -157,6 +159,7 @@ def source_identity(root: Path, *, allow_tracked_deletions: bool = False) -> dic
                 "deploy/systemd/*.in",
                 "schemas/public/*.json", "package.json", "package-lock.json",
                 "configs/data_sync/cache_capacity.json", "configs/data_sync/prepared_capacity.json",
+                "configs/data_sync/tw_day_trade_signal_storage.json",
                 "train.py", "plot_epoch_curves.py", "coda_runner.sh", "pyproject.toml", "uv.lock", "requirements*.txt", "README.md"]
     result = subprocess.run(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", *patterns],
@@ -221,9 +224,22 @@ def verify_source_release(receipt: Path, root: Path) -> dict[str, Any]:
         raise ValueError("code source inventory checksum mismatch")
     if any(bundled.get(name) != digest for name, digest in files.items()):
         raise ValueError("source bundle differs from code inventory")
-    for name, digest in bundled.items():
-        if stable_source_sha256(root, name) != digest:
+    def verify_member(item):
+        name,digest=item
+        if stable_source_sha256(root,name)!=digest:
             raise ValueError(f"code release source mismatch: {name}")
+    if len(bundled)<=8:
+        for item in bundled.items():verify_member(item)
+    else:
+        # Full before/after signatures and every SHA remain mandatory. A
+        # serialized cold inode/read queue otherwise exceeds the gateway's
+        # startup window while migration is active. Bound outstanding work
+        # rather than enqueueing one Future per source member.
+        from itertools import islice
+        pending=iter(bundled.items())
+        with ThreadPoolExecutor(max_workers=8,thread_name_prefix='release-source-SHA') as pool:
+            while batch:=list(islice(pending,64)):
+                for _ in pool.map(verify_member,batch):pass
     return {
         "schema_version": 1,
         "receipt_sha256": hashlib.sha256(raw).hexdigest(),

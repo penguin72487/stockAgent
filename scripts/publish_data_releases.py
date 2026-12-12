@@ -11,8 +11,10 @@ import math
 import os
 import re
 import shlex
+import shutil
 import stat
 import sys
+import tempfile
 from pathlib import Path, PurePosixPath
 import time
 from typing import Any, Mapping
@@ -26,8 +28,12 @@ from stockagent.data_sync.desync_snapshots import (  # noqa: E402
     atomic_write_json,
     sha256_file,
 )
+from stockagent.data_sync.archive_schedule import service_increment_root
+from stockagent.data_sync.completed_forward_capacity import CapacityDeferred
+from stockagent.data_sync.dataset_migration import _PublicationObjectCapacity
 from scripts.bybit_refresh_inputs import materialization_input_signature  # noqa: E402
 from stockagent.data_sync.packed_snapshots import (  # noqa: E402
+    PackedPublicationBusy,
     _check_packed_read_authority,
     _normalize_included_root_files,
     initialize_packed_layout,
@@ -73,7 +79,10 @@ def _native_source_lock_entries(entry: Mapping[str, Any]) -> list[dict[str, Any]
         # Bind its canonical target once; redirected grains below that target
         # are still rejected, and no unrelated catalog path is admitted.
         original_root = source.resolve(strict=True)
-        for grain in ("1m", "15m", "daily"):
+        grains = ('1m', '15m', 'daily')
+        if dataset == 'bybit':
+            grains += ('funding', 'perpetual_daily', 'public_features')
+        for grain in grains:
             directory = original_root / grain
             if directory.exists():
                 if directory.resolve() != directory or not directory.is_dir():
@@ -389,6 +398,7 @@ def _load_catalog(path: Path, include_families: bool = False) -> list[dict[str, 
         dataset = str(raw.get("dataset", ""))
         if not dataset or dataset in seen:
             raise SnapshotError(f"duplicate or empty catalog dataset: {dataset!r}")
+        service_increment_root(raw)
         if "loose_threshold_bytes" in raw:
             _loose_threshold_bytes(raw)
         if "pack_layout" in raw or "pack_target_bytes" in raw:
@@ -400,7 +410,7 @@ def _load_catalog(path: Path, include_families: bool = False) -> list[dict[str, 
                 raise SnapshotError("catalog pack layout must be explicitly recognized")
             target = raw.get("pack_target_bytes")
             if "pack_target_bytes" in raw and (layout not in SOURCE_PACK_LAYOUTS or type(target) is not int
-                                               or not 1 <= target <= MAX_SOURCE_PACK_TARGET_BYTES):
+                                               or not 0 <= target <= MAX_SOURCE_PACK_TARGET_BYTES):
                 raise SnapshotError("catalog source pack target is invalid")
         if "large_file_layout" in raw and (not isinstance(raw["large_file_layout"], str)
                 or raw["large_file_layout"] not in {"chunked-v1", "whole-file-v1"}):
@@ -676,6 +686,59 @@ def _status(
     }
 
 
+def _public_cex_source(entry: Mapping[str, Any], sync_root: Path) -> Path | None:
+    """Select only the enrolled public exchange roots on the original authority."""
+    if sync_root != Path('/srv/stockagent-packed') or entry['dataset'] not in {'binance', 'bybit'} or 'source' not in entry:
+        return None
+    from stockagent.data_sync.workspace_source_handoff import public_cex_publication_source
+
+    return public_cex_publication_source(_source_path(entry).absolute(), entry['dataset'])
+
+
+def _freeze_cex_controls(source: Path, scratch: Path, deadline: float) -> dict[str, Path]:
+    from stockagent.data_sync.packed_member_stream import read_stable_bytes
+    from stockagent.data_sync.partitioned_publication_heads import CEX_PUBLIC_DIRECTORIES, cex_control
+
+    captures: dict[str, Path] = {}
+    remaining = 256 * 1024**2
+    for scope in CEX_PUBLIC_DIRECTORIES:
+        directory = source / scope
+        if not os.path.lexists(directory):
+            continue
+        if directory.resolve(strict=True) != directory or not directory.is_dir():
+            raise SnapshotError(f'CEX source controls directory is redirected: {scope}')
+        names = {entry.name for entry in directory.iterdir()}
+        for name in sorted(names):
+            logical = f'{scope}/{name}'
+            if not cex_control(logical, legacy=name.endswith('.parquet') and name + '.source.json' not in names):
+                continue
+            if time.monotonic() >= deadline or remaining <= 0:
+                raise SourceCoordinationLockTimeout('CEX control capture reached its short source lease or byte budget')
+            raw = read_stable_bytes(directory / name, maximum=min(remaining, 64 * 1024**2))
+            target = scratch / logical
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+            captures[logical] = target
+            remaining -= len(raw)
+    return captures
+
+
+def _minute_publication_budget(entry, sync_root):
+    """Check an enrolled local minute writer before walking its entire history."""
+    source = {'tw-minute-source-cold': 'shioaji_1m', 'tw-minute-train': 'research_dataset'}.get(entry['dataset'])
+    if (not source or sync_root != Path('/srv/stockagent-packed')
+            or _source_path(entry) != REPO_ROOT / 'data_tw_minute' / source):
+        return False
+    from stockagent.data_sync.cold_primary import _check_d_primary_mount
+    from stockagent.data_sync.dataset_migration import _source_cold_minimum
+    _check_d_primary_mount(sync_root)
+    reserve = _source_cold_minimum(sync_root)
+    free = shutil.disk_usage(sync_root).free
+    if free <= reserve:
+        raise _PublicationObjectCapacity(0, free, reserve)
+    return True
+
+
 def _publish_entry(
     entry: Mapping[str, Any], args: argparse.Namespace, sync_root: Path
 ) -> tuple[dict[str, Any], Any | None]:
@@ -685,22 +748,30 @@ def _publish_entry(
         # A disabled source is not a writer transaction. Do not wait for its
         # lock, or let an unrelated busy provider delay the all-ready batch.
         return _status(entry, _running_commands(), sync_root=sync_root), None
+    minute_writer = _minute_publication_budget(entry, sync_root)
+    inherited = getattr(args, 'source_lock_fd', None)
+    handoff = getattr(args, 'handoff_source_lock', False)
+    cex_source = _public_cex_source(entry, sync_root) if inherited is None or handoff else None
+    if handoff and (cex_source is None or entry['dataset'] != 'bybit' or inherited is None):
+        raise SnapshotError('source lock handoff requires the enrolled Bybit publisher')
     expected_inputs = getattr(args, "expected_bybit_input_signature", None)
     source_guard = None
     if expected_inputs is not None:
         expected_inputs = _expected_bybit_signature(expected_inputs)
-        if entry["dataset"] != "bybit" or getattr(args, "source_lock_fd", None) is None:
+        if entry["dataset"] != "bybit" or (inherited is None and cex_source is None):
             raise SnapshotError("expected Bybit inputs require Bybit publication under an inherited lock")
         if _source_path(entry).resolve() != (REPO_ROOT / "data_bybit").resolve():
             raise SnapshotError("Bybit input proof does not match the catalog source")
 
-        def source_guard() -> None:
+        def verify_bybit_inputs() -> None:
             try:
                 current = materialization_input_signature(REPO_ROOT)
             except (OSError, RuntimeError) as exc:
                 raise SnapshotError(f"cannot verify Bybit build inputs: {exc}") from exc
             if current != expected_inputs:
                 raise SnapshotError("Bybit materialization inputs changed before publication commit")
+        if cex_source is None:
+            source_guard = verify_bybit_inputs
 
     expected_previous = getattr(args, 'expected_previous_manifest_sha256', None)
     if expected_previous is not None:
@@ -716,10 +787,13 @@ def _publish_entry(
 
     # Acquire before the final process/receipt check. A writer that starts
     # between an earlier status call and publication must not escape the gate.
-    with _publication_source_locks(
-        entry, inherited_fd=getattr(args, "source_lock_fd", None),
-        **({"wait_seconds": 0} if getattr(args, "all_ready", False) else {}),
-    ) as source_owners:
+    with ExitStack() as transaction:
+        source_locks = transaction.enter_context(ExitStack())
+        source_owners = source_locks.enter_context(_publication_source_locks(
+            entry, inherited_fd=inherited,
+            **({"wait_seconds": 0} if handoff or getattr(args, "all_ready", False) else {}),
+        ))
+        source_admitted_at = time.monotonic()
         closed = None
         if "closed_source_contract" in entry:
             from stockagent.data_sync.closed_source import (
@@ -749,6 +823,29 @@ def _publish_entry(
             # another complete source release would silently discard the raw.
             status["fixed_closed_release_reused"] = True
             return status, closed[0]
+        cex_controls = None
+        if cex_source is not None:
+            # Native writers may immediately start their next fetch after
+            # these bounded controls are copied. The packer's immutable
+            # generation/member verification supplies the longer read fence.
+            if expected_inputs is not None:
+                verify_bybit_inputs()
+            scratch = Path(transaction.enter_context(tempfile.TemporaryDirectory(
+                prefix=f'stockagent-{entry["dataset"]}-controls-', dir='/dev/shm')))
+            cex_controls = _freeze_cex_controls(cex_source, scratch, source_admitted_at + 20)
+            if expected_inputs is not None:
+                verify_bybit_inputs()
+            source_locks.close()
+            if handoff:
+                # The caller closes its copy before waiting. Closing our copy
+                # releases the original OFD at the end of source preparation.
+                os.close(inherited)
+            status['source_capture'] = {'controls': len(cex_controls),
+                'seconds': round(time.monotonic() - source_admitted_at, 3),
+                'contract': 'public_cex_immutable_working_head_v1'}
+            if getattr(args, 'publication_progress', None) is not None:
+                args.publication_progress({'stage': 'released_cex_source_locks', 'acceptance': False,
+                                           **status['source_capture']})
         from stockagent.data_sync.parquet_publication import ParquetPublicationSnapshot
         parquet_proof = ParquetPublicationSnapshot(_source_path(entry),
             dataset=entry["dataset"],
@@ -796,14 +893,47 @@ def _publish_entry(
                 if forward_proof is not None:
                     forward_proof.guard()
         version_options = _version_options(entry, args)
-        if (sync_root == Path('/srv/stockagent-packed')
-                and entry['dataset'] == 'tw-public-research-finlab-2014-v4'
-                and version_options.get('file_chunk_bytes')):
-            # Same fully guarded D authority and publisher, not a TTL bypass.
-            # Existing research chunks otherwise pay a second full DrvFS read
-            # inside their short original source-check admission window.
+        write_admission = getattr(args, 'migration_write_admission', None)
+        stage_admission = getattr(args, 'migration_stage_admission', None)
+        stage_budget = getattr(args, 'migration_pack_budget', None)
+        sealed_hints = getattr(args, 'sealed_pack_hints', None)
+        if cex_controls is not None and write_admission is None:
+            from stockagent.data_sync.dataset_migration import (
+                _catalog_staging_turn, _publication_write_admission, _source_workspace_pack_budget,
+            )
+            from stockagent.data_sync.packing_checkpoint import SealedPackHints
+            from stockagent.data_sync.workspace_volume import path as workspace_path
+
+            def write_admission(size):
+                return _publication_write_admission(size, progress=getattr(args, 'publication_progress', None))
+
+            def stage_admission(directory, size):
+                return _catalog_staging_turn(directory, size, wait_seconds=180, stopped=lambda: False,
+                                             progress=getattr(args, 'publication_progress', None))
+
+            stage_budget = _source_workspace_pack_budget
+            sealed_hints = SealedPackHints(workspace_path('migration') / 'public-cex-pack-checkpoints' / entry['dataset'],
+                                           sync_root, cex_source, entry['dataset'])
+        if (sync_root == Path('/srv/stockagent-packed') and
+                (write_admission is not None or
+                 (entry['dataset'] == 'tw-public-research-finlab-2014-v4' and version_options.get('file_chunk_bytes')))):
+            # Use the bounded native SHA reader for all admitted D migration
+            # writers. A legacy loose blob can otherwise stall the whole
+            # catalog owner in an uninterruptible DrvFs payload read.
             version_options.update(d_primary_native_chunk_reuse=True,
                                    d_primary_native_chunk_reuse_pipeline=True)
+        if (write_admission is None and sync_root == Path('/srv/stockagent-packed')
+                and (minute_writer or entry['dataset'] == 'tw-public'
+                     and _source_path(entry) == Path('/srv/stockagent-live/data_tw_public'))):
+            # The scheduled publisher and the E-first installer share one D
+            # drive. Hold the physical writer only for each exact encoded
+            # object. This also supplies the verified mounted-copy fallback
+            # with its real reservation if Windows fails before any input.
+            from stockagent.data_sync.dataset_migration import _publication_write_admission
+
+            def write_admission(size):
+                return _publication_write_admission(size, progress=getattr(args, 'publication_progress', None),
+                                                    wait_seconds=60, capacity_wait_seconds=30)
         resolved = publish_packed_snapshot(
             sync_root,
             str(entry["dataset"]),
@@ -812,6 +942,7 @@ def _publish_entry(
             loose_file_threshold_bytes=_loose_threshold_bytes(entry),
             pack_buckets=int(entry["pack_buckets"]),
             pack_layout=entry.get("pack_layout"),
+            prefer_source_packs=True,
             pack_target_bytes=entry.get("pack_target_bytes"),
             large_file_layout=entry.get("large_file_layout"),
             **({'require_previous_files_present': True}
@@ -821,6 +952,14 @@ def _publish_entry(
             **({'expected_incremental_base': args.expected_incremental_base}
                if getattr(args, 'expected_incremental_base', None) is not None else {}),
             **version_options,
+            **({'public_cex_observation': True, 'file_overrides': cex_controls}
+               if cex_controls is not None else {}),
+            **({'write_admission': write_admission, 'staging_admission': stage_admission,
+                'staging_pack_budget': stage_budget} if write_admission is not None else {}),
+            **({'local_census_turn': args.local_census_turn}
+               if cex_controls is not None and getattr(args, 'local_census_turn', None) is not None else {}),
+            **({'volatile_migration_metadata': True}
+               if cex_controls is not None or getattr(args, 'volatile_migration_metadata', False) else {}),
             excluded_subtrees=[
                 str(value) for value in entry.get("excluded_subtrees", [])
             ],
@@ -861,8 +1000,7 @@ def _publish_entry(
             repo_root=REPO_ROOT,
             **({"progress": args.publication_progress}
                if getattr(args, "publication_progress", None) is not None else {}),
-            **({"sealed_pack_hints": args.sealed_pack_hints}
-               if getattr(args, "sealed_pack_hints", None) is not None else {}),
+            **({"sealed_pack_hints": sealed_hints} if sealed_hints is not None else {}),
             **({"source_guard": source_guard} if source_guard is not None else {}),
             **({"defer_scan": True} if getattr(args, "defer_scan", False) else {}),
             **({"publication_lock_nonblocking": True}
@@ -914,6 +1052,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--source-lock-fd", type=int,
         help="Borrow a catalog-matched source lock descriptor for one dataset publication.",
     )
+    parser.add_argument('--handoff-source-lock', action='store_true',
+                        help='Close the transferred Bybit descriptor after freezing its source controls')
     parser.add_argument(
         "--expected-bybit-input-signature", type=_parse_expected_bybit_signature,
         help="Bind Bybit publication to the refresh input metadata proof (JSON).",
@@ -1002,16 +1142,55 @@ def main(argv: list[str] | None = None) -> int:
             )
             if (
                 args.command != "publish" or args.dataset != "bybit"
-                or args.all_ready or args.source_lock_fd is None
+                or args.all_ready or (args.source_lock_fd is None
+                    and (args.sync_root is None or args.sync_root.resolve() != Path('/srv/stockagent-packed')))
             ):
                 raise SnapshotError(
-                    "--expected-bybit-input-signature requires explicit Bybit publish with --source-lock-fd"
+                    "--expected-bybit-input-signature requires explicit Bybit publish with its enrolled authority or an inherited lock"
                 )
         if args.result_receipt is not None:
             if args.command != "publish" or not args.dataset or args.all_ready:
                 raise SnapshotError("--result-receipt requires one explicit publish dataset")
             if args.result_receipt.exists() or args.result_receipt.is_symlink():
                 raise SnapshotError("publication result receipt must be a new path")
+            if (args.dataset == 'bybit' and (args.source_lock_fd is None or args.handoff_source_lock) and args.sync_root is not None
+                    and args.sync_root.resolve() == Path('/srv/stockagent-packed')):
+                phase_path = args.result_receipt.with_suffix('.progress.json')
+                if os.path.lexists(phase_path):
+                    raise SnapshotError('publication phase receipt must be a new path')
+                phase_samples = {}
+
+                def record_phase(event):
+                    stamp = time.monotonic()
+                    stage = event.get('stage')
+                    clock_stage = stage
+                    current = event.get('phase_completed_items')
+                    total = event.get('phase_total_items')
+                    if stage in {'packing_changed_small_files','installing_sealed_source_batch'} and (work := event.get('small_pack_work')):
+                        clock_stage = 'packing_changed_small_files'
+                        current, total = work['completed_bytes'], work['total_bytes']
+                    elif stage in {'packing_changed_loose_files','installing_sealed_source_batch'} and (work := event.get('loose_file_work')):
+                        clock_stage = 'packing_changed_loose_files'
+                        current, total = work['processed_bytes'], work['total_bytes']
+                    if stage == 'routing_and_hashing':
+                        current, total = event.get('files_routed'), event.get('files_total')
+                    now = datetime.now(UTC).isoformat()
+                    sample = phase_samples.get(clock_stage)
+                    if sample is None or (type(current) is int and (sample[1] is None or current < sample[1])):
+                        sample = phase_samples[clock_stage] = (stamp, current, now)
+                    eta = None
+                    first = sample[1]
+                    if all(type(value) is int for value in (current, total, first)) and first < current < total:
+                        eta = math.ceil((total - current) * (stamp - sample[0]) / (current - first))
+                    atomic_write_json(phase_path, {**event,
+                        'phase_started_at_utc': sample[2], 'phase_remaining_seconds': eta, 'observed_at_utc': now}, durable=False)
+
+                args.publication_progress = record_phase
+        if args.handoff_source_lock and (args.command != 'publish' or args.dataset != 'bybit'
+                or args.sync_root is None or args.sync_root.resolve() != Path('/srv/stockagent-packed')
+                or args.source_lock_fd is None or args.result_receipt is None
+                or args.expected_bybit_input_signature is None):
+            raise SnapshotError('Bybit handoff requires the original source lock, build proof and new result receipt')
         if args.source_lock_fd is not None and (
             args.command != "publish" or not args.dataset or args.all_ready
             or args.source_lock_fd < 3
@@ -1162,10 +1341,12 @@ def main(argv: list[str] | None = None) -> int:
                         "completed_forward_key": entry["completed_forward_key"]}
                        if "fixed_pin" in status else {}),
                     "snapshot_id": resolved.manifest["snapshot_id"],
+                    "manifest_sha256": resolved.manifest_sha256,
                     "scan_policy": "durably_queued" if args.defer_scan else "immediate",
                     "inventory_sha256": resolved.manifest["archive"]["inventory"]["sha256"],
                     "source_files": resolved.manifest["source"]["files"],
                     "source_bytes": resolved.manifest["source"]["logical_bytes"],
+                    **({'source_capture': status['source_capture']} if 'source_capture' in status else {}),
                     "sync_objects": resolved.manifest["archive"]["object_count"] + 1,
                     "sync_bytes": resolved.manifest["archive"]["stored_bytes"],
                     "base_snapshot_id": resolved.manifest["archive"].get(
@@ -1214,6 +1395,33 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({'event': 'source_publication_deferred', 'reason': 'source_freshness_expired',
                           'retryable': True, 'error': str(exc),
                           'committed_head_outcome': 'unknown_check_current_head'}), flush=True)
+        return 75
+    except SourceCoordinationLockTimeout as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 75
+    except PackedPublicationBusy as exc:
+        detail = {'stage': 'waiting_D_publication_turn', 'retryable': True, 'acceptance': False,
+                  'lock_name': exc.lock_path.name if exc.lock_path is not None else None}
+        if getattr(args, 'publication_progress', None) is not None:
+            args.publication_progress(detail)
+        print(json.dumps(detail), file=sys.stderr)
+        return 75
+    except _PublicationObjectCapacity as exc:
+        detail = {'stage': 'capacity_deferred', 'volume': 'D', 'retryable': True, 'acceptance': False,
+                  'available_bytes': exc.available, 'minimum_free_bytes': exc.reserve,
+                  'requested_growth_bytes': exc.encoded_bytes}
+        if getattr(args, 'publication_progress', None) is not None:
+            args.publication_progress(detail)
+        print(json.dumps(detail), file=sys.stderr)
+        return 75
+    except CapacityDeferred as exc:
+        if getattr(args, 'publication_progress', None) is not None:
+            args.publication_progress({'stage': 'capacity_deferred', 'acceptance': False,
+                                       **{key: exc.details[key] for key in (
+                                           'reason', 'available_bytes', 'minimum_free_bytes',
+                                           'requested_growth_bytes', 'reserved_and_requested_growth_bytes')
+                                          if key in exc.details}})
+        print(f'ERROR: {exc}', file=sys.stderr)
         return 75
     except (OSError, SnapshotError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

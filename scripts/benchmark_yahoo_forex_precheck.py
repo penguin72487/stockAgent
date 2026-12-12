@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
 
 from downloader import download_yahoo_ohlcv as yahoo  # noqa: E402
 from downloader.artifact_io import atomic_write_json, sha256_file  # noqa: E402
+from stockagent.data.partitioned_parquet import ParquetSource  # noqa: E402
 
 MAX_FILES = 64
 MAX_FILE_BYTES = 2 * 1024**2
@@ -63,17 +64,21 @@ def run_probe(source_root: Path, *, end_date: str) -> dict:
     if len(set(codes)) != len(codes) or not all(re.fullmatch(r"[A-Z]{6}", c) for c in codes):
         raise ValueError("cohort codes must be unique six-letter FX pairs")
     paths = {code: source_root / f"{code}_features.parquet" for code in codes}
-    sizes = {}
+    sizes, snapshots = {}, {}
     for code, path in paths.items():
-        if path.is_symlink() or not path.is_file() or path.resolve().parent != source_root:
+        if path.is_symlink() or path.resolve().parent != source_root:
             raise ValueError("probe requires regular, direct cohort source files")
-        sizes[code] = path.stat().st_size
+        source = ParquetSource(path, verify_cache=False)
+        if not source.path.is_relative_to(source_root):
+            raise ValueError("probe requires regular, direct cohort source files")
+        snapshots[code] = source
+        sizes[code] = sum(proof["size"] for proof in source.signatures)
         if not 0 < sizes[code] <= MAX_FILE_BYTES:
             raise ValueError("source file exceeds bounded scope")
     if sum(sizes.values()) > MAX_TOTAL_BYTES:
         raise ValueError("aggregate source files exceed bounded scope")
 
-    before = {code: sha256_file(path) for code, path in paths.items()}
+    before = {code: source.byte_sha256 or sha256_file(source.path) for code, source in snapshots.items()}
     args = argparse.Namespace(
         mode="daily-update", start_date="2000-01-01", end_date=end_date,
         repair_overlap_days=7, precheck_file_timeout_seconds=0,
@@ -112,6 +117,7 @@ def run_probe(source_root: Path, *, end_date: str) -> dict:
                 raise ValueError(f"unverified Yahoo FX source: {code}")
             result["files"].append({
                 "code": code, "sha256_before": before[code], "bytes": sizes[code],
+                "sha256_basis": "sealed_member_manifest" if snapshots[code].manifest else "raw_parquet",
                 "first_date": info.first_date, "last_date": info.last_date,
                 "checked_through_date": info.checked_through_date,
                 "requested_start_date": info.requested_start_date,
@@ -150,10 +156,14 @@ def run_probe(source_root: Path, *, end_date: str) -> dict:
         result["failure"] = {"type": type(exc).__name__, "message": str(exc)}
     finally:
         unchanged = {}
-        for code, path in paths.items():
+        for code, source in snapshots.items():
             try:
-                unchanged[code] = sha256_file(path) == before[code]
-            except OSError:
+                source.verify()
+                unchanged[code] = sha256_file(source.path) == before[code]
+                if source.manifest:
+                    unchanged[code] &= all(sha256_file(member) == proof["sha256"] for member, proof in
+                                           zip(source.members, source.manifest["members"], strict=True))
+            except (OSError, ValueError):
                 unchanged[code] = False
         result["source_hashes_unchanged"] = unchanged
         try:

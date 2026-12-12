@@ -168,21 +168,37 @@ $ErrorActionPreference = 'Stop'
 $processes = @(Get-CimInstance Win32_Process -Filter "Name = 'wsl.exe'")
 $launcher = [regex]::Escape((Join-Path $env:LOCALAPPDATA 'StockAgentPublic\start-caddy.ps1'))
 $logPath = Join-Path $env:LOCALAPPDATA 'StockAgentPublic\logs\startup.log'
-$lastStart = if (Test-Path -LiteralPath $logPath) {
-  Get-Content -LiteralPath $logPath -Tail 500 | Where-Object {
-    $_ -match '^\S+ WSL runtime holder start dispatched pid=\d+'
-  } | Select-Object -Last 1
-} else { $null }
-$record = if ($lastStart) {
-  [regex]::Match($lastStart, '^(\S+) WSL runtime holder start dispatched pid=(\d+)')
-} else { $null }
-$loggedPid = if ($record -and $record.Success) { [int]$record.Groups[2].Value } else { 0 }
-$loggedStart = if ($loggedPid) { [DateTimeOffset]::Parse($record.Groups[1].Value) } else { $null }
+$unreadable = @($processes | Where-Object { -not $_.CommandLine })
+$creationByPid = @{}
+foreach ($process in $unreadable) {
+  $creationByPid[[int]$process.ProcessId] = $process.CreationDate.ToUniversalTime()
+}
+$matched = @{}
+if ($creationByPid.Count -gt 0 -and (Test-Path -LiteralPath $logPath -PathType Leaf)) {
+  $stream = [IO.File]::Open($logPath, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+    ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+  try {
+    $reader = [IO.StreamReader]::new($stream)
+    try {
+      $startPattern = [regex]::new('^(\S+) WSL runtime holder start dispatched pid=(\d+)\b')
+      while ($null -ne ($line = $reader.ReadLine())) {
+        $record = $startPattern.Match($line)
+        if (-not $record.Success) { continue }
+        $loggedPid = [int]$record.Groups[2].Value
+        if (-not $creationByPid.ContainsKey($loggedPid)) { continue }
+        $stamp = [DateTimeOffset]::MinValue
+        if ([DateTimeOffset]::TryParse($record.Groups[1].Value, [ref]$stamp) -and
+            [math]::Abs(($creationByPid[$loggedPid] - $stamp.UtcDateTime).TotalSeconds) -lt 2) {
+          $matched[$loggedPid] = $true
+        }
+      }
+    } finally { $reader.Dispose() }
+  } finally { $stream.Dispose() }
+}
 $holders = @($processes | Where-Object {
   ([string]$_.CommandLine -match 'stockagent-public-runtime' -and
    [string]$_.CommandLine -match 'exec sleep infinity') -or
-  (-not $_.CommandLine -and $loggedPid -and $_.ProcessId -eq $loggedPid -and
-   [math]::Abs(($_.CreationDate.ToUniversalTime() - $loggedStart.UtcDateTime).TotalSeconds) -lt 2)
+  (-not $_.CommandLine -and $matched.ContainsKey([int]$_.ProcessId))
 } | ForEach-Object {
   $process = $_
   $parent = Get-CimInstance Win32_Process -Filter "ProcessId = $($process.ParentProcessId)"
@@ -200,7 +216,7 @@ $holders = @($processes | Where-Object {
 ConvertTo-Json -InputObject ([pscustomobject]@{
   available = $true
   holders = $holders
-  unreadable_command_lines = @($processes | Where-Object { -not $_.CommandLine }).Count
+  unreadable_command_lines = $unreadable.Count
 }) -Compress -Depth 4
 """
 WINDOWS_WSL_VM_QUERY = r"""
@@ -743,26 +759,44 @@ def _sha256(path: Path) -> str | None:
     return digest.hexdigest()
 
 
+def _windows_probe(query: str, *, timeout=15):
+    command = ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', query]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as error:
+        if query != WINDOWS_WSL_RUNTIME_QUERY or error.stdout:
+            return None
+    except OSError:
+        return None
+    else:
+        if result.returncode == 0:
+            return result.stdout.replace('\x00', '')
+        from stockagent.data_sync.windows_cold_io import retryable_interop_startup
+        if (query != WINDOWS_WSL_RUNTIME_QUERY or result.stdout
+                or not retryable_interop_startup((result.stderr or '').encode())):
+            return None
+
+    # The foreground-holder observation is read-only and required for the
+    # boot audit. One alternate qualified bridge can recover an empty startup
+    # timeout. A real empty holder list or a rejected query remains evidence.
+    from stockagent.data_sync.desync_snapshots import SnapshotError
+    from stockagent.data_sync.windows_cold_io import _windows_process_environment
+    try:
+        environment = _windows_process_environment(retry_after=os.environ.get('WSL_INTEROP'))
+        if not environment or not environment.get('WSL_INTEROP'):
+            return None
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout,
+                                check=False, env=environment)
+    except (OSError, SnapshotError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout.replace('\x00', '') if result.returncode == 0 else None
+
+
 def _windows_caddy_install_root() -> Path | None:
     # Resolve Windows LocalAppData, not WSL HOME or the parent Windows profile.
     local_appdata = os.environ.get("LOCALAPPDATA", "")
     if not local_appdata and shutil.which("powershell.exe"):
-        result = subprocess.run(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "[Environment]::GetFolderPath('LocalApplicationData')",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        local_appdata = (
-            result.stdout.replace("\x00", "").strip() if result.returncode == 0 else ""
-        )
+        local_appdata = (_windows_probe("[Environment]::GetFolderPath('LocalApplicationData')", timeout=10) or '').strip()
     # Convert C:\... to its mounted WSL view without starting another VM.
     drive, separator, relative = local_appdata.partition(":")
     if separator and len(drive) == 1:
@@ -772,9 +806,7 @@ def _windows_caddy_install_root() -> Path | None:
     return Path(local_appdata) / "StockAgentPublic" if local_appdata else None
 
 
-def _installed_caddy_files(installed_root: Path | None = None) -> dict[str, object]:
-    if installed_root is None:
-        installed_root = _windows_caddy_install_root()
+def _installed_caddy_files(installed_root: Path | None) -> dict[str, object]:
     pairs = {
         "launcher": (
             REPO_ROOT / "scripts/start_windows_public_caddy.ps1",
@@ -974,14 +1006,11 @@ def _gateway_recovery_episodes(
 
 
 def _windows_caddy_processes() -> list[dict[str, object]] | None:
-    process = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_CADDY_PROCESS_QUERY],
-        capture_output=True, text=True, timeout=15, check=False,
-    )
-    if process.returncode != 0:
+    response = _windows_probe(WINDOWS_CADDY_PROCESS_QUERY)
+    if response is None:
         return None
     try:
-        parsed = json.loads(process.stdout.replace("\x00", ""))
+        parsed = json.loads(response)
     except ValueError:
         return None
     if isinstance(parsed, dict):
@@ -992,15 +1021,12 @@ def _windows_caddy_processes() -> list[dict[str, object]] | None:
 def _windows_wsl_runtime_evidence() -> dict[str, object] | None:
     """Observe the foreground holder without publishing editor/session argv."""
 
+    response = _windows_probe(WINDOWS_WSL_RUNTIME_QUERY)
+    if response is None:
+        return None
     try:
-        process = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_WSL_RUNTIME_QUERY],
-            capture_output=True, text=True, timeout=15, check=False,
-        )
-        if process.returncode != 0:
-            return None
-        parsed = json.loads(process.stdout.replace("\x00", ""))
-    except (OSError, subprocess.TimeoutExpired, ValueError):
+        parsed = json.loads(response)
+    except ValueError:
         return None
     if not isinstance(parsed, dict) or parsed.get("available") is not True:
         return None
@@ -1030,17 +1056,11 @@ def _windows_wsl_runtime_evidence() -> dict[str, object] | None:
 def _windows_wsl_vm_evidence() -> dict[str, object] | None:
     """Observe the current VM's host process and matching vSwitch driver event."""
 
-    try:
-        process = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_WSL_VM_QUERY],
-            capture_output=True, text=True, timeout=15, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if process.returncode != 0:
+    response = _windows_probe(WINDOWS_WSL_VM_QUERY)
+    if response is None:
         return None
     try:
-        parsed = json.loads(process.stdout.replace("\x00", ""))
+        parsed = json.loads(response)
     except ValueError:
         return None
     return parsed if isinstance(parsed, dict) else None
@@ -1144,10 +1164,22 @@ def _public_ipv6_external_evidence(
     return result
 
 
-def startup_snapshot() -> dict[str, object]:
-    installed_root = _windows_caddy_install_root()
+def gateway_health_sample():
+    try:
+        with urlopen("http://127.0.0.1:8770/healthz", timeout=3) as response:
+            return {"gateway_health_http": response.status}
+    except HTTPError as error:
+        error.close()
+        return {"gateway_health_http": error.code, "gateway_health_error": type(error).__name__}
+    except OSError as error:
+        return {"gateway_health_http": None, "gateway_health_error": type(error).__name__}
+
+
+def startup_snapshot(*, recovery_only=False) -> dict[str, object]:
+    installed_root = None if recovery_only else _windows_caddy_install_root()
     userspace_at_utc = _wsl_userspace_at_utc()
-    vm_evidence = _windows_wsl_vm_evidence() if shutil.which("powershell.exe") else None
+    powershell = shutil.which('powershell.exe')
+    vm_evidence = _windows_wsl_vm_evidence() if powershell and not recovery_only else None
     result: dict[str, object] = {
         "claim_boundary": (
             "Read-only current configuration and liveness; no reboot, WSL shutdown, "
@@ -1158,7 +1190,7 @@ def startup_snapshot() -> dict[str, object]:
         "windows_caddy_processes": None,
         "windows_wsl_runtime": None,
         "windows_wsl_vm_evidence": vm_evidence,
-        "installed_caddy_files": _installed_caddy_files(installed_root),
+        "installed_caddy_files": None if recovery_only else _installed_caddy_files(installed_root),
         "gateway_recovery": _gateway_recovery_episodes(
             installed_root / "logs" / "startup.log",
             current_userspace_at_utc=userspace_at_utc,
@@ -1171,7 +1203,7 @@ def startup_snapshot() -> dict[str, object]:
         ),
         "systemd_state": None,
         "gateway_health_http": None,
-        "public_ipv6_external": _public_ipv6_external_evidence(),
+        "public_ipv6_external": None if recovery_only else _public_ipv6_external_evidence(),
     }
     try:
         config = Path("/etc/wsl.conf").read_text(encoding="utf-8")
@@ -1183,38 +1215,24 @@ def startup_snapshot() -> dict[str, object]:
         )
     except OSError:
         pass
-    system = subprocess.run(
-        ["systemctl", "is-system-running"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    result["systemd_state"] = system.stdout.strip() or None
     try:
-        with urlopen("http://127.0.0.1:8770/healthz", timeout=3) as response:
-            result["gateway_health_http"] = response.status
-    except OSError as error:
-        result["gateway_health_error"] = type(error).__name__
-    if shutil.which("powershell.exe"):
+        system = subprocess.run(['systemctl', 'is-system-running'], capture_output=True, text=True,
+                                timeout=10, check=False)
+        result['systemd_state'] = system.stdout.strip() or None
+    except (OSError, subprocess.TimeoutExpired) as error:
+        result['systemd_query_error'] = type(error).__name__
+    result.update(gateway_health_sample())
+    if powershell:
+        result['windows_wsl_runtime'] = _windows_wsl_runtime_evidence()
+    if recovery_only:
+        result['observed_at_utc'] = datetime.now(UTC).isoformat()
+        return result
+    if powershell:
         result["windows_caddy_processes"] = _windows_caddy_processes()
-        result["windows_wsl_runtime"] = _windows_wsl_runtime_evidence()
-        task = subprocess.run(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                WINDOWS_TASK_QUERY,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
+        task = _windows_probe(WINDOWS_TASK_QUERY)
         try:
-            if task.returncode == 0:
-                parsed = json.loads(task.stdout.replace("\x00", ""))
+            if task is not None:
+                parsed = json.loads(task)
                 result["windows_tasks"] = (
                     [item for item in parsed if isinstance(item, dict)]
                     if isinstance(parsed, list)

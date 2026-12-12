@@ -9,7 +9,7 @@ An incomplete scan or a source change during the run is a failed benchmark.
 from __future__ import annotations
 
 import argparse
-from datetime import date
+from datetime import date, datetime
 import hashlib
 import json
 import os
@@ -18,6 +18,7 @@ import resource
 import sys
 import time
 from typing import Any
+from zoneinfo import ZoneInfo
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -129,6 +130,78 @@ def _signature(path: Path) -> tuple[int, int, int, int, int] | None:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+def _verify_or_rebuild_closed_shards(
+    source: Path, *, start_date: str, end_date: str, receipt: Path,
+) -> bool:
+    """Resume only unverified date shards; never wait on an annual HTTP response."""
+    from downloader.artifact_io import atomic_write_json
+
+    if receipt.exists() or receipt.is_symlink():
+        raise FileExistsError("use a new receipt; retain the prior rebuild outcome")
+    schema = dashboard._SIGNAL_PAGE_COLUMN_TYPES
+    original = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    if original is None:
+        raise ValueError("verified signal journal index is required")
+    planned = {day: tuple(spans) for day, spans in sorted(original.spans.items())
+               if start_date <= day <= end_date}
+    if not planned:
+        raise ValueError("no indexed signal sessions in the requested scope")
+    started = time.perf_counter()
+    result = {"contract": "closed_signal_shard_readback_v1",
+              "start_date": start_date, "end_date": end_date, "expected": len(planned),
+              "lineage": original.lineage, "status": "in_progress", "days": {}}
+
+    def save():
+        result["elapsed_seconds"] = round(time.perf_counter() - started, 6)
+        atomic_write_json(receipt, result, durable=True)
+
+    save()
+    for day, spans in planned.items():
+        clock = time.perf_counter()
+        item: dict[str, Any] = {}
+        try:
+            current = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+            if (current is None or current.lineage != original.lineage
+                    or tuple(current.spans.get(day, ())) != spans):
+                raise OSError("indexed history changed during closed-shard pass")
+            verified = dashboard._validated_projected_ledger_session_file(
+                source, index=current, session_date=day, projected_schema=schema, load_body=False)
+            if verified is None:
+                if not dashboard._materialize_projected_ledger_session_bounded(
+                    source, index=current, session_date=day, projected_schema=schema, diagnostic=item,
+                ):
+                    raise OSError("canonical shard rebuild not accepted")
+                current = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+                if (current is None or current.lineage != original.lineage
+                        or tuple(current.spans.get(day, ())) != spans):
+                    raise OSError("indexed history changed after rebuild")
+                verified = dashboard._validated_projected_ledger_session_file(
+                    source, index=current, session_date=day, projected_schema=schema, load_body=False)
+                if verified is None:
+                    raise OSError("rebuilt shard failed independent readback")
+                status = "rebuilt_verified"
+            else:
+                status = "reused_verified"
+            item.update(status=status, rows=verified.rows, parquet_sha256=verified.sha256)
+        except (OSError, ValueError, KeyError) as exc:
+            item.update(status="waiting", error=f"{type(exc).__name__}: {exc}")
+        item["elapsed_seconds"] = round(time.perf_counter() - clock, 6)
+        result["days"][day] = item
+        if item["status"] != "reused_verified":
+            save()  # keep exact progress if interrupted during the next date
+    last = dashboard._ledger_session_index(source, recorded_at_fallback=False)
+    accepted = all(item["status"].endswith("_verified") for item in result["days"].values())
+    same_closed_scope = (last is not None and last.lineage == original.lineage
+                         and {day: tuple(spans) for day, spans in last.spans.items()
+                              if start_date <= day <= end_date} == planned)
+    result["status"] = "complete" if accepted and same_closed_scope else "incomplete"
+    result["scope_current"] = bool(same_closed_scope)
+    save()
+    print(json.dumps({k: v for k, v in result.items() if k != "days"}
+                     | {"receipt": str(receipt)}, ensure_ascii=False))
+    return result["status"] == "complete"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -153,6 +226,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--expected-public-sha", help="Optional exact public DTO comparison")
     parser.add_argument("--expected-total", type=int)
+    parser.add_argument("--closed-shard-receipt", type=Path,
+                        help="Verify/rebuild only closed-session shards, writing a new private progress receipt")
     parser.add_argument(
         "--probe-narrow-summary", action="store_true",
         help="Measure only a verified narrow summary, never the full page",
@@ -190,6 +265,11 @@ def main(argv: list[str] | None = None) -> int:
     if None in before:
         parser.error("canonical signals.jsonl and state.json are required")
     os.environ["STOCKAGENT_DASHBOARD_INDEX_CACHE_DIR"] = str(args.cache_dir.resolve())
+    if args.closed_shard_receipt is not None:
+        if date.fromisoformat(args.end_date) >= datetime.now(ZoneInfo("Asia/Taipei")).date():
+            parser.error("a closed-shard pass cannot include the current trading date")
+        return 0 if _verify_or_rebuild_closed_shards(source, start_date=args.start_date,
+            end_date=args.end_date, receipt=args.closed_shard_receipt) else 2
     if args.probe_narrow_summary and not args.expected_summary_sha:
         parser.error("--expected-summary-sha is required for a narrow probe")
     if args.probe_narrow_summary and args.expected_total is None:

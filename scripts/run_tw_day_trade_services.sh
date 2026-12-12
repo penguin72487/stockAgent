@@ -4,6 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 source scripts/runtime_env.sh
+source scripts/service_env_data.sh
 
 selected_python="$(resolve_fintech_python)"
 engine_pid=""
@@ -43,9 +44,8 @@ start_dashboard() {
 }
 
 (
-  set -a
-  source "$SHIOAJI_ENV_FILE"
-  set +a
+  stockagent_service_env "$SHIOAJI_ENV_FILE" quotes
+  stockagent_service_env "$SHIOAJI_ENV_FILE" engine
   if [[ -z "${SHIOAJI_API_KEY:-}" || -z "${SHIOAJI_SECRET_KEY:-}" ]]; then
     echo "[tw-day-trade] SHIOAJI_API_KEY and SHIOAJI_SECRET_KEY are required" >&2
     exit 2

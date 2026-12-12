@@ -38,6 +38,9 @@ from stockagent.data.tw_security import (
 )
 from downloader.tw_public_contract import DAILY_CLOSE_OPTIONAL_DATASETS
 from downloader.artifact_io import atomic_write_json
+from stockagent.data.parquet_lineage import ParquetLineage
+from stockagent.data.partitioned_parquet import resolve_source
+from stockagent.data.polars_io import read_parquet as read_source_parquet
 from stockagent.data.tw_public_incremental import _generation, table_content_sha256
 from stockagent.data_sync.completed_forward_capacity import CapacityDeferred
 
@@ -354,10 +357,15 @@ def _receipt_matches(path: Path, receipt: Any) -> bool:
     if not isinstance(receipt, dict):
         return False
     try:
-        actual = _receipt(path)
+        if path.suffix.lower() in {".parquet", ".pq"}:
+            from stockagent.data.working_parquet import byte_object_receipt
+            actual = byte_object_receipt(path)
+        else:
+            actual = _receipt(path)
         return (
             int(receipt["size"]) == actual["size"]
             and str(receipt["sha256"]) == actual["sha256"]
+            and receipt.get("source_byte_lineage") == actual.get("source_byte_lineage")
         )
     except (KeyError, OSError, TypeError, ValueError):
         return False
@@ -380,6 +388,22 @@ def _load_verified_taiex_session_calendar(
     if not isinstance(summary, dict):
         raise RuntimeError(f"TAIEX session-calendar receipt is not an object: {summary_path}")
 
+    # The logical name can select an immutable working generation while the
+    # preserved legacy parquet still exists. Bind the read and receipt to the
+    # same selected bytes; never let the old compatibility file define sessions.
+    selected_path = resolve_source(path).resolve(strict=True)
+    lineage = ParquetLineage(path)
+    output_receipt = summary.get("output_receipt")
+    receipt_path = Path(str(output_receipt.get("path", ""))) if isinstance(output_receipt, dict) else Path("")
+    named_path = (receipt_path if receipt_path.is_absolute() else input_dir / receipt_path)
+    receipt_names_selected = (
+        isinstance(output_receipt, dict)
+        and named_path.resolve() == selected_path
+        and (output_receipt.get("source_byte_lineage") == lineage.identity
+             if lineage.identity["kind"] == "partitioned"
+             else output_receipt.get("source_byte_lineage") in (None, lineage.identity))
+    )
+
     expected_columns = {
         "date",
         "opening_index",
@@ -394,8 +418,8 @@ def _load_verified_taiex_session_calendar(
         "_url",
     }
     try:
-        schema = set(pq.read_schema(path).names)
-        frame = pl.read_parquet(
+        schema = set(lineage.source.schema.names)
+        frame = read_source_parquet(
             path,
             columns=[
                 "date",
@@ -472,7 +496,7 @@ def _load_verified_taiex_session_calendar(
             and dates.height == int(summary.get("output_rows", -1))
         ),
         "ohlc": invalid_rows == 0,
-        "output_receipt": _receipt_matches(path, summary.get("output_receipt")),
+        "output_receipt": receipt_names_selected and _receipt_matches(path, output_receipt),
     }
     public_summary_path = input_dir / "download_summary.json"
     if public_summary_path.is_file():
@@ -490,6 +514,7 @@ def _load_verified_taiex_session_calendar(
         raise RuntimeError(
             f"TAIEX session-calendar receipt failed checks {failed}: {summary_path}"
         )
+    lineage.verify()
     return (
         dates.unique("date", keep="first", maintain_order=True),
         _file_content_receipt(path),
@@ -592,7 +617,7 @@ def _load_official_lifecycle_policy(
         ("twse_delisted_company.parquet", "twse"),
         ("tpex_delisted_company.parquet", "tpex"),
     ):
-        frame = pl.read_parquet(input_dir / filename)
+        frame = read_source_parquet(input_dir / filename)
         required_columns = {"date", "symbol"}
         missing_columns = sorted(required_columns - set(frame.columns))
         if missing_columns:
@@ -624,7 +649,7 @@ def _load_official_lifecycle_policy(
         name_columns: tuple[str, ...],
         market: str,
     ) -> None:
-        frame = pl.read_parquet(input_dir / filename)
+        frame = read_source_parquet(input_dir / filename)
         required_columns = {symbol_column, listing_column}
         missing_columns = sorted(required_columns - set(frame.columns))
         if missing_columns:
@@ -669,7 +694,7 @@ def _load_official_lifecycle_policy(
         market="tpex",
     )
 
-    newlisting = pl.read_parquet(input_dir / "twse_api_company_newlisting.parquet")
+    newlisting = read_source_parquet(input_dir / "twse_api_company_newlisting.parquet")
     if {"Code", "Note"} - set(newlisting.columns):
         raise ValueError(
             "twse_api_company_newlisting.parquet is missing Code/Note lifecycle columns"
@@ -1684,13 +1709,13 @@ def _tpex_rows(frame: pl.DataFrame, *, source, date_expression=None) -> pl.DataF
 
 def _twse_frame(path: Path, *, source_cache=None) -> pl.DataFrame:
     if source_cache is None:
-        return _twse_rows(pl.read_parquet(path), source=path)
+        return _twse_rows(read_source_parquet(path), source=path)
     return source_cache.project(path, lambda frame: _twse_rows(frame, source=path), parser="twse_official")
 
 
 def _tpex_frame(path: Path, *, source_cache=None) -> pl.DataFrame:
     if source_cache is None:
-        return _tpex_rows(pl.read_parquet(path), source=path)
+        return _tpex_rows(read_source_parquet(path), source=path)
     return source_cache.project(path, lambda frame: _tpex_rows(frame, source=path), parser="tpex_official")
 
 
@@ -1700,7 +1725,7 @@ def _legacy_official_frame(
     default_quote_source: str = "official_archive",
 ) -> pl.DataFrame:
     if path.suffix.lower() in {".parquet", ".pq"}:
-        frame = pl.read_parquet(path)
+        frame = read_source_parquet(path)
     elif path.suffix.lower() in {".csv", ".txt"}:
         frame = pl.read_csv(path, infer_schema_length=0)
     else:
@@ -2112,7 +2137,7 @@ def _official_frame_impl(
             pl.lit(None, dtype=pl.Float64).alias("_yahoo_fallback_close"),
         )
     reference = (
-        pl.read_parquet(core_paths[2])
+        read_source_parquet(core_paths[2])
         .select(
             _date_column_expr("date").alias("date"),
             pl.col("symbol").cast(pl.Utf8, strict=False).str.strip_chars().str.to_uppercase(),

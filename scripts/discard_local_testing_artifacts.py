@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT))
 from stockagent.data_sync import artifact_discard as discard
 from stockagent.data_sync.artifact_discard import write_discard_receipt as atomic_write_json
 from downloader.artifact_io import atomic_write_bytes
-from stockagent.data_sync.testing_disposition import (D_WORKFLOW_TESTING_CONTRACT, LOCAL_COPY_CONTRACTS,
+from stockagent.data_sync.testing_disposition import (WORKSPACE_TESTING_CONTRACT, LOCAL_COPY_CONTRACTS,
                                                      load_policy, real, target_path)
 from scripts.retire_local_offline_artifacts import COMMON_OWNER
 
@@ -35,6 +35,8 @@ COMPARISON_RECEIPTS = (
     'comparison.json', 'summary.json', 'summary.csv', 'abba-receipt.json', 'receipt.json',
     'owner_final_acceptance.json', 'owner_snapshot_acceptance.json', 'full_sql_complete_pair.json',
     'fixture.json', 'immutable-inputs.json', 'current-all-file-actual-open-count-control.json', 'collection.json',
+    'bar-policy-comparison.json','bar-policy-comparison_trials.jsonl','inputs.json',
+    'browser_acceptance.json',
 )
 
 
@@ -176,6 +178,14 @@ def cycle(policy_path: Path, state: Path, *, apply: bool, repo: Path = ROOT) -> 
                         if load_policy(policy_path) != policy:
                             raise ValueError('user disposition changed before mutation')
                         retain_small_receipts(source, state / 'retained-evidence' / key)
+                        if policy['contract']==WORKSPACE_TESTING_CONTRACT:
+                            # Preserve the old trial conclusions at their
+                            # relative names, not the large duplicate inputs.
+                            parents={Path(row['path']).parent for row in plan['observed']['rows']
+                                if row['kind']=='file' and Path(row['path']).name in COMPARISON_RECEIPTS}
+                            for parent in sorted(parents):
+                                if parent!=Path('.'):
+                                    retain_small_receipts(source/parent,state/'retained-evidence'/key/parent)
                         publish('discarding_exact_target', key)
                         result = discard.discard_target(policy, target, **options, apply=True,
                                                        expected_plan_identity=plan['identity_sha256'])
@@ -203,15 +213,33 @@ def main():
     parser.add_argument('--policy', type=Path, required=True)
     parser.add_argument('--state', type=Path, required=True)
     parser.add_argument('--apply', action='store_true')
+    parser.add_argument('--verified-duplicates', action='store_true',
+                        help='use the fixed D benchmark donor map and exact Windows source handles')
+    parser.add_argument('--watch', action='store_true', help='retry protected exact targets every minute until complete')
     args = parser.parse_args()
+    if args.watch and not args.apply:
+        parser.error('--watch requires the explicit apply mode')
     os.umask(0o077)
-    try:
-        result = cycle(args.policy.absolute(), args.state.absolute(), apply=args.apply)
-    except BlockingIOError:
-        print(json.dumps({'state': 'existing_cleanup_owner_busy', 'source_changed': False}))
-        return 75
-    print(json.dumps({k: v for k, v in result.items() if k not in {'results', 'current_target'}}))
-    return 0
+    while True:
+        try:
+            if args.watch:
+                from scripts.run_bounded_storage_maintenance import TradingPriorityGuard
+                TradingPriorityGuard().check()
+            if args.verified_duplicates:
+                from stockagent.data_sync import benchmark_duplicates
+                result = benchmark_duplicates.cycle(args.policy.absolute(), args.state.absolute(), apply=args.apply)
+            else:
+                result = cycle(args.policy.absolute(), args.state.absolute(), apply=args.apply)
+        except BlockingIOError:
+            result={'state':'existing_cleanup_owner_busy','source_changed':False}
+        print(json.dumps({k:v for k,v in result.items() if k not in {'results','current_target'}}),flush=True)
+        if not args.watch:
+            return 75 if result['state']=='existing_cleanup_owner_busy' else 0
+        if result['state'] in {'completed','complete'}:
+            return 0
+        # cycle() has released every original lock before this wait. Exact
+        # targets, process/pin gates and retry journals are checked anew.
+        time.sleep(60)
 
 
 if __name__ == '__main__':

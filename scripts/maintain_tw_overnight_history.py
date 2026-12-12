@@ -170,11 +170,11 @@ def _verified_rebuild_output(
 
 def maintain(args: argparse.Namespace) -> dict[str, object]:
     state_dir = args.state_dir.resolve()
-    work_dir = args.work_dir.resolve()
     markets_dir = args.markets_dir.resolve()
     state_dir.mkdir(parents=True, exist_ok=True)
-    work_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = work_dir / ".maintenance.lock"
+    # The publication lock belongs to the live history, which may already be
+    # current while the archived rebuild workspace is still cold.
+    lock_path = state_dir / ".maintenance.lock"
     with lock_path.open("a+b") as lock:
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -207,8 +207,6 @@ def maintain(args: argparse.Namespace) -> dict[str, object]:
         )
         latest_text = latest.isoformat()
         lineage_fingerprint = str(lineage["fingerprint_sha256"])
-        lineage_dir = work_dir / "lineages" / lineage_fingerprint
-        lineage_dir.mkdir(parents=True, exist_ok=True)
         if (
             _deployment_current(
                 state_dir, latest_text, lineage_fingerprint, args.price_limit_dir
@@ -222,6 +220,8 @@ def maintain(args: argparse.Namespace) -> dict[str, object]:
                 "history_lineage_fingerprint": lineage_fingerprint,
             }
 
+        lineage_dir = args.work_dir.resolve() / "lineages" / lineage_fingerprint
+        lineage_dir.mkdir(parents=True, exist_ok=True)
         command = [
             sys.executable,
             str(REPO_ROOT / "scripts/rebuild_tw_overnight_history.py"),

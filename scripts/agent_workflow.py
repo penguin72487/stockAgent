@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime
 import fcntl
 import hashlib
 from importlib.metadata import PackageNotFoundError, version
 import json
+from itertools import islice
 import os
 from pathlib import Path
 import re
@@ -178,7 +180,7 @@ def process_identity(pid: int) -> dict | None:
         return None
 
 
-def run_view(record: dict) -> dict:
+def run_view(record: dict, *, observe: bool = True) -> dict:
     result = dict(record)
     if (
         record["state"] == "queued"
@@ -191,15 +193,16 @@ def run_view(record: dict) -> dict:
             state="launch_unverified",
             interruption="runner has not published a start receipt within 30 seconds",
         )
-    if (
-        record["state"] == "running"
-        and process_identity(record["process"]["pid"]) != record["process"]
-    ):
-        result.update(
-            state="interrupted",
-            interruption="recorded process no longer matches this boot/PID/start time",
-        )
+    if record["state"] == "running":
+        pid = record["process"]["pid"]
+        if observe and process_identity(pid) != record["process"]:
+            result.update(
+                state="interrupted",
+                interruption="recorded process no longer matches this boot/PID/start time",
+            )
     log = Path(record["log"])
+    if not observe:
+        return result
     try:
         stat = log.stat()
         result["log_size_bytes"] = stat.st_size
@@ -484,10 +487,23 @@ class Workflow:
             for path in sorted((self.state_dir / "tasks").glob("*/task.json"))
         ]
 
-    def runs(self, task_id: str | None = None) -> list[dict]:
+    def runs(self, task_id: str | None = None, *, name: str | None = None) -> list[dict]:
         records = []
-        for path in sorted((self.state_dir / "runs").glob("*/run.json")):
-            data = json.loads(path.read_text())
+        run_root = self.state_dir / "runs"
+        if not run_root.exists():
+            return records
+        # glob("*/run.json") followed by serial reads performs several cold
+        # directory/inode lookups per historical run. Read bounded metadata
+        # batches concurrently, while retaining every receipt and validation.
+        with os.scandir(run_root) as entries:
+            paths = sorted(Path(entry.path) / "run.json" for entry in entries if entry.is_dir())
+
+        def load(path):
+            if not path.exists():
+                return None
+            return path, json.loads(path.read_text())
+
+        def append(path, data):
             # Imported, well-formed foreign metadata must remain visible, but
             # cannot poison unrelated local dispatch or describe a reused PID.
             # Malformed/local-incompatible records continue to fail closed.
@@ -503,19 +519,28 @@ class Workflow:
                     or data["repo_root"] != str(self.root)
                 )
             )
-            records.append(
-                external_run_view(path, data)
-                if foreign
-                else run_view(self._require_local_receipt(path, data))
-            )
-        return sorted(
-            (
-                record
-                for record in records
-                if task_id is None or record["task_id"] == task_id
-            ),
-            key=lambda record: (record["queued_at_utc"], record["run_id"]),
-        )
+            if foreign:
+                record = external_run_view(path, data)
+            else:
+                data = self._require_local_receipt(path, data)
+                selected = (task_id is None or data["task_id"] == task_id) and (
+                    name is None or data["name"] == name
+                )
+                # Keep malformed metadata fail-closed, but do not stat logs or
+                # probe PIDs belonging to unrelated historical commands.
+                record = run_view(data, observe=selected)
+            if (task_id is None or record["task_id"] == task_id) and (
+                name is None or record["name"] == name
+            ):
+                records.append(record)
+
+        pending = iter(paths)
+        with ThreadPoolExecutor(max_workers=8, thread_name_prefix="workflow-receipts") as pool:
+            while batch := list(islice(pending, 128)):
+                for value in pool.map(load, batch):
+                    if value is not None:
+                        append(*value)
+        return sorted(records, key=lambda record: (record["queued_at_utc"], record["run_id"]))
 
     def recovery_snapshot(self, record: dict) -> dict:
         """Verify the old process/session and supervisor before a manual retry."""
@@ -794,7 +819,7 @@ class Workflow:
             task = self.read(self.task_path(task_id))
             if task["state"] != "active":
                 raise ValueError("launch requires an active task")
-            previous = [r for r in self.runs(task_id) if r["name"] == name]
+            previous = self.runs(task_id, name=name)
             if previous and previous[-1]["state"] in {
                 "queued",
                 "running",

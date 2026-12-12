@@ -33,7 +33,7 @@ from scripts.canonical_live_tail_cache_oracle import (
 MIB = 1024**2
 SOURCES = (Path(__file__), ROOT / "stockagent/live/signal_engine.py",
            ROOT / "scripts/canonical_live_tail_cache_oracle.py",
-           ROOT / "scripts/check_environment.py")
+           ROOT / "scripts/check_environment.py", ROOT / "stockagent/cuda_probe.py")
 
 
 def sources():

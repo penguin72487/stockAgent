@@ -49,7 +49,9 @@ def _inside(root: Path, relative: str) -> Path:
     return path
 
 
-def closed_E_handoff(plan: dict, result: dict, destination: Path) -> list[dict]:
+def closed_E_handoff(plan: dict, result: dict, destination: Path, *,
+                     original_retirement_root: Path | None = None, preservation_cold: Path | None = None,
+                     verified_preservation_archives: set | None = None) -> list[dict]:
     key = plan.get('identity_sha256')
     state = result.get('state')
     if (plan.get('contract') != staging.CONTRACT or key != _identity(plan)
@@ -93,10 +95,30 @@ def closed_E_handoff(plan: dict, result: dict, destination: Path) -> list[dict]:
             or result.get('files') != plan['files'] or result.get('bytes') != plan['bytes']):
         raise SnapshotError('E handoff object set differs')
     completed_ns = int(result['completed_at_epoch'] * 1_000_000_000) + 1_024
+    if original_retirement_root is None and (destination.parent/'retired-originals-v1').is_dir():
+        # Original staging/resume callers also need the completed successor;
+        # otherwise their exclude census would stall on an intentionally
+        # retired E name. Only an already closed D-name handoff may opt in.
+        previous=staging._stable_json(destination.parent/(key+'.handoff.json'))
+        if (previous.get('contract')!=CONTRACT or previous.get('plan_identity_sha256')!=key
+                or previous.get('destination')!=str(destination)
+                or previous.get('state')!='D_names_removed_E_copy_retained'):
+            raise SnapshotError('retired E successor lacks its completed original handoff')
+        original_retirement_root=destination.parent
+        verified_preservation_archives=set()
     rows = []
     for row in plan['objects']:
         if object_descriptor(row['relative']) != row['sha256']:
             raise SnapshotError('E handoff object identity differs')
+        if original_retirement_root is not None:
+            from scripts.staged_source_lineage import validate_retired, COLD
+            proof=validate_retired(original_retirement_root,row,cold=preservation_cold or COLD,
+                                   verified_archives=verified_preservation_archives)
+            if proof is not None and not os.path.lexists(destination/'cold'/row['relative']):
+                if fast_signatures and fast_signatures.get(row['relative'])!=proof['E_signature']:
+                    raise SnapshotError('retired E generation differs from original write record')
+                rows.append({**row,'E_signature':proof['E_signature'],'E_retired':True})
+                continue
         copied = _inside(destination/'cold', row['relative'])
         info = copied.lstat()
         if (info.st_size != row['bytes'] or info.st_nlink != 1

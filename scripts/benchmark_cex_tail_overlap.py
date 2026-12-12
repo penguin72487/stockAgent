@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import UTC, datetime
 import hashlib
@@ -267,14 +268,21 @@ def frame_digest(frame) -> str:
     return result.hexdigest()
 
 
-def benchmark_normalization(reference_dir: Path, output: Path, *, input_fixture: Path | None = None) -> dict:
+def benchmark_normalization(
+    reference_dir: Path, output: Path, *, input_fixture: Path | None = None,
+    reference_helper: Path | None = None, roundtrip: bool = False,
+) -> dict:
     """Read/normalize/merge/hash every stored native tail, with identical inputs.
 
     Freeze mutable files using the shared immutable-fixture owner; never link
     the running writer's inode. Historical bases are inventoried, not copied:
     this phase only merges recent tails. All value columns participate in the
     comparison. Fresh overlaps are existing observed terminal rows, not fake
-    candles. This is not timing provider calls or whole collector lifecycles.
+    candles. With an explicit original helper, compare the current collectors
+    against that fixed implementation. ``roundtrip`` additionally restores the
+    final two observed rows, writes through the original Parquet writer and
+    reads all values and coverage back. This is a complete local tail update,
+    not timing provider calls or whole collector lifecycles.
     """
     reference_dir, output = reference_dir.resolve(), output.resolve()
     roots = {p: ROOT / f"data_{p}" / "1m" for p in PROVIDERS}
@@ -294,6 +302,15 @@ def benchmark_normalization(reference_dir: Path, output: Path, *, input_fixture:
         raise RuntimeError("private tail snapshot exceeds disk headroom")
     code_paths = [Path(__file__), ROOT / "downloader/ohlcv_hot_tail.py", *(
         reference_dir / f"reference_{p}.py" for p in PROVIDERS)]
+    current_paths = {
+        "binance": ROOT / "downloader/download_binance_perp_15m.py",
+        "bybit": ROOT / "downloader/download_bybit_perp_daily.py",
+        "okx": ROOT / "downloader/download_okx_perp_daily.py",
+    }
+    if reference_helper is not None:
+        reference_helper = reference_helper.resolve(strict=True)
+        code_paths += [reference_helper, *current_paths.values(),
+                       Path(inspect.getfile(ImmutableFixtureInputs)), Path(inspect.getfile(stable_payload_hash))]
     code_hashes = {str(path): sha(path) for path in code_paths}
     output.mkdir(mode=0o700)
     started = time.monotonic()
@@ -302,7 +319,24 @@ def benchmark_normalization(reference_dir: Path, output: Path, *, input_fixture:
         with ImmutableFixtureInputs(output) as capture:
             for provider, members in tails.items():
                 for path in members:
-                    capture.copy(path, f"{provider}/{path.name}")
+                    for attempt in range(3):
+                        try:
+                            capture.copy(path, f"{provider}/{path.name}")
+                            break
+                        except ValueError as error:
+                            message = str(error)
+                            transient = (message == "source changed during fixture capture"
+                                         or message.startswith("cache changed before hashing:")
+                                         or message.startswith("cache changed during hashing:"))
+                            if (not transient or attempt == 2
+                                    or (output / provider / path.name).exists()):
+                                raise
+                            # No alias/receipt exists; retry only this changing
+                            # source. Preserve the failed observation separately.
+                            with (output / "capture-retries.jsonl").open("a") as log:
+                                log.write(json.dumps({"provider": provider, "name": path.name,
+                                    "attempt": attempt + 1, "error": message,
+                                    "observed_at_utc": datetime.now(UTC).isoformat()}) + "\n")
             inputs = capture.commit()
     else:
         input_fixture = input_fixture.absolute()
@@ -322,6 +356,13 @@ def benchmark_normalization(reference_dir: Path, output: Path, *, input_fixture:
     modules = {p: load_reference(reference_dir / f"reference_{p}.py", p) for p in PROVIDERS}
     originals = {p: module._normalize_date_frame for p, module in modules.items()}
     candidates = {p: normalization_prototype(module, p) for p, module in modules.items()}
+    if reference_helper is not None:
+        helper = load_reference(reference_helper, "helper")
+        for module in modules.values():
+            if hasattr(module, "canonical_date_frame"):
+                module.canonical_date_frame = helper.canonical_date_frame
+        current = {p: load_reference(path, p + "_candidate") for p, path in current_paths.items()}
+        candidates = {p: module._normalize_date_frame for p, module in current.items()}
     measurements, expected = [], None
     with ExitStack() as guards:
         # Reuse a sealed capture after a harness failure without copying live
@@ -349,8 +390,12 @@ def benchmark_normalization(reference_dir: Path, output: Path, *, input_fixture:
         for module in modules.values():
             guards.enter_context(patch.object(module, "urlopen", side_effect=AssertionError("provider forbidden")))
             writer = "_write_parquet" if hasattr(module, "_write_parquet") else "_write_parquet_atomic"
-            guards.enter_context(patch.object(module, writer, side_effect=AssertionError("source write forbidden")))
+            if not roundtrip:
+                guards.enter_context(patch.object(module, writer, side_effect=AssertionError("source write forbidden")))
         for number, variant in enumerate(("reference", "candidate", "candidate", "reference")):
+            if roundtrip:
+                for provider in modules:
+                    (output / f"trial-{number}" / provider).mkdir(parents=True)
             wall, cpu = time.monotonic(), time.process_time()
             inventory, timings = {}, {}
             for provider, module in modules.items():
@@ -358,7 +403,7 @@ def benchmark_normalization(reference_dir: Path, output: Path, *, input_fixture:
                 rows = []
                 normalizer = originals[provider] if variant == "reference" else candidates[provider]
                 with patch.object(module, "_normalize_date_frame", normalizer):
-                    for path in tails[provider]:
+                    def process_file(path):
                         frame = module._read_parquet(input_fixture / provider / path.name)
                         # Input preparation deliberately uses the original rule
                         # for both arms; no candidate can change the test data.
@@ -368,9 +413,33 @@ def benchmark_normalization(reference_dir: Path, output: Path, *, input_fixture:
                                          .replace(tzinfo=UTC).timestamp() * 1000)
                         else:
                             cutoff = 0
-                        merged, changed = module._merge_existing_with_fresh(frame, fresh, cutoff)
-                        rows.append({"name": path.name, "rows": merged.height, "changed": changed,
-                                     "complete_schema_values_sha256": frame_digest(merged)})
+                        existing = frame.head(max(0, frame.height - 2)) if roundtrip else frame
+                        merged, changed = module._merge_existing_with_fresh(existing, fresh, cutoff)
+                        coverage = None
+                        if roundtrip:
+                            # The only mutable destination is this trial's fresh
+                            # private directory, never an input or source alias.
+                            destination = output / f"trial-{number}" / provider / path.name
+                            writer = (module._write_parquet if hasattr(module, "_write_parquet")
+                                      else module._write_parquet_atomic)
+                            writer(merged, destination)
+                            restored = module._read_parquet(destination)
+                            if frame_digest(restored) != frame_digest(merged):
+                                raise AssertionError("complete local Parquet readback differs")
+                            loader = (module._load_existing_info if provider == "binance"
+                                      else module._load_existing_candle_info)
+                            kwargs = {"require_contiguous": False} if provider == "bybit" else {}
+                            coverage = asdict(loader(destination, **kwargs))
+                        return {"name": path.name, "rows": merged.height, "changed": changed,
+                                "complete_schema_values_sha256": frame_digest(merged),
+                                **({"written_coverage": coverage} if roundtrip else {})}
+                    if roundtrip:
+                        # Match the active collectors' independent symbol axis.
+                        # Both variants finish every symbol before continuing.
+                        with ThreadPoolExecutor(max_workers={"bybit": 24, "okx": 16, "binance": 32}[provider]) as pool:
+                            rows = list(pool.map(process_file, tails[provider]))
+                    else:
+                        rows = [process_file(path) for path in tails[provider]]
                 inventory[provider] = rows
                 timings[provider] = time.monotonic() - start
                 print(json.dumps({"stage": "complete_provider_tail_merge", "variant": variant,
@@ -397,7 +466,10 @@ def benchmark_normalization(reference_dir: Path, output: Path, *, input_fixture:
         raise OSError("benchmark code changed during comparison")
     medians = {variant: {axis: statistics.median(row[axis] for row in measurements if row["variant"] == variant)
                         for axis in ("wall_seconds", "cpu_seconds")} for variant in ("reference", "candidate")}
-    result = {"contract": "complete_cex_stored_tail_merge_normalization_v3", "state": "accepted_output_parity",
+    contract = ("complete_cex_local_tail_update_v4" if roundtrip else
+                "complete_cex_current_tail_merge_normalization_v4" if reference_helper is not None else
+                "complete_cex_stored_tail_merge_normalization_v3")
+    result = {"contract": contract, "state": "accepted_output_parity",
               "value_digest_format": "typed_validity_and_exact_valid_value_bits_v1",
               "observed_at_utc": datetime.now(UTC).isoformat(), "measurements": measurements, "medians": medians,
               "workflow_speedup": medians["reference"]["wall_seconds"] / medians["candidate"]["wall_seconds"],
@@ -407,7 +479,10 @@ def benchmark_normalization(reference_dir: Path, output: Path, *, input_fixture:
               "tail_bytes_pinned": total_bytes, "preparation_seconds": preparation_seconds,
               "immutable_inputs_sha256": digest(inputs), "source_writes": 0, "provider_calls": 0,
               "input_fixture": str(input_fixture), "input_receipt_sha256": input_receipt_sha,
-              "binance_normalizer_unchanged": True, "complete_api_workflow_measured": False,
+              "binance_normalizer_unchanged": reference_helper is None,
+              "local_parquet_roundtrip": roundtrip, "complete_api_workflow_measured": False,
+              "local_update_workers": {"bybit": 24, "okx": 16, "binance": 32} if roundtrip else None,
+              "private_parquet_writes": sum(len(items) for items in tails.values()) * len(measurements) if roundtrip else 0,
               "os_page_cache_cleared": False, "exclusive_host": False}
     atomic_write_json(output / "comparison.json", result, durable=True)
     return result
@@ -419,10 +494,15 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--operation", choices=("overlap", "normalization"), default="overlap")
     parser.add_argument("--input-fixture", type=Path, help="Reuse a complete committed normalization input capture, read-only.")
+    parser.add_argument("--reference-helper", type=Path, help="Original helper accompanying the fixed reference collectors; compare current normalizers.")
+    parser.add_argument("--roundtrip", action="store_true", help="Restore terminal observed rows and include local Parquet write, complete readback and coverage.")
     args = parser.parse_args()
     if args.input_fixture is not None and args.operation != "normalization":
         parser.error("--input-fixture requires --operation normalization")
-    result = (benchmark_normalization(args.reference_dir, args.output, input_fixture=args.input_fixture)
+    if (args.reference_helper is not None or args.roundtrip) and args.operation != "normalization":
+        parser.error("--reference-helper and --roundtrip require --operation normalization")
+    result = (benchmark_normalization(args.reference_dir, args.output, input_fixture=args.input_fixture,
+                                     reference_helper=args.reference_helper, roundtrip=args.roundtrip)
               if args.operation == "normalization" else benchmark(args.reference_dir, args.output))
     print(json.dumps({k: result[k] for k in ("state", "symbols_by_provider", "medians", "workflow_speedup")}))
     return 0

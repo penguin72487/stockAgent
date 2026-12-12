@@ -954,6 +954,17 @@ def _verify_research_close_source(fill, session, *, rate, expected_used, source_
                     or bar["close"] != fill.get("price")
                     or not bar["low"] <= bar["close"] <= bar["high"] <= limit["price"]):
                 raise ValueError("research close minute is not the official closing observation")
+        else:
+            raw_zero = pl.scan_parquet(minute_path)
+            required = ("Volume", "Amount", "volume_shares", "volume_unit_proof")
+            if not set(required).issubset(raw_zero.collect_schema().names()):
+                raise ValueError("research close zero volume is not an explicit collector observation")
+            observed = raw_zero.filter(
+                (pl.col("symbol") == symbol)
+                & (pl.col("ts").dt.strftime("%Y-%m-%dT%H:%M:%S") == f"{day}T13:30:00")
+            ).select(required).collect().rows()
+            if observed != [(0, 0, 0, "zero_trade")]:
+                raise ValueError("research close zero volume is not an explicit collector observation")
     elif expected_used:
         raise ValueError("research close source capacity usage is unexplained")
 
@@ -1671,7 +1682,10 @@ def audit(state_dir: Path, *, verify_sources: bool = True, completed_prefix: boo
         raise RuntimeError("replay changed during audit; rerun on completed candidate")
     if any(_sha256(Path(name)) != digest for name, digest in open_fallback_hashes.items()):
         raise RuntimeError("official-open fallback evidence changed during audit")
-    if calendar_check and _sha256(Path(calendar_check["path"])) != calendar_check["sha256"]:
+    # Compare the same receipt-verified logical generation at both fences.
+    # The preserved physical .parquet can intentionally have older bytes than
+    # the canonical manifest selected by the provider working reference.
+    if calendar_check and _verify_calendar_coverage(rebuild, dates, prefix=bool(incomplete)) != calendar_check:
         raise RuntimeError("calendar changed during replay audit")
     if any(_sha256(Path(name)) != digest for name, digest in action_source_hashes.items()):
         raise RuntimeError("corporate-action source changed during replay audit")

@@ -61,12 +61,18 @@ def prepare(source, fixture):
         finished = metadata_signature(os.fstat(stream.fileno()))
     if not before == opened == finished == metadata_signature(source.stat()):
         raise ValueError("producer changed during bounded capture")
+    source_file_sha256 = hashlib.sha256(body).hexdigest()
+    from stockagent.live.data_monitor_feature_projection import materialize_feature_body
+    body = materialize_feature_body(source, body)
+    if metadata_signature(source.stat()) != before:
+        raise ValueError('producer changed during materialization')
     payload = decode(body, "baseline")
     index = pages.FeaturePageIndex.from_payload(payload, source_signature=before)
     fixture.mkdir(mode=0o700)
     atomic_write_bytes(fixture / "features.json", body)
     atomic_write_json(fixture / "fixture.json", {"source": str(source.resolve()),
         "source_signature": before, "source_sha256": hashlib.sha256(body).hexdigest(),
+        "source_file_sha256": source_file_sha256,
         "source_bytes": len(body), "rows": len(index.rows), "revision": index.revision,
         "captured_at_utc": datetime.now(timezone.utc).isoformat(), "source_writes": False})
 

@@ -31,12 +31,16 @@ units=(
   stockagent-finmind-quota-snapshot.timer
   stockagent-finmind-source-audit.service
   stockagent-finmind-source-audit.timer
+  stockagent-downloader-function-audit.service
+  stockagent-downloader-function-audit.timer
   stockagent-finmind-announcements.service
   stockagent-finmind-announcements.timer
   stockagent-crypto-training-refresh.service
   stockagent-crypto-training-refresh.timer
   stockagent-registered-data-daily.service
   stockagent-registered-data-daily.timer
+  stockagent-registered-data-crypto-daily.service
+  stockagent-registered-data-crypto-daily.timer
   stockagent-registered-data-intraday.service
   stockagent-registered-data-intraday.timer
   stockagent-registered-data-features.service
@@ -78,17 +82,24 @@ elif [[ "${1:-}" == "intraday-timer-only" ]]; then
   # Repair the recurring trigger without replacing a running downloader or
   # reinstalling unrelated, possibly dirty service templates.
   units=(stockagent-registered-data-intraday.timer)
+elif [[ "${1:-}" == "crypto-daily-only" ]]; then
+  units=(stockagent-registered-data-crypto-daily.service stockagent-registered-data-crypto-daily.timer)
 elif [[ "${1:-}" == "finlab-timer-only" ]]; then
   # Rearm the FinLab dispatch clock without replacing an existing worker,
   # quota observer, resource slice, or any other dirty service template.
   units=(stockagent-finlab-local-refresh.timer)
+elif [[ "${1:-}" == "finlab-observation-only" ]]; then
+  units=(stockagent-finlab-quota-snapshot.service stockagent-finlab-quota-snapshot.timer
+         stockagent-finlab-workload.service stockagent-finlab-workload.timer)
 elif [[ "${1:-}" == "finlab-only" ]]; then
-  # The quota observer is independent of the slow account download worker.
+  # Account sampling and local metering run independently of the downloader.
   units=(
     stockagent-finlab-local-refresh.service
     stockagent-finlab-local-refresh.timer
     stockagent-finlab-quota-snapshot.service
     stockagent-finlab-quota-snapshot.timer
+    stockagent-finlab-workload.service
+    stockagent-finlab-workload.timer
   )
 elif [[ "${1:-}" == "finmind-only" ]]; then
   units=(stockagent-finmind-free.service stockagent-finmind-complement.service stockagent-finmind-sponsor.service
@@ -97,6 +108,8 @@ elif [[ "${1:-}" == "finmind-only" ]]; then
          stockagent-finmind-announcements.service stockagent-finmind-announcements.timer)
 elif [[ "${1:-}" == "finmind-announcements-only" ]]; then
   units=(stockagent-finmind-announcements.service stockagent-finmind-announcements.timer)
+elif [[ "${1:-}" == "downloader-audit-only" ]]; then
+  units=(stockagent-downloader-function-audit.service stockagent-downloader-function-audit.timer)
 elif [[ "${1:-}" == "taifex-rules-only" ]]; then
   units=(stockagent-taifex-rules.service stockagent-taifex-rules.timer)
 elif [[ "${1:-}" == "keyed-public-catalogs-only" ]]; then
@@ -105,7 +118,7 @@ elif [[ "${1:-}" == "public-economic-only" ]]; then
   units=(stockagent-public-economic-history.service stockagent-public-economic-history.timer
          stockagent-openbb-public-priority.service stockagent-openbb-public-priority.timer)
 elif [[ $# -gt 0 ]]; then
-  echo "usage: $0 [resource-slices-only|features-only|crypto-training-only|intraday-timer-only|finlab-timer-only|finlab-only|finmind-only|finmind-announcements-only|taifex-rules-only|keyed-public-catalogs-only|public-economic-only]" >&2
+  echo "usage: $0 [resource-slices-only|features-only|crypto-training-only|intraday-timer-only|crypto-daily-only|finlab-timer-only|finlab-observation-only|finlab-only|finmind-only|finmind-announcements-only|downloader-audit-only|taifex-rules-only|keyed-public-catalogs-only|public-economic-only]" >&2
   exit 2
 fi
 temporary_dir="$(mktemp -d)"
@@ -135,7 +148,12 @@ if [[ "${1:-}" == "finmind-only" || $# -eq 0 ]]; then
 fi
 systemd-analyze verify "${verify_units[@]}"
 install -m 0644 "$temporary_dir"/* /etc/systemd/system/
-if [[ "${1:-}" != "resource-slices-only" && "${1:-}" != "intraday-timer-only" && "${1:-}" != "finlab-timer-only" && "${1:-}" != "finmind-announcements-only" && "${1:-}" != "taifex-rules-only" && "${1:-}" != "keyed-public-catalogs-only" && "${1:-}" != "public-economic-only" ]]; then
+if [[ "${1:-}" == "downloader-audit-only" ]]; then
+  systemctl daemon-reload
+  systemctl enable --now stockagent-downloader-function-audit.timer
+  exit 0
+fi
+if [[ "${1:-}" != "resource-slices-only" && "${1:-}" != "intraday-timer-only" && "${1:-}" != "crypto-daily-only" && "${1:-}" != "finlab-timer-only" && "${1:-}" != "finlab-observation-only" && "${1:-}" != "finmind-announcements-only" && "${1:-}" != "taifex-rules-only" && "${1:-}" != "keyed-public-catalogs-only" && "${1:-}" != "public-economic-only" ]]; then
   chmod 0755 \
     "$repo_root/scripts/check_outside_tw_opening_resource_window.py" \
     "$repo_root/scripts/run_outside_tw_opening_resource_window.sh" \
@@ -148,6 +166,10 @@ if [[ "${1:-}" != "resource-slices-only" && "${1:-}" != "intraday-timer-only" &&
     "$repo_root/scripts/run_taifex_public_history.sh"
 fi
 systemctl daemon-reload
+if [[ "${1:-}" == "crypto-daily-only" ]]; then
+  systemctl enable --now stockagent-registered-data-crypto-daily.timer
+  exit 0
+fi
 if [[ "${1:-}" == "resource-slices-only" ]]; then
   echo "[registered-data] parent/data scheduling weights installed; existing memory limits retained"
   exit 0
@@ -205,9 +227,12 @@ if [[ "${1:-}" == "finlab-timer-only" ]]; then
   echo "[registered-data] FinLab timer rearmed; worker and other units left untouched"
   exit 0
 fi
-if [[ "${1:-}" == "finlab-only" ]]; then
-  systemctl enable --now stockagent-finlab-local-refresh.timer stockagent-finlab-quota-snapshot.timer
-  echo "[registered-data] FinLab download and quota-observation timers enabled"
+if [[ "${1:-}" == "finlab-only" || "${1:-}" == "finlab-observation-only" ]]; then
+  systemctl enable --now stockagent-finlab-quota-snapshot.timer stockagent-finlab-workload.timer
+  if [[ "$1" == "finlab-only" ]]; then
+    systemctl enable --now stockagent-finlab-local-refresh.timer
+  fi
+  echo "[registered-data] FinLab quota and local workload timers enabled"
   exit 0
 fi
 if [[ "${1:-}" == "finmind-only" ]]; then
@@ -221,9 +246,11 @@ systemctl enable --now \
   stockagent-finmind-sponsor.service \
   stockagent-finmind-quota-snapshot.timer \
   stockagent-finmind-source-audit.timer \
+  stockagent-downloader-function-audit.timer \
   stockagent-finmind-announcements.timer \
   stockagent-crypto-training-refresh.timer \
   stockagent-registered-data-daily.timer \
+  stockagent-registered-data-crypto-daily.timer \
   stockagent-registered-data-intraday.timer \
   stockagent-registered-data-features.timer \
   stockagent-registered-data-backfill.timer \

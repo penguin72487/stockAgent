@@ -1420,7 +1420,7 @@ CRYPTO_ISSUER_PARSER_SCOPE = (
 CRYPTO_ISSUER_STREAMS = {
     "daily_metrics": ("issuer_daily_fund_metrics.parquet", ("source_id", "ticker", "event_date", "metric")),
     "holdings": ("issuer_holdings_snapshots.parquet", ("source_id", "ticker", "as_of_date", "holding_ticker")),
-    "reserves": ("issuer_reserve_snapshots.parquet", ("source_id", "ticker", "snapshot_at_utc")),
+    "reserves": ("issuer_reserve_snapshots.parquet", ("source_id", "ticker", "snapshot_at_utc", "snapshot_date")),
 }
 
 
@@ -1547,10 +1547,10 @@ def _crypto_issuer_parser_samples(ledger, evidence, captured):
         original_rows = pl.read_parquet(io.BytesIO(original(ROOT / "data_crypto_etf/normalized" / filename))).to_dicts()
         count = 0
         for item, parsed in zip(issuers, outputs):
-            expected = {tuple(row[key] for key in keys): row for row in parsed[stream]}
+            expected = {tuple(row.get(key) if key == "snapshot_date" else row[key] for key in keys): row for row in parsed[stream]}
             matched = [row for row in original_rows if row["source_id"] == item["spec"]["id"]
                        and row["raw_sha256"] == item["raw_sha256"]]
-            actual = {tuple(row[key] for key in keys): row for row in matched}
+            actual = {tuple(row.get(key) if key == "snapshot_date" else row[key] for key in keys): row for row in matched}
             require(len(actual) == len(matched) and expected.keys() == actual.keys(),
                     "issuer parser complete normalized keys differ")
             for key, row in expected.items():

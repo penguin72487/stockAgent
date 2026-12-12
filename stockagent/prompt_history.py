@@ -1,6 +1,7 @@
 """Read bounded Codex user-history snapshots without modifying source sessions."""
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -32,6 +33,24 @@ def verified_baseline(path: Path, old: dict, size: int) -> bool:
         return False
     actual = fingerprints(path, previous_size)
     return all(actual[key] == old.get(key) for key in actual)
+
+
+def verified_record_gaps(stream, gaps: list[dict], start: int, end: int) -> bool:
+    if not gaps or gaps[0].get("offset") != start:
+        return False
+    previous_end = start
+    for gap in gaps:
+        offset, length = gap.get("offset"), gap.get("length")
+        if (gap.get("reason") != "invalid_json_record"
+                or not isinstance(offset, int) or not isinstance(length, int)
+                or length <= 0 or not previous_end <= offset <= end - length):
+            return False
+        stream.seek(offset)
+        raw = stream.read(length)
+        if not raw.endswith(b"\n") or digest(raw) != gap.get("record_sha256"):
+            return False
+        previous_end = offset + length
+    return True
 
 
 def user_text(item: dict) -> str | None:
@@ -114,10 +133,13 @@ def collect(node: str, roots: list[str], baseline: dict | None = None) -> dict:
     if baseline.get("node", node) != node:
         raise ValueError("history baseline belongs to another node")
     old_files = {r["path"]: r for r in baseline.get("sessions", [])}
+    old_errors = defaultdict(list)
+    for error in baseline.get("parse_errors", []):
+        old_errors[error["path"]].append(error)
     sessions, records, errors = [], [], []
     counts = {"files": 0, "primary_files": 0, "subagent_files": 0, "streamed_primary_files": 0,
               "streamed_bytes": 0, "user_records": 0, "excluded_context": 0,
-              "partial_trailing_records": 0}
+              "partial_trailing_records": 0, "revalidated_parse_errors": 0}
     paths = set()
     for root_value in roots:
         root = Path(root_value)
@@ -149,14 +171,29 @@ def collect(node: str, roots: list[str], baseline: dict | None = None) -> dict:
                         or isinstance(source, str) and "subagent" in source.lower())
             old = old_files.get(str(path), {})
             verified = verified_baseline(path, old, size)
+            previous_size = old.get("snapshot_bytes", 0)
+            if "snapshot_inode" in old:
+                verified = (verified and [initial_stat.st_dev, initial_stat.st_ino] == old["snapshot_inode"]
+                            and (size != previous_size or initial_stat.st_mtime_ns == old.get("snapshot_mtime_ns")))
             start = old.get("processed_bytes", old.get("snapshot_bytes", 0)) if verified else 0
             if not isinstance(start, int) or not 0 <= start <= size:
                 start = 0
                 verified = False
+            first_gap = size
+            scanned = old.get("scanned_bytes")
+            if verified and not subagent and isinstance(scanned, int) and start < scanned <= previous_size:
+                gaps = old_errors[str(path)]
+                if verified_record_gaps(stream, gaps, start, scanned):
+                    errors.extend(gaps)
+                    counts["revalidated_parse_errors"] += len(gaps)
+                    first_gap = start
+                    start = scanned
             entry = {"path": str(path), "session_id": meta.get("session_id", meta.get("id")),
                      "cwd": meta.get("cwd"), "source": source, "subagent": bool(subagent),
-                     "baseline_bytes": old.get("snapshot_bytes", 0), "snapshot_bytes": size,
-                     "start_offset": start, "processed_bytes": size,
+                     "baseline_bytes": previous_size, "snapshot_bytes": size,
+                     "snapshot_inode": [initial_stat.st_dev, initial_stat.st_ino],
+                     "snapshot_mtime_ns": initial_stat.st_mtime_ns,
+                     "start_offset": start, "processed_bytes": first_gap, "scanned_bytes": size,
                      "boundary": "verified_incremental" if verified else "new_or_replaced", **before}
             sessions.append(entry)
             counts["files"] += 1
@@ -172,13 +209,15 @@ def collect(node: str, roots: list[str], baseline: dict | None = None) -> dict:
                 raw = stream.readline(size - offset)
                 if not raw.endswith(b"\n"):
                     entry["processed_bytes"] = min(entry["processed_bytes"], offset)
+                    entry["scanned_bytes"] = offset
                     counts["partial_trailing_records"] += 1
                     break
                 counts["streamed_bytes"] += len(raw)
                 try:
                     event = json.loads(raw)
                 except ValueError:
-                    errors.append({"path": str(path), "offset": offset, "reason": "invalid_json_record"})
+                    errors.append({"path": str(path), "offset": offset, "reason": "invalid_json_record",
+                                   "length": len(raw), "record_sha256": digest(raw)})
                     entry["processed_bytes"] = min(entry["processed_bytes"], offset)
                     continue
                 original = user_text(event)

@@ -22,6 +22,9 @@ def main():
     submit = commands.add_parser("submit")
     submit.add_argument("--plan", type=Path, required=True)
     submit.add_argument("--root", type=Path)
+    first = commands.add_parser("first", help="Put one active TEJ desktop request first when ready")
+    first.add_argument("--request-id", required=True)
+    first.add_argument("--root", type=Path)
     status = commands.add_parser("status")
     status.add_argument("--provider", choices=ROOTS, required=True)
     status.add_argument("--request-id", required=True)
@@ -43,6 +46,10 @@ def main():
             plan = json.load(stream)
         root = args.root or ROOT / ROOTS[plan["provider"]]
         result = register(root, plan)
+    elif args.command == "first":
+        from downloader.tej_history import put_registered_request_first
+
+        result = put_registered_request_first(args.root or ROOT / ROOTS["tej"], args.request_id)
     elif args.command == 'status':
         root = args.root or ROOT / ROOTS[args.provider]
         result = inspect(root, args.request_id)

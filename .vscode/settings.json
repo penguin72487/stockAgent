@@ -7,7 +7,8 @@
     "service_data/**": true,
     "artifacts/**": true,
     "artifacts_*/**": true,
-    "data_*/**": true
+    "data_*/**": true,
+    ".data_*/**": true
   },
   "files.watcherExclude": {
     "**/service_data/**": true,
@@ -16,12 +17,16 @@
     "**/artifacts/**": true,
     "**/artifacts_*/**": true,
     "**/data_*/**": true,
+    "**/.data_*": true,
+    "**/.data_*/**": true,
     "/root/stockAgent/artifacts/**": true,
     "/root/stockAgent/artifacts_*/**": true,
     "/root/stockAgent/data_*/**": true,
+    "/root/stockAgent/.data_*/**": true,
     "artifacts/**": true,
     "artifacts_*/**": true,
     "data_*/**": true,
+    ".data_*/**": true,
     "**/__pycache__/**": true,
     "**/.pytest_cache/**": true,
     "**/.mypy_cache/**": true,
@@ -38,7 +43,9 @@
       "/root/stockAgent/artifacts_*",
       "/root/stockAgent/artifacts_*/**",
       "/root/stockAgent/data_*",
-      "/root/stockAgent/data_*/**"
+      "/root/stockAgent/data_*/**",
+      "/root/stockAgent/.data_*",
+      "/root/stockAgent/.data_*/**"
     ]
   },
   "search.exclude": {
@@ -46,6 +53,7 @@
     "artifacts/**": true,
     "artifacts_*/**": true,
     "data_*/**": true,
+    ".data_*/**": true,
     "**/__pycache__/**": true,
     "**/.pytest_cache/**": true,
     "**/.mypy_cache/**": true,

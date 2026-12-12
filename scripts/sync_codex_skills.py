@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from stockagent.remote_ssh import ssh_base, validate_ssh_target, validate_remote_absolute
-from stockagent.skill_sync import CONTRACT, SkillSyncError, content, inventory, install, merge_files
+from stockagent.skill_sync import CONTRACT, SkillSyncError, content, inventory, install, key_parts, merge_files
 from stockagent.data_sync.desync_snapshots import atomic_write_json
 
 
@@ -43,6 +43,25 @@ def validate_entrypoints(files: dict) -> None:
         if name in names:
             raise SkillSyncError(f"duplicate skill identity across scopes: {name}")
         names.add(name)
+
+
+def pending_retirements(path: Path, peer: dict) -> dict[str, str]:
+    """Read only explicit decisions for this peer. The ordinary union remains the default."""
+    if path.is_symlink():
+        raise SkillSyncError("retirement manifest cannot be a symlink")
+    if not path.exists():
+        return {}
+    plan = json.loads(path.read_text())
+    if not isinstance(plan, dict) or plan.get("peer") != peer:
+        raise SkillSyncError("retirement manifest belongs to another peer or path mapping")
+    members = plan.get("members")
+    if not isinstance(members, dict) or not members:
+        raise SkillSyncError("empty or invalid retirement manifest")
+    for key, digest in members.items():
+        key_parts(key)
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise SkillSyncError(f"invalid retirement SHA-256: {key}")
+    return members
 
 
 def main() -> int:
@@ -71,6 +90,9 @@ def main() -> int:
         state = json.loads(baseline.read_text()) if baseline.exists() else {}
         if state and (state.get("contract") != CONTRACT or state.get("peer") != peer):
             raise SkillSyncError("baseline belongs to another peer or path mapping")
+        pending = args.state_root / "pending-retirements.json"
+        retired = pending_retirements(pending, peer)
+        base = state.get("files", {})
         # This fixed, stdlib-only implementation runs on the peer without installing code or dependencies.
         source = base64.b64encode((ROOT / "stockagent/skill_sync.py").read_bytes()).decode()
         program = f"import base64;exec(base64.b64decode({source!r}));rpc()"
@@ -93,32 +115,41 @@ def main() -> int:
 
         local = inventory(local_roots)
         remote = call("inventory")["files"]
-        atomic_write_json(args.output / "before.json", {"peer": peer, "local": local, "remote": remote, "base": state.get("files", {})})
-        merged, conflicts = merge_files(local, remote, state.get("files", {}))
+        atomic_write_json(args.output / "before.json", {"peer": peer, "local": local, "remote": remote,
+                                                       "base": base, "retirements": retired})
+        merged, conflicts = merge_files(local, remote, base, retirements=retired)
         changes = {"local": [k for k in merged if merged[k] != local.get(k)],
                    "remote": [k for k in merged if merged[k] != remote.get(k)]}
+        if not conflicts:
+            changes["remote"].extend(sorted(retired.keys() & remote.keys()))
         receipt = {"contract": CONTRACT, "peer": peer, "observed_at_utc": datetime.now(timezone.utc).isoformat(),
                    "apply": args.apply, "members": len(merged), "skills": sorted({"/".join(k.split('/')[:2]) for k in merged}),
-                   "changes": changes, "conflicts": conflicts, "state": "conflict" if conflicts else "planned"}
+                   "changes": changes, "retirements": retired, "conflicts": conflicts,
+                   "state": "conflict" if conflicts else "planned"}
         atomic_write_json(args.output / "receipt.json", receipt)
         if conflicts:
             print(json.dumps(receipt, ensure_ascii=False, indent=2))
             return 2
         validate_entrypoints(merged)
         if args.apply:
-            if inventory(local_roots) != local:
-                raise SkillSyncError("local skills changed since planning")
+            if inventory(local_roots) != local or pending_retirements(pending, peer) != retired:
+                raise SkillSyncError("local skills or retirements changed since planning")
             run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "_" + uuid.uuid4().hex[:8]
-            remote_result = call("install", expected=remote, desired=merged, run_id=run_id)
+            remote_result = call("install", expected=remote, desired=merged, run_id=run_id,
+                                 retirements=retired)
             receipt["remote_install"] = {k: v for k, v in remote_result.items() if k != "files"}
             atomic_write_json(args.output / "receipt.json", receipt | {"state": "remote_applied"})
             local_result = install(local_roots, local, merged, run_id)
             receipt["local_install"] = {k: v for k, v in local_result.items() if k != "files"}
             after_local, after_remote = inventory(local_roots), call("inventory")["files"]
-            if after_local != merged or after_remote != merged:
-                raise SkillSyncError("post-install members differ; baseline not advanced")
+            if after_local != merged or after_remote != merged or pending_retirements(pending, peer) != retired:
+                raise SkillSyncError("post-install members or retirements differ; baseline not advanced")
             atomic_write_json(args.output / "after.json", {"local": after_local, "remote": after_remote})
             atomic_write_json(baseline, {"contract": CONTRACT, "peer": peer, "files": merged})
+            if retired:
+                completed = args.state_root / f"applied-retirements-{run_id}.json"
+                pending.rename(completed)
+                receipt["retirement_receipt"] = str(completed)
             receipt["state"] = "synchronized"
             receipt["baseline"] = str(baseline)
             atomic_write_json(args.output / "receipt.json", receipt)

@@ -10,8 +10,8 @@ import argparse
 import ast
 import cProfile
 from contextlib import ExitStack, nullcontext
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
-from dataclasses import replace
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 import hashlib
 import json
@@ -314,10 +314,10 @@ def _input_reference_evidence(result) -> dict:
         "rows": rows, "boundary": "model_reference_not_trade_volume_or_execution"}
 
 
-def _preopen_kwargs(kwargs, session, *, market_config=None):
+def _preopen_kwargs(kwargs, session, *, market_config=None, preparation_clock="08:50:00"):
     values = dict(kwargs, price_source="panel", write=False, ensure_previous_signal=False,
                 day_trade_signal_update_policy="opening_once_v1",
-                previous_signal_backfill_limit=0, asof_date=f"{session} 08:50:00")
+                previous_signal_backfill_limit=0, asof_date=f"{session} {preparation_clock}")
     # Apply private-warmup transport admission after selecting panel/write=False,
     # just like the native role; changing those fields after signal_kwargs lost it.
     return market_config.signal_kwargs(**values) if market_config is not None else values
@@ -334,7 +334,8 @@ def _receipt_universe(payload):
         def now(cls, tz=None):
             return observed.astimezone(tz or ZoneInfo("Asia/Taipei"))
     with patch.object(registry, "datetime", Clock):
-        return registry.load_current_universe(payload["session_date"])
+        return registry.load_recorded_universe(payload["session_date"],
+            expected_fingerprint=payload["official_trading_universe"]["fingerprint"])
 
 
 def _prefetch_with_stage_timing(kwargs, stages, cpu_stages=None):
@@ -424,7 +425,17 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--defer-reports", action="store_true")
     parser.add_argument("--simulate-entry", action="store_true", help="Include isolated canonical ledger registration with explicit SYNTHETIC one-lot book fixtures; not real opening/fill evidence")
+    parser.add_argument("--native-entry-socket", type=Path,
+                        help="Separate verified native-engine probe, not this Gateway's embedded simulator")
+    parser.add_argument("--private-ledger-root", type=Path)
+    parser.add_argument("--overlap-cpu-projection", action="store_true",
+                        help="Serialized GPU forward, then independent full CPU projection/publication per mode")
+    parser.add_argument("--preopen-clock", default="08:50:00",
+                        help="Explicit historical preopen preparation clock; never after the opening gate")
+    parser.add_argument("--native-relative-priority", action="store_true")
     parser.add_argument("--profile", type=Path)
+    parser.add_argument("--profile-native-entry", action="store_true",
+                        help="Diagnostic cProfile of each private native ledger registration; timings are not SLA samples")
     parser.add_argument("--runtime-profile", type=Path,
                         help="Exact non-secret deployment runtime ABI file; never relaxes checkpoint validation")
     parser.add_argument("--preopen-panel-warmup", action="store_true",
@@ -466,6 +477,8 @@ def main() -> None:
         default="direct_destination", help="One explicit transport experiment; prepared packets require preopen-panel-warmup")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    if args.profile_native_entry and (not args.native_entry_socket or not args.private_ledger_root):
+        parser.error("--profile-native-entry requires a private native entry socket and ledger root")
     if args.summarize_existing is not None:
         if args.output != args.summarize_existing:
             parser.error("summarize-existing output must name the unchanged full benchmark artifact")
@@ -556,7 +569,8 @@ def main() -> None:
     if args.journal is not None:
         from scripts.audit_tw_opening_symbol_status import journal_reference_receipt, journal_symbol_timeline
         timeline = journal_symbol_timeline(args.journal, source_payload, _receipt_universe(source_payload),
-            cutoffs=(args.journal_after_open_ms,), include_reference_rows=True)
+            cutoffs=(args.journal_after_open_ms,), include_reference_rows=True,
+            observation_horizon_ms=args.journal_after_open_ms)
         source_payload = journal_reference_receipt(source_payload, timeline, args.journal_after_open_ms)
     source_rows = source_payload["rows"]
     reference_materialize, transport_reference = (_reference_live_materialize(args.live_transport_reference)
@@ -577,9 +591,16 @@ def main() -> None:
     if release := os.environ.get("STOCKAGENT_SERVICE_CODE_RELEASE"):
         from stockagent.live.service_code_release import verify_mounted_source
         mounted_code_reference = verify_mounted_source(Path(release), ROOT, os.getpid())
+    relative_priority = None
+    if args.native_relative_priority:
+        from scripts.probe_native_opening_paper_worker import align_temporary_probe_priority
+        relative_priority = align_temporary_probe_priority('model')
     observed = (datetime.fromisoformat(source_payload["captured_at_taipei"]) if args.preopen_panel_warmup
                 else datetime.fromisoformat(session + "T09:00:00+08:00"))
-    clock = [datetime.fromisoformat(session + "T08:50:00+08:00") if args.preopen_panel_warmup else observed]
+    preopen_at = datetime.fromisoformat(session + "T" + args.preopen_clock + "+08:00")
+    if preopen_at.hour >= 9:
+        parser.error("preopen preparation clock must precede 09:00")
+    clock = [preopen_at if args.preopen_panel_warmup else observed]
 
     class ReceiptClock(datetime):
         @classmethod
@@ -599,6 +620,7 @@ def main() -> None:
         "cpu_interop_threads": torch.get_num_interop_threads(),
         "requested_devices": {cfg.market: cfg.device for cfg in cfgs}}
     records, contracts, warmup, candle_oracle = [], {}, [], []
+    warmup_symbol_axes = {}
     priority_previews = []
     model_contract_oracle = []
     canonical_window = signal_engine._cached_normalized_model_window
@@ -630,7 +652,9 @@ def main() -> None:
             legacy_windows[key] = previous
         return previous[1]
 
-    with tempfile.TemporaryDirectory(prefix="opening-pipeline-") as temporary, ExitStack() as stack:
+    if args.native_entry_socket and (not args.simulate_entry or args.private_ledger_root is None):
+        parser.error("native entry probe requires simulate-entry and explicit private-ledger-root")
+    with tempfile.TemporaryDirectory(prefix="opening-pipeline-", dir=args.private_ledger_root) as temporary, ExitStack() as stack:
         candle_forward = factorized_input.forward_factorized_live_window
 
         def full_shape_control_forward(*args, **kwargs):
@@ -664,7 +688,12 @@ def main() -> None:
             side_effect=AssertionError("offline benchmark forbids network")))
         # The real engine is a separate process, not a thread sharing the
         # model owner's Python GIL. Never fork an initialized CUDA runtime.
-        entry_worker = stack.enter_context(ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn"))) if args.simulate_entry else None
+        entry_worker = (stack.enter_context(ThreadPoolExecutor(max_workers=1)) if args.native_entry_socket
+            else stack.enter_context(ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")))) if args.simulate_entry else None
+        native_entry_identity = None
+        if args.native_entry_socket:
+            from scripts.probe_native_opening_paper_worker import request as native_request
+            native_entry_identity = native_request(args.native_entry_socket, {"command": "identity"})
         stack.enter_context(patch.object(signal_engine, "_cached_normalized_model_window", normalized_window))
         original_materialize = factorized_panel.FactorizedLiveWindow.materialize
         stack.enter_context(patch.object(factorized_panel.FactorizedLiveWindow, "materialize", original_materialize))
@@ -735,10 +764,12 @@ def main() -> None:
             )
             step = time.perf_counter()
             try:
-                prepare_kwargs = _preopen_kwargs(kwargs, session, market_config=cfg) if args.preopen_panel_warmup else kwargs
+                prepare_kwargs = _preopen_kwargs(kwargs, session, market_config=cfg,
+                    preparation_clock=args.preopen_clock) if args.preopen_panel_warmup else kwargs
                 if args.preopen_quote_priority:
                     prepare_kwargs = dict(prepare_kwargs, preopen_quote_priority=True)
                 result = signal_engine.generate_live_signal(**prepare_kwargs)
+                warmup_symbol_axes[cfg.market] = [str(row["symbol"]) for row in result.weights_rows]
                 if args.preopen_quote_priority:
                     from stockagent.live.opening_price_priority import model_identity_from_summary
                     priority_previews.append({"market": cfg.market,
@@ -914,11 +945,21 @@ def main() -> None:
                     if use_cached else full_shape_control_forward)
             scan_start = len(scan_samples)
             rows, results, entry_jobs = [], [], []
+            completions = []
+            cpu_pool = stack.enter_context(ThreadPoolExecutor(max_workers=1)) if args.overlap_cpu_projection else None
             entry_prepare_ms = None
             if args.simulate_entry:
                 prepare_started = time.perf_counter()
-                entry_worker.submit(_prepare_entry_worker, root / f"ledger-{repetition}-{int(use_cached)}",
-                                    source_rows, created_at=clock[0]).result()
+                if args.native_entry_socket:
+                    entry_preparation_evidence = native_request(args.native_entry_socket, {"command": "prepare",
+                        "path": str(root / f"ledger-{repetition}-{int(use_cached)}"),
+                        "source_rows": source_rows, "created_at": clock[0].isoformat(),
+                        "prewarm_modes": [{"spec": asdict(specs[cfg.market]),
+                            "symbols": warmup_symbol_axes[cfg.market]} for cfg in cfgs],
+                        "session_date": session})
+                else:
+                    entry_worker.submit(_prepare_entry_worker, root / f"ledger-{repetition}-{int(use_cached)}",
+                                        source_rows, created_at=clock[0]).result()
                 entry_prepare_ms = (time.perf_counter() - prepare_started) * 1000
             started = time.perf_counter()
             prefetch_pool = None
@@ -943,11 +984,19 @@ def main() -> None:
                                                             scenario=f"batch-{repetition}"))
                 if args.defer_reports:
                     kwargs["defer_rich_artifacts"] = True
+                if args.overlap_cpu_projection:
+                    kwargs["_defer_cpu_projection"] = True
                 step = time.perf_counter()
                 owner_stages, owner_cpu_stages = {}, {}
                 try:
                     if cfg.market in prefetched_by_market:
                         kwargs["_prefetched_quote"] = prefetched_by_market[cfg.market].result()
+                        quote = kwargs["_prefetched_quote"]
+                        template = getattr(quote, "request_template", None)
+                        if (isinstance(template, dict) and template.get("opening_model_reference_policy") ==
+                                bot_mod.OPENING_PROVISIONAL_REFERENCE_POLICY
+                                and time.perf_counter() - quote.quote_finished > .05):
+                            kwargs["_prefetched_quote"] = signal_engine.refresh_provisional_opening_prefetch(quote)
                     result = _call_with_stage_timing(signal_engine.generate_live_signal,
                         kwargs, owner_stages, owner_cpu_stages)
                 except Exception as exc:
@@ -970,9 +1019,13 @@ def main() -> None:
                         "network_requests": 0, "production_writes": False, "broker_fill_claim": False,
                     })
                     raise
-                publish_ms = _publication_offset_ms(result, batch_started=started, call_started=step,
+                def complete(result=result, cfg=cfg, kwargs=kwargs, step=step,
+                             owner_stages=owner_stages, owner_cpu_stages=owner_cpu_stages):
+                    if isinstance(result, getattr(signal_engine, "LiveSignalProjection", ())):
+                        result = result.finish()
+                    publish_ms = _publication_offset_ms(result, batch_started=started, call_started=step,
                                                     prefetched=kwargs.get("_prefetched_quote"))
-                rows.append({"market": cfg.market, "return_ms": (time.perf_counter() - step) * 1000,
+                    row = {"market": cfg.market, "return_ms": (time.perf_counter() - step) * 1000,
                              "batch_publish_ms": publish_ms,
                              "input_preparation_stages_ms": {phase: round(ms, 3) for phase, ms in
                                                              prefetch_stages_by_market[cfg.market].items()},
@@ -984,16 +1037,37 @@ def main() -> None:
                              "stages": result.summary["live_latency"],
                              "model_weights": {row["symbol"]: row["model_weight"] for row in result.weights_rows},
                              "target_weights": {row["symbol"]: row["target_weight"] for row in result.weights_rows},
-                             "input_reference_evidence": _input_reference_evidence(result)})
-                results.append(result)
-                if entry_worker is not None:
+                             "input_reference_evidence": _input_reference_evidence(result)}
+                    entry = None
+                    if entry_worker is not None:
                     # Mirror the real independent model and single ledger
                     # owners: model N+1 does not wait for N's ledger fsync.
-                    entry_jobs.append((rows[-1], entry_worker.submit(
-                        _timed_paper_entry_probe, started,
-                        replace(specs[cfg.market], live_output_dir=Path(kwargs["live_output_dir"])),
-                        dict(result.summary), result.weights_rows, observed,
-                    )))
+                        if args.native_entry_socket:
+                            entry_profile = (args.private_ledger_root / "entry-profiles" /
+                                f"{repetition}-{int(use_cached)}-{cfg.market}.pstats"
+                                if args.profile_native_entry else None)
+                            entry = entry_worker.submit(_native_paper_entry_probe,
+                                args.native_entry_socket, started,
+                                replace(specs[cfg.market], live_output_dir=Path(kwargs["live_output_dir"])),
+                                dict(result.summary), result.weights_rows, observed,
+                                profile_path=entry_profile)
+                        else:
+                            entry = entry_worker.submit(_timed_paper_entry_probe, started,
+                                replace(specs[cfg.market], live_output_dir=Path(kwargs["live_output_dir"])),
+                                dict(result.summary), result.weights_rows, observed)
+                    return row, result, entry
+                if cpu_pool is None:
+                    future = Future()
+                    future.set_result(complete())
+                else:
+                    future = cpu_pool.submit(complete)
+                completions.append(future)
+            for future in completions:
+                row, result, entry = future.result()
+                rows.append(row)
+                results.append(result)
+                if entry is not None:
+                    entry_jobs.append((row, entry))
             published_ms = max(row["batch_publish_ms"] for row in rows)
             for row, future in entry_jobs:
                 row["execution_probe"], row["batch_entry_probe_complete_ms"] = future.result()
@@ -1001,6 +1075,10 @@ def main() -> None:
                 for result in results:
                     signal_engine.finalize_live_signal_artifacts(result)
             artifacts_ms = (time.perf_counter() - started) * 1000
+            # Complete oracle still runs, but never blocks mode N+1 or enters
+            # the publication/execution/artifact time spans being compared.
+            native_financial_oracle = (native_request(args.native_entry_socket, {"command": "oracle"})
+                                      if args.native_entry_socket else None)
             for result in results:
                 contracts.setdefault(result.summary["market"], _contract_digest(result))
                 if _contract_digest(result) != contracts[result.summary["market"]]:
@@ -1042,6 +1120,9 @@ def main() -> None:
                                          != use_cached for value in transports):
                     raise RuntimeError("transport comparison did not execute the selected assembly")
             records.append({"variant": variant,
+                            "entry_preparation_evidence": entry_preparation_evidence if args.native_entry_socket else None,
+                            "cpu_projection_overlap": args.overlap_cpu_projection,
+                            "native_financial_oracle_outside_timing": native_financial_oracle,
                             "sample_phase": "first_opening_after_panel_only_preparation" if args.preopen_panel_warmup and not records else "steady_opening_repeat",
                             "schema_validation_cached": use_cached or args.compare_layout or args.compare_input_scheduling or args.compare_publication or args.compare_member_signatures or args.compare_candle_aux or args.compare_model_contract or args.compare_prefetch_preparation or args.compare_source_scans or args.compare_config_reuse or bool(transport_reference) or bool(row_reference) or bool(rebalance_reference),
                             "source_scan_stages": scan_samples[scan_start:],
@@ -1065,6 +1146,8 @@ def main() -> None:
             raise ValueError("transport reference changed during paired measurement")
         payload = {"scope": "offline_warm_receipt_replay_not_live_opening_latency",
                    "network_requests": 0, "production_writes": False,
+                   "native_entry_owner": native_entry_identity,
+                   "relative_resource_profile": relative_priority,
                    "source_isolation": {"policy": "canonical_shared_read_lease_for_complete_paired_run_v1",
                                         "parquet_roots": source_roots,
                                         "source_admission_ms_outside_preparation_and_samples": source_admission_ms,
@@ -1077,6 +1160,7 @@ def main() -> None:
                    "native_opening_to_completion_claim": False,
                    "private_source_projection": source_payload.get("diagnostic_projection"),
                    "preopen_preparation": {"panel_only": args.preopen_panel_warmup,
+                       "preparation_clock": preopen_at.isoformat(),
                        "opening_quotes_used_for_preparation": not args.preopen_panel_warmup,
                        "host_packets": bool(transport_reference and args.live_transport_axis == "prepared_host_packets"),
                        "reference_inventories": [entry[1] for entry in reference_inventories.values()],
@@ -1171,6 +1255,7 @@ def _paper_ledger_financial_oracle(engine) -> dict:
 
     def journal_digest(path):
         digest, raw_digest = hashlib.sha256(), hashlib.sha256()
+        by_market = {}
         count = physical_lines = prefix_bytes = parsed_records = 0
         stat = path.stat()
         cached = previous.get(path.name)
@@ -1193,6 +1278,8 @@ def _paper_ledger_financial_oracle(engine) -> dict:
                 if reusable:
                     digest = cached["normalized_digest"].copy()
                     count, physical_lines = cached["records"], cached["physical_lines"]
+                    by_market = {key: (value[0], value[1].copy())
+                                 for key, value in cached.get("by_market", {}).items()}
                 else:
                     handle.seek(0)
                     raw_digest = hashlib.sha256()
@@ -1205,7 +1292,12 @@ def _paper_ledger_financial_oracle(engine) -> dict:
                     row = json.loads(line)
                     if not isinstance(row, dict):
                         raise ValueError("paper journal record is not an object")
-                    digest.update(encoded(row))
+                    record = encoded(row)
+                    digest.update(record)
+                    market = json.dumps(row.get("market"), sort_keys=True)
+                    old_count, stream_digest = by_market.get(market, (0, hashlib.sha256()))
+                    stream_digest.update(record + b"\n")
+                    by_market[market] = (old_count + 1, stream_digest)
                     count += 1
                     parsed_records += 1
                 digest.update(b"\n")
@@ -1215,11 +1307,14 @@ def _paper_ledger_financial_oracle(engine) -> dict:
             raise RuntimeError("paper journal replaced during financial readback")
         next_cache[path.name] = {"generation": generation(stat), "complete_lines": complete_lines,
             "raw_sha256": raw_digest.hexdigest(), "normalized_digest": digest.copy(),
-            "records": count, "physical_lines": physical_lines}
+            "records": count, "physical_lines": physical_lines,
+            "by_market": {key: (value[0], value[1].copy()) for key, value in by_market.items()}}
         readback_work[path.name] = {"verified_old_prefix_bytes": prefix_bytes,
             "parsed_records": parsed_records, "verified_prefix_reused": reusable}
         return {"present": True, "records": count,
-            "physical_lines": physical_lines, "sha256": digest.hexdigest()}
+            "physical_lines": physical_lines, "sha256": digest.hexdigest(),
+            "complete_per_market_ordered_streams": {key: {"records": value[0], "sha256": value[1].hexdigest()}
+                                                     for key, value in sorted(by_market.items())}}
 
     with committed_paper_read_guard(engine.state_dir):
         from stockagent.live.paper_mode_snapshot import read_paper_state
@@ -1247,7 +1342,8 @@ def _paper_ledger_financial_oracle(engine) -> dict:
         "unobserved_full_session_economics_proven": False}
 
 
-def _isolated_paper_entry_probe(engine, spec, result, observed, source_rows, *, profile_path=None):
+def _isolated_paper_entry_probe(engine, spec, result, observed, source_rows, *, profile_path=None,
+                                verify_after=True):
     """Full weights + sizing/fees/budget/append/persist, never a broker fill.
 
     Each positive observed open gets an explicitly synthetic ONE-LOT book at
@@ -1282,11 +1378,12 @@ def _isolated_paper_entry_probe(engine, spec, result, observed, source_rows, *, 
     register_ms = (time.perf_counter() - register_started) * 1000
     mode = engine.state["modes"][spec.market]
     oracle_started = time.perf_counter()
-    financial_oracle = _paper_ledger_financial_oracle(engine)
+    financial_oracle = _paper_ledger_financial_oracle(engine) if verify_after else None
     oracle_ms = (time.perf_counter() - oracle_started) * 1000
     return {"scope": "isolated_engineering_synthetic_one_lot_books_not_live_fill", "status": status, "fixture_quote_count": len(quotes_by_symbol), "fixture_build_and_real_eligibility_ms": round(fixture_build_ms, 3), "registration_and_ledger_persist_ms": round(register_ms, 3), "entry_fill_outcome": mode.get("entry_fill_outcome"), "filled_shares": mode.get("entry_filled_shares"), "requested_shares": mode.get("entry_requested_shares"), "pending_source_count": mode.get("pending_entry_source_count"), "position_count": len(mode.get("positions") or {}), "state_publication": engine.last_persist_metrics, "profile_path": str(profile_path) if profile_path else None, "production_ledger_modified": False,
         "ledger_financial_oracle": financial_oracle, "post_commit_oracle_ms": round(oracle_ms, 3),
-        "worker_ipc_completion_includes_readback_oracle": True,
+        "worker_ipc_completion_includes_readback_oracle": bool(verify_after),
+        "full_oracle_required_after_timed_batch": not verify_after,
         "financial_readback_work": getattr(engine, "_benchmark_financial_readback_work", {})}
 
 
@@ -1391,6 +1488,18 @@ def _timed_paper_entry_probe(started, spec, summary, weights_rows, observed, *,
     result = _isolated_paper_entry_probe(_ENTRY_ENGINE, spec, SimpleNamespace(summary=summary, weights_rows=weights_rows), observed,
         _ENTRY_SOURCE_ROWS if source_rows is None else source_rows, profile_path=profile_path)
     return result, (time.perf_counter() - started) * 1000
+
+
+def _native_paper_entry_probe(socket_path, started, spec, summary, weights_rows, observed,
+                              *, profile_path=None):
+    from scripts.probe_native_opening_paper_worker import register
+
+    result, native_ms, ipc_ms = register(socket_path, started=started, spec=spec,
+        summary=summary, weights_rows=weights_rows, observed=observed,
+        profile_path=profile_path)
+    result["native_durable_completion_from_batch_ms"] = native_ms
+    result["ipc_receipt_observed_from_batch_ms"] = ipc_ms
+    return result, native_ms
 
 
 if __name__ == "__main__":

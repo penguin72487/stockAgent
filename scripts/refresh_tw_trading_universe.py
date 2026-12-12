@@ -138,11 +138,17 @@ def scheduled_refresh(*, session_date: str, parquet_root: str | Path, now=None) 
     try:
         # Refresh short-lived halts preopen, but never relabel an existing
         # opening scope with a later-day observation after 09:00.
+        status_since = (datetime.combine(now.date(), universe.PREOPEN_FINAL_SOURCE_TIME, TAIPEI)
+                        if universe.PREOPEN_FINAL_SOURCE_TIME <= now.time() < time(9) else None)
         payload = universe.refresh_current_universe(session_date,
             max_age_seconds=900 if now.time() < time(9) else None,
-            parquet_root=parquet_root, fetch=_fetch_official)
-    except universe.TWTradingUniversePending:
-        return result | {"status": "waiting_source", "source_status_path": str((universe.receipt_path(session_date).parent / "refresh_status.json").resolve())}
+            parquet_root=parquet_root, fetch=_fetch_official, status_observed_since=status_since)
+    except universe.TWTradingUniversePending as error:
+        # A later successful refresh may replace the latest status pointer.
+        # Bind this scheduled observation to the original owner's exact
+        # failed receipt without reading a racing pointer or copying raw data.
+        return result | {"status": "waiting_source", "source_attempt_id": error.attempt_id,
+                         "source_status_path": str((universe.receipt_path(session_date).parent / "refresh_status.json").resolve())}
     audit = accepted_catalog_audit(payload)
     result.update({k: payload[k] for k in ("fingerprint", "listed_count", "halted_count", "trading_count",
         "membership_contract", "registry_count", "excluded_count")})

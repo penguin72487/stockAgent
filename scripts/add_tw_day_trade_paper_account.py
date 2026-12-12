@@ -337,9 +337,15 @@ def validate_composed_history(
     }
 
 
-def _sync_tree(root: Path) -> None:
+def _sync_tree(root: Path, *, verified_unchanged_paths=frozenset()) -> None:
+    """Sync new files and every namespace barrier.
+
+    An explicitly verified same-inode clone may retain already-durable source
+    objects. Only that caller's exact relative file set can skip redundant file
+    fsyncs; newly created/copied files and all directories remain mandatory.
+    """
     for path in root.rglob("*"):
-        if path.is_file():
+        if path.is_file() and path.relative_to(root).as_posix() not in verified_unchanged_paths:
             with path.open("rb") as handle:
                 os.fsync(handle.fileno())
     for path in [*reversed(list(root.rglob("*"))), root]:

@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from stockagent.data_sync.cold_tiers import LOCAL_POLICY, cycle, enqueue, is_work_window, load_policy, read_document, status_record
 from stockagent.data_sync.desync_snapshots import SnapshotError, atomic_write_json
+from stockagent.data_sync.local_migration_window import active as continuous_migration_active
 
 
 def migration_owner_active():
@@ -52,16 +53,48 @@ def main():
     parser.add_argument("--force-window", action="store_true", help="Explicit one-shot acceptance outside the daily window")
     parser.add_argument("--seed-existing", action="store_true", help="Resume bounded metadata-only inventory of old blobs")
     parser.add_argument("--yield-to-migration", action="store_true", help="Let active D retirement run first under capacity pressure")
+    parser.add_argument("--fund-archive-returns", action="store_true",
+                        help="Use the original tier owner to fund a live registered E-to-D backlog")
+    parser.add_argument("--wake-on-blocked-returns", action="store_true",
+                        help="Notify the original tier service after an enrolled return hits its D floor")
+    parser.add_argument("--register-return-reference",type=Path,
+                        help="Bind one local audited checkpoint as a read-only dashboard comparison")
+    parser.add_argument("--supersedes-return-cohort", help="Advance only the matching previous cohort and retain its reference")
     parser.add_argument("--enqueue-object", action="append", help="Exact CAS relative blob path, never a source directory")
     parser.add_argument("--output", type=Path, default=Path("/var/lib/stockagent-cold-tiers/status.json"))
     args = parser.parse_args()
+    if args.register_return_reference:
+        if not args.apply:
+            parser.error("recording the observer reference requires --apply")
+        from stockagent.data_sync import archive_return_progress, packed_object_placement
+        result=archive_return_progress.register_reference(args.register_return_reference,policy=packed_object_placement.load_policy(),
+                                                        supersedes=args.supersedes_return_cohort)
+        print(json.dumps(result));return 0
+    if args.wake_on_blocked_returns:
+        from stockagent.data_sync.archive_capacity_recovery import wake_if_blocked
+        try:
+            wake_if_blocked()
+        except (OSError, ValueError, SnapshotError, subprocess.SubprocessError) as error:
+            print(json.dumps({"state":"tier_notification_deferred","reason":str(error)[:200]}),flush=True)
+        return 0
     policy = load_policy(args.policy)
     if args.enqueue_object:
         if not args.apply:
             parser.error("enqueuing is an explicit metadata mutation; use --apply")
         enqueue(Path(policy["sync_root"]), "manual-exact-cohort", args.enqueue_object, policy_path=args.policy)
     try:
-        if (args.apply and args.yield_to_migration and (args.force_window or is_work_window(policy, time.time()))
+        recovery = None
+        if args.apply and args.fund_archive_returns:
+            from stockagent.data_sync import archive_capacity_recovery
+            recovery = archive_capacity_recovery.fund_returns(policy)
+        if recovery is not None:
+            result = {"state":"bounded_cycle_complete","apply":True,"original_objects_deleted":0,
+                      "payload_copies_created":0,"NAS_compression_claim":False,
+                      "return_capacity_recovery":recovery}
+        elif (args.apply and args.yield_to_migration
+                and (args.force_window or is_work_window(policy, time.time())
+                     or args.policy == LOCAL_POLICY and policy['sync_root'] == '/srv/stockagent-packed'
+                     and continuous_migration_active())
                 and migration_priority_active()):
             result = {"state": "waiting_migration_priority", "apply": True,
                       "observed_at_epoch": time.time(), "original_objects_deleted": 0,

@@ -35,6 +35,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from stockagent.live.tw_day_trade_cash_valuation import CASH_WAITING_MARK
 from stockagent.live.tw_day_trade_simulation import (
     TAIPEI,
     LEGACY_REPLAY_FILL_CONTRACT_0901_FULL_COUNTERFACTUAL,
@@ -54,6 +55,7 @@ SESSION_OPEN = datetime_time(9, 0)
 STRATEGY_ENTRY = datetime_time(9, 1)
 SESSION_CLOSE = datetime_time(13, 30)
 MINUTE_CONTRACT = "right_labelled_historical_last_trade_mark_v1"
+RETAINED_CARRY_MARK = "paper_carried_book_minute_valuation_without_execution_v1"
 MINUTE_SESSION_POINTS = 270
 OPENING_COST_VALUATION_CONTRACT = "user_authorized_missing_0901_entry_cost_valuation_v1"
 OPENING_FIRST_BAR_VALUATION_CONTRACT = "user_authorized_missing_0901_later_first_bar_valuation_v1"
@@ -80,6 +82,9 @@ def _sha256(path: Path) -> str:
 
 
 def _read_json(path: Path) -> dict[str, Any]:
+    if path.name == "benchmark_history.json":
+        from stockagent.live.benchmark_history_projection import read_benchmark_history_payload
+        return read_benchmark_history_payload(path)
     from stockagent.live.paper_mode_snapshot import read_paper_state
     payload = read_paper_state(path)
     if not isinstance(payload, dict):
@@ -173,6 +178,9 @@ def missing_accepted_endpoints(
         market = str(row.get("market") or "")
         sessions.add(session)
         markets.add(market)
+        if row.get("valuation_source") in (CASH_WAITING_MARK, RETAINED_CARRY_MARK):
+            # A valuation-only curve cannot certify execution endpoints.
+            continue
         minute = str(row.get("minute") or "")
         for clock in ("09:01", "13:30"):
             if minute == f"{session}T{clock}+08:00":
@@ -1312,7 +1320,14 @@ def fetch_missing_kbars(
     ]
     if simulation:
         command.append("--simulation")
-    completed = subprocess.run(command, cwd=REPO_ROOT, check=False)
+    # Only the explicit vendor fallback needs credentials. Treat dotenv as
+    # data and forward only the two keys consumed by the native downloader.
+    # The normal receipt-only maintenance does not touch an environment file.
+    from downloader.common import load_env_file
+    env = os.environ.copy()
+    load_env_file(env.get("SHIOAJI_ENV_FILE", str(REPO_ROOT / ".env")),
+                  allowed_names=("SHIOAJI_API_KEY", "SHIOAJI_SECRET_KEY"), environment=env)
+    completed = subprocess.run(command, cwd=REPO_ROOT, check=False, env=env)
 
     summary: dict[str, Any] = {}
     for name in ("download_summary.json", "latest_run_summary.json"):
@@ -1382,6 +1397,205 @@ def historical_minute_mark_has_source(row: Mapping[str, Any]) -> bool:
     )
 
 
+class CarryMinuteEvidenceMissing(ValueError):
+    """A missing current tape and a missing prior valuation anchor are different requests."""
+
+    def __init__(self, symbols, source_gaps):
+        self.source_gaps = tuple(sorted(set(source_gaps)))
+        super().__init__("carry valuation minute evidence missing: " + ", ".join(sorted(set(symbols))))
+
+
+def value_retained_carry_day(
+    mode: Mapping[str, Any], *, day: date, preceding_session: date,
+    store: MinutePriceStore, reconstructed_at: datetime,
+    official_nontrade_symbols: frozenset[str] = frozenset(),
+    official_oddlot_only_symbols: frozenset[str] = frozenset(),
+    official_suspension_closes: Mapping[str, float] | None = None,
+    suspension_last_trade_days: Mapping[str, date] | None = None,
+    prior_sessions: tuple[date, ...] = (),
+    prior_no_board: Mapping[str, set[str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Value an externally verified unchanged book; do not infer executions.
+
+    The caller must prove inventory/fee identity with the prior archive and
+    absence of session economic events. Only positive, receipt-backed prices
+    at or before the minute are allowed; a missing whole symbol-day blocks
+    that mode. A price carried across a sparse minute is explicitly stale.
+    """
+    prior_sessions = prior_sessions or (preceding_session,)
+    if (not preceding_session < day or tuple(sorted(set(prior_sessions))) != prior_sessions
+            or prior_sessions[-1] != preceding_session or mode.get("session_date") != prior_sessions[0].isoformat()
+            or reconstructed_at.utcoffset() is None
+            or reconstructed_at.astimezone(TAIPEI) <= datetime.combine(day, SESSION_CLOSE, TAIPEI)
+            or not store.require_receipts):
+        raise ValueError("invalid retained carry valuation time or source")
+    market = str(mode["market"])
+    positions = tuple(p for p in mode["positions"].values() if p["signed_shares"])
+    if (not positions or not market or any(type(p["signed_shares"]) is not int
+            or p["market"] != market or date.fromisoformat(p["session_date"]) > preceding_session
+            for p in positions)):
+        raise ValueError("retained carry requires an exact nonempty position book")
+    initial, realized, corporate, cost = (
+        float(mode.get(name) or 0) for name in ("initial_capital_twd",
+            "cumulative_realized_net_pnl_twd", "cumulative_corporate_action_net_twd",
+            "cumulative_carry_cost_twd")
+    )
+    if initial <= 0 or not all(math.isfinite(v) for v in (initial, realized, corporate, cost)):
+        raise ValueError("invalid retained carry cash anchor")
+
+    oldest, latest = datetime.combine(day, STRATEGY_ENTRY, TAIPEI), datetime.combine(day, SESSION_CLOSE, TAIPEI)
+
+    def tape(symbol: str, first: datetime, last: datetime) -> dict[datetime, float]:
+        source = store.prices(symbol, first.date().isoformat())
+        result = {}
+        for clock, raw in source.items():
+            stamp, price = datetime.fromisoformat(clock), float(raw)
+            if (stamp.utcoffset() is None or not first <= stamp <= last
+                    or stamp.second or stamp.microsecond or not math.isfinite(price) or price <= 0):
+                continue
+            result[stamp] = price
+        return result
+
+    holds = {str(p["symbol"]) for p in positions}
+    suspended = official_suspension_closes or {}
+    if official_oddlot_only_symbols & official_nontrade_symbols:
+        raise ValueError("odd-lot trades cannot also be classified as all-market nontrade")
+    if (suspended.keys() & (official_nontrade_symbols | official_oddlot_only_symbols)
+            or not suspended.keys() <= holds):
+        raise ValueError("conflicting or out-of-scope official nontrade classifications")
+    no_board_trade = official_nontrade_symbols | official_oddlot_only_symbols | suspended.keys()
+    bases, current, missing, source_gaps = {}, {}, [], []
+    for symbol in sorted(holds):
+        current[symbol] = tape(symbol, oldest, latest)
+        if current[symbol] and symbol in no_board_trade:
+            raise ValueError(f"retained minute trade contradicts official no-trade receipt: {symbol}")
+        if symbol in suspended:
+            anchor=(suspension_last_trade_days or {}).get(symbol,preceding_session)
+            if anchor not in prior_sessions:
+                raise ValueError(f"pre-halt session is outside verified history: {symbol}")
+            for closed in prior_sessions:
+                if closed>anchor and tape(symbol,datetime.combine(closed,STRATEGY_ENTRY,TAIPEI),
+                                           datetime.combine(closed,SESSION_CLOSE,TAIPEI)):
+                    raise ValueError(f"minute trade contradicts intervening suspension: {symbol} {closed}")
+            prior = tape(symbol, datetime.combine(anchor, STRATEGY_ENTRY, TAIPEI),
+                         datetime.combine(anchor, SESSION_CLOSE, TAIPEI))
+            if (not prior or symbol in (prior_no_board or {}).get(str(anchor), ())
+                    or not math.isclose(prior[max(prior)], suspended[symbol], rel_tol=0, abs_tol=1e-8)):
+                raise ValueError(f"last verified minute does not reconcile to the official pre-halt close: {symbol}")
+            bases[symbol] = prior[max(prior)]
+            continue
+        if not current[symbol] and symbol not in no_board_trade:
+            missing.append(symbol)
+            source_gaps.append((symbol, day))
+            continue
+        if oldest not in current[symbol]:
+            for closed in reversed(prior_sessions):
+                prior = tape(symbol, datetime.combine(closed, STRATEGY_ENTRY, TAIPEI),
+                             datetime.combine(closed, SESSION_CLOSE, TAIPEI))
+                excluded = symbol in (prior_no_board or {}).get(str(closed), ())
+                if prior and excluded:
+                    raise ValueError(f"retained historical trade contradicts regular-board nontrade: {symbol} {closed}")
+                if prior:
+                    bases[symbol] = prior[max(prior)]
+                    break
+                if not excluded:
+                    source_gaps.append((symbol, closed))
+                    break  # Do not skip over a missing source day.
+            if symbol not in bases:
+                missing.append(symbol)
+    if missing:
+        raise CarryMinuteEvidenceMissing(missing, source_gaps)
+
+    rows = []
+    for instant in _session_minutes(day)[1:]:
+        fresh = set()
+        for symbol, values in current.items():
+            if instant in values:
+                bases[symbol] = values[instant]
+                fresh.add(symbol)
+        unrealized = math.fsum(position_net_liquidation_pnl(p, bases[p["symbol"]]) for p in positions)
+        notionals = [(abs(p["signed_shares"]) * bases[p["symbol"]], p["symbol"] in fresh) for p in positions]
+        fresh_count = sum(valid for _, valid in notionals)
+        gross = math.fsum(notional for notional, _ in notionals)
+        ratio = math.fsum(notional for notional, valid in notionals if valid) / gross if gross else 1.0
+        rows.append({
+            "market": market, "session_date": day.isoformat(),
+            "minute": instant.isoformat(timespec="minutes"),
+            "recorded_at": reconstructed_at.isoformat(),
+            "valuation_reconstructed_at": reconstructed_at.isoformat(),
+            "valuation_source": RETAINED_CARRY_MARK,
+            "official_no_trade_symbols": sorted(official_nontrade_symbols & current.keys()),
+            **({"official_oddlot_only_symbols": sorted(official_oddlot_only_symbols & current.keys())}
+               if official_oddlot_only_symbols else {}),
+            **({"official_suspended_symbols": sorted(suspended)} if suspended else {}),
+            "timestamp_semantics": "derived_minute_bucket_not_an_observed_execution_clock",
+            "initial_capital_twd": initial, "cumulative_realized_net_pnl_twd": realized,
+            "open_net_liquidation_pnl_twd": unrealized,
+            "total_equity_twd": math.fsum((initial, realized, unrealized, corporate, -cost)),
+            "cumulative_corporate_action_net_twd": corporate, "cumulative_carry_cost_twd": cost,
+            "open_position_count": len(positions), "stale_position_count": len(positions) - fresh_count,
+            "valuation_stale": fresh_count != len(positions),
+            "fresh_trade_notional_coverage_ratio": ratio,
+            "fresh_trade_position_count": fresh_count,
+            "last_trade_carried_position_count": len(positions) - fresh_count,
+            "missing_price_position_count": 0,
+            "minute_valuation_contract": MINUTE_CONTRACT,
+            "historical_minute_replay": True, "valuation_only": True, "valuation_executable": False,
+            "execution_evidence_complete": False, "broker_fill": False, "exchange_fill": False,
+            "simulation_only": True, "production_order_possible": False,
+        })
+    if len(rows) != MINUTE_SESSION_POINTS:
+        raise RuntimeError("retained carry valuation minute grid differs")
+    return rows
+
+
+def verify_flat_session_window(*, state, fill_rows, event_rows, start, end):
+    """Prove an incremental window contains no carried inventory or actions.
+
+    Configured margin capability is not evidence of actual overnight holdings.
+    Retained fills plus explicit nontrade settlements must prove a zero opening
+    book for EVERY mode; no monetary/corporate/carry trajectory is inferred.
+    """
+    modes = state["modes"]
+    balances = {key: defaultdict(int) for key in modes}
+    for row in fill_rows:
+        market = row.get("market")
+        if market not in modes or date.fromisoformat(row["session_date"]) >= start:
+            continue
+        quantity = row.get("quantity")
+        if type(quantity) is not int or quantity <= 0:
+            raise ValueError("flat-window proof requires exact positive fill quantities")
+        pid = row["position_id"]
+        if _is_entry_inventory_fill(row):
+            balances[market][pid] += quantity
+        elif "net_pnl_twd" in row and "entry_fee_allocated_twd" in row:
+            balances[market][pid] -= quantity
+        else:
+            raise ValueError("unknown fill in flat-window opening proof")
+    for row in event_rows:
+        if row.get("event") != "nontrade_last_observed_accounting_settlement" or row.get("market") not in modes:
+            continue
+        day = date.fromisoformat(row["session_date"])
+        if start <= day <= end:
+            raise ValueError("flat-window valuation cannot omit a current nontrade settlement")
+        if day < start:
+            if row.get("broker_fill") is not False or row.get("simulated_fill") is not False:
+                raise ValueError("nontrade opening proof has an invalid identity")
+            balances[row["market"]][row["position_id"]] -= int(row["quantity"])
+    for market, mode in modes.items():
+        if any(balances[market].values()):
+            raise ValueError(f"flat-window proof found prior inventory: {market}")
+        if any(float(mode.get(key) or 0) != 0 for key in (
+                "cumulative_carry_cost_twd", "cumulative_corporate_action_net_twd", "cumulative_research_close_expense_twd")):
+            raise ValueError("flat-window valuation requires the separate action/cost trajectory")
+        if mode.get("corporate_action_ledger") or mode.get("carry_cost_ledger") or mode.get("share_replacement_ledger"):
+            raise ValueError("flat-window valuation cannot skip historical action ledgers")
+    return {"contract": "verified_zero_inventory_incremental_minute_window_v1",
+            "start": str(start), "end": str(end), "markets": sorted(modes),
+            "prior_inventory_shares": 0, "action_and_carry_trajectories_absent": True,
+            "original_fills_unchanged": True}
+
+
 def rebuild_strategy_marks(
     source_rows: list[dict[str, Any]],
     positions: Mapping[str, Mapping[str, list[dict[str, Any]]]],
@@ -1393,6 +1607,9 @@ def rebuild_strategy_marks(
     repair_unverified_existing: bool = False,
     revalue_opening_marks: bool = False,
     recompute_existing_marks: bool = False,
+    prior_close_realized: Mapping[tuple[str, str], float] | None = None,
+    allow_retained_first_bar_valuation: bool = False,
+    missing_opening_prior_closes: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Fill exact minute holes without replacing observed strategy marks.
 
@@ -1404,6 +1621,8 @@ def rebuild_strategy_marks(
     Entry/exit fills and the accepted 13:30 endpoint remain untouched.
     Explicit opening repair values 09:01 at its completed source bar Close,
     using the same net-liquidation accounting as every following minute.
+    A missing open may be derived only from an explicit prior flat close and
+    the entire clocked fill book, reconciled to the unchanged session close.
     """
 
     outside = [
@@ -1446,6 +1665,7 @@ def rebuild_strategy_marks(
     changed_equity_rows = 0
     maximum_equity_change_twd = 0.0
     opening_full_target_price_carries = 0
+    first_bar_assumptions = []
     fills_by_position: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(
         list
     )
@@ -1478,12 +1698,32 @@ def rebuild_strategy_marks(
             ).isoformat(timespec="minutes")
             opening = by_key.get((session_date, market, opening_minute))
             closing = by_key.get((session_date, market, closing_minute))
-            if opening is None or closing is None:
+            derived_opening = opening is None
+            prior = (missing_opening_prior_closes or {}).get((session_date, market)) if derived_opening else None
+            if closing is None or (derived_opening and prior is None):
                 raise RuntimeError(
                     f"missing accepted endpoint for {session_date}:{market}"
                 )
+            anchored = (prior_close_realized or {}).get((session_date, market))
+            if derived_opening:
+                # The scoped retained-book caller supplies the immediately
+                # preceding close. Its flat equity is a realized baseline,
+                # not a 09:01 position count, price, or observed mark.
+                initial_capital = float(closing["initial_capital_twd"])
+                if (anchored is None or not _retained_flat_anchor(prior, initial=initial_capital)
+                        or not _retained_flat_anchor(closing, initial=initial_capital)
+                        or prior.get("market") != market
+                        or not prior.get("session_date") or prior["session_date"] >= session_date
+                        or prior.get("minute") != f"{prior['session_date']}T13:30+08:00"
+                        or not math.isclose(anchored, float(prior["cumulative_realized_net_pnl_twd"]),
+                                            rel_tol=1e-12, abs_tol=1e-6)):
+                    raise RuntimeError(f"missing opening lacks exact flat close anchors: {session_date}:{market}")
+                anchored = float(prior["cumulative_realized_net_pnl_twd"])
+            else:
+                initial_capital = float(opening.get("initial_capital_twd") or 0.0)
+            revalue_opening = revalue_opening_marks or derived_opening
             mode_positions = list((positions.get(session_date) or {}).get(market) or ())
-            expected_open = int(opening.get("open_position_count") or 0)
+            expected_open = None if derived_opening else int(opening.get("open_position_count") or 0)
             events = session_fills.get((session_date, market), [])
             inventory = None
             if any(_is_entry_inventory_fill(event) for event in events):
@@ -1493,6 +1733,9 @@ def rebuild_strategy_marks(
                      for event in events],
                     market=market,
                 )
+            if derived_opening and (inventory is None or any(not event.get("fill_at") or
+                    _clock_instant(event["fill_at"]).astimezone(TAIPEI).date() != day for event in events)):
+                raise RuntimeError(f"missing opening requires a clocked retained fill book: {session_date}:{market}")
             # Exit-only legacy books have no entry clocks. Full append-only
             # books must prove the opening count from fills, not the final
             # all-day position archive (which may include later entries).
@@ -1520,7 +1763,7 @@ def rebuild_strategy_marks(
                     current_prices[symbol] = initial
                 minute_prices[symbol] = store.prices(symbol, session_date)
 
-            realized_baseline = float(opening.get("cumulative_realized_net_pnl_twd") or 0.0)
+            realized_baseline = float(opening.get("cumulative_realized_net_pnl_twd") or 0.0) if anchored is None else anchored
             for minute in _session_minutes(day):
                 clock = minute.strftime("%H:%M")
                 if clock == "09:00":
@@ -1533,10 +1776,17 @@ def rebuild_strategy_marks(
                     cutoff = _clock_instant(minute)
                     if existing is not None and clock in {"09:01", "13:30"}:
                         cutoff = max(cutoff, _clock_instant(existing.get("recorded_at") or cutoff))
-                    inventory.advance(cutoff, current_prices, price_times)
+                        if anchored is not None:
+                            _advance_endpoint_with_recorded_precision(
+                                inventory, cutoff, existing, current_prices, price_times, set(),
+                                realized_baseline=realized_baseline)
+                        else:
+                            inventory.advance(cutoff, current_prices, price_times)
+                    else:
+                        inventory.advance(cutoff, current_prices, price_times)
                     if clock == "09:01":
                         actual_open = len(inventory.positions)
-                        if expected_open != actual_open:
+                        if expected_open is not None and expected_open != actual_open:
                             raise RuntimeError(
                                 f"position count mismatch for {session_date}:{market}: "
                                 f"accepted={expected_open} reconstructed={actual_open}"
@@ -1544,9 +1794,15 @@ def rebuild_strategy_marks(
                         # A subrange can begin after prior realized gains;
                         # exits already included in its opening endpoint must
                         # not be counted twice.
-                        realized_baseline -= inventory.realized
+                        if anchored is None:
+                            realized_baseline -= inventory.realized
+                        elif opening is not None and not math.isclose(realized_baseline + inventory.realized,
+                                              float(opening["cumulative_realized_net_pnl_twd"]),
+                                              rel_tol=1e-12, abs_tol=1e-6):
+                            raise RuntimeError(f"opening fill-book accounting disagrees: {session_date}:{market}")
                     if clock == "13:30":
                         if (len(inventory.positions) != int(closing.get("open_position_count") or 0)
+                            or (derived_opening and inventory.cursor != len(inventory.events))
                             or not math.isclose(realized_baseline + inventory.realized,
                                                 float(closing.get("cumulative_realized_net_pnl_twd") or 0.0),
                                                 rel_tol=1e-12, abs_tol=1e-6)):
@@ -1562,7 +1818,7 @@ def rebuild_strategy_marks(
                     existing is not None
                     and (
                         clock == "13:30"
-                        or (clock == "09:01" and not revalue_opening_marks)
+                        or (clock == "09:01" and not revalue_opening)
                         or (clock != "09:01" and not recompute_existing_marks and (
                             not repair_unverified_existing
                             or historical_minute_mark_has_source(existing)
@@ -1573,7 +1829,9 @@ def rebuild_strategy_marks(
                     generated.append(dict(existing))
                     preserved_rows += 1
                     continue
-                if clock == "09:01" and revalue_opening_marks:
+                opening_overrides = {}
+                opening_cohorts = []
+                if clock == "09:01" and revalue_opening:
                     held_symbols = ({p["symbol"] for p in inventory.positions.values()}
                                     if inventory is not None else set(minute_prices))
                     missing_open = held_symbols - fresh_symbols
@@ -1590,10 +1848,29 @@ def rebuild_strategy_marks(
                             for p in inventory.positions.values() if p["symbol"] == symbol
                         )
                     }
-                    if missing_open - authorized_carry:
+                    unresolved = missing_open - authorized_carry
+                    if unresolved and allow_retained_first_bar_valuation and anchored is not None and inventory is not None:
+                        references = {symbol: store.first_observed_bar(symbol, session_date) for symbol in unresolved}
+                        if all(ref and minute_key < ref["source_minute"] <= f"{session_date}T13:30+08:00"
+                               for ref in references.values()):
+                            for identity, position in sorted(inventory.positions.items()):
+                                reference = references.get(position["symbol"])
+                                if reference is None:
+                                    continue
+                                price = float(reference["price"])
+                                if not math.isfinite(price) or price <= 0:
+                                    raise ValueError("retained later first bar has invalid price")
+                                opening_overrides[identity] = price
+                                opening_cohorts.append({"position_id": identity, "symbol": position["symbol"],
+                                    "signed_shares": position["signed_shares"], "entry_cost_price": position["inventory_basis_price"],
+                                    "remaining_entry_fee_twd": position["remaining_entry_fee_twd"],
+                                    "entry_at": inventory.entry_fallbacks[identity][1].isoformat(),
+                                    "reference_bar": reference, "valuation_price": price})
+                            unresolved = set()
+                    if unresolved:
                         raise RuntimeError(
                             f"missing completed 09:01 valuation bar for "
-                            f"{session_date}:{market}:{sorted(missing_open - authorized_carry)}"
+                            f"{session_date}:{market}:{sorted(unresolved)}"
                         )
                     opening_full_target_price_carries += len(authorized_carry)
                 if existing is not None:
@@ -1611,7 +1888,8 @@ def rebuild_strategy_marks(
                         remaining = abs(int(position["signed_shares"]))
                         signed = int(position["signed_shares"])
                         remaining_entry_fee = float(position["remaining_entry_fee_twd"])
-                        price = inventory.mark_price(position, current_prices, price_times)
+                        price = (opening_overrides[position["position_id"]] if position["position_id"] in opening_overrides
+                                 else inventory.mark_price(position, current_prices, price_times))
                     else:
                         position_id = str(position.get("position_id") or symbol)
                         exited_quantity, allocated_entry_fee = 0, 0.0
@@ -1654,7 +1932,6 @@ def rebuild_strategy_marks(
                 cumulative = (
                     realized_baseline + realized_this_session
                 )
-                initial_capital = float(opening.get("initial_capital_twd") or 0.0)
                 generated.append(
                     {
                         "recorded_at": minute.isoformat(timespec="seconds"),
@@ -1679,11 +1956,24 @@ def rebuild_strategy_marks(
                         "simulation_only": True,
                     }
                 )
-                if clock == "09:01" and revalue_opening_marks:
+                if clock == "09:01" and revalue_opening:
+                    if existing is not None:
+                        preserve_retained_endpoint_clock(generated[-1], existing)
+                    if opening_cohorts:
+                        policy = opening_assumption_policy(True)
+                        assumption = {"contract": policy["contract"], "market": market, "session_date": session_date,
+                            "minute": minute_key, "book_cutoff_at": cutoff.isoformat(), "cohorts": opening_cohorts,
+                            "market_price_verified": False, "execution_price": False, "broker_fill": False,
+                            "exchange_fill": False, "source_gaps_may_change_results": True,
+                            "uses_later_observation": True, "causal_0901_market_observation": False}
+                        generated[-1].update({policy["key"]: assumption, "valuation_source": policy["contract"],
+                            "valuation_stale": True, "provisional_minute_source_coverage": True,
+                            "source_gaps_may_change_results": True})
+                        first_bar_assumptions.append(assumption)
                     opening_revaluations.append({
                         "session_date": session_date,
                         "market": market,
-                        "before_equity_twd": float(opening["total_equity_twd"]),
+                        "before_equity_twd": None if derived_opening else float(opening["total_equity_twd"]),
                         "after_equity_twd": initial_capital + cumulative + open_net,
                     })
                 if existing is not None:
@@ -1713,6 +2003,7 @@ def rebuild_strategy_marks(
         "changed_equity_rows": changed_equity_rows,
         "maximum_equity_change_twd": maximum_equity_change_twd,
         "opening_full_target_fill_price_carried_symbol_days": opening_full_target_price_carries,
+        "retained_first_bar_assumptions": first_bar_assumptions,
         "rows_with_carried_prices": carried_rows,
         "minimum_fresh_trade_notional_coverage_ratio": min(fresh_ratios, default=1.0),
         "mean_fresh_trade_notional_coverage_ratio": (
@@ -1796,6 +2087,106 @@ def _clock_instant(value: str | datetime) -> datetime:
     if stamp.tzinfo is None or stamp.utcoffset() is None:
         raise ValueError("minute inventory clock requires a timezone")
     return stamp
+
+
+def _accepted_preterminal_rows(rows, terminal, before, after):
+    """Use the accepted before/after book, never an order ID alone, for recovery."""
+    cutoff = _clock_instant(terminal["fill_at"])
+    earlier = [row for row in rows if _clock_instant(row["fill_at"]) < cutoff]
+    entries = [row for row in earlier if _is_entry_inventory_fill(row)]
+    exits = [row for row in earlier if not _is_entry_inventory_fill(row)]
+    last_exit = _clock_instant(before["last_exit_at"]) if before.get("last_exit_at") else None
+    retained = [row for row in exits if last_exit is not None and _clock_instant(row["fill_at"]) <= last_exit]
+    if not exits or len(retained) == len(exits):
+        return []
+    superseded = [row for row in exits if last_exit is None or _clock_instant(row["fill_at"]) > last_exit]
+    # Only the interrupted passive exit path is understood here. Unexpected
+    # order types, overlapping clocks and ledger mismatches need separate proof.
+    if any(row.get("purpose") != "13_20_limit_filled" or row.get("simulation_only") is not True
+           or row.get("simulation_replay") is not False
+           or row.get("fill_contract") != "best_bid_for_sell_best_ask_for_buy"
+           or not row.get("order_id") or _clock_instant(row["fill_at"]) != _clock_instant(row["recorded_at"])
+           or _clock_instant(row["fill_at"]).astimezone(TAIPEI).time() < datetime_time(13, 20)
+           for row in superseded):
+        raise ValueError("unexpected preterminal paper row after the accepted exit")
+
+    qty = sum(row["quantity"] for row in entries)
+    reduced = sum(row["quantity"] for row in retained)
+    pnl = math.fsum(row["net_pnl_twd"] for row in retained)
+    entry_fee_left = math.fsum(row["fee_and_tax_twd"] for row in entries) - math.fsum(
+        row["entry_fee_allocated_twd"] for row in retained)
+    near = lambda x, y: math.isclose(float(x), float(y), rel_tol=1e-12, abs_tol=1e-6)
+    if (last_exit is not None and len([row for row in retained if _clock_instant(row["fill_at"]) == last_exit
+            and row["quantity"] == before["last_exit_quantity"] and row["price"] == before["last_exit_price"]]) != 1
+            or qty != before["filled_shares"] or qty != after["filled_shares"]
+            or not 0 < qty - reduced == abs(before["signed_shares"]) == terminal["quantity"]
+            or after["signed_shares"] != 0 or after.get("terminal_close_receipt") != terminal.get("terminal_close_receipt")
+            or not near(entry_fee_left, before["remaining_entry_fee_twd"])
+            or not near(pnl, before["realized_net_pnl_twd"])
+            or not near(entry_fee_left, terminal["entry_fee_allocated_twd"])
+            or not near(pnl + terminal["net_pnl_twd"], after["realized_net_pnl_twd"])):
+        raise ValueError("preterminal rows do not reconcile to the published before/after paper book")
+    return superseded
+
+
+def project_committed_minute_fills(root, raw_rows, *, state, start, end):
+    """Bind valuation to committed fills while preserving every raw row/clock."""
+    from stockagent.live import paper_mode_commit as financial
+    from stockagent.live.paper_mode_snapshot import expand_paper_state
+
+    decisions = financial.committed_recognition_decisions(root, state=state)
+    scoped = [(reference, decision) for reference, decision in decisions
+              if any(_in_range(row["session_date"], start, end)
+                     for row in decision["observed"]["fills.jsonl"]["selected"])]
+    if not scoped:
+        return raw_rows, None
+    recognized = financial.recognition_rows_from_decisions(scoped)["fills.jsonl"]
+    matched = {row["position_id"] for row in recognized.values()}
+    by_position = defaultdict(list)
+    projected = []
+    for row in raw_rows:
+        if not financial.recognized_event(recognized, row):
+            continue
+        projected.append(row)
+        if row.get("position_id") in matched:
+            by_position[row["position_id"]].append(row)
+
+    rejected = set()
+    proof = []
+    for reference, decision in scoped:
+        if (not isinstance(decision.get("id"), str) or not decision["id"].isalnum()
+                or len(decision["id"]) != 32):
+            raise ValueError("invalid paper financial commit identity")
+        receipt = _read_json(root / "financial_commits" / f'{decision["id"]}.json')
+        market = decision["market"]
+        if (receipt.get("status"), receipt.get("contract"), receipt.get("id"), receipt.get("market"),
+                receipt.get("decision"), receipt.get("broker_fill_claimed")) != (
+                "published", financial.CONTRACT, decision["id"], market, reference["decision"], False):
+            raise ValueError("missing published receipt for retained terminal valuation")
+        before, after = (expand_paper_state(decision[key], root)["modes"][market]["positions"]
+                         for key in ("before", "after"))
+        for terminal in decision["observed"]["fills.jsonl"]["selected"]:
+            position = terminal["position_id"]
+            rows = by_position[position]
+            if rows.count(terminal) != 1:
+                raise ValueError("committed terminal fill is missing or duplicated in the retained prefix")
+            if any((row.get("market"), row.get("session_date"), row.get("symbol")) != (
+                    market, terminal["session_date"], terminal["symbol"]) for row in rows):
+                raise ValueError("retained terminal cohort identity changed")
+            for row in _accepted_preterminal_rows(rows, terminal, before[position], after[position]):
+                identity = (row["order_id"], row["recorded_at"])
+                if identity in rejected:
+                    raise ValueError("ambiguous interrupted paper exit identity")
+                rejected.add(identity)
+                proof.append({"position_id": position, "order_id": identity[0], "recorded_at": identity[1],
+                              "commit_id": decision["id"], "sha256": hashlib.sha256(
+                                  json.dumps(row, sort_keys=True, allow_nan=False).encode()).hexdigest()})
+    return [row for row in projected if (row.get("order_id"), row.get("recorded_at")) not in rejected], {
+        "contract": "committed_paper_minute_fill_projection_v1",
+        "recognized_duplicate_rows_excluded": len(raw_rows) - len(projected),
+        "uncommitted_passive_exits": proof, "raw_rows_preserved": True,
+        "financial_journals_changed": False,
+    }
 
 
 def _is_legacy_0901_fill(event: Mapping[str, Any]) -> bool:
@@ -1984,6 +2375,42 @@ class _ImmutableMinuteInventory:
         return price
 
 
+RETAINED_ENDPOINT_CLOCK_CONTRACT = "retained_endpoint_recorded_clock_v1"
+
+
+def retained_endpoint_clock(existing: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Separate a valuation's replay label from its original clock precision."""
+    raw = existing.get("recorded_at")
+    clock = existing.get("retained_endpoint_clock")
+    if clock is not None:
+        if (not isinstance(clock, Mapping)
+                or set(clock) != {"contract", "recorded_at", "native_second_precision"}
+                or clock.get("contract") != RETAINED_ENDPOINT_CLOCK_CONTRACT
+                or clock.get("recorded_at") != raw
+                or type(clock.get("native_second_precision")) is not bool):
+            raise ValueError("invalid retained endpoint clock lineage")
+        result = dict(clock)
+    elif isinstance(raw, str):
+        result = {"contract": RETAINED_ENDPOINT_CLOCK_CONTRACT, "recorded_at": raw,
+            "native_second_precision": existing.get("historical_minute_replay") is not True}
+    else:
+        return None
+    _clock_instant(raw)  # Reject malformed clocks, never invent one.
+    seconds = (len(raw) >= 20 and raw[16:17] == ":" and raw[19:20] in {"+", "-", "Z"})
+    if clock is not None and result["native_second_precision"] and not seconds:
+        raise ValueError("fractional retained endpoint clock cannot widen to a second")
+    result["native_second_precision"] = bool(result["native_second_precision"] and seconds)
+    return result
+
+
+def preserve_retained_endpoint_clock(row: dict, original: Mapping[str, Any]) -> None:
+    """Keep the source observation clock when rebuilding only its valuation."""
+    clock = retained_endpoint_clock(original)
+    if clock is not None:
+        row["recorded_at"] = original["recorded_at"]
+        row["retained_endpoint_clock"] = clock
+
+
 def _advance_endpoint_with_recorded_precision(
     inventory: _ImmutableMinuteInventory,
     cutoff: datetime,
@@ -1991,6 +2418,7 @@ def _advance_endpoint_with_recorded_precision(
     prices: dict,
     price_times: dict,
     new_entries: set,
+    *, realized_baseline: float = 0.0,
 ) -> bool:
     """Resolve a second-truncated mark only when its inventory is unique.
 
@@ -2003,7 +2431,8 @@ def _advance_endpoint_with_recorded_precision(
     """
     inventory.advance(cutoff, prices, price_times, new_entries)
     raw = existing.get("recorded_at")
-    if not (existing.get("historical_minute_replay") is not True
+    clock = retained_endpoint_clock(existing)
+    if not (clock is not None and clock["native_second_precision"]
             and isinstance(raw, str) and len(raw) >= 20
             and raw[16:17] == ":" and raw[19:20] in {"+", "-", "Z"}
             and _clock_instant(raw) == cutoff):
@@ -2023,7 +2452,7 @@ def _advance_endpoint_with_recorded_precision(
     def matches() -> bool:
         count = sum(bool(position.get("signed_shares")) for position in trial.positions.values())
         return (math.isclose(float(count), expected_count, rel_tol=1e-12, abs_tol=1e-6)
-                and math.isclose(trial.realized, expected_realized, rel_tol=1e-12, abs_tol=1e-6))
+                and math.isclose(realized_baseline + trial.realized, expected_realized, rel_tol=1e-12, abs_tol=1e-6))
 
     matches_at = [cutoff] if matches() else []
     while trial.cursor < len(trial.events) and trial._event_times[trial.cursor] < end:
@@ -2078,9 +2507,9 @@ def recover_proven_cash_session_marks(
 ):
     """Derive missing cash-account valuations, never missing executions.
 
-    Only entirely absent interior sessions qualify. The immutable fill book,
-    flat preceding close, following opening and absence of orders/events must
-    agree. No quote provider's missing rows are interpreted as zero trading.
+    Recover a wholly absent cash session, or its 09:01 valuation alone if the
+    committed book was flat then and the session's accepted close reconciles.
+    No quote provider's missing rows are interpreted as zero trading.
     """
     days = list(completed_sessions)
     if (len(days) < 3 or days != sorted(set(days)) or not expected_markets
@@ -2088,22 +2517,28 @@ def recover_proven_cash_session_marks(
             or reconstructed_at.tzinfo is None):
         raise ValueError("cash-session recovery requires an exact completed-session and mode scope")
     start, end = date.fromisoformat(days[0]), date.fromisoformat(days[-1])
-    if any(date.fromisoformat(day) >= reconstructed_at.astimezone(TAIPEI).date() for day in days):
-        raise ValueError("cash-session recovery is completed-session only")
     selected = {(row["market"], row["minute"]): row for row in source_rows
                 if row.get("session_date") in days and row.get("market") in expected_markets}
     missing = missing_accepted_endpoints(source_rows, start=start, end=end,
         expected_sessions=days, expected_markets=expected_markets)
     gaps = {(row["market"], row["session_date"]) for row in missing}
     if not gaps:
-        return list(source_rows), {"contract": CASH_GAP_RECOVERY_CONTRACT, "sessions": [], "generated_rows": 0}
+        return list(source_rows), {"contract": CASH_GAP_RECOVERY_CONTRACT, "sessions": [], "generated_rows": 0,
+            "reconstructed_at": reconstructed_at.isoformat(timespec="microseconds")}
     recorded_sessions = {(row.get("market"), row.get("session_date")) for row in source_rows}
-    gap_days = {day for _market, day in gaps}
+    opening_only, cash_sessions = set(), set()
     for gap in missing:
         market, day = gap["market"], gap["session_date"]
-        if (gap["missing_clocks"] != ["09:01", "13:30"] or day in {days[0], days[-1]}
-                or (market, day) in recorded_sessions):
-            raise RuntimeError(f"cash recovery requires a wholly absent interior session: {day}:{market}")
+        if date.fromisoformat(day) >= reconstructed_at.astimezone(TAIPEI).date():
+            raise ValueError("cash-session recovery is completed-session only")
+        if gap["missing_clocks"] == ["09:01"] and day != days[0]:
+            opening_only.add((market, day))
+        elif (gap["missing_clocks"] == ["09:01", "13:30"] and day not in {days[0], days[-1]}
+                and (market, day) not in recorded_sessions):
+            cash_sessions.add((market, day))
+        else:
+            raise RuntimeError(f"cash recovery requires a wholly absent interior session or a missing flat opening: {day}:{market}")
+    gap_days = {day for _market, day in cash_sessions}
     # Both declared session and original local clock can expose a misdated
     # accounting row. Global events on a candidate day are not ignored.
     for row in chain(fill_rows, activity_rows):
@@ -2112,7 +2547,7 @@ def recover_proven_cash_session_marks(
         for field in ("fill_at", "recorded_at"):
             if row.get(field):
                 observed.add(_clock_instant(row[field]).astimezone(TAIPEI).date().isoformat())
-        if (any((market, day) in gaps for day in observed) if market else bool(observed & gap_days)):
+        if (any((market, day) in cash_sessions for day in observed) if market else bool(observed & gap_days)):
             raise RuntimeError("cash recovery encountered recorded order, fill or account activity")
     recovered, proofs, fill_clock_resolutions = [], [], []
     for market in sorted({name for name, _day in gaps}):
@@ -2137,9 +2572,11 @@ def recover_proven_cash_session_marks(
         prices, times, entries = {}, {}, set()
         for _name, day in sorted(pair for pair in gaps if pair[0] == market):
             index = days.index(day)
-            previous, following = days[index - 1], days[index + 1]
+            previous = days[index - 1]
+            just_open = (market, day) in opening_only
             before = selected.get((market, f"{previous}T13:30+08:00"))
-            after = selected.get((market, f"{following}T09:01+08:00"))
+            after = selected.get((market, f"{day}T13:30+08:00" if just_open else
+                                  f"{days[index + 1]}T09:01+08:00"))
             if before is None or after is None:
                 raise RuntimeError("cash recovery requires both adjacent accepted account anchors")
             initial = float(mode["initial_capital_twd"])
@@ -2163,18 +2600,20 @@ def recover_proven_cash_session_marks(
                     raise RuntimeError("cash recovery anchor disagrees with the retained fill book")
             check_anchor(before, flat=True)
             realized = inventory.realized
-            for clock in ("09:01", "13:30"):
+            for clock in (("09:01",) if just_open else ("09:01", "13:30")):
                 inventory.advance(f"{day}T{clock}:00+08:00", prices, times, entries)
                 if inventory.positions or inventory.realized != realized:
                     raise RuntimeError("cash recovery found held inventory or changed realized accounting")
-            check_anchor(after, flat=False)
+            check_anchor(after, flat=just_open)
             proof = {"market": market, "session_date": day,
-                "prior_close": dict(before), "following_open": dict(after),
+                "prior_close": dict(before),
+                **({"same_session_close": dict(after), "recovery_scope": "flat_0901_only"}
+                   if just_open else {"following_open": dict(after), "recorded_paper_activity_count": 0}),
                 "cumulative_realized_net_pnl_twd": realized, "total_equity_twd": initial + realized,
-                "recorded_paper_activity_count": 0, "market_zero_volume_claimed": False,
+                "market_zero_volume_claimed": False,
                 "missing_signal_replay_performed": False}
             proofs.append(proof)
-            for minute in _session_minutes(date.fromisoformat(day))[1:]:
+            for minute in _session_minutes(date.fromisoformat(day))[1:2 if just_open else None]:
                 recovered.append({"market": market, "session_date": day,
                     "minute": minute.isoformat(timespec="minutes"),
                     "recorded_at": minute.isoformat(timespec="seconds"),
@@ -2200,9 +2639,203 @@ def recover_proven_cash_session_marks(
         "archived_terminal_fill_clock_resolutions": fill_clock_resolutions}
 
 
+RETAINED_FLAT_GAP_CONTRACT = "retained_flat_minute_gaps_from_committed_fills_v1"
+
+
+def _complete_accepted_mark_group(rows, day):
+    expected = {point.isoformat(timespec="minutes") for point in _session_minutes(date.fromisoformat(day))[1:]}
+    return set(rows) == expected and all(
+        historical_minute_mark_has_source(row) or (
+            key[11:16] == "09:01" and any(row.get(opening_assumption_policy(first)["key"])
+                                          for first in (False, True))) or key[11:16] == "13:30"
+        for key, row in rows.items())
+
+
+def retained_flat_gap_scope(source_rows, *, sessions, markets):
+    source = defaultdict(dict)
+    for row in source_rows:
+        if row.get("market") in markets:
+            source[row["session_date"], row["market"]][row["minute"]] = row
+    targets = [(day, market) for day in sessions for market in sorted(markets)
+               if not _complete_accepted_mark_group(source[day, market], day)]
+    return source, targets
+
+
+def _retained_flat_anchor(row, *, initial):
+    return (row is not None and row.get("open_position_count") == 0
+            and float(row["initial_capital_twd"]) == initial
+            and not any(float(row.get(key) or 0) for key in (
+                "open_net_liquidation_pnl_twd", "cumulative_carry_cost_twd", "cumulative_corporate_action_net_twd",
+                "corporate_action_payable_twd", "corporate_action_receivable_twd"))
+            and math.isclose(float(row["total_equity_twd"]), initial + float(row["cumulative_realized_net_pnl_twd"]),
+                             rel_tol=1e-12, abs_tol=1e-6))
+
+
+def _prior_session_nontrade_note(row, day):
+    """A late record for a prior session is not a new cash-session execution."""
+    if (row.get("event") != "nontrade_last_observed_accounting_settlement"
+            or row.get("contract") != "last_observed_trade_nonexecution_book_settlement_v1"
+            or row.get("simulation_only") is not True or row.get("simulated_order") is not False
+            or any(row.get(key) is not False for key in ("simulated_fill", "broker_fill", "exchange_fill"))):
+        return False
+    effective = _clock_instant(row["accounting_at"]).astimezone(TAIPEI)
+    evidence = row.get("official_close_evidence") or {}
+    recorded = _clock_instant(row["recorded_at"]).astimezone(TAIPEI)
+    return (effective.date().isoformat() == row.get("session_date") == evidence.get("session_date")
+            and effective.time() == SESSION_CLOSE and effective <= recorded
+            and effective.date().isoformat() < day == recorded.date().isoformat()
+            and recorded.time() < STRATEGY_ENTRY and not row.get("fill_at"))
+
+
+def rebuild_retained_flat_gaps(source, targets, *, sessions, state, positions, fills, activity, store, reconstructed_at):
+    """Repair only incomplete sessions with verified flat boundary accounts."""
+    if reconstructed_at.tzinfo is None or sessions != sorted(set(sessions)):
+        raise ValueError("flat-gap reconstruction requires ordered sessions and an exact observation clock")
+    days = {day: i for i, day in enumerate(sessions)}
+    required = defaultdict(set)
+    output = {}
+    proofs = []
+    first_bar_assumptions = []
+    order_rows = defaultdict(list)
+    for row in fills:
+        order_rows[row.get("session_date"), row.get("market")].append(row)
+    target_set = set(targets)
+    # Wholly absent sessions require an explicit no-activity proof; a retained
+    # traded session with a 09:01 hole uses its opening inventory proof instead.
+    late_notes = Counter()
+    for row in activity:
+        market = row.get("market")
+        fact_days = {str(row.get("session_date") or "")}
+        for field in ("recorded_at", "fill_at", "accounting_at"):
+            if row.get(field):
+                fact_days.add(_clock_instant(row[field]).astimezone(TAIPEI).date().isoformat())
+        for day in fact_days:
+            candidates = [(day, market)] if market else [(day, key) for key in state["modes"]]
+            for key in candidates:
+                if key not in target_set:
+                    continue
+                if row.get("event") == "nontrade_last_observed_accounting_settlement" and row.get("session_date") == day:
+                    raise ValueError(f"incomplete retained session has nontrade accounting: {key}")
+                if not source[key]:
+                    if _prior_session_nontrade_note(row, day):
+                        late_notes[key] += 1
+                    else:
+                        raise ValueError(f"missing retained cash session has recorded activity: {key}")
+    for day, market in targets:
+        mode = state["modes"][market]
+        i = days[day]
+        if not i or any(mode.get(key) for key in ("corporate_action_ledger", "carry_cost_ledger",
+                "share_replacement_ledger", "research_close_expense_ledger")):
+            raise ValueError(f"cannot infer retained flat accounting for {day}:{market}")
+        d = date.fromisoformat(day)
+        if datetime.combine(d, SESSION_CLOSE, tzinfo=TAIPEI) >= reconstructed_at:
+            raise ValueError("retained gaps require a completed session")
+        initial = float(mode["initial_capital_twd"])
+        prefix = sessions[i - 1]
+        prior = source[prefix, market].get(f"{prefix}T13:30+08:00")
+        if not _retained_flat_anchor(prior, initial=initial):
+            raise ValueError(f"missing or nonflat previous close: {day}:{market}")
+        baseline = float(prior["cumulative_realized_net_pnl_twd"])
+        rows = dict(source[day, market])
+        trade_rows = order_rows[day, market]
+        held = positions.get(day, {}).get(market, [])
+        for position in held:
+            required[position["symbol"]].add(day)
+        kind = "repair_interior"
+        following_boundary = None
+        def cash_point(clock):
+            minute = f"{day}T{clock}"
+            return {**{name: prior[name] for name in ("market", "total_equity_twd", "initial_capital_twd",
+                        "cumulative_realized_net_pnl_twd", "open_net_liquidation_pnl_twd", "open_position_count")},
+                    "minute": minute + "+08:00", "session_date": day, "recorded_at": minute + ":00+08:00",
+                    "reconstructed_at": reconstructed_at.isoformat(timespec="microseconds"),
+                    "timestamp_semantics": "derived_account_valuation_minute_not_historical_observation",
+                    "simulation_only": True, "historical_minute_replay": True,
+                    "minute_valuation_contract": MINUTE_CONTRACT, "valuation_source": RETAINED_FLAT_GAP_CONTRACT,
+                    "valuation_executable": False, "stale_position_count": 0, "valuation_stale": False,
+                    "fresh_trade_position_count": 0, "last_trade_carried_position_count": 0,
+                    "missing_price_position_count": 0, "fresh_trade_notional_coverage_ratio": 1.0}
+        opening = f"{day}T09:01+08:00"
+        closing = f"{day}T13:30+08:00"
+        if not rows:
+            if trade_rows or held or i + 1 >= len(sessions):
+                raise ValueError(f"cannot derive absent cash session with unresolved inventory: {day}:{market}")
+            following = sessions[i + 1]
+            after = source[following, market].get(f"{following}T09:01+08:00")
+            if after is None:
+                raise ValueError(f"absent cash session lacks its following opening: {day}:{market}")
+            next_book = _ImmutableMinuteInventory(
+                {row["position_id"]: row for row in positions.get(following, {}).get(market, ())},
+                [row | {"clock": row["fill_at"]} for row in order_rows[following, market]], market=market)
+            _advance_endpoint_with_recorded_precision(next_book,
+                max(_clock_instant(after["minute"]), _clock_instant(after["recorded_at"])),
+                after, {}, {}, set(), realized_baseline=baseline)
+            following_boundary = "following_open_and_exact_fills"
+            if (len(next_book.positions) != after["open_position_count"] or not math.isclose(
+                    baseline + next_book.realized, float(after["cumulative_realized_net_pnl_twd"]),
+                    rel_tol=1e-12, abs_tol=1e-6)):
+                # Some already accepted opening marks use a broader legacy
+                # within-minute clock. The following flat close can certify
+                # the gap independently, but only against its full fill book.
+                later_close = source[following, market].get(f"{following}T13:30+08:00")
+                if not _retained_flat_anchor(later_close, initial=initial):
+                    raise ValueError(f"absent cash session lacks matching following realized equity: {day}:{market}")
+                _advance_endpoint_with_recorded_precision(next_book,
+                    max(_clock_instant(later_close["minute"]), _clock_instant(later_close["recorded_at"])),
+                    later_close, {}, {}, set(), realized_baseline=baseline)
+                if next_book.positions or not math.isclose(baseline + next_book.realized,
+                        float(later_close["cumulative_realized_net_pnl_twd"]), rel_tol=1e-12, abs_tol=1e-6):
+                    raise ValueError(f"absent cash session lacks matching following realized equity: {day}:{market}")
+                following_boundary = "following_close_and_exact_fills"
+            rows = {opening: cash_point("09:01"), closing: cash_point("13:30")}
+            kind = "cash_session"
+        if opening not in rows:
+            if any(_clock_instant(row["fill_at"]) <= _clock_instant(opening) for row in trade_rows):
+                kind = "retained_fill_opening"
+            else:
+                rows[opening] = cash_point("09:01")
+                kind = "flat_opening"
+        if not _retained_flat_anchor(rows.get(closing), initial=initial):
+            raise ValueError(f"retained closing account is not flat: {day}:{market}")
+        if not trade_rows and (held or any(not _retained_flat_anchor(rows[key], initial=initial)
+                or not math.isclose(baseline, float(rows[key]["cumulative_realized_net_pnl_twd"]), rel_tol=1e-12, abs_tol=1e-6)
+                for key in (opening, closing))):
+            raise ValueError(f"cash endpoints disagree with the preserved prior close: {day}:{market}")
+        for value in held:
+            if not store.prices(value["symbol"], day):
+                raise ValueError(f"missing retained minute source: {day}:{market}:{value['symbol']}")
+        rebuilt, stats = rebuild_strategy_marks(list(rows.values()), {day: {market: held}}, store,
+            start=d, end=d, fill_rows=trade_rows, repair_unverified_existing=True,
+            revalue_opening_marks=opening in rows and not historical_minute_mark_has_source(rows[opening]),
+            prior_close_realized={(day, market): baseline}, allow_retained_first_bar_valuation=True,
+            missing_opening_prior_closes={(day, market): prior} if kind == "retained_fill_opening" else None)
+        first_bar_assumptions.extend(stats["retained_first_bar_assumptions"])
+        for row in rebuilt:
+            if source[day, market].get(row["minute"]) != row:
+                row.update(reconstructed_at=reconstructed_at.isoformat(timespec="microseconds"),
+                    timestamp_semantics="derived_account_valuation_minute_not_historical_observation",
+                    margin_carry_contract=mode.get("margin_carry_contract"),
+                    odd_lot_execution_policy=mode.get("odd_lot_execution_policy"))
+        result = {row["minute"]: row for row in rebuilt}
+        if (not _complete_accepted_mark_group(result, day)
+                or kind != "cash_session" and result[closing] != rows[closing]):
+            raise ValueError(f"retained repaired minute grid or close differs: {day}:{market}")
+        source[day, market] = output[day, market] = result
+        proofs.append({"market": market, "session_date": day, "recovery_kind": kind,
+                       "retained_fill_count": len(trade_rows), "prior_flat_realized_twd": baseline,
+                       "closing_realized_twd": rows[closing]["cumulative_realized_net_pnl_twd"],
+                       "past_nontrade_records_not_new_activity": late_notes[day, market],
+                       "following_boundary_proof": following_boundary})
+    store.assert_sources_unchanged()
+    return output, {"contract": RETAINED_FLAT_GAP_CONTRACT, "scopes": proofs,
+                    "retained_first_bar_assumptions": first_bar_assumptions,
+                    "source_coverage": store.coverage(required), "financial_journals_changed": False}
+
+
 def validate_carried_endpoint_accounting(
     source_rows, positions, *, state, fill_rows, start, end, collect_failures=False,
     repair_opening_targets: set[tuple[str, str]] | None = None,
+    recorded_endpoint_sources: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Check retained endpoint clocks and inventory before loading prices.
 
@@ -2253,9 +2886,16 @@ def validate_carried_endpoint_accounting(
                     continue
                 cutoff = _clock_instant(f"{day}T{label}:00+08:00")
                 cutoff = max(cutoff, _clock_instant(existing.get("recorded_at") or cutoff))
+                original = (recorded_endpoint_sources or {}).get((market, key))
+                if original is not None:
+                    if (existing.get("recorded_at") != original.get("recorded_at")
+                            or (existing.get("retained_endpoint_clock") is not None
+                                and existing["retained_endpoint_clock"] != retained_endpoint_clock(original))):
+                        raise ValueError("retained endpoint clock differs from its immutable source")
                 try:
                     reconciled += _advance_endpoint_with_recorded_precision(
-                        inventory, cutoff, existing, prices, price_times, new_entries)
+                        inventory, cutoff, original if original is not None else existing,
+                        prices, price_times, new_entries)
                 except RuntimeError as exc:
                     if not collect_failures or not str(exc).startswith("ambiguous second-precision endpoint"):
                         raise
@@ -2496,6 +3136,7 @@ def rebuild_carried_strategy_marks(
                         repaired_openings.append({"market": market, "session_date": day,
                                                   "prior_accounting": prior,
                                                   "reconstructed_accounting": {field: row[field] for field in sorted(differences)}})
+                        preserve_retained_endpoint_clock(row, existing)
                     elif (key[11:16] == "09:01" and revalue_opening_marks
                             and (cost_cohorts or not historical_minute_mark_has_source(existing))):
                         missing_open = sorted({book[identity]["symbol"] for identity in new_entries_this_day
@@ -2507,6 +3148,7 @@ def rebuild_carried_strategy_marks(
                             )
                         row["opening_mark_revalued_from_completed_bar"] = not bool(cost_cohorts)
                         row["accepted_endpoint_accounting_verified"] = True
+                        preserve_retained_endpoint_clock(row, existing)
                     else:
                         row = dict(existing)
                         row["accepted_endpoint_accounting_verified"] = True
@@ -2978,6 +3620,28 @@ def _benchmark_minute_row(
     return row
 
 
+def _prior_causal_stock_reference(opening: Mapping[str, Any], day: date) -> tuple[float, str]:
+    """At 09:00 a retrospective daily open is not a timestamped first trade."""
+    previous = opening.get("daily_return_previous_close")
+    prior_day = date.fromisoformat(str(opening.get("daily_return_previous_close_date") or ""))
+    if prior_day >= day or previous is None or not math.isfinite(float(previous)) or float(previous) <= 0:
+        raise ValueError("no dated positive previous close before stock benchmark open")
+    actions = opening.get("applied_corporate_actions")
+    if not isinstance(actions,list):
+        raise ValueError("stock benchmark ex-date record unavailable at open")
+    factor = 1.
+    for event in actions:
+        if event["date"] == day.isoformat():
+            old, ref = float(event["previous_close"]), float(event["reference_price"])
+            if not (math.isfinite(old) and math.isfinite(ref) and old>0 and ref>0):
+                raise ValueError("invalid dated stock benchmark ex-date reference")
+            factor *= old/ref
+    if not math.isfinite(factor) or factor <= 0:
+        raise ValueError("invalid cumulative stock benchmark ex-date reference")
+    return (float(previous)/factor, "official_ex_date_adjusted_prior_close_before_first_observed_minute"
+            if factor!=1. else "previous_session_close_before_first_observed_minute")
+
+
 def rebuild_benchmark_history(
     source: dict[str, Any],
     store: MinutePriceStore,
@@ -3017,11 +3681,15 @@ def rebuild_benchmark_history(
                     f"missing stock benchmark endpoint: {session_date}:{benchmark_id}"
                 )
             prices = store.prices(symbol, session_date)
-            current = float(opening["last_mark_price"])
+            current, prior_source = _prior_causal_stock_reference(opening, day)
+            last_bar_end = None
             for minute in _session_minutes(day):
                 clock = minute.strftime("%H:%M")
                 if clock == "09:00":
-                    generated.append(dict(opening))
+                    row = _benchmark_minute_row(opening,minute=minute,price=current,fresh=False)
+                    row.update(source=prior_source,valuation_source=prior_source,last_quote_at=None,
+                               last_observed_minute=None, source_previous_close_date=opening["daily_return_previous_close_date"])
+                    generated.append(row)
                     continue
                 if clock == "13:30":
                     generated.append(dict(closing))
@@ -3030,13 +3698,16 @@ def rebuild_benchmark_history(
                 fresh = value is not None
                 if fresh:
                     current = float(value)
+                    last_bar_end = minute.isoformat(timespec="minutes")
                 else:
                     carried_rows += 1
-                generated.append(
-                    _benchmark_minute_row(
-                        opening, minute=minute, price=current, fresh=fresh
-                    )
-                )
+                row = _benchmark_minute_row(opening,minute=minute,price=current,fresh=fresh)
+                # OHLC supplies a completed-bar clock, not a timestamped bid/ask.
+                row.update(last_quote_at=None,last_observed_minute=last_bar_end)
+                if last_bar_end is None:
+                    row.update(source=prior_source,valuation_source=prior_source,
+                               source_previous_close_date=opening["daily_return_previous_close_date"])
+                generated.append(row)
     output = dict(source)
     output_marks = outside_or_other + generated
     output_marks.sort(
@@ -3060,8 +3731,8 @@ def rebuild_benchmark_history(
         "schema_version": 1,
         "contract": MINUTE_CONTRACT,
         "stock_marks": "right-labelled Shioaji historical 1m close; no interpolation",
-        "missing_trade_minutes": "carry the latest observed trade/open and disclose the carry",
-        "accepted_endpoints": "09:00 and 13:30 marks are preserved",
+        "missing_trade_minutes": "use dated prior close with official ex-date adjustments before the first completed observation; thereafter carry the last observed price",
+        "accepted_endpoints": "09:00 is a prior-session non-executable valuation; 13:30 keeps the official closing valuation",
         "historical_marks_are_executable_quotes": False,
     }
     expected = len(session_dates) * len(stock_ids) * 271
@@ -3155,6 +3826,8 @@ def parse_args() -> argparse.Namespace:
                         help="Reconcile all interior marks with entry/exit fills and source minute prices.")
     parser.add_argument("--revalue-carried-marks", action="store_true",
                         help="Revalue carried inventory from immutable fills/actions; preserve accepted endpoints and every execution.")
+    parser.add_argument("--verified-flat-session-window", action="store_true",
+                        help="Isolated incremental valuation only after complete fills/events prove a zero opening book and no actions/costs.")
     parser.add_argument("--repair-replayed-opening-endpoint", action="append", default=[],
                         metavar="MARKET:YYYY-MM-DD",
                         help="Stage an explicitly selected inconsistent historical 09:01 projection; never publish directly.")
@@ -3529,6 +4202,10 @@ def main() -> None:
         raise ValueError("first-bar assumption requires isolated exact-scope valuation, no cost policy, publication or causal parity claim")
     preserve_component = bool(getattr(args, "preserve_addition_component", False))
     recover_cash = bool(getattr(args, "recover_proven_cash_sessions", False))
+    flat_window = bool(getattr(args, "verified_flat_session_window", False))
+    if flat_window and (not args.simulation or args.publish or not expected_scope or args.revalue_carried_marks
+                        or preserve_component or recover_cash or args.validate_existing_strategy_marks):
+        raise ValueError("verified flat window requires isolated exact-scope reconstruction, never publication or carried revaluation")
     if (preserve_component or recover_cash) and (
             not args.simulation or args.publish or not expected_scope or not args.revalue_carried_marks):
         raise ValueError("additive component/cash recovery requires isolated simulation, exact scope and no direct publication")
@@ -3553,7 +4230,7 @@ def main() -> None:
     accounting_signature = _carried_accounting_signature(args.state_dir, end) if args.revalue_carried_marks else None
     if args.revalue_carried_marks and (not has_margin_carry or args.validate_existing_strategy_marks):
         raise ValueError("carried revaluation requires its own explicit inventory contract")
-    if has_margin_carry and (not (args.validate_existing_strategy_marks or args.revalue_carried_marks)
+    if has_margin_carry and (not (args.validate_existing_strategy_marks or args.revalue_carried_marks or flat_window)
             or args.repair_terminal_only or args.repair_unverified_strategy_marks):
         raise RuntimeError(
             "margin-carry histories require the canonical stateful open-price replay; "
@@ -3638,7 +4315,17 @@ def main() -> None:
     if work_state is None:
         work_state = _read_json(args.state_dir / "state.json")
     source_fills = _read_jsonl(args.state_dir / "fills.jsonl")
+    committed_fill_projection = None
+    if args.revalue_carried_marks:
+        source_fills, committed_fill_projection = project_committed_minute_fills(
+            args.state_dir, source_fills, state=work_state, start=start, end=end)
     positions = load_positions(args.state_dir, start=start, end=end, fill_rows=source_fills)
+    flat_window_proof = None
+    if flat_window:
+        from stockagent.live.paper_journal import open_paper_journal
+        with open_paper_journal(args.state_dir / "events.jsonl", "r") as stream:
+            flat_window_proof = verify_flat_session_window(state=work_state, fill_rows=source_fills,
+                event_rows=(json.loads(line) for line in stream), start=start, end=end)
     if preserve_component:
         source_fills = [row for row in source_fills if row.get("market") != added]
         positions = {day: {m: values for m, values in modes.items() if m != added}
@@ -3885,6 +4572,7 @@ def main() -> None:
         "end_date": end.isoformat(),
         "minute_contract": MINUTE_CONTRACT,
         "linear_interpolation_used": False,
+        "verified_flat_session_window": flat_window_proof,
         "carried_inventory_marks_preserved": has_margin_carry and not args.revalue_carried_marks,
         "carried_inventory_revalued_from_unchanged_executions": args.revalue_carried_marks,
         "independent_carried_valuation_parity_required": args.require_revaluation_parity,
@@ -3993,6 +4681,7 @@ def main() -> None:
         },
         "strategy": strategy_stats,
         "cash_account_gap_recovery": cash_recovery,
+        "committed_minute_fill_projection": committed_fill_projection,
         "independently_preserved_addition_component": component_proof,
         "carried_endpoint_accounting_preflight": endpoint_preflight,
         "benchmarks": benchmark_stats,

@@ -22,7 +22,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from stockagent.live.dashboard_updates import metadata_signature  # noqa: E402
-from stockagent.live.data_monitor_record_store import cache_file, stable_record_cache_bytes  # noqa: E402
+from stockagent.live.data_monitor_record_store import cache_file, read_record_cache, stable_record_cache_bytes  # noqa: E402
 from stockagent.live.data_monitor_dashboard import _MARKET_CATEGORY_LABELS  # noqa: E402
 from stockagent.live.data_monitor_feature_receipt import (  # noqa: E402
     feature_observation_binding,
@@ -33,6 +33,7 @@ from stockagent.live.data_monitor_feature_receipt import (  # noqa: E402
 from stockagent.live.data_monitor_inventory import (  # noqa: E402
     InventorySnapshot,
     _bound_dataset_memberships,
+    _cache_signature,
     _membership_fingerprint,
     _selected_files,
     build_feature_inventory,
@@ -63,7 +64,8 @@ def _reject_nonfinite(value: str) -> None:
     raise ValueError(f"non-finite snapshot JSON: {value}")
 
 
-def _read_generation(root: Path) -> tuple[dict[str, Any], dict[str, Any], str]:
+def _read_generation(root: Path, *, compact_cache: bool = False,
+                     cache_path: Path | None = None) -> tuple[dict[str, Any], dict[str, Any], str]:
     """Pin a completed generation, not the producer's moving filename head.
 
     _stable_bytes fences each opened file while reading. The feature digest,
@@ -73,15 +75,28 @@ def _read_generation(root: Path) -> tuple[dict[str, Any], dict[str, Any], str]:
     permission for production readers to skip a current-source freshness gate.
     """
     directory = root / "artifacts/live/data_monitor"
-    cache_path = directory / "record_inventory_cache.json"
+    cache_path = cache_path or directory / "record_inventory_cache.json"
     feature_path = directory / "feature_inventory.json"
-    cache_body, _ = _stable_bytes(cache_path)
+    if not compact_cache:
+        cache_body, _ = _stable_bytes(cache_path)
+    # Pin the small publication window before decoding the larger cache. An
+    # optional private SQLite backup retains its own unchanged-file fence;
+    # all original feature, receipt, revision and source-root checks follow.
     feature_body, feature_stat = _stable_bytes(feature_path)
     if not trusted_feature_snapshot(feature_path, source_stat=feature_stat, body=feature_body):
         raise ValueError("feature producer receipt does not validate source bytes")
     receipt_body, _ = _stable_bytes(feature_reuse_receipt_path(feature_path))
-    cache = json.loads(cache_body, parse_constant=_reject_nonfinite)
-    feature = json.loads(feature_body, parse_constant=_reject_nonfinite)
+    if compact_cache:
+        cache_signature = _cache_signature(cache_path)
+        cache = read_record_cache(
+            cache_path, share_stats=True, compact_schemas=True, immutable_stats=True,
+        )
+        if cache_signature is None or _cache_signature(cache_path) != cache_signature:
+            raise ValueError("record cache changed during compact snapshot read")
+    else:
+        cache = json.loads(cache_body, parse_constant=_reject_nonfinite)
+    from stockagent.live.data_monitor_feature_projection import materialize_feature_body
+    feature = json.loads(materialize_feature_body(feature_path, feature_body), parse_constant=_reject_nonfinite)
     receipt = json.loads(receipt_body, parse_constant=_reject_nonfinite)
     revision = cache.get("feature_revision") if isinstance(cache, Mapping) else None
     signature = list(metadata_signature(feature_stat))

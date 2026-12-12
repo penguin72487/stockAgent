@@ -40,6 +40,10 @@ from scripts.rebuild_tw_day_trade_open_price_replay import (  # noqa: E402
     _sha256,
 )
 from stockagent.config import load_config  # noqa: E402
+from stockagent.data import polars_io as source_pl  # noqa: E402
+from stockagent.data.partitioned_parquet import (  # noqa: E402
+    ParquetSource, is_partition_manifest, resolve_source, source_exists,
+)
 from stockagent.live.market_config import (  # noqa: E402
     load_market_config,
     OPENING_PROVISIONAL_REFERENCE_POLICY,
@@ -144,11 +148,35 @@ def _with_source_wait(operation, *, seconds: float):
             wall_time.sleep(min(2.0, max(0.0, deadline-wall_time.monotonic())))
 
 
+def _sealed_source(path: Path) -> Path:
+    """Resolve a logical table to its already-published immutable generation."""
+    with ParquetSource(path) as snapshot:
+        if snapshot.manifest is None:
+            raise ValueError(f"expected a versioned source: {path}")
+        selected = snapshot.path
+        if selected.name.startswith("generation_"):
+            return selected
+        archived = (selected.with_name(selected.name + ".parts")
+                    / f"generation_{snapshot.manifest['manifest_sha256']}.json")
+        with ParquetSource(archived) as retained:
+            if retained.byte_sha256 != snapshot.byte_sha256:
+                raise ValueError(f"sealed replay generation differs: {path}")
+        return archived
+
+
+def _replay_source_hash(path: Path) -> str:
+    selected = resolve_source(path)
+    if is_partition_manifest(selected):
+        with ParquetSource(path) as snapshot:
+            return snapshot.byte_sha256
+    return _sha256(selected)
+
+
 def _snapshot_sources(root: Path, sources: dict[str, Path], *, references: dict[str, Path] | None = None) -> dict[str, Path]:
-    """Retain a finite, byte-identical source set for a long isolated replay.
+    """Pin canonical generations, copying only mutable single-file sources.
 
     Caller holds the canonical read guard. This is not a collector or a new
-    data generation: producers may continue publishing after the copy.
+    data generation: producers may continue publishing after capture.
     """
     root.mkdir(parents=True, exist_ok=True)
     receipt_path = root / "source_snapshot_receipt.json"
@@ -164,8 +192,20 @@ def _snapshot_sources(root: Path, sources: dict[str, Path], *, references: dict[
         for name, source in sources.items():
             proof = receipt["sources"][name]
             target = Path(proof["retained"])
-            if (proof["source"] != str(source.resolve()) or not target.resolve().is_relative_to(root.resolve())
-                    or _sha256(target) != proof["sha256"] or target.stat().st_size != proof["bytes"]):
+            selected = resolve_source(source)
+            logical = is_partition_manifest(selected)
+            if logical:
+                sealed = selected.resolve()
+                family = (sealed.parent if sealed.name.startswith("generation_")
+                          else sealed.with_name(sealed.name + ".parts"))
+                inside = (proof.get("retention") == "sealed_canonical_generation"
+                          and target.parent == family and target.name.startswith("generation_")
+                          and is_partition_manifest(target) and target.resolve(strict=True) == target)
+            else:
+                inside = (proof.get("retention", "local_verified_copy") == "local_verified_copy"
+                          and target.resolve().is_relative_to(root.resolve()))
+            if (proof["source"] != str(source.resolve()) or not inside
+                    or _replay_source_hash(target) != proof["sha256"] or target.stat().st_size != proof["bytes"]):
                 raise ValueError(f"retained replay source differs: {target}")
             retained[name] = target
         for proof in receipt.get("references", {}).values():
@@ -174,6 +214,13 @@ def _snapshot_sources(root: Path, sources: dict[str, Path], *, references: dict[
         return retained
     output, proofs = {}, {}
     for name, source in sources.items():
+        if is_partition_manifest(resolve_source(source)):
+            retained = _sealed_source(source)
+            output[name] = retained
+            proofs[name] = {"source": str(source.resolve()), "retained": str(retained),
+                            "sha256": _replay_source_hash(retained), "bytes": retained.stat().st_size,
+                            "retention": "sealed_canonical_generation"}
+            continue
         digest = _sha256(source)
         target = root / f"{name}-{digest}.parquet"
         if not target.exists():
@@ -188,7 +235,7 @@ def _snapshot_sources(root: Path, sources: dict[str, Path], *, references: dict[
             raise ValueError(f"retained replay source differs: {target}")
         output[name] = target
         proofs[name] = {"source": str(source.resolve()), "retained": str(target.resolve()),
-                        "sha256": digest, "bytes": target.stat().st_size}
+                        "sha256": digest, "bytes": target.stat().st_size, "retention": "local_verified_copy"}
     _atomic_json(receipt_path, {
         "contract": "immutable_byte_identical_replay_inputs_v1", "status": "verified",
         "captured_at": datetime.now(TAIPEI).isoformat(), "sources": proofs,
@@ -226,7 +273,7 @@ def _previous_official_session_date(
     """Resolve a prior exchange session, never a weekend publication row."""
 
     session_frames = [
-        pl.scan_parquet(path)
+        source_pl.scan_parquet(path)
         # The retained venue archive contains one malformed legacy date.  It
         # is unrelated to the requested modern session and must not make the
         # entire official calendar unreadable.  Invalid values remain null
@@ -252,7 +299,7 @@ def _official_session_index(twse_path: Path, tpex_path: Path) -> tuple[date, ...
     sessions: set[date] = set()
     for path in (twse_path, tpex_path):
         values = (
-            pl.scan_parquet(path)
+            source_pl.scan_parquet(path)
             .select(pl.col("date").cast(pl.Date, strict=False).alias("date"))
             .filter(pl.col("date").is_not_null())
             .unique()
@@ -425,12 +472,12 @@ def main() -> None:
     checkpoint_payload, _, _ = _cached_checkpoint(early_checkpoint_path)
     _require_checkpoint_sparse_adjoint_environment(experiment, checkpoint_payload)
     feature_path = Path(experiment.data.tw_public_feature_path).resolve()
-    if not feature_path.is_file():
+    if not source_exists(feature_path):
         raise FileNotFoundError(feature_path)
     twse_path = args.twse_daily_ohlcv_path.resolve()
     tpex_path = args.tpex_daily_ohlcv_path.resolve()
     for source_path in (twse_path, tpex_path):
-        if not source_path.is_file():
+        if not source_exists(source_path):
             raise FileNotFoundError(source_path)
     if args.source_snapshot_dir:
         def capture():
@@ -460,9 +507,9 @@ def main() -> None:
     )
     # Bind the sources before the session index or panel is read. Hashing only
     # after panel construction could falsely bless an earlier generation.
-    source_hashes = {"feature_path_sha256": _sha256(feature_path),
-                     "twse_daily_ohlcv_sha256": _sha256(twse_path),
-                     "tpex_daily_ohlcv_sha256": _sha256(tpex_path)}
+    source_paths = {"feature_path_sha256": feature_path, "twse_daily_ohlcv_sha256": twse_path,
+                    "tpex_daily_ohlcv_sha256": tpex_path}
+    source_hashes = {key: _replay_source_hash(path) for key, path in source_paths.items()}
     session_index = _official_session_index(twse_path, tpex_path)
     required_panel_end = _previous_indexed_official_session_date(session_index, end)
     panel, panel_cache_hit, panel_cache_tier = _with_source_wait(
@@ -714,9 +761,7 @@ def main() -> None:
 
     if not receipt["sessions"]:
         raise RuntimeError("no trading sessions were regenerated")
-    if source_hashes != {"feature_path_sha256": _sha256(feature_path),
-                         "twse_daily_ohlcv_sha256": _sha256(twse_path),
-                         "tpex_daily_ohlcv_sha256": _sha256(tpex_path)}:
+    if source_hashes != {key: _replay_source_hash(path) for key, path in source_paths.items()}:
         raise RuntimeError("source files changed during the backfill; candidate is not accepted")
     if (_config_source_proofs(config_signatures) != config_proofs
             or _sha256(market_config_path) != recipe_identity["market_config_sha256"]

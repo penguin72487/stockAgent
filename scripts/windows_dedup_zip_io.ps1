@@ -11,7 +11,7 @@ $buffer = New-Object byte[] (1MB)
 foreach ($group in $document.groups) {
     $path = [IO.Path]::GetFullPath([string]$group.path)
     $production = $path -match '^D:\\stockagent-cold-primary\\packed\\objects\\packs\\[0-9a-f]{2}\\[0-9a-f]{64}\.zip$'
-    $fixture = $group.fixture -eq $true -and $path -match '^D:\\stockagent-completed-benchmark-scratch\\stockagent-zip-reader-probe-[a-z0-9_]{8}\\pack-[0-9]+\.zip$'
+    $fixture = $group.fixture -eq $true -and $path -match '^D:\\(?:stockagent-cold-primary\\)?stockagent-completed-benchmark-scratch\\stockagent-zip-reader-probe-[a-z0-9_]{8}\\pack-[0-9]+\.zip$'
     if ((!$production -and !$fixture) -or $path -ne [string]$group.path -or
         @($group.members).Count -lt 1 -or @($group.members).Count -gt 2048) {
         throw 'Fixed D ZIP namespace and bounded members required'

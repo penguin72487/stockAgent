@@ -237,7 +237,8 @@ def main():
         assert inventory._bound_dataset_memberships(frame.payload) == inventory._dataset_memberships(frame.selected)
         path = ROOT / "artifacts/live/data_monitor/bar_inventory_cache.json"
         info = inventory._cache_signature(path)
-        seed = path.read_bytes()
+        from stockagent.live.incremental_kv_cache import read_cache_snapshot
+        seed = read_cache_snapshot(path).body
         assert info is not None and inventory._cache_signature(path) == info, "bar cache advanced during capture"
         now = datetime.now(UTC)
         seed_path = Path(str(stem) + "_seed.json")

@@ -21,7 +21,7 @@ from stockagent.config import (
     load_config,
 )
 from stockagent.data.panel import PanelData, build_panel
-from stockagent.data.walkforward import WalkForwardFold, build_expanding_year_folds
+from stockagent.data.walkforward import WalkForwardFold, build_expanding_year_folds, year_boundary_offset_sessions
 from stockagent.explainability import (
     _align_panel_to_checkpoint_universe,
     _clear_explainability_runtime_cache,
@@ -651,6 +651,7 @@ def _run(args: argparse.Namespace) -> None:
         val_years=config.walk_forward.val_years,
         require_future_test_year=config.walk_forward.require_future_test_year,
         split_start_year=config.walk_forward.split_start_year,
+        year_boundary_offset_sessions=year_boundary_offset_sessions(config),
     )
     selected_fold_ids = _configured_fold_ids(folds, training_output_dir)
     folds_by_id = {int(fold.fold_id): fold for fold in folds}

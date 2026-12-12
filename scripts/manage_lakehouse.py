@@ -28,35 +28,53 @@ def worker_code_identity(*, source_overrides=None):
              'configs/data_sync/workspace_volume.json',
              'configs/data_sync/backup_transport_volume.json',
              'stockagent/data_sync/work_progress.py',
-             'stockagent/data_sync/packed_snapshots.py', 'stockagent/data_sync/packed_backup.py',
+             'stockagent/data_sync/packed_snapshots.py', 'stockagent/data_sync/source_seals.py',
+             'stockagent/data_sync/finmind_history_reader.py', 'scripts/prepare_finmind_cold_history.py',
+             'stockagent/data_sync/finmind_reader_cutover.py',
+             'stockagent/data_sync/packed_backup.py',
+             'stockagent/data_sync/packed_sqlite_delta.py','stockagent/data_sync/frozen_sqlite_compaction.py',
+             'stockagent/data_sync/frozen_sqlite_retirement.py',
              'stockagent/data_sync/packed_object_placement.py',
              'configs/data_sync/packed_object_placement.json',
              'stockagent/data_sync/packed_alias_v3.py', 'stockagent/data_sync/dedup_candidate_reader.py',
              'stockagent/data_sync/cold_primary.py',
              'stockagent/data_sync/packed_metadata.py',
+             'stockagent/data_sync/partitioned_publication_heads.py',
+             'downloader/finmind_supplemental.py',
+             'downloader/finmind_scheduling.py',
+             'downloader/tw_public_contract.py',
+             'stockagent/data_sync/frozen_sqlite_workspace.py',
              'stockagent/data_sync/packed_verification.py',
              'stockagent/data_sync/pack_compute_cache.py',
              'stockagent/data_sync/packed_verification_sources.py',
              'stockagent/data_sync/packed_verification_reuse.py',
              'stockagent/data_sync/windows_chunk_hash.py',
              'stockagent/data_sync/syncthing_scan.py',
-             'stockagent/data_sync/materialized_cache.py',
+             'stockagent/data_sync/materialized_cache.py','stockagent/data_sync/build_restore_pressure.py',
              'stockagent/data_sync/cache_capacity.py',
              'stockagent/data_sync/completed_forward_capacity.py',
              'stockagent/data_sync/recovery_queue.py',
              'configs/data_sync/cache_capacity.json',
-             'stockagent/data_sync/packing_checkpoint.py',
+             'stockagent/data_sync/packing_checkpoint.py', 'stockagent/data_sync/sealed_install_evidence.py',
              'stockagent/data_sync/packed_member_stream.py', 'stockagent/data_sync/stream_repack.py',
+             'stockagent/data_sync/historical_repack.py',
+             'stockagent/data_sync/historical_shared_repack.py',
              'stockagent/data_sync/private_subset_reuse.py',
              'stockagent/data_sync/latest_repack_successor.py', 'stockagent/data_sync/latest_promotion_evidence.py',
              'stockagent/data_sync/repack_generation_evidence.py',
              'stockagent/data_sync/repack_retirement.py', 'stockagent/data_sync/semantic_link_promotion.py',
+             'stockagent/data_sync/manifest_reference_cache.py',
+             'stockagent/data_sync/packed_retention.py',
              'stockagent/data_sync/semantic_link_retirement.py',
              'scripts/retire_staged_cold_objects.py', 'scripts/stage_d_cold_relocation.py',
              'configs/data_sync/fast_latest_generation_migration.json',
              'stockagent/data_sync/dataset_migration.py', 'stockagent/data_sync/dataset_version_layout.py',
              'stockagent/data_sync/archive_schedule.py',
+             'stockagent/data_sync/retirement_turn.py',
+             'stockagent/data_sync/local_migration_window.py',
              'stockagent/data_sync/ordinary_archive.py',
+             'stockagent/data_sync/private_repack_history.py',
+             'stockagent/data_sync/superseded_repack_history.py',
              'stockagent/data_sync/closed_source.py', 'stockagent/data_sync/retained_source.py',
              'stockagent/data_sync/private_source_links.py',
              'scripts/publish_data_releases.py', 'configs/data_sync/packed_datasets.json',
@@ -77,6 +95,9 @@ def worker_code_identity(*, source_overrides=None):
              'stockagent/data_sync/desync_snapshots.py',
              'stockagent/data_sync/nas_coverage.py',
              'stockagent/data_sync/backup_stream.py', 'stockagent/data_sync/backup_history.py',
+             'stockagent/data_sync/remote_archive_format.py',
+             'stockagent/data_sync/d_pack_layout_inventory.py',
+             'configs/data_sync/lab203_archive_format.json',
              'scripts/check_outside_tw_opening_resource_window.py', 'scripts/storage_priority_cache.py',
              'stockagent/live/market_status.py',
              'stockagent/data_sync/testing_disposition.py',
@@ -145,6 +166,10 @@ async def temporal(action, c):
             async with Worker(client, task_queue=c["task_queue"], workflows=[StorageLifecycle, SourceReplicationLifecycle, DatasetVersionLifecycle],
                               activities=[register_versions, export_version, check_nas_acceptance, stage_source_replication, advance_dataset_versions],
                               activity_executor=executor, max_concurrent_activities=3,
+                              # Long storage activities emit every ten seconds. Leave
+                              # multiple RPC opportunities inside the 60-second lease.
+                              max_heartbeat_throttle_interval=timedelta(seconds=15),
+                              default_heartbeat_throttle_interval=timedelta(seconds=15),
                               graceful_shutdown_timeout=timedelta(seconds=45)):
                 atomic_write_json(Path(c["state_root"]) / "worker-ready.json", {"state": "polling", "namespace": c["temporal_namespace"],
                     "task_queue": c["task_queue"], "code_identity_sha256": worker_code_identity(),
@@ -178,11 +203,20 @@ async def temporal(action, c):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("extensions", "register", "export", "enroll", "worker", "status"))
+    parser.add_argument("action", choices=("extensions", "register", "export", "enroll", "worker", "status", "upgrade-sqlite-layout"))
     parser.add_argument("--snapshot", type=int)
+    parser.add_argument("--apply", action="store_true", help="Apply the finite frozen SQLite layout upgrade; otherwise show its original-owner plan.")
     args = parser.parse_args()
     c = configuration()
-    if args.action == "extensions":
+    if args.apply and args.action != 'upgrade-sqlite-layout':
+        parser.error('--apply is restricted to upgrade-sqlite-layout')
+    if args.action == 'upgrade-sqlite-layout':
+        import os
+        from scripts.run_bounded_storage_maintenance import GUARD_ENV
+        from stockagent.data_sync.dataset_migration import upgrade_prepared_sqlite_archives
+        os.environ[GUARD_ENV] = '1'
+        result = upgrade_prepared_sqlite_archives(Path(__file__).resolve().parents[1], c, apply=args.apply)
+    elif args.action == "extensions":
         provision_extensions(c)
         result = {"state": "extensions_installed"}
     elif args.action == "register":

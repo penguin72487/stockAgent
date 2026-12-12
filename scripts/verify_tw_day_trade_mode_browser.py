@@ -41,6 +41,14 @@ def _expected_beacon_csp_denial(message):
                 and "script-src 'self'" in message and "The action has been blocked." in message)
 
 
+def _is_expected_edge_pip_probe(message, script_url, dashboard_url):
+    if message != "Permissions policy violation: picture-in-picture is not allowed in this document.":
+        return False
+    source = urlsplit(script_url)
+    return (source.scheme == "https" and source.netloc == urlsplit(dashboard_url).netloc
+            and source.path == "/cdn-cgi/challenge-platform/scripts/jsd/main.js")
+
+
 _REVIEWED_CF_BOOTSTRAPS = frozenset({
     # Edge-injected JSD wrappers observed on 2026-10-29; only ray/time vary.
     # Unknown wrappers and application inline scripts remain fatal errors.
@@ -68,9 +76,26 @@ def _expected_challenge_csp_denial(message, inline_scripts):
         normalized = source.replace(params[1], "<ray>").replace(params[2], "<time>")
         if hashlib.sha256(normalized.encode()).hexdigest() not in _REVIEWED_CF_BOOTSTRAPS:
             continue
-        digest = base64.b64encode(hashlib.sha256(source.encode()).digest()).decode()
-        if f"'sha256-{digest}'" in message:
-            return True
+        candidates = [source]
+        # The reviewed edge wrapper creates a same-origin hidden iframe and
+        # assigns its bootstrap via d.innerHTML. Its inherited CSP may block
+        # that INNER script, so the console hashes bytes absent from the top
+        # document's script nodes. Derive only the exact JSON-string literal
+        # embedded in an already-whitelisted COMPLETE wrapper; never eval JS,
+        # accept an unknown wrapper, or permit inline execution.
+        embedded = re.search(r'\bd\.innerHTML=("(?:[^"\\]|\\.)*")', source)
+        if embedded is not None:
+            try:
+                value = json.loads(embedded[1])
+            except (ValueError, TypeError):
+                pass
+            else:
+                if isinstance(value, str):
+                    candidates.append(value)
+        for candidate in candidates:
+            digest = base64.b64encode(hashlib.sha256(candidate.encode()).digest()).decode()
+            if f"'sha256-{digest}'" in message:
+                return True
     return False
 
 
@@ -151,6 +176,10 @@ def main():
     parser.add_argument("--signal-revision-scope", choices=("all", "latest"), default="all",
                         help="Explicit signal scope to verify; latest does not certify the full revision archive.")
     parser.add_argument("--expect-private-features", action="store_true")
+    parser.add_argument("--year-to-date", action="store_true",
+                        help="Exercise the actual year button; start/end still identify sourced signal boundaries.")
+    parser.add_argument("--expect-historical-valuations", action="store_true",
+                        help="Require each filled displayed signal to carry its own exact ledger valuation.")
     parser.add_argument("--browser-profile", choices=("default", "cpu-2d"), default="default")
     parser.add_argument("--output-dir", type=Path, required=True,
                         help="Fresh evidence directory; an existing path is never overwritten.")
@@ -178,19 +207,28 @@ def main():
                     page = None
                     network_events = []
                     errors, aborted, blocked_beacons, blocked_challenges = [], [], [], []
+                    edge_pip_probes = []
                     def trace(kind, url, **fields):
                         if len(network_events) < 256 and "/api/" in urlsplit(url).path:
                             network_events.append({"kind": kind, "url": url,
                                 "elapsed_seconds": time.perf_counter() - viewport_started, **fields})
+                    def observe_console(msg):
+                        if msg.type != "error":
+                            return
+                        script_url = msg.location.get("url", "")
+                        if _is_expected_edge_pip_probe(msg.text, script_url, args.url):
+                            edge_pip_probes.append({"message": msg.text, "source": script_url})
+                        elif _expected_beacon_csp_denial(msg.text):
+                            blocked_beacons.append(msg.text)
+                        else:
+                            errors.append(msg.text)
                     try:
                         page = context.new_page()
                         page.on("request", lambda req: trace("request", req.url))
                         page.on("response", lambda res: trace("response", res.url, status=res.status))
                         page.on("requestfailed", lambda req: trace("request_failed", req.url, error=req.failure))
                         page.on("pageerror", lambda exc: errors.append(str(exc)))
-                        page.on("console", lambda msg: (
-                            blocked_beacons if _expected_beacon_csp_denial(msg.text) else errors
-                        ).append(msg.text) if msg.type == "error" else None)
+                        page.on("console", observe_console)
                         page.on("requestfailed", lambda req: (
                             blocked_beacons if req.failure == "csp" and _is_cloudflare_beacon(req.url)
                             else aborted if "ERR_ABORTED" in str(req.failure) else errors
@@ -232,15 +270,20 @@ def main():
                                 day=day, private_features=args.expect_private_features,
                                 revision_scope=args.signal_revision_scope))
                         stage = "navigation"
-                        page.goto(args.url, wait_until="domcontentloaded", timeout=60_000)
+                        navigation = page.goto(args.url, wait_until="domcontentloaded", timeout=60_000)
                         page.locator(f'#mode-filter option[value="{args.market}"]').wait_for(state="attached", timeout=60_000)
                         if page.locator("#mode-cards article").count() != len(args.expected_market):
                             raise ValueError("rendered mode-card count differs")
                         page.locator("#mode-filter").select_option(args.market)
-                        page.locator("#detail-start-date").fill(args.start_date)
-                        page.locator("#detail-start-date").press("Tab")
-                        page.locator("#detail-end-date").fill(args.end_date)
-                        page.locator("#detail-end-date").press("Tab")
+                        if args.year_to_date:
+                            page.locator("#performance-range").click()
+                            page.wait_for_function("""() => document.querySelector('#performance-range')
+                                ?.getAttribute('aria-pressed') === 'true'""", timeout=60000)
+                        else:
+                            page.locator("#detail-start-date").fill(args.start_date)
+                            page.locator("#detail-start-date").press("Tab")
+                            page.locator("#detail-end-date").fill(args.end_date)
+                            page.locator("#detail-end-date").press("Tab")
                         stage = "filtered_signal_rows"
                         page.locator("#signal-body tr[data-signal-key]").first.wait_for(timeout=60_000)
                         # Inspect rendered state, never synthesize a click or bypass actionability.
@@ -248,6 +291,26 @@ def main():
                             const rows = [...document.querySelectorAll('#signal-body tr[data-signal-key]')];
                             return rows.length > 0 && rows.every(r => r.dataset.signalKey.includes(market));
                         }""", arg=args.market, timeout=60_000)
+                        selection = {"start_date": page.locator("#detail-start-date").input_value(),
+                                     "end_date": page.locator("#detail-end-date").input_value()}
+                        if args.year_to_date and selection["start_date"] != args.start_date[:4] + "-01-01":
+                            raise ValueError("actual year button did not select January 1")
+                        valuation_proof = None
+                        if args.expect_historical_valuations:
+                            query = urlencode({**selection, "mode":args.market, "status":"all", "symbol":"",
+                                "hide_zero_targets":"1", "revision_scope":"latest", "offset":0, "limit":100})
+                            response = context.request.get(urljoin(args.url,"api/signals")+"?"+query, timeout=90000)
+                            if not response.ok:
+                                raise ValueError(f"historical valuation page HTTP {response.status}")
+                            filled = [row for row in response.json().get("rows",[]) if int(row.get("filled_shares") or 0)>0]
+                            matched = [row for row in filled if isinstance(row.get("position"),dict)
+                                and row["position"].get("contract")=="signal_ledger_valuation_v1"
+                                and row["position"].get("public_signal_key")==row.get("public_signal_key")
+                                and isinstance(row["position"].get("reconciled_total_net_pnl_twd"),(int,float))]
+                            if not filled or len(matched)!=len(filled):
+                                raise ValueError(f"filled historical signals lack exact valuation: {len(matched)}/{len(filled)}")
+                            valuation_proof = {"filled_displayed_rows":len(filled),"exact_embedded_valuations":len(matched),
+                                               "independent_of_position_table_pagination":True}
                         stage = "signal_feature_detail"
                         page.locator("#signal-body tr[data-signal-key]").first.click()
                         page.locator("#signal-feature-panel").wait_for(state="visible")
@@ -258,6 +321,24 @@ def main():
                             page.wait_for_function("""() => document.querySelector('#signal-feature-empty')
                                 ?.textContent.includes('歷史資料未證明完整 point-in-time')""", timeout=60_000)
                         stage = "chart_and_legend"
+                        if args.year_to_date:
+                            # A leftover daily canvas is not proof that the
+                            # selected annual curve and accounting have arrived.
+                            page.wait_for_function("""market => chartHistoryMatchesSelection()
+                                && chartHistory.minute_series?.some(row => row.series_id === market
+                                    && row.minute_indexes?.length > 270)
+                                && rangeSummaryFor(market) !== null""",
+                                arg=args.market, timeout=90_000)
+                        year_curve = page.evaluate("""market => {
+                            const row = chartHistory?.minute_series?.find(row => row.series_id === market);
+                            const indexes = row?.minute_indexes || [];
+                            return {selection_matches: chartHistoryMatchesSelection(),
+                                start_date: chartHistory?.start_date, end_date: chartHistory?.end_date,
+                                target_minute_points: indexes.length,
+                                first_minute: chartHistory?.minute_axis?.[indexes[0]],
+                                last_minute: chartHistory?.minute_axis?.[indexes.at(-1)],
+                                selected_period_accounting: rangeSummaryFor(market)};
+                        }""", args.market) if args.year_to_date else None
                         page.locator("#chart-legend button[data-series-id]").first.wait_for(timeout=60_000)
                         page.wait_for_function("""() => {
                             const host = document.querySelector('#equity-chart');
@@ -286,11 +367,21 @@ def main():
                         page.locator("#mode-cards").scroll_into_view_if_needed()
                         cards_image = args.output_dir / f"{name}_cards.png"
                         page.screenshot(path=str(cards_image))
+                        signals_image = args.output_dir / f"{name}_signals.png"
+                        page.locator("#signal-body").scroll_into_view_if_needed()
+                        page.screenshot(path=str(signals_image))
                         inline_scripts = page.locator("script:not([src])").evaluate_all(
                             "elements => elements.map(element => element.textContent)")
                         blocked_challenges = [message for message in errors
                             if _expected_challenge_csp_denial(message, inline_scripts)]
                         errors[:] = [message for message in errors if message not in blocked_challenges]
+                        # Optional edge detection still runs under the actual
+                        # response policy. Never suppress an application media
+                        # failure or assume the deny header is still present.
+                        if edge_pip_probes and not (navigation is not None
+                            and "picture-in-picture=()" in navigation.headers.get("permissions-policy", "")
+                            and page.locator("video").count() == 0):
+                            errors.extend(probe["message"] for probe in edge_pip_probes)
                         if errors:
                             raise ValueError(f"browser/runtime errors: {errors[:8]}")
                         receipt["viewports"].append({"name": name, "css_width": width, "height": height,
@@ -300,10 +391,14 @@ def main():
                             "public_checkpoint_disclosed": disclosed is not None,
                             "public_first_last_signal_boundaries": boundaries,
                             "signal_count": page.locator("#signal-count").inner_text(),
+                            "actual_date_selection": selection, "year_button_exercised":args.year_to_date,
+                            "historical_signal_valuation":valuation_proof,
+                            "selected_year_curve":year_curve,
                             "blocked_optional_third_party_beacons": blocked_beacons,
                             "blocked_cloudflare_challenge_bootstraps": blocked_challenges,
+                            "blocked_optional_edge_pip_probes": edge_pip_probes,
                             "csp_relaxed": False,
-                            "intentional_request_aborts": aborted, "screenshots": [str(chart_image), str(cards_image)],
+                            "intentional_request_aborts": aborted, "screenshots": [str(chart_image), str(cards_image), str(signals_image)],
                             "elapsed_seconds": time.perf_counter() - viewport_started,
                             "network_events": network_events})
                         _atomic_json(output, receipt)
@@ -316,6 +411,7 @@ def main():
                             "intentional_request_aborts": aborted,
                             "blocked_optional_third_party_beacons": blocked_beacons}
                         failure["blocked_cloudflare_challenge_bootstraps"] = blocked_challenges
+                        failure["edge_pip_probes_observed"] = edge_pip_probes
                         if page is not None:
                             failure.update(_failed_viewport_evidence(page, args.output_dir, name))
                         receipt["viewports"].append(failure)

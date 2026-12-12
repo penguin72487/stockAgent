@@ -37,6 +37,9 @@ from stockagent.live.benchmark_accounting import (  # noqa: E402
 from stockagent.live.benchmark_history_projection import (  # noqa: E402
     write_benchmark_projection,
 )
+from stockagent.data import polars_io
+from stockagent.data.parquet_lineage import ParquetLineage, receipt_fields
+from stockagent.data.partitioned_parquet import resolve_source, source_exists
 from stockagent.live.tw_day_trade_dashboard import (  # noqa: E402
     BENCHMARK_HISTORY_FILENAME,
 )
@@ -70,6 +73,25 @@ TX_SESSION_MINUTES = 300
 
 class MissingOfficialMonthlyExpiry(RuntimeError):
     """The completed-settlement archive has no future monthly expiry yet."""
+
+
+class IncompleteTXCapture(ValueError):
+    """An unambiguously interrupted capture is not a completed source."""
+
+    def __init__(self, paths: list[Path], claimed_contract: dict[str, Any] | None):
+        super().__init__(f"incomplete FOP capture manifest: {', '.join(map(str, paths))}")
+        self.claimed_contract = claimed_contract
+
+
+class _OfflineBenchmarkEngine(TwDayTradeSimulationEngine):
+    """Apply the native valuation rules without a second temporary journal."""
+
+    def _append_benchmark_mark(self, benchmark, *, now) -> None:
+        # The canonical builder captures this exact state in
+        # _tx_engine_history_mark, validates the full grid, then durably
+        # publishes one history and its projection. A second fsync per
+        # minute in a disposable directory does not certify anything.
+        return None
 
 
 BENCHMARK_HISTORY_MARK_FIELDS = frozenset(
@@ -226,15 +248,16 @@ def _stock_daily_row(
     twse_daily_ohlcv_path: Path,
     tpex_daily_ohlcv_path: Path,
 ) -> dict[str, Any] | None:
-    if path.is_file():
-        schema = pl.read_parquet_schema(path)
+    if source_exists(path):
+        schema = polars_io.read_parquet_schema(path)
         columns = ["date", "open", "close"]
         columns.extend(
             name for name in ("adjclose", "data_source") if name in schema.names()
         )
         frame = (
-            pl.scan_parquet(path)
-            .filter(pl.col("date") == trading_date)
+            polars_io.scan_parquet(path)
+            .filter(pl.col("date").cast(pl.Date) == trading_date)
+            .with_columns(pl.col("date").cast(pl.Date))
             .select(columns)
             .collect()
         )
@@ -245,6 +268,11 @@ def _stock_daily_row(
         if frame.height == 1:
             return frame.row(0, named=True)
 
+    return _official_stock_row(symbol, trading_date, twse_daily_ohlcv_path, tpex_daily_ohlcv_path)
+
+
+def _official_stock_row(symbol, day, twse_path, tpex_path, *, preceding=False, after=None):
+    """The physical base can coexist with a newer authoritative partition manifest."""
     def _price(column: str, alias: str) -> pl.Expr:
         return (
             pl.col(column)
@@ -256,32 +284,43 @@ def _stock_daily_row(
         )
 
     venue_specs = (
-        (twse_daily_ohlcv_path, "證券代號", "開盤價", "收盤價"),
-        (tpex_daily_ohlcv_path, "代號", "開盤", "收盤"),
+        (twse_path, "證券代號", "開盤價", "收盤價", "twse_daily_ohlcv"),
+        (tpex_path, "代號", "開盤", "收盤", "tpex_daily_ohlcv"),
     )
     matches: list[dict[str, Any]] = []
-    for aggregate_path, symbol_column, open_column, close_column in venue_specs:
-        if not aggregate_path.is_file():
+    for aggregate_path, symbol_column, open_column, close_column, venue in venue_specs:
+        if not source_exists(aggregate_path):
             continue
-        frame = (
-            pl.scan_parquet(aggregate_path)
+        clock = pl.col("date").cast(pl.Date)
+        date_filter = (clock < day) if preceding else (clock == day)
+        if after is not None:
+            date_filter &= clock > after
+        query = (
+            polars_io.scan_parquet(aggregate_path)
             .filter(
-                (pl.col("date").cast(pl.String) == trading_date.isoformat())
+                date_filter
                 & (pl.col(symbol_column).cast(pl.String).str.strip_chars() == symbol)
             )
             .select(
+                clock.alias("date"), pl.lit(venue).alias("data_source"),
                 _price(open_column, "open"),
                 _price(close_column, "close"),
             )
-            .collect(engine="streaming")
         )
-        matches.extend(frame.to_dicts())
+        if preceding:
+            query = query.sort("date",descending=True).head(2)
+        matches.extend(query.collect(engine="streaming").to_dicts())
+    if preceding and matches:
+        last = max(r["date"] for r in matches)
+        matches = [r for r in matches if r["date"]==last]
     if len(matches) > 1:
         raise ValueError(
-            f"duplicate official aggregate row for {symbol} on {trading_date}"
+            f"duplicate official aggregate row for {symbol} on {matches[0]['date']}"
         )
     if matches:
-        return {"date": trading_date, "adjclose": matches[0].get("close"), **matches[0]}
+        # A published raw close is not an adjusted close. Mixing it with an
+        # adjusted value from a different series creates a fictitious return.
+        return {**matches[0], "adjclose": None}
     return None
 
 
@@ -295,33 +334,30 @@ def _stock_previous_daily_row(
 ) -> dict[str, Any] | None:
     """Return the last actual trading row before ``trading_date``."""
 
-    if path.is_file():
-        schema = pl.read_parquet_schema(path)
+    prior = None
+    if source_exists(path):
+        schema = polars_io.read_parquet_schema(path)
         columns = ["date", "open", "close"]
         columns.extend(
             name for name in ("adjclose", "data_source") if name in schema.names()
         )
         frame = (
-            pl.scan_parquet(path)
+            polars_io.scan_parquet(path)
             .filter(pl.col("date").cast(pl.Date) < trading_date)
+            .with_columns(pl.col("date").cast(pl.Date))
             .select(columns)
             .sort("date")
-            .tail(1)
+            .tail(2)
             .collect()
         )
-        if frame.height == 1:
-            return frame.row(0, named=True)
-    for offset in range(1, 15):
-        candidate = _stock_daily_row(
-            Path("/__stockagent_missing_symbol_file__"),
-            trading_date - timedelta(days=offset),
-            symbol=symbol,
-            twse_daily_ohlcv_path=twse_daily_ohlcv_path,
-            tpex_daily_ohlcv_path=tpex_daily_ohlcv_path,
-        )
-        if candidate is not None:
-            return candidate
-    return None
+        if frame.height:
+            prior = frame.row(-1, named=True)
+            if frame.height==2 and frame["date"][0]==prior["date"]:
+                raise ValueError(f"duplicate per-symbol preceding close for {symbol}")
+            if prior["date"]==trading_date-timedelta(days=1):
+                return prior
+    return _official_stock_row(symbol,trading_date,twse_daily_ohlcv_path,tpex_daily_ohlcv_path,
+        preceding=True,after=prior["date"] if prior else None) or prior
 
 
 def _stock_daily_reference_price(
@@ -475,8 +511,17 @@ def _tx_day_books(
     start = datetime.combine(trading_date, time(8, 45), tzinfo=TAIPEI)
     start_ns = int(start.timestamp() * 1_000_000_000)
     end_ns = int(end_at.timestamp() * 1_000_000_000)
+    # The book_1s writer partitions by the Taipei hour of snapshot_ts_ns
+    # (not book_exchange_ts_ns). Never open an unrelated night-session part.
+    local_end = end_at.astimezone(TAIPEI)
+    if local_end.date() != trading_date or local_end < start:
+        raise ValueError("TX benchmark end must lie in the selected day")
+    parts = sorted(path for hour in range(start.hour, local_end.hour + 1)
+                   for path in (partition / f"hour={hour:02d}").glob("*.parquet"))
+    if not parts:
+        raise FileNotFoundError(f"no day-session TX parts: {partition}")
     frame = (
-        pl.scan_parquet(str(partition / "hour=*" / "*.parquet"))
+        pl.scan_parquet(parts)
         .filter(
             (pl.col("code") == contract_code)
             & (pl.col("snapshot_ts_ns") >= start_ns)
@@ -512,16 +557,23 @@ def _tx_front_contract_metadata(
         raise FileNotFoundError(manifest_root)
     matches: list[dict[str, Any]] = []
     receipts: list[dict[str, Any]] = []
+    interrupted: list[Path] = []
     for path in manifest_paths:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        if str(payload.get("status") or "") != "complete":
-            raise ValueError(f"incomplete FOP capture manifest: {path}")
-        receipts.append({"path": str(path.resolve()), "sha256": _sha256(path)})
-        matches.extend(
-            dict(row)
-            for row in payload.get("contract_metadata") or ()
-            if str(row.get("logical_code") or "").strip().upper() == "TXFR1"
-        )
+        raw = path.read_bytes()
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError(f"invalid FOP capture manifest: {path}")
+        status = str(payload.get("status") or "")
+        if status != "complete":
+            if status != "stopped_by_signal" and not status.startswith("failed_"):
+                raise ValueError(f"unknown FOP capture status {status!r}: {path}")
+            interrupted.append(path)
+        receipts.append({"path": str(path.resolve()), "sha256": hashlib.sha256(raw).hexdigest()})
+        for row in payload.get("contract_metadata") or ():
+            if not isinstance(row, dict):
+                raise ValueError(f"invalid FOP capture contract metadata: {path}")
+            if str(row.get("logical_code") or "").strip().upper() == "TXFR1":
+                matches.append(row)
     identities = {
         (
             str(row.get("code") or "").strip().upper(),
@@ -530,20 +582,26 @@ def _tx_front_contract_metadata(
         )
         for row in matches
     }
+    if not identities and interrupted:
+        raise IncompleteTXCapture(interrupted, None)
     if len(identities) != 1:
         raise ValueError(
             f"ambiguous TXFR1 capture metadata on {trading_date}: {sorted(identities)}"
         )
     code, delivery_month, last_trading_date = next(iter(identities))
-    if not code or len(delivery_month) != 6 or not last_trading_date:
+    if (not code or _tx_contract_code(delivery_month) != code
+            or date.fromisoformat(last_trading_date) < trading_date):
         raise ValueError(
             f"incomplete TXFR1 capture metadata on {trading_date}: {identities}"
         )
-    return {
+    metadata = {
         "code": code,
         "delivery_month": delivery_month,
         "last_trading_date": last_trading_date,
-    }, receipts
+    }
+    if interrupted:
+        raise IncompleteTXCapture(interrupted, metadata)
+    return metadata, receipts
 
 
 def _tx_contract_code(delivery_month: str) -> str:
@@ -563,8 +621,9 @@ def _tx_historical_contract_metadata(
 ) -> dict[str, Any]:
     """Resolve the held monthly TX contract from official expiry history."""
 
+    from stockagent.data import polars_io
     rows = (
-        pl.scan_parquet(final_settlement_path)
+        polars_io.scan_parquet(final_settlement_path)
         .filter(
             (pl.col("product") == "TXO")
             & pl.col("option_series").cast(pl.String).str.contains(r"^\d{6}$")
@@ -613,10 +672,12 @@ def _tx_retained_contract_metadata(
         )
         if not any(manifest_root.glob("worker=*.json")):
             continue
-        metadata, receipts = _tx_front_contract_metadata(
-            capture_root=capture_root,
-            trading_date=captured_date,
-        )
+        try:
+            metadata, receipts = _tx_front_contract_metadata(
+                capture_root=capture_root, trading_date=captured_date,
+            )
+        except IncompleteTXCapture:
+            continue  # Not independent proof of the contract or its expiry.
         if (
             metadata["code"] != code
             or _tx_contract_code(metadata["delivery_month"]) != code
@@ -637,14 +698,21 @@ def _tx_historical_day_books(
     history_root: Path,
     trading_date: date,
 ) -> tuple[pl.DataFrame, dict[str, Any]]:
+    from downloader.download_shioaji_tx_futures_ticks import LEGACY_TX_SOURCE, RECEIPT_SCHEMA_VERSION, SOURCE
+    from stockagent.live.dashboard_updates import metadata_signature
+
     receipt_path = (
         history_root / "receipts" / (f"trading_date={trading_date.isoformat()}.json")
     )
-    if not receipt_path.is_file():
-        raise FileNotFoundError(receipt_path)
-    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt_generation = metadata_signature(receipt_path.stat())
+    raw = receipt_path.read_bytes()
+    receipt = json.loads(raw)
     if (
-        str(receipt.get("status") or "") != "complete"
+        not isinstance(receipt, dict)
+        or receipt.get("schema_version") != RECEIPT_SCHEMA_VERSION
+        or receipt.get("source") not in (SOURCE, LEGACY_TX_SOURCE)
+        or receipt.get("session_finalized") is False
+        or str(receipt.get("status") or "") != "complete"
         or str(receipt.get("contract") or "").upper() != "TXFR1"
         or str(receipt.get("trading_date") or "") != trading_date.isoformat()
     ):
@@ -652,14 +720,18 @@ def _tx_historical_day_books(
     data_path = Path(str(receipt.get("path") or ""))
     if not data_path.is_absolute():
         data_path = REPO_ROOT / data_path
-    if not data_path.is_file():
-        raise FileNotFoundError(data_path)
-    if _sha256(data_path) != str(receipt.get("sha256") or ""):
+    expected_path = history_root / "ticks" / f"trading_date={trading_date}" / "data.parquet"
+    if data_path.resolve() != expected_path.resolve():
+        raise ValueError(f"TXFR1 receipt points outside its canonical date partition: {receipt_path}")
+    data_generation = metadata_signature(data_path.stat())
+    data_sha = _sha256(data_path)
+    if data_sha != str(receipt.get("sha256") or ""):
         raise RuntimeError(f"TXFR1 historical hash mismatch: {data_path}")
     frame = (
         pl.scan_parquet(data_path)
         .filter(
-            (pl.col("event_ts").dt.time() >= time(8, 45))
+            (pl.col("event_ts").dt.date() == trading_date)
+            & (pl.col("event_ts").dt.time() >= time(8, 45))
             & (pl.col("event_ts").dt.time() < time(13, 45))
             & (pl.col("bid_price") > 0.0)
             & (pl.col("ask_price") > 0.0)
@@ -673,21 +745,64 @@ def _tx_historical_day_books(
         .sort("event_ts")
         .collect(engine="streaming")
     )
+    if (metadata_signature(data_path.stat()) != data_generation
+            or metadata_signature(receipt_path.stat()) != receipt_generation):
+        raise OSError(f"TXFR1 history changed during read: {receipt_path}")
     if frame.is_empty():
         raise RuntimeError(
             f"no valid receipt-backed TXFR1 historical quote on {trading_date}"
         )
     return frame, {
         "path": str(receipt_path.resolve()),
-        "sha256": _sha256(receipt_path),
+        "sha256": hashlib.sha256(raw).hexdigest(),
         "data_path": str(data_path.resolve()),
-        "data_sha256": _sha256(data_path),
+        "data_sha256": data_sha,
         "rows": int(receipt.get("rows") or 0),
         "source": receipt.get("source"),
         "resolved_target_code_at_query": receipt.get(
             "resolved_target_code_at_query"
         ),
     }
+
+
+def _tx_historical_fallback(
+    *,
+    history_root: Path,
+    capture_root: Path | None,
+    final_settlement_path: Path,
+    trading_date: date,
+    captured_contract: dict[str, Any] | None,
+    interrupted: IncompleteTXCapture | None,
+):
+    """One physical-contract check for the watchdog and the replay writer."""
+    books, receipt = _tx_historical_day_books(history_root=history_root, trading_date=trading_date)
+    resolved_code = str(receipt.get("resolved_target_code_at_query") or "").strip().upper()
+    metadata = captured_contract
+    retained = []
+    if metadata is None:
+        try:
+            metadata = _tx_historical_contract_metadata(
+                final_settlement_path=final_settlement_path, trading_date=trading_date,
+            )
+        except MissingOfficialMonthlyExpiry:
+            if capture_root is None:
+                raise
+            metadata, retained = _tx_retained_contract_metadata(
+                capture_root=capture_root, trading_date=trading_date,
+                resolved_target_code=resolved_code,
+            )
+    # Some old, never-captured days have official expiry proof but a legacy
+    # downloader receipt without the physical code. Losing a live capture
+    # does not confer that exception; the recovery receipt must pin the code.
+    if ((resolved_code or captured_contract is not None or interrupted is not None)
+            and resolved_code != metadata["code"]):
+        raise ValueError(f"TX historical fallback has no matching physical contract on {trading_date}")
+    if interrupted is not None and interrupted.claimed_contract not in (None, metadata):
+        raise ValueError(f"failed TX capture and independent expiry evidence disagree on {trading_date}")
+    minutes = _tx_complete_minute_books(
+        books, trading_date=trading_date, timestamp_column="event_ts", epoch_utc=False,
+    )
+    return minutes, metadata, receipt, retained
 
 
 def _tx_complete_minute_books(
@@ -700,7 +815,12 @@ def _tx_complete_minute_books(
     """Return exactly 08:45..13:44, carrying only an observed prior quote."""
 
     by_minute: dict[str, dict[str, Any]] = {}
-    for book in books.iter_rows(named=True):
+    # Preserve the input's last observation in each bucket (including its
+    # original timestamp), but materialize only those rows in Python.
+    bucket = (pl.col(timestamp_column) // 60_000_000_000 if epoch_utc
+              else pl.col(timestamp_column).dt.truncate("1m"))
+    last_per_minute = books.group_by(bucket.alias("_minute_bucket")).last().drop("_minute_bucket")
+    for book in last_per_minute.iter_rows(named=True):
         if epoch_utc:
             observed = datetime.fromtimestamp(
                 int(book[timestamp_column]) / 1e9, tz=timezone.utc
@@ -966,6 +1086,37 @@ def _retained_tx_prefix(
     return seed, rows, dict(payload.get("provenance") or {})
 
 
+def _restore_expiry_checkpoint(engine, rows, seed):
+    """Replay the omitted realized-cash field from the original, dated official roll chain."""
+    changes = [row for prior, row in zip(rows, rows[1:]) if prior["contract_code"] != row["contract_code"]]
+    rolls = seed["roll_history"]
+    if len(changes) != len(rolls):
+        raise ValueError("dated TX prefix transitions differ from the roll journal")
+    held, entry = rows[0]["contract_code"], float(seed["origin_entry_price"])
+    gross, funding = 0., 0.
+    for change, roll in zip(changes, rolls, strict=True):
+        receipt = roll.get("official_final_settlement") or {}
+        expiry, month = date.fromisoformat(receipt["settlement_date"]), receipt["delivery_month"]
+        official = engine._official_tx_final_settlement(delivery_date=expiry, delivery_month=month)
+        new_entry = _finite(roll.get("new_previous_close"))
+        if (not official or _tx_contract_code(month) != held or roll["from_contract"] != held
+                or roll["to_contract"] != change["contract_code"] or new_entry is None or new_entry <= 0
+                or _minute(datetime.fromisoformat(roll["rolled_at"])) != change["minute"]
+                or new_entry != change["entry_price"] or roll["old_exit_price"] != official["price"]
+                or receipt["price"] != official["price"] or roll["old_exit_price_source"] != "official_taifex_index_final_settlement"):
+            raise ValueError("TX prefix roll differs from its before/after book or official expiry")
+        gross += (official["price"] - entry) * TAIFEX_INDEX_FUTURES_MULTIPLIERS["TX"]
+        funding += roll["funding_flow_twd"]
+        held, entry = roll["to_contract"], new_entry
+    meta = _tx_historical_contract_metadata(final_settlement_path=engine.final_settlement_path,
+                                            trading_date=date.fromisoformat(seed["session_date"]))
+    if (meta["code"] != held or meta["delivery_month"] != seed["contract_delivery_month"]
+            or seed["contract_code"] != held or entry != seed["entry_price"]
+            or funding != (seed.get("cumulative_external_funding_flow_twd") or 0)):
+        raise ValueError("TX prefix collateral or terminal physical contract differs")
+    return {"realized_gross_pnl_twd": gross, "contract_last_trading_date": meta["last_trading_date"]}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path, required=True)
@@ -1029,11 +1180,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     # The read-only maintenance preflight imports this module only to validate
-    # retained TX books.  Model/config loading is needed only by a rebuild.
-    from scripts.run_tw_day_trade_simulation import (
-        _attach_tx_benchmark_previous_close_context,
-        _mode_specs,
-    )
+    # retained TX books. Only the existing stock fee config is needed to
+    # estimate benchmark tracking costs, not any strategy's execution addon.
     args = build_parser().parse_args()
     state_dir = args.state_dir.resolve()
     start = date.fromisoformat(args.start_date)
@@ -1062,18 +1210,8 @@ def main() -> None:
             f"live benchmark state is incomplete: {sorted(required_ids - set(live_benchmarks))}"
         )
 
-    specs, _configs, errors = _mode_specs(args.markets_dir)
-    if errors or not specs:
-        raise RuntimeError(f"cannot resolve stock fee schedule: {errors}")
-    fee_schedule = specs[0].fee_schedule
-    adjustment_engine = TwDayTradeSimulationEngine(state_dir)
+    fee_schedule, fee_receipt, adjustment_engine = _stock_benchmark_inputs(args)
     corporate_action_path = args.corporate_action_reference.resolve()
-    adjustment_engine._load_corporate_actions(corporate_action_path)
-    if adjustment_engine._corporate_action_load_error is not None:
-        raise RuntimeError(
-            "corporate-action reference is required for total-return benchmarks: "
-            f"{adjustment_engine._corporate_action_load_error}"
-        )
     now = datetime.now(TAIPEI)
     current_session_unclosed = end == now.date() and now.timetz().replace(
         tzinfo=None
@@ -1085,7 +1223,7 @@ def main() -> None:
     twse_daily_ohlcv_path = args.twse_daily_ohlcv_path.resolve()
     tpex_daily_ohlcv_path = args.tpex_daily_ohlcv_path.resolve()
     for official_path in (twse_daily_ohlcv_path, tpex_daily_ohlcv_path):
-        if not official_path.is_file():
+        if not source_exists(official_path):
             raise FileNotFoundError(official_path)
     completed_end = end - timedelta(days=1) if current_session_unclosed else end
     session_dates = (
@@ -1123,6 +1261,7 @@ def main() -> None:
         "state_sha256": _sha256(state_path),
         "replay_receipt_path": str(replay_receipt_path),
         "replay_receipt_sha256": _sha256(replay_receipt_path),
+        "stock_benchmark_fee_config": fee_receipt,
         "stock_files": {},
         "current_open_path": (
             str(current_open_path) if current_session_unclosed else None
@@ -1131,9 +1270,7 @@ def main() -> None:
             _sha256(current_open_path) if current_session_unclosed else None
         ),
         "twse_daily_ohlcv_path": str(twse_daily_ohlcv_path),
-        "twse_daily_ohlcv_sha256": _sha256(twse_daily_ohlcv_path),
         "tpex_daily_ohlcv_path": str(tpex_daily_ohlcv_path),
-        "tpex_daily_ohlcv_sha256": _sha256(tpex_daily_ohlcv_path),
         "fop_capture_root": str(args.fop_capture_root.resolve()),
         "tx_history_root": str(args.tx_history_root.resolve()),
         "tx_day_session_path": str(args.tx_day_session_path.resolve()),
@@ -1160,8 +1297,59 @@ def main() -> None:
         ],
     }
 
+    _append_stock_endpoints(args, start=start, end=end, session_dates=session_dates, live_benchmarks=live_benchmarks,
+        current_session_unclosed=current_session_unclosed, current_opens=current_opens, fee_schedule=fee_schedule,
+        adjustment_engine=adjustment_engine, provenance=provenance, origins=origins, marks=marks)
+    output = _replay_tx_tail(args, start=start, end=end, now=now,
+                            session_dates=session_dates, current_session_unclosed=current_session_unclosed,
+                            live_tx=live_benchmarks[TX_CONTINUOUS_BENCHMARK_ID],
+                            origins=origins, marks=marks, provenance=provenance)
+    _publish_native_history(state_dir, output)
+
+
+def _stock_benchmark_inputs(args):
+    from scripts.run_tw_day_trade_simulation import _fee_schedule, _repo_path, load_config, load_market_configs
+
+    fee_mode = next((item for item in load_market_configs(args.markets_dir).values()
+                     if item.enabled and item.day_trade_simulation_enabled), None)
+    if fee_mode is None:
+        raise RuntimeError("cannot resolve the same first enabled stock fee configuration as the live engine")
+    fee_path = _repo_path(fee_mode.config_path)
+    fee_sha = _sha256(fee_path)
+    fee_config = load_config(fee_path)
+    if str(fee_config.trading.execution_mode) != "tw_day_trade" or _sha256(fee_path) != fee_sha:
+        raise RuntimeError("stock benchmark fee configuration changed or was invalid")
+    engine = _stock_action_engine(args.corporate_action_reference)
+    return _fee_schedule(fee_config), {"market":fee_mode.market, "sha256":fee_sha}, engine
+
+
+def _stock_action_engine(reference):
+    """Use the same verified action source for building and checking a stock chart."""
+    # Never construct an engine over a running strategy ledger.
+    with tempfile.TemporaryDirectory(prefix="stockagent-stock-benchmark-valuation-") as temp:
+        engine = _OfflineBenchmarkEngine(Path(temp))
+    engine._load_corporate_actions(reference.resolve())
+    if engine._corporate_action_load_error is not None:
+        raise RuntimeError(f"corporate-action reference is required for total-return benchmarks: {engine._corporate_action_load_error}")
+    return engine
+
+
+def _append_stock_endpoints(args, *, start, end, session_dates, live_benchmarks, current_session_unclosed,
+        current_opens, fee_schedule, adjustment_engine, provenance, origins, marks):
+    """Shared original account genesis, dated distributions, preceding close and actual day endpoints."""
+    twse_daily_ohlcv_path, tpex_daily_ohlcv_path = args.twse_daily_ohlcv_path.resolve(), args.tpex_daily_ohlcv_path.resolve()
+    inputs = []
+    for venue, path in (("twse",twse_daily_ohlcv_path),("tpex",tpex_daily_ohlcv_path)):
+        if source_exists(path):
+            proof = ParquetLineage(path)
+            inputs.append((path,proof))
+            provenance.update(receipt_fields(proof.identity,hash_key=f"{venue}_daily_ohlcv_sha256",
+                                             source_key=f"{venue}_daily_ohlcv_source"))
     for benchmark_id, symbol, label, security_type in STOCK_BENCHMARKS:
         daily_path = (args.stock_parquet_root / f"{symbol}_features.parquet").resolve()
+        daily_proof = ParquetLineage(daily_path) if source_exists(daily_path) else None
+        if daily_proof:
+            inputs.append((daily_path,daily_proof))
         first_daily = _stock_daily_row(
             daily_path,
             start,
@@ -1225,7 +1413,7 @@ def main() -> None:
         }
         provenance["stock_files"][symbol] = {
             "path": str(daily_path),
-            "sha256": _sha256(daily_path),
+            **(receipt_fields(daily_proof.identity) if daily_proof else {"available":False}),
         }
         for trading_date in session_dates:
             daily = _stock_daily_row(
@@ -1369,13 +1557,24 @@ def main() -> None:
             if adjustment_engine._corporate_action_coverage_end is not None
             else None
         )
+    for path, proof in inputs:
+        if resolve_source(path) != proof.source.path:
+            raise ValueError("benchmark daily source advanced during reconstruction")
+        proof.verify()
 
-    live_tx = live_benchmarks[TX_CONTINUOUS_BENCHMARK_ID]
+def _replay_tx_tail(args, *, start, end, now, session_dates, current_session_unclosed,
+                    live_tx, origins, marks, provenance):
+    """One valuation path for full rebuilds and closed-session TX-only extensions."""
+    from scripts.run_tw_day_trade_simulation import _attach_tx_benchmark_previous_close_context
+
     final_settlement_path = args.final_settlement_path.resolve()
     if not final_settlement_path.is_file():
         raise FileNotFoundError(final_settlement_path)
     provenance["tx_final_settlement_path"] = str(final_settlement_path)
-    provenance["tx_final_settlement_sha256"] = _sha256(final_settlement_path)
+    from stockagent.data.parquet_lineage import ParquetLineage, receipt_fields
+    final_lineage = ParquetLineage(final_settlement_path)
+    provenance.update(receipt_fields(final_lineage.identity, hash_key="tx_final_settlement_sha256",
+                                     source_key="tx_final_settlement_source"))
     seed, retained_rows, retained_provenance = ({}, [], {})
     if args.resume_history is not None:
         seed, retained_rows, retained_provenance = _retained_tx_prefix(
@@ -1391,122 +1590,113 @@ def main() -> None:
     retained_days = {row["session_date"] for row in retained_rows}
     tx_rows = len(retained_rows)
     with tempfile.TemporaryDirectory(prefix="stockagent-tx-benchmark-replay-") as temp:
-        tx_engine = TwDayTradeSimulationEngine(
+        tx_engine = _OfflineBenchmarkEngine(
             Path(temp),
             final_settlement_path=final_settlement_path,
         )
         if seed:
             tx_engine.state["benchmarks"][TX_CONTINUOUS_BENCHMARK_ID] = seed
         for trading_date in session_dates:
-            if trading_date.isoformat() in retained_days:
+            day_key = trading_date.isoformat()
+            if day_key in retained_days:
                 continue
             manifest_root = (
                 args.fop_capture_root
                 / "manifests"
                 / f"trade_date={trading_date.isoformat()}"
             )
+            unclosed = trading_date == end and current_session_unclosed
+            capture_contract = None
+            interrupted = None
+            capture_error = None
+            minute_books = None
             if any(manifest_root.glob("worker=*.json")):
-                metadata, manifest_receipts = _tx_front_contract_metadata(
-                    capture_root=args.fop_capture_root,
-                    trading_date=trading_date,
-                )
-                provenance["tx_capture_manifests"][trading_date.isoformat()] = {
-                    "contract": metadata,
+                try:
+                    capture_contract, manifest_receipts = _tx_front_contract_metadata(
+                        capture_root=args.fop_capture_root, trading_date=trading_date,
+                    )
+                except IncompleteTXCapture as exc:
+                    if unclosed:
+                        raise
+                    interrupted = exc
+                    capture_error = str(exc)
+            if capture_contract is not None:
+                provenance["tx_capture_manifests"][day_key] = {
+                    "contract": capture_contract,
                     "receipts": manifest_receipts,
                 }
                 end_at = datetime.combine(trading_date, time(13, 45), tzinfo=TAIPEI)
-                if trading_date == now.date() and current_session_unclosed:
+                if unclosed:
                     end_at = now
-                books = _tx_day_books(
-                    capture_root=args.fop_capture_root,
-                    trading_date=trading_date,
-                    contract_code=str(metadata["code"]),
-                    end_at=end_at,
-                )
                 try:
+                    books = _tx_day_books(
+                        capture_root=args.fop_capture_root,
+                        trading_date=trading_date,
+                        contract_code=str(capture_contract["code"]),
+                        end_at=end_at,
+                    )
                     minute_books = _tx_complete_minute_books(
                         books,
                         trading_date=trading_date,
                         timestamp_column="snapshot_ts_ns",
                         epoch_utc=True,
                     )
-                    quote_source = "retained_shioaji_fop_book_1s"
-                except RuntimeError as exc:
-                    # A reboot can leave a truthful partial realtime capture.
-                    # Prefer it when it covers the open, otherwise fall back to
-                    # the independently receipt-verified historical TXFR1 Tick
-                    # partition for the same completed session.
-                    provenance["tx_capture_manifests"][trading_date.isoformat()][
-                        "minute_coverage_error"
-                    ] = str(exc)
-                    books, history_receipt = _tx_historical_day_books(
-                        history_root=args.tx_history_root.resolve(),
-                        trading_date=trading_date,
-                    )
-                    provenance["tx_history_receipts"][trading_date.isoformat()] = {
-                        "contract": metadata,
-                        "receipt": history_receipt,
-                        "fallback_reason": "realtime_capture_missing_session_open",
-                    }
-                    minute_books = _tx_complete_minute_books(
-                        books,
-                        trading_date=trading_date,
-                        timestamp_column="event_ts",
-                        epoch_utc=False,
-                    )
-                    quote_source = "receipt_backed_shioaji_txfr1_historical_tick_l1"
+                except (FileNotFoundError, ValueError, RuntimeError, pl.exceptions.PolarsError) as exc:
+                    if unclosed:
+                        raise
+                    capture_error = f"{type(exc).__name__}: {exc}"
+                    provenance["tx_capture_manifests"][day_key]["minute_coverage_error"] = capture_error
+            if minute_books is not None:
+                metadata = capture_contract
+                quote_source = "retained_shioaji_fop_book_1s"
             else:
-                books, history_receipt = _tx_historical_day_books(
+                if unclosed:
+                    raise ValueError(f"no completed live TX capture for unfinished session {day_key}")
+                minute_books, metadata, history_receipt, capture_receipts = _tx_historical_fallback(
                     history_root=args.tx_history_root.resolve(),
-                    trading_date=trading_date,
+                    capture_root=args.fop_capture_root.resolve(),
+                    final_settlement_path=final_settlement_path,
+                    trading_date=trading_date, captured_contract=capture_contract, interrupted=interrupted,
                 )
-                try:
-                    metadata = _tx_historical_contract_metadata(
-                        final_settlement_path=final_settlement_path,
-                        trading_date=trading_date,
-                    )
-                except MissingOfficialMonthlyExpiry:
-                    metadata, capture_receipts = _tx_retained_contract_metadata(
-                        capture_root=args.fop_capture_root.resolve(),
-                        trading_date=trading_date,
-                        resolved_target_code=str(
-                            history_receipt.get("resolved_target_code_at_query") or ""
-                        ),
-                    )
-                    provenance["tx_capture_manifests"][trading_date.isoformat()] = {
+                if capture_receipts:
+                    provenance["tx_capture_manifests"][day_key] = {
                         "contract": metadata,
                         "receipts": capture_receipts,
                         "fallback_reason": "future_expiry_not_in_final_settlement_history",
                     }
-                provenance["tx_history_receipts"][trading_date.isoformat()] = {
+                history_proof = {
                     "contract": metadata,
                     "receipt": history_receipt,
                 }
-                minute_books = _tx_complete_minute_books(
-                    books,
-                    trading_date=trading_date,
-                    timestamp_column="event_ts",
-                    epoch_utc=False,
-                )
+                if capture_error:
+                    history_proof.update(
+                        fallback_reason="realtime_capture_unavailable_or_missing_session_open",
+                        realtime_capture_error=capture_error,
+                    )
+                provenance["tx_history_receipts"][day_key] = history_proof
                 quote_source = "receipt_backed_shioaji_txfr1_historical_tick_l1"
-            if seed and metadata["code"] != seed["contract_code"]:
-                raise RuntimeError("retained TX continuation crosses a roll; use a full canonical rebuild")
+            if seed and metadata["code"] != seed["contract_code"] and "expiry_checkpoint" not in provenance["retained_tx_prefix"]:
+                checkpoint = _restore_expiry_checkpoint(tx_engine, retained_rows, seed)
+                tx_engine.state["benchmarks"][TX_CONTINUOUS_BENCHMARK_ID].update(checkpoint)
+                provenance["retained_tx_prefix"].update(expiry_checkpoint=checkpoint,
+                    scope="verified dated official expiry chain; collateral flows excluded from trading PnL")
+            close_context = {"delivery_month": metadata["delivery_month"]}
+            _attach_tx_benchmark_previous_close_context(
+                close_context,
+                current_contract_code=str(metadata["code"]),
+                trading_date=minute_books[0][0],
+                day_session_path=args.tx_day_session_path.resolve(),
+                history_root=args.tx_history_root.resolve(),
+            )
             for observed, book, fresh in minute_books:
                 quote = {
+                    **close_context,
                     "bid": float(book["bid_price_1"]),
                     "ask": float(book["ask_price_1"]),
                     "quote_at": observed.isoformat(timespec="seconds"),
                     "source": quote_source,
-                    "delivery_month": metadata["delivery_month"],
                     "last_trading_date": metadata["last_trading_date"],
                 }
-                _attach_tx_benchmark_previous_close_context(
-                    quote,
-                    current_contract_code=str(metadata["code"]),
-                    trading_date=observed,
-                    day_session_path=args.tx_day_session_path.resolve(),
-                    history_root=args.tx_history_root.resolve(),
-                )
                 tx_engine._mark_tx_continuous_benchmark(
                     current_contract_code=str(metadata["code"]),
                     current_quote=quote,
@@ -1514,6 +1704,8 @@ def main() -> None:
                     now=observed,
                 )
                 tx_mark = _tx_engine_history_mark(tx_engine, observed=observed)
+                if tx_mark.get("contract_code") != metadata["code"] or tx_mark.get("roll_blocked_reason"):
+                    raise RuntimeError(f"native physical TX roll was not accepted on {trading_date}")
                 tx_mark["source"] = quote_source
                 tx_mark["valuation_stale"] = not fresh
                 tx_mark["fresh_quote_in_minute"] = bool(fresh)
@@ -1653,7 +1845,15 @@ def main() -> None:
         raise RuntimeError(
             f"TX benchmark minute cardinality mismatch: {tx_rows} != {expected_tx_rows}"
         )
+    if ParquetLineage(final_settlement_path).identity != final_lineage.identity:
+        raise RuntimeError("official settlement source generation changed during benchmark rebuild")
+    return output
+
+
+def _publish_native_history(state_dir, output):
     destination = state_dir / BENCHMARK_HISTORY_FILENAME
+    origins, marks = output["origins"], output["marks"]
+    provenance = output["provenance"]
     changed = _write_json_if_semantically_changed(destination, output, compact=True)
     source_sha256 = _sha256(destination)
     projection = write_benchmark_projection(
@@ -1669,8 +1869,8 @@ def main() -> None:
             {
                 "destination": str(destination),
                 "sha256": source_sha256,
-                "start_date": start.isoformat(),
-                "end_date": end.isoformat(),
+                "start_date": output["start_date"],
+                "end_date": output["end_date"],
                 "contract_codes": sorted(
                     {
                         item["contract"]["code"]

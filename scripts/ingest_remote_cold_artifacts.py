@@ -68,7 +68,7 @@ MAX_PENDING_RETURNS = 32
 MAX_DEFERRED_RETURNS = 16384
 INGRESS_OWNER = Path('/run/lock/stockagent-remote-cold-artifact-ingress-cycle.lock')
 PUBLICATION_OWNER = Path('/run/lock/stockagent-remote-cold-artifact-ingress.lock')
-RETURN_PAYLOAD_SCRATCH = Path('/srv/stockagent-d-volume/stockagent-completed-offline-scratch/remote-return')
+RETURN_PAYLOAD_SCRATCH = Path('/srv/stockagent-d-volume/stockagent-cold-primary/stockagent-completed-offline-scratch/remote-return')
 E_RETURN_PAYLOAD_SCRATCH = Path('/srv/stockagent-workspace/restore/completed-return-staging')
 E_WORKSPACE_MOUNT = Path('/srv/stockagent-workspace')
 UNOBSERVABLE_CONSUMERS = "unobservable-consumers-preserve-source"
@@ -290,7 +290,7 @@ def discover_remote_artifacts(
         ]
     )
     completed = _run_readonly_ssh_discovery(
-        [*_ssh_base(identity_file, ssh_port), target, remote_command])
+        [*_ssh_base(identity_file, ssh_port, target=target), target, remote_command])
     return _decode_discovery(completed.stdout)
 
 
@@ -476,7 +476,7 @@ def _rsync_candidate(
     )
     destination = destination_artifact_root.joinpath(*relative.parts)
     destination.mkdir(parents=True, exist_ok=True)
-    ssh_command = shlex.join(_ssh_base(identity_file, ssh_port))
+    ssh_command = shlex.join(_ssh_base(identity_file, ssh_port, target=target))
     source = f"{target}:{remote_root}/{relative.as_posix()}/"
     command = [
         "rsync",
@@ -644,7 +644,7 @@ def _prestage_on_e(args, policy: Mapping[str, Any]) -> dict[str, Any]:
     remote_root = _validate_remote_absolute(args.remote_artifact_root, "remote artifact root")
     source = str(PurePosixPath(remote_root).joinpath(*PurePosixPath(selected).parts))
     remote_command = shlex.join(["python3", "-c", _CONTENT_DIGEST_PROGRAM, source])
-    remote_digest = _content_digest([*_ssh_base(args.identity_file, args.ssh_port),
+    remote_digest = _content_digest([*_ssh_base(args.identity_file, args.ssh_port, target=args.ssh_target),
         _validate_ssh_target(args.ssh_target), remote_command])
     local_digest = _content_digest([sys.executable, "-c", _CONTENT_DIGEST_PROGRAM, local["source"]])
     if remote_digest != local_digest or local_digest["files"] != candidate.files or local_digest["logical_bytes"] != candidate.logical_bytes:
@@ -708,7 +708,7 @@ print(json.dumps(result, sort_keys=True))
     repo = _validate_remote_absolute(args.remote_repo_root, "remote repo root")
     _validate_remote_absolute(args.remote_artifact_root, "remote artifact root")
     command = f"cd {shlex.quote(repo)} && source scripts/runtime_env.sh && run_fintech_python -"
-    result = subprocess.run([*_ssh_base(args.identity_file, args.ssh_port), target, command],
+    result = subprocess.run([*_ssh_base(args.identity_file, args.ssh_port, target=target), target, command],
                             input=program, capture_output=True, text=True, timeout=1800)
     if result.returncode:
         evidence = args.state_root / "training-return" / (ack["identity_sha256"] + ".control-error.private.log")
@@ -905,7 +905,7 @@ def retry_training_layout(args) -> dict:
                f"scripts/reorganize_training_storage.py --plan {shlex.quote(plan_path)} "
                "--state /var/lib/stockagent-training-layout/state --maximum-moves 32")
     try:
-        completed = subprocess.run([*_ssh_base(args.identity_file, args.ssh_port), target, command],
+        completed = subprocess.run([*_ssh_base(args.identity_file, args.ssh_port, target=target), target, command],
                                    capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.SubprocessError) as error:
         result = {"state": "retry-failed", "error_type": type(error).__name__,
@@ -939,7 +939,7 @@ def remote_cache_pressure(args) -> dict:
         program = ("scope={'__name__':'stockagent_remote_cache_policy'}\n"
                    f"exec(compile({script.read_text()!r}, 'cache_policy', 'exec'), scope)\n"
                    "import json\nprint(json.dumps(scope['reclaim_under_pressure'](), sort_keys=True))\n")
-        completed = subprocess.run([*_ssh_base(args.identity_file, args.ssh_port),
+        completed = subprocess.run([*_ssh_base(args.identity_file, args.ssh_port, target=args.ssh_target),
             _validate_ssh_target(args.ssh_target), 'python3 -'], input=program,
             capture_output=True, text=True, timeout=60, check=False)
         if completed.returncode != 0:

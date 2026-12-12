@@ -8,6 +8,7 @@ import fnmatch
 from functools import lru_cache
 import math
 from pathlib import Path
+import re
 from threading import RLock
 from typing import Any, get_args, get_type_hints
 
@@ -114,10 +115,17 @@ _ANNUAL_TRAJECTORY_OBJECTIVES = frozenset({
     "trajectory_calmar",
     "trajectory_pcgrad_return", "trajectory_mgda_return",
     "trajectory_pcgrad_parameter", "trajectory_mgda_parameter",
-    "trajectory_mgda_l2_parameter",
+    "trajectory_mgda_l2_parameter", "trajectory_mgda_l2_return",
     "trajectory_config_l2_parameter", "trajectory_dibs_l2_1_parameter", "trajectory_dibs_l2_5_parameter",
     "trajectory_upgrad_log_l2_parameter",
 })
+_FUTURES_PARAMETER_MGDA = "trajectory_mgda_l2_parameter"
+_FUTURES_UNIT_MGDA = frozenset({_FUTURES_PARAMETER_MGDA, "trajectory_mgda_l2_return"})
+FUTURES_MARKET_GROWTH_OBJECTIVES = frozenset({
+    "trajectory_tx_independent_growth", "trajectory_tx_multihorizon_growth", "trajectory_tx_regime_growth",
+    "trajectory_tx_downside_shortfall",
+})
+_FUTURES_DATED_ADJOINTS = _FUTURES_UNIT_MGDA | FUTURES_MARKET_GROWTH_OBJECTIVES
 _TW_INDEX_FUTURES_MODEL_NAMES = frozenset(
     {
         "cross_sectional_index_futures",
@@ -671,9 +679,12 @@ def _validate_tw_futures_portfolio_mode_contract(
     mode_label = execution_mode
     if _normalized_contract_name(frequency) not in {"daily", "day", "1d"}:
         raise ValueError(f"{mode_label} requires trading.frequency='daily'")
-    if _normalized_contract_name(loss_type) not in _TW_PHASE_RETURN_OBJECTIVES:
+    allowed_objectives = _TW_PHASE_RETURN_OBJECTIVES
+    if execution_mode == "tw_stock_context_futures_portfolio":
+        allowed_objectives = allowed_objectives | _FUTURES_DATED_ADJOINTS
+    if _normalized_contract_name(loss_type) not in allowed_objectives:
         raise ValueError(
-            f"{mode_label} supports only canonical log-utility objectives"
+            f"{mode_label} received an unsupported return objective"
         )
     integer_mode = bool(integer_contracts) and (
         execution_mode == "tw_stock_context_futures_portfolio"
@@ -772,11 +783,10 @@ def _validate_tw_stock_context_futures_portfolio_mode_contract(
             "training.train_symbol_compaction=false; the input stock axis and "
             "fixed futures action axis have different identities"
         )
-    allowed_outputs = {"score_entmax_log_cash"} if financial_futures else {"projection_l1"}
+    allowed_outputs = {"score_entmax_log_cash", "projection_l1"} if financial_futures else {"projection_l1"}
     if normalize_portfolio_output_mode(str(model_portfolio_output_mode)) not in allowed_outputs:
         raise ValueError(
-            "tw_stock_context_futures_portfolio requires model "
-            "portfolio_output_mode='projection_l1'"
+            "tw_stock_context_futures_portfolio received an unsupported portfolio output"
         )
     if bool(integer_contracts):
         if not financial_futures and not bool(futures_denomination_aware_output):
@@ -829,10 +839,11 @@ def _validate_tw_stock_context_futures_portfolio_mode_contract(
             "kelly",
             "growth",
             "mean_log_return",
+            *_FUTURES_DATED_ADJOINTS,
         }:
             raise ValueError(
                 "futures_portfolio_optimizer_step_per_trajectory requires the "
-                "decomposable exact log_utility objective"
+                "exact log utility or Unit MGDA"
             )
     if bool(futures_current_open_feature) != bool(
         data_futures_current_open_feature
@@ -1913,6 +1924,7 @@ class TradingConfig:
     tw_futures_portfolio_integer_contracts: bool = False
     tw_futures_portfolio_integer_initial_capital: float = 10_000_000.0
     tw_futures_portfolio_integer_fee_per_contract_per_side_twd: float = 40.0
+    tw_futures_portfolio_integer_commission_contract: str | None = None
     # Explicit account policy; intraday uses receipt-backed 08:46..13:30 bars.
     tw_futures_portfolio_holding_policy: str = "carry"
     # Explicitly separates stock-decision days from receipt-backed account-only
@@ -1924,12 +1936,18 @@ class TradingConfig:
     # Original C11/CB1 marks and their dated P08/PA8 definitions. Calendar
     # evidence and final cash settlements retain their independent gates.
     tw_futures_holiday_valuation_source: str | None = None
+    # Research can exclude unsupported holiday exposure using proven cash
+    # retirement before each excluded interval, while leaving the market axis intact.
+    tw_futures_flat_holiday_scope_path: str | None = None
+    tw_futures_flat_holiday_scope_sha256: str | None = None
     # Prior real stock-feature sessions only; never extend the account tape.
     tw_futures_feature_history_contract: str | None = None
     tw_futures_portfolio_minute_data_path: str | None = None
     # Opt-in carrying-account clock. None retains the historical daily OPEN ABI.
     tw_futures_portfolio_decision_time: str | None = None
     tw_futures_portfolio_entry_clock_path: str | None = None
+    # Independently approved manifest for a study using available source evidence only.
+    tw_futures_existing_source_clock_sha256: str | None = None
     # An order allowance only; actual post-decision prints still limit fills.
     tw_futures_portfolio_entry_capacity_policy: str = "previous_session"
     # Model reference only: observed session OPEN, else the last known real
@@ -1940,6 +1958,9 @@ class TradingConfig:
     tw_futures_portfolio_benchmark_mode: str = "legacy_front_holding_return"
     tw_futures_portfolio_benchmark_data_path: str | None = None
     tw_futures_portfolio_benchmark_sha256: str | None = None
+    # Source-bound reporting accounts, keyed by independent fold and continuous deployment.
+    tw_futures_tx_account_report_plan_path: str | None = None
+    tw_futures_tx_account_report_plan_sha256: str | None = None
     tw_futures_portfolio_margin_rules_path: str | None = None
     tw_futures_portfolio_valuation_research_contract: str | None = None
     tw_futures_portfolio_broker_margin_multiplier: float = 1.0
@@ -2258,6 +2279,24 @@ class TransformerBasePortfolioModelConfig:
     # Batch market coefficients, resolved against actual prior NAV/inventory
     # inside the canonical exact margin account (distinct output/checkpoint ABI).
     futures_causal_account_policy: bool = False
+    futures_account_state_feedback: bool = True
+    # Market-only L1 scores can be projected in batch before the exact ledger.
+    futures_market_only_score_mode: str = "off"
+    futures_market_gross_budget: str = "full"
+    futures_underlying_score: str = "off"
+    futures_issuer_route_path: str | None = None
+    futures_issuer_route_sha256: str | None = None
+    futures_horizon_manifest_path: str | None = None
+    futures_horizon_manifest_sha256: str | None = None
+    futures_one_lot_manifest_path: str | None = None
+    futures_one_lot_manifest_sha256: str | None = None
+    futures_margin_price_manifest_path: str | None = None
+    futures_margin_price_manifest_sha256: str | None = None
+    futures_reference_return_basis: str = "prior_trade"
+    futures_hierarchy_mode: str = "off"
+    futures_hierarchy_initial_gain: float = 0.0
+    futures_hierarchy_manifest_path: str | None = None
+    futures_hierarchy_manifest_sha256: str | None = None
     # Optional prior-mark requested net-notional/NAV cap, after account feedback.
     # Zero is requested neutrality; whole-contract execution remains authoritative.
     futures_net_notional_cap: float | None = None
@@ -2601,6 +2640,11 @@ class TrainingConfig:
     # Runtime-only acceleration; the accounting and optimizer ABI is unchanged.
     futures_cuda_graph: bool = False
     futures_funding_compile: bool = False
+    futures_recurrent_fusion: bool = False
+    futures_policy_implicit_entmax_backward: bool = False
+    futures_mgda_record_log_gradient: bool = False
+    futures_mgda_refresh_interval: int = 1
+    futures_replay_recorded_market_packet: bool = False
     # Minute-only opt-in: retain the feasible inward basket secant when entry
     # capacity is saturated. False preserves the v3-v5 optimization contract.
     futures_minute_saturation_recovery: bool = False
@@ -4617,9 +4661,21 @@ def _merge_defaults(raw: dict[str, Any]) -> dict[str, Any]:
     holding_policy = trading["tw_futures_portfolio_holding_policy"]
     decision_time = trading["tw_futures_portfolio_decision_time"]
     entry_clock_path = trading["tw_futures_portfolio_entry_clock_path"]
+    source_clock_sha = trading["tw_futures_existing_source_clock_sha256"]
+    if source_clock_sha is not None and (
+            not isinstance(source_clock_sha, str) or re.fullmatch(r"[0-9a-f]{64}", source_clock_sha) is None
+            or decision_time is None or not entry_clock_path):
+        raise ValueError("existing-source futures research requires an approved decision-clock manifest SHA-256")
     account_calendar = trading["tw_futures_account_calendar_contract"]
     if account_calendar not in (None, "dated_futures_account_calendar_v1"):
         raise ValueError("unsupported futures account calendar contract")
+    tx_report_path = trading["tw_futures_tx_account_report_plan_path"]
+    tx_report_sha = trading["tw_futures_tx_account_report_plan_sha256"]
+    if (tx_report_path is not None or tx_report_sha is not None) and (
+            account_calendar != "dated_futures_account_calendar_v1"
+            or not isinstance(tx_report_path, str) or not tx_report_path.strip()
+            or not isinstance(tx_report_sha, str) or re.fullmatch(r"[0-9a-f]{64}", tx_report_sha) is None):
+        raise ValueError("TX account report plan requires a dated account, a path and a SHA256 pin")
     holiday_dates_source = trading["tw_futures_holiday_account_dates_source"]
     if holiday_dates_source is not None and (
             not isinstance(holiday_dates_source, str) or not holiday_dates_source.strip()
@@ -4630,6 +4686,15 @@ def _merge_defaults(raw: dict[str, Any]) -> dict[str, Any]:
             not isinstance(holiday_valuation_source, str) or not holiday_valuation_source.strip()
             or account_calendar != "dated_futures_account_calendar_v1"):
         raise ValueError("holiday valuation evidence requires a path and the dated futures account calendar")
+    flat_holiday_scope = trading["tw_futures_flat_holiday_scope_path"]
+    flat_holiday_sha = trading["tw_futures_flat_holiday_scope_sha256"]
+    if (flat_holiday_scope is not None or flat_holiday_sha is not None) and (
+            account_calendar != "dated_futures_account_calendar_v1"
+            or source_clock_sha is None
+            or not isinstance(flat_holiday_scope, str) or not flat_holiday_scope.strip()
+            or not isinstance(flat_holiday_sha, str) or re.fullmatch(r"[0-9a-f]{64}", flat_holiday_sha) is None
+            or holiday_dates_source is not None or holiday_valuation_source is not None):
+        raise ValueError("flat holiday research requires pinned clock and scope, without an original holiday supplement")
     if account_calendar is not None and (
             trading["execution_mode"] != "tw_stock_context_futures_portfolio"
             or holding_policy != "carry"
@@ -4637,8 +4702,8 @@ def _merge_defaults(raw: dict[str, Any]) -> dict[str, Any]:
             or not trading["tw_futures_portfolio_integer_contracts"]
             or decision_time not in {"08:45", "09:00"}
             or not entry_clock_path
-            or training["loss_type"] != "log_utility"):
-        raise ValueError("dated futures account calendar requires receipt-bound chronological whole-contract margin log utility")
+            or training["loss_type"] not in {"log_utility", *_FUTURES_DATED_ADJOINTS}):
+        raise ValueError("dated futures calendar requires receipt-bound chronological whole-contract margin training")
     feature_history = trading["tw_futures_feature_history_contract"]
     if feature_history not in (None, "futures_feature_only_history_v2"):
         raise ValueError("unsupported futures feature history contract")
@@ -4678,6 +4743,14 @@ def _merge_defaults(raw: dict[str, Any]) -> dict[str, Any]:
         not training["futures_cuda_graph"] or training["backtest_compile"]
     ):
         raise ValueError("futures funding fusion requires futures_cuda_graph and an eager outer ledger")
+    if training["futures_recurrent_fusion"] and not training["futures_funding_compile"]:
+        raise ValueError("futures recurrent fusion requires the CUDA graph funding runtime")
+    if training["futures_policy_implicit_entmax_backward"] and (
+        trading["execution_mode"] != "tw_stock_context_futures_portfolio"
+        or not phase_model_config["futures_causal_account_policy"]
+        or phase_model_config["portfolio_output_mode"] != "score_entmax_log_cash"
+    ):
+        raise ValueError("implicit Entmax backward requires the causal exact futures account policy")
     capital_basis = trading["tw_futures_portfolio_capital_basis"]
     valuation_research = trading["tw_futures_portfolio_valuation_research_contract"]
     if valuation_research not in (None, "frozen_contract_value_research_v1"):
@@ -4702,14 +4775,21 @@ def _merge_defaults(raw: dict[str, Any]) -> dict[str, Any]:
     if benchmark_sha is not None and (not isinstance(benchmark_sha, str) or len(benchmark_sha) != 64
             or any(c not in "0123456789abcdef" for c in benchmark_sha)):
         raise ValueError("invalid TX benchmark SHA-256 pin")
-    if (data["tw_futures_denomination_context_basis"] == "prior_settlement"
-            or data["tw_futures_require_prior_capacity"]) and (
+    prior_denomination = data["tw_futures_denomination_context_basis"] == "prior_settlement"
+    prior_capacity = data["tw_futures_require_prior_capacity"]
+    dated_margin_capacity = (
+        prior_capacity and not prior_denomination
+        and capital_basis == "initial_margin"
+        and account_calendar == "dated_futures_account_calendar_v1"
+        and entry_capacity_policy == "previous_session"
+    )
+    if (prior_denomination or prior_capacity) and (
         trading["execution_mode"] != "tw_stock_context_futures_portfolio"
         or not trading["tw_futures_portfolio_integer_contracts"]
         or holding_policy != "carry"
-        or capital_basis != "notional"
+        or (capital_basis != "notional" and not dated_margin_capacity)
     ):
-        raise ValueError("prior-settlement denomination/prior capacity currently requires integer notional futures carry")
+        raise ValueError("prior capacity requires integer notional or receipt-bound dated margin carry")
     if phase_model_config["futures_feature_rms_normalization"] and (
         trading["execution_mode"] != "tw_stock_context_futures_portfolio"
     ):
@@ -4725,10 +4805,10 @@ def _merge_defaults(raw: dict[str, Any]) -> dict[str, Any]:
         trading["execution_mode"] != "tw_stock_context_futures_portfolio"
         or capital_basis != "initial_margin"
         or training["model_name"] != "financial_transformer"
-        or phase_model_config["portfolio_output_mode"] != "score_entmax_log_cash"
+        or phase_model_config["portfolio_output_mode"] not in {"score_entmax_log_cash", "projection_l1"}
         or phase_model_config["center_long_short_logits"]
     ):
-        raise ValueError("notional score coordinates require the uncentered margin score_entmax_log_cash policy")
+        raise ValueError("notional score coordinates require an uncentered margin allocation")
     if phase_model_config["futures_margin_amount_context"] and (
         trading["execution_mode"] != "tw_stock_context_futures_portfolio"
         or capital_basis != "initial_margin"
@@ -4740,7 +4820,7 @@ def _merge_defaults(raw: dict[str, Any]) -> dict[str, Any]:
         or capital_basis != "initial_margin" or holding_policy != "carry"
         or not trading["tw_futures_portfolio_integer_contracts"]
         or training["model_name"] != "financial_transformer"
-        or phase_model_config["portfolio_output_mode"] != "score_entmax_log_cash"
+        or phase_model_config["portfolio_output_mode"] not in {"score_entmax_log_cash", "projection_l1"}
         or not phase_model_config["futures_margin_amount_context"]
         or phase_model_config["center_long_short_logits"]
         or phase_model_config["futures_current_open_feature"]
@@ -4750,8 +4830,95 @@ def _merge_defaults(raw: dict[str, Any]) -> dict[str, Any]:
         or trading["portfolio_activation"] != "pre_normalized"
         or trading["long_only"] or trading["min_trade_weight"] != 0
     ):
-        raise ValueError("causal account policy requires ordinary, prior-only, uncentered exact margin log-cash training with margin amounts and no model size projection")
+        raise ValueError("causal account policy requires ordinary, prior-only, uncentered exact margin allocation")
+    if not phase_model_config["futures_account_state_feedback"] and not phase_model_config["futures_causal_account_policy"]:
+        raise ValueError("account-state feedback ablation requires the causal margin account policy")
     net_cap = phase_model_config["futures_net_notional_cap"]
+    score_mode = phase_model_config["futures_market_only_score_mode"]
+    budget_mode = phase_model_config["futures_market_gross_budget"]
+    underlying_score = phase_model_config["futures_underlying_score"]
+    reference_basis = phase_model_config["futures_reference_return_basis"]
+    hierarchy=phase_model_config["futures_hierarchy_mode"]
+    initial_gain = phase_model_config["futures_hierarchy_initial_gain"]
+    if (isinstance(initial_gain, bool) or not isinstance(initial_gain, (int, float))
+            or not 0.0 <= initial_gain <= 1.0 or (initial_gain and hierarchy == "off")):
+        raise ValueError("hierarchy initial gain must be in [0, 1] and requires an active hierarchy")
+    hpath=phase_model_config["futures_hierarchy_manifest_path"]
+    hdigest=phase_model_config["futures_hierarchy_manifest_sha256"]
+    if hierarchy!="off":
+        from stockagent.data.futures_feature_hierarchy import MODES
+        if (hierarchy not in MODES or trading["execution_mode"]!="tw_stock_context_futures_portfolio"
+                or training["model_name"]!="financial_transformer" or not isinstance(hpath,str) or not hpath.strip()
+                or not isinstance(hdigest,str) or len(hdigest)!=64 or any(c not in "0123456789abcdef" for c in hdigest)):
+            raise ValueError("futures feature hierarchy requires a pinned dated panel and financial transformer")
+    elif hpath is not None or hdigest is not None:
+        raise ValueError("disabled feature hierarchy has an unused source")
+    if reference_basis not in {"prior_trade", "previous_session_close", "previous_session_close_presence"} or (
+        reference_basis != "prior_trade" and (
+            trading["execution_mode"] != "tw_stock_context_futures_portfolio"
+            or trading["tw_futures_portfolio_opening_reference_path"] is None
+            or not phase_model_config["futures_causal_account_policy"]
+        )
+    ):
+        raise ValueError("a previous session close feature requires the dated futures opening reference")
+    from stockagent.data.tw_futures_issuer_route import ROUTED_SCORE_MODES
+    if underlying_score not in ({"off", "own", "rotated"} | ROUTED_SCORE_MODES) or (underlying_score != "off" and score_mode == "off"):
+        raise ValueError("an underlying score requires the market-only futures policy")
+    route_path = phase_model_config["futures_issuer_route_path"]
+    route_digest = phase_model_config["futures_issuer_route_sha256"]
+    if underlying_score in ROUTED_SCORE_MODES:
+        if (not isinstance(route_path, str) or not route_path.strip() or not isinstance(route_digest, str)
+                or len(route_digest) != 64 or any(c not in "0123456789abcdef" for c in route_digest)):
+            raise ValueError("preferred issuer score requires a source-pinned decision route")
+    elif route_path is not None or route_digest is not None:
+        raise ValueError("unused issuer route for the selected score")
+    horizon_path = phase_model_config["futures_horizon_manifest_path"]
+    horizon_digest = phase_model_config["futures_horizon_manifest_sha256"]
+    value_path=phase_model_config["futures_one_lot_manifest_path"]
+    value_digest=phase_model_config["futures_one_lot_manifest_sha256"]
+    margin_path = phase_model_config["futures_margin_price_manifest_path"]
+    margin_digest = phase_model_config["futures_margin_price_manifest_sha256"]
+    if margin_path is not None or margin_digest is not None:
+        if (not isinstance(margin_path,str) or not margin_path.strip() or
+                not isinstance(margin_digest,str) or len(margin_digest)!=64 or
+                any(ch not in "0123456789abcdef" for ch in margin_digest) or
+                trading["execution_mode"]!="tw_stock_context_futures_portfolio" or
+                training["model_name"]!="financial_transformer" or budget_mode!="full" or
+                score_mode!="absolute" or underlying_score!="off" or hierarchy!="off" or
+                horizon_path is not None or value_path is not None or
+                not phase_model_config["futures_margin_amount_context"] or
+                phase_model_config["causal_feature_rms_normalization"] or phase_model_config["futures_feature_rms_normalization"]):
+            raise ValueError("margin-price allocation requires its pinned native basis and full margin capacity")
+    if value_path is not None or value_digest is not None:
+        if (not isinstance(value_path,str) or not value_path.strip() or not isinstance(value_digest,str)
+                or len(value_digest)!=64 or any(c not in "0123456789abcdef" for c in value_digest)
+                or trading["execution_mode"]!="tw_stock_context_futures_portfolio" or training["model_name"]!="financial_transformer"
+                or score_mode!="absolute" or budget_mode!="fixed_quarter" or underlying_score!="off" or horizon_path is not None
+                or hierarchy!="off" or phase_model_config["futures_feature_rms_normalization"]
+                or phase_model_config["causal_feature_rms_normalization"] or not phase_model_config["futures_margin_amount_context"]):
+            raise ValueError("one-lot action values require a pinned native panel, causal integer account and absolute margin scores")
+    if horizon_path is not None or horizon_digest is not None:
+        if (not isinstance(horizon_path, str) or not horizon_path.strip()
+                or not isinstance(horizon_digest, str) or len(horizon_digest) != 64
+                or any(c not in "0123456789abcdef" for c in horizon_digest)
+                or score_mode != "absolute" or budget_mode != "fixed_quarter"
+                or underlying_score != "off" or not phase_model_config["futures_margin_amount_context"]
+                or trading["tw_futures_portfolio_opening_reference_path"] is None):
+            raise ValueError("session opportunity requires a pinned clock, absolute L1, and dated margin costs")
+    if budget_mode not in {"full", "fixed_quarter", "learned_quarter"} or (
+        budget_mode != "full" and score_mode == "off"
+    ):
+        raise ValueError("futures gross margin budgets require market-only L1 scores")
+    if score_mode not in {"off", "absolute", "relative"}:
+        raise ValueError("unknown futures market-only score mode")
+    if score_mode != "off" and (
+        trading["execution_mode"] != "tw_stock_context_futures_portfolio"
+        or training["model_name"] != "financial_transformer"
+        or not phase_model_config["futures_causal_account_policy"]
+        or phase_model_config["futures_account_state_feedback"]
+        or phase_model_config["portfolio_output_mode"] != "projection_l1"
+    ):
+        raise ValueError("market-only scores require a causal futures L1 model without state feedback")
     if net_cap is not None and (
         not isinstance(net_cap, (float, int)) or isinstance(net_cap, bool)
         or not math.isfinite(net_cap) or net_cap < 0
@@ -4759,6 +4926,13 @@ def _merge_defaults(raw: dict[str, Any]) -> dict[str, Any]:
     ):
         raise ValueError("prior net notional cap requires a causal account policy and a finite nonnegative cap")
     beta_cap = phase_model_config["futures_beta_notional_cap"]
+    if (trading["execution_mode"] == "tw_stock_context_futures_portfolio"
+            and training["model_name"] == "financial_transformer"
+            and phase_model_config["portfolio_output_mode"] == "projection_l1"
+            and (not phase_model_config["futures_causal_account_policy"]
+                 or phase_model_config["projection_l1_scale_by_active_count"]
+                 or net_cap is not None or beta_cap is not None)):
+        raise ValueError("financial futures Projection L1 requires the unscaled causal margin allocator")
     if beta_cap is not None and (
         not isinstance(beta_cap, (float, int)) or isinstance(beta_cap, bool)
         or not math.isfinite(beta_cap) or beta_cap < 0
@@ -4811,7 +4985,8 @@ def _merge_defaults(raw: dict[str, Any]) -> dict[str, Any]:
                 or training["compile_loss"]
                 or data["tw_futures_current_open_feature"]
                 or training["financial_transformer"]["futures_denomination_aware_output"]
-                or training["financial_transformer"]["portfolio_output_mode"] not in {"learned_cash", "score_entmax_log_cash"}
+                or training["financial_transformer"]["portfolio_output_mode"] not in {
+                    "learned_cash", "score_entmax_log_cash", "projection_l1"}
                 or not data["tw_futures_expiry_settlement_valuation"]):
             raise ValueError("margin requires dated rules, FinancialTransformer, exact carry and eager ledger")
         multiplier = float(trading["tw_futures_portfolio_broker_margin_multiplier"])
@@ -5258,7 +5433,42 @@ def _merge_defaults(raw: dict[str, Any]) -> dict[str, Any]:
                 or training["loss_type"] not in {"log_utility"} | _ANNUAL_TRAJECTORY_OBJECTIVES
                 or not training["day_trade_optimizer_step_per_trajectory"]):
             raise ValueError("annual training episodes require a flat-terminal physical return trajectory")
-    if training["loss_type"] in _ANNUAL_TRAJECTORY_OBJECTIVES:
+    dated_return_adjoint = (
+        trading["execution_mode"] == "tw_stock_context_futures_portfolio"
+        and training["loss_type"] in _FUTURES_DATED_ADJOINTS
+    )
+    if training["loss_type"] in FUTURES_MARKET_GROWTH_OBJECTIVES and (
+            not dated_return_adjoint or trading["tw_futures_portfolio_benchmark_mode"] != "tx_front_rolling_1x_gross"):
+        raise ValueError("market-independent growth requires the dated futures account and the rolling TX market factor")
+    if training["futures_mgda_record_log_gradient"] and not (
+        dated_return_adjoint and training["loss_type"] == _FUTURES_PARAMETER_MGDA
+    ):
+        raise ValueError("recording the log task gradient requires dated futures parameter-space Unit MGDA")
+    interval = training["futures_mgda_refresh_interval"]
+    frozen_packet = training["futures_replay_recorded_market_packet"]
+    if type(frozen_packet) is not bool or (frozen_packet and not (
+            dated_return_adjoint and training["loss_type"] == _FUTURES_PARAMETER_MGDA
+            and phase_model_config["futures_market_only_score_mode"] != "off")):
+        raise ValueError("recorded market packet replay requires compact dated futures parameter MGDA")
+    if type(interval) is not int or interval < 1 or (interval > 1 and not training["futures_mgda_record_log_gradient"]):
+        raise ValueError("MGDA refresh interval must be a positive integer; periodic solves require joint log recording")
+    if dated_return_adjoint:
+        if (account_calendar is None or not training["futures_portfolio_optimizer_step_per_trajectory"]
+                or training["multi_gpu_strategy"] != "distributed_data_parallel"
+                or training["ddp_trajectory_gradient_sync"] != "trajectory"
+                or training["distributed_symbol_sharded_ledger"]
+                or training["futures_training_max_drawdown"] is not None
+                or any(phase_model_config[name] != 0 for name in ("dropout", "input_dropout", "candle_dropout"))
+                or str(environment["amp_dtype"]).lower() in {"fp16", "float16", "half"}
+                or evaluation["eval_log_utility_periods_per_year"] != 252
+                or evaluation["gamma_sharpe"] != 1 or evaluation["gamma_turnover"] != 0
+                or any(evaluation[name] != 0 for name in (
+                    "eval_log_utility_pre_log_power", "eval_log_utility_log_shift"))
+                or any(training["multitask_loss"][name] != 0 for name in (
+                    "rank_ic_weight", "return_rank_ic_weight", "direction_weight",
+                    "volatility_regime_weight", "concentration_weight", "net_exposure_weight"))):
+            raise ValueError("futures Unit MGDA requires one dated exact unscaled DDP trajectory and pure return objectives")
+    elif training["loss_type"] in _ANNUAL_TRAJECTORY_OBJECTIVES:
         if (not training["day_trade_training_annual_episodes"]
                 or not training["day_trade_annual_episode_sharding"]
                 or training["multi_gpu_strategy"] != "distributed_data_parallel"
@@ -5279,7 +5489,7 @@ def _merge_defaults(raw: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("whole-account return adjoints require annual physical trajectory DDP without auxiliary losses")
         if (training["loss_type"] in {"trajectory_pcgrad_return", "trajectory_mgda_return",
                                       "trajectory_pcgrad_parameter", "trajectory_mgda_parameter",
-                                      "trajectory_mgda_l2_parameter", "trajectory_config_l2_parameter",
+                                      "trajectory_mgda_l2_parameter", "trajectory_mgda_l2_return", "trajectory_config_l2_parameter",
                                       "trajectory_dibs_l2_1_parameter", "trajectory_dibs_l2_5_parameter",
                                       "trajectory_upgrad_log_l2_parameter"}
                 and str(environment.get("amp_dtype", "bf16")).lower() in {"fp16", "float16", "half"}):
@@ -5439,6 +5649,16 @@ def _merge_defaults(raw: dict[str, Any]) -> dict[str, Any]:
     trading[
         "tw_futures_portfolio_integer_fee_per_contract_per_side_twd"
     ] = integer_portfolio_fee
+    commission_contract = trading["tw_futures_portfolio_integer_commission_contract"]
+    if commission_contract is not None:
+        from stockagent.data.tw_futures_portfolio_daily import SINOPAC_NETWORK_ORDER_COMMISSION_CONTRACT
+
+        if (commission_contract != SINOPAC_NETWORK_ORDER_COMMISSION_CONTRACT
+                or trading["execution_mode"] != "tw_stock_context_futures_portfolio"
+                or not trading["tw_futures_portfolio_integer_contracts"]
+                or trading["tw_futures_portfolio_capital_basis"] != "initial_margin"
+                or trading["tw_futures_portfolio_holding_policy"] != "carry"):
+            raise ValueError("network commissions require the dated carrying whole-contract margin account")
     integer_portfolio_capital = float(
         trading["tw_futures_portfolio_integer_initial_capital"]
     )
@@ -5988,6 +6208,11 @@ def load_config(
             ],
             futures_cuda_graph=training_raw["futures_cuda_graph"],
             futures_funding_compile=training_raw["futures_funding_compile"],
+            futures_recurrent_fusion=training_raw["futures_recurrent_fusion"],
+            futures_policy_implicit_entmax_backward=training_raw["futures_policy_implicit_entmax_backward"],
+            futures_mgda_record_log_gradient=training_raw["futures_mgda_record_log_gradient"],
+            futures_mgda_refresh_interval=training_raw["futures_mgda_refresh_interval"],
+            futures_replay_recorded_market_packet=training_raw["futures_replay_recorded_market_packet"],
             futures_minute_saturation_recovery=training_raw["futures_minute_saturation_recovery"],
             futures_minute_recovery_objective=training_raw["futures_minute_recovery_objective"],
             futures_portfolio_optimizer_step_per_trajectory=training_raw[

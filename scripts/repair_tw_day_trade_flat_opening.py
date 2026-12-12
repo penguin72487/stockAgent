@@ -20,7 +20,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from types import SimpleNamespace
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -37,11 +36,15 @@ from scripts.rebuild_tw_day_trade_open_price_replay import (
     _materialize_exact_session_rules, _minute_bar_rows,
     _official_open_map, _replay_historical_intraday, _sha256,
 )
-from scripts.run_tw_day_trade_simulation import _acquire_engine_lock, _mode_specs, _rule_data_dir
+from scripts.run_tw_day_trade_simulation import (
+    _acquire_engine_lock, _mode_specs, _research_terminal_contexts_from_loaded,
+    _rule_data_dir,
+)
 from stockagent.live.quote_provider import (
     fetch_shioaji_current_stock_minute_bars, load_local_stock_0901_vwaps,
 )
 from stockagent.live.day_trade_maintenance import control_lease
+from stockagent.live.market_config import SIGNAL_UPDATE_ONCE
 from stockagent.live.market_status import short_file_fingerprint
 from stockagent.live.paper_journal import journal_write_transaction, open_paper_journal, rebind_cloned_journals
 from stockagent.live.tw_day_trade_simulation import (
@@ -66,6 +69,17 @@ MISSING_SESSION_CONTRACT = "missing_completed_session_append_only_minute_repair_
 PUBLISHED_SESSION_CONTRACT_V1 = "missing_session_published_revisions_append_only_minute_repair_v1"
 PUBLISHED_SESSION_CONTRACT = "missing_session_published_revisions_append_only_minute_repair_v2"
 PUBLISHED_SESSION_CONTRACTS = frozenset({PUBLISHED_SESSION_CONTRACT_V1, PUBLISHED_SESSION_CONTRACT})
+CURRENT_SESSION_PUBLISHED_CONTRACT = "current_source_blocked_published_revisions_append_only_minute_repair_v1"
+
+
+class MissingReplayPriceLimits(RuntimeError):
+    """Dated price-limit evidence is missing for exact whole-lot targets."""
+
+    def __init__(self, day: date, symbols: set[str]):
+        self.symbols = frozenset(symbols)
+        super().__init__(f"{day}: executable target legal price limits missing: {sorted(symbols)}")
+
+
 ECONOMIC_KEYS = (
     "initial_capital_twd", "cumulative_realized_net_pnl_twd",
     "cumulative_commission_rebate_accrued_twd", "total_equity_twd",
@@ -179,6 +193,185 @@ def _inventory_anchor(mode: dict) -> dict:
     return result
 
 
+def _write_private_paper_seed(root: Path, market: str, mode: dict) -> None:
+    # A scoped replay starts from a deliberately reduced private state. Carry
+    # the same explicit capability boundary as the native durable receipt.
+    # Never let a missing/unknown capability be interpreted as paper-only by
+    # the downstream verifier.
+    _atomic_json(root / "state.json", {
+        "schema_version": SIMULATION_SCHEMA_VERSION,
+        "simulation_only": True,
+        "production_order_possible": False,
+        "modes": {market: deepcopy(mode)},
+        "enabled_markets": [market],
+    })
+
+
+def continue_reconciled_inventory(engine, *, proofs: list[dict], day: date, bars: dict,
+                                  source_proof: dict, official_prices: dict,
+                                  recorded_at: datetime, research_source_context: dict | None = None) -> dict:
+    """Private completed-session continuation; never recreate an earlier fill.
+
+    Caller owns source pins, capacity/engine leases and atomic cutover. Cancel
+    pending additions explicitly, never retroactively trade them. Only full
+    minutes strictly after the retained state observation may be consumed.
+    """
+    from stockagent.live.paper_signal_commit_recovery import reconcile_verified_no_execution
+    from stockagent.live.tw_day_trade_simulation import HISTORICAL_BRACKET_FULL_CROSS_CONTRACT
+
+    if (recorded_at.tzinfo is None or recorded_at < datetime.combine(day, time(13, 35), tzinfo=TAIPEI)
+            or engine.state.get("simulation_only") is not True
+            or engine.state.get("production_order_possible") is not False):
+        raise ValueError("continuation requires an isolated completed paper session")
+    markets = [proof["market"] for proof in proofs]
+    if not markets or len(markets) != len(set(markets)):
+        raise ValueError("invalid continuation market scope")
+    originals = {key: deepcopy(engine.state["modes"][key]) for key in markets}
+    starts = {}
+    for proof in proofs:
+        reconcile_verified_no_execution(engine, proof, recorded_at=recorded_at)
+        mode = engine.state["modes"][proof["market"]]
+        cutoff = datetime.fromisoformat(mode["last_mark_at"])
+        if cutoff.tzinfo is None or cutoff.date() != day or cutoff.time() >= time(13, 30):
+            raise ValueError("invalid retained inventory observation boundary")
+        starts[proof["market"]] = cutoff
+        context = {"contract": "post_interruption_retained_inventory_minute_replay_v1",
+            "session_date": str(day), "completed_after": cutoff.isoformat(),
+            "reconstructed_at": recorded_at.isoformat(), "original_entries_unchanged": True,
+            "original_signal_id": mode["signal_id"], "source_proof_sha256": _digest(source_proof),
+            "simulation_only": True, "broker_orders": False,
+            "scope": "retained_inventory_reductions_only_not_missing_signal_reconstruction"}
+        for kind in ("pending_entry_orders", "pending_reduction_orders"):
+            for order in (mode.get(kind) or {}).values():
+                if order.get("status") == "working":
+                    order.update(status="cancelled_offline_inventory_recovery", cancelled_at=recorded_at.isoformat())
+        mode.update(historical_execution_continuation=context, historical_minute_valuation=True,
+            simulation_replay=True, replay_basis=context["scope"],
+            historical_bracket_cross_assumption=HISTORICAL_BRACKET_FULL_CROSS_CONTRACT,
+            pending_entry_shares=0)
+        engine._event("retained_inventory_replay_started", recorded_at=recorded_at,
+                      market=proof["market"], session_date=str(day), continuation=context)
+    def terminal_quotes():
+        return {symbol: {"session_close_evidence": {"session_date": str(day), "symbol": symbol,
+                "price": row["price"], "source": row["source"], "source_sha256": row["source_sha256"],
+                "source_path": row["source_path"], "price_basis": row["price_basis"]}}
+                for symbol, row in official_prices.items() if row.get("price") is not None}
+    _replay_historical_intraday(engine, markets=markets, bars=bars, trading_date=day,
+        start_after_by_market=starts, terminal_close_quote_provider=terminal_quotes,
+        research_source_context=research_source_context)
+    outcomes = {}
+    for key in markets:
+        mode, original = engine.state["modes"][key], originals[key]
+        if set(mode["positions"]) != set(original["positions"]):
+            raise RuntimeError("inventory continuation created or removed an acquisition cohort")
+        for pid, position in mode["positions"].items():
+            for field in ("signal_id", "target_weight", "entry_at", "entry_price", "filled_shares", "entry_fee_twd"):
+                if position.get(field) != original["positions"][pid].get(field):
+                    raise RuntimeError(f"continuation changed an original acquisition: {key}/{pid}/{field}")
+            if original["positions"][pid].get("signed_shares"):
+                position["historical_execution_continuation"] = mode["historical_execution_continuation"]
+        engine._archive_mode_positions(mode, archived_at=recorded_at)
+        outcomes[key] = {"remaining_positions": sum(bool(p.get("signed_shares")) for p in mode["positions"].values()),
+                         "total_equity_twd": mode.get("total_equity_twd"),
+                         "cumulative_realized_net_pnl_twd": mode.get("cumulative_realized_net_pnl_twd")}
+    engine._persist(recorded_at)
+    return {"contract": "post_interruption_retained_inventory_minute_replay_v1", "modes": outcomes,
+            "all_flat": all(item["remaining_positions"] == 0 for item in outcomes.values()),
+            "original_entries_unchanged": True, "source_proof": source_proof}
+
+
+def verify_inventory_continuation(*, before: dict, after: dict, fills: list[dict],
+                                  bars: dict, official_prices: dict, day: date) -> dict:
+    """Independent quantity, price, fee and NAV proof for retained inventory."""
+    from collections import defaultdict
+    from stockagent.live.tw_day_trade_simulation import TERMINAL_CLOSE_UNLIMITED_CONTRACT, HISTORICAL_BRACKET_FULL_CROSS_CONTRACT
+    grouped = defaultdict(list)
+    orders = set()
+    for fill in fills:
+        key = (fill.get("market"), fill.get("position_id"))
+        old = before["modes"].get(key[0], {}).get("positions", {}).get(key[1])
+        if not old or not old.get("signed_shares") or fill.get("session_date") != str(day):
+            raise ValueError("continuation has an extra or out-of-session disposal")
+        if fill.get("purpose") == "entry" or fill.get("simulation_only") is not True or fill.get("broker_fill") is not False:
+            raise ValueError("continuation must contain labelled paper disposals only")
+        quantity, price = fill.get("quantity"), float(fill["price"])
+        if type(quantity) is not int or quantity <= 0 or not math.isfinite(price) or price <= 0:
+            raise ValueError("invalid continuation quantity or price")
+        if fill["order_id"] in orders:
+            raise ValueError("duplicate continuation order identity")
+        orders.add(fill["order_id"])
+        effective = datetime.fromisoformat(fill["fill_at"])
+        context = fill.get("historical_execution_continuation") or {}
+        recorded = datetime.fromisoformat(fill["recorded_at"])
+        reconstructed = datetime.fromisoformat(context["reconstructed_at"])
+        # Existing canonical rows declare whole seconds. Treat that as an
+        # interval, never invent fractional precision or backdate a price.
+        recording_matches = recorded >= reconstructed or (
+            "." not in fill["recorded_at"].split("T", 1)[1]
+            and recorded <= reconstructed < recorded + timedelta(seconds=1))
+        if (effective.date() != day or effective <= datetime.fromisoformat(before["modes"][key[0]]["last_mark_at"])
+                or effective != datetime.fromisoformat(fill["effective_at"])
+                or not recording_matches):
+            raise ValueError("continuation confuses retained, effective or reconstruction clocks")
+        if not float(old["lower_limit"]) <= price <= float(old["upper_limit"]):
+            raise ValueError("continuation execution violates original legal price bands")
+        bar = bars.get(old["symbol"], {}).get(effective.isoformat(timespec="minutes"))
+        contract = fill.get("fill_contract")
+        if contract == TERMINAL_CLOSE_UNLIMITED_CONTRACT:
+            if (effective.time() != time(13, 30) or before["modes"][key[0]].get("terminal_close_contract") != contract
+                    or price != official_prices.get(old["symbol"], {}).get("price")):
+                raise ValueError("terminal close differs from the original contract or official source")
+        elif not bar or not float(bar["low"]) <= price <= float(bar["high"]):
+            raise ValueError("continuation execution has no matching observed minute range")
+        if contract == HISTORICAL_BRACKET_FULL_CROSS_CONTRACT:
+            evidence = fill["bracket_cross_evidence"]
+            side, kind = old["side"], evidence["bracket"]
+            stop_cross = (float(bar["low"]) < float(old["stop_trigger_price"]) if side == "long"
+                          else float(bar["high"]) > float(old["stop_trigger_price"]))
+            profit_cross = (float(bar["high"]) > float(old["take_profit_price"]) if side == "long"
+                            else float(bar["low"]) < float(old["take_profit_price"]))
+            if not (stop_cross if kind == "stop_loss" else profit_cross and not stop_cross):
+                raise ValueError("historical full-exit assumption lacks its strict cross")
+        direction = 1 if old["side"] == "long" else -1
+        prefix = "cash_" if old.get("margin_carry_contract") else ""
+        rate = float(old[prefix + ("sell_fee_rate" if direction > 0 else "buy_fee_rate")])
+        gross_fee = quantity * price * rate
+        rebate = quantity * price * float(old.get("commission_rebate_rate") or 0)
+        gross_pnl = direction * quantity * (price - float(old.get("inventory_basis_price", old["entry_price"])))
+        allocated = float(old["remaining_entry_fee_twd"]) * quantity / abs(int(old["signed_shares"]))
+        research = float(((fill.get("research_close_expense") or {}).get("cost") or {}).get("amount_twd") or 0)
+        expected = {"gross_fee_and_tax_twd":gross_fee, "commission_rebate_accrued_twd":rebate,
+                    "fee_and_tax_twd":gross_fee-rebate, "gross_pnl_twd":gross_pnl,
+                    "entry_fee_allocated_twd":allocated, "net_pnl_twd":gross_pnl-allocated-gross_fee+rebate-research}
+        if any(not math.isclose(float(fill[k]),v,abs_tol=1e-6,rel_tol=1e-12) for k,v in expected.items()):
+            raise ValueError("independent continuation fee/PnL formula differs")
+        grouped[key].append(fill)
+    result = {}
+    for market, original in before["modes"].items():
+        mode = after["modes"][market]
+        if set(mode["positions"]) != set(original["positions"]):
+            raise ValueError("continuation changed acquisition cohort identities")
+        for pid, old in original["positions"].items():
+            current = mode["positions"][pid]
+            if sum(f["quantity"] for f in grouped[(market,pid)]) != abs(int(old.get("signed_shares") or 0)) or current.get("signed_shares"):
+                raise ValueError("continuation did not exactly dispose the retained inventory")
+            for key in ("entry_at","entry_price","entry_fee_twd","filled_shares","signal_id","target_weight"):
+                if current.get(key) != old.get(key):
+                    raise ValueError("continuation changed an original acquisition")
+        delta = math.fsum(f["net_pnl_twd"] for (key,_),rows in grouped.items() if key==market for f in rows)
+        if not math.isclose(float(mode["cumulative_realized_net_pnl_twd"]),float(original["cumulative_realized_net_pnl_twd"])+delta,
+                            rel_tol=1e-12,abs_tol=1e-6):
+            raise ValueError("continuation cumulative PnL differs from appended disposals")
+        expected_nav = (float(mode["initial_capital_twd"])+float(mode["cumulative_realized_net_pnl_twd"])
+                        +float(mode.get("cumulative_corporate_action_net_twd") or 0)-float(mode.get("cumulative_carry_cost_twd") or 0))
+        if not math.isclose(float(mode["total_equity_twd"]),expected_nav,rel_tol=1e-12,abs_tol=1e-6):
+            raise ValueError("continuation cash NAV is inconsistent")
+        result[market] = {"disposed_positions":sum(bool(p.get("signed_shares")) for p in original["positions"].values()),
+                          "added_exit_net_pnl_twd":delta,"final_equity_twd":mode["total_equity_twd"],"remaining_positions":0}
+    return {"contract":"independent_retained_inventory_continuation_audit_v1", "markets":result,
+            "verified_exit_rows":len(fills),"original_entries_unchanged":True,"broker_orders":False}
+
+
 def _handoff_gap_minutes(path: Path, manifest: dict) -> list[datetime]:
     cutoff = datetime.fromisoformat(manifest["current_capture"]["completed_through"])
     applied = datetime.fromisoformat(manifest["applied_at"])
@@ -226,17 +419,113 @@ def _require_empty_target(mode: dict, *, preserve_original_signal: bool = False)
             raise RuntimeError("original-signal repair requires a never-filled minute-replay clock failure")
 
 
+def _require_current_source_blocked_target(mode: dict, day: date) -> None:
+    """Admit only a consumed, never-ordered session blocked by missing rules."""
+    if str(mode.get("session_date") or "") != str(day) or not mode.get("entry_completed_at"):
+        raise RuntimeError("current-session repair requires the consumed signal of the target session")
+    if (mode.get("positions") or mode.get("pending_entry_orders") or mode.get("pending_reduction_orders")
+            or mode.get("ledger_state_divergence") or mode.get("entry_retry_pending_commit")
+            or int(mode.get("entry_requested_shares") or 0)
+            or int(mode.get("entry_filled_shares") or 0)
+            or int(mode.get("entry_fill_count") or 0)
+            or int(mode.get("open_position_count") or 0)
+            or int(mode.get("pending_entry_shares") or 0)
+            or int(mode.get("pending_reduction_shares") or 0)):
+        raise RuntimeError("current-session repair requires no positions, orders or fills")
+    reasons = mode.get("signal_reason_counts") or {}
+    if (not isinstance(reasons, dict) or int(reasons.get("exact_session_eligibility_missing") or 0) <= 0
+            or set(reasons) - {"exact_session_eligibility_missing", "zero_target_weight", "below_one_board_lot"}):
+        raise RuntimeError("current-session repair requires an exact-session rule source block")
+
+
 def _has_live_fill(state_dir: Path, market: str, session: str) -> bool:
-    # The canonical guard only reads fills_path. Do not construct a live engine
-    # during prepare: its constructor can recover/migrate persisted state.
-    probe = SimpleNamespace(fills_path=state_dir / "fills.jsonl")
-    return TwDayTradeSimulationEngine._session_has_fill(probe, market, session)
+    # The dashboard's verified session-span index is already maintained for
+    # this append-only journal. A full 2026 history scan merely to prove one
+    # date empty needlessly contends with the live paper owner. Keep exact
+    # journal-head/generation fences and never treat an index error as no fill.
+    from stockagent.live.tw_day_trade_dashboard import _tail_for_session
+    from stockagent.live.paper_journal import managed as managed_journal
+    from stockagent.service_layout import service_path
+
+    path = state_dir / "fills.jsonl"
+    if not path.is_file():
+        if managed_journal(path):
+            raise RuntimeError("managed fills projection is missing")
+        return False
+    key = "STOCKAGENT_DASHBOARD_INDEX_CACHE_DIR"
+    previous = os.environ.get(key)
+    canonical = service_path("tw_day_trade_simulation")
+    if previous is None and state_dir.resolve() == canonical.resolve():
+        cache = service_path("tw_day_trade_dashboard_indexes", area="cache")
+        if cache.is_dir():
+            os.environ[key] = str(cache)
+    try:
+        rows = _tail_for_session(path, None, session)
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+    return any(str(row.get("market") or "") == market
+               and int(row.get("quantity") or 0) > 0 for row in rows)
+
+
+class _ScopedRepairEngine(TwDayTradeSimulationEngine):
+    """Keep the native paper economics; bound only the no-prior-fill guard."""
+
+    def _session_has_fill(self, market: str, session_date: str) -> bool:
+        return _has_live_fill(self.state_dir, market, session_date)
+
+
+def _manual_terminal_settlement(mode: dict, day: date, observed_at: datetime | None):
+    """Validate an explicitly authorized paper adjustment, not an auction fill.
+
+    The immutable completion events are checked by the caller together with
+    the original cancellation events. Never manufacture closing_auction clocks.
+    """
+    value = mode.get("manual_close_settlement")
+    if not isinstance(value, dict) or observed_at is None or observed_at.utcoffset() is None:
+        raise ValueError("manual settlement needs a current aware observation")
+    contract = value.get("contract")
+    if contract not in ("user_authorized_official_close_paper_settlement_v1",
+                        "retained_prior_session_research_paper_close_v1"):
+        raise ValueError("unsupported manual settlement evidence contract")
+    prior = date.fromisoformat(str(mode["session_date"]))
+    settled = datetime.fromisoformat(str(value["recorded_at"]))
+    if (prior >= day or value.get("session_date") != prior.isoformat()
+            or settled.utcoffset() is None or settled > observed_at
+            or settled < datetime.combine(prior, time(13, 30), TAIPEI)
+            or value.get("broker_fill") is not False
+            or type(value.get("remaining_count")) is not int or value["remaining_count"] != 0
+            or type(value.get("settled_count")) is not int or value["settled_count"] <= 0):
+        raise ValueError("invalid manual settlement identity or clocks")
+    operations = value.get("operations")
+    if not isinstance(operations, list) or not operations:
+        raise ValueError("manual settlement has no operations")
+    expected = {}
+    for op in operations:
+        stamp = datetime.fromisoformat(str(op["recorded_at"]))
+        identity = op.get("operation_id")
+        if (not isinstance(identity, str) or not identity or identity in expected
+                or op.get("contract") != contract or op.get("broker_fill") is not False
+                or op.get("session_date") != prior.isoformat()
+                or type(op.get("settled_count")) is not int or op["settled_count"] <= 0
+                or stamp.utcoffset() is None or stamp > settled
+                or stamp < datetime.combine(prior, time(13, 30), TAIPEI)):
+            raise ValueError("invalid manual settlement operation")
+        expected[identity] = op
+    if (sum(op["settled_count"] for op in expected.values()) != value["settled_count"]
+            or max(datetime.fromisoformat(op["recorded_at"]) for op in expected.values()) != settled):
+        raise ValueError("manual settlement operation totals differ")
+    return prior, settled, expected
 
 
 def _previous_terminal_orders_proven(
     mode: dict, day: date, events_path: Path | None, *,
     completed_same_day_at: datetime | None = None,
     terminal_entry_validator=None,
+    promoted_replay_state_dir: Path | None = None,
+    allow_after_close_reload: bool = False,
 ) -> bool:
     """Admit retained, independently evidenced terminal orders.
 
@@ -246,12 +535,24 @@ def _previous_terminal_orders_proven(
     Same-day proof is opt-in and requires an actual observation after the
     recorded close; missing-session append keeps the strictly-prior default.
     """
+    if promoted_replay_state_dir is not None and completed_same_day_at is not None:
+        from stockagent.live import day_trade_addition
+        promoted_completed_replay_orders_proof = getattr(
+            day_trade_addition, "promoted_completed_replay_orders_proof", None)
+        if promoted_completed_replay_orders_proof is not None and promoted_completed_replay_orders_proof(
+                promoted_replay_state_dir, mode, now=completed_same_day_at,
+                **({"allow_after_close_reload": True} if allow_after_close_reload else {})) is not None:
+            return True
+    manual_operations = {}
     try:
-        prior = date.fromisoformat(str(mode["session_date"]))
-        settled = datetime.fromisoformat(str(mode["closing_auction_settled_at"]))
+        if not mode.get("closing_auction_settled_at"):
+            prior, settled, manual_operations = _manual_terminal_settlement(mode, day, completed_same_day_at)
+        else:
+            prior = date.fromisoformat(str(mode["session_date"]))
+            settled = datetime.fromisoformat(str(mode["closing_auction_settled_at"]))
         if (prior > day or settled.utcoffset() is None
-                or settled.astimezone(TAIPEI).date() != prior
-                or settled.astimezone(TAIPEI).time().replace(tzinfo=None) < time(13, 30)):
+                or (not manual_operations and (settled.astimezone(TAIPEI).date() != prior
+                    or settled.astimezone(TAIPEI).time().replace(tzinfo=None) < time(13, 30)))):
             return False
         if prior == day:
             if (completed_same_day_at is None or completed_same_day_at.utcoffset() is None
@@ -264,15 +565,17 @@ def _previous_terminal_orders_proven(
             return False
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
+    prior_configuration_block = (mode.get("engine_status") == "blocked_mode_configuration"
+                                 and prior < day)
     if (mode.get("execution_evidence_complete") is not True
-            or mode.get("engine_status") not in {
+            or (not prior_configuration_block and mode.get("engine_status") not in {
                 "waiting_signal", "waiting_09_00_signal", "session_flat_after_exit",
                 # After today's close the engine labels a flat, older session
                 # session_complete. This is only a presentation state: the
                 # independent settlement, order and event proofs below remain
                 # mandatory before any missing-session append.
-                "session_complete",
-            }
+                "session_complete", "waiting_trading_day",
+            })
             or any(type(mode.get(key)) is not int or mode[key] != 0 for key in (
                 "pending_entry_shares", "pending_entry_source_count", "pending_reduction_shares",
                 "closing_auction_pending_count", "unresolved_exit_count"))):
@@ -374,17 +677,35 @@ def _previous_terminal_orders_proven(
                 # Reduction rows do not retain a signal ID; keep the stricter
                 # current-signal binding rather than inferring an older one.
                 required[(signal_id, "reduction", "", remaining)] += 1
-    if not required:
+    if not required and not manual_operations:
         return True
     if events_path is None:
         return False
     observed = Counter()
+    manual_observed = set()
     try:
         with open_paper_journal(events_path) as handle:
             for line in handle:
                 if not line.endswith(b"\n"):
                     continue
                 row = json.loads(line)
+                if row.get("event") == "manual_paper_close_settlement_completed":
+                    op = manual_operations.get(row.get("operation_id"))
+                    if op is not None:
+                        stamp = datetime.fromisoformat(str(row.get("recorded_at")))
+                        # Engine events canonically serialize at second precision;
+                        # state preserves the original microseconds.
+                        expected_stamp = datetime.fromisoformat(op["recorded_at"]).replace(microsecond=0)
+                        if (stamp == expected_stamp and stamp.utcoffset() is not None
+                                and row.get("contract") == op["contract"]
+                                and row.get("session_date") == prior.isoformat()
+                                and row.get("simulation_only") is True
+                                and row.get("production_order_possible") is False
+                                and type(row.get("remaining_count")) is int and row["remaining_count"] == 0
+                                and type(row.get("settled_count")) is int
+                                and row["settled_count"] >= op["settled_count"]):
+                            manual_observed.add(row["operation_id"])
+                    continue
                 if (row.get("event") != "signal_revision_exit_priority" or row.get("market") != market
                         or row.get("signal_id") not in consumed):
                     continue
@@ -400,11 +721,13 @@ def _previous_terminal_orders_proven(
                         observed[(row["signal_id"], item["kind"], symbol, item["shares"])] += 1
     except (OSError, TypeError, ValueError, json.JSONDecodeError, AttributeError):
         return False
-    return all(observed[key] >= count for key, count in required.items())
+    return (manual_observed == set(manual_operations)
+            and all(observed[key] >= count for key, count in required.items()))
 
 
 def _require_evidenced_cutover_orders(
     state: dict, events_path: Path, *, now: datetime, terminal_entry_validator,
+    promoted_replay_state_dir: Path | None = None,
 ) -> None:
     """Do not admit retained order labels without same-owner settlement proof."""
     if not isinstance(state, dict) or not isinstance(state.get("modes"), dict):
@@ -421,11 +744,47 @@ def _require_evidenced_cutover_orders(
             continue
         if (mode.get("market") != market or not _previous_terminal_orders_proven(
                 mode, now.astimezone(TAIPEI).date(), events_path,
-                completed_same_day_at=now, terminal_entry_validator=terminal_entry_validator)):
+                completed_same_day_at=now, terminal_entry_validator=terminal_entry_validator,
+                promoted_replay_state_dir=promoted_replay_state_dir)):
             raise ValueError(f"unproven terminal paper orders: {market}")
 
 
-def _require_missing_session_target(mode: dict, day: date, *, events_path: Path | None = None) -> None:
+def _completed_prior_replay_proof(
+    mode: dict, day: date, events_path: Path | None, *, observed: datetime,
+) -> dict | None:
+    """Reuse the exact promoted account/close proof for a private historical append.
+
+    A provisional prior replay can be flat and terminal without complete market
+    evidence. Its hash-pinned close proves only that its order intentions ended.
+    It does not authorize live execution or change how the next session is armed.
+    """
+    if events_path is None or observed.utcoffset() is None:
+        return None
+    local = observed.astimezone(TAIPEI)
+    after_close = local.time() >= time(13, 40)
+    if (local < datetime.combine(day, time(13, 40), tzinfo=TAIPEI)
+            or not (after_close or local.time() < time(9))):
+        return None
+    from stockagent.live.day_trade_addition import promoted_completed_replay_orders_proof
+
+    proof = promoted_completed_replay_orders_proof(
+        events_path.parent, mode, now=local, allow_after_close_reload=after_close)
+    if (not isinstance(proof, dict)
+            or proof.get("contract") != "promoted_completed_replay_terminal_orders_v1"
+            or proof.get("market") != mode.get("market")
+            or proof.get("session_date") != mode.get("session_date")
+            or proof.get("account_and_execution_intentions_unchanged") is not True
+            or proof.get("source_or_runtime_readiness_claimed") is not False
+            or proof.get("broker_fill_claimed") is not False):
+        return None
+    # The evidence's reload-window label is not part of its financial identity;
+    # prepare after close and apply before the next open can reuse the evidence.
+    return {key: value for key, value in proof.items() if key != "admission_scope"}
+
+
+def _require_missing_session_target(
+    mode: dict, day: date, *, events_path: Path | None = None, observed: datetime | None = None,
+) -> dict | None:
     """Append a new session, never rearm or replace a previously traded one."""
     previous = str(mode.get("session_date") or "")
     if not previous or date.fromisoformat(previous) >= day:
@@ -440,10 +799,23 @@ def _require_missing_session_target(mode: dict, day: date, *, events_path: Path 
     if not all(isinstance(group, dict) for group in order_groups):
         raise RuntimeError("missing-session append cannot bypass malformed pending orders")
     orders = [order for group in order_groups for order in group.values()]
-    if any(not (isinstance(order, dict) and order.get("status") == "filled" and type(order.get("remaining_shares")) is int
-                and order["remaining_shares"] == 0 and order.get("sizing_pending") is False)
-           for order in orders) and not _previous_terminal_orders_proven(mode, day, events_path):
+    if not any(not (isinstance(order, dict) and order.get("status") == "filled"
+                   and type(order.get("remaining_shares")) is int and order["remaining_shares"] == 0
+                   and order.get("sizing_pending") is False) for order in orders):
+        return None
+    # Reuse the native cutover's exact price-guard proof. A retained rejected
+    # entry is not a working order, but its quote, original bracket and clock
+    # still have to prove the rejection. The strictly-prior check above stays.
+    from scripts.reload_tw_day_trade_services_if_flat import terminal_entry_price_rejection
+    checked_at = observed or datetime.now(TAIPEI)
+    if _previous_terminal_orders_proven(mode, day, events_path,
+                                       completed_same_day_at=checked_at,
+                                       terminal_entry_validator=terminal_entry_price_rejection):
+        return None
+    proof = _completed_prior_replay_proof(mode, day, events_path, observed=checked_at)
+    if proof is None:
         raise RuntimeError("missing-session append cannot bypass active or unknown pending orders")
+    return proof
 
 
 def _missing_session_proof(spec, day: date, summary_path: Path) -> dict:
@@ -468,17 +840,28 @@ def _missing_session_proof(spec, day: date, summary_path: Path) -> dict:
             "generated_at": summary.get("generated_at"), "original_weights_preserved": False}
 
 
-def _spec(market: str, markets_dir: Path, published_revisions: bool = False):
-    specs, configs, errors = _mode_specs(markets_dir)
+def _spec(market: str, markets_dir: Path, live_dir: Path, published_revisions: bool = False,
+          *, single_counterfactual: bool = False):
+    # The native engine admits an enabled research-cost mode only after
+    # verifying its promoted accounting against this exact live ledger.
+    # Repair must use the same admission, not reject every mode because one
+    # enabled mode needs that proof, and never silently drop the cost.
+    specs, configs, errors = _mode_specs(
+        markets_dir, promoted_research_state_dir=live_dir,
+    )
     if errors:
         raise RuntimeError(f"mode configuration errors: {errors}")
     spec = next(value for value in specs if value.market == market)
+    if single_counterfactual and published_revisions:
+        raise ValueError("one reconstructed decision cannot replace published progressive revisions")
+    if single_counterfactual:
+        spec = replace(spec, signal_update_policy=SIGNAL_UPDATE_ONCE)
     return replace(spec, entry_fill_policy=ENTRY_FILL_POLICY_0901_MINUTE_PRICE,
                    entry_price_offset_ticks=0,
                    historical_progressive_revision_replay=published_revisions), configs[market]
 
 
-def _published_revision_inventory(spec, day: date) -> dict:
+def _published_revision_inventory(spec, day: date, *, current_source_blocked: bool = False) -> dict:
     """Pin every intraday publication, including independently restarted roots.
 
     Original roots are audited separately. The repair's new lineage is explicit
@@ -573,7 +956,8 @@ def _published_revision_inventory(spec, day: date) -> dict:
         row["effective_entry_at"] = selected.get(row["signal_id"])
         row["disposition"] = ("completed_minute_target_revision" if row["effective_entry_at"]
                               else "retained_not_executed_superseded_or_exit_priority")
-    result = {"contract": PUBLISHED_SESSION_CONTRACT, "session_date": str(day),
+    result = {"contract": (CURRENT_SESSION_PUBLISHED_CONTRACT if current_source_blocked
+                           else PUBLISHED_SESSION_CONTRACT), "session_date": str(day),
         "market": spec.market, "simulation_only": True, "production_order_possible": False,
         "original_weights_preserved": True, "original_publication_clocks_preserved": True,
         "first_entry_assumption": "explicit_counterfactual_09_01_not_intraminute_fill_evidence",
@@ -584,15 +968,107 @@ def _published_revision_inventory(spec, day: date) -> dict:
     return result
 
 
+def _requested_completed_day(args, *, now: datetime | None = None) -> date:
+    now = now or datetime.now(TAIPEI)
+    if now.utcoffset() is None:
+        raise ValueError("completed-session observation requires a timezone")
+    now = now.astimezone(TAIPEI)
+    requested = getattr(args, "session_date", None)
+    day = date.fromisoformat(requested) if requested else now.date()
+    if datetime.combine(day, time(13, 31), tzinfo=TAIPEI) > now:
+        raise RuntimeError("published revision repair requires a completed session")
+    if getattr(args, "scheduled_completed_session_recovery", False):
+        from stockagent.live.shioaji_schedule import completed_tw_stock_recovery_session
+
+        if day != completed_tw_stock_recovery_session(now, parquet_root=ROOT / "data_tw_public"):
+            raise RuntimeError("scheduled repair requires the latest completed session outside live priority")
+    elif getattr(args, "repair_current_session", False) and day != now.date():
+        raise RuntimeError("manual current-session published repair requires today's completed session")
+    return day
+
+
+def _published_official_open_coverage(symbols, opens, no_trade):
+    """Unknown official open and explicitly proven nontrade are not equivalent."""
+    unavailable = set(symbols) - opens.keys()
+    return {
+        "official_open_unavailable_symbols": sorted(unavailable),
+        "official_no_trade_symbols": sorted(unavailable & no_trade),
+        "unverified_official_open_symbols": sorted(unavailable - no_trade),
+    }
+
+
+def _official_twse_oddlot_only_symbols(raw_root: Path, day: date, symbols: set[str]) -> tuple[set[str], list[dict]]:
+    """Prove no ordinary-board print without adopting an odd-lot price."""
+    from downloader.download_tw_public_data import (
+        TWSE_ODDLOT_PROOF_SPECS, _parse_historical_response_content, twse_report_trade_totals,
+    )
+    from scripts.settle_tw_day_trade_official_close import official_closes
+
+    paths = {name: raw_root / name / f"{day}.json" for name in TWSE_ODDLOT_PROOF_SPECS}
+    if not symbols or not all(path.is_file() for path in paths.values()):
+        return set(), []
+    daily, pins = official_closes(raw_root, day, exchanges=("twse",))
+    tables = []
+    for name, path in paths.items():
+        raw = path.read_bytes()
+        frame, _ = _parse_historical_response_content(TWSE_ODDLOT_PROOF_SPECS[name], day, raw, "json")
+        tables.append({row["證券代號"]: row for row in frame.iter_rows(named=True)})
+        pins.append({"path": str(path.resolve()), "sha256": hashlib.sha256(raw).hexdigest()})
+
+    verified = set()
+    for symbol in symbols:
+        whole = (daily.get(symbol) or {}).get("official_row") or {}
+        if not all(whole.get(field) == "--" for field in ("開盤價", "最高價", "最低價", "收盤價")):
+            continue
+        combined = twse_report_trade_totals(whole)
+        odd = [twse_report_trade_totals(table.get(symbol, {})) for table in tables]
+        if (combined is not None and all(value > 0 for value in combined)
+                and all(bucket is not None for bucket in odd)
+                and tuple(map(sum, zip(*odd, strict=True))) == combined):
+            verified.add(symbol)
+    return (verified, pins) if verified else (set(), [])
+
+
+def _published_open_coverage_with_oddlot_proof(symbols, opens, no_trade, day):
+    coverage = _published_official_open_coverage(symbols, opens, no_trade)
+    oddlot, pins = _official_twse_oddlot_only_symbols(ROOT / "data_tw_public/raw", day,
+                                                     set(coverage["unverified_official_open_symbols"]))
+    return {**_published_official_open_coverage(symbols, opens, no_trade | oddlot),
+            "official_oddlot_only_symbols": sorted(oddlot)}, pins
+
+
+def _opening_minute_coverage(day: date, bars: dict) -> dict:
+    """Separate source clock coverage from opening fills or availability at 09:01."""
+    start = datetime.combine(day, time(9, 1), tzinfo=TAIPEI)
+    first_key = start.isoformat(timespec="minutes")
+    last_key = datetime.combine(day, time(13, 30), tzinfo=TAIPEI).isoformat(timespec="minutes")
+    late = {}
+    on_time = []
+    for symbol, minutes in sorted(bars.items()):
+        observed = min((key for key, bar in minutes.items()
+                        if first_key <= key <= last_key and float(bar["volume_shares"]) > 0), default=None)
+        if observed == first_key:
+            on_time.append(symbol)
+        elif observed is not None:
+            late[symbol] = datetime.fromisoformat(observed).isoformat(timespec="seconds")
+    return {"clock_basis": "downloaded_positive_volume_right_label_not_trade_tick",
+            "observed_0901_symbols": on_time, "first_positive_minute_after_0901": late}
+
+
 def plan_published_revisions(args) -> dict:
     """Source/price inventory only; no account/journal mutation or API calls."""
-    spec, _ = _spec(args.market, args.markets_dir, True)
-    day = datetime.now(TAIPEI).date()
+    spec, _ = _spec(args.market, args.markets_dir, args.live_dir, True)
+    day = _requested_completed_day(args)
     mode = _object(args.live_dir / "state.json")["modes"][args.market]
-    _require_missing_session_target(mode, day, events_path=args.live_dir / "events.jsonl")
-    if datetime.now(TAIPEI).time() < time(13, 31) or _has_live_fill(args.live_dir, args.market, str(day)):
+    current_source_blocked = getattr(args, "repair_current_session", False)
+    prior_terminal = None
+    if current_source_blocked:
+        _require_current_source_blocked_target(mode, day)
+    else:
+        prior_terminal = _require_missing_session_target(mode, day, events_path=args.live_dir / "events.jsonl")
+    if _has_live_fill(args.live_dir, args.market, str(day)):
         raise RuntimeError("published revision repair requires an unfilled completed session")
-    plan = _published_revision_inventory(spec, day)
+    plan = _published_revision_inventory(spec, day, current_source_blocked=current_source_blocked)
     first = plan["versions"][0]
     rows = pl.read_parquet(first["weights_path"]).to_dicts()
     opens, counts, no_trade = _official_open_map([spec], {spec.market: (
@@ -602,6 +1078,8 @@ def plan_published_revisions(args) -> dict:
         tpex_daily_ohlcv_path=DEFAULT_TPEX_DAILY_OHLCV_PATH)
     symbols, unavailable = set(), set()
     for version in plan["versions"]:
+        if not version["effective_entry_at"]:
+            continue  # keep the original version in the plan, but it has no executable minute
         for row in pl.read_parquet(version["weights_path"], columns=["symbol", "target_weight"]).to_dicts():
             symbol, weight = str(row["symbol"]), float(row["target_weight"] or 0)
             if not weight:
@@ -613,11 +1091,14 @@ def plan_published_revisions(args) -> dict:
     roots = tuple((*getattr(args, "minute_data_root", []), *DEFAULT_MINUTE_DATA_ROOTS))
     bars, proof = _minute_bar_rows(roots, trading_date=day, symbols=symbols)
     missing = sorted(symbols - bars.keys())
+    coverage, oddlot_pins = _published_open_coverage_with_oddlot_proof(unavailable, opens, no_trade, day)
     inventory = {"plan_sha256": plan["plan_sha256"], "session_date": str(day),
         "sizing_nav_twd": mode["total_equity_twd"], "official_open_source_counts": counts,
-        "official_open_unavailable_symbols": sorted(unavailable),
-        "official_no_trade_symbols": sorted(no_trade & unavailable), "minute_symbols": sorted(symbols),
+        **coverage, "minute_symbols": sorted(symbols),
+        "official_oddlot_source_pins": oddlot_pins,
         "missing_minute_symbols": missing, "local_source_proof": proof,
+        "opening_minute_coverage": _opening_minute_coverage(day, bars),
+        "prior_completed_replay_orders": prior_terminal,
         "simulation_only": True, "production_order_possible": False, "ledger_modified": False}
     args.operation_root.mkdir(parents=True, exist_ok=True)
     _atomic_json(args.operation_root / "published_revision_plan.json", plan)
@@ -625,7 +1106,7 @@ def plan_published_revisions(args) -> dict:
     pl.DataFrame({"symbol": missing}, schema={"symbol": pl.String}).write_csv(args.operation_root / "missing_minute_symbols.csv")
     return {"publication_count": plan["publication_count"], "selected_revision_count": plan["selected_revision_count"],
         "source_lineage_count": plan["source_lineage_count"], "minute_symbols": len(symbols),
-        "missing_minute_symbols": len(missing), "official_open_unavailable_symbols": sorted(unavailable),
+        "missing_minute_symbols": len(missing), **coverage,
         "plan_sha256": plan["plan_sha256"], "ledger_modified": False}
 
 
@@ -660,20 +1141,49 @@ def _assert_source_pins(pins: list[dict]) -> None:
             raise RuntimeError(f"repair source changed: {pin['path']}")
 
 
+def _pin_official_daily_sources(paths: tuple[Path, ...]) -> tuple[dict, list[dict]]:
+    """Pin the selected logical generations, not preserved legacy file names."""
+    from stockagent.data.parquet_lineage import ParquetLineage
+    from stockagent.data.working_parquet import reference_path
+
+    lineages, pins = {}, []
+    for path in paths:
+        with ParquetLineage(path) as lineage:
+            lineages[str(path.absolute())] = lineage.identity
+            if lineage.identity["kind"] == "partitioned":
+                pins.extend({"path": member, "sha256": digest}
+                            for member, _size, digest in lineage.source.fingerprints())
+            else:
+                pins.append({"path": str(lineage.source.path),
+                             "sha256": lineage.identity["sha256"]})
+            pointer = reference_path(path)
+            if pointer.is_file():
+                pins.append({"path": str(pointer.resolve()), "sha256": _sha256(pointer)})
+    return lineages, pins
+
+
 def _verified_finmind_replay_sources(roots: list[str], day: date) -> tuple[list[dict], list[dict]]:
     """Verify explicitly selected private projections and retain their inputs."""
-    from scripts.prepare_finmind_tw_day_trade_repair_source import MANIFEST, verify
+    from scripts import prepare_finmind_tw_day_trade_repair_source as kbar_source
+    from scripts import prepare_finmind_tw_day_trade_tick_repair_source as tick_source
 
     sources, pins = [], []
     for value in roots:
         root = Path(value).resolve(strict=True)
-        proof = verify(root)
+        marker = root / kbar_source.MANIFEST
+        contract = _object(marker).get("contract")
+        if contract == kbar_source.CONTRACT:
+            proof = kbar_source.verify(root)
+        elif contract == tick_source.CONTRACT:
+            proof = tick_source.verify(root)
+        else:
+            raise ValueError("unknown private FinMind replay source contract")
         if proof["session_date"] != day.isoformat():
             raise RuntimeError("FinMind replay projection belongs to another session")
-        marker = root / MANIFEST
         marker_pin = {"path": str(marker), "sha256": _sha256(marker)}
         sources.append({"root": str(root), "contract": proof["contract"],
                         "manifest_sha256": marker_pin["sha256"],
+                        "output_path": proof["output"]["path"],
                         "summary": proof["summary"]})
         pins.extend([marker_pin, {"path": proof["output"]["path"], "sha256": proof["output"]["sha256"]},
                      *({"path": item["path"], "sha256": item["sha256"]} for item in proof["source_pins"])])
@@ -700,12 +1210,77 @@ def _verified_finmind_price_limits(root_value: str, day: date, price_limit_dir: 
     return source, pins
 
 
+def _official_tpex_next_session_limits(root: Path, day: date, missing: set[str]) -> tuple[dict, dict, list[dict]]:
+    """Recover only published up/down bounds for exact missing TPEx equities."""
+    from stockagent.data.tw_minute_unit_evidence import pin_official_market_inputs, read_official_dated_report
+    from stockagent.live.market_status import tw_stock_day_decision
+
+    symbols = {s for s in missing if len(s) == 4 and s.isascii() and s.isdigit()}
+    if not symbols or tw_stock_day_decision(day, parquet_root=root).status != "actual_open":
+        return {}, {}, []
+    previous = day - timedelta(days=1)
+    for _ in range(32):
+        state = tw_stock_day_decision(previous, parquet_root=root).status
+        if state == "actual_open":
+            break
+        if state != "closed":
+            return {}, {}, []
+        previous -= timedelta(days=1)
+    else:
+        return {}, {}, []
+
+    records = {r["day"]: r for r in pin_official_market_inputs(root, {str(previous), str(day)}) if r["venue"] == "tpex"}
+    if records.keys() != {str(previous), str(day)}:
+        return {}, {}, []
+    old, current = ({row["代號"]: row for row in read_official_dated_report(records[str(d)])
+                     .filter(pl.col("代號").is_in(sorted(symbols))).iter_rows(named=True)} for d in (previous, day))
+
+    def price(row: dict, field: str) -> float | None:
+        try:
+            value = float(str(row.get(field)).replace(",", ""))
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) and value > 0 else None
+
+    bounds = {}
+    for symbol in sorted(old.keys() & current.keys()):
+        before, after = old[symbol], current[symbol]
+        upper, lower = price(before, "次日漲停價"), price(before, "次日跌停價")
+        high, low = price(after, "最高"), price(after, "最低")
+        if None not in (upper, lower, high, low) and lower <= low <= high <= upper and lower < upper:
+            bounds[symbol] = {"symbol": symbol, "upper_limit_price": upper, "lower_limit_price": lower,
+                              "reference_price": price(before, "次日參考價")}
+    if not bounds:
+        return {}, {}, []
+    pins = [{"path": r["path"], "sha256": r["sha256"]} for r in records.values()]
+    proof = {"contract": "tpex_dated_next_session_price_bounds_v1", "report_session": str(previous),
+             "target_session": str(day), "symbols": sorted(bounds), "source_pins": pins}
+    return bounds, proof, pins
+
+
+def _require_unconsumed_repair_identity(source: dict, summary: dict, anchor: dict,
+                                        *, published: bool) -> None:
+    """A consumed source decision is expected for a blocked published session.
+
+    Only the newly generated repair identity must be unconsumed. For the
+    single-original-signal contract, retain the older strict source guard.
+    """
+    original_id = str(summary["signal_id"])
+    repair_id = str(source["repair_signal_id"])
+    consumed = set(anchor.get("processed_signal_ids") or [])
+    if published and not repair_id.startswith(f"{original_id}:published-minute-repair:"):
+        raise RuntimeError("published repair identity differs from the pinned original signal")
+    if repair_id in consumed or (not published and original_id in consumed):
+        raise RuntimeError("replacement identity was already consumed")
+
+
 def _prepared_sessions(manifest: dict, spec, live, *, fetch_current: bool) -> tuple[list[dict], list[dict]]:
     result, pins = [], []
     roots = tuple(Path(value) for value in manifest["minute_roots"])
     now = datetime.now(TAIPEI)
     preserve_original = manifest.get("preserve_original_signal") is True
     append_missing = manifest.get("append_missing_session") is True
+    current_source_blocked = manifest.get("repair_current_session") is True
     published = manifest.get("published_revisions") is True
     for source in manifest["sessions"]:
         day = date.fromisoformat(source["session_date"])
@@ -742,22 +1317,38 @@ def _prepared_sessions(manifest: dict, spec, live, *, fetch_current: bool) -> tu
         symbols = {str(row["symbol"]) for row in rows_for_prices if abs(float(row.get("target_weight") or 0)) > 0}
         if not symbols:
             raise RuntimeError(f"{day}: regenerated signal still has no targets")
-        if str(summary["signal_id"]) in set(manifest["anchor"].get("processed_signal_ids") or []):
-            raise RuntimeError(f"{day}: replacement identity was already consumed")
+        _require_unconsumed_repair_identity(source, summary, manifest["anchor"],
+                                            published=published)
         opens = {str(row["symbol"]): float(row["open_price"]) for row in rows
                  if row.get("open_price") is not None and float(row["open_price"]) > 0}
         if published:
+            daily_paths = (DEFAULT_TWSE_DAILY_OHLCV_PATH, DEFAULT_TPEX_DAILY_OHLCV_PATH)
+            before_lineages, _ = _pin_official_daily_sources(daily_paths)
             opens, open_counts, no_trade = _official_open_map([spec], {spec.market: (
                 datetime.fromisoformat(plan["versions"][0]["publication_upper_bound"]), summary_path,
                 weights_path, summary, rows)}, day,
                 twse_daily_ohlcv_path=DEFAULT_TWSE_DAILY_OHLCV_PATH,
                 tpex_daily_ohlcv_path=DEFAULT_TPEX_DAILY_OHLCV_PATH)
-            source["official_open_unavailable_symbols"] = sorted(symbols - opens.keys())
+            after_lineages, daily_pins = _pin_official_daily_sources(daily_paths)
+            if after_lineages != before_lineages:
+                raise RuntimeError("official daily source changed during replay preparation")
+            if fetch_current:
+                source["official_daily_lineages"] = after_lineages
+            elif source.get("official_daily_lineages") != after_lineages:
+                raise RuntimeError("official daily source changed after candidate preparation")
+            pins.extend(daily_pins)
+            coverage, oddlot_pins = _published_open_coverage_with_oddlot_proof(symbols, opens, no_trade, day)
+            if not fetch_current and source.get("official_oddlot_source_pins", []) != oddlot_pins:
+                raise RuntimeError("official odd-lot evidence changed after candidate preparation")
+            source["official_oddlot_source_pins"] = oddlot_pins
+            no_trade |= set(coverage["official_oddlot_only_symbols"])
+            pins.extend(oddlot_pins)
+            source.update(coverage)
             source["official_open_source_counts"] = open_counts
-            source["official_no_trade_symbols"] = sorted(no_trade & (symbols - opens.keys()))
+            if unresolved := coverage["unverified_official_open_symbols"]:
+                raise RuntimeError(f"{day}: official open unresolved for {len(unresolved)} target symbols: "
+                                   f"{unresolved}; no partial replay is accepted")
             symbols &= opens.keys()
-            for path in (DEFAULT_TWSE_DAILY_OHLCV_PATH, DEFAULT_TPEX_DAILY_OHLCV_PATH):
-                pins.append({"path": str(path.resolve()), "sha256": _sha256(path)})
         if not symbols <= opens.keys():
             raise RuntimeError(f"{day}: selected model opening prices still missing")
         price_limit_dir = Path(manifest.get("price_limit_dir", ROOT / "artifacts/live/tw_price_limits"))
@@ -772,7 +1363,7 @@ def _prepared_sessions(manifest: dict, spec, live, *, fetch_current: bool) -> tu
         limits = _load_price_limits(limit_path)
         # Keep every original model row, but do not fetch prices for targets
         # which cannot buy even one lot at the frozen session NAV.
-        if preserve_original or append_missing:
+        if preserve_original or append_missing or current_source_blocked:
             nav = float(manifest["anchor"]["total_equity_twd"] if append_missing
                         else manifest["anchor"]["session_sizing_nav_twd"])
             symbols = {str(row["symbol"]) for row in rows_for_prices if str(row["symbol"]) in opens
@@ -781,8 +1372,17 @@ def _prepared_sessions(manifest: dict, spec, live, *, fetch_current: bool) -> tu
             ) > 0}
             if not symbols:
                 raise RuntimeError(f"{day}: original targets have no whole-lot orders")
-        if not symbols <= limits.keys():
-            raise RuntimeError(f"{day}: executable target legal price limits missing: {sorted(symbols - limits.keys())}")
+        if published:
+            official_limits, official_limit_proof, official_limit_pins = _official_tpex_next_session_limits(
+                ROOT / "data_tw_public", day, symbols - limits.keys())
+            if not fetch_current and source.get("tpex_price_limit_source_lineage", {}) != official_limit_proof:
+                raise RuntimeError("official TPEx price-limit lineage changed after preparation")
+            if official_limits:
+                source["tpex_price_limit_source_lineage"] = official_limit_proof
+                limits.update(official_limits)
+                pins.extend(official_limit_pins)
+        if missing_limits := symbols - limits.keys():
+            raise MissingReplayPriceLimits(day, missing_limits)
         source_lineages, source_pins = _verified_finmind_replay_sources(
             manifest.get("finmind_replay_source_roots", []), day)
         if source_lineages:
@@ -798,6 +1398,19 @@ def _prepared_sessions(manifest: dict, spec, live, *, fetch_current: bool) -> tu
             source["completed_through"] = cutoff.isoformat()
         books, book_proof = load_local_stock_0901_vwaps(roots, sorted(symbols), trading_date=day)
         bars, bar_proof = _minute_bar_rows(roots, trading_date=day, symbols=symbols)
+        from scripts.prepare_finmind_tw_day_trade_repair_source import SPARSE_COVERAGE_CONTRACT
+
+        for lineage in source_lineages:
+            lot_proof = lineage["summary"].get("board_lot_coverage") or {}
+            if lot_proof.get("contract") != SPARSE_COVERAGE_CONTRACT:
+                continue
+            for file in bar_proof.get("source_files", []):
+                if file["path"] == lineage["output_path"]:
+                    # Never certify a symbol whose price path was actually
+                    # chosen from a different tape (even on the same date).
+                    qualified = set(file["symbols"]) & lot_proof["symbols"].keys()
+                    if qualified:
+                        file["reconciled_no_trade_symbols"] = sorted(qualified)
         first_key = datetime.combine(day, time(9, 1), tzinfo=TAIPEI).isoformat(timespec="minutes")
         last_key = cutoff.isoformat(timespec="minutes")
         missing = (symbols - bars.keys() if published else
@@ -806,7 +1419,7 @@ def _prepared_sessions(manifest: dict, spec, live, *, fetch_current: bool) -> tu
         if fetch_current:
             source["minute_source_before"] = {"requested_symbols": sorted(symbols), "missing_symbols": sorted(missing),
                                                "source_files": bar_proof.get("source_files", [])}
-        if missing and (preserve_original or append_missing):
+        if missing and (preserve_original or append_missing or current_source_blocked):
             raise RuntimeError(f"{day}: use canonical download_shioaji_tw_minute_kbars.py for missing local paths: {sorted(missing)}")
         if day == now.date() and fetch_current and missing:
             fetched, fetch_proof = fetch_shioaji_current_stock_minute_bars(
@@ -834,6 +1447,11 @@ def _prepared_sessions(manifest: dict, spec, live, *, fetch_current: bool) -> tu
                 "source_files": bar_proof.get("source_files", [])}
         if fetch_current:
             source["minute_source_after"] = {"resolved_symbols": sorted(bars), "source_files": bar_proof.get("source_files", [])}
+        if published:
+            minute_coverage = _opening_minute_coverage(day, bars)
+            if not fetch_current and source.get("opening_minute_coverage", minute_coverage) != minute_coverage:
+                raise RuntimeError(f"{day}: first traded minute evidence changed after replay preparation")
+            source["opening_minute_coverage"] = minute_coverage
         if (not published and set(books) != symbols) or set(bars) != symbols:
             raise RuntimeError(f"{day}: missing 09:01/minute path for {sorted(symbols-set(books))}")
         if preserve_original and any(first_key not in bars[symbol] or last_key not in bars[symbol] for symbol in symbols):
@@ -896,6 +1514,20 @@ def _prepared_sessions(manifest: dict, spec, live, *, fetch_current: bool) -> tu
                           "repair_recorded_at": manifest["created_at"],
                           "provisional_minute_source_coverage": manifest.get("provisional_minute_source_coverage") is True,
                           "simulation_only": True}
+        if manifest.get("single_counterfactual") is True:
+            if not append_missing or published or spec.signal_update_policy != SIGNAL_UPDATE_ONCE:
+                raise RuntimeError("single counterfactual policy is restricted to an isolated missing-session replay")
+            # The independently generated artifact has no original live
+            # revision. Only the isolated replay uses the historical clock
+            # and once-only paper execution; retain the actual source clocks.
+            effective = datetime.fromisoformat(str(summary["replay_effective_signal_at"]))
+            if effective.utcoffset() is None or effective.astimezone(TAIPEI).date() != day or effective > observed:
+                raise RuntimeError("counterfactual signal has no exact historical decision coordinate")
+            replay_summary.update(signal_started_at=effective.isoformat(),
+                replay_signal_started_at_basis="simulated_session_coordinate_not_observed_signal",
+                day_trade_signal_update_policy=spec.signal_update_policy,
+                counterfactual_source_revision=replay_summary.pop("opening_signal_revision", None))
+            replay_summary.pop("day_trade_signal_update_policy_fingerprint", None)
         revisions = []
         if published:
             prior = None
@@ -910,7 +1542,7 @@ def _prepared_sessions(manifest: dict, spec, live, *, fetch_current: bool) -> tu
                     "summary_path": version["summary_path"], "weights_path": version["weights_path"],
                     "simulation_replay": True, "historical_minute_valuation": True,
                     "entry_fill_contract": REPLAY_FILL_CONTRACT_0901_MINUTE_PRICE,
-                    "replay_basis": PUBLISHED_SESSION_CONTRACT,
+                    "replay_basis": manifest["contract"],
                     "replay_source": "source_pinned_completed_minute_ohlcv",
                     "replay_effective_signal_at": version["effective_entry_at"],
                     "opening_repair_of_signal_id": version["signal_id"],
@@ -933,6 +1565,8 @@ def _prepared_sessions(manifest: dict, spec, live, *, fetch_current: bool) -> tu
                        "quotes": quotes, "eligibility": eligibility, "coverage": coverage,
                        "bars": bars, "end_at": end_at, "book_proof": book_proof,
                        "bar_proof": bar_proof, "quote_proof": quote_proof,
+                       "research_source_context": {"price_limit_path": str(limit_path.resolve()),
+                           "price_limit_sha256": _sha256(limit_path), "intraday_replay": bar_proof},
                        "rule_data_dir": rule_source, "rule_proof": rule_proof,
                        "nontrade_tick_receipt": manifest.get("nontrade_tick_receipt")})
         if published:
@@ -940,18 +1574,40 @@ def _prepared_sessions(manifest: dict, spec, live, *, fetch_current: bool) -> tu
     return result, pins
 
 
+def _isolated_prior_mode(mode: dict, original: dict, *, candidate_positions_path: Path) -> dict:
+    # Restore only the path that the isolated engine necessarily redirects.
+    # The candidate must begin with byte/value-equivalent financial state.
+    if (mode.get("executed_positions_path") != str(candidate_positions_path)
+            or "executed_positions_path" not in original
+            or {k: v for k, v in mode.items() if k != "executed_positions_path"}
+            != {k: v for k, v in original.items() if k != "executed_positions_path"}):
+        raise RuntimeError("isolated candidate does not retain the proved prior account")
+    return original
+
+
 def _execute(engine: TwDayTradeSimulationEngine, spec, sessions: list[dict], *, reason: str,
-             prior_events_path: Path | None = None) -> list[dict]:
+             prior_events_path: Path | None = None, promoted_prior_mode: dict | None = None) -> list[dict]:
     market = spec.market
-    completed_replay = reason == ORIGINAL_SIGNAL_CONTRACT and all(item["end_at"] == time(13, 30) for item in sessions)
+    completed_replay = reason in {ORIGINAL_SIGNAL_CONTRACT, CURRENT_SESSION_PUBLISHED_CONTRACT} and all(
+        item["end_at"] == time(13, 30) for item in sessions)
     if reason in {MISSING_SESSION_CONTRACT, *PUBLISHED_SESSION_CONTRACTS}:
         if len(sessions) != 1 or sessions[0]["end_at"] != time(13, 30):
             raise RuntimeError("missing-session append requires one completed session")
-        _require_missing_session_target(engine.state["modes"][market], sessions[0]["day"],
+        prior = engine.state["modes"][market]
+        if promoted_prior_mode is not None:
+            prior = _isolated_prior_mode(prior, promoted_prior_mode,
+                                         candidate_positions_path=engine.positions_path)
+        _require_missing_session_target(prior, sessions[0]["day"],
                                         events_path=prior_events_path or engine.state_dir / "events.jsonl")
         if engine._session_has_fill(market, str(sessions[0]["day"])):
             raise RuntimeError("missing-session append found existing target fills")
     else:
+        if reason == CURRENT_SESSION_PUBLISHED_CONTRACT:
+            if len(sessions) != 1:
+                raise RuntimeError("current-session published repair requires one completed session")
+            _require_current_source_blocked_target(engine.state["modes"][market], sessions[0]["day"])
+            if engine._session_has_fill(market, str(sessions[0]["day"])):
+                raise RuntimeError("current-session published repair found existing target fills")
         engine.rearm_flat_session(market, now=datetime.now(TAIPEI), reason=reason,
                                  completed_session_replay=completed_replay)
     accepted = []
@@ -980,12 +1636,16 @@ def _execute(engine: TwDayTradeSimulationEngine, spec, sessions: list[dict], *, 
             "simulation_only": True, "live_opening_slo_claim": False,
             "original_weights_preserved": item["summary"].get("original_weights_preserved", False),
         }
+        if item["summary"].get("replay_signal_started_at_basis") == "simulated_session_coordinate_not_observed_signal":
+            mode["opening_repair"].update(original_signal_at=None,
+                  source_inference_started_at=item["summary"].get("source_signal_started_at"),
+                  simulated_signal_at=item["summary"]["signal_started_at"])
         # The entry price is VWAP; the initial asset mark is that same completed
         # minute's Close, with net-liquidation fees, not merely the entry price.
         engine._mark_mode(market, item["observed"], _historical_minute_valuation_quotes(
             mode, item["bars"], observed=item["observed"]), append_history=True)
         def closing():
-            if reason != PUBLISHED_SESSION_CONTRACT:
+            if reason not in {PUBLISHED_SESSION_CONTRACT, CURRENT_SESSION_PUBLISHED_CONTRACT}:
                 _require_no_known_delayed_closing_trade(
                     engine.state["modes"][market], item["bars"], item["day"]
                 )
@@ -994,7 +1654,7 @@ def _execute(engine: TwDayTradeSimulationEngine, spec, sessions: list[dict], *, 
                 twse_daily_ohlcv_path=DEFAULT_TWSE_DAILY_OHLCV_PATH,
                 tpex_daily_ohlcv_path=DEFAULT_TPEX_DAILY_OHLCV_PATH,
                 official_raw_root=item["rule_data_dir"] / "raw")
-            if reason == PUBLISHED_SESSION_CONTRACT:
+            if reason in {PUBLISHED_SESSION_CONTRACT, CURRENT_SESSION_PUBLISHED_CONTRACT}:
                 item["delayed_close_quotes"] = _separate_delayed_auction_quotes(
                     engine.state["modes"][market], item["bars"], item["bar_proof"]["source_files"],
                     item["day"], quotes)
@@ -1020,7 +1680,10 @@ def _execute(engine: TwDayTradeSimulationEngine, spec, sessions: list[dict], *, 
         _replay_historical_intraday(engine, markets=[market], bars=item["bars"],
             trading_date=item["day"], end_at=item["end_at"],
             terminal_close_quote_provider=closing if (item["day"] < datetime.now(TAIPEI).date()
-                or reason in {MISSING_SESSION_CONTRACT, *PUBLISHED_SESSION_CONTRACTS}) else None,
+                or reason in {MISSING_SESSION_CONTRACT, *PUBLISHED_SESSION_CONTRACTS,
+                              CURRENT_SESSION_PUBLISHED_CONTRACT}) else None,
+            research_source_context=(item["research_source_context"]
+                if spec.research_short_limit_up_close_penalty_rate else None),
             **({"before_completed_minute": update_targets} if item.get("revisions") else {}))
         if remaining_revisions:
             raise RuntimeError("published revisions were not completely replayed")
@@ -1084,18 +1747,43 @@ def _settle_missing_close_nontrade(engine, mode: dict, item: dict, terminal_quot
         official[symbol] = float(evidence["price"])
     observed, pins = load_pinned_finmind_ticks(Path(item["nontrade_tick_receipt"]),
                                                 day=day, symbols=symbols, official_closes=official)
-    settled_shares = 0
+    staged = []
     for p in positions:
         symbol = str(p["symbol"])
         reference = observed[symbol]
+        expense = None
+        if int(p["signed_shares"]) < 0 and mode.get("research_short_limit_up_close_penalty_rate"):
+            proof = terminal_quotes[symbol]["session_close_evidence"]
+            price = float(proof["price"])
+            upper = float(p["upper_limit"])
+            context = item["research_source_context"]
+            target = {symbol: {"price": price, "upper_limit": upper,
+                               "official_close_evidence": proof}}
+            quote = _research_terminal_contexts_from_loaded(
+                observed=at, targets=target,
+                limit_path=Path(context["price_limit_path"]),
+                limit_sha=context["price_limit_sha256"],
+                bars=item["bars"], coverage=item["bar_proof"])[symbol]
+            expense = engine._research_terminal_expense(mode, p, price=price,
+                proof=proof, quote=quote, effective_at=at)
+            if expense["cost"]["amount_twd"] != 0:
+                raise RuntimeError(f"{day}/{symbol}: nontrade research cost is not verified zero")
+        staged.append((p, symbol, reference, expense))
+    settled_shares = 0
+    zero_cost_symbols = []
+    for p, symbol, reference, expense in staged:
         quantity = abs(int(p["signed_shares"]))
         apply_nontrade_observation(engine, mode, p, day=day, reference=reference,
-            official_evidence=terminal_quotes[symbol]["session_close_evidence"])
+            official_evidence=terminal_quotes[symbol]["session_close_evidence"],
+            research_close_expense=expense)
         settled_shares += quantity
+        if expense is not None:
+            zero_cost_symbols.append(symbol)
         terminal_quotes.pop(symbol, None)
     item["nontrade_source_pins"] = pins
     return {"contract": NONTRADE_CONTRACT, "position_count": len(positions), "settled_shares": settled_shares,
-            "symbols": sorted(symbols), "source_pins": pins, "simulation_only": True,
+            "symbols": sorted(symbols), "research_zero_cost_proven_symbols": sorted(zero_cost_symbols),
+            "source_pins": pins, "simulation_only": True,
             "exchange_fill": False, "broker_fill": False}
 
 
@@ -1173,15 +1861,18 @@ def _separate_delayed_auction_quotes(mode: dict, bars: dict, source_files: list[
     return delayed
 
 
-def _curve_proof(path: Path, market: str, sessions: list[dict]) -> list[dict]:
+def _curve_proof(path: Path, market: str, sessions: list[dict], *, require_unique: bool = False) -> list[dict]:
     points = {str(item["day"]): {} for item in sessions}
     with open_paper_journal(path, "r", encoding="utf-8") as stream:
-        lines = stream.read().splitlines()
-    for line in lines:
-        row = json.loads(line)
-        stamp = str(row.get("minute") or "")
-        if row.get("market") == market and stamp[:10] in points:
-            points[stamp[:10]][stamp[:16]] = row
+        for line in stream:
+            row = json.loads(line)
+            stamp = str(row.get("minute") or "")
+            if row.get("market") == market and stamp[:10] in points:
+                at = stamp[:16]
+                seen = points[stamp[:10]]
+                if require_unique and at in seen:
+                    raise RuntimeError(f"duplicate completed replay minute: {market}/{at}")
+                seen[at] = row
     proof = []
     for item in sessions:
         count = (item["end_at"].hour-9)*60+item["end_at"].minute
@@ -1211,35 +1902,56 @@ def prepare(args) -> dict:
     if provisional and not published:
         raise ValueError("incomplete-minute authorization applies only to published-revision replay")
     if nontrade_receipt and (not published or not provisional or args.market not in {
-            "tw_day_trade_100m", "tw_day_trade_v8_annual_log_cash"}):
-        raise ValueError("nontrade settlement is only authorized for the two explicitly selected provisional modes")
-    spec, live = _spec(args.market, args.markets_dir, True) if published else _spec(args.market, args.markets_dir)
+            "tw_day_trade_100m", "tw_day_trade_v8_annual_log_cash",
+            "tw_day_trade_unit_mgda_2m_20261103", "tw_day_trade_unit_mgda"}):
+        raise ValueError("nontrade settlement requires an explicitly selected provisional mode")
+    single_counterfactual = not published and bool(getattr(args, "append_missing_session", False))
+    spec, live = (_spec(args.market, args.markets_dir, args.live_dir, True) if published
+                  else _spec(args.market, args.markets_dir, args.live_dir,
+                             **({"single_counterfactual": True} if single_counterfactual else {})))
     mode = _object(args.live_dir / "state.json")["modes"][args.market]
     preserve_original = getattr(args, "preserve_original_signal", False)
-    append_missing = getattr(args, "append_missing_session", False) or published
+    current_source_blocked = getattr(args, "repair_current_session", False)
+    if current_source_blocked and (not published or preserve_original or getattr(args, "append_missing_session", False)):
+        raise ValueError("current-session repair requires published revisions only")
+    append_missing = getattr(args, "append_missing_session", False) or (published and not current_source_blocked)
     if append_missing and preserve_original:
         raise ValueError("missing-session append cannot rearm an original signal")
     paths = sorted(args.signal_summary, key=lambda path: _object(path)["asof_date"])
     plan = None
+    explicit_completed_append = append_missing and bool(getattr(args, "session_date", None))
+    target_day = (_requested_completed_day(args) if published or explicit_completed_append
+                  else datetime.now(TAIPEI).date())
     if published:
         if paths or preserve_original:
             raise ValueError("published revision repair cannot collapse to a supplied single signal")
         plan = _object(root / "published_revision_plan.json")
-        if plan["plan_sha256"] != _published_revision_inventory(spec, datetime.now(TAIPEI).date())["plan_sha256"]:
+        if plan.get("session_date") != str(target_day):
+            raise RuntimeError("published revision plan is for another session")
+        if plan["plan_sha256"] != _published_revision_inventory(
+                spec, target_day, current_source_blocked=current_source_blocked)["plan_sha256"]:
             raise RuntimeError("published revision plan/source membership changed; re-inventory")
         paths = [Path(plan["versions"][0]["summary_path"])]
+    prior_terminal = None
     if append_missing:
-        if (len(paths) != 1 or str(_object(paths[0])["asof_date"])[:10] != str(datetime.now(TAIPEI).date())
-                or datetime.now(TAIPEI).time() < time(13, 31)):
-            raise RuntimeError("missing-session append is limited to today's completed session")
-        _require_missing_session_target(mode, datetime.now(TAIPEI).date(),
-                                        events_path=args.live_dir / "events.jsonl")
+        if len(paths) != 1 or str(_object(paths[0])["asof_date"])[:10] != str(target_day):
+            raise RuntimeError("missing-session append requires the selected completed session")
+        prior_terminal = _require_missing_session_target(mode, target_day,
+                                                        events_path=args.live_dir / "events.jsonl")
+    elif current_source_blocked:
+        if len(paths) != 1 or str(_object(paths[0])["asof_date"])[:10] != str(target_day):
+            raise RuntimeError("current-session published repair requires the consumed session's original signal")
+        _require_current_source_blocked_target(mode, target_day)
     else:
         _require_empty_target(mode, preserve_original_signal=preserve_original)
-    contract = PUBLISHED_SESSION_CONTRACT if published else MISSING_SESSION_CONTRACT if append_missing else ORIGINAL_SIGNAL_CONTRACT if preserve_original else CONTRACT
+    contract = (CURRENT_SESSION_PUBLISHED_CONTRACT if current_source_blocked else
+                PUBLISHED_SESSION_CONTRACT if published else MISSING_SESSION_CONTRACT if append_missing else
+                ORIGINAL_SIGNAL_CONTRACT if preserve_original else CONTRACT)
     manifest = {"schema_version": 2 if preserve_original else 1, "contract": contract, "simulation_only": True,
                 "preserve_original_signal": preserve_original,
                 "append_missing_session": append_missing,
+                "single_counterfactual": single_counterfactual,
+                "repair_current_session": current_source_blocked,
                 "published_revisions": published,
                 "provisional_minute_source_coverage": bool(provisional),
                 "nontrade_tick_receipt": str(nontrade_receipt.resolve(strict=True)) if nontrade_receipt else None,
@@ -1257,6 +1969,8 @@ def prepare(args) -> dict:
                                   *getattr(args, "minute_data_root", []), *DEFAULT_MINUTE_DATA_ROOTS)], "sessions": []}
     if published:
         manifest["published_revision_plan"] = plan
+    if prior_terminal is not None:
+        manifest["prior_completed_replay_orders"] = prior_terminal
     if preserve_original and (len(paths) != 1 or str(mode["session_date"]) != str(datetime.now(TAIPEI).date())
                               or datetime.now(TAIPEI).time() < time(13, 31)):
         raise RuntimeError("original-signal repair is scoped to one completed current-session replay")
@@ -1277,7 +1991,7 @@ def prepare(args) -> dict:
             original_id = str(mode["signal_id"])
         else:
             original_id = str(_object(args.live_dir/"position_history"/str(day)/f"{args.market}.json")["signal_id"])
-        if not append_missing:
+        if not append_missing and not current_source_blocked:
             original = _source_block_proof(spec, day, original_id, preserve_original_signal=preserve_original)
         if preserve_original and (day != datetime.now(TAIPEI).date() or path.resolve() != Path(original["summary_path"])):
             raise RuntimeError("original-signal repair must use the exact consumed original artifact")
@@ -1293,19 +2007,30 @@ def prepare(args) -> dict:
     sessions, pins = _prepared_sessions(manifest, spec, live, fetch_current=True)
     candidate = args.live_dir.with_name(args.live_dir.name+f".opening-repair-{uuid.uuid4().hex}.candidate")
     candidate.mkdir()
-    _atomic_json(candidate/"state.json", {"schema_version": SIMULATION_SCHEMA_VERSION,
-                 "modes": {args.market: deepcopy(mode)}, "enabled_markets": [args.market]})
-    candidate_engine = TwDayTradeSimulationEngine(candidate, publication_clock=lambda: datetime.now(TAIPEI))
+    _write_private_paper_seed(candidate, args.market, mode)
+    candidate_engine = _ScopedRepairEngine(candidate, publication_clock=lambda: datetime.now(TAIPEI))
     accepted = _execute(candidate_engine, spec, sessions, reason=contract,
-                        prior_events_path=args.live_dir / "events.jsonl")
+                        prior_events_path=args.live_dir / "events.jsonl",
+                        promoted_prior_mode=mode if prior_terminal is not None else None)
     if preserve_original and (accepted[0]["entry_requested_shares"] != int(mode["entry_requested_shares"])
                               or accepted[0]["entry_filled_shares"] != accepted[0]["entry_requested_shares"]):
         raise RuntimeError("original-signal replay did not complete the same requested whole-lot target")
-    curves = _curve_proof(candidate/"marks.jsonl", args.market, sessions)
+    curves = (_curve_proof(candidate/"marks.jsonl", args.market, sessions, require_unique=True)
+              if published else _curve_proof(candidate/"marks.jsonl", args.market, sessions))
     if published:
+        from stockagent.live.tw_day_trade_service_sync import committed_paper_read_guard, load_service_sync
         from scripts.verify_tw_day_trade_scoped_repair import (
             verify_published_fill_accounting, verify_minute_source_coverage,
         )
+        # Validate the consumer's real contract during preparation, before a
+        # later scheduled apply allocates space or requests a service stop.
+        with committed_paper_read_guard(candidate):
+            state = _object(candidate / "state.json")
+            receipt = load_service_sync(candidate)
+            if any(snapshot.get("simulation_only") is not True
+                   or snapshot.get("production_order_possible") is not False
+                   for snapshot in (state, receipt)):
+                raise RuntimeError("scoped candidate is not explicitly paper-only")
         with open_paper_journal(candidate / "fills.jsonl") as handle:
             fills = [json.loads(line) for line in handle if line.endswith(b"\n")]
         with open_paper_journal(candidate / "events.jsonl") as handle:
@@ -1325,6 +2050,8 @@ def prepare(args) -> dict:
             candidate_engine.state["modes"][args.market], marks, market=args.market,
             day=str(sessions[0]["day"]), source_files=sessions[0]["bar_proof"]["source_files"],
             allow_unverified_gaps=bool(provisional), bars=sessions[0]["bars"] if provisional else None)
+        manifest["candidate_files_sha256"] = {name: _sha256(candidate / name) for name in
+            ("state.json", "signals.jsonl", "orders.jsonl", "fills.jsonl", "marks.jsonl", "events.jsonl")}
     for item in accepted:
         for source in (item.get("closing_proof") or {}).get("terminal_close_sources", []):
             pins.append({"path": source["path"], "sha256": source["sha256"]})
@@ -1332,7 +2059,7 @@ def prepare(args) -> dict:
         pins.extend(item.get("nontrade_source_pins") or [])
     for source in (args.markets_dir / f"{args.market}.yaml", Path(spec.config_path)):
         pins.append({"path": str(source.resolve()), "sha256": _sha256(source)})
-    if preserve_original or append_missing:
+    if preserve_original or append_missing or current_source_blocked:
         for source in (Path(__file__), ROOT/"scripts/rebuild_tw_day_trade_open_price_replay.py",
                        ROOT/"stockagent/live/tw_day_trade_simulation.py", Path(spec.checkpoint_path),
                        *((ROOT/"stockagent/live/tw_day_trade_nontrade.py",) if nontrade_receipt else ()),
@@ -1352,6 +2079,24 @@ def apply(args) -> dict:
         return _apply_locked(args)
 
 
+def _apply_cutoff(manifest: dict, sessions: list[dict]) -> datetime:
+    """Use pinned completed-session time for historical appends, not a live capture."""
+    capture = manifest.get("current_capture") or {}
+    if manifest.get("append_missing_session") is True:
+        if len(sessions) != 1 or sessions[0]["end_at"] != time(13, 30):
+            raise RuntimeError("historical append requires one complete 13:30 session")
+        cutoff = datetime.combine(sessions[0]["day"], sessions[0]["end_at"], tzinfo=TAIPEI)
+        if capture and datetime.fromisoformat(capture["completed_through"]) != cutoff:
+            raise RuntimeError("historical capture cutoff differs from the pinned session")
+        return cutoff
+    if not capture.get("completed_through"):
+        raise RuntimeError("current-session repair lacks a pinned capture cutoff")
+    cutoff = datetime.fromisoformat(capture["completed_through"])
+    if len(sessions) != 1 or cutoff.date() != sessions[0]["day"]:
+        raise RuntimeError("capture cutoff belongs to another session")
+    return cutoff
+
+
 def _apply_locked(args) -> dict:
     path = args.operation_root.resolve()/"ledger_repair_manifest.json"
     manifest = _object(path)
@@ -1359,20 +2104,27 @@ def _apply_locked(args) -> dict:
         raise RuntimeError("only a newly validated candidate can be applied; inspect interrupted receipts")
     if manifest["market"] != args.market or manifest["live_dir"] != str(args.live_dir.resolve()):
         raise ValueError("repair target identity mismatch")
-    spec, live = (_spec(args.market, args.markets_dir, True) if manifest.get("published_revisions")
-                  else _spec(args.market, args.markets_dir))
+    spec, live = (_spec(args.market, args.markets_dir, args.live_dir, True) if manifest.get("published_revisions")
+                  else _spec(args.market, args.markets_dir, args.live_dir,
+                             **({"single_counterfactual": True} if manifest.get("single_counterfactual") is True else {})))
     if manifest.get("spec_sha256") and _spec_digest(spec) != manifest["spec_sha256"]:
         raise RuntimeError("repair execution configuration changed after candidate preparation")
     _assert_source_pins(manifest["source_pins"])
     sessions, pins = _prepared_sessions(manifest, spec, live, fetch_current=False)
     _assert_source_pins(pins)
-    cutoff = datetime.fromisoformat(manifest["current_capture"]["completed_through"])
+    cutoff = _apply_cutoff(manifest, sessions)
     preserve_original = manifest.get("preserve_original_signal") is True
     append_missing = manifest.get("append_missing_session") is True
+    current_source_blocked = manifest.get("repair_current_session") is True
+    replay_day = sessions[0]["day"] if len(sessions) == 1 else None
+    completed_at = (datetime.combine(replay_day, time(13, 31), tzinfo=TAIPEI)
+                    if replay_day is not None else None)
     completed_replay = (((preserve_original and manifest.get("contract") == ORIGINAL_SIGNAL_CONTRACT)
-                         or (append_missing and manifest.get("contract") in {MISSING_SESSION_CONTRACT, *PUBLISHED_SESSION_CONTRACTS}))
-                        and len(sessions) == 1 and sessions[0]["day"] == datetime.now(TAIPEI).date()
-                        and cutoff == datetime.combine(sessions[0]["day"], time(13, 30), tzinfo=TAIPEI)
+                         or (append_missing and manifest.get("contract") in {MISSING_SESSION_CONTRACT, *PUBLISHED_SESSION_CONTRACTS})
+                         or (current_source_blocked and manifest.get("contract") == CURRENT_SESSION_PUBLISHED_CONTRACT))
+                        and replay_day is not None and completed_at <= datetime.now(TAIPEI)
+                        and (not preserve_original or replay_day == datetime.now(TAIPEI).date())
+                        and cutoff == datetime.combine(replay_day, time(13, 30), tzinfo=TAIPEI)
                         and sessions[0]["end_at"] == time(13, 30))
     if datetime.now(TAIPEI)-cutoff > timedelta(minutes=3) and not completed_replay:
         raise RuntimeError("current-session candidate is stale; refresh sources and revalidate before applying")
@@ -1382,10 +2134,15 @@ def _apply_locked(args) -> dict:
         if active:
             subprocess.run(["systemctl", "stop", SERVICE], check=True)
         lock = _acquire_engine_lock(args.live_dir)
-        engine = TwDayTradeSimulationEngine(args.live_dir, publication_clock=lambda: datetime.now(TAIPEI))
+        engine = _ScopedRepairEngine(args.live_dir, publication_clock=lambda: datetime.now(TAIPEI))
         mode = engine.state["modes"][args.market]
         if append_missing:
-            _require_missing_session_target(mode, sessions[0]["day"], events_path=args.live_dir / "events.jsonl")
+            prior_terminal = _require_missing_session_target(
+                mode, sessions[0]["day"], events_path=args.live_dir / "events.jsonl")
+            if prior_terminal != manifest.get("prior_completed_replay_orders"):
+                raise RuntimeError("prior terminal-order evidence changed after candidate preparation")
+        elif current_source_blocked:
+            _require_current_source_blocked_target(mode, sessions[0]["day"])
         else:
             _require_empty_target(mode, preserve_original_signal=preserve_original)
         if _anchor(mode) != manifest["anchor"]:
@@ -1444,12 +2201,17 @@ def recover_interrupted(args) -> dict:
     root = args.operation_root.resolve()
     path = root / "ledger_repair_manifest.json"
     original = _object(path)
+    recoverable_contract = (original.get("append_missing_session") is True
+        and (original.get("contract") in {MISSING_SESSION_CONTRACT, *PUBLISHED_SESSION_CONTRACTS}
+             or (original.get("contract") is None and original.get("published_revisions") is not True))) or (
+        original.get("repair_current_session") is True
+        and original.get("contract") == CURRENT_SESSION_PUBLISHED_CONTRACT)
     if (original.get("status") != "apply_interrupted_requires_audit"
-            or original.get("append_missing_session") is not True
+            or not recoverable_contract
             or original.get("market") != args.market
             or original.get("live_dir") != str(args.live_dir.resolve())
             or (root / "interrupted_manifest.json").exists()):
-        raise RuntimeError("recovery requires one exact, previously unaudited interrupted missing-session append")
+        raise RuntimeError("recovery requires one exact, previously unaudited interrupted completed-session append")
     before = _object(root / "state_before_apply.json")
     baseline = _object(root / "journal_prefix_baseline.json")
     revised = deepcopy(original)
@@ -1464,8 +2226,9 @@ def recover_interrupted(args) -> dict:
             revisions.append({"path": str(source), "previous_sha256": pin["sha256"], "sha256": current})
             pin["sha256"] = current
     _assert_source_pins(revised["source_pins"])
-    spec, live = (_spec(args.market, args.markets_dir, True) if original.get("published_revisions")
-                  else _spec(args.market, args.markets_dir))
+    spec, live = (_spec(args.market, args.markets_dir, args.live_dir, True) if original.get("published_revisions")
+                  else _spec(args.market, args.markets_dir, args.live_dir,
+                                 **({"single_counterfactual": True} if original.get("single_counterfactual") is True else {})))
     if _spec_digest(spec) != original["spec_sha256"]:
         raise RuntimeError("interrupted recovery changed execution configuration")
     sessions, pins = _prepared_sessions(revised, spec, live, fetch_current=False)
@@ -1512,7 +2275,7 @@ def recover_interrupted(args) -> dict:
                     _atomic_json(history, history_before[str(item["day"])])
                 elif history.exists():
                     history.unlink()  # Generated failed-transaction projection; live original remains retained.
-            engine = TwDayTradeSimulationEngine(candidate, publication_clock=lambda: datetime.now(TAIPEI))
+            engine = _ScopedRepairEngine(candidate, publication_clock=lambda: datetime.now(TAIPEI))
             accepted = _execute(engine, spec, sessions, reason=original.get("contract", MISSING_SESSION_CONTRACT))
             if _outcome(engine.state["modes"][args.market]) != original["candidate_final_outcome"]:
                 raise RuntimeError("recovery differs from the original validated financial candidate")
@@ -1582,8 +2345,7 @@ def bridge_marks(args) -> dict:
     else:
         bars, acquisition, proof = {}, {}, {}
     staging = capture / "mark_projection"
-    _atomic_json(staging / "state.json", {"schema_version": SIMULATION_SCHEMA_VERSION,
-                 "modes": {args.market: deepcopy(baseline)}, "enabled_markets": [args.market]})
+    _write_private_paper_seed(staging, args.market, baseline)
     engine = TwDayTradeSimulationEngine(staging)
     for minute in minutes:
         engine._mark_mode(args.market, minute, _historical_minute_valuation_quotes(
@@ -1610,6 +2372,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("plan-published-revisions", "prepare", "apply", "recover-interrupted", "bridge-marks", "status"))
     parser.add_argument("--market", default="tw_day_trade_multi_basis_22")
+    parser.add_argument("--session-date", type=str,
+                        help="Exact completed session for published-revision or missing-session candidate preparation.")
     parser.add_argument("--live-dir", type=Path, default=ROOT/"artifacts/live/tw_day_trade_simulation")
     parser.add_argument("--markets-dir", type=Path, default=ROOT/"services/discord_bot/markets")
     parser.add_argument("--operation-root", type=Path, required=True)
@@ -1628,6 +2392,8 @@ def main() -> None:
                         help="Append today's missing completed session after flat prior history; never replace existing fills.")
     parser.add_argument("--published-revisions", action="store_true",
                         help="Use a pinned all-lineage published-revision plan for the missing completed session.")
+    parser.add_argument("--repair-current-session", action="store_true",
+                        help="Explicitly repair today's consumed, rule-source-blocked, never-ordered session after close.")
     parser.add_argument("--provisional-incomplete-minute-data", action="store_true",
                         help="Explicitly authorized published replay only: keep source gaps provisional; never fill a gap.")
     parser.add_argument("--nontrade-tick-receipt", type=Path,
@@ -1635,10 +2401,16 @@ def main() -> None:
     args = parser.parse_args()
     if args.finmind_replay_source_root and args.action != "prepare":
         parser.error("--finmind-replay-source-root is selected during prepare and pinned for apply")
+    if args.session_date and not ((args.published_revisions and args.action in {"plan-published-revisions", "prepare"})
+                                  or (args.append_missing_session and args.action == "prepare")):
+        parser.error("--session-date requires a published-revision plan or scoped missing-session preparation")
     if args.finmind_price_limit_source_root and args.action != "prepare":
         parser.error("--finmind-price-limit-source-root is selected during prepare and pinned for apply")
     if args.provisional_incomplete_minute_data and (args.action != "prepare" or not args.published_revisions):
         parser.error("--provisional-incomplete-minute-data requires prepare --published-revisions")
+    if args.repair_current_session and (args.action not in {"plan-published-revisions", "prepare", "apply"}
+                                       or (args.action != "apply" and not args.published_revisions)):
+        parser.error("--repair-current-session requires a published-revisions plan or prepare")
     if args.nontrade_tick_receipt and (args.action != "prepare" or not args.provisional_incomplete_minute_data):
         parser.error("--nontrade-tick-receipt requires an explicitly provisional prepare")
     result = plan_published_revisions(args) if args.action == "plan-published-revisions" else prepare(args) if args.action == "prepare" else apply(args) if args.action == "apply" else recover_interrupted(args) if args.action == "recover-interrupted" else bridge_marks(args) if args.action == "bridge-marks" else _object(

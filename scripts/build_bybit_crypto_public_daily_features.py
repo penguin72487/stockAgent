@@ -13,12 +13,15 @@ import sys
 import time
 
 import numpy as np
-import polars as pl
-import pyarrow.parquet as pq
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+from stockagent.data import parquet_io as pq
+from stockagent.data import polars_io as pl
+from stockagent.data.partitioned_parquet import ParquetSource, discover_sources, resolve_source
+from stockagent.data.working_parquet import source_is_file,source_stat,logical_stem
 
 from stockagent.data.crypto_public_web import (
     COINGECKO_ASSET_FEATURES,
@@ -336,15 +339,8 @@ def _parse_utc_expr(column: str, schema: pl.Schema) -> pl.Expr:
 
 
 def _write_parquet_atomic(frame: pl.DataFrame, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        pq.write_table(
-            frame.to_arrow(), temporary, compression="snappy", write_statistics=True
-        )
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    from stockagent.data.working_parquet import write_working_parquet
+    return write_working_parquet(path,frame)
 
 
 def _ensure_output_feature_schema(frame: pl.DataFrame) -> pl.DataFrame:
@@ -364,6 +360,8 @@ def _write_text_atomic(text: str, path: Path) -> None:
 
 
 def _sha256(path: Path) -> str:
+    from stockagent.data.partitioned_parquet import resolve_source
+    path = resolve_source(path) if path.suffix == '.parquet' else path
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         while chunk := handle.read(1 << 20):
@@ -375,7 +373,7 @@ def _instrument_rows(
     bybit_daily_dir: Path, symbols: set[str]
 ) -> list[dict[str, object]]:
     path = bybit_daily_dir / "symbols.csv"
-    if not path.is_file():
+    if not source_is_file(path):
         raise FileNotFoundError(f"missing materialized Bybit symbol receipt: {path}")
     frame = pl.read_csv(path, infer_schema_length=10_000)
     required = {"code", "base_coin"}
@@ -393,7 +391,7 @@ def _instrument_rows(
 
 def _okx_base_map(okx_dir: Path) -> dict[str, str]:
     path = okx_dir / "symbols.csv"
-    if not path.is_file():
+    if not source_is_file(path):
         return {}
     frame = pl.read_csv(path, infer_schema_length=10_000).filter(
         (pl.col("settle_ccy") == "USDT")
@@ -416,14 +414,14 @@ def _okx_base_map(okx_dir: Path) -> dict[str, str]:
             continue
         base = family.removesuffix("-USDT").upper()
         code = str(row["code"])
-        if (okx_dir / f"{code}_features.parquet").is_file():
+        if source_is_file(okx_dir / f"{code}_features.parquet"):
             mapping.setdefault(base, code)
     return mapping
 
 
 def _binance_base_map(binance_dir: Path) -> dict[str, str]:
     path = binance_dir / "symbols.csv"
-    if not path.is_file():
+    if not source_is_file(path):
         return {}
     frame = pl.read_csv(path, infer_schema_length=10_000).filter(
         (pl.col("quote_asset") == "USDT")
@@ -434,7 +432,7 @@ def _binance_base_map(binance_dir: Path) -> dict[str, str]:
     for row in frame.select("binance_symbol", "base_asset").to_dicts():
         base = str(row["base_asset"] or "").upper()
         code = str(row["binance_symbol"] or "")
-        if base and code and (binance_dir / f"{code}_features.parquet").is_file():
+        if base and code and source_is_file(binance_dir / f"{code}_features.parquet"):
             mapping.setdefault(base, code)
     return mapping
 
@@ -462,7 +460,6 @@ def _resolve_base_mapping(
 
 
 def _bybit_funding_features(path: Path, symbol: str) -> pl.DataFrame:
-    frame = pl.read_parquet(path)
     source_columns = {
         "funding_rate_sum_previous_session": "crypto_bybit_funding_rate_sum_1d",
         "funding_cashflow_coefficient_previous_session": "crypto_bybit_funding_cashflow_coefficient_1d",
@@ -470,11 +467,12 @@ def _bybit_funding_features(path: Path, symbol: str) -> pl.DataFrame:
         "funding_age_hours_at_decision": "crypto_bybit_funding_age_hours",
         "funding_event_count_previous_session": "crypto_bybit_funding_event_count_1d",
     }
-    missing = {"date", *source_columns} - set(frame.columns)
-    if missing:
-        raise ValueError(
-            f"{path.name} missing causal Bybit funding features: {sorted(missing)}"
-        )
+    columns = ["date", *source_columns]
+    with ParquetSource(path) as source:
+        missing = set(columns) - set(source.schema.names)
+        if missing:
+            raise ValueError(f"{path.name} missing causal Bybit funding features: {sorted(missing)}")
+        frame = pl.from_arrow(source.read(columns=columns, use_threads=False))
     return frame.select(
         pl.col("date").cast(pl.String),
         pl.lit(symbol).alias("symbol"),
@@ -1092,7 +1090,7 @@ def _free_public_rows(
         for date in dates
     ]
     symbol_rows: list[dict[str, object]] = []
-    if not path.is_file():
+    if not source_is_file(path):
         return pl.DataFrame(market_rows), {"status": "missing", "path": str(path)}
     raw = pl.read_parquet(path).filter(pl.col("value_float").is_not_null())
     required = {
@@ -1337,9 +1335,9 @@ def _input_receipts(
     return {
         name: {
             "path": str(path),
-            "exists": path.is_file(),
-            "bytes": path.stat().st_size if path.is_file() else None,
-            "sha256": _sha256(path) if path.is_file() else None,
+            "exists": source_is_file(path),
+            "bytes": source_stat(path).st_size if source_is_file(path) else None,
+            "sha256": _sha256(path) if source_is_file(path) else None,
         }
         for name, path in paths.items()
     }
@@ -1387,7 +1385,7 @@ def _run_with_workspace_guard(args) -> None:
         messages: list[str] = []
         source_frames: list[pl.DataFrame] = []
         bybit_failed = False
-        if bybit_path.is_file():
+        if source_is_file(bybit_path):
             source_started = time.perf_counter()
             try:
                 bybit_frame = _bybit_funding_features(bybit_path, symbol)
@@ -1471,7 +1469,7 @@ def _run_with_workspace_guard(args) -> None:
     failed = [item for item in coverage if item.status == "failed"]
     if failed:
         failed_coverage_path = output_path.with_name(
-            f"{output_path.stem}_failed_coverage.csv"
+            f"{logical_stem(output_path)}_failed_coverage.csv"
         )
         _write_text_atomic(
             pl.DataFrame(
@@ -1479,7 +1477,7 @@ def _run_with_workspace_guard(args) -> None:
             ).write_csv(),
             failed_coverage_path,
         )
-        failure_path = output_path.with_name(f"{output_path.stem}_failure.json")
+        failure_path = output_path.with_name(f"{logical_stem(output_path)}_failure.json")
         _write_text_atomic(
             json.dumps(
                 {
@@ -1583,12 +1581,12 @@ def _run_with_workspace_guard(args) -> None:
     write_started = time.perf_counter()
     _write_parquet_atomic(output, output_path)
     record_stage("parquet_write", write_started)
-    quality_path = output_path.with_name(f"{output_path.stem}_quality.csv")
+    quality_path = output_path.with_name(f"{logical_stem(output_path)}_quality.csv")
     quality_started = time.perf_counter()
     quality = _feature_quality_rows(output)
     _write_text_atomic(quality.write_csv(), quality_path)
     record_stage("quality_report", quality_started)
-    coverage_path = output_path.with_name(f"{output_path.stem}_coverage.csv")
+    coverage_path = output_path.with_name(f"{logical_stem(output_path)}_coverage.csv")
     coverage_started = time.perf_counter()
     _write_text_atomic(
         pl.DataFrame(
@@ -1655,7 +1653,7 @@ def _run_with_workspace_guard(args) -> None:
     }
     _write_text_atomic(
         json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
-        output_path.with_name(f"{output_path.stem}_summary.json"),
+        output_path.with_name(f"{logical_stem(output_path)}_summary.json"),
     )
     print(json.dumps(summary, ensure_ascii=False))
 

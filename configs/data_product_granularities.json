@@ -45,7 +45,7 @@
       "title": "Yahoo 全球股票／ETF",
       "provider": "Yahoo Finance / yfinance",
       "granularities": [
-        {"granularity": "daily", "parent_dataset": "yahoo-market", "implementation": "reused_existing", "availability": "source_max_history", "storage_path": "data_yahoo/us_stocks", "summary_path": "data_yahoo/us_stocks/download_summary.json", "cadence": "每日 06:30"},
+        {"granularity": "daily", "parent_dataset": "yahoo-market", "implementation": "reused_existing", "availability": "source_max_history", "storage_path": "data_yahoo/us_stocks", "summary_path": "data_yahoo/daily_update_summary.us_stocks.json", "cadence": "每日 06:30（台北）"},
         {"granularity": "1m", "parent_dataset": "yahoo-market", "implementation": "registered_source_limited", "availability": "rolling_recent_only", "storage_path": "data_yahoo/us_stocks/1m", "cadence": "尚未啟用；來源只保留近期盤中資料"},
         {"granularity": "tick", "parent_dataset": "yahoo-market", "implementation": "not_available", "availability": "no_historical_trade_tick_contract", "cadence": "不適用"}
       ]
@@ -65,7 +65,7 @@
       "title": "OKX 永續合約",
       "provider": "OKX",
       "granularities": [
-        {"granularity": "daily", "parent_dataset": "okx", "implementation": "implemented_materialized", "availability": "derived_from_validated_1m", "storage_path": "data_okx/daily", "summary_path": "data_okx/daily/download_summary.json", "cadence": "每輪 1m 完成後"},
+        {"granularity": "daily", "parent_dataset": "okx", "implementation": "implemented_materialized", "availability": "derived_from_validated_1m", "storage_path": "data_okx/daily", "summary_path": "data_okx/daily/download_summary.json", "progress_path": "data_okx/daily/progress.json", "cadence": "每日 08:10（台北）；每週全歷史重核"},
         {"granularity": "1m", "parent_dataset": "okx", "implementation": "implemented", "availability": "recent_years_rest_plus_archive", "storage_path": "data_okx/1m", "summary_path": "data_okx/1m/download_summary.json", "progress_path": "data_okx/1m/progress.json", "cadence": "本輪完成後 1 分鐘"},
         {"granularity": "tick", "parent_dataset": "okx", "implementation": "deferred_by_user_1m_only", "availability": "official_t_plus_2_archive_and_realtime", "storage_path": "data_okx/tick", "cadence": "暫停；待使用者明確重新啟用逐筆", "acquisition_enabled": false, "stream": false}
       ]
@@ -75,7 +75,7 @@
       "title": "Bybit 永續合約",
       "provider": "Bybit",
       "granularities": [
-        {"granularity": "daily", "parent_dataset": "bybit", "implementation": "implemented_materialized", "availability": "derived_from_validated_1m", "storage_path": "data_bybit/daily", "summary_path": "data_bybit/daily/download_summary.json", "cadence": "每輪 1m 完成後"},
+        {"granularity": "daily", "parent_dataset": "bybit", "implementation": "implemented_materialized", "availability": "derived_from_validated_1m", "storage_path": "data_bybit/daily", "summary_path": "data_bybit/daily/download_summary.json", "progress_path": "data_bybit/daily/progress.json", "cadence": "每日 08:10（台北）；每週全歷史重核"},
         {"granularity": "1m", "parent_dataset": "bybit", "implementation": "implemented", "availability": "historical_rest", "storage_path": "data_bybit/1m", "summary_path": "data_bybit/1m/download_summary.json", "progress_path": "data_bybit/1m/progress.json", "cadence": "本輪完成後 1 分鐘"},
         {"granularity": "tick", "parent_dataset": "bybit", "implementation": "deferred_by_user_1m_only", "availability": "historical_trade_files_and_realtime", "storage_path": "data_bybit/tick", "cadence": "暫停；待使用者明確重新啟用逐筆", "acquisition_enabled": false, "stream": false}
       ]
@@ -85,7 +85,7 @@
       "title": "Binance USD-M 永續合約",
       "provider": "Binance",
       "granularities": [
-        {"granularity": "daily", "parent_dataset": "binance", "implementation": "implemented_materialized", "availability": "derived_from_validated_1m", "storage_path": "data_binance/daily", "summary_path": "data_binance/daily/download_summary.json", "cadence": "每輪 1m 完成後"},
+        {"granularity": "daily", "parent_dataset": "binance", "implementation": "implemented_materialized", "availability": "derived_from_validated_1m", "storage_path": "data_binance/daily", "summary_path": "data_binance/daily/download_summary.json", "progress_path": "data_binance/daily/progress.json", "cadence": "每日 08:10（台北）；每週全歷史重核"},
         {"granularity": "1m", "parent_dataset": "binance", "implementation": "implemented", "availability": "full_rest_and_checksum_archive", "storage_path": "data_binance/1m", "summary_path": "data_binance/1m/download_summary.json", "progress_path": "data_binance/1m/progress.json", "cadence": "本輪完成後 1 分鐘"},
         {"granularity": "tick", "parent_dataset": "binance", "implementation": "deferred_by_user_1m_only", "availability": "official_daily_monthly_trades_and_aggtrades", "storage_path": "data_binance/tick", "cadence": "暫停；待使用者明確重新啟用逐筆", "acquisition_enabled": false, "stream": false}
       ]
@@ -112,12 +112,10 @@
     },
     {
       "id": "pepperstone_fx_cfd",
-      "title": "Pepperstone 外匯／CFD 歷史",
-      "provider": "Pepperstone",
+      "title": "Pepperstone 研究名單的 Yahoo 歷史封存",
+      "provider": "Yahoo Finance",
       "granularities": [
-        {"granularity": "daily", "parent_dataset": "forex-pepperstone", "implementation": "reused_existing", "availability": "existing_downloaded_history", "storage_path": "data_peperstone/fores", "summary_path": "data_peperstone/fores/download_summary.json", "cadence": "依既有下載器排程"},
-        {"granularity": "1m", "parent_dataset": "forex-pepperstone", "implementation": "registered_source_contract_pending", "availability": "requires_verified_free_history_contract", "storage_path": "data_peperstone/1m", "cadence": "待來源授權與端點契約確認"},
-        {"granularity": "tick", "parent_dataset": "forex-pepperstone", "implementation": "registered_source_contract_pending", "availability": "requires_verified_free_tick_contract", "storage_path": "data_peperstone/tick", "cadence": "待來源授權與端點契約確認", "stream": true}
+        {"granularity": "daily", "parent_dataset": "forex-pepperstone", "implementation": "retired_archive", "availability": "existing_downloaded_history", "acquisition_enabled": false, "storage_path": "data_peperstone/fores", "summary_path": "data_peperstone/fores/download_summary.json", "cadence": "凍結封存"}
       ]
     },
     {

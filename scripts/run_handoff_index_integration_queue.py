@@ -135,6 +135,33 @@ def _archive_requires_union(root):
     return type(public_only) is int and public_only > 0
 
 
+def _archive_union_enabled():
+    from scripts.promote_binance_archive_semantic import union_policy
+    return union_policy(source_queue._metadata(ROOT/'configs/data_sync/fast_latest_generation_migration.json'))
+
+
+def _archive_union_done(root, source):
+    """A fixed-source merge receipt; an advanced head is never overwritten.
+
+    This records the completed operation, not that future source values were
+    compared or that the resulting generation has a NAS/recovery ACK.
+    """
+    from scripts.promote_binance_archive_semantic import UNION_CONTRACT
+    base = root/'binance-public-archive'
+    paths = list(base.glob('latest-union-*.json')) if base.is_dir() and not base.is_symlink() else []
+    if len(paths) > 64:
+        raise SnapshotError('latest union receipt set exceeds its bound')
+    from stockagent.data_sync.stream_repack import _identity
+    return any(value.get('contract') == UNION_CONTRACT and value.get('state') == 'committed'
+        and value.get('identity_sha256') == _identity(value)
+        and value.get('private_original_manifest_sha256') == source.get('D_publication', {}).get('new_manifest_sha256')
+        and value.get('semantic_merge_complete') is True
+        and value.get('overlap_precedence') == 'current_public'
+        and isinstance(value.get('new_public_manifest_sha256'), str)
+        and re.fullmatch('[a-f0-9]{64}', value['new_public_manifest_sha256']) is not None
+        for value in (source_queue._metadata(path) for path in paths))
+
+
 def _archive_recent_audit(root, now):
     status = source_queue._metadata(root/'binance-public-archive/row-audit-status.json')
     stamp = status.get('observed_at_epoch')
@@ -210,7 +237,10 @@ def run_once(root: Path, *, now=time.time, runner=source_queue.run_observed, cod
             paths = (Path(__file__), ROOT/'scripts/plan_handoff_index_integration.py',
                      ROOT/'stockagent/data_sync/index_generation_diff.py',
                      ROOT/'scripts/promote_latest_fixed_generation.py',
-                     ROOT/'stockagent/data_sync/semantic_link_promotion.py')
+                     ROOT/'stockagent/data_sync/semantic_link_promotion.py',
+                     ROOT/'scripts/promote_binance_archive_semantic.py',
+                     ROOT/'stockagent/data_sync/binance_generation_comparison.py',
+                     ROOT/'configs/data_sync/fast_latest_generation_migration.json')
             code_sha = hashlib.sha256(b''.join(item.read_bytes() for item in paths)).hexdigest()
         old_rows = (previous.get('entries', []) if previous.get('contract') == CONTRACT
                     and previous.get('implementation_sha256') == code_sha else [])
@@ -237,6 +267,9 @@ def run_once(root: Path, *, now=time.time, runner=source_queue.run_observed, cod
                     state = 'completed'
                 elif not d_queue._done(source, dataset):
                     state = 'waiting_input'
+                elif dataset == 'binance-public-archive' and _archive_union_done(root, source):
+                    state = 'completed'
+                    work = 'archive_latest_union'
                 elif not _complete(root, dataset, source, resolve=resolve, policy=policy):
                     state = 'retrying' if retry > now() else 'waiting'
                 elif (dataset == 'forex-frankfurter' and not _forex_done(root, source, resolve=resolve)
@@ -253,7 +286,7 @@ def run_once(root: Path, *, now=time.time, runner=source_queue.run_observed, cod
                         # Do not retry a promotion whose own contract rejects
                         # public-only paths. A fresh generation is re-planned
                         # above; no source or receipt is retired here.
-                        work = 'archive_union_required'
+                        work = 'archive_latest_union' if _archive_union_enabled() else 'archive_union_required'
                     else:
                         work = 'archive_promotion'
                     state = ('blocked_semantic_merge' if work == 'archive_union_required' else
@@ -301,6 +334,7 @@ def run_once(root: Path, *, now=time.time, runner=source_queue.run_observed, cod
             'archive_rows': 'audit_binance_archive_generation.py',
             'archive_controls': 'audit_binance_archive_controls.py',
             'archive_promotion': 'promote_binance_archive_semantic.py',
+            'archive_latest_union': 'promote_binance_archive_semantic.py',
             'latest_fixed_promotion': 'promote_latest_fixed_generation.py'}.get(selected.get('work'))
         if semantic and semantic_script is None:
             raise SnapshotError('semantic integration work is not enrolled')
@@ -309,6 +343,8 @@ def run_once(root: Path, *, now=time.time, runner=source_queue.run_observed, cod
                                      '--dataset', selected['dataset']])
         if selected.get('work') == 'latest_fixed_promotion':
             command.extend(['--dataset', selected['dataset']])
+        elif selected.get('work') == 'archive_latest_union':
+            command.append('--latest-union')
         try:
             result = runner(command, on_heartbeat=save, timeout=source_queue.CHILD_TIMEOUT_SECONDS)
             source = source_queue._metadata(root/(selected['dataset']+'.status.json'))
@@ -316,6 +352,7 @@ def run_once(root: Path, *, now=time.time, runner=source_queue.run_observed, cod
                          'archive_rows': lambda: _archive_audit_done(root, source),
                          'archive_controls': lambda: _archive_controls_done(root, source),
                          'archive_promotion': lambda: _archive_promotion_done(root, source, resolve=resolve),
+                         'archive_latest_union': lambda: _archive_union_done(root, source),
                          'latest_fixed_promotion': lambda: _latest_promotion_done(root, selected['dataset'], source, resolve=resolve)}[selected['work']]()
                         if semantic else _complete(root, selected['dataset'], source, resolve=resolve, policy=policy))
             if result.returncode == 0 and accepted:

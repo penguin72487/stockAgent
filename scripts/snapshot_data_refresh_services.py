@@ -9,6 +9,7 @@ import fcntl
 import hashlib
 import json
 import os
+import sqlite3
 from pathlib import Path
 import sys
 import time
@@ -37,6 +38,7 @@ from stockagent.live.data_monitor_inventory import (  # noqa: E402
     build_record_inventory,
     require_coherent_feature_source,
 )
+from stockagent.live.data_monitor_feature_shards import FeatureProjectionUnavailable  # noqa: E402
 from stockagent.live.data_monitor_feature_receipt import (  # noqa: E402
     FEATURE_SOURCE_PAGES_MAX_BYTES,
     feature_observation_binding as _feature_observation_binding,
@@ -284,6 +286,8 @@ def _current_feature_snapshot(
         REPO_ROOT / "stockagent/live/data_monitor_feature_receipt.py",
         REPO_ROOT / "stockagent/live/data_monitor_feature_pages.py",
         REPO_ROOT / "stockagent/live/data_monitor_feature_shards.py",
+        REPO_ROOT / "stockagent/live/data_monitor_feature_math.py",
+        REPO_ROOT / "stockagent/live/data_monitor_feature_projection.py",
         REPO_ROOT / "configs/data_sync/packed_datasets.json",
         REPO_ROOT / "data_tw_public/dataset_manifest.json",
         Path(__file__),
@@ -412,12 +416,9 @@ def _publish_feature_inventory_snapshot(
     public_status: dict[str, object], feature_revision: str | None,
     source_metadata_sha256: str, prefer_shards: bool = True,
     expected_source_observation_root: str | None = None,
+    factored: bool = False,
 ) -> dict[str, object]:
-    """One canonical complete publisher, with an optional bounded shard cache.
-
-    Cache faults retain the full-build path and truthful source root. Receipt
-    publication is identical for both paths; neither skips complete field rows.
-    """
+    """Canonical incremental publisher; legacy full export is explicit only."""
     stages: dict[str, float] = {}
     inventory_timing: dict[str, float] = {}
     projection_cache: dict[str, object] = {"state": "full_build"}
@@ -433,19 +434,21 @@ def _publish_feature_inventory_snapshot(
             result = publish_feature_shards(
                 root, output, snapshot=snapshot, monitor_status=public_status,
                 expected_source_observation_root=expected_source_observation_root,
+                factored=factored,
             )
             projection_cache = {
-                "state": "published", "schema_version": 1,
+                "state": "published", "schema_version": 2 if factored else 1,
                 "reused_datasets": result.reused_datasets,
                 "rebuilt_datasets": result.rebuilt_datasets,
                 "object_recovery": "object_recovery_total" in result.timing_ms,
+                "reuse_observation": result.reuse_observation,
             }
             inventory_timing.update(result.timing_ms)
         except SourceRevisionChanged:
             raise
-        except (OSError, ValueError, TypeError, UnicodeError) as exc:
-            projection_cache = {"state": "full_fallback", "error_type": type(exc).__name__}
-            print(json.dumps({"event": "feature_projection_cache_fallback", **projection_cache}), flush=True)
+        except (OSError, ValueError, TypeError, UnicodeError, sqlite3.Error) as exc:
+            raise FeatureProjectionUnavailable(
+                f'incremental projection needs repair: {type(exc).__name__}: {exc}') from exc
         stages["shard_attempt"] = round((time.perf_counter() - started) * 1_000, 3)
     if result is not None:
         fields = result.fields
@@ -454,6 +457,8 @@ def _publish_feature_inventory_snapshot(
         snapshot.payload = None
         snapshot.selected = None
         snapshot.verified_features = None
+        snapshot.previous_payload = None
+        snapshot.changed_paths = None
     else:
         started = time.perf_counter()
         raw = build_feature_inventory(root, snapshot=snapshot, timing_ms=inventory_timing)
@@ -501,6 +506,7 @@ def publish_feature_inventory_snapshot(
     public_status: dict[str, object], feature_revision: str | None,
     source_metadata_sha256: str, prefer_shards: bool = True,
     expected_source_observation_root: str | None = None,
+    factored: bool = False,
 ) -> dict[str, object]:
     """Serialize source+receipt publication, not HTTP visitors or providers.
 
@@ -526,35 +532,197 @@ def publish_feature_inventory_snapshot(
                 feature_revision=feature_revision, source_metadata_sha256=source_metadata_sha256,
                 prefer_shards=prefer_shards,
                 expected_source_observation_root=expected_source_observation_root,
+                factored=factored,
             )
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def _catalog_snapshot(public_status_output, *, name, builder, observed, audit_seconds, **kwargs):
+def _catalog_snapshot(public_status_output, *, name, builder, observed, audit_seconds, timing_sink=None, **kwargs):
     cache_path = public_status_output.with_name(name + "_inventory_cache.json")
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(cache_path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "a+b") as handle:
         # Both maintenance and normal publication use the same cache owner.
         # Serialize the read/build/write transaction so neither loses progress.
+        lock_started = time.perf_counter()
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        locked_at = time.perf_counter()
+        if timing_sink is not None:
+            timing_sink["lock_wait"] = round((locked_at - lock_started) * 1000, 3)
+        sql_cache = name == "bar" and os.environ.get("STOCKAGENT_BAR_CACHE_FORMAT") == "sqlite_v1"
+        if name == "bar" and not sql_cache and cache_path.exists():
+            from stockagent.live.incremental_kv_cache import FORMAT
+            with cache_path.open("rb") as stream:
+                sql_cache = FORMAT.encode() in stream.read(160)
+        if sql_cache:
+            from stockagent.live.incremental_kv_cache import IncrementalCache
+            with IncrementalCache(cache_path, ("sources", "dates", "date_groups", "date_chunks")) as cache:
+                previous = cache.read()
+                cache_read_at = time.perf_counter()
+                queue_acks=[]
+                inventory, current = builder(REPO_ROOT, previous=previous, now=observed,
+                                             audit_seconds=audit_seconds,queue_acks=queue_acks, **kwargs)
+                built_at = time.perf_counter()
+                cache.publish(current)
+                published_at = time.perf_counter()
+                if queue_acks:
+                    from stockagent.live.source_event_index import SourceFrame
+                    endpoint=os.environ.get('STOCKAGENT_MONITOR_SOURCE_EVENTS_SOCKET')
+                    results={}
+                    for ack in queue_acks:
+                        try:
+                            results[ack['owner']]=SourceFrame.request(REPO_ROOT,endpoint,{'op':'finmind_ack',**ack})['ack']
+                        except (OSError,ValueError,KeyError) as error:results[ack['owner']]={'state':'retained','reason':str(error)}
+                    inventory['collection']['finmind_queue_ack']=results
+                if timing_sink is not None:
+                    timing_sink.update(
+                        cache_read=round((cache_read_at - locked_at) * 1000, 3),
+                        build=round((built_at - cache_read_at) * 1000, 3),
+                        compare_and_publish=round((published_at - built_at) * 1000, 3),
+                        queue_ack=round((time.perf_counter() - published_at) * 1000, 3),
+                    )
+                return inventory
         try:
             previous = private_json.loads(cache_path.read_bytes())
             if not isinstance(previous, dict):
                 previous = {}
         except (OSError, ValueError):
             previous = {}
+        cache_read_at = time.perf_counter()
         inventory, current = builder(REPO_ROOT, previous=previous, now=observed,
                                      audit_seconds=audit_seconds, **kwargs)
+        built_at = time.perf_counter()
         if current != previous:
             _atomic_json(cache_path, current, compact=True, private_compact=name == "bar")
+        if timing_sink is not None:
+            timing_sink.update(cache_read=round((cache_read_at - locked_at) * 1000, 3),
+                               build=round((built_at - cache_read_at) * 1000, 3),
+                               compare_and_publish=round((time.perf_counter() - built_at) * 1000, 3))
         return inventory
 
 
-def _tick_inventory_snapshot(public_status_output, *, observed, audit_seconds):
+def _tick_inventory_snapshot(public_status_output, *, observed, audit_seconds, timing_sink=None):
     return _catalog_snapshot(public_status_output, name="tick", builder=build_tick_inventory,
-                             observed=observed, audit_seconds=audit_seconds)
+                             observed=observed, audit_seconds=audit_seconds, timing_sink=timing_sink)
+
+
+def _overlap_inventory_reads(observed, *, retained, settings):
+    """Only an explicitly enabled, bounded experiment may overlap real reads."""
+    if retained or settings.get("STOCKAGENT_MONITOR_AUX_READS") != "overlap_v1":
+        return False
+    try:
+        start = datetime.fromisoformat(settings["STOCKAGENT_MONITOR_AUX_FROM"])
+        end = datetime.fromisoformat(settings["STOCKAGENT_MONITOR_AUX_UNTIL"])
+        return start <= observed < end and 0 < (end - start).total_seconds() <= 3600
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def _public_inventory_inputs(shioaji, tick, bar, *, overlap):
+    """The authenticated bar frame stays on its owner; other readers own separate caches."""
+    def timed(read):
+        started = time.perf_counter()
+        value = read()
+        return value, round((time.perf_counter() - started) * 1000, 3)
+    if not overlap:
+        return timed(shioaji), timed(tick), timed(bar)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="monitor-local-read") as pool:
+        shioaji_result = pool.submit(timed, shioaji)
+        tick_result = pool.submit(timed, tick)
+        bar_result = timed(bar)
+        return shioaji_result.result(), tick_result.result(), bar_result
+
+
+def _bar_dates_committed(inventory):
+    """Do not prune auxiliary source history needed by a rolled-back provider."""
+    collection = inventory.get("collection", {}) if isinstance(inventory, dict) else {}
+    if "finmind_events" not in collection:
+        return True  # The legacy bar path does not consume these auxiliary scopes.
+    providers = collection["finmind_events"]
+    return all(providers.get(owner, {}).get("state") == "incremental"
+               for owner in ("sponsor", "complement"))
+
+
+def _rejected_observer_context(database):
+    """Advisory state immediately after a failed read, never a fresh source proof."""
+    from contextlib import closing
+    try:
+        with closing(sqlite3.connect(database.absolute().as_uri()+"?mode=ro",uri=True,timeout=.1)) as conn:
+            row=conn.execute("SELECT body,sha256 FROM source_head WHERE id=1").fetchone()
+        if not row or not isinstance(row[0],bytes) or len(row[0])>32*1024 or hashlib.sha256(row[0]).hexdigest()!=row[1]:
+            return {"state":"unverified","fresh":False}
+        value=private_json.loads(row[0])
+        reason=value.get("reason")
+        known={None,"enrolling","source opened during process qualification; retry barrier",
+               "source changed during identity validation","observer stopped; kernel queue continuity lost",
+               "source shared writable mapping requires a new canonical artifact identity"}
+        return {"state":"head_observed_after_rejection","fresh":False,"seen_at_ns":time.time_ns(),
+                "epoch":value["epoch"],"head_marked_valid":value.get("valid") is True,
+                "reason":reason if reason in known else "other rejection"}
+    except (OSError,sqlite3.Error,ValueError,TypeError,KeyError):
+        return {"state":"unverified","fresh":False}
+
+
+def _retain_registered_sources(current, previous, *, state):
+    old_progress = previous.get("record_inventory_progress") or {}
+    last_verified = old_progress.get("last_verified_snapshot_at_utc")
+    if not last_verified and not str(old_progress.get("state") or "").startswith("retained_"):
+        last_verified = previous.get("generated_at_utc")
+    missing = 0
+    if state == "retained_observer_unavailable" and last_verified:
+        previous_ids = {row["id"] for row in previous.get("sources", []) if isinstance(row, dict) and row.get("id")}
+        current_ids = {row["id"] for row in current.get("sources", []) if isinstance(row, dict) and row.get("id")}
+        missing = len(previous_ids - current_ids)
+        if missing:
+            # A partial boot projection cannot retire registered rows. Keep
+            # the coherent old generation and its clock until we can read the
+            # authoritative registry again. Service clocks are published separately.
+            current = {**previous, "bar_inventory": current.get("bar_inventory")}
+    current["record_inventory_progress"] = {
+        **(current.get("record_inventory_progress") or {}),
+        "state": state,
+        "last_verified_snapshot_at_utc": last_verified,
+    }
+    if missing:
+        current["record_inventory_progress"]["registry_missing_from_attempt"] = missing
+    return current
+
+
+def _bar_publication_evidence(inventory, frame, *, retained_state=None):
+    """An updated outer status timestamp never refreshes a retained census."""
+    collection = (inventory or {}).get("collection", {})
+    if retained_state is not None:
+        state = retained_state
+    elif not _bar_dates_committed(inventory) or collection.get("source_errors", 0):
+        state = "partial_source"
+    else:
+        state = "verified" if frame is not None else "unfenced"
+    return {
+        "state": state,
+        "fresh": state == "verified",
+        "catalog_observed_at_utc": (inventory or {}).get("observed_at_utc"),
+        "catalog_revision": (inventory or {}).get("revision"),
+        "source_epoch": frame.head["epoch"] if frame is not None else None,
+        "source_sequence": frame.head["sequence"] if frame is not None else None,
+        "source_observed_at_ns": frame.head["observed_at_ns"] if frame is not None else None,
+        "minute_source_counters": collection.get("finmind_events", {}),
+        "date_column_reads": collection.get("date_column_reads"),
+        "source_errors": collection.get("source_errors"),
+    }
+
+
+def _sample_refresh_owners(output: Path, observed: datetime) -> dict:
+    # The background producer can wait longer than a browser request. A recent
+    # original owner sample can bridge one slow minute without renewing its clock.
+    services = _refresh_service_states(snapshot_path=output, now=observed, systemd_timeout=10.0)
+    sources = {state.get("evidence_source") for state in services.values()}
+    if "systemd_live" in sources:
+        _atomic_json(output, {"schema_version": 1, "generated_at_utc": observed.isoformat(), "services": services})
+    elif "systemd_snapshot" not in sources:
+        return {}
+    return services
 
 
 def main() -> int:
@@ -584,72 +752,134 @@ def main() -> int:
         # publisher supplies fresh record counts; do not rebuild its 184 MB
         # inventory merely to discard this audit's public projection.
         record_inventory = {"datasets": {}}
+        audit_snapshot = None
+        socket_path = os.environ.get("STOCKAGENT_MONITOR_SOURCE_EVENTS_SOCKET")
+        if socket_path:
+            from stockagent.live.source_event_index import SourceFrame
+            audit_snapshot = InventorySnapshot(REPO_ROOT)
+            audit_snapshot.source_frame = SourceFrame.live(REPO_ROOT, socket_path)
+            audit_snapshot.selected = audit_snapshot.source_frame.selected
         inventory = _catalog_snapshot(public_status_output, name="bar", builder=build_bar_inventory,
-            observed=observed, audit_seconds=args.bar_audit_seconds, record_inventory=record_inventory)
+            observed=observed, audit_seconds=args.bar_audit_seconds, record_inventory=record_inventory,
+            inventory_snapshot=audit_snapshot, advance_date_groups=False)
+        if audit_snapshot is not None:
+            audit_snapshot.source_frame.close()
         print(json.dumps({"bar_audit": inventory["collection"], "revision": inventory["revision"],
                           "elapsed_seconds": round(time.perf_counter() - started, 3)}), flush=True)
         return 0 if inventory["collection"]["source_errors"] == 0 else 1
-    services = _refresh_service_states(now=observed)
-    if not any(
-        state.get("evidence_source") == "systemd_live"
-        for state in services.values()
-    ):
+    services = _sample_refresh_owners(output, observed)
+    if not services:
         print("[data-refresh-status] systemd properties unavailable", file=sys.stderr)
         return 1
-    _atomic_json(
-        output,
-        {
-            "schema_version": 1,
-            "generated_at_utc": observed.isoformat(),
-            "services": services,
-        },
-    )
     services_elapsed = time.perf_counter() - started
     inventory_snapshot = InventorySnapshot(REPO_ROOT)
-    record_inventory = build_record_inventory(
-        REPO_ROOT, refresh=True, snapshot=inventory_snapshot, incremental_store=True,
-        incremental_metadata=True, incremental_stats=True, incremental_schemas=True,
-        capture_features=True,
-    )
+    from stockagent.data.partitioned_parquet import ParquetSourceReferenceChanged
+    from stockagent.live.source_event_index import SourceProofUnavailable
+    retained = None
+    retained_state = None
+    retained_reason = None
+    rejection_context = None
+    try:
+        record_inventory = build_record_inventory(
+            REPO_ROOT, refresh=True, snapshot=inventory_snapshot, incremental_store=True,
+            incremental_metadata=True, incremental_stats=True, incremental_schemas=True,
+            incremental_headers=os.environ.get('STOCKAGENT_MONITOR_RECORD_EVENTS')=='1',
+            capture_features=True, observer_deadline_seconds=20.0, max_footer_refresh_seconds=8.0,
+        )
+    except (SourceProofUnavailable, ParquetSourceReferenceChanged) as error:
+        # A committed working head can advance while the broad inventory runs.
+        # Keep its last verified counts and publish independent owner receipts.
+        # The early return leaves the raced observer frame unacknowledged.
+        retained_state = ("retained_source_head_advanced" if isinstance(error, ParquetSourceReferenceChanged)
+                          else "retained_observer_unavailable")
+        retained_reason = str(error)[:240]
+        if retained_state=="retained_observer_unavailable":
+            rejection_context=_rejected_observer_context(REPO_ROOT/"artifacts/live/data_monitor/source_events.sqlite3")
+        if inventory_snapshot.source_frame is not None:
+            inventory_snapshot.source_frame.close()
+        inventory_snapshot = InventorySnapshot(REPO_ROOT)
+        try:
+            retained = private_json.loads(public_status_output.read_bytes())
+        except (OSError, ValueError):
+            retained = {}
+        if not isinstance(retained, dict):
+            retained = {}
+        previous_inventory = retained.get("record_inventory_progress") or {}
+        record_inventory = {
+            "datasets": {
+                row["id"].removeprefix("inventory:"): row["record_stats"]
+                for row in retained.get("sources", [])
+                if isinstance(row, dict) and row.get("id", "").startswith("inventory:")
+                and isinstance(row.get("record_stats"), dict)
+            },
+            "cached_files": previous_inventory.get("cached_files", 0),
+            "refreshed_files": 0,
+        }
     inventory_elapsed = time.perf_counter() - started - services_elapsed
     public_status_timing_ms: dict[str, float] = {}
-    shioaji_started = time.perf_counter()
     shioaji_timing_ms: dict[str, float] = {}
-    shioaji_status = build_shioaji_public_status(
-        REPO_ROOT, now=observed, timing_ms=shioaji_timing_ms,
+    tick_timing_ms: dict[str, float] = {}
+    bar_timing_ms: dict[str, float] = {}
+    overlap = _overlap_inventory_reads(observed, retained=retained is not None, settings=os.environ)
+    aux_started = time.perf_counter()
+    (
+        (shioaji_status, public_status_timing_ms["shioaji_build"]),
+        (tick_inventory, public_status_timing_ms["tick_inventory"]),
+        (bar_inventory, public_status_timing_ms["bar_inventory"]),
+    ) = _public_inventory_inputs(
+        lambda: build_shioaji_public_status(REPO_ROOT, now=observed, timing_ms=shioaji_timing_ms),
+        lambda: retained.get("tick_inventory") if retained is not None else _tick_inventory_snapshot(
+            public_status_output, observed=observed, audit_seconds=getattr(args, "tick_audit_seconds", 2.),
+            timing_sink=tick_timing_ms),
+        lambda: retained.get("bar_inventory") if retained is not None else _catalog_snapshot(
+            public_status_output, name="bar", builder=build_bar_inventory, observed=datetime.now(UTC),
+            audit_seconds=getattr(args, "bar_audit_seconds", 2.),record_inventory=record_inventory,
+            inventory_snapshot=inventory_snapshot, timing_sink=bar_timing_ms), overlap=overlap,
     )
-    public_status_timing_ms["shioaji_build"] = round(
-        (time.perf_counter() - shioaji_started) * 1_000, 3
-    )
+    public_status_timing_ms["independent_reads_wall"] = round((time.perf_counter() - aux_started) * 1000, 3)
     public_status_timing_ms.update({
         f"shioaji.{key}": value for key, value in shioaji_timing_ms.items()
     })
-    tick_started = time.perf_counter()
-    tick_inventory = _tick_inventory_snapshot(public_status_output, observed=observed,
-                                               audit_seconds=getattr(args, "tick_audit_seconds", 2.))
-    public_status_timing_ms["tick_inventory"] = round((time.perf_counter() - tick_started) * 1_000, 3)
-    bar_started = time.perf_counter()
-    bar_inventory = _catalog_snapshot(public_status_output, name="bar", builder=build_bar_inventory,
-        observed=datetime.now(UTC), audit_seconds=getattr(args, "bar_audit_seconds", 2.),
-        record_inventory=record_inventory, inventory_snapshot=inventory_snapshot)
-    public_status_timing_ms["bar_inventory"] = round((time.perf_counter() - bar_started) * 1_000, 3)
+    public_status_timing_ms.update({f"tick.{key}": value for key, value in tick_timing_ms.items()})
+    public_status_timing_ms.update({f"bar.{key}": value for key, value in bar_timing_ms.items()})
+    bar_evidence = _bar_publication_evidence(bar_inventory, inventory_snapshot.source_frame,
+                                             retained_state=retained_state)
+    if isinstance(bar_inventory, dict):
+        bar_inventory = {
+            **bar_inventory, "collection": {
+                **bar_inventory.get("collection", {}),
+                "freshness": {name: bar_evidence[name] for name in
+                              ("state", "fresh", "catalog_observed_at_utc",
+                               "source_sequence", "source_observed_at_ns")},
+            },
+        }
     from stockagent.live.taifex_snapshot_cache import prime as prime_taifex_snapshots
     prime_taifex_snapshots(REPO_ROOT)
     public_status = build_data_monitor_public_status(
         REPO_ROOT,
-        now=observed,
+        # The file census can take minutes while provider receipts keep
+        # advancing. Estimate acquisition from the projection clock.
+        now=datetime.now(UTC),
         refresh_services=services,
         shioaji_status=shioaji_status,
         record_inventory=record_inventory,
         tick_inventory=tick_inventory,
         bar_inventory=bar_inventory,
+        tej_catalog_snapshot=public_status_output.with_name("tej_catalog_snapshot.json"),
+        finlab_receipts=inventory_snapshot.finlab_receipts,
         timing_ms=public_status_timing_ms,
     )
+    if retained is not None:
+        public_status = _retain_registered_sources(public_status, retained, state=retained_state)
     # This snapshot is rebuilt and read every 30 seconds.  Compact encoding
     # lowers both atomic-write traffic and the request-path read without
     # changing any public fields; the small service-state receipt remains
     # indented for operator inspection.
     _atomic_json(public_status_output, public_status, compact=True)
+    # Stamp the actual owner return, not the later service-trend journal line.
+    publication_clocks = {"contract":"data_monitor_atomic_publication_v1",
+                          "public_status_replaced_ns":time.time_ns(),
+                          "public_summary_replaced_ns":None,"source_ack_completed_ns":None}
     try:
         if (
             shioaji_status.get("read_only") is not True
@@ -671,6 +901,7 @@ def main() -> int:
         }), flush=True)
     try:
         _write_public_summary_snapshot(public_status_output, public_status)
+        publication_clocks["public_summary_replaced_ns"]=time.time_ns()
     except (OSError, ValueError) as exc:
         # The full status remains authoritative. The gateway falls back to it
         # if this optional latency projection is missing or mismatched.
@@ -679,12 +910,26 @@ def main() -> int:
             "error": type(exc).__name__,
         }), flush=True)
     public_elapsed = time.perf_counter() - started - services_elapsed
+    if retained is not None:
+        print(json.dumps({"event": "provider_progress_refreshed_inventory_retained",
+                          "public_aux_read_policy":"retained_inventory_serial",
+                          "publication_clocks":publication_clocks,
+                          "inventory_state": retained_state,
+                          "registry_missing_from_attempt": public_status["record_inventory_progress"].get(
+                              "registry_missing_from_attempt", 0),
+                          "source_barrier_diagnostic":rejection_context,
+                          "reason": retained_reason,
+                          "observed_at_utc": observed.isoformat(),
+                          "bar_publication": bar_evidence,
+                          "elapsed_seconds": round(time.perf_counter() - started, 3)}), flush=True)
+        return 0
     feature_revision = record_inventory.get("feature_revision")
     source_metadata_sha256 = feature_source_metadata_sha256(
         public_status, record_inventory["datasets"],
     )
     feature_stage_started = time.perf_counter()
     inventory_source_root = record_inventory.get("source_observation_root")
+    factored_features = os.environ.get('STOCKAGENT_FEATURE_PUBLICATION_FORMAT') == 'sqlite_v2'
     feature_count = _current_feature_snapshot(
         feature_inventory_output, feature_revision=feature_revision,
         source_metadata_sha256=source_metadata_sha256,
@@ -696,6 +941,17 @@ def main() -> int:
     feature_stages_ms = {
         "reuse_check": round((time.perf_counter() - feature_stage_started) * 1_000, 3),
     }
+    if feature_count is not None and factored_features:
+        from stockagent.live.data_monitor_feature_projection import load_feature_projection
+        try:
+            index = load_feature_projection(feature_inventory_output)
+            if index is None:
+                feature_count = None  # Explicit one-time format adoption.
+            else:
+                with index._view():
+                    pass
+        except (OSError, ValueError, sqlite3.Error):
+            feature_count = None
     feature_reused = feature_count is not None
     feature_verified_during_record = inventory_snapshot.verified_features is not None
     feature_verified_at_utc = None
@@ -714,15 +970,19 @@ def main() -> int:
                 public_status=public_status, feature_revision=feature_revision,
                 source_metadata_sha256=source_metadata_sha256,
                 expected_source_observation_root=inventory_source_root,
+                factored=factored_features,
             )
-        except SourceRevisionChanged as exc:
+        except (SourceRevisionChanged, FeatureProjectionUnavailable) as exc:
             # Keep the last independently validated projection. The next
             # supervised cycle refreshes changed footers; HTTP readers retain
             # that projection's actual generation time rather than a new stamp.
             feature_count = _current_feature_snapshot(
                 feature_inventory_output, allow_stale_dependencies=True,
             )
-            feature_projection_cache = {"state": "deferred_source_revision", "reason": str(exc)}
+            feature_projection_cache = {
+                "state": "deferred_projection_repair" if isinstance(exc, FeatureProjectionUnavailable) else "deferred_source_revision",
+                "reason": str(exc),
+            }
         else:
             feature_count = publication["fields"]
             feature_source_root = publication["source_observation_root"]
@@ -731,6 +991,26 @@ def main() -> int:
             feature_inventory_timing_ms.update(publication["inventory_timing_ms"])
             feature_projection_cache = publication["projection_cache"]
     feature_elapsed = time.perf_counter() - started - services_elapsed - public_elapsed
+    source_ack_started = time.perf_counter()
+    source_event_consumers = None
+    if inventory_snapshot.source_frame is not None:
+        dates_committed = _bar_dates_committed(bar_inventory)
+        names = ['dates'] if dates_committed else []
+        if record_inventory.get('source_observation_matches_cache') is True:
+            names.append('record')
+        if feature_projection_cache.get('reuse_observation', {}).get('source_events_consumed') is True:
+            names.append('features')
+        try:
+            from stockagent.live.source_event_consumers import acknowledge
+            source_event_consumers = (acknowledge(inventory_snapshot.source_frame, names)
+                                      if names else {'state': 'retained', 'consumers': []})
+            if not dates_committed:
+                source_event_consumers["dates_ack_deferred"] = "provider_projection_not_committed"
+        except (OSError, ValueError, sqlite3.Error) as error:
+            source_event_consumers = {'state': 'retained', 'reason': str(error)}
+    source_ack_elapsed = time.perf_counter() - source_ack_started
+    if isinstance(source_event_consumers,dict) and source_event_consumers.get("state")=="acknowledged":
+        publication_clocks["source_ack_completed_ns"]=time.time_ns()
     # Reuse this supervised, every-30-second worker instead of installing one
     # more polling daemon. The tracker checks its durable due time before doing
     # any systemd query, and measurement failure cannot invalidate data status.
@@ -753,14 +1033,17 @@ def main() -> int:
             }),
             flush=True,
         )
-    trend_elapsed = time.perf_counter() - started - services_elapsed - public_elapsed - feature_elapsed
+    trend_elapsed = time.perf_counter() - started - services_elapsed - public_elapsed - feature_elapsed - source_ack_elapsed
     total_elapsed = time.perf_counter() - started
     # Journal persistence/rotation owns retention; no new unbounded log store.
     # These stages are disjoint. public_s below retains its older inclusive
     # meaning for existing operators, while this receipt supports comparisons.
     print(json.dumps({
         "event": "data_monitor_timing", "schema_version": 1,
+        "publication_clocks":publication_clocks,
         "observed_at_utc": observed.isoformat(),
+        "bar_publication": bar_evidence,
+        "source_observer_transport": getattr(inventory_snapshot.source_frame, "transport_metrics", None),
         "dependency_import_observation": _SHARED_IMPORT_OBSERVATION,
         "total_ms": round(total_elapsed * 1_000, 3),
         "cpu_ms": round((time.process_time() - cpu_started) * 1_000, 3),
@@ -770,6 +1053,7 @@ def main() -> int:
             "inventory": round(inventory_elapsed * 1_000, 3),
             "public_projection": round((public_elapsed - inventory_elapsed) * 1_000, 3),
             "feature_projection": round(feature_elapsed * 1_000, 3),
+            "source_event_ack": round(source_ack_elapsed * 1_000, 3),
             "service_trend": round(trend_elapsed * 1_000, 3),
         },
         "inventory_stages_ms": record_inventory.get("timing_ms", {}),
@@ -781,10 +1065,15 @@ def main() -> int:
         "inventory_fast_index_hit": bool(record_inventory.get("fast_index_hit")),
         "inventory_preflight": record_inventory.get("preflight_observation"),
         "public_projection_stages_ms": public_status_timing_ms,
+        "public_aux_read_policy":"overlap_v1" if overlap else "serial",
+        "finlab_receipt_projection": ({"qualified_entries":len(inventory_snapshot.finlab_receipts.entries),
+            "reused":inventory_snapshot.finlab_receipts.hits,"source_reads_required":inventory_snapshot.finlab_receipts.misses}
+            if inventory_snapshot.finlab_receipts is not None else None),
         "feature_inventory_stages_ms": feature_inventory_timing_ms,
         "feature_stages_ms": feature_stages_ms,
         "feature_reused": feature_reused,
         "feature_projection_cache": feature_projection_cache,
+        "source_event_consumers": source_event_consumers,
         "feature_source_observation": {
             "schema_version": 1,
             "matches_record": isinstance(inventory_source_root, str)

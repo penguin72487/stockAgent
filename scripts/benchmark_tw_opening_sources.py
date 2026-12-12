@@ -729,6 +729,184 @@ def compare_independent_poll(symbols, root, baseline_file: Path, *, rounds: int)
             for row in samples if row["variant"] == label) for label in ("before", "after")}}
 
 
+def compare_mis_prevention(symbols, baseline_file: Path, *, rounds: int,
+                           soft_retry_seconds: float = 1., scenarios=None) -> dict:
+    """Controlled HTTP-worker queue / cold-source pressure, never live traffic.
+
+    Both real quote owners consume the same complete synthetic axis. Timings
+    include all admitted requests, callbacks and late originals, not just the
+    fastest successful reply. Server startup capacity is an explicit fixture,
+    NOT evidence about the cause of an actual MIS 500/504.
+    """
+    import requests
+    if (not symbols or len(set(symbols)) != len(symbols) or not 1 <= rounds <= 5
+            or quotes._SHIOAJI_STOCK_API is not None):
+        raise ValueError("isolated logged-out process, unique full scope and 1..5 rounds required")
+    if not math.isfinite(soft_retry_seconds) or not .02 <= soft_retry_seconds <= 2:
+        raise ValueError("explicit fixture soft deadline must be finite .02..2 seconds")
+    scenarios = tuple(scenarios) if scenarios is not None else ("healthy", "local_worker_queue", "cold_source_pressure")
+    if not scenarios or len(set(scenarios)) != len(scenarios) or set(scenarios) - {
+            "healthy", "local_worker_queue", "cold_source_pressure", "fast_peer_close"}:
+        raise ValueError("unknown or duplicate MIS fault comparison scenario")
+    spec = importlib.util.spec_from_file_location("_mis_prevention_baseline", baseline_file)
+    before = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = before
+    code = baseline_file.read_bytes()
+    samples = []
+    blocked_seconds = max(.15, soft_retry_seconds * 1.5)
+    chunk_size = min(80, max(4, math.ceil(len(symbols) / 4)))
+    first_chunks = {tuple(symbols[i:i + chunk_size]) for i in range(0, min(len(symbols), 4 * chunk_size), chunk_size)}
+    fixed = datetime.now(ZoneInfo("Asia/Taipei")).replace(hour=9, minute=0, second=0, microsecond=0)
+    stamp = int(fixed.timestamp() * 1000)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed.astimezone(tz) if tz else fixed.replace(tzinfo=None)
+
+    def forbidden(*_a, **_k):
+        raise AssertionError("offline MIS comparison forbids real network")
+
+    try:
+        exec(compile(code, str(baseline_file), "exec"), before.__dict__)
+        for scenario in scenarios:
+            for round_id in range(rounds):
+                variants = [("before", before), ("after", quotes)]
+                for label, module in (variants if round_id % 2 == 0 else reversed(variants)):
+                    with tempfile.TemporaryDirectory(prefix="mis-prevention-") as temporary, \
+                            ThreadPoolExecutor(max_workers=1 if scenario == "local_worker_queue" else 16) as normal, \
+                            ThreadPoolExecutor(max_workers=8) as spare, ExitStack() as stack:
+                        for key, value in {"_TW_MIS_HTTP_POOL": normal, "_TW_MIS_HEDGE_POOL": spare,
+                            "_TW_MIS_HTTP_LOCAL": threading.local(), "_TW_MIS_INFLIGHT": {},
+                            "_TW_MIS_BATCH_LIMITS": {}, "_TW_MIS_BOOTSTRAP_COOKIES": {},
+                            "_TW_MIS_BOOTSTRAP_AT": 0., "_TW_MIS_BOOTSTRAP_SESSION": None,
+                            "_TW_MIS_SERVER_RETRY_PROOF": None,
+                            "datetime": Clock, "load_symbol_yahoo_map": lambda _: {},
+                            "_tw_mis_candidates": lambda name, _: [f"tse_{name}.tw"]}.items():
+                            stack.enter_context(patch.object(module, key, value))
+                        stack.enter_context(patch("requests.sessions.Session.request", forbidden))
+                        lock, occupied = threading.Lock(), threading.Event()
+                        calls, milestones, seen = [], {}, set()
+                        active = 0
+                        peak = 0
+                        server_warm = False
+                        started = time.perf_counter()
+
+                        def block_queue():
+                            occupied.set()
+                            time.sleep(blocked_seconds)
+
+                        if scenario == "local_worker_queue":
+                            normal.submit(block_queue)
+                            if not occupied.wait(1):
+                                raise AssertionError("queue fixture did not start")
+
+                        class Session:
+                            def __init__(self):
+                                self.headers = {}
+                                self.cookies = requests.cookies.RequestsCookieJar()
+
+                            def close(self):
+                                pass
+
+                            def get(self, _url, *, params, **_kwargs):
+                                nonlocal active, peak, server_warm
+                                names = tuple(channel.split("_", 1)[1].removesuffix(".tw")
+                                              for channel in params["ex_ch"].split("|"))
+                                with lock:
+                                    first_priority_attempt = (names == tuple(symbols[:chunk_size])
+                                        and not any(call.get("priority_batch") for call in calls))
+                                    active += 1
+                                    peak = max(peak, active)
+                                    overloaded = scenario == "cold_source_pressure" and not server_warm and active > 10
+                                    call = {"count": len(names), "started_ms": round((time.perf_counter() - started) * 1000, 3),
+                                            "http_status": 504 if overloaded else 200,
+                                            "priority_batch": names == tuple(symbols[:chunk_size])}
+                                    calls.append(call)
+                                try:
+                                    if scenario == "fast_peer_close" and first_priority_attempt:
+                                        from http.client import RemoteDisconnected
+                                        time.sleep(.02)
+                                        call.update(http_status=None, failure="RemoteDisconnected")
+                                        raise requests.ConnectionError(RemoteDisconnected("synthetic pre-response peer close"))
+                                    if overloaded:
+                                        raise requests.HTTPError("synthetic startup capacity", response=SimpleNamespace(
+                                            status_code=504, headers={"Server": "nginx", "Content-Type": "text/html"}))
+                                    slow_original = names in first_chunks and (scenario == "cold_source_pressure"
+                                        or (scenario == "fast_peer_close" and not call["priority_batch"]))
+                                    time.sleep(blocked_seconds if slow_original else .02)
+                                    with lock:
+                                        server_warm = True
+                                    payload = {"rtcode": "0000", "msgArray": [{"c": name, "z": "101", "o": "100",
+                                        "v": "123", "tlong": str(stamp)} for name in names]}
+                                    return SimpleNamespace(status_code=200, headers={"Server": "nginx", "Content-Type": "application/json"},
+                                        elapsed=timedelta(seconds=.02), raise_for_status=lambda: None, json=lambda: payload,
+                                        close=lambda: None)
+                                finally:
+                                    with lock:
+                                        active -= 1
+                                    call["finished_ms"] = round((time.perf_counter() - started) * 1000, 3)
+
+                        def progress(names, _snapshot):
+                            seen.update(names)
+                            for percent in (0, 1, 10, 25, 50, 75, 90, 95, 99, 100):
+                                if len(seen) >= max(1, math.ceil(len(symbols) * percent / 100)):
+                                    milestones.setdefault(str(percent), round((time.perf_counter() - started) * 1000, 3))
+
+                        stack.enter_context(patch.object(module.requests, "Session", Session))
+                        result = module.fetch_tw_mis_last_prices(symbols, np.full(len(symbols), 99.),
+                            parquet_root=temporary, chunk_size=chunk_size, request_timeout_seconds=4.,
+                            max_parallel_requests=4, soft_retry_seconds=soft_retry_seconds, empty_chunk_retry_attempts=1,
+                            empty_chunk_retry_delay_seconds=0., on_progress=progress)
+                        complete_ms = (time.perf_counter() - started) * 1000
+                        # Financial/source clock parity, not fake equality of
+                        # real receive times. Every available row must be valid.
+                        if result.available_count != len(symbols) or len(seen) != len(symbols):
+                            raise AssertionError("fault fixture lost complete source scope")
+                        digest = hashlib.sha256()
+                        for field in ("prices", "available_mask", *module._PRICE_SNAPSHOT_ARRAY_FIELDS,
+                                      "exchange_timestamps_ms", "no_open_print_timestamps_ms"):
+                            value = getattr(result, field, None)
+                            digest.update(field.encode())
+                            digest.update(b"none" if value is None else np.asarray(value).tobytes())
+                        samples.append({"scenario": scenario, "round": round_id + 1, "variant": label,
+                            "complete_workflow_ms": round(complete_ms, 3), "coverage_milestone_ms": milestones,
+                            "available_count": result.available_count, "request_count": len(calls),
+                            "failed_request_count": sum(bool(row.get("failure")) or (row.get("http_status") or 0) >= 400 for row in calls),
+                            "peak_http_concurrency": peak, "requests": calls,
+                            "queued_request_handoffs": result.transport_timing.get("mis_queued_request_handoffs", 0),
+                            "connection_retry_requests": result.transport_timing.get("mis_connection_retry_requests", 0),
+                            "financial_and_exchange_clock_sha256": digest.hexdigest()})
+    finally:
+        for name in ("_TW_MIS_HTTP_POOL", "_TW_MIS_HEDGE_POOL", "_FINMIND_QUOTE_HTTP_POOL"):
+            pool = getattr(before, name, None)
+            if pool is not None:
+                pool.shutdown(wait=True)
+        sys.modules.pop(spec.name, None)
+    if len({row["financial_and_exchange_clock_sha256"] for row in samples}) != 1:
+        raise AssertionError("prevention changed financial fields or exchange clocks")
+    return {"contract": "mis_prevention_complete_scope_fault_comparison_v2",
+        "scope": "synthetic_controlled_queue_and_startup_capacity_not_live_mis_causality_or_opening_slo",
+        "requested_count": len(symbols), "fixture_clock": fixed.isoformat(),
+        "fixture_parameters": {"queue_ms": blocked_seconds * 1000, "slow_original_ms": blocked_seconds * 1000,
+            "healthy_request_ms": 20, "soft_retry_ms": soft_retry_seconds * 1000,
+            "cold_capacity": 10, "warm_capacity": "not_limited", "chunk_size": chunk_size},
+        "baseline_code_sha256": hashlib.sha256(code).hexdigest(),
+        "candidate_code_sha256": hashlib.sha256(Path(quotes.__file__).read_bytes()).hexdigest(),
+        "network_requests": 0, "production_ledger_modified": False, "broker_order_submitted": False,
+        "opening_slo_claim": False, "financial_and_exchange_clock_parity": True,
+        "local_receive_clocks_are_measured_not_compared": True, "samples": samples,
+        "median_by_scenario": {scenario: {label: {
+            "complete_workflow_ms": statistics.median(row["complete_workflow_ms"] for row in samples
+                if row["scenario"] == scenario and row["variant"] == label),
+            "failed_request_count": statistics.median(row["failed_request_count"] for row in samples
+                if row["scenario"] == scenario and row["variant"] == label),
+            "coverage_milestone_ms": {str(percent): statistics.median(row["coverage_milestone_ms"][str(percent)]
+                for row in samples if row["scenario"] == scenario and row["variant"] == label)
+                for percent in (0, 1, 10, 25, 50, 75, 90, 95, 99, 100)}} for label in ("before", "after")}
+            for scenario in scenarios}}
+
+
 def compare_mis_recovery(symbols, root, baseline_file: Path, *, rounds: int) -> dict:
     """Full-axis fault injection with real retry clocks; NOT live API timing.
 
@@ -1404,7 +1582,8 @@ def after_hours_context(source, observed_at):
         "request_day_is_session": today.is_session, "registry_proof": registry_proof}
 
 
-def after_hours_probe(source, output, *, rounds=1, providers=None, mis_workers=4):
+def after_hours_probe(source, output, *, rounds=1, providers=None, mis_workers=4,
+                      provider_names=None):
     """Observe canonical providers in parallel; no input-cache/ledger publication.
 
     After-hours snapshots are historical observations, NOT fresh executable
@@ -1420,6 +1599,10 @@ def after_hours_probe(source, output, *, rounds=1, providers=None, mis_workers=4
     worker_plan = list(mis_workers) if isinstance(mis_workers, (tuple, list)) else [mis_workers] * rounds
     if len(worker_plan) != rounds or any(not isinstance(n, int) or not 1 <= n <= quotes._TW_MIS_HTTP_WORKERS for n in worker_plan):
         raise ValueError("after-hours MIS workers require 1..16")
+    selected = None if provider_names is None else tuple(provider_names)
+    if selected is not None and (not selected or len(set(selected)) != len(selected)
+            or any(not isinstance(name, str) or not name for name in selected)):
+        raise ValueError("after-hours providers require unique nonempty names")
     load_dotenv(ROOT / ".env", override=False)
     symbols = list(source["requested_symbols"])
     fallback = np.full(len(symbols), np.nan)
@@ -1436,7 +1619,8 @@ def after_hours_probe(source, output, *, rounds=1, providers=None, mis_workers=4
                 if proof.get("ready") is not True:
                     raise RuntimeError("MIS diagnostic transport proof unavailable")
             except Exception as exc:
-                exc.opening_transport_timing = {"network_sweep_skipped": "failed_single_symbol_transport_probe",
+                exc.opening_transport_timing = {**getattr(exc, "opening_transport_timing", {}),
+                    "network_sweep_skipped": "failed_single_symbol_transport_probe",
                     "probe_ms": round((time.perf_counter() - began) * 1000, 6),
                     "probe_error_chain_types": quotes._tw_mis_transport_error_types(exc)}
                 raise
@@ -1452,10 +1636,17 @@ def after_hours_probe(source, output, *, rounds=1, providers=None, mis_workers=4
         if "finmind_snapshot" in providers:
             providers["finmind_snapshot"] = lambda names, values, progress: acquisition.fetch_finmind_opening_prices(
                 names, values, progress, force_network=True, price_session_date=context["price_session_date"])
+    if selected is not None:
+        if not set(selected).issubset(providers):
+            raise ValueError("after-hours selection contains an unconfigured provider")
+        # Select diagnostic workers before dispatch, not after a denied request.
+        # Production fan-in membership, credentials and backoff stay unchanged.
+        providers = {name: providers[name] for name in selected}
     if not providers:
         raise ValueError("after-hours probe requires a configured source")
     report = {"schema_version": 1, "contract": "after_hours_full_scope_completion_v1", **context,
-        "providers": list(providers), "rounds": [], "production_ledger_modified": False,
+        "providers": list(providers), "provider_selection": "explicit" if selected is not None else "configured",
+        "rounds": [], "production_ledger_modified": False,
         "production_input_cache_modified": False, "extra_shioaji_login": False,
         "broker_order_submitted": False, "signal_published": False, "opening_slo_claim": False,
         "mis_worker_plan": worker_plan,
@@ -1634,6 +1825,7 @@ def main() -> int:
     parser.add_argument("--scheduled", action="store_true", help="Native intraday/postclose non-broker probe; opening uses the existing passive audit")
     parser.add_argument("--after-hours", action="store_true", help="Read-only actual-network probe of the verified latest completed price session; preserves today's request clocks")
     parser.add_argument("--after-hours-mis-workers", default="4", help="Diagnostic after-hours MIS concurrency 1..16, or per-round ABBA plan e.g. 4,8,8,4; never changes the opening policy")
+    parser.add_argument("--after-hours-providers", help="Diagnostic-only comma-separated configured sources, e.g. official_mis; unselected sources receive no requests, production membership is unchanged")
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--no-connection-prewarm", action="store_true", help="Also retain cold HTTP connection costs; a prewarm failure never cancels other sources")
     parser.add_argument("--source-drain-timeout", type=float, default=90., help="Diagnostic-only complete provider-job wait, including input fsync/journal; never extends the model quorum wait")
@@ -1641,6 +1833,8 @@ def main() -> int:
     parser.add_argument("--compare-finmind-cadence", action="store_true", help="OFFLINE: pinned old owner versus bounded start-clock polling over the full recorded universe")
     parser.add_argument("--compare-independent-poll", type=Path, help="OFFLINE: captured previous acquisition owner versus source-owned retry while a competing source stalls")
     parser.add_argument("--compare-mis-recovery", type=Path, help="OFFLINE: full-axis transport outage recovery against a captured acquisition owner; real retry clocks, no live SLO claim")
+    parser.add_argument("--compare-mis-prevention", type=Path, help="OFFLINE: captured quote owner versus queue/retry amplification prevention, complete axis and explicit synthetic server capacity")
+    parser.add_argument("--compare-mis-fast-disconnect", type=Path, help="OFFLINE: captured quote owner versus one fresh-connection rescue; complete scope, explicit peer close and slow peers, not live network")
     parser.add_argument("--compare-finmind-decoder", type=Path, help="OFFLINE: captured prior owner versus complete retained FinMind response ingestion, validation and persistence")
     parser.add_argument("--finmind-payload", type=Path, help="Private retained original response bytes, required only for --compare-finmind-decoder")
     parser.add_argument("--finmind-clock-journal", type=Path, help="Bind offline FinMind replay to the original receive clock using its exact retained-body SHA256")
@@ -1670,7 +1864,7 @@ def main() -> int:
     args = parser.parse_args()
     schedule_context = None
     if args.after_hours:
-        allowed = {"after_hours", "receipt", "output", "rounds", "after_hours_mis_workers"}
+        allowed = {"after_hours", "receipt", "output", "rounds", "after_hours_mis_workers", "after_hours_providers"}
         unsupported = [name for name, value in vars(args).items()
             if name not in allowed and value != parser.get_default(name)]
         if args.receipt is None or args.output is None or unsupported:
@@ -1682,10 +1876,12 @@ def main() -> int:
                 plan *= args.rounds
         except ValueError:
             parser.error("after-hours MIS workers require comma-separated integers")
-        after_hours_probe(source, args.output, rounds=args.rounds, mis_workers=plan)
+        names = None if args.after_hours_providers is None else args.after_hours_providers.split(",")
+        after_hours_probe(source, args.output, rounds=args.rounds, mis_workers=plan,
+                          provider_names=names)
         return 0
-    if args.after_hours_mis_workers != "4":
-        parser.error("after-hours MIS concurrency requires --after-hours")
+    if args.after_hours_mis_workers != "4" or args.after_hours_providers is not None:
+        parser.error("after-hours diagnostic options require --after-hours")
     if args.scheduled:
         if args.output or args.rounds != 2 or args.source_drain_timeout != 90. or any(value for name, value in vars(args).items()
                 if name.startswith(("compare_", "callback_")) or name in {"mis_only", "finmind_only", "retain_mis_responses", "profile_mis_local", "profile_finmind_local",
@@ -1728,7 +1924,7 @@ def _network_or_comparison(args, parser, schedule_context=None) -> int:
     symbols = list(source.get("requested_symbols") or source["rows"])
     if not symbols or len(set(symbols)) != len(symbols):
         parser.error("universe must be nonempty and unique")
-    comparisons = sum(bool(value) for value in (args.compare_no_progress, args.compare_finmind_cadence, args.compare_stream_priority, args.compare_callback_pipeline, args.compare_independent_poll, args.compare_mis_recovery, args.compare_finmind_decoder, args.compare_mis_pipeline))
+    comparisons = sum(bool(value) for value in (args.compare_no_progress, args.compare_finmind_cadence, args.compare_stream_priority, args.compare_callback_pipeline, args.compare_independent_poll, args.compare_mis_recovery, args.compare_mis_prevention, args.compare_mis_fast_disconnect, args.compare_finmind_decoder, args.compare_mis_pipeline))
     if bool(args.compare_mis_pipeline) != bool(args.mis_responses):
         parser.error("retained MIS comparison requires both baseline quote owner and response manifest")
     if args.profile_mis_local and not args.compare_mis_pipeline:
@@ -1761,7 +1957,10 @@ def _network_or_comparison(args, parser, schedule_context=None) -> int:
             and 1 <= args.mis_parallel_requests <= quotes._TW_MIS_HTTP_WORKERS):
         parser.error("MIS probe requires 1..80 channels, .25..8s timeout and 1..16 workers")
     if comparisons:
-        result = (compare_mis_pipeline(symbols, source["parquet_root"], args.compare_mis_pipeline, args.mis_responses,
+        result = (compare_mis_prevention(symbols, args.compare_mis_fast_disconnect, rounds=args.rounds,
+                                        scenarios=("healthy", "fast_peer_close"))
+                  if args.compare_mis_fast_disconnect else compare_mis_prevention(symbols, args.compare_mis_prevention, rounds=args.rounds)
+                  if args.compare_mis_prevention else compare_mis_pipeline(symbols, source["parquet_root"], args.compare_mis_pipeline, args.mis_responses,
                     rounds=args.rounds, profile_local=args.profile_mis_local,
                     baseline_acquisition_file=args.baseline_acquisition_owner,
                     retained_universe_file=args.retained_universe_owner,
@@ -1876,6 +2075,7 @@ def _network_or_comparison(args, parser, schedule_context=None) -> int:
             except Exception as exc:
                 prewarm_error.append(exc)
                 observation.update({
+                    **getattr(exc, "opening_transport_timing", {}),
                     "ready": False, "error_type": type(exc).__name__,
                     "error_chain_types": quotes._tw_mis_transport_error_types(exc),
                 })

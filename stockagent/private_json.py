@@ -152,6 +152,26 @@ def ledger_bytes(value: Any) -> bytes:
                       separators=(",", ":")).encode("utf-8")
 
 
+def compact_plain_bytes(value: Any, *, allow_nan: bool = True) -> bytes:
+    """Encode private signal IPC, retaining values, order and legacy errors.
+
+    Like ledger_bytes, native float spellings may differ but round-trip bits
+    do not. Unlike the ledger codec, preserve insertion order and never add
+    default=str conversions. The existing exact-builtin/finite guard excludes
+    native nonfinite-to-null and custom-type conversions. Strict callers still
+    reject NaN/Infinity through their original stdlib path before writing.
+    This is not an encoder for public wire bytes or canonical content hashes.
+    """
+    if _native is not None:
+        try:
+            if _plain_finite_json(value):
+                return _native.json.encode(value)
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            pass
+    return json.dumps(value, ensure_ascii=False, allow_nan=allow_nan,
+                      separators=(",", ":")).encode("utf-8")
+
+
 def ledger_lines_bytes(values) -> bytes:
     """Encode a complete private JSONL batch before its writer touches a file.
 

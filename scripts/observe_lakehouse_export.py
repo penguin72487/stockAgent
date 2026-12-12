@@ -4,14 +4,21 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import hashlib
+from importlib.metadata import version
 import os
 from pathlib import Path
+import sys
 
 from downloader.artifact_io import atomic_write_json
 
 CONTRACT = 'stockagent.catalog_export_observation.v1'
 OUTPUT = Path('/var/lib/stockagent/lakehouse-control/catalog-export-observation.json')
 WORKFLOW = 'stockagent-storage-lifecycle-v1'
+ROOT = Path(__file__).resolve().parents[1]
+CATALOG_SDK = '1.37.0'
+CATALOG_OVERLAY = ROOT / 'service_data/runtime' / ('lakehouse-catalog-observer-' + CATALOG_SDK)
+CATALOG_WHEEL_LOCK = ROOT / 'configs/environments/locks/lakehouse-catalog-observer-linux-64.txt'
 
 
 def _utc_field(value, name):
@@ -47,10 +54,29 @@ def project(phase, pending, *, now, run_id):
     return result
 
 
+def use_observer_sdk():
+    required = os.environ.get('STOCKAGENT_CATALOG_OBSERVER_SDK')
+    if not required:
+        return
+    overlay = CATALOG_OVERLAY
+    marker = overlay / '.wheel-lock.sha256'
+    if (required != CATALOG_SDK or overlay.resolve(strict=True) != overlay or marker.is_symlink()
+            or marker.read_text().strip() != hashlib.sha256(CATALOG_WHEEL_LOCK.read_bytes()).hexdigest()
+            or 'temporalio' in sys.modules):
+        raise RuntimeError('catalog observer requires its enrolled Temporal SDK version')
+    sys.path.insert(0, str(overlay))
+    if version('temporalio') != CATALOG_SDK or version('nexus-rpc') != '1.5.0':
+        raise RuntimeError('catalog observer requires its enrolled Temporal SDK version')
+
+
 async def observe():
-    from temporalio.client import Client
     from stockagent.control.lakehouse import configuration
+    # Validate the original interpreter and its packages before loading the
+    # short-lived client's separately enrolled wheels in this process.
     config = configuration()
+    use_observer_sdk()
+    from temporalio.client import Client
+
     client = await Client.connect(config['temporal_endpoint'], namespace=config['temporal_namespace'])
     handle = client.get_workflow_handle(WORKFLOW)
     description = await handle.describe()

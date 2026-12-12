@@ -45,6 +45,8 @@ def main():
             raise SnapshotError('private current-head relief D authority changed')
 
     guard()
+    from stockagent.data_sync.local_migration_window import active as migration_active
+
     options = dict(
         catalog=Path('/var/lib/stockagent/backup-stream/catalog.json'),
         observation=Path('/var/lib/stockagent/backup-stream/catalog-observation.json'),
@@ -55,7 +57,8 @@ def main():
         reserve_bytes=install_reserve_bytes(dataset, old_sha, private=args.private_source),
         extra_locks=(Path('/var/lib/stockagent/backup-stream/cycle.lock'),
                      Path('/var/lib/stockagent/lakehouse-control/source-replication-owner.lock')),
-        guard=guard, apply=args.apply)
+        guard=guard, apply=args.apply, owner_attempts=45 if args.apply else 1,
+        allow_turnover=migration_active())
     outcome = (relief.relieve_private(cold, stage, dataset, old_sha, public_cold=COLD, **options)
                if args.private_source else relief.relieve(cold, stage, dataset, old_sha, **options))
     alias = None

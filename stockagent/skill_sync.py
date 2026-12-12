@@ -1,7 +1,8 @@
 """Small, reversible skill-file exchange; usable by a stdlib-only SSH peer.
 
 Only custom skill directories are inputs. Credentials, sessions, memory, system
-skills and package caches are outside the exchange. Deletions never propagate.
+skills and package caches are outside the exchange. Only explicitly retired,
+unchanged members of a shared baseline can be removed from the active tree.
 """
 from __future__ import annotations
 
@@ -122,12 +123,25 @@ def inventory(roots: dict[str, str]) -> dict[str, dict]:
     return files
 
 
-def merge_files(local: dict, remote: dict, base: dict) -> tuple[dict, list[dict]]:
+def merge_files(local: dict, remote: dict, base: dict, *,
+                retirements: dict[str, str] | None = None) -> tuple[dict, list[dict]]:
     """Union additions; use Git's three-way text merge only with a common base."""
     merged, conflicts = {}, []
-    for key in sorted(local.keys() | remote.keys() | base.keys()):
+    retirements = retirements or {}
+    for key in sorted(local.keys() | remote.keys() | base.keys() | retirements.keys()):
         key_parts(key)
         left, right, old = local.get(key), remote.get(key), base.get(key)
+        if key in retirements:
+            # Penguin retires a reviewed local member first. Never discard a
+            # peer edit, a new local copy, or an item without a common ancestor.
+            if left is None and right is None and old is None:
+                # A preceding run committed its baseline before archiving the manifest.
+                continue
+            if left is not None or old is None or old["sha256"] != retirements[key]:
+                conflicts.append({"key": key, "reason": "retirement does not match local removal and baseline"})
+            elif right is not None and not same(right, old):
+                conflicts.append({"key": key, "reason": "peer modified a retired member"})
+            continue
         if left is None and right is None:
             # Both copies vanished: retain the recorded member rather than infer deletion consent.
             chosen = old
@@ -169,19 +183,27 @@ def merge_files(local: dict, remote: dict, base: dict) -> tuple[dict, list[dict]
         if chosen is not None:
             content(chosen)
             merged[key] = chosen
+    for key in retirements:
+        scope, name, member = key_parts(key)
+        if str(member) == "SKILL.md" and any(k.startswith(f"{scope}/{name}/") for k in merged):
+            conflicts.append({"key": key, "reason": "retiring this entrypoint would orphan other members"})
     return merged, conflicts
 
 
-def install(roots: dict[str, str], expected: dict, desired: dict, run_id: str) -> dict:
+def install(roots: dict[str, str], expected: dict, desired: dict, run_id: str, *,
+            retirements: dict[str, str] | None = None) -> dict:
     """Stage complete directories; retain previous versions on the same filesystem."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", run_id):
         raise SkillSyncError("unsafe run ID")
     current = inventory(roots)
     if current != expected:
         raise SkillSyncError("skills changed since planning; re-inventory before applying")
-    if not expected.keys() <= desired.keys():
-        raise SkillSyncError("sync cannot delete existing skill members")
     groups = {}
+    for key in expected.keys() - desired.keys():
+        if not retirements or expected[key]["sha256"] != retirements.get(key):
+            raise SkillSyncError(f"unreviewed skill removal: {key}")
+        scope, skill, _ = key_parts(key)
+        groups.setdefault((scope, skill), {})
     for key, item in desired.items():
         scope, skill, member = key_parts(key)
         if scope not in roots:
@@ -190,14 +212,15 @@ def install(roots: dict[str, str], expected: dict, desired: dict, run_id: str) -
         if item["mode"] not in {0o600, 0o644, 0o700, 0o755, 0o664, 0o775}:
             raise SkillSyncError(f"unsupported resource permissions: {key}")
         groups.setdefault((scope, skill), {})[str(member)] = item
+    for (_, name), members in groups.items():
+        if members and "SKILL.md" not in members:
+            raise SkillSyncError(f"missing entrypoint: {name}")
     changed, backups = [], []
     for (scope, name), members in sorted(groups.items()):
         prefix = f"{scope}/{name}/"
         old = {key[len(prefix):]: value for key, value in expected.items() if key.startswith(prefix)}
         if old == members:
             continue
-        if "SKILL.md" not in members:
-            raise SkillSyncError(f"missing entrypoint: {name}")
         root = checked_root(roots[scope])
         root.mkdir(parents=True, exist_ok=True)
         stage = Path(tempfile.mkdtemp(prefix=".skill-sync-stage-", dir=root))
@@ -225,7 +248,8 @@ def install(roots: dict[str, str], expected: dict, desired: dict, run_id: str) -
                 os.rename(dest, backup)
                 backups.append(str(backup))
             try:
-                os.rename(stage, dest)
+                if members:
+                    os.rename(stage, dest)
             except BaseException:
                 if backup.exists() and not dest.exists():
                     os.rename(backup, dest)
@@ -244,7 +268,8 @@ def rpc() -> None:
     if request["action"] == "inventory":
         result = {"files": inventory(request["roots"])}
     elif request["action"] == "install":
-        result = install(request["roots"], request["expected"], request["desired"], request["run_id"])
+        result = install(request["roots"], request["expected"], request["desired"], request["run_id"],
+                         retirements=request.get("retirements"))
     else:
         raise SkillSyncError("unsupported skill action")
     print(json.dumps({"contract": CONTRACT, **result}, ensure_ascii=False))

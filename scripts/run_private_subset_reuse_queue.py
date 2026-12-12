@@ -2,7 +2,7 @@
 """Automatically share fixed same-root private packs through existing owners."""
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import fcntl
 import json
 import os
@@ -16,9 +16,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.run_bounded_storage_maintenance import TradingPriorityGuard
 from scripts.run_source_local_repack_queue import source_layout_confirmed
-from scripts.run_stream_packed_repack import cleanup_completed_stage, private_publisher
+from scripts.run_stream_packed_repack import cleanup_completed_stage, private_publisher, remaining_install_bytes
 from stockagent.data_sync import dataset_migration as migration, packed_snapshots as p
 from stockagent.data_sync import private_subset_reuse as subset, retirement_turn, stream_repack as s, workspace_volume
+from stockagent.data_sync.archive_schedule import allows_start, next_due, validate_window
 from stockagent.data_sync.cold_primary import _check_d_primary_mount
 from stockagent.data_sync.completed_forward_capacity import reserve_capacity
 from stockagent.data_sync.dataset_version_layout import version_policy
@@ -85,6 +86,16 @@ def _select(cold: Path, workspace: Path, target: str, donor: str, progress: dict
                 and receipt.get('new_manifest_sha256') == latest.manifest_sha256
                 and receipt.get('private') is True):
             return {'receipt':receipt}, 'published'
+        if (receipt.get('contract') == 'stockagent.source_local_exact_repack.v1'
+                and receipt.get('state') == 'new_D_head_committed_from_exact_E_source'
+                and receipt.get('dataset') == target and receipt.get('private') is True
+                and receipt.get('source_mode') == 'D_streamed_to_E_dataset_pack'
+                and receipt.get('new_manifest_sha256') == latest.manifest_sha256
+                and receipt.get('old_manifest_sha256') == latest.manifest.get('metadata', {}).get('physical_repack_original_manifest_sha256')
+                and source_layout_confirmed(cold, target, latest.manifest)):
+            available = p.resolve_latest_packed(cold, donor, require_objects=False)
+            if subset.target_exceeds_donor(latest.manifest, available.manifest):
+                return {'receipt':receipt, 'own_layout':True}, 'published'
     stage = workspace/'migration/stream-source-repack-v1'/target/old_sha
     if latest.manifest_sha256 != old_sha:
         # Only our exact post-head crash may use an older lifecycle row.
@@ -117,11 +128,25 @@ def _select(cold: Path, workspace: Path, target: str, donor: str, progress: dict
             donor_sha = p._validate_hash(intent.get('subset_donor_manifest_sha256'), 'installed donor SHA')
         if subset.incompatible(workspace, target, old_sha, donor_sha):
             return None, 'donor_not_covering_target'
-    return {'dataset':target, 'donor':donor, 'old_sha':old_sha, 'donor_sha':donor_sha,
+    return {'dataset':target, 'donor':donor, 'old_sha':old_sha, 'old_id':old_id, 'donor_sha':donor_sha,
             'stage':stage, 'latest':latest}, None
 
 
-def run_one(cold: Path, workspace: Path, config: dict, selected: dict, *, guard, report):
+@contextmanager
+def _catalog_write_turn(root, operation, plan_sha, selected):
+    """Fence the exact D handoff, independently of unrelated local capture."""
+    with migration._operation_owner(root):
+        directory, progress = _current_operation(root)
+        row = progress['datasets'].get(selected['dataset'], {})
+        if (directory != operation or progress['plan_sha256'] != plan_sha
+                or row.get('domain') != 'host_private'
+                or row.get('state') not in {'verified', 'recovery_deferred_user_migration'}
+                or row.get('manifest_sha256') != selected['old_sha'] or row.get('snapshot_id') != selected['old_id']):
+            raise SnapshotError('same-root lifecycle target changed before D handoff')
+        yield
+
+
+def run_one(cold: Path, workspace: Path, config: dict, selected: dict, *, guard, report, catalog_turn):
     target, donor = selected['dataset'], selected['donor']
     old_sha, donor_sha, stage = selected['old_sha'], selected['donor_sha'], selected['stage']
     node = private_publisher(cold, target, selected['latest'])
@@ -146,15 +171,34 @@ def run_one(cold: Path, workspace: Path, config: dict, selected: dict, *, guard,
             raise SnapshotError('same-root subset donor changed')
         return subset.retained_handoff_donor_proof(authority, workspace, fixed,
             layout_confirmed=source_layout_confirmed(authority, name, manifest))
-    def admit_install(prepared, _journal):
+    def admit_install(prepared, journal):
         guard(force=True)
         install_turn.enter_context(retirement_turn.turn(turn_root, retirement=False))
-        if shutil.disk_usage(PRIMARY).free < prepared['inventory']['bytes']+D_RESERVE:
+        if journal:
+            # Installed donor references have their own generation checks in
+            # repack. Only the new inventory participates in D admission.
+            shared = {item['sha256'] for item in prepared['archive']['objects']}
+            journal = {**journal, 'installed': [item for item in journal['installed'] if item['sha256'] not in shared]}
+        remaining = remaining_install_bytes(cold, prepared, journal)
+        free = shutil.disk_usage(PRIMARY).free
+        report({'stage':'admitting_subset_D', 'D_growth_bytes':remaining, 'D_gap_bytes':max(0, remaining+D_RESERVE-free)})
+        if free < remaining+D_RESERVE:
             raise SnapshotError('D inventory installation reserve unavailable')
+    def before_commit(_prepared):
+        nonlocal validated_turn
+        guard(force=True)
+        if not validated_turn:
+            # Nonblocking. A busy catalog or a changed target preserves the
+            # D install journal and sealed E inventory for the original retry.
+            install_turn.enter_context(catalog_turn())
+            validated_turn = True
     def admit_next(item):
         guard(force=True)
         if shutil.disk_usage(PRIMARY).free < item['bytes']+D_RESERVE:
             raise SnapshotError('D inventory installation reserve unavailable')
+    validated_turn = False
+    report({'stage': 'planning_subset_capacity', 'E_peak_growth_bytes': budget,
+            'D_payload_reused': True})
     with install_turn, reserve_capacity(controls, key=old_sha, maximum_growth_bytes=budget,
                                         capacity_bytes=2**63-1, minimum_free_bytes=config['minimum_free_bytes']) as lease:
         workspace_volume.admit(budget+lease['other_reserved_growth_bytes'], c=config)
@@ -163,7 +207,7 @@ def run_one(cold: Path, workspace: Path, config: dict, selected: dict, *, guard,
             install_lock=workspace/'migration/cold-install-write-owner.lock',
             materialized_pin_root=Path('/srv/stockagent-packed-materialized'),
             subset_donor=(donor, donor_sha), subset_layout_check=donor_check,
-            before_head_commit=lambda _prepared: guard(force=True))
+            before_head_commit=before_commit)
     receipt = {'contract':'stockagent.source_local_exact_repack.v1',
         'state':'new_D_head_committed_from_exact_E_source', 'dataset':target,
         'old_manifest_sha256':old_sha, 'new_snapshot_id':result['snapshot_id'],
@@ -192,6 +236,9 @@ def main():
     _check_d_primary_mount(PRIMARY)
     cold = migration.private_history_root(PRIMARY, version_policy(ROOT), initialize=False)
     status_path = workspace/'migration/source-local-exact-repack/private-subset-status.json'
+    from stockagent.data_sync.local_migration_window import active
+    window = None if active() else validate_window(json.loads((ROOT/'configs/columnar_storage.json').read_bytes())[
+        'dataset_version_lifecycle'].get('daily_merge_window'))
     status = {'contract':CONTRACT, 'observed_at_epoch':time.time(),
               'entries':[{'dataset':name, 'state':'waiting', 'reason':'pending_turn'}
                          for name in subset.REVIEWED_PAIRS],
@@ -209,19 +256,9 @@ def main():
             if migration.private_history_root(PRIMARY, version_policy(ROOT), initialize=False) != cold:
                 raise SnapshotError('private D authority changed')
             checked[0] = time.monotonic()
-    with ExitStack() as owners:
-        try:
-            owners.enter_context(migration._operation_owner(LIFECYCLE))
-            directory, _ = _current_operation(LIFECYCLE)
-            owners.enter_context(migration._operation_owner(directory))
-        except p.PackedPublicationBusy:
-            status['entries'] = [{'dataset':name, 'state':'waiting', 'reason':'original_owner_busy'}
-                                 for name in subset.REVIEWED_PAIRS]
-            save()
-            return 0
-        directory2, progress = _current_operation(LIFECYCLE)
-        if directory2 != directory:
-            raise SnapshotError('original lifecycle operation changed')
+    status_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with p._try_publication_lock(status_path.with_suffix('.lock')):
+        directory, progress = _current_operation(LIFECYCLE)
         for (target, donor), row in zip(subset.REVIEWED_PAIRS.items(), status['entries']):
             save()
             try:
@@ -231,10 +268,31 @@ def main():
                     row.update(state='published', reason=None, files=recorded.get('files'),
                                logical_bytes=recorded.get('logical_bytes'), retirement='queued',
                                generation=recorded.get('old_manifest_sha256'),
-                               new_manifest_sha256=recorded.get('new_manifest_sha256'))
+                               new_manifest_sha256=recorded.get('new_manifest_sha256'),
+                               own_layout=selected.get('own_layout') is True)
                     save()
                     continue
                 if selected is None:
+                    lifecycle_row = progress['datasets'].get(target, {})
+                    last_error = lifecycle_row.get('error', '')
+                    if reason == 'waiting_lifecycle' and isinstance(last_error, str):
+                        if lifecycle_row.get('error_type') == 'PackedPublicationBusy':
+                            reason = 'waiting_source_publication_turn'
+                        elif 'workspace' in last_error or 'headroom' in last_error:
+                            reason = 'waiting_source_capacity'
+                        elif 'source file changed' in last_error:
+                            reason = 'waiting_source_stable'
+                    if reason in {'waiting_lifecycle', 'waiting_lifecycle_refresh', 'waiting_source_capacity',
+                                  'waiting_source_stable', 'waiting_source_publication_turn'}:
+                        now = time.time()
+                        retry = lifecycle_row.get('retry_at_unix')
+                        retry = retry if type(retry) in (int, float) and now < retry <= now + 86400 else None
+                        catchup = (progress.get('whole_root_refresh') or {}).get('resuming_armed_sources', ())
+                        if (lifecycle_row.get('freshness_refresh') and 'snapshot_id' not in lifecycle_row
+                                and target not in catchup and window is not None and not allows_start(now, window)):
+                            retry = max(retry or 0, next_due(None, now, window))
+                            reason = 'waiting_source_window'
+                        row['retry_at_epoch'] = retry
                     row.update(state='blocked' if reason == 'donor_not_covering_target' else 'waiting', reason=reason)
                     save()
                     continue
@@ -254,12 +312,18 @@ def main():
                 save()
                 last = [0.0]
                 def report(event):
+                    if event.get('stage') == 'planning_subset_capacity':
+                        row['E_peak_growth_bytes'] = event['E_peak_growth_bytes']
+                        row['D_payload_reused'] = True
+                    if event.get('stage') == 'admitting_subset_D':
+                        row.update(D_growth_bytes=event['D_growth_bytes'], D_gap_bytes=event['D_gap_bytes'])
                     if time.monotonic()-last[0] >= 3:
                         last[0] = time.monotonic()
                         row['progress'] = event
                         save()
                 guard()
-                receipt = run_one(cold, workspace, config, selected, guard=guard, report=report)
+                receipt = run_one(cold, workspace, config, selected, guard=guard, report=report,
+                    catalog_turn=lambda: _catalog_write_turn(LIFECYCLE, directory, progress['plan_sha256'], selected))
                 row.update(state='published', reason=None, files=receipt['files'],
                            logical_bytes=receipt['logical_bytes'], retirement='queued',
                            new_manifest_sha256=receipt['new_manifest_sha256'])
@@ -270,14 +334,16 @@ def main():
                 row.update(state='waiting', reason='original_owner_busy')
             except (OSError, ValueError, TypeError, KeyError, SnapshotError) as error:
                 text = str(error)
-                reason = ('donor_generation_unproven' if 'donor installed object generation changed' in text else
+                reason = ('donor_not_covering_target' if text in {'fixed donor does not cover every target path',
+                               'fixed donor target metadata or source SHA differs'} else
+                          'donor_generation_unproven' if 'donor installed object generation changed' in text else
                           'capacity_or_volume' if 'reserve' in text or 'workspace' in text else
                           'target_or_donor_changed' if 'changed' in text or 'differs' in text else
                           'comparison_or_source_error')
                 print(f'{target}: {type(error).__name__}: {text}', file=sys.stderr, flush=True)
                 row.update(state='blocked', reason=reason, error_type=type(error).__name__)
             save()
-    save()
+        save()
     return 0
 
 

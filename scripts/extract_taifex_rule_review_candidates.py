@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import cache
 import hashlib
 import json
@@ -39,7 +39,7 @@ if __name__ == '__main__':
             rapidocr_runtime(bootstrap_args.rapidocr_config)
 from downloader.artifact_io import atomic_write_json, atomic_write_bytes, sha256_file
 from downloader.taifex_rule_parsing import temporal_mentions
-from scripts.download_taifex_rule_history import read_verified_raw
+from scripts.download_taifex_rule_history import ArchiveIntegrityError, read_verified_raw
 from stockagent.ocr.rapidocr import rapidocr_runtime, rapidocr_engine
 
 
@@ -83,7 +83,7 @@ def rapidocr_review_profile(config_path, dpi, force_ocr):
     return f'pdf_review_rapidocr_{digest}_{dpi}dpi_force{int(force_ocr)}_v1'
 
 
-def review_documents(conn, categories, pending_only=False):
+def review_documents(conn, categories, pending_only=False, *, archive_pending=False):
     """Include direct-file notices as well as attachments of HTML notices."""
     placeholders = ','.join('?' for _ in categories)
     query = '''SELECT d.*,a.published_date,a.title,a.category,a.url announcement_url
@@ -94,20 +94,40 @@ def review_documents(conn, categories, pending_only=False):
         WHERE a.category IN (''' + placeholders + ''')
         AND d.state='complete' AND lower(d.url) LIKE '%.pdf'
         ORDER BY a.published_date,d.url'''
+    parameters = categories
+    if archive_pending:
+        query = """SELECT d.*,a.published_date,a.title,a.category,a.url announcement_url
+            FROM documents d LEFT JOIN (
+                SELECT url parent,url child FROM announcements
+                UNION SELECT l.parent,l.child FROM links l
+                    JOIN announcements a ON a.url=l.parent
+            ) l ON l.child=d.url LEFT JOIN announcements a ON a.url=l.parent
+            WHERE d.state='complete' AND d.parsing_status='pending_ocr'
+            ORDER BY a.published_date,d.url"""
+        parameters = ()
     items = {}
-    for row in conn.execute(query, categories):
+    for row in conn.execute(query, parameters):
         r = dict(row)
         if pending_only and r['parsing_status'] not in {'pending_ocr', 'partial', 'failed'}:
             continue
         key = r['content_sha256']
         item = items.setdefault(key, dict(document={k:r[k] for k in r if k not in
             ['published_date', 'title', 'category', 'announcement_url']}, announcements=[]))
-        item['announcements'].append(dict(published_date=r['published_date'], title=r['title'],
-                                          category=r['category'], url=r['announcement_url']))
+        if archive_pending:
+            if any(item['document'][field] != r[field] for field in ('raw_path', 'raw_sha256')):
+                raise ArchiveIntegrityError('one content hash references different raw archives')
+            urls = item.setdefault('source_urls', [])
+            if r['url'] not in urls:
+                urls.append(r['url'])
+        if r['announcement_url'] is not None:
+            item['announcements'].append(dict(published_date=r['published_date'], title=r['title'],
+                                              category=r['category'], url=r['announcement_url']))
     priority = {name:i for i,name in enumerate(['margins','position_limits','contract_specs',
         'contract_adjustments','calendar','settlement','other_announcements'])}
     return dict(sorted(items.items(), key=lambda pair:min(
-        (priority[a['category']], a['published_date'], a['url']) for a in pair[1]['announcements'])))
+        ((priority.get(a['category'], len(priority)), a['published_date'] or '', a['url'])
+         for a in pair[1]['announcements']),
+        default=(len(priority), '', pair[1]['document']['url']))))
 
 
 def is_blank_render(pixmap, native_text: str) -> bool:
@@ -125,7 +145,7 @@ def is_blank_render(pixmap, native_text: str) -> bool:
 def extract(root: Path, out: Path, item: dict, max_pages: int, *, dpi=200, psm=3,
             languages='chi_tra+eng', tessdata_dir=None, force_ocr=False, rapidocr_config=None,
             rapidocr_profile_dir=None, verified_payload: bytes | None = None,
-            selected_pages=None, page_rotations=None) -> dict:
+            selected_pages=None, page_rotations=None, retain_unread_pages=False) -> dict:
     """Keep completed profiles intact; a selected repair gets a distinct profile.
 
     Page numbers are physical, one-based PDF indexes. Explicit clockwise
@@ -152,6 +172,8 @@ def extract(root: Path, out: Path, item: dict, max_pages: int, *, dpi=200, psm=3
         raise ValueError('review rotations require selected physical PDF pages')
     profile=(rapidocr_review_profile(rapidocr_config, dpi, force_ocr)
              if rapidocr_config else extraction_profile(dpi,psm,languages,tessdata_dir,force_ocr))
+    if retain_unread_pages:
+        profile += '_retain_unread_pages_v1'
     if selection is not None:
         profile += '_selected_pages_v1_' + hashlib.sha256(
             json.dumps(selection, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
@@ -185,7 +207,7 @@ def extract(root: Path, out: Path, item: dict, max_pages: int, *, dpi=200, psm=3
             if sha256_file(dest / record['path']) != record['sha256']:
                 raise ValueError('review output hash mismatch')
         return receipt
-    pages, chunks = [], []
+    pages, chunks, unread_pages = [], [], []
     with pymupdf.open(stream=body, filetype='pdf') as pdf:
         count = len(pdf)
         if selection is not None and max(selection['physical_pdf_pages']) > count:
@@ -213,6 +235,11 @@ def extract(root: Path, out: Path, item: dict, max_pages: int, *, dpi=200, psm=3
             atomic_write_json(dest / f'page_{index+1:03d}_native.json', {'text':text,'words':words})
             if needs_ocr:
                 if page.rect.get_area() * (dpi/72)**2 > 25_000_000:
+                    if retain_unread_pages:
+                        record.update(extraction='unreadable_ocr', reason='page_pixel_budget')
+                        unread_pages.append(index + 1)
+                        pages.append(record)
+                        continue
                     raise ValueError('OCR page pixel bound exceeded')
                 png = dest / f'page_{index+1:03d}.png'
                 render_started = time.perf_counter()
@@ -240,6 +267,11 @@ def extract(root: Path, out: Path, item: dict, max_pages: int, *, dpi=200, psm=3
                     else:
                         result=engine(str(png))
                     if not result.txts:
+                        if retain_unread_pages:
+                            record.update(extraction='unreadable_ocr', reason='no_recognized_text')
+                            unread_pages.append(index + 1)
+                            pages.append(record)
+                            continue
                         raise ValueError(f'RapidOCR returned no text on page {index+1}')
                     text='\n'.join(result.txts)
                     atomic_write_bytes(output.with_suffix('.txt'),text.encode())
@@ -269,8 +301,10 @@ def extract(root: Path, out: Path, item: dict, max_pages: int, *, dpi=200, psm=3
     text = '\n'.join(chunks)
     atomic_write_bytes(dest / 'candidate.txt', text.encode())
     receipt = dict(profile=profile, runtime=runtime, url=source['url'], content_sha256=source['content_sha256'],
-                   source_raw_sha256=source['raw_sha256'], status='complete' if len(pages)==count else 'partial',
-                   document_pages=count, extracted_pages=len(pages), pages=pages,
+                   source_raw_sha256=source['raw_sha256'],
+                   status='complete' if len(pages)==count and not unread_pages else 'partial',
+                   document_pages=count, extracted_pages=len(pages)-len(unread_pages), pages=pages,
+                   **({'unread_pages': unread_pages} if retain_unread_pages else {}),
                    **({'page_selection':selection} if selection is not None else {}),
                    candidate_only=True, point_in_time_verified=False,
                    temporal_mentions=temporal_mentions(text),
@@ -683,6 +717,8 @@ def main():
                    help='CPU legacy default: 4; bounded GPU/CPU runner requires 1')
     p.add_argument('--max-pages',type=int,default=120)
     p.add_argument('--pending-only',action='store_true')
+    p.add_argument('--archive-pending-ocr',action='store_true',
+                   help='Cover all pending scanned PDFs in the official archive, including unlinked URLs')
     p.add_argument('--document-sha256-file',type=Path,
                    help='Revisit only these exact retained source hashes, one SHA-256 per line')
     p.add_argument('--ocr-dpi',type=int,choices=[200,300,400],default=200)
@@ -705,6 +741,8 @@ def main():
         args.workers = 1 if bounded else 4
     if bounded and args.workers != 1:
         p.error('bounded OCR uses one GPU/session owner; use --workers 1')
+    if args.archive_pending_ocr and (not bounded or args.category or args.document_sha256_file):
+        p.error('--archive-pending-ocr requires a bounded OCR runtime and selects the entire pending archive')
     if args.ocr_profile_dir and not bounded:
         p.error('--ocr-profile-dir requires a bounded OCR execution configuration')
     if args.ocr_tables_from and (args.native_tables_only or not args.rapidocr_config):
@@ -717,7 +755,7 @@ def main():
     c=sqlite3.connect(f'file:{args.archive}/state/queue.sqlite3?mode=ro',uri=True);c.row_factory=sqlite3.Row
     categories=args.category or ['margins','position_limits','contract_specs','contract_adjustments','calendar']
     c.execute('BEGIN')
-    items=review_documents(c,categories,args.pending_only)
+    items=review_documents(c,categories,args.pending_only,archive_pending=args.archive_pending_ocr)
     c.close()
     if args.document_sha256_file:
         import re
@@ -732,25 +770,53 @@ def main():
         rapidocr_review_profile(args.rapidocr_config, args.ocr_dpi, args.force_ocr)
         if args.rapidocr_config else extraction_profile(
             args.ocr_dpi,args.ocr_psm,args.ocr_languages,args.tessdata_dir,args.force_ocr))
+    if args.archive_pending_ocr:
+        profile += '_retain_unread_pages_v1'
     extractor = extract_ocr_tables if args.ocr_tables_from else extract_tables if args.native_tables_only else extract
     previous = args.output_dir/'worklist.json'
     if previous.exists() and json.loads(previous.read_text())['profile'] != profile:
         raise ValueError('use a separate output directory for each extraction profile')
+    completed=[];failed=[];start=time.monotonic()
+    fresh_attempts = fresh_seconds = pages_attempted = urls_complete = docs_complete = docs_partial = 0
+    last_progress = start
+    urls_total = sum(len(item.get('source_urls', ())) for item in items.values())
+
+    def publish_archive_progress(state):
+        nonlocal last_progress
+        last_progress = time.monotonic()
+        remaining = len(items) - len(completed) - len(failed)
+        timestamp = datetime.now(timezone.utc)
+        seconds = round(remaining * fresh_seconds / fresh_attempts) if (
+            state == 'running' and fresh_attempts >= 5) else None
+        payload = dict(contract='taifex_pending_ocr_progress_v1', state=state,
+            observed_at_utc=timestamp.isoformat(), documents_total=len(items),
+            documents_complete=docs_complete, documents_partial=docs_partial,
+            documents_failed=len(failed), documents_unprocessed=remaining, source_urls_total=urls_total,
+            source_urls_complete=urls_complete, pages_extracted=pages_attempted,
+            fresh_attempts=fresh_attempts, candidate_only=True, point_in_time_verified=False,
+            estimated_pass_complete_at_utc=(timestamp + timedelta(seconds=seconds)).isoformat()
+            if seconds is not None else None, estimated_pass_seconds=seconds,
+            elapsed_seconds=round(last_progress - start, 2))
+        atomic_write_json(args.output_dir/'progress.json', payload)
+        print(json.dumps(payload), flush=True)
+
     engine = None
+    if args.archive_pending_ocr:
+        publish_archive_progress('starting')
     if args.rapidocr_config and not args.native_tables_only and not args.ocr_tables_from:
         engine = rapidocr_engine(args.rapidocr_config, args.ocr_profile_dir)
     atomic_write_json(previous,dict(profile=profile,categories=categories,documents=list(items.values())))
-    completed=[];failed=[];start=time.monotonic()
     options=(dict(review_root=args.ocr_tables_from,rapidocr_config=args.rapidocr_config) if args.ocr_tables_from
                  else {} if args.native_tables_only else dict(dpi=args.ocr_dpi,psm=args.ocr_psm,
             languages=args.ocr_languages,tessdata_dir=args.tessdata_dir,force_ocr=args.force_ocr,
-            rapidocr_config=args.rapidocr_config,rapidocr_profile_dir=args.ocr_profile_dir))
+            rapidocr_config=args.rapidocr_config,rapidocr_profile_dir=args.ocr_profile_dir,
+            retain_unread_pages=args.archive_pending_ocr))
     def record_result(key, result):
         try:
             r=result();completed.append({k:r[k] for k in ['content_sha256','status','document_pages','extracted_pages']})
         except Exception as exc:
             failed.append(dict(content_sha256=key,error=f'{type(exc).__name__}: {exc}'))
-        if (len(completed)+len(failed)) % 20 == 0:
+        if not args.archive_pending_ocr and (len(completed)+len(failed)) % 20 == 0:
             status=dict(total=len(items),completed=len(completed),failed=len(failed),elapsed_s=round(time.monotonic()-start,2),candidate_only=True)
             atomic_write_json(args.output_dir/'progress.json',status)
             print(json.dumps(status),flush=True)
@@ -761,6 +827,32 @@ def main():
         # or unbounded page queue. RapidOCR batches text lines internally.
         try:
             for key,item in items.items():
+                if args.archive_pending_ocr:
+                    receipt = args.output_dir / 'documents' / key / 'receipt.json'
+                    reused = receipt.is_file()
+                    document_started = time.monotonic()
+                    try:
+                        result = extractor(args.archive,args.output_dir,item,args.max_pages,**options)
+                    except Exception as exc:
+                        failed.append(dict(content_sha256=key, error=f'{type(exc).__name__}: {exc}'))
+                        if not isinstance(exc, (ArchiveIntegrityError, pymupdf.FileDataError)):
+                            publish_archive_progress('runtime_failed')
+                            raise
+                    else:
+                        completed.append({k:result[k] for k in
+                                          ('content_sha256', 'status', 'document_pages', 'extracted_pages')})
+                        pages_attempted += result['extracted_pages']
+                        if result['status'] == 'complete':
+                            docs_complete += 1
+                            urls_complete += len(item['source_urls'])
+                        else:
+                            docs_partial += 1
+                    if not reused:
+                        fresh_attempts += 1
+                        fresh_seconds += time.monotonic() - document_started
+                    if len(completed) + len(failed) == 1 or time.monotonic() - last_progress >= 15:
+                        publish_archive_progress('running')
+                    continue
                 record_result(key,lambda item=item:extractor(args.archive,args.output_dir,item,args.max_pages,**options))
                 # A source page with no recognized text is a document-level
                 # failure, not poisoned CUDA state. Keep it failed and continue
@@ -791,7 +883,9 @@ def main():
                 execution_receipt_sha256=sha256_file(args.output_dir/'ocr_execution.json'),
                 unprocessed_documents=len(items)-len(completed)-len(failed)) if bounded else {}),
         worklist_sha256=sha256_file(args.output_dir/'worklist.json')))
-    if bounded:
+    if args.archive_pending_ocr:
+        publish_archive_progress('partial' if failed or partial else 'complete')
+    elif bounded:
         atomic_write_json(args.output_dir/'progress.json',dict(total=len(items),completed=len(completed),
             failed=len(failed),elapsed_s=round(time.monotonic()-start,2),candidate_only=True))
     print(json.dumps(dict(completed=len(completed),failed=len(failed),elapsed_s=time.monotonic()-start)),flush=True)

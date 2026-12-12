@@ -107,6 +107,37 @@ function Test-GatewayListener {
     }
 }
 
+function Get-ExistingWslRuntime([string]$Arguments) {
+    $suffix = '\s+' + [Regex]::Escape($Arguments) + '\s*$'
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $candidates = Get-CimInstance Win32_Process -Filter "Name = 'wsl.exe'" |
+        Where-Object { $_.ExecutablePath -ieq $WslPath -and $_.CommandLine -match $suffix }
+    foreach ($candidate in $candidates) {
+        $owner = Invoke-CimMethod -InputObject $candidate -MethodName GetOwnerSid
+        if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne $sid) {
+            continue
+        }
+        $process = $null
+        try {
+            $process = [Diagnostics.Process]::GetProcessById($candidate.ProcessId)
+            $null = $process.Handle
+            # CIM rounds the native FILETIME to microseconds.
+            $difference = $process.StartTime.ToUniversalTime() - $candidate.CreationDate.ToUniversalTime()
+            if ([Math]::Abs($difference.TotalMilliseconds) -lt 0.001 -and -not $process.HasExited) {
+                $adopted = $process
+                $process = $null
+                return $adopted
+            }
+        } catch [ArgumentException], [InvalidOperationException] {
+            # The candidate can exit while its process handle is acquired.
+        } finally {
+            if ($process) {
+                $process.Dispose()
+            }
+        }
+    }
+}
+
 function Ensure-WslRuntime {
     # systemd services alone do not keep a WSL instance alive.  Hold one
     # foreground WSL invocation independently of the short gateway commands.
@@ -151,6 +182,11 @@ function Ensure-WslRuntime {
         "--exec /bin/sh -c `"exec sleep infinity`" stockagent-public-runtime"
     }
     try {
+        $script:wslRuntimeProcess = Get-ExistingWslRuntime $arguments
+        if ($wslRuntimeProcess) {
+            Write-StartupLog "WSL runtime holder adopted pid=$($wslRuntimeProcess.Id) distro=$DistroName"
+            return
+        }
         $startInfo = New-Object System.Diagnostics.ProcessStartInfo
         $startInfo.FileName = $WslPath
         $startInfo.Arguments = $arguments

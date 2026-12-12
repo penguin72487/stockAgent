@@ -54,7 +54,10 @@
       {"ticker": "FSOL", "asset": "SOL", "issuer": "Fidelity"},
       {"ticker": "GSOL", "asset": "SOL", "issuer": "Grayscale"},
       {"ticker": "MSOL", "asset": "SOL", "issuer": "21Shares"},
-      {"ticker": "OSOL", "asset": "SOL", "issuer": "Osprey"},
+      {"ticker": "OSOL", "asset": "SOL", "issuer": "Osprey", "historical_sec_filer": {
+        "cik": 1868282, "name": "Osprey Solana Trust",
+        "filing_index_url": "https://www.sec.gov/Archives/edgar/data/1868282/000149315226041230/0001493152-26-041230-index.htm"
+      }},
       {"ticker": "QSOL", "asset": "SOL", "issuer": "Invesco / Galaxy"},
       {"ticker": "SOEZ", "asset": "SOL", "issuer": "Franklin Templeton"},
       {"ticker": "SOLC", "asset": "SOL", "issuer": "Canary"},
@@ -132,12 +135,12 @@
       "ticker": "BITB",
       "asset": "BTC",
       "adapter": "bitwise_next_data",
-      "url": "https://bitbetf.com/",
+      "url": "https://www.bitwiseetfs.com/single-asset/bitb",
       "immutable": false
     }
   ],
   "contract": {
-    "sec_identity_rule": "SEC company_tickers.json resolves ticker to CIK on every run; configured CIKs are never treated as permanent authority.",
+    "sec_identity_rule": "SEC company_tickers.json resolves current tickers to CIK. A historical filer binds its own CIK and name to an official filing index and is revalidated against SEC submissions.",
     "availability_rule": "SEC facts use filing acceptance time where available. Issuer history first observed now is not backdated into a point-in-time backtest.",
     "revision_rule": "Raw issuer bytes are content-addressed and retained; normalized rows include source hash and observed/available timestamps.",
     "scope_rule": "SEC covers every registered U.S. digital-asset ETP. Machine-readable issuer normalization starts with iShares IBIT/ETHA and Bitwise BITB; unsupported issuer pages are not scraped through unstable private endpoints."

@@ -38,10 +38,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--materialized-root",
         type=Path,
-        default=_env_path(
-            "STOCKAGENT_MATERIALIZED_ROOT",
-            "/srv/stockagent-packed-materialized",
-        ),
+        default=Path(os.environ['STOCKAGENT_MATERIALIZED_ROOT']).expanduser()
+            if os.environ.get('STOCKAGENT_MATERIALIZED_ROOT') else None,
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -172,6 +170,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     edge_mode = edge_state.is_file()
     try:
+        from stockagent.data_sync.workspace_volume import demand_archive_root
+        legacy = Path('/srv/stockagent-packed-materialized')
+        implicit = args.materialized_root is None
+        demand = (demand_archive_root(args.sync_root, create=args.command=='use')
+                  if implicit and not edge_mode and args.command in {'use','gc','status','evict','prune-partial'} else None)
+        args.materialized_root = args.materialized_root or demand or legacy
         if args.command == "capacity":
             from stockagent.data_sync.cache_capacity import cache_capacity_status
             _print(cache_capacity_status(args.panel_cache or args.materialized_root,
@@ -223,6 +227,7 @@ def main(argv: list[str] | None = None) -> int:
                 ttl_days=args.ttl_days,
                 links=args.link,
                 verify_existing=args.verify,
+                **({'d_primary_native_pack_reads': True} if demand is not None else {}),
             )
             if args.path_only:
                 print(lease["target"])
@@ -230,6 +235,17 @@ def main(argv: list[str] | None = None) -> int:
                 _print(lease)
             return 0
         if args.command == "gc":
+            if demand is not None:
+                # Preserve the original leases and service references on C.
+                # An explicitly selected private authority cleans only its own cache.
+                from stockagent.data_sync.packed_object_placement import AUTHORITY
+                roots = [(args.sync_root, demand)]
+                if args.sync_root == AUTHORITY:
+                    private = AUTHORITY/'.local-state/private-history'
+                    roots += [(private, demand_archive_root(private)), (args.sync_root, legacy)]
+                _print({'caches': [evict_materialized_snapshots(cold, hot, dry_run=args.dry_run)
+                                   for cold, hot in roots if hot and hot.is_dir()]})
+                return 0
             _print(
                 evict_materialized_snapshots(
                     args.sync_root,

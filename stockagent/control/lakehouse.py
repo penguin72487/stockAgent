@@ -18,6 +18,10 @@ from stockagent.data_sync.immutable_replication import digest, read_manifest, re
 from stockagent.runtime_identity import identity_sha256, runtime_identity, validate_runtime_lock
 
 
+D_LAKE_LEGACY_ROOT = Path('/srv/stockagent-d-volume/stockagent-immutable-lake')
+D_LAKE_ROOT = D_LAKE_LEGACY_ROOT.parent / 'stockagent-cold-primary' / D_LAKE_LEGACY_ROOT.name
+
+
 class CatalogOwnerBusy(BlockingIOError):
     """The canonical catalog owner is working; the committed catalog is intact."""
 
@@ -63,8 +67,12 @@ def _trading_priority_window(*, now=None) -> bool:
 
 def _migration_catalog_trading_deferred(c: dict, *, now=None) -> bool:
     """Do not start a D-wide migration catalog while day trading has priority."""
-    return (bool(c.get('cold_root')) and Path(c['cold_root']) == Path('/srv/stockagent-packed')
-            and _migration_pause_requested(Path(c['state_root']))
+    from stockagent.data_sync.local_migration_window import VERSION_STATE, active
+    if not c.get('cold_root') or Path(c['cold_root']) != Path('/srv/stockagent-packed'):
+        return False
+    state = Path(c['state_root'])
+    return (_migration_pause_requested(state)
+            and not (state == VERSION_STATE.parent and active())
             and _trading_priority_window(now=now))
 
 
@@ -332,10 +340,13 @@ def connect(c: dict, *, database=None, data_root=None, read_only=False):
     os.environ["PGPASSWORD"] = c["catalog_password"]
     name = database or c["catalog_database"]
     path = "ducklake:postgres:dbname=" + name + " host=127.0.0.1 port=5432 user=" + c["catalog_role"]
-    options = "DATA_PATH " + sql_text(data_root or Path(c["lake_root"]) / "data") + ", DATA_INLINING_ROW_LIMIT 0"
+    lake_root = Path(c["lake_root"])
+    options = "DATA_PATH " + sql_text(data_root or lake_root / "data") + ", DATA_INLINING_ROW_LIMIT 0"
     if read_only:
         options += ", READ_ONLY, CREATE_IF_NOT_EXISTS false"
-    else:
+    if not read_only or (name == c["catalog_database"] and data_root is None and lake_root == D_LAKE_ROOT):
+        # Catalog file references are relative. The enrolled D relocation
+        # changes their physical base for live connections, including readers.
         options += ", OVERRIDE_DATA_PATH true"
     con.execute("ATTACH " + sql_text(path) + " AS lake (" + options + ")")
     return con
@@ -564,7 +575,8 @@ def _previous_catalog_export(c: dict, expected_snapshot: int):
         if not isinstance(identity, str) or not HASH.fullmatch(identity):
             raise ValueError('catalog donor enrollment identity differs')
         root = Path(c['lake_root']) / 'releases' / ('lake-' + identity)
-        if row.get('snapshot_id') != snapshot or row.get('delivery_root') != str(root):
+        if (row.get('snapshot_id') != snapshot or not isinstance(row.get('delivery_root'), str)
+                or _catalog_export_path(c, row['delivery_root']) != root):
             raise ValueError('catalog donor enrollment scope differs')
         donor = read_catalog_donor(root)
         manifest = donor.manifest
@@ -599,7 +611,7 @@ def export(c: dict, expected_snapshot: int, *, on_owner_busy=None) -> dict:
         if journal.exists():
             result = json.loads(journal.read_bytes())
             if result["state"] == "published":
-                verify(Path(result["delivery_root"]))
+                verify(_catalog_export_path(c, result["delivery_root"]))
                 return result
             return finish_export(c, result, journal)
         con = connect(c, read_only=True)
@@ -664,15 +676,24 @@ def export(c: dict, expected_snapshot: int, *, on_owner_busy=None) -> dict:
         return finish_export(c, result, journal)
 
 
+def _catalog_export_path(c: dict, recorded: str) -> Path:
+    """Resolve pre-move local journal paths without rewriting their evidence."""
+    path = Path(recorded)
+    if (Path(c['lake_root']) == D_LAKE_ROOT and path.is_relative_to(D_LAKE_LEGACY_ROOT)
+            and '..' not in path.parts):
+        return D_LAKE_ROOT / path.relative_to(D_LAKE_LEGACY_ROOT)
+    return path
+
+
 def finish_export(c: dict, result: dict, journal: Path) -> dict:
-    destination = Path(result["delivery_root"])
+    destination = _catalog_export_path(c, result["delivery_root"])
     transport = Path(result["transport_root"])
     identity = result["delivery_identity_sha256"]
     if (destination != Path(c["lake_root"]) / "releases" / ("lake-" + identity)
             or transport != Path(c["transport_root"]) / ("lake-" + identity)):
         raise ValueError("publication journal differs from enrolled roots")
     if not destination.exists():
-        staging = Path(result["staging_root"])
+        staging = _catalog_export_path(c, result["staging_root"])
         if staging.parent != Path(c["lake_root"]) or not staging.name.startswith(".export-"):
             raise ValueError("publication staging is outside this owner")
         if verify(staging)["identity_sha256"] != identity:
@@ -762,7 +783,9 @@ def acceptance(c: dict, delivery_id: str, *, enrolled_source=None, enrolled_cata
         expected_bytes = sum(item['bytes'] for item in manifest['files'].values()) + len(manifest_bytes) + 65
         codes = copied.get('command_exit_codes')
         if (row.get('state') != 'published' or row.get('delivery_identity_sha256') != delivery_id
-                or row.get('delivery_root') != str(expected_root) or row.get('transport_root') != str(expected_transport)
+                or not isinstance(row.get('delivery_root'), str)
+                or _catalog_export_path(c, row['delivery_root']) != expected_root
+                or row.get('transport_root') != str(expected_transport)
                 or type(row.get('snapshot_id')) is not int or row['snapshot_id'] < 0
                 or context.get('kind') != 'ducklake_catalog_and_data'
                 or context.get('ducklake_snapshot_id') != row['snapshot_id']
@@ -1013,6 +1036,8 @@ def stage_source_wave(c: dict) -> dict:
         con = connect(c, read_only=True)
         try:
             rows = con.execute("SELECT DISTINCT relative, sha256, bytes FROM lake.source_objects WHERE role IN ('packed_object','unreferenced_cold_object') ORDER BY bytes,relative,sha256").fetchall()
+            from stockagent.data_sync.remote_archive_format import filter_registered_objects
+            rows,remote_selection=filter_registered_objects(con,rows,Path(c['cold_root']),state)
         finally:
             con.close()
         total = sum(row[2] for row in rows)
@@ -1039,6 +1064,8 @@ def stage_source_wave(c: dict) -> dict:
                   "source_deletion_enabled": False, "transport_deletion_enabled": c.get('transport_cache_retirement') is True,
                   "transport_cache_reclaimed_bytes": sum(r.get('transport_retirement',{}).get('reclaimed_bytes',0) for r in ledger['deliveries'].values()
                                                           if r.get('transport_retirement',{}).get('state') == 'retired')}
+        if remote_selection is not None:
+            result['remote_archive_format']=remote_selection
         if policy['decouple_nas_acceptance'] or len(pending) < policy['maximum_pending_deliveries']:
             # NAS priority only orders new candidates; published objects can
             # never be chosen again. Filter them before loading the potentially
@@ -1071,6 +1098,7 @@ def stage_source_wave(c: dict) -> dict:
                 chosen.append(row)
                 size += row[2]
             journal_path = state / 'source-wave-current.json'
+            fresh_chosen,fresh_size=list(chosen),size
             redelivery = None
             if journal_path.exists():
                 journal = json.loads(journal_path.read_bytes())
@@ -1090,6 +1118,18 @@ def stage_source_wave(c: dict) -> dict:
                         size = sum(r[2] for r in chosen)
                 except (OSError, ValueError, KeyError, TypeError) as error:
                     result['redelivery_request_error'] = type(error).__name__
+            allowed_remote_rows={tuple(row) for row in rows} if remote_selection is not None else None
+            if allowed_remote_rows is not None and any(tuple(row) not in allowed_remote_rows for row in chosen):
+                # Keep already published old deliveries and their ACKs intact.
+                # Only an uncommitted local control journal is parked, so it
+                # cannot override every new-format selection on each restart.
+                from stockagent.data_sync.remote_archive_format import hold_legacy_source_journal
+                active_journal=json.loads(journal_path.read_bytes()) if journal_path.exists() else {}
+                if (active_journal.get('state') in ('copying','sealed')
+                        and any(tuple(row) not in allowed_remote_rows for row in active_journal.get('files',[]))):
+                    result['legacy_source_wave_held']=hold_legacy_source_journal(journal_path)
+                result['legacy_redelivery_deferred']=redelivery is not None
+                chosen,size,redelivery=fresh_chosen,fresh_size,None
             if chosen:
                 physical = PHYSICAL_TRANSPORT_ROOT
                 from stockagent.data_sync.transport_placement import D_BACKING, on_e, backing, check_transport

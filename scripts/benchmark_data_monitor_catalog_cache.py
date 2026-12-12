@@ -44,10 +44,11 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     pins = [Path(__file__).resolve(), Path(producer.__file__), Path(private_json.__file__)]
     before = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in pins}
-    with args.cache.open("rb") as stream:
-        stat_before = os.fstat(stream.fileno())
-        raw = stream.read()
-        stat_after = os.fstat(stream.fileno())
+    from stockagent.live.incremental_kv_cache import read_cache_snapshot
+    stat_before = args.cache.stat()
+    captured = read_cache_snapshot(args.cache)
+    raw = captured.body
+    stat_after = args.cache.stat()
     signature = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
     if signature(stat_before) != signature(stat_after):
         raise ValueError("held source descriptor changed")

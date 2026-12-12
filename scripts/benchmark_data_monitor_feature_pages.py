@@ -86,9 +86,14 @@ def _uncached_source_page(
         def reject_nonfinite(value: str) -> None:
             raise ValueError(f"non-finite feature JSON: {value}")
 
-        payload = json.loads(body, parse_constant=reject_nonfinite)
+        from stockagent.live.data_monitor_feature_projection import materialize_feature_body
+        payload = json.loads(materialize_feature_body(path,body), parse_constant=reject_nonfinite)
         index = FeaturePageIndex.from_payload(payload, source_signature=signature)
         return index.page(offset=0, limit=80, source=source)
+    from stockagent.live.data_monitor_feature_projection import load_feature_projection
+    factored = load_feature_projection(path)
+    if factored is not None:
+        return factored.page(offset=0,limit=80,source=source)
     trusted = trusted_feature_source_pages(path, source_stat=source_stat)
     if trusted is None:
         raise ValueError("source-bound small projection unavailable")

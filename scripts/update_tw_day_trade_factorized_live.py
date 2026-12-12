@@ -25,6 +25,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--phase", choices=("preopen", "completed"), required=True)
     parser.add_argument("--attempts", type=int, default=2)
     parser.add_argument("--source-wait-seconds", type=float, default=600.0)
+    parser.add_argument("--invocation-receipt", type=Path,
+                        help="Write this invocation's successful publication receipt to a private caller path.")
     args = parser.parse_args()
     if not 1 <= args.attempts <= 4:
         raise ValueError("attempts must be between one and four")
@@ -145,6 +147,49 @@ def verify_preopen_projection(*, config_path: Path, parent_path: Path,
             "latest_raw_heads_claimed": False, "provider_requests": 0, "model_executed": False}
 
 
+def verified_projected_opening_inputs(*, repo, observed=None, **common):
+    """Read the published lag-one model input, not unrelated live HTTP heads."""
+    from scripts.activate_tw_public_opening_data import exact_opening_context
+    from stockagent.live.tw_public_source_guard import live_tw_public_source_read_guard
+    from stockagent.live.tw_day_trade_daily_references import clock, generation_digest
+
+    observed = observed or datetime.now(ZoneInfo("Asia/Taipei"))
+    with live_tw_public_source_read_guard(common["public"] / "stocks", share_generation=True) as lease:
+        prepared = verify_preopen_projection(**common, session_date=observed.date())
+        if clock(prepared["source_built_at_utc"]) > observed:
+            raise ValueError("projection publication is later than the decision clock")
+        context = exact_opening_context(repo, common["public"], repo/"data_tw_public", observed,
+                                        prepared["completed_session"])
+        if clock(context["close_source_ready_at"]) > clock(prepared["source_built_at_utc"]):
+            # A late revision of the *accepted close* is different from a
+            # failed probe of an unrelated endpoint. Rebind actual inputs,
+            # not the date or mtime alone; otherwise wait for the producer.
+            from scripts.prepare_tw_day_trade_factorized_live import _base_source_identity, _verified_public_feature_receipt
+            def verify_revised_close():
+                features = common["public"]/"features"
+                receipt = json.loads((features/"tw_public_stock_daily.summary.json").read_bytes())
+                identity = prepared["source_identity"]
+                if (_verified_public_feature_receipt(features/"tw_public_stock_daily.parquet", receipt["output_receipt"]) != identity.get("public_sha")
+                        or _base_source_identity(common["public"]) != identity.get("base_source_sha")):
+                    raise FactorizedPreopenProjectionPending("accepted close revision requires a new projection")
+            if lease is None:
+                verify_revised_close()
+            else:
+                lease.get(("factorized_revised_close", prepared["manifest_sha256"], context["close_sha256"]), verify_revised_close)
+        ready = max(clock(prepared["source_built_at_utc"]), clock(context["source_ready_at"]))
+        return {**prepared, "opening_context":context, "source_ready_at":ready.isoformat(),
+                "source_generation":generation_digest([prepared["manifest_sha256"], context["close_sha256"], context["eligible_source_sha256"]]),
+                "fresh_raw_download_claimed":False}
+
+
+def projection_paths(repo):
+    config = repo/"configs/deployments/tw_day_trade_factorized_scale_separated_cash_fold11_candidate_v1.yaml"
+    parent = repo/"artifacts/data_preparation/tw_factorized_fold11_live_parent_20261013/factorized_manifest.json"
+    return dict(config_path=config, parent_path=parent, start_date=_projection_start_date(config, parent),
+                public=Path("/srv/stockagent-live/data_tw_public"),
+                output=repo/"artifacts/data_preparation/tw_factorized_scale_cash_live_v1")
+
+
 def _prepare_with_retry(operation, *, receipt_path: Path, phase: str,
                         attempts: int, source_wait_seconds: float):
     """A busy canonical writer consumes wait time, not a build attempt.
@@ -239,26 +284,18 @@ def _projection_start_date(config_path: Path, parent_path: Path) -> str:
 
 def main(args: argparse.Namespace | None = None):
     args = args if args is not None else _parse_args()
-    config_path = ROOT / "configs/deployments/tw_day_trade_factorized_scale_separated_cash_fold11_candidate_v1.yaml"
-    parent_path = ROOT / "artifacts/data_preparation/tw_factorized_fold11_live_parent_20261013/factorized_manifest.json"
-    start_date = _projection_start_date(config_path, parent_path)
-    command = ([sys.executable, str(ROOT / "scripts/activate_tw_public_opening_data.py"),
-                "--link", "data_tw_public"] if args.phase == "preopen" else
-               [sys.executable, str(ROOT / "scripts/finalize_tw_public_completed_session.py")])
+    common = projection_paths(ROOT)
+    start_date = common["start_date"]
     activation_started = time.perf_counter()
-    subprocess.run(command, cwd=ROOT, check=True)
+    if args.phase == "completed":
+        subprocess.run([sys.executable, str(ROOT / "scripts/finalize_tw_public_completed_session.py")],
+                       cwd=ROOT, check=True)
     activation_ms = (time.perf_counter() - activation_started) * 1000
     receipt_path = ROOT / "artifacts/data_preparation/tw_factorized_scale_cash_live_v1/updater_status.json"
 
     def build():
-        common = dict(
-            config_path=config_path,
-            parent_path=parent_path,
-            public=Path("/srv/stockagent-live/data_tw_public"),
-            output=ROOT / "artifacts/data_preparation/tw_factorized_scale_cash_live_v1",
-            start_date=start_date)
         if args.phase == "preopen":
-            prepared = verify_preopen_projection(**common)
+            prepared = verified_projected_opening_inputs(repo=ROOT, **common)
         else:
             prepared = prepare(**common,
                 native_source=Path("/srv/stockagent-live/data_tw_daytrade_panel_sources_20261004_gaprepair_v4"),
@@ -272,6 +309,10 @@ def main(args: argparse.Namespace | None = None):
     result = _prepare_with_retry(build,
         receipt_path=receipt_path, phase=args.phase, attempts=args.attempts,
         source_wait_seconds=args.source_wait_seconds)
+    invocation_receipt = getattr(args, "invocation_receipt", None)
+    if invocation_receipt is not None:
+        atomic_write_json(invocation_receipt, {**result, "phase": args.phase,
+                                               "contract": "factorized-source-invocation-v1"}, durable=True)
     print(json.dumps(result, ensure_ascii=False))
 
 

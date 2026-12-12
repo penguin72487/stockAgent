@@ -15,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+import stat
 import sys
 import time
 import subprocess
@@ -133,6 +134,120 @@ def _source_failure_reasons(job):
     if not reasons:
         reasons.add("unclassified_failure_not_zero_latency")
     return sorted(reasons)
+
+
+def _hex_identity(value, length):
+    return (isinstance(value, str) and len(value) == length
+            and all(char in "0123456789abcdef" for char in value))
+
+
+def _cuda_allocator_observation(value):
+    """Project existing native counters without importing Torch or probing GPU."""
+    result = {"state": "unverified", "contract": "native_owner_cuda_allocator_observation_v1",
+        "boundary": "owner_reported_allocator_not_physical_vram_peak_or_gpu_utilization"}
+    if not isinstance(value, dict):
+        return result
+    if value.get("status") in ("available", "uninitialized", "unavailable"):
+        result["status"] = value["status"]
+    for key in ("allocated_bytes", "reserved_bytes", "device", "model_cache_entries"):
+        if type(value.get(key)) is int and value[key] >= 0:
+            result[key] = value[key]
+    if result.get("status") == "available" and all(key in result for key in (
+            "allocated_bytes", "reserved_bytes", "device", "model_cache_entries")):
+        result["state"] = "observed"
+    return result
+
+
+_MIS_REQUEST_FACT_ENUMS = {
+    "request_role": {"original", "soft_retry", "prewarm_probe", "connection_retry"},
+    "http_session_origin": {"validated_prewarm_exclusive_handoff", "new_worker_connection", "thread_local_keepalive", "fresh_connection_rescue"},
+    "fast_retry_reason": {"pre_response_peer_close", "transient_gateway_502"},
+    "failure_phase": {"session_prepare", "connect_tls_or_response_headers", "http_status",
+        "body_read", "json_decode", "schema_validation", "transport_prewarm"},
+    "http_server_family": {"nginx", "cloudflare", "envoy", "apache", "microsoft-iis", "akamaighost", "awselb", "other"},
+    "http_content_type": {"application/json", "text/html", "text/plain", "application/problem+json", "other"},
+}
+
+
+def _safe_mis_request_fact(key, value):
+    """Closed, source-defined facts only; no exception text, URLs or headers."""
+    if key in {"source_call_id", "original_source_call_id"}:
+        return _hex_identity(value, 32)
+    if key == "request_channel_sha256":
+        return _hex_identity(value, 64)
+    if key in _MIS_REQUEST_FACT_ENUMS:
+        return isinstance(value, str) and value in _MIS_REQUEST_FACT_ENUMS[key]
+    if key in {"failure_reused", "http_via_present", "http_expected_origin"}:
+        return type(value) is bool
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def mis_http_request_summary(jobs):
+    """Deduplicate retained client invocations, not jobs or packets on the wire.
+
+    Shared-source followers can record the same request repeatedly. Old owners
+    without identity/start evidence stay unverified; a cached refusal is not a
+    new HTTP call. Conflicting identities never become successful requests.
+    """
+    unique, conflicts = {}, set()
+    observed = reused = unidentified = 0
+    for job in jobs:
+        timing = job.get("stage_timing", {}).get("transport_timing", {})
+        for row in timing.get("mis_requests", []):
+            observed += 1
+            if row.get("failure_reused") is True:
+                reused += 1
+                continue
+            source_id = row.get("source_call_id", timing.get("mis_source_call_id"))
+            index, role, started = (row.get(key) for key in (
+                "request_index", "request_role", "http_started_offset_ms"))
+            if (not _hex_identity(source_id, 32) or type(index) is not int or index < 0
+                    or role not in ("original", "soft_retry", "connection_retry")
+                    or type(started) not in (int, float) or not math.isfinite(started) or started < 0):
+                unidentified += 1
+                continue
+            identity = (source_id, index, role)
+            prior = unique.setdefault(identity, {})
+            if any(key in prior and prior[key] != value for key, value in row.items()):
+                conflicts.add(identity)
+            prior.update(row)
+    retained = [row for identity, row in unique.items() if identity not in conflicts]
+    statuses, phases, origins = {}, {}, {}
+    failed = complete = unresolved = 0
+    for row in retained:
+        status = row.get("http_status")
+        if type(status) is int and 100 <= status <= 599:
+            statuses[str(status)] = statuses.get(str(status), 0) + 1
+        failure = row.get("failure_phase")
+        if failure:
+            phases[failure] = phases.get(failure, 0) + 1
+        origin = row.get("http_session_origin")
+        if origin:
+            origins[origin] = origins.get(origin, 0) + 1
+        if failure or (type(status) is int and status >= 400):
+            failed += 1
+        elif type(status) is int and 200 <= status < 300 and "decoded_rows_ready_offset_ms" in row:
+            complete += 1
+        else:
+            unresolved += 1
+    spans = {}
+    for field in ("elapsed_ms", "worker_queue_ms", "session_prepare_ms", "http_headers_ms", "body_read_ms",
+                  "json_decode_ms", "row_decode_ms", "request_to_decoded_rows_ms"):
+        values = sorted(row[field] for row in retained if type(row.get(field)) in (int, float)
+                        and math.isfinite(row[field]) and row[field] >= 0)
+        spans[field] = {"samples": len(values), **{
+            label: values[max(0, math.ceil(len(values) * fraction) - 1)] if values else None
+            for label, fraction in (("p50", .5), ("p95", .95), ("max", 1.))}}
+    return {"contract": "mis_unique_client_http_observations_v1",
+        "state": "unverified" if not unique else "partial" if unidentified or conflicts or unresolved else "observed",
+        "request_observations": observed, "unique_client_http_calls": len(unique),
+        "conflicting_client_identities": len(conflicts), "cached_refusal_observations": reused,
+        "unidentified_or_unstarted_observations": unidentified,
+        "deduplicated_repeat_observations": observed - reused - unidentified - len(unique),
+        "completed_calls": complete, "failed_calls": failed, "unresolved_calls": unresolved,
+        "http_status_counts": statuses, "failure_phase_counts": phases,
+        "connection_origin_counts": origins, "stage_percentiles_ms": spans,
+        "boundary": "client_get_entry_not_packet_capture_or_exchange_publish_nested_spans_not_additive"}
 
 
 def provider_phase_latency(events, symbols, session_start):
@@ -284,6 +399,9 @@ def provider_phase_latency(events, symbols, session_start):
             group["source_duration_percentiles_ms"] = {str(p): durations[max(0, math.ceil(len(durations) * p) - 1)]
                 if durations else None for p in (.5, .95, .99)}
             group["duration_sample_count_including_failures"] = len(durations)
+            if any("mis_requests" in job.get("stage_timing", {}).get("transport_timing", {})
+                   for job in group["jobs"]):
+                group["physical_http_summary"] = mis_http_request_summary(group["jobs"])
     return {"contract": "quote_phase_full_scope_per_job_latency_v3", "requested_count": requested_count,
         "requested_scope_sha256": scope_hash, "phases": groups,
         "boundary": "validated_opening_fields_not_fresh_executable_book_or_broker_fill",
@@ -546,10 +664,18 @@ def opening_coverage_milestones(path: Path, session_date: str, symbols: list[str
                         or key in {"body_bytes", "provider_payload_rows", "mis_failed_request_count", "provider_failure_reused",
                             "mis_failure_phase_counts", "mis_dispatch_stopped", "mis_dispatch_stop_reason", "mis_dispatch_policy",
                             "mis_deferred_channel_count", "mis_request_count", "mis_http_workers",
+                            "mis_cached_failure_count", "mis_cached_failure_phase_counts", "mis_http_retry_after_seconds",
                             "mis_http_error_statuses", "mis_error_chain_types", "mis_progress_batch_count",
                             "mis_request_timeout_seconds", "mis_soft_retry_seconds", "mis_soft_retry_requests",
+                            "mis_connection_retry_requests", "mis_gateway_retry_requests", "mis_connection_retry_policy",
                             "mis_soft_retry_policy", "mis_soft_retry_clock",
                             "mis_span_policy", "mis_local_overlap_policy", "mis_source_prepare_ms", "mis_timing_boundary"}}
+                    if _hex_identity(transport.get("mis_source_call_id"), 32):
+                        compact["transport_timing"]["mis_source_call_id"] = transport["mis_source_call_id"]
+                    identities = transport.get("mis_source_call_ids")
+                    if isinstance(identities, list):
+                        compact["transport_timing"]["mis_source_call_ids"] = [value for value in identities
+                            if _hex_identity(value, 32)]
                     prewarm = transport.get("mis_connection_prewarm")
                     if isinstance(prewarm, dict):
                         compact["transport_timing"]["mis_connection_prewarm"] = {
@@ -567,18 +693,18 @@ def opening_coverage_milestones(path: Path, session_date: str, symbols: list[str
                             "http_status", "worker_queue_ms", "session_prepare_ms", "http_headers_ms", "http_session_origin",
                             "body_read_ms", "body_bytes", "json_decode_ms", "row_decode_ms",
                             "request_to_decoded_rows_ms", "request_index", "enqueued_offset_ms",
-                            "request_started_offset_ms", "headers_received_offset_ms", "body_received_offset_ms",
-                            "decoded_rows_ready_offset_ms", "failed_offset_ms", "request_role", "request_family_index"},
+                            "request_started_offset_ms", "http_started_offset_ms", "headers_received_offset_ms", "body_received_offset_ms",
+                            "decoded_rows_ready_offset_ms", "failed_offset_ms", "request_role", "request_family_index", "fast_retry_reason",
+                            "source_call_id", "original_source_call_id", "request_channel_sha256", "failure_phase", "failure_reused",
+                            "http_server_family", "http_content_type", "http_via_present", "http_expected_origin",
+                            "http_protocol", "http_redirect_count", "http_retry_after_seconds", "request_target_bytes"},
                         "mis_progress_spans": {"row_count", "cohort_count", "snapshot_assembly_ms",
                             "callback_ms", "elapsed_since_source_start_ms"},
                     }.items():
                         values = transport.get(field)
                         if isinstance(values, list):
                             safe = [{key: value for key, value in item.items() if key in allowed
-                                and ((type(value) in (int, float) and math.isfinite(value) and value >= 0)
-                                     or (key == "request_role" and value in {"original", "soft_retry"})
-                                     or (key == "http_session_origin" and isinstance(value, str) and value in {
-                                         "validated_prewarm_exclusive_handoff", "new_worker_connection", "thread_local_keepalive"}))}
+                                and _safe_mis_request_fact(key, value)}
                                 for item in values if isinstance(item, dict)]
                             safe = [item for item in safe if item]
                             if safe:
@@ -735,53 +861,325 @@ def opening_publication_slo(session_date: str, attempts: dict, expected_markets:
     }
 
 
-def read_attempts(path: Path, session_date: str, *, revision_rows: list | None = None) -> tuple[dict, int]:
-    """Stream retained native facts; missing/corrupt evidence never means fast."""
-    attempts, malformed = {}, 0
+_DAY_JOURNALS = ("opening_signal_latency.jsonl", "execution_latency.jsonl")
+_PREFIX_CONTRACT = "native_preopen_journal_prefix_v1"
+
+
+def _journal_session(raw):
+    # Parse the complete JSON. Fallback preserves stdlib-compatible extensions
+    # (e.g. NaN); a date-looking fragment of damaged JSON is never evidence.
+    session = None
+    if _ATTEMPT_SESSION_DECODER is not None:
+        try:
+            session = _ATTEMPT_SESSION_DECODER.decode(raw).session_date
+        except (TypeError, ValueError):
+            pass
+    if not isinstance(session, str):
+        row = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+        session = row.get("session_date") if isinstance(row, dict) else None
+    if not isinstance(session, str) or date.fromisoformat(session).isoformat() != session:
+        raise ValueError("unattributed journal record")
+    return session
+
+
+def _stat_token(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _hash_remaining(handle, size):
+    digest = hashlib.sha256()
+    while size:
+        block = handle.read(min(size, 2 * 1024 * 1024))
+        if not block:
+            raise ValueError("short_journal_read")
+        digest.update(block)
+        size -= len(block)
+    return digest
+
+
+def _verify_cut(path, handle, info, snapshot_hash):
+    after = path.stat()
+    if _stat_token(after) == _stat_token(info):
+        return 0
+    if (after.st_dev, after.st_ino) != (info.st_dev, info.st_ino) or after.st_size <= info.st_size:
+        raise ValueError("journal_changed_during_read")
+    # Concurrent appends need not invalidate our chosen endpoint. Check the
+    # entire captured image independently exactly once, never chase its tail.
+    handle.seek(0)
+    checksum = _hash_remaining(handle, info.st_size).hexdigest()
+    final = path.stat()
+    if (checksum != snapshot_hash or (final.st_dev, final.st_ino) != (info.st_dev, info.st_ino)
+            or final.st_size < after.st_size
+            or (final.st_size == after.st_size and _stat_token(final) != _stat_token(after))):
+        raise ValueError("journal_changed_during_read")
+    return info.st_size
+
+
+def _proof_checksum(cache_key, snapshot_hash, suffix_hash):
+    return hashlib.sha256(json.dumps([cache_key, snapshot_hash, suffix_hash],
+        separators=(",", ":")).encode()).hexdigest()
+
+
+def _journal_cache_key(info, anchor):
+    # ctime as well as mtime, inode, bytes and the entire original seal.
+    # Reboot, replace, touch, truncate/regrow or append requires a byte check.
     try:
-        with path.open() as handle:
-            for line in handle:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return None
+    if not boot:
+        return None
+    return hashlib.sha256(json.dumps(["opening_prefix_stat_v1", boot, _stat_token(info), anchor],
+        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _last_journal_proofs(root, session_date):
+    """Reuse only this observer's small completed readback, never a ledger hint."""
+    try:
+        with (root / "coverage_summary.json").open("rb") as handle:
+            raw = handle.read(256 * 1024 + 1)
+        if len(raw) <= 256 * 1024:
+            previous = json.loads(raw)
+            if (isinstance(previous, dict) and previous.get("contract") == "daily_opening_provider_coverage_summary_v1"
+                    and previous.get("session_date") == session_date and isinstance(previous.get("journal_evidence"), dict)):
+                return previous["journal_evidence"]
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _preopen_prefix(path, session_date):
+    """Freeze facts physically present before open, including any already broken bytes."""
+    result = {"contract": _PREFIX_CONTRACT, "journal": path.name, "session_date": session_date}
+    opened = False
+    try:
+        with path.open("rb") as h:
+            opened = True
+            info = os.fstat(h.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("not_regular")
+            digest = hashlib.sha256()
+            left = info.st_size
+            corrupt = current = 0
+            while left:
+                line = h.readline(left)
+                if not line.endswith(b"\n"):
+                    raise ValueError("partial_tail_or_short_read_at_arm")
+                digest.update(line)
+                left -= len(line)
                 try:
-                    # Old sessions can contain megabytes of source diagnostics
-                    # per row. Validate the complete JSON but construct only
-                    # its session key. Keep full stdlib decoding for this
-                    # session, JSON extensions, nonobjects and any decode
-                    # error: corrupt historical evidence must still be counted.
-                    if _ATTEMPT_SESSION_DECODER is not None:
-                        try:
-                            projected = _ATTEMPT_SESSION_DECODER.decode(line)
-                        except (TypeError, ValueError):
-                            pass
-                        else:
-                            if projected.session_date != session_date:
-                                continue
-                    row = json.loads(line)
-                    if not isinstance(row, dict):
-                        raise ValueError("not an attempt")
-                    if row.get("session_date") != session_date:
-                        continue
-                    market = row["market"]
-                    if not isinstance(market, str) or not market:
-                        raise ValueError("invalid market")
-                    if row.get("event") == "opening_signal_revision":
-                        # Revisions have their own worker/coverage clock, not
-                        # the initial 09:00 attempt's status/gate contract.
-                        if revision_rows is not None:
-                            revision_rows.append(row)
-                        continue
-                    status = row["status"]
-                    stats = attempts.setdefault(market, {"attempt_count": 0, "failed_count": 0,
-                        "first": row, "last": row, "ready": []})
-                    stats["attempt_count"] += 1
-                    stats["failed_count"] += int(status == "failed")
-                    stats["last"] = row
-                    if status == "ready":
-                        stats["ready"].append(row)
-                except (KeyError, TypeError, ValueError):
-                    malformed += 1
+                    day = _journal_session(line)
+                    if day >= session_date:
+                        current += 1
+                except (TypeError, ValueError):
+                    corrupt += 1
+            recheck = _verify_cut(path, h, info, digest.hexdigest())
+            result.update(state="sealed", device=info.st_dev, inode=info.st_ino,
+                offset=info.st_size, prefix_sha256=digest.hexdigest(),
+                preexisting_malformed_or_unattributable=corrupt, nonprior_session_rows_at_arm=current,
+                race_recheck_bytes=recheck)
+    except FileNotFoundError:
+        if opened:
+            result.update(state="unverified", reason="journal_disappeared_at_arm")
+        else:
+            result["state"] = "absent_at_arm"
+    except (OSError, ValueError) as exc:
+        result.update(state="unverified", reason=str(exc) if type(exc) is ValueError else type(exc).__name__)
+    return result
+
+
+def _daily_journal_lines(path, anchor, session_date, evidence, previous=None):
+    """Consume one fixed endpoint. Fail closed if a certified prefix cannot be verified.
+
+    Ordinary mutable JSONL has no immutable append ancestry. Verify the prior
+    bytes in fast blocks *instead of* re-decoding their JSON. An inode or a
+    matching tail alone cannot rule out truncate/regrow or an interior edit.
+    """
+    evidence.update(state="reading", prefix_verified_bytes=0, decoded_bytes=0, race_recheck_bytes=0)
+    try:
+        with path.open("rb") as h:
+            info = os.fstat(h.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("not_regular")
+            offset = 0
+            basis = "full_journal_no_preopen_prefix"
+            digest = hashlib.sha256()
+            suffix_digest = None
+            previous = previous if isinstance(previous, dict) else {}
+            cache_key = None
+            reused = False
+            if anchor is not None:
+                if (not isinstance(anchor, dict) or anchor.get("contract") != _PREFIX_CONTRACT
+                    or anchor.get("journal") != path.name or anchor.get("session_date") != session_date):
+                    raise ValueError("wrong_preopen_journal_scope")
+                if anchor.get("state") == "sealed":
+                    offset = anchor.get("offset")
+                    if (type(offset) is not int or not 0 <= offset <= info.st_size
+                            or (info.st_dev, info.st_ino) != (anchor.get("device"), anchor.get("inode"))):
+                        raise ValueError("journal_replaced_or_truncated")
+                    if type(anchor.get("nonprior_session_rows_at_arm")) is not int or anchor["nonprior_session_rows_at_arm"] != 0:
+                        raise ValueError("nonprior_session_records_precede_open")
+                    old_bad = anchor.get("preexisting_malformed_or_unattributable")
+                    if type(old_bad) is not int or old_bad < 0:
+                        raise ValueError("invalid_preopen_damage_count")
+                    suffix_digest = hashlib.sha256()
+                    cache_key = _journal_cache_key(info, anchor)
+                    reused = bool(cache_key and previous.get("state") == "read" and
+                        previous.get("verified_source_and_anchor") == cache_key and
+                        _hex_identity(previous.get("snapshot_sha256"), 64) and
+                        _hex_identity(previous.get("suffix_sha256"), 64) and
+                        previous.get("verification_sha256") == _proof_checksum(
+                            cache_key, previous["snapshot_sha256"], previous["suffix_sha256"]))
+                    if reused:
+                        h.seek(offset)
+                    else:
+                        digest = _hash_remaining(h, offset)
+                        if digest.hexdigest() != anchor.get("prefix_sha256"):
+                            raise ValueError("preopen_prefix_digest_changed")
+                        evidence["prefix_verified_bytes"] = offset
+                    evidence["reused_unchanged_prefix_proof"] = reused
+                    evidence["preexisting_malformed_or_unattributable"] = old_bad
+                    basis = "verified_preopen_suffix"
+                elif anchor.get("state") != "absent_at_arm":
+                    raise ValueError("unverified_preopen_prefix")
+            evidence.update(read_basis=basis, start=offset, end_exclusive=info.st_size)
+            left = info.st_size - offset
+            while left:
+                raw = h.readline(left)
+                if not raw.endswith(b"\n"):
+                    raise ValueError("partial_terminal_record_or_short_read")
+                left -= len(raw)
+                evidence["decoded_bytes"] += len(raw)
+                if not reused:
+                    digest.update(raw)
+                if suffix_digest is not None:
+                    suffix_digest.update(raw)
+                yield raw
+            if reused and suffix_digest.hexdigest() != previous["suffix_sha256"]:
+                raise ValueError("same_generation_suffix_changed")
+            snapshot_hash = previous["snapshot_sha256"] if reused else digest.hexdigest()
+            evidence["race_recheck_bytes"] = _verify_cut(path, h, info, snapshot_hash)
+            evidence["state"] = "read"
+            evidence["snapshot_sha256"] = snapshot_hash
+            if cache_key:
+                suffix_hash = suffix_digest.hexdigest()
+                evidence.update(verified_source_and_anchor=cache_key, suffix_sha256=suffix_hash,
+                    verification_sha256=_proof_checksum(cache_key, snapshot_hash, suffix_hash))
+    except (OSError, ValueError) as exc:
+        evidence.update(state="unverified", reason=str(exc) if type(exc) is ValueError else type(exc).__name__)
+
+
+def _attempt_rows(lines, session_date: str, revision_rows) -> tuple[dict, int]:
+    attempts, malformed = {}, 0
+    for line in lines:
+        try:
+            if _journal_session(line) != session_date:
+                continue
+            row = json.loads(line)
+            market = row["market"]
+            if not isinstance(market, str) or not market:
+                raise ValueError("invalid market")
+            if row.get("event") == "opening_signal_revision":
+                if revision_rows is not None:
+                    revision_rows.append(row)
+                continue
+            status = row["status"]
+            stats = attempts.setdefault(market, {"attempt_count": 0, "failed_count": 0,
+                "first": row, "last": row, "ready": []})
+            stats["attempt_count"] += 1
+            stats["failed_count"] += int(status == "failed")
+            stats["last"] = row
+            if status == "ready":
+                stats["ready"].append(row)
+        except (KeyError, TypeError, ValueError):
+            malformed += 1
+    return attempts, malformed
+
+
+def read_attempts(path: Path, session_date: str, *, revision_rows: list | None = None) -> tuple[dict, int]:
+    """An unscoped/historical caller cannot discard corruption from an unknown day."""
+    try:
+        with path.open("rb") as handle:
+            return _attempt_rows(handle, session_date, revision_rows)
     except FileNotFoundError:
         return {}, 0
-    return attempts, malformed
+
+
+def native_opening_registration(session_date: str, publication: dict, current_modes: dict,
+                                execution_samples: list, *, observed_at: datetime) -> dict:
+    """Report independent native commits even if the producer failed after publishing.
+
+    An engine pointer observation is an upper bound on publication time. It
+    cannot replace the producer receipt or change the strict opening SLO.
+    """
+    gate = datetime.fromisoformat(session_date + "T09:00:00+08:00")
+    if observed_at.utcoffset() is None:
+        raise ValueError("native opening observation requires an aware clock")
+    modes, bindings = {}, {}
+    for market, producer in publication["modes"].items():
+        modes[market] = {"state": "registration_unverified"}
+        mode = current_modes.get(market, {})
+        if (not isinstance(mode, dict) or mode.get("session_date") != session_date
+                or mode.get("simulation_replay") is not False
+                or mode.get("signal_registration_committed") is not True or mode.get("ledger_state_divergence")):
+            continue
+        proof = mode.get("initial_opening_publication_proof") or {}
+        signal = mode.get("initial_opening_signal_id")
+        try:
+            bound = datetime.fromisoformat(proof["at"])
+            if (not isinstance(signal, str) or not signal
+                    or proof["kind"] not in {"pointer_observed_by", "execution_pointer_written_at"}
+                    or bound.utcoffset() is None or not gate <= bound <= observed_at):
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        bindings[(market, signal)] = (bound, proof["kind"], producer.get("state") == "published"
+                                      and producer.get("signal_id") == signal)
+    first_commits, first_fills = {}, {}
+    for sample in execution_samples:
+        if not isinstance(sample, dict):
+            continue
+        market, signal = sample.get("market"), sample.get("signal_id")
+        if not isinstance(market, str) or not isinstance(signal, str):
+            continue
+        identity = market, signal
+        binding = bindings.get(identity)
+        if (binding is None or sample.get("session_date") != session_date
+                or sample.get("contract") != "state_fsync_then_paper_target_progress_v1"
+                or sample.get("measurement_boundary") != "paper_target_quantities_after_state_commit_not_broker_fill"
+                or sample.get("clock_basis") != "engine_publication_clock_not_economic_event"
+                or sample.get("signal_registration_committed") is not True
+                or sample.get("simulation_only") is not True or sample.get("production_order_possible") is not False
+                or sample.get("simulation_replay") is not False or sample.get("ledger_state_divergence") is not False
+                or not isinstance(sample.get("engine_run_id"), str) or not sample["engine_run_id"]
+                or type(sample.get("state_revision")) is not int
+                or sample["state_revision"] <= 0):
+            continue
+        try:
+            at = datetime.fromisoformat(sample["recorded_at"])
+            if at.utcoffset() is None or not binding[0] <= at <= observed_at:
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        first_commits[identity] = min(first_commits.get(identity, at), at)
+        if (sample.get("first_fill_observed_this_commit") is True
+                and sample.get("quantity_contract_valid") is True and sample.get("live_execution_eligible") is True
+                and sample.get("first_fill_clock_unknown_after_restore") is False
+                and type(sample.get("entry_filled_shares")) is int and sample["entry_filled_shares"] > 0):
+            first_fills[identity] = min(first_fills.get(identity, at), at)
+    for (market, signal), at in first_commits.items():
+        bound, kind, producer_proven = bindings[(market, signal)]
+        first = first_fills.get((market, signal))
+        modes[market] = {"state": "registered", "signal_id": signal, "pointer_proof_kind": kind,
+                         "publication_no_later_than": bound.isoformat(),
+                         "registration_committed_at": at.isoformat(),
+                         "first_paper_entry_committed_at": first.isoformat() if first else None,
+                         "matching_producer_publication_reported": producer_proven}
+    return {"contract": "native_initial_pointer_registration_independent_of_producer_v1",
+            "registered_mode_count": len(first_commits), "first_paper_entry_mode_count": len(first_fills),
+            "registered_without_matching_producer_count": sum(
+                not bindings[identity][2] for identity in first_commits), "modes": modes,
+            "boundary": "original_native_commit_not_exact_pointer_write_time_full_fill_or_broker_fill"}
 
 
 def opening_revision_timings(session_date: str, rows: list, expected_markets: list[str],
@@ -1016,18 +1414,19 @@ def opening_browser_end_to_end(session_date: str, publication: dict, execution_s
                             or not committed.timestamp() * 1000 <= painted <= received <= observed_at.timestamp() * 1000
                             or finished is None or received > finished.timestamp() * 1000):
                         continue
-                    matches.append((received, committed, revision, quantities, c))
+                    matches.append((received, committed, revision, quantities, c, painted))
             except (KeyError, TypeError, ValueError, OverflowError):
                 continue
         if not matches:
             modes[market] = {"state": "no_matching_visible_full_target_evidence"}
             continue
-        received, committed, revision, quantities, c = min(matches, key=lambda value: value[0])
+        received, committed, revision, quantities, c, painted = min(matches, key=lambda value: value[0])
         modes[market] = {"state": "observed", "public_signal_key": key,
             "target_state": "filled" if quantities["all_target_complete"] else "no_execution_required",
             "target_committed_at": committed.isoformat(), "target_state_revision": revision,
             "displayed_state_revision": c["stateRevision"], "browser_received_at_unix_ms": received,
             "browser_received_from_open_ms": round(received - gate_ms, 3),
+            "browser_painted_from_open_ms": round(painted - gate_ms, 3),
             "requested_shares": quantities["entry_requested_shares"],
             "filled_shares": quantities["entry_filled_shares"],
             "unfilled_shares": quantities["entry_unfilled_shares"]}
@@ -1043,7 +1442,17 @@ def opening_browser_end_to_end(session_date: str, publication: dict, execution_s
     # exactly the time at which publication timestamps must be compared. This
     # is only same-host wall-vs-monotonic evidence, never UTC/exchange accuracy.
     opening_minute_clock = _browser_clock_stability(events, gate_ms, gate_ms + 60_000)
+    doc_rows = [r for r in events if isinstance(r, dict) and r.get("contract") == "public_opening_same_document_v1"]
+    same_doc = bool(launch_valid and len(doc_rows)==2 and [r.get("phase") for r in doc_rows]==["armed","finished"]
+        and all(r.get("samePublicUrl") is True and type(r.get("topDocumentChanges")) is int
+                and r["topDocumentChanges"]==0 and type(r.get("wallUnixMs")) is int for r in doc_rows)
+        and isinstance(doc_rows[0].get("documentId"),str) and bool(doc_rows[0]["documentId"])
+        and doc_rows[0]["documentId"]==doc_rows[1].get("documentId")
+        and started.timestamp()*1000<=doc_rows[0]["wallUnixMs"]<gate_ms<=doc_rows[1]["wallUnixMs"]<=finished.timestamp()*1000
+        and (latest is None or latest<=doc_rows[1]["wallUnixMs"]))
     local_ms = round(latest - gate_ms, 3) if complete and latest is not None else None
+    from scripts.tw_public_observed_release import opening_cdp_release
+    release = opening_cdp_release(launch, events, doc_rows[0].get("documentId") if same_doc else None)
     local_pass = local_ms <= 1000 if launch_valid and complete and clock["stable"] else None
     return {"contract": "native_open_to_all_first_signal_paper_target_and_public_paint_v1",
         "state": "observed" if launch_valid and complete and clock["stable"] else "unverified",
@@ -1054,6 +1463,8 @@ def opening_browser_end_to_end(session_date: str, publication: dict, execution_s
         "strict_exchange_clock_one_second_proven": None,
         "clock": clock, "opening_minute_clock": opening_minute_clock,
         "modes": modes, "simulation_only": True, "broker_fill_claim": False,
+        "same_document_from_before_open": same_doc,
+        "public_release_readback": release,
         "boundary": "original_first_signal_and_paper_target_to_public_foreground_double_raf_not_broker_fill_or_physical_pixel; UTC/exchange offset unverified"}
 
 
@@ -1061,10 +1472,36 @@ def _scheduled_browser_observation(session_date: str, publication: dict, executi
                                    *, observed_at: datetime, browser_root: Path) -> dict:
     """Read the earliest scheduled observer, without replacing failed evidence."""
     paths = sorted((browser_root / session_date).glob("*.json.launch.json"))
-    if not paths:
+    starts = sorted((browser_root / session_date).glob("*.json.start.json"))
+    candidates = sorted({str(path).removesuffix(".launch.json") for path in paths}
+                        | {str(path).removesuffix(".start.json") for path in starts})
+    if not candidates:
         return {"state": "awaiting_or_missing_scheduled_browser_receipt",
                 "strict_exchange_clock_one_second_proven": None}
-    launcher_path = paths[0]
+    launcher_path = Path(candidates[0] + ".launch.json")
+    if not launcher_path.exists():
+        start_path = Path(candidates[0] + ".start.json")
+        try:
+            body = start_path.read_bytes()
+            start = json.loads(body)
+            if not isinstance(start, dict):
+                raise ValueError("invalid original browser start object")
+            arm = start.get("scheduled_observation") or {}
+            if not isinstance(arm, dict):
+                raise ValueError("invalid original browser arm object")
+            started = datetime.fromisoformat(start["started_at_utc"])
+            if (start.get("contract") != "owned_native_dashboard_browser_probe_v1"
+                    or start.get("status") != "starting" or arm.get("state") != "armed"
+                    or arm.get("session_date") != session_date
+                    or started.tzinfo is None or started > observed_at):
+                raise ValueError("invalid original browser start")
+            return {"state": "scheduled_browser_in_progress", "started_at_utc": start["started_at_utc"],
+                "start_receipt": str(start_path), "start_sha256": hashlib.sha256(body).hexdigest(),
+                "candidate_launch_count": len(candidates), "selection": "earliest_scheduled_receipt",
+                "strict_exchange_clock_one_second_proven": None}
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            return {"state": "invalid_browser_evidence", "error_type": type(exc).__name__,
+                    "launch": str(start_path), "strict_exchange_clock_one_second_proven": None}
     updates_path = Path(str(launcher_path).removesuffix(".launch.json") + ".updates.jsonl")
     try:
         launch_bytes = launcher_path.read_bytes()
@@ -1080,22 +1517,27 @@ def _scheduled_browser_observation(session_date: str, publication: dict, executi
         result["sources"] = {"launch": str(launcher_path),
             "launch_sha256": hashlib.sha256(launch_bytes).hexdigest(),
             "updates": str(updates_path), "updates_sha256": hashlib.sha256(updates_bytes).hexdigest(),
-            "candidate_launch_count": len(paths), "selection": "earliest_scheduled_receipt"}
+            "candidate_launch_count": len(candidates), "selection": "earliest_scheduled_receipt"}
         return result
     except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
         return {"state": "invalid_browser_evidence", "error_type": type(exc).__name__,
                 "launch": str(launcher_path), "strict_exchange_clock_one_second_proven": None}
 
 
-def deadline_assessment(report: dict, target_ms: int) -> dict:
+def deadline_assessment(report: dict, target_ms: int, *, attempts: dict) -> dict:
     """Evaluate real event clocks AS OF the deadline, never replay event time."""
     from stockagent.live.opening_execution_latency import opening_execution_slo
 
     gate = datetime.fromisoformat(report["session_date"] + "T09:00:00+08:00")
-    execution = opening_execution_slo(report["session_date"], report["opening_publication_slo"],
+    deadline = gate + timedelta(milliseconds=target_ms)
+    # The observer may scan well after this deadline. Re-evaluate ORIGINAL
+    # publication facts at its cutoff instead of embedding the later summary
+    # (which could include a 09:00:20 signal in the 11-second assessment).
+    publication = opening_publication_slo(report["session_date"], attempts,
+        report["expected_markets"], observed_at=deadline)
+    execution = opening_execution_slo(report["session_date"], publication,
         report["engine_modes"], report["execution_samples"],
-        observed_at=gate + timedelta(milliseconds=target_ms))
-    publication = report["opening_publication_slo"]
+        observed_at=deadline)
     pub_pass = next(row["passed"] for row in publication["stages"] if row["target_ms"] == target_ms)
     fill_pass = next(row["passed"] for row in execution["stages"] if row["target_ms"] == target_ms)
     trustworthy = not report["evidence_errors"] and report["scope_matches_preopen"]
@@ -1112,6 +1554,7 @@ def deadline_assessment(report: dict, target_ms: int) -> dict:
         "passed": bool(trustworthy and pub_pass and fill_pass),
         "state": "passed" if trustworthy and pub_pass and fill_pass else "missed_or_unverified",
         "evidence_errors": report["evidence_errors"],
+        "journal_evidence": report.get("journal_evidence"),
         "publication": publication, "execution": execution, "source_at_deadline": source,
         "simulation_only": True, "broker_fill_claim": False,
         "measurement_boundary": "native_durable_publication_and_full_paper_targets_not_replay_or_hot_probe"}
@@ -1173,6 +1616,7 @@ def _daily_coverage_summary(report: dict, detail_path: Path) -> dict:
         "expected_markets": report["expected_markets"],
         "scope_matches_preopen": report["scope_matches_preopen"],
         "source_state": source.get("state", "not_observed"),
+        "journal_evidence": report.get("journal_evidence"),
         "requested_count": source.get("requested_count"),
         "malformed_lines": source.get("malformed_lines"),
         "journal_prefix": source.get("journal_prefix"),
@@ -1180,6 +1624,11 @@ def _daily_coverage_summary(report: dict, detail_path: Path) -> dict:
         "combined_session_percent_completion": source.get("combined_session_percent_completion"),
         "providers": {name: {key: row.get(key) for key in keys}
                       for name, row in providers.items()},
+        "stock_futures_opening": report.get("stock_futures_opening"),
+        "native_opening_registration": report.get("native_opening_registration"),
+        "physical_http_by_phase": {phase: {name: group["physical_http_summary"]
+            for name, group in groups.items() if "physical_http_summary" in group}
+            for phase, groups in (source.get("provider_phase_latency") or {}).get("phases", {}).items()},
         "evidence_errors": report["evidence_errors"],
         "detailed_report": str(detail_path),
         "consistency": "same_observed_at_as_detailed_report_verify_before_joining_v1",
@@ -1228,6 +1677,13 @@ def daily_audit(*, session_date: str, state_dir: Path, markets_dir: Path, output
         "observed_at": now.isoformat(), "markets": enabled, "captured_before_open": now < gate}
     scope_path = root / "scope.json"
     if not scope_path.exists():
+        if now < gate and all(row[0] for row in calendars.values()):
+            boundaries = {name: _preopen_prefix(state_dir / name, session_date) for name in _DAY_JOURNALS}
+            sealed_at = now if observed_at is not None else datetime.now(ZoneInfo("Asia/Taipei"))
+            if now <= sealed_at < gate:
+                scope.update(journal_boundaries=boundaries, journals_armed_at=sealed_at.isoformat())
+            else:
+                scope["captured_before_open"] = False
         _atomic_json(scope_path, scope)
     try:
         frozen_scope = json.loads(scope_path.read_text())
@@ -1248,6 +1704,25 @@ def daily_audit(*, session_date: str, state_dir: Path, markets_dir: Path, output
             and captured.astimezone(ZoneInfo("Asia/Taipei")).date().isoformat() == session_date)
     except (KeyError, TypeError, ValueError):
         preopen_clock_valid = False
+    boundaries = {}
+    if "journal_boundaries" in frozen_scope:
+        try:
+            arm = datetime.fromisoformat(frozen_scope["journals_armed_at"])
+            if (not preopen_clock_valid or frozen_scope.get("captured_before_open") is not True
+                    or frozen_scope.get("contract") != scope["contract"]
+                    or frozen_scope.get("session_date") != session_date or arm.tzinfo is None or not captured <= arm < gate
+                    or not isinstance(frozen_scope["journal_boundaries"], dict)
+                    or set(frozen_scope["journal_boundaries"]) != set(_DAY_JOURNALS)):
+                raise ValueError("invalid preopen journal scope")
+            boundaries = frozen_scope["journal_boundaries"]
+            for name, stamp in boundaries.items():
+                if (not isinstance(stamp, dict) or stamp.get("contract") != _PREFIX_CONTRACT
+                        or stamp.get("journal") != name or stamp.get("session_date") != session_date
+                        or stamp.get("state") not in {"sealed", "absent_at_arm"}
+                        or (stamp.get("state") == "sealed" and stamp.get("nonprior_session_rows_at_arm") != 0)):
+                    errors.append("preopen_journal_unverified:" + name)
+        except (KeyError, TypeError, ValueError):
+            errors.append("preopen_journal_clock_or_scope_unverified")
     report = {"schema_version": 1, "session_date": session_date, "observed_at": now.isoformat(),
         "observation_started_at": now.isoformat(),
         "contract": "daily_native_opening_latency_audit_v1", "expected_markets": expected,
@@ -1257,6 +1732,9 @@ def daily_audit(*, session_date: str, state_dir: Path, markets_dir: Path, output
         "scope_receipt": str(scope_path), "calendars": calendars, "evidence_errors": errors,
         "simulation_only": True, "provider_requests": 0, "signal_published": False,
         "ledger_modified": False, "service_restarts": False, "broker_fill_claim": False}
+    from stockagent.live.tw_day_trade_futures_preview import opening_coverage_summary
+    report["stock_futures_opening"] = opening_coverage_summary(
+        state_dir, session=now.astimezone(ZoneInfo("Asia/Taipei")).date(), observed=now)
     # Keep the real owner's preparation evidence before the next day/restart
     # overwrites its latest status. This is context, not a substitute for the
     # original publication/fill clocks or an additional historical SLO gate.
@@ -1274,6 +1752,7 @@ def daily_audit(*, session_date: str, state_dir: Path, markets_dir: Path, output
             # A sampled last heartbeat ACK RTT is advisory and its ACK age is
             # unknown; it must never be substituted for actual opening SLOs.
             "discord_gateway": owner.get("discord_gateway"),
+            "cuda_allocator": _cuda_allocator_observation(owner.get("cuda_allocator")),
             "live_implementation_admission": owner.get("live_implementation_admission"),
             "startup_inference_warmup": warm,
             "same_owner_resident_warmup_declared": bool(warm.get("run_id") == owner["run_id"]
@@ -1290,8 +1769,12 @@ def daily_audit(*, session_date: str, state_dir: Path, markets_dir: Path, output
         report["state"] = "armed" if report["scope_matches_preopen"] and not errors else "scope_unverified"
     else:
         revision_rows = []
-        attempts, malformed = read_attempts(state_dir / "opening_signal_latency.jsonl", session_date,
-                                             revision_rows=revision_rows)
+        journals = report["journal_evidence"] = {k: {} for k in _DAY_JOURNALS}
+        previous = _last_journal_proofs(root, session_date)
+        attempts_path, execution_path = _DAY_JOURNALS
+        attempts, malformed = _attempt_rows(_daily_journal_lines(state_dir / attempts_path,
+            boundaries.get(attempts_path), session_date, journals[attempts_path], previous.get(attempts_path)),
+            session_date, revision_rows)
         if malformed:
             errors.append(f"malformed_attempt_rows:{malformed}")
         try:
@@ -1303,18 +1786,24 @@ def daily_audit(*, session_date: str, state_dir: Path, markets_dir: Path, output
             if not isinstance(report["engine_modes"], dict):
                 raise ValueError("invalid engine modes")
             report["execution_samples"] = []
-            with (state_dir / "execution_latency.jsonl").open() as handle:
-                for line in handle:
-                    try:
-                        row = json.loads(line)
-                        if isinstance(row, dict) and row.get("session_date") == session_date:
-                            report["execution_samples"].append(row)
-                    except ValueError:
-                        errors.append("malformed_execution_row")
+            for line in _daily_journal_lines(state_dir / execution_path, boundaries.get(execution_path),
+                                            session_date, journals[execution_path], previous.get(execution_path)):
+                try:
+                    if _journal_session(line) == session_date:
+                        report["execution_samples"].append(json.loads(line))
+                except (TypeError, ValueError):
+                    errors.append("malformed_execution_row")
         except (OSError, KeyError, TypeError, ValueError) as exc:
             errors.append("engine_evidence_" + type(exc).__name__)
             report.setdefault("engine_modes", {})
             report.setdefault("execution_samples", [])
+        for name, journal in journals.items():
+            if journal.get("state") != "read":
+                errors.append(f"journal_evidence:{name}:{journal.get('reason', 'not_observed')}")
+                if name == attempts_path:
+                    attempts, revision_rows = {}, []
+                else:
+                    report["execution_samples"] = []
         snapshot_root = Path(os.getenv("STOCKAGENT_TW_OPENING_SNAPSHOT_ROOT") or "artifacts/live/tw_opening_snapshots")
         receipt_path = snapshot_root / (session_date + ".json")
         try:
@@ -1339,6 +1828,9 @@ def daily_audit(*, session_date: str, state_dir: Path, markets_dir: Path, output
         report["observed_at"] = evidence_completed.isoformat()
         report["opening_publication_slo"] = opening_publication_slo(
             session_date, attempts, expected, observed_at=evidence_completed)
+        report["native_opening_registration"] = native_opening_registration(
+            session_date, report["opening_publication_slo"], report["engine_modes"],
+            report["execution_samples"], observed_at=evidence_completed)
         report["browser_end_to_end"] = _scheduled_browser_observation(
             session_date, report["opening_publication_slo"], report["execution_samples"],
             observed_at=evidence_completed, browser_root=ROOT / "artifacts/operations/tw_opening_browser")
@@ -1348,10 +1840,14 @@ def daily_audit(*, session_date: str, state_dir: Path, markets_dir: Path, output
             "failed_count": stats["failed_count"],
             "first_failure": {key: stats["first"].get(key) for key in ("error_type", "failure_stage", "recorded_at")},
             "ready": [{key: row.get(key) for key in ("run_id", "signal_id", "signal_ready_at", "artifact_published_at",
+                "model_admission_at_request", "model_admission_priority",
+                "prefetch_age_at_model_admission_ms", "prefetch_cache_only_refresh_ms",
                 "stages", "input_preparation_stages_ms", "post_inference_format_steps_ms",
-                "post_inference_format_steps_contract", "price_receipt_timing")} for row in stats["ready"]]}
+                "post_inference_format_steps_contract", "price_receipt_timing",
+                "cuda_forward_stages", "dense_input_transport", "factorized_input_transport")}
+                for row in stats["ready"]]}
             for market, stats in attempts.items()}
-        report["deadlines"] = [deadline_assessment(report, target)
+        report["deadlines"] = [deadline_assessment(report, target, attempts=attempts)
             for target in (1000, 5000, 10000, 11000, 20000, 30000)
             if evidence_completed >= gate + timedelta(milliseconds=target)]
         for deadline in report["deadlines"]:
@@ -1424,6 +1920,7 @@ def main() -> int:
     revision_rows = []
     report["real_opening_attempts"], report["malformed_attempt_rows"] = read_attempts(
         path, args.session_date, revision_rows=revision_rows)
+    report["malformed_attempt_boundary"] = "unscoped_full_retained_journal_not_attributed_to_selected_session"
     report["revision_event_count"] = len(revision_rows)
     configured_modes = [cfg for cfg in bot._market_configs().values()
         if cfg.day_trade_simulation_enabled and bot._market_enabled(cfg)]

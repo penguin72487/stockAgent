@@ -66,6 +66,48 @@ def baseline(root: Path) -> dict:
     return result
 
 
+def reuse_baseline(source_root: Path, target_root: Path) -> dict:
+    """Share one exact pre-append hash pass across candidates of the same ledger.
+
+    Reuse is allowed only before *any* journal has grown or changed identity.
+    Each target still pins its own sources, and post-apply verification hashes
+    the original prefix independently. This avoids repeatedly reading the
+    large signal journal just to establish an identical starting point.
+    """
+    source_root, target_root = source_root.resolve(), target_root.resolve()
+    if source_root == target_root:
+        raise RuntimeError("baseline reuse requires distinct operation roots")
+    source_manifest = repair._object(source_root / "ledger_repair_manifest.json")
+    target_manifest = repair._object(target_root / "ledger_repair_manifest.json")
+    if (source_manifest.get("status") != "candidate_validated_not_applied"
+            or target_manifest.get("status") != "candidate_validated_not_applied"
+            or source_manifest.get("live_dir") != target_manifest.get("live_dir")):
+        raise RuntimeError("baseline reuse requires two unapplied candidates on the same ledger")
+    repair._assert_source_pins(source_manifest["source_pins"])
+    repair._assert_source_pins(target_manifest["source_pins"])
+    source_path = source_root / "journal_prefix_baseline.json"
+    if (target_root / "journal_prefix_baseline.json").exists():
+        raise RuntimeError("target baseline already exists")
+    proof = repair._object(source_path)
+    names = ("signals.jsonl", "orders.jsonl", "fills.jsonl", "marks.jsonl", "events.jsonl")
+    if (proof.get("status") != "captured_before_apply"
+            or proof.get("market") != source_manifest["market"]
+            or set(proof.get("journals") or {}) != set(names)):
+        raise RuntimeError("source baseline does not match its candidate")
+    live = Path(target_manifest["live_dir"])
+    for name in names:
+        record = proof["journals"][name]
+        stat = (live / name).stat()
+        if ((stat.st_dev, stat.st_ino, stat.st_size)
+                != (record["device"], record["inode"], record["prefix_bytes"])):
+            raise RuntimeError(f"ledger changed since shared baseline: {name}")
+    result = {**proof, "market": target_manifest["market"],
+              "recorded_at": datetime.now(repair.TAIPEI).isoformat(),
+              "reused_from": str(source_path), "reused_from_sha256": repair._sha256(source_path)}
+    repair._atomic_json(target_root / "journal_prefix_baseline.json", result)
+    return result
+
+
 def _api(base: str, path: str, params: dict) -> dict:
     response = requests.get(f"{base.rstrip('/')}/{path}", params=params, timeout=(10, 40))
     response.raise_for_status()
@@ -76,8 +118,10 @@ def _api(base: str, path: str, params: dict) -> dict:
 
 
 def source_no_trade_minutes(files: list[dict], day: str) -> dict[str, set[str]]:
-    """Explicit zero-volume source rows are not missing price observations."""
+    """Zero-volume source rows or an exact, reconciled board-lot tape."""
     result: dict[str, set[str]] = {}
+    start = datetime.fromisoformat(f"{day}T09:01")
+    grid = {(start + timedelta(minutes=i)).isoformat()[:16] for i in range(270)}
     for source in files:
         frame = pl.read_parquet(source["path"])
         if not {"ts", "symbol", "volume_shares", "Amount"} <= set(frame.columns):
@@ -86,6 +130,20 @@ def source_no_trade_minutes(files: list[dict], day: str) -> dict[str, set[str]]:
             stamp = row["ts"]
             if stamp.date().isoformat() == day:
                 result.setdefault(stamp.isoformat()[:16], set()).add(str(row["symbol"]))
+        reconciled = set(source.get("reconciled_no_trade_symbols", []))
+        if reconciled:
+            if not reconciled <= set(source["symbols"]):
+                raise RuntimeError("reconciled source extends outside the selected tape")
+            positive = frame.filter((pl.col("volume_shares") > 0) & pl.col("symbol").is_in(sorted(reconciled)))
+            by_symbol = {symbol: set() for symbol in reconciled}
+            for symbol, stamp in positive.select("symbol", "ts").iter_rows():
+                if stamp.date().isoformat() == day:
+                    by_symbol[symbol].add(stamp.isoformat()[:16])
+            for symbol, occupied in by_symbol.items():
+                if not occupied:
+                    raise RuntimeError(f"reconciled source does not contain any prints: {symbol}")
+                for minute in grid - occupied:
+                    result.setdefault(minute, set()).add(symbol)
     return result
 
 
@@ -204,6 +262,9 @@ def verify_published_fill_accounting(mode: dict, fills: list[dict], *, day: str,
     totals = defaultdict(lambda: defaultdict(float))
     volume_used = defaultdict(int)
     selected = {row["signal_id"]: row for row in plan["versions"] if row["effective_entry_at"]}
+    later_opening = repair._opening_minute_coverage(datetime.fromisoformat(day).date(), bars)[
+        "first_positive_minute_after_0901"]
+    later_opening_entries = {}
     source_ids = {position["signal_id"]: (position.get("signal_id") or "").split(":published-minute-repair:")[0]
                   for position in positions.values()}
     terminal_prices = {}
@@ -234,6 +295,15 @@ def verify_published_fill_accounting(mode: dict, fills: list[dict], *, day: str,
         if is_entry and (at < datetime.fromisoformat(source["effective_entry_at"])
                          or at.time() >= repair.time(13, 20)):
             raise RuntimeError("entry violates publication/full-minute/exit priority clock")
+        symbol = str(position["symbol"])
+        if is_entry and (first_bar := later_opening.get(symbol)) is not None:
+            if at < datetime.fromisoformat(first_bar):
+                raise RuntimeError(f"opening entry precedes first positive-volume minute: {symbol}/{key}")
+            if (fill.get("counterfactual_minute_sweep_fill") is not True
+                    or datetime.fromisoformat(fill["quote_at"]) != at):
+                raise RuntimeError(f"late opening entry lacks its exact source minute: {symbol}/{key}")
+            if fill["purpose"] == "entry":
+                later_opening_entries.setdefault(symbol, at.isoformat())
         terminal = fill.get("purpose") in {"13_30_terminal_ledger_flatten", "official_close_reconciliation",
                                           "13_30_unlimited_close_paper_settlement",
                                           "13_33_delayed_close_paper_settlement"}
@@ -380,6 +450,26 @@ def verify_published_fill_accounting(mode: dict, fills: list[dict], *, day: str,
                        (datetime.fromisoformat(reference["reference_observed_at"]) < datetime.fromisoformat(position["entry_at"]))
                     or position.get("status") != "nontrade_book_settled"):
                 raise RuntimeError(f"invalid nontrade settlement provenance or event: {symbol}")
+            expense = details.get("research_close_expense")
+            if int(position["signed_shares"]) == 0 and position["side"] == "short" and float(
+                    mode.get("research_short_limit_up_close_penalty_rate") or 0) > 0:
+                if not isinstance(expense, dict) or (expense.get("cost") or {}).get("amount_twd") != 0:
+                    raise RuntimeError("nontrade short research cost lacks exact zero-cost proof")
+                from scripts.audit_tw_day_trade_margin_replay import _verify_research_close_source
+                envelope = {"session_date": day, "symbol": symbol, "quantity": qty,
+                    "side": "buy_to_cover", "price": expected_proof["price"],
+                    "fill_at": details["accounting_at"],
+                    "purpose": "13_30_unlimited_close_paper_settlement",
+                    "research_close_expense": expense}
+                amount, sources = _verify_research_close_source(
+                    envelope, expense.get("source_context"),
+                    rate=float(mode["research_short_limit_up_close_penalty_rate"]),
+                    expected_used=0)
+                if amount != 0 or any(repair._sha256(Path(path)) != digest
+                                      for path, digest in sources.items()):
+                    raise RuntimeError("nontrade short research zero-cost source changed")
+            elif expense is not None:
+                raise RuntimeError("unexpected nontrade research expense")
             rate = float(position["sell_fee_rate" if position["side"] == "long" else "buy_fee_rate"])
             assumed_fee = qty * float(reference["reference_price"]) * (rate - float(position.get("commission_rebate_rate") or 0))
             if not math.isclose(float(details["assumed_exit_fee_and_tax_twd"]), assumed_fee, rel_tol=1e-10, abs_tol=1e-6):
@@ -418,6 +508,11 @@ def verify_published_fill_accounting(mode: dict, fills: list[dict], *, day: str,
         raise RuntimeError("daily realized PnL/closed inventory does not reconcile")
     return {"position_cohorts": len(positions), "entry_shares": entry_shares, "exit_shares": exit_shares,
             "net_fees_and_tax_twd": fees,
+            **({"opening_fallback_observed_clocks": {
+                symbol: {"first_positive_bar_at": later_opening[symbol], "first_simulated_entry_at": entry_at,
+                         "simulation_replay": True}
+                for symbol, entry_at in sorted(later_opening_entries.items())
+            }} if later_opening_entries else {}),
             **({"nontrade_settlement_shares": nontrade_shares,
                 "nontrade_settlement_positions": len(settlements),
                 "session_bookkeeping_net_pnl_twd": realized,
@@ -425,6 +520,170 @@ def verify_published_fill_accounting(mode: dict, fills: list[dict], *, day: str,
                {"session_realized_net_pnl_twd": realized}),
             "original_tp_sl_guards_verified": True, "shared_minute_capacity_verified": True,
             "publication_and_full_minute_clocks_verified": True}
+
+
+def _verify_refreshed_daily_reference(manifest: dict, pin: dict) -> dict:
+    """Accept a moving daily alias only when pinned session values are equal.
+
+    Publication may advance the logical ``.source.json`` pointer after a
+    completed replay. The original immutable generation and every part stay
+    pinned; only its later download timestamp may differ for the selected day.
+    No price, volume, legal-limit or source URL difference is waived.
+    """
+    from stockagent.data import polars_io
+
+    sidecar = Path(pin["path"]).resolve(strict=True)
+    logical = sidecar.with_name(sidecar.name.removesuffix(".source.json"))
+    dataset = logical.name
+    if dataset not in {"twse_daily_ohlcv.parquet", "tpex_daily_ohlcv.parquet"}:
+        raise RuntimeError("unexpected refreshed daily reference")
+    observed_sha = repair._sha256(sidecar)
+    reference = repair._object(sidecar)
+    if (reference.get("contract") != "provider_working_parquet_reference_v1"
+            or reference.get("logical_name") != dataset
+            or reference.get("source_identity") != {
+                "contract": "provider_native_working_table_v1",
+                "root": "data_tw_public", "logical_name": dataset}):
+        raise RuntimeError("daily reference changed provider or logical identity")
+    selected = (sidecar.parent / str(reference["source_path"])).resolve(strict=True)
+    if (not selected.is_relative_to(sidecar.parent)
+            or repair._sha256(selected) != reference["source_sha256"]):
+        raise RuntimeError("current daily reference generation is not authenticated")
+    pinned = {str(Path(row["path"]).resolve()): row["sha256"]
+              for row in manifest["source_pins"]}
+    sessions = []
+    for session in manifest["sessions"]:
+        old_lineage = next((value for alias, value in session["official_daily_lineages"].items()
+            if Path(alias).resolve() == logical), None)
+        if old_lineage is None or old_lineage.get("kind") != "partitioned":
+            raise RuntimeError("pinned daily session lineage is absent")
+        files = old_lineage["files"]
+        old_parts = []
+        for item in files:
+            old_path = (logical.parent / item["path"]).resolve(strict=True)
+            if (not old_path.is_relative_to(logical.parent)
+                    or pinned.get(str(old_path)) != item["sha256"]):
+                raise RuntimeError("old immutable daily generation is not completely pinned")
+            if old_path.suffix == ".parquet":
+                old_parts.append(old_path)
+        if not old_parts:
+            raise RuntimeError("pinned daily generation has no parquet parts")
+        day = session["session_date"]
+        original = pl.scan_parquet(old_parts).filter(pl.col("date") == day).collect()
+        current = polars_io.scan_parquet(logical).filter(pl.col("date") == day).collect()
+        values = [column for column in original.columns if column != "_downloaded_at_utc"]
+        if (not values or original.height == 0 or original.columns != current.columns
+                or original.height != current.height):
+            raise RuntimeError(f"official daily values changed for replay session {day}: {dataset}")
+        exact = original.select(values).sort(values).equals(current.select(values).sort(values))
+        turnover_changes = 0
+        metadata_changes = 0
+        if not exact:
+            # Official daily references may gain post-close odd-lot turnover
+            # after this already-applied minute replay. Opening/closing prices,
+            # legal-limit inputs, identities and no-trade classification must
+            # remain identical; only monotone volume/count/amount additions
+            # can be outside the replay's economic dependency set.
+            turnover = {"成交股數", "成交筆數", "成交金額"}
+            non_execution = {"本益比"}
+            stable = [column for column in values if column not in turnover | non_execution]
+            symbol = "證券代號" if dataset.startswith("twse") else "代號"
+            if (not turnover <= set(values) or symbol not in stable
+                    or original.select(pl.col(symbol).is_duplicated().any()).item()
+                    or current.select(pl.col(symbol).is_duplicated().any()).item()
+                    or not original.select(stable).sort(stable).equals(
+                        current.select(stable).sort(stable))):
+                raise RuntimeError(f"official daily values changed for replay session {day}: {dataset}")
+            old = original.select(symbol, *[
+                pl.col(column).cast(pl.String).str.replace_all(",", "")
+                .cast(pl.Int64, strict=False).alias("old_" + column)
+                for column in sorted(turnover)])
+            new = current.select(symbol, *[
+                pl.col(column).cast(pl.String).str.replace_all(",", "")
+                .cast(pl.Int64, strict=False).alias("new_" + column)
+                for column in sorted(turnover)])
+            joined = old.join(new, on=symbol, how="inner", validate="1:1")
+            if joined.height != original.height:
+                raise RuntimeError(f"official daily symbols changed for replay session {day}: {dataset}")
+            if "本益比" in values:
+                ratios = original.select(symbol, pl.col("本益比").alias("old_ratio")).join(
+                    current.select(symbol, pl.col("本益比").alias("new_ratio")),
+                    on=symbol, how="inner", validate="1:1")
+                metadata_changes = ratios.filter(
+                    pl.col("old_ratio").cast(pl.String).fill_null("")
+                    != pl.col("new_ratio").cast(pl.String).fill_null("")).height
+            changed = pl.lit(False)
+            for column in sorted(turnover):
+                before, after = pl.col("old_" + column), pl.col("new_" + column)
+                invalid = ((before.is_null() != after.is_null())
+                           | (before.is_not_null() & ((before < 0) | (after < before)
+                              | ((before == 0) != (after == 0)))))
+                if joined.select(invalid.any()).item():
+                    raise RuntimeError(f"official daily turnover classification changed for {day}: {dataset}")
+                changed = changed | (before != after).fill_null(False)
+            turnover_changes = joined.select(changed.sum()).item()
+            if not turnover_changes and not metadata_changes:
+                raise RuntimeError(f"unexplained official daily revision for {day}: {dataset}")
+        sessions.append({"session_date": day, "rows": original.height,
+                         "all_columns_except_download_receipt_identical": exact,
+                         "retained_price_and_identity_fields_identical": True,
+                         "monotone_turnover_change_rows": turnover_changes,
+                         "non_execution_pe_ratio_change_rows": metadata_changes})
+    if repair._sha256(sidecar) != observed_sha:
+        raise RuntimeError("daily reference changed during verification")
+    return {"dataset": dataset, "original_reference_sha256": pin["sha256"],
+            "current_reference_sha256": observed_sha,
+            "current_generation_path": str(selected),
+            "current_generation_sha256": reference["source_sha256"],
+            "sessions": sessions,
+            "original_reference_bytes_unchanged_claim": False}
+
+
+def _verify_extended_price_limit_snapshot(manifest: dict, pin: dict) -> dict:
+    """Accept only an exact preserved old snapshot plus new symbol rows."""
+    source = Path(pin["path"]).resolve(strict=True)
+    day = source.stem
+    datetime.fromisoformat(day)
+    if (source.parent.name != "tw_price_limits"
+            or day not in {session["session_date"] for session in manifest["sessions"]}):
+        raise RuntimeError("unexpected extended price-limit snapshot")
+    root = Path(manifest["operation_root"]).resolve(strict=True)
+    archive_dir = root / f"accepted_source_snapshots_{day.replace('-', '')}"
+    archive = archive_dir / source.name
+    if (not archive.is_file() or archive.resolve().parent != archive_dir.resolve()
+            or repair._sha256(archive) != pin["sha256"]):
+        raise RuntimeError("original price-limit snapshot was not preserved exactly")
+    observed_sha = repair._sha256(source)
+    old, current = pl.read_parquet(archive), pl.read_parquet(source)
+    if (old.schema != current.schema or not {"symbol", "trading_date", "reference_price",
+            "upper_limit_price", "lower_limit_price", "prepared_at", "source"} <= set(old.columns)
+            or old.height < 1 or current.height <= old.height
+            or old.select(pl.col("symbol").is_duplicated().any()).item()
+            or current.select(pl.col("symbol").is_duplicated().any()).item()
+            or set(old["trading_date"].to_list()) != {day}
+            or set(current["trading_date"].to_list()) != {day}):
+        raise RuntimeError("price-limit source was not an exact same-day extension")
+    old_symbols = set(old["symbol"].to_list())
+    retained = current.filter(pl.col("symbol").is_in(sorted(old_symbols)))
+    addition = current.filter(~pl.col("symbol").is_in(sorted(old_symbols)))
+    if (retained.height != old.height or not retained.sort("symbol").equals(old.sort("symbol"))
+            or addition.height != current.height - old.height):
+        raise RuntimeError("original price-limit rows changed during extension")
+    for row in addition.iter_rows(named=True):
+        reference, upper, lower = (float(row[key]) for key in (
+            "reference_price", "upper_limit_price", "lower_limit_price"))
+        if (not all(math.isfinite(value) for value in (reference, upper, lower))
+                or not 0 < lower <= reference <= upper
+                or row["source"] != "twse_tpex:mis_static_limits"
+                or not row["prepared_at"]):
+            raise RuntimeError("new price-limit row lacks executable official bounds")
+    if repair._sha256(source) != observed_sha:
+        raise RuntimeError("price-limit snapshot changed during extension verification")
+    return {"session_date": day, "original_snapshot_sha256": pin["sha256"],
+        "archived_original_path": str(archive), "current_snapshot_sha256": observed_sha,
+        "original_rows_preserved_exactly": old.height,
+        "added_symbols": sorted(addition["symbol"].to_list()),
+        "original_path_bytes_unchanged_claim": False}
 
 
 def verify_applied_source_provenance(manifest: dict) -> dict:
@@ -444,6 +703,8 @@ def verify_applied_source_provenance(manifest: dict) -> dict:
                 references[proof["raw_path"]] = (session["session_date"], dataset, proof)
     fields = ["date", "證券代號", "證券名稱", "暫停現股賣出後現款買進當沖註記"]
     refreshed = []
+    refreshed_daily = []
+    extended_price_limits = []
     archived_code = []
     exact = 0
     for pin in manifest["source_pins"]:
@@ -465,6 +726,13 @@ def verify_applied_source_provenance(manifest: dict) -> dict:
                     "archived_path": str(archive), "current_source_sha256": repair._sha256(Path(pin["path"])),
                     "original_path_bytes_unchanged_claim": False})
                 continue
+        if Path(pin["path"]).name in {
+                "twse_daily_ohlcv.parquet.source.json", "tpex_daily_ohlcv.parquet.source.json"}:
+            refreshed_daily.append(_verify_refreshed_daily_reference(manifest, pin))
+            continue
+        if Path(pin["path"]).parent.name == "tw_price_limits" and Path(pin["path"]).suffix == ".parquet":
+            extended_price_limits.append(_verify_extended_price_limit_snapshot(manifest, pin))
+            continue
         reference = references.get(pin["path"])
         if reference is None or reference[2]["raw_sha256"] != pin["sha256"]:
             raise RuntimeError(f"repair source changed: {pin['path']}")
@@ -492,7 +760,10 @@ def verify_applied_source_provenance(manifest: dict) -> dict:
                           "original_raw_bytes_unchanged_claim": False,
                           "dated_rule_values_unchanged": True})
     return {"source_pins_total": len(manifest["source_pins"]), "byte_identical_source_pins": exact,
-            "mutable_official_reference_refreshes": refreshed, "archived_original_code_pins": archived_code}
+            "mutable_official_reference_refreshes": refreshed,
+            "mutable_daily_reference_refreshes": refreshed_daily,
+            "extended_price_limit_snapshots": extended_price_limits,
+            "archived_original_code_pins": archived_code}
 
 
 def accounting_matches(actual: dict, expected: dict) -> bool:

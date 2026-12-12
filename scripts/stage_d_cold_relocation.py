@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import sys
 import time
@@ -276,7 +277,8 @@ def recover_fast_result(plan: dict, *, destination: Path) -> dict:
     return result
 
 
-def stage_fast(plan: dict, *, cold: Path, destination: Path, progress=None, resume=False) -> dict:
+def stage_fast(plan: dict, *, cold: Path, destination: Path, progress=None, resume=False,
+               stream_progress=None) -> dict:
     """Copy existing encoded objects once; no backup or destination reread."""
     if destination.is_symlink() or destination.resolve() != destination:
         raise SnapshotError('fast E destination is redirected')
@@ -331,8 +333,11 @@ def stage_fast(plan: dict, *, cold: Path, destination: Path, progress=None, resu
         target = destination/'cold'/row['relative']
         target.parent.mkdir(parents=True, exist_ok=True)
         partial = target.with_name(target.name+'.partial')
+        sealed_bytes = sum(item['bytes'] for item in written)
+        stream_options = ({'progress': lambda size: stream_progress(len(written), sealed_bytes+size)}
+                          if stream_progress is not None else {})
         copy_verified_bytes(source, partial, expected_sha256=row['sha256'],
-                            expected_bytes=row['bytes'], native_windows_io=True)
+                            expected_bytes=row['bytes'], native_windows_io=True, **stream_options)
         if not stream_repack._generation_matches(source, row['signature'], list(signature(source))):
             raise SnapshotError('cold object changed after E staging')
         os.rename(partial, target)
@@ -354,9 +359,10 @@ def stage_fast(plan: dict, *, cold: Path, destination: Path, progress=None, resu
             'complete_dataset_reconstructed': False, 'destination_independent_readback': False}
 
 
-def staged_names(root: Path) -> frozenset[str]:
+def staged_names(root: Path, *, deferred: list[dict] | None = None) -> frozenset[str]:
     """Avoid recopying completed E batches and retain interrupted payloads."""
     from scripts.retire_staged_cold_objects import closed_E_handoff
+    from stockagent.data_sync.staged_zip_recipe import StagedRecoveryGenerationChanged
     names = set()
     for plan_path in root.glob('*.plan.json'):
         key = plan_path.name.removesuffix('.plan.json')
@@ -365,7 +371,14 @@ def staged_names(root: Path) -> frozenset[str]:
         result_path = root/(key+'.result.json')
         if result_path.exists() or result_path.is_symlink():
             result = _stable_json(result_path)
-            closed_E_handoff(plan, result, destination)
+            try:
+                closed_E_handoff(plan, result, destination)
+            except StagedRecoveryGenerationChanged as error:
+                if deferred is None:
+                    raise
+                # Keep these exact names out of new staging. This is not a
+                # fresh recovery proof and must not authorize their retirement.
+                deferred.append({'plan_identity_sha256': key, 'reason': str(error)})
             names.update(row['relative'] for row in plan['objects'])
         elif destination.exists():
             # Preserve the unfinished bytes for later repair, and allow other
@@ -386,6 +399,15 @@ def main() -> int:
     from stockagent.data_sync.cold_primary import _check_d_primary_mount
     _check_d_primary_mount(COLD)
     config = volume.configuration()
+    reserve = config['minimum_free_bytes']
+    if args.automatic and args.handoff:
+        from stockagent.data_sync import packed_archive_headroom, packed_object_placement
+        placement_policy = packed_object_placement.load_policy()
+        request = packed_archive_headroom.workspace_request(placement_policy) if placement_policy else None
+        reserve = max(reserve, volume.background_write_reserve(config))
+        if request:
+            reserve = max(reserve, request['available_bytes'])
+    control_bytes = 256 * 1024**2
     migration = volume.path('migration', create=True)
     root = migration/'d-cold-object-staging-v1'
     root.mkdir(mode=0o700, exist_ok=True)
@@ -432,10 +454,11 @@ def main() -> int:
             key = plan['identity_sha256']
             destination, result_path = root/(key+'.payload'), root/(key+'.result.json')
             controls = migration/'provider-state-temporary-20261103/capacity-leases'
-            budget = plan['bytes'] + 256 * 1024**2
+            budget = plan['bytes'] + control_bytes
             with reserve_capacity(controls, key=key, maximum_growth_bytes=budget,
-                    capacity_bytes=2**63-1, minimum_free_bytes=config['minimum_free_bytes']) as lease:
-                volume.admit(budget + lease['other_reserved_growth_bytes'], c=config)
+                    capacity_bytes=2**63-1, minimum_free_bytes=reserve) as lease:
+                volume.admit(budget + lease['other_reserved_growth_bytes'] +
+                             reserve-config['minimum_free_bytes'], c=config)
                 status('copying', plan_identity_sha256=key, files_total=plan['files'],
                        bytes_total=plan['bytes'], files_completed=0, bytes_written=0)
                 def progress(files, size):
@@ -491,11 +514,26 @@ def main() -> int:
                     deferred.append({'plan_identity_sha256': key, 'reason': str(error)[:200]})
                     atomic_write_json(root/'scheduler-deferred.json', {'contract': CONTRACT+'.deferred',
                         'observed_at_epoch': time.time(), 'items': deferred}, durable=True)
-        excluded = staged_names(root)
+        limit = args.max_gib * 1024**3
+        if reserve > config['minimum_free_bytes']:
+            available = shutil.disk_usage(migration).free
+            limit = min(limit, available-reserve-control_bytes)
+            if limit <= 0:
+                status('waiting_E_headroom', available_E_bytes=available,
+                       required_E_bytes=reserve+control_bytes)
+                return 0
+        excluded = staged_names(root, deferred=deferred if args.automatic else None)
+        if deferred:
+            atomic_write_json(root/'scheduler-deferred.json', {'contract': CONTRACT+'.deferred',
+                'observed_at_epoch': time.time(), 'items': deferred}, durable=True)
         try:
-            plan = select(CATALOG, OBSERVATION, None, args.max_gib * 1024**3, excluded=excluded)
+            plan = select(CATALOG, OBSERVATION, None, limit, excluded=excluded)
         except SnapshotError as error:
             if args.automatic and str(error) == 'no unstaged object fits this bounded staging wave':
+                if limit < args.max_gib * 1024**3:
+                    status('waiting_E_headroom', available_E_bytes=available,
+                           required_E_bytes=reserve+control_bytes, deferred_handoffs=len(deferred))
+                    return 0
                 partial = sum(1 for path in root.glob('*.plan.json')
                               if (root/(path.name.removesuffix('.plan.json')+'.payload')).exists()
                               and not (root/(path.name.removesuffix('.plan.json')+'.result.json')).exists())

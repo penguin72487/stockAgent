@@ -1,6 +1,6 @@
 # 遠端編輯效能
 
-`settings.json` 將專案根目錄的 `data_*`、`artifacts`、`artifacts_*`
+`settings.json` 將專案根目錄的 `data_*`、隱藏舊資料 `.data_*`、`artifacts`、`artifacts_*`
 排除於 VS Code 檔案探索、遞迴監看與預設全文搜尋；Python 快取與虛擬環境
 另排除於監看及預設全文搜尋。
 根目錄限定的規則會保留 `configs/data_sync`、程式碼、測試與文件的監看。
@@ -11,6 +11,27 @@ VS Code 原有的 Git 等預設排除規則仍由設定合併保留。
 `files.exclude` 所匹配的內容。需要搜尋輸出或資料時，在搜尋面板關閉
 「Use Exclude Settings and Ignore Files」，並指定狹窄的搜尋路徑。
 移除對應設定項目即可恢復原來的監看與搜尋範圍。
+
+## 2026-11-12：排除隱藏舊資料與過期監看要求
+
+`.data_finmind.pre-e-20261103` 等隱藏舊資料不匹配 `data_*`。
+`files.exclude` 和 `search.exclude` 新增 `.data_*/**`，TypeScript 的監看
+排除同步涵蓋這些目錄。原生監看器另以 `**/.data_*` 和 `**/.data_*/**`
+同時排除目錄本身與內容；只排除內容仍會建立該目錄的監看。
+
+當輪執行中的 VS Code 已讀回新設定，但原負責者仍保留同一工作區的兩份
+遞迴監看要求，其中一份沿用舊排除。單純重建子程序會重播過期要求。
+已將該份要求同步到已保存的新排除，再由原監看器重建；其他監看範圍與
+extension host 保持連續。後續開啟工作區由這份設定建立新的排除範圍。
+
+正式視窗的 npm `findFiles` 探索約 0.49 秒完成，保留兩個有效套件，
+`npm.autoDetect` 仍為 `on`。新 watcher 的三個五秒取樣約 0–0.004 核、
+來源讀取 0 MiB/s、RAM 約 60 MiB；修正前另一次五秒取樣約 0.55 核、
+5.02 MiB/s、RAM 約 1,742 MiB。這是指定程序的前後觀察，不是整機受控測速。
+已核對 30 個隱藏舊資料根目錄都沒有原生監看；程式、測試、文件、
+`configs/data_sync`、`.vscode` 與 `.agents` 仍被監看。
+原始設定、執行中設定、完整搜尋結果與程序證據見
+[本輪修正紀錄](../artifacts/operations/vscode_hidden_data_exclusion_20261112/report.md)。
 
 ## 2026-10-27：npm 套件探索仍在掃描資料樹
 

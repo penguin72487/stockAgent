@@ -16,16 +16,38 @@ fi
 # the existing policy floor; exit 75 leaves retrying to the original timer.
 run_fintech_python "$repo_root/scripts/check_acquisition_capacity.py" --path "$repo_root"
 
+refresh_scope="${1:-daily}"
+if [[ "$refresh_scope" == "crypto-daily" ]]; then
+  # The minute writers remain independently scheduled. Read their sealed
+  # generations after UTC midnight; this scope never constructs an API client.
+  pids=()
+  for provider in binance okx bybit; do
+    POLARS_MAX_THREADS=2 OMP_NUM_THREADS=2 run_fintech_python -m downloader.materialize_ohlcv_daily \
+      --input-dir "data_${provider}/1m" --output-dir "data_${provider}/daily" \
+      --provider "$provider" --workers 3 --immutable-source-snapshot \
+      --lock-timeout-seconds "${CRYPTO_DAILY_LOCK_WAIT_SECONDS:-360}" &
+    pids+=("$!")
+  done
+  result=0
+  for pid in "${pids[@]}"; do
+    if wait "$pid"; then continue; else rc=$?; fi
+    if (( rc != 75 )); then result=1; elif (( result == 0 )); then result=75; fi
+  done
+  exit "$result"
+fi
+
 if [[ -f "$repo_root/.env" ]]; then
-  set -a
-  # shellcheck disable=SC1091
-  source "$repo_root/.env"
-  set +a
+  # Only runner settings belong in every child. Provider clients load their own keys.
+  exec {settings_fd}< <(run_fintech_python -m scripts.registered_refresh_settings)
+  settings_pid=$!
+  mapfile -d '' -t refresh_settings <&"$settings_fd"
+  exec {settings_fd}<&-
+  wait "$settings_pid"
+  if (( ${#refresh_settings[@]} )); then export "${refresh_settings[@]}"; fi
 fi
 
 run_fintech_python "$repo_root/scripts/audit_data_credentials.py"
 
-refresh_scope="${1:-daily}"
 common_env=(
   RUN_MODE=once
   MAX_CYCLES=1
@@ -47,6 +69,7 @@ common_env=(
 case "$refresh_scope" in
   daily)
     exec env "${common_env[@]}" \
+      CRYPTO_SOURCE_LOCK_TIMEOUT_SECONDS="${CRYPTO_BACKGROUND_LOCK_WAIT_SECONDS:-21600}" \
       RUN_ID="registered-daily-$(date -u +%Y%m%dT%H%M%S%NZ)" \
       LOCK_FILE="$repo_root/artifacts/daily_downloader/registered_daily.lock" \
       RUN_LOG_DIR="$repo_root/artifacts/daily_downloader/registered_daily" \
@@ -55,10 +78,10 @@ case "$refresh_scope" in
       YAHOO_ASSETS="us_stocks forex" \
       RUN_FRANKFURTER=1 \
       FRANKFURTER_OUTPUT_DIR="$repo_root/data_forex_frankfurter" \
-      RUN_PEPPERSTONE_GROUPS=1 \
-      RUN_CEX_PERP=1 \
+      RUN_CEX_PERP=0 \
       CRYPTO_TAIL_ONLY=1 \
       CRYPTO_HISTORICAL_FEATURES=0 \
+      RUN_CRYPTO_DAILY_MATERIALIZE=0 \
       RUN_DUNE_CRYPTO_HISTORY=1 \
       RUN_CRYPTO_ETF_HISTORY=1 \
       RUN_FRED_CRYPTO_MACRO=1 \
@@ -73,7 +96,6 @@ case "$refresh_scope" in
       RUN_YAHOO=0 \
       YAHOO_ASSETS="" \
       RUN_FRANKFURTER=0 \
-      RUN_PEPPERSTONE_GROUPS=0 \
       RUN_CEX_PERP=1 \
       CRYPTO_TAIL_ONLY=1 \
       CRYPTO_HISTORICAL_FEATURES=0 \
@@ -86,6 +108,8 @@ case "$refresh_scope" in
       "$repo_root/downloader/run_daily_all_markets.sh"
     ;;
   features)
+    # Bybit's minute collector has no separate historical feature leg.
+    # Its scheduled minute owner already issues this exact request.
     exec env "${common_env[@]}" \
       CRYPTO_SOURCE_LOCK_TIMEOUT_SECONDS="${CRYPTO_BACKGROUND_LOCK_WAIT_SECONDS:-21600}" \
       RUN_ID="registered-features-$(date -u +%Y%m%dT%H%M%S%NZ)" \
@@ -95,8 +119,8 @@ case "$refresh_scope" in
       RUN_YAHOO=0 \
       YAHOO_ASSETS="" \
       RUN_FRANKFURTER=0 \
-      RUN_PEPPERSTONE_GROUPS=0 \
       RUN_CEX_PERP=1 \
+      RUN_BYBIT_PERP=0 \
       CRYPTO_TAIL_ONLY=1 \
       CRYPTO_HISTORICAL_FEATURES=1 \
       OKX_SKIP_FUNDING_ARCHIVE=1 \
@@ -110,9 +134,9 @@ case "$refresh_scope" in
       "$repo_root/downloader/run_daily_all_markets.sh"
     ;;
   backfill)
-    # Full-history symbols hold decoded candle pages and existing Parquet in
-    # memory until each symbol commits. Keep providers parallel without
-    # multiplying daily tail worker counts across three full-history jobs.
+    # A full-history cycle exhausted memory while independent providers held
+    # decoded history at the same time. Keep concurrency inside each active
+    # provider and yield busy writer scopes promptly to the next provider.
     # An explicitly requested crypto-only repair can resume failed exchange
     # groups while the original run still finishes its independent Yahoo work.
     # The provider's own source/writer locks continue to serialize all writes.
@@ -128,7 +152,8 @@ case "$refresh_scope" in
       exit 2
     fi
     exec env "${common_env[@]}" \
-      CRYPTO_SOURCE_LOCK_TIMEOUT_SECONDS="${CRYPTO_BACKGROUND_LOCK_WAIT_SECONDS:-21600}" \
+      DAILY_PARALLEL_GROUPS="${BACKFILL_PARALLEL_PROVIDERS:-0}" \
+      CRYPTO_SOURCE_LOCK_TIMEOUT_SECONDS="${CRYPTO_BACKGROUND_LOCK_WAIT_SECONDS:-30}" \
       RUN_ID="${backfill_id}-$(date -u +%Y%m%dT%H%M%S%NZ)" \
       LOCK_FILE="$backfill_lock" \
       RUN_LOG_DIR="$repo_root/artifacts/daily_downloader/registered_backfill" \
@@ -139,7 +164,6 @@ case "$refresh_scope" in
       YAHOO_HISTORY_START_DATE=1900-01-01 \
       DAILY_STALE_MAX_LAG_DAYS=0 \
       RUN_FRANKFURTER=0 \
-      RUN_PEPPERSTONE_GROUPS=0 \
       RUN_CEX_PERP=1 \
       OKX_WORKERS="${BACKFILL_OKX_WORKERS:-8}" \
       BYBIT_WORKERS="${BACKFILL_BYBIT_WORKERS:-8}" \
@@ -155,7 +179,7 @@ case "$refresh_scope" in
       "$repo_root/downloader/run_daily_all_markets.sh"
     ;;
   *)
-    echo "usage: $0 {daily|intraday|features|backfill}" >&2
+    echo "usage: $0 {daily|intraday|crypto-daily|features|backfill}" >&2
     exit 2
     ;;
 esac

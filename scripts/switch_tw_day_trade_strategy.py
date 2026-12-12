@@ -36,7 +36,6 @@ import urllib.parse
 import uuid
 from zoneinfo import ZoneInfo
 
-import polars as pl
 import yaml
 
 
@@ -75,6 +74,7 @@ from stockagent.live.market_config import (  # noqa: E402
     resolved_live_output_dir,
 )
 from stockagent.live.market_status import short_file_fingerprint, tw_stock_day_decision  # noqa: E402
+from stockagent.live.paper_validation_hash import paper_input_sha256, validation_hash_scope  # noqa: E402
 from stockagent.live.feature_source_contract import (  # noqa: E402
     inspect_live_feature_source,
     require_live_feature_source,
@@ -146,17 +146,14 @@ def _require_requested_artifact(
 def _latest_completed_session(
     *, tw_public_dir: Path, start_date: date
 ) -> tuple[date, list[date], str]:
-    calendar_path = tw_public_dir / "twse_taiex_ohlc.parquet"
-    if not calendar_path.is_file():
-        raise FileNotFoundError(calendar_path)
-    frame = (
-        pl.scan_parquet(calendar_path)
-        .select(pl.col("date").cast(pl.Date, strict=False).max().alias("date"))
-        .collect()
-    )
-    archive_end = frame.item()
-    if archive_end is None:
-        raise ValueError(f"official TAIEX calendar is empty: {calendar_path}")
+    # The legacy Parquet can intentionally remain at an older date after the
+    # working generation is advanced. Only use the receipt to bound the read;
+    # the canonical verifier still authenticates the selected data generation.
+    summary_path = tw_public_dir / "twse_taiex_ohlc.summary.json"
+    try:
+        archive_end = date.fromisoformat(str(_object(summary_path)["effective_end_date"])[:10])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"invalid official TAIEX coverage receipt: {summary_path}") from exc
     now = datetime.now(TAIPEI)
     completed_cap = now.date()
     if now.weekday() < 5 and now.timetz().replace(tzinfo=None) < time(13, 40):
@@ -194,8 +191,9 @@ def _requested_start_date(args: argparse.Namespace, *, observed: datetime | None
     return sessions[0]
 
 
-def _active_specs(markets_dir: Path) -> tuple[list[Any], dict[str, Any], list[str]]:
-    specs, configs, errors = _mode_specs(markets_dir, include_disabled=False)
+def _active_specs(markets_dir: Path, *, live_dir: Path | None = None) -> tuple[list[Any], dict[str, Any], list[str]]:
+    specs, configs, errors = _mode_specs(markets_dir, include_disabled=False,
+        promoted_research_state_dir=_resolved(live_dir or DEFAULT_LIVE_DIR))
     if errors:
         raise RuntimeError(f"mode configuration errors: {errors}")
     if not specs:
@@ -235,6 +233,7 @@ def _flat_live_state(live_dir: Path, expected_markets: set[str]) -> dict[str, An
         _require_evidenced_cutover_orders(
             state, live_dir / "events.jsonl", now=datetime.now(TAIPEI),
             terminal_entry_validator=terminal_entry_price_rejection,
+            promoted_replay_state_dir=live_dir,
         )
     except ValueError as exc:
         raise RuntimeError(f"refusing strategy cutover: {exc}") from exc
@@ -271,7 +270,7 @@ def _require_research_cost_identity(mode_contract: Mapping[str, Any], experiment
         raise ValueError("research close penalty differs between artifact and selected configuration")
 
 
-def _native_research_accounting_capability() -> dict[str, Any]:
+def _native_research_accounting_capability(*, retain_research_admissions: bool = False) -> dict[str, Any]:
     """Require the running pinned engine, not just workspace code, to support admission."""
     from stockagent.live.service_code_release import (
         configured_release, native_owner_pid, run_in_namespace, verify_owner_namespace,
@@ -285,6 +284,8 @@ def _native_research_accounting_capability() -> dict[str, Any]:
     verify_owner_namespace(release, REPO_ROOT, pid, role="engine")
     code = ("from scripts.run_tw_day_trade_simulation import PROMOTED_RESEARCH_ACCOUNTING_CAPABILITY; "
             "print('RESEARCH_ACCOUNTING_CAPABILITY=' + PROMOTED_RESEARCH_ACCOUNTING_CAPABILITY)")
+    if retain_research_admissions:
+        code += "; from stockagent.live.day_trade_addition import _research_promotion_pair"
     probe = run_in_namespace(release, REPO_ROOT, ["-c", code], timeout=90)
     capability = "promoted_research_paper_accounting_admission_v1"
     markers = [line for line in probe.stdout.splitlines() if line.startswith("RESEARCH_ACCOUNTING_CAPABILITY=")]
@@ -296,7 +297,8 @@ def _native_research_accounting_capability() -> dict[str, Any]:
     verify_owner_namespace(release, REPO_ROOT, pid, role="engine")
     return {"contract": capability, "engine_release": str(release),
             "engine_release_sha256": _sha256(release), "native_engine_pid": pid,
-            "native_data_or_warmup_readiness_claimed": False}
+            "native_data_or_warmup_readiness_claimed": False,
+            **({"retained_research_admissions": True} if retain_research_admissions else {})}
 
 
 def _fold_lifecycle_evidence(
@@ -354,6 +356,37 @@ def _fold_lifecycle_evidence(
     }
 
 
+def _accepted_model_signal_mirror(
+    target: Mapping[str, Any], *, session_date: str, market: str,
+    live_output: Path, component: Path, accepted: Mapping[str, Any],
+) -> Path:
+    """Read canonical copies without rewriting the pinned staging lineage."""
+    receipt_hash = str(accepted.get("rebuild_receipt_sha256") or "")
+    if not receipt_hash or paper_input_sha256(component / "rebuild_receipt.json") != receipt_hash:
+        raise ValueError("accepted signal component changed")
+    pins = ((accepted.get("signal_ledger_validation") or {}).get("provisional_signal_lineage") or {}).get("source_hashes") or {}
+    signal_id = str(target.get("signal_id") or "")
+    if not signal_id or Path(signal_id).name != signal_id or signal_id in {".", ".."} or target.get("market") != market:
+        raise ValueError("accepted signal mirror has a different identity")
+    source = Path(str(target.get("summary_path") or "")).resolve(strict=True)
+    stamp = datetime.fromisoformat(source.parent.parent.name)
+    if (source.name != "summary.json" or source.parent.name != signal_id
+            or stamp.tzinfo is None or stamp.date().isoformat() != session_date):
+        raise ValueError("accepted signal mirror has a different session path")
+    root = live_output.resolve(strict=True)
+    directory = root / source.parent.parent.name / signal_id
+    for field in ("summary", "weights"):
+        original = Path(str(target.get(field + "_path") or "")).resolve(strict=True)
+        digest = str(target.get(field + "_sha256") or "")
+        mirror = (directory / original.name).resolve(strict=True)
+        if (original.parent != source.parent or len(digest) != 64
+                or pins.get(str(original)) != digest or _sha256(original) != digest
+                or not mirror.is_relative_to(root) or _sha256(mirror) != digest):
+            raise ValueError("accepted signal mirror differs from pinned source bytes")
+    return directory / "summary.json"
+
+
+@validation_hash_scope()
 def _current_deployment_evidence(
     *,
     live_dir: Path,
@@ -412,6 +445,7 @@ def _current_deployment_evidence(
         reasons.append("initial_capital_mismatch")
 
     summary_count = 0
+    mirrored_count = 0
     observed_fingerprints: set[str] = set()
     for session in component_rebuild.get("sessions") or ():
         target = next(
@@ -428,8 +462,18 @@ def _current_deployment_evidence(
         try:
             summary_path = summary_path.resolve(strict=True)
             if not summary_path.is_relative_to(live_output.resolve()):
-                reasons.append("target_summary_outside_model_scoped_output")
-                break
+                if not is_addition:
+                    reasons.append("target_summary_outside_model_scoped_output")
+                    break
+                try:
+                    summary_path = _accepted_model_signal_mirror(target,
+                        session_date=str(session.get("session_date") or ""), market=market,
+                        live_output=live_output, component=component,
+                        accepted=acceptance.get("new_component_acceptance") or {})
+                except (FileNotFoundError, ValueError, OSError):
+                    reasons.append("target_staged_signal_mirror_unverified")
+                    break
+                mirrored_count += 1
             summary = _object(summary_path)
         except (FileNotFoundError, json.JSONDecodeError, ValueError, OSError):
             reasons.append("target_summary_unreadable")
@@ -448,6 +492,7 @@ def _current_deployment_evidence(
         "session_count": len(session_dates),
         "minute_rows": int(minute.get("validated_rows") or 0),
         "target_signal_summaries": summary_count,
+        "target_signal_mirrors_verified": mirrored_count,
         "target_checkpoint_fingerprints": sorted(observed_fingerprints),
         "replay_entry_contract": replay_entry_contract,
         "required_replay_entry_contract": required_replay_entry_contract,
@@ -556,7 +601,7 @@ def _candidate_preflight(
     one. This receipt does not imply that replacement apply can promote it.
     """
     markets_dir = _resolved(args.markets_dir)
-    _specs, _configs, active_markets = _active_specs(markets_dir)
+    _specs, _configs, active_markets = _active_specs(markets_dir, live_dir=_resolved(args.live_dir))
     if market_config.enabled or market_config.market in active_markets:
         raise ValueError("candidate preflight requires a disabled independent market")
     live_dir = _resolved(args.live_dir)
@@ -667,7 +712,14 @@ def _build_plan(args: argparse.Namespace) -> dict[str, Any]:
     accounting_blockers: tuple[Mapping[str, str], ...] = ()
     research_capability = None
     try:
-        _require_supported_paper_accounting(experiment)
+        promoted_research = None
+        if (add_mode and not candidate_preflight and getattr(market_config, "enabled", False)
+                and float(getattr(experiment.trading, "tw_day_trade_short_limit_up_penalty_rate", 0.0)) != 0.0):
+            promoted_research = {"live": _resolved(args.live_dir), "market": market_config.market,
+                "initial_capital": float(market_config.current_capital or market_config.initial_capital or 0.0),
+                "checkpoint": _resolved(Path(market_config.checkpoint_path)), "config": experiment_path}
+        _require_supported_paper_accounting(experiment, **(
+            {"promoted_research": promoted_research} if promoted_research is not None else {}))
     except ValueError as exc:
         if not str(exc).startswith("unsupported_paper_accounting:"):
             raise
@@ -751,7 +803,7 @@ def _build_plan(args: argparse.Namespace) -> dict[str, Any]:
             f"requested={start}..{requested_end}"
         )
 
-    specs, _configs, active_markets = _active_specs(markets_dir)
+    specs, _configs, active_markets = _active_specs(markets_dir, live_dir=_resolved(args.live_dir))
     if market_config.market not in active_markets:
         raise ValueError(f"replacement market is not active: {market_config.market}")
     flat = _flat_live_state(live_dir, set(active_markets))
@@ -947,7 +999,7 @@ def _prepared_history_evidence(candidate: Path, live: Path, *, sessions: Sequenc
 def _build_history_extension_plan(args, *, market_config, market_config_path,
                                   experiment_path, requested_artifact, lifecycle, capital):
     live = _resolved(args.live_dir)
-    specs, configs, markets = _active_specs(_resolved(args.markets_dir))
+    specs, configs, markets = _active_specs(_resolved(args.markets_dir), live_dir=live)
     expected = set(markets)
     if market_config.market not in expected:
         raise ValueError("history verification target is not a configured mode")
@@ -1056,7 +1108,7 @@ def _build_addition_plan(args, config, config_path, experiment_path, experiment,
     sessions = [d for d in calendar if d <= end]
     if not sessions or sessions[0] != start or sessions[-1] != end or end > latest:
         raise ValueError("addition requires the exact receipt-verified completed session range")
-    _, _, active = _active_specs(_resolved(args.markets_dir))
+    _, _, active = _active_specs(_resolved(args.markets_dir), live_dir=_resolved(args.live_dir))
     expected = set(active) | {config.market}
     live = _resolved(args.live_dir)
     current = _current_deployment_evidence(
@@ -1088,7 +1140,14 @@ def _build_addition_plan(args, config, config_path, experiment_path, experiment,
     if not current["matches"] and not resumed:
         endpoint_preflight = _retained_minute_endpoint_preflight(
             live, sessions=sessions, markets=set(active))
-        if (endpoint_preflight["status"] == "blocked"
+        if getattr(args, "recover_retained_verified_flat_gaps", False):
+            from stockagent.live.day_trade_addition import inspect_retained_flat_gap_projection
+            _, _, projection = inspect_retained_flat_gap_projection(live,
+                sessions=[day.isoformat() for day in sessions], markets=set(active),
+                reconstructed_at=datetime.now(TAIPEI))
+            endpoint_preflight["verified_flat_gap_repair"] = projection
+            endpoint_preflight["status"] = "verified_scoped_flat_valuation_recovery_not_applied"
+        elif (endpoint_preflight["status"] == "blocked"
                 and getattr(args, "recover_retained_cash_curve_gaps", False)):
             from stockagent.live.day_trade_addition import inspect_retained_curve_recovery
             proof, _rows = inspect_retained_curve_recovery(live,
@@ -1158,7 +1217,9 @@ def _verify_generated_signals(
                 isolated_provisional_research_replay=True,
                 preflight_market_config=Path(str(replacement["market_config_path"])))
         else:
-            specs, _configs, errors = _mode_specs(markets_dir, include_disabled=True)
+            specs, _configs, errors = _mode_specs(markets_dir, include_disabled=True,
+                promoted_research_state_dir=_resolved(Path(str(
+                    (plan.get("live_state") or {}).get("path", DEFAULT_LIVE_DIR)))))
         if errors:
             raise RuntimeError(f"candidate mode configuration errors: {errors}")
     else:
@@ -1296,6 +1357,11 @@ def _wait_engine_sync(
         except (FileNotFoundError, json.JSONDecodeError, ValueError):
             wall_time.sleep(1.0)
             continue
+        except OSError:
+            # The stable reader rejects a receipt replaced during a read.
+            # Retry within this deadline; do not weaken the generation fence.
+            wall_time.sleep(0.05)
+            continue
         if (
             set(sync.get("enabled_markets") or ()) == expected_markets
             and int(sync.get("mode_count") or 0) == len(expected_markets)
@@ -1323,6 +1389,9 @@ def _wait_discord_ready(
             _require_fresh_receipt(status, "updated_at", datetime.now(TAIPEI))
         except (FileNotFoundError, json.JSONDecodeError, ValueError):
             wall_time.sleep(1.0)
+            continue
+        except OSError:
+            wall_time.sleep(0.05)
             continue
         warmup = status.get("startup_inference_warmup") or {}
         warm_markets = {
@@ -1363,12 +1432,17 @@ def _verify_dashboard(
     query = urllib.parse.urlencode(
         {"range": "all", "start_date": start_date, "end_date": end_date}
     )
+    ui_query = urllib.parse.urlencode({"range": "all", "resolution": "1m", "encoding": "v2",
+                                     "start_date": start_date, "end_date": end_date})
     results: dict[str, Any] = {}
     for name, url in {
         "local": f"http://127.0.0.1:8766/api/history?{query}",
         "public_gateway": f"http://127.0.0.1:8770/tw-day-trade/api/history?{query}",
+        "public_ui_minute_history": f"http://127.0.0.1:8770/tw-day-trade/api/history?{ui_query}",
     }.items():
         payload = _json_get(url)
+        if name == "public_ui_minute_history" and payload.get("history_encoding") != "minute_columns_v2":
+            raise RuntimeError("public UI minute history did not return its encoded contract")
         dates = _visible_history_dates(payload, market)
         if not dates or dates[0] != start_date or dates[-1] != end_date:
             raise RuntimeError(
@@ -1418,6 +1492,32 @@ def _verify_dashboard(
             "ledger_integrity_ready": True,
             "ledger_divergence_count": 0,
         }
+    for name, endpoint, scope in (
+        ("public_live_snapshot", "live-snapshot", "committed_open_positions_only"),
+        ("public_live_events", "live-events", "recent_committed_events_only"),
+    ):
+        payload = _json_get(f"http://127.0.0.1:8770/tw-day-trade/api/{endpoint}")
+        rows = payload.get("rows")
+        try:
+            stamp = datetime.fromisoformat(str(payload.get("as_of") or "").replace("Z", "+00:00"))
+            clock_valid = stamp.utcoffset() is not None
+        except (ValueError, TypeError):
+            clock_valid = False
+        if (payload.get("schema_version") != 1 or payload.get("simulation_only") is not True
+                or payload.get("production_order_possible") is not False or payload.get("scope") != scope
+                or type(payload.get("state_revision")) is not int or payload["state_revision"] <= 0
+                or not clock_valid or not isinstance(rows, list)
+                or any(not isinstance(row, Mapping) or row.get("market") not in expected_markets for row in rows)):
+            raise RuntimeError(f"{name} committed panel contract is not accepted")
+        if name == "public_live_snapshot":
+            modes = payload.get("modes")
+            if (not isinstance(modes, list) or any(not isinstance(row, Mapping) for row in modes)
+                    or {row.get("market") for row in modes} != expected_markets or len(modes) != len(expected_markets)
+                    or any(type(row.get("open_position_count")) is not int or row["open_position_count"] < 0 for row in modes)
+                    or any(sum(row.get("market") == mode["market"] for row in rows) != mode["open_position_count"] for mode in modes)):
+                raise RuntimeError("public_live_snapshot mode and position counts differ")
+        results[name] = {"http_status": 200, "scope": scope,
+                         "state_revision": payload["state_revision"], "returned_rows": len(rows)}
     return results
 
 
@@ -1439,9 +1539,53 @@ def _promote_with_cutover(command, *, before_exchange, stage, run_dir):
             "writer_drain": "canonical_after_full_source_validation"}
 
 
-def _ensure_discord_deployment_schedule(market: str, *, run_dir: Path, env_path: Path | None = None):
+def _discord_environment_bound_path(path: Path) -> Path:
+    """Locate the bound before-image, never use this alias for replacement.
+
+    A bind-mounted file pins its old inode. Atomic replacement inside the
+    read-only code parent is impossible; resolving /proc/1/root would also jump
+    back into that overlay. Use the same un-resolved manager alias as the
+    canonical live-input binding, and reject a stale or redirected input.
+    """
+    from stockagent.live.service_code_release import ENVIRONMENT, mount_bindings
+
+    release = os.environ.get(ENVIRONMENT)
+    if not release or path != REPO_ROOT / "services/discord_bot/.env":
+        return path
+    matches = [source for source, target, readonly in mount_bindings(Path(release), REPO_ROOT)
+               if target == path and readonly]
+    if len(matches) != 1:
+        raise RuntimeError("Discord environment has no unique canonical live-input binding")
+    native = matches[0]
+    original, bound = native.lstat(), path.stat()
+    if (not stat.S_ISREG(original.st_mode)
+            or (original.st_dev, original.st_ino) != (bound.st_dev, bound.st_ino)):
+        raise RuntimeError("Discord environment no longer matches its bound native input")
+    return native
+
+
+def _native_engine_env_input_current() -> bool:
+    """Compare actual manager/engine mount namespaces without reading secrets."""
+    from stockagent.live.service_code_release import (
+        configured_release, control_live_env, native_owner_pid,
+    )
+    if configured_release(REPO_ROOT, role="engine") is None:
+        return True
+    pid = native_owner_pid(REPO_ROOT, role="engine")
+    manager = control_live_env(REPO_ROOT)
+    engine = control_live_env(REPO_ROOT, namespace_pid=pid)
+    if native_owner_pid(REPO_ROOT, role="engine") != pid:
+        raise RuntimeError("native engine changed during environment binding inspection")
+    return manager["signature"][:2] == engine["signature"][:2]
+
+
+def _ensure_discord_deployment_schedule(market: str, *, run_dir: Path, env_path: Path | None = None,
+                                        request_warmup: bool = True):
     """Extend only the selected allow-list; keep other schedules and secrets exact."""
-    path = env_path or _resolved(Path(os.environ.get("STOCKAGENT_DISCORD_ENV_FILE") or "services/discord_bot/.env"))
+    logical_path = env_path or _resolved(Path(os.environ.get("STOCKAGENT_DISCORD_ENV_FILE") or "services/discord_bot/.env"))
+    path = _discord_environment_bound_path(logical_path)
+    info = path.stat()
+    signature = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink]
     before = path.read_bytes()
     lines = before.decode().splitlines(keepends=True)
     key = "STOCKAGENT_SCHEDULED_MARKETS"
@@ -1459,23 +1603,51 @@ def _ensure_discord_deployment_schedule(market: str, *, run_dir: Path, env_path:
         if not any(item.casefold() in {"all", "*"} for item in markets) and market not in markets:
             markets.append(market)
             lines[i] = key+"="+",".join(markets)+"\n"
+    schedule_changed = "".join(lines).encode() != before
     deadline_key = "STOCKAGENT_DEPLOYMENT_WARMUP_UNTIL"
-    deadline = (datetime.now(TAIPEI)+timedelta(minutes=10)).isoformat(timespec="seconds")
+    observed = datetime.now(TAIPEI)
+    deadline = None
     deadline_indices = [i for i, line in enumerate(lines) if line.strip().removeprefix("export ").startswith(deadline_key+"=")]
     if len(deadline_indices) > 1:
         raise ValueError("ambiguous duplicate deployment warmup deadline")
-    deadline_line = deadline_key+"="+deadline+"\n"
     if deadline_indices:
-        lines[deadline_indices[0]] = deadline_line
-    else:
-        if lines and not lines[-1].endswith("\n"):
-            lines[-1] += "\n"
-        lines.append(deadline_line)
+        values = shlex.split(lines[deadline_indices[0]].strip().removeprefix("export ").split("=", 1)[1], comments=True)
+        if len(values) != 1:
+            raise ValueError("deployment warmup deadline is not a literal timestamp")
+        at = datetime.fromisoformat(values[0])
+        if at.tzinfo is None or at.utcoffset() is None:
+            raise ValueError("deployment warmup deadline requires a timezone")
+        deadline = values[0]
+    if request_warmup or schedule_changed:
+        reusable = (deadline is not None and not schedule_changed
+                    and observed < at <= observed + timedelta(minutes=10))
+        if not reusable:
+            deadline = (observed+timedelta(minutes=10)).isoformat(timespec="seconds")
+            deadline_line = deadline_key+"="+deadline+"\n"
+            if deadline_indices:
+                lines[deadline_indices[0]] = deadline_line
+            else:
+                if lines and not lines[-1].endswith("\n"):
+                    lines[-1] += "\n"
+                lines.append(deadline_line)
     if path.read_bytes() != before:
         raise RuntimeError("Discord environment changed while planning the scoped update")
-    atomic_write_text(path, "".join(lines), durable=True, mode=0o600)
+    rendered = "".join(lines)
+    changed = rendered.encode() != before
+    write_proof = None
+    if changed:
+        if path != logical_path:
+            from stockagent.live.service_code_release import control_live_env
+            write_proof = control_live_env(REPO_ROOT, action="replace", text=rendered,
+                expected_bytes=before, expected_signature=signature)
+        else:
+            atomic_write_text(path, rendered, durable=True, mode=0o600)
     receipt = {"contract": "additive_schedule_and_bounded_no_publication_warmup_v1",
-               "market": market, "env_path": str(path), "previous_schedule_line": previous,
+               "market": market, "env_path": str(logical_path), "previous_schedule_line": previous,
+               "write_path_contract": ("canonical_manager_namespace_env_replace_v1" if path != logical_path
+                                       else "explicit_environment_path_v1"),
+               "environment_changed": changed,
+               "environment_write_receipt": write_proof,
                "warmup_deadline": deadline, "other_environment_values_unchanged": True,
                "simulation_only": True, "production_order_possible": False}
     _atomic_json(run_dir / "discord_schedule_update.json", receipt)
@@ -1514,7 +1686,7 @@ def _addition_tree_logical_bytes(root: Path) -> int:
 @contextmanager
 def _prepared_addition_capacity_lease(*, live: Path, component: Path, signals: Path,
                                       operations: Path, accepted_signals: Path, market: str,
-                                      resume_candidate: Path | None = None):
+                                    resume_candidate: Path | None = None, scoped_flat_curves: bool = False):
     """Reserve actual clone growth on the live filesystem and its WSL backing."""
     from stockagent.data_sync.cache_capacity import (
         _admit_backing_volume, _control_directory, load_acquisition_verification_reserve,
@@ -1544,7 +1716,13 @@ def _prepared_addition_capacity_lease(*, live: Path, component: Path, signals: P
                       if (measured / name).is_file())
     execution_bytes = sum((measured / name).stat().st_size for name in ("orders.jsonl", "fills.jsonl")
                           if (measured / name).is_file())
-    growth = ((live_bytes + 4 * component_bytes + max(live_bytes // 10, 4 * 1024**3)
+    # The bounded repair writes only the explicit mark/benchmark files below
+    # (budgeted separately), without a second full rewrite of historical data.
+    clone_slack = 4 * 1024**3 if scoped_flat_curves else max(live_bytes // 10, 4 * 1024**3)
+    # Two complete private component copies plus one stream append bounded by
+    # the component size. Mark/benchmark staging has its own explicit budget.
+    component_growth = (3 if scoped_flat_curves else 4) * component_bytes
+    growth = ((live_bytes + component_growth + clone_slack
                if resume_candidate is None else 32 * 1024**2)
               + 2 * signal_bytes + 4 * curve_bytes + 2 * execution_bytes + 2 * 1024**3)
     if not 0 < growth < 2**63 - 1:
@@ -1581,11 +1759,15 @@ def _apply_addition(args: argparse.Namespace, plan: dict[str, Any]) -> dict[str,
         candidate = _resolved(resumed)
         prepared = evidence_path(candidate, _object(candidate / "rebuild_receipt.json")["new_mode_component"])
     target = plan["replacement"]
+    if getattr(args, "recover_retained_verified_flat_gaps", False) and plan.get("research_runtime_capability"):
+        plan = {**plan, "research_runtime_capability": _native_research_accounting_capability(
+            retain_research_admissions=True)}
     with _prepared_addition_capacity_lease(
         live=_resolved(args.live_dir), component=_resolved(prepared),
         signals=_resolved(args.staged_signal_root), operations=_resolved(args.operations_root),
         accepted_signals=_resolved(Path(target["live_signal_output_dir"])),
         market=str(target["stable_market_id"]),
+        **({"scoped_flat_curves": True} if getattr(args, "recover_retained_verified_flat_gaps", False) else {}),
         **({"resume_candidate": _resolved(resumed)} if resumed else {}),
     ) as lease:
         return _apply_addition_impl(args, plan, capacity_lease=lease)
@@ -1717,6 +1899,17 @@ def _apply_addition_impl(args: argparse.Namespace, plan: dict[str, Any], *,
                 "--replay-intraday-kbars",
                 *_addition_replay_flags(args, market=market, live=live)], run_dir=run))
         def curves(state_dir, stage):
+            if stage == "combined_minute_curves" and getattr(args, "recover_retained_verified_flat_gaps", False):
+                from stockagent.live.day_trade_addition import adopt_isolated_addition_curves, evidence_path, prepare_retained_flat_gap_curves
+                addition_receipt = _object(state_dir / "rebuild_receipt.json")
+                output = evidence_path(state_dir, addition_receipt["new_mode_component"]).parent / "retained_curves"
+                observed = datetime.fromisoformat(plan["retained_minute_endpoint_preflight"]["verified_flat_gap_repair"]["reconstructed_at"])
+                projection = prepare_retained_flat_gap_curves(state_dir, output, reconstructed_at=observed)
+                if projection["repair"] != plan["retained_minute_endpoint_preflight"]["verified_flat_gap_repair"]:
+                    raise RuntimeError("retained scope or sources changed after the plan")
+                return {"stage": stage, "isolated_curve_adoption": adopt_isolated_addition_curves(
+                    state_dir, output, live=live, provisional_opening_cost_targets=projection["cost"],
+                    provisional_opening_first_bar_targets=projection["first_bar"])}
             state = _object(state_dir / "state.json")
             carried = any(mode.get("margin_carry_contract") for mode in state["modes"].values())
             flags = ["--revalue-carried-marks"] if carried else ["--repair-unverified-strategy-marks"]
@@ -1795,20 +1988,25 @@ def _apply_addition_impl(args: argparse.Namespace, plan: dict[str, Any], *,
                    "--live-dir", str(live), "--candidate-dir", str(candidate), "--added-market", market]
         for item in sorted(expected):
             promote.extend(("--expected-market", item))
-        stages.append(_run("validate_addition", [*promote, "--validate-only"], run_dir=run))
-        # Slow source verification occurs while the existing engine stays up.
-        # Flatness and configuration identity are fenced again at cutover.
+        # The canonical promoter performs full validation before invoking
+        # cutover. A second validate-only subprocess would repeat the entire
+        # history audit with no additional mutation boundary or evidence.
         enabled_text = yaml.safe_dump(dict(raw, enabled=True), allow_unicode=True, sort_keys=False)
         def cutover():
             nonlocal stopped, enabled
+            stages.append({"stage": "validate_addition", "validation_owner": "canonical_promoter_current_invocation",
+                           "completed_before_writer_drain": True, "duplicate_full_validation_performed": False})
             maintenance.enter_context(control_lease(owner=f"add-mode:{market}:{run.name}", timeout_seconds=90))
             if _object(candidate / "rebuild_receipt.json").get("aborted_activation"):
                 validate_aborted_activation(candidate, live=live)
             else:
                 _flat_live_state(live, retained)
-            if (plan.get("research_runtime_capability") is not None
-                    and _native_research_accounting_capability() != plan["research_runtime_capability"]):
-                raise RuntimeError("native research accounting capability changed before cutover")
+            research = plan.get("research_runtime_capability")
+            if research is not None:
+                current = _native_research_accounting_capability(**(
+                    {"retain_research_admissions": True} if research.get("retained_research_admissions") else {}))
+                if current != research:
+                    raise RuntimeError("native research accounting capability changed before cutover")
             subprocess.run(["systemctl", "stop", SIMULATION_SERVICE], check=True)
             stopped = True
             if config_path.read_bytes() != config_bytes:
@@ -1820,12 +2018,12 @@ def _apply_addition_impl(args: argparse.Namespace, plan: dict[str, Any], *,
         stages.append(_promote_with_cutover(promote, before_exchange=cutover,
                                             stage="promote_addition", run_dir=run))
         promoted = True
+        stages.append({"stage": "include_added_mode_in_discord_schedule",
+                       "receipt": _ensure_discord_deployment_schedule(market, run_dir=run)})
         subprocess.run(["systemctl", "start", SIMULATION_SERVICE], check=True)
         stopped = False
         _wait_active(SIMULATION_SERVICE)
         sync = _wait_engine_sync(live, expected)
-        stages.append({"stage": "include_added_mode_in_discord_schedule",
-                       "receipt": _ensure_discord_deployment_schedule(market, run_dir=run)})
         previous = _object(_resolved(DISCORD_STATUS_PATH)).get("run_id", "")
         discord_restart = _restart_and_wait_active(DISCORD_SERVICE)
         discord = _wait_discord_ready(expected_engine_run_id=str(sync.get("engine_run_id") or ""),
@@ -1994,6 +2192,8 @@ def _apply(args: argparse.Namespace, plan: dict[str, Any]) -> dict[str, Any]:
                                                 stage="promote", run_dir=run_dir))
             promoted = True
             _atomic_json(status_path, {**running, "promotion_completed": True})
+            stages.append({"stage": "confirm_discord_deployment_schedule",
+                           "receipt": _ensure_discord_deployment_schedule(market, run_dir=run_dir)})
         finally:
             try:
                 if (
@@ -2009,8 +2209,6 @@ def _apply(args: argparse.Namespace, plan: dict[str, Any]) -> dict[str, Any]:
 
         _wait_active(SIMULATION_SERVICE)
         sync = _wait_engine_sync(live_dir, expected_markets)
-        stages.append({"stage": "confirm_discord_deployment_schedule",
-                       "receipt": _ensure_discord_deployment_schedule(market, run_dir=run_dir)})
         try:
             previous_discord_run_id = str(
                 _object(_resolved(DISCORD_STATUS_PATH)).get("run_id") or ""
@@ -2169,6 +2367,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Explicitly authorize disclosed source-incomplete research history for the new mode only; never changes live execution.")
     parser.add_argument("--recover-retained-cash-curve-gaps", action="store_true",
                         help="Addition only: derive proven cash-only missed-session valuations and separately verify eligible opening projections; never add a trade.")
+    parser.add_argument("--recover-retained-verified-flat-gaps", action="store_true",
+                        help="Prepared addition only: repair deficient flat-boundary valuation sessions and extend verified benchmarks without changing prior executions.")
     parser.add_argument("--provisional-opening-cost-valuation", action="append", default=[],
                         metavar="MARKET:YYYY-MM-DD:SYMBOL",
                         help="Explicitly authorize named retained 09:01 cost valuations only; preserve executions and disclose missing market prices.")
@@ -2229,20 +2429,32 @@ def _recover_promoted_consumers(args, plan, previous_operation):
             promotion = _object(live / "promotion_receipt.json")
             if promotion["acceptance"]["minute_curve_validation"]["validated_rows"] != history["expected_strategy_minute_rows"]:
                 raise RuntimeError("consumer recovery minute scope differs")
-            progress["stage"] = "schedule_update"
-            schedule = _ensure_discord_deployment_schedule(market, run_dir=run)
-            progress["schedule_update"] = schedule
-            previous_run = _object(_resolved(DISCORD_STATUS_PATH)).get("run_id", "")
-            progress["stage"] = "discord_warmup"
+            progress["stage"] = "current_consumer_admission"
+            env_current = _native_engine_env_input_current()
             try:
-                # The native owner can finish its retry after the prior CLI
-                # deadline. Re-admit its current same-run proof before doing
-                # another cold restart; this is not a cached failed snapshot.
                 discord = _wait_discord_ready(expected_engine_run_id=sync["engine_run_id"],
                     expected_markets=expected, target_market=market,
                     checkpoint_fingerprint=target["checkpoint_fingerprint"], previous_run_id="",
                     timeout_seconds=1.0)
             except RuntimeError:
+                discord = None
+            progress["stage"] = "schedule_update"
+            schedule = _ensure_discord_deployment_schedule(market, run_dir=run,
+                request_warmup=discord is None or not env_current)
+            progress["schedule_update"] = schedule
+            if schedule.get("environment_changed") or not env_current:
+                # Both native roles pin this file. Reload only after a proven
+                # input-generation change; never strand an engine on the old
+                # inode or re-promote a ledger to refresh configuration.
+                progress["stage"] = "engine_env_rebind"
+                _flat_live_state(live, expected)
+                progress["engine_restart"] = _restart_and_wait_active(SIMULATION_SERVICE)
+                sync = _wait_engine_sync(live, expected)
+                progress["engine_sync"] = sync
+                discord = None
+            progress["stage"] = "discord_warmup"
+            if discord is None:
+                previous_run = _object(_resolved(DISCORD_STATUS_PATH)).get("run_id", "")
                 restart = _restart_and_wait_active(DISCORD_SERVICE)
                 progress["discord_restart"] = restart
                 discord = _wait_discord_ready(expected_engine_run_id=sync["engine_run_id"],
@@ -2258,6 +2470,16 @@ def _recover_promoted_consumers(args, plan, previous_operation):
                 _wait_active(PUBLIC_SERVICE, timeout_seconds=1.0)
                 dashboard = _verify_dashboard(market=market, start_date=history["start_date"],
                                              end_date=history["end_date"], expected_markets=expected)
+            except TimeoutError as exc:
+                # A cold canonical index can outlive the HTTP deadline while
+                # its owner remains healthy. Restarting destroys that work and
+                # repeats the same timeout. Preserve the real failure and let
+                # a later same-promotion recovery verify the finished readback.
+                progress["public_initial_acceptance_error"] = str(exc)
+                progress["stage"] = "dashboard_readback_timeout"
+                progress["public_restart"] = {"service": PUBLIC_SERVICE, "restarted": False,
+                    "reason": "http_timeout_does_not_prove_owner_failure"}
+                raise
             except Exception as exc:
                 progress["public_initial_acceptance_error"] = str(exc)
                 progress["stage"] = "public_restart"
@@ -2317,6 +2539,9 @@ def main() -> None:
         raise ValueError("--staged-signal-root requires --add-mode")
     if args.recover_retained_cash_curve_gaps and (not args.add_mode or args.action not in {"plan", "apply"}):
         raise ValueError("--recover-retained-cash-curve-gaps requires additive plan/apply")
+    if args.recover_retained_verified_flat_gaps and (not args.add_mode or not args.prepared_addition_component
+            or args.recover_retained_cash_curve_gaps or args.action not in {"plan", "apply"}):
+        raise ValueError("--recover-retained-verified-flat-gaps requires prepared additive plan/apply and excludes alternate curve recovery")
     if args.provisional_opening_cost_valuation and not (
             args.add_mode and args.recover_retained_cash_curve_gaps and args.action in {"plan", "apply"}):
         raise ValueError("provisional retained cost valuation requires additive cash/curve recovery plan/apply")

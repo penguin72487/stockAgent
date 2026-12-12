@@ -7,7 +7,6 @@ import argparse
 import ctypes
 from datetime import date, datetime, timedelta
 import fcntl
-import hashlib
 import json
 import math
 import os
@@ -104,11 +103,8 @@ class ReplayValidationError(RuntimeError):
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open_paper_journal(path) as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    from stockagent.live.paper_validation_hash import paper_input_sha256
+    return paper_input_sha256(path)
 
 
 def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -1314,10 +1310,16 @@ def _validate_rebuild(
         from stockagent.live.tw_day_trade_simulation import (
             HISTORICAL_BRACKET_FULL_CROSS_CONTRACT, HISTORICAL_OPEN_FALLBACK_CONTRACT,
         )
+        open_fallback = receipt.get("historical_open_fallback_assumption")
+        daily_close_fallback = receipt.get("official_daily_close_reference_when_minute_missing", False)
         if (receipt.get("provisional_minute_source_coverage") is not True
-                or receipt.get("historical_open_fallback_assumption") != HISTORICAL_OPEN_FALLBACK_CONTRACT
+                or open_fallback not in (None, HISTORICAL_OPEN_FALLBACK_CONTRACT)
                 or receipt.get("historical_bracket_cross_assumption") != HISTORICAL_BRACKET_FULL_CROSS_CONTRACT
-                or receipt.get("official_daily_close_reference_when_minute_missing") is not True
+                # A stricter approved scenario may decline both fallback
+                # prices. The independent audit verifies their actual use;
+                # do not require the replay to invent unsupported fills.
+                or type(daily_close_fallback) is not bool
+                or (daily_close_fallback and open_fallback != HISTORICAL_OPEN_FALLBACK_CONTRACT)
                 or receipt_entry_contract != MINUTE_PRICE_0901_REPLAY_CONTRACT
                 or not terminal_unlimited
                 or not strict_intraday_audit
@@ -1881,11 +1883,14 @@ def _cutover_blockers(
             blockers.append("added-mode cutover requires the matching independently validated additive receipt")
         else:
             from stockagent.live.day_trade_addition import (
-                LEDGERS, evidence_path, retained_accounts_match, sha,
+                LEDGERS, evidence_path, retained_accounts_match,
+                retained_quiescent_readiness_proof, sha,
             )
             prior = _load_object(evidence_path(candidate, receipt["prior_state"]))
             retained_live = {m: row for m, row in live_modes.items() if aborted is None or m not in added}
-            if not retained_accounts_match(prior.get("modes"), retained_live):
+            if (not retained_accounts_match(prior.get("modes"), retained_live)
+                    and retained_quiescent_readiness_proof(prior.get("modes"), retained_live,
+                        observed_at=datetime.now(TAIPEI)) is None):
                 blockers.append("retained live accounts changed after the additive snapshot")
             try:
                 from scripts.repair_tw_day_trade_flat_opening import _require_evidenced_cutover_orders
@@ -1998,7 +2003,17 @@ def _revalidate_margin_sources(candidate: Path, acceptance: dict[str, Any]) -> N
         if (not isinstance(calendar, dict) or not calendar.get("path")
                 or not calendar.get("sha256")):
             raise ValueError("invalid audited official calendar evidence")
-        if _sha256(Path(calendar["path"])) != calendar["sha256"]:
+        # Resolve the same receipt-bound logical table as the audit. A
+        # preserved legacy Parquet file is not the selected working generation.
+        from scripts.audit_tw_day_trade_margin_replay import _verify_calendar_coverage
+        try:
+            current_calendar = _verify_calendar_coverage(
+                _load_object(candidate / "rebuild_receipt.json"),
+                acceptance["session_dates"], prefix=False,
+            )
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+            raise RuntimeError(f"audited official calendar changed before cutover: {exc}") from exc
+        if current_calendar != calendar:
             raise RuntimeError("audited official calendar changed before cutover")
     for name, expected in audit.get("minute_source_signatures", {}).items():
         stat = Path(name).stat()
@@ -2022,6 +2037,21 @@ def _revalidate_margin_sources(candidate: Path, acceptance: dict[str, Any]) -> N
         stat = Path(name).stat()
         if [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns] != list(expected):
             raise RuntimeError(f"audited raw tick source changed: {name}")
+
+
+def _revalidate_promotion_sources(candidate: Path, acceptance: dict[str, Any], *, margin_carry: bool) -> None:
+    if margin_carry:
+        _revalidate_margin_sources(candidate, acceptance)
+        return
+    component_acceptance = acceptance.get("new_component_acceptance")
+    audited = component_acceptance or acceptance
+    if not audited.get("strict_intraday_audit"):
+        return
+    component = candidate
+    if component_acceptance:
+        from stockagent.live.day_trade_addition import evidence_path
+        component = evidence_path(candidate, _load_object(candidate / "rebuild_receipt.json")["new_mode_component"])
+    _revalidate_margin_sources(component, audited)
 
 
 def _require_added_runtime_policy(candidate: Path, added_markets: set[str]) -> None:
@@ -2051,7 +2081,7 @@ def _require_added_runtime_policy(candidate: Path, added_markets: set[str]) -> N
                 raise RuntimeError(f"independent research model source differs at cutover: {market}")
 
 
-def main(*, before_exchange: Callable[[], None] | None = None, argv=None) -> None:
+def _main_impl(*, before_exchange: Callable[[], None] | None = None, argv=None) -> None:
     args = build_parser().parse_args(argv)
     if args.validation_receipt is not None and not args.validate_only:
         raise ValueError("--validation-receipt requires --validate-only")
@@ -2106,6 +2136,10 @@ def main(*, before_exchange: Callable[[], None] | None = None, argv=None) -> Non
     if cutover_blockers:
         raise RuntimeError("replay cutover blocked: " + "; ".join(cutover_blockers))
 
+    # Reject expired source evidence while the old writer is still serving.
+    # The same fence is required again under both writer locks.
+    _revalidate_promotion_sources(candidate, acceptance, margin_carry=args.allow_margin_carry)
+
     # The service coordinator can drain writers only AFTER expensive source
     # validation, avoiding minutes of needless Gateway downtime. The callback
     # cannot bypass validation; the exact inputs are rechecked under locks.
@@ -2129,8 +2163,20 @@ def main(*, before_exchange: Callable[[], None] | None = None, argv=None) -> Non
             raise RuntimeError("candidate changed after validation")
         if added_markets:
             _require_added_runtime_policy(candidate, added_markets)
+            # Keep the retained candidate byte/value exact. Only disclose the
+            # proven source-side calendar projection; the restarted engine
+            # remains responsible for fresh readiness and eligibility.
+            from stockagent.live.day_trade_addition import (
+                evidence_path, retained_quiescent_readiness_proof,
+            )
+            addition_receipt = _load_object(candidate / "rebuild_receipt.json")
+            prior_modes = _load_object(evidence_path(candidate, addition_receipt["prior_state"]))["modes"]
+            live_modes = _load_object(live / "state.json")["modes"]
+            projection = retained_quiescent_readiness_proof(prior_modes,
+                {market: live_modes[market] for market in prior_modes}, observed_at=datetime.now(TAIPEI))
+            if projection is not None:
+                acceptance["retained_source_readiness_projection"] = projection
         if args.allow_margin_carry:
-            _revalidate_margin_sources(candidate, acceptance)
             from stockagent.live.market_config import load_market_config
             from stockagent.live.tw_share_replacement import ODD_LOT_BOARD_PRICE
             for market in expected_markets:
@@ -2141,13 +2187,7 @@ def main(*, before_exchange: Callable[[], None] | None = None, argv=None) -> Non
                 if (candidate_mode.get("terminal_close_contract") == TERMINAL_CLOSE_UNLIMITED_CONTRACT
                         and not config.day_trade_terminal_liquidation_unlimited_capacity):
                     raise RuntimeError(f"runtime terminal close policy not enabled: {market}")
-        elif acceptance.get("strict_intraday_audit") or acceptance.get("new_component_acceptance"):
-            from stockagent.live.day_trade_addition import evidence_path
-            component_acceptance = acceptance.get("new_component_acceptance") or acceptance
-            component = (evidence_path(candidate, _load_object(candidate / "rebuild_receipt.json")["new_mode_component"])
-                         if acceptance.get("new_component_acceptance") else candidate)
-            if component_acceptance.get("strict_intraday_audit"):
-                _revalidate_margin_sources(component, component_acceptance)
+        _revalidate_promotion_sources(candidate, acceptance, margin_carry=args.allow_margin_carry)
         _exchange_directories(live, candidate)
         exchanged = True
         promotion_receipt = {
@@ -2182,6 +2222,12 @@ def main(*, before_exchange: Callable[[], None] | None = None, argv=None) -> Non
             sort_keys=True,
         )
     )
+
+
+def main(*, before_exchange: Callable[[], None] | None = None, argv=None) -> None:
+    from stockagent.live.paper_validation_hash import validation_hash_scope
+    with validation_hash_scope():
+        _main_impl(before_exchange=before_exchange, argv=argv)
 
 
 if __name__ == "__main__":

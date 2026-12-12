@@ -18,8 +18,10 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import select
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -30,9 +32,16 @@ from zoneinfo import ZoneInfo
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TAIPEI = ZoneInfo("Asia/Taipei")
-WSL_RATE_GUARD_CONTRACT = "wsl_kernel_rate_stability_guard_v1"
+WSL_RATE_GUARD_CONTRACT = "wsl_host_tracking_stability_guard_v2"
+WSL_RATE_LEGACY_CONTRACT = "wsl_kernel_rate_stability_guard_v1"
 WSL_RATE_REQUIRED_GOOD_SAMPLES = 5
 WSL_RATE_MAX_ESTIMATED_DEVIATION_PPM = 500.0
+WSL_TRACKING_MIN_SECONDS = 30.0
+WSL_TRACKING_MAX_SECONDS = 600.0
+WSL_RATE_PENDING_FAILURE = "WSL kernel correction rate requires verified host-tracking evidence"
+HYPERV_PTP_SYSFS_ROOT = Path("/sys/class/ptp")
+HYPERV_PTP_DEVICE_ROOT = Path("/dev")
+WSL_HOST_CLOCK_SOURCES = frozenset({"wsl_windows_host_clock", "wsl_hyperv_ptp_host_clock"})
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -122,10 +131,16 @@ def _windows_interop_candidates() -> list[tuple]:
     from stockagent.data_sync.windows_cold_io import _INTEROP_DIRECTORY
 
     preferred = os.environ.get("WSL_INTEROP")
-    paths = ([Path(preferred)] if preferred else []) + [
-        _INTEROP_DIRECTORY / "1_interop",
-        *sorted(_INTEROP_DIRECTORY.glob("*_interop"), reverse=True),
-    ]
+    # A trusted /init socket can outlive its usable Windows process context.
+    # Prefer the caller, then the newest numeric init PID, not the permanent
+    # 1 -> 2 alias or a lexicographic PID order. Identity checks still apply
+    # before startup, after READY and after sampling.
+    paths = ([Path(preferred)] if preferred else []) + sorted(
+        _INTEROP_DIRECTORY.glob("*_interop"),
+        key=lambda path: int(path.name.split("_", 1)[0])
+        if path.name.split("_", 1)[0].isdigit() else -1,
+        reverse=True,
+    )
     candidates: list[tuple] = []
     seen: set[tuple] = set()
     for path in paths:
@@ -141,6 +156,84 @@ def _windows_interop_candidates() -> list[tuple]:
 
 class _WindowsClockHandshakeError(RuntimeError):
     """A candidate bridge could not start the host clock sampler."""
+
+
+def _ptp_signature(value: os.stat_result) -> tuple:
+    return value.st_dev, value.st_ino, value.st_rdev, value.st_mode, value.st_uid
+
+
+def _open_hyperv_clock() -> tuple[int, Path, tuple] | None:
+    """Identify the Hyper-V host PHC, never assume that ptp0 is that clock.
+
+    Only a root-owned character device matching the kernel's sysfs name and
+    major/minor is admitted. A present but broken device fails closed; only
+    genuine absence uses the independent Windows-process fallback.
+    """
+    for entry in sorted(HYPERV_PTP_SYSFS_ROOT.glob("ptp[0-9]*"))[:16]:
+        if not re.fullmatch(r"ptp[0-9]+", entry.name):
+            continue
+        if (entry / "clock_name").read_text().strip() != "hyperv":
+            continue
+        device = HYPERV_PTP_DEVICE_ROOT / entry.name
+        before = device.lstat()
+        if not stat.S_ISCHR(before.st_mode) or before.st_uid != 0:
+            raise ValueError("Hyper-V host clock must be a root-owned character device")
+        expected = f"{os.major(before.st_rdev)}:{os.minor(before.st_rdev)}"
+        if (entry / "dev").read_text().strip() != expected:
+            raise ValueError("Hyper-V host clock device does not match kernel identity")
+        fd = os.open(device, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            signature = _ptp_signature(os.fstat(fd))
+            if signature != _ptp_signature(before) or signature != _ptp_signature(device.lstat()):
+                raise RuntimeError("Hyper-V host clock identity changed during admission")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd, device, signature
+    return None
+
+
+def _sample_wsl_host_offset(*, samples: int) -> dict[str, Any]:
+    """Read the same host authority in-process, avoiding Windows cold startup."""
+    opened = _open_hyperv_clock()
+    if opened is None:
+        return _sample_windows_host_offset(samples=samples)
+    fd, device, signature = opened
+    rows = []
+    try:
+        clock_id = (~fd << 3) | 3  # Linux FD_TO_CLOCKID, read-only clock_gettime.
+        for _ in range(max(1, int(samples))):
+            outer_before = time.monotonic_ns()
+            before = time.time_ns()
+            before_mono = time.monotonic_ns()
+            host = time.clock_gettime_ns(clock_id)
+            after_mono = time.monotonic_ns()
+            after = time.time_ns()
+            outer_after = time.monotonic_ns()
+            elapsed = outer_after - outer_before
+            minimum_elapsed = after_mono - before_mono
+            # Bracket both wall reads. Scheduler preemption BETWEEN a wall
+            # read and its adjacent monotonic read is uncertainty, not proof
+            # of a clock step. A real step outside these bounds still rejects.
+            if (minimum_elapsed < 0 or elapsed < minimum_elapsed
+                    or after - before < minimum_elapsed - 10_000_000
+                    or after - before > elapsed + 10_000_000):
+                raise RuntimeError("local clock changed during Hyper-V host clock sample")
+            rows.append({"offset_seconds": (host - (before + after) // 2) / 1e9,
+                         "round_trip_seconds": elapsed / 1e9,
+                         "sample_monotonic_seconds": (outer_before + outer_after) / 2e9,
+                         # Keep 1 ms conservatism; a cheap PHC read does not
+                         # establish submicrosecond absolute UTC accuracy.
+                         "uncertainty_seconds": elapsed / 2e9 + .001})
+        if (_ptp_signature(os.fstat(fd)) != signature
+                or _ptp_signature(device.lstat()) != signature):
+            raise RuntimeError("Hyper-V host clock identity changed during sampling")
+    finally:
+        os.close(fd)
+    best = min(rows, key=lambda row: row["round_trip_seconds"])
+    return {"source": "wsl_hyperv_ptp_host_clock", **best,
+            "sampling_method": "verified_hyperv_phc_readonly_v1", "sample_count": len(rows),
+            "device": str(device), "kernel_clock_name": "hyperv", "windows_processes_started": 0}
 
 
 def _sample_windows_host_offset(
@@ -193,9 +286,10 @@ def _sample_windows_clock_process(
     bridge = str(signature[0])
     if _interop_signature(bridge) != signature:
         raise _WindowsClockHandshakeError("WSL interop identity changed before startup")
+    startup_started = time.monotonic()
     try:
         process = subprocess.Popen(
-            [executable, "-NoProfile", "-NonInteractive", "-Command", command],
+            [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             bufsize=0, env={**os.environ, "WSL_INTEROP": bridge},
         )
@@ -213,7 +307,7 @@ def _sample_windows_clock_process(
                 raise TimeoutError("Windows host clock response timed out")
             chunk = os.read(process.stdout.fileno(), 128)
             if not chunk:
-                raise RuntimeError("Windows host clock process exited")
+                raise RuntimeError(f"Windows host clock process exited (returncode={process.poll()})")
             pending += chunk
             if len(pending) > 1024:
                 raise ValueError("Windows host clock response is too long")
@@ -222,10 +316,15 @@ def _sample_windows_clock_process(
 
     try:
         try:
-            if read_line(6.0) != b"READY":
+            # A real native probe took 7.8 s to start under the current host
+            # load. The old 6 s subdeadline killed a healthy process before
+            # READY, then exhausted the shared 12 s budget on a second launch.
+            # Keep that total budget; startup time is never offset/RTT evidence.
+            if read_line(10.0) != b"READY":
                 raise RuntimeError("Windows host clock did not acknowledge startup")
             if _interop_signature(bridge) != signature:
                 raise RuntimeError("WSL interop identity changed during startup")
+            startup_ms = (time.monotonic() - startup_started) * 1000.0
         except (RuntimeError, TimeoutError, ValueError) as exc:
             raise _WindowsClockHandshakeError(str(exc)) from exc
         for _ in range(max(1, int(samples))):
@@ -269,6 +368,8 @@ def _sample_windows_clock_process(
         "sampling_method": "persistent_request_response_v1",
         "sample_count": len(rows),
         "sample_monotonic_seconds": best["sample_monotonic_seconds"],
+        "sampler_startup_ms": round(startup_ms, 3),
+        "interop_bridge": bridge,
     }
 
 
@@ -391,7 +492,7 @@ def evaluate_time_sync(
 
     try:
         if _is_wsl():
-            authority = _sample_windows_host_offset(samples=samples)
+            authority = _sample_wsl_host_offset(samples=samples)
             offset_seconds = float(authority["offset_seconds"])
             uncertainty = float(authority.get(
                 "uncertainty_seconds", float(authority["round_trip_seconds"]) / 2.0 + 0.001
@@ -407,10 +508,11 @@ def evaluate_time_sync(
             discipline["estimated_combined_rate_deviation_ppm"] = estimated_rate_ppm
             repair_evidence["kernel_time_discipline"] = discipline
             if abs(estimated_rate_ppm) > WSL_RATE_MAX_ESTIMATED_DEVIATION_PPM:
-                # A separate NTP owner can change the shared WSL clock between
-                # observations. Stepping it repeatedly or resetting its rate
-                # would fight that owner and still give false readiness.
-                failures.append("WSL kernel tick rate is abnormal and is not continuously synchronized")
+                # mini_init also runs a legitimate PHC-driven chronyd. Servo
+                # correction is not measured drift. Do not admit this single
+                # observation or step the clock: the serialized guard must
+                # first establish independent, bounded host-relative tracking.
+                failures.append(WSL_RATE_PENDING_FAILURE)
             lower_bound = max(0.0, abs(offset_seconds) - uncertainty)
             upper_bound = abs(offset_seconds) + uncertainty
             if lower_bound * 1000.0 > float(max_offset_ms) and repair and not failures:
@@ -421,7 +523,7 @@ def evaluate_time_sync(
                 else:
                     time.clock_settime(time.CLOCK_REALTIME, time.time() + offset_seconds)
                     repaired = True
-                    authority = _sample_windows_host_offset(samples=samples)
+                    authority = _sample_wsl_host_offset(samples=samples)
                     offset_seconds = float(authority["offset_seconds"])
                     uncertainty = float(authority.get(
                         "uncertainty_seconds", float(authority["round_trip_seconds"]) / 2.0 + 0.001
@@ -483,13 +585,77 @@ def evaluate_time_sync(
 
 
 def _valid_wsl_rate_guard(value: object) -> bool:
-    if (not isinstance(value, dict) or value.get("contract") != WSL_RATE_GUARD_CONTRACT
+    if (not isinstance(value, dict) or value.get("contract") not in {
+            WSL_RATE_GUARD_CONTRACT, WSL_RATE_LEGACY_CONTRACT}
             or type(value.get("consecutive_good_samples")) is not int):
         return False
     count, status = value["consecutive_good_samples"], value.get("status")
     return ((status == "stable" and count == WSL_RATE_REQUIRED_GOOD_SAMPLES)
             or (status == "unstable" and count == 0)
             or (status == "recovering" and 0 < count < WSL_RATE_REQUIRED_GOOD_SAMPLES))
+
+
+def _host_tracking_observation(payload: dict, previous: dict | None) -> dict:
+    """Bound actual host-relative drift, not the clock servo's command.
+
+    Only the independently admitted Hyper-V PHC supplies this proof. Include
+    BOTH measurement uncertainties, a same-boot identity and a bounded elapsed
+    interval. Never derive tracking from two offsets sampled at one instant.
+    """
+    authority = payload.get("simulation_schedule_authority") or {}
+    if (authority.get("source") != "wsl_hyperv_ptp_host_clock"
+            or authority.get("sampling_method") != "verified_hyperv_phc_readonly_v1"):
+        return {"status": "not_available"}
+    try:
+        boot = str(uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip()))
+        current = {"boot_id": boot, **{key: float(authority[key]) for key in (
+            "sample_monotonic_seconds", "offset_seconds", "uncertainty_seconds")}}
+        if (not all(math.isfinite(current[key]) for key in (
+                "sample_monotonic_seconds", "offset_seconds", "uncertainty_seconds"))
+                or current["sample_monotonic_seconds"] <= 0 or current["uncertainty_seconds"] < 0):
+            raise ValueError("invalid current host tracking sample")
+    except (KeyError, TypeError, ValueError, OSError):
+        return {"status": "invalid_current_sample"}
+    result = {"status": "baseline_required", "anchor": current}
+    old_tracking = ((previous or {}).get("wsl_rate_stability") or {}).get("host_tracking", {})
+    if not isinstance(old_tracking, dict):
+        return {**result, "status": "invalid_baseline"}
+    old = old_tracking.get("anchor")
+    if old is None:
+        return result
+    try:
+        if not isinstance(old, dict) or str(uuid.UUID(old["boot_id"])) != old["boot_id"]:
+            raise ValueError("invalid prior host tracking identity")
+        numbers = {key: float(old[key]) for key in (
+            "sample_monotonic_seconds", "offset_seconds", "uncertainty_seconds")}
+        if not all(math.isfinite(x) for x in numbers.values()) or numbers["uncertainty_seconds"] < 0:
+            raise ValueError("invalid prior host tracking sample")
+        if old["boot_id"] != boot:
+            return {**result, "boot_changed": True}
+        elapsed = current["sample_monotonic_seconds"] - numbers["sample_monotonic_seconds"]
+        if elapsed <= 0:
+            raise ValueError("host tracking monotonic clock did not advance")
+    except (KeyError, TypeError, ValueError):
+        return {**result, "status": "invalid_baseline"}
+    if elapsed < WSL_TRACKING_MIN_SECONDS:
+        # Calendar, guardian and pre-open checks can legitimately collide.
+        # Re-evaluate against the prior RAW endpoint, not a cached success or
+        # a refreshed timestamp. The new endpoint must still pass the bound.
+        alternate = old_tracking.get("previous_anchor")
+        if alternate is not None:
+            earlier = _host_tracking_observation(payload, {
+                "wsl_rate_stability": {"host_tracking": {"anchor": alternate}}})
+            if earlier["status"] in {"verified", "unverified", "invalid_baseline"}:
+                return {**earlier, "used_previous_anchor": True}
+        return {"status": "interval_too_short", "anchor": old, "elapsed_seconds": elapsed}
+    if elapsed > WSL_TRACKING_MAX_SECONDS:
+        return {**result, "status": "stale_baseline", "elapsed_seconds": elapsed}
+    bound = (abs(current["offset_seconds"] - numbers["offset_seconds"])
+             + current["uncertainty_seconds"] + numbers["uncertainty_seconds"]) / elapsed * 1e6
+    return {**result, "status": "verified" if bound <= WSL_RATE_MAX_ESTIMATED_DEVIATION_PPM else "unverified",
+            "previous_anchor": old,
+            "elapsed_seconds": elapsed, "host_relative_drift_upper_bound_ppm": bound,
+            "max_host_relative_drift_ppm": WSL_RATE_MAX_ESTIMATED_DEVIATION_PPM}
 
 
 def _apply_wsl_rate_stability_guard(payload: dict[str, Any], previous: dict[str, Any] | None) -> None:
@@ -508,14 +674,29 @@ def _apply_wsl_rate_stability_guard(payload: dict[str, Any], previous: dict[str,
         payload["ready"], payload["status"] = False, "failed"
         return
     old_active = bool(old and old["status"] in {"unstable", "recovering"})
-    measured_wsl = (payload.get("simulation_schedule_authority") or {}).get("source") == "wsl_windows_host_clock"
+    measured_wsl = (payload.get("simulation_schedule_authority") or {}).get("source") in WSL_HOST_CLOCK_SOURCES
     discipline = (payload.get("repair_evidence") or {}).get("kernel_time_discipline")
+    tracking = _host_tracking_observation(payload, previous)
+    if tracking.get("boot_changed"):
+        old_active = True
+        old = {"consecutive_good_samples": 0}
+    if tracking["status"] == "verified" and isinstance(discipline, dict):
+        # Remove ONLY the provisional servo-rate condition after a stronger
+        # independent proof. Offset/uncertainty/source failures always remain.
+        payload["failures"] = [item for item in payload["failures"] if item != WSL_RATE_PENDING_FAILURE]
+        payload["ready"] = not payload["failures"]
+        payload["status"] = "ok" if payload["ready"] else "failed"
+    elif tracking["status"] in {"invalid_current_sample", "invalid_baseline", "unverified"}:
+        payload["failures"].append("WSL host-relative clock tracking is not verified within the 500 ppm bound")
+        payload["ready"], payload["status"] = False, "failed"
     rate_fault = (any("WSL kernel tick rate is abnormal" in str(item) for item in payload["failures"])
+                  or WSL_RATE_PENDING_FAILURE in payload["failures"]
+                  or tracking["status"] in {"invalid_current_sample", "invalid_baseline", "unverified"}
                   or measured_wsl and not isinstance(discipline, dict))
-    if not measured_wsl and not old_active:
+    if not measured_wsl and old is None:
         return
     good = bool(payload.get("ready")) and measured_wsl
-    if rate_fault or (old_active and not good):
+    if rate_fault or not good:
         status, count = "unstable", 0
     elif old_active:
         count = min(WSL_RATE_REQUIRED_GOOD_SAMPLES, old["consecutive_good_samples"] + 1)
@@ -525,6 +706,7 @@ def _apply_wsl_rate_stability_guard(payload: dict[str, Any], previous: dict[str,
     payload["wsl_rate_stability"] = {"contract": WSL_RATE_GUARD_CONTRACT, "status": status,
         "consecutive_good_samples": count, "required_good_samples": WSL_RATE_REQUIRED_GOOD_SAMPLES,
         "max_estimated_rate_deviation_ppm": WSL_RATE_MAX_ESTIMATED_DEVIATION_PPM,
+        "host_tracking": tracking,
         "does_not_guarantee_future_stability": True}
     if status != "stable":
         payload["failures"].append("WSL clock rate remains unstable or is awaiting consecutive verified samples")
@@ -558,6 +740,7 @@ def main() -> int:
             old_guard is not None and (not _valid_wsl_rate_guard(old_guard) or old_guard["status"] != "stable")
             or any("WSL kernel tick rate is abnormal" in str(item)
                    for item in (previous or {}).get("failures", ()))
+            or WSL_RATE_PENDING_FAILURE in (previous or {}).get("failures", ())
         )
         # Do not step the shared clock during the recovery window merely
         # because this single tick sample happened to be near nominal.

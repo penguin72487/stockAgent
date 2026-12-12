@@ -99,28 +99,31 @@ def main() -> int:
             official_calendar_root=args.official_calendar_root,
         )
     repo_root = Path(__file__).resolve().parents[1]
-    if (args.observed_at is None and args.minimum_runway_minutes in (120, 20)
-            and args.protected_until == '13:30' and args.official_calendar_root is not None
-            and args.official_calendar_root.resolve() == (repo_root/'data_tw_public').resolve()
-            and not args.calendar_refresh and not args.session_status):
-        # Both storage runways share only the verified session decision.
-        # Retain the original cache's 120-minute identity; recompute the
-        # installer's 08:00 boundary instead of inheriting its 06:20 block.
+    storage_check = (args.minimum_runway_minutes in (120, 20, 10)
+                     and args.protected_until == '13:30' and args.official_calendar_root is not None
+                     and args.official_calendar_root.resolve() == (repo_root/'data_tw_public').resolve()
+                     and not args.calendar_refresh and not args.session_status)
+    if storage_check:
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
+        from stockagent.data_sync.local_migration_window import active, enrolled_unit
+        if enrolled_unit() is not None and active():
+            print(json.dumps({'allowed': True, 'protected': False,
+                'policy': 'continuous_local_migration',
+                'observed_at_taipei': observed.astimezone(TAIPEI).isoformat(timespec='seconds')}), flush=True)
+            return 0
+    if storage_check and args.observed_at is None:
+        # Storage runways share only the verified session decision. Their
+        # distinct 06:20, 08:00 and 08:10 boundaries remain authoritative.
         if str(repo_root) not in sys.path:
             sys.path.insert(0, str(repo_root))
         try:
-            from scripts.storage_priority_cache import evaluate_cached
+            from scripts.storage_priority_cache import evaluate_for_runway
         except ImportError:
             result = canonical()
         else:
-            result = evaluate_cached(observed.astimezone(TAIPEI), args.official_calendar_root,
-                                     lambda: canonical(120))
-            if args.minimum_runway_minutes == 20:
-                local = observed.astimezone(TAIPEI)
-                protected = bool(result['stock_session'] and
-                    datetime_time(8, 0) <= local.timetz().replace(tzinfo=None) < datetime_time(13, 30))
-                result = {**result, 'minimum_runway_minutes': 20, 'protected_start': '08:00:00',
-                          'protected': protected, 'allowed': not protected}
+            result = evaluate_for_runway(observed.astimezone(TAIPEI), args.official_calendar_root,
+                lambda: canonical(120), minimum_runway_minutes=args.minimum_runway_minutes)
     else:
         result = canonical()
     if args.calendar_refresh:

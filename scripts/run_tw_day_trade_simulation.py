@@ -6,13 +6,15 @@ from __future__ import annotations
 import argparse
 import ctypes
 from dataclasses import replace
-from datetime import datetime, time as datetime_time, timedelta
+from datetime import date, datetime, time as datetime_time, timedelta
+import faulthandler
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import select
+import sqlite3
 import sys
 import threading
 import time as time_module
@@ -50,6 +52,7 @@ from stockagent.live.quote_provider import (  # noqa: E402
     load_local_stock_0901_vwaps,
     observed_0901_minute_volume_lots,
     prepare_tw_price_limit_snapshot,
+    read_stock_open_capacity_references,
     SharedDayTradeQuoteBroker,
     StockQuoteWakeup,
     set_shioaji_stock_quote_wakeup,
@@ -57,6 +60,14 @@ from stockagent.live.quote_provider import (  # noqa: E402
 )
 from stockagent.live.service_notify import notify_systemd  # noqa: E402
 from stockagent.live.signal_artifacts import read_execution_weight_rows  # noqa: E402
+from stockagent.live.tw_day_trade_cash_valuation import append_waiting_execution_cash_marks  # noqa: E402
+from stockagent.live.tw_day_trade_futures_preview import (  # noqa: E402
+    SUBSCRIPTION_LAST_START as FUTURES_PREVIEW_LAST_START,
+    SUBSCRIPTION_START as FUTURES_PREVIEW_START,
+    capture_native_futures_opening,
+    cash_lane_blockers_for_futures_preview,
+)
+from stockagent.live.fugle_futures_opening import fugle_requested_slots  # noqa: E402
 from stockagent.live.tw_day_trade_simulation import (  # noqa: E402
     ENTRY_FILL_POLICY_0901_MINUTE_PRICE,
     ENTRY_FILL_POLICY_CAUSAL_MARKET_FULL_TARGET,
@@ -723,7 +734,8 @@ def _build_research_terminal_source_contexts(*, observed, targets, limit_path, m
             break
         candidate_bars, candidate_coverage = _minute_bar_rows(
             (Path(root).resolve(),), trading_date=observed.date(), symbols=unresolved,
-            requested_minutes=frozenset({datetime_time(13, 30)}))
+            requested_minutes=frozenset({datetime_time(13, 30)}),
+            include_explicit_terminal_zero=True)
         resolved = set()
         for symbol in sorted(unresolved):
             if minute_key not in candidate_bars.get(symbol, {}):
@@ -766,7 +778,8 @@ def _research_terminal_contexts_from_loaded(*, observed, targets, limit_path, li
         if symbol in needed and minute is not None and len(sources) == 1:
             volume = minute.get("volume_shares")
             if (isinstance(volume, (int, float)) and not isinstance(volume, bool)
-                    and np.isfinite(volume) and 0 < volume < 2**53 and float(volume).is_integer()):
+                    and np.isfinite(volume) and 0 <= volume < 2**53 and float(volume).is_integer()
+                    and (volume > 0 or minute.get("explicit_zero_trade") is True)):
                 evidence = {"contract": "source_backed_closing_minute_capacity_v1",
                     "session_date": day, "symbol": symbol, "minute": f"{day}T13:30:00+08:00",
                     "source_path": sources[0]["path"], "source_sha256": sources[0]["sha256"],
@@ -1551,6 +1564,29 @@ def _attach_snapshot_valuation_quotes(quotes, *, engine, observed):
         })
 
 
+def _attach_capacity_open_entry_references(quotes, *, symbols, observed, parquet_root):
+    """Reuse the producer receipt only for pending, out-of-capacity entries."""
+    if not datetime_time(9, 0) <= observed.time() < EXIT_LIMIT_TIME:
+        return
+    limited = {
+        symbol for symbol in symbols
+        if (row := quotes.get(symbol)) and row.get("stream_capacity_limited") is True
+        and row.get("stream_subscribed") is False and row.get("capacity_proxy_excluded") is False
+        and row.get("available") is not True
+    }
+    if not limited:
+        return
+    facts = read_stock_open_capacity_references(limited, observed=observed, parquet_root=parquet_root)
+    if facts:
+        limits, _ = _load_prepared_tw_price_limits(observed.date().isoformat())
+        for symbol, proof in facts.items():
+            if symbol in limits:
+                _, upper, lower = limits[symbol]
+                quotes[symbol]["capacity_open_entry_reference"] = {
+                    **proof, "lower_limit": lower, "upper_limit": upper,
+                }
+
+
 def _attach_terminal_official_close_context(quotes, *, engine, specs, configs, observed):
     """Read canonical retained official reports; never request broker orders.
 
@@ -2003,6 +2039,22 @@ def _held_symbols(engine: TwDayTradeSimulationEngine) -> tuple[str, ...]:
     }))
 
 
+def _start_native_futures_preview(*, engine, observed, allow_shioaji):
+    """Isolate optional FOP I/O from the simulator's watchdog/main loop."""
+    def run():
+        try:
+            capture_native_futures_opening(
+                repo=REPO_ROOT, state_dir=engine.state_dir, session=observed.date(),
+                allow_shioaji=allow_shioaji)
+        except Exception as exc:
+            print(f"[futures-preopen] session={observed.date()} status=failed "
+                  f"error_type={type(exc).__name__}", flush=True)
+
+    worker = threading.Thread(target=run, name="tw-futures-preopen-quote", daemon=True)
+    worker.start()
+    return worker
+
+
 def _causal_pending_quote_work(modes: Mapping[str, Mapping[str, Any]]):
     """One cheap inventory of causal entries AND inventory reductions.
 
@@ -2172,6 +2224,139 @@ def _warm_official_opening_quote_client(observed: datetime) -> dict[str, Any]:
     return {**result, "authenticated_session_ready": True,
             "official_universe_fingerprint": scope["fingerprint"],
             "official_trading_count": len(symbols)}
+
+
+class _SessionBrokerFirstOwner:
+    """Date-bound simulation report owner; never creates a second login."""
+
+    MARKETS = frozenset({
+        "tw_day_trade_100m", "tw_day_trade_factorized_scale_separated_cash",
+        "tw_day_trade_multi_basis", "tw_day_trade_multi_basis_22", "tw_day_trade_unit_mgda",
+        "tw_day_trade_unit_mgda_2m_20261103", "tw_day_trade_unit_mgda_projection_l1",
+        "tw_day_trade_v8_annual_log_cash",
+    })
+
+    def __init__(self, session_date, *, daily_from=None):
+        if daily_from is not None and daily_from < date(2026, 12, 14):
+            raise ValueError("recurring simulation is not authorized before 2026-12-14")
+        self.single_date = session_date
+        self.daily_from = daily_from
+        self.session_date = session_date
+        self.journal = self.session = None
+        self.ready = False
+        self.no_intraday_admission = False
+        self.retry_after = 0.0
+
+    def _select_day(self, day):
+        """Select permission to *attempt* admission, not permission to send.
+
+        Keep the single leased callback and its durable journal for late
+        reports. Previous readiness/retry decisions never authorize a new day.
+        """
+        if day != self.single_date and (self.daily_from is None or day < self.daily_from):
+            return False
+        if self.session_date != day:
+            if self.session_date is not None and day < self.session_date:
+                return False
+            self.session_date = day
+            self.ready = False
+            self.no_intraday_admission = False
+            self.retry_after = 0.0
+        return True
+
+    def prepare(self, engine, *, specs, live_configs, observed, quote_owner_ready):
+        from stockagent.live.tw_stock_simulation_execution import (
+            BROKER_JOURNAL_NAME, BrokerFirstReconciliationError, ExecutionEvidenceError, ShioajiStockSimulationSession,
+            StockSimulationJournal, existing_quote_simulation_stock_accounts,
+        )
+
+        clock = observed.time()
+        preopen = datetime_time(8, 30) <= clock < datetime_time(8, 59)
+        intraday_resume = datetime_time(9, 1) <= clock < datetime_time(13, 30)
+        if (not (preopen or intraday_resume) or not self._select_day(observed.date()) or self.ready
+                or (intraday_resume and self.no_intraday_admission)
+                or not quote_owner_ready or time_module.monotonic() < self.retry_after):
+            return
+        self.retry_after = time_module.monotonic() + 15.0
+        started = time_module.perf_counter()
+        stage = "mode_scope"
+        try:
+            if {spec.market for spec in specs} != self.MARKETS:
+                raise ExecutionEvidenceError("exact eight-mode scope required")
+            path = engine.state_dir / BROKER_JOURNAL_NAME
+            stage = "existing_session_receipt"
+            if not preopen and (
+                (self.journal is not None and not self.journal.has_broker_first_session(self.session_date))
+                or (self.journal is None and not path.is_file())
+            ):
+                # A failed preopen never becomes an intraday recovery. Keep
+                # its cause and original clock instead of overwriting it
+                # every 15 seconds with "session not admitted".
+                self.no_intraday_admission = True
+                return
+            if self.session is None:
+                stage = "signed_simulation_stock_account"
+                (account,) = existing_quote_simulation_stock_accounts()
+                stage = "account_journal"
+                self.journal = StockSimulationJournal(path, account_key=account)
+                try:
+                    if not preopen and not self.journal.has_broker_first_session(self.session_date):
+                        self.no_intraday_admission = True
+                        return
+                    stage = "shared_report_subscription"
+                    self.session = ShioajiStockSimulationSession.from_existing_quote_owner(self.journal)
+                finally:
+                    if self.session is None:
+                        self.journal.close()
+                        self.journal = None
+            stage = "broker_account_reconciliation"
+            public_root = _rule_data_dir(live_configs[specs[0].market], specs[0])
+            # Keep the attached callback alive even during a failed resume.
+            # Existing native reports still reconcile; the native gate in the
+            # public SDK wrapper refuses all fresh calls until re-attested.
+            try:
+                report = (self.session.attest_broker_first_flat_session(public_root=public_root) if preopen else
+                          self.session.resume_broker_first_session(public_root=public_root))
+            finally:
+                if self.journal.has_broker_first_session(self.session_date):
+                    engine.configure_broker_first_execution(journal=self.journal, session=self.session,
+                                                            session_date=self.session_date)
+            self.ready = True
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+            status, report = "failed", {"error_type": type(exc).__name__, "stage": stage}
+            if isinstance(exc, BrokerFirstReconciliationError):
+                report.update(exc.diagnostics)
+        else:
+            status = "ready"
+        _write_preopen_readiness(engine.state_dir, session_date=self.session_date.isoformat(),
+            component="shioaji_broker_first" if preopen else "shioaji_broker_first_resume",
+            status=status, observed=datetime.now(TAIPEI),
+            elapsed_ms=(time_module.perf_counter() - started) * 1000, details=report)
+        print(f"[tw-day-trade-sim] shioaji_broker_first={status} simulation_only=true "
+              f"phase={'preopen' if preopen else 'resume'} "
+              f"stage={report.get('stage', stage)} reason={report.get('reason_code', '-')} "
+              f"report_cache={report.get('report_cache_state', '-')}", flush=True)
+
+
+def _broker_first_startup_owner(*, pinned_native, once, rearm):
+    """Opt-in per installation. No '*' and no new executable source or account."""
+    def configured(name):
+        text = os.environ.get(name)
+        if text is None or not text:
+            return None
+        day = date.fromisoformat(text)
+        if day.isoformat() != text:
+            raise ValueError(f"{name} requires a canonical ISO date")
+        return day
+    single = configured("STOCKAGENT_TW_STOCK_BROKER_FIRST_DATE")
+    daily = configured("STOCKAGENT_TW_STOCK_BROKER_FIRST_DAILY_FROM")
+    if single is None and daily is None:
+        return None
+    if not pinned_native or once or rearm:
+        raise ValueError("broker-first execution requires the pinned continuously running native engine")
+    if daily and single and single >= daily:
+        raise ValueError("single-day authorization must precede the recurring start")
+    return _SessionBrokerFirstOwner(single, daily_from=daily) if daily else _SessionBrokerFirstOwner(single)
 
 
 def _loop_sleep_seconds(
@@ -2471,6 +2656,45 @@ def _collect_opening_signal_batch(
     return found, metadata
 
 
+def _await_controlled_flat_restart_admission(engine) -> bool:
+    """Keep the loaded account stable until its qualified owner verifies it.
+
+    Only the canonical qualified reload lease activates this startup handshake.
+    Nonflat recovery requires its distinct, explicit preserving-recovery owner;
+    the ordinary flat reloader cannot pause a nonflat account. A different
+    maintenance task cannot pause trading. Kernel lease release resumes
+    the normal loop; no ticket or stale JSON can leave execution disabled.
+    """
+    from stockagent.live.day_trade_maintenance import control_lease
+
+    modes = engine.state.get("modes")
+    if (not isinstance(modes, dict) or not modes or any(
+            not isinstance(mode, dict) or not isinstance(mode.get("positions"), dict)
+            or any(not isinstance(p, dict) or type(p.get("signed_shares")) is not int
+                   for p in mode["positions"].values())
+            for mode in modes.values())):
+        return False
+    nonflat = any(p["signed_shares"] for mode in modes.values() for p in mode["positions"].values())
+    owners = {"qualified-paper-service-preserving-recovery"}
+    if not nonflat:
+        owners.add("qualified-paper-service-reload")
+    waiting = False
+    while True:
+        with control_lease() as lease:
+            held = (lease.get("active") is True and
+                    (lease.get("holder") or {}).get("owner") in owners)
+        if not held:
+            return waiting
+        observed = datetime.now(TAIPEI)
+        if not waiting:
+            engine._persist(observed)
+            waiting = True
+        else:
+            engine.publish_liveness(observed)
+        notify_systemd("READY=1\nWATCHDOG=1\nSTATUS=Recovery loaded; execution held for qualified inventory/ACK verification")
+        time_module.sleep(.25)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2504,11 +2728,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    # systemd's watchdog sends SIGABRT. Retain the actual Python thread stacks
+    # on that fatal signal, without another heartbeat thread or hot-loop I/O.
+    if not faulthandler.is_enabled():
+        faulthandler.enable(all_threads=True)
     if float(args.poll_seconds) <= 0.0:
         raise ValueError("poll-seconds must be positive")
     # A pinned native owner must prove its actual role/mounts BEFORE opening
     # the authoritative ledger. Legacy CLI/fixtures remain explicitly unpinned.
     pinned_native = bool(os.environ.get("STOCKAGENT_SERVICE_CODE_RELEASE"))
+    capacity_open_entry_proxy = (pinned_native and not args.once and not args.rearm_flat_session
+        and os.environ.get("STOCKAGENT_TW_CAPACITY_OPEN_ENTRY_PROXY") == "1")
+    broker_owner = _broker_first_startup_owner(pinned_native=pinned_native, once=args.once, rearm=args.rearm_flat_session)
     if pinned_native:
         from stockagent.live.service_code_release import verify_startup_namespace
         verify_startup_namespace(REPO_ROOT, role="engine")
@@ -2532,7 +2763,29 @@ def main(argv: list[str] | None = None) -> int:
     # Financial repair is restricted to the native owner holding engine_lock;
     # audit/readback constructors keep the default (no missing-row writes).
     engine = TwDayTradeSimulationEngine(state_dir, publication_clock=lambda: datetime.now(TAIPEI),
-                                        allow_research_commit_repair=True)
+                                        allow_research_commit_repair=True,
+                                        allow_capacity_open_entry_proxy=capacity_open_entry_proxy,
+                                        publish_recent_events_projection=(pinned_native and not args.once
+                                                                          and not args.rearm_flat_session),
+                                        on_durable_progress=lambda phase: notify_systemd(
+                                            f"WATCHDOG=1\nSTATUS=Paper financial commit durable phase: {phase}"))
+    engine.recover_mode_financial_commit()
+    _await_controlled_flat_restart_admission(engine)
+    # Resume completed callback evidence from disk before this process owns a
+    # live provider session. An unknown/missing broker order cannot be resent
+    # just because the paper engine restarted. Legacy modes have no such book.
+    if not args.rearm_flat_session:
+        try:
+            recovered_broker_outcomes = engine.recover_retained_broker_first_receipts(now=datetime.now(TAIPEI))
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            # Missing evidence cannot prove a flat account or permit replacing
+            # the original. An interrupted canonical commit still fails closed.
+            if any(mode.get("ledger_state_divergence") for mode in (engine.state.get("modes") or {}).values()):
+                raise
+            print(f"[tw-day-trade-sim] broker_first_restart_reconciliation=blocked error_type={type(exc).__name__}", flush=True)
+        else:
+            if recovered_broker_outcomes:
+                print(f"[tw-day-trade-sim] broker_first_outcomes_recovered={recovered_broker_outcomes} new_orders=0", flush=True)
     if args.rearm_flat_session:
         specs, _live_configs, errors = _mode_specs(
             markets_dir, promoted_research_state_dir=state_dir if pinned_native else None)
@@ -2584,6 +2837,7 @@ def main(argv: list[str] | None = None) -> int:
     entry_fast_until = 0.0
     last_benchmark_minute: str | None = None
     last_ledger_mark_minute: str | None = None
+    last_cash_mark_probe_minute: datetime | None = None
     pending_retry_after: dict[str, float] = {}
     signal_first_detected_at: dict[tuple[str, str], datetime] = {}
     quote_client_warmed_session: str | None = None
@@ -2602,6 +2856,12 @@ def main(argv: list[str] | None = None) -> int:
     non_session_invalidation_attempts: set[tuple[str, str]] = set()
     ready_notified = False
     previous_loop_work_ms = 0.0
+    futures_preview_enabled = not args.once and os.getenv(
+        "STOCKAGENT_TW_FUTURES_PREVIEW", "1").lower() not in {"0", "false", "off", "no"}
+    independent_futures_feed = bool(futures_preview_enabled and fugle_requested_slots())
+    futures_preview_next_attempt = 0.0
+    futures_preview_worker = None
+    futures_denial = None
     print(
         f"[tw-day-trade-sim] state_dir={engine.state_dir} simulation_only=true",
         flush=True,
@@ -2803,6 +3063,22 @@ def main(argv: list[str] | None = None) -> int:
             )
             continue
         last_session_gate_log = None
+        if (futures_preview_enabled and monotonic_now >= futures_preview_next_attempt
+                and FUTURES_PREVIEW_START <= observed.time() < FUTURES_PREVIEW_LAST_START
+                and (futures_preview_worker is None or not futures_preview_worker.is_alive())):
+            modes = engine.state.get("modes", {})
+            futures_cash_blockers = cash_lane_blockers_for_futures_preview(modes, observed.date())
+            allow_shioaji = not futures_cash_blockers
+            if allow_shioaji or independent_futures_feed:
+                # A healthy capture stays alive through 08:45:08. Only a
+                # bounded, early failure can re-arm the preopen worker.
+                futures_preview_next_attempt = monotonic_now + 15.0
+                futures_preview_worker = _start_native_futures_preview(
+                    engine=engine, observed=observed, allow_shioaji=allow_shioaji)
+            elif futures_denial != (observed.date(), futures_cash_blockers):
+                futures_denial = observed.date(), futures_cash_blockers
+                print(f"[futures-preopen] session={observed.date()} status=stock_lane_deferred "
+                      f"reasons={futures_cash_blockers}", flush=True)
         readiness_interval = _readiness_refresh_interval_seconds(observed)
         if monotonic_now - last_readiness >= readiness_interval:
             readiness_started = time_module.perf_counter()
@@ -3258,6 +3534,11 @@ def main(argv: list[str] | None = None) -> int:
                         parquet_root=specs[0].parquet_root,
                         trading_date=observed,
                     )
+                if capacity_open_entry_proxy and use_execution_stream:
+                    _attach_capacity_open_entry_references(
+                        quotes, symbols=pending_quote_symbols | pending_symbols,
+                        observed=datetime.now(TAIPEI), parquet_root=specs[0].parquet_root,
+                    )
                 quotes = engine.prepare_minute_quotes(quotes, now=observed)
                 quote_fetch_ms = (time_module.perf_counter() - quote_started) * 1000.0
                 if (use_execution_stream and quote_due
@@ -3639,19 +3920,36 @@ def main(argv: list[str] | None = None) -> int:
                 ):
                     raise
 
+        mark_observed = datetime.now(TAIPEI)
+        mark_probe_minute = mark_observed.replace(second=0, microsecond=0)
+        cash_mark_count = 0
+        if mark_probe_minute != last_cash_mark_probe_minute:
+            last_cash_mark_probe_minute = mark_probe_minute
+            # This loop is below verified stock-session admission. A mode that
+            # did not consume a signal can still have a proven cash NAV; no
+            # mode execution clock is advanced by observing that NAV.
+            cash_mark_count = append_waiting_execution_cash_marks(
+                engine, observed=mark_observed, verified_session=observed.date())
         if quote_due:
             engine.process_quotes(
                 quotes=quotes,
-                now=datetime.now(TAIPEI),
+                now=mark_observed,
                 append_mark_history=not same_minute_force_exit_retry,
             )
-            last_ledger_mark_minute = datetime.now(TAIPEI).replace(second=0, microsecond=0).isoformat(timespec="minutes")
+            last_ledger_mark_minute = mark_probe_minute.isoformat(timespec="minutes")
         else:
-            mark_observed = datetime.now(TAIPEI)
             flat_markets = _flat_mark_markets_due(engine, observed=mark_observed, last_mark_minute=last_ledger_mark_minute)
             if flat_markets:
                 engine.process_quotes(quotes={}, now=mark_observed, markets=flat_markets)
-                last_ledger_mark_minute = mark_observed.replace(second=0, microsecond=0).isoformat(timespec="minutes")
+                last_ledger_mark_minute = mark_probe_minute.isoformat(timespec="minutes")
+            elif cash_mark_count:
+                engine._persist(mark_observed)
+        if broker_owner is not None:
+            broker_observed = datetime.now(TAIPEI)
+            broker_owner.prepare(engine, specs=specs, live_configs=live_configs, observed=broker_observed,
+                quote_owner_ready=(quote_client_warmed_session == broker_observed.date().isoformat()
+                                   or broker_observed.time() >= datetime_time(9, 1)))
+            engine.drive_broker_first_execution(now=broker_observed, quotes=quotes)
         if benchmark_due and specs:
             current_contract = str(future_snapshot.get("current_contract_code") or "")
             future_quotes = future_snapshot.get("quotes") or {}
@@ -3669,10 +3967,10 @@ def main(argv: list[str] | None = None) -> int:
                 current_future_contract_code=current_contract or None,
                 current_future_quote=current_future_quote,
                 previous_future_quote=future_quotes.get(previous_contract) or {},
-                corporate_action_reference_path=(
-                    _rule_data_dir(live_configs[specs[0].market], specs[0])
-                    / "tw_corporate_action_reference.parquet"
-                ),
+                # Buy-and-hold benchmarks need the independently accepted
+                # same-day action master, not yesterday's model-input cut from
+                # whichever paper mode happens to be first in the roster.
+                corporate_action_reference_path=REPO_ROOT / "data_tw_public/execution_actions/tw_corporate_action_reference.parquet",
                 now=datetime.now(TAIPEI),
             )
 

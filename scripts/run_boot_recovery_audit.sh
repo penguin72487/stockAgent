@@ -20,4 +20,8 @@ if ! command -v powershell.exe >/dev/null 2>&1 &&
     export PATH="$PATH:/mnt/c/Windows/System32/WindowsPowerShell/v1.0"
 fi
 boot_audit_python="$(resolve_fintech_python)"
+if [[ "${1:-}" == --service-health ]]; then
+    shift
+    exec "$boot_audit_python" -B scripts/audit_wsl_service_health.py "$@"
+fi
 exec "$boot_audit_python" scripts/audit_boot_recovery.py "$@"

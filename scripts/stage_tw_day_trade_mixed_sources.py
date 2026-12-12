@@ -93,7 +93,9 @@ def stage(*, public: Path, finlab_catalog: Path, out: Path, authorization: Path,
         digest = sha256(src)
         if receipt.get("dataset") != key or digest != receipt.get("sha256"):
             raise ValueError(f"source receipt changed: {key}")
-        schema = pq.read_schema(src)
+        from stockagent.data.partitioned_parquet import ParquetSource
+        native_source = ParquetSource(src)
+        schema = native_source.schema
         columns = [n for n in schema.names if n != "source_index" and (rule.scope == "market" or n in symbols)]
         if "source_index" not in schema.names or not columns:
             decision.update(decision="quarantined_research_adapter", reason="missing_period_axis_or_no_official_universe_columns")
@@ -102,7 +104,7 @@ def stage(*, public: Path, finlab_catalog: Path, out: Path, authorization: Path,
         feature = feature_name(key)
         # Project BEFORE reading/unpivoting: most stock-code columns can be
         # warrants or foreign dimensions. Never change observed value precision.
-        source = pl.read_parquet(src, columns=["source_index", *columns])
+        source = pl.from_arrow(native_source.read(columns=["source_index", *columns]))
         repair = bundle.get('overrides', {}).get(key) if bundle else None
         if repair:
             if repair['primary_sha256'] != digest or sha256(Path(repair['path'])) != repair['sha256']:
@@ -154,9 +156,11 @@ def stage(*, public: Path, finlab_catalog: Path, out: Path, authorization: Path,
         digest = sha256(src)
         if digest != receipt["sha256"]:
             raise ValueError("filing-date source receipt is stale")
-        columns = [n for n in pq.read_schema(src).names if n == "source_index" or n in symbols]
+        from stockagent.data.partitioned_parquet import ParquetSource
+        native_source = ParquetSource(src)
+        columns = [n for n in native_source.schema.names if n == "source_index" or n in symbols]
         target = out / "finlab/known_uploads.parquet"
-        pl.read_parquet(src, columns=columns).write_parquet(target, compression="zstd")
+        pl.from_arrow(native_source.read(columns=columns)).write_parquet(target, compression="zstd")
         if sha256(src) != digest:
             raise ValueError("filing-date source changed")
         proofs["finlab/known_uploads.parquet"] = {"sha256": sha256(target), "bytes": target.stat().st_size,

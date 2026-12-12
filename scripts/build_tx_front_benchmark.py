@@ -58,7 +58,13 @@ def build_reference(*, source: Path, raw_root: Path, output: Path,
         raise ValueError("TX source is empty or has duplicate physical contract-days")
     if not set(frame["source_sha256"]) <= {s["sha256"] for s in raw_sources}:
         raise ValueError("TX price rows reference unverified raw sources")
-    ranks = _stable_rank_map(frame, _contract_metadata(frame.lazy()))
+    # TX monthly maturities retain their delivery order when a far month has
+    # no quote at the end of a source release. Its last observed price still
+    # bounds its eligible rows, but cannot make it mature before a nearer TX.
+    contracts = _contract_metadata(frame.lazy()).with_columns(
+        pl.col("tenor_sort_date").alias("resolved_last_trade_date")
+    )
+    ranks = _stable_rank_map(frame, contracts)
     reference = (ranks.join(frame, on=["date", "product", "contract"], how="left", validate="1:1")
                  .filter(pl.col("close").is_finite() & (pl.col("close") > 0))
                  .with_columns((pl.col("volume") > 0).fill_null(False).alias("source_row_observed"))

@@ -17,6 +17,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import replace
 from datetime import date, datetime, time as wall_time, timedelta, timezone
@@ -153,6 +154,15 @@ def _year_scope_requires_new_owner(markets: list[str], bot: ModuleType) -> int |
     if getattr(bot, "FORMAL_HISTORY_SCOPE_CONTRACT", None) == CURRENT_YEAR_HISTORY_CONTRACT:
         return None
     return year
+
+
+def _isolated_history_requires_new_owner(markets: list[str], bot: ModuleType) -> bool:
+    """An old frozen consumer must not overwrite a selected research fold."""
+    if not any(bool(getattr(bot._resolve_market(market), "day_trade_simulation_enabled", False))
+               for market in markets):
+        return False
+    return (getattr(bot, "FORMAL_HISTORY_OUTPUT_CONTRACT", None)
+            != "model_bound_isolated_formal_history_v1")
 
 
 def _read_retry_json(path: Path) -> dict:
@@ -482,6 +492,7 @@ def _stale_factorized_projection_request(*, config_path: str | Path | None = Non
         # calendar inputs too; a current tail alone must not suppress repair.
         # This is a wakeup hint only: the canonical producer still verifies
         # the official receipts and rebuilds publication-dependent inputs.
+        from stockagent.data.partitioned_parquet import resolve_source
         from stockagent.live.market_status import TW_HOLIDAY_SCHEDULE_NAME
 
         names = (TW_HOLIDAY_SCHEDULE_NAME, "twse_taiex_ohlc.parquet",
@@ -498,7 +509,14 @@ def _stale_factorized_projection_request(*, config_path: str | Path | None = Non
                 raise ValueError("invalid factorized decision-calendar input proof")
             current = {}
             for name in names:
-                with (ROOT / "data_tw_public" / name).open("rb") as handle:
+                logical = ROOT / "data_tw_public" / name
+                # The producer hashes ParquetSource.path, which may be an
+                # enrolled immutable working generation while the old file
+                # still exists. Match its selection, not the legacy spelling.
+                # This advisory read never certifies the members: the source
+                # owner still verifies them before accepting a publication.
+                selected = resolve_source(logical) if logical.suffix == ".parquet" else logical
+                with selected.open("rb") as handle:
                     current[name] = hashlib.file_digest(handle, "sha256").hexdigest()
             if current == proof:
                 return None
@@ -819,13 +837,34 @@ def request_due_postclose_cache() -> int:
     snapshot = wakeup.observe(ROOT, previous=[accepted, previous])
     fingerprint = snapshot.get("fingerprint")
     reason = snapshot["reason"]
+    now = datetime.now(timezone.utc)
+    owner_unit = wakeup.OWNER_UNIT
     if (fingerprint and accepted.get("contract") == wakeup.CONTRACT
             and accepted.get("status") == "canonical_artifacts_reusable"
             and accepted.get("fingerprint") == fingerprint and wakeup.artifacts_unchanged(accepted)):
-        reason = "unchanged_verified_wakeup_generation"
-        fingerprint = None
-    now = datetime.now(timezone.utc)
-    if fingerprint and previous.get("fingerprint") == fingerprint:
+        # A later scheduled run may have deferred before it could inspect this
+        # same version. An unchanged artifact certifies reuse, not that the
+        # independent formal/cache worker finished that attempt. Wake only
+        # the exact wait-for-writer path after the original locks have cleared.
+        status = wakeup.read_json(status_path)
+        formal = status.get("maintenance_run")
+        cache = status.get("signal_cache_maintenance_run")
+
+        def was_waiting_for_writer(worker):
+            return isinstance(worker, dict) and (worker.get("status"), worker.get("reason")) in (
+                ("waiting_source", "tw_public_refresh_in_progress"),
+                ("deferred", "tw_public_refresh_wait_timeout"),
+            )
+
+        if (was_waiting_for_writer(formal) and evaluate(now, minimum_runway_minutes=ARTIFACT_RETRY_RUNWAY_MINUTES,
+                                                        protected_until=wall_time(13, 40))["allowed"]):
+            owner_unit, reason = ARTIFACT_OWNER_UNIT, "retry_formal_after_public_source_unlock"
+        elif was_waiting_for_writer(cache):
+            reason = "retry_close_cache_after_public_source_unlock"
+        else:
+            reason, fingerprint = "unchanged_verified_wakeup_generation", None
+    if (fingerprint and previous.get("fingerprint") == fingerprint
+            and previous.get("owner_unit", wakeup.OWNER_UNIT) == owner_unit):
         accepted_at = datetime.fromisoformat(previous["dispatch_accepted_at"])
         if accepted_at.tzinfo is None:
             raise ValueError("postclose dispatch time must be timezone-aware")
@@ -836,14 +875,15 @@ def request_due_postclose_cache() -> int:
               member_count=snapshot["member_count"], probe_seconds=time.perf_counter() - started,
               model_runtime_imported="torch" in sys.modules)
         return 0
-    subprocess.run(["systemctl", "start", "--no-block", wakeup.OWNER_UNIT], check=True, timeout=10)
+    subprocess.run(["systemctl", "start", "--no-block", owner_unit], check=True, timeout=10)
     from downloader.artifact_io import atomic_write_json
 
     # Dispatch acceptance is deliberately separate from worker/data acceptance.
     atomic_write_json(dispatch_path, {**snapshot, "dispatch_accepted_at": now.isoformat(),
-                                     "owner_unit": wakeup.OWNER_UNIT})
+                                     "owner_unit": owner_unit, "dispatch_reason": reason})
     _emit(status="postclose_wakeup_requested", requested=True,
-          **{key: value for key, value in snapshot.items() if key != "observation_plan"},
+          **{key: value for key, value in snapshot.items() if key not in {"observation_plan", "reason"}},
+          owner_unit=owner_unit, reason=reason,
           probe_seconds=time.perf_counter() - started, model_runtime_imported="torch" in sys.modules)
     return 0
 
@@ -902,15 +942,31 @@ def _recover_deferred_factorized_source(
     _emit(status=f"{action}_started", market=cfg.market,
           owner=ARTIFACT_OWNER_UNIT, source_owner=str(expected), model_executed=False,
           timeout_seconds=FACTORIZED_SOURCE_RECOVERY_SECONDS)
-    recovery_cfg = replace(cfg, completed_session_timeout_seconds=FACTORIZED_SOURCE_RECOVERY_SECONDS)
-    bot._run_completed_session_command(recovery_cfg, bypass_cache=True)
-    if _read_retry_json(_factorized_source_updater_receipt()).get("status") not in {"verified", "already_current"}:
-        raise RuntimeError("canonical factorized source recovery has no accepted receipt")
+    # Preopen and completed invocations both report to the shared status file.
+    # The caller must validate the completion of the one child it just ran.
+    with tempfile.TemporaryDirectory(prefix="stockagent-factorized-recovery-") as directory:
+        invocation = Path(directory) / "accepted.json"
+        recovery_cfg = replace(cfg, completed_session_timeout_seconds=FACTORIZED_SOURCE_RECOVERY_SECONDS,
+            completed_session_command=(*cfg.completed_session_command, "--invocation-receipt", str(invocation)))
+        bot._run_completed_session_command(recovery_cfg, bypass_cache=True)
+        receipt = _read_retry_json(invocation)
+    pointer = _factorized_source_updater_receipt().parent / "current/factorized_manifest.json"
+    target = receipt.get("manifest")
+    if (receipt.get("contract") != "factorized-source-invocation-v1" or receipt.get("phase") != "completed"
+            or receipt.get("status") not in {"verified", "already_current"} or not isinstance(target, str)
+            or not Path(target).is_absolute() or not pointer.is_file()
+            or Path(target).resolve() != pointer.resolve()):
+        raise RuntimeError("canonical factorized source recovery has no accepted invocation receipt")
     if projection_refresh and (not (ROOT / "artifacts/data_preparation/tw_factorized_scale_cash_live_v1/current/factorized_manifest.json").is_file()
                                or _stale_factorized_projection_request(config_path=source_config) is not None):
         raise RuntimeError("canonical factorized source recovery still lacks the completed calendar")
+    from downloader.artifact_io import atomic_write_json
+
+    acceptance = _factorized_source_updater_receipt().with_name("completed_source_acceptance.json")
+    atomic_write_json(acceptance, {**receipt, "validated_at_utc": datetime.now(timezone.utc).isoformat(),
+                                   "owner": ARTIFACT_OWNER_UNIT, "model_executed": False}, durable=True)
     _emit(status=f"{action}_verified", market=cfg.market,
-          source_owner=str(expected), model_executed=False)
+          source_owner=str(expected), acceptance_receipt=str(acceptance), model_executed=False)
     return True
 
 
@@ -1024,12 +1080,44 @@ def _verify_maintenance_gateway_generation() -> None:
         raise RuntimeError("Discord Gateway owner or source release changed during maintenance")
 
 
+def _read_postclose_cache_with_writer_retry(discord_bot,cfg,remaining,*,allow_wait=None):
+    """Only retry the colliding mode. A free-lock hint never admits a result."""
+    while True:
+        try:
+            return discord_bot._run_completed_session_signal_cache_sync(cfg)
+        except TWPublicSourceUpdatePending:
+            if allow_wait is None:
+                from scripts import discord_postclose_wakeup as wakeup
+                from scripts.check_outside_tw_opening_resource_window import evaluate
+                allowed=evaluate(datetime.now(timezone.utc),minimum_runway_minutes=wakeup.RUNWAY_MINUTES,
+                    protected_until=wall_time(13,40))["allowed"]
+            else:allowed=allow_wait()
+            if not allowed or remaining[0]<=0:raise
+            # No source/model lock survives the failed original operation.
+            # Give the producer a turn, then invoke exactly the same original
+            # operation (including its own real source lease and generation checks).
+            start=time.monotonic();deadline=start+remaining[0]
+            while True:
+                available=deadline-time.monotonic()
+                if available<=0:
+                    remaining[0]=0.;raise
+                time.sleep(min(available,.5))
+                if not discord_bot._tw_public_refresh_in_progress():break
+            remaining[0]=max(0.,deadline-time.monotonic())
+            if not remaining[0]:raise
+            _verify_maintenance_gateway_generation()
+            _emit(status="retrying_original_postclose_source_read",market=cfg.market,
+                  waited_ms=round((time.monotonic()-start)*1000,2),same_mode=True)
+
+
 def _populate_postclose_signal_caches(markets: list[str], *, allow_source_warming: bool = True) -> tuple[int, int, int]:
     from scripts import discord_postclose_wakeup as wakeup
     from stockagent.live.completed_inference_cache import LoadedImplementationChanged
 
     wakeup_before = wakeup.observe(ROOT)
     discord_bot = _load_discord_bot()
+    # Additional wait is shared by the whole pass, not multiplied by eight.
+    source_retry_budget=[60.]
     attempted = 0
     failures = 0
     deferred = 0
@@ -1052,7 +1140,7 @@ def _populate_postclose_signal_caches(markets: list[str], *, allow_source_warmin
             if not _recover_deferred_factorized_source(cfg, allow_warming=allow_source_warming):
                 deferred += 1
                 continue
-            result = discord_bot._run_completed_session_signal_cache_sync(cfg)
+            result = _read_postclose_cache_with_writer_retry(discord_bot,cfg,source_retry_budget)
             _verify_maintenance_gateway_generation()
         except TWPublicSourceUpdatePending:
             # A writer may acquire the lock just after the outer busy check.
@@ -1144,7 +1232,7 @@ def _populate_postclose_signal_caches_or_defer(
 
 
 def _wait_for_tw_public_refresh(*, record_maintenance_run: bool = True,
-                                record_worker=None) -> bool:
+                                record_worker=None, wait_limit_seconds: float | None = None) -> bool:
     """Wait through a transient writer collision instead of losing the run."""
 
     discord_bot = _load_discord_bot()
@@ -1152,6 +1240,8 @@ def _wait_for_tw_public_refresh(*, record_maintenance_run: bool = True,
         0.0,
         discord_bot._env_float("STOCKAGENT_ARTIFACT_SOURCE_WAIT_SECONDS", 900.0),
     )
+    if wait_limit_seconds is not None:
+        timeout = min(timeout, max(0.0, wait_limit_seconds))
     poll = max(
         0.1,
         discord_bot._env_float("STOCKAGENT_ARTIFACT_SOURCE_POLL_SECONDS", 5.0),
@@ -1202,14 +1292,89 @@ def _completed_session_retry_key(cfg, status, *, now: datetime) -> str | None:
     parsed = date.fromisoformat(target)
     if parsed.isoformat() != target or parsed > now.date():
         return None
-    key = f"{target}:{cfg.market}:artifact_backfill"
     with bot._artifact_backfill_status_guard():
-        job = (bot._load_artifact_backfill_status().get("jobs") or {}).get(key)
+        jobs = dict(bot._load_artifact_backfill_status().get("jobs") or {})
+    # The accepted source can advance while an old attempt is failed. An
+    # exact lookup for the NEW source date would strand Friday's old job on
+    # Saturday forever. Resume the existing latest job, without relabelling
+    # its key or creating weekend jobs; the canonical runner still verifies
+    # the entire output against today's accepted completed-session target.
+    year = _current_history_year(now=now)
+    candidates = []
+    for stored_key in jobs:
+        day_text, separator, suffix = str(stored_key).partition(":")
+        if not separator or suffix != f"{cfg.market}:artifact_backfill":
+            continue
+        try:
+            job_day = date.fromisoformat(day_text)
+        except ValueError:
+            continue
+        if (job_day.isoformat() != day_text or job_day > parsed
+                or year is not None and job_day.year != year):
+            continue
+        candidates.append((job_day, stored_key))
+    if not candidates:
+        return None
+    _job_day, key = max(candidates)
+    job = jobs[key]
+    # A newer ready (or corrupt) record must not resurrect a superseded older
+    # failure. Its own current-artifact validation remains the owner's job.
     if (not isinstance(job, dict) or job.get("market") != cfg.market
             or job.get("key", key) != key
             or job.get("status") not in {"failed", "running", "waiting_source"}):
         return None
     return key
+
+
+def _verified_missing_history_job(bot, cfg, status, now):
+    """Catch up a real published close whose earlier ready job does not cover it.
+
+    Never create a job for the current non-session clock or invalidate a legitimate
+    earlier completion. Existing jobs and their backoff always retain ownership.
+    """
+    if not getattr(cfg, "config_path", None) or not getattr(status.data, "fresh", False):
+        return None
+    target=bot._completed_session_target_date(status)
+    try:day=date.fromisoformat(target)
+    except (ValueError,TypeError):return None
+    if (not target or str(getattr(status.data,"expected_latest_date",None))[:10]!=target
+            or day.isoformat()!=target or not day < now.date() or day.year!=_current_history_year(now=now)):
+        return None
+    suffix=f":{cfg.market}:artifact_backfill"; key=target+suffix
+    def previous_ready():
+        with bot._artifact_backfill_status_guard():
+            jobs=bot._load_artifact_backfill_status().get("jobs") or {}
+            local=sorted(k for k in jobs if isinstance(k,str) and k.endswith(suffix))
+            if not local or local[-1]>=key:return None
+            latest=local[-1];job=jobs[latest];prefix=latest[:-len(suffix)]
+            try:valid_day=date.fromisoformat(prefix).isoformat()==prefix
+            except ValueError:return None
+            if (not valid_day or prefix[:4]!=target[:4] or not isinstance(job,dict) or job.get("status")!="ready"
+                    or job.get("market")!=cfg.market or job.get("key",latest)!=latest):
+                return None
+            return latest
+    prior=previous_ready()
+    if prior is None:return None
+    from scripts import discord_postclose_wakeup as wakeup
+    from scripts.check_outside_tw_opening_resource_window import evaluate
+    if not evaluate(now,minimum_runway_minutes=wakeup.RUNWAY_MINUTES,protected_until=wall_time(13,40))["allowed"]:
+        return None
+    effective=bot._effective_market_config(cfg)
+    try:
+        with bot.live_tw_public_source_read_guard(bot.load_config_cached(effective.config_path).data.parquet_root):
+            accepted=bot._accepted_close_reference_generation(status)
+            committed=bot._committed_reference(effective,"close")
+            if (accepted is None or accepted.phase!="close" or accepted.session_date!=target or accepted.price_date!=target
+                    or datetime.fromisoformat(accepted.source_ready_at)>now or not committed or committed[0]!=accepted):
+                return None
+            history=bot._formal_history_completed_date(effective)
+            if not history or not history<target:return None
+            generation=accepted.source_generation
+    except TWPublicSourceUpdatePending:
+        return None  # The original close/reference guards will be re-run on the next turn.
+    if previous_ready()!=prior:return None
+    return {"key":key,"session_date":target,"previous_key":prior,"previous_fold_through":history,
+            "source_generation":generation,"actual_dispatch_check":now.isoformat()}
 
 
 def run_once(*, signal_cache_only: bool = False) -> int:
@@ -1247,6 +1412,13 @@ def run_once(*, signal_cache_only: bool = False) -> int:
                       inference_started=False, raw_data_deleted=False,
                       signal_cache_owner="stockagent-discord-postclose-cache.service")
                 return 0
+            if _isolated_history_requires_new_owner(discord_bot._artifact_maintenance_markets(), discord_bot):
+                reason = "isolated_formal_history_owner_required"
+                record_worker("waiting_source", reason=reason, attempted=0, deferred=1)
+                _emit(status="waiting_source", reason=reason, inference_started=False,
+                      original_model_artifacts_preserved=True,
+                      signal_cache_owner="stockagent-discord-postclose-cache.service")
+                return 0
         if discord_bot._opening_critical_work_pending():
             record_worker(
                 "deferred", reason="opening_critical_work_pending"
@@ -1259,9 +1431,17 @@ def run_once(*, signal_cache_only: bool = False) -> int:
             )
             _emit(status="deferred", reason="interactive_signal_work_pending")
             return 0
-        source_available = (_wait_for_tw_public_refresh(record_maintenance_run=False, record_worker=record_worker)
+        # The 10-minute signal-cache service must never spend its lifetime
+        # waiting for an unrelated source writer. The existing minute wakeup
+        # checks the owner and native readback again after this worker exits.
+        source_available = (_wait_for_tw_public_refresh(record_maintenance_run=False, record_worker=record_worker,
+                                                        wait_limit_seconds=15.0)
                             if signal_cache_only else _wait_for_tw_public_refresh())
         if not source_available:
+            if signal_cache_only:
+                record_worker("waiting_source", reason="tw_public_refresh_in_progress", deferred=1)
+                _emit(status="waiting_source", reason="tw_public_refresh_in_progress", retry_owner="postclose_wakeup")
+                return 0
             record_worker(
                 "deferred", reason="tw_public_refresh_wait_timeout"
             )
@@ -1376,6 +1556,11 @@ def run_once(*, signal_cache_only: bool = False) -> int:
                 if key is not None:
                     _emit(status="resuming_completed_session", market=market, key=key,
                           new_session_job=False)
+                else:
+                    missed=_verified_missing_history_job(discord_bot,cfg,runtime_status,now)
+                    if missed is not None:
+                        key=missed["key"]
+                        _emit(status="catching_up_verified_original_close",market=market,**missed)
             if key is None or not discord_bot._market_has_model(cfg):
                 continue
             if not discord_bot._artifact_backfill_retry_allowed(key):
@@ -1588,6 +1773,20 @@ def main() -> None:
             error_message=str(exc)[:500],
         )
         raise
+    finally:
+        # Both isolated close entrypoints can publish valid model references.
+        # A short-lived process must not abandon queued evidence on normal
+        # exit. No delay to the durable head, the trading GPU, or the Gateway.
+        if os.getenv("STOCKAGENT_TW_SCORE_CAPTURE") == "1":
+            try:
+                from stockagent.live import score_attribution_capture
+
+                # This outer entrypoint can be newer than the pinned model.
+                drain = getattr(score_attribution_capture, "drain_score_captures", None)
+                if drain is not None and not drain(30.0):
+                    _emit(status="score_capture_drain_timeout", telemetry_only=True)
+            except Exception as exc:
+                _emit(status="score_capture_drain_unverified", error_type=type(exc).__name__, telemetry_only=True)
     raise SystemExit(return_code)
 
 

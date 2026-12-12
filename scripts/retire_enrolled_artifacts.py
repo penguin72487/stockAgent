@@ -116,8 +116,7 @@ def prune_retired_stages(specs, sync_root, *, artifact_root, state_root, apply):
     recovery, retirement/process/pin and quarantine gates own every unlink.
     A busy transport observer must not strand these disposable encodings.
     """
-    from scripts.retire_local_offline_artifacts import stage_prune_progress
-    from stockagent.data_sync.desync_snapshots import sha256_file
+    from stockagent.data_sync.packed_snapshots import PackedPublicationBusy, _try_publication_lock
 
     rows = []
     for spec in specs:
@@ -126,75 +125,108 @@ def prune_retired_stages(specs, sync_root, *, artifact_root, state_root, apply):
             continue
         target = state_root / 'stage-pruning' / spec.dataset
         target.mkdir(parents=True, exist_ok=True)
-        stage = spec.stage_root / spec.dataset
-        retired_path = state_root / 'retirements' / (spec.dataset + '.json')
-        retry_path = target / 'retry.json'
-        retry = json.loads(retry_path.read_text()) if retry_path.exists() else {}
-        if retry.get('binding') != binding:
-            retry = {'binding': binding, 'attempts': 0}
-        if retry.get('attempts', 0) >= 3 or retry.get('next_retry_epoch', 0) > time.time():
-            rows.append({'dataset': spec.dataset, 'action': 'deferred',
-                         'blockers': ['stage-prune-retry-limit' if retry.get('attempts', 0) >= 3
-                                      else 'stage-prune-retry-wait'],
-                         'next_retry_epoch': retry.get('next_retry_epoch')})
-            continue
         try:
-            if retired_path.is_symlink() or sha256_file(retired_path) != binding['retirement_receipt_sha256']:
-                raise SnapshotError('fixed encoding-stage retirement receipt differs')
-            original = json.loads(retired_path.read_text())
-            if (original.get('state') != 'cold-only' or original.get('dataset') != spec.dataset
-                    or original.get('relative_root') != spec.relative_root
-                    or original.get('snapshot_id') != binding['snapshot_id']):
-                raise SnapshotError('fixed encoding-stage retirement identity differs')
-            result_path = target / 'stage-pruned.json'
-            if not stage.exists() and not stage.is_symlink() and result_path.exists():
-                result = json.loads(result_path.read_text())
-                if (result.get('pruned') is not True or result.get('dataset') != spec.dataset
-                        or result.get('snapshot_id') != binding['snapshot_id']
-                        or result.get('manifest_sha256') != binding['manifest_sha256']
-                        or (artifact_root / spec.relative_root).exists()
-                        or (artifact_root / spec.relative_root).is_symlink()):
-                    raise SnapshotError('completed encoding-stage receipt or source differs')
-                rows.append({'dataset': spec.dataset, 'action': 'already-pruned', 'deleted': False})
-                continue
-            # Persist the fixed enrollment separately from progress, never
-            # renew an old verification's time on a timer observation.
-            atomic_write_json(target / 'binding.json', {'dataset': spec.dataset, **binding})
-            with stage_prune_progress(spec, target, binding) as report:
-                plan_path = target / 'stage-prune-plan.json'
-                if not stage.exists() and not stage.is_symlink() and plan_path.exists():
-                    if not apply:
-                        raise SnapshotError('interrupted stage quarantine requires original owner recovery')
-                    recover_archive_stage_quarantine(spec, sync_root, artifact_root=artifact_root,
-                        state_root=state_root, owned_failed_plan=json.loads(plan_path.read_text()),
-                        journal=target / ('quarantine-recovery-' + str(time.time_ns()) + '.json'))
-                plan = plan_archive_stage_prune(spec, sync_root, artifact_root=artifact_root,
-                                                state_root=state_root, progress=report)
-                atomic_write_json(plan_path, plan)
-                row = {'dataset': spec.dataset, 'action': 'stage-prune-eligible', 'deleted': False,
-                       'reclaimable_allocated_file_bytes': plan['reclaimable_allocated_file_bytes']}
-                if apply:
-                    result = apply_archive_stage_prune(spec, sync_root, artifact_root=artifact_root,
-                        state_root=state_root, expected_fingerprint=plan['stage_fingerprint'],
-                        owned_verified_plan=plan, progress=report)
-                    atomic_write_json(result_path, result)
-                    row.update(action='encoding-stage-pruned', deleted=True,
-                        reclaimed_allocated_file_bytes=result['reclaimed_allocated_file_bytes'])
-                atomic_write_json(target / 'result.json', {**row, 'checked_at_epoch': time.time(),
-                    'snapshot_id': binding['snapshot_id'], 'manifest_sha256': binding['manifest_sha256'],
-                    'prune_receipt_sha256': sha256_file(result_path) if apply else None,
-                    'cold_objects_deleted': 0, 'nas_snapshots_deleted': 0})
-                rows.append(row)
-            atomic_write_json(retry_path, {'binding': binding, 'attempts': 0})
-        except (OSError, ValueError, SnapshotError) as error:
-            retry.update(attempts=retry.get('attempts', 0) + 1, next_retry_epoch=time.time() + 300,
-                         error_type=type(error).__name__, error=str(error), checked_at_epoch=time.time())
-            atomic_write_json(retry_path, retry)
-            atomic_write_json(target / ('failure-' + str(time.time_ns()) + '.json'), retry)
-            rows.append({'dataset': spec.dataset, 'action': 'deferred',
-                         'blockers': ['encoding-stage-proof-failed'], 'deleted': False,
-                         'error': str(error), 'attempts': retry['attempts']})
+            with _try_publication_lock(target / 'stage-prune-owner.lock'):
+                result = _prune_retired_stage(spec, binding, target, sync_root,
+                    artifact_root=artifact_root, state_root=state_root, apply=apply)
+        except PackedPublicationBusy:
+            result = {'dataset': spec.dataset, 'action': 'deferred',
+                      'blockers': ['stage-prune-owner-busy'], 'deleted': False}
+        rows.append(result)
     return rows
+
+
+def _prune_retired_stage(spec, binding, target, sync_root, *, artifact_root, state_root, apply):
+    from scripts.retire_local_offline_artifacts import stage_prune_progress
+    from stockagent.data_sync.desync_snapshots import sha256_file
+
+    stage = spec.stage_root / spec.dataset
+    retired_path = state_root / 'retirements' / (spec.dataset + '.json')
+    retry_path = target / 'retry.json'
+    retry = json.loads(retry_path.read_text()) if retry_path.exists() else {}
+    if retry.get('binding') != binding:
+        retry = {'binding': binding, 'attempts': 0}
+    blocked_by_retry = ('stage-prune-retry-limit' if retry.get('attempts', 0) >= 3 else
+                        'stage-prune-retry-wait' if retry.get('next_retry_epoch', 0) > time.time() else None)
+    deferred = {'dataset': spec.dataset, 'action': 'deferred', 'blockers': [blocked_by_retry],
+                'next_retry_epoch': retry.get('next_retry_epoch')}
+    try:
+        if retired_path.is_symlink() or sha256_file(retired_path) != binding['retirement_receipt_sha256']:
+            raise SnapshotError('fixed encoding-stage retirement receipt differs')
+        original = json.loads(retired_path.read_text())
+        if (original.get('state') != 'cold-only' or original.get('dataset') != spec.dataset
+                or original.get('relative_root') != spec.relative_root
+                or original.get('snapshot_id') != binding.get('retired_parent_snapshot_id', binding['snapshot_id'])):
+            raise SnapshotError('fixed encoding-stage retirement identity differs')
+        result_path = target / 'stage-pruned.json'
+        if not stage.exists() and not stage.is_symlink() and result_path.exists():
+            result = json.loads(result_path.read_text())
+            if (result.get('pruned') is not True or result.get('dataset') != spec.dataset
+                    or result.get('snapshot_id') != binding['snapshot_id']
+                    or result.get('manifest_sha256') != binding['manifest_sha256']
+                    or (artifact_root / spec.relative_root).exists()
+                    or (artifact_root / spec.relative_root).is_symlink()):
+                raise SnapshotError('completed encoding-stage receipt or source differs')
+            if retry.get('attempts'):
+                atomic_write_json(retry_path, {'binding': binding, 'attempts': 0,
+                    'completed_receipt_sha256': sha256_file(result_path)})
+            return {'dataset': spec.dataset, 'action': 'already-pruned', 'deleted': False}
+        if blocked_by_retry:
+            return deferred
+        # Persist the fixed enrollment separately from progress, never
+        # renew an old verification's time on a timer observation.
+        atomic_write_json(target / 'binding.json', {'dataset': spec.dataset, **binding})
+        with stage_prune_progress(spec, target, binding) as report:
+            plan_path = target / 'stage-prune-plan.json'
+            if not stage.exists() and not stage.is_symlink() and plan_path.exists():
+                if not apply:
+                    raise SnapshotError('interrupted stage quarantine requires original owner recovery')
+                recover_archive_stage_quarantine(spec, sync_root, artifact_root=artifact_root,
+                    state_root=state_root, owned_failed_plan=json.loads(plan_path.read_text()),
+                    journal=target / ('quarantine-recovery-' + str(time.time_ns()) + '.json'))
+            plan = plan_archive_stage_prune(spec, sync_root, artifact_root=artifact_root,
+                                            state_root=state_root, progress=report)
+            atomic_write_json(plan_path, plan)
+            row = {'dataset': spec.dataset, 'action': 'stage-prune-eligible', 'deleted': False,
+                   'reclaimable_allocated_file_bytes': plan['reclaimable_allocated_file_bytes']}
+            if apply:
+                result = apply_archive_stage_prune(spec, sync_root, artifact_root=artifact_root,
+                    state_root=state_root, expected_fingerprint=plan['stage_fingerprint'],
+                    owned_verified_plan=plan, progress=report)
+                atomic_write_json(result_path, result)
+                row.update(action='encoding-stage-pruned', deleted=True,
+                    reclaimed_allocated_file_bytes=result['reclaimed_allocated_file_bytes'])
+            atomic_write_json(target / 'result.json', {**row, 'checked_at_epoch': time.time(),
+                'snapshot_id': binding['snapshot_id'], 'manifest_sha256': binding['manifest_sha256'],
+                'prune_receipt_sha256': sha256_file(result_path) if apply else None,
+                'cold_objects_deleted': 0, 'nas_snapshots_deleted': 0})
+        atomic_write_json(retry_path, {'binding': binding, 'attempts': 0})
+        return row
+    except (OSError, ValueError, SnapshotError) as error:
+        if blocked_by_retry:
+            return deferred
+        from stockagent.data_sync.windows_cold_io import _NO_INTEROP_MESSAGE, retryable_interop_startup
+        message = str(error)
+        transport_wait = (message == _NO_INTEROP_MESSAGE or retryable_interop_startup(message.encode())
+                          or message in {'Native batch failed (startup-eof, output_bytes=0); no metadata sent',
+                                         'Native batch failed (startup-timeout, output_bytes=0); no metadata sent'})
+        if transport_wait or message == 'encoding stage has live process references':
+            # A busy reader or an unavailable Windows transport supplies no
+            # verdict about the recovery proof. Preserve the proof retry budget.
+            now = time.time()
+            reason = 'stage-prune-native-unavailable' if transport_wait else 'stage-prune-reader-busy'
+            retry.update(availability_waits=retry.get('availability_waits', 0)+1,
+                         next_retry_epoch=now+60, checked_at_epoch=now, error=message)
+            atomic_write_json(retry_path, retry)
+            return {'dataset': spec.dataset, 'action': 'deferred', 'blockers': [reason], 'deleted': False,
+                    'next_retry_epoch': retry['next_retry_epoch']}
+        retry.update(attempts=retry.get('attempts', 0) + 1, next_retry_epoch=time.time() + 300,
+                     error_type=type(error).__name__, error=str(error), checked_at_epoch=time.time())
+        atomic_write_json(retry_path, retry)
+        atomic_write_json(target / ('failure-' + str(time.time_ns()) + '.json'), retry)
+        return {'dataset': spec.dataset, 'action': 'deferred',
+                'blockers': ['encoding-stage-proof-failed'], 'deleted': False,
+                'error': str(error), 'attempts': retry['attempts']}
 
 
 def main() -> int:

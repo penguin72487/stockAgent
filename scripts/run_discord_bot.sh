@@ -10,12 +10,11 @@ if [[ ! -f "$BOT_ENV_FILE" ]]; then
   echo "[discord-bot] missing environment file: $BOT_ENV_FILE" >&2
   exit 2
 fi
-set -a
+source scripts/service_env_data.sh
 if [[ -f "$SHIOAJI_ENV_FILE" ]]; then
-  source "$SHIOAJI_ENV_FILE"
+  stockagent_service_env "$SHIOAJI_ENV_FILE" quotes
 fi
-source "$BOT_ENV_FILE"
-set +a
+stockagent_discord_runtime_env "$BOT_ENV_FILE"
 if [[ -z "${DISCORD_BOT_TOKEN:-}" || -z "${DISCORD_CHANNEL_ID:-}" ]]; then
   echo "[discord-bot] DISCORD_BOT_TOKEN and DISCORD_CHANNEL_ID are required" >&2
   exit 2

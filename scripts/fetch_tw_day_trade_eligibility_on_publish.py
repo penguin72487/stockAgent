@@ -276,22 +276,32 @@ def _stable_existing_coverage(
 ) -> dict[str, object] | None:
     """Reuse exact-session rules without waiting behind unrelated data writers.
 
-    The two rule files are atomically replaced. Compare inode/size/mtime on
-    both sides of the read so a concurrent replacement never yields a receipt
-    for a mixed generation. A miss still follows the canonical write lock.
+    Compare the selected immutable generation and its source pointer on both
+    sides of the read. The preserved legacy file can remain unchanged while
+    today's official rule rows advance in the working generation.
     """
     paths = tuple(
         live_root / f"{venue}_day_trade_eligibility.parquet"
         for venue in ("twse", "tpex")
     )
 
-    def signature() -> tuple[tuple[int, int, int, int], ...] | None:
+    from stockagent.data.partitioned_parquet import resolve_source
+    from stockagent.data.working_parquet import reference_path
+
+    def signature() -> tuple[tuple[object, ...], ...] | None:
         try:
             return tuple(
-                (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
-                for stat in (path.stat() for path in paths)
+                (str(selected), stat.st_dev, stat.st_ino, stat.st_size,
+                 stat.st_mtime_ns, stat.st_ctime_ns, pointer_stat.st_ino if pointer_stat else None,
+                 pointer_stat.st_size if pointer_stat else None,
+                 pointer_stat.st_mtime_ns if pointer_stat else None)
+                for path in paths
+                for selected in (resolve_source(path),)
+                for stat in (selected.stat(),)
+                for pointer_stat in ((reference_path(path).stat()
+                                      if reference_path(path).is_file() else None),)
             )
-        except OSError:
+        except (OSError, ValueError):
             return None
 
     before = signature()
@@ -372,6 +382,7 @@ def _write_waiting_receipt(
     last_error: str,
     live_root: Path,
     twse_transport: dict[str, int] | None = None,
+    observed_rule_date: str | None = None,
 ) -> dict[str, object]:
     payload: dict[str, object] = {
         "schema_version": 1,
@@ -385,6 +396,7 @@ def _write_waiting_receipt(
         "first_twse_observed_at": first_twse_observed_at,
         "first_tpex_observed_at": first_tpex_observed_at,
         "both_sources_observed_at": both_sources_observed_at,
+        "observed_rule_date": observed_rule_date,
         "last_error": last_error,
         "live_root": str(live_root),
         "twse_transport": dict(twse_transport or {}),
@@ -421,6 +433,7 @@ def main() -> int:
     first_twse_observed_at: str | None = None
     first_tpex_observed_at: str | None = None
     both_sources_observed_at: str | None = None
+    observed_rule_date: str | None = None
     last_error = "publication not observed"
     last_heartbeat = float("-inf")
     twse_cache = _TwseConditionalCache()
@@ -466,6 +479,9 @@ def main() -> int:
                     f"minimum={minimum_date.isoformat()}"
                 )
             observed = datetime.now(TAIPEI)
+            if observed_rule_date is not None and observed_rule_date != trading_date.isoformat():
+                first_twse_observed_at = first_tpex_observed_at = both_sources_observed_at = None
+                observed_rule_date = None
             first_twse_observed_at = first_twse_observed_at or observed.isoformat()
             tpex = _probe_tpex(
                 trading_date,
@@ -475,6 +491,24 @@ def main() -> int:
             observed = datetime.now(TAIPEI)
             first_tpex_observed_at = first_tpex_observed_at or observed.isoformat()
             both_sources_observed_at = both_sources_observed_at or observed.isoformat()
+
+            # Make the verified pair visible before waiting for the shared
+            # publication lock. The broad 08:30 refresh must not get ahead of
+            # this exact-day writer merely because its previous receipt is stale.
+            if (observed_rule_date != trading_date.isoformat()
+                    or time.monotonic() - last_heartbeat >= float(args.heartbeat_seconds)):
+                observed_rule_date = trading_date.isoformat()
+                _write_waiting_receipt(
+                    receipt_path, started=started, scheduled_at=scheduled_at,
+                    minimum_date=minimum_date, attempt_count=attempt_count,
+                    poll_interval_seconds=float(args.poll_interval_seconds),
+                    first_twse_observed_at=first_twse_observed_at,
+                    first_tpex_observed_at=first_tpex_observed_at,
+                    both_sources_observed_at=both_sources_observed_at,
+                    last_error=last_error, live_root=live_root,
+                    twse_transport=twse_transport, observed_rule_date=observed_rule_date,
+                )
+                last_heartbeat = time.monotonic()
 
             coverage_timing_ms: dict[str, float] = {}
             coverage, reused = _ensure_exact_session_coverage(
@@ -550,6 +584,7 @@ def main() -> int:
                     last_error=last_error,
                     live_root=live_root,
                     twse_transport=twse_transport,
+                    observed_rule_date=observed_rule_date,
                 )
                 last_heartbeat = time.monotonic()
             time.sleep(float(args.poll_interval_seconds))

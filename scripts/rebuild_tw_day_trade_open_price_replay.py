@@ -41,6 +41,8 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import polars as pl
+from stockagent.data import polars_io as source_pl
+from stockagent.data.working_parquet import source_exists
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -69,6 +71,7 @@ from stockagent.live.tw_day_trade_simulation import (  # noqa: E402
     EXECUTION_REALISM_CONTRACT,
     ENTRY_PRICE_GUARD_CONTRACT,
     HISTORICAL_BRACKET_FULL_CROSS_CONTRACT,
+    INTERRUPTED_MINUTE_REPLAY_CONTRACTS,
     HISTORICAL_OPEN_FALLBACK_CONTRACT,
     TERMINAL_CLOSE_UNLIMITED_CONTRACT,
     TwDayTradeSimulationEngine,
@@ -1677,9 +1680,9 @@ def _official_aggregate_daily_rows_batch(
         ),
     )
     for path, symbol_column, price_columns, source in sources:
-        if not path.is_file():
+        if not source_exists(path):
             continue
-        lazy = pl.scan_parquet(path)
+        lazy = source_pl.scan_parquet(path)
         volume_expr = (_price("成交股數", "volume_shares")
                        if "成交股數" in lazy.collect_schema()
                        else pl.lit(None, dtype=pl.Float64).alias("volume_shares"))
@@ -1734,9 +1737,9 @@ def _official_daily_row(
     tpex_daily_ohlcv_path: Path = DEFAULT_TPEX_DAILY_OHLCV_PATH,
 ) -> dict[str, Any] | None:
     path = parquet_root / f"{symbol}_features.parquet"
-    if path.is_file():
+    if source_exists(path):
         frame = (
-            pl.scan_parquet(path)
+            source_pl.scan_parquet(path)
             .filter(pl.col("date") == trading_date)
             .select("date", "open", "max", "min", "close")
             .collect()
@@ -1877,12 +1880,12 @@ def _previous_official_last_trades(
         (twse_path, "證券代號", "開盤價", "收盤價", "twse_daily_ohlcv"),
         (tpex_path, "代號", "開盤", "收盤", "tpex_daily_ohlcv"),
     ):
-        if not path.is_file():
+        if not source_exists(path):
             continue
         def number(column: str) -> pl.Expr:
             return (pl.col(column).cast(pl.String).str.strip_chars()
                     .str.replace_all(",", "").cast(pl.Float64, strict=False))
-        frame = (pl.scan_parquet(path)
+        frame = (source_pl.scan_parquet(path)
                  .select(pl.col(symbol_col).cast(pl.String).str.strip_chars().alias("symbol"),
                          pl.col("date").cast(pl.String).str.to_date("%Y-%m-%d", strict=False).alias("date"),
                          number(open_col).alias("open"), number(close_col).alias("close"),
@@ -2464,13 +2467,19 @@ def _minute_bar_rows(
     trading_date: date,
     symbols: set[str],
     requested_minutes: frozenset[time] | None = None,
+    include_explicit_terminal_zero: bool = False,
 ) -> tuple[dict[str, dict[str, dict[str, float]]], dict[str, Any]]:
     """Load retained right-labelled OHLCV; optionally materialize only given minutes.
 
     Source ownership is selected using all valid rows, even when only a subset
     of minutes is returned.  An absent requested minute must not silently select
     a different source for the same symbol/session.
+
+    The terminal capacity reader alone may request an explicitly reported zero
+    at 13:30. Such a row measures capacity, not an executable price or a mark.
     """
+    if include_explicit_terminal_zero and requested_minutes != frozenset({time(13, 30)}):
+        raise ValueError("zero capacity is only admissible in the dedicated terminal read")
 
     unresolved = set(symbols)
     output: dict[str, dict[str, dict[str, float]]] = {}
@@ -2512,8 +2521,11 @@ def _minute_bar_rows(
             *[
                 pl.col(name).cast(pl.Float64, strict=False)
                 for name in ("Volume", "contract_unit")
-                if "volume_shares" not in schema and name in schema
+                if name in schema and ("volume_shares" not in schema
+                                       or (include_explicit_terminal_zero and name == "Volume"))
             ],
+            *([pl.col("volume_unit_proof")] if include_explicit_terminal_zero
+              and "volume_unit_proof" in schema else []),
             (
                 pl.col("_source_path")
                 if "_source_path" in schema
@@ -2563,8 +2575,11 @@ def _minute_bar_rows(
                 # Some source KBars pad the clock with yesterday's/reference
                 # price even before the first trade. Those rows must neither
                 # refresh inventory marks nor trigger a resting stop/limit.
-                zero_volume_rows += 1
-                continue
+                if not (include_explicit_terminal_zero and stamp.time() == time(13, 30)
+                        and row.get("volume_shares") == row.get("Volume") == row.get("Amount") == 0
+                        and row.get("volume_unit_proof") == "zero_trade"):
+                    zero_volume_rows += 1
+                    continue
             raw_source = str(row.get("_source_path") or source_text)
             row_source = resolved_sources.get(raw_source)
             if row_source is None:
@@ -2588,6 +2603,7 @@ def _minute_bar_rows(
                 "close": float(close),
                 "vwap": float(vwap),
                 "volume_shares": volume,
+                **({"explicit_zero_trade": True} if volume == 0 else {}),
             }
         if any(Path(raw).resolve() != path for raw, path in resolved_sources.items()):
             raise ValueError("minute source path redirected during frame read")
@@ -2610,6 +2626,7 @@ def _minute_bar_rows(
                 for name in (
                     "symbol", "ts", "Open", "High", "Low", "Close", "Volume",
                     "Amount", "volume_shares", "contract_unit",
+                    *(("volume_unit_proof",) if include_explicit_terminal_zero else ()),
                 )
                 if name in schema
             ]
@@ -2641,6 +2658,7 @@ def _minute_bar_rows(
                 for name in (
                     "symbol", "date", "ts", "Open", "High", "Low", "Close",
                     "Volume", "Amount", "volume_shares", "contract_unit",
+                    *(("volume_unit_proof",) if include_explicit_terminal_zero else ()),
                 )
                 if name in schema
             ]
@@ -2815,6 +2833,11 @@ def _apply_historical_kbar_brackets(
         ) or (side == "short" and float(bar["low"]) < take_profit))
         stop_crossed = ((side == "long" and float(bar["low"]) < stop)
                         or (side == "short" and float(bar["high"]) > stop))
+        if (mode.get("historical_execution_continuation") or {}).get("contract") in INTERRUPTED_MINUTE_REPLAY_CONTRACTS:
+            # The retained-inventory recovery does not turn a mere historical
+            # touch into the user's strict-cross full-exit assumption. Keep an
+            # actually latched earlier stop, rather than silently disarming it.
+            stop_hit = stop_waiting or stop_crossed
         user_cross = bool(
             mode.get("historical_bracket_cross_assumption") == HISTORICAL_BRACKET_FULL_CROSS_CONTRACT
             and float(bar.get("volume_shares") or 0) > 0
@@ -3179,6 +3202,7 @@ def _replay_historical_intraday(
     terminal_close_quote_provider: Callable[[], Mapping[str, Mapping[str, Any]]] | None = None,
     before_completed_minute: Callable[[datetime], None] | None = None,
     research_source_context: Mapping[str, Any] | None = None,
+    start_after_by_market: Mapping[str, datetime] | None = None,
 ) -> None:
     # 09:01 was already emitted atomically with the entry registration.  Every
     # following point is an exact right-labelled completed minute.
@@ -3187,10 +3211,15 @@ def _replay_historical_intraday(
     final_offset = int((final - session_open).total_seconds() // 60)
     for offset in range(2, final_offset + 1):
         observed = session_open + timedelta(minutes=offset)
+        active_markets = [market for market in markets if start_after_by_market is None
+            or (market in start_after_by_market
+                and observed - timedelta(minutes=1) >= start_after_by_market[market])]
+        if not active_markets:
+            continue
         if observed.time() < time(13, 20):
             if before_completed_minute is not None:
                 before_completed_minute(observed)
-            for market in markets:
+            for market in active_markets:
                 _apply_historical_kbar_brackets(
                     engine,
                     market=market,
@@ -3227,7 +3256,7 @@ def _replay_historical_intraday(
                 _require_provisional_research_nav(mode, observed)
             continue
         if observed.time() < time(13, 25):
-            for market in markets:
+            for market in active_markets:
                 mode = engine.state["modes"][market]
                 # Entry expiry is a clock event, not a quote/inventory event.
                 # Even an empty exit quote batch must cancel its remainder.
@@ -3267,7 +3296,7 @@ def _replay_historical_intraday(
             terminal_close_quote_provider()
             if observed.time() == time(13, 30) and terminal_close_quote_provider else {}
         )
-        for market in markets:
+        for market in active_markets:
             mode = engine.state["modes"][market]
             quotes = _eod_kbar_quotes(mode, bars, observed=observed)
             for symbol, terminal_quote in terminal_quotes.items():

@@ -134,7 +134,7 @@ def main():
     configuration = {"schema_version": 1, "role_prefix": str(args.role_prefix.resolve()), "runtime_lock": str(runtime),
                      "binaries": str(binaries), "extensions": str(state / "extensions"), "state_root": str(state),
                      "catalog_database": "stockagent_ducklake", "catalog_role": "stockagent_lake", "catalog_password": passwords["stockagent_lake"],
-                     "lake_root": "/srv/stockagent-d-volume/stockagent-immutable-lake", "cold_root": "/srv/stockagent-packed",
+                     "lake_root": "/srv/stockagent-d-volume/stockagent-cold-primary/stockagent-immutable-lake", "cold_root": "/srv/stockagent-packed",
                      "transport_root": "/srv/stockagent-backup-ingress-lab203/lakehouse", "receipt_root": "/srv/stockagent-backup-receipts-lab203/lakehouse",
                      "temporal_endpoint": "127.0.0.1:7233", "temporal_namespace": "stockagent-storage", "task_queue": "stockagent-storage-v1",
                      "producer_device_id": "QZTXXEL-YBCBYK7-ZK2ZSMS-DQKVSCE-IFC7MIX-4CWG6LE-KHPDLJI-7DSE6QW",
@@ -144,6 +144,7 @@ def main():
     unit = """[Unit]
 Description=StockAgent PostgreSQL-backed Temporal lifecycle server
 Requires=postgresql@18-main.service
+PartOf=postgresql@18-main.service
 After=postgresql@18-main.service network.target
 StartLimitIntervalSec=0
 [Service]
@@ -166,7 +167,7 @@ MemoryMax=8G
 TasksMax=256
 Environment=GOMAXPROCS=2
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target postgresql@18-main.service
 """.replace("__BINARY__", str(binaries / "bin" / "temporal-server"))
     unit_path = Path("/etc/systemd/system/stockagent-temporal.service")
     if unit_path.exists():

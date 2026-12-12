@@ -48,6 +48,10 @@ def _trusted_body(path: Path) -> tuple[bytes, os.stat_result]:
         raise ValueError("feature source changed during read")
     if not trusted_feature_snapshot(path, source_stat=before, body=body):
         raise ValueError("feature source receipt is not trusted")
+    from stockagent.live.data_monitor_feature_projection import materialize_feature_body
+    body = materialize_feature_body(path, body)
+    if metadata_signature(path.stat()) != metadata_signature(before):
+        raise ValueError('feature source changed during materialization')
     return body, before
 
 

@@ -134,11 +134,13 @@ def stage(base: Path, out: Path, catalog: Path, authorization: Path,
                     if old.get('source_repair'):
                         raise ValueError('changed repaired primary requires a newly validated missing-only bundle')
                 import pyarrow.parquet as pq
-                columns=[n for n in pq.read_schema(original).names if n=="source_index" or rule.scope=="market" or n in symbols]
+                from stockagent.data.partitioned_parquet import ParquetSource
+                native_source=ParquetSource(original)
+                columns=[n for n in native_source.schema.names if n=="source_index" or rule.scope=="market" or n in symbols]
                 if "source_index" not in columns or len(columns)<2:
                     if existing:raise ValueError('updated admitted FinLab quantity lost its axis or universe')
                     continue
-                table=pl.read_parquet(original,columns=columns)
+                table=pl.from_arrow(native_source.read(columns=columns))
                 schema=table.schema
                 if any(not(schema[n].is_numeric() or schema[n]==pl.Null) for n in columns if n!="source_index"):
                     if existing:raise ValueError('updated admitted FinLab quantity has nonnumeric measures')

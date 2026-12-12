@@ -128,11 +128,13 @@ def main(dataset: str = archive.DATASET) -> None:
 
 
 def run_enrolled() -> None:
+    items = queue.load_sources()
+    if not any(queue.stream_scope(item) in queue.OFFLINE_REPAIR_SCOPES for item in items):
+        return
     config = workspace_volume.configuration()
     workspace_volume.check(c=config)
     workspace = Path(config['mount_point'])
     root = workspace/'migration/handoff-index-archive-v1'
-    items = queue.load_sources()
     errors = []
     for dataset, scope in archive.DATASET_SCOPES.items():
         if not any(queue.stream_scope(item) == scope for item in items):

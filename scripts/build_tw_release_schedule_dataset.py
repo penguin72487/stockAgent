@@ -25,7 +25,8 @@ if str(ROOT) not in sys.path:
 from downloader.artifact_io import atomic_write_json
 from scripts.prepare_tw_day_trade_feature_catalog import sha256, write_csv
 from scripts.curate_tw_day_trade_training_dataset import validate_matrix
-from stockagent.data.finlab_research_overlay import _verified_source, _wide_stock, _wide_market
+from stockagent.data.finlab_research_overlay import _verified_source, _wide_stock, _wide_market, read_source_frame
+from stockagent.data.partitioned_parquet import ParquetSource
 from stockagent.data.tw_day_trade_feature_admission import classify_candidate, CATEGORY_LABELS
 from stockagent.data.tw_public_release_schedule import (
     CONTRACT, align_observations, feature_name, feature_category, next_session, rule_for,
@@ -45,13 +46,14 @@ def normalize_source(path: Path, key: str, sessions: list[date], symbols: list[s
     rule, feature = rule_for(key), feature_name(key)
     if rule is None:
         raise ValueError("no source-family rule")
-    schema = pl.scan_parquet(path).collect_schema()
+    native_source = ParquetSource(path)
+    schema = pl.from_arrow(pa.Table.from_batches([], schema=native_source.schema)).schema
     if "source_index" not in schema:
         raise ValueError("no period/index column")
     fields = [n for n in schema if n != "source_index"]
     if not fields or any(not (schema[n].is_numeric() or schema[n] == pl.Null) for n in fields):
         raise ValueError("non-numeric or ambiguous source schema; requires a dedicated adapter")
-    indexes = pl.read_parquet(path, columns=["source_index"]).get_column("source_index").to_list()
+    indexes = pl.from_arrow(native_source.read(columns=["source_index"])).get_column("source_index").to_list()
     if len(indexes) != len(set(indexes)) or any(x is None for x in indexes):
         raise ValueError("duplicate/null source index")
     lookup = apply_known_release_overrides(schedule_lookup(indexes, rule, sessions), key, sessions)
@@ -164,7 +166,7 @@ def load_uploads(finlab: Path):
     if found is None:
         return None, None
     path, receipt = found
-    frame = pl.read_parquet(path)
+    frame = read_source_frame(path)
     fields = [c for c in frame.columns if c != "source_index"]
     table = frame.unpivot(index="source_index", on=fields, variable_name="symbol", value_name="known_upload_on")
     table = table.with_columns(pl.col("known_upload_on").cast(pl.Date, strict=True)).drop_nulls()

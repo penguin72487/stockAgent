@@ -14,30 +14,36 @@ HEAVY_DATA_SLICE_NAME="stockagent-heavy-data.slice"
 START_NOW=true
 RETRY_ONLY=false
 OPENING_AUDIT_ONLY=false
+SIGNAL_PHASE_AUDIT_ONLY=false
 OPENING_AUDIT_SERVICE_NAME="stockagent-tw-opening-audit.service"
 OPENING_AUDIT_TIMER_NAME="stockagent-tw-opening-audit.timer"
 QUOTE_PHASE_SERVICE_NAME="stockagent-tw-quote-phase-benchmark.service"
 QUOTE_PHASE_TIMER_NAME="stockagent-tw-quote-phase-benchmark.timer"
 OPENING_BROWSER_SERVICE_NAME="stockagent-tw-opening-browser.service"
 OPENING_BROWSER_TIMER_NAME="stockagent-tw-opening-browser.timer"
+SIGNAL_PHASE_SERVICE_NAME="stockagent-tw-signal-phase-observer@.service"
+signal_phase_timers=(stockagent-tw-signal-phase-{close,rollover,preopen,futures_preopen,opening}.timer)
 
 for option in "$@"; do
   case "$option" in
     --no-start) START_NOW=false ;;
     --retry-only) RETRY_ONLY=true ;;
     --opening-audit-only) OPENING_AUDIT_ONLY=true ;;
-    *) echo "Usage: sudo bash scripts/install_discord_bot_service.sh [--no-start] [--retry-only | --opening-audit-only]" >&2; exit 2 ;;
+    --signal-phase-audit-only) SIGNAL_PHASE_AUDIT_ONLY=true ;;
+    *) echo "Usage: sudo bash scripts/install_discord_bot_service.sh [--no-start] [--retry-only | --opening-audit-only | --signal-phase-audit-only]" >&2; exit 2 ;;
   esac
 done
 if (( EUID != 0 )); then
   echo "[discord-service] root privileges are required" >&2
   exit 2
 fi
-if [[ "$OPENING_AUDIT_ONLY" == true && "$RETRY_ONLY" == true ]]; then
+if [[ "$OPENING_AUDIT_ONLY" == true && "$RETRY_ONLY" == true ]] ||
+   [[ "$SIGNAL_PHASE_AUDIT_ONLY" == true && ( "$OPENING_AUDIT_ONLY" == true || "$RETRY_ONLY" == true ) ]]; then
   echo "[discord-service] select one scoped installer" >&2
   exit 2
 fi
 unit_names=("$SERVICE_NAME" "$MAINTENANCE_SERVICE_NAME" "$MAINTENANCE_TIMER_NAME" "$MAINTENANCE_PATH_NAME" "$RETRY_SERVICE_NAME" "$RETRY_TIMER_NAME" "$PRIORITY_SOURCE_SERVICE_NAME" "$POSTCLOSE_CACHE_SERVICE_NAME" "$HEAVY_DATA_SLICE_NAME" "$OPENING_AUDIT_SERVICE_NAME" "$OPENING_AUDIT_TIMER_NAME" "$QUOTE_PHASE_SERVICE_NAME" "$QUOTE_PHASE_TIMER_NAME" "$OPENING_BROWSER_SERVICE_NAME" "$OPENING_BROWSER_TIMER_NAME")
+unit_names+=("$SIGNAL_PHASE_SERVICE_NAME" "${signal_phase_timers[@]}")
 if [[ "$RETRY_ONLY" == true ]]; then
   # The priority-source unit is only a scoped wakeup supervisor for the
   # existing data owner. Do not rewrite/restart Gateway, market, full-history
@@ -47,13 +53,16 @@ fi
 if [[ "$OPENING_AUDIT_ONLY" == true ]]; then
   unit_names=("$OPENING_AUDIT_SERVICE_NAME" "$OPENING_AUDIT_TIMER_NAME" "$QUOTE_PHASE_SERVICE_NAME" "$QUOTE_PHASE_TIMER_NAME" "$OPENING_BROWSER_SERVICE_NAME" "$OPENING_BROWSER_TIMER_NAME")
 fi
+if [[ "$SIGNAL_PHASE_AUDIT_ONLY" == true ]]; then
+  unit_names=("$SIGNAL_PHASE_SERVICE_NAME" "${signal_phase_timers[@]}")
+fi
 for unit_name in "${unit_names[@]}"; do
   if [[ ! -f "$REPO_ROOT/deploy/systemd/$unit_name.in" ]]; then
     echo "[discord-service] unit template is missing: $unit_name.in" >&2
     exit 2
   fi
 done
-if [[ ! -f "$REPO_ROOT/services/discord_bot/.env" ]]; then
+if [[ "$SIGNAL_PHASE_AUDIT_ONLY" != true && ! -f "$REPO_ROOT/services/discord_bot/.env" ]]; then
   echo "[discord-service] Discord env file is missing" >&2
   exit 2
 fi
@@ -91,6 +100,15 @@ systemd-analyze verify "${rendered_units[@]}"
 for unit_name in "${unit_names[@]}"; do
   install -m 0644 "$rendered_dir/$unit_name" "/etc/systemd/system/$unit_name"
 done
+if [[ "$SIGNAL_PHASE_AUDIT_ONLY" == true ]]; then
+  systemctl daemon-reload
+  systemctl enable "${signal_phase_timers[@]}"
+  if [[ "$START_NOW" == true ]]; then
+    systemctl start "${signal_phase_timers[@]}"
+  fi
+  echo "[discord-service] scoped_signal_phase_audit_install=true gateway_restarted=false engine_restarted=false"
+  exit 0
+fi
 if [[ "$OPENING_AUDIT_ONLY" == true ]]; then
   systemctl daemon-reload
   systemctl enable "$OPENING_AUDIT_TIMER_NAME" "$QUOTE_PHASE_TIMER_NAME" "$OPENING_BROWSER_TIMER_NAME"
@@ -117,7 +135,7 @@ chmod 0755 \
   "$REPO_ROOT/scripts/run_discord_artifact_maintenance.sh" \
   "$REPO_ROOT/scripts/run_discord_artifact_maintenance.py"
 systemctl daemon-reload
-systemctl enable "$SERVICE_NAME" "$MAINTENANCE_TIMER_NAME" "$MAINTENANCE_PATH_NAME" "$RETRY_TIMER_NAME" "$OPENING_AUDIT_TIMER_NAME" "$QUOTE_PHASE_TIMER_NAME" "$OPENING_BROWSER_TIMER_NAME"
+systemctl enable "$SERVICE_NAME" "$MAINTENANCE_TIMER_NAME" "$MAINTENANCE_PATH_NAME" "$RETRY_TIMER_NAME" "$OPENING_AUDIT_TIMER_NAME" "$QUOTE_PHASE_TIMER_NAME" "$OPENING_BROWSER_TIMER_NAME" "${signal_phase_timers[@]}"
 if [[ "$START_NOW" == true ]]; then
   systemctl restart "$SERVICE_NAME"
   systemctl start "$MAINTENANCE_TIMER_NAME"
@@ -125,6 +143,7 @@ if [[ "$START_NOW" == true ]]; then
   systemctl start "$OPENING_AUDIT_TIMER_NAME"
   systemctl start "$QUOTE_PHASE_TIMER_NAME"
   systemctl start "$OPENING_BROWSER_TIMER_NAME"
+  systemctl start "${signal_phase_timers[@]}"
   systemctl restart "$MAINTENANCE_PATH_NAME"
 fi
 echo "[discord-service] installed=/etc/systemd/system/$SERVICE_NAME enabled=$(systemctl is-enabled "$SERVICE_NAME")"

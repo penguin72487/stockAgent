@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
@@ -124,13 +125,31 @@ def priority_dispatch_status(workspace: Path, *, additional_headroom_bytes: int 
 
 
 def check_dispatch(path: Path, *, report_admitted: bool = True, priority: bool = False,
-                   additional_priority_headroom_bytes: int = 0) -> int:
+                   additional_priority_headroom_bytes: int = 0, record_finlab_status: bool = False) -> int:
     """Check a new acquisition batch without touching source state or retries.
 
     A first download may not have created its output directory yet. Inspect
     its nearest existing ancestor, without following or creating a new link.
     The canonical guard still validates the actual workspace and backing disk.
     """
+    if record_finlab_status and path.absolute() != ROOT / "data_finlab":
+        raise ValueError("FinLab capacity observations require its canonical workspace")
+
+    def finish(result: dict, exit_code: int) -> int:
+        if record_finlab_status:
+            from downloader.artifact_io import atomic_write_json
+            fields = ("state", "reason", "available_bytes", "required_bytes", "physical_free_bytes",
+                      "required_bytes_including_reserve")
+            observation = {key: result[key] for key in fields if key in result}
+            observation["observed_at_utc"] = datetime.now(UTC).isoformat()
+            try:
+                atomic_write_json(ROOT / "artifacts/live/finlab/dispatch_capacity.json", observation)
+            except OSError:
+                print("FinLab dispatch observation could not be persisted", file=sys.stderr, flush=True)
+        if report_admitted or exit_code != 0:
+            print(json.dumps(result), flush=True)
+        return exit_code
+
     try:
         workspace = path.absolute()
         try:
@@ -146,8 +165,7 @@ def check_dispatch(path: Path, *, report_admitted: bool = True, priority: bool =
                 result = {'contract': 'acquisition_dispatch_capacity_v1', 'state': 'deferred',
                           'reason': 'provider_workspace_unavailable', 'retryable': True,
                           'data_paths_removed': 0}
-                print(json.dumps(result), flush=True)
-                return 75
+                return finish(result, 75)
         while True:
             try:
                 workspace.lstat()
@@ -162,8 +180,7 @@ def check_dispatch(path: Path, *, report_admitted: bool = True, priority: bool =
         result = {"contract": "acquisition_dispatch_capacity_v1", "state": "deferred",
                   "reason": error.details["reason"], "retryable": True, "data_paths_removed": 0}
     except (OSError, ValueError) as error:
-        print(json.dumps({"state": "error", "error_type": type(error).__name__, "allocation_admitted": False}))
-        return 2
+        return finish({"state": "error", "error_type": type(error).__name__, "allocation_admitted": False}, 2)
     # The explicit exception is only safe with a measured, enrolled backing
     # volume. Ordinary legacy downloads retain their not-enrolled behaviour.
     if priority and additional_priority_headroom_bytes and result.get("state") != "admitted":
@@ -171,16 +188,15 @@ def check_dispatch(path: Path, *, report_admitted: bool = True, priority: bool =
             result = {"contract": "acquisition_dispatch_capacity_v1", "state": "deferred",
                       "reason": "priority_backing_unverified", "retryable": True,
                       "data_paths_removed": 0}
-    if report_admitted or result["state"] == "deferred":
-        print(json.dumps(result), flush=True)
-    return 75 if result["state"] == "deferred" else 0
+    return finish(result, 75 if result["state"] == "deferred" else 0)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--path", type=Path, default=ROOT)
+    parser.add_argument("--record-finlab-status", action="store_true")
     args = parser.parse_args(argv)
-    return check_dispatch(args.path)
+    return check_dispatch(args.path, record_finlab_status=args.record_finlab_status)
 
 
 if __name__ == "__main__":

@@ -11,11 +11,15 @@ process-local and a restart would discard warm contracts and subscriptions.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, time as datetime_time
+from contextlib import ExitStack
+from collections import Counter
+from datetime import date, datetime, time as datetime_time
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -32,9 +36,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from downloader.download_tw_public_data import DEFAULT_DATASETS  # noqa: E402
+from stockagent.data.tw_public_source_receipts import event_monitor_age_seconds, event_monitor_errors  # noqa: E402
+from scripts.tw_day_trade_guardian_evidence import (dashboard_function_inventory, publication_source_diagnostics, public_readback,
+                                                    scheduled_phase_evidence, scheduled_rollover_evidence)  # noqa: E402
 from scripts.check_tw_day_trade_preopen_readiness import _session_contract  # noqa: E402
 from stockagent.live.market_config import enabled_day_trade_markets  # noqa: E402
 from stockagent.live.day_trade_maintenance import control_lease  # noqa: E402
+from stockagent.live.tw_public_capacity_admission import read_capacity_deferral  # noqa: E402
 
 
 TAIPEI = ZoneInfo("Asia/Taipei")
@@ -47,6 +55,11 @@ REQUIRED_SERVICES = (
     "stockagent-tw-public-source-events.service",
     "stockagent-public-dashboards.service",
 )
+# A working loopback gateway is not a working public website. Observe an
+# installed ingress owner too, without enabling Cloudflare on deployments
+# that do not use it or overriding an explicitly disabled/masked owner.
+CONFIGURED_INGRESS_SERVICES = ("stockagent-public-cloudflared.service",)
+MINUTE_CURVE_SOURCE_TRIGGER = "stockagent-tw-day-trade-minute-curves.path"
 REQUIRED_TIMERS = (
     "stockagent-time-sync-check.timer",
     "stockagent-tw-day-trade-eligibility.timer",
@@ -55,9 +68,18 @@ REQUIRED_TIMERS = (
     "stockagent-tw-trading-universe.timer",
     "stockagent-tw-public-0830-check.timer",
     "stockagent-tw-day-trade-preopen-gate.timer",
+    "stockagent-tw-day-trade-preopen-gate@futures.timer",
+    "stockagent-tw-opening-audit.timer",
+    "stockagent-tw-opening-browser.timer",
+    "stockagent-tw-signal-phase-rollover.timer",
+    "stockagent-tw-signal-phase-preopen.timer",
+    "stockagent-tw-signal-phase-futures_preopen.timer",
+    "stockagent-tw-signal-phase-opening.timer",
+    "stockagent-tw-signal-phase-close.timer",
     "stockagent-discord-artifact-maintenance.timer",
     "stockagent-tw-day-trade-unattended-guardian.timer",
     "stockagent-tw-day-trade-minute-curves.timer",
+    "stockagent-public-nightly-acceptance.timer",
     "stockagent-tw-day-trade-margin-actions.timer",
 )
 BEST_EFFORT_MAINTENANCE_UNITS = {
@@ -156,18 +178,25 @@ def _prune_managed_runs(
     """Bound only guardian-generated observation receipts."""
 
     try:
-        rows = sorted(
-            (path for path in directory.glob("*.json") if path.is_file()),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
-        )
+        # Only names produced by this guardian are retention candidates.
+        # A single directory walk + one lstat per candidate replaces three
+        # independent stat walks of ~4,096 files on every incident tick.
+        with os.scandir(directory) as entries:
+            rows = []
+            for entry in entries:
+                if not re.fullmatch(r"[0-9]{8}T[0-9]{12}\.json", entry.name):
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode):
+                    rows.append((info.st_mtime_ns, entry.name))
+        rows.sort(reverse=True)
     except OSError:
         return
     cutoff = time.time() - max_age_days * 86400
-    for index, path in enumerate(rows):
+    for index, (mtime_ns, name) in enumerate(rows):
         try:
-            if index >= max_files or path.stat().st_mtime < cutoff:
-                path.unlink(missing_ok=True)
+            if index >= max_files or mtime_ns < cutoff * 1_000_000_000:
+                (directory / name).unlink(missing_ok=True)
         except OSError:
             continue
 
@@ -236,7 +265,68 @@ def _age_seconds(value: Any, observed: datetime) -> float | None:
     parsed = _parse_time(value)
     if parsed is None:
         return None
-    return max(0.0, (observed - parsed.astimezone(TAIPEI)).total_seconds())
+    return (observed - parsed.astimezone(TAIPEI)).total_seconds()
+
+
+def _postclose_maintenance_proof(
+    aggregate: dict[str, Any], *, receipt_path: Path, session_state: str,
+    observed: datetime, expected: tuple[str, ...],
+) -> dict[str, Any]:
+    """A worker heartbeat is not evidence of today's per-mode history jobs."""
+    clock = observed.astimezone(TAIPEI)
+    day = clock.date().isoformat()
+    assessed = session_state == "open" and clock.time() >= datetime_time(13, 40)
+    worker_ready = aggregate.get("status") == "ready" and all(
+        type(aggregate.get(field)) is int and aggregate[field] == 0
+        for field in ("failed_count", "running_count")
+    )
+    snapshot = dict(aggregate)
+    states: dict[str, str] = {}
+    if assessed:
+        jobs = _json(receipt_path).get("jobs")
+        jobs = jobs if isinstance(jobs, dict) else {}
+        for market in sorted(expected):
+            key = f"{day}:{market}:artifact_backfill"
+            row = jobs.get(key)
+            if not isinstance(row, dict):
+                state = "missing"
+            elif row.get("key") != key or row.get("market") != market:
+                state = "identity_unverified"
+            elif row.get("status") == "ready":
+                try:
+                    start, end = (datetime.fromisoformat(row[k]) for k in ("started_at", "completed_at"))
+                    valid = (start.tzinfo is not None and end.tzinfo is not None
+                             and start.astimezone(TAIPEI).date() == clock.date()
+                             and end.astimezone(TAIPEI).time() >= datetime_time(13, 30)
+                             and start <= end <= clock)
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    valid = False
+                state = "ready" if valid else "clock_unverified"
+            else:
+                state = row.get("status") if row.get("status") in (
+                    "running", "waiting_source", "failed", "deferred", "queued"
+                ) else "unverified"
+            states[market] = state
+    unfinished = [m for m, state in states.items() if state != "ready"]
+    if assessed:
+        scope = "complete" if states and not unfinished else "incomplete"
+    else:
+        scope = {"open": "not_due", "closed": "not_applicable"}.get(session_state, "calendar_unknown")
+    snapshot.update(
+        ready=worker_ready and scope in {"not_due", "not_applicable", "complete"},
+        session_jobs={"session_date": day, "state": scope, "ready": scope == "complete" if assessed else None,
+                      "basis": "original_formal_job_receipts_not_latest_worker_revalidation",
+                      "modes": states, "unfinished": unfinished},
+        # An independently running refresh can defer without invalidating prior
+        # completions. Conversely eight old completions cannot certify this run.
+        worker_observation={"ready": worker_ready, "status": aggregate.get("status"),
+                            "formal_history": aggregate.get("worker_status"),
+                            "formal_history_reason": aggregate.get("worker_reason"),
+                            "signal_cache": aggregate.get("cache_worker_status")},
+    )
+    if worker_ready and scope == "incomplete":
+        snapshot["status"] = "current_session_jobs_unverified"
+    return snapshot
 
 
 def _classify_session_signals(
@@ -253,9 +343,9 @@ def _classify_session_signals(
     missing_markets: list[str] = []
     noncausal_recovery_markets: list[str] = []
     for market in EXPECTED_MARKETS:
-        row = modes.get(market) or {}
+        row = modes.get(market)
         if (
-            row.get("session_date") != session_date
+            not isinstance(row, dict) or row.get("session_date") != session_date
             or not row.get("signal_id")
             or not row.get("entry_completed_at")
         ):
@@ -267,6 +357,124 @@ def _classify_session_signals(
         ):
             noncausal_recovery_markets.append(market)
     return missing_markets, noncausal_recovery_markets
+
+
+def _prior_inventory(modes, *, day):
+    """Report the existing earlier-session blocker before tomorrow's opening, without acting on positions."""
+    pending = {}
+    for market in EXPECTED_MARKETS:
+        row = modes.get(market)
+        if not isinstance(row, dict):
+            continue
+        session, count = row.get("session_date"), row.get("open_position_count")
+        if (isinstance(session,str) and session < day and type(count) is int and count > 0
+                and not _accepted_margin_residual(row, session)):
+            pending[market] = {"session_date":session,"open_positions":count}
+    return pending
+
+
+def _observe_prior_terminal_sources(pending, *, state_root: Path, raw_root: Path) -> dict[str, Any]:
+    """Re-evaluate late sources for the ORIGINAL session; observation is not settlement.
+
+    This owner does not write an order, pin/copy a raw object, or promote a
+    ledger. Scope the work to unresolved cohorts and parse each venue/day once.
+    """
+    result = {"state": "not_due", "ledger_modified": False, "auto_apply": False, "modes": {}}
+    if not pending:
+        return result
+
+    import numpy as np
+    from scripts.settle_tw_day_trade_official_close import official_closes
+    from stockagent.data.tw_price_rules import price_on_tick_grid_numpy
+    from stockagent.data.tw_security import classify_tw_stock_or_etf
+    from stockagent.live.tw_day_trade_service_sync import (
+        CapturedPaperUnsupported, capture_committed_paper_inputs,
+    )
+    from stockagent.live.tw_day_trade_simulation import TERMINAL_CLOSE_UNLIMITED_CONTRACT
+
+    try:
+        stamp, state, _ = capture_committed_paper_inputs(state_root)
+    except (OSError, ValueError, CapturedPaperUnsupported) as error:
+        return {**result, "state": "waiting_committed_inventory", "error_type": type(error).__name__}
+    result["state_revision"] = stamp["state_revision"]
+    result["reference_only"] = True
+    result["broker_terminal_reconciliation_verified"] = False
+    reads: dict[str, tuple] = {}
+
+    def load(day):
+        prices, sources, errors = {}, [], {}
+        for venue in ("twse", "tpex"):
+            path = raw_root / f"{venue}_daily_ohlcv" / f"{day}.json"
+            try:
+                before = path.stat()
+                rows, proofs = official_closes(raw_root, day, exchanges=(venue,), pin_sources=False)
+                after = path.stat()
+                def generation(info):
+                    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+                if generation(before) != generation(after):
+                    errors[venue] = "source_generation_changed"
+                    continue
+            except (OSError, ValueError, TypeError) as error:
+                errors[venue] = type(error).__name__
+                continue
+            sources.extend({"venue": venue, "sha256": proof["sha256"], "bytes": proof["bytes"]} for proof in proofs)
+            for symbol, row in rows.items():
+                prices[symbol] = None if symbol in prices else row  # conflicting venues are not a price
+        return prices, sources, errors
+
+    result["state"] = "source_evidence_pending"
+    covered = 0
+    for market, scope in pending.items():
+        mode = (state.get("modes") or {}).get(market) or {}
+        day = scope["session_date"]
+        observed_count = scope["open_positions"]
+        row = {"session_date": day, "positions": observed_count, "valid_close_price_rows": 0,
+               "state": "inventory_scope_changed"}
+        result["modes"][market] = row
+        positions = [p for p in (mode.get("positions") or {}).values() if p.get("signed_shares")]
+        if mode.get("session_date") != day or len(positions) != observed_count:
+            continue
+        reasons = Counter(str(p.get("closing_auction_order_status") or "unknown") for p in positions)
+        row.update(close_submitted_at=mode.get("closing_auction_submitted_at"),
+                   close_settled_at=mode.get("closing_auction_settled_at"),
+                   residual_reasons=dict(sorted(reasons.items())),
+                   accepted_margin_carry_count=int(mode.get("margin_carry_position_count") or 0))
+        if mode.get("terminal_close_contract") != TERMINAL_CLOSE_UNLIMITED_CONTRACT:
+            row["state"] = "retained_execution_contract_needs_review"
+            continue
+        try:
+            close_day = date.fromisoformat(day)
+        except ValueError:
+            row["state"] = "invalid_session_scope"
+            continue
+        if day not in reads:
+            reads[day] = load(close_day)
+        prices, _, _ = reads[day]
+        for p in positions:
+            symbol = p.get("symbol")
+            security = classify_tw_stock_or_etf(symbol) if isinstance(symbol, str) else None
+            official = prices.get(symbol) or {}
+            price = official.get("price")
+            raw = official.get("official_row") or {}
+            volume = next((raw[k] for k in ("成交股數", "成交量") if k in raw), None)
+            try:
+                shares = float(str(volume).replace(",", ""))
+            except (TypeError, ValueError):
+                shares = 0
+            if (price is not None and price > 0 and math.isfinite(shares) and shares > 0 and shares.is_integer()
+                    and security is not None and str(p.get("share_replacement_halted_until") or "") <= day
+                    and bool(price_on_tick_grid_numpy(np.asarray([price]), np.asarray([close_day]),
+                                                    security_types=security)[0])):
+                row["valid_close_price_rows"] += 1
+        row["state"] = ("price_evidence_available_reconciliation_unapplied"
+                        if row["valid_close_price_rows"] == observed_count else "close_source_incomplete")
+        covered += row["valid_close_price_rows"]
+    total = sum(row["open_positions"] for row in pending.values())
+    result.update(observed_positions=total, valid_close_price_rows=covered,
+                  source_sessions={day: {"reports": data[1], "errors": data[2]} for day, data in reads.items()})
+    if covered == total:
+        result["state"] = "price_evidence_available_reconciliation_unapplied"
+    return result
 
 
 def _signal_observation(
@@ -317,6 +525,59 @@ def _signal_observation(
         "noncausal_recovery_markets": noncausal,
         "modes": modes,
     }
+
+
+def _missed_opening_source_observation(receipt: dict[str, Any], *, session_date: str,
+                                       observed: datetime) -> dict[str, Any]:
+    """Classify the original history provider's handoff without authorizing a fill or retry."""
+    from stockagent.backtest.tw_day_trade_contract import LIMIT_SUBMIT_MINUTE, session_time
+
+    result = {"state": "not_observed", "session_date": session_date,
+              "execution_proven": False, "broker_fill_proven": False}
+    if not receipt:
+        return result
+    result["state"] = "receipt_unverified"
+    if (observed.utcoffset() is None or receipt.get("session_date") != session_date
+            or receipt.get("query_contract") != "bounded_incremental_per_mode_source_queries_v3"
+            or receipt.get("simulation_only") is not True or receipt.get("production_order_possible") is not False):
+        return result
+    query, prices = receipt.get("query_receipt"), receipt.get("prices")
+    if not isinstance(query, dict) or not isinstance(prices, dict):
+        return result
+    required, found, missing = (query.get(key) for key in (
+        "requested_union_symbols", "resolved_union_symbols", "unresolved_union_symbols"))
+    if (any(type(value) is not int or value < 0 for value in (required, found, missing))
+            or required <= 0 or found + missing != required or found > len(prices)):
+        return result
+    local = observed.astimezone(TAIPEI)
+    if local.date().isoformat() != session_date:
+        return result
+    cutoff = datetime.combine(local.date(), session_time(LIMIT_SUBMIT_MINUTE), tzinfo=TAIPEI)
+    try:
+        stamp = datetime.fromisoformat(receipt["updated_at"])
+        if stamp.utcoffset() is None or stamp.astimezone(TAIPEI).date().isoformat() != session_date or stamp > local:
+            return result
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return result
+    result.update(observed_at=stamp.isoformat(), required_symbols=required, observed_symbols=found,
+                  missing_symbols=missing, live_entry_cutoff=cutoff.isoformat())
+    if missing == 0:
+        result["state"] = "source_covered_execution_unverified"
+    elif query.get("provider_policy_deferred") is True:
+        remote = query.get("remote")
+        try:
+            eligibility = datetime.fromisoformat(query["deferred_until_taipei"])
+            if (eligibility.utcoffset() is None or eligibility.astimezone(TAIPEI).date().isoformat() != session_date
+                    or not isinstance(remote, dict) or remote.get("trading_date") != session_date
+                    or remote.get("deferred_until_taipei") != query["deferred_until_taipei"]):
+                return result
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return result
+        result.update(state="provider_window_deferred" if local < eligibility else "awaiting_provider_refresh",
+                      provider_eligible_at=eligibility.isoformat(), postclose_candidate_only=eligibility >= cutoff or local >= cutoff)
+    else:
+        result.update(state="source_prices_missing", postclose_candidate_only=local >= cutoff)
+    return result
 
 
 def _systemctl_show(unit: str) -> dict[str, str]:
@@ -432,6 +693,23 @@ def _required_unit_repair_needed(row: dict[str, str], *, timer: bool) -> bool:
             or (timer and state == "active" and row.get("UnitFileState") == "disabled"))
 
 
+def _required_service_observations() -> dict[str, dict[str, str]]:
+    rows = {unit: _systemctl_show(unit) for unit in REQUIRED_SERVICES}
+    for unit in CONFIGURED_INGRESS_SERVICES:
+        row = _systemctl_show(unit)
+        if row.get("LoadState") == "not-found":
+            continue
+        deliberately_disabled = row.get("UnitFileState") in {
+            "disabled", "masked", "masked-runtime",
+        }
+        if deliberately_disabled and row.get("ActiveState") in {"inactive", "failed"}:
+            continue
+        # Unknown/transitional observations remain visible but the existing
+        # repair predicate never treats them as proof that a start is needed.
+        rows[unit] = row
+    return rows
+
+
 def _cooldown_ready(
     action_key: str,
     *,
@@ -518,6 +796,23 @@ def _trigger_oneshot(
     result["action_key"] = key
     _record_action(key, result, action_state=action_state, observed=observed)
     return [result]
+
+
+def _observe_minute_curve_trigger(*, repair, action_state, observed, cooldown_seconds):
+    """An enabled path may lose its boot job before its source mounts are ready."""
+    unit = MINUTE_CURVE_SOURCE_TRIGGER
+    row = _systemctl_show(unit)
+    configured = row.get("UnitFileState") in {"enabled", "enabled-runtime", "static"}
+    verified = row.get("show_returncode") == "0" and row.get("LoadState") == "loaded"
+    ready = verified and configured and row.get("ActiveState") == "active"
+    actions = []
+    if (verified and configured and not ready
+            and _required_unit_repair_needed(row, timer=False)):
+        # Do not enable a disabled unit or restart an active one. Starting the
+        # path leaves source validation and ledger admission with its service.
+        actions = _trigger_oneshot(unit, repair=repair, action_state=action_state,
+                                   observed=observed, cooldown_seconds=cooldown_seconds)
+    return {"unit": unit, "ready": ready, "systemd": row}, actions
 
 
 def _clear_receipted_oneshot_failure(
@@ -736,14 +1031,13 @@ def _run_time_check(*, repair: bool) -> dict[str, Any]:
     ]
     if repair:
         command.append("--repair")
-    completed = subprocess.run(
-        command,
-        cwd=REPO_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
+    try:
+        completed = subprocess.run(command, cwd=REPO_ROOT, check=False,
+                                   capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        # A failed clock probe is a clock incident, not permission to lose the
+        # rest of the minute's observations or reuse an older clock success.
+        return {"ready": False, "returncode": None, "receipt": {}, "error_type": type(exc).__name__}
     receipt = _json(REPO_ROOT / "artifacts/operations/time_sync/latest.json")
     return {
         "returncode": int(completed.returncode),
@@ -794,8 +1088,8 @@ def _runtime_sync_checks(
             and set(discord.get("scheduled_day_trade_markets") or ()) == set(EXPECTED_MARKETS)
         ),
         "heartbeat_fresh": (
-            engine_age is not None and engine_age <= 20.0
-            and discord_age is not None and discord_age <= 20.0
+            engine_age is not None and 0 <= engine_age <= 20.0
+            and discord_age is not None and 0 <= discord_age <= 20.0
         ),
         "revision_acknowledged": acknowledgement.get("matched") is True,
         "ledger_integrity": engine.get("ledger_integrity_ready") is True,
@@ -867,15 +1161,35 @@ def main() -> int:
     state_root = _repo_path(args.state_root)
     state_root.mkdir(parents=True, exist_ok=True)
     lock_path = state_root / "guardian.lock"
-    with lock_path.open("a+", encoding="utf-8") as lock_handle, control_lease() as control:
+    now = (lambda: observed) if args.observed_at else (lambda: datetime.now(TAIPEI))
+    with lock_path.open("a+", encoding="utf-8") as lock_handle, ExitStack() as leases:
         try:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
 
+        previous = _json(state_root / "latest.json")
+        # Public DNS/TLS/HTTP and the calendar lookup must not occupy the
+        # financial maintenance lease. A second guardian cannot overlap.
+        if args.observed_at:
+            external = {"state": "not_a_live_clock", "ready": None}
+        else:
+            from stockagent.live.tw_day_trade_dashboard import dashboard_session_clock
+            try:
+                clock_info = dashboard_session_clock(observed)
+                day = clock_info.get("display_session_date") if clock_info.get("calendar_verified") is True else None
+                prior = ((previous.get("components") or {}).get("public_dashboard") or {}).get("external_readback")
+                external = public_readback(day, now=observed, prior=prior if isinstance(prior, dict) else {},
+                                           expected=EXPECTED_MARKETS, clock=now)
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                external = {"ready": False, "state": "public_check_unverified", "reason":type(exc).__name__}
+        dashboard_status = _public_endpoint("/tw-day-trade/api/status")
+        dashboard_revision = _public_endpoint("/tw-day-trade/api/revision")
+        control = leases.enter_context(control_lease())
         repair = not bool(args.no_repair) and control["acquired"]
         action_path = state_root / "action_state.json"
         action_state = _json(action_path)
+        original_actions = json.dumps(action_state, sort_keys=True, separators=(",",":"))
         actions: list[dict[str, Any]] = []
         failures: list[str] = []
         warnings: list[str] = []
@@ -925,8 +1239,7 @@ def main() -> int:
             )
 
         services: dict[str, Any] = {}
-        for unit in REQUIRED_SERVICES:
-            row = _systemctl_show(unit)
+        for unit, row in _required_service_observations().items():
             services[unit] = row
             if row.get("ActiveState") != "active":
                 failures.append(f"required service is not active: {unit} (state={row.get('ActiveState') or 'unknown'})")
@@ -990,29 +1303,22 @@ def main() -> int:
                     )
                 )
 
+        minute_trigger, trigger_actions = _observe_minute_curve_trigger(
+            repair=repair, action_state=action_state, observed=observed,
+            cooldown_seconds=float(args.action_cooldown_seconds),
+        )
+        actions.extend(trigger_actions)
+        if not minute_trigger["ready"]:
+            warnings.append("minute-curve source receipt trigger is not armed; scheduled retries are independent")
+
         event_receipt = _json(
             REPO_ROOT / "artifacts/data_refresh/tw_public/events/latest.json"
         )
-        event_age = _age_seconds(event_receipt.get("updated_at_taipei"), observed)
-        event_blocking = int(
-            (
-                event_receipt.get("blocking_unapplied_event_count")
-                if "blocking_unapplied_event_count" in event_receipt
-                else event_receipt.get("unapplied_event_count")
-            )
-            or 0
-        )
-        event_ready = bool(
-            event_receipt.get("coverage_complete") is True
-            and int(event_receipt.get("registered_dataset_count") or -1)
-            == len(DEFAULT_DATASETS)
-            and int(event_receipt.get("observed_dataset_count") or -1)
-            == len(DEFAULT_DATASETS)
-            and int(event_receipt.get("failed_probe_count") or 0) == 0
-            and event_blocking == 0
-            and event_age is not None
-            and event_age <= 180.0
-        )
+        event_as_of = now()
+        event_age = event_monitor_age_seconds(event_receipt, observed=event_as_of)
+        event_blocking = event_receipt.get("blocking_unapplied_event_count", event_receipt.get("unapplied_event_count"))
+        event_errors = event_monitor_errors(event_receipt, expected=DEFAULT_DATASETS, observed=event_as_of)
+        event_ready = not event_errors
         if not event_ready:
             warnings.append("TW public source-event receipt is stale or degraded")
 
@@ -1042,6 +1348,7 @@ def main() -> int:
         public_acceptance = _json(
             REPO_ROOT / "artifacts/data_refresh/tw_public/0830/latest.json"
         )
+        publication_capacity = read_capacity_deferral(public_acceptance, observed=observed)
         public_started = str(public_acceptance.get("started_at_taipei") or "")[:10]
         public_ready = bool(
             public_acceptance.get("status") == "ok"
@@ -1051,9 +1358,24 @@ def main() -> int:
             )
             is True
         )
-        if session_open and datetime_time(8, 0) <= wall <= datetime_time(10, 0):
+        source_group = _json(REPO_ROOT / "artifacts/data_refresh/tw_public/publications/preopen_all/latest.json")
+        # The native poller can complete after this guardian cycle starts.
+        # Use the actual read clock for diagnostics; replays keep their supplied as-of.
+        read_clock = observed if args.observed_at else datetime.now(TAIPEI)
+        source_diagnostics = publication_source_diagnostics(
+            source_group, event_receipt, known=DEFAULT_DATASETS, session_date=session_date, observed=read_clock)
+        source_diagnostics["read_at"] = read_clock.isoformat()
+        if session_open and datetime_time(7, 25) <= wall <= datetime_time(10, 0):
             if not public_ready:
-                warnings.append("08:30 TW public-data acceptance is not ready")
+                if publication_capacity:
+                    free = publication_capacity["free_bytes"] / 1024**3
+                    needed = publication_capacity["required_bytes"] / 1024**3
+                    warnings.append(
+                        f"08:30 TW publication capacity deferred: "
+                        f"{publication_capacity['reason']} ({free:.2f}/{needed:.2f} GiB)"
+                    )
+                else:
+                    warnings.append("08:30 TW public-data acceptance is not ready")
                 actions.extend(
                     _trigger_oneshot(
                         "stockagent-tw-public-0830-check.service",
@@ -1094,11 +1416,12 @@ def main() -> int:
             engine_sync_path, discord_path, reader=_json,
         )
         revision_lag = ack_observation["revision_lag"]
+        sync_observed = now()
         engine_age = _age_seconds(
             engine_sync.get("heartbeat_at") or engine_sync.get("published_at"),
-            observed,
+            sync_observed,
         )
-        discord_age = _age_seconds(discord_status.get("updated_at"), observed)
+        discord_age = _age_seconds(discord_status.get("updated_at"), sync_observed)
         modes = engine_sync.get("modes")
         modes = dict(modes) if isinstance(modes, dict) else {}
         runtime_checks = _runtime_sync_checks(
@@ -1115,13 +1438,13 @@ def main() -> int:
         if not runtime_checks["ledger_integrity"]:
             failures.append("paper ledger integrity is not verified")
         maintenance = discord_status.get("background_maintenance")
-        maintenance = dict(maintenance) if isinstance(maintenance, dict) else {}
-        maintenance_ready = bool(
-            maintenance.get("status") == "ready"
-            and int(maintenance.get("failed_count") or 0) == 0
-            and int(maintenance.get("running_count") or 0) == 0
+        maintenance = _postclose_maintenance_proof(
+            maintenance if isinstance(maintenance, dict) else {},
+            receipt_path=discord_path.with_name("artifact_backfill_status.json"),
+            session_state=session_state, observed=observed,
+            expected=tuple(EXPECTED_MARKETS),
         )
-        maintenance_degraded = not maintenance_ready
+        maintenance_degraded = not maintenance["ready"]
         if maintenance_degraded:
             # Formal-history maintenance is intentionally a separate health
             # domain: make failure visible without declaring the Gateway or
@@ -1138,6 +1461,20 @@ def main() -> int:
         )
         missing_signals = signal_observation["missing_markets"]
         noncausal_recovery_markets = signal_observation["noncausal_recovery_markets"]
+        if session_open and wall >= datetime_time(9, 1) and missing_signals:
+            recovery_source = _json(engine_sync_path.parent / "missed_opening_0901_prices" / f"{session_date}.json")
+            signal_observation["recovery_source"] = _missed_opening_source_observation(
+                recovery_source, session_date=session_date, observed=now(),
+            )
+        prior_inventory = _prior_inventory(modes, day=session_date)
+        # Never add an 8-MiB state decode to opening admission. Run the scoped
+        # source proof in the existing guardian after the opening priority window.
+        prior_sources = ({"state": "deferred_opening_priority", "ledger_modified": False, "auto_apply": False}
+                         if prior_inventory and datetime_time(8, 20) <= wall < datetime_time(9, 10)
+                         else _observe_prior_terminal_sources(prior_inventory,
+                             state_root=engine_sync_path.parent, raw_root=REPO_ROOT / "data_tw_public/raw"))
+        if prior_inventory:
+            failures.append("unreconciled prior-session positions: " + ",".join(prior_inventory))
         if session_open and wall >= datetime_time(9, 0, 15):
             if missing_signals:
                 failures.append(
@@ -1165,9 +1502,32 @@ def main() -> int:
             open_markets = []
             accepted_carry_markets, unaccepted_open_markets = [], []
 
-        dashboard_status = _public_endpoint("/tw-day-trade/api/status")
-        dashboard_revision = _public_endpoint("/tw-day-trade/api/revision")
         public_checks = _public_surface_checks(dashboard_status, dashboard_revision)
+        if not args.observed_at:
+            public_checks["external_latest_views"] = external.get("ready") is True
+            if not public_checks["external_latest_views"]:
+                failed = [k for k, v in (external.get("routes") or {}).items() if v.get("ready") is not True]
+                warnings.append("external TW dashboard readback not confirmed: " + (",".join(failed) or "calendar_or_transport"))
+            grid = external.get("minute_grid") or {}
+            if grid.get("missing_by_mode"):
+                warnings.append("public regular-minute curves missing due points: " + ",".join(grid["missing_by_mode"]))
+            if grid.get("missing_by_benchmark"):
+                warnings.append("public benchmark curves missing due points: " + ",".join(grid["missing_by_benchmark"]))
+            value_check = external.get("stock_benchmark_sanity") or {}
+            if value_check.get("conflicting") or value_check.get("unverified"):
+                warnings.append("constant stock benchmark needs source reconciliation: " +
+                    ",".join(value_check.get("conflicting",[]) + value_check.get("unverified",[])))
+        phase_inputs = dict(directory=REPO_ROOT / "artifacts/operations/tw_signal_phase_observer",
+                            observed=observed, session_state=session_state, expected=EXPECTED_MARKETS)
+        phases = scheduled_phase_evidence(**phase_inputs)
+        rollover = scheduled_rollover_evidence(**phase_inputs)
+        if rollover["ready"] is False:
+            failures.append(f"08:00 public date and prior reference not confirmed: {rollover['state']}")
+        for phase, check in phases.items():
+            if check["ready"] is False:
+                failures.append(f"scheduled public phase not confirmed: {phase} ({check['state']})")
+            if (check.get("http_5xx") or 0)>0:
+                failures.append(f"scheduled public phase had HTTP 5xx: {phase} ({check['http_5xx']})")
         public_surface_ready = all(public_checks.values())
         if not public_checks["endpoints_reachable"]:
             failures.append("read-only TW day-trade dashboard endpoint is unavailable")
@@ -1232,8 +1592,11 @@ def main() -> int:
                 "services": services,
                 "service_resource_pressure": service_resource_pressure,
                 "weekly_timers": timers,
+                "minute_curve_source_trigger": minute_trigger,
                 "source_events": {
                     "ready": event_ready,
+                    "verification_errors": event_errors,
+                    "expected_dataset_count": len(DEFAULT_DATASETS),
                     "age_seconds": event_age,
                     "blocking_unapplied_event_count": event_blocking,
                     "registered_dataset_count": event_receipt.get(
@@ -1252,6 +1615,8 @@ def main() -> int:
                 "public_0830": {
                     "ready": public_ready,
                     "status": public_acceptance.get("status"),
+                    "publication_capacity": publication_capacity,
+                    "source_diagnostics": source_diagnostics,
                     "started_at_taipei": public_acceptance.get(
                         "started_at_taipei"
                     ),
@@ -1269,11 +1634,13 @@ def main() -> int:
                         "scheduled_day_trade_markets"
                     ),
                 },
-                "post_close_artifact_maintenance": {
-                    "ready": not maintenance_degraded,
-                    **maintenance,
-                },
+                "post_close_artifact_maintenance": maintenance,
                 "session_signals": signal_observation,
+                "prior_session_inventory": {"blocked_modes": prior_inventory,
+                    "late_terminal_sources": prior_sources,
+                    "action": "existing_accounting_owner_only_no_automatic_liquidation"},
+                "scheduled_public_phases": phases,
+                "scheduled_public_rollover": rollover,
                 "post_close_flat": {
                     "ready": not open_markets,
                     "open_markets": open_markets,
@@ -1287,6 +1654,7 @@ def main() -> int:
                 "public_dashboard": {
                     "ready": public_surface_ready,
                     "checks": public_checks,
+                    "external_readback": external,
                     "status_endpoint": {
                         key: value
                         for key, value in dashboard_status.items()
@@ -1301,7 +1669,11 @@ def main() -> int:
                 "disks": disks,
             },
         }
-        _atomic_json(action_path, action_state)
+        payload["function_inventory"] = dashboard_function_inventory(
+            payload, discord_status=discord_status, expected=EXPECTED_MARKETS,
+            observed=observed if args.observed_at else datetime.now(TAIPEI))
+        if not action_path.is_file() or json.dumps(action_state,sort_keys=True,separators=(",",":")) != original_actions:
+            _atomic_json(action_path, action_state)
         _atomic_json(state_root / "latest.json", payload)
         # A minute heartbeat belongs in ``latest``.  Preserve an immutable run
         # only on the hourly boundary or when it contains an incident/action.

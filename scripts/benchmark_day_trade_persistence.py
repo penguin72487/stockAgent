@@ -231,6 +231,97 @@ def _pinned_journal_bytes(journal_path: Path) -> tuple[bytes, tuple[int, ...]]:
     return raw, captured
 
 
+def benchmark_closing_intents(state_path: Path, *, repeats: int, output: Path) -> dict:
+    """All residual order intents + complete commit/ACK on an isolated copy.
+
+    No executable quote, fill, broker login or historical journal is required.
+    Compare only the grouping of the SAME canonical appends; retain complete
+    order/event bytes, financial state and real durability barriers.
+    """
+    if repeats < 1:
+        raise ValueError("repeats must be positive")
+    _require_distinct_output(state_path, output)
+    raw, generation = _pinned_journal_bytes(state_path)
+    pinned = loads(raw)
+    if pinned.get("simulation_only") is not True or pinned.get("production_order_possible") is not False:
+        raise ValueError("only a paper simulation state can be benchmarked")
+    clock = datetime.fromisoformat(pinned["updated_at"])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    variants = ("per_order_fsync", "per_mode_order_batch")
+    samples, expected = [], None
+    with tempfile.TemporaryDirectory(prefix="closing-intents-", dir=output.parent) as temporary:
+        for repeat in range(repeats):
+            for variant in (variants if repeat % 2 == 0 else tuple(reversed(variants))):
+                engine = simulation.TwDayTradeSimulationEngine(
+                    Path(temporary) / f"{repeat}-{variant}", publication_clock=lambda: clock)
+                engine._engine_run_id = "pinned-offline-closing-intents-benchmark"
+                engine.state = copy.deepcopy(pinned)
+                batches, syncs = [], []
+                original_append, original_sync = simulation._append_jsonl_many, os.fsync
+                def append(path, rows):
+                    rows = list(rows)
+                    batches.append({"file": path.name, "rows": len(rows)})
+                    return original_append(path, rows)
+                def sync(fd):
+                    started = time.perf_counter()
+                    original_sync(fd)
+                    syncs.append({"regular_file": stat.S_ISREG(os.fstat(fd).st_mode),
+                                  "elapsed_ms": (time.perf_counter() - started) * 1000})
+                # Pin only operational replay-generation clocks. Effective
+                # order times, price/quantity and source provenance stay intact.
+                class PinnedDateTime(datetime):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return clock.astimezone(tz) if tz else clock.replace(tzinfo=None)
+                context = (patch.object(engine, "_batched_order_intents", nullcontext)
+                           if variant == "per_order_fsync" else nullcontext())
+                with (context, patch.object(simulation, "_append_jsonl_many", append),
+                      patch.object(os, "fsync", sync), patch.object(simulation, "datetime", PinnedDateTime)):
+                    cpu_started, started = time.thread_time(), time.perf_counter()
+                    for market, mode in engine.state.get("modes", {}).items():
+                        engine._submit_closing_auction_limits(market, mode, clock)
+                    intents_ms = (time.perf_counter() - started) * 1000
+                    engine._persist(clock)
+                    elapsed_ms = (time.perf_counter() - started) * 1000
+                    cpu_ms = (time.thread_time() - cpu_started) * 1000
+                contract = _publication_contract(engine,
+                    expected_fingerprint=engine.state["dashboard_content_fingerprint"])
+                journals = {path.name: path.read_bytes() if path.exists() else b""
+                            for path in (engine.orders_path, engine.events_path)}
+                if any(path.exists() for path in (engine.signals_path, engine.fills_path, engine.marks_path)):
+                    raise RuntimeError("order-intent benchmark unexpectedly wrote a financial journal")
+                identity = (contract, journals)
+                if expected is None:
+                    expected = identity
+                if identity != expected:
+                    raise RuntimeError("complete order bytes or financial publication differ")
+                order_rows = journals["orders.jsonl"].count(b"\n")
+                if not order_rows:
+                    raise ValueError("pinned state has no new closing intents; no useful comparison")
+                verified_workflow_ms = (time.perf_counter() - started) * 1000
+                samples.append({"repeat": repeat, "variant": variant, "elapsed_ms": elapsed_ms,
+                    "intents_ms": intents_ms, "owner_cpu_ms": cpu_ms, "order_rows": order_rows,
+                    "verified_workflow_ms": verified_workflow_ms,
+                    "verification_ms": verified_workflow_ms - elapsed_ms,
+                    "batches": batches, "fsync_count": len(syncs), "fsync_ms": sum(row["elapsed_ms"] for row in syncs),
+                    "regular_file_fsync_count": sum(row["regular_file"] for row in syncs),
+                    "contract_sha256": contract,
+                    "journal_sha256": {name: hashlib.sha256(body).hexdigest() for name, body in journals.items()},
+                    "state_publication": engine.last_persist_metrics})
+    payload = {"scope": "isolated_all_residual_closing_intents_and_complete_commit_ack_not_native_watchdog_slo",
+        "production_writes": False, "network_requests": 0, "broker_orders": 0,
+        "source_bytes": len(raw), "source_sha256": hashlib.sha256(raw).hexdigest(),
+        "source_generation": list(generation), "mode_count": len(pinned.get("modes", {})),
+        "complete_order_and_event_bytes_equal": True, "complete_financial_publication_equal": True,
+        "post_fsync_ack_verified_each_sample": True, "file_and_directory_fsync_preserved": True,
+        "median_ms": {variant: {key: statistics.median(row[key] for row in samples if row["variant"] == variant)
+                                for key in ("elapsed_ms", "verified_workflow_ms", "verification_ms",
+                                            "intents_ms", "owner_cpu_ms", "fsync_ms")}
+                      for variant in variants}, "samples": samples}
+    output.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return payload
+
+
 def benchmark_journal(journal_path: Path, *, repeats: int, output: Path) -> dict:
     """Same complete logical append/fsync, not complete state publication.
 
@@ -640,7 +731,11 @@ def main() -> None:
     parser.add_argument("--key-guard", action="store_true", help="Paired exact old/new private JSON key predicates in complete durable publication")
     parser.add_argument("--ledger-codec", action="store_true", help="Paired native-guard versus canonical stdlib ledger codec in complete durable publication")
     parser.add_argument("--journal-transaction", action="store_true", help="Complete six-journal append, state commit/ACK and full retained-byte readback")
+    parser.add_argument("--closing-intents", action="store_true", help="All residual closing-order intents plus complete durable state commit/ACK; no fills")
     args = parser.parse_args()
+    if args.closing_intents and (args.state is None or args.profile or args.mode_snapshots
+            or args.key_guard or args.ledger_codec or args.journal_transaction or args.journal_snapshots):
+        parser.error("closing intents require their own unprofiled pinned-state comparison")
     if args.journal is not None and args.profile:
         parser.error("journal comparison retains unprofiled timings only")
     if args.mode_snapshots and (args.journal is not None or args.profile):
@@ -653,7 +748,8 @@ def main() -> None:
         parser.error("journal snapshots require their own unprofiled journal comparison")
     if args.journal_transaction and (args.state is None or args.profile or args.mode_snapshots or args.key_guard or args.journal_snapshots):
         parser.error("journal transaction requires its own unprofiled complete state comparison")
-    payload = (benchmark_journal_transaction(args.state, repeats=args.repeats, output=args.output) if args.journal_transaction
+    payload = (benchmark_closing_intents(args.state, repeats=args.repeats, output=args.output) if args.closing_intents
+               else benchmark_journal_transaction(args.state, repeats=args.repeats, output=args.output) if args.journal_transaction
                else benchmark_journal_snapshots(args.journal, repeats=args.repeats, output=args.output) if args.journal_snapshots
                else benchmark_mode_snapshots(args.state, repeats=args.repeats, output=args.output) if args.mode_snapshots
                else benchmark_journal(args.journal, repeats=args.repeats, output=args.output) if args.journal is not None

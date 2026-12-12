@@ -25,7 +25,7 @@ if destination.exists():
     raise ValueError('preserve previously sealed installer package')
 with Path('/var/lib/stockagent/backup-stream/handoff-publisher.lock').open('a') as owner:
     fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    staging = physical.parent / 'stockagent-control-handoff-staging' / ('lake-relay-' + uuid.uuid4().hex)
+    staging = physical.parent / 'stockagent-cold-primary' / 'stockagent-control-handoff-staging' / ('lake-relay-' + uuid.uuid4().hex)
     staging.mkdir(parents=True, mode=0o700)
     # Only the fixed adapter and its canonical dependencies. Unrelated live
     # collectors/model development must not destabilize a relay deployment.

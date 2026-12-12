@@ -70,7 +70,7 @@ def mount_ensure(data: Path, source: Path) -> None:
 
 def main(*, recover_mount_only=False) -> int:
     config = workspace_volume.configuration()
-    workspace_volume.check(c=config)
+    volume = workspace_volume.check(c=config)
     workspace = Path(config['mount_point'])
     root = workspace_volume.path('migration', create=True)/'vast-pre-stop-sealed-e-v1'
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -87,9 +87,11 @@ def main(*, recover_mount_only=False) -> int:
             return
         last = time.monotonic()
         retiring = event.get('stage') == 'retiring_sealed_C_source'
+        remount = event.get('stage') == 'revalidating_sealed_E_remount'
         atomic_write_json(status, {'contract': CONTRACT, 'state': 'retiring' if retiring else 'copying', 'progress': event,
             'observed_at_epoch': time.time(), 'owner_identity': owner,
-            'source_deleted': False, 'destination_readback': False, 'mount_handoff_completed': retiring},
+            'source_deleted': remount, 'destination_readback': False,
+            'mount_handoff_completed': retiring or remount},
             durable=False)
 
     try:
@@ -101,7 +103,8 @@ def main(*, recover_mount_only=False) -> int:
         with cohort_owner(SOURCE_ROOT):
             if recover_mount_only:
                 handoff.recover_mount(SOURCE, stage, EXPECTED, mount_ensure=mount_ensure,
-                                      mount_matches=mount_matches)
+                                      mount_matches=mount_matches, destination_volume_uuid=volume['filesystem_uuid'],
+                                      guard=guard.check)
                 return 0
             if not (root/'handoff.json').exists():
                 rows, _ = copy.selection(SOURCE, EXPECTED)
@@ -119,7 +122,8 @@ def main(*, recover_mount_only=False) -> int:
                             'bytes_completed': 0, 'bytes_total': total}, force=True)
                     copy.copy(SOURCE, stage, EXPECTED, progress=report, guard=guard.check)
             result = handoff.handoff(SOURCE, stage, EXPECTED, mount_ensure=mount_ensure,
-                                     mount_matches=mount_matches, progress=report, guard=guard.check)
+                                     mount_matches=mount_matches, progress=report, guard=guard.check,
+                                     destination_volume_uuid=volume['filesystem_uuid'])
         atomic_write_json(status, {'contract': CONTRACT, 'state': 'completed',
             'observed_at_epoch': time.time(), 'files_completed': len(result['files']),
             'bytes_completed': result['reclaimed_allocated_bytes'], 'manifest_sha256': EXPECTED,

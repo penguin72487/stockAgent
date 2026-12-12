@@ -12,20 +12,27 @@ import stat
 
 
 def materialization_input_signature(root: Path) -> dict[str, object]:
+    from stockagent.data.partitioned_parquet import MANIFEST_SUFFIX, resolve_source
+    from stockagent.data.working_parquet import REFERENCE_SUFFIX
+
     digest = hashlib.sha256()
-    paths = [
-        *(root / "data_bybit/1m").glob("*_features.parquet"),
-        *(root / "data_bybit/1m/_hot_tail").glob("*_features.parquet"),
-        *(root / "data_bybit/funding").glob("*_funding.parquet"),
+    paths = {
         root / "data_bybit/funding/instruments.csv",
         root / "data_bybit/funding/funding_coverage.csv",
-    ]
+    }
+    for directory, pattern in (('1m', '*_features.parquet'), ('1m/_hot_tail', '*_features.parquet'),
+                               ('funding', '*_funding.parquet')):
+        base = root / 'data_bybit' / directory
+        paths.update(base.glob(pattern))
+        for suffix in (REFERENCE_SUFFIX, MANIFEST_SUFFIX.removeprefix('.parquet')):
+            paths.update(path.with_name(path.name.removesuffix(suffix)) for path in base.glob(pattern+suffix))
     for path in sorted(paths):
         try:
-            info = path.stat(follow_symlinks=False)
+            actual = resolve_source(path) if path.suffix == '.parquet' else path
+            info = actual.stat(follow_symlinks=False)
         except FileNotFoundError:
             raise RuntimeError(f"Bybit materialization input disappeared: {path}") from None
-        if stat.S_ISLNK(info.st_mode):
+        if path.is_symlink() or stat.S_ISLNK(info.st_mode):
             raise RuntimeError(f"Bybit materialization input is a symlink: {path}")
         if not stat.S_ISREG(info.st_mode):
             raise RuntimeError(f"Bybit materialization input is not a regular file: {path}")

@@ -2,7 +2,7 @@
 """Apply the local source policy at the existing publication-owner boundary."""
 import argparse
 import asyncio
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -12,6 +12,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -32,6 +33,128 @@ ROOT_BACKUP_NAMES = frozenset({
     'stockAgent-github-sync-20261015.LTXWb1', 'stockAgent-two-node-sync-20261015.Luk1nu',
     'stockAgent.git-recovery-backup-20260620-restore', 'syncthing-merge-backups',
 })
+PLACEMENT_READER_TESTS = (
+    'test/test_packed_sqlite_delta.py',
+    'test/test_packed_object_placement.py', 'test/test_packed_verification_sources.py',
+    'test/test_packed_verification_reuse.py', 'test/test_packed_backup.py',
+    'test/test_private_cold_backup.py', 'test/test_private_repack_history.py',
+    'test/test_repack_retirement.py',
+    'test/test_historical_repack.py',
+    'test/test_historical_shared_repack.py',
+    'test/test_manifest_reference_cache.py', 'test/test_superseded_repack_history.py',
+)
+
+
+def _validate_placement_readers(output: Path) -> dict:
+    """Run the fixed semantic suite in the canonical data runtime, without GPU."""
+    log = output.with_name(output.stem+'-placement-tests.log')
+    report = output.with_name(output.stem+'-placement-tests.xml')
+    if any(path.exists() or path.is_symlink() for path in (log, report)):
+        raise ValueError('placement reader validation requires fresh evidence paths')
+    bindings = {name: hashlib.sha256((ROOT/name).read_bytes()).hexdigest()
+                for name in PLACEMENT_READER_TESTS}
+    environment = {key: value for key, value in os.environ.items()
+                   if key not in {'FINTECH_ENV_PATH', 'PYTHON_BIN', 'PYTEST_ADDOPTS'}}
+    command = ['/bin/bash', '-c',
+               'source scripts/runtime_env.sh\nexec_fintech_python -m pytest -q -s -o addopts= "$@"',
+               'stockagent-placement-reader-tests', *PLACEMENT_READER_TESTS, '--junitxml', str(report.absolute())]
+    descriptor = os.open(log, os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, 'wb') as stream:
+        result = subprocess.run(command, cwd=ROOT, env=environment,
+                                stdout=stream, stderr=subprocess.STDOUT, timeout=180)
+    if result.returncode:
+        raise ValueError('placement reader semantic tests failed; retain the original readiness')
+    if report.is_symlink() or not report.is_file() or report.stat().st_size > 16*1024**2:
+        raise ValueError('placement reader report is missing, redirected or unbounded')
+    os.chmod(report, 0o600)
+    suites = ET.parse(report).getroot()
+    counts = {key: sum(int(suite.get(key, '0')) for suite in suites.iter('testsuite'))
+              for key in ('tests', 'failures', 'errors', 'skipped')}
+    if counts['tests'] <= 0 or any(counts[key] for key in ('failures', 'errors', 'skipped')):
+        raise ValueError('placement reader semantic suite was incomplete; retain the original readiness')
+    if bindings != {name: hashlib.sha256((ROOT/name).read_bytes()).hexdigest()
+                    for name in PLACEMENT_READER_TESTS}:
+        raise ValueError('placement reader tests changed during validation')
+    return {'counts': counts, 'test_source_sha256': bindings,
+            'test_log_sha256': hashlib.sha256(log.read_bytes()).hexdigest(),
+            'test_report_sha256': hashlib.sha256(report.read_bytes()).hexdigest()}
+
+
+def accept_placement_readers(c, worker, output: Path) -> dict:
+    """Close the existing reader fence after the original worker adoption.
+
+    A successful code-only handoff used to leave an obsolete readiness file,
+    blocking every later D-to-E wave. Rebind only after actual semantic tests
+    and unchanged loaded/source identities; this is no payload/NAS acceptance.
+    """
+    from stockagent.data_sync import packed_object_placement as placement
+    policy = placement.load_policy()
+    if policy is None:
+        return {'state': 'not_enrolled'}
+    state = Path(policy['state_root'])
+    if state.is_symlink() or state.resolve(strict=True) != state:
+        raise ValueError('placement reader state is redirected')
+    fd = os.open(state/'reader-validation.lock', os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, 'a+') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {'state': 'validation_running'}
+        return _accept_placement_readers_locked(c, worker, output, state)
+
+
+def _accept_placement_readers_locked(c, worker, output, state):
+    from stockagent.data_sync import packed_object_placement as placement
+    from stockagent.data_sync.desync_snapshots import atomic_write_bytes
+    try:
+        ready = placement.require_reader_rollout(state)
+    except (OSError, ValueError, RuntimeError):
+        ready = None
+    expected_worker = worker_code_identity()
+    reader_identity = placement.reader_code_identity()
+    adopting_pid = pid(OWNER)
+    def current_worker():
+        value = json.loads((Path(c['state_root'])/'worker-ready.json').read_bytes())
+        if (value.get('code_identity_sha256') != expected_worker
+                or worker.get('code_identity_sha256') != expected_worker
+                or worker_code_identity() != expected_worker or adopting_pid == '0' or pid(OWNER) != adopting_pid):
+            raise ValueError('placement reader worker identity changed during adoption')
+        return value
+    current_worker()
+    if (ready is not None and ready.get('loaded_worker_code_identity') == expected_worker
+            and ready.get('worker_pid') == int(adopting_pid)):
+        return {'state': 'current', 'reader_code_sha256': ready['reader_code_sha256']}
+    from scripts.run_bounded_storage_maintenance import allowed_seconds, TAIPEI
+    from stockagent.data_sync.local_migration_window import VERSION_STATE, active
+    continuous = Path(c['state_root']) == VERSION_STATE.parent and active()
+    if not continuous and allowed_seconds(datetime.now(TAIPEI), maximum=180) < 180:
+        return {'state': 'waiting_priority'}
+    evidence = _validate_placement_readers(output)
+    current_worker()
+    if placement.reader_code_identity() != reader_identity:
+        raise ValueError('placement reader source changed during semantic validation')
+    original = state/'readers-ready.json'
+    previous_sha = None
+    if original.exists() or original.is_symlink():
+        placement.regular_document(original)
+        before = placement.signature(original)
+        raw = original.read_bytes()
+        if placement.signature(original) != before:
+            raise ValueError('placement reader readiness changed during preservation')
+        previous_sha = hashlib.sha256(raw).hexdigest()
+        atomic_write_bytes(output.with_name(output.stem+'-previous-placement-readers.json'), raw, mode=0o600)
+    value = {'contract': placement.CONTRACT+'.reader-rollout',
+        'reader_code_sha256': reader_identity, 'local_reader_tests_passed': True,
+        'loaded_worker_code_identity': expected_worker, 'worker_pid': int(adopting_pid),
+        'verified_at_epoch': time.time(), 'previous_reader_rollout_sha256': previous_sha,
+        'independent_readback': False, 'NAS_accepted': False, 'validation': evidence}
+    current_worker()
+    if placement.reader_code_identity() != reader_identity:
+        raise ValueError('placement reader source changed before readiness commit')
+    atomic_write_json(original, value, durable=True)
+    os.chmod(original, 0o600)
+    placement.require_reader_rollout(state)
+    return {'state': 'accepted', 'reader_code_sha256': reader_identity, 'validation': evidence}
 
 
 def prepare_root_backup_enrollment(repo):
@@ -214,6 +337,37 @@ def pid(unit):
     return subprocess.check_output(['systemctl','show',unit,'-p','MainPID','--value'],text=True).strip()
 
 
+def enabled_owner_is_inactive():
+    observed = subprocess.check_output(['systemctl', 'show', OWNER, '-p', 'ActiveState',
+        '-p', 'MainPID', '-p', 'UnitFileState'], text=True, timeout=5)
+    status = dict(line.split('=', 1) for line in observed.splitlines())
+    return (status.get('ActiveState') in {'inactive', 'failed'}
+            and status.get('MainPID') == '0' and status.get('UnitFileState') == 'enabled')
+
+
+def polling_candidate(c, candidate):
+    """Recognize a concurrent code-only adoption at the publication boundary."""
+    current_pid = pid(OWNER)
+    if current_pid == '0':
+        return None
+    ready_path = Path(c['state_root']) / 'worker-ready.json'
+    try:
+        ready = json.loads(ready_path.read_bytes())
+        if (ready.get('state') != 'polling' or ready.get('code_identity_sha256') != candidate
+                or ready.get('namespace') != c['temporal_namespace'] or ready.get('task_queue') != c['task_queue']):
+            return None
+        birth = subprocess.check_output(['systemctl', 'show', OWNER, '--timestamp=unix',
+            '-p', 'ExecMainStartTimestamp', '--value'], text=True).strip()
+        instant = datetime.fromisoformat(ready['observed_at_utc'])
+        # systemd prints whole seconds. Require the receipt to postdate the entire start second.
+        if (instant.tzinfo is not None and birth.startswith('@')
+                and int(birth[1:]) + 1 <= instant.timestamp() <= time.time() and pid(OWNER) == current_pid):
+            return current_pid
+    except (OSError, KeyError, ValueError, subprocess.CalledProcessError):
+        return None
+    return None
+
+
 def migration_checkpoint(state_root):
     """Capture fixed accepted bindings, not just a mutable completion count."""
     root = Path(state_root) / 'dataset-versions'
@@ -300,7 +454,7 @@ async def workflows(c):
     result = {}
     for name in (*IDS, *OPTIONAL_IDS):
         try:
-            d = await client.get_workflow_handle(name).describe()
+            d = await client.get_workflow_handle(name).describe(rpc_timeout=timedelta(seconds=10))
         except RPCError as error:
             if name in OPTIONAL_IDS and error.status == RPCStatusCode.NOT_FOUND:
                 continue
@@ -341,58 +495,77 @@ async def started_activities(c):
     return active
 
 
-def require_drained_activities(checkpoint, active):
-    if (checkpoint and checkpoint.get('inflight_attempts')) or active:
+def require_drained_activities(checkpoint, active, *, resume_inactive=False):
+    if active or (not resume_inactive and checkpoint and checkpoint.get('inflight_attempts')):
         raise PublicationOwnerBusy('publication owner has not reached its handoff boundary: active activity or recovery')
 
 
 @contextmanager
-def publication_boundary(locks, deadline, *, on_wait=None):
+def publication_boundary(locks, deadline, *, on_wait=None, admitted=None):
     """Acquire the complete boundary without parking unrelated owners.
 
     If a later lock is busy, release all earlier locks before waiting on that
-    one inode. Retry the complete set after its kernel wait finishes. Never
-    retain the source/version owners throughout a long catalog export.
+    one inode. A successful wait on the first lock can carry the same handle
+    into the next ordered attempt so new activity cannot take that handoff
+    gap. Never retain other owners throughout a long catalog export.
     """
-    while True:
-        blocked = None
-        try:
-            with ExitStack() as stack:
-                if time.monotonic() >= deadline:
-                    raise PublicationOwnerBusy('publication owner has not reached its handoff boundary')
-                descriptors = {}
-                for lock in locks:
-                    if lock.is_symlink() or lock.parent.resolve() != lock.parent:
-                        raise ValueError('storage owner lock is redirected')
-                    handle = stack.enter_context(lock.open('a'))
-                    try:
-                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        blocked = lock
-                        raise
-                    descriptors[lock] = handle.fileno()
-                yield descriptors
-                return
-        except BlockingIOError:
+    locks = tuple(locks)
+    first = locks[0] if locks else None
+    first_handle = None
+    with ExitStack() as waited:
+        while True:
+            blocked = None
+            try:
+                with ExitStack() as stack:
+                    stack.enter_context(waited.pop_all())
+                    if time.monotonic() >= deadline:
+                        raise PublicationOwnerBusy('publication owner has not reached its handoff boundary')
+                    descriptors = {}
+                    for lock in locks:
+                        if lock.is_symlink() or lock.parent.resolve() != lock.parent:
+                            raise ValueError('storage owner lock is redirected')
+                        if lock == first and first_handle is not None:
+                            handle, first_handle = first_handle, None
+                            if not os.path.samestat(os.fstat(handle.fileno()), lock.lstat()):
+                                raise ValueError('storage owner changed during its lock handoff')
+                        else:
+                            handle = stack.enter_context(lock.open('a'))
+                        try:
+                            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            blocked = lock
+                            raise
+                        descriptors[lock] = handle.fileno()
+                    if admitted is None or admitted():
+                        yield descriptors
+                        return
+            except BlockingIOError:
+                if blocked is None:
+                    raise  # A body error must not repeat a service-control action.
             if blocked is None:
-                raise  # A body error must not repeat a service-control action.
-        # ExitStack has now released every partial acquisition. Wait only for
-        # the busy lock, then close that descriptor before retrying all locks.
-        if blocked.is_symlink() or blocked.parent.resolve() != blocked.parent:
-            raise ValueError('storage owner lock is redirected')
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise PublicationOwnerBusy('publication owner has not reached its handoff boundary')
-        if on_wait is not None:
-            on_wait(blocked)
-        interval = min(30, remaining)
-        with blocked.open('a') as handle:
-            result = subprocess.run(['flock', '--exclusive', '--wait', str(interval), str(handle.fileno())],
-                                    pass_fds=(handle.fileno(),), capture_output=True, timeout=interval + 5)
-            if result.returncode == 1:
+                # Temporal can still be finishing after releasing its lease.
+                time.sleep(min(2, max(0, deadline-time.monotonic())))
                 continue
-            if result.returncode:
-                raise RuntimeError('canonical owner acquisition failed')
+            # Other locks have been released before the single kernel wait.
+            if blocked.is_symlink() or blocked.parent.resolve() != blocked.parent:
+                raise ValueError('storage owner lock is redirected')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PublicationOwnerBusy('publication owner has not reached its handoff boundary')
+            if on_wait is not None:
+                on_wait(blocked)
+            interval = min(30, remaining)
+            with ExitStack() as waiting:
+                handle = waiting.enter_context(blocked.open('a'))
+                result = subprocess.run(['flock', '--exclusive', '--wait', str(interval), str(handle.fileno())],
+                                        pass_fds=(handle.fileno(),), capture_output=True, timeout=interval + 5)
+                if result.returncode == 1:
+                    continue
+                if result.returncode:
+                    raise RuntimeError('canonical owner acquisition failed')
+                if blocked == first:
+                    waited.enter_context(waiting.pop_all())
+                    first_handle = handle
 
 
 def main(argv=None):
@@ -405,13 +578,19 @@ def main(argv=None):
                         help='refresh the original enrolled placement wait, separately from publication progress')
     parser.add_argument('--restart-active-owner',action='store_true',
                         help='explicitly authorized code-only restart; retain journals and requeue interrupted work')
+    parser.add_argument('--drain-active-lease', action='store_true',
+                        help='first let live storage I/O finish and exclude new activities during worker shutdown')
     parser.add_argument('--after-publication-dataset',
                         help='wait for this original fixed source to commit before the authorized restart')
     parser.add_argument('--retained-source-candidate', type=Path,
                         help='adopt a reviewed fixed FRED binding after draining the original owners; retain all originals')
     parser.add_argument('--enroll-private-root-backups', action='store_true',
                         help='enroll only the seven verified relocated backup directories in private versioning')
+    parser.add_argument('--placement-readers-only', action='store_true',
+                        help='validate enrolled readers against the already-loaded worker; never restart it')
     args = parser.parse_args(argv)
+    if args.drain_active_lease and not args.restart_active_owner:
+        parser.error('draining active I/O requires the authorized worker restart')
     before_path = args.output.with_name(args.output.stem + '-before.json')
     if (args.output.exists() or args.output.is_symlink() or before_path.exists() or before_path.is_symlink()
             or not 1 <= args.deadline_seconds <= 86400):
@@ -425,8 +604,18 @@ def main(argv=None):
     if args.enroll_private_root_backups and (not args.reload_code_only or args.retained_source_candidate
                                              or args.restart_active_owner):
         parser.error('root backup enrollment requires a drained code-only reload without another cutover')
+    if args.placement_readers_only and any((args.reload_code_only, args.restart_active_owner,
+            args.handoff_status, args.retained_source_candidate, args.enroll_private_root_backups,
+            args.after_publication_dataset)):
+        parser.error('reader-only adoption cannot change source policy or restart an owner')
     original_code_identity=worker_code_identity()
     c=configuration();guard(c)
+    if args.placement_readers_only:
+        worker = json.loads((Path(c['state_root'])/'worker-ready.json').read_bytes())
+        result = accept_placement_readers(c, worker, args.output)
+        atomic_write_json(args.output, result, durable=True)
+        print(json.dumps(result))
+        return
     if args.after_publication_dataset:
         wait_for_committed_publication(c['state_root'], args.after_publication_dataset,
             time.monotonic()+args.deadline_seconds, original_code_identity,
@@ -448,20 +637,38 @@ def main(argv=None):
                 or wait_status.get('candidate_code_identity_sha256') != candidate_identity):
             raise ValueError('worker handoff observation belongs to another candidate')
 
+    qualified_pid = None
+    if wait_status is not None and not args.restart_active_owner and change is None:
+        # A WSL restart can load the qualified code without passing through
+        # this command. Reader validation takes no publication lease.
+        polling = polling_candidate(c, candidate_identity)
+        if polling is not None:
+            ready = json.loads((Path(c['state_root'])/'worker-ready.json').read_bytes())
+            evidence = accept_placement_readers(c, ready, args.output.with_name(args.output.stem+'-polling.json'))
+            if evidence['state'] in {'accepted','current'} and polling_candidate(c, candidate_identity) == polling:
+                qualified_pid = polling
+
     def observe_boundary_wait(lock):
         if wait_status is not None:
+            if worker_code_identity() != original_code_identity:
+                raise ValueError('worker candidate changed while waiting for the owner boundary')
+            polling = polling_candidate(c, candidate_identity)
             atomic_write_json(args.handoff_status, {**wait_status,
                 'observed_at_epoch': time.time(), 'waiting_owner_lock': str(lock),
+                'candidate_polling': polling is not None,
+                'polling_readers_verified': polling is not None and qualified_pid == polling,
                 'publication_progress_renewed': False, 'original_active_owner_forced': args.restart_active_owner})
     policy=(c['source_replication'] if args.reload_code_only else
             json.loads((ROOT/'configs/data_sync/lake_source_replication.json').read_bytes()))
     source_wave_policy({**c,'source_replication':policy})
-    ready=json.loads(RECEIVER_READINESS.read_bytes())
-    if any(ready[k] != c[k] for k in ('producer_device_id','receiver_device_id')):
-        raise ValueError('source policy capacity belongs to another paired receiver')
-    reserve=64*1024**3
-    if not args.reload_code_only and policy['maximum_retained_transport_bytes'] > ready['ingress_free_bytes']-reserve:
-        raise ValueError('requested spool exceeds the reported receiver capacity reserve')
+    receiver_free = None
+    if not args.reload_code_only:
+        ready=json.loads(RECEIVER_READINESS.read_bytes())
+        if any(ready[k] != c[k] for k in ('producer_device_id','receiver_device_id')):
+            raise ValueError('source policy capacity belongs to another paired receiver')
+        receiver_free = ready['ingress_free_bytes']
+        if policy['maximum_retained_transport_bytes'] > receiver_free-64*1024**3:
+            raise ValueError('requested spool exceeds the reported receiver capacity reserve')
     private=PRIVATE_CONFIGURATION
     original=private.read_bytes()
     before=asyncio.run(workflows(c))
@@ -470,6 +677,9 @@ def main(argv=None):
     checkpoint=migration_checkpoint(c['state_root'])
     deadline=time.monotonic()+args.deadline_seconds
     stopped=False
+    resumed_inactive=False
+    reused_pid=None
+    reader_activity_gate = None
     try:
         if args.restart_active_owner:
             # The operator explicitly allowed interruption. Persist intent
@@ -484,8 +694,13 @@ def main(argv=None):
                 'private_configuration_before_sha256': hashlib.sha256(original).hexdigest()}, durable=True)
             if worker_code_identity() != original_code_identity:
                 raise ValueError('worker candidate changed before the authorized restart')
-            stopped=True  # Even a stop timeout must leave finally able to restart.
-            subprocess.run(['systemctl','stop',OWNER],check=True,timeout=110)
+            activity_gate = Path(c['state_root'])/'activity-lease.lock'
+            boundary = publication_boundary([activity_gate], deadline) if args.drain_active_lease else nullcontext()
+            with boundary:
+                if worker_code_identity()!=original_code_identity or pid(OWNER)!=previous_pid:
+                    raise ValueError('storage worker changed while draining its I/O')
+                stopped=True  # Even a stop timeout must leave finally able to restart.
+                subprocess.run(['systemctl','stop',OWNER],check=True,timeout=110)
             if pid(OWNER) != '0':
                 raise ValueError('original worker did not stop; retain all owners and journals')
         version_owner = Path(c['state_root'])/'dataset-versions'
@@ -499,16 +714,34 @@ def main(argv=None):
             locks.append(cutover['collector_lock'])
         cutover_result = None
         backup_result = None
-        with publication_boundary(locks, deadline, on_wait=observe_boundary_wait) as descriptors:
+        def admitted():
+            nonlocal resumed_inactive, reused_pid
+            if stopped:
+                return True
+            if args.reload_code_only and change is None:
+                reused_pid = polling_candidate(c, candidate_identity)
+            if reused_pid is not None:
+                return True
+            # A stopped worker cannot resolve its persisted attempt. With all
+            # owner locks held and no live Temporal activity, re-arm the same
+            # enabled unit and let its journal recover through the normal path.
+            resumed_inactive = (args.reload_code_only and change is None and previous_pid == '0'
+                                and enabled_owner_is_inactive())
+            try:
+                require_drained_activities(migration_checkpoint(c['state_root']), asyncio.run(started_activities(c)),
+                                           resume_inactive=resumed_inactive)
+            except PublicationOwnerBusy:
+                return False
+            return True
+
+        with publication_boundary(locks, deadline, on_wait=observe_boundary_wait, admitted=admitted) as descriptors:
             # Acquire every original boundary before stopping the worker.
             # A busy catalog cannot reserve the other owners while we wait.
             if worker_code_identity()!=original_code_identity:
                 raise ValueError('worker candidate changed while waiting for the owner boundary')
-            if not stopped:
-                # Older workers do not yet use activity-lease.lock. Observe
-                # persisted in-flight work and Temporal STARTED activities as
-                # an additional fence before the first upgrade.
-                require_drained_activities(migration_checkpoint(c['state_root']), asyncio.run(started_activities(c)))
+            if resumed_inactive and not enabled_owner_is_inactive():
+                raise ValueError('inactive storage owner changed before rearming')
+            if not stopped and not resumed_inactive and reused_pid is None:
                 stopped=True
                 subprocess.run(['systemctl','stop',OWNER],check=True,timeout=110)
             if worker_code_identity()!=original_code_identity:
@@ -542,13 +775,24 @@ def main(argv=None):
                     args.output.with_name(args.output.stem + '-root-backups-intent.json'))
                 if worker_code_identity() != candidate_identity:
                     raise ValueError('installed private backup catalog differs from the qualified worker closure')
-        subprocess.run(['systemctl','start',OWNER],check=True,timeout=30)
+            if args.reload_code_only:
+                # The worker can publish its polling identity without doing
+                # payload I/O. Preserve only this original shared-activity
+                # boundary until the new generation's readers are admitted.
+                # Release the catalog, publication and collector locks now.
+                reader_activity_gate = os.dup(descriptors[locks[0]])
+        if reused_pid is None:
+            subprocess.run(['systemctl','start',OWNER],check=True,timeout=30)
         started=time.monotonic()
         while True:
             worker=json.loads((Path(c['state_root'])/'worker-ready.json').read_bytes())
             if worker_code_identity()!=candidate_identity:
                 raise ValueError('worker candidate changed during the owner handoff')
-            if worker['code_identity_sha256']==candidate_identity and pid(OWNER) != previous_pid:
+            current_pid = pid(OWNER)
+            if reused_pid is not None and current_pid != reused_pid:
+                raise ValueError('concurrently adopted worker changed during verification')
+            if (worker['code_identity_sha256']==candidate_identity and current_pid != '0'
+                    and (current_pid == reused_pid or current_pid != previous_pid)):
                 break
             if time.monotonic()-started>60:
                 raise TimeoutError('new worker has not proved its loaded code identity')
@@ -559,8 +803,19 @@ def main(argv=None):
         if pid('postgresql@18-main.service')!=pg_pid or pid('stockagent-temporal.service')!=server_pid:
             raise ValueError('authority PG or Temporal server changed unexpectedly')
         preserved=verify_migration_checkpoint(checkpoint)
+        placement_readers = accept_placement_readers(c, worker, args.output)
+        if reader_activity_gate is not None and placement_readers.get('state') == 'validation_running':
+            validation_deadline = time.monotonic()+180
+            while placement_readers.get('state') == 'validation_running':
+                if time.monotonic() >= validation_deadline:
+                    raise TimeoutError('active placement reader validation did not finish')
+                time.sleep(1)
+                placement_readers = accept_placement_readers(c, worker, args.output)
         result={'state':'accepted','observed_at_utc':datetime.now(timezone.utc).isoformat(),
                 'reload_code_only':args.reload_code_only,
+                'existing_polling_owner_reused':reused_pid is not None,
+                'inactive_owner_rearmed':resumed_inactive,
+                'io_drained_before_authorized_restart':args.drain_active_lease,
                 'authorized_active_owner_restart':args.restart_active_owner,
                 'interrupted_work_recovery_owner':'original_durable_journal_and_temporal_heartbeat',
                 'verified_migration_releases_preserved':preserved,
@@ -569,8 +824,9 @@ def main(argv=None):
                 'candidate_code_identity_sha256':candidate_identity,
                 'private_configuration_before_sha256':hashlib.sha256(original).hexdigest(),
                 'private_configuration_after_sha256':hashlib.sha256(private.read_bytes()).hexdigest(),
-                'receiver_ingress_free_bytes':ready['ingress_free_bytes'],'before':before,'after':after,
+                'receiver_ingress_free_bytes':receiver_free,'before':before,'after':after,
                 'workflow_chains_preserved':True,'postgres_and_temporal_server_not_restarted':True}
+        result['placement_readers'] = placement_readers
         if cutover_result:
             result['source_cutover'] = cutover_result
         if backup_result:
@@ -579,6 +835,8 @@ def main(argv=None):
         print(json.dumps({'state':result['state'],'current_pid':result['current_pid'],
                           'loaded_code_identity_sha256':result['loaded_code_identity_sha256']}))
     finally:
+        if reader_activity_gate is not None:
+            os.close(reader_activity_gate)
         if stopped:
             subprocess.run(['systemctl','start',OWNER],check=True,timeout=30)
 

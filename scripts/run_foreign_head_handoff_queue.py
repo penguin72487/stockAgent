@@ -55,11 +55,15 @@ def plan(workspace: Path, cold: Path, row: dict) -> dict:
     new_id = p.validate_slug(install.get('snapshot_id'), 'new snapshot')
     old_id = p.validate_slug(prepared.get('old_snapshot_id'), 'old snapshot')
     receipt = metadata(workspace/'migration/source-local-exact-repack'/name/(new_sha+'.json'))
-    if (install.get('contract') != stream_repack.CONTRACT+'.install' or install.get('state') != 'head_pending'
+    from stockagent.data_sync import historical_repack as history
+    historical = receipt.get('state') == history.RECEIPT_STATE
+    if (install.get('contract') != stream_repack.CONTRACT+'.install'
+            or install.get('state') != ('history_pending' if historical else 'head_pending')
+            or (historical and install.get('publication_mode') != 'historical')
             or install.get('dataset') != name or install.get('old_manifest_sha256') != old_sha
             or install.get('prepared_sha256') != prepared['identity_sha256']
             or receipt.get('contract') != 'stockagent.source_local_exact_repack.v1'
-            or receipt.get('state') != 'new_D_head_committed_from_exact_E_source'
+            or receipt.get('state') not in ('new_D_head_committed_from_exact_E_source', history.RECEIPT_STATE)
             or receipt.get('source_mode') != 'D_streamed_to_E_dataset_pack'
             or receipt.get('dataset') != name or receipt.get('private') is True
             or receipt.get('old_manifest_sha256') != old_sha or receipt.get('new_manifest_sha256') != new_sha
@@ -73,18 +77,23 @@ def plan(workspace: Path, cold: Path, row: dict) -> dict:
     old_publisher = 'lab203' if retired_lab203 else 'vastai1T'
     old = p.resolve_packed_snapshot_id(cold, name, old_id, require_objects=False)
     latest = p.resolve_latest_packed(cold, name, require_objects=False)
+    replacement = p.resolve_packed_snapshot_id(cold, name, new_id, require_objects=False) if historical else latest
+    if historical:
+        history.require_protection(cold, Path('/var/lib/stockagent-packed-retention'), name, old_sha, new_sha, new_id)
     old_head = metadata(cold/'heads'/name/(old_publisher+'.json'), maximum=65536)
     new_head = metadata(cold/'heads'/name/'penguin.json', maximum=65536)
-    if (old.manifest_sha256 != old_sha or latest.manifest_sha256 != new_sha
+    if (old.manifest_sha256 != old_sha or replacement.manifest_sha256 != new_sha
             or old_head.get('manifest_sha256') != old_sha or old_head.get('snapshot_id') != old_id
-            or old_head.get('node_id') != old_publisher or new_head.get('manifest_sha256') != new_sha
-            or new_head.get('snapshot_id') != new_id or new_head.get('node_id') != 'penguin'
-            or latest.manifest.get('metadata', {}).get('physical_repack_original_manifest_sha256') != old_sha
-            or old.manifest['source'] != latest.manifest['source']
-            or latest.manifest.get('schema_version') not in (1, 2)):
+            or old_head.get('node_id') != old_publisher or new_head.get('manifest_sha256') != latest.manifest_sha256
+            or new_head.get('snapshot_id') != latest.manifest['snapshot_id'] or new_head.get('node_id') != 'penguin'
+            or replacement.manifest.get('metadata', {}).get('physical_repack_original_manifest_sha256') != old_sha
+            or old.manifest['source'] != replacement.manifest['source']
+            or replacement.manifest.get('schema_version') not in (1, 2)):
         raise SnapshotError('foreign-head current D generations differ')
     request = {'dataset': name, 'old_manifest_sha256': old_sha, 'old_snapshot_id': old_id,
                'new_manifest_sha256': new_sha, 'new_snapshot_id': new_id}
+    if historical:
+        request.update(current_manifest_sha256=latest.manifest_sha256, current_snapshot_id=latest.manifest['snapshot_id'])
     if retired_lab203:
         request['old_publisher'] = 'lab203'
     return request

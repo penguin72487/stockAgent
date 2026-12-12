@@ -114,7 +114,11 @@ def snapshot():
         raise ValueError("source_changed_during_capture")
     # The unchanged, original stdlib + canonical index is an independent live
     # oracle. This verifier does not select the optimized decoder as its oracle.
-    index = FeaturePageIndex.from_payload(json.loads(body), source_signature=before)
+    from stockagent.live.data_monitor_feature_projection import materialize_feature_body
+    logical = materialize_feature_body(SOURCE, body)
+    if metadata_signature(SOURCE.stat()) != before:
+        raise ValueError('source_changed_during_materialization')
+    index = FeaturePageIndex.from_payload(json.loads(logical), source_signature=before)
     return before, hashlib.sha256(body).hexdigest(), index
 
 

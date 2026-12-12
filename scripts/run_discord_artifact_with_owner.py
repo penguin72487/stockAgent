@@ -29,7 +29,8 @@ from stockagent.live.service_code_release import (
 
 ENTRY = ROOT / "scripts/run_discord_artifact_maintenance.py"
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
-MODEL_RUNTIME_KEYS = frozenset({"STOCKAGENT_SPARSE_ADJOINT_BACKEND", "STOCKAGENT_SPARSE_ADJOINT_ALGORITHM"})
+MODEL_RUNTIME_KEYS = frozenset({"STOCKAGENT_SPARSE_ADJOINT_BACKEND", "STOCKAGENT_SPARSE_ADJOINT_ALGORITHM",
+                               "STOCKAGENT_TW_SCORE_CAPTURE"})
 RECEIPT_CONTROL_ARGS = frozenset({
     ("--retry-check-only",), ("--request-due-retry",), ("--request-due-work",),
 })
@@ -64,7 +65,8 @@ with os.fdopen(fd, "rb") as source:
 print(json.dumps({"status": "verified_gateway_source_for_maintenance", "owner_pid": pid,
                   "release": str(receipt), "entry_sha256": hashlib.sha256(body).hexdigest(),
                   "selected_model_runtime": {k: os.environ.get(k) for k in (
-                      "STOCKAGENT_SPARSE_ADJOINT_BACKEND", "STOCKAGENT_SPARSE_ADJOINT_ALGORITHM")},
+                      "STOCKAGENT_SPARSE_ADJOINT_BACKEND", "STOCKAGENT_SPARSE_ADJOINT_ALGORITHM",
+                      "STOCKAGENT_TW_SCORE_CAPTURE")},
                   "worker_cgroup_unchanged": True}), flush=True)
 if os.environ.pop("STOCKAGENT_MAINTENANCE_VERIFY_ONLY", "0") == "1":
     raise SystemExit(0)
@@ -129,6 +131,8 @@ def _owner_model_environment(pid: int) -> dict[str, str]:
             "native", "cusparse_csr_transpose"}
             or result.get("STOCKAGENT_SPARSE_ADJOINT_ALGORITHM", "6") not in {"0", "6"}):
         raise RuntimeError("unsupported owner sparse model runtime")
+    if result.get("STOCKAGENT_TW_SCORE_CAPTURE", "0") not in {"0", "1"}:
+        raise RuntimeError("unsupported owner score evidence switch")
     return result
 
 

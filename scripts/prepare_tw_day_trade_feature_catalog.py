@@ -24,6 +24,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from downloader.artifact_io import atomic_write_json, atomic_write_text
+from stockagent.live.data_monitor_feature_projection import read_feature_snapshot
 from scripts.export_data_acquisition_inventory import rows_from_snapshot, enrich_finmind_receipts
 from stockagent.live.data_monitor_inventory import parquet_footer_stats
 from stockagent.storage_layout import admit_output
@@ -335,7 +336,7 @@ def main(argv: list[str] | None = None) -> int:
     started = datetime.now(UTC).isoformat()
     feature_path = args.root / "artifacts/live/data_monitor/feature_inventory.json"
     status_path = args.root / "artifacts/live/data_monitor/public_status.json"
-    feature_bytes, status_bytes = feature_path.read_bytes(), status_path.read_bytes()
+    feature_bytes, status_bytes = read_feature_snapshot(feature_path).body, status_path.read_bytes()
     physical, status = json.loads(feature_bytes), json.loads(status_bytes)
     atomic_write_text(out / "monitor_features.input.json", feature_bytes.decode())
     atomic_write_text(out / "monitor_sources.input.json", status_bytes.decode())

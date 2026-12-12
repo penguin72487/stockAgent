@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Drain a small bounded batch of exact D retirements independently of E builds."""
 from contextlib import ExitStack
+from datetime import datetime
 from pathlib import Path
 import fcntl
 import json
@@ -13,7 +14,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.run_source_local_repack_queue import (
-    discover_pending_retirements, positive_pin_hint_applies, retirement_cooldown_active, run_one_retirement,
+    _retirement_publication_scopes, discover_pending_retirements, positive_pin_hint_applies, prepared_installer_busy,
+    retirement_cooldown_active, run_one_retirement,
 )
 from scripts import retire_staged_cold_objects
 from stockagent.data_sync import (packed_retention, packed_snapshots, repack_retirement, retirement_turn,
@@ -68,6 +70,75 @@ def _foreign_head_recovery_pending(root):
     return False
 
 
+def _ready_native_D_turn(cold, stamp, version_root):
+    """Yield between retirements to an original, capacity-admitted writer."""
+    from scripts.run_private_subset_reuse_queue import _current_operation
+    from stockagent.data_sync import dataset_migration as migration
+    from stockagent.data_sync.archive_schedule import PRIVATE_CENSUS_ROOTS, SOURCE_PUBLICATION_RUNWAY, source_write_budget
+    from stockagent.data_sync.packed_archive_headroom import D_RESERVE_BYTES
+    from stockagent.data_sync.packed_object_placement import regular_document
+
+    try:
+        operation, progress = _current_operation(version_root)
+        datasets = progress['datasets']
+        owner = progress.get('runtime_owner') or {}
+        active = owner.get('active_dataset')
+        independent = active in PRIVATE_CENSUS_ROOTS and active not in SOURCE_PUBLICATION_RUNWAY
+        dataset = active if active in SOURCE_PUBLICATION_RUNWAY or independent else 'local-bybit'
+        row = datasets[dataset]
+        retry = row.get('retry_at_unix')
+        measured = row.get('pending_D_object_bytes')
+        live_wait = row.get('state') == 'processing'
+        if live_wait:
+            report = regular_document(operation/'publication'/(dataset+'.json'), limit=128*1024)
+            at = datetime.fromisoformat(report['observed_at_utc'])
+            attempt = row.get('attempt_id')
+            if (not attempt or active != dataset
+                    or attempt != owner.get('active_attempt_id') or attempt != report.get('attempt_id')
+                    or at.tzinfo is None or not -5 <= stamp-at.timestamp() <= 15
+                    or report.get('stage') != 'waiting_D_publication_turn'
+                    or not all(owner.get(k) == v for k, v in migration.migration_process_identity(owner['pid']).items())):
+                return False
+            measured = report.get('batch_D_encoded_bytes', measured)
+        elif (dataset != 'local-bybit' or active not in (None, dataset) or row.get('freshness_refresh')
+              or any(value.get('state') in {'processing', 'recovery', 'preparing_local_controls', 'preparing_local_sqlite'}
+                     for name, value in datasets.items() if name != dataset)
+              or row.get('state') != 'waiting_retry'
+              or row.get('error_type') != 'PackedPublicationBusy'
+              or row.get('error') not in {f'publication owner busy: {name}' for name in
+                  ('publish-retention-global.lock', retirement_turn.INTENT_LOCK_NAME, retirement_turn.LOCK_NAME)}
+              or type(retry) not in (int, float) or not -60 <= retry-stamp <= 60):
+            return False
+        if live_wait or type(measured) is int and 0 < measured < 2**62:
+            planned = source_write_budget(dataset, measured)
+        else:
+            planned = SOURCE_PUBLICATION_RUNWAY.get(dataset, 0)
+        available = shutil.disk_usage(cold).free
+        if available < D_RESERVE_BYTES + planned:
+            return False
+        if independent:
+            # A public reader can keep a reserved cross-domain turn waiting
+            # while the private publication lock is idle. With ample D space,
+            # let the bound source take its private turn. Its ordinary write
+            # admission still checks every encoded batch.
+            return (row.get('domain') == 'host_private' and available >= retirement_turn.PRESSURE_BYTES
+                    and _publication_owner_busy(cold)
+                    and not _publication_owner_busy(cold / '.local-state/private-history'))
+        if dataset != 'local-bybit':
+            # A live binding is enough for fair scheduling. The writer still
+            # takes the normal lock and admits the actual encoded D allocation.
+            return True
+        scope = migration._source_refresh_control_root(operation, dataset, row.get('freshness_refresh'))
+        prepared = regular_document(scope/'preparations/local-bybit.json', limit=8*1024**2)
+        return (prepared.get('contract') == migration.CONTRACT and prepared.get('dataset') == 'local-bybit'
+                and prepared.get('control_scope') == migration.CONTROL_SCOPE
+                and isinstance(prepared.get('controls'), dict)
+                and '1m/download_summary.json' in prepared['controls']
+                and '1m/symbols.csv' in prepared['controls'])
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, SnapshotError):
+        return False
+
+
 def _priority_handoff_pending(root, *, now=time.time):
     """Give a sealed E handoff a turn between D retirement transactions.
 
@@ -75,6 +146,21 @@ def _priority_handoff_pending(root, *, now=time.time):
     This is scheduling only: the original locks and publication checks remain
     authoritative when the handoff tries to acquire them.
     """
+    from stockagent.data_sync.packed_archive_headroom import priority_pending, waiting_for_retirement_turn
+    from stockagent.data_sync.frozen_sqlite_compaction import turn_requested
+    from stockagent.data_sync.archive_schedule import capacity_recovery_waiting_for_retirement, prepared_install_turn
+    root = Path(root)
+    stamp = now()
+    if _sealed_writer_active(root, stamp) or turn_requested(root, now=stamp):
+        return True
+    workspace = root.parent.parent
+    if workspace == Path('/srv/stockagent-workspace'):
+        if (prepared_install_turn(stamp) or capacity_recovery_waiting_for_retirement(stamp)
+                or _ready_native_D_turn(Path('/srv/stockagent-packed'), stamp,
+                                        Path('/var/lib/stockagent/lakehouse-control/dataset-versions'))):
+            return True
+    if priority_pending(workspace, now=stamp) or waiting_for_retirement_turn(workspace, now=stamp):
+        return True
     if _foreign_head_recovery_pending(root):
         return True
     queue_root = Path(root).parent/'handoff-index-archive-v1'
@@ -111,8 +197,25 @@ def _priority_handoff_pending(root, *, now=time.time):
     return False
 
 
-def _last_publication_contention(root):
-    """Use only the immediately recorded common-owner failure as a hint."""
+def _sealed_writer_active(root: Path, now: float) -> bool:
+    """Avoid HDD retirement surveys while the sealed installer holds its own turn."""
+    from stockagent.data_sync.packed_object_placement import regular_document
+
+    try:
+        status = regular_document(root/'prepared-install-queue-status.json', limit=4*1024**2)
+        stamp, rows = status.get('observed_at_epoch'), status.get('entries')
+        if (status.get('contract') != 'stockagent.prepared_stream_install_queue.v1'
+                or type(stamp) not in (int, float) or not -5 <= now-stamp <= 90
+                or not isinstance(rows, list) or len(rows) > 1024):
+            return False
+        return any(isinstance(row, dict) and row.get('state') in ('running', 'running_relief')
+                   and row.get('E_prepared_verified') is True for row in rows) and prepared_installer_busy(root)
+    except (OSError, ValueError, SnapshotError):
+        return False
+
+
+def _last_publication_contention(root, *, now=time.time):
+    """Observe common-owner contention, including the no-child scope hint."""
     path = Path(root)/'retirement-queue-status.json'
     try:
         if path.is_symlink() or not path.is_file() or path.stat().st_size > 4*1024*1024:
@@ -121,10 +224,25 @@ def _last_publication_contention(root):
         if not isinstance(status, dict):
             return False
         attempt = status.get('last_attempt')
-        return (status.get('contract') == 'stockagent.source_local_repack_queue.v1.retirement-status'
-                and isinstance(attempt, dict) and attempt.get('state') == 'waiting_retry'
+        if status.get('contract') != 'stockagent.source_local_repack_queue.v1.retirement-status':
+            return False
+        observed, rows = status.get('observed_at_epoch'), status.get('entries')
+        if observed is None:
+            observed = path.stat().st_mtime  # Older atomic receipts used the file clock.
+        clock = now()
+        if type(observed) not in (int, float) or not -5 <= clock-observed <= 180:
+            return False
+        if (isinstance(attempt, dict) and attempt.get('state') == 'waiting_retry'
                 and attempt.get('reason') == 'd_e_owner_busy'
-                and attempt.get('owner_lock') == 'publish_retention_global')
+                and attempt.get('owner_lock') == 'publish_retention_global'):
+            return True
+        if not isinstance(rows, list) or len(rows) > 4096:
+            return False
+        return any(isinstance(row, dict) and row.get('state') == 'waiting_retry'
+                   and row.get('reason') == 'd_e_owner_busy'
+                   and row.get('owner_lock') in {'publication_scope_hint', 'publish_retention_global'}
+                   and type(row.get('retry_after_epoch')) in (int, float)
+                   and row['retry_after_epoch'] <= clock+60 for row in rows)
     except (OSError, ValueError, TypeError):
         return False
 
@@ -139,16 +257,104 @@ def _publication_owner_busy(cold):
         return True
 
 
+def _ready_private_retirement(root, *, now=time.time):
+    """A fresh queue hint may expose an independent owner, never permit unlink."""
+    path = Path(root)/'retirement-queue-status.json'
+    try:
+        if path.is_symlink() or path.stat().st_size > 4*1024**2:
+            return False
+        value = json.loads(path.read_bytes())
+        stamp = value.get('observed_at_epoch'); rows = value.get('entries')
+        if (value.get('contract') != 'stockagent.source_local_repack_queue.v1.retirement-status'
+                or type(stamp) not in (float, int) or not -5 <= now()-stamp <= 180
+                or not isinstance(rows, list) or len(rows) > 4096):
+            return False
+        return any(isinstance(row, dict) and row.get('private') is True
+            and row.get('mode') in {'direct', 'history'}
+            and (row.get('state') == 'waiting' or row.get('state') == 'waiting_retry'
+                and row.get('reason') == 'd_e_owner_busy'
+                and not retirement_cooldown_active(row, now())) for row in rows)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def _ready_publication_domains_busy(root, cold):
+    """Public packing must not serialize an unrelated private retirement."""
+    if not _publication_owner_busy(cold):
+        return False
+    return (not _ready_private_retirement(root)
+            or _publication_owner_busy(Path(cold)/'.local-state/private-history'))
+
+
+def _E_return_can_yield_for_D_space(pid, *, proc=Path('/proc')):
+    """Allow the D owner to queue behind this exact E-return transaction."""
+    from stockagent.data_sync import packed_archive_headroom as reclaim, packed_object_placement as placement
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        groups = (proc/str(pid)/'cgroup').read_text().splitlines()
+        if '0::/system.slice/stockagent-packed-object-placement.service' not in groups:
+            return False
+        policy = placement.load_policy()
+        if policy is None:
+            return False
+        drain = reclaim.single_cold_volume(policy)
+        request = reclaim.workspace_request(policy)
+        if request is None and drain:
+            request = {'available_bytes':policy['reserve_bytes'], 'requested_at_epoch':0}
+        if request is None:
+            return False
+        value = placement.regular_document(Path(policy['state_root'])/'workspace-headroom.json')
+        stamp = value.get('observed_at_epoch')
+        if (value.get('contract') != reclaim.CONTRACT or value.get('state') != 'returning'
+                or type(stamp) not in (int, float) or not -5 <= time.time()-stamp <= 300
+                or value.get('requested_at_epoch') != request['requested_at_epoch']
+                or value.get('required_available_bytes') != request['available_bytes']):
+            return False
+        E_free = shutil.disk_usage(policy['workspace_root']).free
+        D_free = shutil.disk_usage(policy['cold_root']).free
+        current = value.get('active_object_copied_bytes')
+        total = value.get('active_object_bytes')
+        written = current if type(current) is int and type(total) is int and 0 <= current <= total else 0
+        required = max(0, request['available_bytes']-E_free)
+        reserved = 0
+        if drain:
+            required = value.get('remaining_archive_bytes')
+            reserved = value.get('prepared_D_install_reserved_bytes',0)
+            if (value.get('cold_residency') != 'D' or type(required) is not int or required < 0
+                    or type(reserved) is not int or reserved < 0):
+                return False
+        return required > reclaim.D_return_budget(D_free, reserved)+written
+    except (OSError, ValueError, KeyError, TypeError, SnapshotError):
+        return False
+
+
 def _other_retirement_owner_busy():
-    """A replication or backup owner may block every retirement candidate."""
+    """Keep active backup work ahead of D retirement; queue after an E return."""
+    from scripts.run_handoff_index_archive_queue import lock_owner_pid
+    eligible = None
     for path in (Path('/var/lib/stockagent/backup-stream/cycle.lock'),
                  Path('/var/lib/stockagent/lakehouse-control/source-replication-owner.lock')):
         try:
             with retire_staged_cold_objects._existing_lock(path):
                 pass
         except (OSError, SnapshotError):
-            return True
+            pid = lock_owner_pid(path)
+            if (path.name == 'source-replication-owner.lock' and pid is not None
+                    and _capacity_encoder_can_yield(pid)):
+                continue
+            if pid is None or (pid != eligible and not _E_return_can_yield_for_D_space(pid)):
+                return True
+            eligible = pid
     return False
+
+
+def _capacity_encoder_can_yield(pid, *, proc=Path('/proc')):
+    try:
+        groups = (proc/str(pid)/'cgroup').read_text().splitlines()
+    except OSError:
+        return False
+    return '0::/system.slice/stockagent-cold-tiers.service' in groups
 
 
 def _last_external_owner_contention(root):
@@ -197,7 +403,7 @@ def run_batch(root, *, run=run_one_retirement, monotonic=time.monotonic,
     return attempted
 
 
-def _retirement_work_pending(root, *, now=time.time):
+def _retirement_work_pending(root, *, now=time.time, fixed_only=False, domain=None):
     """Only reserve a turn for a recent queue with actionable candidates."""
     path = Path(root)/'retirement-queue-status.json'
     try:
@@ -209,7 +415,10 @@ def _retirement_work_pending(root, *, now=time.time):
                 or type(observed) not in (int, float) or not -5 <= now()-observed <= 180
                 or not isinstance(rows, list) or len(rows) > 4096):
             return False
-        return any(isinstance(row, dict) and (row.get('state') == 'waiting'
+        return any(isinstance(row, dict)
+            and (not fixed_only or row.get('mode') in {'latest', 'dedup', 'semantic', 'direct'})
+            and (domain is None or _retirement_publication_scopes(row) == {domain})
+            and (row.get('state') == 'waiting'
             or row.get('state') == 'waiting_retry' and row.get('reason') == 'd_e_owner_busy'
             and type(row.get('retry_after_epoch')) in (int, float)
             and row['retry_after_epoch'] <= now()+60) for row in rows)
@@ -220,7 +429,7 @@ def _retirement_work_pending(root, *, now=time.time):
 def run_pressure_turn(root, cold, workspace, *, run=run_batch, busy=None, other_busy=None, guard=lambda: None,
                       monotonic=time.monotonic, sleep=time.sleep, free_bytes=None, wait_seconds=600,
                       observe=lambda _state: None):
-    """Give retirement a bounded turn after the current D writer finishes.
+    """Give ready retirement a bounded turn after current D owners finish.
 
     This only coordinates scheduling. Every child still independently obtains
     its original publication locks and checks pins, references and identities.
@@ -234,9 +443,31 @@ def run_pressure_turn(root, cold, workspace, *, run=run_batch, busy=None, other_
     # nevertheless hold the common publication lock for minutes while it
     # streams back to D; keep the ordinary bounded contention probe active
     # on this path as well so one timer does not launch 16 doomed children.
-    probe = busy if busy is not None else lambda: _publication_owner_busy(Path(cold))
-    if (free >= retirement_turn.PRESSURE_BYTES or not _retirement_work_pending(root)
+    probe = busy if busy is not None else lambda: _ready_publication_domains_busy(root, Path(cold))
+    # Shared metadata readers and publishers can starve an exclusive retirement
+    # owner even with ample capacity. Reuse the original fair turn after an
+    # actual common-owner failure; fresh actionable work is still required.
+    needs_turn = free < retirement_turn.PRESSURE_BYTES or _last_publication_contention(root)
+    if (not needs_turn or not _retirement_work_pending(root)
             or staged_head_capacity_relief.E_only_pending_generations(workspace) or other_busy()):
+        return run(root, publication_busy=probe)
+    # Once retirement can actually start it keeps its normal owner locks.
+    # Waiting for another owner cannot reclaim bytes. Release the idle
+    # reservation before a prepared writer loses its publication turn, also
+    # under D pressure. The original timer will offer retirement another turn.
+    wait_seconds = min(wait_seconds, 45 if free >= retirement_turn.PRESSURE_BYTES
+                       else retirement_turn.WRITER_WAIT_SECONDS - 60)
+    independent = ({domain for domain in ('public', 'private')
+                    if _retirement_work_pending(root, domain=domain)} if busy is None else set())
+
+    def independent_ready():
+        if not independent:
+            return False
+        public_busy = _publication_owner_busy(cold)
+        private_busy = _publication_owner_busy(Path(cold)/'.local-state/private-history')
+        return public_busy != private_busy and ('private' if public_busy else 'public') in independent
+
+    if independent_ready():
         return run(root, publication_busy=probe)
     def report(state):
         try:
@@ -246,6 +477,7 @@ def run_pressure_turn(root, cold, workspace, *, run=run_batch, busy=None, other_
     try:
         with retirement_turn.reservation(root):
             start = monotonic()
+            next_scope_check = start + 5
             priority_checks = 0
             priority_pending = False
             def higher_priority(*, force=False):
@@ -265,7 +497,12 @@ def run_pressure_turn(root, cold, workspace, *, run=run_batch, busy=None, other_
                     except packed_snapshots.PackedPublicationBusy:
                         owner.close()
                         report('waiting_writer')
-                        if monotonic()-start >= wait_seconds:
+                        now = monotonic()
+                        if now >= next_scope_check:
+                            if independent_ready():
+                                break
+                            next_scope_check = now + 5
+                        if now-start >= wait_seconds:
                             return 0
                         sleep(1)
                         continue
@@ -275,16 +512,26 @@ def run_pressure_turn(root, cold, workspace, *, run=run_batch, busy=None, other_
                             guard()
                             if higher_priority():
                                 return 0
+                            now = monotonic()
+                            if now >= next_scope_check:
+                                if independent_ready():
+                                    break
+                                next_scope_check = now + 5
                             sleep(1)
-                        guard()
-                        if probe() or higher_priority(force=True):
-                            return 0
-                        report('retiring')
-                        return run(root, publication_busy=probe)
+                        else:
+                            guard()
+                            if probe() or higher_priority(force=True):
+                                return 0
+                            report('retiring')
+                            return run(root, publication_busy=probe)
+                        break
             finally:
                 report('released')
     except packed_snapshots.PackedPublicationBusy:
         return 0
+    # End the reservation before letting the independent queue run. Its own
+    # authority probes decide whether the observed opening is still usable.
+    return run(root, publication_busy=probe)
 
 
 def _ready_public_rows(root, mode, *, now=None):
@@ -346,7 +593,7 @@ def prefetch_positive_pins(root, workspace, *,
             if len(candidates) >= MAX_PIN_PREFETCH_CANDIDATES:
                 break
             if (not isinstance(row, dict) or row.get('mode') != 'direct'
-                    or row.get('private') is True or row.get('state') != 'waiting_retry'
+                    or row.get('state') != 'waiting_retry'
                     or row.get('reason') != 'retirement_pinned'
                     or retirement_cooldown_active(row, observed)):
                 continue
@@ -370,7 +617,7 @@ def prefetch_positive_pins(root, workspace, *,
                 if not isinstance(prepared.get('old_snapshot_id'), str):
                     continue
                 snapshot_id = packed_snapshots.validate_slug(prepared.get('old_snapshot_id'), 'old snapshot')
-                candidates[(name, digest)] = snapshot_id
+                candidates[(name, digest, row.get('private') is True)] = snapshot_id
             except (OSError, ValueError, KeyError, TypeError, SnapshotError):
                 continue
         if len(candidates) < 2:
@@ -380,7 +627,10 @@ def prefetch_positive_pins(root, workspace, *,
             research_pin_root=Path(retention_state)/'research-pins',
             research_pin_marker=Path(retention_state)/packed_retention.RESEARCH_PIN_MARKER)
         return {'observed_at_epoch': now(),
-                'keys': frozenset(key for key, snapshot in candidates.items() if snapshot in protected)}
+                'keys': frozenset((name, digest) for (name, digest, private), snapshot in candidates.items()
+                                  if not private and snapshot in protected),
+                'private_keys': frozenset((name, digest) for (name, digest, private), snapshot in candidates.items()
+                                          if private and snapshot in protected)}
     except (OSError, ValueError, KeyError, TypeError, SnapshotError):
         return None
 
@@ -587,7 +837,7 @@ def prepare_batch_reference_cache(root, workspace, cold, config, *,
             targets.update(group)
         if not targets or len(targets) > 100000:
             return {'state': 'insufficient_candidates'}
-        workspace_volume.admit(2*repack_retirement.MAX_TARGET_CACHE_BYTES, c=config)
+        workspace_volume.admit(2*repack_retirement.MAX_TARGET_CACHE_BYTES, c=config, migration=True)
         result = repack_retirement.build_catalog_reference_cache(
             catalog, cold, metadata, targets, generation, identity, path)
         result = {'state': 'built', 'candidate_count': covered, **result}
@@ -603,6 +853,12 @@ def main():
     workspace_volume.check(c=config)
     root = workspace_volume.path('migration', create=True)/'source-local-exact-repack'
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if Path(config['cold_root'])==Path('/srv/stockagent-packed'):
+        from stockagent.data_sync import frozen_sqlite_retirement as frozen
+        try:
+            frozen.reconcile(Path(config['cold_root'])/'.local-state/private-history')
+        except (OSError,ValueError,KeyError,SnapshotError) as error:
+            print('Fixed SQLite reachability pending: '+str(error)[:180],file=sys.stderr)
     if _priority_handoff_pending(root):
         print({'state': 'yielding_to_sealed_handoff', 'retirement_attempts': 0}, flush=True)
         return
@@ -636,6 +892,28 @@ def main():
         if result.get('state') != 'not_needed':
             print({'catalog_reference_cache_selected_history': result, 'dataset': row['dataset']}, flush=True)
     ordinary_attempted = False
+    # A newly reserved contention turn is for the waiting fixed retirements.
+    # Preparing an unrelated million-path ordinary index here would keep new
+    # installers outside the turn for its entire build. Leave that original
+    # owner for the next uncontended invocation instead.
+    ordinary_deferred = (_last_publication_contention(root)
+                         or _publication_owner_busy(Path(config['cold_root'])))
+    if not ordinary_deferred and _retirement_work_pending(root, fixed_only=True):
+        from stockagent.data_sync import packed_archive_headroom as reclaim, packed_object_placement as placement
+        policy = placement.load_policy()
+        if policy is not None and (policy['workspace_root'], policy['cold_root']) == (
+                config['mount_point'], config['cold_root']):
+            request = reclaim.workspace_request(policy)
+            if request is not None and not reclaim.D_returns_drained(policy, request, now=time.time()):
+                E_available = shutil.disk_usage(policy['workspace_root']).free
+                D_available = shutil.disk_usage(policy['cold_root']).free
+                ordinary_deferred = E_available + reclaim.D_return_budget(D_available) < request['available_bytes']
+    cold = Path(config['cold_root'])
+
+    def publication_scopes():
+        return {scope for scope, authority in (('public', cold), ('private', cold/'.local-state/private-history'))
+                if _publication_owner_busy(authority)}
+
     def run_selected(_root):
         nonlocal ordinary_attempted
         from stockagent.data_sync.ordinary_archive import step as ordinary_archive_step
@@ -644,17 +922,12 @@ def main():
             # scan sixteen different roots while holding a single fair turn;
             # subsequent calls retain the original bounded repack retirements.
             ordinary_attempted = True
-            ordinary = ordinary_archive_step(Path(__file__).resolve().parents[1], guard=guard.check)
+            ordinary = (None if ordinary_deferred else
+                        ordinary_archive_step(Path(__file__).resolve().parents[1], guard=guard.check))
             if ordinary:
                 return True
-        cold = Path(config['cold_root'])
-        scopes = set()
-        if _publication_owner_busy(cold):
-            scopes.add('public')
-        if _publication_owner_busy(cold/'.local-state/private-history'):
-            scopes.add('private')
         return run_one_retirement(_root, on_selected=prepare_selected_history, positive_pin_hints=pin_hints,
-                                  busy_publication_scopes=scopes)
+                                  observe_publication_scopes=publication_scopes)
     from scripts.run_bounded_storage_maintenance import TradingPriorityGuard
     from stockagent.data_sync.dataset_migration import migration_process_identity
     guard = TradingPriorityGuard()

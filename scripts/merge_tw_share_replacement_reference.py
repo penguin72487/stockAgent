@@ -29,6 +29,8 @@ from downloader.download_tw_corporate_action_entitlements import (  # noqa: E402
     _write_json_atomic,
     _write_parquet_atomic,
 )
+from stockagent.data.parquet_lineage import ParquetLineage  # noqa: E402
+from stockagent.data.partitioned_parquet import resolve_source  # noqa: E402
 from stockagent.live.tw_share_replacement import load_share_replacements  # noqa: E402
 
 
@@ -50,10 +52,10 @@ ACCOUNTING_FIELDS = (
 
 
 def _accepted(root: Path, *, start: date, end: date) -> tuple[pl.DataFrame, dict]:
-    # This loader verifies the accepted parquet, its summary and each raw
-    # request/response referenced by its content-addressed manifest.
-    load_share_replacements(root, required_start=start, required_end=end)
-    summary = json.loads((root / f"{NAME}.summary.json").read_text())
+    logical = root / f"{NAME}.parquet"
+    summary_path = root / f"{NAME}.summary.json"
+    summary_bytes = summary_path.read_bytes()
+    summary = json.loads(summary_bytes)
     if (
         int(summary.get("schema_version", 0)) < 3
         or summary.get("complete_all_markets") is not True
@@ -63,7 +65,19 @@ def _accepted(root: Path, *, start: date, end: date) -> tuple[pl.DataFrame, dict
         or set(summary.get("covered_markets") or ()) != {"twse", "tpex"}
     ):
         raise ValueError(f"share-replacement input is not accepted: {root}")
-    return pl.read_parquet(root / f"{NAME}.parquet"), summary
+    with ParquetLineage(logical) as lineage:
+        # Verify the same accepted generation and its entire raw request
+        # chain. Reading the literal .parquet after that check can read a
+        # stale legacy alias instead of the new working-generation table.
+        load_share_replacements(root, required_start=start, required_end=end)
+        declared = summary["output_receipt"].get("source_byte_lineage")
+        if declared is not None and declared != lineage.identity:
+            raise ValueError("selected share-replacement generation differs from its receipt")
+        frame = pl.from_arrow(lineage.source.read())
+        if (resolve_source(logical) != lineage.source.path or frame.height != summary["rows"]
+                or summary_path.read_bytes() != summary_bytes):
+            raise ValueError("share-replacement source changed during merge admission")
+    return frame, summary
 
 
 def _keys(frame: pl.DataFrame) -> set[tuple[str, str, date]]:
@@ -91,6 +105,48 @@ def _selected_events(items: list[dict], *, cutover: date, before: bool) -> list[
         observed = date.fromisoformat(str(item["resume_date"]))
         if (observed < cutover) == before:
             result.append(item)
+    return result
+
+
+def _admitted_listing(root: Path, summary: dict, manifest: list[dict], market: str):
+    """Read the exact official listing for this generation, not just any retained vintage."""
+    from downloader.download_tw_share_replacement_reference import LIST_URL, TPEX_URL, parse_list, parse_tpex
+
+    start = date.fromisoformat((summary.get("merged_input_receipts") or {}).get("cutover_date")
+                               or summary["coverage_start"])
+    end = date.fromisoformat(summary["announced_resumption_query_end"])
+    url, fmt, parse = {"twse": (LIST_URL, "%Y%m%d", parse_list),
+                       "tpex": (TPEX_URL, "%Y/%m/%d", parse_tpex)}[market]
+    request = {"url": url, "method": "GET", "data": {
+        "response": "json", "startDate": start.strftime(fmt), "endDate": end.strftime(fmt)}}
+    matches = [item for item in manifest if item["request"] == request]
+    if len({item["response_sha256"] for item in matches}) != 1:
+        raise ValueError("overlap repair requires a unique generation-specific official listing")
+    item = matches[0]
+    path = (root / item["path"]).resolve(strict=True)
+    if not path.is_relative_to(root / "raw"):
+        raise ValueError("official listing escapes its owner")
+    raw = path.read_bytes()
+    if len(raw) != item["response_size"] or hashlib.sha256(raw).hexdigest() != item["response_sha256"]:
+        raise ValueError("official overlap listing changed while reading")
+    return {tuple(row[k] for k in IDENTITY): row for row in parse(json.loads(raw), start=start, end=end)}, item["response_sha256"]
+
+
+def _proven_projection_omissions(keys, new_rows, old_source, new_source) -> list[dict]:
+    """Both vintages must independently list the exact same event; genuine revisions need review."""
+    result = []
+    for market in sorted({key[0] for key in keys}):
+        previous, before = _admitted_listing(*old_source, market)
+        current, after = _admitted_listing(*new_source, market)
+        for key in sorted(key for key in keys if key[0] == market):
+            row, raw = new_rows[key], current.get(key)
+            if (not raw or previous.get(key) != raw or row.get("list_source_sha256") != after
+                    or any(row.get(field) != raw[field] for field in
+                           ("name", "reason", "source_url", "suspension_date", "new_shares_per_1000_old",
+                            "cash_return_per_old_share", "detail_file_date") if field in raw)):
+                raise ValueError(f"overlapping exchange event lacks matching official source proof: {key}")
+            result.append({"identity": [str(part) for part in key], "historical_listing_sha256": before,
+                           "tail_listing_sha256": after, "reason": "previous_projection_omitted_official_row"})
     return result
 
 
@@ -140,7 +196,7 @@ def merge(
         (pl.col("resume_date") >= cutover) & (pl.col("resume_date") <= old_end)
     )
     old_keys, new_keys = _keys(old_overlap), _keys(new_overlap)
-    if old_keys != new_keys:
+    if old_keys - new_keys:
         raise ValueError(
             "accepted tail changes overlapping exchange event identities: "
             f"historical_only={sorted(old_keys - new_keys)} "
@@ -150,9 +206,16 @@ def merge(
         tuple(row[field] for field in IDENTITY): row
         for row in old_overlap.iter_rows(named=True)
     }
+    old_manifest = _manifest_lines(public_root, old)
+    tail_manifest = _manifest_lines(tail_root, recent)
+    new_by_key = {tuple(row[field] for field in IDENTITY): row for row in new_overlap.iter_rows(named=True)}
+    omissions = _proven_projection_omissions(new_keys - old_keys, new_by_key,
+        (public_root, old, old_manifest), (tail_root, recent, tail_manifest))
     revisions = []
     for row in new_overlap.iter_rows(named=True):
         key = tuple(row[field] for field in IDENTITY)
+        if key not in old_by_key:
+            continue
         changed = [
             field for field in ACCOUNTING_FIELDS
             if old_by_key[key].get(field) != row.get(field)
@@ -171,8 +234,6 @@ def merge(
         how="vertical",
     ).sort(["resume_date", "symbol"])
     _keys(merged)
-    old_manifest = _manifest_lines(public_root, old)
-    tail_manifest = _manifest_lines(tail_root, recent)
     namespace = f"merged_tail_{recent['output_receipt']['sha256'][:16]}"
     copies: list[tuple[Path, Path, str]] = []
     rewritten = []
@@ -190,7 +251,12 @@ def merge(
             raise ValueError(f"tail raw response hash mismatch: {source_rel}")
         copies.append((source, destination, str(item["response_sha256"])))
         rewritten.append({**item, "path": destination_rel.as_posix()})
-    lines = sorted(old_manifest + rewritten, key=lambda item: (item["path"], item["request_sha256"]))
+    entries = {}
+    for item in old_manifest + rewritten:
+        identity = item["path"], item["request_sha256"]
+        if entries.setdefault(identity, item) != item:
+            raise ValueError("conflicting raw share-replacement receipt for the same request")
+    lines = [entries[key] for key in sorted(entries)]
     manifest_bytes = b"".join(
         (json.dumps(item, sort_keys=True, ensure_ascii=True, separators=(",", ":")) + "\n").encode()
         for item in lines
@@ -235,6 +301,7 @@ def merge(
             "cutover_date": cutover.isoformat(),
             "overlap_event_count": len(old_keys),
             "overlap_accounting_revisions": revisions,
+            "recovered_projection_omissions": omissions,
         },
     }
     plan = {
@@ -244,11 +311,32 @@ def merge(
         "merged_rows": merged.height,
         "overlap_event_count": len(old_keys),
         "accounting_revisions": len(revisions),
+        "recovered_projection_omissions": omissions,
         "tail_raw_responses": len(copies),
         "coverage": [summary["coverage_start"], summary["coverage_end"]],
     }
     if not apply:
         return plan
+    if omissions:
+        previous_path = public_root / f"{NAME}.summary.json"
+        previous = previous_path.read_bytes()
+        if json.loads(previous) != old:
+            raise ValueError("historical summary changed before omission recovery")
+        previous_sha = hashlib.sha256(previous).hexdigest()
+        backup = public_root / "raw" / NAME / "previous_summaries" / (previous_sha + ".json")
+        if not backup.exists():
+            _write_bytes_atomic(backup, previous)
+        if sha256_file(backup) != previous_sha:
+            raise ValueError("previous admission summary was not preserved")
+        summary["merged_input_receipts"]["previous_summary_sha256"] = previous_sha
+    if (merged.equals(baseline)
+            and old["coverage_end"] == summary["coverage_end"]
+            and old.get("announced_resumption_query_end") == summary.get("announced_resumption_query_end")
+            and old.get("merged_input_receipts", {}).get("tail") == recent["output_receipt"]["sha256"]
+            and old.get("merged_input_receipts", {}).get("cutover_date") == cutover.isoformat()
+            and old["raw_receipt_manifest"]["sha256"] == manifest_hash):
+        return {**plan, "output_sha256": old["output_receipt"]["sha256"], "verified": True,
+                "unchanged": True}
     for source, destination, digest in copies:
         if destination.exists():
             if sha256_file(destination) != digest:

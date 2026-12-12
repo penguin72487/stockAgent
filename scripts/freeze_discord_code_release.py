@@ -23,20 +23,27 @@ def main():
                         help="Explicit source member to overlay from the current workspace; repeat for each reviewed file")
     parser.add_argument("--include-root", type=Path,
                         help="Use reviewed copies below private artifacts/operations for the explicit members")
+    parser.add_argument("--public-ui-root", type=Path,
+                        help="Seal the reviewed TW portal assets. Other overlays inherit the accepted UI.")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument('--namespace-timeout-seconds',type=int,default=60,
+                        help='Bounded native verification budget during cold storage I/O (1..600 seconds)')
     args = parser.parse_args()
-    if args.verify and (args.base_release or args.include_source or args.include_root):
+    if not 1<=args.namespace_timeout_seconds<=600:
+        parser.error('namespace timeout must be within 1..600 seconds')
+    if args.verify and (args.base_release or args.include_source or args.include_root or args.public_ui_root):
         parser.error("verify and source overlays are separate operations")
-    if bool(args.base_release) != bool(args.include_source):
-        parser.error("base-release and at least one include-source are required together")
+    if bool(args.base_release) != bool(args.include_source or args.public_ui_root):
+        parser.error("base-release and explicit source members or reviewed public UI are required together")
     if args.include_root and not args.base_release:
         parser.error("include-root requires a verified base-release and explicit include-source members")
     if args.output.exists():
         raise FileExistsError("preserve source release preparation evidence")
     receipt = args.verify or freeze_source(ROOT, ROOT / "artifacts/operations/service_code_releases",
-        base_receipt=args.base_release, include_sources=tuple(args.include_source), include_root=args.include_root)
+        base_receipt=args.base_release, include_sources=tuple(args.include_source), include_root=args.include_root,
+        public_ui_root=args.public_ui_root)
     proof = verify_frozen_source(receipt, ROOT)
-    native = namespace_identity(receipt, ROOT)
+    native = namespace_identity(receipt, ROOT,timeout=args.namespace_timeout_seconds)
     result = {"status": "prepared_not_adopted", "release": proof, "namespace_identity": native,
               "code_sha256": identity_sha256({"code": native["code"]}), "provider_requests": 0,
               "service_restarts": 0, "ledger_writes": 0}

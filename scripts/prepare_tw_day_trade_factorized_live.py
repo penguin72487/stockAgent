@@ -49,7 +49,7 @@ from stockagent.data_sync.factorized_projection_reuse import (
     FactorizedProjectionReuse, implementation_identity as storage_implementation_identity,
     seal_new_file,
 )
-from stockagent.data_sync.cache_capacity import GenerationWriteBudget, load_prepared_capacity_policy, reserve_cache_write
+from stockagent.data_sync.cache_capacity import reserve_prepared_generation_budget
 from stockagent.data_sync.completed_forward_capacity import CapacityDeferred
 from stockagent.training.checkpoint_contract import subset_panel_symbols
 from train import _build_panel_kwargs
@@ -130,6 +130,34 @@ def _base_source_identity(public: Path) -> str:
                 raise ValueError("BASE entitlement evidence escapes the canonical root")
             paths.append(raw)
     return _compute_source_hash(paths)
+
+
+def _verified_public_feature_receipt(path: Path, declared: dict) -> str:
+    """Fence the selected feature generation against either canonical receipt ABI."""
+    from stockagent.data.working_parquet import byte_object_receipt
+
+    if not isinstance(declared, dict):
+        raise ValueError("public feature canonical summary has no output receipt")
+    selected = byte_object_receipt(path)
+    if declared.get("basis") == "explicit_parquet_byte_lineage_v1":
+        lineage = selected.get("source_byte_lineage")
+        if (lineage is None or declared.get("name") != path.name
+                or declared.get("source") != lineage
+                or declared.get("size") != sum(member["bytes"] for member in lineage["files"])):
+            raise ValueError("public feature pointer does not match its canonical summary")
+    elif (declared.get("sha256") != selected["sha256"]
+          or declared.get("size") != selected["size"]):
+        raise ValueError("public feature pointer does not match its canonical summary")
+    return selected["sha256"]
+
+
+def _verified_calendar_input_digest(path: Path) -> str:
+    if path.suffix != ".parquet":
+        return file_sha256(path)
+    with partitioned_parquet.ParquetSource(path) as source:
+        digest = file_sha256(source.path)
+        source.verify()
+    return digest
 
 
 def _verify_preparation_inputs(config_path, native_source, source_manifest, identity, *, public=None):
@@ -218,8 +246,12 @@ def _prepare(*, config_path, parent_path, native_source, public, finlab, output,
     summary_path = public / "features/tw_public_stock_daily.summary.json"
     public_summary = json.loads(summary_path.read_text())
     public_source = partitioned_parquet.ParquetSource(public / "features/tw_public_stock_daily.parquet")
-    if file_sha256(public_source.path) != public_summary["output_receipt"]["sha256"]:
-        raise ValueError("public feature pointer does not match its canonical summary")
+    public_sha = _verified_public_feature_receipt(
+        public / "features/tw_public_stock_daily.parquet",
+        public_summary.get("output_receipt"),
+    )
+    if file_sha256(public_source.path) != public_sha:
+        raise ValueError("public feature selected generation changed")
     completed = date.fromisoformat(public_summary["requested_end_date"])
     decision, decision_proof = _next_projection_session(public, completed)
     sessions = sorted(set(day for day in sessions if day <= completed) | {decision})
@@ -231,7 +263,7 @@ def _prepare(*, config_path, parent_path, native_source, public, finlab, output,
     seed_end = min(decision, date.fromisoformat(parent["dates"][-1]))
     needed_years = set(range((first_session-timedelta(days=horizon)).year, seed_end.year+1))
     seed_paths = _fixed_seed_event_paths(parent_path, parent, needed_years)
-    calendar_inputs = {name: file_sha256(public / name) for name in (
+    calendar_inputs = {name: _verified_calendar_input_digest(public / name) for name in (
         TW_HOLIDAY_SCHEDULE_NAME, "twse_taiex_ohlc.parquet", "twse_taiex_ohlc.summary.json")}
     source_manifest_bytes = (native_source / "source_manifest.json").read_bytes()
     source_manifest = json.loads(source_manifest_bytes)
@@ -254,7 +286,7 @@ def _prepare(*, config_path, parent_path, native_source, public, finlab, output,
         captured[key] = (original, receipt)
     identity = {
         "parent": parent_sha, "start_date": start_date, "completed": str(completed),
-        "decision": str(decision), "public_sha": public_summary["output_receipt"]["sha256"],
+        "decision": str(decision), "public_sha": public_sha,
         "decision_calendar": {**decision_proof, "input_sha256": calendar_inputs},
         "finlab": {key: receipt["sha256"] for key, (_, receipt) in captured.items()},
         "builder_sha": file_sha256(Path(__file__)),
@@ -283,10 +315,8 @@ def _prepare(*, config_path, parent_path, native_source, public, finlab, output,
                 "stage_elapsed_seconds": stages}
     if target.exists():
         raise ValueError(f"invalid committed generation retained for audit: {target}")
-    maximum_bytes = load_prepared_capacity_policy()["maximum_generation_bytes"]
-    capacity_admission = capacity_leases.enter_context(reserve_cache_write(output,
-        key=generation, maximum_growth_bytes=maximum_bytes, family="prepared"))
-    write_budget = capacity_leases.enter_context(GenerationWriteBudget(maximum_bytes))
+    write_budget, capacity_admission = reserve_prepared_generation_budget(
+        output, key=generation, leases=capacity_leases)
     write_budget.charge(0)  # Fresh attempt directory, never delete failed attempts.
     # Partial attempts never occupy the committed identity or poison retries.
     # Preserve failed attempt bytes; only a fully verified generation is renamed.
@@ -325,7 +355,8 @@ def _prepare(*, config_path, parent_path, native_source, public, finlab, output,
     uploads_path = native_source / "finlab/known_uploads.parquet"
     uploads = None
     if uploads_path.is_file():
-        uploads = pl.read_parquet(uploads_path).unpivot(index="source_index", variable_name="symbol", value_name="known_upload_on").with_columns(pl.col("known_upload_on").cast(pl.Date, strict=True)).drop_nulls()
+        from stockagent.data.finlab_research_overlay import read_source_frame
+        uploads = read_source_frame(uploads_path).unpivot(index="source_index", variable_name="symbol", value_name="known_upload_on").with_columns(pl.col("known_upload_on").cast(pl.Date, strict=True)).drop_nulls()
     bounds_path = source_manifest.get("source_repairs", {}).get("publication_lower_bounds")
     bounds = pl.read_parquet(native_source / bounds_path) if bounds_path else None
     normalized = factorized_normalization_reuse.NormalizedSourceReuse(
@@ -524,11 +555,15 @@ def _prepare(*, config_path, parent_path, native_source, public, finlab, output,
         raise ValueError("fixed parent changed during projection")
     current_summary = json.loads(summary_path.read_text())
     if (current_summary.get("requested_end_date") != str(completed)
-            or current_summary.get("output_receipt", {}).get("sha256") != identity["public_sha"]
+            or _verified_public_feature_receipt(
+                public / "features/tw_public_stock_daily.parquet",
+                current_summary.get("output_receipt"),
+            ) != identity["public_sha"]
             or file_sha256(public_source.path) != identity["public_sha"]):
         raise ValueError("public source changed during projection; last good generation retained")
     public_source.verify()
-    if any(file_sha256(public / name) != digest for name, digest in calendar_inputs.items()):
+    if any(_verified_calendar_input_digest(public / name) != digest
+           for name, digest in calendar_inputs.items()):
         raise ValueError("official decision calendar changed during projection; last good generation retained")
     _verify_preparation_inputs(config_path, native_source, source_manifest, identity, public=public)
     finish_stage("prepublication_source_fence")

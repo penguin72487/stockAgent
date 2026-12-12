@@ -11,6 +11,7 @@ from collections import defaultdict
 import fcntl
 import gzip
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -31,6 +32,21 @@ MAX_ARCHIVE_MEMBERS = 100_000
 IMPLEMENTATION_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
+def lookup_settings(root: Path):
+    """Keep the user's local-only continuation at this original owner."""
+    if root != Path('/srv/stockagent-workspace/migration/d-cold-object-staging-v1'):
+        return False, 600
+    path = ROOT/'configs/data_sync/staged_object_attribution.json'
+    value = staging._stable_json(path)
+    if (set(value) != {'schema_version', 'lookup_scope', 'local_scan_interval_seconds'}
+            or type(value.get('schema_version')) is not int or value['schema_version'] != 1
+            or value['lookup_scope'] not in {'local_only', 'local_and_paired_receipts'}
+            or type(value['local_scan_interval_seconds']) is not int
+            or not 60 <= value['local_scan_interval_seconds'] <= 3600):
+        raise SnapshotError('staged lookup settings are invalid')
+    return value['lookup_scope'] == 'local_only', value['local_scan_interval_seconds']
+
+
 def _refresh_recovery_candidates(root: Path, objects: dict, primary: dict, deferred: list):
     """Reuse this owner's lock; historical-index trouble cannot block local work."""
     try:
@@ -38,12 +54,62 @@ def _refresh_recovery_candidates(root: Path, objects: dict, primary: dict, defer
         refresh_with_status(root, objects, primary, deferred)
     except (ImportError, OSError, ValueError, TypeError, KeyError, SnapshotError):
         pass
+    if root != Path('/srv/stockagent-workspace/migration/d-cold-object-staging-v1'):
+        return  # A portable fixture/caller never acquires production D or peer scope implicitly.
+    from scripts import staged_source_lineage as lineage
+    from scripts.run_bounded_storage_maintenance import TradingPriorityGuard
+    from scripts.attribute_staged_manifest_sources import source_request, peer_sources
+    known={row['sha256'] for row in primary['matches']}
+    local_only, local_scan_interval = lookup_settings(root)
+    request=source_request(root,objects,known,primary)  # Preserve the issued 276-object generation.
+    last_progress = {'stage': None, 'at': 0.0}
+    def lineage_progress(event):
+        now = time.monotonic()
+        complete = event.get('total_items') is not None and event.get('completed_items') == event.get('total_items')
+        if (event.get('stage') == last_progress['stage'] and not complete
+                and now-last_progress['at'] < 5):
+            return
+        last_progress.update(stage=event.get('stage'), at=now)
+        atomic_write_json(root/'closed-owner-preservation-progress-v1.json',
+            {'contract':lineage.CONTRACT+'.progress','state':'running',
+             'progress':event,'observed_at_epoch':time.time()}, durable=complete)
+    try:
+        documents={}
+        peer,_errors=({}, []) if local_only else peer_sources(request,manifest_documents=documents)
+        evidence=lineage.lineage(root,{sha:row for sha,row in objects.items() if sha not in known},
+                                 peer_matches=peer,source_manifests=documents,progress=lineage_progress)
+        lineage.preserve(root,objects,evidence,guard=TradingPriorityGuard().check,
+                         progress=lineage_progress,apply=True)
+        atomic_write_json(root/'closed-owner-preservation-progress-v1.json',
+            {'contract':lineage.CONTRACT+'.progress','state':'completed',
+             'observed_at_epoch':time.time()},durable=True)
+    except (OSError,ValueError,TypeError,KeyError,SnapshotError) as error:
+        atomic_write_json(root/'closed-owner-preservation-progress-v1.json',
+            {'contract':lineage.CONTRACT+'.progress','state':'deferred',
+             'error_type':type(error).__name__,'reason':str(error)[:300],
+             'observed_at_epoch':time.time(),'next_check_epoch':time.time()+60},durable=True)
+    try:
+        from scripts.attribute_staged_manifest_sources import refresh
+        refresh(root, objects, primary, local_scan_interval_seconds=local_scan_interval,
+            local_only=local_only,progress=lambda event: atomic_write_json(
+            root/'orphan-manifest-source-progress-v1.json',
+            {'contract':'stockagent.staged_manifest_source_attribution.v1.progress',
+             'state':'running','progress':event,'observed_at_epoch':time.time()}))
+    except (ImportError, OSError, ValueError, TypeError, KeyError, SnapshotError) as error:
+        atomic_write_json(root/'orphan-manifest-source-status-v1.json',
+            {'state':'source_lookup_deferred','error_type':type(error).__name__,
+             'observed_at_epoch':time.time()}, durable=True)
+    from stockagent.data_sync.storage_progress import staged_source_projection
+    from stockagent.service_layout import service_path
+    projection=service_path('data_monitor/staged_source_progress.json',root=ROOT)
+    atomic_write_json(projection,staged_source_projection(root.parent.parent),durable=True)
 
 
-def collect(root: Path):
+def collect(root: Path, *, preservation_cold: Path | None = None):
     """Require the canonical exact-copy and D-name-retirement receipts."""
     objects = {}
     deferred = []
+    verified_archives=set()
     for plan_path in sorted(root.glob('*.plan.json')):
         try:
             plan = staging._stable_json(plan_path)
@@ -64,7 +130,12 @@ def collect(root: Path):
             removed = {row.get('relative'): row.get('bytes') for row in removed_rows}
             if len(removed) != len(removed_rows):
                 raise SnapshotError('staged object retirement has duplicate names')
-            copied = retired.closed_E_handoff(plan, result, destination)
+            if (root/'retired-originals-v1').exists():
+                copied = retired.closed_E_handoff(plan, result, destination,
+                    original_retirement_root=root,preservation_cold=preservation_cold,
+                    verified_preservation_archives=verified_archives)
+            else:
+                copied = retired.closed_E_handoff(plan, result, destination)
             if set(removed) != {row['relative'] for row in copied}:
                 raise SnapshotError('staged object retirement is incomplete')
             additions = {}
@@ -79,7 +150,7 @@ def collect(root: Path):
     return objects, deferred
 
 
-def attribute(objects: dict, *, progress=lambda _event: None):
+def attribute(objects: dict, *, progress=lambda _event: None, preservation_root=None, preservation_cold=None):
     matches = defaultdict(lambda: {'references': 0, 'inventories': set(), 'examples': []})
     inventories = sorted((sha, row) for sha, row in objects.items()
                          if row['relative'].endswith('.jsonl.gz'))
@@ -88,11 +159,20 @@ def attribute(objects: dict, *, progress=lambda _event: None):
         local = defaultdict(lambda: {'references': 0, 'examples': []})
         try:
             path = item['path']
-            before = list(signature(path))
-            if before != item['E_signature']:
+            preserved = item.get('E_retired') is True
+            before = None if preserved else list(signature(path))
+            if not preserved and before != item['E_signature']:
                 raise SnapshotError('staged inventory generation changed before attribution')
             rows = 0
-            with gzip.open(path, 'rb') as stream:
+            if preserved:
+                if preservation_root is None:
+                    raise SnapshotError('preserved inventory requires its original preservation owner')
+                from scripts.staged_source_lineage import preserved_original_bytes
+                original = io.BytesIO(preserved_original_bytes(Path(preservation_root), item,
+                    **({'cold': preservation_cold} if preservation_cold is not None else {})))
+            else:
+                original = path
+            with gzip.open(original, 'rb') as stream:
                 while line := stream.readline(MAX_LINE+1):
                     if len(line) > MAX_LINE:
                         raise SnapshotError('staged inventory record exceeds the metadata bound')
@@ -119,7 +199,7 @@ def attribute(objects: dict, *, progress=lambda _event: None):
                         if len(match['examples']) < 4:
                             match['examples'].append(row['path'])
                     rows += 1
-            if list(signature(path)) != before:
+            if not preserved and list(signature(path)) != before:
                 raise SnapshotError('staged inventory changed while being attributed')
         except (OSError, ValueError, TypeError, EOFError, SnapshotError) as error:
             errors.append({'sha256': inventory_sha, 'error_type': type(error).__name__})
@@ -136,6 +216,14 @@ def attribute(objects: dict, *, progress=lambda _event: None):
     archive_items = sorted((sha, row) for sha, row in objects.items() if row['relative'].endswith('.zip'))
     for archive_sha, item in archive_items:
         try:
+            if item.get('E_retired') is True:
+                # collect() already validated the exact preservation pin and
+                # tombstone. ZIP member names are only hints, so do not decode
+                # a large preserved opaque object to regenerate those hints.
+                archives.append({'sha256': archive_sha, 'bytes': item['bytes'], 'members': 0,
+                    'single_path_prefix_candidate': None, 'group_counts': {},
+                    'unclassified_members': 0, 'preserved_name_census_skipped': True})
+                continue
             before = list(signature(item['path']))
             if before != item['E_signature']:
                 raise SnapshotError('staged archive generation changed before name census')
@@ -226,7 +314,7 @@ def _run_owned(root: Path):
             atomic_write_json(root/'orphan-attribution-progress.json',
                 {'contract': CONTRACT+'.progress', 'state': 'running', 'progress': event,
                  'observed_at_epoch': time.time()})
-    result = attribute(objects, progress=progress)
+    result = attribute(objects, progress=progress, preservation_root=root)
     result.update(contract=CONTRACT, state='metadata_attributed', input_identity_sha256=key,
                   implementation_sha256=IMPLEMENTATION_SHA256, deferred_batches=deferred,
                   observed_at_epoch=time.time(), last_checked_at_epoch=time.time())

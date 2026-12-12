@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from stockagent.config import load_config  # noqa: E402
 from downloader.download_tw_public_data import DEFAULT_DATASETS  # noqa: E402
+from stockagent.data.tw_public_source_receipts import event_monitor_age_seconds, event_monitor_errors  # noqa: E402
 from stockagent.live.market_config import load_market_configs  # noqa: E402
 from stockagent.live.market_status import verified_tw_stock_session_day  # noqa: E402
 from stockagent.live.opening_execution_latency import execution_quantities  # noqa: E402
@@ -84,6 +85,8 @@ def parse_args() -> argparse.Namespace:
         default=Path("artifacts/data_refresh/tw_public/preopen_gate/latest.json"),
     )
     parser.add_argument("--strict-after", default="08:57:00")
+    parser.add_argument("--futures-preview-probe", type=Path, metavar="LATEST_JSON",
+                        help="Independently receipt the optional 08:45 native producer and actual cut; no broker calls.")
     return parser.parse_args()
 
 
@@ -286,31 +289,19 @@ def evaluate_readiness(
 
     event_monitor: dict[str, Any] | None = None
     if event_receipt is not None:
-        event_updated = _parse_time(event_receipt.get("updated_at_taipei"))
-        age_seconds = (
-            (observed.astimezone(TAIPEI) - event_updated.astimezone(TAIPEI)).total_seconds()
-            if event_updated is not None
-            else None
-        )
-        expected = len(DEFAULT_DATASETS)
+        event_receipt = event_receipt if isinstance(event_receipt, Mapping) else {}
+        age_seconds = event_monitor_age_seconds(event_receipt, observed=observed)
+        errors = event_monitor_errors(event_receipt, expected=DEFAULT_DATASETS, observed=observed,
+                                      max_age_seconds=120)
         blocking_unapplied = (
             event_receipt.get("blocking_unapplied_event_count")
             if "blocking_unapplied_event_count" in event_receipt
             else event_receipt.get("unapplied_event_count")
         )
-        event_ready = bool(
-            event_receipt.get("status") == "ok"
-            and event_receipt.get("coverage_complete") is True
-            and int(event_receipt.get("registered_dataset_count") or -1) == expected
-            and int(event_receipt.get("monitored_dataset_count") or -1) == expected
-            and int(event_receipt.get("observed_dataset_count") or -1) == expected
-            and event_receipt.get("failed_probe_count") == 0
-            and int(blocking_unapplied or 0) == 0
-            and age_seconds is not None
-            and -60.0 <= age_seconds <= 120.0
-        )
+        event_ready = not errors
         event_monitor = {
             "ready": event_ready,
+            "receipt_errors": errors,
             "status": event_receipt.get("status"),
             "coverage_complete": event_receipt.get("coverage_complete"),
             "registered_dataset_count": event_receipt.get(
@@ -841,6 +832,116 @@ def _session_contract(observed: datetime) -> tuple[str, str, tuple[str, ...]]:
     return "unknown", "market session decisions disagree: " + repr(decisions), selected
 
 
+def _native_futures_hook(runtime_root: Path) -> str:
+    """Inspect the running unit's source mount, not the editable checkout.
+
+    This is a static capability proof only. It cannot establish a logged-in
+    connection, subscription, receipt of a print, model use or a fill.
+    """
+    import ast
+
+    try:
+        def tree(relative):
+            with (runtime_root / relative).open("rb") as stream:
+                raw = stream.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise ValueError("source too large")
+            return ast.parse(raw)
+
+        impl = tree("stockagent/live/tw_day_trade_futures_preview.py")
+        runner = tree("scripts/run_tw_day_trade_simulation.py")
+    except FileNotFoundError:
+        return "producer_source_absent"
+    except (OSError, ValueError, SyntaxError, RecursionError):
+        return "native_source_unverified"
+    def declares(module, name):
+        return any(isinstance(n, ast.FunctionDef) and n.name == name for n in module.body)
+    def calls(module, owner, target):
+        return any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == target
+                   for fn in module.body if isinstance(fn, ast.FunctionDef) and fn.name == owner
+                   for n in ast.walk(fn))
+    linked = (declares(impl, "capture_native_futures_opening") and
+              any(isinstance(n, ast.ImportFrom) and n.module == "stockagent.live.tw_day_trade_futures_preview"
+                  and any(a.name == "capture_native_futures_opening" and a.asname in (None,a.name)
+                          for a in n.names) for n in runner.body) and
+              calls(runner, "main", "_start_native_futures_preview") and
+              calls(runner, "_start_native_futures_preview", "capture_native_futures_opening"))
+    return "producer_hook_present" if linked else "producer_hook_absent"
+
+
+def _running_futures_hook() -> dict:
+    try:
+        def owner_pid():
+            result = subprocess.run(["systemctl", "show", "stockagent-tw-day-trade-simulation.service",
+                                     "-p", "MainPID", "--value"], timeout=3, capture_output=True, check=True)
+            return int(result.stdout)
+        pid = owner_pid()
+        if pid < 2:
+            raise ValueError("no engine pid")
+        process = Path("/proc") / str(pid)
+        def birth():
+            # Linux proc(5), starttime is field 22; comm may contain spaces.
+            return (process/"stat").read_text().rsplit(")",1)[1].split()[19]
+        original = birth()
+        hook = _native_futures_hook(process / "root" / REPO_ROOT.relative_to("/"))
+        if birth() != original or owner_pid() != pid:
+            raise ValueError("engine process changed")
+        return {"state":hook,"pid":pid}
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return {"state":"native_process_unverified","pid":None}
+
+
+def _futures_preview_observation(*, observed, session_state, state_root, native, status, sync):
+    from stockagent.live.tw_day_trade_futures_preview import (
+        ATTEMPT_STARTED_NO_TERMINAL,
+        OBSERVATION_END,
+        opening_coverage_summary,
+        read_native_futures_capture_attempt,
+    )
+    local = observed.astimezone(TAIPEI)
+    out = {"contract":"tw_day_trade_futures_native_preflight_v1", "session_date":local.date().isoformat(),
+           "observed_at":local.isoformat(), "native":native, "source_cut":None,
+           "broker_calls":0, "ledger_writes":0, "executable":False}
+    if session_state != "open":
+        return {**out, "state":"not_a_session" if session_state == "closed" else "calendar_unverified",
+                "ready":None if session_state == "closed" else False}
+    def recent(value):
+        try:
+            stamp = datetime.fromisoformat(str(value).replace("Z","+00:00"))
+            return stamp.utcoffset() is not None and 0 <= (local-stamp).total_seconds() <= 180
+        except (ValueError, TypeError, OverflowError):
+            return False
+    paper = (all(item.get("simulation_only") is True and item.get("production_order_possible") is False
+                 for item in (status, sync)) and bool(sync.get("engine_run_id"))
+             and sync["engine_run_id"] == status.get("engine_run_id")
+             and recent(sync.get("published_at")) and recent(status.get("updated_at")))
+    out["current_paper_owner_verified"] = paper
+    if local.time() >= OBSERVATION_END:
+        out["source_cut"] = opening_coverage_summary(state_root, session=local.date(), observed=local)
+        attempt = out["source_cut"].get("native_attempt")
+    else:
+        attempt = read_native_futures_capture_attempt(state_root, local.date(), local)
+    if attempt is not None:
+        out["native_attempt"] = attempt
+    if not paper:
+        state, ready = "current_paper_owner_unverified", False
+    elif native["state"] != "producer_hook_present":
+        state, ready = native["state"], False
+    elif out["source_cut"] is None:
+        state, ready = "producer_present_cut_not_due", None
+    elif out["source_cut"]["state"] != "cut_observed":
+        started_only = attempt is not None and attempt["state"] == ATTEMPT_STARTED_NO_TERMINAL
+        state, ready = ("capture_started_cut_and_terminal_unverified" if started_only
+                        else "regular_opening_cut_unverified"), False
+    elif not out["source_cut"].get("model_basis_count"):
+        state, ready = "cut_observed_no_verified_model_basis", False
+    else:
+        # At least one real eligible reference, NOT proof every symbol was
+        # covered or a model actually published. Report source counts separately.
+        state, ready = "eligible_source_cut_observed", True
+    return {**out, "state":state, "ready":ready}
+
+
 def main() -> int:
     args = parse_args()
     try:
@@ -850,6 +951,15 @@ def main() -> int:
     observed = datetime.now(TAIPEI)
     session_observed_date = observed.date()
     session_state, session_reason, markets = _session_contract(observed)
+    if getattr(args, "futures_preview_probe", None):
+        proof = _futures_preview_observation(observed=observed, session_state=session_state,
+            state_root=_repo_path(args.engine_sync).parent, native=_running_futures_hook(),
+            status=_read_json(_repo_path(args.engine_status)), sync=_read_json(_repo_path(args.engine_sync)))
+        dest = _repo_path(args.futures_preview_probe)
+        _atomic_json(dest.parent/"runs"/(observed.strftime("%Y%m%dT%H%M%S%f")+".json"), proof)
+        _atomic_json(dest, proof)
+        print(json.dumps(proof, ensure_ascii=False, sort_keys=True), flush=True)
+        return 1 if proof["ready"] is False else 0
     output = _repo_path(args.output)
     if session_state == "closed":
         payload = {

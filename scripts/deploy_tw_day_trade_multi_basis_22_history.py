@@ -217,6 +217,24 @@ def _json_get(url: str, *, timeout: float = 180.0) -> dict[str, Any]:
 
 def _visible_history_dates(payload: Mapping[str, Any], market: str) -> list[str]:
     dates: set[str] = set()
+    if payload.get("history_encoding") == "minute_columns_v2":
+        axis = payload.get("minute_axis")
+        if not isinstance(axis, list):
+            raise RuntimeError("encoded history has no minute axis")
+        for series in payload.get("minute_series") or ():
+            if not isinstance(series, Mapping) or series.get("series_id") != market:
+                continue
+            indexes = series.get("minute_indexes")
+            if not isinstance(indexes, list):
+                raise RuntimeError("encoded market history has no minute indexes")
+            for index in indexes:
+                if type(index) is not int or not 0 <= index < len(axis) or type(axis[index]) is not int:
+                    raise RuntimeError("encoded market minute index is invalid")
+                try:
+                    dates.add(datetime.fromtimestamp(axis[index] * 60, tz=TAIPEI).date().isoformat())
+                except (ValueError, OverflowError, OSError) as exc:
+                    raise RuntimeError("encoded market minute clock is invalid") from exc
+        return sorted(dates)
     for row in payload.get("history") or ():
         if not isinstance(row, Mapping) or str(row.get("series_id") or "") != market:
             continue

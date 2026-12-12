@@ -30,10 +30,11 @@ from scripts.promote_tw_day_trade_replay import (  # noqa: E402
     _validate_minute_curve_coverage,
 )
 from scripts.rebuild_tw_day_trade_benchmark_history import (  # noqa: E402
+    IncompleteTXCapture,
     _tx_complete_minute_books,
     _tx_day_books,
     _tx_front_contract_metadata,
-    _tx_historical_day_books,
+    _tx_historical_fallback,
 )
 from scripts.rebuild_tw_day_trade_minute_curves import (  # noqa: E402
     _iter_jsonl,
@@ -46,6 +47,7 @@ from stockagent.live.shioaji_schedule import (  # noqa: E402
     historical_query_is_protected,
 )
 from stockagent.live.tw_day_trade_simulation import (
+    DEFAULT_TAIFEX_INDEX_FINAL_SETTLEMENT_PATH,
     MARGIN_CARRY_CONTRACT,
     TERMINAL_CLOSE_UNLIMITED_CONTRACT,
 )
@@ -80,6 +82,41 @@ def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
             os.close(directory)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _maintain_event_catalogs(state_dir, status_path, observed):
+    """Use this timer's off-hours slot; a disposable view must never block accounting or curves."""
+    if wall_time(8, 20) <= observed.time() < wall_time(14, 31):
+        return
+    from stockagent.live.tw_day_trade_dashboard import (
+        _DURABLE_SESSION_POLICIES, _event_catalog_contract, build_dashboard_revision, dashboard_opening_diagnostics,
+        maintain_event_session_index, maintain_physical_event_projection,
+    )
+    results = {}
+    for name in _DURABLE_SESSION_POLICIES:
+        try:
+            source = state_dir / name
+            results[name] = maintain_event_session_index(source) if _event_catalog_contract(source) else {"status": "not_enrolled"}
+            if name in ("orders.jsonl","fills.jsonl") and results[name]["status"] in ("published","unchanged_verified"):
+                results[name]["physical_order"] = maintain_physical_event_projection(source)
+        except (OSError, ValueError) as error:
+            results[name] = {"status":"retry_next_cycle", "reason":str(error)[:400]}
+    try:
+        revision = build_dashboard_revision(state_dir=state_dir, now=observed)
+        day = (revision.get("session_clock") or {}).get("display_session_date")
+        roster = revision.get("enabled_markets")
+        parsed = (dashboard_opening_diagnostics(state_dir, day, roster, publish_catalog=True)
+                  if day and isinstance(roster, list) and roster else None)
+        results["opening_diagnostics"] = ({"status":"source_bound_window","session":day,"modes":len(roster),
+                                            "integrity":parsed[2]["integrity"]}
+                                           if parsed else {"status":"waiting_source"})
+    except (OSError, ValueError, RuntimeError) as error:
+        results["opening_diagnostics"] = {"status":"retry_next_cycle","reason":str(error)[:400]}
+    try:
+        _atomic_json(status_path.with_name("event_session_indexes.json"),
+                     {"observed_at":observed.isoformat(), "sources":results})
+    except OSError as error:
+        print(f"[event-session-index] telemetry unavailable: {error}", file=sys.stderr)
 
 
 def _prewarm_public_history() -> dict[str, Any]:
@@ -207,20 +244,31 @@ def _missing_endpoints_with_cache(
     markets: set[str],
     previous_status: Mapping[str, Any] | None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Reuse only a successful preflight of the same immutable ledger view."""
+    """Avoid re-scanning unchanged marks on path events and scheduled retries."""
 
     before = _endpoint_source_signature(marks_path)
     cached = (previous_status or {}).get("accepted_endpoint_preflight")
     if (
         isinstance(cached, dict)
-        and cached.get("contract_version") == 1
+        and cached.get("contract_version") == 2
         and cached.get("source_signature") == before
         and cached.get("completed_session_dates") == completed
         and cached.get("markets") == sorted(markets)
-        and cached.get("missing_endpoint_pairs") == 0
         and _endpoint_source_signature(marks_path) == before
     ):
-        return [], {**cached, "reused": True}
+        retained = cached.get("missing_endpoints")
+        if isinstance(retained, list) and len(retained) == cached.get("missing_endpoint_pairs"):
+            allowed_dates = set(completed)
+            seen = set()
+            for row in retained:
+                key = (row.get("session_date"), row.get("market")) if isinstance(row, dict) else (None, None)
+                if (not all(isinstance(value, str) for value in key)
+                        or key[0] not in allowed_dates or key[1] not in markets or key in seen
+                        or row.get("missing_clocks") not in (["09:01"], ["13:30"], ["09:01", "13:30"])):
+                    break
+                seen.add(key)
+            else:
+                return retained, {**cached, "reused": True}
     missing = missing_accepted_endpoints(
         _iter_jsonl(marks_path),
         start=date.fromisoformat(completed[0]),
@@ -232,11 +280,12 @@ def _missing_endpoints_with_cache(
     if before != after:
         raise RuntimeError("marks ledger changed during accepted endpoint preflight")
     return missing, {
-        "contract_version": 1,
+        "contract_version": 2,
         "source_signature": after,
         "completed_session_dates": completed,
         "markets": sorted(markets),
         "missing_endpoint_pairs": len(missing),
+        "missing_endpoints": missing,
         "reused": False,
     }
 
@@ -263,42 +312,24 @@ def _tx_benchmark_source_state(
     tx_history_root: Path,
     completed_session: str,
     capture_root: Path | None = None,
+    *,
+    final_settlement_path: Path = DEFAULT_TAIFEX_INDEX_FINAL_SETTLEMENT_PATH,
 ) -> dict[str, Any]:
     """Validate the same retained-capture-first source used by the rebuild."""
 
     trading_date = date.fromisoformat(completed_session)
     capture_error: str | None = None
+    capture_contract = None
+    interrupted = None
     if capture_root is not None:
         manifest_root = capture_root / "manifests" / f"trade_date={completed_session}"
         if any(manifest_root.glob("worker=*.json")):
             try:
-                metadata, manifests = _tx_front_contract_metadata(
+                capture_contract, manifests = _tx_front_contract_metadata(
                     capture_root=capture_root, trading_date=trading_date
                 )
-                books = _tx_day_books(
-                    capture_root=capture_root,
-                    trading_date=trading_date,
-                    contract_code=str(metadata["code"]),
-                    end_at=datetime.combine(
-                        trading_date, wall_time(13, 45), tzinfo=TAIPEI
-                    ),
-                )
-            except (OSError, TypeError, ValueError, pl.exceptions.PolarsError) as exc:
-                return {
-                    "ready": False,
-                    "trading_date": completed_session,
-                    "status": "invalid_capture",
-                    "reason": f"{type(exc).__name__}: {exc}",
-                }
-            try:
-                minutes = _tx_complete_minute_books(
-                    books,
-                    trading_date=trading_date,
-                    timestamp_column="snapshot_ts_ns",
-                    epoch_utc=True,
-                )
-            except RuntimeError as exc:
-                # Match the rebuild's fallback for incomplete minute coverage.
+            except IncompleteTXCapture as exc:
+                interrupted = exc
                 capture_error = str(exc)
             except (OSError, TypeError, ValueError, pl.exceptions.PolarsError) as exc:
                 return {
@@ -307,13 +338,26 @@ def _tx_benchmark_source_state(
                     "status": "invalid_capture",
                     "reason": f"{type(exc).__name__}: {exc}",
                 }
+        if capture_contract is not None:
+            try:
+                books = _tx_day_books(capture_root=capture_root, trading_date=trading_date,
+                    contract_code=capture_contract["code"],
+                    end_at=datetime.combine(trading_date, wall_time(13, 45), tzinfo=TAIPEI))
+                minutes = _tx_complete_minute_books(
+                    books,
+                    trading_date=trading_date,
+                    timestamp_column="snapshot_ts_ns",
+                    epoch_utc=True,
+                )
+            except (FileNotFoundError, RuntimeError, ValueError, pl.exceptions.PolarsError) as exc:
+                capture_error = f"{type(exc).__name__}: {exc}"
             else:
                 return {
                     "ready": True,
                     "trading_date": completed_session,
                     "status": "complete",
                     "source": "retained_shioaji_fop_book_1s",
-                    "contract_code": metadata["code"],
+                    "contract_code": capture_contract["code"],
                     "minutes": len(minutes),
                     "fresh_minutes": sum(fresh for _, _, fresh in minutes),
                     "manifest_receipts": manifests,
@@ -328,28 +372,26 @@ def _tx_benchmark_source_state(
     ready = bool(receipt is not None and receipt.get("status") == "complete")
     if ready:
         try:
-            books, history_receipt = _tx_historical_day_books(
-                history_root=tx_history_root, trading_date=trading_date
+            minutes, metadata, history_receipt, _ = _tx_historical_fallback(
+                history_root=tx_history_root, capture_root=capture_root,
+                final_settlement_path=final_settlement_path, trading_date=trading_date,
+                captured_contract=capture_contract, interrupted=interrupted,
             )
-            minutes = _tx_complete_minute_books(
-                books,
-                trading_date=trading_date,
-                timestamp_column="event_ts",
-                epoch_utc=False,
-            )
-        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        except (OSError, RuntimeError, TypeError, ValueError, pl.exceptions.PolarsError) as exc:
             return {
                 "ready": False,
                 "trading_date": completed_session,
                 "status": "invalid_history",
                 "reason": f"{type(exc).__name__}: {exc}",
                 "receipt_path": str(receipt_path),
+                "capture_open_error": capture_error,
             }
         return {
             "ready": True,
             "trading_date": completed_session,
             "status": "complete",
             "source": "receipt_backed_shioaji_txfr1_historical_tick_l1",
+            "contract_code": metadata["code"],
             "minutes": len(minutes),
             "fresh_minutes": sum(fresh for _, _, fresh in minutes),
             "receipt": history_receipt,
@@ -362,6 +404,105 @@ def _tx_benchmark_source_state(
         "status": receipt.get("status") if receipt is not None else "missing_or_invalid",
         "capture_open_error": capture_error,
     }
+
+
+def _tx_comparison_grid_state(state_dir: Path, session_date: str) -> dict[str, Any]:
+    """Check TX independently of any stock strategy's open/close endpoints."""
+    from datetime import timedelta
+    from stockagent.live.benchmark_history_projection import load_benchmark_projection
+    from stockagent.live.tw_day_trade_simulation import TX_CONTINUOUS_BENCHMARK_ID
+
+    projection = load_benchmark_projection(
+        state_dir=state_dir, source_path=state_dir / "benchmark_history.json",
+        selected_sessions=(session_date,))
+    rows = (() if projection is None else projection.marks_by_session.get(session_date, ()))
+    start = datetime.combine(date.fromisoformat(session_date), wall_time(9, 1), TAIPEI)
+    expected = [(start + timedelta(minutes=i)).isoformat(timespec="minutes")
+                for i in range(MINUTE_CURVE_SESSION_POINTS)]
+    clocks = [str(row.get("minute") or "") for row in rows
+              if (row.get("benchmark_id") == TX_CONTINUOUS_BENCHMARK_ID
+                  and expected[0] <= str(row.get("minute") or "") <= expected[-1])]
+    complete = sorted(clocks) == expected
+    return {"status": "verified_grid" if complete else "waiting_tx_comparison_publication",
+            "session_date": session_date, "required_points": len(expected),
+            "observed_points": len(clocks), "unique_points": len(set(clocks)),
+            "missing_clocks": sorted(set(expected) - set(clocks)),
+            "source_projection_verified": projection is not None}
+
+
+def _recover_tx_comparison_if_ready(tx_grid, *, state_dir, session, observed, args, writer):
+    """Stock engine endpoints do not own or veto the independently sourced TX curve."""
+    if tx_grid.get("status") == "verified_grid":
+        return tx_grid
+    from scripts.extend_tw_day_trade_tx_chart import pending_tx_extension_days, recover_completed_tx
+
+    calendar = args.calendar_root.resolve()
+    history = args.tx_history_root.resolve()
+    capture = args.fop_capture_root.resolve()
+    ready_days = []
+    waiting = None
+    try:
+        for day in pending_tx_extension_days(state_dir, session, calendar):
+            source = (tx_grid.get("source") or {}) if day == session else (
+                _tx_benchmark_source_state(history, day.isoformat(), capture)
+            )
+            if source.get("ready") is not True:
+                waiting = {"session_date": day.isoformat(), "source": source}
+                break  # The next day cannot skip a missing prior TX state or an expiry.
+            ready_days.append(day)
+        if not ready_days:
+            if waiting is None or waiting["session_date"] == session.isoformat():
+                return tx_grid
+            return {**tx_grid, "blocked_tx_prefix": waiting}
+        receipt = recover_completed_tx(live=state_dir, day=ready_days[-1], observed=observed,
+            calendar_root=calendar, history_root=history, capture_root=capture, writer=writer)
+        checked = {
+            day.isoformat(): _tx_comparison_grid_state(state_dir, day.isoformat())
+            for day in ready_days
+        }
+        # Earlier dates can be repaired while the newest day remains honestly pending.
+        verified = checked.get(session.isoformat(), tx_grid)
+        return {**verified, "source":tx_grid["source"], "recovery":receipt,
+                "recovery_grid_readback": checked, **({"blocked_tx_prefix":waiting} if waiting else {})}
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, pl.exceptions.PolarsError) as exc:
+        return {**tx_grid, "recovery":{"status":"deferred", "type":type(exc).__name__, "reason":str(exc)}}
+
+
+def _recover_stock_comparison(state_dir, session, observed, writer, *, calendar_root=None):
+    from scripts.extend_tw_day_trade_tx_chart import recover_completed_stocks, stock_grid_backlog
+    try:
+        result = recover_completed_stocks(live=state_dir,day=session,observed=observed,writer=writer)
+    except (OSError,ValueError,RuntimeError,KeyError,TypeError,pl.exceptions.PolarsError) as exc:
+        result = {"status":"deferred","type":type(exc).__name__,"reason":str(exc)}
+    # Independently find missed *prior* dates. A complete newest day does not
+    # say anything about the interior of an annually selected chart. Conversely
+    # a gap in one stock session must not veto progress on another session.
+    try:
+        calendar = Path(calendar_root or (REPO_ROOT/"data_tw_public")).resolve()
+        census_path = Path(writer.name).parent / "stock_grid_census.json"
+        def census():
+            return stock_grid_backlog(state_dir, session, calendar, census_path)
+        backlog = census()
+        gaps = [s for s in backlog["missing_sessions"] if s != session.isoformat()]
+        attempted = {}
+        for ds in gaps:
+            try:
+                actual = recover_completed_stocks(live=state_dir, day=date.fromisoformat(ds),
+                                                  observed=observed, writer=writer)
+                attempted[ds] = {"status":actual["status"]}
+                if actual["status"] in {"source_verified_existing_stock_grid","canonical_benchmark_readback_verified"}:
+                    # Re-read the exact published shard rather than regarding
+                    # a candidate, date tag or successful command as acceptance.
+                    backlog = census()
+                    if ds in backlog["missing_sessions"]:
+                        raise ValueError("repaired stock session still missing from the published grid")
+                    break  # one new full-file benchmark publication per pass
+            except (OSError,ValueError,RuntimeError,KeyError,TypeError,pl.exceptions.PolarsError) as exc:
+                attempted[ds] = {"status":"deferred", "type":type(exc).__name__, "reason":str(exc)}
+        result["historical_grid"] = {**backlog, "attempts":attempted}
+    except (OSError,ValueError,RuntimeError,KeyError,TypeError,pl.exceptions.PolarsError) as exc:
+        result["historical_grid"] = {"status":"deferred","type":type(exc).__name__,"reason":str(exc)}
+    return {**result,"observed_at":observed.isoformat(),"session_date":session.isoformat()}
 
 
 def _stock_calendar_source_state(
@@ -569,6 +710,10 @@ def parse_args() -> argparse.Namespace:
         default=Path("artifacts/operations/tw_day_trade_minute_curves/latest.json"),
     )
     parser.add_argument("--no-fetch", action="store_true")
+    parser.add_argument("--valuation-only-recovery", action="store_true",
+                        help="Recover retained valuations only; never run the execution replay worker.")
+    parser.add_argument("--automatic-postclose-recovery", action="store_true",
+        help="Use the existing strict paper-only replay owner for today’s missing accepted endpoints")
     parser.add_argument(
         "--tx-history-root",
         type=Path,
@@ -602,11 +747,38 @@ def main() -> None:
             return
 
         observed = datetime.now(TAIPEI)
+        if getattr(args, "automatic_postclose_recovery", False):
+            _maintain_event_catalogs(state_dir, status_path, observed)
+        if getattr(args, "valuation_only_recovery", False) and historical_query_is_protected(observed):
+            payload = {
+                "schema_version": 1, "status": "waiting_live_priority_window",
+                "observed_at": observed.isoformat(timespec="seconds"),
+                "reason": "Read-only source verification and rebuild resume after the protected stock session.",
+                "simulation_only": True, "production_order_possible": False,
+            }
+            _atomic_json(status_path, payload)
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+            return
         preflight_seconds: dict[str, float] = {}
         stage_started = time.monotonic()
         completed, markets = _completed_scope(state_dir)
         preflight_seconds["completed_scope"] = round(time.monotonic() - stage_started, 6)
-        if not completed:
+        automatic_postclose = getattr(args, "automatic_postclose_recovery", False)
+        session = None
+        if automatic_postclose:
+            from scripts.prepare_tw_day_trade_recovery_batch import (
+                latest_postclose_recovery_session, recovery_opening_scope_confirmed,
+            )
+            session = latest_postclose_recovery_session(observed)
+        recovery_day = session.isoformat() if session is not None else None
+        # An entire session can fail before any mode writes a terminal mark.
+        # Use independent opening-audit evidence to discover that day; a
+        # market date is not evidence of execution or ledger completion.
+        audited_unrecorded_day = False
+        if session is not None and recovery_day not in completed:
+            audited_unrecorded_day = recovery_opening_scope_confirmed(state_dir, markets, observed, session=session)
+        expected_endpoint_days = sorted([*completed, recovery_day]) if audited_unrecorded_day else completed
+        if not expected_endpoint_days:
             payload = {
                 "schema_version": 1,
                 "status": "waiting_completed_session",
@@ -625,29 +797,78 @@ def main() -> None:
         stage_started = time.monotonic()
         missing_endpoints, endpoint_preflight = _missing_endpoints_with_cache(
             state_dir / "marks.jsonl",
-            completed=completed,
+            completed=expected_endpoint_days,
             markets=markets,
             previous_status=previous_status,
         )
         preflight_seconds["accepted_endpoints"] = round(time.monotonic() - stage_started, 6)
-        if missing_endpoints:
+        latest_grid, target_markets = None, set()
+        if session is not None and recovery_day in expected_endpoint_days:
+            from scripts.prepare_tw_day_trade_recovery_batch import read_minute_gap_census
+
+            try:
+                latest_grid = read_minute_gap_census(state_dir, day=session, markets=markets)
+            except (OSError, RuntimeError, ValueError) as error:
+                latest_grid = {"status": "waiting_stable_minute_ledger", "reason": str(error)}
+            target_markets = {market for market, row in (latest_grid.get("modes") or {}).items()
+                              if row["recovery_kind"] != "none"}
+            target_markets.update(row["market"] for row in missing_endpoints if row["session_date"] == recovery_day)
+        if missing_endpoints or target_markets:
             payload = {
                 "schema_version": 1,
-                "status": "waiting_accepted_endpoints",
+                "status": "waiting_accepted_endpoints" if missing_endpoints else "waiting_verified_interior_repair",
                 "observed_at": observed.isoformat(timespec="seconds"),
                 "completed_session_dates": completed,
+                "expected_endpoint_session_dates": expected_endpoint_days,
                 "missing_endpoint_pairs": len(missing_endpoints),
                 "missing_endpoints": missing_endpoints[:50],
                 "accepted_endpoint_preflight": endpoint_preflight,
+                "latest_postclose_minute_grid": latest_grid,
                 "preflight_seconds": preflight_seconds,
-                "reason": "Accepted entry/close ledger marks require canonical history repair; minute prices cannot reconstruct missed executions.",
+                "reason": "Missing execution endpoints and valuations have separate source and accounting gates.",
                 "simulation_only": True,
                 "production_order_possible": False,
             }
+            if recovery_day is not None:
+                # Stock execution gaps must not starve independent benchmark
+                # detection. An available TX receipt is not a published curve.
+                tx_grid = _tx_comparison_grid_state(state_dir, recovery_day)
+                if tx_grid["status"] != "verified_grid":
+                    tx_grid["source"] = _tx_benchmark_source_state(
+                        args.tx_history_root.resolve(), recovery_day, args.fop_capture_root.resolve())
+                    if automatic_postclose:
+                        # Persist the gap before staging the independent benchmark; the
+                        # original writer lock is reused, and stock accounting is untouched.
+                        _atomic_json(status_path, {**payload, "tx_comparison_grid":tx_grid})
+                        tx_grid = _recover_tx_comparison_if_ready(tx_grid, state_dir=state_dir,
+                            session=session, observed=observed, args=args, writer=lock)
+                payload["tx_comparison_grid"] = tx_grid
+                payload["stock_comparison_source_readback"] = _recover_stock_comparison(
+                    state_dir,session,observed,lock,calendar_root=getattr(args,"calendar_root",None))
+            if target_markets:
+                from scripts.prepare_tw_day_trade_recovery_batch import run_automatic_postclose_recovery
+                _atomic_json(status_path, payload)  # the durable census precedes any lengthy repair
+                try:
+                    valuation_options = ({"valuation_only": True}
+                                         if getattr(args, "valuation_only_recovery", False) else {})
+                    payload["automatic_postclose_recovery"] = run_automatic_postclose_recovery(
+                        live_dir=state_dir, markets_dir=REPO_ROOT / "services/discord_bot/markets",
+                        receipt_root=status_path.parent / "postclose_recovery", expected_markets=markets,
+                        target_markets=target_markets, observed=observed, **valuation_options)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    payload["automatic_postclose_recovery"] = {"status": "deferred", "reason": str(exc),
+                                                              "error_type": type(exc).__name__}
             _atomic_json(status_path, payload)
             print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
             return
 
+        if session is not None:
+            # A timestamp-complete stock series can still be an old flat carry. Verify
+            # original observed prices/quality flags even with no strategy gaps.
+            stock_readback = _recover_stock_comparison(state_dir,session,observed,lock,
+                                                       calendar_root=getattr(args,"calendar_root",None))
+            _atomic_json(status_path.parent/"stock_comparison_latest.json",stock_readback)
+        completed = expected_endpoint_days
         stage_started = time.monotonic()
         calendar_state = _stock_calendar_source_state(
             getattr(args, "calendar_root", Path("data_tw_public")).resolve(),
@@ -719,6 +940,13 @@ def main() -> None:
                 "retry_contract": "Retry when a verified futures benchmark source becomes available; no subprocess was started.",
                 "simulation_only": True, "production_order_possible": False,
             }
+            if (session is not None and recovery_day == completed[-1]
+                    and not historical_query_is_protected(observed)):
+                chart = _tx_comparison_grid_state(state_dir, recovery_day)
+                chart["source"] = source_state
+                payload["tx_comparison_grid"] = _recover_tx_comparison_if_ready(
+                    chart, state_dir=state_dir, session=session, observed=observed, args=args, writer=lock,
+                )
             _atomic_json(status_path, payload)
             print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
             return
