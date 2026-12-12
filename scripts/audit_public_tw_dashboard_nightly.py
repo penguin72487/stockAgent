@@ -111,11 +111,19 @@ def browser_latency_readback(report):
         origin = row.get("origin_ms")
         spans = {k:origin[k] for k in ("app","build","cache_wait")
                  if isinstance(origin,dict) and valid_ms(origin.get(k))}
+        # Server-Timing ends at header construction. A slow admission,
+        # filesystem stall or exit revalidation is not CDN transit or build CPU.
+        outside = None
+        if len(spans) == 3:
+            delta = spans["app"] - spans["build"] - spans["cache_wait"]
+            if delta >= 0:
+                outside = round(delta, 3)
         calls.append({"route": row["path"], "status": row["status"],
                       "start_date": row.get("start_date"), "end_date": row.get("end_date"),
                       **{k:row[k] for k,allowed in (("range",("1h","1d","1w","1mo","1q","1y","all")),
                          ("resolution",("1m","sampled")),("encoding",("v1","v2"))) if row.get(k) in allowed},
                       "origin_ms":spans,  # absent upstream instrumentation is unknown, not zero
+                      "origin_outside_build_and_key_wait_ms": outside,
                       "first_byte_ms": first, "after_first_byte_ms": round(total-first, 3),
                       "total_ms": total})
     inventory = [r for r in calls if r["route"] == inventory_route]
@@ -129,6 +137,9 @@ def browser_latency_readback(report):
                               "invalid_samples":invalid_inventory, "failure_count":len(failures),
                               "worst":max(inventory,key=lambda r:r["total_ms"],default=None)},
             "slowest_checks": sorted(actions, key=lambda row: row["ms"], reverse=True)[:5],
+            "slowest_origin_residual": max(
+                (r for r in calls if r["origin_outside_build_and_key_wait_ms"] is not None),
+                key=lambda r: r["origin_outside_build_and_key_wait_ms"], default=None),
             "slowest_first_byte": sorted(calls, key=lambda row: row["first_byte_ms"], reverse=True)[:5],
             "clock_scope": "browser_elapsed_includes_network_not_server_cpu_time"}
 

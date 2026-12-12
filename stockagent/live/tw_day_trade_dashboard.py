@@ -3551,6 +3551,29 @@ def _latest_signal_session_frame(
             return None
 
 
+def _validated_signal_days(source, index, selected_dates):
+    """Verify daily files independently, retaining source order and request-local scratch."""
+    days = [d for d in selected_dates if index.spans.get(d)]
+    scratch = _SIGNAL_READ_SCRATCH.get()
+
+    def check(day):
+        token = _SIGNAL_READ_SCRATCH.set(scratch)
+        try:
+            return day, _validated_projected_ledger_session_file(
+                source, index=index, session_date=day, projected_schema=_SIGNAL_PAGE_COLUMN_TYPES,
+                load_body=False,
+            )
+        finally:
+            _SIGNAL_READ_SCRATCH.reset(token)
+
+    if len(days) < 16:
+        return list(map(check, days))
+    # Only small receipts and streaming digest reads run concurrently.
+    # Keep the large Polars materialization / latest revision merge serial.
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="tw-signal-proof") as pool:
+        return list(pool.map(check, days))
+
+
 def _narrow_signal_page_projection(
     source: Path,
     *,
@@ -3568,17 +3591,7 @@ def _narrow_signal_page_projection(
         rows_by_day: dict[str, int] = {}
         hashes_by_day: dict[str, str] = {}
         expected_rows = 0
-        for day in selected_session_dates:
-            spans = index.spans.get(day, ())
-            if not spans:
-                continue
-            validated = _validated_projected_ledger_session_file(
-                source,
-                index=index,
-                session_date=day,
-                projected_schema=_SIGNAL_PAGE_COLUMN_TYPES,
-                load_body=False,
-            )
+        for day, validated in _validated_signal_days(source, index, selected_session_dates):
             if validated is None:
                 return None
             paths[day] = (validated.path, validated.signature)

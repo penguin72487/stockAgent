@@ -745,21 +745,23 @@ async function readDetailWindow(params, {kind, size, read, first = null, previou
     const moved = !!previousRevision && !!revision && revision !== previousRevision;
     validateDetailPage(tail, {kind, params: next,
       expectedTotal: tail.retainedPaperView || moved ? null : earlier?.total ?? null});
-    if (tail.retainedPaperView) {
-      if (!head && !previous) return tail;
-      throw new Error(`${kind}版本更新中，未混入未驗證分頁`);
-    }
+    if (tail.retainedPaperView && !earlier) return tail;
     if (earlier) {
-      if (moved && allowRebase && baseOffset + size <= DETAIL_REFRESH_WINDOW_LIMIT) {
+      if ((moved || (previous && tail.retainedPaperView)) && allowRebase
+          && baseOffset + size <= DETAIL_REFRESH_WINDOW_LIMIT) {
         // Do not splice the new page into old rows. Recover the whole requested
         // visible window off-screen, on the NEW verified source. Retry at most once.
         const reset = new URLSearchParams(params);
         reset.set("offset", "0");
         const rebuilt = await readDetailWindow(reset, {kind, size:baseOffset + size,
           read, allowRebase:false});
-        if (rebuilt.retainedPaperView) throw new Error(`${kind}版本更新中，保留上次結果`);
+        if (rebuilt.retainedPaperView || !detailPageRevision(rebuilt)
+            || rebuilt.rows.length !== Math.min(baseOffset + size, rebuilt.total)) {
+          throw new Error(`${kind}版本更新中，保留上次結果`);
+        }
         return {...rebuilt, replacesWindow:true};
       }
+      if (tail.retainedPaperView) throw new Error(`${kind}版本更新中，未混入未驗證分頁`);
       if (!revision || revision !== previousRevision
           || (kind === "事件" && (tail.order_total !== earlier.order_total
             || tail.fill_total !== earlier.fill_total))) {
@@ -1145,6 +1147,8 @@ function syncFilters(data) {
 }
 
 function clearDateScopedViews() {
+  window.clearTimeout(dateFilterTimer);
+  dateFilterTimer = null;
   for (const view of detailRecoveries.keys()) resetDetailRecovery(view);
   detailPageRevisions.clear();
   for (const controller of [signalAbortController, eventAbortController, positionAbortController, historyAbortController]) controller?.abort();
@@ -2804,7 +2808,7 @@ async function loadSignals({append = false, force = false} = {}) {
     signalLoadNotice = "";
     signalDataRevision = null;
     scheduleDetailRecovery("signals", () => detailReadScopeKey("signals"),
-      () => loadSignals());
+      () => sequence === signalRequestSequence && loadSignals({append}));
   } finally {
     if (sequence === signalRequestSequence) {
       if (signalAbortController === controller) signalAbortController = null;
@@ -2873,7 +2877,7 @@ async function loadPositions({append = false, force = false} = {}) {
     positionLoadError = `持倉明細暫時無法更新：${error}`;
     positionDataRevision = null;
     scheduleDetailRecovery("positions", () => detailReadScopeKey("positions"),
-      () => loadPositions());
+      () => sequence === positionRequestSequence && loadPositions({append}));
   } finally {
     if (sequence === positionRequestSequence) {
       if (positionAbortController === controller) positionAbortController = null;
@@ -2952,7 +2956,7 @@ async function loadEvents({append = false, force = false, pageDelta = 0} = {}) {
     eventLoadError = `事件明細暫時無法更新：${error}`;
     eventRecordRevision = null;
     scheduleDetailRecovery("events", () => detailReadScopeKey("events"),
-      () => loadEvents({pageDelta}));
+      () => sequence === eventRequestSequence && loadEvents({append, pageDelta}));
   } finally {
     if (sequence === eventRequestSequence) {
       if (eventAbortController === controller) eventAbortController = null;
@@ -3137,12 +3141,14 @@ function scheduleDetailRecovery(view, readScope, retry) {
     state = {scope, attempts: 0, timer: null};
     detailRecoveries.set(view, state);
   }
+  // A new failed click supersedes any scheduled retry of the previous page.
+  state.retry = retry;
   if (state.timer !== null) return;
   const delay = Math.min(250 * (2 ** Math.min(state.attempts++, 7)), 30000);
   state.timer = window.setTimeout(() => {
     state.timer = null;
     if (document.hidden || readScope() !== scope) { resetDetailRecovery(view); return; }
-    void retry();
+    void state.retry();
   }, delay);
 }
 
@@ -3285,29 +3291,15 @@ function detailDateChanged(event) {
   }
   clearDateScopedViews();
   if (snapshot) syncFilters(snapshot);
-  lastRenderedRevision = null;
-  signalDataRevision = null;
-  eventRecordRevision = null;
-  positionDataRevision = null;
-  featurePanelScopeText = "";
-  featurePanelSignalKey = "";
   beginSilentTableUpdate("position-body", "load-more-positions", false);
   beginSilentTableUpdate("signal-body", "load-more-signals", false);
   beginSilentTableUpdate("event-body", "load-more-events", false);
   renderPositions();
   renderSignals();
-  if (signalAbortController) signalAbortController.abort();
-  if (eventAbortController) eventAbortController.abort();
-  if (positionAbortController) positionAbortController.abort();
-  if (historyAbortController) historyAbortController.abort();
-  chartHistory = null;
-  chartHistoryKey = "";
-  historyLoadError = "";
   if (snapshot) renderChart(snapshot);
-  // Native date pickers can commit the two boundaries separately. Coalesce
-  // near-simultaneous edits so an obsolete range never starts a second set of
-  // multi-ledger scans on the server.
-  window.clearTimeout(dateFilterTimer);
+  // Only a new start with a different end can be an intermediate wide
+  // interval. Allow a second edit there; never delay an explicit single day.
+  const partialRange = event.target === startInput && startInput.value !== endInput.value;
   dateFilterTimer = window.setTimeout(() => {
     dateFilterTimer = null;
     void refresh();
@@ -3320,7 +3312,7 @@ function detailDateChanged(event) {
       if (eventViewActivated) void loadEvents();
       void loadChartHistory({preferCache: true});
     }
-  }, DATE_FILTER_DEBOUNCE_MS);
+  }, startInput.value === endInput.value ? 0 : DATE_FILTER_DEBOUNCE_MS * (partialRange ? 2 : 1));
 }
 $("detail-start-date").addEventListener("change", detailDateChanged);
 $("detail-end-date").addEventListener("change", detailDateChanged);

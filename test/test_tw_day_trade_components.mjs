@@ -87,7 +87,8 @@ test("legacy event navigation replaces each independently verified page and pres
 
 for (const [kind,prefix,rev] of [["signals","signal","signalDataRevision"],
     ["positions","position","positionDataRevision"],["events","event","eventRecordRevision"]]) {
-  test(`${kind}: one real revision change atomically recovers the whole requested window`,async()=>{
+  for (const fault of ["revision change", "retained response", "failed request"]) {
+  test(`${kind}: ${fault} atomically recovers the whole requested window`,async()=>{
     const h=pendingDetailHarness(kind), c=h.context, calls=[];
     c[prefix+"Rows"]=Array.from({length:100},()=>({symbol:"stale"}));
     c[prefix+"SelectionKey"]=c.selection;
@@ -95,19 +96,29 @@ for (const [kind,prefix,rev] of [["signals","signal","signalDataRevision"],
     c[prefix+"Total"]=500; c[prefix+"HasMore"]=true;
     c.eventOrderTotal=500; c.eventFillTotal=0;
     c.detailPageRevisions.set(kind,"a".repeat(64));
+    let retry;
+    c.scheduleDetailRecovery=(_view,_scope,callback)=>{retry=callback;};
     c.fetchWithTimeout=async url=>{
       const qs=new URLSearchParams(url.split("?")[1]), n=Number(qs.get("limit")), o=Number(qs.get("offset"));
       calls.push([o,n]);
+      if(fault==="failed request" && calls.length===1) throw new Error("temporarily unavailable");
       return {...h.page,rows:Array.from({length:n},(_,i)=>({symbol:"new-"+(o+i)})),returned:n,
+        headers:{get:name=>fault==="retained response" && o && name==="X-StockAgent-Paper-View"?"retained":null},
         offset:o,total:480,has_more:true,order_total:480,fill_total:0,detail_read_revision:"b".repeat(64)};
     };
     await h.load({append:true});
-    assert.deepEqual(calls,[[100,100],[0,200]]);
+    if(fault==="failed request"){
+      assert.equal(c[prefix+"Rows"].length,100);
+      assert.deepEqual(calls,[[100,100]]);
+      await retry();
+    }
+    assert.deepEqual(calls,fault==="failed request"?[[100,100],[100,100],[0,200]]:[[100,100],[0,200]]);
     assert.equal(c[prefix+"Rows"].length,200);
     assert.equal(c[prefix+"Rows"].filter(r=>r.symbol==="stale").length,0);
     assert.equal(c[prefix+"LoadError"],"");
     assert.equal(c.detailPageRevisions.get(kind),"b".repeat(64));
   });
+  }
 }
 
 for (const [kind,prefix,revision] of [["signals","signal","signalDataRevision"],["positions","position","positionDataRevision"],["events","event","eventRecordRevision"]]) {
@@ -367,17 +378,21 @@ test("historical calendar accepts the exact selected view despite an older opera
   }
 });
 
-test("selected date reads do not wait for an unrelated status request", () => {
+test("selected date edits coalesce before dispatch, without waiting for unrelated status", () => {
   const app = readFileSync(new URL("../services/tw_day_trade_dashboard/app.js", import.meta.url), "utf8");
   const start = {value:"2026-11-27"}, end = {value:"2026-11-27"}, calls = [];
-  let debounce;
+  let debounce, delay;
+  const pending = new Map();
   const context = vm.createContext({
     snapshot:{}, document:{hidden:false}, eventViewActivated:true, DATE_FILTER_DEBOUNCE_MS:180,
     $: id => id === "detail-start-date" ? start : end,
-    window:{clearTimeout(){},setTimeout(fn){debounce=fn;return 1;}},
+    window:{clearTimeout(key){pending.delete(key);},setTimeout(fn,ms){
+      debounce=fn; delay=ms; pending.set(fn,ms); return fn;
+    }},
     sessionRolloverTimer:null,dateFilterTimer:null,signalAbortController:null,eventAbortController:null,
     positionAbortController:null,historyAbortController:null,
-    ...Object.fromEntries(["clearDateScopedViews","syncFilters","beginSilentTableUpdate","renderPositions",
+    clearDateScopedViews(){context.window.clearTimeout(context.dateFilterTimer); context.dateFilterTimer=null;},
+    ...Object.fromEntries(["syncFilters","beginSilentTableUpdate","renderPositions",
       "renderSignals","renderChart"].map(name=>[name,()=>{}])),
     refresh: () => {calls.push("status"); return new Promise(()=>{});},
     loadSignals:()=>calls.push("signals"),loadPositions:()=>calls.push("positions"),
@@ -385,7 +400,12 @@ test("selected date reads do not wait for an unrelated status request", () => {
   });
   vm.runInContext(app.slice(app.indexOf("function detailDateChanged("),
     app.indexOf('$("detail-start-date").addEventListener("change", detailDateChanged)')),context);
+  end.value="2026-12-11";
   context.detailDateChanged({target:start});
+  assert.ok(delay>211,"intermediate wide query fired before the observed second edit");
+  end.value=start.value;
+  context.detailDateChanged({target:end});
+  assert.deepEqual([...pending.values()],[0]);
   assert.deepEqual(calls,[]);
   debounce();
   assert.deepEqual(calls,["status","signals","positions","events","history"]);

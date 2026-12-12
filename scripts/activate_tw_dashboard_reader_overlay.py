@@ -11,12 +11,15 @@ import time
 from urllib.error import HTTPError, URLError
 from zoneinfo import ZoneInfo
 
+ROOT = Path(__file__).resolve().parents[1]
+if __package__ in (None, ''):
+    sys.path.insert(0, str(ROOT))
+
 from downloader.artifact_io import atomic_write_json
 from scripts.activate_tw_day_trade_signal_tiers import PUBLIC, _verify_role, live_api, manager
 from stockagent.live.day_trade_maintenance import control_lease
 from stockagent.live.service_code_release import configured_release, freeze_source, install_drop_in, run_in_namespace, verify_frozen_source
 
-ROOT = Path(__file__).resolve().parents[1]
 ALLOWED = {"stockagent/live/carried_valuation_view.py", "stockagent/live/tw_day_trade_dashboard.py",
            "scripts/serve_public_dashboards.py", "scripts/benchmark_tw_day_trade_signal_page.py"}
 READER_TESTS = ["-B","-m","pytest","-q","-p","no:cacheprovider","test/test_carried_valuation_view.py",

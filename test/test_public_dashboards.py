@@ -2689,6 +2689,21 @@ def test_storage_stage_timeline_is_visible_scoped_and_expires_on_desktop_and_mob
     payload['operations'] = {'contract': 'stockagent.storage_operations.v1', 'read_only': True, 'state': 'available',
         'observed_at_utc': datetime.now(UTC).isoformat(), 'summary': {}, 'tasks': [],
         'overall_eta': {'state': 'unknown'}, 'flow': flow, 'schedules': []}
+    payload['operations']['tasks'] = [{
+        'kind':'workspace_worker_handoff', 'label':'封存程式交接', 'state':'waiting',
+        'phase':'workspace_worker_wait', 'phase_label':'等候交鎖', 'reason':'新版已排隊',
+        'progress':{}, 'metrics':{}, 'eta':{}}, {
+        'kind':'migration_publication', 'label':'FinMind', 'state':'running', 'subject':'finmind-free',
+        'id':'census','phase_label':'清點來源','phase':'censusing_source',
+        'progress':{'metric':'items','completed_items':180,'total_items':None},
+        'metrics':{'attempt_number':43,'finmind_census_previous_files':800,
+                   'finmind_census_excluded_files':500,'finmind_census_estimated_files':300},
+        'eta':{'state':'estimated','scope':'finmind_source_census_estimate','remaining_seconds':120,
+               'completion_at_utc':'2026-11-05T11:18:00Z'}}]
+    payload['operations']['migration_health'] = {
+        'contract':'stockagent.storage_migration_health.v1','observed_at_utc':'2026-11-05T10:32:51Z',
+        'checks':[{'id':'worker','state':'waiting','reason':'驗收中'}], 'host_failed_service_count':2,
+        'issues':0, 'waiting':1}
     payload['d_pack_layout']={'observed_at_utc':datetime.now(UTC).isoformat(),'groups':[
         {'label':'舊封裝','present_names':4,'present_name_bytes':100,'missing_names':3,'other_names':1}],
         'incomplete_datasets':2,'stale':False}
@@ -2727,9 +2742,21 @@ def test_storage_stage_timeline_is_visible_scoped_and_expires_on_desktop_and_mob
                 expect(timeline.locator('tr').nth(2)).to_contain_text('18:32')
                 expect(timeline.locator('tr').nth(2)).to_contain_text('整階段待估')
                 expect(timeline.locator('tr').nth(3)).to_contain_text('不是完成時間')
+                focus = page.locator('#storage-operations-focus')
+                expect(focus).to_contain_text('等候交鎖')
+                expect(focus).to_contain_text('新版已排隊')
+                expect(focus).to_contain_text('第 43 次')
+                expect(focus).to_contain_text('180／預估 300')
+                expect(focus).to_contain_text('下次封存程式交接')
+                expect(focus).to_contain_text('清點預估')
+                expect(page.locator('#storage-migration-health-observed')).to_contain_text('18:32:51')
+                expect(page.locator('#storage-migration-health-title')).to_contain_text('含一次性工作')
+                assert '18:30' not in focus.inner_text()
                 payload['operations']['state'] = 'stale'
                 page.evaluate('document.dispatchEvent(new Event("visibilitychange"))')
                 expect(timeline.locator('tr').nth(1)).to_contain_text('觀測已過期，暫停估算')
+                expect(focus).not_to_contain_text('新版已排隊')
+                expect(focus).not_to_contain_text('第 43 次')
                 assert '18:30' not in timeline.inner_text()
                 assert '18:32' not in timeline.inner_text()
                 assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')

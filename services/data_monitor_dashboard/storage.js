@@ -37,6 +37,11 @@
   const measuredBytes = row => `${row.allocated_bytes_is_lower_bound ? "≥ " : ""}${bytes(row.allocated_bytes)}`;
   const clock = new Intl.DateTimeFormat("zh-TW", {timeZone: "Asia/Taipei", hour12: false,
     year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit"});
+  // Two real samples can fall in the same calendar minute. Keep the
+  // evidence clock distinct from the minute-resolution forecast.
+  const sampleClock = new Intl.DateTimeFormat("zh-TW", {timeZone: "Asia/Taipei", hour12: false,
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit"});
+  const sampleTime = value => Number.isFinite(Date.parse(value)) ? sampleClock.format(new Date(value)) : "尚未量測";
   const date = value => {
     const d = new Date(value || "");
     return Number.isNaN(d.getTime()) ? "尚未量測" : clock.format(d);
@@ -1275,12 +1280,12 @@
     const priority = {failed: 0, blocked: 1, unknown: 2, waiting: 3, running: 4, ready: 5};
     const labels = {failed: "失敗", blocked: "有阻礙", unknown: "待證據", waiting: "等待接續", running: "執行中", ready: "可用"};
     const hostFailures = Number.isInteger(health?.host_failed_service_count)
-      ? ` · 全機 systemd 失敗 ${number(health.host_failed_service_count)} 個服務` : "";
+      ? ` · 全機 systemd 失敗 ${number(health.host_failed_service_count)} 項（含一次性工作）` : "";
     summary.textContent = available
       ? `遷移功能與服務檢查 · ${number(health.issues)} 項需處理 · ${number(health.waiting)} 項接續中${hostFailures}`
       : "遷移功能與服務檢查 · 等待新樣本";
-    observed.textContent = available ? `最近檢查 ${date(health.observed_at_utc)}（台北） · 每 60 秒更新`
-      : health?.observed_at_utc ? `上次檢查 ${date(health.observed_at_utc)}（台北），等待更新。` : "等待儲存監控收據。";
+    observed.textContent = available ? `最近檢查 ${sampleTime(health.observed_at_utc)}（台北） · 每 60 秒更新`
+      : health?.observed_at_utc ? `上次檢查 ${sampleTime(health.observed_at_utc)}（台北），等待更新。` : "等待儲存監控收據。";
     const visible = [...checks, ...services.filter(row => row.state !== "ready")];
     visible.sort((a, b) => (priority[a.state] ?? 6) - (priority[b.state] ?? 6));
     results.replaceChildren(...visible.map(row => {
@@ -1295,12 +1300,21 @@
         const batch = health[`${volume}_next_batch_target_bytes`];
         if (known(free) && known(reserve)) {
           const target = known(batch) && batch > reserve ? batch : reserve;
+          const reserved = volume === "E" ? health.E_reserved_growth_bytes : 0;
           capacity = ` · 可用 ${bytes(free)}，保留線 ${bytes(reserve)}`;
+          if (known(reserved) && reserved > 0) capacity += `，其他在途預約 ${bytes(reserved)}`;
           if (target > reserve) capacity += `，下一批需求 ${bytes(target)}`;
-          if (target > free) capacity += `，尚差 ${bytes(target - free)}`;
+          if (known(reserved) && target + reserved > free) {
+            capacity += `，${volume === "E" ? "日常寫入" : "提交"}尚差 ${bytes(target + reserved - free)}`;
+          }
           if (volume === "E" && known(health.E_migration_floor_bytes)) {
             const floor = health.E_migration_floor_bytes;
-            capacity += ` · 遷移週轉可用 ${bytes(Math.max(0, free - floor))}，週轉下限 ${bytes(floor)}`;
+            capacity += known(reserved)
+              ? ` · 遷移週轉可用 ${bytes(Math.max(0, free - reserved - floor))}，週轉下限 ${bytes(floor)}`
+              : " · 等待在途用量核對";
+            if (known(health.funded_pack_bytes)) {
+              capacity += ` · E 封裝、D 提交單批預算約 ${bytes(health.funded_pack_bytes)}，寫入前重新核對`;
+            }
           }
           if (volume === "D" && known(health.D_codec_max_object_bytes)) {
             capacity += ` · 暫時壓縮單檔可處理 ${bytes(health.D_codec_max_object_bytes)}（含復原所需空間）`;
@@ -1413,19 +1427,41 @@
       && row.state === "running" && !row.stale);
     const focus = [];
     if (publication) {
-      focus.push(publication.label, publication.phase_label);
+      const metrics = publication.metrics || {};
+      focus.push(publication.label);
+      if (Number.isSafeInteger(metrics.attempt_number) && metrics.attempt_number > 0) {
+        focus.push(`第 ${number(metrics.attempt_number)} 次`);
+      }
+      focus.push(publication.phase_label);
       const p = publication.progress || {};
+      const census = publication.subject === "finmind-free" && publication.phase === "censusing_source"
+        && !known(p.total_items) && publication.eta?.scope === "finmind_source_census_estimate"
+        && known(metrics.finmind_census_estimated_files) && metrics.finmind_census_estimated_files > p.completed_items;
       const units = {loading_sealed_pack_hints: "份續跑清冊", loading_previous_inventory: "筆清冊紀錄",
-        validating_frozen_controls: "個控制檔", routing_and_hashing: "個來源檔", censusing_source: "個來源檔"};
+        validating_frozen_controls: "個控制檔", routing_and_hashing: "個已分類來源檔", censusing_source: "個來源檔"};
       if (known(p.completed_items) && (units[publication.phase] || p.metric === "items")) {
-        const total = known(p.total_items) ? `／${number(p.total_items)}` : "";
+        const total = known(p.total_items) ? `／${number(p.total_items)}`
+          : census ? `／預估 ${number(metrics.finmind_census_estimated_files)}` : "";
         focus.push(`${number(p.completed_items)}${total} ${units[publication.phase] || "項"}`);
       } else if (known(p.completed_bytes)) {
         focus.push(known(p.total_bytes) ? `${bytes(p.completed_bytes)}／${bytes(p.total_bytes)}` : bytes(p.completed_bytes));
       }
-      if (publication.eta?.state === "estimated" && publication.eta.completion_at_utc) {
-        focus.push(`本階段預估 ${date(publication.eta.completion_at_utc)}（台北）完成`);
+      if (publication.phase === "routing_and_hashing" && known(metrics.processed_source_files)
+          && known(p.completed_items) && p.completed_items > metrics.processed_source_files) {
+        focus.push(`其中 ${number(p.completed_items - metrics.processed_source_files)} 檔將在封裝時一併計算雜湊`);
       }
+      if (publication.eta?.state === "estimated" && publication.eta.completion_at_utc) {
+        focus.push(`${census ? "清點預估" : "本階段預估"} ${date(publication.eta.completion_at_utc)}（台北）完成`);
+      }
+    }
+    // Keep a live rollout dependency beside the phase estimate. It has
+    // its own clock, so never use a publisher's ETA as the handoff ETA.
+    const handoff = !observerStale && rows.find(row => row.kind === "workspace_worker_handoff"
+      && !row.historical_only && !row.stale && ["waiting", "blocked"].includes(row.state));
+    if (handoff) {
+      focus.push(publication && handoff.phase === "workspace_worker_wait" ? "下次封存程式交接" : "封存程式交接",
+        handoff.phase_label || "等待驗收");
+      if (handoff.reason) focus.push(handoff.reason);
     }
     $("storage-operations-focus").textContent = focus.join(" · ");
     // Detailed source blockers belong after the six pipeline summaries.

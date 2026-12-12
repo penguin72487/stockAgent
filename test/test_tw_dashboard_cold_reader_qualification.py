@@ -157,6 +157,18 @@ def test_archival_browser_latency_does_not_conflate_wire_and_display():
     assert report["slowest_first_byte"][1]["status"] == 503
 
 
+def test_slow_origin_residual_requires_complete_nonoverlapping_timing():
+    def measure(**origin):
+        return browser_latency_readback({"wire_timing": [
+            {"path":"/tw-day-trade/api/signals","status":200,"ttfb_ms":25069,
+             "duration_ms":25102,"origin_ms":origin}]})["slowest_origin_residual"]
+    row = measure(app=24846.435,build=1056.772,cache_wait=.002)
+    assert row["origin_outside_build_and_key_wait_ms"] == 23789.661
+    assert measure(app=5, build=2) is None
+    assert measure(app=5, build=4, cache_wait=2) is None
+    assert measure(app=5, build=3, cache_wait=2)["origin_outside_build_and_key_wait_ms"] == 0
+
+
 def test_live_inventory_deadline_includes_transfer_and_cannot_pass_from_304_alone():
     def verify(*samples):
         return browser_latency_readback({"wire_timing":[{"path":"/tw-day-trade/api/live-snapshot",

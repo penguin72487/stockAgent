@@ -342,6 +342,25 @@ def test_enrollment_rejects_rewritten_legacy_prefix_even_when_it_grows(tmp_path)
     assert replaced.journal_head == resealed and replaced.lineage != current.lineage
 
 
+@pytest.mark.parametrize("count", [1, 18])
+def test_signal_validation_preserves_request_scratch_order_and_invalid_shard(tmp_path, monkeypatch, count):
+    days = [(datetime(2026,1,1) + timedelta(days=i)).date().isoformat() for i in range(count)]
+    index = SimpleNamespace(spans={d: [(1,2)] for d in days})
+    scratch = (object(), {"private": tmp_path})
+    def validate(source, *, index, session_date, projected_schema, load_body):
+        assert dashboard._SIGNAL_READ_SCRATCH.get() is scratch
+        assert not load_body and projected_schema is dashboard._SIGNAL_PAGE_COLUMN_TYPES
+        return None if session_date == days[-1] else session_date
+    monkeypatch.setattr(dashboard, "_validated_projected_ledger_session_file", validate)
+    token = dashboard._SIGNAL_READ_SCRATCH.set(scratch)
+    try:
+        actual = dashboard._validated_signal_days(tmp_path, index, ["no-span", *days])
+        assert actual == [(d, d) for d in days[:-1]] + [(days[-1], None)]
+        assert dashboard._SIGNAL_READ_SCRATCH.get() is scratch
+    finally:
+        dashboard._SIGNAL_READ_SCRATCH.reset(token)
+
+
 def test_unchanged_historical_shard_reuses_digest_but_fences_rewrite(tmp_path, monkeypatch):
     import os
     from stockagent.live import paper_journal
