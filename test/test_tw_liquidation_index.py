@@ -20,6 +20,23 @@ CAT=[{"title":"202609裁判書","filesets":[{"fileSetId":123,"resourceFormat":"R
      {"title":"Delete-Infor","filesets":[{"fileSetId":124,"resourceFormat":"CSV","resourceDescription":"Delete-Infor"}]}]
 
 
+def test_edition_probe_retries_one_connect_timeout_only(monkeypatch):
+    from downloader import tw_liquidation_sources as sources
+    probe = sources.Sources()
+    attempts = []
+    def interrupted(method, url, **options):
+        attempts.append((method, url))
+        raise sources.requests.exceptions.ConnectTimeout()
+    monkeypatch.setattr(probe,'request',interrupted)
+    monkeypatch.setattr(sources,'sleep',lambda _:None)
+    with pytest.raises(sources.requests.exceptions.ConnectTimeout):
+        probe.landing()
+    assert attempts == [('GET',sources.FOI)] * 2
+    monkeypatch.setattr(probe,'request',lambda *a,**k: (403,{},b''))
+    with pytest.raises(ValueError,match='landing unavailable'):
+        probe.landing()
+
+
 class MockSource:
     def __init__(self):
         self.edition="2026-10-09";self.catalogs=0;self.pdf_calls=0;self.pdf_code=200

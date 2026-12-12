@@ -32,6 +32,25 @@ def _record_paths(root):
     return sorted(p for p in root.iterdir() if capacity._LEASE.fullmatch(p.name))
 
 
+def test_decoded_lease_reuse_is_content_and_scope_bound_and_never_caches_liveness(tmp_path):
+    with _reserve(tmp_path):
+        record = capacity.capacity_status(tmp_path)["active_reservations"][0]
+        record["maximum_growth_bytes"] = 0
+        path, = _record_paths(tmp_path)
+        data = path.read_bytes()
+        info = tmp_path.stat()
+        before = capacity._reservation_fields.cache_info().hits
+        current = capacity.capacity_status(tmp_path)
+        assert capacity._reservation_fields.cache_info().hits > before
+        assert current["active_reservations"][0]["maximum_growth_bytes"] == GROWTH
+        for raw, name, dev in [(data[:-1]+b"!", path.name, info.st_dev),
+                               (data, path.name.replace(KEY, OTHER_KEY), info.st_dev),
+                               (data, path.name, info.st_dev+1)]:
+            with pytest.raises(capacity.CapacityDeferred, match="invalid_reservation"):
+                capacity._reservation_fields(raw, name, info.st_ino, dev, False)
+    assert capacity.capacity_status(tmp_path)["reserved_growth_bytes"] == 0
+
+
 def test_physical_headroom_defers_before_any_model_or_payload_write(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

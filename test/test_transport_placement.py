@@ -358,9 +358,12 @@ def test_busy_rollout_does_not_spend_failure_budget_and_errors_are_bounded(tmp_p
         return response
     monkeypatch.setattr(relocation.subprocess,'run',run)
     assert relocation.finish_worker_handoff(tmp_path)['failures']==0
+    assert calls[0][0][calls[0][0].index('--deadline-seconds')+1] == '600'
     response.stderr=b'ValueError: retained validation failure'
     for i in range(1,4):
         assert relocation.finish_worker_handoff(tmp_path)['failures']==i
+    budgets = [args[0][args[0].index('--deadline-seconds')+1] for args in calls]
+    assert budgets == ['600', '14400', '600', '600']
     assert relocation.finish_worker_handoff(tmp_path)['failures']==3
     assert len(calls)==4
     assert not json.loads((tmp_path/'worker-reload.json').read_bytes())['original_active_owner_forced']

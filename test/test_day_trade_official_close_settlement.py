@@ -14,6 +14,44 @@ from test_tw_day_trade_simulation import _now
 from tw_official_close_fixture import reports
 
 
+def test_split_plan_requires_whole_complement_and_fresh_prices(tmp_path, monkeypatch):
+    from scripts import check_tw_day_trade_recovery_scopes as scopes
+    from test_day_trade_margin_carry import register
+    engine, spec = setup_account(tmp_path)
+    other = replace(spec, market="unrelated")
+    register(engine, other, 1, .2)
+    # Use the two source days independently, and a real current plan for
+    # the selected market. The rights partition has its own lot-level tests.
+    raw = reports(tmp_path)
+    first = make_plan(engine.state_dir,raw,_now(18,0).date(),markets=[spec.market])
+    held = {"markets":[other.market]}
+    monkeypatch.setattr(scopes,"partition_protected_closes",lambda plans,refs: plans)
+    monkeypatch.setattr(scopes.close,"require_enrolled_rights_retention",lambda plans,refs: None)
+    def plan(*names):
+        return scopes.split_close_plans(engine.state_dir,[first,held],selected=names,
+                                        retained_rights=[{"market":other.market}])
+    assert plan(spec.market)==[first]
+    for names in ((), (spec.market,spec.market), (other.market,), (spec.market,other.market),("unknown",)):
+        with pytest.raises(ValueError,match="complement"):
+            plan(*names)
+    first["entries"][0]["price"] += 1
+    with pytest.raises(ValueError,match="reviewed"):
+        plan(spec.market)
+
+
+@pytest.mark.parametrize("field", ["pending_entry_orders","readiness_error","positions","signal_id","cumulative_realized_net_pnl_twd"])
+def test_unselected_mode_is_not_a_side_effect_of_split(field):
+    from scripts.settle_tw_day_trade_official_close import _untouched_accounts
+    original={"selected":{}, "held":{"positions":{"lot":{"signed_shares":1000}},
+                                     "executed_positions_path":"/live/positions.json"}}
+    candidate=deepcopy(original)
+    candidate["held"]["executed_positions_path"]="/candidate/positions.json"
+    assert _untouched_accounts(original,candidate,{"selected"})=={"held":1}
+    candidate["held"][field]=None
+    with pytest.raises(ValueError,match="unrelated"):
+        _untouched_accounts(original,candidate,{"selected"})
+
+
 def test_original_research_fee_republication_requires_identical_actual_bytes_and_all_other_facts(tmp_path):
     import hashlib
     import os

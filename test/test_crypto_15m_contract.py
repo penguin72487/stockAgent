@@ -63,7 +63,7 @@ def test_discord_tw_day_trade_multi_basis_uses_its_point_in_time_data_contract()
     ).pre_signal_command
 
 
-def test_enabled_day_trade_modes_share_live_opening_data_contract() -> None:
+def test_enabled_day_trade_modes_follow_their_deployed_opening_data_contract() -> None:
     from stockagent.live.market_config import load_market_configs
 
     configs = load_market_configs("services/discord_bot/markets")
@@ -71,6 +71,13 @@ def test_enabled_day_trade_modes_share_live_opening_data_contract() -> None:
               if cfg.enabled and cfg.day_trade_simulation_enabled]
     assert len(active) >= 3
     for cfg in active:
+        # Resolve base_config too. Feature materialization is selected by the
+        # deployed data contract, independently of both command strings.
+        if load_config(cfg.config_path).data.factorized_feature_manifest:
+            updater = "scripts/update_tw_day_trade_factorized_live.py"
+            assert cfg.pre_signal_command == (updater, "--phase", "preopen")
+            assert cfg.completed_session_command == (updater, "--phase", "completed")
+            continue
         assert cfg.pre_signal_command == (
             "scripts/activate_tw_public_opening_data.py", "--link", "data_tw_public",
         )

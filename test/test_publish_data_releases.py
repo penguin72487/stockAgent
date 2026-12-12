@@ -1362,14 +1362,19 @@ def test_finlab_native_reuse_dispatch_is_narrow_and_uses_the_original_publisher(
 
 
 @pytest.mark.parametrize('canonical', [True, False])
-def test_scheduled_tw_cold_publisher_admits_each_object_through_the_physical_writer(tmp_path, monkeypatch, canonical):
+@pytest.mark.parametrize(('dataset','registered'),[
+    ('tw-public','/srv/stockagent-live/data_tw_public'),
+    ('training-dataset-recipes','artifacts/operations/training_dataset_recipes'),
+])
+def test_scheduled_tw_cold_publisher_admits_each_object_through_the_physical_writer(
+        tmp_path, monkeypatch, canonical, dataset, registered):
     from contextlib import nullcontext
     from stockagent.data_sync import dataset_migration, parquet_publication
     module = _module()
     source = _source(tmp_path, '2026-08-18')
-    entry = {**_entry(source), 'dataset':'tw-public', 'loose_threshold_mib':8, 'pack_buckets':1}
+    entry = {**_entry(source), 'dataset':dataset, 'loose_threshold_mib':8, 'pack_buckets':1}
     if canonical:
-        entry['source'] = '/srv/stockagent-live/data_tw_public'
+        entry['source'] = registered
     monkeypatch.setattr(module, '_publication_source_locks', lambda *a, **kw: nullcontext(
         {'primary_fd':None, 'native_lock_fds':()}))
     monkeypatch.setattr(module, '_status', lambda *a, **kw: {'publish_ready': True, 'source_freshness': None})
@@ -1382,7 +1387,7 @@ def test_scheduled_tw_cold_publisher_admits_each_object_through_the_physical_wri
     monkeypatch.setattr(dataset_migration, '_publication_write_admission',
                         lambda size, **kw: sentinel if size == 456 else pytest.fail('wrong allocation'))
     cold = Path('/srv/stockagent-packed')
-    args = module.build_parser().parse_args(['publish', 'tw-public', '--sync-root', str(cold), '--node-id', 'fixture'])
+    args = module.build_parser().parse_args(['publish', dataset, '--sync-root', str(cold), '--node-id', 'fixture'])
     module._publish_entry(entry, args, cold)
     if canonical:
         assert calls[0]['write_admission'](456) is sentinel

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fcntl
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,39 @@ def publish(root, lock, name, scope="intraday"):
     with lock.open("a+b") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         logs.publish_from_writer(root, scope, name, stream.fileno())
+
+
+def test_daily_retry_binds_the_last_cycle_and_terminal_step_without_scanning(tmp_path):
+    now = datetime.now(timezone.utc)
+    directory, lock = path_pair(tmp_path, "daily")
+    run = "registered-daily-20261211T223002999295973Z"
+    log = directory / (run + ".log")
+    publish(tmp_path, lock, log, "daily")
+    record = directory.parent / "registered_daily_runs.tsv"
+    line = f"{now.isoformat()}\t{run}\tonce\t1\tdeferred\t960\tcoinmetrics_community\t{log}\n"
+    record.write_text(line)
+    os.link(record, tmp_path/"backup-log-link")
+    step = "coinmetrics_community_update"
+    receipt = dict(schema_version=1, run_id=run, run_mode="once", step=step, state="deferred",
+                   exit_code=75, ended_at_utc=(now-timedelta(seconds=400)).isoformat())
+    for name in (run, "latest"):
+        path = directory / "step_receipts" / name / (step + ".json")
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(receipt))
+    with lock.open("a+b") as fd:
+        def observe(at=now):
+            return logs.deferred_daily_groups(tmp_path, run, fd.fileno(), now=at)
+        assert observe() == ("coinmetrics_community",)
+        assert not observe(now - timedelta(seconds=350))
+        assert not observe(now + timedelta(days=1))
+        record.write_text(line.replace("coinmetrics_community", "coinmetrics_community,yahoo"))
+        assert not observe()
+        record.write_text(line)
+        path.write_text(json.dumps(dict(receipt, state="complete", exit_code=0)))
+        assert not observe()
+        path.write_text(json.dumps(receipt))
+        logs.publish_from_writer(tmp_path, "daily", directory/"registered-daily-newer.log", fd.fileno())
+        assert not observe()
 
 
 def test_bootstrap_and_resume_choose_proven_current_run_without_a_directory_scan(tmp_path, monkeypatch):

@@ -1882,6 +1882,49 @@ def test_official_settlement_uses_contract_series_and_actual_delayed_date(tmp_pa
     assert engine._official_settlement(date(2026, 10, 23), "UNKNOWN:202610:2026-10-23", date(2026, 11, 4)) is None
 
 
+@pytest.mark.parametrize("preserved", [True, False])
+def test_official_friday_series_follows_verified_generation_without_changing_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preserved: bool,
+) -> None:
+    from stockagent.data.working_parquet import reference_path, store_table
+    from stockagent.live.taifex_settlement_reference import SettlementReference
+
+    monkeypatch.setattr("stockagent.data_sync.cache_capacity.acquisition_dispatch_status",
+                        lambda *a, **k: {"state": "admitted"})
+    path = tmp_path / "txo_final_settlement_history.parquet"
+    engine = TaifexVolatilitySimulation.__new__(TaifexVolatilitySimulation)
+    engine.final_settlement_path = path
+    day = date(2026, 12, 11)
+    rows = pl.DataFrame({
+        "settlement_date": [date(2026, 11, 13), day, day],
+        "product": ["TXO", "TXO", "OTHER"],
+        "option_series": ["202611F2", "202612F2", "202612F2"],
+        "final_settlement_price": [43789., 36915., 88.],
+        "source_file": ["prior.html", "verified.html", "other.html"],
+        "source_sha256": ["a"*64, "b"*64, "c"*64],
+    })
+    if preserved:
+        rows.head(1).write_parquet(path)
+        old = path.read_bytes()
+    series = "TXV:202612:2026-12-11"
+    later = date(2026, 12, 14)
+    reader = SettlementReference(path)
+    assert engine._official_settlement(day, series, later) is None
+    store_table(path, rows, source_identity={"provider":"test"})
+    assert engine._official_settlement(day, series, day) is None
+    assert engine._official_settlement(day, "TX2:202612:2026-12-11", later) is None
+    assert engine._official_settlement(day, series, later) == (36915., "verified.html", "b"*64, day)
+    assert reader.snapshot(datetime(2026, 12, 10, 16, tzinfo=TAIPEI))["official"]["series"] == "202611F2"
+    assert reader.snapshot(datetime(2026, 12, 14, 8, tzinfo=TAIPEI))["official"]["official_price"] == 36915.
+    if preserved:
+        assert path.read_bytes() == old
+    ref = reference_path(path)
+    ref.write_text(json.dumps({**json.loads(ref.read_bytes()), "source_sha256":"0"*64}))
+    with pytest.raises(ValueError, match="manifest bytes differ"):
+        engine._official_settlement(day, series, later)
+    assert reader.snapshot(datetime(2026, 12, 14, 8, tzinfo=TAIPEI))["official"] is None
+
+
 def test_reporting_recovery_skips_mark_scan_only_when_all_marks_exist(monkeypatch: pytest.MonkeyPatch) -> None:
     engine = TaifexVolatilitySimulation.__new__(TaifexVolatilitySimulation)
     engine.strategy_ids = ("one",)

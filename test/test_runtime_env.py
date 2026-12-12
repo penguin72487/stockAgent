@@ -101,6 +101,50 @@ run_fintech_python() {{
     assert (tmp_path / 'work-order').read_text().splitlines() == expected_order
 
 
+@pytest.mark.parametrize('capacity,bybit,okx,exit_status', [
+    (75, 0, 0, 75), (0, 0, 0, 0), (0, 75, 0, 75), (0, 75, 1, 1),
+])
+def test_crypto_daily_uses_venue_locks_and_propagates_retry(tmp_path, capacity, bybit, okx, exit_status):
+    root = Path(__file__).resolve().parents[1]
+    unit = (root / 'deploy/systemd/stockagent-registered-data-crypto-daily.service.in').read_text()
+    wait = int(re.search(r'CRYPTO_DAILY_LOCK_WAIT_SECONDS=(\d+)', unit)[1])
+    timeout = int(re.search(r'TimeoutStartSec=(\d+)min', unit)[1]) * 60
+    assert 2 * wait < timeout and wait >= 1800
+    assert 'RestartForceExitStatus=75' in unit
+    scripts = tmp_path / 'scripts'
+    scripts.mkdir()
+    entrypoint = scripts / 'run_registered_data_refresh.sh'
+    entrypoint.write_bytes((root / 'scripts' / entrypoint.name).read_bytes())
+    (scripts / 'runtime_env.sh').write_text(f'''
+ensure_enrolled_wsl_identity() {{ return 0; }}
+run_fintech_python() {{
+  if [[ "$1" == "$PWD/scripts/check_acquisition_capacity.py" ]]; then
+    [[ "$4" == "--crypto-daily" ]] || return 99
+    return {capacity}
+  fi
+  [[ "$1" == -m && "$2" == downloader.materialize_ohlcv_daily ]] || return 98
+  case "$8" in
+    binance) rc=0 ;;
+    okx) rc={okx} ;;
+    bybit) rc={bybit} ;;
+    *) return 97 ;;
+  esac
+  printf '%s\\n' "$@" >> "$8.args"
+  return "$rc"
+}}
+''')
+    result = subprocess.run(['bash', str(entrypoint), 'crypto-daily'], cwd=tmp_path,
+                            env={**os.environ, 'CRYPTO_DAILY_LOCK_WAIT_SECONDS': str(wait)},
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == exit_status, result.stdout + result.stderr
+    calls = {p.stem: p.read_text().splitlines() for p in tmp_path.glob('*.args')}
+    assert set(calls) == (set() if capacity else {'binance', 'okx', 'bybit'})
+    for provider, args in calls.items():
+        assert args.count('--immutable-source-snapshot') == 1
+        assert args[args.index('--input-dir') + 1] == f'data_{provider}/1m'
+        assert args[args.index('--lock-timeout-seconds') + 1] == str(wait)
+
+
 def test_coda_runner_shell_and_config_attribute_contract() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     runner = repo_root / "coda_runner.sh"

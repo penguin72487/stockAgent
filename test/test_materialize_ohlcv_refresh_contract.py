@@ -42,6 +42,22 @@ def minute_frame(days, *, values=None):
     })
 
 
+def test_daily_writer_renews_inflight_probe_before_elastic_write(tmp_path, monkeypatch):
+    from stockagent.data import working_parquet as working
+    calls = []
+    def sample(root, growth):
+        calls.append(growth)
+        if len(calls)==1:
+            return {'state':'deferred','reason':'capacity_sample_expired','probe_inflight':True}
+        return {'state':'not_enrolled'}
+    monkeypatch.setattr(working,'admit_registered_source',sample)
+    path = tmp_path/'daily'/'X_features.parquet'
+    frame = minute_frame([18,19])
+    materializer._write_parquet_atomic(frame,path)
+    assert calls[:2]==[0,0]
+    assert_frame_equal(read_parquet(path),frame)
+
+
 def seed_target(tmp_path, original):
     source = tmp_path / "1m" / "X_features.parquet"
     target = tmp_path / "daily" / source.name

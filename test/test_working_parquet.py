@@ -31,6 +31,7 @@ def test_e_working_table_holds_shared_reservation_through_reference_commit(tmp_p
 
     @contextmanager
     def reserve(amount, **_options):
+        assert _options["timeout_seconds"] == 20
         live.append(amount)
         try:
             yield

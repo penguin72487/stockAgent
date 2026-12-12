@@ -618,6 +618,12 @@ def test_publication_probe_only_uses_the_existing_lock(tmp_path):
     assert queue._publication_owner_busy(tmp_path)
 
 
+def test_two_busy_domains_do_not_parse_the_queue_at_every_poll(tmp_path, monkeypatch):
+    monkeypatch.setattr(queue,'_publication_owner_busy',lambda _:True)
+    monkeypatch.setattr(queue,'_ready_private_retirement',lambda _:pytest.fail('unnecessary scan'))
+    assert queue._ready_publication_domains_busy(tmp_path, tmp_path/'cold')
+
+
 def test_public_shared_writer_does_not_block_ready_private_retirement(tmp_path, monkeypatch):
     import time
     root = tmp_path/'queue'; root.mkdir()
@@ -809,6 +815,22 @@ def test_batch_pin_prefetch_uses_only_exact_positive_evidence_and_observes_unpin
                                          retention_state=retention, now=lambda: 1000)
     assert hints == {'observed_at_epoch': 1000, 'keys': frozenset({('a', 'a'*64)}),
                      'private_keys': frozenset({('b', 'b'*64)})}
+    # Both cooldowns may still be active when the timer starts. One can
+    # expire during discovery and the other can wake on a lock handoff.
+    assert queue.prefetch_positive_pins(root, workspace, materialized=materialized,
+                                        retention_state=retention, now=lambda: 990) == {
+                                            **hints, 'observed_at_epoch': 990}
+    for row in rows:
+        row.update(state='waiting',reason=None)
+    (root/'retirement-queue-status.json').write_text(json.dumps({
+        'contract': repack_queue.CONTRACT+'.retirement-status', 'entries': rows}))
+    assert queue.prefetch_positive_pins(root, workspace, materialized=materialized,
+                                        retention_state=retention, now=lambda:1000)==hints
+    journal=workspace/'migration/stream-source-repack-v1/b'/('b'*64)/'private-D-retirement.json'
+    journal.write_text('{}')
+    assert queue.prefetch_positive_pins(root, workspace, materialized=materialized,
+                                        retention_state=retention, now=lambda:1000) is None
+    journal.unlink()
     pin.unlink()
     private_pin.unlink()
     after = queue.prefetch_positive_pins(root, workspace, materialized=materialized,
@@ -821,6 +843,26 @@ def test_batch_pin_prefetch_uses_only_exact_positive_evidence_and_observes_unpin
     (root/'retirement-queue-status.json').write_text('[]')
     assert queue.prefetch_positive_pins(root, workspace, materialized=materialized,
                                          retention_state=retention, now=lambda: 1001) is None
+
+
+def test_batch_rechecks_pins_when_public_owner_releases_or_hint_expires(tmp_path, monkeypatch):
+    clock = [50.]
+    calls = []
+    def observe(root, workspace, *, private_only=False):
+        calls.append(private_only)
+        return {'observed_at_epoch': clock[0]}
+    monkeypatch.setattr(queue.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(queue, 'prefetch_positive_pins', observe)
+    read = queue._batch_pin_reader(tmp_path, tmp_path)
+    assert read({'private', 'public'}) is None
+    assert read({'public'}) == {'observed_at_epoch': 50.}
+    clock[0] += 5
+    assert read(set()) == {'observed_at_epoch': 55.}
+    clock[0] += 5
+    assert read({'private'}) == {'observed_at_epoch': 55.}
+    clock[0] += queue.PIN_HINT_MAX_AGE_SECONDS
+    assert read(set()) == {'observed_at_epoch': clock[0]}
+    assert calls == [True, False, False]
 
 
 def test_batch_pin_prefetch_bounds_fixed_metadata_work(tmp_path, monkeypatch):
@@ -902,7 +944,10 @@ def test_public_busy_skips_public_hints_but_keeps_private_queue(tmp_path, monkey
     monkeypatch.setattr(queue, '_publication_owner_busy', lambda path: Path(path) == cold)
     def should_not_prepare(*_a, **_kw):
         raise AssertionError('public-only hints must not run while the owner is busy')
-    monkeypatch.setattr(queue, 'prefetch_positive_pins', should_not_prepare)
+    def private_only(_root, _workspace, *, private_only=False):
+        assert private_only
+        return {'private_keys': frozenset({('private', 'a'*64)})}
+    monkeypatch.setattr(queue, 'prefetch_positive_pins', private_only)
     monkeypatch.setattr(queue, 'prepare_batch_reference_cache', should_not_prepare)
     observed = []
     monkeypatch.setattr(queue, 'run_one_retirement',
@@ -911,7 +956,7 @@ def test_public_busy_skips_public_hints_but_keeps_private_queue(tmp_path, monkey
     monkeypatch.setattr(queue, 'run_pressure_turn', lambda root, *_a, **kw: kw['run'](root, False))
     queue.main()
     assert observed[0]['observe_publication_scopes']() == {'public'}
-    assert observed[0]['positive_pin_hints'] is None
+    assert observed[0]['positive_pin_hints'] == {'private_keys': frozenset({('private', 'a'*64)})}
     assert 'deferred_public_owner_busy' in capsys.readouterr().out
 
 

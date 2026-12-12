@@ -59,6 +59,63 @@ def test_private_retirement_is_dry_run_then_deletes_only_unshared_old_encoding(t
     assert packed.resolve_latest_packed(cold, 'fixture').manifest_sha256 == receipt['new_manifest_sha256']
 
 
+def test_private_reference_scan_bounds_batches_and_rejects_signature_drift(tmp_path, monkeypatch):
+    cold, _, old, _, _ = setup_retirement(tmp_path, monkeypatch)
+    census = retirement._manifest_census(cold)
+    targets = retirement.r._refs(old.manifest)
+    assert len(census) >= 2 and targets
+    expected = {ref: set() for ref in targets}
+    for relative in census:
+        for ref in retirement.r._refs(retirement.r._read_manifest(cold, relative)) & targets:
+            expected[ref].add(relative)
+    scans = []
+
+    def scan():
+        return retirement._manifest_references(cold, census, targets, guard=lambda: scans.append(True))
+
+    assert scan() == expected
+    assert len(scans) == 1
+    monkeypatch.setattr(retirement.r, 'MANIFEST_READ_BYTES', 1)
+    monkeypatch.setattr(retirement.ThreadPoolExecutor, 'map', lambda *_: pytest.fail('oversized batch'))
+    scans.clear()
+    class Clock:
+        tick = 0
+
+        @classmethod
+        def monotonic(cls):
+            cls.tick += 6
+            return cls.tick
+
+    monkeypatch.setattr(retirement, 'time', Clock)
+    assert scan() == expected
+    assert len(scans) == len(census)
+    census[next(iter(census))][3] += 1
+    with pytest.raises(SnapshotError, match='changed during reference census'):
+        scan()
+
+
+def test_private_final_publication_contention_retries_without_repeating_scan(tmp_path, monkeypatch):
+    cold, stage, old, receipt, options = setup_retirement(tmp_path, monkeypatch)
+    original, scan = packed._try_publication_lock, retirement._manifest_references
+    acquisitions, scans = [], []
+
+    def busy_once(path):
+        acquisitions.append(path)
+        if len(acquisitions) == 2:
+            raise BlockingIOError()
+        return original(path)
+
+    def record_scan(*args, **kwargs):
+        scans.append(True)
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(packed, '_try_publication_lock', busy_once)
+    monkeypatch.setattr(retirement, '_manifest_references', record_scan)
+    plan = retirement.retire(cold, stage, receipt, **options)
+    assert len(acquisitions) == 3 and len(scans) == 1
+    assert plan['state'] == 'planned' and old.manifest_path.exists()
+
+
 def test_private_retirement_preserves_object_referenced_by_another_manifest(tmp_path, monkeypatch):
     cold, stage, old, receipt, options = setup_retirement(tmp_path, monkeypatch)
     other = copy.deepcopy(old.manifest)
@@ -95,9 +152,21 @@ def test_private_retirement_protects_research_pin_and_live_reader(tmp_path, monk
     marker = options['retention_state']/retirement.packed_retention.RESEARCH_PIN_MARKER
     marker.write_text(json.dumps({'contract': retirement.packed_retention.RESEARCH_PIN_CONTRACT, 'schema_version': 1}))
     (root/'version.pin.json').write_text(json.dumps({'snapshot_id': old.manifest['snapshot_id']}))
+    monkeypatch.setattr(retirement, '_manifest_census',
+                        lambda *_: pytest.fail('known pin must veto before a full cold census'))
     with pytest.raises(SnapshotError, match='pinned'):
         retirement.retire(cold, stage, receipt, apply=True, **options)
     assert packed.resolve_packed_snapshot_id(cold, 'fixture', old.manifest['snapshot_id'])
+
+
+def test_unrelated_unresolved_pin_does_not_impersonate_an_exact_private_pin(tmp_path, monkeypatch):
+    cold, stage, old, receipt, options = setup_retirement(tmp_path, monkeypatch)
+    materialized = options['materialized']
+    materialized.mkdir(parents=True, exist_ok=True)
+    (materialized/'unknown.pin.json').write_text(json.dumps({'snapshot_id':'missing'}))
+    with pytest.raises(SnapshotError, match='protection metadata is unknown'):
+        retirement.retire(cold, stage, receipt, apply=True, **options)
+    assert old.manifest_path.exists() and not (stage/'private-D-retirement.json').exists()
 
 
 def test_private_retirement_keeps_a_fixed_source_link_dependency(tmp_path, monkeypatch):
@@ -141,7 +210,9 @@ def test_pending_parent_preparation_protects_sqlite_state_before_manifest_commit
         retirement._pending_preparation_protections(cold, dataset, **options)
 
 
-def test_physical_sqlite_successor_keeps_parent_binding_and_both_observations_readable(tmp_path, monkeypatch):
+@pytest.mark.parametrize('exclude_directory', [False, True])
+def test_physical_sqlite_successor_keeps_parent_binding_and_both_observations_readable(
+        tmp_path, monkeypatch, exclude_directory):
     from scripts.run_source_local_repack_queue import frozen_sqlite_layout_can_advance
     source, cold, stage = tmp_path/'snapshot', tmp_path/'private', tmp_path/'E-stage'
     source.mkdir()
@@ -155,8 +226,11 @@ def test_physical_sqlite_successor_keeps_parent_binding_and_both_observations_re
     old = packed.publish_packed_snapshot(cold, name, source, node_id='test', metadata=meta)
     binding = {'dataset': name, 'snapshot_id': old.manifest['snapshot_id'],
                'manifest_sha256': old.manifest_sha256, 'source_relative': meta['source_relative']}
+    exclusions = [relative+suffix for suffix in ('', '-wal', '-shm', '-journal')]
+    if exclude_directory:
+        exclusions.append('state')
     parent = packed.publish_packed_snapshot(cold, 'parent', source, node_id='test',
-        excluded_subtrees=[relative+suffix for suffix in ('', '-wal', '-shm', '-journal')],
+        excluded_subtrees=exclusions,
         metadata={'consistent_sqlite_bindings': json.dumps([binding]),
                   'shared_export': 'false', 'nas_export': 'false'})
     parent_bytes = parent.manifest_path.read_bytes()
@@ -175,6 +249,17 @@ def test_physical_sqlite_successor_keeps_parent_binding_and_both_observations_re
     assert old.manifest_path.is_file()
     pins = retirement._source_link_protections(cold, retirement._manifest_census(cold), name)
     assert pins[old.manifest['snapshot_id']] == old.manifest_sha256
+    if exclude_directory:
+        assert parent.manifest['source']['excluded_subtrees'] == ['state']
+        # A similar name, an adjacent directory or an uncovered sidecar
+        # cannot substitute for a complete exclusion of this DB.
+        for bad in (['stat'], ['state/other'], [relative, relative+'-shm', relative+'-journal']):
+            changed = copy.deepcopy(parent.manifest)
+            changed['source']['excluded_subtrees'] = bad
+            with monkeypatch.context() as patch:
+                patch.setattr(retirement.r, '_read_manifest', lambda *_: changed)
+                with pytest.raises(SnapshotError, match='private SQLite dependency is invalid'):
+                    retirement._source_link_protections(cold, retirement._manifest_census(cold), name)
 
 
 def test_private_retirement_rechecks_dependency_pin_inside_final_owner(tmp_path, monkeypatch):

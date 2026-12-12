@@ -834,10 +834,38 @@ def test_volatile_resume_reports_hash_work_and_reuses_only_the_exact_verified_ge
         assert len(seen)==2
 
 
-def test_finmind_reuses_closed_census_and_source_hashes_after_capacity_wait(tmp_path, monkeypatch):
+def test_openbb_hash_reader_uses_actual_wait_and_does_not_repeat_samples(monkeypatch):
+    class Pool:
+        calls = 0
+
+        def map(self, read, members):
+            self.calls += 1
+            return map(read, members)
+
+    pool = Pool()
+    times = iter([0.0, 0.01, 0.02, 0.0201, 0.03, 0.0301])
+    monkeypatch.setattr(packed, 'time', SimpleNamespace(
+        monotonic=lambda: next(times), thread_time=lambda: 0.0))
+    reader = packed._AdaptiveHashReader(pool)
+    observed = []
+
+    def read(item):
+        observed.append(item)
+        return item
+
+    for n in range(34):
+        chunk = list(range(16*n, 16*n+16))
+        assert list(reader.map(read, chunk)) == chunk
+    assert observed == list(range(34*16))
+    assert pool.calls == 31 and reader.parallel_batches == 0
+
+
+@pytest.mark.parametrize('dataset', ['finmind-free', 'local-openbb'])
+def test_reuses_closed_census_and_source_hashes_after_capacity_wait(tmp_path, monkeypatch, dataset):
     from stockagent.data_sync import dataset_migration, packed_metadata
 
-    source = tmp_path/'data_finmind'
+    openbb = dataset == 'local-openbb'
+    source = tmp_path/('data_openBB' if openbb else 'data_finmind')
     cold = tmp_path/'cold/.local-state/private-history'
     source.mkdir()
     cold.mkdir(parents=True)
@@ -845,13 +873,24 @@ def test_finmind_reuses_closed_census_and_source_hashes_after_capacity_wait(tmp_
     for number in range(16):
         (source/f'{number:02d}.parquet').write_bytes(f'history {number}'.encode())
 
-    options = dict(node_id='test', pack_buckets=1, private_partitioned_heads=True,
-                   private_observation_cohort=True, private_atomic_json_controls=True,
-                   local_census_turn=lambda _: nullcontext(), volatile_finmind_metadata=True)
+    options = dict(node_id='test', pack_buckets=1, private_partitioned_heads=not openbb,
+                   private_observation_cohort=True, private_atomic_json_controls=not openbb,
+                   local_census_turn=lambda _: nullcontext(), volatile_finmind_metadata=not openbb)
+    if openbb:
+        assert packed.local_migration_metadata_plan(dataset) == (12 * 1024**3, 8 * 1024**3)
+        monkeypatch.setattr(packed, '_NATIVE_IMMUTABLE_ROOTS', frozenset({cold}))
+        monkeypatch.setattr(packed, 'local_migration_metadata_ram_ready', lambda _: True)
+        monkeypatch.setattr(packed, 'local_migration_metadata_plan', lambda _: (2*1024**2, 2*1024**2))
+        monkeypatch.setattr(packed, '_publication_staging_root', lambda *_a, **_kw: tmp_path/'staging')
+        def local_copy(source, destination, *, reserve_bytes=None, **kwargs):
+            return packed._copy_and_hash(source, destination, **kwargs)
+        monkeypatch.setattr(packed, '_native_copy_and_hash', local_copy)
+        options.update(volatile_migration_metadata=True, write_admission=lambda size: nullcontext(size),
+                       staging_admission=lambda directory, size: nullcontext(size))
     monkeypatch.setattr(packed, 'METADATA_MEMORY_ROWS', 2)
     monkeypatch.setattr(packed, '_finmind_index_budgets', lambda: (2*1024**2, 2*1024**2))
     monkeypatch.setattr(packed_metadata, '_metadata_scratch_location', lambda: (tmp_path, 0, False))
-    baseline = packed.publish_packed_snapshot(cold, 'finmind-free', source, **options)
+    baseline = packed.publish_packed_snapshot(cold, dataset, source, **options)
     (source/'new.parquet').write_bytes(b'additional observed bytes')
     events = []
 
@@ -861,8 +900,10 @@ def test_finmind_reuses_closed_census_and_source_hashes_after_capacity_wait(tmp_
 
         with SourceCensusCheckpoint(tmp_path/'memory', lambda _, size: nullcontext(0),
                                     volatile_scope='operation') as memory:
-            with SourceCensusCheckpoint(tmp_path/'E', deny_E, memory_checkpoint=memory) as checkpoint:
-                return packed.publish_packed_snapshot(cold, 'finmind-free', source, **options,
+            admit = (lambda directory, size: nullcontext(size)) if openbb else deny_E
+            with SourceCensusCheckpoint(tmp_path/'E', admit, memory_checkpoint=memory,
+                                        durable_census=openbb) as checkpoint:
+                return packed.publish_packed_snapshot(cold, dataset, source, **options,
                     census_checkpoint=checkpoint, progress=events.append)
 
     install = packed._install_immutable_object
@@ -876,7 +917,9 @@ def test_finmind_reuses_closed_census_and_source_hashes_after_capacity_wait(tmp_
         patch.setattr(packed, '_install_immutable_object', defer_D)
         with pytest.raises(dataset_migration._PublicationObjectCapacity):
             publish()
-    assert packed.resolve_latest_packed(cold, 'finmind-free').manifest_sha256 == baseline.manifest_sha256
+    assert packed.resolve_latest_packed(cold, dataset).manifest_sha256 == baseline.manifest_sha256
+    if openbb:
+        assert json.loads((tmp_path/'E/census.json').read_bytes())['state'] == 'sealed'
     assert json.loads((tmp_path/'memory/census.json').read_bytes())['summary']['routed_source_hashes'] is True
 
     with monkeypatch.context() as patch:
@@ -889,7 +932,7 @@ def test_finmind_reuses_closed_census_and_source_hashes_after_capacity_wait(tmp_
     (source/'00.parquet').write_bytes(b'changed 0')
     with pytest.raises(SnapshotError, match='source file changed'):
         publish()
-    assert packed.resolve_latest_packed(cold, 'finmind-free').manifest_sha256 == version.manifest_sha256
+    assert packed.resolve_latest_packed(cold, dataset).manifest_sha256 == version.manifest_sha256
     assert json.loads((tmp_path/'memory/census.json').read_bytes())['state'] == 'superseded'
 
 

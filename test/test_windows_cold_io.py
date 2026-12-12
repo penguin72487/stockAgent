@@ -335,6 +335,28 @@ print(json.dumps({'flushed':True,'bytes':len(data),'sha256':hashlib.sha256(data)
     assert target.read_bytes() == payload
 
 
+@pytest.mark.parametrize('partial,response,can_fall_back',[
+    (False,b'',True),(True,b'',False),(False,b'partial',False)])
+def test_silent_timeout_qualifies_only_fresh_absent_file_for_mounted_copy(
+        tmp_path,monkeypatch,partial,response,can_fall_back):
+    import io
+    from types import SimpleNamespace
+    target = tmp_path/'incoming.partial'
+    def launch(path,**kw):
+        if partial:
+            path.write_bytes(b'keep')
+        return SimpleNamespace(poll=lambda:1,wait=lambda **kw:1,stdin=io.BytesIO(),stdout=io.BytesIO()),io.BytesIO()
+    def timeout(*args,**kw):
+        raise native._BatchNotReady('writer-readiness-timeout',response)
+    monkeypatch.setattr(native,'_process',launch)
+    monkeypatch.setattr(native,'_writer_readiness_line',timeout)
+    with pytest.raises(SnapshotError) as failure:
+        native.BinaryWriter(target)
+    assert isinstance(failure.value,native.NativeWriterNotStarted) is can_fall_back
+    if partial:
+        assert target.read_bytes()==b'keep'
+
+
 @pytest.mark.parametrize('prefix', [b'', b'partial startup output'])
 def test_native_writer_silent_startup_has_deadline_and_never_sends_input(tmp_path, monkeypatch, prefix):
     import tempfile

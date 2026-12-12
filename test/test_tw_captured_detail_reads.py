@@ -22,6 +22,27 @@ def engine(tmp_path):
     return value
 
 
+@pytest.mark.parametrize("changed", [None, "marks.jsonl", "fills.jsonl"])
+def test_minute_gap_census_tolerates_heartbeat_but_fences_ledger(engine, monkeypatch, changed):
+    from scripts.prepare_tw_day_trade_recovery_batch import read_minute_gap_census
+
+    def slow_read(*args):
+        engine.update_readiness([engine._test_spec], now=_now(8, 59, 1))
+        if changed:
+            with (engine.state_dir / changed).open("a") as journal:
+                journal.write("{}\n")
+        return []
+
+    monkeypatch.setattr(dashboard, "_tail_for_session", slow_read)
+    def census():
+        return read_minute_gap_census(engine.state_dir, day=_now(8, 59).date(), markets={"a"})
+    if changed:
+        with pytest.raises(sync.PaperReadChanged):
+            census()
+    else:
+        assert len(census()["modes"]["a"]["missing_clocks"]) == 270
+
+
 @pytest.mark.parametrize("damage", [None, "rewrite", "truncate", "replace", "unaccepted", "reread"])
 def test_copied_committed_journal_tail_is_stable_but_never_a_whole_prefix_bypass(engine, damage):
     from stockagent.live.paper_journal import open_paper_journal

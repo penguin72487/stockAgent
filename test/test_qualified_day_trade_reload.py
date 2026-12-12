@@ -443,6 +443,31 @@ def test_explicit_preserving_plan_retains_nonflat_orders_but_no_other_exemption(
     assert state == original
 
 
+@pytest.mark.parametrize("missing", [False, True])
+def test_preserving_recovery_and_discord_use_same_original_journal(tmp_path, monkeypatch, missing):
+    from test_tw_day_trade_flat_opening_repair import _settled_terminal_orders
+    state, bot, sync = receipts()
+    mode, event = _settled_terminal_orders()
+    state["enabled_markets"] = ["m"]
+    state["modes"] = {"m": mode}
+    bot["mode_signal_ids"] = {"m": mode["signal_id"]}
+    sync["modes"] = {"m": {"signal_id": mode["signal_id"]}}
+    at = datetime(2026, 10, 8, 17, tzinfo=ZoneInfo("Asia/Taipei"))
+    bot["updated_at"] = bot["engine_published_at"] = sync["published_at"] = at.isoformat()
+    monkeypatch.setattr(reload, "STATE_PATH", tmp_path / "state.json")
+    journal = tmp_path / "events.jsonl"
+    if not missing:
+        journal.write_text(json.dumps(event) + "\n")
+    before = deepcopy(state)
+    for policy in (dict(discord_only=True, events_path=journal),
+                   dict(engine_only=True, preserve_open_inventory=True),
+                   dict(engine_only=True, preserve_open_inventory=True, stopped_source_proven=True)):
+        plan = reload.reload_plan(state, bot, sync, now=at, **policy)
+        assert plan["pending_orders"] == (3 if missing else 0)
+        assert plan["retained_terminal_orders"] == (0 if missing else 3)
+    assert before == state
+
+
 @pytest.mark.parametrize("field", ["pending_reduction_orders", "positions", "entry_completed_at", "fees"])
 def test_complete_mode_restore_proof_preserves_all_financial_fields(field):
     from scripts.audit_tw_day_trade_restart import mode_values
