@@ -297,7 +297,10 @@ def _stream_write_budget(path, maximum, *, reserve_as_written, fallback_to_actua
         own_retry_growth = None
 
         def reserve(addition):
-            timeout = 20 if fallback_to_actual_growth else 2
+            # E is shared by all providers. A burst of minute-part leases
+            # can occupy the registry across the former two-second limit.
+            # Wait at admission only, never re-run the stream or its commit.
+            timeout = 20 if on_e or fallback_to_actual_growth else 2
             if on_e:
                 leases.enter_context(workspace_volume.reserve_write(addition, key=key, minimum_free_bytes=floor,
                                                                    timeout_seconds=timeout))

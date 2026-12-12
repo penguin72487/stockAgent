@@ -16,6 +16,47 @@ from stockagent.live import training_result_mirror
 STAMP = "2026-11-24T02:00:00+00:00"
 
 
+def test_asymmetric_jobs_follow_tail_and_reject_unbound_directional_stats(tmp_path):
+    root = tmp_path / monitor.ASYMMETRIC_STUDY
+    period = root / "research/2025"
+    period.mkdir(parents=True)
+    def write(path, obj):
+        raw = json.dumps(obj).encode()
+        path.write_bytes(raw)
+        return {"path":str(path),"sha256":hashlib.sha256(raw).hexdigest()}
+    keys = monitor.ASYMMETRIC_ORDER
+    order = [["dual/original","prior"]]*151 + [[monitor.CONSENSUS_COLLATERAL_ORDER[-1],"consensus_collateral"]]
+    parent = {"path":str(tmp_path/monitor.CONSENSUS_COLLATERAL_STUDY/"request.json"),
+              "sha256":monitor.CONSENSUS_COLLATERAL_REQUEST}
+    proto = write(root/"research/protocol.json", {"fold":14})
+    ref = write(root/"request.json", {"registered_at":STAMP, "case_order":keys,"parent":parent,
+                                      "protocol":proto,"fit":{"sha256":"a"*64}})
+    jobs = {key:dict(state="queued",fold=14,artifacts=str(root/key),observed_days=0,
+                     target_days=60,scored_days=0) for key in keys}
+    write(root/"queue-progress.json",dict(request_sha256=ref["sha256"],state="waiting_for_predecessors",
+                                          jobs=jobs,case_order=keys))
+    case="asymmetric_sizing"
+    daily={"sha256":"b"*64}
+    summary=dict(request=ref,period="2025",fold=14,days=243,daily=daily)
+    signed=dict(**summary,amendment_sha256=proto["sha256"],parent=parent,flat_tx_days=1,
+                cases={case:dict(up=dict(days=137,rho=.5),down=dict(days=105,rho=-.3))})
+    pin=write(period/"directional.json",signed)
+    rates={k:.3 for k in ("cumulative_return","sharpe","sortino","max_drawdown","tx_correlation")}
+    write(period/"results.json",dict(**summary,scope="historical development",fit={"sha256":"a"*64},
+        directional=pin,cases={case:dict(default=False,metrics=rates)}))
+    def read(queue_order):
+        return monitor._append_funded_books(tmp_path,{},queue_order,study="asymmetric_payoff",
+            folder=monitor.ASYMMETRIC_STUDY,digest=ref["sha256"],keys=keys,preceding=152,
+            last=order[-1],parent=monitor.CONSENSUS_COLLATERAL_STUDY,parent_sha=monitor.CONSENSUS_COLLATERAL_REQUEST)
+    assert read(order[:-1])[0]=={}
+    queue,appended=read(order)
+    assert len(appended)==162 and appended[160][0]=="dual/"+case
+    assert queue["jobs"]["dual/"+case]["historical_metrics"]["2025"]["tx_down_correlation"]==-.3
+    signed["cases"][case]["down"]["rho"]=-.99
+    write(period/"directional.json",signed)
+    assert "tx_down_correlation" not in read(order)[0]["jobs"]["dual/"+case]["historical_metrics"]["2025"]
+
+
 def test_closed_fit_detail_and_final_replay_keep_the_current_fold(tmp_path):
     root = monitor.WALK_FORWARD_APPEND_STUDY.relative_to("artifacts")
     case = "0845/calendar_append_log_growth"

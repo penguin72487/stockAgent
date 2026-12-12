@@ -8,6 +8,7 @@ therefore useful only from their first locally observed vintage onward.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 from pathlib import Path
@@ -273,18 +274,25 @@ def _is_periodic_form(form: str) -> bool:
     return form.upper().startswith(("8-K", "10-K", "10-Q"))
 
 
-def _window_count(
-    records: list[dict[str, object]],
-    cutoff_date: date,
-    days: int,
-    field: str | None = None,
-) -> int:
+class _FilingDates:
+    """Sorted UTC decision dates for one batch. Keep one entry per filing."""
+
+    def __init__(self, records: list[dict[str, object]]) -> None:
+        self.filings = sorted(item["decision_date"] for item in records)
+        self.registration = sorted(
+            item["decision_date"] for item in records if item["registration"]
+        )
+        self.periodic = sorted(
+            item["decision_date"] for item in records if item["periodic"]
+        )
+
+
+def _window_count(sorted_dates: list[date], cutoff_date: date, days: int) -> int:
+    """Count both boundaries, including multiple filings on the same date."""
+    if days < 1:
+        return 0
     start = cutoff_date - timedelta(days=days - 1)
-    return sum(
-        start <= item["decision_date"] <= cutoff_date
-        and (field is None or bool(item[field]))
-        for item in records
-    )
+    return bisect_right(sorted_dates, cutoff_date) - bisect_left(sorted_dates, start)
 
 
 def sec_etf_filing_rows(
@@ -331,14 +339,15 @@ def sec_etf_filing_rows(
                 "periodic": _is_periodic_form(form),
             }
         )
-    first_decision = min((item["decision_date"] for item in records), default=None)
+    market_dates = _FilingDates(records)
+    first_decision = market_dates.filings[0] if market_dates.filings else None
     by_asset_symbols: dict[str, list[str]] = {}
     for symbol, raw_base in symbol_bases.items():
         base = _base_candidate(raw_base)
         if any(item["asset"] == base for item in records):
             by_asset_symbols.setdefault(base, []).append(symbol)
-    records_by_asset = {
-        asset: [item for item in records if item["asset"] == asset]
+    dates_by_asset = {
+        asset: _FilingDates([item for item in records if item["asset"] == asset])
         for asset in by_asset_symbols
     }
     output_rows: list[dict[str, object]] = []
@@ -347,19 +356,19 @@ def sec_etf_filing_rows(
         output.update(
             {
                 "crypto_public_sec_etf_filings_1d_log1p": float(
-                    np.log1p(_window_count(records, target, 1))
+                    np.log1p(_window_count(market_dates.filings, target, 1))
                 ),
                 "crypto_public_sec_etf_filings_7d_log1p": float(
-                    np.log1p(_window_count(records, target, 7))
+                    np.log1p(_window_count(market_dates.filings, target, 7))
                 ),
                 "crypto_public_sec_etf_filings_30d_log1p": float(
-                    np.log1p(_window_count(records, target, 30))
+                    np.log1p(_window_count(market_dates.filings, target, 30))
                 ),
                 "crypto_public_sec_etf_registration_30d_log1p": float(
-                    np.log1p(_window_count(records, target, 30, "registration"))
+                    np.log1p(_window_count(market_dates.registration, target, 30))
                 ),
                 "crypto_public_sec_etf_periodic_30d_log1p": float(
-                    np.log1p(_window_count(records, target, 30, "periodic"))
+                    np.log1p(_window_count(market_dates.periodic, target, 30))
                 ),
                 "crypto_public_sec_etf_available": float(
                     first_decision is not None and target >= first_decision
@@ -368,21 +377,21 @@ def sec_etf_filing_rows(
         )
         output_rows.append(output)
         for base, symbols in by_asset_symbols.items():
-            matching = records_by_asset[base]
-            asset_first = min(item["decision_date"] for item in matching)
+            matching = dates_by_asset[base]
+            asset_first = matching.filings[0]
             values = {
                 "date": output["date"],
                 "crypto_public_sec_asset_filings_7d_log1p": float(
-                    np.log1p(_window_count(matching, target, 7))
+                    np.log1p(_window_count(matching.filings, target, 7))
                 ),
                 "crypto_public_sec_asset_filings_30d_log1p": float(
-                    np.log1p(_window_count(matching, target, 30))
+                    np.log1p(_window_count(matching.filings, target, 30))
                 ),
                 "crypto_public_sec_asset_registration_30d_log1p": float(
-                    np.log1p(_window_count(matching, target, 30, "registration"))
+                    np.log1p(_window_count(matching.registration, target, 30))
                 ),
                 "crypto_public_sec_asset_periodic_30d_log1p": float(
-                    np.log1p(_window_count(matching, target, 30, "periodic"))
+                    np.log1p(_window_count(matching.periodic, target, 30))
                 ),
                 "crypto_public_sec_asset_available": float(target >= asset_first),
             }
