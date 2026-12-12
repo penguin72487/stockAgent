@@ -140,6 +140,9 @@ systemctl start --no-block stockagent-backup-stream.service
 的 worker 升級優先等待 publication 邊界；有必要實測中斷接手時，沿既有
 `verify_temporal_recovery.py`、durable intents 與實際 retry／history 驗收操作，
 保留未封閉 staging，核對真正 loaded code。不把一般 restart 當作接手完成。
+在 penguin 用 `run_fintech_python scripts/check_storage_migration.py --live --service-namespace --check-automation --json`
+區分仍在輪詢的 worker 與等待原 owner 的候選版本。另查實際持鎖者及該來源的
+當次封裝收據。舊程序交鎖、新版開始輪詢、指定批次開始封裝，三項分開回報。
 
 ## 3. D 與 mount namespace
 
@@ -166,7 +169,9 @@ bash scripts/run_authority_storage_operation.sh scripts/audit_node_storage_roles
 
 Penguin 的全天遷移由原普通封存 owner 的 `continuous-migration.json` 與同一次
 已驗收收據決定。原單元在全天模式於週末、休市和開盤都可派工。核對面板上本機模式、
-各原 owner 的容量／鎖狀態與待驗收清單。全部核對通過時自動回到例行增量。[工作窗口與部署](../../../../docs/penguin_storage_runway_2026-11-20.md#1122-本機全天遷移)
+各原 owner 的容量／鎖狀態與待驗收清單。全部核對通過時自動回到例行增量。工作窗口
+與部署證據見 penguin 完整 checkout 的 `docs/penguin_storage_runway_2026-11-20.md`
+「11/22 本機全天遷移」一節。
 
 ## 4. lab203／NAS 全自動鏈
 
@@ -291,7 +296,10 @@ readiness，cold reboot 耗時需實際 boot observer／業務恢復證據。
 成功與五分鐘內的 semantic receipt；空 registry、exit 75 或上次失敗不算 ready。
 lakehouse gate 另核對四個正式 owner、15 分鐘內 catalog/source/paired relay
 收據、兩條 RUNNING workflows 及 worker 載入碼與現行 fingerprint 相符。
-Temporal frontend 重啟不連帶停 worker；worker 中止後依 60 秒 heartbeat 接手。
+Temporal frontend 重啟不連帶停 worker。查接手時核對該次活動排定的 heartbeat
+timeout 與實際重試紀錄。按 `stockagent/control/storage_workflow.py`，新排定的
+`advance_dataset_versions` 為 3 分鐘，`SourceReplicationLifecycle` 的活動為
+60 秒。兩者都不能用逾時值推算接手完成時間。
 HDD 暫存回收獨立排程，不應當作流程尚未提交 NAS ACK 的理由。
 正常 continue-as-new 保留 workflow ID、更新 run ID 並保留鏈；不是流程重建
 或資料遺失。長停 NAS 的 continuation 必須攜帶固定 pending delivery，不能

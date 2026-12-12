@@ -10,7 +10,7 @@ description: 將有限的 FinLab、FinMind、TEJ 資料查詢插入原下載器�
 原下載器在下一個安全邊界接手。不同 provider 可並行，同帳號沿用共享配額，
 Smart Wizard 沿用一個桌面執行者。
 
-1. 先讀 checkout 的[資料派工契約](../../../docs/agents/data.md)；查完整範例時找
+1. 查 penguin 完整 checkout 的資料派工契約 `docs/agents/data.md`，完整範例見
    `docs/provider_priority_scheduling_2026-10-27.md`。用 `list` 找原清冊的 dataset
    key／task ID，檢查本機已有資料及其日期、單位與收據。訓練節點需要資料時，
    先確認實際 provider owner，由其 checkout 的原入口登記與讀取收據。

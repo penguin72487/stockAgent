@@ -62,9 +62,41 @@ journalctl -u stockagent-prompt-audit.service --no-pager -n 30
 cat artifacts/prompt_audit/recurring/latest.md
 ```
 
-以摘要指向的當次報告核對完成時間、變更與驗收。各節點從自己的有效基線接續；
-Vastai1T 離線時，報告列出本機成果與待同步項目。跨機同步只涵蓋自訂技能。
-本機稽核目錄中的前版、差異與收據供追溯及還原。
+排程服務在執行前寫入主機快照。若工作環境無法查詢 systemd，讀取
+`artifacts/prompt_audit/recurring/timer-state.txt`，比對檔案時間、`LastTriggerUSec`
+與本次啟動時間。手動啟動服務不一定更新計時器的上次觸發時間。快照缺失或過期時
+將排程狀態列為待查。執行中的 `latest.md` 可能仍是上一輪摘要。
+
+以摘要指向的當次報告核對完成時間、變更與驗收。每輪在 penguin 和目前訓練用的
+Vastai1T 查核使用者與專案 `.codex` 主對話，按實例接續有效基線，跨機合併自訂技能。
+未產生會話的節點記錄實際目錄與零檔數。連線失敗時保留前版、未同步清單與有效索引。
+
+對話工具 `scripts/inventory_prompt_history.py` 與合併工具 `scripts/sync_codex_skills.py`
+預設從訓練監控的 `live.json` 和 `status.json` 解析同一個 Vast 實例，使用已登錄的
+SSH 設定、主機金鑰與備援路徑。核對 `summary.json` 的 `peer.instance_id` 及兩端
+`nodes`，用該 ID 作為後續預覽與套用的 `--expect-instance`。套用時以
+`--reviewed-plan` 指向本輪預覽目錄。實例或成員內容改變時，重查並重新預覽。
+最後以接收端內容、權限、共同基線和零差異預覽驗收。
+
+在同一個 Bash 工作階段，將 `audit` 設為本輪已完成對話盤點的私有目錄。
+先確認兩端來源及候選審閱結果，再預覽。
+
+```bash
+source scripts/runtime_env.sh
+instance=$(jq -er '.peer.instance_id' "${audit:?}/history/summary.json") &&
+run_fintech_python scripts/sync_codex_skills.py \
+  --expect-instance "$instance" --output "$audit/sync-plan"
+```
+
+檢查 `sync-plan/receipt.json` 的 changes、retirements 與 conflicts，對照
+`before.json`。只有已審閱、有差異且無衝突時才執行第一條命令。零差異也執行最後的重驗。
+
+```bash
+run_fintech_python scripts/sync_codex_skills.py --apply \
+  --expect-instance "${instance:?}" --reviewed-plan "${audit:?}/sync-plan" --output "$audit/sync-apply"
+run_fintech_python scripts/sync_codex_skills.py \
+  --expect-instance "${instance:?}" --output "${audit:?}/sync-recheck"
+```
 
 ## 接手、執行與交付
 
@@ -140,7 +172,8 @@ tmux 使用獨立 `stockagent-agent` socket 與帶 checkout 指紋的 session，
 指令；它會補回準備未完成的視窗。tmux 保留斷線後的程序與終端，主機／WSL
 關閉後需另行恢復。Python shell 已 source 當前 checkout 的 runtime。
 
-重複遠端診斷可使用本機獨立 SSH profile，從現行已登錄 Vast policy 產生：
+儲存傳輸端的重複診斷可使用本機獨立 SSH profile，從已登錄的 rclone policy 產生。
+目前訓練節點與技能稽核的身分取自[訓練監控](#每日技能與手冊稽核)，兩者可分別換機。
 
 ```bash
 source scripts/runtime_env.sh

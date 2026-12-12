@@ -165,9 +165,11 @@ reconstruction」組合證明，Penguin 工具未直接登入 NAS。不是任意
 
 實測找出的三個持久性瓶頸已修正：
 
-1. 原長活動沒有 heartbeat timeout，worker 死亡可能等兩小時。現行每 10 秒
-   heartbeat、60 秒 timeout；既存活動透過 server UpdateActivityOptions 更新，
-   不重設 workflow／刪歷史。
+1. 原長活動沒有 heartbeat timeout，worker 死亡可能等兩小時。10 月驗收時每
+   10 秒呼叫 heartbeat，timeout 為 60 秒，當時透過 server UpdateActivityOptions
+   更新既存活動，保留 workflow 與歷史。依[現行程式](../stockagent/control/storage_workflow.py)，
+   新排定的 `advance_dataset_versions` 已改為 3 分鐘逾時，來源複寫仍為 60 秒。
+   查既有活動時以該次排程與後續更新紀錄為準，另核對重試及新 worker 實際接手。
 2. 原 server Requires/After 依賴會連帶停止 worker；第一次 server 驗收超過
    180 秒。改為 Wants／自動 reconnect。Shell 主程序中止也曾使 worker 超時，
    已改 `exec_fintech_python`，直接監督 Python；失敗證據保留。

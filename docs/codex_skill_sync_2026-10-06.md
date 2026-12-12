@@ -1,5 +1,9 @@
 # Codex skills：penguin／Vastai1T 合併同步
 
+> 本文記錄 2026-10-06 的部署與驗收。現行[每日技能與手冊稽核](agent_workflow.md#每日技能與手冊稽核)
+> 從訓練監控取得實例，按實例分開儲存對話索引與技能基線。一般缺檔仍保留聯集，
+> 經審閱的淘汰項目另核對該實例的共同版本及修改狀態。
+
 已完成使用者指定的兩節點同步。penguin 原有 5 個 user skills／1 個 repo skill，
 Vastai1T 原有 1 個 user skill；聯集後兩邊都是 **7 個 skills／30 個成員**，
 內容、hash 和 mode 一致，Codex 實際可發現且啟用。雙節點對話與偏好更新見
@@ -23,7 +27,8 @@ user root 為 `/root/.codex/skills`，repo root 為
 
 ## 入口與共同基線
 
-在 penguin 的 checkout 執行；output 必須為新的收據目錄：
+現行命令見[每日技能與手冊稽核](agent_workflow.md#每日技能與手冊稽核)。
+下列為 2026-10-06 的操作紀錄，缺少實例與預覽綁定，請勿照抄執行。
 
 ```bash
 source scripts/runtime_env.sh
@@ -35,7 +40,8 @@ run_fintech_python scripts/sync_codex_skills.py --apply \
 ```
 
 SSH、identity、port 及 roots 可用 CLI 指定，重用 `stockagent.remote_ssh`。
-共同基線目前位於 `/root/.codex/skill-sync/vastai1T/base.json`；它綁定 peer 與
+當時共同基線位於 `/root/.codex/skill-sync/vastai1T/base.json`；現行預設為
+`/root/.codex/skill-sync/vastai1T-<instance_id>/base.json`。基線綁定 peer 與
 root mapping，改 peer／scope 須用另一 state root。不是依 mtime 挑較新的版本。
 
 - 獨有 skill／成員取聯集，傳完整自訂目錄的 entry、UI、references、scripts／assets。

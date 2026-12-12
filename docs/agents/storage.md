@@ -256,6 +256,12 @@ generation and member validation as the referenced daily tables.
 The monitor may estimate an immediate FinMind retry from the previous census
 when the source and reader turn match. Keep the physical total open until the
 new walk completes and never use this estimate for publication admission.
+Bound advisory SQLite range counting to one second of progress checks. Reuse
+counts only for the same immutable index digest, signature and scope list.
+Rebind a new estimate to its own attempt and anchor. An interrupted estimate
+publishes no partial denominator. Taiwan public work tables use their own
+control scope. Keep each provider reference with its sealed generation and
+member hashes, including sources outside the daily close readiness set.
 Classify a capacity wait by the work that would allocate space. A checked
 saved census can resume into bounded memory, and the encoded inventory can
 use bounded tmpfs independently of the census index. If the encoded stream
@@ -600,6 +606,16 @@ allocation receipts. New source captures yield one measured return wave.
 Keep the durable-write floor, the independent D readback and the E reader
 handoff. Record gross D allocation released separately from E retirement and
 net physical free space. [Operating contract and measurements](../d_archive_capacity_recovery_2026-11-19.md)
+
+While the local migration is active, the temporary D encoder may borrow
+below the ordinary reserve. Account for encoding and rollback simultaneously
+and recheck free space before each write. A private-only inventory wave
+keeps the private publisher exclusive and shares public retention with
+readers. A prior sampling result can only deprioritize repeated work.
+Require the fixed plan, independent D receipt, completed E unlink and
+matching D generation before reconsidering a returned object. A new
+encoding ctime requires a full encoded SHA-256 and a separate generation
+binding. Preserve the original return journal and never count prior savings.
 
 Budget the entire next sealed D install from its remaining encoded objects
 and the physical write reserve. Already prepared payloads are charged to E at
@@ -3586,7 +3602,11 @@ The 2026-10-05 selected deployment extends the canonical packed source contract:
   results advance immediately to other eligible work instead of imposing a
   blanket 30-second timer; when all remaining sources wait, sleep only to the
   earliest bounded retry. Old recorded results retain their original timer
-  during deterministic Temporal replay. If an unfinished catalog changes only
+  during deterministic Temporal replay. Dataset-version activities send
+  ten-second heartbeats. Newly scheduled activities allow three minutes
+  for reconnect after a PostgreSQL and Temporal restart. Keep cancellation
+  and the original exclusive publication boundary in effect.
+  If an unfinished catalog changes only
   `source_coordination_lock_mode`, finish its SHA-bound saved catalog first and
   record the pending catalog identity; do not discard already accepted source
   bindings or relabel them with the new mode. Require identical paths, rights,
@@ -5525,6 +5545,67 @@ personal files created after the census.
   registered acquisition owners also expose an accepted exit 75 as deferred.
   With `--require-complete` this contributes to the exit status. The original
   scheduler retries eligible work and owns all writes and retirement decisions.
+  Run `--live --service-namespace --check-automation --json` on Penguin for a
+  read-only comparison of the active workflow, current worker and reader
+  identities, source baselines, sealed objects, failed research reader pins
+  and D temporary budget. A valid pin does not establish an E materialization.
+  The observer avoids triggering research automounts. The local crypto daily
+  projection checks all six enrolled minute and daily directories on E,
+  its physical and guest background reserve, and separate C control space.
+- For private retirement, scan fixed manifest signatures in bounded batches
+  outside the publication lock. Periodic mount checks only cover the read
+  phase. Acquire all original locks for the final census, dependency and
+  reader checks. A brief publication conflict can reuse work only if this
+  final reconciliation passes. A queue hint alone never authorizes deletion.
+  Resolve research pins in both the materialized and retention-state
+  registries against the exact public or private manifest. Publication
+  normalizes excluded paths by dropping descendants of excluded directories.
+  For private SQLite dependency protection use the publisher's path-component
+  check for the main file and every sidecar. Keep all fixed snapshot and
+  digest checks, including when the parent directory covers them. An existing
+  recovery binding may block one generation while unrelated private work
+  continues under its original locks. In one queue invocation, a sole-head
+  result can be reused only while both directories and their sole filenames
+  and file signatures still match. Recheck the E journal on every pass.
+  Preserve the distinction between a completed queue entry, a journaled
+  removal and net filesystem space. During worker handoff report the verified
+  polling process separately from the candidate waiting on an active lease.
+  Use `scripts/check_storage_migration.py --live --service-namespace
+  --check-automation --require-complete` to compare the last retirement
+  decision with the current public, private and activity lock holders. A
+  waiter is not an owner. A read-only lock observation never grants removal.
+  For a proposed source pack subtract outstanding E growth from the smaller
+  of guest and backing free space, then apply the eligible scratch floor.
+  Bound the estimate by writable D space. Actual allocation still needs the
+  original reservation. A busy reservation registry can retry admission
+  before the write starts. Never retry a partially executed writer as a
+  registry conflict.
+  History rotation maintains a cursor per dataset. Give a just-retired
+  release its first pass, then give unrelated eligible datasets a turn
+  before rechecking more anchors in one family. If both a retired anchor
+  and a promoted intermediate manifest are absent, only a locked, valid
+  singleton head with no unfinished journal can close a zero-removal pass.
+  Never convert that observation to a claim of historical coverage.
+- A deferred registered daily cycle may retry the explicitly supported
+  groups once after the parallel wave ends. Require the original daily
+  lock, current log inode, final cycle record, matching latest and run
+  receipts, code 75 and a fresh capacity check. A newer writer invalidates
+  the old retry. Preserve separate receipts and keep hard failures visible.
+  Deploy long-running shell entrypoints by same-directory atomic replacement.
+  Include an explicit exit inside the parsed main guard so a finished process
+  cannot parse a different revision's trailing bytes.
+- On repeat Shioaji closed sessions, run the minute runner's paired publication
+  check under the inherited source lock before rewriting collection receipts.
+  Reuse requires the same session, symbol frontier, raw and research identities,
+  validators, audit and both D heads. Keep the frontier audit and downstream
+  daily/hybrid updates. An explicit gap retry or failed proof follows the
+  original collection and publication flow.
+- The FinMind quota timer also requests the single local estimate service.
+  It runs after the quota observation, checks its own freshness, and makes no
+  provider calls. Use `scripts/install_registered_data_refresh_services.sh
+  finmind-observation-only` to update these units without starting downloaders.
+  Check both `quota_refresh_status.json` and `eta_refresh_status.json`. A fresh
+  account observation alone provides no evidence of a fresh estimate.
 - The source-event observer may reuse an authenticated partition fingerprint on
   same-boot enrollment when its source roots, mount bindings, reader version,
   manifest and readonly member identities still match. It still validates
