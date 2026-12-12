@@ -1708,7 +1708,16 @@ def test_day_trade_settlement_backfill_runs_formal_fold_inference(
 
     assert _run_day_trade_settlement_backfill(cfg, status)
     command, kwargs = calls[0]
-    assert command[1].endswith("train.py")
+    import os
+    release = os.environ.get("STOCKAGENT_SERVICE_CODE_RELEASE")
+    if release:
+        # A sealed service must run its own trainer, never the workspace copy.
+        assert command[1].endswith("/scripts/run_frozen_formal_history.py")
+        assert command[2:5] == ["--release", release, "--"]
+        assert command[5] == "--config"
+    else:
+        assert command[1].endswith("/train.py")
+        assert command[2] == "--config"
     assert command[command.index("--mode") + 1] == "infer"
     assert command[command.index("--start-fold") + 1] == "11"
     assert command[command.index("--multi-gpu-strategy") + 1] == "none"

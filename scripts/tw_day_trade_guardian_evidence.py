@@ -15,6 +15,7 @@ import re
 import subprocess
 from time import monotonic
 from urllib.parse import urlencode
+import zlib
 
 from scripts.observe_tw_day_trade_signal_phases import OBSERVATION_WINDOWS, PUBLIC_URL, WINDOWS, public_http_availability
 from scripts.tw_signal_phase_evidence import TAIPEI, through_clock
@@ -25,6 +26,9 @@ from scripts.tw_signal_phase_evidence import TAIPEI, through_clock
 PUBLIC_BENCHMARK_SERIES = ("benchmark_0050", "benchmark_2330", "benchmark_tx_continuous")
 PUBLIC_READBACK_CONTRACT = "tw_public_latest_session_readback_v4"
 PUBLIC_ROSTER_VIEWS = frozenset({"status", "published-signals", "live-snapshot"})
+_SMALL_VIEW_LIMIT = 2 << 20
+# Full open books and whole-roster previews are not paginated like details.
+_FULL_VIEW_LIMIT = 16 << 20
 # First trading day in the user's 08:00 observer rollout. This is a display
 # validation schedule, not an earlier opening or model-production deadline.
 ROLLOVER_GUARD_START = date(2026, 12, 4)
@@ -63,6 +67,24 @@ def publication_source_diagnostics(group, events, *, known, session_date, observ
                 if isinstance(name, str) and name in known:
                     names.setdefault(name, {})[label] = True
         datasets = events.get("datasets")
+        # The catalog and CSV are distinct requests. The legacy http_status
+        # is the *last accepted* representation and can still say 304 on a
+        # current TLS failure. Only expose bounded, same-session attempt facts.
+        name = "mof_customs_trade"
+        customs = datasets.get(name) if isinstance(datasets, dict) else None
+        if isinstance(customs, dict) and names.get(name, {}).get("probe_failed"):
+            leg = customs.get("last_probe_failed_leg")
+            checked = customs.get("last_checked_at_taipei")
+            if (customs.get("last_probe_status") == "failed" and isinstance(leg, dict)
+                    and leg.get("stage") in ("catalog", "resource")
+                    and leg.get("all_resources_verified") is False and on_session(checked)
+                    and datetime.fromisoformat(checked) <= datetime.fromisoformat(event_clock)):
+                attempt = {"stage": leg["stage"], "checked_at": checked}
+                for key, code in (("request_http", customs.get("last_probe_http_status")),
+                                  ("catalog_http", leg.get("catalog_http_status"))):
+                    if type(code) is int and 100 <= code <= 599:
+                        attempt[key] = code
+                names[name]["customs_attempt"] = attempt
         if isinstance(datasets, dict) and on_session(group_clock):
             for name, reasons in names.items():
                 state = datasets.get(name)
@@ -161,8 +183,17 @@ def dashboard_function_inventory(report, *, discord_status, expected, observed):
     blocked = obj(obj(c.get("prior_session_inventory")).get("blocked_modes"))
     history = obj(obj(ext.get("routes")).get("history"))
     due = history.get("expected_minutes_through_cut")
-    grid_ok = (ext.get("day")==day and history.get("ready") is True and history.get("http")==200
+    # The exchange display date can precede the scheduler date (weekends,
+    # holidays, before rollover). Only the verified calendar may select it.
+    display_day = obj(c.get("public_dashboard")).get("display_session_date", day)
+    try:
+        valid_display = _scope_day(display_day) and _scope_day(day) and display_day <= day
+    except ValueError:
+        valid_display = False
+    grid_ok = (valid_display and ext.get("day")==display_day
+               and history.get("ready") is True and history.get("http")==200
                and fresh(history.get("sampled_at"),360) and type(due) is int and 0 <= due <= 270
+               and (display_day==day or due==270)
                and isinstance(history.get("observed_minutes_through_cut"),dict))
     def series(counts, k):
         if not grid_ok or not isinstance(counts,dict):
@@ -174,7 +205,7 @@ def dashboard_function_inventory(report, *, discord_status, expected, observed):
     phases = obj(c.get("scheduled_public_phases"))
     def phase(mode, raw):
         p = obj(raw)
-        if p.get("state") in ("not_due","not_applicable","before_window","not_required"):
+        if p.get("state") in ("not_due","not_applicable","before_window","not_required","not_a_session"):
             return p["state"]
         missing, late = p.get("missing_modes"),p.get("late_modes")
         if not isinstance(missing,list) or not isinstance(late,list):
@@ -188,6 +219,7 @@ def dashboard_function_inventory(report, *, discord_status, expected, observed):
                 and p.get("expected_modes")==len(expected)): return "verified"
         return "unverified"
     results, issues = {}, []
+    holds = obj(obj(c.get("public_dashboard")).get("last_observed_valuation_holds"))
     def issue(service, state, scope, markets=None):
         row={"service":service,"state":state,"scope":scope}
         if markets is not None: row["markets"]=sorted(markets)
@@ -205,17 +237,28 @@ def dashboard_function_inventory(report, *, discord_status, expected, observed):
             "prior_inventory":({"session":carry.get("session_date"),"positions":carry.get("open_positions")} if carry else None),
             "minutes":series(history.get("observed_minutes_through_cut"),mode),
             "public_phases":{k:phase(mode,phases.get(k)) for k in ("preopen","futures_preopen","opening","close")}}
+        hold = obj(holds.get(mode))
+        if (results[mode]["minutes"]["state"] == "missing"
+                and hold.get("session_date") == display_day
+                and hold.get("state") == "waiting_subscription_election_evidence"
+                and fresh(hold.get("observed_at"), 10800)):
+            results[mode]["minutes"]["hold"] = hold["state"]
     for typ,service,scope in (("original_opening","signal-publisher","original_session"),("minutes","minute-curves","valuation_only")):
         for state in ("missing","replay_not_live","unverified"):
             affected=[m for m,row in results.items() if (row[typ]["state"] if typ=="minutes" else row[typ])==state]
             if affected: issue(service,state,scope,affected)
     if blocked: issue("paper-reconciliation","waiting_terminal_evidence","original_position_day",blocked)
+    held = [m for m, result in results.items() if result["minutes"].get("hold")]
+    if held:
+        issue("corporate-action-reconciliation","waiting_subscription_election_evidence","valuation_only",held)
     for name,p in phases.items():
         if obj(p).get("ready") is False:
             issue("public-phase-observer",obj(p).get("state","unverified"),name,obj(p).get("missing_modes") or [])
     for key, label in (("source_events","official-source-observer"),("eligibility","eligibility"),
                        ("runtime_sync","engine-discord-ack"),("public_dashboard","public-reader"),
                        ("time_sync","scheduler-clock"),("minute_curve_source_trigger","minute-curve-trigger")):
+        if key == "eligibility" and report.get("session_state") == "closed":
+            continue
         if obj(c.get(key)).get("ready") is not True: issue(label,"not_verified",key)
     maint=obj(c.get("post_close_artifact_maintenance"))
     if maint.get("ready") is False: issue("discord-postclose",maint.get("status") or "not_verified","maintenance",
@@ -240,10 +283,18 @@ def dashboard_function_inventory(report, *, discord_status, expected, observed):
     benchmarks={key:series(history.get("benchmark_minutes_through_cut"),key) for key in sorted(PUBLIC_BENCHMARK_SERIES)}
     missing_bench=[k for k,v in benchmarks.items() if v["state"] in ("missing","unverified")]
     if missing_bench: issue("minute-curves","missing_or_unverified","benchmarks",missing_bench)
+    # Reuse the registered, sanitized, current-session probe results. A source
+    # failure is neither a global model failure nor evidence of a successful retry.
+    diagnostics = obj(obj(c.get("public_0830")).get("source_diagnostics"))
+    failed_probes = sorted(name for name, detail in obj(diagnostics.get("by_dataset")).items()
+                           if isinstance(name, str) and obj(detail).get("probe_failed") is True
+                           and fresh(diagnostics.get("event_observed_at"), 360))
     # Keep all other observed alarms too; adding a new guardian check must not
     # silently suppress it from a component-oriented consumer.
     return {"contract":"tw_dashboard_function_inventory_v1","state":"observed","session_date":day,"modes":results,
+            "minute_session_date":display_day if valid_display else None,
             "benchmarks":benchmarks,"native_warmup":warm_state,"issues":issues,
+            "observed_failed_probes": failed_probes,
             "source_failures":report.get("failures",[]), "source_warnings":report.get("warnings",[]),
             "broker_fill_inferred":False,"authorizes_repair_or_trading":False}
 
@@ -522,25 +573,53 @@ def _public_summary(kind, obj, day, *, observed=None):
     return {"returned": len(rows), "revision": obj["state_revision"], "as_of": obj["as_of"]}
 
 
+def _view_body(body, encoding, limit):
+    """Bound decoded bytes too, before JSON parsing. Do not accept a partial frame."""
+    if encoding in (b"", b"identity"):
+        if len(body) > limit:
+            raise ValueError("decoded_view_too_large")
+        return body
+    if encoding != b"gzip":
+        raise ValueError("unsupported_view_encoding")
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        content = decoder.decompress(body, limit + 1)
+    except zlib.error as exc:
+        raise ValueError("invalid_view_gzip") from exc
+    if len(content) > limit:
+        raise ValueError("decoded_view_too_large")
+    if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+        raise ValueError("invalid_view_gzip")
+    return content
+
+
 def _one_view(kind, url, day):
     """Bound the *whole* read, not just each TCP read. No redirects, credentials or data writes."""
     since = monotonic()
     row = {"ready": False}
+    limit = _FULL_VIEW_LIMIT if kind in {"live-snapshot", "published-signals"} else _SMALL_VIEW_LIMIT
     try:
         resp = subprocess.run(["curl", "--disable", "--silent", "--proto", "=https", "--max-time", "12",
-            "--connect-timeout", "4", "--max-filesize", "2097152", "--write-out",
-            "\n%{response_code}\t%header{x-stockagent-paper-view}", url],
+            "--connect-timeout", "4", "--max-filesize", str(limit), "--header", "Accept-Encoding: gzip",
+            "--write-out", "\n%{response_code}\t%header{x-stockagent-paper-view}\t%header{content-encoding}", url],
             capture_output=True, timeout=14, check=False)
         body, _, footer = resp.stdout.rpartition(b"\n")
-        code, _, retained = footer.partition(b"\t")
+        code, _, headers = footer.partition(b"\t")
+        retained, _, encoding = headers.partition(b"\t")
+        encoding = encoding.strip().lower()
         if code.isdigit():
             row["http"] = int(code)
-        if resp.returncode or row.get("http") != 200:
+        if resp.returncode == 63:
+            row.update(reason="wire_view_too_large", transport=63, limit_bytes=limit)
+        elif resp.returncode or row.get("http") != 200:
             row.update(reason="transport_or_http_failed", transport=resp.returncode)
         elif retained.strip().lower() == b"retained":
             row.update(reason="previous_committed_view", retained=True)
         else:
-            row.update(_public_summary(kind, json.loads(body), day), ready=True)
+            row["wire_bytes"] = len(body)
+            content = _view_body(body, encoding, limit)
+            row.update(decoded_bytes=len(content), gzip=encoding == b"gzip")
+            row.update(_public_summary(kind, json.loads(content), day), ready=True)
     except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, RecursionError) as exc:
         # Never persist prices, response bodies, account details or arbitrary server errors.
         row["reason"] = (str(exc) if type(exc) is ValueError and len(exc.args) == 1

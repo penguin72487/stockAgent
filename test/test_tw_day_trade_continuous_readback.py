@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+import gzip
 import json
 import subprocess
 
@@ -174,6 +175,98 @@ def test_fetch_never_treats_http_or_retained_frame_as_fresh(monkeypatch):
     assert not response(b"200\t",b"<html>")["ready"]
     assert not response(b"200\t", b'{"rows":[]}')["ready"]
     assert response(b"200\t",json.dumps(signal()).encode())["ready"]
+
+
+def test_whole_roster_readback_works_above_old_cap_without_trusting_truncation(monkeypatch):
+    raw = json.dumps({**PAPER, "scope":"committed_open_positions_only", "as_of":at("09:16").isoformat(),
+                      "state_revision":12, "engine_generation":"run", "modes":[{"market":"a"}],
+                      "rows":[{"market":"a","memo":"x"*5000} for _ in range(458)]}).encode()
+    assert len(raw) > 2 << 20
+    compressed = gzip.compress(raw)
+    def read(body, encoding=b"gzip", retained=b"", rc=0):
+        def run(cmd, **kwargs):
+            assert "Accept-Encoding: gzip" in cmd and "--compressed" not in cmd
+            assert int(cmd[cmd.index("--max-filesize")+1]) >= len(raw)
+            return subprocess.CompletedProcess(cmd,rc,body+b"\n200\t"+retained+b"\t"+encoding)
+        monkeypatch.setattr(ev.subprocess, "run", run)
+        return ev._one_view("live-snapshot","https://localhost/unused",DAY)
+    result=read(compressed)
+    assert result["ready"] and result["open_rows"]==458
+    assert result["wire_bytes"]==len(compressed) and result["decoded_bytes"]==len(raw)
+    assert read(raw,b"")["ready"]
+    assert read(compressed,retained=b"retained")["reason"]=="previous_committed_view"
+    assert read(compressed,rc=63)["reason"]=="wire_view_too_large"
+    assert read(compressed,b"unknown")["reason"]=="unsupported_view_encoding"
+    for bad in (compressed[:-1], compressed+compressed, b"bad"):
+        assert read(bad)["reason"]=="invalid_view_gzip"
+    monkeypatch.setattr(ev, "_FULL_VIEW_LIMIT",len(raw)-1)
+    with pytest.raises(ValueError,match="decoded_view_too_large"):
+        ev._view_body(compressed,b"gzip",len(raw)-1)
+
+
+def test_weekend_chart_uses_verified_display_day_not_scheduler_or_arbitrary_old_day():
+    now = datetime.fromisoformat("2026-12-12T09:30:00+08:00")
+    friday = "2026-12-11"
+    history = dict(ready=True,http=200,sampled_at=now.isoformat(),expected_minutes_through_cut=270,
+                   observed_minutes_through_cut={"a":270},
+                   benchmark_minutes_through_cut={m:270 for m in ev.PUBLIC_BENCHMARK_SERIES})
+    web = dict(ready=True,display_session_date=friday,external_readback={"day":friday,"routes":{"history":history}})
+    report = dict(simulation_only=True, production_order_possible=False,session_date="2026-12-12",
+                  session_state="closed", observed_at_taipei=now.isoformat(),expected_markets=["a","b"],
+                  components={"public_dashboard":web,"eligibility":{"ready":False},
+                              "session_signals":{"state":"not_applicable"},
+                              "scheduled_public_phases":{"opening":{"state":"not_a_session","ready":None}}})
+    def read():
+        return ev.dashboard_function_inventory(report,discord_status={},expected=["a","b"],observed=now)
+    v=read()
+    assert v["minute_session_date"]==friday and v["session_date"]=="2026-12-12"
+    assert not any(i["service"]=="eligibility" for i in v["issues"])
+    assert v["modes"]["a"]["public_phases"]["opening"]=="not_a_session"
+    assert v["modes"]["a"]["original_opening"]=="not_applicable"
+    assert v["modes"]["a"]["minutes"]["state"]=="complete"
+    assert v["modes"]["b"]["minutes"]==dict(state="missing",observed=0,due=270)
+    assert all(b["state"]=="complete" for b in v["benchmarks"].values())
+    hold = dict(state="waiting_subscription_election_evidence", session_date=friday, observed_at=now.isoformat())
+    web["last_observed_valuation_holds"] = {"a":hold, "b":hold}
+    probes = dict(event_observed_at=now.isoformat(),by_dataset={
+        "mof_customs_trade":{"probe_failed":True}, "other":{"publication_pending":True}})
+    report["components"]["public_0830"] = {"source_diagnostics":probes}
+    v = read()
+    assert v["observed_failed_probes"] == ["mof_customs_trade"]
+    assert v["modes"]["b"]["minutes"] == dict(state="missing",observed=0,due=270,hold=hold["state"])
+    assert "hold" not in v["modes"]["a"]["minutes"]
+    assert [i["markets"] for i in v["issues"] if i["service"]=="corporate-action-reconciliation"] == [["b"]]
+    probes["event_observed_at"] = (now-timedelta(hours=2)).isoformat()
+    hold["session_date"] = "2026-12-10"
+    assert read()["observed_failed_probes"] == []
+    assert "hold" not in read()["modes"]["b"]["minutes"]
+    for d in (None,"invalid","2026-12-10","2026-12-13"):
+        web["display_session_date"]=d
+        assert read()["modes"]["a"]["minutes"]["state"]=="unverified"
+    web["display_session_date"]=friday
+    history.update(expected_minutes_through_cut=10,observed_minutes_through_cut={"a":10})
+    assert read()["modes"]["a"]["minutes"]["state"]=="unverified"
+
+
+def test_subscription_hold_is_scoped_diagnostic_not_filled_curve(monkeypatch):
+    now=at("17:00")
+    monkeypatch.setattr(guardian, "EXPECTED_MARKETS", ("a", "b"))
+    item=dict(contract="automatic_tw_paper_postclose_recovery_v1", session_date=DAY,
+              valuation_only=True,simulation_only=True,production_order_possible=False,
+              observed_at=now.isoformat(),broker_orders=0,
+              modes={"a":"waiting_subscription_election_evidence",
+                     "b":"waiting_subscription_election_evidence",
+                     "unregistered":"waiting_subscription_election_evidence"})
+    def holds(**override):
+        return guardian._valuation_holds(item|override,DAY,{"a":270, "unregistered":270},now)
+    assert holds()=={"a":{"state":"waiting_subscription_election_evidence",
+                          "session_date":DAY,"observed_at":now.isoformat()}}
+    for change in (dict(observed_at=now.replace(tzinfo=None).isoformat()),
+                   dict(observed_at=(now-timedelta(hours=4)).isoformat()),
+                   dict(observed_at=(now+timedelta(seconds=1)).isoformat()),
+                   dict(session_date="2026-12-01"), dict(simulation_only=False),
+                   dict(broker_orders=1),dict(valuation_only=False),dict(modes=[])):
+        assert not holds(**change)
 
 
 def test_regular_grid_counts_real_zeros_but_not_blank_returns_or_other_series():

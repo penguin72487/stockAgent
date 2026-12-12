@@ -162,7 +162,10 @@ class SettlementReference:
         official = None
         try:
             import polars as pl
-            frame = pl.read_parquet(self.final_path).filter(pl.col("product") == "TXO").sort("settlement_date")
+            from stockagent.data.working_parquet import collect_parquet
+            frame = collect_parquet(self.final_path, lambda q: q.filter(
+                (pl.col("product") == "TXO") & (pl.col("settlement_date") <= now.date())
+            ).sort("settlement_date"))
             if frame.height:
                 row = frame.tail(1).row(0, named=True)
                 official = {"date": str(row["settlement_date"]), "series": row["option_series"], "official_price": row["final_settlement_price"]}

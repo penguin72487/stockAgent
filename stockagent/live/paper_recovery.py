@@ -34,6 +34,7 @@ SHARED_OBSERVATIONS = frozenset({
 # reader may change it. The database and its durable WAL remain in inventory.
 BROKER_WAL_INDEX = "shioaji_simulation_execution.sqlite3-shm"
 BLOCK = 8 * 1024**2
+_PROGRESS_BYTES = 64 << 20
 
 
 def _immutable_object(name, mode):
@@ -387,6 +388,18 @@ def prepare_archive(root, destination, *, progress=None, expected_observation=No
                for k, f in sorted(before["files"].items())]
     pack = destination / "original.zip"
     completed = 0
+    active = None
+    inflight = 0
+
+    def report_block(size):
+        nonlocal inflight
+        if active is None or active.size <= _PROGRESS_BYTES:
+            return
+        previous, inflight = inflight, inflight + size
+        if inflight < active.size and previous // _PROGRESS_BYTES != inflight // _PROGRESS_BYTES:
+            progress({"phase":"packing", "completed_bytes":completed, "member_bytes":inflight,
+                      "member_size":active.size, "logical_bytes":before["stored_bytes"],
+                      "total_ledger_bytes":before["logical_bytes"], "path":active.path})
 
     def accepted(entry):
         nonlocal completed
@@ -402,13 +415,16 @@ def prepare_archive(root, destination, *, progress=None, expected_observation=No
 
     @contextmanager
     def open_member(source, entry):
+        nonlocal active, inflight
+        active, inflight = entry, 0
         with _open_source_entry(source, entry) as stream:
             if entry.path == SIGNALS:
                 stream.seek(thin)
             yield stream
 
     digest = _write_pack(root, entries, pack, compression_level=1, on_entry=accepted,
-                         **({"read_member": open_member} if thin else {}))
+                         **({"read_member": open_member} if thin or progress is not None else {}),
+                         **({"on_read": report_block} if progress is not None else {}))
     os.chmod(pack, 0o600)
     with pack.open("rb") as stream:
         os.fsync(stream.fileno())
@@ -497,7 +513,14 @@ def verify_archive_file(pack, manifest, *, progress=None):
             with archive.open(member) as stream:
                 while block := stream.read(BLOCK):
                     digest.update(block)
+                    previous = size
                     size += len(block)
+                    # Do not count a partial member as verified until its hash matches.
+                    if (progress is not None and size < member.file_size
+                            and previous // _PROGRESS_BYTES != size // _PROGRESS_BYTES):
+                        progress({"phase":"independent_readback", "completed_bytes":total,
+                                  "member_bytes":size, "member_size":member.file_size, "path":name,
+                                  "logical_bytes":manifest.get("stored_bytes",manifest["logical_bytes"])})
             if size != _storage_length(expected) or digest.hexdigest() != _storage_sha256(expected):
                 raise ValueError(f"paper recovery member hash differs: {name}")
             total += size

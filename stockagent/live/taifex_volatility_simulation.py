@@ -33,6 +33,8 @@ from stockagent.backtest.tw_index_derivatives_tick import (
     sweep_five_level_depth_scalar,
     txo_short_initial_margin_per_contract_scalar,
 )
+from stockagent.data.partitioned_parquet import resolve_source
+from stockagent.data.working_parquet import collect_parquet
 from stockagent.data.tw_index_derivatives_tick import TAIPEI, taifex_option_expiry
 from stockagent.data.tw_index_futures import (
     TAIFEX_INDEX_FUTURES_FEE_PER_SIDE_TWD,
@@ -3947,8 +3949,6 @@ class TaifexVolatilitySimulation:
     def _official_settlement(
         self, expiry: date, series: str, trading_date: date
     ) -> tuple[float, str, str, date] | None:
-        if not self.final_settlement_path.is_file():
-            return None
         parts = str(series).split(":")
         if len(parts) != 3 or not parts[1].isdigit() or len(parts[1]) != 6:
             return None
@@ -3969,9 +3969,14 @@ class TaifexVolatilitySimulation:
             nominal = taifex_option_expiry(official_series)
         except ValueError:
             return None
-        frame = pl.read_parquet(self.final_settlement_path).filter(
-            pl.col("option_series") == official_series
-        )
+        # Resolve on each lookup. The preserved legacy file can predate the
+        # current Friday series, even when both files exist and are readable.
+        source = resolve_source(self.final_settlement_path)
+        if not source.is_file():
+            return None
+        frame = collect_parquet(source, lambda q: q.filter(pl.col("option_series") == official_series))
+        if "product" in frame.columns:
+            frame = frame.filter(pl.col("product") == "TXO")
         if frame.height != 1:
             return None
         row = frame.row(0, named=True)

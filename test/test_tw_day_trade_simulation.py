@@ -7166,9 +7166,9 @@ def test_dashboard_html_is_local_and_refreshes_api() -> None:
         "refreshServiceRevision"
     ) in javascript
     assert "服務同步" in javascript
-    assert "fetchWithTimeout(`api/signals?${params}`" in javascript
-    assert "fetchWithTimeout(`api/positions?${params.toString()}`" in javascript
-    assert "fetchWithTimeout(`api/events?${params.toString()}`" in javascript
+    assert 'fetchWithTimeout(`api/${resource}?${params}`, {cache: "no-store", signal, timeoutMs})' in javascript
+    for resource in ("signals", "positions", "events"):
+        assert f'fetchDetailPage("{resource}", next, controller.signal)' in javascript
     assert "function renderOperations(data)" in javascript
     assert "模擬執行器盤前守門" in javascript
     assert "Shioaji usage 探測" in javascript

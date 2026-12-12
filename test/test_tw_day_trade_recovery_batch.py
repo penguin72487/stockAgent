@@ -6,6 +6,36 @@ import pytest
 from scripts import prepare_tw_day_trade_recovery_batch as batch
 
 
+def test_verified_cash_resolves_only_mark_work_not_execution():
+    from datetime import timedelta
+    from stockagent.live.carried_valuation_view import verified_cash_closes
+    from stockagent.live.tw_day_trade_cash_valuation import CASH_WAITING_MARK
+    day = date(2026, 12, 11)
+    first = datetime(2026, 12, 11, 9, 1, tzinfo=batch.repair.TAIPEI)
+    mode = dict(market="a", session_date="2026-12-08", initial_capital_twd=100,
+                total_equity_twd=104, cumulative_realized_net_pnl_twd=4,
+                open_net_liquidation_pnl_twd=0, open_position_count=0)
+    rows = [dict(mode, session_date=str(day), valuation_source=CASH_WAITING_MARK,
+                 minute=(first+timedelta(minutes=i)).isoformat(timespec="minutes")) for i in range(270)]
+    status = dict(simulation_only=True,production_order_possible=False,ledger_integrity={"ready": True},
+                  modes={"a":mode})
+    census = batch.minute_gap_census(rows, day=day, markets={"a"})
+    check = lambda: batch._cash_valuation_matches(census, verified_cash_closes(rows, str(day)), status)
+    assert check() == ["a"]
+    assert census["modes"]["a"]["recovery_kind"]=="execution_endpoints"
+    assert len(census["modes"]["a"]["missing_clocks"])==270
+    for field, value in (("session_date",str(day)), ("initial_capital_twd",200), ("total_equity_twd",103),
+                         ("cumulative_realized_net_pnl_twd",3), ("open_position_count",1)):
+        status["modes"]["a"]={**mode,field:value}
+        assert not check()
+    status["modes"]["a"]=mode
+    rows.append(rows[-1])
+    assert not check()
+    rows.pop()
+    rows.pop(115)
+    assert not check()
+
+
 def test_retained_signed_cash_ex_date_paid_once_and_no_native_or_position_mutation():
     from copy import deepcopy
     d=date(2026,12,1)
@@ -112,6 +142,33 @@ def test_pre_exchange_halt_requires_dated_issuer_bytes_and_unchanged_share_basis
     else:
         with pytest.raises(ValueError):
             batch._pre_exchange_halt_schedule(manifest, event, day)
+
+
+@pytest.mark.parametrize("change", ["heartbeat","owner","journal","quantity","reused_revision","regression","real"])
+def test_rebind_prior_decision_only_on_unchanged_economics(tmp_path, monkeypatch, change):
+    from contextlib import nullcontext
+    from stockagent.live import tw_day_trade_service_sync as sync
+
+    prior = dict(state_revision=10,engine_run_id="owner",journal_generations={"fills":[1]},durability_ack={"id":"a"})
+    next_ack = dict(prior,state_revision=11,durability_ack={"id":"b"})
+    original = dict(quantity=1000,engine_status="waiting")
+    current = dict(original,engine_status="ready")
+    if change=="owner": next_ack["engine_run_id"]="other"
+    if change=="journal": next_ack["journal_generations"]={"fills":[2]}
+    if change=="quantity": current["quantity"]=999
+    if change=="reused_revision": next_ack["state_revision"]=10
+    if change=="regression": next_ack["state_revision"]=9
+    state=dict(simulation_only=True,production_order_possible=change=="real",modes={"m":current})
+    monkeypatch.setattr(sync,"captured_paper_read_guard",lambda *a,**kw: nullcontext(next_ack))
+    monkeypatch.setattr(sync,"captured_paper_object",lambda path:state)
+    monkeypatch.setattr(batch,"_quiet_restart_financial_witness",lambda live,ack,*a,**kw:ack)
+    def check():
+        return batch._recapture_quiet_witness(tmp_path,prior,{},market="m",original_mode=original)
+    if change=="heartbeat":
+        assert check() is next_ack
+    else:
+        with pytest.raises(ValueError,match="economic scope"):
+            check()
 
 
 @pytest.mark.parametrize("state", ["quiet", "no_ack", "unreconciled", "new_commit", "moves_during_read", "later_trade"])

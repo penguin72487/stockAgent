@@ -27,6 +27,22 @@ def sample(tmp_path):
     return root
 
 
+def test_large_member_progress_does_not_claim_unverified_bytes(tmp_path, monkeypatch):
+    monkeypatch.setattr(recovery, "_PROGRESS_BYTES", 8 << 20)
+    root = tmp_path / "original"
+    root.mkdir()
+    payload = b"A" * (9 << 20)
+    (root / "signals.jsonl").write_bytes(payload)
+    seen = []
+    manifest = recovery.prepare_archive(root, tmp_path / "archive", progress=seen.append)
+    for phase in ("packing", "independent_readback"):
+        rows = [r for r in seen if r["phase"] == phase]
+        assert rows[0]["completed_bytes"] == 0
+        assert rows[0]["member_bytes"] == 8 << 20
+        assert rows[0]["member_size"] == rows[-1]["completed_bytes"] == len(payload)
+    assert manifest["files"]["signals.jsonl"]["sha256"] == hashlib.sha256(payload).hexdigest()
+
+
 def test_compact_capacity_accounts_only_stored_extents_without_underestimating_block_alignment():
     prefix = (154 << 30) + 13
     observation = {"stored_bytes": 4090 + 512, "logical_bytes": prefix + 4090 + 512,

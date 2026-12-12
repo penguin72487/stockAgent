@@ -48,6 +48,14 @@ def _cash_closes(root, day, generation):
 
     path = root / "marks.jsonl"
     rows = _rows_for_sessions(path, [day], None, recorded_at_fallback=True).get(day, ())
+    result = verified_cash_closes(rows, day)
+    if _signature(path) != generation:
+        raise OSError("cash marks changed during close lookup")
+    return result
+
+
+def verified_cash_closes(rows, day):
+    """One exact cash observation per clock; duplicates are not a complete grid."""
     grouped = defaultdict(dict)
     bad = set()
     for r in rows:
@@ -56,16 +64,17 @@ def _cash_closes(root, day, generation):
         market, minute = r.get("market"), r.get("minute")
         values = tuple(r.get(k) for k in ("total_equity_twd", "cumulative_realized_net_pnl_twd",
                                           "open_net_liquidation_pnl_twd", "initial_capital_twd", "open_position_count"))
+        if not isinstance(market, str) or not isinstance(minute, str):
+            continue
         if type(values[-1]) is not int or values[-1] != 0 or any(
             type(v) not in (int, float) or not math.isfinite(v) for v in values[:-1]
-        ) or values[2] != 0 or (minute in grouped[market] and grouped[market][minute] != values):
+        ) or values[2] != 0 or minute in grouped[market]:
             bad.add(market)
         grouped[market][minute] = values
-    if _signature(path) != generation:
-        raise OSError("cash marks changed during close lookup")
     first = datetime.combine(date.fromisoformat(day), time(9, 1), TAIPEI)
-    grid = [(first + timedelta(minutes=i)).isoformat(timespec="minutes") for i in range(270)]
-    return {m: rows[grid[-1]] for m, rows in grouped.items() if m not in bad and set(rows) == set(grid)}
+    grid = {(first + timedelta(minutes=i)).isoformat(timespec="minutes") for i in range(270)}
+    last = (first + timedelta(minutes=269)).isoformat(timespec="minutes")
+    return {m: values[last] for m, values in grouped.items() if m not in bad and values.keys() == grid}
 
 
 def closed_mode_summaries(root, day, modes, *, observed):

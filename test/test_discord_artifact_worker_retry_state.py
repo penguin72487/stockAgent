@@ -35,6 +35,20 @@ def test_actual_writer_collision_retries_only_current_cache_mode_without_stealin
             runner._read_postclose_cache_with_writer_retry(bot,cfg,budget,allow_wait=lambda:allowed)
         assert calls==['original']
 
+def test_postclose_unlock_at_protected_window_does_not_resume_inference(tmp_path, monkeypatch):
+    calls, runways = [], iter((True, False))
+    def collide(cfg):
+        calls.append(cfg.market)
+        raise TWPublicSourceUpdatePending(tmp_path, tmp_path / "writer.lock")
+    bot = SimpleNamespace(_run_completed_session_signal_cache_sync=collide,
+                          _tw_public_refresh_in_progress=lambda:False)
+    monkeypatch.setattr(runner.time, "sleep", lambda _: None)
+    with pytest.raises(TWPublicSourceUpdatePending):
+        runner._read_postclose_cache_with_writer_retry(
+            bot, SimpleNamespace(market="test"), [60.], allow_wait=lambda:next(runways))
+    assert calls == ["test"]
+
+
 _REAL_WAIT_FOR_TW_PUBLIC_REFRESH = runner._wait_for_tw_public_refresh
 
 
