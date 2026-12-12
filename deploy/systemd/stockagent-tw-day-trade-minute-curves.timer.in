@@ -2,12 +2,15 @@
 Description=Keep TW day-trade replay curves at one-minute grain
 
 [Timer]
-# Week-based calendar points avoid competing with the protected live window.
-OnCalendar=Mon..Fri *-*-* 05:30:00 Asia/Taipei
+# Resume recently closed sessions across midnight, downtime and weekends.
+# The owner still independently checks the official calendar and live priority.
+OnCalendar=*-*-* 00:15:00 Asia/Taipei
+OnCalendar=*-*-* 02:30:00 Asia/Taipei
+OnCalendar=*-*-* 05:30:00 Asia/Taipei
 OnCalendar=Mon..Fri *-*-* 07:30:00 Asia/Taipei
-OnCalendar=Mon..Fri *-*-* 14:35:00 Asia/Taipei
-OnCalendar=Mon..Fri *-*-* 15:30:00 Asia/Taipei
-OnCalendar=Mon..Fri *-*-* 18:00:00 Asia/Taipei
+OnCalendar=Mon..Fri *-*-* 14:31:00 Asia/Taipei
+OnCalendar=Mon..Fri *-*-* 15..23:00,15,30,45:00 Asia/Taipei
+OnCalendar=Sat,Sun *-*-* 10,14,18,22:15:00 Asia/Taipei
 AccuracySec=1s
 RandomizedDelaySec=0
 Persistent=true

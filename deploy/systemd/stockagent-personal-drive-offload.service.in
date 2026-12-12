@@ -1,0 +1,15 @@
+[Unit]
+Description=Upload the enrolled private D working copy and reclaim SHA-verified files
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/stockagent/personal-drive-offload-v1/enrollment.json
+ConditionPathExists=!/var/lib/stockagent/personal-drive-offload-v1/completed.json
+
+[Service]
+Type=oneshot
+WorkingDirectory=__REPO_ROOT__
+UMask=0077
+ExecStart=/bin/bash __REPO_ROOT__/scripts/run_authority_storage_operation.sh scripts/run_personal_drive_offload.py
+TimeoutStartSec=9h
+TimeoutStopSec=45s
+KillMode=control-group

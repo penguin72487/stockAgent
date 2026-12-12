@@ -10,6 +10,7 @@ Group=@SERVICE_GROUP@
 WorkingDirectory=@REPO_ROOT@
 Environment="HOME=@SERVICE_HOME@"
 ExecStart=/usr/bin/bash -lc 'source "@REPO_ROOT@/scripts/runtime_env.sh" && run_fintech_python -m scripts.snapshot_finmind_quota'
+TimeoutStartSec=55s
 Nice=10
 CPUWeight=20
 IOWeight=20

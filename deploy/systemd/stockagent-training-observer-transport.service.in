@@ -1,0 +1,30 @@
+[Unit]
+Description=Share the enrolled StockAgent training observer SSH connection
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=__REPO_ROOT__
+EnvironmentFile=/etc/stockagent/training-monitor.env
+EnvironmentFile=__OBSERVER_ENV__
+EnvironmentFile=-__TRANSPORT_ENV__
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/bash -c 'source __REPO_ROOT__/scripts/runtime_env.sh && exec_fintech_python __REPO_ROOT__/scripts/run_training_observer_transport.py'
+RuntimeDirectory=stockagent-training-observer-transport
+RuntimeDirectoryMode=0700
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=8
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

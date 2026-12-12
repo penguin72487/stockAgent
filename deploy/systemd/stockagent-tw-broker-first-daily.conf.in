@@ -1,0 +1,4 @@
+# Opt in only on the verified, continually running simulation engine. This
+# does not select live trading, grant a login or certify any day's account.
+[Service]
+Environment="STOCKAGENT_TW_STOCK_BROKER_FIRST_DAILY_FROM=2026-12-14"

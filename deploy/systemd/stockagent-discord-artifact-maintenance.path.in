@@ -3,6 +3,9 @@ Description=Refresh Discord post-close cache on accepted close or eligibility re
 
 [Path]
 PathChanged=@REPO_ROOT@/artifacts/data_refresh/tw_public/completed_session/latest.json
+# The four Factorized consumers can still be waiting after the completed-close receipt.
+# Watch the producer's atomically replaced, committed generation pointer, not partial blocks or progress.
+PathChanged=@REPO_ROOT@/artifacts/data_preparation/tw_factorized_scale_cash_live_v1/current
 # Canonical live rule root, matching the eligibility publisher's default.
 # Watch committed source files, not its periodic waiting/heartbeat receipt.
 # The cache-only owner still applies its close, source and opening guards.

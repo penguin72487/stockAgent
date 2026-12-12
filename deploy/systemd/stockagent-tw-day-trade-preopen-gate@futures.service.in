@@ -1,0 +1,16 @@
+[Unit]
+Description=Observe native optional TW futures preview capability and first-print receipt without broker access
+# Ordering does not pull the trading owner up or restart it if it is stopped.
+After=stockagent-tw-day-trade-simulation.service
+
+[Service]
+Type=oneshot
+User=@SERVICE_USER@
+Group=@SERVICE_GROUP@
+WorkingDirectory=@REPO_ROOT@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/bash -lc 'source scripts/runtime_env.sh && run_fintech_python -B scripts/check_tw_day_trade_preopen_readiness.py --futures-preview-probe artifacts/data_refresh/tw_public/futures_preopen_gate/latest.json'
+PrivateNetwork=yes
+PrivateTmp=yes
+NoNewPrivileges=true
+TimeoutStartSec=45s

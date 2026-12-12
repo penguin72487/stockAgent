@@ -1,11 +1,14 @@
 [Unit]
-Description=Arm and audit every TW opening with immutable 11-second assessments
+Description=Arm TW opening deadlines and join native execution with public paint evidence
 
 [Timer]
 OnCalendar=*-*-* 08:55:00 Asia/Taipei
 OnCalendar=*-*-* 09:00:11 Asia/Taipei
 OnCalendar=*-*-* 09:00:31 Asia/Taipei
 OnCalendar=*-*-* 09:01:00 Asia/Taipei
+# The 08:58:30 browser owner observes for 15 min. Join completed paint evidence
+# promptly; never rewrite an earlier immutable deadline assessment.
+OnCalendar=*-*-* 09:16:00 Asia/Taipei
 OnCalendar=*-*-* 10:31:00 Asia/Taipei
 OnCalendar=*-*-* 13:40:00 Asia/Taipei
 OnCalendar=*-*-* 15:10:00 Asia/Taipei

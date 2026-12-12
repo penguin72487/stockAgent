@@ -23,8 +23,8 @@ ExecStart=/usr/bin/bash "@REPO_ROOT@/scripts/run_tw_public_0830_check.sh"
 # The Discord scheduler and paper executor retain the more urgent -5 nice
 # level.  Resource weights arbitrate contention rather than imposing a quota.
 Nice=0
-CPUWeight=5000
-IOWeight=5000
+CPUWeight=10000
+IOWeight=10000
 MemoryAccounting=true
 # Do not block required inputs with the bulk-acquisition capacity policy.
 MemoryHigh=infinity

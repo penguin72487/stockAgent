@@ -1,0 +1,12 @@
+[Unit]
+Description=Read back all three downloader families after market-data windows
+
+[Timer]
+OnCalendar=*-*-* 05:15:00 Asia/Taipei
+OnCalendar=*-*-* 15:10:00 Asia/Taipei
+AccuracySec=1min
+Persistent=true
+Unit=stockagent-downloader-function-audit.service
+
+[Install]
+WantedBy=timers.target

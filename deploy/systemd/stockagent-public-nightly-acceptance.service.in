@@ -1,0 +1,12 @@
+[Unit]
+Description=Audit eight real public TW dashboard modes in one browser tab
+After=network-online.target stockagent-public-dashboards.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=__REPO_ROOT__
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=STOCKAGENT_TW_UI_POSITIVE_SESSION=2026-11-27
+ExecStart=/usr/bin/bash -lc 'source scripts/runtime_env.sh && run_fintech_python -B scripts/audit_public_tw_dashboard_nightly.py'
+TimeoutStartSec=8min
+SuccessExitStatus=75

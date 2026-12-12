@@ -1,0 +1,13 @@
+[Unit]
+Description=Verify the dedicated StockAgent Google Drive OAuth credential
+ConditionPathExists=/var/lib/stockagent/drive-migration/oauth-dedicated/folder.json
+After=network-online.target stockagent-e-workspace-mount.service
+Wants=network-online.target
+Requires=stockagent-e-workspace-mount.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/stockAgent
+ExecStart=/bin/bash /root/stockAgent/scripts/run_authority_storage_operation.sh scripts/run_drive_migration_spool.py --oauth-cutover
+UMask=0077
+TimeoutStartSec=15min

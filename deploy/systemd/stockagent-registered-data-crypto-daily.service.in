@@ -1,0 +1,22 @@
+[Unit]
+Description=StockAgent Binance, OKX and Bybit UTC daily bar projection
+Wants=time-sync.target
+After=time-sync.target
+
+[Service]
+Type=oneshot
+Slice=stockagent-heavy-data.slice
+User=@SERVICE_USER@
+Group=@SERVICE_GROUP@
+WorkingDirectory=@REPO_ROOT@
+Environment="HOME=@SERVICE_HOME@"
+Environment="PYTHONUNBUFFERED=1"
+ExecCondition=/usr/bin/bash "@REPO_ROOT@/scripts/run_outside_tw_opening_resource_window.sh"
+ExecStart=/usr/bin/bash "@REPO_ROOT@/scripts/run_registered_data_refresh.sh" crypto-daily
+# Exit 75 covers a temporary storage admission or source-lock wait.
+RestartForceExitStatus=75
+RestartSec=2min
+Nice=10
+CPUWeight=20
+IOWeight=20
+TimeoutStartSec=8min

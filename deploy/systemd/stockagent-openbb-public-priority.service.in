@@ -3,6 +3,9 @@ Description=Reconcile public macro followups into the existing OpenBB archive
 
 [Service]
 Type=oneshot
+SuccessExitStatus=75
+RestartForceExitStatus=75
+RestartSec=30s
 User=@SERVICE_USER@
 Group=@SERVICE_GROUP@
 WorkingDirectory=@REPO_ROOT@

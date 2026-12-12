@@ -1,0 +1,19 @@
+[Unit]
+Description=Retire exact reviewed E benchmark copies and retain their acceptance summaries
+Requires=stockagent-e-workspace-mount.service
+After=stockagent-e-workspace-mount.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/stockAgent
+ExecStart=/bin/bash -c 'source scripts/runtime_env.sh; run_fintech_python scripts/discard_local_testing_artifacts.py --policy configs/data_sync/workspace_benchmark_disposition_20261116_v3.json --state service_data/operations/workspace-benchmark-discard-20261116-v3 --apply --watch'
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=60
+TimeoutStartSec=infinity
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+
+[Install]
+WantedBy=multi-user.target

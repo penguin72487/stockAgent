@@ -1,0 +1,23 @@
+[Unit]
+Description=Read live StockAgent trainers on the local and enrolled remote nodes
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=__REPO_ROOT__
+Environment="PYTHONDONTWRITEBYTECODE=1" "CUDA_VISIBLE_DEVICES=" "OMP_NUM_THREADS=1" "OPENBLAS_NUM_THREADS=1"
+EnvironmentFile=/etc/stockagent/training-monitor.env
+StateDirectory=stockagent-training-monitor
+StateDirectoryMode=0700
+ExecStart=/usr/bin/bash -c 'source __REPO_ROOT__/scripts/runtime_env.sh && exec_fintech_python __REPO_ROOT__/scripts/refresh_training_live.py --local penguin --remote vastai1T "$$STOCKAGENT_TRAINING_MONITOR_SSH_TARGET" "$$STOCKAGENT_TRAINING_MONITOR_SSH_PORT" "$$STOCKAGENT_TRAINING_MONITOR_SSH_IDENTITY" /root/stockAgent'
+TimeoutStartSec=28s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

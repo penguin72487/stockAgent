@@ -1,0 +1,11 @@
+[Unit]
+Description=Continue pending local source conversions after capacity or writer waits
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=60s
+AccuracySec=5s
+Unit=stockagent-source-working-migration.service
+
+[Install]
+WantedBy=timers.target

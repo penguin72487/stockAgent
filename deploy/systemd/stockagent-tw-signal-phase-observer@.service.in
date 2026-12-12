@@ -1,0 +1,25 @@
+[Unit]
+Description=Observe actual public TW paper signal phase %i (read-only)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=@SERVICE_USER@
+Group=@SERVICE_GROUP@
+WorkingDirectory=@REPO_ROOT@
+Environment="HOME=@SERVICE_HOME@"
+RuntimeDirectory=stockagent-tw-signal-phase-observer-%i
+RuntimeDirectoryMode=0700
+Environment="TMPDIR=/run/stockagent-tw-signal-phase-observer-%i"
+ExecStart=/usr/bin/bash -lc 'source "@REPO_ROOT@/scripts/runtime_env.sh" && run_fintech_python -m scripts.observe_tw_day_trade_signal_phases "%i"'
+TimeoutStartSec=11h
+KillMode=control-group
+Nice=10
+CPUWeight=10
+IOWeight=10
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+ReadWritePaths=@REPO_ROOT@/artifacts/operations
+UMask=0077

@@ -1,0 +1,11 @@
+[Unit]
+Description=Process resumable day-trade explanation packets away from the trading window
+
+[Timer]
+OnCalendar=*-*-* 00..07,14..23:00/5:00 Asia/Taipei
+Unit=stockagent-tw-score-attribution.service
+AccuracySec=15s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

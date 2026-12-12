@@ -1,0 +1,10 @@
+[Unit]
+Description=Update FinLab workload after the minute quota sample
+
+[Timer]
+OnCalendar=*-*-* *:*:20 Asia/Taipei
+AccuracySec=1s
+Unit=stockagent-finlab-workload.service
+
+[Install]
+WantedBy=timers.target

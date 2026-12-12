@@ -21,10 +21,20 @@
 		timeouts {
 			read_body 10s
 			read_header 5s
-			write 30s
+			# Includes upstream wait: large verified history may need >30s.
+			write 120s
 			idle 2m
 		}
 	}
+}
+
+# The sole public listener briefly disappears during a fenced service swap.
+# Retry transport failures for read-only visitors; never retry a returned
+# application status, change identities, or serve a fabricated cached result.
+(public_reader_handoff) {
+	lb_try_duration 15s
+	lb_try_interval 250ms
+	lb_retry_match method GET HEAD
 }
 
 http://penguin72487.dpdns.org {
@@ -43,7 +53,8 @@ http://penguin72487.dpdns.org {
 		X-Permitted-Cross-Domain-Policies "none"
 		Permissions-Policy "accelerometer=(), autoplay=(), camera=(), display-capture=(), encrypted-media=(), fullscreen=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), picture-in-picture=(), publickey-credentials-get=(), screen-wake-lock=(), usb=(), web-share=()"
 		X-Robots-Tag "noindex, nofollow, noarchive"
-		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; font-src 'self'; media-src 'none'; frame-src 'none'; worker-src 'none'; manifest-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src-attr 'none'; style-src-attr 'none'"
+		# Preserve the upstream per-response CSP nonce; retain a strict fallback.
+		?Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; font-src 'self'; media-src 'none'; frame-src 'none'; worker-src 'none'; manifest-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src-attr 'none'; style-src-attr 'none'"
 	}
 
 	@write_methods not method GET HEAD
@@ -53,7 +64,23 @@ http://penguin72487.dpdns.org {
 	header @public_identity Content-Type application/json
 	respond @public_identity `{"role":"public-anonymous","authentication":"none"}` 200
 
+	# Full financial history may need a verified cold index, even for one day.
+	# Compact status and recent execution retain the ordinary deadline.
+	@tw_archive_reads path /tw-day-trade/api/history /tw-overnight/api/history /tw-day-trade/api/signals /tw-overnight/api/signals /tw-day-trade/api/positions /tw-overnight/api/positions /tw-day-trade/api/events /tw-overnight/api/events
+	reverse_proxy @tw_archive_reads 127.0.0.1:8770 {
+		import public_reader_handoff
+		header_up X-WireGuard-Identity public-anonymous
+		header_up -X-WireGuard-Device
+		header_up -X-WireGuard-Role
+		transport http {
+			dial_timeout 2s
+			response_header_timeout 90s
+			keepalive 30s
+		}
+	}
+
 	reverse_proxy 127.0.0.1:8770 {
+		import public_reader_handoff
 		header_up X-WireGuard-Identity public-anonymous
 		header_up -X-WireGuard-Device
 		header_up -X-WireGuard-Role

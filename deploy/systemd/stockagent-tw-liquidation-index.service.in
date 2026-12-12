@@ -1,0 +1,18 @@
+[Unit]
+Description=Check official free court and ombudsman sources for private TAIFEX research
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=__REPO_ROOT__
+ExecStart=/bin/bash -c 'source scripts/runtime_env.sh && run_fintech_python -B scripts/refresh_tw_liquidation_index.py'
+TimeoutStartSec=5h40min
+SuccessExitStatus=75
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=__REPO_ROOT__/artifacts/data_quality/tw_liquidation_index /dev/shm

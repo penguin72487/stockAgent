@@ -14,6 +14,7 @@ Environment="OMP_NUM_THREADS=1"
 Environment="OPENBLAS_NUM_THREADS=1"
 UMask=0077
 ExecStart=/usr/bin/bash -c 'source "@REPO_ROOT@/scripts/runtime_env.sh"; run_fintech_python -m downloader.download_keyed_public_catalogs --execute --max-requests 12 --max-response-mb 16 --min-free-gb 20'
+SuccessExitStatus=75
 Nice=15
 CPUWeight=10
 IOWeight=10

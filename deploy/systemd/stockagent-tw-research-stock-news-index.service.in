@@ -1,0 +1,19 @@
+[Unit]
+Description=Refresh the private Taiwan stock research headline index from local receipts
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=__REPO_ROOT__
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/bash -c 'source scripts/runtime_env.sh; exec_fintech_python -B -m scripts.index_tw_research_stock_news'
+TimeoutStartSec=45min
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=__REPO_ROOT__/service_data/tw_research_stock_news
+InaccessiblePaths=-__REPO_ROOT__/.env -/root/.ssh
+IPAddressDeny=any

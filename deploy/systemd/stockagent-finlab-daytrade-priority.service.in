@@ -14,7 +14,7 @@ Environment="PYTHONUNBUFFERED=1"
 ExecStart=/usr/bin/bash "@REPO_ROOT@/scripts/run_finlab_daytrade_priority.sh" sync
 SuccessExitStatus=75
 Nice=-3
-CPUWeight=5000
-IOWeight=5000
+CPUWeight=10000
+IOWeight=10000
 OOMScoreAdjust=-250
 TimeoutStartSec=4h

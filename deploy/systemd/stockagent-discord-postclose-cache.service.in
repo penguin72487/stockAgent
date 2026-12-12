@@ -19,8 +19,8 @@ KillMode=control-group
 # This bounded cache is the latency-sensitive bridge between an accepted
 # official close and Discord.  Formal history remains in the low-priority unit.
 Nice=0
-CPUWeight=100
-IOWeight=100
+CPUWeight=10000
+IOWeight=10000
 OOMScoreAdjust=0
 
 [Install]

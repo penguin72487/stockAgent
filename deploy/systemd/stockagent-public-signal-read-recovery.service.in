@@ -1,0 +1,25 @@
+[Unit]
+Description=Recover only missing public signal read models from the exact immutable journal generation
+After=stockagent-service-layout.service
+StartLimitIntervalSec=1h
+StartLimitBurst=2
+# No Before/After relation to the gateway: other pages and live references
+# must not wait for a complete year of private Parquets to be restored.
+
+[Service]
+Type=oneshot
+WorkingDirectory=__REPO_ROOT__
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+CacheDirectory=stockagent-public-dashboards
+CacheDirectoryMode=0700
+StateDirectory=stockagent-public-dashboards
+StateDirectoryMode=0700
+ExecStart=/usr/bin/bash -lc 'source scripts/runtime_env.sh && run_fintech_python -B scripts/maintain_public_signal_read_model.py restore --native'
+TimeoutStartSec=4min
+Restart=on-failure
+RestartSec=2min
+Nice=5
+
+[Install]
+WantedBy=stockagent-public-dashboards.service

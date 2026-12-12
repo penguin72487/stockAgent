@@ -1,0 +1,13 @@
+{
+  "name": "StockAgent Worker Probe v1",
+  "image_path_tag": "vastai/pytorch:2.11.0-cu128-cuda-12.9-mini-py312-2026-11-20",
+  "registry_amd64_manifest_sha256": "cf36b892a05d56bf30a11bd149704b317edfc88cab73c0f120802e2cd0bb7718",
+  "launch_mode": "SSH only",
+  "visibility": "Private",
+  "additional_ports": [],
+  "image_python": "/venv/main/bin/python",
+  "torch_version": "2.11.0",
+  "torch_cuda": "12.8",
+  "workspace": "/workspace",
+  "log_directory": "/var/lib/stockagent-vast-worker"
+}

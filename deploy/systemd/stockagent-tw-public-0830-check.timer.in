@@ -2,6 +2,10 @@
 Description=Accept the mutable Taiwan official-data live root before 08:30
 
 [Timer]
+# Rebuild and audit the prior completed session before 08:30. The measured
+# cold path took 18m36s once the roster was available. The later slots still
+# recheck the same-session eligibility, exact source versions and freeze.
+OnCalendar=Mon..Fri *-*-* 07:25:00 Asia/Taipei
 OnCalendar=Mon..Fri *-*-* 08:00:00 Asia/Taipei
 OnCalendar=Mon..Fri *-*-* 08:15:00 Asia/Taipei
 OnCalendar=Mon..Fri *-*-* 08:20:00 Asia/Taipei

@@ -1,8 +1,10 @@
 [Unit]
-Description=Continuously verify the unattended Taiwan day-trade contract on weekdays
+Description=Verify Taiwan trading phases and keep the public day-trade dashboard supervised off-session
 
 [Timer]
 OnCalendar=Mon..Fri *-*-* *:*:00 Asia/Taipei
+OnCalendar=Sat..Sun *-*-* *:0/5:30 Asia/Taipei
+OnBootSec=90s
 AccuracySec=1s
 RandomizedDelaySec=0
 Persistent=true

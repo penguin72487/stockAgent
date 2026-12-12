@@ -1,0 +1,11 @@
+[Unit]
+Description=Resume the private Drive migration staging queue
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=60s
+AccuracySec=1s
+Unit=stockagent-drive-migration-spool.service
+
+[Install]
+WantedBy=timers.target

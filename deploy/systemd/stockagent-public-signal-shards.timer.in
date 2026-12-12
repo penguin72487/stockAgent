@@ -1,0 +1,12 @@
+[Unit]
+Description=Reconcile sealed TW minute-dashboard signal details outside market hours
+
+[Timer]
+OnCalendar=*-*-* 00:35:00 Asia/Taipei
+OnCalendar=*-*-* 21:15:00 Asia/Taipei
+AccuracySec=15s
+Persistent=true
+Unit=stockagent-public-signal-shards.service
+
+[Install]
+WantedBy=timers.target

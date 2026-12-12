@@ -1,0 +1,13 @@
+[Unit]
+Description=Recheck Taiwan trading membership when the accepted share-replacement catalog changes
+After=stockagent-service-layout.service
+
+[Path]
+# Only the accepted source receipt; attempts, raw files and universe outputs
+# must not create a self-triggering retry loop.
+PathChanged=/srv/stockagent-live/data_tw_public/tw_share_replacement_reference.summary.json
+PathChanged=/srv/stockagent-live/data_tw_public/execution_actions/tw_share_replacement_reference.summary.json
+Unit=stockagent-tw-trading-universe.service
+
+[Install]
+WantedBy=multi-user.target

@@ -3,8 +3,9 @@ Description=Refresh staged cold object metadata attribution
 
 [Timer]
 OnBootSec=4min
-OnUnitInactiveSec=1min
-AccuracySec=10s
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+Persistent=true
 Unit=stockagent-staged-cold-attribution.service
 
 [Install]

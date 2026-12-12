@@ -1,5 +1,5 @@
 [Unit]
-Description=Hourly Shioaji version check and daily 05:30 Taipei SDK maintenance
+Description=Hourly closed-market Shioaji release check and 05:30 Taipei maintenance
 
 [Timer]
 OnCalendar=*-*-* *:40:00 Asia/Taipei

@@ -1,5 +1,5 @@
 [Unit]
-Description=Archive the reviewed offline replay pairs to D and retire their C hardlinks
+Description=Archive reviewed C offline candidates through E to D and retire exact old names
 Requires=stockagent-e-workspace-mount.service
 After=stockagent-e-workspace-mount.service
 

@@ -1,0 +1,16 @@
+[Unit]
+Description=Verify and repair only missing or changed closed TW public signal shards
+After=stockagent-service-layout.service
+
+[Service]
+Type=oneshot
+CacheDirectory=stockagent-public-dashboards
+CacheDirectoryMode=0700
+WorkingDirectory=__REPO_ROOT__
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=STOCKAGENT_PUBLIC_CLOSED_READ_MODEL=1
+StateDirectory=stockagent-public-dashboards
+StateDirectoryMode=0700
+ExecStart=/usr/bin/bash -lc 'source scripts/runtime_env.sh && run_fintech_python -B scripts/reconcile_public_signal_shards.py'
+TimeoutStartSec=90min
+SuccessExitStatus=75

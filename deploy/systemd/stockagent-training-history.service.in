@@ -1,0 +1,27 @@
+[Unit]
+Description=Project StockAgent completed training history
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=__REPO_ROOT__
+EnvironmentFile=/etc/stockagent/training-monitor.env
+Environment="PYTHONDONTWRITEBYTECODE=1" "MPLBACKEND=Agg" "POLARS_MAX_THREADS=2" "OMP_NUM_THREADS=1" "OPENBLAS_NUM_THREADS=1"
+StateDirectory=stockagent-training-history
+StateDirectoryMode=0700
+ExecStart=/usr/bin/bash -c 'source __REPO_ROOT__/scripts/runtime_env.sh && exec_fintech_python __REPO_ROOT__/scripts/refresh_training_history.py --target "$$STOCKAGENT_TRAINING_MONITOR_SSH_TARGET" --port "$$STOCKAGENT_TRAINING_MONITOR_SSH_PORT" --identity "$$STOCKAGENT_TRAINING_MONITOR_SSH_IDENTITY" --include-bulk'
+TimeoutStartSec=2700s
+UMask=0077
+Nice=8
+IOWeight=40
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=-/srv/stockagent-packed/.local-state/locks/publish-retention-global.lock
+ReadWritePaths=/srv/stockagent-workspace/.training-history
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

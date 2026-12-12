@@ -17,5 +17,5 @@ IOWeight=1
 IOSchedulingClass=idle
 MemoryHigh=192M
 MemoryMax=256M
-TimeoutStartSec=600
+TimeoutStartSec=1h
 

@@ -4,7 +4,11 @@ Description=Periodically refresh the D backup catalog classification
 [Timer]
 OnBootSec=8min
 OnUnitActiveSec=6h
-RandomizedDelaySec=2min
+OnUnitInactiveSec=1min
+AccuracySec=1s
+# A protected daytime attempt does no heavy scan; resume the same owner after close.
+OnCalendar=*-*-* 13:31:00 Asia/Taipei
+RandomizedDelaySec=5s
 Persistent=true
 
 [Install]

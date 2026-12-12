@@ -1,0 +1,22 @@
+[Unit]
+Description=Catch up free official ETF holdings through the TW public catalog owner
+Wants=network-online.target time-sync.target stockagent-tw-etf-financial-statements.service
+After=network-online.target time-sync.target local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=__REPO_ROOT__
+Environment="HOME=/root"
+Environment="PYTHONUNBUFFERED=1"
+ExecCondition=/usr/bin/bash __REPO_ROOT__/scripts/run_outside_tw_opening_resource_window.sh --minimum-runway-minutes 10 --official-calendar-root /srv/stockagent-live/data_tw_public
+ExecStart=/usr/bin/bash __REPO_ROOT__/scripts/run_tw_public_official_catalogs.sh --etf-history-round
+TimeoutStartSec=20min
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=__REPO_ROOT__/artifacts /srv/stockagent-live/data_tw_public /srv/stockagent-live/.locks /srv/stockagent-packed
+InaccessiblePaths=-/root/.ssh -/root/.codex -__REPO_ROOT__/.env -__REPO_ROOT__/.env.trade -__REPO_ROOT__/.env.futures

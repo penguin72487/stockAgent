@@ -1,0 +1,18 @@
+[Unit]
+Description=Independently verify and seal only new closed TW paper signal bytes
+After=stockagent-e-workspace-mount.service
+Wants=stockagent-e-workspace-mount.service
+ConditionPathExists=@TIER_WORK@/activation.json
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO_ROOT@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/bash -lc 'source "@REPO_ROOT@/scripts/runtime_env.sh" && exec_fintech_python -B -m scripts.rotate_tw_day_trade_closed_signals --work "@TIER_WORK@" --apply'
+# Independent E -> D handoff. A busy D does not undo a committed C/E seal.
+ExecStartPost=-/usr/bin/bash -lc 'source "@REPO_ROOT@/scripts/runtime_env.sh" && exec_fintech_python -B -m scripts.publish_tw_closed_signal_history --work "@TIER_WORK@" --apply'
+ExecStartPost=-/usr/bin/bash -lc 'source "@REPO_ROOT@/scripts/runtime_env.sh" && exec_fintech_python -B -m scripts.retire_tw_signal_tier_original --work "@TIER_WORK@" --opening-readback "@OPENING_READBACK@" --scheduled'
+ExecStopPost=/usr/bin/bash -lc 'source "@REPO_ROOT@/scripts/runtime_env.sh" && exec_fintech_python -B -m scripts.rotate_tw_day_trade_closed_signals --work "@TIER_WORK@" --resume-owner'
+TimeoutStartSec=20min
+SuccessExitStatus=75
+UMask=0077

@@ -1,0 +1,20 @@
+[Unit]
+Description=Project FinLab workload from local receipts and quota samples
+Requires=stockagent-service-layout.service
+After=stockagent-service-layout.service root-stockAgent-data_finlab.mount
+
+[Service]
+Type=oneshot
+Slice=stockagent-heavy-data.slice
+User=@SERVICE_USER@
+Group=@SERVICE_GROUP@
+WorkingDirectory=@REPO_ROOT@
+Environment="HOME=@SERVICE_HOME@"
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/usr/bin/bash -c 'source scripts/runtime_env.sh && exec_fintech_python scripts/finlab_workload.py --sdk-cache-root "@SERVICE_HOME@/finlab_db"'
+Nice=10
+CPUWeight=20
+IOWeight=20
+UMask=0077
+RestrictAddressFamilies=AF_UNIX
+TimeoutStartSec=10min

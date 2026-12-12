@@ -10,6 +10,7 @@ Group=@SERVICE_GROUP@
 WorkingDirectory=@REPO_ROOT@
 Environment="HOME=@SERVICE_HOME@"
 ExecStart=/usr/bin/bash -lc 'source "@REPO_ROOT@/scripts/runtime_env.sh" && run_fintech_python -m scripts.audit_finmind_sponsor_overlap'
+TimeoutStartSec=10min
 Nice=15
 CPUWeight=10
 IOWeight=10

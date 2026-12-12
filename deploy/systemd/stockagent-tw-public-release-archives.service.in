@@ -8,6 +8,8 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
+NotifyAccess=all
+Environment=STOCKAGENT_TW_RELEASE_PROGRESS=1
 User=root
 Group=root
 WorkingDirectory=__REPO_ROOT__
@@ -19,6 +21,8 @@ ExecCondition=/usr/bin/bash __REPO_ROOT__/scripts/run_outside_tw_opening_resourc
 # the entire 07:00 release when the eligibility watcher briefly owns it.
 ExecStart=/usr/bin/bash -lc 'source scripts/runtime_env.sh && run_fintech_python scripts/refresh_tw_public_release_archives.py --output-dir /srv/stockagent-live/data_tw_public --auto-full-sunday'
 Restart=no
+# 76 preserves strict publication and waits for the next scheduled research attempt.
+SuccessExitStatus=75 76
 RestartForceExitStatus=75
 RestartSec=5s
 Nice=15
@@ -36,4 +40,8 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=__REPO_ROOT__/artifacts /srv/stockagent-live/data_tw_public /srv/stockagent-live/.locks
+# The publisher shares per-filesystem capacity leases with the other writers.
+# StateDirectory makes the same root writable under ProtectSystem=strict.
+StateDirectory=stockagent-capacity-0
+StateDirectoryMode=0700
 InaccessiblePaths=-/root/.ssh -/root/.codex -__REPO_ROOT__/.env -__REPO_ROOT__/.env.trade -__REPO_ROOT__/.env.futures

@@ -1,0 +1,13 @@
+[Unit]
+Description=Arm the public TW stock-futures reference observer before 08:45 Taipei
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 08:44:00 Asia/Taipei
+# A catch-up after boot cannot observe the original pre-phase document.
+Persistent=false
+AccuracySec=1s
+RandomizedDelaySec=0
+Unit=stockagent-tw-signal-phase-observer@futures_preopen.service
+
+[Install]
+WantedBy=timers.target

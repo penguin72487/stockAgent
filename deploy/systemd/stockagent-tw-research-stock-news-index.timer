@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh private stock news after local source receipts become available
+
+[Timer]
+OnCalendar=*-*-* *:04,19,34,49:00
+AccuracySec=30s
+Persistent=true
+Unit=stockagent-tw-research-stock-news-index.service
+
+[Install]
+WantedBy=timers.target

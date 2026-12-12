@@ -1,7 +1,8 @@
 [Unit]
-Description=Verify the StockAgent schedule clock at weekday market checkpoints
+Description=Verify the StockAgent clock at market checkpoints and through weekend recovery
 
 [Timer]
+OnBootSec=30s
 OnCalendar=Mon..Fri *-*-* 05:30:00 Asia/Taipei
 OnCalendar=Mon..Fri *-*-* 07:30:00 Asia/Taipei
 OnCalendar=Mon..Fri *-*-* 08:15:00 Asia/Taipei
@@ -10,6 +11,9 @@ OnCalendar=Mon..Fri *-*-* 08:55:00 Asia/Taipei
 OnCalendar=Mon..Fri *-*-* 09:05:00 Asia/Taipei
 OnCalendar=Mon..Fri *-*-* 13:20:00 Asia/Taipei
 OnCalendar=Mon..Fri *-*-* 13:30:00 Asia/Taipei
+# The weekday guardian verifies every minute. Without weekend observations a
+# Friday rate fault could remain stuck at 3/5 until Monday's preparation.
+OnCalendar=Sat..Sun *-*-* *:0/5:15 Asia/Taipei
 AccuracySec=1s
 RandomizedDelaySec=0
 Persistent=true

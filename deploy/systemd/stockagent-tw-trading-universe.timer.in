@@ -12,6 +12,12 @@ OnCalendar=*-*-* 08:55:00 Asia/Taipei
 # Only recover a missing same-day receipt after the protected opening window.
 # A valid existing scope stays immutable after the open.
 OnCalendar=*-*-* 09:15:00 Asia/Taipei
+# A transient failure at 09:15 otherwise leaves no clock-based retry until
+# tomorrow. A healthy accepted scope is reused; a newly acquired one keeps
+# its actual observation time and cannot repair the historical opening.
+OnCalendar=Mon..Fri *-*-* 09:45:00 Asia/Taipei
+OnCalendar=Mon..Fri *-*-* 10..12:15,45:00 Asia/Taipei
+OnCalendar=Mon..Fri *-*-* 13:15:00 Asia/Taipei
 AccuracySec=1s
 RandomizedDelaySec=0
 Persistent=true

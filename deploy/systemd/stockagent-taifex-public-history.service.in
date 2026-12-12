@@ -12,6 +12,7 @@ Environment="HOME=@SERVICE_HOME@"
 Environment="PYTHONUNBUFFERED=1"
 ExecStart="@REPO_ROOT@/scripts/run_downloader_with_release.sh" taifex-public-history /srv/stockagent-packed -- /usr/bin/bash "@REPO_ROOT@/scripts/run_taifex_public_history.sh"
 Nice=15
+SuccessExitStatus=75
 CPUWeight=10
 IOWeight=10
 TimeoutStartSec=6h

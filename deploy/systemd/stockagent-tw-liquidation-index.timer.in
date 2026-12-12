@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Taiwan forced-close evidence daily within the court delta window
+
+[Timer]
+OnCalendar=*-*-* 00:20:00 Asia/Taipei
+AccuracySec=1min
+Persistent=true
+Unit=stockagent-tw-liquidation-index.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=Resume fixed source working tables under original provider locks
+After=local-fs.target
+ConditionPathExists=/etc/stockagent/source-working-migration.env
+
+[Service]
+Type=oneshot
+WorkingDirectory=__REPO_ROOT__
+EnvironmentFile=/etc/stockagent/source-working-migration.env
+ExecStart=/usr/bin/bash __REPO_ROOT__/scripts/run_source_working_migration.sh
+SuccessExitStatus=75
+TimeoutStartSec=1800
+Nice=10
+IOWeight=20
+UMask=0077

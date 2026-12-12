@@ -1,5 +1,8 @@
 [Unit]
 Description=Snapshot allowlisted data-refresh and public-monitor state off request path
+Wants=stockagent-monitor-source-events.service
+# Keep status/progress publishing during observer enrollment. A missing
+# live barrier preserves the prior catalog clock and cannot certify freshness.
 
 [Service]
 Type=oneshot
@@ -9,6 +12,11 @@ Group=root
 WorkingDirectory=__REPO_ROOT__
 Environment="HOME=/root"
 Environment="PYTHONUNBUFFERED=1"
+Environment="STOCKAGENT_FEATURE_PUBLICATION_FORMAT=sqlite_v2"
+Environment="STOCKAGENT_BAR_CACHE_FORMAT=sqlite_v1"
+Environment="STOCKAGENT_MONITOR_RECORD_EVENTS=1"
+Environment="STOCKAGENT_FINMIND_MONITOR_EVENTS=1"
+Environment="STOCKAGENT_MONITOR_SOURCE_EVENTS_SOCKET=__REPO_ROOT__/artifacts/live/data_monitor/source_events.sock"
 Environment="OMP_NUM_THREADS=1"
 Environment="KMP_AFFINITY=disabled"
 ExecStart=/usr/bin/bash "__REPO_ROOT__/scripts/run_data_refresh_status_snapshot.sh"

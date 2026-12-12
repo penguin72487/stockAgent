@@ -1,0 +1,5 @@
+[Service]
+RuntimeDirectory=stockagent-daytrade-env
+RuntimeDirectoryMode=0700
+Environment=SHIOAJI_ENV_FILE=/run/stockagent-daytrade-env/engine.env
+ExecStartPre=/usr/bin/bash /usr/local/lib/stockagent-daytrade-env/prepare_tw_day_trade_env_view.sh __REPO_ROOT__ /run/stockagent-daytrade-env /usr/local/lib/stockagent-daytrade-env

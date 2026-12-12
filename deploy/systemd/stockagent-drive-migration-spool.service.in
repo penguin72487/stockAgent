@@ -1,0 +1,11 @@
+[Unit]
+Description=Stage verified StockAgent archives in the private Drive migration folder
+After=stockagent-e-workspace-mount.service stockagent-service-layout.service network-online.target
+Requires=stockagent-e-workspace-mount.service stockagent-service-layout.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=__REPO_ROOT__
+ExecStart=/bin/bash __REPO_ROOT__/scripts/run_authority_storage_operation.sh scripts/run_drive_migration_spool.py
+TimeoutStartSec=9h

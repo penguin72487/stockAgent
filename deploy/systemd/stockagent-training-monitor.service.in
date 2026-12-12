@@ -1,0 +1,36 @@
+[Unit]
+Description=Read the enrolled StockAgent remote training queue
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=__REPO_ROOT__
+Environment="PYTHONDONTWRITEBYTECODE=1"
+EnvironmentFile=/etc/stockagent/training-monitor.env
+StateDirectory=stockagent-training-monitor
+StateDirectoryMode=0700
+ExecStart=/usr/bin/bash -c 'source __REPO_ROOT__/scripts/runtime_env.sh && exec_fintech_python __REPO_ROOT__/scripts/refresh_training_monitor.py --target "$$STOCKAGENT_TRAINING_MONITOR_SSH_TARGET" --port "$$STOCKAGENT_TRAINING_MONITOR_SSH_PORT" --identity "$$STOCKAGENT_TRAINING_MONITOR_SSH_IDENTITY"'
+# Budget for the protected mount namespace, remote read and local publication.
+# The SSH data probe has its own 20-second deadline.
+TimeoutStartSec=90s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+Environment=STOCKAGENT_TRAINING_MIRROR_RESULTS=1
+ReadWritePaths=-__REPO_ROOT__/artifacts/markets/tw_futures_fold14_learned_budget_20261202_v1
+ReadWritePaths=-__REPO_ROOT__/artifacts/markets/tw_futures_fold14_transfer_20261203_v1
+ReadWritePaths=-__REPO_ROOT__/artifacts/markets/tw_futures_fold14_observed_gap_20261203_v1
+ReadWritePaths=-__REPO_ROOT__/artifacts/markets/tw_futures_fold14_feature_hierarchy_20261203_v1
+ReadWritePaths=-__REPO_ROOT__/artifacts/markets/tw_futures_fold14_hierarchy_gain_20261203_v1
+ReadWritePaths=-__REPO_ROOT__/artifacts/markets/tw_futures_fold14_learning_path_20261205_v1
+ReadWritePaths=-__REPO_ROOT__/artifacts/markets/tw_futures_fold14_routing_audit_20261206_v1
+ReadWritePaths=-__REPO_ROOT__/artifacts/markets/tw_futures_fold14_issuer_horizon_20261207_v1
+ReadWritePaths=-__REPO_ROOT__/artifacts/markets/tw_futures_fold14_one_lot_value_20261208_v1
+ReadWritePaths=-__REPO_ROOT__/artifacts/markets/tw_futures_fold14_advantage_book_20261208_v1
+ProtectHome=read-only
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

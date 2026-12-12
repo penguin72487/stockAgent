@@ -10,6 +10,17 @@ PathChanged=@REPO_ROOT@/data_tw_index_futures/shioaji_history/TXFR1/receipts
 # calendar. An atomic calendar publication should retry waiting_source without
 # waiting for the next scheduled sweep.
 PathChanged=@REPO_ROOT@/data_tw_public/twse_taiex_ohlc.summary.json
+# Wake on the original stock downloader's atomic completion receipt as well.
+# Current-session source validation and retry throttling remain in the owner.
+PathChanged=@REPO_ROOT@/data_tw_minute/shioaji_1m/download_summary.json
+# Retry on source commits, rather than waiting for the next timer slot.
+PathChanged=@REPO_ROOT@/data_tw_minute/shioaji_1m/symbols
+PathChanged=@REPO_ROOT@/data_finmind/complement/receipts/TaiwanStockKBar/all
+PathChanged=@REPO_ROOT@/data_finmind/complement/receipts/TaiwanStockPriceTick/all
+PathChanged=@REPO_ROOT@/data_tw_public/raw/tpex_daily_ohlcv
+PathChanged=@REPO_ROOT@/data_tw_public/raw/twse_daily_ohlcv
+PathChanged=@REPO_ROOT@/data_tw_public/raw/twse_intraday_oddlot
+PathChanged=@REPO_ROOT@/data_tw_public/raw/twse_after_hours_oddlot
 Unit=stockagent-tw-day-trade-minute-curves.service
 
 [Install]

@@ -1,6 +1,7 @@
 [Unit]
-Description=StockAgent bounded OpenBB shadow L1 Parquet compaction
-After=local-fs.target
+Description=StockAgent incremental OpenBB shadow L1 Parquet compaction
+After=local-fs.target stockagent-monitor-source-events.service
+Wants=stockagent-monitor-source-events.service
 ConditionPathExists=__REPO_ROOT__/data_openBB/_state/openbb_archive.sqlite3
 
 [Service]
@@ -11,17 +12,23 @@ WorkingDirectory=__REPO_ROOT__
 Environment="HOME=/root"
 Environment="PYTHONUNBUFFERED=1"
 Environment="OPENBB_OUTPUT_DIR=data_openBB"
+Environment="STOCKAGENT_MONITOR_SOURCE_EVENTS_SOCKET=__REPO_ROOT__/artifacts/live/data_monitor/source_events.sock"
+# A failed observer start leaves this timer eligible for its next attempt.
+# The notify service becomes active only after it binds the source socket.
+ExecCondition=/usr/bin/systemctl is-active --quiet stockagent-monitor-source-events.service
+ExecCondition=/usr/bin/test -S "__REPO_ROOT__/artifacts/live/data_monitor/source_events.sock"
 # The compactor may legitimately run for up to 40 minutes. Leave a five-minute
 # margin before the protected 08:20 TW opening. This maintenance batch must
 # also wait until the 13:35 delayed closing-auction receipt deadline passes.
 ExecCondition=/usr/bin/bash "__REPO_ROOT__/scripts/run_outside_tw_opening_resource_window.sh" --minimum-runway-minutes 45 --protected-until 13:35
-# Bootstrap with one exact full audit, then use same-transaction task changes;
-# schema drift, excessive changes and the daily integrity interval force full.
-# Derivative proofs revalidate file identity; exact counts and pending worksets
-# follow task/member mutations in their original SQLite transaction. Complete
-# persisted catalog proofs expire or invalidate on any DB/WAL/runtime change;
-# every publication still verifies current source inputs and reader policy.
-ExecStart=/usr/bin/bash "__REPO_ROOT__/scripts/run_openbb_l1_compaction.sh" --archive-idle-only --incremental-source-audit --memory-source-audit --incremental-metadata-audit --incremental-member-counts --incremental-unassigned-index --incremental-view-publication --schema-grouped-sec-views --max-source-files 32768 --max-files-per-segment 128 --max-source-bytes-per-segment 16777216 --max-uncompressed-bytes-per-segment 33554432 --max-source-rows-per-segment 500000 --min-files-per-segment 32 --include-tail --no-progress
+# Establish the source baseline explicitly, then consume all journal changes.
+# Continuous source proof has no age/count expiry; coverage gaps require
+# explicit repair and never launch an automatic complete source SQL traversal.
+# Derivative identities follow the qualified source event root; exact counts
+# and pending worksets follow task/member mutations in their original SQLite
+# transaction. Persisted catalog proofs bind the current input root, DB/WAL
+# identity and runtime; publication checks a fresh source-root fence.
+ExecStart=/usr/bin/bash "__REPO_ROOT__/scripts/run_openbb_l1_compaction.sh" --archive-idle-only --incremental-source-audit --memory-source-audit --incremental-metadata-audit --incremental-segment-events --incremental-member-counts --incremental-unassigned-index --incremental-view-publication --schema-grouped-sec-views --max-source-files 32768 --max-files-per-segment 128 --max-source-bytes-per-segment 16777216 --max-uncompressed-bytes-per-segment 33554432 --max-source-rows-per-segment 500000 --min-files-per-segment 32 --include-tail --no-progress
 UMask=0077
 Nice=0
 CPUWeight=100
@@ -32,8 +39,7 @@ IOSchedulingPriority=4
 # Segment sizes remain output-layout choices, not CPU or I/O throttles.
 MemoryHigh=infinity
 MemoryMax=infinity
-# The full receipt-preserving stale scan is largely fixed cost. Bound each
-# batch at 32,768 source shards while retaining the per-segment byte/row limits,
+# Process up to 32,768 new source shards with per-segment byte/row layout,
 # complete derivative/source proofs, timeout, and opening/auction guard. The
 # timer is relative to unit inactivity, so instances cannot overlap.
 TimeoutStartSec=40min

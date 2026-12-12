@@ -1,0 +1,10 @@
+[Unit]
+Description=Update the completed training history catalog
+
+[Timer]
+OnBootSec=120s
+OnUnitInactiveSec=20min
+AccuracySec=20s
+
+[Install]
+WantedBy=timers.target

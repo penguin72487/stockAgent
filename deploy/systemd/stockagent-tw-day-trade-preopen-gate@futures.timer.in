@@ -1,0 +1,13 @@
+[Unit]
+Description=Verify TW stock futures preview owner before subscription and its original cutoff after 08:45
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 08:32:00 Asia/Taipei
+OnCalendar=Mon..Fri *-*-* 08:46:00 Asia/Taipei
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=false
+Unit=stockagent-tw-day-trade-preopen-gate@futures.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=Unattended full public dashboard feature regression after the close
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 21:45:00 Asia/Taipei
+AccuracySec=15s
+Persistent=true
+Unit=stockagent-public-nightly-acceptance.service
+
+[Install]
+WantedBy=timers.target

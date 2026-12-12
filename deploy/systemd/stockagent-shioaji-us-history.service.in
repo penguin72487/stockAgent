@@ -1,0 +1,19 @@
+[Unit]
+Description=Shioaji production US equity historical quotes using the shared history slot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=__REPO_ROOT__
+ExecStart=/usr/bin/bash "__REPO_ROOT__/scripts/run_shioaji_us_history.sh"
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+LimitCORE=0
+Nice=10
+KillMode=control-group
+TimeoutStopSec=40
+SuccessExitStatus=75 79
+Restart=on-failure
+RestartSec=5min

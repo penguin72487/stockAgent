@@ -4,7 +4,8 @@ After=stockagent-temporal.service
 
 [Service]
 Type=oneshot
+Environment=STOCKAGENT_CATALOG_OBSERVER_SDK=1.37.0
 ExecStart=/usr/bin/bash /root/stockAgent/scripts/run_lakehouse_control.sh python /root/stockAgent/scripts/observe_lakehouse_export.py
-TimeoutStartSec=20
+TimeoutStartSec=45
 Nice=10
 IOSchedulingClass=idle

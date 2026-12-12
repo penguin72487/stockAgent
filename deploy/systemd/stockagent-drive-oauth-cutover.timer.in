@@ -1,0 +1,10 @@
+[Unit]
+Description=Advance StockAgent OAuth verification every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+Unit=stockagent-drive-oauth-cutover.service
+
+[Install]
+WantedBy=timers.target

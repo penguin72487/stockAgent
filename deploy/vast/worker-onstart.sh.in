@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# StockAgent Worker Probe v1. Render locally before pasting into Vast's On-start Script.
+# Image: @IMAGE_REF@; expected published linux/amd64 manifest: @IMAGE_DIGEST@
+# One attempt, no network, package installation, data transfer, or training.
+(
+    set -euo pipefail
+    umask 077
+    log_dir=@LOG_DIRECTORY@
+    mkdir -p -m 0700 -- "$log_dir"
+    if [[ -L "$log_dir" || ! -O "$log_dir" || $(stat -c '%a' -- "$log_dir") != 700 ]]; then
+        printf '[stockagent-vast] unsafe log directory: %s\n' "$log_dir" >&2
+        exit 1
+    fi
+    log=$(mktemp "$log_dir/preflight.XXXXXXXX.log")
+    printf '[stockagent-vast] probe log: %s\n' "$log"
+    if (
+        printf '[stockagent-vast] preflight started at %s\n' "$(date -u +%FT%TZ)"
+        result=0
+        timeout --kill-after=5s 90s @IMAGE_PYTHON@ -I -B - \
+            @WORKSPACE@ @MIN_GPUS@ @MIN_FREE_GIB@ @TORCH_VERSION@ @TORCH_CUDA@ <<'STOCKAGENT_VAST_PROBE_PY' || result=$?
+@CUDA_PROBE_SOURCE@
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+def boot_probe():
+    started = time.monotonic()
+    workspace, minimum_gpus, minimum_free_gib, expected_torch, expected_cuda = sys.argv[1:]
+    instance = os.environ.get("CONTAINER_ID") or os.environ.get("VAST_CONTAINERLABEL", "").removeprefix("C.")
+    report = {
+        "contract": "stockagent.vast_worker_probe.v1",
+        "instance_id": instance if instance.isdecimal() else None,
+        "hostname": os.uname().nodename,
+        "workspace": workspace,
+        "minimum_free_bytes": int(minimum_free_gib) * 1024**3,
+        "state": "probe_failed",
+        "training_ready": False,
+        "stability_verified": False,
+    }
+    stage = "platform"
+    try:
+        if sys.platform != "linux" or os.uname().machine != "x86_64":
+            raise RuntimeError("this image profile requires Linux amd64")
+        report["kernel_boot_id"] = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        expected_gpus = int(minimum_gpus)
+        if assigned_gpus := os.environ.get("GPU_COUNT"):
+            count = int(assigned_gpus)
+            if count < 1:
+                raise RuntimeError("GPU_COUNT is not positive")
+            report["provider_assigned_gpu_count"] = count
+            expected_gpus = max(expected_gpus, count)
+        stage = "workspace"
+        # SSH launch does not require the image's original entrypoint, so
+        # /workspace may not have been created by the base image's boot code.
+        Path(workspace).mkdir(mode=0o700, exist_ok=True)
+        usage = os.statvfs(workspace)
+        report["workspace_free_bytes"] = usage.f_bavail * usage.f_frsize
+        if (not Path(workspace).is_dir() or usage.f_flag & os.ST_RDONLY
+                or not os.access(workspace, os.W_OK | os.X_OK)):
+            raise RuntimeError("workspace is not a writable directory")
+        if report["workspace_free_bytes"] < report["minimum_free_bytes"]:
+            raise RuntimeError("insufficient free space on workspace filesystem")
+        stage = "nvml"
+        nvml = subprocess.run(
+            ["nvidia-smi", "--query-gpu=uuid,name,driver_version,memory.total", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=10,
+        )
+        report["nvml_devices"] = nvml.stdout.strip().splitlines()
+        if nvml.returncode or not report["nvml_devices"]:
+            raise RuntimeError(f"nvidia-smi exit {nvml.returncode}: {nvml.stderr.strip() or nvml.stdout.strip()}")
+        # NVIDIA_VISIBLE_DEVICES is set before container launch. Respect any
+        # stricter CUDA mask rather than changing it. NVML rows are an
+        # additional lower bound when GPU_COUNT is absent from an SSH shell.
+        expected_gpus = max(expected_gpus, len(report["nvml_devices"]))
+        stage = "image_runtime"
+        import torch
+
+        report.update(torch_version=str(torch.__version__), torch_cuda=torch.version.cuda)
+        if str(torch.__version__).split("+", 1)[0] != expected_torch or torch.version.cuda != expected_cuda:
+            raise RuntimeError(f"expected PyTorch {expected_torch} with CUDA {expected_cuda}")
+        stage = "cuda_compute"
+        cuda, errors = torch_cuda_report(torch, require_cuda=True, minimum_devices=expected_gpus)
+        report["cuda"] = cuda
+        if errors or not cuda["cuda_compute_verified"]:
+            raise RuntimeError("; ".join(errors) or "CUDA allocation/kernel/sync not verified")
+        report["state"] = "image_compute_passed"
+    except Exception as exc:
+        report.update(failed_stage=stage, error=f"{type(exc).__name__}: {exc}"[:1000])
+    report["probe_seconds"] = round(time.monotonic() - started, 3)
+    print(json.dumps(report, ensure_ascii=False), flush=True)
+    return int(report["state"] != "image_compute_passed")
+
+
+raise SystemExit(boot_probe())
+STOCKAGENT_VAST_PROBE_PY
+        printf '[stockagent-vast] exit=%s at %s; this is not training readiness\n' "$result" "$(date -u +%FT%TZ)"
+        exit "$result"
+    ) 2>&1 | tee -- "$log"; then
+        exit 0
+    else
+        result=$?
+        if [[ ${1:-} == --check ]]; then
+            exit "$result"
+        fi
+        # Keep the provider's on-start hook successful even if the probe fails:
+        # SSH must remain available for diagnostics. Read the probe's own exit.
+        printf '[stockagent-vast] probe not passed; SSH diagnostics remain enabled\n' >&2
+        exit 0
+    fi
+)

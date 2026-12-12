@@ -1,0 +1,22 @@
+[Unit]
+Description=StockAgent offline exact-revision Taiwan stock score attribution
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO_ROOT@
+ExecStart=/bin/bash @REPO_ROOT@/scripts/run_tw_score_attribution.sh
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONPATH=@REPO_ROOT@
+Environment=STOCKAGENT_SCORE_REQUIRE_FROZEN=1
+Environment=STOCKAGENT_SERVICE_CODE_RELEASE=@PRODUCER_RELEASE@/release.json
+PrivateMounts=yes
+BindReadOnlyPaths=@PRODUCER_RELEASE@/source/stockagent:@REPO_ROOT@/stockagent
+BindReadOnlyPaths=@PRODUCER_RELEASE@/source/downloader:@REPO_ROOT@/downloader
+BindReadOnlyPaths=@PRODUCER_RELEASE@/source/scripts:@REPO_ROOT@/scripts
+Nice=15
+IOSchedulingClass=idle
+UMask=0077
+PrivateNetwork=yes
+NoNewPrivileges=yes
+TimeoutStartSec=5min
+TimeoutStopSec=15s

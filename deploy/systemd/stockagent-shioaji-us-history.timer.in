@@ -1,0 +1,13 @@
+[Unit]
+Description=Check Shioaji US historical data hourly and at the release of the night reservation
+
+[Timer]
+OnCalendar=*-*-* *:05:00 Asia/Taipei
+OnCalendar=*-*-* 05:00:20 Asia/Taipei
+OnBootSec=3min
+AccuracySec=5s
+Persistent=true
+Unit=stockagent-shioaji-us-history.service
+
+[Install]
+WantedBy=timers.target

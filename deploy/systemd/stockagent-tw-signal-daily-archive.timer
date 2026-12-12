@@ -1,0 +1,10 @@
+[Unit]
+Description=Retry the bounded TW paper signal archive only after the trading session
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 14..22:05/15:00 Asia/Taipei
+AccuracySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

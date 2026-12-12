@@ -4,7 +4,11 @@ Description=Resume TEJ trial history when the conserved API budget permits
 [Timer]
 OnActiveSec=3min
 OnUnitInactiveSec=15min
-AccuracySec=30s
+# Poll the provider counter shortly after the local date changes. The source
+# counter, not this clock, decides whether any daily rows are available.
+OnCalendar=*-*-* 00:00:05 Asia/Taipei
+AccuracySec=1s
+Persistent=true
 Unit=stockagent-tej-api-trial.service
 
 [Install]

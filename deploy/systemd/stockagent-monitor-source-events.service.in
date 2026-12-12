@@ -1,0 +1,22 @@
+[Unit]
+Description=StockAgent read-only incremental source event index
+Requires=stockagent-service-layout.service
+After=local-fs.target stockagent-service-layout.service
+StartLimitIntervalSec=30min
+StartLimitBurst=3
+
+[Service]
+Type=notify
+IOAccounting=true
+WorkingDirectory=__REPO_ROOT__
+ExecStart=/bin/bash -c 'source scripts/runtime_env.sh; exec_fintech_python scripts/observe_monitor_sources.py --bootstrap-after-host-boot'
+User=root
+Group=root
+UMask=0077
+Restart=on-failure
+RestartSec=45s
+TimeoutStartSec=0
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

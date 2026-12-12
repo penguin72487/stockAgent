@@ -10,12 +10,17 @@ ExecStart=/usr/bin/bash __REPO_ROOT__/scripts/run_authority_storage_operation.sh
 Restart=on-failure
 RestartSec=30
 Nice=19
-IOSchedulingClass=idle
+# Minute control receipts need a fair turn while acquisition is busy.
+# Keep the lowest best-effort priority; bulk census still uses off-market gates.
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
 MemoryHigh=384M
 MemoryMax=640M
 TasksMax=32
 KillMode=control-group
-TimeoutStopSec=10
+# Existing native mount probes have a 30-second bound. Allow their I/O to
+# return before systemd abandons shutdown and starts another observer.
+TimeoutStopSec=45
 
 [Install]
 WantedBy=multi-user.target

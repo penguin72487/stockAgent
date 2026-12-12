@@ -1,0 +1,12 @@
+[Unit]
+Description=Arm the public TW preopen signal observer before 08:30 Taipei
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 08:29:00 Asia/Taipei
+Persistent=true
+AccuracySec=1s
+RandomizedDelaySec=0
+Unit=stockagent-tw-signal-phase-observer@preopen.service
+
+[Install]
+WantedBy=timers.target

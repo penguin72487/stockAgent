@@ -22,7 +22,10 @@ RestartSec=1s
 # this outer process watchdog above that observed stall; the opening scheduler
 # retains its tighter progress-aware 30s/180s watchdogs.
 WatchdogSec=90s
-TimeoutStartSec=60s
+# Frozen-source startup rechecks every member. Under shared WSL backing I/O,
+# 60s repeatedly killed valid verification before Gateway could come online.
+# This only bounds startup admission; the live 90s watchdog remains unchanged.
+TimeoutStartSec=300s
 TimeoutStopSec=30s
 KillMode=control-group
 # The same long-lived process owns the 09:00 and 13:30 deadline paths. Give it

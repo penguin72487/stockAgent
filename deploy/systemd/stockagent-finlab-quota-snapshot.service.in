@@ -18,7 +18,9 @@ IOWeight=20
 MemoryAccounting=true
 MemoryMax=512M
 MemorySwapMax=0
-TimeoutStartSec=30s
+# Finish the provider sample inside its one-minute interval. The local
+# workload projection has its own service and consumes the saved sample.
+TimeoutStartSec=55s
 
 [Install]
 WantedBy=multi-user.target

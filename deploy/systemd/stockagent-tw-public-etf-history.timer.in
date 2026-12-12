@@ -1,0 +1,10 @@
+[Unit]
+Description=Resume bounded ETF history rounds without changing the nightly catalog schedule
+
+[Timer]
+OnCalendar=*-*-* *:*:15 Asia/Taipei
+AccuracySec=1s
+Unit=stockagent-tw-public-etf-history.service
+
+[Install]
+WantedBy=timers.target

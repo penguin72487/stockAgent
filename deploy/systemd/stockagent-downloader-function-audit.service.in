@@ -1,0 +1,16 @@
+[Unit]
+Description=Audit Shioaji, FinLab and FinMind schedules, quotas and downloaded receipts
+After=stockagent-data-refresh-status-snapshot.service
+
+[Service]
+Type=oneshot
+Slice=stockagent-heavy-data.slice
+User=@SERVICE_USER@
+Group=@SERVICE_GROUP@
+WorkingDirectory=@REPO_ROOT@
+Environment="HOME=@SERVICE_HOME@"
+ExecStart=/usr/bin/bash -lc 'source "@REPO_ROOT@/scripts/runtime_env.sh" && run_fintech_python -m scripts.check_downloader_functions --providers shioaji finlab finmind --output-dir artifacts/data_quality/downloader_functions_shioaji_finlab_finmind/scheduled'
+SuccessExitStatus=2
+TimeoutStartSec=3min
+Nice=19
+IOSchedulingClass=idle

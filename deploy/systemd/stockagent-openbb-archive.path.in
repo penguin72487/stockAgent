@@ -1,0 +1,10 @@
+[Unit]
+Description=Wake the OpenBB archive when its planner commits new work
+RequiresMountsFor=__REPO_ROOT__/data_openBB/_state
+
+[Path]
+PathChanged=__REPO_ROOT__/data_openBB/_state/public_priority_queue_event.json
+Unit=stockagent-openbb-archive.service
+
+[Install]
+WantedBy=multi-user.target

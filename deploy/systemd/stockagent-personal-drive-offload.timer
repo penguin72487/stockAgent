@@ -1,0 +1,11 @@
+[Unit]
+Description=Resume the enrolled personal Drive upload and D-space recovery
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=15s
+AccuracySec=1s
+Unit=stockagent-personal-drive-offload.service
+
+[Install]
+WantedBy=timers.target

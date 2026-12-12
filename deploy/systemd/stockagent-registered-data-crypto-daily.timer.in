@@ -1,0 +1,10 @@
+[Unit]
+Description=Materialize closed UTC daily bars after the minute sources advance
+
+[Timer]
+OnCalendar=*-*-* 00:10:00 UTC
+Persistent=true
+Unit=stockagent-registered-data-crypto-daily.service
+
+[Install]
+WantedBy=timers.target

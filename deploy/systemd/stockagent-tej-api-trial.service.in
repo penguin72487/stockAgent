@@ -7,6 +7,8 @@ Wants=network-online.target
 Type=oneshot
 WorkingDirectory=__REPO_ROOT__
 ExecStart=/usr/bin/bash "__REPO_ROOT__/scripts/run_tej_api_trial.sh"
+# The dispatch guard uses EX_TEMPFAIL for retryable capacity deferral.
+SuccessExitStatus=75
 UMask=0077
 Nice=10
 CPUWeight=20
