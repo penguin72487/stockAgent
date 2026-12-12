@@ -6,7 +6,7 @@ to post a financial adjustment. Old plans and replay files remain immutable.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
+from datetime import date, datetime
 import json
 import math
 import os
@@ -146,7 +146,38 @@ def preview_closes(original, plans, minute_rows, *, recorded_at, retained_rights
             "simulation_only": True, "broker_orders": 0, "modes": by_mode}
 
 
-def check(plans, replays, *, restored_from_d=None, accounting_preview=False, retained_rights=()):
+def split_close_plans(live, plans, *, selected, retained_rights):
+    """Re-plan whole accounts; never filter a signed plan or settle part of a held account."""
+    chosen = set(selected)
+    enrolled = [m for p in plans for m in p["markets"]]
+    held = {r["market"] for r in retained_rights}
+    if (not chosen or not held or len(chosen) != len(selected) or len(set(enrolled)) != len(enrolled)
+            or not chosen.isdisjoint(held) or chosen | held != set(enrolled)):
+        raise ValueError("split needs the exact complement of the held accounts")
+    partition_protected_closes(plans, retained_rights)
+    close.require_enrolled_rights_retention(plans, retained_rights)
+    result = []
+    for prior in plans:
+        scope = sorted(chosen.intersection(prior["markets"]))
+        if not scope:
+            continue
+        if (prior.get("blocked") or prior.get("unwritten_commit_aborts") or prior.get("last_traded_price_for")
+                or prior["contract"] not in (close.CONTRACT, close.PRIOR_RESEARCH_CONTRACT)):
+            raise ValueError("only complete sourced official closes can be split")
+        fresh = close.make_plan(live, Path(prior["raw_root"]), date.fromisoformat(prior["session_date"]),
+                                markets=scope, research_residual_symbol=prior.get("research_residual_symbol"),
+                                capture_planning_snapshot=True)
+        entries = [row for row in prior["entries"] if row["market"] in scope]
+        if (fresh["entries"] != entries or fresh["blocked"] or {r["market"] for r in entries} != set(scope)
+                or any(fresh[k] != prior[k] for k in ("book_fingerprint","contract","sources","session_date"))
+                or (prior["contract"] == close.PRIOR_RESEARCH_CONTRACT and not close._same_official_plan(prior, fresh))):
+            raise ValueError("scoped plan differs from its reviewed original-day source")
+        result.append(fresh)
+    return result
+
+
+def check(plans, replays, *, restored_from_d=None, accounting_preview=False, retained_rights=(),
+          settle_markets=()):
     live = ROOT / "artifacts/live/tw_day_trade_simulation"
     operations = (ROOT/"artifacts/operations").resolve(strict=True)
     def owned(path):
@@ -168,6 +199,8 @@ def check(plans, replays, *, restored_from_d=None, accounting_preview=False, ret
         before_image = adoption.load_independent_before_image(restore)
     if accounting_preview and (before_image is None or replays):
         raise ValueError("accounting preview needs an independent D before-image of dated close plans only")
+    if settle_markets and (not accounting_preview or not retained_rights):
+        raise ValueError("a split requires the verified D image, exact rights and accounting preview")
     pinned, generations = {}, {}
     def signature(path):
         st = path.stat()
@@ -245,6 +278,12 @@ def check(plans, replays, *, restored_from_d=None, accounting_preview=False, ret
     if retained_rights and replays:
         raise ValueError("protected-rights accounting cannot be mixed with retained signal replays")
     candidate_plans = partition_protected_closes(close_plans, retained_rights)
+    if settle_markets:
+        candidate_plans = split_close_plans(live, close_plans, selected=settle_markets,
+                                           retained_rights=retained_rights)
+        partition(_positions({m: state["modes"][m] for m in settle_markets}), [
+            [(r["entry_session_date"], r["market"], r["position_id"], r["symbol"], r["signed_shares"])
+             for r in p["entries"]] for p in candidate_plans])
     if any(signature(path) != generation for path,generation in generations.items()):
         raise RuntimeError("a previously checked source changed during the full scope verification")
     final = snapshot()
@@ -288,15 +327,20 @@ def check(plans, replays, *, restored_from_d=None, accounting_preview=False, ret
         if accounting_preview:
             if any(m["observed_regular_minutes"] != 270 for day in close_grid.values() for m in day.values()):
                 raise ValueError("do not preview a close against an incomplete original curve")
-            paired["accounting_preview"] = preview_closes(restored_state, close_plans, rows,
-                recorded_at=datetime.now(paper.TAIPEI), retained_rights=retained_rights)
+            paired["accounting_preview"] = preview_closes(restored_state,
+                candidate_plans if settle_markets else close_plans, rows,
+                recorded_at=datetime.now(paper.TAIPEI), retained_rights=() if settle_markets else retained_rights)
+            if settle_markets:
+                paired["split"] = {"selected": sorted(settle_markets), "plans": candidate_plans,
+                    "excluded_accounts": {k: len(_positions({k:v})) for k,v in current["modes"].items()
+                                          if k not in settle_markets}}
     return {"contract":"complete_retained_paper_repair_scope_v1","state":"inputs_and_scope_verified_only",
             "as_of":datetime.now(paper.TAIPEI).isoformat(),"positions":count,"markets":sorted(markets),
             "book_fingerprint":fingerprint,"verified_source_and_candidate_files":len(pinned),"plans":accepted,
             "can_apply":False,"ledger_modified":False,"broker_orders":0,
             **({"exact_retention": {
                 "candidate_paper_settlements":sum(plan["settle_count"] for plan in candidate_plans),
-                "protected_original_lots":[ref for plan in candidate_plans for ref in plan.get("retained_pending_rights", [])],
+                "protected_original_lots":list(retained_rights),
                 "source_positions_including_protected":count,
                 "unresolved_rights_do_not_authorize_return_or_settlement":True,
                 "ordinary_unqualified_flat_batch_must_not_be_promoted":True,
@@ -312,6 +356,8 @@ if __name__ == "__main__":
     parser.add_argument("--accounting-preview", action="store_true", help="Compute fees and P&L in private scratch only.")
     parser.add_argument("--retain-rights", type=Path,
                         help="Owner-private JSON list of exact original positions with unresolved subscription elections; never settle them.")
+    parser.add_argument("--settle-market", action="append", default=[],
+                        help="Preview the complete complement of held markets, without modifying any account.")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     output = args.output.absolute()
@@ -329,4 +375,5 @@ if __name__ == "__main__":
         if not isinstance(retained, list) or not retained:
             parser.error("rights retention must name at least one exact original lot")
     atomic_write_json(output, check(args.plan, args.replay, restored_from_d=args.restored_from_d,
-                                   accounting_preview=args.accounting_preview, retained_rights=retained), durable=True)
+                                   accounting_preview=args.accounting_preview, retained_rights=retained,
+                                   settle_markets=args.settle_market), durable=True, mode=0o600)

@@ -1082,17 +1082,20 @@ def _verify_maintenance_gateway_generation() -> None:
 
 def _read_postclose_cache_with_writer_retry(discord_bot,cfg,remaining,*,allow_wait=None):
     """Only retry the colliding mode. A free-lock hint never admits a result."""
+    def runway():
+        if allow_wait is not None:
+            return allow_wait()
+        from scripts import discord_postclose_wakeup as wakeup
+        from scripts.check_outside_tw_opening_resource_window import evaluate
+        return evaluate(datetime.now(timezone.utc), minimum_runway_minutes=wakeup.RUNWAY_MINUTES,
+                        protected_until=wall_time(13, 40))["allowed"]
+
     while True:
         try:
             return discord_bot._run_completed_session_signal_cache_sync(cfg)
         except TWPublicSourceUpdatePending:
-            if allow_wait is None:
-                from scripts import discord_postclose_wakeup as wakeup
-                from scripts.check_outside_tw_opening_resource_window import evaluate
-                allowed=evaluate(datetime.now(timezone.utc),minimum_runway_minutes=wakeup.RUNWAY_MINUTES,
-                    protected_until=wall_time(13,40))["allowed"]
-            else:allowed=allow_wait()
-            if not allowed or remaining[0]<=0:raise
+            if remaining[0] <= 0 or not runway():
+                raise
             # No source/model lock survives the failed original operation.
             # Give the producer a turn, then invoke exactly the same original
             # operation (including its own real source lease and generation checks).
@@ -1104,7 +1107,8 @@ def _read_postclose_cache_with_writer_retry(discord_bot,cfg,remaining,*,allow_wa
                 time.sleep(min(available,.5))
                 if not discord_bot._tw_public_refresh_in_progress():break
             remaining[0]=max(0.,deadline-time.monotonic())
-            if not remaining[0]:raise
+            if not remaining[0] or not runway():
+                raise
             _verify_maintenance_gateway_generation()
             _emit(status="retrying_original_postclose_source_read",market=cfg.market,
                   waited_ms=round((time.monotonic()-start)*1000,2),same_mode=True)

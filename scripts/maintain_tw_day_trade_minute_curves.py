@@ -813,6 +813,10 @@ def main() -> None:
             target_markets = {market for market, row in (latest_grid.get("modes") or {}).items()
                               if row["recovery_kind"] != "none"}
             target_markets.update(row["market"] for row in missing_endpoints if row["session_date"] == recovery_day)
+            # A complete observed cash curve needs no synthetic carry. Keep the
+            # missing execution endpoints untouched for the independent audit.
+            if getattr(args, "valuation_only_recovery", False):
+                target_markets.difference_update(latest_grid.get("verified_cash_valuation_only", ()))
         if missing_endpoints or target_markets:
             payload = {
                 "schema_version": 1,

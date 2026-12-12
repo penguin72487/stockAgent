@@ -199,11 +199,15 @@ def main() -> None:
     unavailable = [name for name in PROFILES if units.get(name, {}).get('ActiveState') != 'active'
                    and name not in disabled_provider_lanes]
     mounts = {'mount_packed_d_cold.sh': '--check', 'mount_backup_transport.sh': '--check-mount'}
-    with ThreadPoolExecutor(max_workers=1) as observer:
+    # The workflow query and PostgreSQL readback do not consume mount
+    # results. Overlap these independent probes within the unit deadline.
+    with ThreadPoolExecutor(max_workers=2) as observer:
         database = observer.submit(probe_database)
+        workflow = observer.submit(lakehouse_readiness, repo_root=ROOT)
         mount_probes = {name: probe_guard(['bash', str(ROOT/'scripts'/name), command], timeout=30)
                         for name, command in mounts.items()}
         database_probe = database.result()
+        lakehouse = workflow.result()
     guards = {name: result['ready'] for name, result in mount_probes.items()}
     database_ready = database_probe['ready']
     startup = report['startup']
@@ -213,7 +217,6 @@ def main() -> None:
     inactive_timers = [name for name, row in report['timers'].items()
                        if row.get('UnitFileState') == 'enabled' and row.get('ActiveState') != 'active']
     control_verification = control_verification_readiness(report['timers'])
-    lakehouse = lakehouse_readiness(repo_root=ROOT)
     acquisition_storage = acquisition_storage_readiness()
     gateway = {key:startup[key] for key in ('gateway_health_http','gateway_health_error') if key in startup}
     gateway_ready = gateway.get('gateway_health_http') == 200

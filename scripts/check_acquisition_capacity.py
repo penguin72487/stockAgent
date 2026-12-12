@@ -55,6 +55,46 @@ def futures_workspace_dispatch_status(workspace: Path) -> dict:
             "workspace": payload, "workspace_alias": mount["target"]}
 
 
+def crypto_daily_dispatch_status(root: Path) -> dict:
+    """Check the three enrolled local projections, never a provider download."""
+    from stockagent.data_sync import workspace_source_handoff as handoff, workspace_volume as volume
+    from stockagent.data_sync.desync_snapshots import SnapshotError
+
+    def deferred(reason):
+        return dict(state='deferred',reason=reason,retryable=True,allocation_admitted=False)
+
+    if root.absolute() != ROOT:
+        return deferred('crypto_daily_root_differs')
+    try:
+        config = volume.configuration()
+        device = Path(config['mount_point']).stat().st_dev
+        if device == root.stat().st_dev:
+            return deferred('workspace_not_mounted')
+        for venue in ('binance','okx','bybit'):
+            alias = root/('data_'+venue)
+            expected = root/'service_data/stockagent-live/data_bybit' if venue=='bybit' else alias
+            if alias.resolve(strict=True) != expected or not handoff.guard_path(expected):
+                return deferred('crypto_daily_placement_unverified')
+            for grain in ('1m','daily'):
+                path = expected/grain
+                if path.resolve(strict=True) != path or not path.is_dir() or path.stat().st_dev != device:
+                    return deferred('crypto_daily_mount_differs')
+        # The ordinary C reserve still applies to every downloader. This
+        # sealed local reader uses only the bounded control budget on C.
+        control = priority_dispatch_status(root, additional_headroom_bytes=FUTURES_WORKSPACE_CONTROL_HEADROOM_BYTES)
+        if control.get('state') != 'admitted':
+            return deferred(control.get('reason') or 'control_capacity_unavailable')
+        floor = volume.background_write_reserve(config)
+        sample = volume.admit(c=config)
+        available = min(sample['physical_free_bytes'],sample['filesystem_available_bytes'])
+        if available < floor:
+            return deferred('crypto_daily_workspace_reserve')
+        return dict(state='admitted',contract='crypto_daily_projection_capacity_v1',
+                    E_available_bytes=available,E_reserve_bytes=floor,C_required_bytes=control['required_bytes'])
+    except (SnapshotError,CapacityDeferred,OSError,TypeError,KeyError,ValueError,RuntimeError,subprocess.SubprocessError):
+        return deferred('crypto_daily_workspace_unavailable')
+
+
 def check_futures_workspace_dispatch(workspace: Path, *, report_admitted: bool = False) -> int:
     result = futures_workspace_dispatch_status(workspace)
     if report_admitted or result["state"] != "admitted":
@@ -195,7 +235,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--path", type=Path, default=ROOT)
     parser.add_argument("--record-finlab-status", action="store_true")
+    parser.add_argument("--crypto-daily", action="store_true")
     args = parser.parse_args(argv)
+    if args.crypto_daily:
+        if args.record_finlab_status:
+            parser.error("--crypto-daily does not update FinLab")
+        result = crypto_daily_dispatch_status(args.path)
+        print(json.dumps(result),flush=True)
+        return 0 if result['state']=='admitted' else 75
     return check_dispatch(args.path, record_finlab_status=args.record_finlab_status)
 
 

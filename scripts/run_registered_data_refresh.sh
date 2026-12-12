@@ -14,10 +14,9 @@ fi
 
 # Reject a new cycle before credentials, provider calls or source writes. Keep
 # the existing policy floor; exit 75 leaves retrying to the original timer.
-run_fintech_python "$repo_root/scripts/check_acquisition_capacity.py" --path "$repo_root"
-
 refresh_scope="${1:-daily}"
 if [[ "$refresh_scope" == "crypto-daily" ]]; then
+  run_fintech_python "$repo_root/scripts/check_acquisition_capacity.py" --path "$repo_root" --crypto-daily
   # The minute writers remain independently scheduled. Read their sealed
   # generations after UTC midnight; this scope never constructs an API client.
   pids=()
@@ -35,6 +34,7 @@ if [[ "$refresh_scope" == "crypto-daily" ]]; then
   done
   exit "$result"
 fi
+run_fintech_python "$repo_root/scripts/check_acquisition_capacity.py" --path "$repo_root"
 
 if [[ -f "$repo_root/.env" ]]; then
   # Only runner settings belong in every child. Provider clients load their own keys.
@@ -67,10 +67,17 @@ common_env=(
 )
 
 case "$refresh_scope" in
-  daily)
-    exec env "${common_env[@]}" \
+  daily|daily-deferred)
+    daily_run_id="registered-daily-$(date -u +%Y%m%dT%H%M%S%NZ)"
+    resume_args=()
+    if [[ "$refresh_scope" == daily-deferred ]]; then
+      [[ $# == 2 && -n "$2" ]] || exit 2
+      resume_args=(--deferred-of "$2")
+    fi
+    rc=0
+    env "${common_env[@]}" \
       CRYPTO_SOURCE_LOCK_TIMEOUT_SECONDS="${CRYPTO_BACKGROUND_LOCK_WAIT_SECONDS:-21600}" \
-      RUN_ID="registered-daily-$(date -u +%Y%m%dT%H%M%S%NZ)" \
+      RUN_ID="$daily_run_id" \
       LOCK_FILE="$repo_root/artifacts/daily_downloader/registered_daily.lock" \
       RUN_LOG_DIR="$repo_root/artifacts/daily_downloader/registered_daily" \
       RUN_RECORD_FILE="$repo_root/artifacts/daily_downloader/registered_daily_runs.tsv" \
@@ -85,7 +92,14 @@ case "$refresh_scope" in
       RUN_DUNE_CRYPTO_HISTORY=1 \
       RUN_CRYPTO_ETF_HISTORY=1 \
       RUN_FRED_CRYPTO_MACRO=1 \
-      "$repo_root/downloader/run_daily_all_markets.sh"
+      "$repo_root/downloader/run_daily_all_markets.sh" "${resume_args[@]}" || rc=$?
+    # Only one follow-up after the parallel providers release their leases.
+    # Re-run dispatch admission and recheck the last completed cycle under
+    # the original lock. A second deferral stays with the normal timer.
+    if [[ "$refresh_scope" == daily && "$rc" == 75 ]]; then
+      exec bash "$repo_root/scripts/run_registered_data_refresh.sh" daily-deferred "$daily_run_id"
+    fi
+    exit "$rc"
     ;;
   intraday)
     exec env "${common_env[@]}" \
@@ -179,7 +193,7 @@ case "$refresh_scope" in
       "$repo_root/downloader/run_daily_all_markets.sh"
     ;;
   *)
-    echo "usage: $0 {daily|intraday|crypto-daily|features|backfill}" >&2
+    echo "usage: $0 {daily|daily-deferred RUN_ID|intraday|crypto-daily|features|backfill}" >&2
     exit 2
     ;;
 esac

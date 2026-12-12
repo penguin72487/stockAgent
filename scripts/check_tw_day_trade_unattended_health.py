@@ -209,6 +209,23 @@ def _json(path: Path) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _valuation_holds(record, day, missing, observed):
+    try:
+        stamp = datetime.fromisoformat(record.get("observed_at"))
+    except (ValueError, TypeError):
+        return {}
+    if (stamp.utcoffset() is None or not 0 <= (observed - stamp).total_seconds() <= 10800
+            or record.get("contract") != "automatic_tw_paper_postclose_recovery_v1"
+            or record.get("session_date") != day or record.get("valuation_only") is not True
+            or record.get("simulation_only") is not True or record.get("production_order_possible") is not False
+            or type(record.get("broker_orders")) is not int or record["broker_orders"] != 0
+            or not isinstance(record.get("modes"), dict)):
+        return {}
+    return {k: {"state":v, "observed_at":stamp.isoformat(), "session_date":day}
+            for k,v in record["modes"].items() if k in missing and k in EXPECTED_MARKETS
+            and v=="waiting_subscription_election_evidence"}
+
+
 def _acquisition_pause(path: Path | None = None) -> dict[str, Any]:
     """Read a local explicit pause; unreadable or malformed controls fail closed.
 
@@ -1171,20 +1188,29 @@ def main() -> int:
         previous = _json(state_root / "latest.json")
         # Public DNS/TLS/HTTP and the calendar lookup must not occupy the
         # financial maintenance lease. A second guardian cannot overlap.
+        display_day = None
         if args.observed_at:
             external = {"state": "not_a_live_clock", "ready": None}
         else:
             from stockagent.live.tw_day_trade_dashboard import dashboard_session_clock
             try:
                 clock_info = dashboard_session_clock(observed)
-                day = clock_info.get("display_session_date") if clock_info.get("calendar_verified") is True else None
+                display_day = clock_info.get("display_session_date") if clock_info.get("calendar_verified") is True else None
                 prior = ((previous.get("components") or {}).get("public_dashboard") or {}).get("external_readback")
-                external = public_readback(day, now=observed, prior=prior if isinstance(prior, dict) else {},
+                external = public_readback(display_day, now=observed, prior=prior if isinstance(prior, dict) else {},
                                            expected=EXPECTED_MARKETS, clock=now)
             except (OSError, ValueError, TypeError, RuntimeError) as exc:
                 external = {"ready": False, "state": "public_check_unverified", "reason":type(exc).__name__}
         dashboard_status = _public_endpoint("/tw-day-trade/api/status")
         dashboard_revision = _public_endpoint("/tw-day-trade/api/revision")
+        # Explain a missing curve with the native postclose owner's dated
+        # observation. Never export raw provider errors or count it as a price.
+        pending_elections = {}
+        missing_views = (external.get("minute_grid") or {}).get("missing_by_mode") or {}
+        if missing_views and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", str(display_day)):
+            record = _json(REPO_ROOT / "artifacts/operations/tw_day_trade_minute_curves"
+                           / "postclose_recovery" / display_day / "latest.json")
+            pending_elections = _valuation_holds(record, display_day, missing_views, now())
         control = leases.enter_context(control_lease())
         repair = not bool(args.no_repair) and control["acquired"]
         action_path = state_root / "action_state.json"
@@ -1652,6 +1678,8 @@ def main() -> int:
                     "exchange_fill_or_margin_approval_proven": False,
                 },
                 "public_dashboard": {
+                    "display_session_date": display_day,
+                    "last_observed_valuation_holds": pending_elections,
                     "ready": public_surface_ready,
                     "checks": public_checks,
                     "external_readback": external,

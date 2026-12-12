@@ -815,9 +815,61 @@ def _verify_unrouted_batch(live, state, plans, *, canonical, recorded_at):
         raise OSError("original fills journal changed during exact-date reconciliation")
 
 
+def _untouched_accounts(before, after, selected):
+    """Compare the entire non-target book; only the private clone location may differ."""
+    from scripts.audit_tw_day_trade_restart import mode_values
+
+    if before.keys() != after.keys() or not selected <= before.keys():
+        raise ValueError("unrelated paper account roster changed")
+    def unaffected(modes):
+        return mode_values({"modes": {m: v for m, v in modes.items() if m not in selected}},
+                           isolated_restore=True)
+    if unaffected(before) != unaffected(after):
+        raise ValueError("unrelated paper account changed during settlement")
+    return {market: sum(bool(p["signed_shares"]) for p in mode["positions"].values())
+            for market, mode in before.items() if market not in selected}
+
+
+def verify_split_result(batch, preview):
+    """The approved dry run and actual candidate must agree down to the lot and expense."""
+    scope = preview["split"]
+    selected = set(scope["selected"])
+    expected = preview["accounting_preview"]["modes"]
+    if (not selected or set(expected) != selected or not scope["excluded_accounts"]
+            or not selected.isdisjoint(scope["excluded_accounts"])
+            or batch["simulation_only"] is not True or batch["production_order_possible"] is not False
+            or batch["markets"] != sorted(selected) or batch["remaining_count"] != 0
+            or batch["untouched_position_counts"] != scope["excluded_accounts"]
+            or batch["ledger_remaining_count"] != sum(scope["excluded_accounts"].values())
+            or set(batch["ending_equity_twd"]) != selected):
+        raise ValueError("split changed the approved residual scope")
+    seen = set()
+    for source, op in zip(scope["plans"], batch["operations"], strict=True):
+        if (any(source[k] != op[k] for k in ("operation_id","session_date","markets","entries"))
+                or op["minute_endpoints"]["regular_grid_minutes"] != dict.fromkeys(source["markets"], 270)):
+            raise ValueError("split changed source identity or minute coverage")
+        for item, actual in zip(source["entries"], op["rows"], strict=True):
+            identity = item["market"], item["position_id"]
+            if identity in seen or identity[0] not in selected or any(actual[k] != v for k,v in item.items()):
+                raise ValueError("split changed or duplicated an approved position")
+            seen.add(identity)
+    if len(seen) != batch["settle_count"] or len(seen) != preview["exact_retention"]["candidate_paper_settlements"]:
+        raise ValueError("split settlement count changed")
+    for market, check in expected.items():
+        rows = [r for op in batch["operations"] for r in op["rows"] if r["market"] == market]
+        if (not rows or len(rows) != check["paper_settlements"] or check["regular_minutes"] != 270
+                or check["remaining_positions"] or check["performance_withheld"]):
+            raise ValueError("split per-account readback is incomplete")
+        for key in ("net_pnl_twd", "exit_fee_and_tax_twd", "conversion_cost_reversed_twd", "research_expense_twd"):
+            target = "closing_net_pnl_delta_twd" if key == "net_pnl_twd" else key
+            if not math.isclose(math.fsum(r.get(key, 0.) for r in rows), check[target], rel_tol=0., abs_tol=1e-7):
+                raise ValueError("split monetary delta changed: " + target)
+
+
 def apply_plans(live: Path, plans, *, recorded_at: datetime, compact_recovery=False,
                 research_cost_evidence=None, candidate_validator=None, recording_clock=None,
-                independently_restored=None, retained_replays=(), prepare_with_retained_rights=()):
+                independently_restored=None, retained_replays=(), prepare_with_retained_rights=(),
+                split_preview=None):
     """Qualify disjoint dated closes and optional retained replays; exchange once."""
     from stockagent.live.paper_mode_snapshot import read_paper_state
     plans = tuple(plans)
@@ -832,6 +884,14 @@ def apply_plans(live: Path, plans, *, recorded_at: datetime, compact_recovery=Fa
         raise ValueError("retained replays require an independently restored compact batch and final acceptance")
     if protected and (independently_restored is None or retained_replays):
         raise ValueError("protected-rights postimage preparation requires its own full independent before-image")
+    if split_preview is not None and (
+            independently_restored is None or protected or retained_replays
+            or split_preview.get("live_financial_content_verified_against_D") is not True
+            or split_preview.get("unrouted_batch_verified") is not True
+            or split_preview.get("ledger_modified") is not False
+            or split_preview.get("accounting_preview", {}).get("applied") is not False
+            or tuple(split_preview["split"]["plans"]) != plans):
+        raise ValueError("split requires a verified independent exact-scope paper preview")
     if any(plan.get("retained_pending_rights") for plan in plans):
         raise ValueError("plan price or scope must be the complete before-image; supply exact retention separately")
     op_ids = [p["operation_id"] for p in plans]
@@ -879,6 +939,12 @@ def apply_plans(live: Path, plans, *, recorded_at: datetime, compact_recovery=Fa
                     .get("research_short_limit_up_close_penalty_rate") for entry in plan["entries"])):
                 raise ValueError("research source-cost evidence is required before recovery allocation")
         selected = {market for plan in plans for market in plan.get("markets", current_state["modes"])}
+        if multiple and canonical and not retained_replays:
+            intact = _untouched_accounts(current_state["modes"], current_state["modes"], selected)
+            if any(intact.values()) and split_preview is None:
+                raise ValueError("nonflat unselected accounts require the exact split preview")
+            if split_preview is not None and intact != split_preview["split"]["excluded_accounts"]:
+                raise ValueError("split excluded account set changed")
         bound = {}
         if retained_replays:
             from scripts import apply_tw_day_trade_retained_replays as retained
@@ -957,6 +1023,8 @@ def apply_plans(live: Path, plans, *, recorded_at: datetime, compact_recovery=Fa
         staging = Path(tempfile.mkdtemp(prefix="official-close-settlement-", dir=live.parent))
         if independently_restored is not None:
             recovery = independently_restored(live,current_state,batch_id)
+            if split_preview is not None and recovery["D_ref"] != split_preview["D_restore"]:
+                raise ValueError("split preview and independent recovery image differ")
             candidate = Path(recovery["candidate"])
             if (recovery["contract"] != "D_fixed_paper_restore_for_atomic_close_v1"
                     or recovery["independent_archive_readback"] is not True
@@ -1053,10 +1121,7 @@ def apply_plans(live: Path, plans, *, recorded_at: datetime, compact_recovery=Fa
             if _prefix_hash(candidate/name, proof["size"]) != proof["sha256"]:
                 raise ValueError(f"original ledger prefix changed: {name}")
         after = read_paper_state(candidate / "state.json")
-        for market in set(before_modes) - selected:
-            if book_fingerprint({"modes": {market: before_modes[market]}}) != book_fingerprint(
-                    {"modes": {market: after["modes"][market]}}):
-                raise ValueError(f"unrelated paper account changed: {market}")
+        untouched = _untouched_accounts(before_modes, after["modes"], selected)
         for entry in (entry for plan in execution_plans for entry in plan["entries"]):
             p = after["modes"][entry["market"]]["positions"][entry["position_id"]]
             if p["signed_shares"] != 0 or p["exit_price"] != entry["price"]:
@@ -1069,6 +1134,12 @@ def apply_plans(live: Path, plans, *, recorded_at: datetime, compact_recovery=Fa
             if before_lots != remaining_lots or any(
                     not after["modes"][m]["manual_close_settlement"].get("valuation_withheld") for m in protected_markets):
                 raise ValueError("full candidate changed a protected lot or exposed an unverified return")
+        # A flat *batch* is not a flat *ledger*. Do not publish unrelated
+        # valuations (in particular an account with a pending rights election).
+        if multiple:
+            for op in operations:
+                for market in untouched:
+                    op["ending_equity_twd"].pop(market, None)
         combined = ({"contract":("isolated_official_close_with_pending_rights_v1" if protected else
                                   "retained_replay_and_paper_close_atomic_batch_v1" if bound
                                 else "user_authorized_official_close_paper_settlement_batch_v1"),
@@ -1076,8 +1147,10 @@ def apply_plans(live: Path, plans, *, recorded_at: datetime, compact_recovery=Fa
                      "simulation_only":True,"production_order_possible":False,
                      "settle_count":sum(op["settle_count"] for op in operations)
                                     + sum(p["positions"] for p in continuations.values()),"remaining_count":len(protected),
+                     "untouched_position_counts":untouched,
+                     "ledger_remaining_count":sum(untouched.values()) + len(protected),
                      "ending_equity_twd":{market:None if market in protected_markets else after["modes"][market]["total_equity_twd"]
-                                          for market in after["modes"]},
+                                          for market in sorted(selected)},
                      **({"retained_pending_rights":list(protected),
                          "performance_withheld_markets":sorted(protected_markets),"applied":False} if protected else {}),
                      **({"retained_replays": continuations} if continuations else {})}
@@ -1128,6 +1201,8 @@ def apply_plans(live: Path, plans, *, recorded_at: datetime, compact_recovery=Fa
             if (sync is None or sync.get("journal_generations") != paper_journal_generations(candidate)
                     or sync.get("ledger_integrity_ready") is not True):
                 raise ValueError("close candidate lacks its exact durable financial ACK")
+        if split_preview is not None:
+            verify_split_result(audit, split_preview)
         if candidate_validator is not None:
             # Operational callers may require the exact pinned runtime's own
             # restart/readback acceptance too. Rejection retains BOTH roots

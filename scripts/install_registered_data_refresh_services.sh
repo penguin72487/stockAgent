@@ -28,6 +28,7 @@ units=(
   stockagent-finmind-complement.service
   stockagent-finmind-sponsor.service
   stockagent-finmind-quota-snapshot.service
+  stockagent-finmind-local-eta.service
   stockagent-finmind-quota-snapshot.timer
   stockagent-finmind-source-audit.service
   stockagent-finmind-source-audit.timer
@@ -101,8 +102,12 @@ elif [[ "${1:-}" == "finlab-only" ]]; then
     stockagent-finlab-workload.service
     stockagent-finlab-workload.timer
   )
+elif [[ "${1:-}" == "finmind-observation-only" ]]; then
+  units=(stockagent-finmind-quota-snapshot.service stockagent-finmind-quota-snapshot.timer
+         stockagent-finmind-local-eta.service)
 elif [[ "${1:-}" == "finmind-only" ]]; then
   units=(stockagent-finmind-free.service stockagent-finmind-complement.service stockagent-finmind-sponsor.service
+         stockagent-finmind-local-eta.service
          stockagent-finmind-quota-snapshot.service stockagent-finmind-quota-snapshot.timer
          stockagent-finmind-source-audit.service stockagent-finmind-source-audit.timer
          stockagent-finmind-announcements.service stockagent-finmind-announcements.timer)
@@ -118,7 +123,7 @@ elif [[ "${1:-}" == "public-economic-only" ]]; then
   units=(stockagent-public-economic-history.service stockagent-public-economic-history.timer
          stockagent-openbb-public-priority.service stockagent-openbb-public-priority.timer)
 elif [[ $# -gt 0 ]]; then
-  echo "usage: $0 [resource-slices-only|features-only|crypto-training-only|intraday-timer-only|crypto-daily-only|finlab-timer-only|finlab-observation-only|finlab-only|finmind-only|finmind-announcements-only|downloader-audit-only|taifex-rules-only|keyed-public-catalogs-only|public-economic-only]" >&2
+  echo "usage: $0 [resource-slices-only|features-only|crypto-training-only|intraday-timer-only|crypto-daily-only|finlab-timer-only|finlab-observation-only|finlab-only|finmind-observation-only|finmind-only|finmind-announcements-only|downloader-audit-only|taifex-rules-only|keyed-public-catalogs-only|public-economic-only]" >&2
   exit 2
 fi
 temporary_dir="$(mktemp -d)"
@@ -148,6 +153,11 @@ if [[ "${1:-}" == "finmind-only" || $# -eq 0 ]]; then
 fi
 systemd-analyze verify "${verify_units[@]}"
 install -m 0644 "$temporary_dir"/* /etc/systemd/system/
+if [[ "${1:-}" == "finmind-observation-only" ]]; then
+  systemctl daemon-reload
+  systemctl enable --now stockagent-finmind-quota-snapshot.timer
+  exit 0
+fi
 if [[ "${1:-}" == "downloader-audit-only" ]]; then
   systemctl daemon-reload
   systemctl enable --now stockagent-downloader-function-audit.timer

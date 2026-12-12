@@ -19,5 +19,10 @@ if [[ "${1:-}" == "work" ]]; then
   shift
   exec /bin/bash "$agent_repo/scripts/stockagent-control.sh" "$@"
 fi
-source "$agent_repo/scripts/runtime_env.sh"
+if [[ "${1:-}" == status && "${2:-}" == --brief ]]; then
+  # Never use this path for execution, full status, or index maintenance.
+  source "$agent_repo/scripts/runtime_env.sh" --stockagent-defer-brief-activation "$agent_repo/scripts/runtime_env.sh"
+else
+  source "$agent_repo/scripts/runtime_env.sh"
+fi
 run_fintech_python "$agent_repo/scripts/agent_workflow.py" "$@"

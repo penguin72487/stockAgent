@@ -14,7 +14,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.run_source_local_repack_queue import (
-    _retirement_publication_scopes, discover_pending_retirements, positive_pin_hint_applies, prepared_installer_busy,
+    PIN_HINT_MAX_AGE_SECONDS, _retirement_publication_scopes, discover_pending_retirements,
+    positive_pin_hint_applies, prepared_installer_busy,
     retirement_cooldown_active, run_one_retirement,
 )
 from scripts import retire_staged_cold_objects
@@ -282,8 +283,10 @@ def _ready_publication_domains_busy(root, cold):
     """Public packing must not serialize an unrelated private retirement."""
     if not _publication_owner_busy(cold):
         return False
-    return (not _ready_private_retirement(root)
-            or _publication_owner_busy(Path(cold)/'.local-state/private-history'))
+    # Both domains are frequently occupied for hours. Probe the second
+    # inode before parsing the complete queue on every one-second poll.
+    return (_publication_owner_busy(Path(cold)/'.local-state/private-history')
+            or not _ready_private_retirement(root))
 
 
 def _E_return_can_yield_for_D_space(pid, *, proc=Path('/proc')):
@@ -566,8 +569,9 @@ def _ready_public_direct_rows(root, *, now=None):
 
 def prefetch_positive_pins(root, workspace, *,
                            materialized=Path('/srv/stockagent-packed-materialized'),
-                           retention_state=Path('/var/lib/stockagent-packed-retention'), now=time.time):
-    """Batch re-observe previously pinned exact releases as scheduling hints.
+                           retention_state=Path('/var/lib/stockagent-packed-retention'), now=time.time,
+                           private_only=False):
+    """Check ready and previously pinned exact releases once per batch.
 
     A positive can only defer its exact candidate for a short retry. A missing,
     invalid, changed or unobservable hint falls back to the canonical child;
@@ -589,14 +593,16 @@ def prefetch_positive_pins(root, workspace, *,
         observed = now()
         candidates = {}
         prepared_bytes = 0
-        for row in entries:
+        # A scope may reopen during the D census. A previous owner wait or
+        # completed handoff can also wake a pin before its old retry clock.
+        # Give currently runnable rows first use of the bounded metadata budget.
+        direct = [row for row in entries if isinstance(row, dict) and row.get('mode') == 'direct'
+                  and (not private_only or row.get('private') is True)
+                  and (row.get('state') == 'waiting' or row.get('state') == 'waiting_retry'
+                       and row.get('reason') in {'retirement_pinned', 'd_e_owner_busy'})]
+        for row in sorted(direct, key=lambda item: retirement_cooldown_active(item, observed)):
             if len(candidates) >= MAX_PIN_PREFETCH_CANDIDATES:
                 break
-            if (not isinstance(row, dict) or row.get('mode') != 'direct'
-                    or row.get('state') != 'waiting_retry'
-                    or row.get('reason') != 'retirement_pinned'
-                    or retirement_cooldown_active(row, observed)):
-                continue
             try:
                 if not isinstance(row.get('dataset'), str) or not isinstance(row.get('old_manifest_sha256'), str):
                     continue
@@ -604,6 +610,11 @@ def prefetch_positive_pins(root, workspace, *,
                 digest = packed_snapshots._validate_hash(row.get('old_manifest_sha256'), 'old manifest SHA')
                 stage = workspace/'migration/stream-source-repack-v1'/name/digest
                 if stage.is_symlink() or stage.resolve(strict=True) != stage:
+                    continue
+                # A journal can represent a partial transaction requiring
+                # reconciliation, even if a new pin was subsequently written.
+                if os.path.lexists(stage/('private-D-retirement.json' if row.get('private') is True
+                                          else 'retirement.json')):
                     continue
                 prepared_path = stage/'prepared.json'
                 if prepared_path.is_symlink() or not prepared_path.is_file():
@@ -633,6 +644,29 @@ def prefetch_positive_pins(root, workspace, *,
                                           if private and snapshot in protected)}
     except (OSError, ValueError, KeyError, TypeError, SnapshotError):
         return None
+
+
+def _batch_pin_reader(root, workspace):
+    """Share one bounded positive census until it expires or a scope opens."""
+    observed, coverage, hints = None, set(), None
+
+    def read(busy):
+        nonlocal observed, coverage, hints
+        scopes = {'public', 'private'} - busy
+        if not scopes:
+            return None
+        if (observed is None or not scopes <= coverage
+                or not 0 <= time.monotonic() - observed <= PIN_HINT_MAX_AGE_SECONDS):
+            observed = time.monotonic()
+            if 'public' in scopes:
+                hints = prefetch_positive_pins(root, workspace)
+                coverage = {'public', 'private'}
+            else:
+                hints = prefetch_positive_pins(root, workspace, private_only=True)
+                coverage = {'private'}
+        return hints
+
+    return read
 
 
 def _history_lookahead_groups(paths, protected, load_refs, *, max_versions=32):
@@ -862,14 +896,19 @@ def main():
     if _priority_handoff_pending(root):
         print({'state': 'yielding_to_sealed_handoff', 'retirement_attempts': 0}, flush=True)
         return
-    # These are public-only scheduling hints. Avoid rebuilding them while the
-    # public publisher holds the owner: private candidates still get their turn,
-    # and every selected retirement keeps its own canonical locked checks.
-    if _publication_owner_busy(Path(config['cold_root'])):
-        pin_hints = None
+    # A public writer rules out public catalog work, but private candidates
+    # can still share their own early protection census.
+    cold = Path(config['cold_root'])
+    def publication_scopes():
+        return {scope for scope, authority in (('public', cold), ('private', cold/'.local-state/private-history'))
+                if _publication_owner_busy(authority)}
+
+    read_pins = _batch_pin_reader(root, Path(config['mount_point']))
+    busy = publication_scopes()
+    pin_hints = read_pins(busy)
+    if 'public' in busy:
         cache = {'state': 'deferred_public_owner_busy'}
     else:
-        pin_hints = prefetch_positive_pins(root, Path(config['mount_point']))
         try:
             cache = prepare_batch_reference_cache(root, Path(config['mount_point']),
                                                   Path(config['cold_root']), config,
@@ -878,7 +917,9 @@ def main():
             # The existing full reference scan remains the authority on cache
             # failure; one optimization must never prevent ordinary retirement.
             cache = {'state': 'fallback_full_scan', 'error_type': type(error).__name__}
-    print({'catalog_reference_cache': cache}, flush=True)
+    print({'catalog_reference_cache': cache,
+           'pinned_direct_candidates': sum(len((pin_hints or {}).get(key, ()))
+                                           for key in ('keys', 'private_keys'))}, flush=True)
     def prepare_selected_history(row):
         # The retirement owner has already picked the exact ready generation;
         # queue order and round-robin cursor need not be guessed in advance.
@@ -908,11 +949,8 @@ def main():
                 E_available = shutil.disk_usage(policy['workspace_root']).free
                 D_available = shutil.disk_usage(policy['cold_root']).free
                 ordinary_deferred = E_available + reclaim.D_return_budget(D_available) < request['available_bytes']
-    cold = Path(config['cold_root'])
-
-    def publication_scopes():
-        return {scope for scope, authority in (('public', cold), ('private', cold/'.local-state/private-history'))
-                if _publication_owner_busy(authority)}
+    # Nothing is persisted or carried into another timer invocation.
+    batch_heads = {}
 
     def run_selected(_root):
         nonlocal ordinary_attempted
@@ -927,7 +965,8 @@ def main():
             if ordinary:
                 return True
         return run_one_retirement(_root, on_selected=prepare_selected_history, positive_pin_hints=pin_hints,
-                                  observe_publication_scopes=publication_scopes)
+                                  observe_publication_scopes=publication_scopes, batch_heads=batch_heads,
+                                  refresh_positive_pins=read_pins)
     from scripts.run_bounded_storage_maintenance import TradingPriorityGuard
     from stockagent.data_sync.dataset_migration import migration_process_identity
     guard = TradingPriorityGuard()

@@ -41,12 +41,13 @@ def ledger_readback(state_dir: Path, backup_dir: Path, *, settlement_path: Path,
                     capture_root: Path, capture_id: str) -> dict:
     import polars as pl
     from stockagent.data.taifex_sessions import TAIPEI, taifex_trading_date
+    from stockagent.data.working_parquet import collect_parquet
     from stockagent.live.taifex_volatility_simulation import _depth_swept_price
 
     original_state = json.loads((backup_dir / "state.json").read_text())
     original_status = json.loads((backup_dir / "status.json").read_text())
     expiry = datetime.fromisoformat(original_state["active_cycle"]["expiry_date"]).date()
-    settlements = pl.read_parquet(settlement_path).filter(pl.col("settlement_date") == expiry)
+    settlements = collect_parquet(settlement_path, lambda q: q.filter(pl.col("settlement_date") == expiry))
     if settlements.height != 1:
         raise ValueError("official settlement evidence is missing or ambiguous")
     settlement = settlements.row(0, named=True)

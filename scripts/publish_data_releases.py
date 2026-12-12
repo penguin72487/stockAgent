@@ -922,9 +922,12 @@ def _publish_entry(
             # catalog owner in an uninterruptible DrvFs payload read.
             version_options.update(d_primary_native_chunk_reuse=True,
                                    d_primary_native_chunk_reuse_pipeline=True)
+        scheduled_sources = {
+            'tw-public': Path('/srv/stockagent-live/data_tw_public'),
+            'training-dataset-recipes': REPO_ROOT/'artifacts/operations/training_dataset_recipes',
+        }
         if (write_admission is None and sync_root == Path('/srv/stockagent-packed')
-                and (minute_writer or entry['dataset'] == 'tw-public'
-                     and _source_path(entry) == Path('/srv/stockagent-live/data_tw_public'))):
+                and (minute_writer or scheduled_sources.get(entry['dataset']) == _source_path(entry))):
             # The scheduled publisher and the E-first installer share one D
             # drive. Hold the physical writer only for each exact encoded
             # object. This also supplies the verified mounted-copy fallback

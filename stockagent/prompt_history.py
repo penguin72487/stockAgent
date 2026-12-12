@@ -141,13 +141,17 @@ def collect(node: str, roots: list[str], baseline: dict | None = None) -> dict:
               "streamed_bytes": 0, "user_records": 0, "excluded_context": 0,
               "partial_trailing_records": 0, "revalidated_parse_errors": 0}
     paths = set()
+    root_status = {}
     for root_value in roots:
         root = Path(root_value)
         if root.name not in ("sessions", "archived_sessions") or root.parent.name != ".codex":
             raise ValueError("history root must be a Codex sessions or archived_sessions directory")
         if root.is_symlink() or (root.exists() and root.resolve() != root):
             raise ValueError("symlinked history root is not supported")
-        if root.exists():
+        if root.exists() and not root.is_dir():
+            raise ValueError(f"invalid Codex history directory: {root}")
+        root_status[str(root)] = "present" if root.is_dir() else "absent"
+        if root.is_dir():
             paths.update(root.rglob("*.jsonl"))
     for path in sorted(paths):
         if path.is_symlink() or path.resolve() != path:
@@ -242,7 +246,7 @@ def collect(node: str, roots: list[str], baseline: dict | None = None) -> dict:
                                       "session_id": r["sources"][0]["session_id"]} for r in candidates]
     counts["candidates"] = len(candidates)
     return {"contract": CONTRACT, "node": node, "created_at_utc": datetime.now(timezone.utc).isoformat(),
-            "sessions": sessions, "seen": seen, "parse_errors": errors, "counts": counts,
+            "roots": root_status, "sessions": sessions, "seen": seen, "parse_errors": errors, "counts": counts,
             "candidates": candidates}
 
 

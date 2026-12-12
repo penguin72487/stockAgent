@@ -172,11 +172,43 @@ def minute_gap_census(rows, *, day: date, markets: set[str]) -> dict:
 
 
 def read_minute_gap_census(live: Path, *, day: date, markets: set[str]) -> dict:
-    from stockagent.live.tw_day_trade_dashboard import _tail_for_session
-    from stockagent.live.tw_day_trade_service_sync import committed_paper_read_guard
+    from stockagent.live.carried_valuation_view import verified_cash_closes
+    from stockagent.live.tw_day_trade_dashboard import _object, _tail_for_session
+    from stockagent.live.tw_day_trade_service_sync import captured_paper_read_guard
 
-    with committed_paper_read_guard(live):
-        return minute_gap_census(_tail_for_session(live / "marks.jsonl", None, str(day)), day=day, markets=markets)
+    # A heartbeat can publish a new status while a cold archive is decoding.
+    # Pin the acknowledged pair, still fencing every journal and the engine owner.
+    with captured_paper_read_guard(live, projection_names=("state.json", "status.json")) as commit:
+        rows = _tail_for_session(live / "marks.jsonl", None, str(day))
+        result = minute_gap_census(rows, day=day, markets=markets)
+        cash = verified_cash_closes(rows, str(day))
+        if cash and commit and commit.get("ledger_integrity_ready") is True:
+            status = _object(live / "status.json")
+            result["verified_cash_valuation_only"] = _cash_valuation_matches(result, cash, status)
+        return result
+
+
+def _cash_valuation_matches(census, cash, status):
+    """No execution inferred. Only a prior, still flat, identical account can reuse its cash marks."""
+    if (not isinstance(status, dict) or status.get("simulation_only") is not True
+            or status.get("production_order_possible") is not False or not isinstance(status.get("modes"), dict)
+            or not isinstance(status.get("ledger_integrity"), dict) or status["ledger_integrity"].get("ready") is not True):
+        return []
+    verified = []
+    for market, values in cash.items():
+        row = census["modes"].get(market, {})
+        mode = (status.get("modes") or {}).get(market) or {}
+        keys = ("total_equity_twd", "cumulative_realized_net_pnl_twd", "open_net_liquidation_pnl_twd",
+                "initial_capital_twd", "open_position_count")
+        try:
+            earlier = date.fromisoformat(mode["session_date"]) < date.fromisoformat(census["session_date"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        if (earlier and mode.get("market")==market and row.get("cash_only_points")==270
+                and row.get("observed_points")==0 and type(mode.get("open_position_count")) is int
+                and all(type(mode.get(k)) in (float,int) and mode[k]==v for k,v in zip(keys,values,strict=True))):
+            verified.append(market)
+    return sorted(verified)
 
 
 def verify_retained_execution(state: dict, fills: list[dict], marks: list[dict], *, day: date) -> dict:
@@ -762,6 +794,29 @@ def _quiet_restart_financial_witness(live, commit, decision, *, market):
             "next_durable_ack_id":ack["commit_id"], "previous_journals":journals}
 
 
+def _recapture_quiet_witness(live, commit, decision, *, market, original_mode):
+    """Fence the actual evidence read, not the potentially slow archive discovery.
+
+    Keep the caller's journal guard alive. The new ACK is admitted only for the
+    same engine, identical journals and identical economic after-book. Pending
+    decisions and changes *during* the exact witness still fail closed.
+    """
+    from stockagent.live.tw_day_trade_service_sync import captured_paper_read_guard, captured_paper_object
+
+    with captured_paper_read_guard(live, projection_names=("state.json", "status.json")) as current:
+        state = captured_paper_object(live / "state.json")
+        if (not current or not state or state.get("simulation_only") is not True
+                or state.get("production_order_possible") is not False
+                or current["engine_run_id"] != commit["engine_run_id"]
+                or current["state_revision"] < commit["state_revision"]
+                or current["journal_generations"] != commit["journal_generations"]
+                or (current["state_revision"] == commit["state_revision"]
+                    and current["durability_ack"] != commit["durability_ack"])
+                or _restart_economics(state["modes"][market]) != _restart_economics(original_mode)):
+            raise ValueError("quiet restart original economic scope changed while locating prior decision")
+        return _quiet_restart_financial_witness(live, current, decision, market=market)
+
+
 def _prior_financial_mark_anchor(live, market, previous, day, commit, *, current_mode=None):
     """Use an actual, published prior book, never create/backdate a position archive."""
     from stockagent.live import paper_mode_commit as decisions
@@ -813,7 +868,7 @@ def _prior_financial_mark_anchor(live, market, previous, day, commit, *, current
         if not current_run:
             if item["state_revision"] >= commit["state_revision"]:
                 raise ValueError("quiet restart acknowledgment must follow the original financial decision")
-            continuity.update(_quiet_restart_financial_witness(live, commit, data, market=market))
+            continuity.update(_recapture_quiet_witness(live, commit, data, market=market, original_mode=current_mode))
         else:
             rev,bridge_path,bridge = min(current_run,key=lambda x:x[0])
             if (sum(x[0]==rev for x in current_run)!=1 or not item["state_revision"]<rev<=commit["state_revision"]

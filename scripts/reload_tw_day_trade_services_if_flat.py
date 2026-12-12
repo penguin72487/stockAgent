@@ -486,6 +486,76 @@ def terminal_retained_filled_entry(order, mode, *, market, symbol):
     return True
 
 
+def inventory_order_counts(modes, *, now, events_path, allow_after_close_reload=False):
+    """Read-only accounting census. Never grants authority to restart or trade."""
+    nonflat, pending, terminal = 0, 0, 0
+    for market, mode in modes.items():
+        if not isinstance(mode, dict) or not isinstance(mode.get("positions"), dict):
+            raise ValueError(f"malformed mode/positions: {market}")
+        if (mode.get("entry_retry_pending_commit") or mode.get("research_terminal_pending_commit") is not None
+                or mode.get("ledger_state_divergence")):
+            raise ValueError(f"uncommitted or divergent ledger: {market}")
+        for position in mode["positions"].values():
+            if not isinstance(position, dict) or type(position.get("signed_shares")) is not int:
+                raise ValueError(f"unknown position quantity: {market}")
+            nonflat += bool(position["signed_shares"])
+        # A prior completed session can retain cancelled quantities and
+        # unchanged targets for audit. Reuse the stricter replay-owner proof:
+        # flat inventory, complete settlement, zero pending counters, exact
+        # consumed signal identity and matching immutable cancellation events.
+        # A status label alone is never sufficient.
+        terminal_prior = False
+        if events_path is not None:
+            from scripts.repair_tw_day_trade_flat_opening import _previous_terminal_orders_proven
+            terminal_prior = _previous_terminal_orders_proven(
+                mode, now.astimezone(TAIPEI).date(), events_path,
+                completed_same_day_at=now, terminal_entry_validator=terminal_entry_price_rejection,
+                promoted_replay_state_dir=events_path.parent,
+                allow_after_close_reload=allow_after_close_reload,
+            )
+        for field in ("pending_entry_orders", "pending_reduction_orders"):
+            orders = mode.get(field, {})
+            if not isinstance(orders, dict):
+                raise ValueError(f"malformed pending orders: {market}")
+            if terminal_prior:
+                terminal += len(orders)
+                continue
+            for symbol, order in orders.items():
+                # A replay may retain an already-filled entry tranche for
+                # audit even when later minute coverage is provisional. That
+                # is not an active order: require the committed closed cohort,
+                # exact consumed signal and zero pending counters, not merely
+                # the order's status text. Source completeness remains false.
+                if (field == "pending_entry_orders"
+                        and terminal_retained_filled_entry(order, mode, market=market, symbol=symbol)):
+                    terminal += 1
+                    continue
+                if events_path is not None:
+                    # When the canonical journal is available, a label or a
+                    # single-row shortcut must not override a failed complete
+                    # settlement/cancellation proof for this mode.
+                    pending += 1
+                    continue
+                # The canonical engine retains filled entries for recovery.
+                # Do not delete them or confuse container length with work.
+                # Explicit completed fills and proven TP/SL rejections are
+                # terminal. Unknown cancellations/unsized orders still block.
+                if (isinstance(order, dict) and order.get("status") == "filled"
+                        and type(order.get("remaining_shares")) is int
+                        and order["remaining_shares"] == 0
+                        and order.get("sizing_pending") is False):
+                    terminal += 1
+                elif field == "pending_entry_orders" and terminal_entry_price_rejection(order, mode, now=now):
+                    terminal += 1
+                elif (field == "pending_entry_orders"
+                      and terminal_exit_priority_cancellation(order, mode, market=market,
+                                                              symbol=symbol, now=now)):
+                    terminal += 1
+                else:
+                    pending += 1
+    return nonflat, pending, terminal
+
+
 def reload_plan(state, bot, sync, *, now, discord_only=False, engine_only=False, cuda_proof=None,
                 code_admission_only=False, events_path: Path | None = None,
                 active_session_recovery=False, preserve_open_inventory=False,
@@ -497,6 +567,11 @@ def reload_plan(state, bot, sync, *, now, discord_only=False, engine_only=False,
         raise ValueError("active-session recovery requires the independent engine owner")
     if preserve_open_inventory and (not engine_only or active_session_recovery or code_admission_only):
         raise ValueError("preserving recovery requires only the off-session engine owner")
+    # The live preserving plan, frozen stop boundary and stopped-source
+    # recheck must use exactly the same journal proof as the Discord plan.
+    # Never switch to the legacy status-only classifier if the file is absent.
+    if preserve_open_inventory and events_path is None:
+        events_path = STATE_PATH.with_name("events.jsonl")
     if code_admission_only and not discord_only:
         raise ValueError("code-only admission requires the independent Discord owner")
     if stopped_source_proven:
@@ -547,71 +622,12 @@ def reload_plan(state, bot, sync, *, now, discord_only=False, engine_only=False,
         raise ValueError("opening protection window forbids deliberate reload")
     if not discord_only and not active_session_recovery and wall_time(8, 30) <= clock < wall_time(13, 40):
         raise ValueError("engine reload requires off-session flat state")
-    identities, nonflat, pending, terminal = {}, 0, 0, 0
+    nonflat, pending, terminal = inventory_order_counts(
+        modes, now=now, events_path=events_path,
+        allow_after_close_reload=not (discord_only or active_session_recovery or preserve_open_inventory),
+    )
+    identities = {}
     for market, mode in modes.items():
-        if not isinstance(mode, dict) or not isinstance(mode.get("positions"), dict):
-            raise ValueError(f"malformed mode/positions: {market}")
-        if (mode.get("entry_retry_pending_commit") or mode.get("research_terminal_pending_commit") is not None
-                or mode.get("ledger_state_divergence")):
-            raise ValueError(f"uncommitted or divergent ledger: {market}")
-        for position in mode["positions"].values():
-            if not isinstance(position, dict) or type(position.get("signed_shares")) is not int:
-                raise ValueError(f"unknown position quantity: {market}")
-            nonflat += bool(position["signed_shares"])
-        # A prior completed session can retain cancelled quantities and
-        # unchanged targets for audit. Reuse the stricter replay-owner proof:
-        # flat inventory, complete settlement, zero pending counters, exact
-        # consumed signal identity and matching immutable cancellation events.
-        # A status label alone is never sufficient.
-        terminal_prior = False
-        if events_path is not None:
-            from scripts.repair_tw_day_trade_flat_opening import _previous_terminal_orders_proven
-            terminal_prior = _previous_terminal_orders_proven(
-                mode, now.astimezone(TAIPEI).date(), events_path,
-                completed_same_day_at=now, terminal_entry_validator=terminal_entry_price_rejection,
-                promoted_replay_state_dir=events_path.parent,
-                allow_after_close_reload=not (discord_only or active_session_recovery or preserve_open_inventory),
-            )
-        for field in ("pending_entry_orders", "pending_reduction_orders"):
-            orders = mode.get(field, {})
-            if not isinstance(orders, dict):
-                raise ValueError(f"malformed pending orders: {market}")
-            if terminal_prior:
-                terminal += len(orders)
-                continue
-            for symbol, order in orders.items():
-                # A replay may retain an already-filled entry tranche for
-                # audit even when later minute coverage is provisional. That
-                # is not an active order: require the committed closed cohort,
-                # exact consumed signal and zero pending counters, not merely
-                # the order's status text. Source completeness remains false.
-                if (field == "pending_entry_orders"
-                        and terminal_retained_filled_entry(order, mode, market=market, symbol=symbol)):
-                    terminal += 1
-                    continue
-                if events_path is not None:
-                    # When the canonical journal is available, a label or a
-                    # single-row shortcut must not override a failed complete
-                    # settlement/cancellation proof for this mode.
-                    pending += 1
-                    continue
-                # The canonical engine retains filled entries for recovery.
-                # Do not delete them or confuse container length with work.
-                # Explicit completed fills and proven TP/SL rejections are
-                # terminal. Unknown cancellations/unsized orders still block.
-                if (isinstance(order, dict) and order.get("status") == "filled"
-                        and type(order.get("remaining_shares")) is int
-                        and order["remaining_shares"] == 0
-                        and order.get("sizing_pending") is False):
-                    terminal += 1
-                elif field == "pending_entry_orders" and terminal_entry_price_rejection(order, mode, now=now):
-                    terminal += 1
-                elif (field == "pending_entry_orders"
-                      and terminal_exit_priority_cancellation(order, mode, market=market,
-                                                              symbol=symbol, now=now)):
-                    terminal += 1
-                else:
-                    pending += 1
         if market in enabled:
             signal = mode.get("signal_id")
             if (not signal or signal != (bot.get("mode_signal_ids") or {}).get(market)

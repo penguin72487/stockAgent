@@ -245,6 +245,18 @@ def external_run_view(path: Path, record: dict) -> dict:
     }
 
 
+def is_external_receipt(data: object, root: Path) -> bool:
+    return (
+        isinstance(data, dict)
+        and data.get("schema_version") == SCHEMA_VERSION
+        and isinstance(data.get("host"), str)
+        and bool(data["host"])
+        and isinstance(data.get("repo_root"), str)
+        and bool(data["repo_root"])
+        and (data["host"] != socket.gethostname() or data["repo_root"] != str(root))
+    )
+
+
 class Workflow:
     def __init__(self, root: Path = REPO_ROOT, state_dir: Path | None = None):
         self.root = root.resolve()
@@ -507,19 +519,7 @@ class Workflow:
             # Imported, well-formed foreign metadata must remain visible, but
             # cannot poison unrelated local dispatch or describe a reused PID.
             # Malformed/local-incompatible records continue to fail closed.
-            foreign = (
-                isinstance(data, dict)
-                and data.get("schema_version") == SCHEMA_VERSION
-                and isinstance(data.get("host"), str)
-                and bool(data["host"])
-                and isinstance(data.get("repo_root"), str)
-                and bool(data["repo_root"])
-                and (
-                    data["host"] != socket.gethostname()
-                    or data["repo_root"] != str(self.root)
-                )
-            )
-            if foreign:
+            if is_external_receipt(data, self.root):
                 record = external_run_view(path, data)
             else:
                 data = self._require_local_receipt(path, data)
@@ -1092,7 +1092,14 @@ def parser() -> argparse.ArgumentParser:
         sub = commands.add_parser(kind)
         sub.add_argument("--output", type=Path)
         if kind == "status":
-            sub.add_argument("--architecture", action="store_true")
+            view = sub.add_mutually_exclusive_group()
+            view.add_argument("--architecture", action="store_true")
+            view.add_argument("--brief", action="store_true",
+                              help="Read an advisory snapshot. Refresh with index refresh.")
+            sub.add_argument("--task-id", type=identifier)
+            sub.add_argument("--limit", type=int, choices=range(1, 26), metavar="1..25")
+    sub = commands.add_parser("index", help="Build the optional private status snapshot")
+    sub.add_argument("operation", choices=("rebuild", "refresh"))
     tasks = commands.add_parser("task").add_subparsers(
         dest="task_command", required=True
     )
@@ -1143,7 +1150,19 @@ def main() -> int:
     workflow = Workflow(state_dir=args.state_dir)
     if args.command == "_execute":
         return workflow.execute(args.id)
-    if args.command in {"status", "doctor"}:
+    if args.command == "index":
+        from scripts.agent_status_index import build_index
+
+        data = build_index(workflow, refresh=args.operation == "refresh")
+    elif args.command == "status" and args.brief:
+        from scripts.agent_status_index import brief
+
+        if args.output:
+            raise ValueError("brief is read-only; redirect stdout for an export")
+        data = brief(workflow, task_id=args.task_id, limit=args.limit or 10)
+    elif args.command in {"status", "doctor"}:
+        if args.command == "status" and (args.task_id is not None or args.limit is not None):
+            raise ValueError("--task-id and --limit require status --brief")
         data = (
             status(workflow, architecture=args.architecture)
             if args.command == "status"

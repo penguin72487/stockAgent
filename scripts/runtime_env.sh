@@ -322,6 +322,11 @@ PY
 }
 
 FINTECH_ENV_PATH="${FINTECH_ENV_PATH:-$(detect_fintech_env_path 2>/dev/null || true)}"
+# An explicit opt-in for the stdlib-only engineering snapshot. The wrapper
+# calls run_fintech_python immediately, which itself activates the runtime.
+if [[ "${1:-}" == "--stockagent-defer-brief-activation" && "${2:-}" == "${BASH_SOURCE[0]}" ]]; then
+  return 0
+fi
 FINTECH_MAMBA_BIN="${FINTECH_MAMBA_BIN:-$(detect_mamba_or_conda_bin 2>/dev/null || true)}"
 
 # Sourcing this file is sufficient; callers do not need a second activation
