@@ -44,6 +44,48 @@ def test_single_upstream_route_failures_cannot_eject_all_healthy_html_routes() -
     assert '$gatewayHealthUri = "http://127.0.0.1:8770/healthz"' in supervisor
 
 
+def test_history_deadline_is_scoped_without_weakening_ordinary_routes_or_csp() -> None:
+    config = (ROOT / "deploy/caddy/Caddyfile.windows").read_text(encoding="utf-8")
+    assert "@tw_archive_reads path /tw-day-trade/api/history /tw-overnight/api/history" in config
+    assert "reverse_proxy @tw_archive_reads 127.0.0.1:8770" in config
+    assert "response_header_timeout 90s" in config
+    assert "response_header_timeout 20s" in config
+    assert "write 120s" in config
+    assert "read_header 5s" in config and "read_body 10s" in config
+    assert "script-src 'self';" in config and "'unsafe-inline'" not in config
+    assert '?Content-Security-Policy "' in config
+    assert "default_bind tcp4/127.0.0.1 tcp6/[::1]" in config
+
+
+def test_full_year_signal_reads_share_only_the_scoped_archive_deadline() -> None:
+    config = (ROOT / "deploy/caddy/Caddyfile.windows").read_text(encoding="utf-8")
+    matcher = [line.strip().split() for line in config.splitlines()
+               if line.strip().startswith("@tw_archive_reads ")]
+    assert len(matcher) == 1 and matcher[0][:2] == ["@tw_archive_reads", "path"]
+    assert set(matcher[0][2:]) == {
+        "/tw-day-trade/api/history", "/tw-overnight/api/history",
+        "/tw-day-trade/api/signals", "/tw-overnight/api/signals",
+        "/tw-day-trade/api/positions", "/tw-overnight/api/positions",
+        "/tw-day-trade/api/events", "/tw-overnight/api/events",
+    }
+    ordinary = config.split("reverse_proxy 127.0.0.1:8770 {", 1)[1]
+    assert "response_header_timeout 20s" in ordinary
+    assert "response_header_timeout 90s" not in ordinary
+
+
+def test_both_anonymous_read_routes_share_bounded_transport_only_handoff() -> None:
+    config = (ROOT / "deploy/caddy/Caddyfile.windows").read_text(encoding="utf-8")
+    marker = "import public_reader_handoff"
+    assert config.count(marker) == 2
+    for route in ("reverse_proxy @tw_archive_reads", "reverse_proxy"):
+        assert f"{route} 127.0.0.1:8770 {{\n\t\t{marker}" in config
+    body = config.split("(public_reader_handoff) {", 1)[1].split("}", 1)[0]
+    assert body.split() == [
+        "lb_try_duration", "15s", "lb_try_interval", "250ms",
+        "lb_retry_match", "method", "GET", "HEAD",
+    ]
+
+
 def test_firewall_uses_listener_owner_and_does_not_remove_previous_rule() -> None:
     firewall = (ROOT / "scripts/configure_windows_public_caddy_firewall.ps1").read_text(encoding="utf-8")
     assert "Get-NetTCPConnection -State Listen" in firewall

@@ -12,6 +12,7 @@ import polars as pl
 import pytest
 
 from downloader import materialize_ohlcv_daily as materializer
+from stockagent.data.working_parquet import read_frame, reference_path
 
 
 def cli(monkeypatch, source_dir, output_dir, *extra):
@@ -155,7 +156,7 @@ def test_real_main_holds_source_lock_through_work_reports_and_final_progress(
             return super()._write(*args, **kwargs)
 
     def replace(src, dst, *args, **kwargs):
-        if Path(dst) == target:
+        if Path(dst) == reference_path(target):
             assert_lock_held(lock_path)
             if outcome == "atomic_replace_error":
                 raise OSError("fixture atomic replace error")
@@ -169,7 +170,7 @@ def test_real_main_holds_source_lock_through_work_reports_and_final_progress(
     cli(monkeypatch, source_dir, output_dir, "--lock-timeout-seconds=0", "--refresh")
     if outcome == "success":
         materializer.main()
-        assert pl.read_parquet(target)["Trading_Volume"].item() == 9.0
+        assert read_frame(target)["Trading_Volume"].item() == 9.0
     else:
         with pytest.raises(RuntimeError, match="daily materialization incomplete"):
             materializer.main()

@@ -149,6 +149,46 @@ def test_live_auction_requires_real_price_evidence_not_sufficient_capacity(tmp_p
     assert (engine.state['modes'][spec.market]['open_position_count'] == 0) is filled
 
 
+@pytest.mark.parametrize("variant", ["accepted", "trial", "prior_day", "invalid_receive_time", "snapshot", "research_short"])
+def test_received_shioaji_closing_print_is_not_a_live_book_or_broker_fill(tmp_path, variant):
+    engine, spec = setup(tmp_path)
+    if variant == "research_short":
+        engine.state["modes"][spec.market]["research_short_limit_up_close_penalty_rate"] = 0.07
+    received = _now(13, 30, 1)
+    traded = _now(13, 30)
+    print_row = dict(last=995., auction_volume_source="exchange_non_trial_quote_trade",
+        auction_volume_lots=1., simtrade=False, exchange_quote_at=traded.isoformat(),
+        quote_at=received.isoformat())
+    source = "shioaji_stock_quote_stream"
+    if variant == "trial":
+        print_row["simtrade"] = True
+    elif variant == "prior_day":
+        print_row["exchange_quote_at"] = print_row["quote_at"] = "2026-08-12T13:30:00+08:00"
+    elif variant == "invalid_receive_time":
+        print_row["quote_at"] = _now(13, 35, 1).isoformat()
+    elif variant == "snapshot":
+        source = "shioaji:stock_snapshot"
+    engine.process_quotes(quotes={}, now=traded)
+    before = engine.fills_path.read_bytes()
+    # There is no fresh bid/ask, only the independently retained print.
+    engine.process_quotes(quotes={"2330": {"source": source, "shioaji_closing_print": print_row}},
+                          now=_now(13, 45))
+    mode = engine.state["modes"][spec.market]
+    if variant != "accepted":
+        assert mode["open_position_count"] == 1
+        assert engine.fills_path.read_bytes() == before
+        if variant == "research_short":
+            assert next(iter(mode["positions"].values()))["closing_auction_order_status"] == "waiting_research_official_close"
+        return
+    assert mode["open_position_count"] == 0
+    row = json.loads(engine.fills_path.read_bytes().splitlines()[-1])
+    close = row["terminal_close_receipt"]
+    assert row["exchange_match_at"] is None and close["broker_fill"] is False
+    assert close["source_evidence"]["received_at"] == received.isoformat()
+    assert close["effective_at"] == traded.isoformat()
+    assert close["recorded_at"] == _now(13, 45).isoformat()
+
+
 def test_scoped_settlement_preserves_retired_book(tmp_path):
     from scripts.settle_tw_day_trade_official_close import make_plan, reconcile_candidate
     from test_day_trade_official_close_settlement import reports

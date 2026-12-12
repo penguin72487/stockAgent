@@ -274,7 +274,7 @@ def test_cold_audit_matches_every_partition_and_exact_staged_receipt(tmp_path, m
     resolved = SimpleNamespace(manifest={"snapshot_id": "fixed-fixture", "archive": {
         "inventory": {"relpath": "inventory.jsonl.gz"}}})
     monkeypatch.setattr(cold, "resolve_latest_packed", lambda *_a, **_kw: resolved)
-    monkeypatch.setattr(cold, "verify_packed_snapshot", lambda *_: {"snapshot_id": "fixed-fixture",
+    monkeypatch.setattr(cold, "verify_packed_snapshot", lambda *_, **_kw: {"snapshot_id": "fixed-fixture",
         "manifest_sha256": "fixture", "inventory_sha256": "fixture", "verified_object_bytes": 7})
     def base_inventory(*_args, required_members, **_kwargs):
         assert set(required_members) == set(expected_base)
@@ -287,3 +287,21 @@ def test_cold_audit_matches_every_partition_and_exact_staged_receipt(tmp_path, m
     release_path.write_text(json.dumps({**release, "unpublished_change": True}))
     with pytest.raises(RuntimeError, match="staged receipt"):
         cold.audit(sync, staged)
+def test_panel_cache_hash_validates_sealed_working_members(tmp_path):
+    import pyarrow as pa
+    import pytest
+    from stockagent.data.working_parquet import store_table
+    from stockagent.data.partitioned_parquet import ParquetSource,resolve_source
+    from stockagent.data.panel import _compute_source_hash,_read_parquet_tail_table
+    path = tmp_path/'asset_features.parquet'
+    store_table(path,pa.table({'value':[1,2,3]}),source_identity={'provider':'test'},partition_rows=2)
+    before = _compute_source_hash([resolve_source(path)])
+    store_table(path,pa.table({'value':[1,2,3,4]}),source_identity={'provider':'test'},partition_rows=2)
+    assert _compute_source_hash([resolve_source(path)]) != before
+    assert _read_parquet_tail_table(path,2)['value'].to_pylist() == [3,4]
+    with ParquetSource(path) as source:
+        first = source.members[0]
+    first.chmod(0o600)
+    content = bytearray(first.read_bytes());content[0] ^= 1;first.write_bytes(content)
+    with pytest.raises(ValueError):
+        _compute_source_hash([resolve_source(path)])

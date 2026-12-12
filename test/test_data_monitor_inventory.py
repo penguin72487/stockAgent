@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 from scripts import snapshot_data_refresh_services as snapshot_service
-
 from stockagent.live.data_monitor_dashboard import (
     _apply_verified_storage_freshness,
     _market_category,
@@ -20,6 +19,44 @@ from stockagent.live.data_monitor_inventory import build_feature_inventory, buil
 from stockagent.live.data_monitor_inventory import PHYSICAL_FAMILIES
 from stockagent.live import data_monitor_inventory as inventory_module
 from stockagent.live import data_monitor_dashboard as dashboard_module
+
+
+def test_research_monthly_inventory_uses_report_period_and_shared_selector(tmp_path):
+    import polars as pl
+    from stockagent.live.data_monitor_inventory import tw_public_inventory_names
+    from stockagent.live.source_event_index import inventory_rules
+
+    name = "twse_recurring_investment_rank"
+    manifest = tmp_path / "artifacts/data_refresh/tw_public/research-platforms/latest/dataset_manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps([{"name": name}, {"name": "../invalid"}]), encoding="utf-8")
+    assert name in tw_public_inventory_names(tmp_path)
+    assert "../invalid" not in tw_public_inventory_names(tmp_path)
+    assert any(rule.owner == "tw-public:" + name for rule in inventory_rules(tmp_path))
+    path = tmp_path / (name + ".parquet")
+    pl.DataFrame({"_dataset": [name, name], "date": ["2026-11-26"] * 2,
+                  "report_month": ["2020-10", "2026-10"], "instrument_type": ["etf", "etf"],
+                  "trading_accounts": [18, 99]}).write_parquet(path)
+    stats = parquet_footer_stats(path)
+    assert (stats["count"], stats["first"], stats["last"], stats["time_column"]) == (2, "2020-10", "2026-10", "report_month")
+
+def test_working_source_reference_updates_records_without_counting_retained_baseline(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from stockagent.data.working_parquet import store_table
+    source = tmp_path/'data_yahoo/crypto/BTC_features.parquet'
+    source.parent.mkdir(parents=True)
+    original = pa.table({'date':[date(2025,1,1)],'value':[-1.]})
+    pq.write_table(original,source)
+    store_table(source,original,source_identity={'provider':'test'})
+    first = build_record_inventory(tmp_path,refresh=True)
+    assert first['datasets']['yahoo:crypto']['count'] == 1
+    store_table(source,pa.table({'date':[date(2025,1,1),date(2025,1,2)],'value':[-1.,None]}),
+                source_identity={'provider':'test'})
+    second = build_record_inventory(tmp_path,refresh=True)
+    assert second['datasets']['yahoo:crypto']['count'] == 2
+    assert second['datasets']['yahoo:crypto']['first'] == '2025-01-01'
+    assert second['datasets']['yahoo:crypto']['last'] == '2025-01-02'
 
 
 def test_read_only_inventory_does_not_build_publication_stats_frame(tmp_path, monkeypatch):
@@ -345,6 +382,77 @@ def test_snapshot_is_updated_even_when_record_inventory_is_unchanged(tmp_path):
     assert build_record_inventory(tmp_path, refresh=True, snapshot=snapshot)["refreshed_files"] == 0
     assert snapshot.selected is not None
     assert build_feature_inventory(tmp_path, snapshot=snapshot) == build_feature_inventory(tmp_path)
+
+
+def test_observer_failure_cannot_publish_incomplete_registry_or_verify_first_attempt():
+    verified = {"generated_at_utc": "2026-12-05T01:03:04+00:00",
+                "sources": [{"id": "registered-a"}, {"id": "registered-b"}]}
+    partial = {"generated_at_utc": "2026-12-06T01:03:04+00:00",
+               "sources": [{"id": "registered-a"}], "bar_inventory": {"collection": {"fresh": False}}}
+    state = "retained_observer_unavailable"
+    result = snapshot_service._retain_registered_sources(dict(partial), verified, state=state)
+    assert result["sources"] == verified["sources"]
+    assert result["generated_at_utc"] == verified["generated_at_utc"]
+    assert result["record_inventory_progress"]["registry_missing_from_attempt"] == 1
+    assert result["bar_inventory"] == partial["bar_inventory"]
+    complete = snapshot_service._retain_registered_sources(
+        {**partial, "sources": verified["sources"]}, result, state=state)
+    assert complete["generated_at_utc"] == partial["generated_at_utc"]
+    assert "registry_missing_from_attempt" not in complete["record_inventory_progress"]
+    first = snapshot_service._retain_registered_sources(dict(partial), {}, state=state)
+    second = snapshot_service._retain_registered_sources(dict(partial), first, state=state)
+    assert second["record_inventory_progress"]["last_verified_snapshot_at_utc"] is None
+
+
+def test_snapshot_publishes_current_provider_progress_across_inventory_head_changes(tmp_path, monkeypatch,capsys):
+    from types import SimpleNamespace
+
+    from stockagent.data.partitioned_parquet import ParquetSourceReferenceChanged
+    from stockagent.live import taifex_snapshot_cache
+
+    public = tmp_path / "public_status.json"
+    old_stamp = "2026-11-26T05:00:00Z"
+    public.write_text(json.dumps({
+        "generated_at_utc": old_stamp,
+        "record_inventory_progress": {"cached_files": 1},
+        "sources": [{"id": "inventory:example", "record_stats": {"count": 3}}],
+        "tick_inventory": {"rows": 2}, "bar_inventory": {"rows": 4},
+    }))
+    monkeypatch.setattr(snapshot_service, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(snapshot_service, "parse_args", lambda: SimpleNamespace(
+        output=tmp_path / "services.json", public_status_output=public,
+        feature_inventory_output=tmp_path / "feature_inventory.json"))
+    monkeypatch.setattr(snapshot_service, "_refresh_service_states", lambda **_: {"ok": {"evidence_source": "systemd_live"}})
+    monkeypatch.setattr(snapshot_service, "build_shioaji_public_status", lambda *a, **k: {
+        "read_only": True, "simulation_only": True, "production_order_possible": False})
+    monkeypatch.setattr(snapshot_service, "_write_public_summary_snapshot", lambda *a: None)
+    monkeypatch.setattr(taifex_snapshot_cache, "prime", lambda _: None)
+
+    def head_advanced(*args, **kwargs):
+        raise ParquetSourceReferenceChanged("Parquet source reference changed during read")
+
+    def provider_status(root, *, now, record_inventory, tick_inventory, bar_inventory, **kwargs):
+        assert record_inventory["datasets"] == {"example": {"count": 3}}
+        assert tick_inventory == {"rows": 2}
+        assert bar_inventory == {"rows":4,"collection":{"freshness":{
+            "state":"retained_source_head_advanced","fresh":False,"catalog_observed_at_utc":None,
+            "source_observed_at_ns":None,"source_sequence":None}}}
+        return {"generated_at_utc": now.isoformat(), "sources": [{"id": "live-provider", "count": 9}],
+                "record_inventory_progress": {}}
+
+    monkeypatch.setattr(snapshot_service, "build_record_inventory", head_advanced)
+    monkeypatch.setattr(snapshot_service, "build_data_monitor_public_status", provider_status)
+    assert snapshot_service.main() == 0
+    status = json.loads(public.read_text())
+    assert status["generated_at_utc"] != old_stamp
+    assert status["sources"] == [{"id": "live-provider", "count": 9}]
+    assert status["record_inventory_progress"] == {
+        "state": "retained_source_head_advanced", "last_verified_snapshot_at_utc": old_stamp}
+    events=[json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith('{')]
+    report=next(row for row in events if row.get('event')=='provider_progress_refreshed_inventory_retained')
+    stamps=report['publication_clocks']
+    assert not report['bar_publication']['fresh'] and stamps['source_ack_completed_ns'] is None
+    assert 0<stamps['public_status_replaced_ns']<=stamps['public_summary_replaced_ns']
 
 
 def test_unchanged_inventory_uses_small_index_without_full_cache_decode(
@@ -787,6 +895,25 @@ def test_parquet_footer_proves_actual_bounds_not_requested_start(tmp_path: Path)
     assert stats["first"] == "2020-05-01"
     assert stats["last"] == "2020-05-04"
     assert stats["time_column"] == "date"
+
+
+def test_sealed_inventory_reuses_verified_member_footers(tmp_path, monkeypatch):
+    from stockagent.live import data_monitor_inventory as inventory
+    from stockagent.data.working_parquet import write_working_parquet
+
+    monkeypatch.setattr("stockagent.data_sync.cache_capacity.acquisition_dispatch_status",
+                        lambda *args, **kwargs: {"state": "admitted"})
+    legacy = tmp_path / "legacy.parquet"
+    _write_parquet(legacy, [date(2020, 5, 3), date(2020, 5, 1), date(2020, 5, 4)])
+    expected = parquet_footer_stats(legacy)
+    import pyarrow.parquet as pq
+    head = write_working_parquet(tmp_path / "sealed.parquet", pq.read_table(legacy), partition_rows=1)
+
+    def reject_second_parse(path):
+        pytest.fail(f"authenticated footer was reopened: {path}")
+
+    monkeypatch.setattr(inventory, "_legacy_parquet_footer_stats", reject_second_parse)
+    assert parquet_footer_stats(head) == expected
 
 
 def test_microstructure_unix_nanoseconds_are_reported_in_utc(tmp_path: Path) -> None:

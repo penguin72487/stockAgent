@@ -6,7 +6,7 @@ from scripts.download_taifex_vix_recent import _parse_vix
 
 
 def test_vix_merge_preserves_schema_last_shard_wins_and_verified_noop(tmp_path):
-    import pyarrow.parquet as pq
+    from stockagent.data import parquet_io as pq
     from scripts.download_taifex_public_history import _atomic_write_parquet
     from scripts.download_taifex_vix_recent import _merge_vix_shards
     first = _parse_vix(b"20260803 13450000 39.46 39.47\n", {})

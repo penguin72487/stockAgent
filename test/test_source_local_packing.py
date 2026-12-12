@@ -20,6 +20,38 @@ def _members(root: Path, snapshot) -> dict[str, list[str]]:
     return result
 
 
+def test_catalog_groups_new_bytes_without_rewriting_unchanged_legacy_packs(tmp_path):
+    source, cold = tmp_path/'source', tmp_path/'cold'
+    source.mkdir()
+    (source/'kept.txt').write_bytes(b'fixed research input')
+    legacy = packed_snapshots.publish_packed_snapshot(cold, 'fixture', source, node_id='test')
+
+    def publish(dataset='fixture', **options):
+        return packed_snapshots.publish_packed_snapshot(cold, dataset, source, node_id='test',
+            prefer_source_packs=True, **options)
+
+    assert publish().manifest_sha256 == legacy.manifest_sha256
+    for name in ('2024/Y.parquet', '2025/X.parquet', '2025/Z.parquet'):
+        path = source/name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(name.encode())
+    current = publish()
+    assert current.manifest['archive']['new_pack_layout'] == 'source-dataset-v1'
+    packs = _members(cold, current)
+    new_pack, = packs.keys()-_members(cold, legacy).keys()
+    assert packs[new_pack] == ['2024/Y.parquet', '2025/X.parquet', '2025/Z.parquet']
+    descriptor = next(item for item in current.manifest['archive']['objects'] if item['sha256'] == new_pack)
+    with zipfile.ZipFile(cold/descriptor['relpath']) as archive:
+        assert all(info.compress_type == zipfile.ZIP_STORED for info in archive.infolist())
+    for fixed, total in ((legacy,1), (current,4)):
+        assert packed_snapshots.verify_packed_snapshot(cold,fixed,reconstruct_all=True)['independently_reconstructed_files'] == total
+    assert publish().manifest_sha256 == current.manifest_sha256
+    first = publish('new-dataset')
+    assert len(_members(cold, first)) == 1
+    named = publish('by-folder', pack_layout='source-directory-v1', pack_target_bytes=1024)
+    assert publish('by-folder').manifest_sha256 == named.manifest_sha256
+
+
 @pytest.mark.parametrize("spill", [False, True])
 def test_source_local_packs_restore_exactly_and_incrementally(tmp_path, monkeypatch, spill):
     source, cold = tmp_path / "source", tmp_path / "cold"
@@ -267,8 +299,8 @@ def test_v2_whole_file_policy_keeps_old_chunks_and_new_files_intact(tmp_path):
     {"pack_target_bytes": 1},
     {"pack_layout": "path-hash-v1", "pack_target_bytes": 1},
     {"pack_layout": "source-directory-v1", "pack_target_bytes": True},
-    {"pack_layout": "source-directory-v1", "pack_target_bytes": 0},
-    {"pack_layout": "source-directory-v1", "pack_target_bytes": 8 * 1024**3 + 1},
+    {"pack_layout": "source-directory-v1", "pack_target_bytes": -1},
+    {"pack_layout": "source-directory-v1", "pack_target_bytes": 2**63},
     {"large_file_layout": []},
     {"large_file_layout": "unknown"},
 ])
@@ -295,3 +327,33 @@ def test_catalog_rejects_ambiguous_source_layout(tmp_path, options):
     catalog.write_text(json.dumps({"schema_version": 1, "datasets": [{"dataset": "fixture", **options}]}))
     with pytest.raises(SnapshotError):
         publish_data_releases._load_catalog(catalog)
+
+
+@pytest.mark.parametrize('target', [0, 8 * 1024**3 + 1])
+def test_capacity_sized_dataset_pack_restores_and_inherits_without_rewriting_unchanged_files(tmp_path, target):
+    source, cold = tmp_path/'source', tmp_path/'cold'
+    source.mkdir()
+    for name in ('one.txt', 'two.txt'):
+        (source/name).write_bytes(name.encode()*10)
+    first = packed_snapshots.publish_packed_snapshot(cold, 'fixture', source, node_id='test',
+        pack_layout='source-dataset-v1', pack_target_bytes=target, loose_file_threshold_bytes=1024)
+    assert len(_members(cold, first)) == 1
+    assert first.manifest['archive']['new_pack_target_bytes'] == target
+    (source/'three.txt').write_bytes(b'new increment')
+    second = packed_snapshots.publish_packed_snapshot(cold, 'fixture', source, node_id='test')
+    assert second.manifest['archive']['new_pack_target_bytes'] == target
+    assert second.manifest['archive']['reused_files'] == 2
+    assert second.manifest['archive']['changed_files'] == 1
+    assert packed_snapshots.verify_packed_snapshot(cold, second, reconstruct_all=True)['independently_reconstructed_files'] == 3
+    catalog = tmp_path/'catalog.json'
+    catalog.write_text(json.dumps({'schema_version':1, 'datasets':[
+        {'dataset':'fixture', 'pack_layout':'source-dataset-v1', 'pack_target_bytes':target}]}))
+    assert publish_data_releases._load_catalog(catalog)[0]['pack_target_bytes'] == target
+
+
+def test_unbounded_bytes_still_respect_metadata_memory_and_directory_boundaries(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(packed_snapshots, 'MAX_PACK_MEMBERS', 2)
+    entries = [SimpleNamespace(path=name, size=20*1024**3) for name in ('a/one', 'a/two', 'a/three', 'b/one')]
+    batches = list(packed_snapshots._changed_pack_batches(entries, layout='source-directory-v1', target_bytes=0))
+    assert [[row.path for row in batch] for batch in batches] == [['a/one','a/two'], ['a/three'], ['b/one']]

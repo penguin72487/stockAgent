@@ -733,7 +733,7 @@ def test_output_projection_version_is_part_of_the_canonical_forward_key(tmp_path
     assert (root / f"{first['key']}.forward").exists()  # No in-place legacy migration.
 
 
-def test_candle_policy_has_its_own_key_and_only_completed_sessions_request_omission(tmp_path, monkeypatch):
+def test_candle_policy_has_its_own_key_and_day_trade_signal_requests_metadata_only(tmp_path, monkeypatch):
     kwargs, _ = _toy_forward(tmp_path, monkeypatch)
     original, choices = signal_engine.call_model, []
     def observe(*args, **options):
@@ -745,7 +745,7 @@ def test_candle_policy_has_its_own_key_and_only_completed_sessions_request_omiss
     _, _, _, second = signal_engine._live_forward_outputs(**kwargs)
     assert first["key"] != second["key"]
     signal_engine._live_forward_outputs(**{**kwargs, "completed_cache": False})
-    assert choices == [False, False, None]
+    assert choices == [False, False, False]
 
 
 def test_deployment_racing_forward_cannot_publish_old_result_under_new_identity(tmp_path, monkeypatch):
@@ -773,8 +773,10 @@ def test_live_forward_bypasses_persistent_cache(tmp_path, monkeypatch):
     assert len(calls) == 2 and not (tmp_path / "cache").exists()
 
 
-def test_live_masked_and_raw_forwards_keep_the_original_diagnostic_policy(tmp_path, monkeypatch):
+@pytest.mark.parametrize("execution_mode,policy", [("tw_day_trade", False), ("tw_cash", None)])
+def test_live_masked_and_raw_forwards_keep_signal_only_policy_scoped(tmp_path, monkeypatch, execution_mode, policy):
     kwargs, _ = _toy_forward(tmp_path, monkeypatch)
+    kwargs["config"].trading.execution_mode = execution_mode
     choices = []
 
     def forward(model, x, mask, *, return_aux, materialize_candle_aux):
@@ -786,7 +788,7 @@ def test_live_masked_and_raw_forwards_keep_the_original_diagnostic_policy(tmp_pa
     monkeypatch.setattr(signal_engine, "call_model", forward)
     output, raw, _, receipt = signal_engine._live_forward_outputs(
         **{**kwargs, "completed_cache": False, "include_unconstrained": True})
-    assert choices == [([[True, False]], True, None), ([[True, True]], True, None)]
+    assert choices == [([[True, False]], True, policy), ([[True, True]], True, policy)]
     assert output[2].keys() == raw[2].keys()
     assert output[2]["candle_embedding"] is None
     assert raw[2]["score_logits"].tolist() == [[pytest.approx(.1), pytest.approx(.1)]]

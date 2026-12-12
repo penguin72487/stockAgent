@@ -235,6 +235,22 @@ def test_document_size_limit_is_visible(monkeypatch):
     assert result["warnings"] == ["document_byte_limit_exceeded"]
 
 
+def test_scanned_monthly_issue_has_a_dated_bound_without_expanding_other_documents(monkeypatch):
+    from pypdf import PdfWriter
+    output=io.BytesIO();writer=PdfWriter();writer.add_blank_page(width=100,height=100);writer.write(output)
+    body=output.getvalue()
+    monkeypatch.setattr(parser,'MAX_DOCUMENT_BYTES',4)
+    monkeypatch.setattr(parser,'MAX_MONTHLY_REPORT_BYTES',len(body))
+    url='https://www.taifex.com.tw/file/taifex/CHINESE/10/moth_all/201112_all.pdf'
+    result=parser.extract_document(body,'application/pdf',url)
+    assert result['format']=='pdf' and result['parsing_status']=='pending_ocr'
+    assert 'document_byte_limit_exceeded' not in result['warnings']
+    for other in [url.replace('201112','201113'),url.replace('www.taifex.com.tw','example.org'),url+'?x=1']:
+        assert parser.extract_document(body,'application/pdf',other)['warnings']==['document_byte_limit_exceeded']
+    monkeypatch.setattr(parser,'MAX_MONTHLY_REPORT_BYTES',len(body)-1)
+    assert parser.extract_document(body,'application/pdf',url)['warnings']==['document_byte_limit_exceeded']
+
+
 def test_escaped_legacy_html_is_extracted_without_executing_it():
     raw = "<html><div id='content'><form><input name='query'><span class='myContent'>自九十三年七月二十二日交易時段結束後起實施。&lt;br &gt;保證金&lt;a href='old.asp'&gt;一覽表&lt;/a&gt;</span></form></div></html>".encode()
     result = parser.extract_document(raw, "text/html", "https://www.taifex.com.tw/cht/11/newsDetail")
@@ -303,7 +319,7 @@ def test_docx_extracts_main_text_and_physical_tables_without_executing_embeds():
         ('word/_rels/document.xml.rels', '<Relationships Target="https://example.invalid/private"/>'),
     ])
     result = parser.extract_document(raw, 'application/octet-stream', 'https://www.taifex.com.tw/file.docx')
-    assert result['parser_version'] == parser.PARSER_VERSION == 7
+    assert result['parser_version'] == parser.PARSER_VERSION == 8
     assert result['format'] == 'docx' and result['parsing_status'] == 'parsed'
     assert result['temporal_mentions'][0]['date_iso'] == '2026-09-24'
     assert result['temporal_mentions'][0]['role'] == 'effective_start'

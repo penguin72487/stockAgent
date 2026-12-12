@@ -1,3 +1,11 @@
+
+from stockagent.data.working_parquet import path_exists
+from stockagent.data.parquet_lineage import ParquetLineage
+
+def source_identity(path):
+    with ParquetLineage(path) as source:
+        return source.identity
+
 """Head-query failures must not fabricate FX prices or erase existing history."""
 
 from concurrent.futures import ThreadPoolExecutor
@@ -53,7 +61,7 @@ def test_verified_absence_preserves_every_price_byte_and_shares_one_source(monke
     records = [existing_pair(tmp_path, base, quote)
                for base in ["BRL", "CNY", "ILS", "INR"]
                for quote in ["USD", "AUD", "JPY", "CAD"]]
-    before = {path: fx.sha256_file(path) for _, path in records}
+    before = {path: source_identity(path) for _, path in records}
     calls = []
 
     def get_json(url, timeout):
@@ -68,7 +76,7 @@ def test_verified_absence_preserves_every_price_byte_and_shares_one_source(monke
     assert len(calls) == 5  # Four original base queries; one shared native EUR response.
     assert len(list((tmp_path / ".head_sources").glob("*.json"))) == 1
     for record, path in records:
-        assert fx.sha256_file(path) == before[path]
+        assert source_identity(path) == before[path]
         proof = json.loads(path.with_suffix(".head.json").read_text())
         assert proof["head_status"] == "verified_base_unpublished"
         assert proof["unpublished_base"] == record.base
@@ -104,7 +112,7 @@ def test_verified_unpublished_head_allows_real_tail_and_keeps_history(monkeypatc
     assert calls[-1] == ("BRL", "2026-09-26", "2026-09-30")
     proof = json.loads(path.with_suffix(".head.json").read_text())
     assert proof["head_status"] == "verified_base_unpublished"
-    assert proof["source_sha256"] == fx.sha256_file(path)
+    assert proof["source_byte_lineage"] == source_identity(path)
     fx._repair_history_head(record, START, "2026-10-01", path, 30)
     assert len(calls) == 3
 
@@ -114,7 +122,7 @@ def test_verified_unpublished_head_allows_real_tail_and_keeps_history(monkeypatc
                                   "bool_rate", "bad_currency", "missing_boundary", "mixed_keys"])
 def test_a_404_cannot_be_hidden_by_untrustworthy_pivot_evidence(monkeypatch, tmp_path, defect):
     record, path = existing_pair(tmp_path)
-    digest = fx.sha256_file(path)
+    digest = source_identity(path)
     payload = deepcopy(pivot_payload())
     if defect == "has_base":
         payload["rates"][START]["BRL"] = 1.8
@@ -153,14 +161,14 @@ def test_a_404_cannot_be_hidden_by_untrustworthy_pivot_evidence(monkeypatch, tmp
     monkeypatch.setattr(fx, "_base_rates", rates)
     result = fx._download_pair(record, START, "2026-09-30", tmp_path, 30, False, True)
     assert result.status == "failed_head_source" and result.rows == 2
-    assert fx.sha256_file(path) == digest
-    assert not path.with_suffix(".head.json").exists()
+    assert source_identity(path) == digest
+    assert not path_exists(path.with_suffix(".head.json"))
 
 
 @pytest.mark.parametrize("status", [401, 403, 429, 500, 503])
 def test_other_source_errors_never_trigger_absence_fallback(monkeypatch, tmp_path, status):
     record, path = existing_pair(tmp_path)
-    digest = fx.sha256_file(path)
+    digest = source_identity(path)
     calls = []
 
     def rates(base, *args):
@@ -170,7 +178,7 @@ def test_other_source_errors_never_trigger_absence_fallback(monkeypatch, tmp_pat
     monkeypatch.setattr(fx, "_base_rates", rates)
     result = fx._download_pair(record, START, "2026-09-30", tmp_path, 30, False, True)
     assert result.status == "failed_head_source" and result.rows == 2
-    assert calls == ["BRL"] and fx.sha256_file(path) == digest
+    assert calls == ["BRL"] and source_identity(path) == digest
 
 
 def test_a_short_checked_window_does_not_cover_a_later_end(monkeypatch, tmp_path):
@@ -203,7 +211,7 @@ def test_changed_or_missing_pivot_invalidates_the_head_proof(monkeypatch, tmp_pa
 
 def test_corrupt_source_evidence_is_preserved_and_not_mislabeled_as_bad_prices(monkeypatch, tmp_path):
     record, path = existing_pair(tmp_path)
-    digest = fx.sha256_file(path)
+    digest = source_identity(path)
 
     def rates(base, *args):
         if base == "EUR":
@@ -217,7 +225,7 @@ def test_corrupt_source_evidence_is_preserved_and_not_mislabeled_as_bad_prices(m
     result = fx._download_pair(record, START, "2026-09-30", tmp_path, 30, False, True)
     assert result.status == "failed_head_source" and result.rows == 2
     assert source_path.read_text() == "{corrupt fixture"
-    assert fx.sha256_file(path) == digest
+    assert source_identity(path) == digest
 
 
 def test_native_eur_404_cannot_be_declared_unpublished(monkeypatch, tmp_path):
@@ -225,7 +233,7 @@ def test_native_eur_404_cannot_be_declared_unpublished(monkeypatch, tmp_path):
     monkeypatch.setattr(fx, "_base_rates", lambda *a: (_ for _ in ()).throw(http_error()))
     result = fx._download_pair(record, START, "2026-09-30", tmp_path, 30, False, True)
     assert result.status == "failed_head_source" and result.rows == 2
-    assert not (tmp_path / ".head_sources").exists()
+    assert not path_exists(tmp_path / ".head_sources")
 
 
 def test_successful_but_empty_head_response_does_not_establish_coverage(monkeypatch, tmp_path):
@@ -233,7 +241,7 @@ def test_successful_but_empty_head_response_does_not_establish_coverage(monkeypa
     monkeypatch.setattr(fx, "_base_rates", lambda *a: {"rates": {}})
     result = fx._download_pair(record, START, "2026-09-30", tmp_path, 30, False, True)
     assert result.status == "failed_head_source" and result.rows == 2
-    assert not path.with_suffix(".head.json").exists()
+    assert not path_exists(path.with_suffix(".head.json"))
 
 
 def test_contract_pins_v1_ecb_not_blended_v2():

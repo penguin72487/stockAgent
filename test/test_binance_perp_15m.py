@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+from stockagent.data.working_parquet import path_exists
+
 import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-import polars as pl
+from stockagent.data import polars_io as pl
 import pytest
 
 from downloader import download_binance_perp_15m as binance
@@ -300,7 +302,7 @@ def test_binance_symbol_download_paginates_and_publishes_atomically(
     output = tmp_path / "BTCUSDT_features.parquet"
     assert result.status == "updated"
     assert result.rows == 2
-    assert output.exists()
+    assert path_exists(output)
     assert not list(tmp_path.glob("*.tmp"))
     assert pl.read_parquet(output).height == 2
 
@@ -705,7 +707,7 @@ def test_binance_start_stamped_statistics_wait_until_period_close() -> None:
 
 
 def test_verified_statistics_survive_retention_and_only_fetch_the_increment(tmp_path, monkeypatch):
-    import pyarrow.parquet as pq
+    from stockagent.data import parquet_io as pq
     now = 1_790_000_100_000
     now -= now % features.STATISTICS_INTERVAL_MS
     old = now - 40 * 86400000
@@ -823,6 +825,33 @@ def test_known_statistics_phase_skips_only_not_yet_closed_periods(
     saved = pl.read_parquet(path)
     for stage in stages:
         assert saved[features.FAMILY_PRIMARY_COLUMN[stage]][4] == 1.0
+
+
+@pytest.mark.parametrize('underlying,current,unavailable', [
+    ('PREMARKET', True, True), ('PREMARKET', False, False), ('COIN', True, False),
+])
+def test_only_current_premarket_contract_skips_unavailable_index_without_fabricating_values(
+    tmp_path, monkeypatch, underlying, current, unavailable,
+):
+    start = 1_790_000_100_000
+    start -= start % features.STATISTICS_INTERVAL_MS
+    path = tmp_path / 'PREDICTUSDT_features.parquet'
+    binance._normalize_candles([_raw_candle(start), _raw_candle(start + 600000)]).write_parquet(path)
+    calls = []
+    monkeypatch.setattr(features, '_fetch_forward',
+                        lambda client, endpoint, params, **kw: calls.append(endpoint) or [])
+    record = SimpleNamespace(code='PREDICTUSDT', binance_symbol='PREDICTUSDT', pair='PREDICTUSDT',
+                             underlying_type=underlying, current_exchange_info=current)
+    result = features.enrich_symbol_historical_features(None, record, path,
+        start_ms=start, end_ms=start + 600000, observed_at_ms=start + 900000)
+    statuses = json.loads(result.stage_status_json)
+    assert (features.INDEX_PRICE_KLINES_ENDPOINT not in calls) is unavailable
+    assert (features.BASIS_ENDPOINT not in calls) is unavailable
+    assert features.MARK_PRICE_KLINES_ENDPOINT in calls
+    assert (result.status == 'source_unavailable') is unavailable
+    assert statuses['index_price'] == ('not_available_premarket' if unavailable else 'ok')
+    assert not json.loads(result.errors_json)
+    assert pl.read_parquet(path)['binance_index_close'].null_count() == 2
 
 
 def test_binance_pipeline_progress_persists_measured_eta(tmp_path: Path) -> None:

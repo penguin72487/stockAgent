@@ -1,6 +1,7 @@
 """A larger existing owner repairs a cold seed, not a stale GPU inference."""
 import fcntl
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -21,15 +22,22 @@ def owner(tmp_path, monkeypatch):
     state = {"status": "cache_warming_required", "error_type": "AnnualCacheBuildDeferred",
              "last_good_generation_retained": True, "admission": {"contract": CONTRACT}}
     path.write_text(json.dumps(state))
+    manifest = path.parent / "current/factorized_manifest.json"
+    manifest.parent.mkdir()
+    manifest.write_text("{}")
     calls, emissions = [], []
     status = SimpleNamespace(market_open=False, data=SimpleNamespace(fresh=False))
     def command(got, *, bypass_cache):
         assert got is not cfg and bypass_cache is True
-        assert got.market == cfg.market and got.completed_session_command == cfg.completed_session_command
+        assert got.market == cfg.market and got.completed_session_command[:-2] == cfg.completed_session_command
+        assert got.completed_session_command[-2] == "--invocation-receipt"
         assert got.completed_session_timeout_seconds == runner.FACTORIZED_SOURCE_RECOVERY_SECONDS == 4800
         assert cfg.completed_session_timeout_seconds == 1800
         calls.append("canonical_source")
         path.write_text(json.dumps({"status": "verified"}))
+        Path(got.completed_session_command[-1]).write_text(json.dumps({
+            "contract": "factorized-source-invocation-v1", "phase": "completed",
+            "status": "verified", "manifest": str(manifest)}))
     bot = SimpleNamespace(_ensure_signal_ready=lambda _: status,
                           _completed_session_publication_ready=lambda _: True,
                           _run_completed_session_command=command)
@@ -116,10 +124,32 @@ def test_unverified_request_never_invokes_the_configured_source(owner, change):
 
 
 def test_transport_success_is_not_accepted_source_recovery(owner):
-    cfg, _path, _state, _status, bot, calls, _emissions = owner
-    bot._run_completed_session_command = lambda *_a, **_kw: calls.append("accepted_no_receipt")
-    with pytest.raises(RuntimeError, match="no accepted receipt"):
+    cfg, path, _state, _status, bot, calls, _emissions = owner
+    def shared_only(*_a, **_kw):
+        path.write_text(json.dumps({"status": "verified"}))
+        calls.append("accepted_no_invocation_receipt")
+    bot._run_completed_session_command = shared_only
+    with pytest.raises(RuntimeError, match="no accepted invocation receipt"):
         runner._recover_deferred_factorized_source(cfg)
+
+
+def test_other_phase_cannot_overwrite_this_invocations_acceptance(owner):
+    cfg, path, _state, _status, bot, calls, emissions = owner
+    command = bot._run_completed_session_command
+
+    def interleaved(got, *, bypass_cache):
+        command(got, bypass_cache=bypass_cache)
+        path.write_text(json.dumps({"status": "failed_retryable", "phase": "preopen"}))
+
+    bot._run_completed_session_command = interleaved
+    assert runner._recover_deferred_factorized_source(cfg)
+    assert calls == ["canonical_source"]
+    assert json.loads(path.read_text())["phase"] == "preopen"
+    accepted = path.with_name("completed_source_acceptance.json")
+    assert emissions[-1]["acceptance_receipt"] == str(accepted)
+    receipt = json.loads(accepted.read_text())
+    assert receipt["phase"] == "completed" and receipt["status"] == "verified"
+    assert Path(receipt["manifest"]).resolve() == (path.parent / "current/factorized_manifest.json").resolve()
 
 
 def test_lightweight_close_bridge_defers_cold_warming_before_loading_any_owner(owner, monkeypatch):

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from scripts import ingest_remote_cold_artifacts as ingress
+from stockagent import remote_ssh
 from scripts.ingest_remote_cold_artifacts import (
     RemoteCandidate,
     _decode_discovery,
@@ -24,6 +25,33 @@ from scripts.ingest_remote_cold_artifacts import (
     eligible_candidates,
 )
 from stockagent.data_sync.desync_snapshots import SnapshotError
+
+
+def test_post_quantum_route_binds_the_original_credential_and_peer(monkeypatch, tmp_path):
+    policy = tmp_path / 'profiles'
+    policy.mkdir()
+    monkeypatch.setattr(remote_ssh, 'POST_QUANTUM_PROFILES', policy)
+    target, port = 'root@test-host', 33682
+    old, new, hosts, client = (tmp_path / name for name in ('old', 'new', 'hosts', 'ssh'))
+    for path, mode in ((old, 0o600), (new, 0o600), (hosts, 0o600), (client, 0o755)):
+        path.touch(mode=mode)
+        path.chmod(mode)
+    profile = policy / f'{target}_{port}.json'
+    profile.write_text(json.dumps({'schema_version': 1, 'target': target, 'port': port,
+                                   'legacy_identity': str(old), 'identity': str(new),
+                                   'known_hosts': str(hosts), 'client': str(client)}))
+    profile.chmod(0o600)
+    strict = remote_ssh.ssh_base(old, port, target=target)
+    assert strict[0] == str(client)
+    assert strict[strict.index('-i') + 1] == str(new)
+    assert 'KexAlgorithms=mlkem768x25519-sha256' in strict
+    assert 'HostKeyAlgorithms=ssh-mldsa44-ed25519' in strict
+    assert 'PubkeyAcceptedAlgorithms=ssh-mldsa44-ed25519' in strict
+    assert remote_ssh.post_quantum_ssh(target, port, new) is None
+    assert remote_ssh.ssh_base(old, port, target='root@other-host')[0] == 'ssh'
+    hosts.chmod(0o644)
+    with pytest.raises(SnapshotError, match='invalid enrolled post-quantum SSH profile'):
+        remote_ssh.ssh_base(old, port, target=target)
 
 
 def test_ingress_identity_override_is_scoped_and_explicit_cli_wins(monkeypatch):
@@ -182,7 +210,7 @@ def test_prestage_validates_exact_bytes_and_reuses_receipt(tmp_path, monkeypatch
         "logical_bytes": 11, "newest_mtime_ns": newest})
     digest = {"files": 1, "logical_bytes": 11, "sha256": "c" * 64}
     monkeypatch.setattr(ingress, "_content_digest", lambda _: digest)
-    monkeypatch.setattr(ingress, "_ssh_base", lambda *_: ["ssh"])
+    monkeypatch.setattr(ingress, "_ssh_base", lambda *_, **_options: ["ssh"])
     monkeypatch.setattr(ingress, "cycle_progress", lambda *_: None)
     args = SimpleNamespace(prestage_root=candidate.relative_root, staging_root=e_stage,
         ssh_target="root@peer", ssh_port=22, identity_file=tmp_path / "key",
@@ -570,7 +598,7 @@ def test_return_staging_root_refuses_redirected_intermediate_directory(tmp_path)
 @pytest.mark.parametrize("profile", ["none", "zstd-1"])
 def test_rsync_profile_preserves_original_byte_transfer_contract(tmp_path, monkeypatch, profile):
     calls = []
-    monkeypatch.setattr(ingress, "_ssh_base", lambda *a: ["ssh", "-o", "BatchMode=yes"])
+    monkeypatch.setattr(ingress, "_ssh_base", lambda *_, **_options: ["ssh", "-o", "BatchMode=yes"])
     monkeypatch.setattr(ingress.subprocess, "run", lambda command, **kw: calls.append((command, kw)))
     ingress._rsync_candidate(_candidate("ablations/suite/layernorm"),
         ssh_target="root@trusted", ssh_port=22, identity_file=tmp_path / "private-key",
@@ -675,7 +703,7 @@ def test_ssh_discovery_preserves_ancestor_consumer_guard(tmp_path, monkeypatch, 
     monkeypatch.setattr(maintenance, "process_references", lambda *_: [])
     # Restore the module function after the transmitted override is evaluated.
     monkeypatch.setattr(maintenance, "_ancestor_process_references", maintenance._ancestor_process_references)
-    monkeypatch.setattr(ingress, "_ssh_base", lambda *_: ["ssh"])
+    monkeypatch.setattr(ingress, "_ssh_base", lambda *_, **_options: ["ssh"])
 
     def run_remote(command, **kwargs):
         shell = shlex.split(command[-1])[2]
@@ -706,7 +734,7 @@ def test_readonly_discovery_retries_transient_ssh_failure_without_publishing_dia
 
     monkeypatch.setattr(ingress.subprocess, 'run', run)
     monkeypatch.setattr(ingress.time, 'sleep', sleeps.append)
-    monkeypatch.setattr(ingress, '_ssh_base', lambda *_: ['ssh'])
+    monkeypatch.setattr(ingress, '_ssh_base', lambda *_, **_options: ['ssh'])
     candidates = ingress.discover_remote_artifacts(
         ssh_target='root@trusted', ssh_port=22, identity_file=Path('/unused'),
         remote_repo_root='/root/stockAgent', remote_artifact_root='/root/stockAgent/artifacts',
@@ -750,7 +778,7 @@ def test_remote_control_failure_preserves_private_diagnostics_without_publishing
 
 def test_remote_cache_pressure_uses_fixed_policy_and_never_exposes_diagnostics(tmp_path, monkeypatch):
     args = SimpleNamespace(ssh_target='root@peer', ssh_port=22, identity_file=tmp_path/'key')
-    monkeypatch.setattr(ingress, '_ssh_base', lambda *_:['ssh'])
+    monkeypatch.setattr(ingress, '_ssh_base', lambda *_, **_options:['ssh'])
     calls = []
     def run(command, **kwargs):
         calls.append((command, kwargs))

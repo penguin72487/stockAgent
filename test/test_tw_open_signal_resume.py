@@ -1,13 +1,18 @@
 import json
+from datetime import date
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from scripts.backfill_tw_day_trade_open_signals import (
-    _config_source_proofs, _panel_replay_identity, _require_checkpoint_sparse_adjoint_environment,
+    _config_source_proofs, _official_session_index, _panel_replay_identity, _require_checkpoint_sparse_adjoint_environment,
     _resume_summary, _sha256, _snapshot_sources,
 )
+from stockagent.data import partitioned_parquet, working_parquet
 
 
 def test_counterfactual_preflight_requires_the_checkpoint_sparse_adjoint_environment(monkeypatch):
@@ -62,6 +67,77 @@ def test_replay_source_copy_is_byte_identical_and_not_a_moving_producer(tmp_path
     source.write_bytes(b"accepted-generation")
     with pytest.raises(ValueError, match="retained replay source differs"):
         _snapshot_sources(tmp_path / "snapshot", {"features": source})
+
+
+@pytest.mark.parametrize("working_reference", [False, True])
+def test_replay_pins_native_generation_after_the_current_pointer_advances(tmp_path, monkeypatch, working_reference):
+    from stockagent.data_sync import cache_capacity
+
+    controls = tmp_path / "capacity-controls"
+    controls.mkdir()
+    monkeypatch.setattr(cache_capacity, "CONTROL_ROOT", controls)
+    monkeypatch.setattr(cache_capacity, "_admit_backing_volume", lambda *_: {})
+    legacy_day, initial_day, later_day = (date(2026, 11, day) for day in (13, 18, 19))
+    def table(days):
+        return pa.table({"date": pa.array(days, type=pa.date32())})
+
+    source = tmp_path / "daily.parquet"
+    if working_reference:
+        pq.write_table(table([legacy_day]), source)
+        publish = lambda data, generation: working_parquet.store_table(
+            source, data, source_identity={"test_generation": generation})
+    else:
+        publish = lambda data, generation: partitioned_parquet.write_partitioned_table(
+            data, source, source_identity={"test_generation": generation})
+
+    publish(table([legacy_day, initial_day]), 1)
+    capture = tmp_path / "capture"
+    retained = _snapshot_sources(capture, {"ohlcv": source})["ohlcv"]
+    receipt = json.loads((capture / "source_snapshot_receipt.json").read_text())
+    assert receipt["sources"]["ohlcv"]["retention"] == "sealed_canonical_generation"
+    assert set(capture.iterdir()) == {capture / "source_snapshot_receipt.json"}
+    assert retained.name.startswith("generation_")
+    assert partitioned_parquet.logical_origin(retained) == source
+    assert _official_session_index(retained, retained) == (legacy_day, initial_day)
+
+    publish(table([legacy_day, initial_day, later_day]), 2)
+    assert _official_session_index(source, source) == (legacy_day, initial_day, later_day)
+    assert _snapshot_sources(capture, {"ohlcv": source})["ohlcv"] == retained
+    assert _official_session_index(retained, retained) == (legacy_day, initial_day)
+
+    proof = receipt["sources"]["ohlcv"]
+    proof["retained"] = str(Path(proof["retained"]).with_name("generation_" + "f" * 64 + ".json"))
+    (capture / "source_snapshot_receipt.json").write_text(json.dumps(receipt))
+    with pytest.raises((ValueError, FileNotFoundError)):
+        _snapshot_sources(capture, {"ohlcv": source})
+
+
+def test_pinned_source_keeps_corporate_action_receipt_in_the_panel_identity(tmp_path):
+    from stockagent.config import DataConfig
+    from stockagent.data.panel import _resolve_corporate_action_reference_paths
+    from stockagent.live.signal_engine import _live_panel_cache_key
+
+    features = tmp_path / "features"
+    stocks = tmp_path / "stocks"
+    stocks.mkdir()
+    namespace = features / working_parquet.DIRECTORY / ("a" * 24)
+    sealed = namespace / "daily.parquet.manifest.json.parts" / ("generation_" + "f" * 64 + ".json")
+    sealed.parent.mkdir(parents=True)
+    reference = tmp_path / "tw_corporate_action_reference.parquet"
+    summary = reference.with_suffix(".summary.json")
+    reference.write_bytes(b"reference")
+    summary.write_text("original")
+    paths = _resolve_corporate_action_reference_paths(sealed, include_rules=True)
+    assert paths.parquet == reference and paths.summary == summary
+    assert _resolve_corporate_action_reference_paths(sealed, include_rules=False) is None
+
+    config = SimpleNamespace(data=DataConfig(parquet_root=str(stocks), benchmark_name="index"))
+    def key():
+        return _live_panel_cache_key(config, live_tail_rows=1, panel_kwargs={"external_feature_path": str(sealed)})
+
+    before = key()
+    summary.write_text("updated-and-longer")
+    assert key() != before
 
 
 def test_replay_rejects_inherited_config_changed_after_load(tmp_path):

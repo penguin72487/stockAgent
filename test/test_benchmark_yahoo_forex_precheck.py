@@ -4,6 +4,11 @@ import polars as pl
 import pytest
 
 from scripts import benchmark_yahoo_forex_precheck as probe
+from stockagent.data.working_parquet import reference_path
+
+
+def file_hashes(root):
+    return {str(path.relative_to(root)): probe.sha256_file(path) for path in root.rglob("*") if path.is_file()}
 
 
 def cohort(root, *, source="yahoo", through="2026-06-11"):
@@ -22,7 +27,7 @@ def cohort(root, *, source="yahoo", through="2026-06-11"):
             frame, root / f"{code}_features.parquet", asset_class="forex", source=source,
             requested_start_date="2000-01-01", requested_end_date=through,
         )
-    return {path.name: probe.sha256_file(path) for path in root.iterdir()}
+    return file_hashes(root)
 
 
 def test_probe_compares_same_files_without_network_or_source_mutation(tmp_path, monkeypatch):
@@ -41,7 +46,7 @@ def test_probe_compares_same_files_without_network_or_source_mutation(tmp_path, 
     assert result["source_files_written"] == result["source_reports_written"] == result["network_calls"] == 0
     assert result["full_job_measured"] is result["promoted"] is False
     assert result["source_report_hash_unchanged"] and all(result["source_hashes_unchanged"].values())
-    assert {path.name: probe.sha256_file(path) for path in tmp_path.iterdir()} == before
+    assert file_hashes(tmp_path) == before
     assert probe.yahoo._fetch_with_hard_timeout is fetch
     assert probe.yahoo._repair_required_columns is columns
 
@@ -80,8 +85,7 @@ def test_probe_rejects_large_report_before_source_access(tmp_path):
 def test_probe_rejects_source_symlinks(tmp_path):
     cohort(tmp_path)
     source = tmp_path / "EURUSD_features.parquet"
-    saved = tmp_path / "saved.parquet"
-    source.rename(saved)
+    saved = probe.ParquetSource(source).members[0]
     source.symlink_to(saved)
     with pytest.raises(ValueError, match="regular, direct"):
         probe.run_probe(tmp_path, end_date="2026-06-11")
@@ -93,7 +97,7 @@ def test_probe_detects_disappearing_source_after_validation(tmp_path, monkeypatc
 
     def remove_file(*args, **kwargs):
         result = original(*args, **kwargs)
-        (tmp_path / "EURUSD_features.parquet").unlink(missing_ok=True)
+        reference_path(tmp_path / "EURUSD_features.parquet").unlink(missing_ok=True)
         return result
 
     monkeypatch.setattr(probe.yahoo, "_resolve_repair_plan", remove_file)

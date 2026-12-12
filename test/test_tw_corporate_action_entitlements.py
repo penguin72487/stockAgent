@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from stockagent.data.working_parquet import path_exists,source_stat
+
 from argparse import Namespace
 from datetime import date
 import hashlib
@@ -10,7 +12,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-import polars as pl
+from stockagent.data import polars_io as pl
 import pytest
 
 from downloader import download_tw_corporate_action_entitlements as entitlement_downloader
@@ -35,6 +37,62 @@ from downloader.download_tw_corporate_action_entitlements import (
     _collapse_etf_event_rows,
     _recover_retained_bulk_rows,
 )
+
+
+@pytest.mark.parametrize("case", [
+    "matching", "existing_local", "previous_day", "incomplete", "wrong_parser", "request_mismatch",
+    "body_changed", "manifest_changed", "symlink", "denial",
+])
+def test_same_session_request_reuse_never_substitutes_coverage(tmp_path, monkeypatch, case):
+    m = entitlement_downloader
+    donor = tmp_path / "tail"
+    raw = donor / "raw/tw_corporate_action_entitlements"
+    destination = tmp_path / "history/raw/tw_corporate_action_entitlements"
+    args = Namespace(mode="daily", end_date="2026-12-01", same_session_receipt_dir=donor,
+                     timeout=1, retries=0, _same_session_used={})
+    key = ListingKey("twse", "2330", 115)
+    src = m._stock_delivery_list_slot(raw, key, args)
+    dst = m._stock_delivery_list_slot(destination, key, args)
+    src.parent.mkdir(parents=True)
+    req = m._stock_delivery_list_request(key)
+    content = b"<html><table></table></html>" if case != "denial" else b"Too many query requests"
+    src.write_bytes(content)
+    m._reset_raw_receipt_requests()
+    m._record_raw_receipt_request(src, url=m.MOPS_STOCK_DELIVERY_URL,
+                                  data=({**req, "co_id":"2331"} if case == "request_mismatch" else req),
+                                  content=content)
+    ref = m._write_content_addressed_receipt_manifest(output_dir=donor, raw_root=raw)
+    (donor / "tw_corporate_action_entitlements.summary.json").write_text(json.dumps({
+        "coverage_end":"2026-11-30" if case == "previous_day" else args.end_date,
+        "coverage_complete":case != "incomplete", "baseline_established":True, "failure_count":0,
+        "parser_contract_version":0 if case == "wrong_parser" else m.PARSER_CONTRACT_VERSION,
+        "raw_receipt_manifest":ref}))
+    if case == "body_changed":
+        src.write_bytes(content + b"changed")
+    if case == "manifest_changed":
+        (donor / ref["relative_path"]).write_bytes(b"{}\n")
+    if case == "symlink":
+        renamed = src.with_name("elsewhere")
+        src.rename(renamed)
+        src.symlink_to(renamed)
+    if case == "existing_local":
+        dst.parent.mkdir(parents=True)
+        dst.write_bytes(b"newer current observation")
+    args._same_session_sources = m._same_session_mops_sources(args)
+    m._reset_raw_receipt_requests()
+    if case not in ("matching", "existing_local"):
+        monkeypatch.setattr(m, "_cached_or_post", lambda path, **kw: b"source fetch")
+    actual = m._same_session_mops_or_post(dst, args, url=m.MOPS_STOCK_DELIVERY_URL, data=req)
+    if case == "matching":
+        assert actual == content and args._same_session_used == {dst: ref["sha256"]}
+        assert m._write_content_addressed_receipt_manifest(output_dir=tmp_path / "history",
+                                                            raw_root=destination)["entries"] == 1
+        assert m._RAW_RECEIPT_REQUESTS[dst]["request"]["data"] == req
+    elif case == "existing_local":
+        assert actual == dst.read_bytes() == b"newer current observation" and not args._same_session_used
+    else:
+        assert actual == b"source fetch" and not dst.exists() and not args._same_session_used
+    m._reset_raw_receipt_requests()
 
 
 def test_bulk_loaded_code_fingerprint_matches_source_pyc_and_other_filenames():
@@ -88,11 +146,30 @@ def test_bulk_parse_cache_invalidates_actual_input_and_loaded_implementation(tmp
     if change == "year":
         kwargs["key"] = BulkDividendKey("twse", 114)
     if change == "code":
-        monkeypatch.setattr(module, "_LOADED_MODULE_SHA256", "new loaded implementation")
+        monkeypatch.setattr(module, "_BULK_PARSER_SCOPE_SHA256", "new loaded parser implementation")
     if change == "dependency":
         monkeypatch.setattr(module.bs4, "__version__", "new parser dependency")
     assert module._parse_mops_bulk_dividends_cached(body, **kwargs) == []
     assert calls == [1, 1]
+
+
+def test_bulk_cache_is_not_invalidated_by_downloader_only_changes_but_fences_helpers(tmp_path, monkeypatch):
+    module = entitlement_downloader
+    parser = module.parse_mops_bulk_dividends
+    baseline = module._bulk_parser_scope_sha256(parser)
+    assert baseline and baseline == module._BULK_PARSER_SCOPE_SHA256
+    key = BulkDividendKey("twse", 113)
+    body = "<html>查無資料</html>".encode()
+    identity = module._bulk_parse_cache_identity(body, key)
+    monkeypatch.setattr(module, "_LOADED_MODULE_SHA256", "changed transport or scheduling code")
+    assert module._bulk_parse_cache_identity(body, key) == identity
+    exec("def _strict_bulk_number(value, *, field, key):\n    return 42.0", module.__dict__, replacement := {})
+    monkeypatch.setattr(module, "_strict_bulk_number", replacement["_strict_bulk_number"])
+    assert module._bulk_parser_scope_sha256(parser) not in {None, baseline}
+    monkeypatch.setattr(module, "_strict_bulk_number", object())
+    assert module._bulk_parser_scope_sha256(parser) is None
+    monkeypatch.setattr(module, "_BULK_PARSER_SCOPE_SHA256", None)
+    assert module._bulk_parse_cache_identity(body, key)["loaded_module_sha256"] == "changed transport or scheduling code"
 
 
 @pytest.mark.parametrize("damage", ["payload", "receipt", "schema", "rows", "identity",
@@ -120,7 +197,7 @@ def test_bulk_parse_cache_corruption_is_a_parse_not_a_false_empty_hit(tmp_path, 
             info["identity"]["loaded_module_sha256"] = "old code"
         else:
             payload.write_bytes(b"not a parquet file")
-            info["bytes"] = payload.stat().st_size
+            info["bytes"] = source_stat(payload).st_size
             info["sha256"] = hashlib.sha256(payload.read_bytes()).hexdigest()
         receipt.write_text(json.dumps(info))
     elif damage == "oversized":
@@ -350,6 +427,58 @@ def test_stock_delivery_stage_timing_keeps_exact_event(monkeypatch, tmp_path) ->
     assert counts["stock_delivery_detail_elapsed_seconds"] >= 0
 
 
+@pytest.mark.parametrize("condition", ["matching", "changed_title", "tampered_prior", "not_currently_observed", "http_denied"])
+def test_prior_year_detail_recovers_transport_only_with_verified_original_and_current_listing(tmp_path, monkeypatch, condition):
+    module = entitlement_downloader
+    raw = tmp_path / "raw/tw_corporate_action_entitlements"
+    prior = Namespace(output_dir=tmp_path, mode="daily", end_date="2026-11-27")
+    args = Namespace(output_dir=tmp_path, mode="daily", end_date="2026-11-30", timeout=2, retries=0)
+    key = StockDeliveryDetailKey("twse", "2330", 114, date(2025, 9, 1), 1, "發行新股公告")
+    listing = ListingKey(key.market, key.symbol, key.roc_year)
+    list_body = ('<table><tr><td>發行新股公告</td><td><input onclick=\'DATE1.value="20250901";'
+                 'SKEY.value="1"\'></td></tr></table>').encode()
+    body = "<html><body>2330 公告發行新股1,000股。</body></html>".encode()
+    old_list = module._stock_delivery_list_slot(raw, listing, prior)
+    current_list = module._stock_delivery_list_slot(raw, listing, args)
+    old_detail = raw / "stock_delivery_details/twse-2330-20250901-1-asof-20261127-v4.html"
+
+    def register(path, data, content):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        module._record_raw_receipt_request(path, url=module.MOPS_STOCK_DELIVERY_URL, data=data, content=content)
+
+    module._reset_raw_receipt_requests()
+    register(old_list, module._stock_delivery_list_request(listing), list_body)
+    register(old_detail, module._stock_delivery_detail_request(key), body)
+    receipt = module._write_content_addressed_receipt_manifest(output_dir=tmp_path, raw_root=raw)
+    (tmp_path / "tw_corporate_action_entitlements.summary.json").write_text(json.dumps({
+        "coverage_complete": True, "baseline_established": True, "failure_count": 0,
+        "coverage_end": prior.end_date, "raw_receipt_manifest": receipt}))
+    retained = module._accepted_stock_delivery_manifest(raw, args)
+    assert retained is not None
+
+    module._reset_raw_receipt_requests()
+    if condition != "not_currently_observed":
+        current_body = list_body.replace("公告".encode(), "更正公告".encode()) if condition == "changed_title" else list_body
+        register(current_list, module._stock_delivery_list_request(listing), current_body)
+    if condition == "tampered_prior":
+        old_detail.write_bytes(body + b"tampered")
+    exc = module.requests.HTTPError("denied") if condition == "http_denied" else module.requests.Timeout("timed out")
+    monkeypatch.setattr(module, "_cached_or_post", lambda *_a, **_kw: (_ for _ in ()).throw(exc))
+    try:
+        if condition == "matching":
+            out = module._fetch_stock_delivery_detail(raw, key, args, retained=retained)
+            assert out["issue_shares"] == 1000 and out["retained_official_detail_as_of"] == prior.end_date
+            assert old_detail in module._RAW_RECEIPT_REQUESTS
+            assert not (raw / "stock_delivery_details/twse-2330-20250901-1-asof-20261130-v4.html").exists()
+        else:
+            with pytest.raises(type(exc)):
+                module._fetch_stock_delivery_detail(raw, key, args, retained=retained)
+            assert old_detail not in module._RAW_RECEIPT_REQUESTS
+    finally:
+        module._reset_raw_receipt_requests()
+
+
 def test_tpex_etf_exact_distribution_not_price_adjustment():
     raw = [{"stockNo": "00755B", "divDate": "115年02月26日", "inDate": "115年03月25日",
             "amount": "0.421", "year": "115", "inBaseDate": "115年03月07日"}]
@@ -366,6 +495,117 @@ def test_twse_etf_html_source_schema():
     row = parse_etf_distributions(html.encode(), key=BulkDividendKey("twse", 115))[0]
     assert row["cash_dividend_per_share"] == .19
     assert row["date"] == date(2026, 3, 17)
+
+
+@pytest.mark.parametrize("trigger,switched", [
+    ("read_timeout", True), ("maintenance", True), ("access_denied", False), ("wrong_year", False),
+])
+def test_twse_etf_alternate_has_separate_exact_request_and_does_not_evade_denial(tmp_path, monkeypatch, trigger, switched):
+    from types import SimpleNamespace
+
+    module = entitlement_downloader
+    key = BulkDividendKey("twse", 115)
+    args = Namespace(mode="daily", output_dir=tmp_path, end_date="2026-11-30", timeout=2, retries=5)
+    raw = tmp_path / "raw/tw_corporate_action_entitlements"
+    cells = ["00943", "ETF", "115年03月17日", "115年03月23日", "115年04月10日", "0.19", "details", "115"]
+    body = ('<html><table id="myTable"><thead><tr><th>收益分配發放日</th></tr></thead><tbody><tr>'
+            + ''.join(f'<td>{v}</td>' for v in cells) + '</tr></tbody></table></html>').encode()
+    calls = []
+
+    def get(url, *, params, verify, **kwargs):
+        calls.append((url, params, verify))
+        response = body
+        if url == module.TWSE_ETF_DIVIDEND_URL:
+            if trigger == "read_timeout":
+                raise module.requests.ReadTimeout("slow origin")
+            if trigger == "maintenance":
+                response = "<html><title>網站維護中</title></html>".encode()
+            if trigger == "access_denied":
+                response = b"<html><body>For security reasons, this page can not be accessed"
+            if trigger == "wrong_year":
+                response = body.replace(b"<td>115</td>", b"<td>114</td>")
+        return SimpleNamespace(status_code=200, content=response, close=lambda: None, raise_for_status=lambda: None)
+
+    monkeypatch.setattr(module, "_http_session", lambda: SimpleNamespace(get=get))
+    monkeypatch.setattr(module, "_global_tw_public_rate_limiter", lambda: SimpleNamespace(wait=lambda: None, defer=lambda _: None))
+    module._reset_raw_receipt_requests()
+    try:
+        if switched:
+            rows = module._fetch_etf_distributions(raw, key, args)
+            assert rows[0]["source_url"] == module.TWSE_ETF_DIVIDEND_ALTERNATE
+            ((path, receipt),) = module._RAW_RECEIPT_REQUESTS.items()
+            assert "-alternate-etf-" in path.name
+            assert receipt["request"]["url"] == module.TWSE_ETF_DIVIDEND_ALTERNATE
+            assert receipt["response_sha256"] == hashlib.sha256(body).hexdigest()
+            assert len(calls) == 2
+        else:
+            with pytest.raises((RuntimeError, ValueError)):
+                module._fetch_etf_distributions(raw, key, args)
+            assert len(calls) == 1 and not module._RAW_RECEIPT_REQUESTS
+        assert all(params == {"stkNo": "", "startDate": "2026", "endDate": "2026"} and verify is True
+                   for _, params, verify in calls)
+    finally:
+        module._reset_raw_receipt_requests()
+
+
+def test_twse_etf_alternate_wont_adopt_redirected_body(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    module = entitlement_downloader
+    closed = []
+    def get(_url, *, allow_redirects, verify, **kwargs):
+        assert allow_redirects is False and verify is True
+        return SimpleNamespace(status_code=302, raise_for_status=lambda: None, close=lambda: closed.append(True))
+
+    monkeypatch.setattr(module, "_http_session", lambda: SimpleNamespace(get=get))
+    monkeypatch.setattr(module, "_global_tw_public_rate_limiter", lambda: SimpleNamespace(wait=lambda: None))
+    dst = tmp_path / "bad.html"
+    with pytest.raises(ValueError, match="unexpected status/redirect"):
+        module._cached_or_post(dst, url=module.TWSE_ETF_DIVIDEND_ALTERNATE,
+            data={}, timeout=2, retries=0, method="GET")
+    assert closed and not dst.exists()
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("same", "verified"), ("stale", "pending_existing_owner"), ("amount_conflict", "coverage_or_value_conflict"),
+    ("missing", "coverage_or_value_conflict"), ("unmatched", "coverage_or_value_conflict"),
+    ("missing_official", "official_reference_gap"), ("unproven_check", "pending_existing_owner"),
+    ("unproven_completion", "invalid_native_observation"),
+])
+def test_finlab_etf_corroboration_requires_postclose_native_clock_and_exact_coverage(tmp_path, monkeypatch, case, expected):
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from downloader import tw_etf_finlab_corroboration as witness
+    from stockagent.data import partitioned_parquet
+
+    source = tmp_path / "native-manifest.json"
+    source.write_bytes(b"verified native fixture")
+    day = date(2026, 11, 30)
+    row = dict(date=date(2026, 11, 20), symbol="0050", market="twse", source_disclosure_year=115,
+               record_date=date(2026, 11, 26), cash_payment_date=date(2026, 12, 8), cash_dividend_per_share=2.1)
+    key = (row["date"], row["symbol"])
+    raw = dict(zip(witness.COLUMNS, ("0050", row["date"], 2026, row["record_date"], row["cash_payment_date"], 2.1)))
+    items = [] if case == "missing" else [raw]
+    if case == "unmatched":
+        items.append(raw | {"symbol": "0055"})
+    if case == "amount_conflict":
+        raw[witness.COLUMNS[-1]] = 2.11
+    receipt = {"source_checked_at_utc": f"2026-11-30T{'02:00:00' if case == 'stale' else '06:00:00'}+00:00",
+               "source_check_mode": "owner_cache" if case == "unproven_check" else "upstream_incremental",
+               "acquisition_completed_at_utc": "2026-11-30T12:00:01+00:00" if case == "unproven_completion" else "2026-11-30T06:00:01+00:00",
+               "last_check_result": "unchanged", "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+    monkeypatch.setattr(witness, "read_receipt_bound_source", lambda *a: (source, receipt))
+    monkeypatch.setattr(partitioned_parquet, "read_table", lambda *a, **k: SimpleNamespace(to_pylist=lambda: items))
+    requests = []
+    monkeypatch.setattr(witness, "_request_fresh_check", lambda *a, **k: requests.append(k) or {"status": "pending_existing_owner"})
+    result = witness.corroborate_twse_etf_terms(tmp_path, start=day.replace(month=1, day=1), target=day,
+        exchange_rows=[] if case == "missing_official" else [row], required_twse_cash={key},
+        now=datetime.fromisoformat("2026-11-30T10:00:00+00:00"))
+    assert result["status"] == expected
+    assert bool(requests) == (case in {"stale", "unproven_check"})
+    if case == "same":
+        assert result["uses_only_retained_public_values"] and not result["claim_historical_pit"]
 
 
 @pytest.mark.parametrize("field,value", [("year", "114"), ("amount", "0.1~0.2"),
@@ -405,6 +645,77 @@ def test_etf_cross_year_final_over_preliminary_and_later_final_revision():
     assert _collapse_etf_event_rows([new, new | {"source_disclosure_year": 105, "cash_dividend_per_share": None}]) == [new]
 
 
+def test_closed_etf_reuse_only_admits_complete_same_request_and_fenced_original(tmp_path, monkeypatch):
+    module = entitlement_downloader
+    root = tmp_path / "raw/tw_corporate_action_entitlements"
+    folder = root / "etf_distributions"
+    folder.mkdir(parents=True)
+    args = Namespace(mode="daily", output_dir=tmp_path, end_date="2026-11-30", timeout=2, retries=0)
+    body = json.dumps([{"stockNo": "0080", "divDate": "113年12月12日", "inDate": "114年01月02日",
+                        "amount": "5.8245", "year": "113"}]).encode()
+    closed, prior, current, too_early = [BulkDividendKey("tpex", year) for year in (113, 114, 115, 112)]
+    cases = {closed: "2026-11-27", prior: "2026-11-27", current: "2026-11-27", too_early: "2023-03-01"}
+    module._reset_raw_receipt_requests()
+    stored = {}
+    for key, observed in cases.items():
+        path = folder / f"tpex-{key.roc_year + 1911}-asof-{observed}-etf-v1.html"
+        path.write_bytes(body)
+        stored[key] = path
+        url, data, method = module._etf_request(key)
+        module._record_raw_receipt_request(path, url=url, data=data, content=body, method=method)
+    receipt = module._write_content_addressed_receipt_manifest(output_dir=tmp_path, raw_root=root)
+    module._reset_raw_receipt_requests()
+    status = {"coverage_complete": True, "baseline_established": True, "failure_count": 0,
+              "coverage_end": "2026-11-27", "raw_receipt_manifest": receipt}
+    summary = tmp_path / "tw_corporate_action_entitlements.summary.json"
+    summary.write_text(json.dumps(status))
+    retained = module._accepted_closed_etf_receipts(root, args, list(cases))
+    assert set(retained) == {closed}
+    assert module._accepted_closed_etf_receipts(root, Namespace(**(vars(args) | {"mode": "repair"})), list(cases)) == {}
+    downloads = []
+    monkeypatch.setattr(module, "_cached_or_post", lambda path, **_: downloads.append(path) or body)
+    assert module._fetch_etf_distributions(root, closed, args, retained=retained[closed])[0]["cash_dividend_per_share"] == 5.8245
+    assert downloads == [] and stored[closed] in module._RAW_RECEIPT_REQUESTS
+    module._reset_raw_receipt_requests()
+    stored[closed].write_bytes(body + b"tampered")
+    module._fetch_etf_distributions(root, closed, args, retained=retained[closed])
+    assert len(downloads) == 1 and "asof-2026-11-30" in downloads[0].name
+    assert not module._RAW_RECEIPT_REQUESTS
+    summary.write_text(json.dumps(status | {"coverage_complete": False}))
+    assert not module._accepted_closed_etf_receipts(root, args, list(cases))
+
+
+def test_manifest_focused_scan_preserves_escaped_and_legacy_paths():
+    expected = {"path": "raw/a/bulk_dividends/twse.html", "request": {}}
+    unrelated = {"path": "raw/a/stock_delivery_lists/tpex.html", "description": "/bulk_dividends/"}
+    rows = b'\n'.join((json.dumps(unrelated, sort_keys=True, separators=(",", ":")).encode(),
+                      json.dumps(expected).encode(),
+                      json.dumps(expected, sort_keys=True, separators=(",", ":")).replace('/', r'\/').encode()))
+    assert list(entitlement_downloader._manifest_response_rows(rows, "bulk_dividends")) == [expected, expected]
+
+
+def test_only_same_date_and_input_receipt_can_prioritize_previous_exact_gaps(tmp_path):
+    module = entitlement_downloader
+    early, missing, late = (ListingKey("twse", code, 114) for code in ("2330", "2493", "2603"))
+    keys = [early, missing, late]
+    args = Namespace(mode="daily", end_date="2026-11-30", output_dir=tmp_path)
+    ref, universe = {"sha256": "reference input", "lineage": [2]}, {"sha256": "approved roster"}
+    attempt = {"coverage_end": "2026-11-30", "coverage_complete": False,
+               "reference_receipt": ref, "universe_receipt": universe,
+               "failures": [{"stage": "stock_delivery_listing", "key": repr(missing)},
+                            {"stage": "stock_delivery_listing", "key": "not a current requested identity"},
+                            {"stage": "unrecognized_stage", "key": repr(late)}]}
+    path = tmp_path / "tw_corporate_action_entitlements.attempt.summary.json"
+    path.write_text(json.dumps(attempt))
+    result = module._prior_failure_work_order(args, ref, universe)
+    assert set(result) == {"stock_delivery_listing"}
+    assert module._order_missing_first(keys, "stock_delivery_listing", result) == [missing, early, late]
+    assert module._order_missing_first(keys, "stock_delivery_detail", result) == keys
+    assert module._prior_failure_work_order(args, ref | {"lineage": [3]}, universe) == {}
+    args.end_date = "2026-12-01"
+    assert module._prior_failure_work_order(args, ref, universe) == {}
+
+
 def test_disappeared_bulk_event_requires_verified_retained_receipt(tmp_path, monkeypatch):
     from downloader import download_tw_corporate_action_entitlements as module
     root = tmp_path / "raw/tw_corporate_action_entitlements"
@@ -435,6 +746,50 @@ def test_disappeared_bulk_event_requires_verified_retained_receipt(tmp_path, mon
         _recover_retained_bulk_rows(root, **kwargs)
 
 
+def test_retained_recovery_skips_only_verifiably_rejected_receipt_revisions(tmp_path, monkeypatch):
+    module = entitlement_downloader
+    root = tmp_path / "raw/tw_corporate_action_entitlements"
+    pinned = root / "bulk_dividends/twse-114-asof-20261127-v4.html"
+    slot = pinned.with_name("twse-114-asof-20261130-v4.html")
+    slot.parent.mkdir(parents=True)
+    prior = b"<html><body>prior issuer event</body></html>"
+    bad = b"<html><body><table><tr><td>unclosed source"
+    valid = b"<html><body>current source</body></html>"
+    request = dict(url=module.MOPS_BULK_DIVIDEND_URL, data={"year": "114", "TYPEK": "sii"})
+
+    def register(path, body):
+        path.write_bytes(body)
+        module._record_raw_receipt_request(path, content=body, **request)
+
+    module._reset_raw_receipt_requests()
+    register(pinned, prior)
+    register(slot, bad)
+    module._write_content_addressed_receipt_manifest(output_dir=tmp_path, raw_root=root)
+    module._reset_raw_receipt_requests()
+    event = {"date": date(2025, 7, 1), "symbol": "2330"}
+    def parse(body, **kwargs):
+        assert body == prior
+        return [event]
+    monkeypatch.setattr(module, "_parse_mops_bulk_dividends_cached", parse)
+    monkeypatch.setattr(module, "_collapse_bulk_event_rows", lambda rows: rows)
+    kwargs = dict(output_dir=tmp_path, missing={(event["date"], event["symbol"])}, end=date(2026, 11, 30))
+    assert module._recover_retained_bulk_rows(root, **kwargs) == [event]
+
+    module._reset_raw_receipt_requests()
+    module._retain_rejected_source_response(slot, bad)
+    register(slot, valid)
+    module._write_content_addressed_receipt_manifest(output_dir=tmp_path, raw_root=root)
+    assert module._recover_retained_bulk_rows(root, **kwargs) == [event]
+
+    archived = slot.parent / "rejected" / f"{hashlib.sha256(bad).hexdigest()}.response"
+    archived.write_bytes(bad + b"changed")
+    module._reset_raw_receipt_requests()
+    module._record_raw_receipt_request(slot, content=valid, **request)
+    with pytest.raises(ValueError, match="receipt changed"):
+        module._recover_retained_bulk_rows(root, **kwargs)
+    module._reset_raw_receipt_requests()
+
+
 def test_mops_http_200_throttle_body_is_not_an_official_receipt() -> None:
     assert _mops_throttle_response(
         "Overrun - 查詢過於頻繁,請稍後再試!! Too many query requests".encode(
@@ -444,13 +799,17 @@ def test_mops_http_200_throttle_body_is_not_an_official_receipt() -> None:
     assert not _mops_throttle_response(b"<html>issuer disclosure</html>")
 
 
-@pytest.mark.parametrize("denial", [
-    b"<html>FOR SECURITY REASONS, THIS PAGE CAN NOT BE ACCESSED.</html>",
-    "因為安全性考量，您所執行的頁面無法呈現。".encode("utf-8"),
-    b"Overrun - Too many query requests",
+@pytest.mark.parametrize(("url", "method", "denial", "reason"), [
+    ("https://www.twse.com.tw/test", "GET", b"<html>FOR SECURITY REASONS, THIS PAGE CAN NOT BE ACCESSED.</html>", "throttle/access-denial"),
+    ("https://www.twse.com.tw/test", "GET", "因為安全性考量，您所執行的頁面無法呈現。".encode("utf-8"), "throttle/access-denial"),
+    ("https://www.twse.com.tw/test", "GET", b"Overrun - Too many query requests", "throttle/access-denial"),
+    (entitlement_downloader.TWSE_ETF_DIVIDEND_URL, "GET",
+     "<!DOCTYPE html><html><title>網站維護中 - 臺灣證券交易所</title><body></body></html>".encode("utf-8"), "maintenance"),
+    (entitlement_downloader.MOPS_BULK_DIVIDEND_URL, "POST", b"\r\n<html><body><table><tr><td>6799</td><td", "truncated HTML"),
+    (entitlement_downloader.MOPS_BULK_DIVIDEND_URL, "POST", b"<html><body><table><tr><td>6799</td></tr></table>", "truncated HTML"),
 ])
 @pytest.mark.parametrize("cached", [False, True])
-def test_http_200_denial_is_never_a_successful_receipt_and_can_recover(tmp_path, monkeypatch, denial, cached):
+def test_http_200_denial_is_never_a_successful_receipt_and_can_recover(tmp_path, monkeypatch, url, method, denial, reason, cached):
     from types import SimpleNamespace
     from downloader import download_tw_corporate_action_entitlements as module
 
@@ -479,23 +838,98 @@ def test_http_200_denial_is_never_a_successful_receipt_and_can_recover(tmp_path,
         calls.append(1)
         return Response()
 
-    monkeypatch.setattr(module.requests, "get", get)
+    monkeypatch.setattr(module, "_http_session", lambda: SimpleNamespace(**{method.lower(): get}))
     monkeypatch.setattr(module, "_global_tw_public_rate_limiter",
         lambda: SimpleNamespace(wait=lambda: None, defer=lambda _: None))
     monkeypatch.setattr(module, "_record_raw_receipt_request",
         lambda *args, **kwargs: registrations.append(kwargs["content"]))
-    kwargs = dict(url="https://www.twse.com.tw/test", data={}, method="GET", timeout=1, retries=0)
-    with pytest.raises(RuntimeError, match="throttle/access-denial"):
+    kwargs = dict(url=url, data={}, method=method, timeout=1, retries=0)
+    with pytest.raises(RuntimeError, match=reason):
         module._cached_or_post(path, **kwargs)
     assert len(calls) == 1 and registrations == []
     rejected = path.parent / "rejected" / f"{hashlib.sha256(denial).hexdigest()}.response"
     assert rejected.read_bytes() == denial
-    if not cached:
-        assert not path.exists()
-    body[0] = b'{"stat": "OK", "data": []}'
+    if cached:
+        assert path.read_bytes() == denial  # An unsuccessful retry may not change the original.
+    else:
+        assert not path_exists(path)
+    body[0] = b"<html><title>Official dividend report</title><body><table></table></body></html>\r\n"
     assert module._cached_or_post(path, **kwargs) == body[0]
     assert path.read_bytes() == body[0] and registrations == [body[0]]
     assert len(calls) == 2  # a cached denial did not prevent a later valid retry
+
+
+def test_response_admission_preserves_normal_html_framing_and_fragments():
+    module = entitlement_downloader
+    assert module._official_response_problem(b"<table><tr></tr></table>", url=module.MOPS_BULK_DIVIDEND_URL) is None
+    assert module._official_response_problem(b"<html><body>fragment", url="https://mops.twse.com.tw/other") is None
+    valid = "<HTML><TITLE>配息清單列表</TITLE><BODY>網站維護中由公告另行通知</BODY></HTML>\r\n".encode("utf-8")
+    assert module._official_response_problem(valid, url=module.TWSE_ETF_DIVIDEND_URL) is None
+
+
+def test_only_official_tls_handshake_alert_uses_verified_system_transport(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from downloader import download_tw_public_data as twpub
+    module = entitlement_downloader
+    url = module.MOPS_STOCK_DELIVERY_URL
+    handshake = module.requests.exceptions.SSLError("[SSL: SSLV3_ALERT_HANDSHAKE_FAILURE]")
+    assert twpub._mops_handshake_alert(url, handshake)
+    assert not twpub._mops_handshake_alert("https://other.example/filing", handshake)
+    assert not twpub._mops_handshake_alert(url, module.requests.exceptions.SSLError("CERTIFICATE_VERIFY_FAILED"))
+    calls = []
+    def reject(*args, **kwargs):
+        raise handshake
+    def alternate(url, method, **opts):
+        calls.append((url, method, opts))
+        return SimpleNamespace(status_code=200, content=b"<html><body>disclosure</body></html>",
+                               raise_for_status=lambda: None, close=lambda: None)
+    limiter_calls = []
+    monkeypatch.setattr(module, "_http_session", lambda: SimpleNamespace(post=reject))
+    monkeypatch.setattr(module, "_global_tw_public_rate_limiter", lambda: SimpleNamespace(wait=lambda: limiter_calls.append(1)))
+    monkeypatch.setattr(module, "_mops_system_tls_response", alternate)
+    path = tmp_path / "detail.html"
+    form = {"step": "2"}
+    module._cached_or_post(path, url=url, data=form, retries=0, timeout=2)
+    assert len(limiter_calls) == 2 and len(calls) == 1
+    assert calls[0][:2] == (url, "POST") and calls[0][2]["form"] == form and calls[0][2]["verify"] is True
+    assert path.read_bytes() == b"<html><body>disclosure</body></html>"
+
+
+def test_https_retry_rotates_only_the_broken_connection_and_keeps_certificate_verification(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    module = entitlement_downloader
+    clients, verified, released, turns = [], [], [], []
+    valid = b"<html><body>official disclosure</body></html>"
+
+    def connection(owner):
+        def post(_url, *, verify, data, **kwargs):
+            verified.append((owner, verify, data))
+            if owner == "first":
+                raise module.requests.exceptions.SSLError("upstream handshake rejected")
+            return SimpleNamespace(status_code=200, content=valid, close=lambda: None,
+                                   raise_for_status=lambda: None)
+        return SimpleNamespace(post=post)
+
+    current = ["first"]
+    def connect():
+        clients.append(current[0])
+        return connection(current[0])
+    def release():
+        released.append(current[0])
+        current[0] = "new"
+
+    monkeypatch.setattr(module, "_http_session", connect)
+    monkeypatch.setattr(module, "_discard_http_session", release)
+    monkeypatch.setattr(module, "_global_tw_public_rate_limiter", lambda: SimpleNamespace(
+        wait=lambda: turns.append("admitted"), defer=lambda delay: turns.append(delay)))
+    monkeypatch.setattr(module.time, "sleep", lambda *_: None)
+    module._reset_raw_receipt_requests()
+    assert module._cached_or_post(tmp_path / "detail.html", url=module.MOPS_STOCK_DELIVERY_URL,
+                                  data={"step": "2"}, timeout=2, retries=1) == valid
+    assert clients == ["first", "new"] and released == ["first"]
+    assert verified == [("first", True, {"step": "2"}), ("new", True, {"step": "2"})]
+    assert turns == ["admitted", 1.0, "admitted"]
+    module._reset_raw_receipt_requests()
 
 
 def test_listing_workload_adds_prior_year_only_for_first_quarter() -> None:
@@ -919,7 +1353,7 @@ def test_entitlement_input_rejects_tampered_reference(tmp_path) -> None:
                 "schema_version": 3,
                 "rows": 1,
                 "output_receipt": {
-                    "size": path.stat().st_size,
+                    "size": source_stat(path).st_size,
                     "sha256": digest,
                 },
             }
@@ -933,6 +1367,29 @@ def test_entitlement_input_rejects_tampered_reference(tmp_path) -> None:
     path.write_bytes(path.read_bytes() + b"tamper")
     with pytest.raises(ValueError, match="size receipt mismatch"):
         _verified_reference_receipt(path)
+
+
+def test_entitlement_rechecks_logical_reference_after_working_promotion(tmp_path, monkeypatch):
+    from stockagent.data.working_parquet import byte_object_receipt, store_table
+
+    monkeypatch.setattr('stockagent.data_sync.cache_capacity.acquisition_dispatch_status',
+                        lambda *args, **kwargs: {'state': 'admitted'})
+    reference = tmp_path / "tw_corporate_action_reference.parquet"
+    original = pl.DataFrame({"date": [date(2026, 11, 13)], "symbol": ["2330"]})
+    original.write_parquet(reference)
+    latest = pl.concat([original, original.with_columns(pl.lit(date(2026, 11, 16)).alias("date"))])
+    store_table(reference, latest.to_arrow(), source_identity={"provider": "test"})
+    reference.with_suffix(".summary.json").write_text(json.dumps({
+        "baseline_established": True, "coverage_complete": True,
+        "failure_count": 0, "schema_version": 3, "rows": 2,
+        "output_receipt": byte_object_receipt(reference),
+    }), encoding="utf-8")
+    universe = tmp_path / "official_symbol_build_report.csv"
+    universe.write_text("symbol\n2330\n", encoding="utf-8")
+    proof = _verified_reference_receipt(reference)
+    assert proof["logical_path"] == str(reference)
+    assert entitlement_downloader._entitlement_input_change_errors(
+        proof, entitlement_downloader._file_receipt(universe)) == []
 
 
 def test_raw_receipt_manifest_binds_request_and_response(tmp_path) -> None:

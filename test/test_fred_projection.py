@@ -1,6 +1,8 @@
 """Full collector parity, source fences and cold authority with typed reuse."""
 from __future__ import annotations
 
+from stockagent.data.working_parquet import path_exists
+
 import gzip
 import hashlib
 import json
@@ -12,7 +14,7 @@ from types import CodeType, FunctionType
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
-import polars as pl
+from stockagent.data import polars_io as pl
 from polars.testing import assert_frame_equal
 import pytest
 
@@ -74,7 +76,7 @@ def test_invalid_projection_falls_back_to_verified_raw_without_historical_API(tm
     source, args, calls, oracle = seed(tmp_path, monkeypatch)
     observed = summary(source)
     if fault == 'parquet':
-        oracle.with_columns(pl.lit(77.0).alias('value')).write_parquet(source / 'observations.parquet')
+        fred._atomic_parquet(source/'observations.parquet',oracle.with_columns(pl.lit(77.0).alias('value')))
     elif fault == 'normalizer':
         original = fred.parse_initial_release_rows
         def changed_normalizer(*args, **kwargs):
@@ -146,7 +148,7 @@ def test_metadata_first_collector_avoids_old_raw_reads_but_publication_verifies_
         fred._run_collection(args, retained_raw=state)
         assert not count  # Includes two current API payload comparisons, without raw recreation.
         assert summary(source)['closed_projection_reused_windows'] == 2 and len(calls) == 3
-        assert all(not (source / name).exists() for name in originals)
+        assert all(not path_exists(source / name) for name in originals)
         assert_frame_equal(pl.read_parquet(source / 'observations.parquet'), oracle)
         saved = packed.publish_packed_snapshot(cold, 'fred-crypto-macro', source, pack_buckets=2,
             retained_source_files=state.publication_request(), source_guard=state.check_binding_generation)

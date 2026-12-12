@@ -4,10 +4,26 @@ from pathlib import Path
 from types import SimpleNamespace
 import fcntl
 
-import polars as pl
+from stockagent.data import polars_io as pl
 import pytest
 
 from downloader import download_free_public_context as public
+
+
+def test_observation_receipt_binds_incremental_generation_over_retained_baseline(tmp_path):
+    import hashlib
+    import polars as pl
+
+    path = tmp_path / "observations.parquet"
+    pl.DataFrame({"value": [1]}).write_parquet(path)
+    selected = public._atomic_parquet(path, pl.DataFrame({"value": [1, 2]}))
+
+    expected = hashlib.sha256(selected.read_bytes()).hexdigest()
+    artifact = public._observation_artifact(path)
+    assert artifact is not None
+    assert artifact["path"] == selected.relative_to(tmp_path).as_posix()
+    assert artifact["sha256"] == expected
+    assert artifact["rows"] == 2
 from stockagent.data_sync.desync_snapshots import SnapshotError
 
 

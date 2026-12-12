@@ -35,6 +35,20 @@ def queue(tmp_path):
         conn.close()
 
 
+def test_rule_queue_commits_while_research_holds_read_snapshot(tmp_path, queue):
+    from contextlib import closing
+
+    path = tmp_path / 'state/queue.sqlite3'
+    with closing(sqlite3.connect(f'file:{path}?mode=ro', uri=True)) as reader:
+        reader.execute('BEGIN')
+        assert reader.execute('SELECT count(*) FROM documents').fetchone()[0] == 0
+        collector.enqueue(queue, collector.INDEX_URL, 'snapshot', 'test', 0)
+        queue.commit()
+        assert reader.execute('SELECT count(*) FROM documents').fetchone()[0] == 0
+        reader.rollback()
+        assert reader.execute('SELECT count(*) FROM documents').fetchone()[0] == 1
+
+
 def test_outstanding_adjusted_contracts_are_current_snapshot_not_history(queue, tmp_path):
     seed = next(item for item in collector.SEEDS if item[0] == 'outstanding_adjusted_contracts')
     assert seed[2] == collector.BASE + '/cht/4/sSFAdjustedInfo'
@@ -45,6 +59,40 @@ def test_outstanding_adjusted_contracts_are_current_snapshot_not_history(queue, 
     assert row['kind'] == 'current_snapshot_not_history'
     assert row['status'] == 'missing'
     assert row['first_date'] is None and row['last_date'] is None
+
+
+def test_deferred_rule_export_preserves_raw_completeness_and_never_publishes_partial_tables(
+        tmp_path, queue, monkeypatch):
+    from stockagent.data import working_parquet
+
+    queue.execute("INSERT INTO index_windows VALUES (?,?,?,?,?,?,?)",
+                  ("2025", "2025-01-01", "2025-12-31", collector.now_iso(), 1, "raw", "digest"))
+    url = collector.BASE + "/file/notice.pdf"
+    queue.execute("INSERT INTO announcements VALUES (?,?,?,?,?,?,?)",
+                  ("notice", "2025-01-01", "notice", url, "margins", 1, "date_only"))
+    queue.execute("INSERT INTO documents(url,state,parsing_status,parser_version) VALUES (?,?,?,?)",
+                  (url, "complete", "parsed", collector.current_parser_version()))
+    queue.commit()
+    write = working_parquet.write_working_parquet
+
+    def defer_documents(path, table):
+        if path.name == "documents.parquet":
+            raise working_parquet.SourceWorkingCapacityDeferred({
+                "state": "deferred", "reason": "filesystem_reserve", "available_bytes": 90,
+                "required_bytes": 100,
+            })
+        return write(path, table)
+
+    monkeypatch.setattr(working_parquet, "write_working_parquet", defer_documents)
+    assert collector.main(["--output-dir", str(tmp_path), "--start-year", "2025",
+                           "--end", "2025-12-31", "--offline-audit"]) == 75
+    report = json.loads((tmp_path / "manifest.json").read_bytes())
+    assert report["normalized_export"]["state"] == "capacity_deferred"
+    assert report["normalized_export"]["table"] == "documents"
+    assert report["status"] == "partial" and report["outputs"] == {}
+    assert report["counts"]["documents_complete"] == 1 and report["counts"]["documents_failed"] == 0
+    assert report["coverage"]["official_scope_documents_fetched"] is True
+    assert queue.execute("SELECT state FROM documents").fetchone()[0] == "complete"
 
 
 def test_index_keeps_publication_date_without_inventing_timestamp():
@@ -350,6 +398,7 @@ def test_429_stops_batch_before_next_limiter_wait_and_keeps_work_queued(tmp_path
         pytest.fail('a later process must defer before creating a limiter or HTTP session')
 
     monkeypatch.setattr(collector, 'SharedRateLimiter', forbidden)
+    monkeypatch.setattr(collector, 'fetch', forbidden)
     monkeypatch.setattr(collector.requests, 'Session', forbidden)
     assert collector.main(args) == 0
     second = json.loads((tmp_path / 'manifest.json').read_text())
@@ -397,6 +446,32 @@ def test_fetch_bounds_response_size_and_rejects_soft_errors(monkeypatch):
     monkeypatch.setattr(collector, "MAX_RESPONSE_BYTES", 1024)
     with pytest.raises(ValueError):
         collector.fetch(FakeSession([FakeResponse(b"<html><title>404</title></html>")]), FakeLimiter(), collector.INDEX_URL)
+
+
+def test_large_monthly_issue_uses_the_same_bounded_capture_and_raw_readback(tmp_path, monkeypatch):
+    monkeypatch.setattr(collector, 'MAX_RESPONSE_BYTES', 4)
+    monkeypatch.setattr(collector, 'MAX_MONTHLY_REPORT_BYTES', 16)
+    url = collector.BASE + '/file/taifex/CHINESE/10/moth_all/201112_all.pdf'
+    content = b'%PDF-1.4\nlarge'
+    body, _ = collector.fetch(FakeSession([FakeResponse(content)]), FakeLimiter(), url)
+    raw, raw_sha, content_sha = collector.archive_raw(tmp_path, body, 'body')
+    task = dict(url=url, raw_path=raw, raw_sha256=raw_sha, content_sha256=content_sha)
+    assert collector.read_verified_raw(tmp_path, task) == content
+    with pytest.raises(ValueError, match='bounded_archive'):
+        collector.fetch(FakeSession([FakeResponse(b'x' * 17)]), FakeLimiter(), url)
+    monkeypatch.setattr(collector, 'MAX_MONTHLY_REPORT_BYTES', 12)
+    with pytest.raises(collector.ArchiveIntegrityError, match='decoded_archive_exceeds_limit'):
+        collector.read_verified_raw(tmp_path, task)
+
+
+@pytest.mark.parametrize('suffix', ['201113_all.pdf', '201112_all.pdf?download=1',
+                                 '../201112_all.pdf', '201112_all.pdf/extra'])
+def test_larger_monthly_bound_does_not_expand_to_other_paths(monkeypatch, suffix):
+    monkeypatch.setattr(collector, 'MAX_RESPONSE_BYTES', 4)
+    url = collector.BASE + '/file/taifex/CHINESE/10/moth_all/' + suffix
+    assert collector.response_limit(url) == 4
+    with pytest.raises(ValueError, match='bounded_archive'):
+        collector.fetch(FakeSession([FakeResponse(b'12345')]), FakeLimiter(), url)
 
 
 def test_index_cache_reuses_verified_bytes_and_rechecks_corruption(tmp_path, queue, monkeypatch):
@@ -581,9 +656,21 @@ def forbid_http_and_limiter(monkeypatch):
         pytest.fail('offline reparse must not construct HTTP, limiter, or fetch')
     monkeypatch.setattr(collector.requests, 'Session', forbidden)
     monkeypatch.setattr(collector, 'SharedRateLimiter', forbidden)
-    monkeypatch.setattr(collector, 'fetch', forbidden)
 
 
+def test_exact_offline_reparse_keeps_other_urls_and_never_opens_the_network(tmp_path,monkeypatch):
+    first='https://www.taifex.com.tw/file/first.csv'
+    other='https://www.taifex.com.tw/file/other.csv'
+    with collector.closing(collector.open_queue(tmp_path)) as conn:
+        legacy_capture(conn,tmp_path,first)
+        legacy_capture(conn,tmp_path,other)
+    forbid_http_and_limiter(monkeypatch)
+    assert collector.main(['--output-dir',str(tmp_path),'--reparse-only','--reparse-url',first])==0
+    with collector.closing(collector.open_queue(tmp_path)) as conn:
+        rows={r['url']:r['parser_version'] for r in conn.execute('SELECT url,parser_version FROM documents')}
+    assert rows=={first:collector.current_parser_version(),other:0}
+    with pytest.raises(SystemExit):
+        collector.main(['--output-dir',str(tmp_path),'--reparse-url',first])
 def test_offline_reparse_versions_preserve_capture_and_noop_on_current_parser(tmp_path, queue, monkeypatch, frozen_now):
     task = legacy_capture(queue, tmp_path)
     capture = dict(queue.execute('SELECT * FROM versions').fetchone())

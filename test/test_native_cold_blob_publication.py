@@ -33,12 +33,16 @@ def test_bounded_small_pack_keeps_complete_sha_and_final_generation(tmp_path, mo
 def test_explicit_ssd_path_keeps_physical_admission_for_all_pack_sizes(tmp_path, monkeypatch, bytes_count, members, stored):
     from contextlib import contextmanager
     from types import SimpleNamespace
+    from stockagent.data_sync import workspace_volume
+
+    monkeypatch.setattr(workspace_volume, 'ENROLLMENT', tmp_path/'absent-workspace-enrollment.json')
     path=tmp_path/'pack.zip';payload=b'X'*bytes_count;path.write_bytes(payload)
     item={'bytes':bytes_count,'sha256':hashlib.sha256(payload).hexdigest(),'file_count':members}
     if stored is not None:item['stored_file_count']=stored
     calls=[]
     @contextmanager
-    def reader(path):
+    def reader(path, *, expected_bytes):
+        assert expected_bytes == bytes_count
         calls.append('native')
         with path.open('rb') as source:yield source
     monkeypatch.setattr(native,'binary_reader',reader)
@@ -223,6 +227,13 @@ def test_native_batch_verification_keeps_all_blob_integrity_and_generation_gates
     original_inventory=packed._load_inventory
     monkeypatch.setattr(packed,'_load_inventory',lambda root,*a:
         original_inventory(cold if str(root)=='/srv/stockagent-packed' else root,*a))
+    # Inventory and blob readers now consult the physical location resolver.
+    # Keep this simulated D namespace inside the temporary fixture on an
+    # enrolled production host too; every real file hash still runs below.
+    from stockagent.data_sync import packed_object_placement as placement
+    resolve=placement.resolve_read
+    monkeypatch.setattr(placement,'resolve_read',lambda root,relative:
+        resolve(cold if str(root)=='/srv/stockagent-packed' else root,relative))
     monkeypatch.setattr(packed,'_validate_object_presence',lambda *a:None)
     if failure in {'byte-bound','oversized-corrupt'}:
         monkeypatch.setattr(packed,'MAX_NATIVE_HASH_MEMBER_BYTES',400)

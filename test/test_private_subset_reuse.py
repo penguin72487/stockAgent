@@ -68,6 +68,7 @@ def test_subset_inventory_rejects_missing_path(tmp_path, monkeypatch):
     cold, stage, original, donor = fixture(tmp_path, monkeypatch)
     # Both releases remain real immutable manifests; the other direction is
     # intentionally not a subset, because the donor has an additional path.
+    monkeypatch.setattr(p, '_validate_inventory', lambda *args, **kwargs: pytest.fail('irrelevant donor payload scan'))
     with pytest.raises(SnapshotError, match='does not cover every target path'):
         reuse.prepare(cold, stage, donor, original)
 
@@ -240,6 +241,31 @@ def test_busy_install_probe_only_defers_and_never_owns_the_real_write(tmp_path):
         fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert _install_owner_busy(tmp_path) is True
     assert _install_owner_busy(tmp_path) is False
+
+
+def test_catalog_commit_checks_target_while_another_dataset_prepares(tmp_path):
+    from scripts.run_private_subset_reuse_queue import _catalog_write_turn
+    from stockagent.data_sync import dataset_migration as migration
+
+    root = tmp_path/'versions'
+    operation = root/'operations'/'fixed'
+    operation.mkdir(parents=True)
+    target = {'domain':'host_private', 'state':'recovery_deferred_user_migration',
+              'manifest_sha256':'a'*64, 'snapshot_id':'fixed-target'}
+    selected = {'dataset':'local-bybit', 'old_sha':'a'*64, 'old_id':'fixed-target'}
+    common = {'contract':migration.CONTRACT, 'plan_sha256':'fixed-plan'}
+    (root/'current.json').write_text(json.dumps({**common, 'operation_directory':str(operation)}))
+    progress = {**common, 'datasets':{'local-bybit':target, 'finmind-free':{'state':'preparing_local_controls'}}}
+    receipt = operation/'progress.json'
+    receipt.write_text(json.dumps(progress))
+    with migration._operation_owner(operation):
+        with _catalog_write_turn(root, operation, 'fixed-plan', selected):
+            with pytest.raises(p.PackedPublicationBusy), migration._operation_owner(root):
+                pass
+        target.update(state='processing')
+        receipt.write_text(json.dumps(progress))
+        with pytest.raises(SnapshotError, match='target changed'), _catalog_write_turn(root, operation, 'fixed-plan', selected):
+            pytest.fail('must keep the original D head when the selected dataset advances')
 
 
 def test_committed_public_hardlink_proves_exact_donor_generation(tmp_path, monkeypatch):

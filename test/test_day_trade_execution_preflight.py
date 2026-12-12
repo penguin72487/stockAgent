@@ -37,7 +37,17 @@ def test_physical_source_preflight_matches_the_actual_builder_call():
              and isinstance(node.func, ast.Name)
              and node.func.id == "build_prepared_day_trade_carry_source"]
     assert len(calls) == 1
-    assert required == {keyword.arg for keyword in calls[0].keywords}
+    assert required == {kw.arg for kw in calls[0].keywords if kw.arg is not None}
+    expanded = [kw.value for kw in calls[0].keywords if kw.arg is None]
+    # Every conditional **mapping must have bounded literal keys and its own
+    # early selected-ABI check, not just disappear from the mandatory set.
+    assert len(expanded)==1 and isinstance(expanded[0],ast.IfExp)
+    assert ast.unparse(expanded[0].test)=="args.inference_year is not None"
+    assert isinstance(expanded[0].body,ast.Dict) and ast.literal_eval(expanded[0].orelse)=={}
+    conditional={ast.literal_eval(key) for key in expanded[0].body.keys}
+    checked={ast.literal_eval(node.args[0]) for node in ast.walk(preflight)
+             if isinstance(node,ast.Call) and ast.unparse(node.func)=="required.add"}
+    assert conditional == checked == {"materialization_year"}
     config_assignment = next(node for node in ast.walk(preflight) if isinstance(node, ast.Assign)
                              and any(isinstance(target, ast.Name) and target.id == "required_config"
                                      for target in node.targets))
@@ -72,6 +82,19 @@ def test_physical_source_preflight_requires_the_loaded_config_cost_field(tmp_pat
     )
     with pytest.raises(RuntimeError, match="trading.tw_day_trade_short_limit_up_penalty_rate"):
         train._preflight_day_trade_carry_abi(config)
+
+
+def test_older_full_horizon_source_cannot_run_a_selected_year(tmp_path,monkeypatch):
+    import inspect
+    cfg=config_with_source(tmp_path);cfg.trading.tw_day_trade_unlimited_margin_conversion=True
+    builder=tw_day_trade_carry_source.build_prepared_day_trade_carry_source
+    params=[p for p in inspect.signature(builder).parameters.values() if p.name!="materialization_year"]
+    def legacy(**kwargs):raise AssertionError("ABI checks must not start source materialization")
+    legacy.__signature__=inspect.Signature(params)
+    monkeypatch.setattr(tw_day_trade_carry_source,"build_prepared_day_trade_carry_source",legacy)
+    train._preflight_day_trade_carry_abi(cfg)
+    with pytest.raises(RuntimeError,match="materialization_year"):
+        train._preflight_day_trade_carry_abi(cfg,materialization_year=2026)
 
 
 @pytest.mark.parametrize("execution_mode, minute_root, physical", [
@@ -146,6 +169,30 @@ def test_other_execution_modes_do_not_require_day_trade_minute_source(tmp_path):
     assert train._build_panel_rank_coordinated(
         lambda *_args, **_kwargs: sentinel, config, "none",
     ) is sentinel
+
+
+@pytest.mark.parametrize("inference,strategy,world,execution,admitted", [
+    (True, "none", 1, "tw_day_trade", True),
+    (False, "none", 1, "tw_day_trade", False),
+    (True, "distributed_data_parallel", 1, "tw_day_trade", False),
+    (True, "none", 2, "tw_day_trade", False),
+    (True, "none", 1, "naive", False),
+])
+def test_optional_reporting_copy_never_relaxes_training_or_ddp(tmp_path,monkeypatch,inference,strategy,world,execution,admitted):
+    cfg=config_with_source(tmp_path);cfg.trading.execution_mode=execution
+    monkeypatch.setattr(train,"_distributed_world_size",lambda:world)
+    monkeypatch.setattr(train,"_build_panel_kwargs",lambda _:{"original_source_fence":True})
+    built=[]
+    def build(_root, **kwargs):
+        built.append(kwargs);return object()
+    if not admitted:
+        with pytest.raises(ValueError,match="single-process TW"):
+            train._build_panel_rank_coordinated(build,cfg,strategy,inference=inference,optional_history_panel_cache=True)
+        assert not built
+        return
+    train._build_panel_rank_coordinated(build,cfg,strategy,inference=True,optional_history_panel_cache=True)
+    train._build_panel_rank_coordinated(build,cfg,strategy,inference=True)
+    assert built==[{"original_source_fence":True,"allow_cache_write_deferred":True},{"original_source_fence":True}]
 
 
 @pytest.mark.parametrize("mode", ["train", "resume", "eval"])

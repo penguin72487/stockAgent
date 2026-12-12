@@ -7,6 +7,45 @@ import pytest
 from scripts.audit_tw_opening_latency import opening_coverage_milestones, opening_publication_slo
 
 
+def test_native_registration_survives_producer_error_without_rewriting_exact_publication():
+    from scripts.audit_tw_opening_latency import native_opening_registration
+
+    session = "2026-11-25"
+    start = datetime.fromisoformat(session + "T09:00:00+08:00")
+    stamp = lambda seconds: (start + timedelta(seconds=seconds)).isoformat()
+    publication = opening_publication_slo(session, {}, ["normal", "waiting", "replay", "missing"])
+    current = {m: {"session_date": session, "signal_id": m + "-revision-2",
+                   "initial_opening_signal_id": m + "-opening",
+                   "initial_opening_publication_proof": {"kind": "pointer_observed_by", "at": stamp(5)},
+                   "simulation_replay": m == "replay", "signal_registration_committed": True}
+               for m in publication["modes"]}
+
+    def sample(market, seconds, **overrides):
+        return {"market": market, "session_date": session, "signal_id": market + "-opening",
+                "recorded_at": stamp(seconds), "contract": "state_fsync_then_paper_target_progress_v1",
+                "measurement_boundary": "paper_target_quantities_after_state_commit_not_broker_fill",
+                "clock_basis": "engine_publication_clock_not_economic_event", "signal_registration_committed": True,
+                "simulation_only": True, "production_order_possible": False, "simulation_replay": False,
+                "ledger_state_divergence": False, "engine_run_id": "engine", "state_revision": 1,
+                "first_fill_observed_this_commit": True, "first_fill_clock_unknown_after_restore": False,
+                "entry_filled_shares": 1000, "quantity_contract_valid": True, "live_execution_eligible": True,
+                **overrides}
+
+    rows = [sample("normal", 4), sample("normal", 8), sample("normal", 7, first_fill_observed_this_commit=False),
+            sample("waiting", 8, live_execution_eligible=False), sample("replay", 8),
+            sample("missing", 8, signal_id="missing-revision-2"), sample("missing", 11)]
+    result = native_opening_registration(session, publication, current, rows,
+                                         observed_at=start + timedelta(seconds=10))
+    assert publication["published_mode_count"] == 0
+    assert result["registered_mode_count"] == result["registered_without_matching_producer_count"] == 2
+    assert result["first_paper_entry_mode_count"] == 1
+    assert result["modes"]["normal"]["publication_no_later_than"] == stamp(5)
+    assert result["modes"]["normal"]["registration_committed_at"] == stamp(7)
+    assert result["modes"]["normal"]["first_paper_entry_committed_at"] == stamp(8)
+    assert result["modes"]["waiting"]["first_paper_entry_committed_at"] is None
+    assert result["modes"]["replay"]["state"] == result["modes"]["missing"]["state"] == "registration_unverified"
+
+
 def test_daily_audit_atomic_json_is_compact_without_losing_evidence(tmp_path):
     from scripts.audit_tw_opening_latency import _atomic_json
 
@@ -95,6 +134,147 @@ def test_daily_audit_keeps_mis_failure_phase_and_unsent_scope_not_private_reques
     assert kept["mis_dispatch_stop_reason"] == "consecutive_transport_failures"
     assert kept["mis_dispatch_policy"] == timing["mis_dispatch_policy"]
     assert "mis_requests" not in kept and "must not copy" not in str(result)
+
+
+def _mis_http_job(requests, source_id="a" * 32):
+    return {"stage_timing": {"transport_timing": {
+        "mis_source_call_id": source_id, "mis_requests": requests}}}
+
+
+def _mis_http_request(**overrides):
+    return {"source_call_id": "a" * 32, "request_index": 0, "request_role": "original",
+        "http_started_offset_ms": .2, "http_status": 200, "http_headers_ms": 8.,
+        "decoded_rows_ready_offset_ms": 9., **overrides}
+
+
+def test_mis_physical_request_summary_deduplicates_shared_followers_not_retries():
+    from scripts.audit_tw_opening_latency import mis_http_request_summary
+
+    original = _mis_http_request()
+    retry = _mis_http_request(request_index=1, request_role="soft_retry", http_headers_ms=12.)
+    summary = mis_http_request_summary([_mis_http_job([original, retry]), _mis_http_job([original])])
+    assert summary["state"] == "observed"
+    assert summary["request_observations"] == 3
+    assert summary["unique_client_http_calls"] == summary["completed_calls"] == 2
+    assert summary["deduplicated_repeat_observations"] == 1
+    assert summary["http_status_counts"] == {"200": 2}
+    assert summary["stage_percentiles_ms"]["http_headers_ms"] == {
+        "samples": 2, "p50": 8., "p95": 12., "max": 12.}
+
+
+def test_mis_connection_rescue_keeps_a_separate_physical_identity_and_failure():
+    from scripts.audit_tw_opening_latency import mis_http_request_summary
+
+    failed = _mis_http_request(http_status=None, failure_phase="connect_tls_or_response_headers",
+                              error_type="ConnectionError")
+    retry = _mis_http_request(request_index=1, request_role="connection_retry",
+                             http_session_origin="fresh_connection_rescue")
+    summary = mis_http_request_summary([_mis_http_job([failed, retry]), _mis_http_job([retry])])
+    assert summary["unique_client_http_calls"] == 2
+    assert summary["failed_calls"] == 1 and summary["completed_calls"] == 1
+    assert summary["deduplicated_repeat_observations"] == 1
+
+
+def test_mis_physical_request_summary_excludes_cached_refusal_not_legacy_failures():
+    from scripts.audit_tw_opening_latency import mis_http_request_summary
+
+    summary = mis_http_request_summary([_mis_http_job([
+        _mis_http_request(failure_reused=True, http_status=429),
+        {"http_status": 504, "http_headers_ms": 4000.}])])
+    assert summary["state"] == "unverified"
+    assert summary["cached_refusal_observations"] == 1
+    assert summary["unidentified_or_unstarted_observations"] == 1
+    assert summary["unique_client_http_calls"] == 0
+    assert summary["stage_percentiles_ms"]["http_headers_ms"]["samples"] == 0
+
+
+@pytest.mark.parametrize("failure,status", [("http_status", 500), ("http_status", 504),
+    ("body_read", 200), ("schema_validation", 200), ("connect_tls_or_response_headers", None)])
+def test_mis_physical_request_summary_keeps_failed_200_and_no_response(failure, status):
+    from scripts.audit_tw_opening_latency import mis_http_request_summary
+
+    summary = mis_http_request_summary([_mis_http_job([
+        _mis_http_request(failure_phase=failure, http_status=status, elapsed_ms=4000.)])])
+    assert summary["failed_calls"] == 1 and summary["completed_calls"] == 0
+    assert summary["failure_phase_counts"] == {failure: 1}
+    assert summary["http_status_counts"] == ({str(status): 1} if status is not None else {})
+    assert summary["stage_percentiles_ms"]["elapsed_ms"]["samples"] == 1
+    assert summary["stage_percentiles_ms"]["elapsed_ms"]["p95"] == 4000.
+
+
+def test_mis_physical_identity_conflict_cannot_become_success():
+    from scripts.audit_tw_opening_latency import mis_http_request_summary
+
+    summary = mis_http_request_summary([_mis_http_job([
+        _mis_http_request(), _mis_http_request(http_status=504)])])
+    assert summary["state"] == "partial"
+    assert summary["conflicting_client_identities"] == 1
+    assert summary["unique_client_http_calls"] == 1
+    assert summary["completed_calls"] == summary["failed_calls"] == 0
+
+
+@pytest.mark.parametrize("field,value", [("source_call_id", "secret-key"),
+    ("request_index", True), ("http_started_offset_ms", float("nan")),
+    ("http_started_offset_ms", -1.), ("request_role", ["original"])])
+def test_mis_invalid_or_unstarted_identity_is_not_counted(field, value):
+    from scripts.audit_tw_opening_latency import mis_http_request_summary
+
+    summary = mis_http_request_summary([_mis_http_job([_mis_http_request(**{field: value})])])
+    assert summary["state"] == "unverified" and summary["unique_client_http_calls"] == 0
+    assert summary["unidentified_or_unstarted_observations"] == 1
+
+
+def test_daily_audit_retains_safe_mis_identity_and_client_start_without_private_text(tmp_path):
+    path = tmp_path / "events.jsonl"
+    request = _mis_http_request(request_channel_sha256="b" * 64, failure_phase="body_read",
+        http_server_family="nginx", http_content_type="application/json", http_via_present=True,
+        http_expected_origin=True, request_target_bytes=300, error_type="never-retain",
+        request_channels=["never-retain"], url="never-retain", headers={"Cookie": "never-retain"})
+    timing = {"mis_source_call_id": "a" * 32, "mis_source_call_ids": ["a" * 32, "never-retain"],
+        "mis_cached_failure_count": 1, "mis_requests": [request,
+            {"source_call_id": "never-retain", "request_channel_sha256": "never-retain",
+             "request_role": {"private": "never-retain"}, "http_server_family": "never-retain",
+             "http_started_offset_ms": float("nan"), "failure_phase": "never-retain"}]}
+    write(path, [event("mis", 1, event="started", job_id="safe", requested_count=1),
+        event("mis", 10, event="finished", job_id="safe", state="failed", transport_timing=timing)])
+    result = opening_coverage_milestones(path, "2026-10-13", ["A"])
+    group = result["provider_phase_latency"]["phases"]["opening"]["mis"]
+    kept = group["jobs"][0]["stage_timing"]["transport_timing"]
+    assert kept["mis_source_call_ids"] == ["a" * 32]
+    assert kept["mis_requests"][0]["http_started_offset_ms"] == .2
+    assert kept["mis_requests"][0]["http_via_present"] is True
+    assert len(kept["mis_requests"]) == 1
+    assert "never-retain" not in str(result)
+    assert group["physical_http_summary"]["failed_calls"] == 1
+
+
+def test_daily_compact_sidecar_reuses_same_physical_request_observation(tmp_path):
+    from scripts.audit_tw_opening_latency import _daily_coverage_summary, mis_http_request_summary
+
+    summary = mis_http_request_summary([_mis_http_job([_mis_http_request()])])
+    report = {"session_date": "2026-10-13", "observed_at": "same-clock",
+        "observation_started_at": "original-start", "state": "missed_or_unverified",
+        "expected_markets": ["A"], "scope_matches_preopen": True, "evidence_errors": [],
+        "source_coverage_milestones": {"provider_phase_latency": {
+            "phases": {"opening": {"mis": {"physical_http_summary": summary}}}}}}
+    sidecar = _daily_coverage_summary(report, tmp_path / "latest.json")
+    assert sidecar["physical_http_by_phase"]["opening"]["mis"] is summary
+    assert sidecar["observed_at"] == report["observed_at"]
+
+
+@pytest.mark.parametrize("value,state", [(None, "unverified"), ({"status": "uninitialized"}, "unverified"),
+    ({"status": "available", "allocated_bytes": -1, "reserved_bytes": float("nan")}, "unverified"),
+    ({"status": "available", "allocated_bytes": True, "reserved_bytes": 20}, "unverified"),
+    ({"status": "available", "allocated_bytes": 10, "reserved_bytes": 20,
+      "device": 0, "model_cache_entries": 7, "private": "never-retain"}, "observed")])
+def test_cuda_allocator_projection_keeps_unknown_and_avoids_private_or_invalid_values(value, state):
+    from scripts.audit_tw_opening_latency import _cuda_allocator_observation
+
+    result = _cuda_allocator_observation(value)
+    assert result["state"] == state
+    assert "never-retain" not in str(result)
+    assert all(type(result[key]) is int and result[key] >= 0 for key in (
+        "allocated_bytes", "reserved_bytes", "device", "model_cache_entries") if key in result)
 
 
 def test_postclose_symbol_forensics_reuses_original_assessment_without_rescanning_or_relabelling(tmp_path, monkeypatch):
@@ -645,6 +825,160 @@ def test_daily_freezes_preopen_scope_and_accepts_only_full_original_clock_fills(
     assert "execution_samples" not in report
 
 
+def test_daily_preopen_cut_preserves_old_damage_and_checks_only_new_records(daily_case):
+    case = daily_case
+    paths = [case.state / name for name in case.audit._DAY_JOURNALS]
+    prior = b'{"private":"broken evidence"\n'
+    for path in paths:
+        path.write_bytes(prior)
+    assert case.observe(-300)["state"] == "armed"
+    retained = (case.output / "2026-10-14/scope.json").read_bytes()
+    anchors = json.loads(retained)["journal_boundaries"]
+    assert all(row["preexisting_malformed_or_unattributable"] == 1 for row in anchors.values())
+    with paths[0].open("ab") as handle:
+        handle.write((json.dumps(publication("mode", 500)) + "\n").encode())
+    # The synthetic native fill fixture replaces its output, so preserve its
+    # original inode and old prefix by appending just the fixture's new data.
+    old = paths[1].with_suffix(".previous")
+    paths[1].rename(old)
+    fill_evidence(case, 0.9)
+    payload = paths[1].read_bytes()
+    old.replace(paths[1])
+    with paths[1].open("ab") as handle:
+        handle.write(payload)
+    result = case.observe(12)
+    assert result["state"] == "passed" and result["evidence_errors"] == []
+    for path in paths:
+        evidence = result["journal_evidence"][path.name]
+        assert evidence["read_basis"] == "verified_preopen_suffix"
+        assert evidence["prefix_verified_bytes"] == len(prior)
+        assert evidence["decoded_bytes"] == path.stat().st_size - len(prior)
+        assert evidence["preexisting_malformed_or_unattributable"] == 1
+    assert (case.output / "2026-10-14/scope.json").read_bytes() == retained
+    for path in paths:
+        with path.open("ab") as handle:
+            handle.write(prior)
+    again = case.observe(20)
+    assert "malformed_attempt_rows:1" in again["evidence_errors"]
+    assert "malformed_execution_row" in again["evidence_errors"]
+    assert again["state"] == "missed_or_unverified"
+    first = json.loads((case.output / "2026-10-14/first_assessment_11000ms.json").read_bytes())
+    assert first["passed"] and not first["evidence_errors"]
+
+
+@pytest.mark.parametrize("damage", ["truncate", "truncate_regrow", "replace", "partial_new_tail",
+    "partial_at_arm", "current_date_at_arm", "wrong_name", "wrong_session", "bad_digest", "missing_damage_count"])
+def test_journal_cut_never_grants_an_unproven_range(tmp_path, damage):
+    from scripts import audit_tw_opening_latency as audit
+    day = "2026-11-30"
+    path = tmp_path / "opening_signal_latency.jsonl"
+    raw = json.dumps({"session_date": day if damage == "current_date_at_arm" else "2026-11-27", "x": 1}).encode()
+    path.write_bytes(raw if damage == "partial_at_arm" else raw + b"\n")
+    anchor = audit._preopen_prefix(path, day)
+    if damage == "truncate":
+        path.write_bytes(raw[:12])
+    elif damage == "truncate_regrow":
+        path.write_bytes(raw.replace(b'"x": 1', b'"x": 2') + b"\n")
+    elif damage == "replace":
+        new = path.with_suffix(".new")
+        new.write_bytes(path.read_bytes()); new.replace(path)
+    elif damage == "wrong_name":
+        anchor["journal"] = "execution_latency.jsonl"
+    elif damage == "wrong_session":
+        anchor["session_date"] = "2026-11-27"
+    elif damage == "bad_digest":
+        anchor["prefix_sha256"] = "0"*64
+    elif damage == "missing_damage_count":
+        del anchor["preexisting_malformed_or_unattributable"]
+    if damage != "truncate":
+        with path.open("ab") as handle:
+            handle.write(b'{"session_date":"2026-11-30"}' + (b"" if damage == "partial_new_tail" else b"\n"))
+    proof = {}
+    assert list(audit._daily_journal_lines(path, anchor, day, proof)) == []
+    assert proof["state"] == "unverified" and proof["reason"]
+
+
+@pytest.mark.parametrize("mutation", ["append", "tamper_and_append", "replace"])
+def test_journal_active_writer_never_lends_later_bytes_to_the_sample(tmp_path, mutation):
+    from scripts import audit_tw_opening_latency as audit
+    day = "2026-11-30"; path = tmp_path / "facts.jsonl"
+    path.write_bytes(b'{"session_date":"2026-11-27"}\n')
+    anchor = audit._preopen_prefix(path, day)
+    row = b'{"session_date":"2026-11-30","v":1}\n'
+    with path.open("ab") as h: h.write(row)
+    proof = {}
+    iterator = audit._daily_journal_lines(path, anchor, day, proof)
+    assert next(iterator) == row
+    if mutation == "replace":
+        new = path.with_suffix(".new"); new.write_bytes(path.read_bytes()); new.replace(path)
+    else:
+        if mutation == "tamper_and_append":
+            with path.open("r+b") as h: h.write(b"!")
+        with path.open("ab") as h: h.write(row)
+    assert list(iterator) == []
+    assert proof["state"] == ("read" if mutation == "append" else "unverified")
+    if mutation == "append":
+        assert proof["race_recheck_bytes"] == anchor["offset"] + len(row)
+
+
+def test_legacy_or_late_audit_does_not_retroactively_seal_preexisting_damage(daily_case):
+    case = daily_case
+    path = case.state / "opening_signal_latency.jsonl"
+    path.write_bytes(b"bad historical row of unknown date\n")
+    assert case.observe(-300)["state"] == "armed"
+    scope_path = case.output / "2026-10-14/scope.json"
+    scope = json.loads(scope_path.read_bytes())
+    scope.pop("journal_boundaries"); scope.pop("journals_armed_at")
+    scope_path.write_text(json.dumps(scope))
+    fill_evidence(case, 1)
+    result = case.observe(12)
+    assert result["journal_evidence"][path.name]["read_basis"] == "full_journal_no_preopen_prefix"
+    assert "malformed_attempt_rows:1" in result["evidence_errors"]
+    assert not result["deadlines"][0]["passed"]
+
+
+def test_daily_unchanged_file_reuses_only_a_verified_matching_prefix(tmp_path):
+    from scripts import audit_tw_opening_latency as audit
+    day="2026-11-30"; path=tmp_path/"journal.jsonl"
+    path.write_bytes(b"damaged but historically frozen\n")
+    anchor=audit._preopen_prefix(path,day)
+    line=b'{"session_date":"2026-11-30"}\n'
+    with path.open("ab") as h: h.write(line)
+    def run(previous=None):
+        proof={}
+        rows=list(audit._daily_journal_lines(path,anchor,day,proof,previous))
+        assert proof["state"] == "read"
+        return proof,rows
+    first,rows=run()
+    assert rows==[line] and first["prefix_verified_bytes"]==anchor["offset"]
+    second,rows=run(first)
+    assert rows==[line] and second["prefix_verified_bytes"]==0 and second["reused_unchanged_prefix_proof"]
+    assert first["snapshot_sha256"]==second["snapshot_sha256"]
+    damaged,rows=run(dict(first,snapshot_sha256="0"*64))
+    assert damaged["prefix_verified_bytes"]==anchor["offset"] and damaged["snapshot_sha256"]==first["snapshot_sha256"]
+    with path.open("ab") as h: h.write(line)
+    third,rows=run(second)
+    assert rows==[line,line] and third["prefix_verified_bytes"]==anchor["offset"]
+    with path.open("r+b") as h: h.write(b"!")
+    proof={}
+    assert list(audit._daily_journal_lines(path,anchor,day,proof,third))==[]
+    assert proof["state"]=="unverified" and proof["reason"]=="preopen_prefix_digest_changed"
+
+
+def test_preopen_arm_does_not_confuse_disappeared_journal_and_initial_absence(monkeypatch, tmp_path):
+    from scripts import audit_tw_opening_latency as audit
+    path = tmp_path / "journal.jsonl"
+    assert audit._preopen_prefix(path, "2026-11-30")["state"] == "absent_at_arm"
+    path.write_bytes(b'{"session_date":"2026-11-27"}\n')
+    original = audit._journal_session
+    def disappear(line):
+        path.unlink()
+        return original(line)
+    monkeypatch.setattr(audit, "_journal_session", disappear)
+    proof = audit._preopen_prefix(path, "2026-11-30")
+    assert proof["state"] == "unverified" and proof["reason"] == "journal_disappeared_at_arm"
+
+
 def test_daily_coverage_summary_keeps_all_percentages_and_evidence_boundaries(tmp_path):
     from scripts.audit_tw_opening_latency import _daily_coverage_summary
 
@@ -703,6 +1037,23 @@ def test_publication_observer_rejects_events_after_its_observation_clock():
     assert result["modes"]["mode"]["publication_after_observation_count"] == 1
 
 
+def test_deadline_publication_does_not_include_later_signal_or_fill(daily_case):
+    case = daily_case
+    case.observe(-300)
+    write(case.state / "opening_signal_latency.jsonl", [publication("mode", 20895)])
+    fill_evidence(case, 22)
+    report = case.observe(40)
+    early = next(row for row in report["deadlines"] if row["target_ms"] == 11000)
+    late = next(row for row in report["deadlines"] if row["target_ms"] == 30000)
+    assert report["opening_publication_slo"]["published_mode_count"] == 1
+    assert early["publication"]["published_mode_count"] == 0
+    assert early["publication"]["modes"]["mode"]["signal_id"] is None
+    assert early["publication"]["modes"]["mode"]["publication_after_observation_count"] == 1
+    assert early["execution"]["modes"]["mode"]["signal_id"] is None
+    assert not early["passed"]
+    assert late["publication"]["published_mode_count"] == 1
+
+
 def test_daily_long_scan_reports_completion_clock_without_backdating(daily_case, monkeypatch):
     case = daily_case
     case.observe(-300)
@@ -726,7 +1077,9 @@ def test_daily_long_scan_reports_completion_clock_without_backdating(daily_case,
     assert assessment["current_mode_snapshot_observed_at"] == (
         case.gate + timedelta(seconds=32)).isoformat()
     assert not assessment["passed"]
-    assert assessment["publication"]["modes"]["mode"]["artifact_published_at"] == (
+    assert assessment["publication"]["modes"]["mode"]["artifact_published_at"] is None
+    assert assessment["publication"]["modes"]["mode"]["publication_after_observation_count"] == 1
+    assert report["opening_publication_slo"]["modes"]["mode"]["artifact_published_at"] == (
         case.gate + timedelta(seconds=31)).isoformat()
 
 
@@ -873,6 +1226,7 @@ def test_daily_native_units_are_read_only_observers_with_scoped_install():
     assert "CPUWeight=10" in service and "IOWeight=10" in service
     assert "Requires=" not in service and "PartOf=" not in service
     assert "08:55:00 Asia/Taipei" in timer and "09:00:11 Asia/Taipei" in timer
+    assert "09:16:00 Asia/Taipei" in timer
     assert "09:00:31 Asia/Taipei" in timer and "13:40:00 Asia/Taipei" in timer
     assert "Persistent=true" in timer and "RandomizedDelaySec=0" in timer
     scoped = installer.split('if [[ "$OPENING_AUDIT_ONLY" == true ]]; then')[-1].split("fi", 1)[0]
@@ -1023,6 +1377,36 @@ def test_completed_partial_source_still_exposes_failed_requests(tmp_path):
     assert group["source_duration_percentiles_ms"]["0.99"] == 99.
 
 
+@pytest.mark.parametrize("damage", [None, "not_object", "bad_arm", "future", "wrong_day"])
+def test_running_scheduled_browser_retains_original_arm_without_claiming_completion(tmp_path, damage):
+    from scripts.audit_tw_opening_latency import _scheduled_browser_observation
+    day = "2026-11-12"
+    folder = tmp_path / day
+    folder.mkdir()
+    start = {"contract": "owned_native_dashboard_browser_probe_v1", "status": "starting",
+        "started_at_utc": "2026-11-12T00:58:30+00:00",
+        "scheduled_observation": {"state": "armed", "session_date": day}}
+    if damage == "not_object":
+        start = []
+    elif damage == "bad_arm":
+        start["scheduled_observation"] = ["armed"]
+    elif damage == "future":
+        start["started_at_utc"] = "2026-11-12T02:00:00+00:00"
+    elif damage == "wrong_day":
+        start["scheduled_observation"]["session_date"] = "2026-11-11"
+    path = folder / "001.json.start.json"
+    path.write_text(json.dumps(start))
+    # A later success must not replace the first scheduled observer.
+    (folder / "002.json.launch.json").write_text('{}')
+    result = _scheduled_browser_observation(day, {}, [],
+        observed_at=datetime.fromisoformat("2026-11-12T01:01:00+00:00"), browser_root=tmp_path)
+    assert result["state"] == ("scheduled_browser_in_progress" if damage is None else "invalid_browser_evidence")
+    assert result["strict_exchange_clock_one_second_proven"] is None
+    if damage is None:
+        assert result["candidate_launch_count"] == 2
+        assert result["start_receipt"] == str(path)
+
+
 def _browser_end_to_end_fixture():
     import hashlib
     from stockagent.live.public_dashboards import public_paper_signal_key
@@ -1085,6 +1469,13 @@ def test_browser_end_to_end_requires_six_matching_visible_fsynced_targets_and_ho
         return opening_browser_end_to_end(session, p, rows, receipt, samples, observed_at=observed)
 
     result = assess()
+    assert result["same_document_from_before_open"] is False
+    gate_ms = int(datetime.fromisoformat(session+"T09:00:00+08:00").timestamp()*1000)
+    doc = {"contract":"public_opening_same_document_v1","documentId":"loader-1","samePublicUrl":True,"topDocumentChanges":0}
+    armed,done = dict(doc,phase="armed",wallUnixMs=gate_ms-1000),dict(doc,phase="finished",wallUnixMs=gate_ms+750)
+    assert assess(samples=[armed,*events,done])["same_document_from_before_open"] is True
+    for invalid in (dict(done,topDocumentChanges=1),dict(done,documentId="loader-2"),dict(done,samePublicUrl=False)):
+        assert assess(samples=[armed,*events,invalid])["same_document_from_before_open"] is False
     assert result["state"] == "observed"
     assert result["observed_mode_count"] == 6
     assert result["all_modes_received_from_open_upper_bound_ms"] == 700
@@ -1138,3 +1529,11 @@ def test_opening_clock_discontinuity_is_visible_even_without_a_matching_fill():
                                        events[:8], observed_at=observed)
     assert short["opening_minute_clock"]["stable"] is False
     assert short["opening_minute_clock"]["reason"] == "missing_bracketing_clock_samples"
+
+
+@pytest.mark.parametrize("reason,expected", [("pre_response_peer_close", True),
+    ("transient_gateway_502", True), ("https://private.invalid/?key=secret", False),
+    ("untrusted exception text", False), (502, False), (None, False)])
+def test_fast_retry_reason_is_a_closed_safe_enum(reason, expected):
+    from scripts import audit_tw_opening_latency as audit
+    assert audit._safe_mis_request_fact("fast_retry_reason", reason) is expected

@@ -7,7 +7,7 @@ import sys
 from types import SimpleNamespace
 import fcntl
 
-import polars as pl
+from stockagent.data import polars_io as pl
 import pytest
 
 from downloader import download_coinmetrics_community as coinmetrics
@@ -51,6 +51,59 @@ def test_collector_holds_the_original_dataset_lock_before_any_requests(tmp_path,
 def test_metric_columns_are_stable_and_collision_checked() -> None:
     assert coinmetrics._metric_column("PriceUSD") == "coinmetrics_PriceUSD"
     assert coinmetrics._metric_column("foo/bar") == "coinmetrics_foo_bar"
+
+
+def test_failed_asset_does_not_replace_successful_sibling_receipt(tmp_path, monkeypatch):
+    day = "2026-08-15"
+    assets = [coinmetrics.AssetSpec(asset, ("PriceUSD",), day, day, day)
+              for asset in ("btc", "eth")]
+    rows = [{"asset": spec.asset, "time": day, "PriceUSD": "10"} for spec in assets]
+    client = SimpleNamespace(get_all=lambda *_: (rows, b"original provider bytes", 1))
+    original = coinmetrics._process_asset
+
+    def process(spec, asset_rows, output_dir, **options):
+        assert [row["asset"] for row in asset_rows] == [spec.asset]
+        if spec.asset == "eth":
+            raise OSError("fixture storage failure")
+        return original(spec, asset_rows, output_dir, **options)
+
+    monkeypatch.setattr(coinmetrics, "_process_asset", process)
+    btc, eth = coinmetrics._download_batch(client, assets, tmp_path, requested_end=day)
+    assert (btc.status, eth.status) == ("updated", "failed")
+    assert btc.raw_sha256 == eth.raw_sha256
+    assert pl.read_parquet(btc.output_path)["coinmetrics_PriceUSD"].item() == 10
+
+
+def test_incremental_query_reads_native_working_head_without_legacy_file(tmp_path):
+    spec = coinmetrics.AssetSpec("btc", ("PriceUSD",), "2020-01-01", "2026-08-15", "2020-01-01")
+    path = tmp_path / "btc_features.parquet"
+    coinmetrics._atomic_parquet(path, pl.DataFrame({"date": ["2026-08-14"], "coinmetrics_PriceUSD": [10.0]}))
+
+    assert not path.is_file()
+    assert coinmetrics._query_start_for_asset(spec, path, refresh=False) == "2026-08-13"
+
+
+@pytest.mark.parametrize("error", [
+    coinmetrics.SourceWorkingCapacityDeferred({"state": "deferred"}),
+    coinmetrics.WorkspaceMountProbeTimeout("findmnt", 15),
+])
+def test_local_deferral_preserves_partial_batch_and_leaves_other_assets_pending(tmp_path, monkeypatch, error):
+    day = "2026-08-15"
+    specs = [coinmetrics.AssetSpec(asset, ("PriceUSD",), day, day, day) for asset in ("btc", "eth", "ltc")]
+    client = SimpleNamespace(get_all=lambda *_: ([], b"source bytes", 1))
+    visited, partials = [], []
+
+    def process(spec, *_args, **_kwargs):
+        visited.append(spec.asset)
+        if spec.asset == "eth":
+            raise error
+        return SimpleNamespace(asset=spec.asset, status="updated")
+
+    monkeypatch.setattr(coinmetrics, "_process_asset", process)
+    with pytest.raises(type(error)):
+        coinmetrics._download_batch(client, specs, tmp_path, requested_end=day, on_partial=partials.append)
+    assert visited == ["btc", "eth"]
+    assert [[(r.asset, r.status) for r in batch] for batch in partials] == [[("btc", "updated")]]
 
 
 def test_fresh_frame_keeps_metric_status_and_builds_vintage_rows() -> None:

@@ -345,6 +345,28 @@ def test_finlab_uses_same_gap_intent_and_true_source_clock_without_empty_fill_cl
     assert not result['data_completeness_claim'] and result['provider_calls'] == 0
 
 
+def test_finlab_exact_dispatch_check_keeps_expiry_and_source_scope(tmp_path):
+    import sqlite3
+    from downloader.provider_priority import ensure_schema, finlab_futures_candidates, finlab_partition_intent_active, task_key
+    con = sqlite3.connect(':memory:')
+    ensure_schema(con)
+    key, day = 'tw_futures_minute:TX_202610', date(2026, 10, 2)
+    raw = task_key({'dataset': key, 'partition': str(day)})
+    con.execute('INSERT INTO provider_query_intents VALUES (?,?,?,?)',
+                ('a' * 64, raw, NOW.isoformat(), (NOW + timedelta(hours=1)).isoformat()))
+    for observed in (NOW - timedelta(seconds=1), NOW, NOW + timedelta(hours=1)):
+        assert finlab_partition_intent_active(con, key, day, observed) == (
+            (key, day) in finlab_futures_candidates(con, observed))
+    assert not finlab_partition_intent_active(con, 'tw_futures_minute:TX_202611', day, NOW)
+    assert not finlab_partition_intent_active(con, 'unregistered_source', day, NOW)
+    # The dispatch check must use the task index, not sort every registered key.
+    plan = str(con.execute('EXPLAIN QUERY PLAN SELECT 1 FROM provider_query_intents WHERE task_key=? '
+                          'AND created_at_utc<=? AND expires_at_utc>? LIMIT 1',
+                          (raw, NOW.isoformat(), NOW.isoformat())).fetchall())
+    assert 'SEARCH' in plan and 'provider_query_intents_task' in plan
+    con.close()
+
+
 def test_finlab_local_cache_read_does_not_force_an_upstream_download(tmp_path, monkeypatch):
     atomic_write_json(tmp_path / 'catalog/discovery.json', {'keys': ['price:close']})
     monkeypatch.setattr('scripts.download_finlab_history.has_local_download', lambda *args: True)
@@ -408,6 +430,12 @@ def test_exact_futures_request_preference_reorders_without_removing_other_intent
         after = finlab_futures_candidates(con, NOW, prefer_request_ids=(second['request_id'],))
         assert after == [before[1], before[0]]
         assert len(after) == len(before) and set(after) == set(before)
+        newest = finlab_futures_candidates(con, NOW, newest_first=True)
+        assert newest == [before[1], before[0]]
+        # An explicitly preferred caller remains ahead of a newer date;
+        # recency never removes the historical tail or extends intent expiry.
+        assert finlab_futures_candidates(con, NOW, newest_first=True,
+            prefer_request_ids=(first['request_id'],)) == before
         assert not finlab_futures_candidates(con, NOW + timedelta(hours=3),
                                              prefer_request_ids=(second['request_id'],))
         with pytest.raises(ValueError, match='unique exact request'):
@@ -522,6 +550,30 @@ def test_wizard_priority_does_not_bypass_table_quarantine_or_due_incrementals(tm
         assert _ready_task(con, NOW.isoformat(), None, {})['task_id'] == 'interactive'
         con.execute("UPDATE tasks SET state='blocked',last_error_code='source_validation_failed_deferred' WHERE task_id='interactive'")
         assert _ready_task(con, NOW.isoformat(), None, {})['task_id'] == 'history'
+
+
+def test_wizard_explicit_first_runs_before_other_ready_work_within_native_admission(tmp_path):
+    from downloader.tej_history import put_registered_request_first
+
+    root = tmp_path / 'tej'
+    with closing(wizard_connect(root)) as con, con:
+        con.executemany("INSERT INTO tasks(task_id,table_id,kind,phase,priority,request_json,scope_contract) "
+                        "VALUES(?,?,'discover','P1',?,'{}','editable_source_scope_v1')",
+                        [('older', 'a', 200), ('sprint', 'b', 5001), ('due', 'c', -1000)])
+    register(root, plan('tej', ['older']), now=NOW)
+    request = register(root, plan('tej', ['sprint']), now=NOW)
+    receipt = put_registered_request_first(root, request['request_id'], now=NOW)
+    assert receipt['provider_calls'] == 0 and receipt['native_tasks'] == 1
+    with closing(wizard_connect(root)) as con, con:
+        assert _ready_task(con, NOW.isoformat(), None, {})['task_id'] == 'sprint'
+        assert _ready_task(con, NOW.isoformat(), None, {}, table_id='c')['task_id'] == 'due'
+        con.execute("UPDATE tasks SET next_attempt_at_utc=? WHERE task_id='sprint'", ((NOW+timedelta(minutes=1)).isoformat(),))
+        assert _ready_task(con, NOW.isoformat(), None, {})['task_id'] == 'due'
+        con.execute("UPDATE tasks SET next_attempt_at_utc=NULL WHERE task_id='sprint'")
+        assert _ready_task(con, (NOW+timedelta(hours=3)).isoformat(), None, {})['task_id'] == 'due'
+        con.execute("INSERT INTO tasks(task_id,table_id,kind,phase,priority,request_json,state,last_error_code) "
+                    "VALUES('unknown','b','download','P1',100,'{}','blocked','source_validation_failed_deferred')")
+        assert _ready_task(con, NOW.isoformat(), None, {})['task_id'] == 'due'
 
 
 def test_request_registry_never_reopens_completed_or_unknown_tasks(tmp_path):

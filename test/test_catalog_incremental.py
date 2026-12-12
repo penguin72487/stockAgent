@@ -292,6 +292,9 @@ def test_worker_identity_enrolls_incremental_copy_implementation(monkeypatch):
     original = worker.worker_code_identity()
     changed['stockagent/data_sync/catalog_incremental.py'] = 'b' * 64
     assert worker.worker_code_identity() != original
+    changed.clear()
+    changed['downloader/tw_public_contract.py'] = 'c' * 64
+    assert worker.worker_code_identity() != original
 
 
 def test_export_uses_previous_committed_data_and_keeps_original_retry_contract(tmp_path, monkeypatch):

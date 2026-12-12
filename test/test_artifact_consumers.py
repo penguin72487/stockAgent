@@ -507,6 +507,46 @@ def test_current_forward_pins_follow_canonical_selected_fold_not_historical_walk
     assert not result["all_fleet_consumers_exhaustive"]
 
 
+def test_forward_pin_census_reads_only_the_canonical_service_alias(tmp_path):
+    _current_forward_consumer(tmp_path)
+    discord = tmp_path/'service_data/discord_bot'
+    discord.mkdir(parents=True)
+    (discord/'state.json').write_text(json.dumps({'markets': {}}))
+    legacy = tmp_path/'artifacts/discord_bot'
+    legacy.symlink_to(discord, target_is_directory=True)
+    pins = completed_forward_consumer_pins(tmp_path)
+    assert pins['complete_for_scope'] and pins['keys'] == ['a'*64]
+    assert str(discord/'state.json') in {row['path'] for row in pins['controls']}
+    legacy.unlink()
+    legacy.symlink_to(tmp_path, target_is_directory=True)
+    assert not completed_forward_consumer_pins(tmp_path)['complete_for_scope']
+
+
+@pytest.mark.parametrize('kind', ['dense', 'factorized'])
+def test_resident_preview_requires_explicit_producer_evidence_to_have_no_disk_key(tmp_path, kind):
+    _, _, summary = _current_forward_consumer(tmp_path)
+    value = json.loads(summary.read_text())
+    value.update(execution_mode='tw_day_trade', execution_preview_only=True)
+    value['live_latency'] = {
+        'completed_forward_cache': None, 'dense_exact_forward_cache': None,
+        'factorized_exact_forward_cache': None,
+    }
+    record = {'contract': 'completed_tw_signal_values_v1', 'hit': False}
+    value['live_latency'][kind + '_exact_forward_cache'] = record
+    summary.write_text(json.dumps(value))
+    pins = completed_forward_consumer_pins(tmp_path)
+    assert pins['complete_for_scope'] and pins['keys'] == []
+    assert str(summary) in {row['path'] for row in pins['controls']}
+    for edit in ({'dense_exact_forward_cache': record, 'factorized_exact_forward_cache': record},
+                 {kind + '_exact_forward_cache': {**record, 'hit': 0}},
+                 {kind + '_exact_forward_cache': {**record, 'contract': 'unknown'}}):
+        summary.write_text(json.dumps({**value, 'live_latency': {**value['live_latency'], **edit}}))
+        assert not completed_forward_consumer_pins(tmp_path)['complete_for_scope']
+    del value['live_latency']['completed_forward_cache']
+    summary.write_text(json.dumps(value))
+    assert not completed_forward_consumer_pins(tmp_path)['complete_for_scope']
+
+
 def test_current_forward_pins_include_the_producers_unconstrained_output(tmp_path):
     _, _, summary = _current_forward_consumer(tmp_path)
     value = json.loads(summary.read_text())

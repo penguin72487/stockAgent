@@ -180,6 +180,7 @@ def test_archive_public_only_paths_stop_impossible_promotion_without_starving_qu
     monkeypatch.setattr(queue, '_archive_audit_done', lambda *_: True)
     monkeypatch.setattr(queue, '_archive_controls_done', lambda *_: True)
     monkeypatch.setattr(queue, '_archive_promotion_done', lambda *_a, **_kw: False)
+    monkeypatch.setattr(queue, '_archive_union_enabled', lambda: False)
     def no_promotion(*_args, **_kwargs):
         raise AssertionError('the fixed-private promotion cannot keep public-only paths')
     rows = queue.run_once(tmp_path, now=lambda: 1000, runner=no_promotion, code_sha='x',
@@ -193,6 +194,35 @@ def test_archive_public_only_paths_stop_impossible_promotion_without_starving_qu
         policy=lambda _name: ((), 'e'*64))
     assert rows[0].get('work') != 'archive_union_required'
     assert rows[0]['state'] == 'retrying'
+
+
+def test_latest_union_replaces_unworkable_promotion_on_original_timer(tmp_path, monkeypatch):
+    name = 'binance-public-archive'
+    monkeypatch.setattr(queue.source_cli, 'ENROLLED', {'archive-source': (name, [], False)})
+    (tmp_path/(name+'.status.json')).write_text(json.dumps(fixed_source(name)))
+    plan = comparison(name)
+    plan['counters'] = {'public_only': 3}
+    (tmp_path/(name+'.diff-status.json')).write_text(json.dumps(plan))
+    for method in ('_archive_needs_audit', '_archive_audit_done', '_archive_controls_done'):
+        monkeypatch.setattr(queue, method, lambda *_: True)
+    monkeypatch.setattr(queue, '_archive_promotion_done', lambda *_a, **_kw: False)
+    monkeypatch.setattr(queue, '_archive_union_enabled', lambda: True)
+    committed = []
+    monkeypatch.setattr(queue, '_archive_union_done', lambda *_: bool(committed))
+    def runner(command, **kwargs):
+        assert command[1].endswith('promote_binance_archive_semantic.py')
+        assert command[-1] == '--latest-union'
+        committed.append(True)
+        return SimpleNamespace(returncode=0, stderr='')
+    config = {'resolve': lambda *_a, **_kw: SimpleNamespace(manifest_sha256='d'*64),
+              'policy': lambda _: ((), 'e'*64)}
+    rows = queue.run_once(tmp_path, now=lambda: 1000, runner=runner, code_sha='x', **config)
+    assert rows[0]['work'] == 'archive_latest_union' and rows[0]['state'] == 'completed'
+    # A newer public head must not trigger a replay over the current source.
+    config['resolve'] = lambda *_a, **_kw: SimpleNamespace(manifest_sha256='f'*64)
+    rows = queue.run_once(tmp_path, now=lambda: 1001,
+                         runner=lambda *_a, **_kw: pytest.fail('unexpected replay'), code_sha='x', **config)
+    assert rows[0]['state'] == 'completed'
 
 
 @pytest.mark.parametrize('name', ['binance', 'yahoo-market', 'legacy-parquet', 'free-public-context', 'forex-pepperstone'])

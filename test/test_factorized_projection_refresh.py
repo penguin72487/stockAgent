@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -142,6 +143,32 @@ def test_calendar_metadata_touch_does_not_force_a_rebuild(stale):
     assert runner._stale_factorized_projection_request() is None
 
 
+def test_calendar_probe_compares_the_same_logical_parquet_head_as_the_producer(stale):
+    _cfg, _completed, path, manifest = stale
+    manifest["dates"].append("2020-03-03")
+    name = "twse_taiex_ohlc.parquet"
+    legacy = runner.ROOT / "data_tw_public" / name
+    head = legacy.with_name(legacy.name + ".manifest.json")
+    legacy.unlink()
+    initial = b'{"fixture":"first immutable calendar generation"}'
+    head.write_bytes(initial)
+    manifest["paper_inference"]["source_identity"]["decision_calendar"]["input_sha256"][name] = (
+        hashlib.sha256(initial).hexdigest())
+    path.write_text(json.dumps(manifest))
+
+    assert runner._stale_factorized_projection_request() is None
+
+    changed = b'{"fixture":"different immutable calendar generation"}'
+    head.write_bytes(changed)
+    hint = runner._stale_factorized_projection_request()
+    assert hint["reason"] == "decision_calendar_inputs_changed"
+    assert hint["current_calendar_sha256"][name] == hashlib.sha256(changed).hexdigest()
+
+    legacy.write_bytes(b"unexpected adjacent second head")
+    with pytest.raises(ValueError, match="ambiguous legacy/partitioned source"):
+        runner._stale_factorized_projection_request()
+
+
 def test_legacy_missing_calendar_proof_requests_producer_verification(stale):
     _cfg, _completed, path, manifest = stale
     manifest["dates"].append("2020-03-03")
@@ -244,10 +271,14 @@ def test_source_receipt_and_real_calendar_are_both_required_after_recovery(stale
 
     def command(got, *, bypass_cache):
         assert got is not cfg and bypass_cache is True
-        assert got.completed_session_command == cfg.completed_session_command
+        assert got.completed_session_command[:-2] == cfg.completed_session_command
+        assert got.completed_session_command[-2] == "--invocation-receipt"
         assert got.completed_session_timeout_seconds == runner.FACTORIZED_SOURCE_RECOVERY_SECONDS
         calls.append("configured_canonical_updater")
         source_receipt.write_text('{"status":"verified"}')
+        Path(got.completed_session_command[-1]).write_text(json.dumps({
+            "contract": "factorized-source-invocation-v1", "phase": "completed",
+            "status": "verified", "manifest": str(path)}))
         if refresh:
             manifest["dates"].append("2020-03-03")
             path.write_text(json.dumps(manifest))
@@ -281,6 +312,9 @@ def test_preopen_missing_projection_hint_uses_the_same_verified_offhours_recover
         manifest["dates"].append("2020-03-03")
         path.write_text(json.dumps(manifest))
         request.write_text('{"status":"verified"}')
+        Path(got.completed_session_command[-1]).write_text(json.dumps({
+            "contract": "factorized-source-invocation-v1", "phase": "completed",
+            "status": "verified", "manifest": str(path)}))
     bot = SimpleNamespace(_ensure_signal_ready=lambda _: SimpleNamespace(market_open=False),
         _completed_session_publication_ready=lambda _: True, _run_completed_session_command=command)
     monkeypatch.setattr(runner, "_load_discord_bot", lambda: bot)

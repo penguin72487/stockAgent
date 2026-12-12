@@ -261,6 +261,25 @@ def test_complete_child_of_blocked_parent_remains_reachable(tmp_path: Path) -> N
     assert counters["eligible_files"] == 2
 
 
+def test_automatic_dedup_prunes_a_cold_reader_even_under_a_complete_parent(tmp_path, monkeypatch):
+    cold = tmp_path/'run'/'cold'
+    cold.mkdir(parents=True)
+    (cold.parent/'progress.json').write_text('{"state":"complete","phase":"complete"}')
+    for directory in (cold.parent, cold):
+        path = directory/'sample.bin'
+        path.write_bytes(b'identical')
+        _make_old(path)
+    monkeypatch.setattr(artifact_dedup, 'on_demand_mounts', lambda: {cold})
+    scan = os.scandir
+    def guarded(directory):
+        if Path(directory) == cold:
+            pytest.fail('a metadata scan would trigger an unrequested historical restore')
+        return scan(directory)
+    monkeypatch.setattr(artifact_dedup.os, 'scandir', guarded)
+    groups, counters = find_duplicate_groups(tmp_path, require_complete_marker=True)
+    assert not groups and counters['eligible_files'] == 1
+
+
 def test_marker_scan_and_payload_scan_skip_excluded_top_level(tmp_path, monkeypatch):
     complete, excluded = tmp_path / "complete", tmp_path / "live"
     for directory in (complete, excluded):

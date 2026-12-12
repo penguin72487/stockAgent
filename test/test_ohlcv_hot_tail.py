@@ -10,6 +10,8 @@ from downloader import download_binance_perp_15m as binance
 from downloader import download_bybit_perp_daily as bybit
 from downloader import download_okx_perp_daily as okx
 from downloader.ohlcv_hot_tail import hot_tail_path, read_logical_parquet
+from stockagent.data.partitioned_parquet import ParquetSource, resolve_source
+from stockagent.data.working_parquet import source_is_file
 
 
 def _sha256(path: Path) -> str:
@@ -102,7 +104,7 @@ def test_binance_tail_only_keeps_base_immutable_and_non_tail_compacts(
     assert tail_result.status == "updated"
     assert tail_result.rows == 3
     assert _sha256(output) == base_hash
-    assert hot_tail_path(output).is_file()
+    assert source_is_file(hot_tail_path(output))
     assert read_logical_parquet(output)["close"].to_list() == [101.0, 101.5, 102.0]
 
     compacted = binance._download_symbol(
@@ -117,8 +119,10 @@ def test_binance_tail_only_keeps_base_immutable_and_non_tail_compacts(
     )
 
     assert compacted.status == "updated"
-    assert not hot_tail_path(output).exists()
-    assert pl.read_parquet(output).height == 3
+    with ParquetSource(hot_tail_path(output), verify_cache=False) as empty_tail:
+        assert empty_tail.rows == 0
+    with ParquetSource(output, verify_cache=False) as base:
+        assert base.read().num_rows == 3
 
 
 def test_okx_tail_only_writes_only_hot_rows(tmp_path: Path) -> None:
@@ -129,7 +133,8 @@ def test_okx_tail_only_writes_only_hot_rows(tmp_path: Path) -> None:
         [str(start_ms + 60_000), "101", "103", "100", "102", "1", "1", "101", "1"],
     ]
     okx._write_parquet(okx._normalize_candles(base_rows), output)
-    base_hash = _sha256(output)
+    base = resolve_source(output)
+    base_hash = _sha256(base)
 
     class FakeClient:
         calls = 0
@@ -164,8 +169,8 @@ def test_okx_tail_only_writes_only_hot_rows(tmp_path: Path) -> None:
 
     assert result.status == "updated"
     assert result.rows == 3
-    assert _sha256(output) == base_hash
-    assert hot_tail_path(output).is_file()
+    assert resolve_source(output) == base and _sha256(base) == base_hash
+    assert source_is_file(hot_tail_path(output))
 
 
 def test_bybit_tail_only_writes_only_hot_rows(tmp_path: Path) -> None:
@@ -176,7 +181,8 @@ def test_bybit_tail_only_writes_only_hot_rows(tmp_path: Path) -> None:
         [str(start_ms + 60_000), "101", "103", "100", "102", "1", "101"],
     ]
     bybit._write_parquet(bybit._normalize_candles(base_rows), output)
-    base_hash = _sha256(output)
+    base = resolve_source(output)
+    base_hash = _sha256(base)
 
     class FakeClient:
         def get(self, *_args, **_kwargs):
@@ -209,8 +215,8 @@ def test_bybit_tail_only_writes_only_hot_rows(tmp_path: Path) -> None:
 
     assert result.status == "updated"
     assert result.rows == 3
-    assert _sha256(output) == base_hash
-    assert hot_tail_path(output).is_file()
+    assert resolve_source(output) == base and _sha256(base) == base_hash
+    assert source_is_file(hot_tail_path(output))
 
 
 def test_new_okx_symbol_tail_uses_closed_bar_not_future_utc_day_end(
@@ -241,7 +247,8 @@ def test_new_okx_symbol_tail_uses_closed_bar_not_future_utc_day_end(
     )
     assert result.status == "updated"
     assert result.rows == 1
-    assert (tmp_path / "NEWUSDTSWAP_features.parquet").is_file()
+    with ParquetSource(tmp_path / "NEWUSDTSWAP_features.parquet", verify_cache=False) as base:
+        assert base.read().num_rows == 1
 
 
 def test_new_bybit_symbol_tail_does_not_query_future_window(

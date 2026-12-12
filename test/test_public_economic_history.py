@@ -1,3 +1,5 @@
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
 import io
 import json
 import fcntl
@@ -10,6 +12,38 @@ from downloader import download_public_economic_history as worker
 from downloader import public_economic_sources as source
 from downloader.download_keyed_public_catalogs import CatalogError, RequestBudget, SafeCatalogTransport
 from stockagent.data_sync.desync_snapshots import SnapshotError
+
+
+def test_local_economic_migration_keeps_source_clocks_and_historical_snapshots(tmp_path):
+    from stockagent.data.working_parquet import path_exists
+    from stockagent.data.partitioned_parquet import read_table
+    import pyarrow.parquet as native
+    original = tmp_path/'normalized/bea/TEST/old-generation/observations.parquet'
+    original.parent.mkdir(parents=True)
+    table = pa.table({'period':['2014','2026'],'value':['-12.50',None]})
+    native.write_table(table,original)
+    raw = original.read_bytes()
+    receipt = tmp_path/'receipts/bea/TEST.json'; receipt.parent.mkdir(parents=True)
+    record = {'provider':'bea','dataset':'TEST','status':'acquired',
+        'observed_at_utc':'2026-11-01T00:00:00+00:00',
+        'next_check_at_utc':'2026-11-02T00:00:00+00:00',
+        'files':[worker._file_entry(tmp_path,original,kind='parquet',rows=2)]}
+    receipt.write_text(json.dumps(record)); old_receipt = receipt.read_bytes()
+    with (tmp_path/'.bea.lock').open('a+') as lock:
+        with pytest.raises(ValueError,match='held exclusive'):
+            worker.migrate_local_receipts(tmp_path,'bea',lock)
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        result = worker.migrate_local_receipts(tmp_path,'bea',lock)
+        assert result['migrated'] == ['TEST'] and not result['issues']
+        assert worker.migrate_local_receipts(tmp_path,'bea',lock)['migrated'] == []
+    current = json.loads(receipt.read_bytes())
+    assert current['observed_at_utc'] == record['observed_at_utc']
+    assert current['next_check_at_utc'] == record['next_check_at_utc']
+    assert result['provider_calls'] == result['source_files_removed'] == 0
+    assert original.read_bytes() == raw
+    assert list((tmp_path/'receipt_history/bea/TEST').glob('storage_*.json'))[0].read_bytes() == old_receipt
+    assert read_table(tmp_path/current['files'][0]['path']).equals(table)
+    assert path_exists(tmp_path/'normalized/bea/TEST/observations.parquet')
 
 
 def test_economic_provider_holds_its_original_lock_and_other_providers_can_run(tmp_path, monkeypatch):
@@ -26,7 +60,7 @@ def test_economic_provider_holds_its_original_lock_and_other_providers_can_run(t
     monkeypatch.setattr(worker, 'guard_locked_path', guard)
     monkeypatch.setattr(worker, 'core_jobs', lambda: [])
     result = worker.run_provider('bea', tmp_path, {}, max_requests=0, max_bytes=1024, min_free_bytes=0)
-    assert result['state'] == 'requested_scope_current' and observed == ['.bea.lock']
+    assert result['state'] == 'requested_scope_current' and observed and set(observed) == {'.bea.lock'}
 
 
 def test_economic_provider_rejects_alias_change_before_any_data_write(tmp_path, monkeypatch):
@@ -174,6 +208,16 @@ def test_moi_preserves_raw_roc_unit_precision_and_unknown_publication():
     assert "not publication" in meta["date_semantics"]
 
 
+def test_moi_lease_contract_clock_is_decoded_without_filling_unknown_dates():
+    text = "鄉鎮市區,租賃年月日,總額元\nThe villages and towns,lease date,price\n中正區,1151010,4000\n大安區,1151039,4500\n"
+    tables, metadata = source.parse_moi_zip(
+        make_zip("a_lvr_land_c.csv", text), observed_date=date(2026, 11, 24),
+    )
+    assert tables["a_lvr_land_c"]["租賃年月日"].to_pylist() == ["1151010", "1151039"]
+    assert tables["a_lvr_land_c"]["observation_date"].to_pylist() == ["2026-10-10", None]
+    assert metadata["invalid_transaction_dates"] == 1
+
+
 def test_moi_child_dictionary_and_bad_rows_not_transactions():
     text = "編號,面積\nThe serial number,area\nID,10.5\nBAD,11,broken\n"
     tables, meta = source.parse_moi_zip(make_zip("a_lvr_land_a_land.csv", text))
@@ -267,6 +311,32 @@ def test_frankfurter_numeric_json_does_not_round_source_decimal():
     body = b'[{"date":"1948-06-21","base":"DEM","quote":"USD","rate":1.1234567890123456789}]'
     table, _ = source.parse_economic_json(job, body)
     assert table["rate"][0].as_py() == "1.1234567890123456789"
+
+
+def test_frankfurter_revision_preserves_predecessor_and_follows_catalog_watermark(tmp_path, monkeypatch):
+    stamp = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(worker, "now", lambda: stamp)
+    job = source.EconomicJob("frankfurter", "BOC", "https://api.frankfurter.dev/v2/providers/boc/rates",
+                             {"base": "CAD", "from": "2023-01-01", "to": "2026-12-03"})
+    calls = []
+    original = b'[{"date":"2023-12-29","base":"CAD","quote":"USD","rate":1.11},{"date":"2026-12-03","base":"CAD","quote":"USD","rate":1.22}]'
+    fresh = b'[{"date":"2023-12-29","base":"CAD","quote":"USD","rate":9.99},{"date":"2026-12-04","base":"CAD","quote":"USD","rate":1.33}]'
+    first = worker.acquire(job, tmp_path, {}, RequestBudget(1), max_bytes=1048576, min_free_bytes=0,
+                           transport_factory=fake_transport(original, calls))
+    assert first["status"] == "acquired"
+    tick = stamp + timedelta(days=1)
+    monkeypatch.setattr(worker, "now", lambda: tick)
+    cached = worker.acquire(job, tmp_path, {}, RequestBudget(1), max_bytes=1048576, min_free_bytes=0,
+                            transport_factory=fake_transport(original, calls))
+    assert cached["status"] == "current_cached"
+    updated_job = replace(job, params={**job.params, "to": "2026-12-04"})
+    result = worker.acquire(updated_job, tmp_path, {}, RequestBudget(1), max_bytes=1048576, min_free_bytes=0,
+                            transport_factory=fake_transport(fresh, calls))
+    assert result["status"] == "acquired" and result["last_observation"] == "2026-12-04"
+    assert len(calls) == 2 and "from=2024-01-01" in calls[-1]
+    from stockagent.data.parquet_io import read_table
+    saved = read_table(tmp_path / next(file["path"] for file in result["files"] if file["kind"] == "parquet"))
+    assert [(row["date"], row["rate"]) for row in saved.to_pylist()] == [("2023-12-29", "1.11"), ("2026-12-04", "1.33")]
 
 
 def fake_transport(body, calls):

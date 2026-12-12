@@ -27,6 +27,179 @@ def test_drained_handoff_refuses_inflight_recovery_or_started_activity():
         rollout.require_drained_activities(None, [('workflow', 'export_version', '27')])
 
 
+def test_handoff_rearms_only_stopped_enabled_owner_with_no_live_activity(monkeypatch):
+    from scripts import rollout_lakehouse_source_policy as rollout
+
+    checkpoint = {'inflight_attempts': {'binance': {'state': 'recovery'}}}
+    monkeypatch.setattr(rollout.subprocess, 'check_output', lambda *args, **kw:
+        'MainPID=0\nActiveState=inactive\nUnitFileState=enabled\n')
+    assert rollout.enabled_owner_is_inactive()
+    rollout.require_drained_activities(checkpoint, [], resume_inactive=True)
+    with pytest.raises(rollout.PublicationOwnerBusy):
+        rollout.require_drained_activities(checkpoint, [('workflow', 'export_version', '27')], resume_inactive=True)
+    monkeypatch.setattr(rollout.subprocess, 'check_output', lambda *args, **kw:
+        'MainPID=0\nActiveState=activating\nUnitFileState=enabled\n')
+    assert not rollout.enabled_owner_is_inactive()
+
+
+@pytest.fixture
+def placement_adoption(tmp_path, monkeypatch):
+    from scripts import rollout_lakehouse_source_policy as rollout
+    from scripts import run_bounded_storage_maintenance as maintenance
+    from stockagent.data_sync import packed_object_placement as placement
+    state, control = tmp_path/'placement', tmp_path/'control'
+    state.mkdir(); control.mkdir()
+    old = {'contract': placement.CONTRACT+'.reader-rollout', 'reader_code_sha256': 'b'*64,
+           'local_reader_tests_passed': True, 'loaded_worker_code_identity': 'b'*64}
+    atomic_write_json(state/'readers-ready.json', old)
+    worker = {'code_identity_sha256': 'c'*64}
+    atomic_write_json(control/'worker-ready.json', worker)
+    code = ['a'*64]
+    monkeypatch.setattr(placement, 'load_policy', lambda: {'state_root': str(state)})
+    monkeypatch.setattr(placement, 'reader_code_identity', lambda: code[0])
+    monkeypatch.setattr(rollout, 'worker_code_identity', lambda: 'c'*64)
+    monkeypatch.setattr(rollout, 'pid', lambda _: '101')
+    monkeypatch.setattr(maintenance, 'allowed_seconds', lambda _now, maximum: maximum)
+    return rollout, placement, state, control, worker, code
+
+
+def test_reader_adoption_is_automatic_after_loaded_worker_and_exact_tests(placement_adoption, tmp_path, monkeypatch):
+    rollout, placement, state, control, worker, _ = placement_adoption
+    previous = (state/'readers-ready.json').read_bytes()
+    calls = []
+    monkeypatch.setattr(rollout, '_validate_placement_readers',
+                        lambda output: calls.append(output) or {'counts': {'tests': 37}})
+    output = tmp_path/'rollout.json'
+    result = rollout.accept_placement_readers({'state_root': str(control)}, worker, output)
+    assert result['state'] == 'accepted' and len(calls) == 1
+    ready = placement.require_reader_rollout(state)
+    assert ready['loaded_worker_code_identity'] == worker['code_identity_sha256']
+    assert ready['validation']['counts']['tests'] == 37
+    assert not ready['NAS_accepted'] and not ready['independent_readback']
+    assert (tmp_path/'rollout-previous-placement-readers.json').read_bytes() == previous
+    assert rollout.accept_placement_readers({'state_root': str(control)}, worker, output)['state'] == 'current'
+    assert len(calls) == 1  # No repeated suite on an unchanged reader adapter.
+
+
+def test_code_only_rollout_reuses_only_a_polling_receipt_from_the_current_process(tmp_path, monkeypatch):
+    from scripts import rollout_lakehouse_source_policy as rollout
+    config = {'state_root': str(tmp_path), 'temporal_namespace': 'finance', 'task_queue': 'versions'}
+    worker = {'state': 'polling', 'namespace': 'finance', 'task_queue': 'versions',
+              'observed_at_utc': '2026-11-01T00:00:03+00:00', 'code_identity_sha256': 'a'*64}
+    atomic_write_json(tmp_path/'worker-ready.json', worker)
+    start = int(rollout.datetime.fromisoformat(worker['observed_at_utc']).timestamp()) - 2
+    monkeypatch.setattr(rollout, 'pid', lambda _: '123')
+    monkeypatch.setattr(rollout.time, 'time', lambda: start+10)
+    monkeypatch.setattr(rollout.subprocess, 'check_output', lambda *a, **kw: '@'+str(start))
+    assert rollout.polling_candidate(config, 'a'*64) == '123'
+    assert rollout.polling_candidate(config, 'b'*64) is None
+    monkeypatch.setattr(rollout.subprocess, 'check_output', lambda *a, **kw: '@'+str(start+2))
+    assert rollout.polling_candidate(config, 'a'*64) is None
+    monkeypatch.setattr(rollout, 'pid', lambda _: '0')
+    assert rollout.polling_candidate(config, 'a'*64) is None
+
+
+def test_unchanged_reader_is_rebound_after_the_loaded_worker_changes(placement_adoption, tmp_path, monkeypatch):
+    rollout, placement, state, control, worker, code = placement_adoption
+    old = json.loads((state/'readers-ready.json').read_bytes())
+    old['reader_code_sha256'] = code[0]
+    atomic_write_json(state/'readers-ready.json', old)
+    calls = []
+    monkeypatch.setattr(rollout, '_validate_placement_readers',
+                        lambda output: calls.append(output) or {'counts':{'tests':37}})
+    result = rollout.accept_placement_readers({'state_root':str(control)}, worker, tmp_path/'new.json')
+    assert result['state'] == 'accepted' and len(calls) == 1
+    assert placement.require_reader_rollout(state)['loaded_worker_code_identity'] == worker['code_identity_sha256']
+
+
+def test_current_reader_proof_does_not_hide_a_changed_actual_worker(placement_adoption, tmp_path, monkeypatch):
+    rollout, _placement, state, control, worker, code = placement_adoption
+    old = json.loads((state/'readers-ready.json').read_bytes())
+    old.update(reader_code_sha256=code[0], loaded_worker_code_identity=worker['code_identity_sha256'])
+    atomic_write_json(state/'readers-ready.json', old)
+    before = (state/'readers-ready.json').read_bytes()
+    atomic_write_json(control/'worker-ready.json', {'code_identity_sha256':'d'*64})
+    monkeypatch.setattr(rollout, '_validate_placement_readers', lambda _: pytest.fail('wrong worker'))
+    with pytest.raises(ValueError, match='worker identity changed'):
+        rollout.accept_placement_readers({'state_root':str(control)}, worker, tmp_path/'new.json')
+    assert (state/'readers-ready.json').read_bytes() == before
+
+
+def test_reader_adoption_yields_to_a_reserved_validation_owner(placement_adoption, tmp_path, monkeypatch):
+    import fcntl
+    rollout, _placement, state, control, worker, _ = placement_adoption
+    monkeypatch.setattr(rollout, '_validate_placement_readers', lambda _: pytest.fail('a second suite must not run'))
+    with (state/'reader-validation.lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
+        result = rollout.accept_placement_readers({'state_root': str(control)}, worker, tmp_path/'rollout.json')
+    assert result == {'state': 'validation_running'}
+
+
+def test_reader_validation_defers_near_trading_cutoff_without_losing_readiness(
+        placement_adoption, tmp_path, monkeypatch):
+    from scripts import run_bounded_storage_maintenance as maintenance
+    rollout, _placement, state, control, worker, _ = placement_adoption
+    previous = (state/'readers-ready.json').read_bytes()
+    monkeypatch.setattr(maintenance, 'allowed_seconds', lambda _now, maximum: 179)
+    monkeypatch.setattr(rollout, '_validate_placement_readers', lambda _: pytest.fail('trading has priority'))
+    assert rollout.accept_placement_readers({'state_root': str(control)}, worker,
+                                            tmp_path/'rollout.json') == {'state': 'waiting_priority'}
+    assert (state/'readers-ready.json').read_bytes() == previous
+
+
+@pytest.mark.parametrize('extra', [['--reload-code-only'], ['--restart-active-owner'],
+                                  ['--enroll-private-root-backups']])
+def test_reader_only_adoption_never_accepts_owner_or_policy_mutation(tmp_path, monkeypatch, extra):
+    from scripts import rollout_lakehouse_source_policy as rollout
+    monkeypatch.setattr(rollout, 'configuration', lambda: pytest.fail('ambiguous scope reached the authority'))
+    with pytest.raises(SystemExit):
+        rollout.main(['--placement-readers-only', '--output', str(tmp_path/'rollout.json'), *extra])
+
+
+@pytest.mark.parametrize('failure', ['tests', 'reader_code', 'loaded_worker'])
+def test_reader_adoption_preserves_original_on_failed_or_drifting_proof(
+        placement_adoption, tmp_path, monkeypatch, failure):
+    rollout, _placement, state, control, worker, code = placement_adoption
+    previous = (state/'readers-ready.json').read_bytes()
+    def validate(_):
+        if failure == 'tests':
+            raise ValueError('semantic suite failed')
+        if failure == 'reader_code':
+            code[0] = 'd'*64
+        else:
+            atomic_write_json(control/'worker-ready.json', {'code_identity_sha256': 'd'*64})
+        return {'counts': {'tests': 37}}
+    monkeypatch.setattr(rollout, '_validate_placement_readers', validate)
+    with pytest.raises(ValueError):
+        rollout.accept_placement_readers({'state_root': str(control)}, worker, tmp_path/'rollout.json')
+    assert (state/'readers-ready.json').read_bytes() == previous
+
+
+@pytest.mark.parametrize('tests,failures,skipped,returncode,accepted', [
+    (1, 0, 0, 0, True), (0, 0, 0, 0, False), (1, 1, 0, 0, False),
+    (2, 0, 1, 0, False), (1, 0, 0, 1, False),
+])
+def test_reader_validation_requires_a_nonempty_complete_suite(
+        tmp_path, monkeypatch, tests, failures, skipped, returncode, accepted):
+    from scripts import rollout_lakehouse_source_policy as rollout
+    def run(command, **options):
+        assert command[0] == '/bin/bash' and 'exec_fintech_python' in command[2]
+        assert 'FINTECH_ENV_PATH' not in options['env'] and 'PYTEST_ADDOPTS' not in options['env']
+        report = Path(command[command.index('--junitxml')+1])
+        report.write_text(f'<testsuites><testsuite tests="{tests}" failures="{failures}" '
+                          f'errors="0" skipped="{skipped}"/></testsuites>')
+        options['stdout'].write(b'reader semantic fixture')
+        return subprocess.CompletedProcess(command, returncode)
+    monkeypatch.setattr(rollout.subprocess, 'run', run)
+    output = tmp_path/'rollout.json'
+    if accepted:
+        result = rollout._validate_placement_readers(output)
+        assert result['counts']['tests'] == 1 and len(result['test_log_sha256']) == 64
+    else:
+        with pytest.raises(ValueError):
+            rollout._validate_placement_readers(output)
+
+
 @pytest.mark.parametrize('state,expected', [(1, []), (2, [('one', 'recovery', '7')]),
                                              (3, [('one', 'recovery', '7')])])
 def test_started_activity_observation_keeps_cancellation_as_active(monkeypatch, state, expected):
@@ -176,6 +349,8 @@ def test_worker_identity_includes_loaded_packed_reader_and_manifest_contract(mon
                      "stockagent/data_sync/latest_repack_successor.py",
                      "stockagent/data_sync/latest_promotion_evidence.py",
                      "stockagent/data_sync/repack_retirement.py",
+                     "stockagent/data_sync/manifest_reference_cache.py",
+                     "stockagent/data_sync/packed_retention.py",
                      "stockagent/data_sync/semantic_link_promotion.py",
                      "stockagent/data_sync/semantic_link_retirement.py",
                      "scripts/retire_staged_cold_objects.py",
@@ -258,6 +433,41 @@ def test_handoff_wait_releases_every_partial_owner_and_reacquires_complete_bound
         held.close()
 
 
+def test_handoff_retains_the_first_kernel_grant_between_retries(tmp_path, monkeypatch):
+    import fcntl
+    import time
+    from scripts import rollout_lakehouse_source_policy as rollout
+
+    activity = tmp_path/'activity.lock'
+    original_wait = rollout.subprocess.run
+    original_lock = fcntl.flock
+    grant = []
+    blocked_competitor = []
+    with activity.open('a') as original_owner:
+        original_lock(original_owner, fcntl.LOCK_SH)
+
+        def wait_for_activity(argv, **options):
+            original_lock(original_owner, fcntl.LOCK_UN)
+            result = original_wait(argv, **options)
+            assert result.returncode == 0
+            grant.append(True)
+            return result
+
+        def acquire(handle, operation):
+            if grant and not blocked_competitor:
+                with activity.open('a') as otherwise_ready_worker:
+                    with pytest.raises(BlockingIOError):
+                        original_lock(otherwise_ready_worker, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                blocked_competitor.append(True)
+            return original_lock(handle, operation)
+
+        monkeypatch.setattr(rollout.subprocess, 'run', wait_for_activity)
+        monkeypatch.setattr(rollout.fcntl, 'flock', acquire)
+        with rollout.publication_boundary([activity, tmp_path/'later.lock'], time.monotonic()+2):
+            assert grant == blocked_competitor == [True]
+        original_lock(original_owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+
 def test_handoff_timeout_releases_partial_owners_without_entering_body(tmp_path):
     import fcntl
     import time
@@ -315,6 +525,17 @@ def test_authorized_restart_preserves_checkpoint_and_releases_old_owner_before_l
     import fcntl
     from scripts import rollout_lakehouse_source_policy as rollout
     state = tmp_path / 'state'
+    reader_checks = []
+    def validate_readers(*_):
+        with (state/'activity-lease.lock').open('a') as gate:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(gate,fcntl.LOCK_SH | fcntl.LOCK_NB)
+        for path in (state/'dataset-versions/owner.lock',state/'catalog-owner.lock'):
+            with path.open('a') as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        reader_checks.append(True)
+        return {'state':'validation_running' if len(reader_checks)==1 else 'current'}
+    monkeypatch.setattr(rollout,'accept_placement_readers',validate_readers)
     operation = state / 'dataset-versions/operations/test'
     operation.mkdir(parents=True)
     checkpoint = {'plan_sha256': 'p', 'datasets': {
@@ -323,8 +544,7 @@ def test_authorized_restart_preserves_checkpoint_and_releases_old_owner_before_l
     atomic_write_json(operation / 'progress.json', checkpoint)
     atomic_write_json(state / 'dataset-versions/current.json', {
         'plan_sha256': 'p', 'operation_directory': str(operation)})
-    ready = tmp_path / 'readiness.json'
-    atomic_write_json(ready, {'producer_device_id': 'p', 'receiver_device_id': 'r', 'ingress_free_bytes': 1})
+    ready = tmp_path / 'offline-receiver-readiness.json'
     private = tmp_path / 'private.json'
     private.write_bytes(b'{}')
     monkeypatch.setattr(rollout, 'RECEIVER_READINESS', ready)
@@ -377,9 +597,13 @@ def test_authorized_restart_preserves_checkpoint_and_releases_old_owner_before_l
             rollout.main(args)
             receipt = json.loads((tmp_path / 'receipt.json').read_bytes())
             assert receipt['authorized_active_owner_restart'] is True
+            assert receipt['receiver_ingress_free_bytes'] is None
             assert receipt['verified_migration_releases_preserved'] == 1
             assert receipt['workflow_chains_preserved'] is True
             assert receipt['postgres_and_temporal_server_not_restarted'] is True
+            assert len(reader_checks)==2 and receipt['placement_readers']['state']=='current'
+            with (state/'activity-lease.lock').open('a') as gate:
+                fcntl.flock(gate,fcntl.LOCK_SH | fcntl.LOCK_NB)
         assert events[0] == 'stop' and events[-1] == 'start'
         assert lock.stat().st_ino == inode
         assert private.read_bytes() == b'{}' and processes['worker'] == '200'
@@ -433,6 +657,51 @@ def source_wave(tmp_path):
     source.parent.mkdir(parents=True);source.write_bytes(data)
     c = {'cold_root': str(cold), 'state_root': str(state), 'producer_device_id': 'penguin', 'receiver_device_id': 'lab203'}
     return c, [(relative, sha, len(data))], physical, state / 'ledger.json', {'deliveries': {}}, source
+
+
+@pytest.mark.parametrize('resume_legacy', [True, False])
+def test_remote_new_format_wave_cannot_be_starved_by_legacy_resume_or_redelivery(
+        source_wave, monkeypatch, resume_legacy):
+    from stockagent.data_sync import remote_archive_format as remote
+    c, old_rows, physical, _, _, old_source = source_wave
+    old_bytes=old_source.read_bytes()
+    data=b'new complete dataset package'
+    sha=hashlib.sha256(data).hexdigest()
+    relative=f'objects/blobs/{sha[:2]}/{sha}.blob'
+    new_source=Path(c['cold_root'])/relative
+    new_source.parent.mkdir(parents=True,exist_ok=True);new_source.write_bytes(data)
+    new_rows=[(relative,sha,len(data))]
+    c.update(transport_root=str(physical/'lakehouse'),receipt_root=str(Path(c['state_root'])/'receipts'),
+        source_replication={'receiver_requested_redelivery':True,'maximum_wave_files':1})
+    Path(c['receipt_root']).mkdir()
+    policy=json.loads(remote.POLICY.read_bytes());policy['enabled']=True
+    class Catalog:
+        def execute(self,sql):return self
+        def fetchall(self):return old_rows+new_rows
+        def close(self):pass
+    monkeypatch.setattr(lakehouse,'guard',lambda *_:None)
+    monkeypatch.setattr(lakehouse,'connect',lambda *_a,**_k:Catalog())
+    monkeypatch.setattr(lakehouse,'notify_transport',lambda *_:None)
+    monkeypatch.setattr(cache,'PHYSICAL_TRANSPORT_ROOT',physical)
+    monkeypatch.setattr(lakehouse.shutil,'disk_usage',lambda *_:SimpleNamespace(free=1024**4))
+    monkeypatch.setattr(remote,'filter_registered_objects',lambda *_a,**_k:
+        (new_rows,remote.summary(policy,eligible_releases=1,legacy_releases=1)))
+    monkeypatch.setattr(lakehouse,'requested_source_redelivery',lambda *_:
+        (old_rows,{'legacy_request':True}))
+    state=Path(c['state_root'])
+    pending=state/'legacy-spool.bin';pending.write_bytes(b'original pending payload')
+    if resume_legacy:
+        atomic_write_json(state/'source-wave-current.json',{
+            'state':'copying','files':old_rows,'intent':{'redelivery':None}})
+    result=lakehouse.stage_source_wave(c)
+    ledger=json.loads((state/'source-replication-ledger.json').read_bytes())
+    keys=[key for delivery in ledger['deliveries'].values() for key in delivery['file_keys']]
+    assert keys==[relative+'@'+sha]
+    assert result['remote_archive_format']['new_format_only'] is True
+    assert old_source.read_bytes()==old_bytes
+    assert pending.read_bytes()==b'original pending payload'
+    if resume_legacy:
+        assert len(list((state/'remote-format-held-source-waves').glob('*.json')))==1
 
 
 def test_source_wave_user_migration_pause_retains_state_and_does_no_replication(source_wave, monkeypatch):

@@ -13,6 +13,27 @@ from stockagent.data_sync import windows_cold_io as native
 from stockagent.data_sync.desync_snapshots import SnapshotError
 
 
+@pytest.mark.parametrize('member,allowed', [
+    ('objects\\packs\\ab\\' + 'ab'*32 + '.zip', True),
+    ('.local-state\\private-history\\objects\\packs\\ab\\' + 'ab'*32 + '.zip', True),
+    ('objects\\packs\\00\\' + 'ab'*32 + '.zip', False),
+    ('objects\\inventory\\ab\\' + 'ab'*32 + '.json.zst', False),
+])
+def test_large_native_hash_uses_only_the_exact_immutable_pack_namespace(monkeypatch, member, allowed):
+    monkeypatch.setattr(native, 'windows_path', lambda _: 'D:\\stockagent-cold-primary\\packed\\' + member)
+    path = Path('/srv/stockagent-packed') / member.replace('\\', '/')
+    size = 13_653_057_165
+    if allowed:
+        assert native._configuration_on_checked_mount(path, mode='hash', expected_bytes=size)['expected_bytes'] == size
+    else:
+        with pytest.raises(SnapshotError, match='exact member bound'):
+            native._configuration_on_checked_mount(path, mode='hash', expected_bytes=size)
+    with pytest.raises(SnapshotError, match='exact read exceeds'):
+        native._configuration_on_checked_mount(path, mode='read', expected_bytes=size)
+    with pytest.raises(SnapshotError, match='exact member bound'):
+        native._configuration_on_checked_mount(path, mode='hash', expected_bytes=native.MAX_HASH_BATCH_BYTES+1)
+
+
 @pytest.mark.parametrize('initial,denied,expanded', [(65536, False, True),
                                                    (1048576, False, False),
                                                    (2097152, False, False),
@@ -137,6 +158,31 @@ def test_read_retry_only_accepts_empty_known_interop_startup_and_preserves_first
     assert all(p.stdout.closed for p in launched)
 
 
+@pytest.mark.parametrize('failure',['once','exhausted','different'])
+def test_read_retries_empty_admission_before_any_native_file_process(monkeypatch,failure):
+    attempts=[];payload=b'\x00\xfforiginal native bytes'
+    class Process:
+        def __init__(self):
+            self.stdin=io.BytesIO();self.stdout=io.BufferedReader(io.BytesIO(payload))
+        def wait(self,**_kwargs):return 0
+        def poll(self):return 0
+    def launch(*_args,**_kwargs):
+        attempts.append(True)
+        if failure!='once' or len(attempts)==1:
+            raise SnapshotError(native._NO_INTEROP_MESSAGE if failure!='different' else 'source missing')
+        return Process(),io.BytesIO()
+    monkeypatch.setattr(native,'windows_path',lambda _path:'D:\\stockagent-cold-primary\\fixed')
+    monkeypatch.setattr(native,'_process',launch)
+    monkeypatch.setattr(native.time,'sleep',lambda _n:None)
+    if failure=='once':
+        with native.binary_reader(Path('/fixed')) as stream:assert stream.read()==payload
+        assert len(attempts)==2
+    else:
+        with pytest.raises(SnapshotError):
+            with native.binary_reader(Path('/fixed')):pytest.fail('no native file process was started')
+        assert len(attempts)==(3 if failure=='exhausted' else 1)
+
+
 @pytest.mark.parametrize('failure', ['startup', 'midstream', 'none'])
 def test_opted_in_native_read_bounds_idle_and_preserves_every_byte(monkeypatch, failure):
     import os
@@ -208,10 +254,10 @@ def test_native_resume_identity_rejected_before_process(offset, prefix):
                             offset=offset, prefix_sha256=prefix)
 
 
-@pytest.mark.parametrize('failure', ['startup-once', 'startup-exhausted', 'created-partial',
-                                    'nonempty', 'existing', 'append', 'other-error'])
+@pytest.mark.parametrize('failure', ['startup-once', 'startup-exhausted', 'quiet-once', 'quiet-exhausted',
+                                    'quiet-partial', 'created-partial', 'nonempty', 'json-null', 'existing', 'append', 'other-error'])
 def test_writer_retry_requires_empty_startup_no_input_and_absent_fresh_destination(tmp_path, monkeypatch, failure):
-    path=tmp_path/'fresh.partial';launched=[]
+    path=tmp_path/'fresh.partial';launched=[];retry_endpoints=[]
     if failure in ('existing','append'):path.write_bytes(b'fixed-prefix')
     offset=12 if failure=='append' else 0
     class Process:
@@ -220,28 +266,32 @@ def test_writer_retry_requires_empty_startup_no_input_and_absent_fresh_destinati
         def wait(self,**kwargs):return self.code
         def poll(self):return self.code
     def launch(*args,**kwargs):
-        fail=failure!='startup-once' or not launched
-        ready=(b'nonempty invalid readiness' if failure=='nonempty' else b'') if fail else (
+        retry_endpoints.append(kwargs.get('retry_after'))
+        fail=failure not in ('startup-once','quiet-once') or not launched
+        ready=({'nonempty':b'nonempty invalid readiness','json-null':b'null'}.get(failure,b'')) if fail else (
             json.dumps({'state':'native_writer_ready','offset':offset}).encode()+b'\n')
-        if failure=='created-partial':path.write_bytes(b'partial to retain')
-        p=Process(ready,1 if fail else 0);launched.append(p)
+        if failure in ('created-partial','quiet-partial'):path.write_bytes(b'partial to retain')
+        p=Process(ready,1 if fail else 0)
+        p.stockagent_interop_endpoint=f'/run/WSL/{len(launched)+10}_interop'
+        launched.append(p)
         stderr=(b'file access denied' if failure=='other-error' else
                 b'<3>WSL ERROR: UtilAcceptVsock:273: accept4 failed 110')
-        return p,io.BytesIO(stderr if fail else b'')
+        return p,io.BytesIO(stderr if fail and not failure.startswith('quiet') else b'')
     monkeypatch.setattr(native,'_process',launch)
     monkeypatch.setattr(native, '_writer_readiness_line', lambda process, **_: process.stdout.readline(4096))
     monkeypatch.setattr(native.time,'sleep',lambda *a:None)
-    if failure=='startup-once':
+    if failure in ('startup-once','quiet-once'):
         writer=native.BinaryWriter(path);assert len(launched)==2 and writer.appended==0
         assert writer.process.stdin.getvalue()==b''
         writer.close();writer.process.stdin.close()
     else:
         with pytest.raises(SnapshotError,match='writer not ready'):
             native.BinaryWriter(path,offset=offset,prefix_sha256=('a'*64 if offset else None))
-        assert len(launched)==(3 if failure=='startup-exhausted' else 1)
+        assert len(launched)==(3 if failure in ('startup-exhausted','quiet-exhausted') else 1)
+    assert retry_endpoints == [None]+[p.stockagent_interop_endpoint for p in launched[:-1]]
     assert all(p.stdout.closed for p in launched)
     if failure in ('existing','append'):assert path.read_bytes()==b'fixed-prefix'
-    if failure=='created-partial':assert path.read_bytes()==b'partial to retain'
+    if failure in ('created-partial','quiet-partial'):assert path.read_bytes()==b'partial to retain'
 
 
 @pytest.mark.parametrize('silent', [False, True])
@@ -373,8 +423,18 @@ def test_enrolled_lake_allows_only_native_hash_on_its_actual_d_volume(monkeypatc
     ('copy', 'stockagent-immutable-lake', False),
     ('hash-chunks', 'stockagent-immutable-lake', False),
     ('hash', 'stockagent-immutable-lake-unrelated', False),
+    ('hash', 'stockagent-cold-primary\\stockagent-immutable-lake', True),
+    ('read', 'stockagent-cold-primary\\stockagent-immutable-lake', False),
+    ('write', 'stockagent-cold-primary\\stockagent-immutable-lake', False),
+    ('read', 'stockagent-cold-primary\\stockagent-completed-benchmark-scratch', True),
+    ('read', 'stockagent-cold-primary\\stockagent-completed-offline-scratch', True),
+    ('hash', 'stockagent-cold-primary\\stockagent-completed-offline-scratch', False),
+    ('copy', 'stockagent-cold-primary\\stockagent-completed-benchmark-scratch', False),
+    ('hash', 'stockagent-cold-primary\\stockagent-legacy-archive-stage', True),
+    ('write', 'stockagent-cold-primary\\stockagent-legacy-archive-stage', False),
+    ('read', 'stockagent-cold-primary\\stockagent-backup', False),
 ])
-def test_windows_script_enforces_lake_read_only_scope(mode, namespace, allowed):
+def test_windows_script_enforces_auxiliary_read_only_scope(mode, namespace, allowed):
     """Exercise the actual native guard, not just Python's path admission."""
     import os
     if not Path(native.POWERSHELL).is_file():
@@ -431,18 +491,6 @@ def test_completed_encoding_native_access_is_read_only_on_its_actual_d_volume(mo
         with pytest.raises(SnapshotError, match='actual D volume and read-only'):
             native._configuration(path, mode=mode, expected_bytes=9*1024**2)
     assert checked == [Path('/srv/stockagent-packed')]
-
-
-def test_windows_stage_namespace_guard_also_requires_read_mode():
-    code = native.SCRIPT.read_text()
-    guard = code.split('$stream = $null', 1)[0]
-    assert "$completedStageRead = $config.mode -eq 'read' -and" in guard
-    assert "D:\\stockagent-completed-benchmark-scratch\\" in guard
-    assert "D:\\stockagent-completed-offline-scratch\\" in guard
-    assert "D:\\stockagent-legacy-archive-stage\\" in guard
-    assert '!$completedStageRead' in guard and '!$retiredEncodingHash' in guard
-    assert "$retiredEncodingHash = $config.mode -eq 'hash' -and" in guard
-    assert '$path -ne [string]$config.path' in guard
 
 
 @pytest.mark.parametrize('admitted', [False, True])
@@ -825,7 +873,10 @@ def test_native_batch_retries_only_an_empty_read_only_startup(monkeypatch,failur
     def launch(*args,**kwargs):
         fail=failure=='startup-exhausted' or not launched
         output=(row if failure=='nonempty-failure' else b'') if fail else row*2
-        process=Process(output,1 if fail else 0);launched.append(process)
+        assert kwargs.get('retry_after') == (launched[-1].stockagent_interop_endpoint if launched else None)
+        process=Process(output,1 if fail else 0)
+        process.stockagent_interop_endpoint=f'/run/WSL/{len(launched)+10}_interop'
+        launched.append(process)
         error=(b'file unavailable' if failure=='other-error' else
                b'<3>WSL ERROR: UtilAcceptVsock:273: accept4 failed 110')
         return process,io.BytesIO(error if fail else b'')
@@ -841,3 +892,16 @@ def test_native_batch_retries_only_an_empty_read_only_startup(monkeypatch,failur
             native._batch(configs)
         assert len(launched)==(3 if failure=='startup-exhausted' else 1)
     assert all(p.stdout.closed for p in launched)
+
+
+@pytest.mark.parametrize('mode,expected_calls',[('hash',3),('copy',1)])
+def test_missing_handshake_is_bounded_before_any_batch_submission(monkeypatch,mode,expected_calls):
+    calls = []
+    def unavailable(*args, **kwargs):
+        calls.append(kwargs['startup_token'])
+        raise SnapshotError(native._NO_INTEROP_MESSAGE)
+    monkeypatch.setattr(native,'_launch',unavailable)
+    monkeypatch.setattr(native.time,'sleep',lambda _: None)
+    with pytest.raises(SnapshotError,match='No verified local WSL interop bridge'):
+        native._batch([{'mode':mode,'expected_bytes':5}])
+    assert len(set(calls)) == len(calls) == expected_calls

@@ -19,10 +19,11 @@ def scene(tmp_path, monkeypatch):
     units = {unit: {'ActiveState': 'active'} for unit in audit.PROFILES}
     failures = set()
     monkeypatch.setattr(audit, 'prepare_windows_observer_environment', lambda: {'state': 'verified'})
-    monkeypatch.setattr(audit, 'build_report', lambda **_: deepcopy(report))
+    monkeypatch.setattr(audit, 'build_recovery_report', lambda: deepcopy(report))
     monkeypatch.setattr(audit, 'snapshot', lambda: deepcopy(units))
     monkeypatch.setattr(audit, 'control_verification_readiness', lambda _: {'required': False, 'ready': True})
     monkeypatch.setattr(audit, 'lakehouse_readiness', lambda **_: {'required': False, 'ready': True})
+    monkeypatch.setattr(audit, 'acquisition_storage_readiness', lambda: {'required': True, 'ready': True})
     monkeypatch.setattr(audit.os, 'readlink', lambda _: 'owner-namespace')
 
     def run(args, **_):
@@ -39,6 +40,22 @@ def execute(scene):
     with pytest.raises(SystemExit) as exit:
         audit.main()
     return exit.value.code, json.loads((scene[3] / 'latest.json').read_text())
+
+
+@pytest.mark.parametrize('recovered', [True, False])
+def test_transient_gateway_startup_rechecked_once_without_losing_first_observation(scene, monkeypatch, recovered):
+    scene[0]['startup'].update(gateway_health_http=None, gateway_health_error='URLError')
+    second = {'gateway_health_http':200} if recovered else {'gateway_health_http':None,'gateway_health_error':'TimeoutError'}
+    attempts = []
+    def probe():
+        attempts.append(True)
+        return second
+    monkeypatch.setattr(audit, 'gateway_health_sample', probe)
+    code, report = execute(scene)
+    assert code == (0 if recovered else 75) and attempts == [True]
+    assert report['startup']['gateway_health_error'] == 'URLError'
+    check = report['boot_recovery']['gateway_health_probe']
+    assert check['gateway_health_http'] is None and check['recheck'] == second and check['rechecked_at_utc']
 
 
 def test_audit_uses_verified_bridge_without_copying_other_environment(monkeypatch):
@@ -70,7 +87,8 @@ def test_closed_market_or_blocked_settlement_does_not_hide_infrastructure(scene)
     assert result['product_probes']['health'] == 'blocked'
 
 
-@pytest.mark.parametrize('gate', ['mount', 'database', 'holder', 'http', 'owner', 'timer', 'timer_schedule', 'namespace', 'control', 'lakehouse'])
+@pytest.mark.parametrize('gate', ['mount', 'database', 'holder', 'http', 'owner', 'timer', 'timer_schedule',
+                                'namespace', 'control', 'lakehouse', 'acquisition_storage'])
 def test_http_200_alone_is_not_boot_acceptance(scene, monkeypatch, gate):
     report, units, failures, _ = scene
     if gate in {'mount', 'database'}:
@@ -89,6 +107,9 @@ def test_http_200_alone_is_not_boot_acceptance(scene, monkeypatch, gate):
         monkeypatch.setattr(audit, 'control_verification_readiness', lambda _: {'required': True, 'ready': False})
     elif gate == 'lakehouse':
         monkeypatch.setattr(audit, 'lakehouse_readiness', lambda **_: {'required': True, 'ready': False})
+    elif gate == 'acquisition_storage':
+        monkeypatch.setattr(audit, 'acquisition_storage_readiness',
+                            lambda: {'required': True, 'ready': False, 'alias_issues': [{'source': 'fixture'}]})
     else:
         monkeypatch.setattr(audit.os, 'readlink', lambda path: 'interactive' if '/self/' in path else 'owner')
     code, result = execute(scene)
@@ -107,6 +128,64 @@ def test_first_observation_is_preserved_per_userspace_lifetime(scene):
     execute(scene)
     assert len(list(scene[3].glob('first-*.json'))) == 2
     assert not list(scene[3].glob('*.tmp'))
+
+
+def test_timed_out_mount_writes_the_rest_of_the_recovery_receipt(scene, monkeypatch):
+    original = audit.subprocess.run
+
+    def timed_out(command, **kwargs):
+        if command[0] == 'bash' and command[1].endswith('mount_backup_transport.sh'):
+            raise audit.subprocess.TimeoutExpired(command, kwargs['timeout'])
+        return original(command, **kwargs)
+
+    monkeypatch.setattr(audit.subprocess, 'run', timed_out)
+    code, result = execute(scene)
+    boot = result['boot_recovery']
+    assert code == 75 and boot['local_infrastructure_ready'] is False
+    assert boot['mount_probes']['mount_backup_transport.sh'] == {'ready': False, 'state': 'timed_out'}
+    assert boot['postgres_contract_read_verified'] is True
+
+
+@pytest.mark.parametrize('recovered', [True, False])
+def test_database_timeout_rechecks_once_and_requires_exact_schema(scene, monkeypatch, recovered):
+    original = audit.subprocess.run
+    attempts = []
+
+    def transient(command, **kwargs):
+        if command[0] == 'runuser':
+            attempts.append(command)
+            if len(attempts) == 1 or not recovered:
+                raise audit.subprocess.TimeoutExpired(command, kwargs['timeout'])
+        return original(command, **kwargs)
+
+    monkeypatch.setattr(audit.subprocess, 'run', transient)
+    code, result = execute(scene)
+    boot = result['boot_recovery']
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert code == (0 if recovered else 75)
+    assert boot['postgres_probe']['previous_state'] == 'timed_out'
+    assert boot['postgres_contract_read_verified'] is recovered
+
+
+def test_timed_out_timer_snapshot_cannot_certify_a_healthy_boot(monkeypatch):
+    def timed_out():
+        raise audit.subprocess.TimeoutExpired(['systemctl', 'show'], 15)
+
+    monkeypatch.setattr(audit, 'schedule_snapshot', timed_out)
+    monkeypatch.setattr(audit, 'startup_snapshot', lambda *, recovery_only: {'gateway_health_http': 200})
+    report = audit.build_recovery_report()
+    assert report['observation_errors'] == {'timers': 'TimeoutExpired'}
+    assert report['timers'] == {} and report['startup']['gateway_health_http'] == 200
+
+
+def test_timed_out_critical_owner_snapshot_remains_visible(scene, monkeypatch):
+    def timed_out():
+        raise audit.subprocess.TimeoutExpired(['systemctl', 'show'], 30)
+
+    monkeypatch.setattr(audit, 'snapshot', timed_out)
+    code, result = execute(scene)
+    assert code == 75 and result['observation_errors'] == {'critical_owners': 'TimeoutExpired'}
+    assert set(result['boot_recovery']['unavailable_critical_owners']) == set(audit.PROFILES)
 
 
 def test_explicitly_disabled_continuous_provider_lane_does_not_require_duplicate_owner(scene):

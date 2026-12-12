@@ -382,6 +382,40 @@ def _write_verified_taiex_calendar(
     )
 
 
+def test_taiex_calendar_uses_selected_working_generation(tmp_path: Path, monkeypatch) -> None:
+    from stockagent.data.parquet_lineage import ParquetLineage
+    from stockagent.data.working_parquet import store_table
+
+    monkeypatch.setattr('stockagent.data_sync.cache_capacity.acquisition_dispatch_status',
+                        lambda *args, **kwargs: {'state': 'admitted'})
+
+    _write_verified_taiex_calendar(tmp_path, [date(2026, 11, 13)])
+    path = tmp_path / "twse_taiex_ohlc.parquet"
+    old = pl.read_parquet(path)
+    current = pl.concat([
+        old,
+        old.tail(1).with_columns(pl.lit(date(2026, 11, 16)).alias("date")),
+    ])
+    result = store_table(path, current.to_arrow(), source_identity={"provider": "test"})
+    selected = Path(result["source_path"])
+    summary_path = tmp_path / "twse_taiex_ohlc.summary.json"
+    summary = json.loads(summary_path.read_text())
+    summary["effective_end_date"] = "2026-11-16"
+    summary["output_rows"] = current.height
+    summary["output_receipt"] = {
+        "path": selected.relative_to(tmp_path).as_posix(),
+        "size": selected.stat().st_size,
+        "sha256": official_symbol_builder._receipt(selected)["sha256"],
+        "source_byte_lineage": ParquetLineage(path).identity,
+    }
+    summary_path.write_text(json.dumps(summary), encoding="utf-8")
+    dates, receipt, _ = official_symbol_builder._load_verified_taiex_session_calendar(tmp_path)
+    assert str(dates["date"].max()) == "2026-11-16"
+    assert receipt["basis"] == "explicit_parquet_byte_lineage_v1"
+    assert official_symbol_builder._receipt_matches(path, summary["output_receipt"])
+    assert not official_symbol_builder._receipt_matches(path, _receipt(path))
+
+
 def _write_empty_lifecycle_evidence(input_dir: Path) -> None:
     for name in ("twse_delisted_company", "tpex_delisted_company"):
         pl.DataFrame(
@@ -472,6 +506,29 @@ def _empty_tpex_quotes() -> pl.DataFrame:
             "次日參考價": pl.Float64,
         }
     )
+
+
+def test_official_quote_reader_uses_selected_working_generation(tmp_path: Path, monkeypatch) -> None:
+    from stockagent.data.working_parquet import store_table
+
+    monkeypatch.setattr('stockagent.data_sync.cache_capacity.acquisition_dispatch_status',
+                        lambda *args, **kwargs: {'state': 'admitted'})
+    path = tmp_path / "twse_daily_ohlcv.parquet"
+    original = pl.DataFrame({
+        "date": [date(2026, 11, 13)], "證券代號": ["2330"], "證券名稱": ["台積電"],
+        "開盤價": [100.0], "最高價": [101.0], "最低價": [99.0],
+        "收盤價": [100.0], "成交股數": [1000.0], "漲跌(+/-)": ["+"], "漲跌價差": [0.0],
+    })
+    original.write_parquet(path)
+    current = pl.concat([
+        original,
+        original.with_columns(pl.lit(date(2026, 11, 16)).alias("date"),
+                              pl.lit(102.0).alias("收盤價")),
+    ])
+    store_table(path, current.to_arrow(), source_identity={"provider": "test"})
+    observed = official_symbol_builder._twse_frame(path)
+    assert observed.height == 2
+    assert str(observed["date"].max()) == "2026-11-16"
 
 
 def test_official_frame_excludes_partial_rows_after_completed_cutoff(

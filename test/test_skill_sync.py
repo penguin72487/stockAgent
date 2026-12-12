@@ -1,9 +1,10 @@
+import json
 from pathlib import Path
 
 import pytest
 
 from stockagent.skill_sync import SkillSyncError, content, install, inventory, key_parts, merge_files, public_member, record
-from scripts.sync_codex_skills import validate_entrypoints
+from scripts.sync_codex_skills import pending_retirements, validate_entrypoints
 
 
 KEY = "user/example-skill/SKILL.md"
@@ -40,6 +41,53 @@ def test_deletion_not_propagated():
     base = {KEY: record(b"preserved\n")}
     assert merge_files({}, {}, base) == (base, [])
     assert merge_files(base, {}, base) == (base, [])
+
+
+def test_reviewed_retirement_backs_up_only_the_matching_version(tmp_path):
+    root = tmp_path / "skills"
+    skill = root / "example-skill"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("original")
+    (skill / "old.md").write_text("superseded")
+    roots = {"user": str(root)}
+    base = inventory(roots)
+    obsolete = "user/example-skill/old.md"
+    retired = {obsolete: base[obsolete]["sha256"]}
+    local = {KEY: base[KEY]}
+    merged, conflicts = merge_files(local, base, base, retirements=retired)
+    assert not conflicts and merged == local
+    with pytest.raises(SkillSyncError, match="unreviewed"):
+        install(roots, base, merged, "unreviewed")
+    result = install(roots, base, merged, "scoped", retirements=retired)
+    assert inventory(roots) == local
+    assert (Path(result["backups"][0]) / "old.md").read_text() == "superseded"
+    assert merge_files(local, local, base, retirements=retired) == (local, [])
+    assert merge_files(local, local, local, retirements=retired) == (local, [])
+
+    retire_skill = {KEY: local[KEY]["sha256"]}
+    merged, conflicts = merge_files({}, local, local, retirements=retire_skill)
+    assert not conflicts and merged == {}
+    result = install(roots, local, merged, "retired", retirements=retire_skill)
+    assert not skill.exists() and inventory(roots) == {}
+    assert (Path(result["backups"][0]) / "SKILL.md").read_text() == "original"
+
+
+def test_retirement_rejects_new_or_modified_members_and_wrong_peer(tmp_path):
+    base = {KEY: record(b"original")}
+    retire = {KEY: base[KEY]["sha256"]}
+    changed = {KEY: record(b"updated")}
+    for local, remote, previous in (
+        (changed, base, base), ({}, changed, base), ({}, base, {}),
+        ({}, base, changed), ({}, {KEY: record(b"original", 0o755)}, base),
+        ({}, base | {"user/example-skill/new.md": record(b"new work")}, base),
+    ):
+        assert merge_files(local, remote, previous, retirements=retire)[1]
+    path = tmp_path / "pending-retirements.json"
+    peer = {"target": "test.example"}
+    path.write_text(json.dumps({"peer": peer, "members": retire}))
+    assert pending_retirements(path, peer) == retire
+    with pytest.raises(SkillSyncError, match="another peer"):
+        pending_retirements(path, {"target": "other.example"})
 
 
 @pytest.mark.parametrize("key", ["user/x/../../outside", "user/x//SKILL.md", "user/x/.env", "plugin/x/SKILL.md"])

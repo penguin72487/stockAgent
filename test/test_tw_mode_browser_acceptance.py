@@ -1,12 +1,13 @@
 import pytest
 import base64
 import hashlib
+import json
 
 from urllib.parse import parse_qs, urlsplit
 
 from scripts.verify_tw_day_trade_mode_browser import (
     _expected_beacon_csp_denial, _expected_challenge_csp_denial,
-    _failed_viewport_evidence, _is_cloudflare_beacon, _prepare_output_dir,
+    _failed_viewport_evidence, _is_cloudflare_beacon, _is_expected_edge_pip_probe, _prepare_output_dir,
     _signal_url, _verify_signal_boundary,
 )
 
@@ -153,6 +154,19 @@ def test_only_self_only_csp_denial_of_known_optional_beacon_is_security_evidence
     assert _expected_beacon_csp_denial("Uncaught TypeError: application crashed") is False
 
 
+@pytest.mark.parametrize("suffix,expected", [
+    ("/cdn-cgi/challenge-platform/scripts/jsd/main.js", True),
+    ("/tw-day-trade/app.js", False),
+    (".other.test/cdn-cgi/challenge-platform/scripts/jsd/main.js", False),
+])
+def test_only_exact_same_origin_edge_script_picture_in_picture_probe_is_optional(suffix, expected):
+    origin = "https://example.test"
+    message = "Permissions policy violation: picture-in-picture is not allowed in this document."
+    assert _is_expected_edge_pip_probe(message, origin + suffix, origin + "/tw-day-trade/") is expected
+    assert not _is_expected_edge_pip_probe(message.replace("picture-in-picture", "camera"),
+                                           origin + suffix, origin + "/tw-day-trade/")
+
+
 def test_blocked_edge_script_requires_exact_dom_bytes_and_reviewed_full_wrapper(monkeypatch):
     from scripts import verify_tw_day_trade_mode_browser as browser
     source = "r:'0123456789abcdef',t:'MTc5MzI4MTg5Nw=='; /* controlled test wrapper */"
@@ -168,5 +182,24 @@ def test_blocked_edge_script_requires_exact_dom_bytes_and_reviewed_full_wrapper(
     assert _expected_challenge_csp_denial(message.replace(digest, "wrong-hash"), [source]) is False
     assert _expected_challenge_csp_denial(message.replace("script-src 'self'", "script-src https:"), [source]) is False
     assert _expected_challenge_csp_denial("application crashed " + message, [source]) is False
+    monkeypatch.setattr(browser, "_REVIEWED_CF_BOOTSTRAPS", set())
+    assert _expected_challenge_csp_denial(message, [source]) is False
+
+
+def test_blocked_iframe_bootstrap_requires_exact_inner_bytes_of_reviewed_outer(monkeypatch):
+    from scripts import verify_tw_day_trade_mode_browser as browser
+    inner = "window.__CF$cv$params={r:'0123456789abcdef',t:'MTc5MzI4MTg5Nw=='}; /* controlled */"
+    source = "d.innerHTML=" + json.dumps(inner) + "; /* controlled outer wrapper */"
+    normalized = source.replace("0123456789abcdef", "<ray>").replace("MTc5MzI4MTg5Nw==", "<time>")
+    fingerprint = hashlib.sha256(normalized.encode()).hexdigest()
+    monkeypatch.setattr(browser, "_REVIEWED_CF_BOOTSTRAPS", {fingerprint})
+    digest = base64.b64encode(hashlib.sha256(inner.encode()).digest()).decode()
+    message = ("Executing inline script violates the following Content Security Policy directive 'script-src 'self''. "
+        f"Either a hash ('sha256-{digest}'), or a nonce is required. The action has been blocked.")
+    assert _expected_challenge_csp_denial(message, [source]) is True
+    assert _expected_challenge_csp_denial(message, [inner]) is False
+    assert _expected_challenge_csp_denial(message, [source + "alert(1)"]) is False
+    assert _expected_challenge_csp_denial(message, [source.replace("controlled */", "modified */")]) is False
+    assert _expected_challenge_csp_denial(message.replace(digest, "different"), [source]) is False
     monkeypatch.setattr(browser, "_REVIEWED_CF_BOOTSTRAPS", set())
     assert _expected_challenge_csp_denial(message, [source]) is False

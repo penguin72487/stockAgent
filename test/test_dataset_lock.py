@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import subprocess
 import sys
 import threading
@@ -22,6 +23,21 @@ from downloader import download_okx_perp_daily as okx
 fcntl = pytest.importorskip("fcntl")
 locks = sys.modules[binance.exclusive_dataset_lock.__module__]
 COLLECTORS = (binance, okx, bybit)
+
+
+@pytest.mark.parametrize('collector', COLLECTORS)
+def test_collectors_share_the_canonical_lock_module(collector):
+    from downloader.dataset_lock import exclusive_dataset_lock
+    assert collector.exclusive_dataset_lock is exclusive_dataset_lock
+
+
+def test_metadata_fence_does_not_invoke_a_source_migration(tmp_path,monkeypatch):
+    from stockagent.data import source_working_inventory
+    monkeypatch.setattr(source_working_inventory,'migrate_after_collector',
+                        lambda *_a,**_k:pytest.fail('metadata-only fence must not convert payloads'))
+    with locks.exclusive_dataset_lock(tmp_path/'.download.lock',provider='metadata',
+                                     timeout_seconds=0,storage_maintenance=False):
+        pass
 
 
 @contextmanager
@@ -104,6 +120,54 @@ def test_waiter_rejects_replaced_lock_inode_without_entering_workspace(tmp_path,
     assert not thread.is_alive()
     assert len(outcome) == 1 and isinstance(outcome[0], locks.DatasetLockPathChanged)
     assert (tmp_path/'preserved-old.lock').exists()
+
+
+@pytest.mark.skipif(shutil.which('flock') is None, reason='util-linux required')
+def test_kernel_wait_times_out_without_touching_existing_writer(tmp_path):
+    path = tmp_path/'.download.lock'
+    with _locked_by_child(path) as child:
+        with pytest.raises(locks.DatasetLockTimeout):
+            with locks.exclusive_dataset_lock(path, provider='test', timeout_seconds=.1, kernel_wait=True):
+                pytest.fail('another process still owns the workspace')
+        assert child.poll() is None
+        with path.open('a+') as probe, pytest.raises(BlockingIOError):
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.skipif(shutil.which('flock') is None, reason='util-linux required')
+@pytest.mark.parametrize('replace_path', [False, True])
+def test_kernel_wait_retains_parent_lock_and_checks_inode(tmp_path, monkeypatch, replace_path):
+    path = tmp_path/'.download.lock'
+    started, acquired = threading.Event(), threading.Event()
+    original = locks.subprocess.Popen
+    def launched(*args, **kwargs):
+        child = original(*args, **kwargs)
+        if '--exclusive' in args[0]: started.set()
+        return child
+    monkeypatch.setattr(locks.subprocess, 'Popen', launched)
+    outcomes = []
+    def waiter():
+        try:
+            with locks.exclusive_dataset_lock(path, provider='test', timeout_seconds=3, kernel_wait=True):
+                with path.open('a+') as probe, pytest.raises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired.set()
+                raise RuntimeError('body failure must release the inherited lock')
+        except Exception as error:
+            outcomes.append(error)
+    with _locked_by_child(path):
+        thread = threading.Thread(target=waiter); thread.start()
+        assert started.wait(2)
+        if replace_path:
+            path.rename(tmp_path/'old.lock');path.write_text('')
+    thread.join(timeout=4)
+    assert not thread.is_alive() and len(outcomes) == 1
+    if replace_path:
+        assert isinstance(outcomes[0], locks.DatasetLockPathChanged) and not acquired.is_set()
+    else:
+        assert acquired.is_set() and str(outcomes[0]) == 'body failure must release the inherited lock'
+    with path.open('a+') as probe:
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def test_deadline_uses_nonblocking_attempts_and_caps_the_last_sleep(tmp_path, monkeypatch):

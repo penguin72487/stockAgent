@@ -57,7 +57,11 @@ def test_workspace_edits_do_not_invalidate_or_mutate_pinned_source(workspace):
                for _, target, _ in bindings)
 
 
-def test_frozen_formal_history_uses_sealed_trainer_and_canonical_paths(workspace, monkeypatch, capsys):
+@pytest.mark.parametrize("scope,expected_cache_flag", [
+    ([], []),
+    (["--inference-year", "2026"], ["--optional-history-panel-cache"]),
+])
+def test_frozen_formal_history_uses_sealed_trainer_and_canonical_paths(workspace, monkeypatch, capsys, scope, expected_cache_flag):
     from scripts import run_frozen_formal_history as runner
 
     trainer = workspace / "train.py"
@@ -70,7 +74,7 @@ def test_frozen_formal_history_uses_sealed_trainer_and_canonical_paths(workspace
     trainer.write_text("raise AssertionError('mutable workspace trainer was executed')\n")
     monkeypatch.setattr(runner, "ROOT", workspace)
     monkeypatch.setattr(runner.sys, "argv", ["runner", "--release", str(receipt), "--", "--mode", "infer",
-                                            "--multi-gpu-strategy", "none", "--start-fold", "11"])
+                                            "--multi-gpu-strategy", "none", "--start-fold", "11", *scope])
     monkeypatch.setattr(runner.sys, "path", list(runner.sys.path))
     monkeypatch.delenv("WORLD_SIZE", raising=False)
     runner.main()
@@ -78,7 +82,8 @@ def test_frozen_formal_history_uses_sealed_trainer_and_canonical_paths(workspace
     assert "verified frozen train.py sha256=" in output[0]
     payload = json.loads(output[-1])
     assert payload["file"] == str(trainer)
-    assert payload["argv"] == [str(trainer), "--mode", "infer", "--multi-gpu-strategy", "none", "--start-fold", "11"]
+    assert payload["argv"] == [str(trainer), "--mode", "infer", "--multi-gpu-strategy", "none",
+                               "--start-fold", "11", *scope, *expected_cache_flag]
 
 
 def test_legacy_release_remains_verifiable_but_cannot_supply_frozen_trainer(workspace, monkeypatch):
@@ -112,6 +117,50 @@ def test_frozen_formal_history_rejects_distributed_environment(monkeypatch):
     monkeypatch.setenv("WORLD_SIZE", "2")
     with pytest.raises(ValueError, match="single-process"):
         runner._validate_inference_arguments(["--mode", "infer", "--multi-gpu-strategy", "none"])
+
+
+@pytest.mark.parametrize("failure,should_defer", [
+    ("preflight", True), ("during_cache_read", True), ("official_source_offline", False),
+    ("unrelated_corruption", False),
+])
+def test_formal_minute_cache_outage_wakes_native_mount_and_retries(monkeypatch, tmp_path, failure, should_defer):
+    from types import SimpleNamespace
+    import errno
+    from scripts import run_frozen_formal_history as runner
+    from stockagent.data_sync.completed_forward_capacity import CapacityDeferred
+    from stockagent.live import tw_public_source_guard as transport
+
+    cache = tmp_path / "cache-owner"
+    mounted = [failure != "preflight"]
+    monkeypatch.setattr(runner, "_enrolled_minute_cache", lambda arguments: cache)
+    monkeypatch.setattr(runner, "_mounted_minute_cache", lambda path: mounted[0])
+    requests, reports = [], []
+    def run(argv, **kwargs):
+        requests.append(argv)
+        return SimpleNamespace(stdout="exact-owner.mount\n", returncode=0)
+    monkeypatch.setattr(runner.subprocess, "run", run)
+    monkeypatch.setattr(transport, "report_maintenance_pending_to_parent", reports.append)
+    namespace = {}
+    if failure == "preflight":
+        code = b"reached_trainer = True"
+    else:
+        filename = (tmp_path / "source" if failure == "official_source_offline" else cache) / "tape.npy"
+        err = errno.EIO if failure == "unrelated_corruption" else errno.ENODEV
+        code = f"raise OSError({err}, 'fixture', {str(filename)!r})".encode()
+    with pytest.raises(CapacityDeferred if should_defer else OSError):
+        runner._run_trainer(code, "/fake/train.py", namespace, [])
+    assert "reached_trainer" not in namespace
+    if should_defer:
+        assert requests == [["systemd-escape", "--path", "--suffix=mount", str(cache)],
+                            ["systemctl", "--no-block", "start", "exact-owner.mount"]]
+        assert len(reports) == 1
+        assert reports[0].details["reason"] == "formal_minute_cache_unavailable"
+        assert reports[0].details["allocation_admitted"] is False
+    else:
+        assert requests == reports == []
+    mounted[0] = True
+    runner._run_trainer(b"reached_trainer = True", "/fake/train.py", namespace, [])
+    assert namespace["reached_trainer"] is True
 
 
 def test_explicit_overlay_preserves_compatible_base_and_excludes_unrelated_research(workspace):
@@ -302,6 +351,35 @@ def test_namespace_probe_uses_same_verified_absolute_paths_for_relative_inputs(w
                 assert all(Path(path).is_absolute() for path in pair.split(":"))
 
 
+def test_capacity_probe_passes_only_the_verified_transport(workspace, monkeypatch, tmp_path):
+    import socket
+    from stockagent.data_sync import windows_cold_io
+    if "microsoft" not in Path("/proc/sys/kernel/osrelease").read_text().lower():
+        pytest.skip("WSL backing transport is not needed on a native Linux volume")
+    receipt=prepare(workspace)
+    sock=socket.socket(socket.AF_UNIX)
+    import tempfile
+    with tempfile.TemporaryDirectory(dir="/tmp") as temp:
+        endpoint=str(Path(temp)/"qualified.sock")
+        try:
+            sock.bind(endpoint)
+            monkeypatch.setattr(windows_cold_io,"_windows_process_environment",
+                                lambda:{"WSL_INTEROP":endpoint,"DO_NOT_FORWARD":"not-for-child"})
+            commands=[]
+            def run(command, **kwargs):
+                commands.append(command)
+                return subprocess.CompletedProcess(command,0,stdout="{}",stderr="")
+            monkeypatch.setattr(release.subprocess,"run",run)
+            release.run_in_namespace(receipt,workspace,["-c","pass"],mount_role="public",measure_wsl_backing=True)
+            argv=next(c for c in commands if c[0]=="systemd-run")
+            assert "--setenv=WSL_INTEROP="+endpoint in argv and not any("DO_NOT_FORWARD" in x for x in argv)
+            monkeypatch.setattr(windows_cold_io,"_windows_process_environment",lambda:{})
+            with pytest.raises(ValueError,match="transport unavailable"):
+                release.run_in_namespace(receipt,workspace,["-c","pass"],mount_role="public",measure_wsl_backing=True)
+        finally:
+            sock.close()
+
+
 def test_relative_namespace_receipt_still_rejects_symlinks_before_building_mounts(workspace, monkeypatch):
     receipt = prepare(workspace)
     alias = receipt.parent / "alias.json"
@@ -312,6 +390,20 @@ def test_relative_namespace_receipt_still_rejects_symlinks_before_building_mount
     monkeypatch.setattr(release.subprocess, "run", lambda *a, **k: pytest.fail("no unverified namespace"))
     with pytest.raises(ValueError, match="escapes"):
         release.run_in_namespace(alias.relative_to(workspace.parent), Path(workspace.name), ["-c", "pass"])
+
+
+def test_only_explicit_formal_probe_binds_sealed_trainer_at_canonical_path(workspace,monkeypatch):
+    receipt=prepare(workspace);commands=[]
+    def call(command,**_):
+        commands.append(command)
+        return subprocess.CompletedProcess(command,0,stdout="",stderr="")
+    monkeypatch.setattr(release.subprocess,"run",call)
+    for selected in (False,True):
+        release.run_in_namespace(receipt,workspace,["-c","pass"],verify_formal_entrypoint=selected)
+        bound=next(arg for arg in commands[-1] if arg.startswith("--property=BindReadOnlyPaths="))
+        assert (f"{receipt.parent}/source/train.py:{workspace}/train.py" in bound)==selected
+    with pytest.raises(ValueError,match="isolated Discord probe"):
+        release.run_in_namespace(receipt,workspace,["-c","pass"],measurement_role="lakehouse",verify_formal_entrypoint=True)
 
 
 def test_temporary_lakehouse_measurement_retains_runtime_path_and_native_resource_gate(workspace, monkeypatch):
@@ -592,7 +684,7 @@ def test_cutover_namespace_flag_cannot_apply_to_execution_owner(monkeypatch):
 
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.parametrize("failure", [None, "validation", "daemon_reload", "parsed_bindings"])
-@pytest.mark.parametrize("role", ["discord", "engine"])
+@pytest.mark.parametrize("role", ["discord", "engine", "public"])
 def test_install_validates_replacement_and_restores_only_own_config(workspace, tmp_path, monkeypatch, existing, failure, role):
     from types import SimpleNamespace
     receipt = prepare(workspace)
@@ -600,6 +692,9 @@ def test_install_validates_replacement_and_restores_only_own_config(workspace, t
     old_body = None
     if existing:
         old = prepare(workspace)
+        if role == "public":
+            receipt = release.freeze_source(workspace, workspace / "artifacts/operations/service_code_releases",
+                base_receipt=old, include_sources=(release.ENTRYPOINT,))
         old_body = release.render_drop_in(old, workspace, role=role)
         dropin.parent.mkdir()
         dropin.write_text(old_body)
@@ -610,12 +705,14 @@ def test_install_validates_replacement_and_restores_only_own_config(workspace, t
         unit += f"\n# {dropin}\n" + old_body
     unit += "\n# /etc/systemd/system/stockagent-discord-bot.service.d/other.conf\n" + external
     calls = []
+    timeout_seconds = 300 if role == 'public' else 30
     def run(command, **kwargs):
         calls.append(command)
         if command[:2] == ["systemctl", "cat"]:
             assert command[-1] == selected
             return SimpleNamespace(stdout=unit)
         if command[:2] == ["systemd-analyze", "verify"]:
+            assert kwargs['timeout'] == timeout_seconds
             preview = Path(command[2]).read_text()
             assert external in preview
             assert preview.count("STOCKAGENT_SERVICE_CODE_RELEASE=") == 1
@@ -624,12 +721,13 @@ def test_install_validates_replacement_and_restores_only_own_config(workspace, t
             if failure == "validation":
                 raise subprocess.CalledProcessError(1, command)
         elif command == ["systemctl", "daemon-reload"]:
+            assert kwargs['timeout'] == timeout_seconds
             if failure == "daemon_reload" and calls.count(command) == 1:
                 raise subprocess.CalledProcessError(1, command)
         elif command[0] == "busctl":
             assert command[5] == "/org/freedesktop/systemd1/unit/" + release._owner(role)[1]
             readonly = command[-1] == "BindReadOnlyPaths"
-            rows = [[str(a), str(b), False, 16384] for a, b, ro in release.mount_bindings(receipt, workspace) if ro == readonly]
+            rows = [[str(a), str(b), False, 16384] for a, b, ro in release.mount_bindings(receipt, workspace, role=role) if ro == readonly]
             if failure == "parsed_bindings":
                 rows = []
             return SimpleNamespace(stdout=json.dumps({"type": "a(ssbt)", "data": rows}))
@@ -639,12 +737,19 @@ def test_install_validates_replacement_and_restores_only_own_config(workspace, t
     monkeypatch.setattr(release.subprocess, "run", run)
     if failure:
         with pytest.raises(ValueError if failure == "parsed_bindings" else subprocess.CalledProcessError):
-            release.install_drop_in(receipt, workspace, dropin, role=role)
+            release.install_drop_in(receipt, workspace, dropin, role=role, verification_timeout_seconds=timeout_seconds)
         assert (dropin.read_text() if dropin.exists() else None) == old_body
     else:
-        release.install_drop_in(receipt, workspace, dropin, role=role)
+        release.install_drop_in(receipt, workspace, dropin, role=role, verification_timeout_seconds=timeout_seconds)
         assert dropin.read_text() == release.render_drop_in(receipt, workspace, role=role)
     assert not any("restart" in command for command in calls)
+
+
+@pytest.mark.parametrize('seconds',[True,0,-1,601,1.5])
+def test_invalid_unit_verification_budget_rejects_before_source_or_service_operations(tmp_path,monkeypatch,seconds):
+    monkeypatch.setattr(release,'verify_frozen_source',lambda *_a:pytest.fail('invalid timeout reached source verification'))
+    with pytest.raises(ValueError,match='verification timeout'):
+        release.install_drop_in(tmp_path/'receipt',tmp_path,verification_timeout_seconds=seconds)
 
 
 def test_unknown_dropin_is_not_overwritten(workspace, tmp_path, monkeypatch):
@@ -710,7 +815,7 @@ def test_startup_verification_requires_native_owner_and_explicit_release(workspa
         release.verify_startup_namespace(workspace)
 
 
-@pytest.mark.parametrize("role", ["discord", "engine"])
+@pytest.mark.parametrize("role", ["discord", "engine", "public"])
 @pytest.mark.parametrize("wrong", [False, True])
 def test_native_role_membership_is_exact_not_a_unit_name_substring(workspace, monkeypatch, role, wrong):
     unit = release._owner(role)[0]
@@ -719,7 +824,7 @@ def test_native_role_membership_is_exact_not_a_unit_name_substring(workspace, mo
     monkeypatch.setattr(Path, "read_text", lambda path, *a, **kw:
                         cgroup if str(path) == "/proc/123/cgroup" else read(path, *a, **kw))
     calls = []
-    monkeypatch.setattr(release, "verify_mounted_source", lambda *args: calls.append(args) or {"verified": True})
+    monkeypatch.setattr(release, "verify_mounted_source", lambda *args, **kwargs: calls.append((args, kwargs)) or {"verified": True})
     if wrong:
         with pytest.raises(ValueError, match="native"):
             release.verify_owner_namespace(Path("release.json"), workspace, 123, role=role)
@@ -738,7 +843,25 @@ def test_engine_and_discord_dropins_cannot_be_confused(workspace, tmp_path):
     assert release.configured_release(workspace, dropin, role="engine") == receipt
     assert release._owner("engine")[2] != release._owner("discord")[2]
     with pytest.raises(ValueError, match="unknown pinned"):
-        release.render_drop_in(receipt, workspace, role="public")
+        release.render_drop_in(receipt, workspace, role="unregistered")
+
+
+def test_public_reader_pin_never_binds_discord_credentials_models_or_writable_data(workspace, tmp_path):
+    receipt = prepare(workspace)
+    bindings = release.mount_bindings(receipt, workspace, role="public")
+    assert {target for _, target, _ in bindings} == {workspace / name for name in release.CODE_DIRS}
+    assert all(readonly for _, _, readonly in bindings)
+    body = release.render_drop_in(receipt, workspace, role="public")
+    assert 'Environment="STOCKAGENT_PUBLIC_PINNED_SOURCE=1"' in body
+    assert "BindPaths=" not in body and "services/discord_bot" not in body
+    assert release._owner("public")[0] == "stockagent-public-dashboards.service"
+    assert release.PUBLIC_ENTRYPOINT == "scripts/serve_public_dashboards.py"
+    dropin = tmp_path / "public-code.conf"
+    dropin.write_text(body)
+    assert release.configured_release(workspace, dropin, role="public") == receipt
+    for role in ("discord", "engine"):
+        with pytest.raises(ValueError, match="modified"):
+            release.configured_release(workspace, dropin, role=role)
 
 
 @pytest.mark.parametrize("fault", [None, "relative", "duplicate", "wrong_entry", "supervisor", "gone", "overflow"])
@@ -807,6 +930,7 @@ def test_launcher_does_not_start_bot_after_failed_pinned_boot_check(workspace, p
     launcher = Path(release.__file__).parents[2] / "scripts/run_discord_bot.sh"
     target = workspace / "scripts/run_discord_bot.sh"
     target.write_bytes(launcher.read_bytes())
+    (target.parent/"service_env_data.sh").write_bytes((launcher.parent/"service_env_data.sh").read_bytes())
     (workspace / ".env").write_text("# fixture; no credentials\n")
     (workspace / "services/discord_bot/.env").write_text("DISCORD_BOT_TOKEN=fixture\nDISCORD_CHANNEL_ID=fixture\n")
     (workspace / "scripts/runtime_env.sh").write_text("""run_fintech_python() {

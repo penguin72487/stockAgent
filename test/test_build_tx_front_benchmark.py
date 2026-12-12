@@ -69,6 +69,26 @@ def test_missing_front_close_does_not_promote_far_month_or_fill_a_price(tmp_path
     assert not (args["output"] / "manifest.json").exists()
 
 
+def test_sparse_far_month_does_not_become_front_when_release_ends(tmp_path):
+    args = source_bundle(tmp_path)
+    source = args["source"]
+    rows = pl.read_parquet(source)
+    far = rows.filter(pl.col("date") == date(2026, 1, 22)).with_columns(
+        pl.lit("202606").alias("contract"), pl.lit(390.).alias("close")
+    )
+    pl.concat([rows, far]).write_parquet(source)
+    manifest = source.with_name("manifest.json")
+    original = json.loads(manifest.read_text())
+    original["outputs"][source.name]["sha256"] = sha256_file(source)
+    manifest.write_text(json.dumps(original))
+
+    build_reference(**args)
+    selected = pl.read_parquet(args["output"] / "continuous_daily.parquet").filter(
+        (pl.col("date") == date(2026, 1, 22)) & (pl.col("tenor_rank") == 1)
+    )
+    assert selected.select("contract", "close").row(0) == ("202602", 115.)
+
+
 def test_retained_audit_is_a_comparison_and_never_a_price_source(tmp_path):
     args = source_bundle(tmp_path)
     build_reference(**args)

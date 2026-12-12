@@ -26,7 +26,7 @@ def ready(candidate, tmp_path, monkeypatch):
     monkeypatch.setattr(retirement.r, 'catalog_references', lambda _c, _root, _m, targets, _g:
         {value: {old_ref, 'manifests/other/retained.json'} if value == shared else {old_ref} for value in targets})
     monkeypatch.setattr(retirement.r, 'fresh_manifest_references', lambda *_: set())
-    monkeypatch.setattr(retirement.r, 'include_other_authority_repack_pins', lambda _c, _m, known: known)
+    monkeypatch.setattr(retirement.r, 'include_other_authority_repack_pins', lambda _c, _m, known, **_kw: known)
     monkeypatch.setattr(retirement.r, '_histories', lambda *_: [])
     monkeypatch.setattr(retirement.packed_retention, '_local_protected_snapshot_ids', lambda *_a, **_kw: (set(), {}, []))
     monkeypatch.setattr(retirement, 'process_references_many', lambda *_: [])
@@ -121,7 +121,7 @@ def test_latest_retirement_is_explicit_about_uncompared_values_and_preserves_pin
     monkeypatch.setattr(retirement.r, 'catalog_references', lambda _c, _root, _m, targets, _g:
                         {value: {old_ref} for value in targets})
     monkeypatch.setattr(retirement.r, 'fresh_manifest_references', lambda *_: set())
-    monkeypatch.setattr(retirement.r, 'include_other_authority_repack_pins', lambda _c, _m, known: known)
+    monkeypatch.setattr(retirement.r, 'include_other_authority_repack_pins', lambda _c, _m, known, **_kw: known)
     monkeypatch.setattr(retirement.r, '_histories', lambda *_: [])
     monkeypatch.setattr(retirement.packed_retention, '_local_protected_snapshot_ids', lambda *_a, **_kw: (set(), {}, []))
     monkeypatch.setattr(retirement, 'process_references_many', lambda *_: [])
@@ -156,7 +156,7 @@ def test_yahoo_latest_retirement_preserves_research_pins_and_new_generation(tmp_
     monkeypatch.setattr(retirement.r, 'catalog_references', lambda _c, _root, _m, targets, _g:
                         {value: {old_ref} for value in targets})
     monkeypatch.setattr(retirement.r, 'fresh_manifest_references', lambda *_: set())
-    monkeypatch.setattr(retirement.r, 'include_other_authority_repack_pins', lambda _c, _m, known: known)
+    monkeypatch.setattr(retirement.r, 'include_other_authority_repack_pins', lambda _c, _m, known, **_kw: known)
     monkeypatch.setattr(retirement.r, '_histories', lambda *_: [])
     monkeypatch.setattr(retirement, 'process_references_many', lambda *_: [])
     monkeypatch.setattr(retirement.packed_retention, '_local_protected_snapshot_ids',
@@ -193,7 +193,7 @@ def test_latest_retirement_keeps_a_shared_existing_public_object(latest_with_sha
         {value: {old_ref, 'manifests/okx/new.json'} if value == descriptor['relpath'] else {old_ref}
          for value in targets})
     monkeypatch.setattr(retirement.r, 'fresh_manifest_references', lambda *_: set())
-    monkeypatch.setattr(retirement.r, 'include_other_authority_repack_pins', lambda _c, _m, known: known)
+    monkeypatch.setattr(retirement.r, 'include_other_authority_repack_pins', lambda _c, _m, known, **_kw: known)
     monkeypatch.setattr(retirement.r, '_histories', lambda *_: [])
     monkeypatch.setattr(retirement.packed_retention, '_local_protected_snapshot_ids', lambda *_a, **_kw: (set(), {}, []))
     monkeypatch.setattr(retirement, 'process_references_many', lambda *_: [])

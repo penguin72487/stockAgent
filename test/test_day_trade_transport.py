@@ -1,5 +1,6 @@
 """Lossless CPU transport must reconstruct the exact dense source tape."""
 from dataclasses import fields, replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -7,6 +8,7 @@ import torch
 from stockagent.training.day_trade_carry_bridge import (
     PackedDayTradeCarrySession,
     PreparedDayTradeCarryBatch,
+    PreparedDayTradeCarrySource,
     _stack_transport_tensors,
 )
 
@@ -96,6 +98,42 @@ def test_transport_rejects_invalid_event_indices():
     bad = replace(source, exit_flat=torch.tensor([-1, 0, 3]))
     with pytest.raises(ValueError, match="invalid lossless"):
         PreparedDayTradeCarryBatch.from_packed_sessions((bad,), 1, event_compression=True)
+
+
+def test_formal_history_single_real_row_uses_selected_packed_loader(monkeypatch):
+    """Full-minute reporting disables event compression, including at a short batch end."""
+    monkeypatch.setenv("STOCKAGENT_DAY_TRADE_SPARSE_EVENTS", "0")
+    monkeypatch.setenv("STOCKAGENT_DAY_TRADE_PREPARED_CACHE_BYTES", "0")
+    packed = _packed(739800, 3, terminal=True)
+    dense = PreparedDayTradeCarryBatch.from_packed_sessions(
+        (packed,), 1, event_compression=False,
+    ).sessions(torch.device("cpu"))[0]
+    calls = []
+
+    def load_dense(row):
+        calls.append(("dense", row))
+        return dense
+
+    def load_packed(row):
+        calls.append(("packed", row))
+        return packed
+
+    class Split(SimpleNamespace):
+        def __len__(self):
+            return len(self._valid_indices_cpu)
+
+    source = PreparedDayTradeCarrySource((), ("2330", "2454", "2317"), "formal-history-singleton",
+        session_days=(packed.day,), session_loader=load_dense, packed_session_loader=load_packed)
+    split = Split(execution_mode="tw_day_trade", features=torch.zeros((1, 3, 1)),
+                  _valid_indices_cpu=torch.tensor([0, 0]), sample_mask=torch.tensor([True, False]),
+                  symbol_indices=None)
+    batch = source.prepare_batch(split, 0, 2, event_compression=False)
+    assert calls == [("packed", 0)]
+    assert batch.packed_transport and batch.count == 1 and batch.days == (packed.day,)
+    rebuilt, = batch.sessions(torch.device("cpu"))
+    _assert_same_bits(rebuilt.exit_prices, dense.exit_prices)
+    _assert_same_bits(rebuilt.exit_capacity, dense.exit_capacity)
+    _assert_same_bits(rebuilt.marks, dense.marks)
 
 
 @pytest.mark.parametrize("invalid", [

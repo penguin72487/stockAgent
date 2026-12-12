@@ -5,7 +5,7 @@ from datetime import date, datetime
 import json
 from pathlib import Path
 
-import polars as pl
+from stockagent.data import polars_io as pl
 import pytest
 
 from downloader import download_tw_transfer_adjustments as transfer

@@ -181,6 +181,41 @@ def test_unknown_final_session_only_admits_common_hours_after_full_book_reconcil
     assert bars.height == 0 and events.height == 0
 
 
+@pytest.mark.parametrize('product,asset,close,late,night,minute', [
+    ('DDF', 'stock_future', '13:45:00', '13:42:03', '15:00:00', 823),
+    ('UJF', 'etf_future', '16:15:00', '16:12:03', '17:25:00', 973),
+])
+def test_finmind_recovers_disjoint_regular_tail_only_with_the_full_official_book(
+        product, asset, close, late, night, minute):
+    from stockagent.data.tw_futures_finmind_ticks import reconcile_finmind_bulk_day
+
+    bound, _ = _bound_source()
+    day = bound['date'][0]
+    expected = bound.with_columns(
+        pl.lit(product).alias('product'), pl.lit(product + ':202602').alias('physical_contract'),
+        pl.lit(asset).alias('asset_class'), pl.lit(asset).alias('spec_tick_kind'),
+        pl.lit(None, dtype=pl.Date).alias('official_expiry'),
+        pl.lit('08:45:00').alias('spec_opening_time'), pl.lit(close).alias('spec_settlement_time'),
+        pl.lit('13:30:00').alias('spec_expiry_time'),
+        pl.lit(10.10).alias('high'), pl.lit(10.05).alias('low'), pl.lit(10.10).alias('close'),
+        pl.lit(2).alias('outright_volume'), pl.lit(0).alias('block_volume'))
+    raw = pl.DataFrame({'date': [f'{day} 08:46:20', f'{day} {late}', f'{day} {night}'],
+        'futures_id': [product] * 3, 'contract_date': ['202602'] * 3,
+        'price': pl.Series([10.05, 10.10, 10.20], dtype=pl.Float32), 'volume': [2, 2, 2]})
+    args = dict(day=day, source_sha256='a' * 64, asset_scope='all_twd')
+    bars, coverage, events = reconcile_finmind_bulk_day(raw, expected=expected, **args)
+    assert coverage['verified'].to_list() == [True]
+    assert bars.sort('minute')['minute'].to_list() == [527, minute]
+    assert bars.sort('minute')['vwap'].to_list() == [10.05, 10.10]
+    assert len(events) == 3
+    for unsafe in (expected.with_columns(pl.lit(day).alias('official_expiry')),
+                   expected.with_columns(pl.lit(3).alias('outright_volume')),
+                   expected.with_columns(pl.lit(10.15).alias('high'))):
+        rejected, bad, references = reconcile_finmind_bulk_day(raw, expected=unsafe, **args)
+        assert bad['verified'].to_list() == [False]
+        assert rejected.is_empty() and references.is_empty()
+
+
 def test_official_original_union_requires_complete_daily_book(tmp_path):
     import zipfile
     from stockagent.data.tw_futures_official_ticks import pin_official_tick_inventory, read_official_tick_day
@@ -401,7 +436,7 @@ def test_product_day_fallback_keeps_native_provenance_and_unknown_distinct_from_
     second = builder.load_bulk_minutes(collector, block_manifest, [], facts,
         prepared_entries=replay_entries, **options)
     assert any(event['stage'] == 'bulk_checkpoint_reused' for event in progress)
-    assert first[2]['source'] == 'finmind_whole_market_and_exact_product_dated_all_twd_prints_v2'
+    assert first[2]['source'] == 'finmind_whole_market_and_exact_product_dated_all_twd_prints_v3'
     assert_frame_equal(first[3], coverage)
     assert_frame_equal(first[4], events)
     for index in (0, 1, 3, 4):

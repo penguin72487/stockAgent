@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -213,16 +213,28 @@ def test_cutover_rechecks_each_independent_source_hash(tmp_path, field):
 
 
 def test_cutover_rechecks_receipted_official_calendar(tmp_path):
-    import hashlib
+    from scripts.audit_tw_day_trade_margin_replay import _verify_calendar_coverage
+    from test_tw_public_data_downloader import _write_validated_taiex_calendar
 
-    calendar = tmp_path / "calendar.parquet"
-    calendar.write_bytes(b"verified calendar")
-    digest = hashlib.sha256(calendar.read_bytes()).hexdigest()
+    session, later = date(2024, 1, 2), date(2024, 1, 3)
+    digest = _write_validated_taiex_calendar(
+        tmp_path, [session], coverage_start=session, coverage_end=later,
+    )
+    calendar = tmp_path / "twse_taiex_ohlc.parquet"
+    dates = [session.isoformat()]
+    rebuild = {"official_session_calendar": {"path": str(calendar), "sha256": digest,
+               "start_date": dates[0], "end_date": dates[0], "session_count": 1}}
+    (tmp_path / "rebuild_receipt.json").write_text(json.dumps(rebuild))
     audit = {"source_hashes": {}, "corporate_action_source_hashes": {},
-             "official_calendar_verification": {"path": str(calendar), "sha256": digest}}
-    acceptance = {"strict_intraday_audit": audit, "signal_ledger_validation": {}}
+             "official_calendar_verification": _verify_calendar_coverage(rebuild, dates, prefix=False)}
+    acceptance = {"strict_intraday_audit": audit, "signal_ledger_validation": {}, "session_dates": dates}
     promotion._revalidate_margin_sources(tmp_path, acceptance)
-    calendar.write_bytes(b"calendar changed")
+    _write_validated_taiex_calendar(
+        tmp_path, [session, later], coverage_start=session, coverage_end=later,
+    )
+    # A legitimately receipted append can be audited again, but cannot silently
+    # substitute a different generation between validation and the exchange.
+    assert _verify_calendar_coverage(rebuild, dates, prefix=False)["verified_sessions"] == 1
     with pytest.raises(RuntimeError, match="calendar.*changed"):
         promotion._revalidate_margin_sources(tmp_path, acceptance)
 
@@ -439,6 +451,23 @@ def test_drain_runs_after_validation_and_changed_benchmark_blocks_exchange(tmp_p
     with pytest.raises(RuntimeError, match="history changed after validation"):
         promotion.main(before_exchange=drain)
     assert stages == ["validated", "drained"]
+
+
+def test_expired_source_evidence_does_not_drain_live_writer(tmp_path, monkeypatch):
+    candidate = _candidate(tmp_path)
+    live = tmp_path / "live"
+    live.mkdir()
+    monkeypatch.setattr(promotion, "_validate_rebuild", lambda *a, **kw: {
+        "strict_intraday_audit": {"source_hashes": {},
+            "corporate_action_source_hashes": {str(live / "corporate.parquet"): "stale"}},
+        "signal_ledger_validation": {},
+    })
+    (live / "corporate.parquet").write_bytes(b"changed source")
+    monkeypatch.setattr(promotion, "_cutover_blockers", lambda *a, **kw: [])
+    with pytest.raises(RuntimeError, match="corporate-action source changed"):
+        promotion.main(argv=["--live-dir", str(live), "--candidate-dir", str(candidate),
+                             "--expected-market", "mode_a"],
+                       before_exchange=lambda: pytest.fail("drained with expired sources"))
 
 
 def test_validate_only_saves_proof_outside_ledgers_without_exchange(tmp_path, monkeypatch):

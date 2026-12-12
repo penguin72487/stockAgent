@@ -1,12 +1,162 @@
+from contextlib import nullcontext
+import hashlib
 import json
 from pathlib import Path
+import stat
 from types import SimpleNamespace
+import zipfile
 
 import pytest
 
 from scripts import run_prepared_stream_install_queue as queue
 from stockagent.data_sync import packed_snapshots as packed, stream_repack, temporary_e_authority
 from stockagent.data_sync.desync_snapshots import SnapshotError
+
+
+@pytest.mark.parametrize('error, size, admitted', [
+    ('PackedPublicationBusy', None, True),
+    ('_PublicationObjectCapacity', 10, True),
+    ('CapacityDeferred', 10, True),
+    ('CapacityDeferred', None, False),
+    ('CapacityDeferred', True, False),
+    ('FileNotFoundError', 10, False),
+])
+def test_closed_catalog_seal_can_advance_during_a_payload_staging_wait(error, size, admitted):
+    row = {'state':'waiting_retry', 'domain':'host_private', 'error_type':error,
+           'pending_D_object_bytes':size}
+    assert queue.catalog_seal_waiting(row) is admitted
+    assert not queue.catalog_seal_waiting({**row, 'state':'processing'})
+    assert not queue.catalog_seal_waiting({**row, 'domain':'shared'})
+
+
+@pytest.mark.parametrize('mode', ['new', 'reused', 'missing_hint', 'shared_missing_hint', 'legacy_enomem',
+                                   'blob', 'chunk', 'equal_blob_chunk'])
+def test_exact_seal_drains_during_E_capacity_wait_with_one_D_hash(tmp_path, monkeypatch, mode):
+    from scripts import run_private_subset_reuse_queue
+    from stockagent.data_sync import dataset_migration, local_migration_window, materialized_cache
+    from stockagent.data_sync.packing_checkpoint import CATALOG_SEAL_CONTRACT, SealedPackHints
+
+    public = mode == 'shared_missing_hint'
+    missing_hint = mode in {'missing_hint', 'shared_missing_hint'}
+    dataset, attempt = ('tw-shioaji-history' if public else 'finmind-free'), 'a'*32
+    source, workspace, operation, authority = (tmp_path/name for name in (
+        'data_finmind', 'workspace', 'operation', 'authority'))
+    source.mkdir()
+    (workspace/'migration/source-local-exact-repack').mkdir(parents=True)
+    stage = workspace/'build'/('packed' if public else 'private-packed')
+    stage.mkdir(parents=True)
+    packed.initialize_packed_layout(authority, node_id='test')
+    raw = b'encoded pack'
+    if missing_hint:
+        path = tmp_path/'valid.zip'
+        with zipfile.ZipFile(path, 'w') as archive:
+            member = zipfile.ZipInfo('a')
+            member.external_attr = (stat.S_IFREG | 0o644) << 16
+            archive.writestr(member, b'a')
+        raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    kind = 'blob' if mode in ('blob','chunk','equal_blob_chunk') else 'pack'
+    relative = packed._object_relpath(kind+'s', digest, '.blob' if kind=='blob' else '.zip').as_posix()
+    sealed = stage/(dataset+'-'+digest+'.sealed-'+('chunk' if mode=='chunk' else kind))
+    sealed.write_bytes(raw)
+    if mode=='equal_blob_chunk':
+        equivalent_chunk = sealed.with_suffix('.sealed-chunk')
+        equivalent_chunk.write_bytes(raw)
+    item = {'sha256':digest, 'bytes':len(raw), 'kind':'pack', 'file_count':1,
+            'logical_bytes':1, 'bucket':0, 'relpath':relative}
+    member = {'path':'a', 'kind':'file', 'size':1, 'mode':0o644,
+              'sha256':hashlib.sha256(b'a').hexdigest(),
+              'storage':{'kind':'pack', 'member':'a', 'object_sha256':digest}}
+    hints = SealedPackHints(operation/'sealed-pack-checkpoints'/dataset, authority, source, dataset)
+    if kind=='blob':
+        monkeypatch.setattr(hints.__class__, 'recover_member_rows', lambda *a: pytest.fail('loose blob passed to ZIP reader'))
+    elif not missing_hint:
+        hints.record(item, [SimpleNamespace(inventory_row=lambda: member)])
+    else:
+        monkeypatch.setattr(local_migration_window, 'restore_waiver', lambda: '1'*64)
+    row = {'state':'waiting_retry', 'domain':'shared' if public else 'host_private', 'error_type':'WorkspaceHeadroom',
+           'attempt_id':attempt, 'source':str(source), 'pending_D_object_bytes':len(raw),
+           'pending_D_object_sha256':digest}
+    assert not queue.catalog_seal_waiting({**row, 'pending_D_object_sha256':None})
+    if mode == 'missing_hint':
+        row.pop('pending_D_object_bytes')
+        row.pop('pending_D_object_sha256')
+        row['E_capacity_wait'] = {'available_bytes':0}
+    if mode == 'legacy_enomem':
+        row.pop('pending_D_object_bytes')
+        row.pop('pending_D_object_sha256')
+        row.update(error_type='OSError', error='[Errno 12] Cannot allocate memory')
+        publication = operation/'publication'/(dataset+'.json')
+        publication.parent.mkdir()
+        publication.write_text(json.dumps({'acceptance':False, 'dataset':dataset, 'attempt_id':attempt,
+            'stage':'installing_sealed_source_batch', 'batch_D_generation':digest,
+            'batch_D_encoded_bytes':len(raw), 'completed_bytes':len(raw), 'total_bytes':len(raw)}))
+    target = authority/relative
+    if mode == 'reused':
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+    hashes = []
+    readback = packed._installed_object_sha256
+    def hash_D(root, path):
+        hashes.append(path)
+        return readback(root, path)
+    monkeypatch.setattr(queue, 'ROOT', tmp_path)
+    monkeypatch.setattr(queue, 'LOCAL_WORKSPACE', workspace)
+    cold = authority if public else Path('/srv/stockagent-packed')
+    monkeypatch.setattr(queue.stream_cli, 'COLD', cold)
+    plan = {'catalog':[{'dataset':dataset,'publish':public,'source':source.name}], 'policy':{}}
+    plan_sha = dataset_migration._identity(plan)
+    (operation/'plan.json').write_text(json.dumps({
+        **plan, 'plan_sha256':plan_sha, 'contract':dataset_migration.CONTRACT}))
+    monkeypatch.setattr(run_private_subset_reuse_queue, '_current_operation',
+                        lambda _: (operation, {'plan_sha256':plan_sha, 'datasets':{dataset:row}}))
+    monkeypatch.setattr(dataset_migration, 'private_history_root', lambda *a, **kw: authority)
+    monkeypatch.setattr(dataset_migration, '_publication_write_admission', lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(dataset_migration, '_source_cold_minimum', lambda _: 0)
+    monkeypatch.setattr(queue.shutil, 'disk_usage', lambda _: SimpleNamespace(free=1024**3))
+    monkeypatch.setattr(materialized_cache, 'process_references_many', lambda *a, **kw: [])
+    monkeypatch.setattr(packed, '_installed_object_sha256', hash_D)
+    import stockagent.data_sync.dataset_version_layout as layouts
+    monkeypatch.setattr(layouts, 'version_policy', lambda _: {})
+    queue.advance_catalog_seals(workspace, cold, guard=lambda: None)
+    status = json.loads((operation/'sealed-installs'/(dataset+'.json')).read_text())
+    assert status['contract'] == CATALOG_SEAL_CONTRACT and status['state'] == 'installed'
+    assert status['attempt_id'] == attempt and status['independently_verified_D']
+    assert not sealed.exists() and target.read_bytes() == raw
+    assert hashes == [target]
+    if mode=='equal_blob_chunk':
+        assert equivalent_chunk.exists()
+        queue.advance_catalog_seals(workspace,cold,guard=lambda: None)
+        assert not equivalent_chunk.exists() and hashes==[target]
+    if kind=='blob':
+        from stockagent.data_sync.packing_checkpoint import catalog_seal_evidence
+        assert status['object_kind']=='blob' and status['hint_sha256']==digest
+        assert catalog_seal_evidence(operation,authority,dataset,attempt,digest,len(raw)) is not None
+    if missing_hint:
+        assert list(hints.landing_objects([digest]))[0][0] == item
+
+
+@pytest.mark.parametrize('change', ['attempt','dataset','phase','acceptance','hash','size','offset','foreign_pending',
+                                   'changed_error','already_installed'])
+def test_interrupted_IO_cannot_borrow_a_different_install_receipt(tmp_path, change):
+    row = {'state':'waiting_retry','domain':'host_private','attempt_id':'a'*32,
+           'error_type':'OSError','error_errno':12}
+    event = {'dataset':'local-bybit','attempt_id':'a'*32,'acceptance':False,
+             'stage':'installing_sealed_source_batch','batch_D_generation':'b'*64,
+             'batch_D_encoded_bytes':1024,'total_bytes':1024,'completed_bytes':100}
+    if change == 'foreign_pending': row['pending_D_object_sha256'] = 'c'*64
+    elif change == 'changed_error': row['error_errno'] = 5
+    elif change == 'already_installed': row['installed_D_seal'] = {'encoded_sha256':'b'*64}
+    else:
+        field, value = {'attempt':('attempt_id','d'*32),'dataset':('dataset','binance'),
+            'phase':('stage','routing_and_hashing'),'acceptance':('acceptance',True),
+            'hash':('batch_D_generation','invalid'),'size':('total_bytes',1025),'offset':('completed_bytes',1025)}[change]
+        event[field] = value
+    publication = tmp_path/'publication/local-bybit.json'
+    publication.parent.mkdir()
+    publication.write_text(json.dumps(event))
+    assert queue.bind_interrupted_catalog_seal(tmp_path,'local-bybit',row) is row
+    assert not queue.catalog_seal_waiting(row)
 
 
 def seed(workspace, name, size, *, state='retrying', sha=None):
@@ -55,6 +205,30 @@ def test_prepared_install_is_independent_and_uses_the_exact_sealed_generation(tm
     values = queue.run_once(tmp_path, tmp_path, free_bytes=queue.stream_cli.D_INSTALL_RESERVE+100,
                             runner=runner, now=lambda: 1000, code_sha='test')
     assert values[0]['state'] == 'completed'
+    assert values[0]['encoded_bytes_remaining'] == values[0]['D_shortfall_bytes'] == 0
+    assert queue.stream_cli.SEALED_COMMIT_CONTROL_BYTES <= values[0]['E_peak_growth_bytes'] < 2*1024**2
+
+
+def test_existing_D_layout_reclaims_E_ahead_of_an_unsealed_layout_check(tmp_path, monkeypatch):
+    row = seed(tmp_path, 'openbb-task-shards-local', 20)
+    row['origin'] = 'private_cold'
+    finlab = {**row, 'dataset': 'finlab-research', 'E_prepared': False}
+    upstream(tmp_path, [finlab, row])
+    monkeypatch.setattr(queue.p, 'resolve_latest_packed', lambda *a, **kw:
+                        SimpleNamespace(manifest_sha256=row['expected_manifest_sha256'], manifest={}))
+    monkeypatch.setattr(queue.retained_source_layout, 'eligible', lambda *_: True)
+
+    def run(command, **_kwargs):
+        assert command[command.index('--dataset')+1] == 'openbb-task-shards-local'
+        assert '--retain-existing-layout-only' in command
+        assert command[1].endswith('run_stream_packed_repack.py')
+        return SimpleNamespace(returncode=1, stderr='existing D physical layout cannot be confirmed')
+
+    values = queue.run_once(tmp_path, tmp_path, free_bytes=0, enable_relief=True, runner=run,
+                            now=lambda: 1000, code_sha='test')
+    assert values[0]['state'] == 'waiting'
+    assert values[1]['D_shortfall_bytes'] == 0
+    assert values[1]['error'] == 'existing_layout_unconfirmed'
 
 
 def test_foreign_head_wait_does_not_block_an_independent_prepared_install(tmp_path):
@@ -216,7 +390,7 @@ def test_foreign_head_wait_never_delays_an_e_only_recovery(tmp_path, monkeypatch
     row.update(reason='repack_foreign_head_wait', retry_after_epoch=1300)
     root = upstream(tmp_path, [row])
     monkeypatch.setattr(queue.staged_head_capacity_relief, 'E_only_pending_generations',
-                        lambda _workspace: {('first', row['expected_manifest_sha256'])})
+                        lambda _workspace, **kw: {('first', row['expected_manifest_sha256'])})
     def runner(command, on_heartbeat):
         assert command[command.index('--dataset')+1] == 'first'
         (root/'first').mkdir()
@@ -228,6 +402,8 @@ def test_foreign_head_wait_never_delays_an_e_only_recovery(tmp_path, monkeypatch
     rows = queue.run_once(tmp_path, tmp_path, free_bytes=queue.stream_cli.D_INSTALL_RESERVE+100,
                           runner=runner, now=lambda: 1000, code_sha='test')
     assert rows[0]['state'] == 'completed'
+    assert rows[0]['E_only_priority'] is True
+    assert json.loads((root/'prepared-install-queue-status.json').read_bytes())['E_only_priority_count'] == 1
 
 
 def test_committed_head_cleanup_restarts_even_after_some_E_packs_were_removed(tmp_path, monkeypatch):
@@ -574,6 +750,81 @@ def test_prepared_install_retries_a_retirement_turn_without_losing_stage(tmp_pat
     assert values[0]['state'] == 'retrying'
     assert values[0]['error'] == 'retirement_turn' and values[0]['retry_after_epoch'] == 1030
     assert (tmp_path/'migration/stream-source-repack-v1'/'first'/row['expected_manifest_sha256']/'prepared.json').is_file()
+
+
+def test_expired_contention_cooldown_does_not_make_one_generation_monopolize_the_timer(tmp_path):
+    upstream(tmp_path, [seed(tmp_path, 'first', 20), seed(tmp_path, 'second', 30)])
+    attempted = []
+
+    def runner(command, on_heartbeat):
+        attempted.append(command[command.index('--dataset') + 1])
+        on_heartbeat()
+        return SimpleNamespace(returncode=1, stderr='PackedPublicationBusy: publication owner busy: publish-retention-global.lock')
+
+    for stamp in (1000, 1067, 1134):
+        queue.run_once(tmp_path, tmp_path, free_bytes=queue.stream_cli.D_INSTALL_RESERVE+100,
+                       runner=runner, now=lambda: stamp, code_sha='test')
+
+    assert attempted == ['first', 'second', 'first']
+
+
+def test_sealed_capacity_relief_takes_a_turn_after_ready_installer_contention():
+    ready = {'dataset': 'first', 'expected_manifest_sha256': 'a'*64, 'state': 'waiting',
+             'encoded_bytes_remaining': 20, 'last_owner_contention_epoch': 1000}
+    relief = {'dataset': 'second', 'state': 'waiting_relief', 'encoded_bytes_remaining': 100}
+    assert queue.choose_candidate([ready, relief], set()) is relief
+    assert queue.choose_candidate([ready, relief], {('first', 'a'*64)}) is ready
+    ready['D_shortfall_bytes'] = 0
+    assert queue.choose_candidate([ready, relief], set(), granted=('first','a'*64)) is ready
+    assert queue.choose_candidate([ready, relief], set(), granted=('first','b'*64)) is relief
+
+
+def test_zero_D_reclaim_order_respects_existing_handoffs_and_measured_read_cost():
+    install = {'dataset': 'install', 'expected_manifest_sha256': 'a'*64, 'state': 'waiting',
+               'encoded_bytes_remaining': 9, 'D_shortfall_bytes': 0}
+    history = {'state': 'waiting', 'encoded_bytes_remaining': 0, 'E_prepared_verified': True,
+               'retire_historical_E': True, 'D_shortfall_bytes': 0, 'E_reclaimable_bytes': 100}
+    quick = dict(history, dataset='quick', D_read_bound_bytes=25, expected_manifest_sha256='b'*64)
+    slow = dict(history, dataset='slow', D_read_bound_bytes=50, expected_manifest_sha256='c'*64)
+    blocked = dict(install, dataset='blocked', state='waiting_capacity')
+    rows = [install, slow, blocked, quick]
+    assert queue.ordered_candidates(rows, set()) == [quick, slow, install]
+    assert queue.ordered_candidates(rows, set(), granted=('install','a'*64)) == [install, quick, slow]
+    assert queue.ordered_candidates(rows, {('install','a'*64)}) == [install]
+
+
+def test_prepared_turn_is_fresh_exact_and_bound_to_measured_D_capacity(tmp_path):
+    path = tmp_path/'capacity.json'
+    result = {'contract':'stockagent.archive_return_capacity_recovery.v1', 'state':'runway_funded',
+               'prepared_install_ready':True, 'observed_at_epoch':1000,
+               'prepared_dataset':'sealed', 'prepared_manifest_sha256':'a'*64,
+               'D_free_bytes':250, 'prepared_required_free_bytes':250}
+    path.write_text(json.dumps(result))
+    assert queue.prepared_install_turn(1001, path=path) == ('sealed','a'*64)
+    assert queue.prepared_install_turn(1091, path=path) is None
+    path.write_text(json.dumps({**result, 'D_free_bytes':249}))
+    assert queue.prepared_install_turn(1001, path=path) is None
+
+
+def test_capacity_owner_yields_one_exact_relief_assessment_without_granting_an_install(tmp_path):
+    path=tmp_path/'capacity.json'
+    receipt={'contract':'stockagent.archive_return_capacity_recovery.v1','state':'verified','observed_at_epoch':1000,
+        'prepared_dataset':'fund','prepared_manifest_sha256':'a'*64,'prepared_install_ready':False,'prepared_relief_turn':True,
+        'D_free_bytes':100,'prepared_required_free_bytes':150,'prepared_shortfall_bytes':50}
+    path.write_text(json.dumps(receipt))
+    assert queue.prepared_install_turn(1001,path=path) is None
+    grant=queue.prepared_install_turn(1001,path=path,relief=True)
+    assert grant==('fund','a'*64,1000)
+    fixed={'dataset':'fund','expected_manifest_sha256':'a'*64,'state':'waiting_relief','encoded_bytes_remaining':50,
+           'E_prepared_verified':True,'E_temporary_authority_ready':True,'last_owner_contention_epoch':999}
+    other={'dataset':'other','expected_manifest_sha256':'b'*64,'state':'waiting','encoded_bytes_remaining':1}
+    assert queue.ordered_candidates([other,fixed],set(),relief_grant=grant)[0] is fixed
+    for fields in ({'last_owner_contention_epoch':1001},{'E_temporary_authority_ready':False},{'expected_manifest_sha256':'c'*64}):
+        assert queue.ordered_candidates([other,{**fixed,**fields}],set(),relief_grant=grant)[0] is other
+    assert queue.ordered_candidates([other,fixed],{('other','b'*64)},relief_grant=grant)==[other]
+    for change in ({'observed_at_epoch':909},{'prepared_shortfall_bytes':51},{'state':'encoding'}):
+        path.write_text(json.dumps({**receipt,**change}))
+        assert queue.prepared_install_turn(1001,path=path,relief=True) is None
 
 
 def test_blocked_integrity_mismatch_is_never_discovered_as_ready(tmp_path):

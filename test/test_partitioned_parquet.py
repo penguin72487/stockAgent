@@ -50,6 +50,63 @@ def test_legacy_reader_keeps_values_schema_and_identity(tmp_path):
     assert parts.discover_sources(tmp_path) == [path]
 
 
+@pytest.mark.parametrize('manifest', [False, True])
+def test_projected_read_stream_and_logical_footers_keep_source_metadata(tmp_path, manifest):
+    value = table().replace_schema_metadata({b'source': b'literal-original-metadata'})
+    path = tmp_path / 'history.parquet'
+    if manifest:
+        write(path, value, period='rows', date_column=None, partition_rows=2)
+    else:
+        pq.write_table(value, path, row_group_size=2)
+    with parts.ParquetSource(path) as source:
+        same(source.read(columns=['value'], use_threads=False), value.select(['value']))
+        batch_values = list(source.iter_batches(batch_size=1, use_threads=False))
+        same(pa.Table.from_batches(batch_values), value)
+        footer = source.metadata
+        assert footer.num_rows == value.num_rows and footer.num_columns == value.num_columns
+        assert sum(footer.row_group(n).num_rows for n in range(footer.num_row_groups)) == value.num_rows
+        # Building a logical footer must never mutate a reused physical one.
+        same(source.table(), value)
+        with pytest.raises(IndexError):
+            footer.row_group(footer.num_row_groups)
+
+
+def test_empty_manifest_keeps_schema_only_footer_without_a_payload(tmp_path):
+    value = table().slice(0, 0)
+    result = write(tmp_path / 'empty.parquet', value, period='rows', date_column=None, partition_rows=2)
+    with parts.ParquetSource(result['immutable_manifest']) as source:
+        assert not source.members
+        assert source.metadata.num_rows == source.metadata.num_row_groups == 0
+        assert source.metadata.num_columns == value.num_columns
+        same(source.read(), value)
+        assert list(source.iter_batches()) == []
+
+
+@pytest.mark.parametrize('sealed', [False, True])
+def test_lineage_expands_every_member_for_live_and_sealed_generations(tmp_path, sealed):
+    value = table()
+    first = write(tmp_path / 'history.parquet', value,
+                  period='rows', date_column=None, partition_rows=2)
+    path = Path(first['immutable_manifest'] if sealed else first['manifest'])
+    with parts.ParquetSource(path) as source:
+        expected = sorted([path, *source.members])
+        member = source.members[0]
+    # Pinning a sealed prior generation must include its actual old members,
+    # even after the live pointer advances to another source observation.
+    if sealed:
+        write(tmp_path / 'history.parquet', table(values=[1., 2., 3.]),
+              period='rows', date_column=None, partition_rows=2)
+    assert parts.source_paths([path]) == expected
+    assert member in parts.source_paths([path])
+    mode = member.stat().st_mode
+    member.chmod(0o600)
+    raw = member.read_bytes()
+    member.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    member.chmod(mode)
+    with pytest.raises(ValueError, match='content proof mismatch'):
+        parts.source_paths([path])
+
+
 @pytest.mark.parametrize("rows", [False, True])
 def test_same_snapshot_reuses_verified_footers_and_closes_owned_readers(tmp_path, monkeypatch, rows):
     path = tmp_path / "source.parquet"
@@ -74,7 +131,7 @@ def test_same_snapshot_reuses_verified_footers_and_closes_owned_readers(tmp_path
             self.record["closed"] = True
 
     monkeypatch.setattr(pq, "ParquetFile", ObservedFile)
-    with parts.ParquetSource(path) as source:
+    with parts.ParquetSource(path,verify_cache=False) as source:
         assert len(observations) == len(source.members)
         assert all(row["closed"] and row["metadata"] is None for row in observations)
         same(source.table(), value)
@@ -86,6 +143,33 @@ def test_same_snapshot_reuses_verified_footers_and_closes_owned_readers(tmp_path
         assert all(row["metadata"] is stored[row["path"]] and row["closed"] for row in reads)
     # Returned Arrow buffers must survive closing every owned mmap reader.
     same(parts.read_table(path), value)
+
+
+def test_member_proof_cache_keeps_full_generation_fences_and_uncached_readback(tmp_path,monkeypatch):
+    path = tmp_path/'source.parquet'
+    write(path,table(),period='rows',date_column=None,partition_rows=2)
+    parts.clear_source_validation_cache()
+    original = parts.stable_payload_hash
+    calls = []
+    def measured(path,before):
+        calls.append(path)
+        return original(path,before)
+    monkeypatch.setattr(parts,'stable_payload_hash',measured)
+    with parts.ParquetSource(path) as source:
+        count = len(source.members)
+        member = source.members[0]
+    assert len(calls) == count
+    with parts.ParquetSource(path):
+        pass
+    assert len(calls) == count
+    with parts.ParquetSource(path,verify_cache=False):
+        pass
+    assert len(calls) == 2*count
+    before = member.stat();raw=member.read_bytes()
+    member.chmod(0o600);member.write_bytes(raw[:-1]+bytes([raw[-1]^1]));member.chmod(0o444)
+    os.utime(member,ns=(before.st_atime_ns,before.st_mtime_ns))
+    with pytest.raises(ValueError,match='content proof mismatch'):
+        parts.ParquetSource(path)
 
 
 def test_partition_decode_failure_closes_the_reader_and_preserves_generation(tmp_path, monkeypatch):
@@ -205,10 +289,16 @@ def test_generation_only_legacy_discovery_avoids_per_member_path_resolution(tmp_
         path.write_bytes(b"generation proof does not decode legacy data")
     generations = {str(path): (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
                    for path in paths for s in [path.stat()]}
-    def no_resolve(*_args, **_kwargs):
+    original_resolve=Path.resolve
+    resolved_roots=[]
+    def no_resolve(path,*args,**kwargs):
+        if path == tmp_path:
+            resolved_roots.append(path)
+            return original_resolve(path,*args,**kwargs)
         pytest.fail("legacy directory discovery must not resolve every path")
     monkeypatch.setattr(Path, "resolve", no_resolve)
     assert dict(_parquet_source_generations(feature_roots=(tmp_path,))) == generations
+    assert len(resolved_roots)<=1  # One root trust check, never one per member.
 
 
 def test_partition_roundtrip_projection_filter_tail_metadata(tmp_path):
@@ -293,6 +383,48 @@ def test_ordered_rows_reuse_closed_members_and_read_old_sealed_generation(tmp_pa
              _ordered_rows().select(["source_index", "raw"]).slice(3))
         assert source.scan().collect().to_dicts()[0]["source_index"] == "2024-Q4"
         assert result["current_payload_bytes"] == sum(p.stat().st_size for p in source.members)
+
+
+@pytest.mark.parametrize('legacy_hardlink', [False, True])
+def test_pinned_generation_remains_readable_while_live_head_advances(tmp_path, legacy_hardlink):
+    path, original = tmp_path / 'raw.parquet', _ordered_rows().slice(0, 3)
+    first = _write_rows(path, original)
+    archive, pointer = Path(first['immutable_manifest']), Path(first['manifest'])
+    assert archive.stat().st_ino != pointer.stat().st_ino
+    if legacy_hardlink:
+        pointer.unlink()
+        os.link(archive, pointer)  # Reproduce an actual pre-upgrade head.
+    with parts.ParquetSource(archive) as pinned:
+        moving = parts.ParquetSource(pointer)  # Owns no open file handles.
+        before = parts.payload_info(archive)
+        _write_rows(path, _ordered_rows())
+        same(pinned.read(), original)
+        assert archive.stat().st_ino == before['inode']
+        if not legacy_hardlink:
+            assert parts.payload_info(archive) == before
+        with pytest.raises(ValueError, match='pointer changed'):
+            moving.read()
+        same(pinned.table(), original)
+
+
+def test_legacy_head_unlink_does_not_hide_changed_archive_bytes(tmp_path):
+    path = tmp_path / 'raw.parquet'
+    first = _write_rows(path, _ordered_rows().slice(0, 3))
+    archive, pointer = Path(first['immutable_manifest']), Path(first['manifest'])
+    pointer.unlink()
+    os.link(archive, pointer)
+    pinned = parts.ParquetSource(archive)
+    before = archive.stat()
+    _write_rows(path, _ordered_rows())
+    raw = archive.read_bytes()
+    # An owner can mutate readonly files. Preserve size/mtime/mode so only the
+    # otherwise permitted legacy ctime/link transition remains apparent.
+    archive.chmod(0o600)
+    archive.write_bytes(raw[:-2] + bytes([raw[-2] ^ 1]) + raw[-1:])
+    archive.chmod(before.st_mode)
+    os.utime(archive, ns=(before.st_atime_ns, before.st_mtime_ns))
+    with pytest.raises(ValueError, match='pointer changed'):
+        pinned.verify()
 
 
 def test_ordered_rows_correction_shrink_and_noop_keep_exact_history(tmp_path):
@@ -433,7 +565,9 @@ def test_append_capacity_estimate_counts_new_partitions_without_rewriting_histor
     appended = pa.concat_tables([original, pa.table({"v": [123.0]})])
     result = parts.write_partitioned_table(appended, path, **options)
     assert result["written_rows"] == 1 and result["reused_rows"] == original.num_rows
-    assert reservations == [3 * 8 + 2 * parts.MAX_MANIFEST_BYTES + 512 * 1024]
+    # Include the independent durable head as well as archive preparation;
+    # unchanged historical payload still contributes no write reservation.
+    assert reservations == [3 * 8 + 3 * parts.MAX_MANIFEST_BYTES + 512 * 1024]
     same(parts.read_table(path), appended)
 
 
@@ -557,7 +691,13 @@ def test_ambiguous_legacy_copy_cannot_hide_new_manifest(tmp_path):
         parts.resolve_source(parts.manifest_path(path))
 
 
-def test_snapshot_fences_pointer_and_member_changes(tmp_path):
+def test_snapshot_fences_pointer_and_member_changes(tmp_path,monkeypatch):
+    # This fixture exercises source generations. Unrelated live service mounts
+    # must not turn its temporary directory write into a capacity retry.
+    # Nested/change-of-mount admission has its own cache-capacity tests.
+    from stockagent.data_sync import cache_capacity
+    mounts=cache_capacity._mountinfo()
+    monkeypatch.setattr(cache_capacity,'_mountinfo',lambda:mounts)
     path = tmp_path / "x.parquet"
     write(path, table())
     snapshot = parts.ParquetSource(path)

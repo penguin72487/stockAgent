@@ -85,6 +85,23 @@ def test_invalid_or_wrong_contract_cache_falls_back_to_verification(tmp_path):
         assert integrity.read_verification_cache(path) == {}
 
 
+def test_bounded_writer_keeps_complete_recent_proofs_in_the_reader_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(integrity, "MAX_VERIFICATION_CACHE_BYTES", 400)
+    path = tmp_path / "proof.json"
+    binding = [0] * 10 + [int(time.time() // 86400)]
+    files = {
+        "older": {"binding": binding, "members": [["previous" * 50, binding]]},
+        "已驗證": binding,
+        "latest": {"binding": binding, "members": [["current", binding]]},
+    }
+    assert integrity.write_verification_cache(path, files)
+    assert path.stat().st_size <= integrity.MAX_VERIFICATION_CACHE_BYTES
+    assert integrity.read_verification_cache(path) == {key: files[key] for key in ("已驗證", "latest")}
+    inode = path.stat().st_ino
+    assert integrity.write_verification_cache(path, files)
+    assert path.stat().st_ino == inode
+
+
 def test_read_only_finlab_check_does_not_persist_metadata(tmp_path, monkeypatch):
     from scripts import download_finlab_history as finlab
     from finlab import data
@@ -96,3 +113,27 @@ def test_read_only_finlab_check_does_not_persist_metadata(tmp_path, monkeypatch)
     assert not (tmp_path / 'local_integrity_cache.json').exists()
     assert finlab.persist_local_integrity_cache(tmp_path)
     assert (tmp_path / 'local_integrity_cache.json').is_file()
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX cache writer lock')
+def test_interrupted_or_concurrent_cache_write_never_replaces_a_good_proof(tmp_path, monkeypatch):
+    import fcntl
+
+    target = tmp_path / 'local_integrity_cache.json'
+    pending = tmp_path / '.local_integrity_cache.json.pending'
+    proof = [0] * 10 + [int(time.time() // 86400)]
+    assert integrity.write_verification_cache(target, {'one': proof})
+    pending.write_bytes(b'previous interrupted or partial write')
+    pending.chmod(0o600)
+    with (tmp_path / '.local_integrity_cache.json.writer.lock').open('r+b') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert not integrity.write_verification_cache(target, {'two': proof})
+        assert integrity.read_verification_cache(target) == {'one': proof}
+    assert integrity.write_verification_cache(target, {'two': proof})
+    assert not pending.exists()
+    assert integrity.read_verification_cache(target) == {'two': proof}
+    other = tmp_path / 'independent'
+    other.write_bytes(b'source bytes')
+    pending.symlink_to(other)
+    assert not integrity.write_verification_cache(target, {'three': proof})
+    assert other.read_bytes() == b'source bytes'

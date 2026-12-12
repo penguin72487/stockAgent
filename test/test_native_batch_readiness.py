@@ -103,8 +103,9 @@ def test_batch_sends_metadata_only_after_exact_ready_and_bounds_read_only_retry(
         assert not launched[0].communicated and launched[0].terminated
         assert launched[1].communicated
     else:
-        with pytest.raises(SnapshotError, match='Native batch failed'):
+        with pytest.raises(SnapshotError, match='Native batch failed') as info:
             native._batch(configs)
+        assert isinstance(info.value, native.NativeReadStartupUnavailable) == (failure == 'empty-exhausted')
         assert len(launched) == (3 if failure == 'empty-exhausted' else 1)
         assert all(not process.communicated and process.terminated for process in launched)
     assert len({process.token for process in launched}) == len(launched)

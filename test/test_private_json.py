@@ -10,6 +10,50 @@ import pytest
 from stockagent import private_json
 
 
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("strict", [True, False])
+def test_private_signal_codec_preserves_bits_unbounded_ints_and_insertion_order(monkeypatch, native, strict):
+    if not native:
+        monkeypatch.setattr(private_json, "_native", None)
+    rng = random.Random(20261115)
+    floats = [-0., 0., 5e-324, -5e-324, 1e-7, 1e300]
+    for _ in range(2048):
+        number = struct.unpack("!d", rng.getrandbits(64).to_bytes(8, "big"))[0]
+        if math.isfinite(number):
+            floats.append(number)
+    value = {"z": {"名稱": "台股😀\u2028", "floats": floats},
+             "a": [2**128, -(2**128), 2**53 + 1], "tuple": (None, False, "0001")}
+    observed = json.loads(private_json.compact_plain_bytes(value, allow_nan=not strict))
+    assert list(observed) == list(value)
+    assert observed["a"] == value["a"] and all(type(x) is int for x in observed["a"])
+    assert observed["tuple"] == list(value["tuple"])
+    assert observed["z"]["名稱"] == value["z"]["名稱"]
+    assert [struct.pack("!d", x) for x in observed["z"]["floats"]] == [struct.pack("!d", x) for x in floats]
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_private_signal_codec_keeps_nonfinite_policy_and_original_errors(monkeypatch, native):
+    if not native:
+        monkeypatch.setattr(private_json, "_native", None)
+    for value in (float("nan"), float("inf"), -float("inf")):
+        data = {"price": value}
+        assert private_json.compact_plain_bytes(data) == json.dumps(
+            data, ensure_ascii=False, separators=(",", ":")).encode()
+        with pytest.raises(ValueError):
+            private_json.compact_plain_bytes(data, allow_nan=False)
+    cycle = []
+    cycle.append(cycle)
+    for value in (cycle, {"x": b"not JSON"}, {"x": "\ud800"}):
+        try:
+            json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+        except (TypeError, ValueError, UnicodeEncodeError) as expected:
+            with pytest.raises(type(expected)) as observed:
+                private_json.compact_plain_bytes(value)
+            assert str(observed.value) == str(expected)
+        else:
+            pytest.fail("fixture must retain its original failure")
+
+
 def test_exact_key_type_scan_matches_legacy_without_custom_metaclass_effects():
     class HashMustNotRun(type):
         def __hash__(self):

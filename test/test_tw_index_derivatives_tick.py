@@ -168,7 +168,8 @@ def test_normalizer_projects_columns_and_keeps_full_read_moments(tmp_path, monke
     scale = np.where(scale > 1e-6, scale, 1.0)
     read = pl.read_parquet
     selected = []
-    def projected(path, *, columns):
+    def projected(path, *, columns, n_rows=None):
+        assert n_rows is None
         assert "unused_provenance" not in columns
         assert not any("bid" in name or "ask" in name for name in columns if name not in TICK_FEATURE_COLUMNS)
         selected.append(columns)
@@ -719,6 +720,88 @@ def test_option_ruin_is_absorbing() -> None:
     )
     assert not still_ruined.state.alive.item()
     torch.testing.assert_close(still_ruined.state.contracts, torch.zeros(2))
+
+
+def _option_account_step(state, **overrides):
+    bids, bid_volumes, asks, ask_volumes = _option_depth()
+    arguments = dict(target_weights=torch.zeros(2), tradable_mask=torch.zeros(2,dtype=torch.bool),
+        bid_prices=bids, bid_volumes=bid_volumes, ask_prices=asks, ask_volumes=ask_volumes,
+        next_bid_prices=bids, next_ask_prices=asks, underlying_price=20_000., strike_price=20_000.,
+        allow_option_short=True, fixed_fee_per_contract_per_side_twd=0., transaction_tax_rate=0.,
+        slippage_points_per_side=0.)
+    return execute_option_tick_target(state, **(arguments | overrides))
+
+
+def test_option_short_margin_uses_cash_balance_without_counting_premium_twice():
+    from stockagent.backtest.tw_index_derivatives_tick import OptionTickState
+    bids, _, asks, _ = _option_depth()
+    cash = torch.tensor(195_000.)
+    state = OptionTickState(cash=cash, equity=cash-asks[0,0]*50.,
+        contracts=torch.tensor([-1.,0.]),alive=torch.tensor(True))
+    step = _option_account_step(state)
+    assert step.initial_margin_required > state.equity
+    assert step.initial_margin_required < state.cash
+    assert step.net_return.item() == pytest.approx(0.)
+    torch.testing.assert_close(step.state.contracts,state.contracts)
+
+
+def test_option_account_includes_the_gap_from_its_previous_mark():
+    from stockagent.backtest.tw_index_derivatives_tick import OptionTickState
+    state = OptionTickState(cash=torch.tensor(90_000.),equity=torch.tensor(100_000.),
+        contracts=torch.tensor([1.,0.]),alive=torch.tensor(True))
+    bids, _, asks, _ = _option_depth(call_bid=210.,call_ask=212.)
+    step = _option_account_step(state,bid_prices=bids,ask_prices=asks,
+        next_bid_prices=bids+2.,next_ask_prices=asks+2.)
+    assert step.state.cash.item() == 90_000.
+    assert step.state.equity.item() == 100_600.
+    assert step.gross_pnl.item() == 600.
+    assert step.net_return.item() == pytest.approx(.006,abs=1e-7)
+
+
+def test_option_gap_default_cannot_recover_from_a_later_quote():
+    from stockagent.backtest.tw_index_derivatives_tick import OptionTickState
+    state = OptionTickState(cash=torch.tensor(6_000.),equity=torch.tensor(1_000.),
+        contracts=torch.tensor([-1.,0.]),alive=torch.tensor(True))
+    bids, _, asks, _ = _option_depth(call_bid=199.,call_ask=201.)
+    next_bids, _, next_asks, _ = _option_depth(call_bid=9.,call_ask=11.)
+    step = _option_account_step(state,bid_prices=bids,ask_prices=asks,
+        next_bid_prices=next_bids,next_ask_prices=next_asks)
+    assert not step.state.alive.item() and step.state.equity.item() == -4_050.
+    assert step.net_return.item() == pytest.approx(-5.05)
+    torch.testing.assert_close(step.state.contracts,torch.zeros(2))
+
+
+@pytest.mark.parametrize('side',['current','next'])
+def test_missing_option_valuation_is_not_a_zero_or_a_causal_trading_filter(side):
+    from stockagent.backtest.tw_index_derivatives_tick import OptionTickState
+    state = OptionTickState(cash=torch.tensor(90_000.),equity=torch.tensor(100_000.),
+        contracts=torch.tensor([1.,0.]),alive=torch.tensor(True))
+    bids, _, _, _ = _option_depth()
+    bids[0,0] = float('nan')
+    name = 'bid_prices' if side=='current' else 'next_bid_prices'
+    with pytest.raises(RuntimeError,match='valuation'):
+        _option_account_step(state,**{name:bids})
+
+
+def test_future_missing_quote_cannot_silently_cancel_a_current_valid_order():
+    state = initialize_option_tick_state(initial_equity=100_000.,device='cpu')
+    bids, _, _, _ = _option_depth()
+    bids[0,0] = float('nan')
+    with pytest.raises(RuntimeError,match='next-side valuation'):
+        _option_account_step(state,target_weights=torch.tensor([.1,0.]),
+            tradable_mask=torch.ones(2,dtype=torch.bool),next_bid_prices=bids)
+    # No held exposure needs no invented future quote.
+    flat = _option_account_step(state,next_bid_prices=bids)
+    assert flat.state.equity.item() == 100_000.
+
+
+def test_option_terminal_flatten_rejects_insufficient_observed_depth():
+    from stockagent.backtest.tw_index_derivatives_tick import OptionTickState
+    state = OptionTickState(cash=torch.tensor(90_000.),equity=torch.tensor(100_000.),
+        contracts=torch.tensor([1.,0.]),alive=torch.tensor(True))
+    with pytest.raises(RuntimeError,match='terminal flatten'):
+        _option_account_step(state,tradable_mask=torch.ones(2,dtype=torch.bool),
+            bid_volumes=torch.full((2,5),.01),force_flat=True)
 
 
 def test_tick_walk_forward_uses_only_past_dates_for_training() -> None:

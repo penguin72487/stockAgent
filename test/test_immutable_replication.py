@@ -1,4 +1,6 @@
 import json
+import ctypes
+import errno
 import os
 import shutil
 from pathlib import Path
@@ -6,6 +8,49 @@ import pytest
 
 from stockagent.data_sync.immutable_replication import digest, replicate, seal, verify
 from stockagent.data_sync import immutable_replication as immutable
+
+
+def test_atomic_read_open_combines_full_path_guard_and_nonblocking_read(tmp_path, monkeypatch):
+    path = tmp_path/'control'
+    path.write_bytes(b'original')
+    calls = []
+    def syscall(number, dfd, target, how, size):
+        assert (number.value,dfd.value,target.value,size.value) == (437,-100,os.fsencode(path),24)
+        assert how._obj.resolve == 4 and how._obj.mode == 0
+        assert how._obj.flags == os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW
+        calls.append(how._obj.flags)
+        if len(calls)==1:
+            ctypes.set_errno(errno.EINTR)
+            return -1
+        return os.open(path, how._obj.flags)
+    monkeypatch.setattr(immutable, '_OPENAT2', syscall)
+    with os.fdopen(immutable.open_readonly_no_symlinks(path),'rb') as fd:
+        after = tmp_path/'next'
+        after.write_bytes(b'replaced')
+        after.replace(path)
+        assert fd.read() == b'original'
+    assert len(calls)==2
+
+
+@pytest.mark.parametrize('error', [errno.ENOSYS,errno.EINVAL,errno.EPERM,errno.ENOENT,errno.ELOOP])
+def test_atomic_read_open_keeps_capability_and_file_errors_distinct(tmp_path, monkeypatch, error):
+    path = tmp_path/'file'
+    path.write_bytes(b'control')
+    def unavailable(*args):
+        ctypes.set_errno(error)
+        return -1
+    monkeypatch.setattr(immutable, '_OPENAT2', unavailable)
+    if error in {errno.ENOENT,errno.ELOOP}:
+        with pytest.raises(OSError) as failure:
+            immutable.open_readonly_no_symlinks(path)
+        assert failure.value.errno == error and immutable._OPENAT2 is unavailable
+    else:
+        with os.fdopen(immutable.open_readonly_no_symlinks(path),'rb') as fd:
+            assert fd.read() == b'control'
+        assert immutable._OPENAT2 is None
+        (tmp_path/'loop').symlink_to(tmp_path, target_is_directory=True)
+        with pytest.raises(ValueError,match='redirected'):
+            immutable.open_readonly_no_symlinks(tmp_path/'loop/file')
 
 
 @pytest.fixture

@@ -32,10 +32,53 @@ from stockagent.live.quote_provider import (
 @pytest.fixture(autouse=True)
 def _isolate_opening_quote_receipts(monkeypatch, tmp_path):
     monkeypatch.setenv("STOCKAGENT_TW_OPENING_SNAPSHOT_ROOT", str(tmp_path / "opening_receipts"))
+    monkeypatch.setattr(quote_provider, "_TW_MIS_SERVER_RETRY_PROOF", None)
     monkeypatch.setattr(quote_provider, "_SHIOAJI_HISTORY_REQUEST_TIMES", deque())
     # Source parsing tests exercise the after-session path independently of
     # the machine's wall clock; intraday deferral has its own explicit tests.
     monkeypatch.setattr(quote_provider, "_defer_live_0901_history", lambda *_a, **_kw: False)
+
+
+def test_open_capacity_proxy_reads_only_confirmed_same_generation_trade_facts(tmp_path, monkeypatch):
+    from stockagent.data import tw_current_trading_universe as universe
+
+    now = datetime(2026, 11, 25, 9, 12, tzinfo=ZoneInfo("Asia/Taipei"))
+    day = now.date().isoformat()
+    start = now.replace(minute=0, second=1)
+    stamp = int(start.timestamp() * 1000)
+    path = quote_provider._tw_mis_opening_receipt_path(day)
+    path.parent.mkdir()
+    symbols = {"2330", "2317", "2454", "2303", "0050", "5392", "6725"}
+    monkeypatch.setattr(universe, "load_current_universe", lambda requested_day: {
+        "session_date": requested_day, "fingerprint": "scope",
+        "records": [{"symbol": symbol, "trading_status": (
+            "listing_halted" if symbol == "6725" else "listed_for_regular_trading")} for symbol in sorted(symbols)],
+    })
+    valid = {"available": True, "open_prices": 100., "volumes": 1.,
+             "open_source": "twse_tpex:mis", "open_timestamp_ms": stamp, "timestamp_ms": stamp + 1,
+             "bid_prices": 98., "ask_prices": 109.}
+    receipt = {"schema_version": 4, "session_date": day, "parquet_root": str(tmp_path),
+        "captured_at_taipei": now.isoformat(), "official_trading_universe": {
+            "fingerprint": "scope", "session_date": day,
+        }, "requested_symbols": sorted(symbols), "rows": {
+            "2330": valid, "2317": valid | {"volumes": 0},
+            "2454": valid | {"opening_conflicts": [{"price": 97.}]},
+            "2303": valid | {"open_timestamp_ms": 0},
+            "0050": valid | {"simtrade": True},
+            "5392": valid | {"timestamp_ms": int(now.timestamp() * 1000) + 1},
+            "6725": valid,
+        }}
+    path.write_text(json.dumps(receipt))
+    facts = quote_provider.read_stock_open_capacity_references(symbols, observed=now, parquet_root=tmp_path)
+    assert facts.keys() == {"2330"}
+    assert facts["2330"]["price"] == 100
+    assert "bid_prices" not in facts["2330"] and "ask_prices" not in facts["2330"]
+    assert facts["2330"]["source_open_observation_at"] == start.isoformat()
+    assert not quote_provider.read_stock_open_capacity_references(symbols, observed=now,
+                                                                 parquet_root=tmp_path / "other")
+    receipt["official_trading_universe"]["fingerprint"] = "other"
+    path.write_text(json.dumps(receipt))
+    assert not quote_provider.read_stock_open_capacity_references(symbols, observed=now, parquet_root=tmp_path)
 
 
 def test_symbol_yahoo_map_derives_suffix_from_official_venue(tmp_path) -> None:
@@ -934,13 +977,17 @@ def test_mis_failed_requests_keep_safe_transport_evidence(monkeypatch, tmp_path)
     assert not np.isfinite(snapshot.open_prices).any()
 
 
-def test_mis_timeout_burst_defers_unsent_scope_instead_of_waiting_every_wave(monkeypatch, tmp_path):
+@pytest.mark.parametrize("server_status", [None, 500, 502, 503, 504])
+def test_mis_timeout_burst_defers_unsent_scope_instead_of_waiting_every_wave(monkeypatch, tmp_path, server_status):
     symbols = [f"{index:04d}" for index in range(2301)]
     monkeypatch.setattr(quote_provider, "_tw_mis_candidates", lambda symbol, _yahoo: [f"tse_{symbol}.tw"])
     class TimeoutSession:
         def __init__(self):
             self.headers = {}
         def get(self, *_args, **_kwargs):
+            if server_status is not None:
+                response = type("Refused", (), {"status_code": server_status, "headers": {"Retry-After": "120"}})()
+                raise quote_provider.requests.HTTPError(response=response)
             raise quote_provider.requests.ReadTimeout("private URL must not persist")
         def close(self):
             pass
@@ -950,10 +997,17 @@ def test_mis_timeout_burst_defers_unsent_scope_instead_of_waiting_every_wave(mon
         on_progress=lambda *_args: None)
     timing = snapshot.transport_timing
     assert timing["mis_dispatch_stopped"]
-    assert timing["mis_dispatch_stop_reason"] == "consecutive_transport_failures"
-    assert timing["mis_request_count"] == 4
-    assert timing["mis_deferred_channel_count"] == 2301 - 4 * 80
+    if server_status is None:
+        assert timing["mis_dispatch_stop_reason"] == "consecutive_transport_failures"
+        assert timing["mis_request_count"] == 4
+    else:
+        assert timing["mis_dispatch_stop_reason"] == "server_retry_after"
+        assert 1 <= timing["mis_request_count"] <= 4
+    assert timing["mis_deferred_channel_count"] == 2301 - timing["mis_request_count"] * 80
+    assert len(timing["mis_unsubmitted_symbols"]) == timing["mis_deferred_channel_count"]
     assert timing["mis_retry_rounds"] == 0
+    if server_status is not None:
+        assert timing["mis_http_retry_after_seconds"] == 120.
     assert snapshot.requested_count == 2301 and snapshot.available_count == 0
     assert "private URL" not in str(timing)
     assert all(row["failure_phase"] == "connect_tls_or_response_headers" for row in timing["mis_requests"])

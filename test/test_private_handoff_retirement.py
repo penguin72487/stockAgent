@@ -110,7 +110,8 @@ def test_private_retirement_keeps_a_fixed_source_link_dependency(tmp_path, monke
     assert retirement.retire(cold, stage, receipt, apply=True, **options)['state'] == 'completed'
 
 
-def test_pending_parent_preparation_protects_sqlite_state_before_manifest_commit(tmp_path):
+@pytest.mark.parametrize('refreshing', [False, True])
+def test_pending_parent_preparation_protects_sqlite_state_before_manifest_commit(tmp_path, refreshing):
     parent, relative = 'local-fixture', 'state/queue.sqlite3'
     dataset = parent+'-state-'+hashlib.sha256(relative.encode()).hexdigest()[:12]
     cold, control = tmp_path/'D-private', tmp_path/'control'
@@ -118,7 +119,16 @@ def test_pending_parent_preparation_protects_sqlite_state_before_manifest_commit
     (operation/'preparations').mkdir(parents=True)
     (control/'current.json').write_text(json.dumps({'contract': 'all_catalog_incremental_migration_v1',
         'operation_directory': str(operation)}))
-    path = operation/'preparations'/(parent+'.json')
+    root = operation
+    if refreshing:
+        history = operation/'freshness-history'/parent
+        root = history/('c'*64)
+        (root/'preparations').mkdir(parents=True)
+        root.with_suffix('.json').write_text('{}')
+        (operation/'progress.json').write_text(json.dumps({'contract': 'all_catalog_incremental_migration_v1',
+            'datasets':{parent:{'freshness_refresh':{'contract':'stockagent.whole_root_refresh.v1',
+                'previous_receipt':str(root.with_suffix('.json'))}}}}))
+    path = root/'preparations'/(parent+'.json')
     value = {'contract': 'all_catalog_incremental_migration_v1', 'dataset': parent, 'state': 'prepared',
         'sqlite_states': [{'source_relative': relative, 'dataset': dataset,
             'snapshot_id': 'fixed-observation', 'manifest_sha256': 'a'*64}]}
@@ -129,6 +139,42 @@ def test_pending_parent_preparation_protects_sqlite_state_before_manifest_commit
     path.write_text(json.dumps(value))
     with pytest.raises(SnapshotError, match='dependency source differs'):
         retirement._pending_preparation_protections(cold, dataset, **options)
+
+
+def test_physical_sqlite_successor_keeps_parent_binding_and_both_observations_readable(tmp_path, monkeypatch):
+    from scripts.run_source_local_repack_queue import frozen_sqlite_layout_can_advance
+    source, cold, stage = tmp_path/'snapshot', tmp_path/'private', tmp_path/'E-stage'
+    source.mkdir()
+    original = b'fixed SQLite backup observation\x00' * 32
+    (source/'snapshot.sqlite3').write_bytes(original)
+    relative = 'state/queue.sqlite3'
+    name = 'parent-state-'+hashlib.sha256(relative.encode()).hexdigest()[:12]
+    meta = {'role': 'private_consistent_sqlite_state', 'source_relative': 'state/queue.sqlite3',
+            'shared_export': 'false', 'nas_export': 'false'}
+    monkeypatch.setattr(packed, '_notify_packed_publication', lambda *_a, **_kw: None)
+    old = packed.publish_packed_snapshot(cold, name, source, node_id='test', metadata=meta)
+    binding = {'dataset': name, 'snapshot_id': old.manifest['snapshot_id'],
+               'manifest_sha256': old.manifest_sha256, 'source_relative': meta['source_relative']}
+    parent = packed.publish_packed_snapshot(cold, 'parent', source, node_id='test',
+        excluded_subtrees=[relative+suffix for suffix in ('', '-wal', '-shm', '-journal')],
+        metadata={'consistent_sqlite_bindings': json.dumps([binding]),
+                  'shared_export': 'false', 'nas_export': 'false'})
+    parent_bytes = parent.manifest_path.read_bytes()
+    monkeypatch.setattr(stream_repack, 'PRIVATE_REPACK_ROOT', cold)
+    monkeypatch.setattr(stream_repack, 'PRIVATE_REPACK_DATASETS', frozenset({name}))
+    monkeypatch.setattr(packed, '_check_native_pack_read_authority', lambda *_a: None)
+    assert frozen_sqlite_layout_can_advance(name, old.manifest)
+    result = stream_repack.repack(cold, stage, name, old.manifest_sha256, node_id='test')
+    assert result['new_manifest_sha256'] != old.manifest_sha256
+    assert parent.manifest_path.read_bytes() == parent_bytes
+    for snapshot in (old.manifest['snapshot_id'], result['snapshot_id']):
+        destination = tmp_path/snapshot
+        selected = packed.resolve_packed_snapshot_id(cold, name, snapshot)
+        restored = packed.fetch_packed_snapshot(cold, destination, selected)
+        assert (restored/'snapshot.sqlite3').read_bytes() == original
+    assert old.manifest_path.is_file()
+    pins = retirement._source_link_protections(cold, retirement._manifest_census(cold), name)
+    assert pins[old.manifest['snapshot_id']] == old.manifest_sha256
 
 
 def test_private_retirement_rechecks_dependency_pin_inside_final_owner(tmp_path, monkeypatch):

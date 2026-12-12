@@ -120,3 +120,33 @@ def test_interior_parse_failure_and_credential_redaction(tmp_path):
     assert "private_value" not in result["candidates"][0]["text"]
     assert result["parse_errors"][0]["reason"] == "invalid_json_record"
     assert result["sessions"][0]["processed_bytes"] < path.stat().st_size
+
+
+def test_known_gap_can_be_verified_without_rereading_the_suffix(tmp_path):
+    root = tmp_path / ".codex/sessions"
+    path = session(root, "main.jsonl", events=[{"type": "padding", "value": "x" * 8192}])
+    repaired = (json.dumps(event("repaired original request")) + "\n").encode()
+    with path.open("ab") as stream:
+        gap = stream.tell()
+        stream.write(b"\0" * (len(repaired) - 1) + b"\n")
+        stream.write((json.dumps(event("already read")) + "\n").encode())
+        stream.write((json.dumps({"type": "padding", "value": "y" * 8192}) + "\n").encode())
+    original = collect("penguin", [str(root)])
+    tail = (json.dumps(event("appended request", "2026-10-05T17:00:00Z")) + "\n").encode()
+    with path.open("ab") as stream:
+        stream.write(tail)
+    incremental = collect("penguin", [str(root)], original)
+    assert incremental["parse_errors"] == original["parse_errors"]
+    assert incremental["counts"]["revalidated_parse_errors"] == 1
+    assert incremental["counts"]["streamed_bytes"] == len(tail)
+    assert incremental["sessions"][0]["processed_bytes"] == gap
+    assert [r["text"] for r in incremental["candidates"]] == ["appended request"]
+
+    with path.open("r+b") as stream:
+        stream.seek(gap)
+        stream.write(repaired)
+        stream.seek(0, 2)
+        stream.write(b'{"type":"padding"}\n')
+    after_repair = collect("penguin", [str(root)], incremental)
+    assert after_repair["parse_errors"] == []
+    assert [r["text"] for r in after_repair["candidates"]] == ["repaired original request"]

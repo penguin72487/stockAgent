@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from stockagent.data.working_parquet import path_exists
+from stockagent.data.partitioned_parquet import resolve_source
+
 from types import SimpleNamespace
 
-import polars as pl
+from stockagent.data import polars_io as pl
 import pytest
 
 from downloader import download_okx_perp_daily as okx
@@ -138,7 +141,7 @@ def test_split_matches_full_refetch_every_column_with_two_bounded_windows(
 
 def test_failed_tail_never_commits_successful_head(tmp_path, monkeypatch):
     output, _ = _source(tmp_path)
-    before = output.read_bytes()
+    before = resolve_source(output).read_bytes()
     writes, removals = [], []
     monkeypatch.setattr(okx, "_write_parquet", lambda *args: writes.append(args))
     monkeypatch.setattr(okx, "remove_hot_tail", lambda *args: removals.append(args))
@@ -154,7 +157,7 @@ def test_failed_tail_never_commits_successful_head(tmp_path, monkeypatch):
         _run(client, tmp_path)
     assert client.calls == [_timestamp(OLD_HEAD) + 1]
     assert writes == removals == []
-    assert output.read_bytes() == before
+    assert resolve_source(output).read_bytes() == before
 
 
 @pytest.mark.parametrize("malformation", ["duplicate_gap", "off_grid", "subsecond"])
@@ -393,7 +396,7 @@ def test_split_folds_real_hot_tail_preserving_middle_overrides(tmp_path):
     assert result.status == "updated" and result.rows == CLOSED_END + 1
     assert client.calls == [_timestamp(OLD_HEAD) + 1, _timestamp(CLOSED_END) + 1]
     _assert_exact_frame(pl.read_parquet(output), expected)
-    assert not tail.exists()
+    assert pl.read_parquet(tail).is_empty()
 
 
 def test_unconfirmed_head_boundary_and_tail_do_not_replace_confirmed_rows(tmp_path):
@@ -421,7 +424,7 @@ def test_repeated_cursor_raises_without_committing_any_window(
     tmp_path, monkeypatch, stalled_window,
 ):
     output, _ = _source(tmp_path)
-    before = output.read_bytes()
+    before = resolve_source(output).read_bytes()
     writes, removals = [], []
     monkeypatch.setattr(okx, "_write_parquet", lambda *args: writes.append(args))
     monkeypatch.setattr(okx, "remove_hot_tail", lambda *args: removals.append(args))
@@ -441,4 +444,4 @@ def test_repeated_cursor_raises_without_committing_any_window(
         _run(client, tmp_path)
     assert len(client.calls) == (2 if stalled_window == "head" else 3)
     assert writes == removals == []
-    assert output.read_bytes() == before
+    assert resolve_source(output).read_bytes() == before

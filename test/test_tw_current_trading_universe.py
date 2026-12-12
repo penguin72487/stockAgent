@@ -20,6 +20,26 @@ from stockagent.live import quote_provider as quotes, signal_engine as signals
 DAY = "2026-10-13"
 
 
+def fund_notice_spec(symbol="0050", start=DAY, resume="2026-10-16"):
+    return {"symbol": symbol, "suspension_date": start, "resume_date": resume,
+        "url": f"https://www.twse.com.tw/zh/ETFortune/announcement?company=A00010&date=20261010&fund={symbol}&seq=1&type=all"}
+
+
+def fund_notice_body(symbol="0050"):
+    return (f"<html><body>（證券代號{symbol}，以下簡稱本基金）"
+        "受益憑證停止交易期間：115年10月13日至115年10月15日"
+        "新受益憑證上市買賣日：115年10月16日</body></html>").encode()
+
+
+def configure_fund_notice(setup, monkeypatch):
+    spec = fund_notice_spec()
+    path = setup.root.parent / "fund_notices.json"
+    path.write_text(json.dumps({"contract": universe.FUND_SUSPENSION_CONTRACT, "notices": [spec]}))
+    monkeypatch.setattr(universe, "FUND_SUSPENSION_CONFIG", path)
+    setup.by_url[spec["url"]] = fund_notice_body()
+    return spec
+
+
 def registry(market, stocks, etfs=()):
     venue = "上市" if market == "listed" else "上櫃"
     rows = ["<tr><td>有價證券代號及名稱</td></tr>"]
@@ -107,6 +127,96 @@ def test_official_membership_not_alive_mask_and_preopen_effective_halts(setup):
     assert request["tw_trading_universe"]["model_official_trading_count"] == 1
 
 
+def test_official_fund_suspension_keeps_listing_but_corrects_trading_denominator(setup, monkeypatch):
+    configure_fund_notice(setup, monkeypatch)
+    receipt = setup.publish(force=True)
+    assert (receipt["listed_count"], receipt["halted_count"], receipt["trading_count"]) == (5, 3, 2)
+    assert next(r for r in receipt["records"] if r["symbol"] == "0050")["trading_status"] == "halted"
+    assert universe.FUND_SUSPENSION_SOURCE in receipt["sources"]
+    assert universe.load_current_universe(DAY)["fingerprint"] == receipt["fingerprint"]
+
+
+def test_new_fund_suspension_notice_invalidates_old_same_day_cached_membership(setup, monkeypatch):
+    previous = setup.publish(force=True)
+    configure_fund_notice(setup, monkeypatch)
+    refreshed = setup.publish()  # A fresh prior head cannot hide a new notice.
+    assert previous["trading_count"] == 3 and refreshed["trading_count"] == 2
+    assert refreshed["fingerprint"] != previous["fingerprint"]
+    assert universe.FUND_SUSPENSION_SOURCE in refreshed["sources"]
+
+
+def test_official_fund_suspension_is_half_open_and_not_permanent(setup, monkeypatch):
+    configure_fund_notice(setup, monkeypatch)
+    assert universe.active_fund_suspension_notices("2026-10-12") == []
+    assert len(universe.active_fund_suspension_notices(DAY)) == 1
+    assert len(universe.active_fund_suspension_notices("2026-10-15")) == 1
+    assert universe.active_fund_suspension_notices("2026-10-16") == []
+    assert universe.active_fund_suspension_notices("2027-10-13") == []
+
+
+@pytest.mark.parametrize("damage", ["symbol", "dates", "missing_label", "ambiguous"])
+def test_official_fund_suspension_rejects_unconfirmed_body(damage):
+    body = fund_notice_body()
+    if damage == "symbol":
+        body = fund_notice_body("0051")
+    elif damage == "dates":
+        body = body.replace("115年10月16日".encode(), "115年10月17日".encode())
+    elif damage == "missing_label":
+        body = body.replace("停止交易期間".encode(), "停止初級市場申贖期間".encode())
+    else:
+        body += body
+    with pytest.raises(ValueError, match="official fund suspension"):
+        universe.parse_fund_suspension_notice(body, fund_notice_spec())
+
+
+def test_official_fund_suspension_failure_keeps_prior_pointer_and_successful_sources(setup, monkeypatch):
+    accepted = setup.publish(force=True)
+    spec = configure_fund_notice(setup, monkeypatch)
+    setup.by_url[spec["url"]] = b"<html>unverified error page</html>"
+    with pytest.raises(universe.TWTradingUniversePending):
+        setup.publish(force=True)
+    assert universe.load_current_universe(DAY)["fingerprint"] == accepted["fingerprint"]
+    attempt = json.loads((universe.receipt_path(DAY).parent / "refresh_status.json").read_bytes())
+    assert attempt["status"] == "invalid_source"
+    assert attempt["sources"][universe._fund_notice_key(spec)]["status"] == "invalid_source"
+
+
+def test_official_fund_suspension_raw_tampering_is_not_cached_as_valid(setup, monkeypatch):
+    spec = configure_fund_notice(setup, monkeypatch)
+    receipt = setup.publish(force=True)
+    Path(receipt["sources"][universe._fund_notice_key(spec)]["raw_path"]).write_bytes(b"changed")
+    universe._read_receipt.cache_clear()
+    with pytest.raises(universe.TWTradingUniversePending):
+        universe.load_current_universe(DAY)
+
+
+@pytest.mark.parametrize("url", [
+    "http://www.twse.com.tw/zh/ETFortune/announcement?fund=0050",
+    "https://www.twse.com.tw.evil.invalid/zh/ETFortune/announcement?fund=0050",
+    "https://user@www.twse.com.tw/zh/ETFortune/announcement?fund=0050",
+    "https://www.twse.com.tw:443/zh/ETFortune/announcement?fund=0050",
+    "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00010&date=20261010&fund=0051&seq=1&type=all",
+])
+def test_fund_suspension_descriptor_cannot_redirect_collector_to_unreviewed_source(url):
+    with pytest.raises(ValueError):
+        universe._validate_fund_notice_spec({**fund_notice_spec(), "url": url})
+
+
+def test_fund_suspension_cannot_be_attached_without_correcting_status(setup, monkeypatch):
+    configure_fund_notice(setup, monkeypatch)
+    receipt = setup.publish(force=True)
+    for row in receipt["records"]:
+        if row["symbol"] == "0050":
+            row["trading_status"] = "listed_for_regular_trading"
+    receipt["halted_count"] -= 1
+    receipt["trading_count"] += 1
+    receipt["fingerprint"] = universe._identity(receipt)
+    universe.receipt_path(DAY).write_text(json.dumps(receipt))
+    universe._read_receipt.cache_clear()
+    with pytest.raises(universe.TWTradingUniversePending):
+        universe.load_current_universe(DAY)
+
+
 def test_registered_root_never_falls_back_to_model_history(setup):
     with pytest.raises(universe.TWTradingUniversePending):
         universe.opening_scope(["2330"], DAY)
@@ -187,6 +297,40 @@ def test_canonical_corporate_suspension_is_receipt_verified_and_not_redownloaded
     assert universe.load_current_universe(DAY)["trading_count"] == 2
 
 
+def test_corporate_suspension_uses_receipted_logical_generation_not_stale_base(setup):
+    import polars as pl
+    from stockagent.data.parquet_lineage import ParquetLineage
+    from stockagent.data.working_parquet import store_table
+
+    reference = setup.root.parent / "tw_share_replacement_reference.parquet"
+    frame = pl.DataFrame({"symbol": ["2330"], "suspension_date": [setup.clock[0].date()],
+                          "resume_date": [(setup.clock[0] + timedelta(days=1)).date()],
+                          "historical_halt_evidence": [True]})
+    store_table(reference, frame.to_arrow(), source_identity={
+        "contract": "provider_native_working_table_v1", "root": "data_tw_public",
+        "logical_name": reference.name}, partition_rows=1)
+    assert pl.read_parquet(reference).is_empty()
+    with ParquetLineage(reference) as lineage:
+        identity = lineage.identity
+        first, part = identity["files"]
+    summary_path = reference.with_suffix(".summary.json")
+    summary = json.loads(summary_path.read_text())
+    summary.update(rows=1, output_receipt={"path": str(reference.parent / first["path"]),
+        "size": first["bytes"], "sha256": first["sha256"], "source_byte_lineage": identity})
+    summary_path.write_text(json.dumps(summary))
+    published = setup.publish()
+    assert published["trading_count"] == 2
+    sources = published["sources"]
+    assert sources["share_replacement_reference"]["sha256"] == first["sha256"]
+    assert sources["share_replacement_reference_part_0001"]["sha256"] == part["sha256"]
+    assert universe.load_current_universe(DAY)["trading_count"] == 2
+    summary["output_receipt"]["source_byte_lineage"]["rows"] = 2
+    summary_path.write_text(json.dumps(summary))
+    with pytest.raises(universe.TWTradingUniversePending, match="未通過來源驗收"):
+        setup.publish(force=True)
+    assert universe.load_current_universe(DAY)["trading_count"] == 2
+
+
 def test_public_scope_is_current_dated_and_contains_no_local_paths(setup):
     assert universe.public_current_universe(DAY)["status"] == "waiting_source"
     setup.publish()
@@ -194,6 +338,32 @@ def test_public_scope_is_current_dated_and_contains_no_local_paths(setup):
     assert public["trading_count"] == 3 and public["historical_pit_claim"] is False
     assert public["venue_trading_counts"] == {"twse": 2, "tpex": 1}
     assert "raw_path" not in json.dumps(public) and "sources" not in public
+
+
+def test_terminal_notice_reconciles_stale_isin_without_a_missing_quote_heuristic(setup, monkeypatch, tmp_path):
+    old = setup.publish()
+    url = "https://twmonthly.twse.com.tw/backEpaper/contentDemo/00000000000000000000000000000000"
+    config = tmp_path / "terminal.json"
+    spec = {"symbol": "2330", "effective_date": DAY, "url": url}
+    config.write_text(json.dumps({"contract": universe.TERMINAL_NOTICE_CONTRACT, "notices": [spec]}))
+    monkeypatch.setattr(universe, "TERMINAL_NOTICE_CONFIG", config)
+    assert universe._terminal_notices("2026-10-12") == []
+    setup.by_url[url] = ("<h4>TWSE has announced that An Issuer (code：2330) will be delisted "
+                         "and suspend the public issuance on October 13, 2026</h4>").encode()
+    new = setup.publish()
+    assert new["trading_count"] == old["trading_count"] - 1
+    assert new["registry_count"] == old["registry_count"]
+    assert not any(row["symbol"] == "2330" for row in new["records"])
+    key = universe._terminal_notice_key(spec)
+    assert new["sources"][key]["url"] == url
+    proof = new["sources"][universe.MEMBERSHIP_SOURCE]
+    record = next(row for row in json.loads(Path(proof["raw_path"]).read_bytes())["excluded_records"]
+                  if row["symbol"] == "2330")
+    assert (record["exclusion_reason"], record["effective_date"], record["source_key"]) == (
+        "official_terminal_delisting_effective", DAY, key)
+    assert universe.load_current_universe(DAY)["fingerprint"] == new["fingerprint"]
+    with pytest.raises(ValueError, match="does not confirm symbol and effective date"):
+        universe._verify_terminal_notice(setup.by_url[url], spec | {"effective_date": "2026-10-14"})
 
 
 @pytest.mark.parametrize("fault", ["date", "count", "fingerprint", "schema", "duplicate", "raw"])
@@ -261,6 +431,46 @@ def test_refresh_singleflight_and_runtime_never_performs_http(setup, monkeypatch
     universe.refresh_current_universe(DAY, max_age_seconds=900, fetch=fetch)
     assert len(calls) == len(universe.SOURCES) + len(universe.SOURCES) - 2
     assert len(list((universe.receipt_path(DAY).parent / "generations").glob("*.json"))) == 2
+
+
+def test_final_arm_requires_fresh_source_clocks_and_never_takes_the_writer_lease(setup, monkeypatch):
+    setup.clock[0] += timedelta(seconds=7)
+    first = setup.publish()
+    # The older generation is still within its 15-minute TTL at 08:45.
+    floor = setup.clock[0].replace(minute=45, second=0)
+    setup.clock[0] = floor
+    assert universe.load_preopen_universe(DAY, final_arm=False)["fingerprint"] == first["fingerprint"]
+    with pytest.raises(universe.TWTradingUniversePending, match="08:45"):
+        universe.load_preopen_universe(DAY, final_arm=True)
+
+    requests = []
+    def fetch(url):
+        requests.append(url)
+        return setup.by_url[url]
+    accepted = universe.refresh_current_universe(
+        DAY, max_age_seconds=900, fetch=fetch, status_observed_since=floor,
+    )
+    assert accepted["fingerprint"] != first["fingerprint"]
+    assert set(requests) == {universe.SOURCES[name] for name in universe._SHORT_LIVED_STATUS_SOURCES}
+    assert all(datetime.fromisoformat(accepted["sources"][name]["observed_at_taipei"]) >= floor
+               for name in universe._SHORT_LIVED_STATUS_SOURCES)
+    monkeypatch.setattr(universe, "refresh_current_universe", lambda *a, **kw: pytest.fail("consumer refresh"))
+    monkeypatch.setattr(universe, "_fetch", lambda _: pytest.fail("consumer HTTP"))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        readers = list(pool.map(lambda _: universe.load_preopen_universe(DAY, final_arm=True), range(8)))
+    assert {row["fingerprint"] for row in readers} == {accepted["fingerprint"]}
+
+
+def test_final_arm_does_not_hide_a_later_failed_official_refresh(setup):
+    setup.clock[0] = setup.clock[0].replace(minute=45)
+    accepted = setup.publish(status_observed_since=setup.clock[0])
+    setup.clock[0] += timedelta(minutes=10)
+    setup.by_url.pop(universe.SOURCES["twse_halts"])
+    with pytest.raises(universe.TWTradingUniversePending):
+        setup.publish(force=True)
+    assert universe.load_preopen_universe(DAY, final_arm=False)["fingerprint"] == accepted["fingerprint"]
+    with pytest.raises(universe.TWTradingUniversePending, match="最新清冊來源"):
+        universe.load_preopen_universe(DAY, final_arm=True)
 
 
 def test_recorded_diagnostics_pin_original_generation_without_relaxing_live_admission(setup, monkeypatch):
@@ -351,7 +561,14 @@ def test_official_opening_source_bootstraps_without_model_receipt_or_source_read
     path = quotes._tw_mis_opening_receipt_path(DAY)
     assert not path.exists()
     calls = []
+    seeds = []
+    original_seed = quotes.seed_tw_opening_snapshot_cache
+    def seed(*args, **kwargs):
+        seeds.append(kwargs.get("persist", True))
+        return original_seed(*args, **kwargs)
+    monkeypatch.setattr(quotes, "seed_tw_opening_snapshot_cache", seed)
     def provider(names, values, progress):
+        assert seeds[0] is False, "empty scope persistence must not block the initial HTTP requests"
         calls.append(list(names))
         return snapshot(names)
     monkeypatch.setattr(acquisition, "configured_opening_providers", lambda *_: {"official_mis": provider})
@@ -582,6 +799,14 @@ def test_daily_source_failure_keeps_accepted_pointer(daily_setup, monkeypatch):
     result = daily.scheduled_refresh(session_date=DAY, parquet_root=setup.root)
     assert result["status"] == "waiting_source"
     assert universe.receipt_path(DAY).read_bytes() == before
+    # Even after a later run replaces latest.json, this observation explains
+    # the earlier failure using the original content-addressed receipt.
+    owner_root = universe.receipt_path(DAY).parent
+    pinned = owner_root / "refresh_attempts" / (result["source_attempt_id"] + ".json")
+    proof = json.loads(pinned.read_bytes())
+    assert proof["status"] == "waiting_source" and proof["session_date"] == DAY and proof["failures"]
+    universe._publish_refresh_status(owner_root, {"status":"ready", "session_date":DAY})
+    assert json.loads(pinned.read_bytes()) == proof
 
 
 def test_catalog_retry_preserves_success_and_never_reports_partial_union(daily_setup, monkeypatch):
@@ -670,6 +895,7 @@ def test_daily_universe_timer_is_independent_and_protects_opening():
     root = Path(__file__).resolve().parents[1]
     service = (root / "deploy/systemd/stockagent-tw-trading-universe.service.in").read_text()
     timer = (root / "deploy/systemd/stockagent-tw-trading-universe.timer.in").read_text()
+    watch = (root / "deploy/systemd/stockagent-tw-trading-universe.path.in").read_text()
     installer = (root / "scripts/install_tw_public_publication_services.sh").read_text()
     assert "--scheduled" in service and "--force" not in service
     assert "discord-bot.service" not in service and "simulation.service" not in service
@@ -677,8 +903,49 @@ def test_daily_universe_timer_is_independent_and_protects_opening():
     assert "SuccessExitStatus=75" in service
     assert "RestartPreventExitStatus=65 75" in service
     assert "08:30:00 Asia/Taipei" in timer and "08:55:00 Asia/Taipei" in timer
+    for checkpoint in ("09:45:00", "10..12:15,45:00", "13:15:00"):
+        assert f"OnCalendar=Mon..Fri *-*-* {checkpoint} Asia/Taipei" in timer
     assert "09:00:" not in timer and "Persistent=true" in timer and "OnBootSec=90s" in timer
     assert "--universe-only" in installer and "scoped_universe_install=true" in installer
+    assert [line for line in watch.splitlines() if line.startswith("Path")] == [
+        "PathChanged=/srv/stockagent-live/data_tw_public/tw_share_replacement_reference.summary.json",
+        "PathChanged=/srv/stockagent-live/data_tw_public/execution_actions/tw_share_replacement_reference.summary.json"]
+    assert "Unit=stockagent-tw-trading-universe.service" in watch and "stockagent-tw-trading-universe.path" in installer
+
+
+@pytest.mark.parametrize("fault", [None, "stale", "single_market", "future_observation", "corrupt_raw"])
+def test_current_suspensions_do_not_depend_on_historical_merge(setup, tmp_path, fault):
+    from test_merge_tw_share_replacement_reference import _accepted, _row
+    from datetime import date
+    root = setup.root.parent
+    name = "tw_share_replacement_reference.summary.json"
+    historical = json.loads((root / name).read_bytes())
+    historical["coverage_end"] = "2026-10-12"
+    (root / name).write_text(json.dumps(historical))
+    tail = root / "execution_actions"
+    _accepted(tail, rows=[_row("2330", date(2026, 10, 15))], start=date(2026, 1, 1), end=date.fromisoformat(DAY))
+    proof = json.loads((tail / name).read_bytes())
+    proof.update(generated_at_utc="2026-10-13T00:00:00+00:00", announced_resumption_query_end="2027-01-01")
+    proof["output_receipt"]["size"] = (tail / "tw_share_replacement_reference.parquet").stat().st_size
+    proof["raw_receipt_manifest"]["size"] = (tail / proof["raw_receipt_manifest"]["relative_path"]).stat().st_size
+    if fault == "stale":
+        proof["coverage_end"] = "2026-10-12"
+    if fault == "single_market":
+        proof["covered_markets"] = ["twse"]
+    if fault == "future_observation":
+        proof["generated_at_utc"] = "2026-10-13T08:00:00+00:00"
+    (tail / name).write_text(json.dumps(proof))
+    if fault == "corrupt_raw":
+        (tail / "raw/tw_share_replacement_reference/source.json").write_text("bad")
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    if fault:
+        with pytest.raises(ValueError):
+            universe.corporate_suspension_evidence(setup.root, setup.clock[0], archive)
+    else:
+        halted, sources = universe.corporate_suspension_evidence(setup.root, setup.clock[0], archive)
+        assert halted == {"2330"} and all(s["upstream_scope"] == "accepted_current_action_tail" for s in sources.values())
+    assert json.loads((root / name).read_bytes()) == historical
 
 
 def test_current_catalog_membership_is_generic_for_both_venues(setup):

@@ -51,6 +51,9 @@ def test_okx_feature_result_matches_exit_and_archived_receipts(
         def __init__(self, **_kwargs):
             pass
 
+        def candle_route_activity(self):
+            return {}
+
         def limiter_activity(self):
             return {}
 
@@ -112,6 +115,7 @@ def test_bybit_source_result_matches_exit_and_archived_receipts(
         market="crypto_bybit_perp",
     )
     args = SimpleNamespace(
+        lock_timeout_seconds=180.0,
         output_dir=str(output), mode="incremental", start_date="2026-09-01",
         end_date="2026-09-01", workers=1, refresh=False, tail_only=False,
         categories=["linear"], symbols=None, limit=None, request_interval=None,
@@ -124,11 +128,13 @@ def test_bybit_source_result_matches_exit_and_archived_receipts(
         def __init__(self, **_kwargs):
             pass
 
-    def source_result(_client, record, *_args, **_kwargs):
+    def source_result(_client, record, output_dir, *_args, **_kwargs):
+        path = output_dir / f'{record.code}_features.parquet'
+        bybit._write_parquet(bybit.pl.DataFrame({'date': ['2026-09-01 00:00:00']}), path)
         return bybit.DownloadResult(
             asset_class="crypto_bybit_perp", code=record.code,
             bybit_symbol=record.bybit_symbol, market=record.market,
-            status=status, rows=0, output_path=None,
+            status=status, rows=int(status == 'updated'), output_path=str(path),
         )
 
     monkeypatch.setattr(bybit, "parse_args", lambda: args)
@@ -136,7 +142,6 @@ def test_bybit_source_result_matches_exit_and_archived_receipts(
     monkeypatch.setattr(bybit, "_fetch_perp_symbols", lambda *_args, **_kwargs: [symbol])
     monkeypatch.setattr(bybit, "_download_symbol_1m", source_result)
     monkeypatch.setattr(bybit, "run_parallel_tasks", _run_serially)
-    monkeypatch.setattr(bybit, "_stored_parquet_inventory", lambda *_args, **_kwargs: {})
 
     if expected_state == "failed":
         with pytest.raises(RuntimeError, match="1 source symbols"):
@@ -145,7 +150,7 @@ def test_bybit_source_result_matches_exit_and_archived_receipts(
         bybit.main()
 
     assert json.loads((output / "progress.json").read_text())["state"] == expected_state
-    assert json.loads((archive / "download_summary.json").read_text())[
-        "status_counts"
-    ] == {status: 1}
+    summary = json.loads((archive / "download_summary.json").read_text())
+    assert summary["status_counts"] == {status: 1}
+    assert summary['stored_symbol_count'] == summary['stored_row_count'] == 1
     assert "BTCUSDT" in (archive / "download_report.csv").read_text()

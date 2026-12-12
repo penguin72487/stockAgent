@@ -137,7 +137,8 @@ def native_preparer(tmp_path, monkeypatch):
     (native / "source_manifest.json").write_text(json.dumps({"feature_specs": definitions}))
     config_path = tmp_path / "config.yaml"
     config_path.write_text(json.dumps({"base_config": str(Path("configs/markets/tw.yaml").resolve())}))
-    (public / owner.TW_HOLIDAY_SCHEDULE_NAME).write_text("{}")
+    pl.DataFrame({"Name": ["國慶日"], "Date": ["1151010"]}).write_parquet(
+        public / owner.TW_HOLIDAY_SCHEDULE_NAME)
     (public / "twse_taiex_ohlc.summary.json").write_text("{}")
     current = {}
 
@@ -151,9 +152,10 @@ def native_preparer(tmp_path, monkeypatch):
         pl.DataFrame([{"date": day, "symbol": symbol, "issuer": float(index + 10) + (9. if revise and index == 1 else 0.),
                        "market": float(index)} for index, day in enumerate(raw_dates) for symbol in symbols]
                      ).write_parquet(public / "features/tw_public_stock_daily.parquet")
+        feature_path = public / "features/tw_public_stock_daily.parquet"
         (public / "features/tw_public_stock_daily.summary.json").write_text(json.dumps({
             "requested_end_date": str(days[-1]), "output_receipt": {
-                "sha256": file_sha256(public / "features/tw_public_stock_daily.parquet")}}))
+                "sha256": file_sha256(feature_path), "size": feature_path.stat().st_size}}))
         mask = np.ones((len(days), 2), dtype=bool)
         current["panel"] = PanelData(np.array(days, dtype="datetime64[D]"), symbols, ["close_raw"],
             np.ones((len(days), 2, 1), dtype=np.float32), np.zeros((len(days), 2), dtype=np.float32),
@@ -260,13 +262,14 @@ def test_actual_preparer_reuses_unchanged_normalized_finlab_across_new_session(n
 
 
 def test_generation_budget_deferral_keeps_last_good_pointer_and_existing_hit(native_preparer, tmp_path, monkeypatch):
+    from stockagent.data_sync import cache_capacity
     from stockagent.data_sync.completed_forward_capacity import CapacityDeferred
     owner, update, kwargs = native_preparer
     days, output = [date(2026, 10, 12), date(2026, 10, 13)], tmp_path / "budget"
     update(days)
     first = owner.prepare(**kwargs, output=output)
     original = (output / "current").resolve()
-    monkeypatch.setattr(owner, "load_prepared_capacity_policy", lambda: {"maximum_generation_bytes": 1})
+    monkeypatch.setattr(cache_capacity, "load_prepared_capacity_policy", lambda: {"maximum_generation_bytes": 1})
     assert owner.prepare(**kwargs, output=output)["status"] == "already_current"
     days.append(date(2026, 10, 14))
     update(days)

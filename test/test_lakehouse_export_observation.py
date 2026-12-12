@@ -6,6 +6,18 @@ import pytest
 from scripts import observe_lakehouse_export as observer
 
 
+def test_minute_observer_upgrade_only_recognizes_the_enrolled_unit():
+    from scripts import install_lakehouse_services as units
+    body = (units.ROOT/'deploy/systemd/stockagent-catalog-export-observer.service').read_text()
+    timer = (units.ROOT/'deploy/systemd/stockagent-catalog-export-observer.timer').read_text()
+    accepted = units.known_catalog_observer_units(body)
+    assert 'TimeoutStartSec=45\n' in body and 'OnUnitActiveSec=60s\n' in timer
+    assert body.replace('TimeoutStartSec=45', 'TimeoutStartSec=20') in accepted
+    assert body.replace('TimeoutStartSec=45', 'TimeoutStartSec=300') not in accepted
+    assert body.replace('observe_lakehouse_export.py','unrelated.py') not in accepted
+    assert units.known_catalog_observer_units(timer) == {timer}
+
+
 class Timestamp:
     def ToDatetime(self, *, tzinfo):
         return datetime(2026, 11, 5, 0, 36, tzinfo=tzinfo)
@@ -46,3 +58,9 @@ def test_ambiguous_or_invalid_activity_is_rejected():
     pending.state = 99
     with pytest.raises(ValueError, match='identity'):
         observer.project({}, [pending], now='2026-11-05T00:40:00+00:00', run_id='fixed-run')
+
+
+def test_scheduled_observer_rejects_an_unenrolled_temporal_runtime(monkeypatch):
+    monkeypatch.setenv('STOCKAGENT_CATALOG_OBSERVER_SDK', '1.34.0')
+    with pytest.raises(RuntimeError, match='enrolled Temporal SDK'):
+        observer.use_observer_sdk()

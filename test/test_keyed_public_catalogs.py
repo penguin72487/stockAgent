@@ -445,14 +445,15 @@ def test_summary_does_not_add_different_grains_as_total_observations(tmp_path):
     assert result["provider_row_counts"] == {"census": 1, "cwa": 1, "moenv": 1}
 
 
-def test_persistent_cooldown_survives_new_instance_and_force(tmp_path):
+@pytest.mark.parametrize("error_code", ["http_429", "http_500", "http_503"])
+def test_persistent_cooldown_survives_new_instance_and_force(tmp_path, error_code):
     calls = []
     spec = mod.SPEC_BY_PROVIDER["bea"]
     kwargs = dict(minimum_free_bytes=0, maximum_bytes=4096,
-                  transport_factory=factory_for(calls, failure=mod.CatalogError("http_429")))
+                  transport_factory=factory_for(calls, failure=mod.CatalogError(error_code)))
     first = mod.execute(tmp_path, [spec], CREDS, **kwargs)
     second = mod.execute(tmp_path, [spec], CREDS, force=True, **kwargs)
-    assert first["providers"][0]["status"] == "http_429"
+    assert first["providers"][0]["status"] == error_code and first["only_retryable_providers_pending"]
     assert second["providers"][0]["status"] == "provider_cooldown"
     assert second["requests"] == 0
     assert calls == ["bea"]

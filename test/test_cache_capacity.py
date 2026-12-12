@@ -1,4 +1,5 @@
 """Admission protects bytes without deleting cache, source or cold payloads."""
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -35,6 +36,132 @@ def test_census_counts_unique_inodes_and_does_not_follow_symlinks(tmp_path):
     assert capacity.allocated_tree_bytes(root, maximum_entries=10, maximum_seconds=5) == expected
 
 
+@pytest.fixture
+def signal_capacity(tmp_path, monkeypatch, policy):
+    live = tmp_path / "official"
+    prepared = tmp_path / "prepared" / "live"
+    artifact = tmp_path / "cache"
+    configured = {**policy, "nodes": ["authority"]}
+    monkeypatch.setattr(capacity, "load_capacity_policy", lambda: configured)
+    monkeypatch.setattr(capacity.socket, "gethostname", lambda: "authority")
+    monkeypatch.setattr(capacity, "PANEL_COMPATIBILITY_ROOT", live)
+    monkeypatch.setattr(capacity, "ARTIFACT_CACHE_ROOT", artifact)
+    monkeypatch.setattr(capacity, "TRADING_PANEL_ROOT", artifact / "factorized/base/panel_cache_v2")
+    monkeypatch.setattr(capacity, "PREPARED_ROOT", prepared.parent)
+    monkeypatch.setattr(capacity, "TRADING_PREPARED_ROOT", prepared)
+    monkeypatch.setattr(capacity, "SIGNAL_STORAGE_POLICY_PATH", tmp_path / "signal-policy.json")
+    capacity.SIGNAL_STORAGE_POLICY_PATH.write_text(
+        '{"schema_version":1,"contract":"tw_day_trade_signal_storage_v1","capacity_mode":"physical_only"}')
+    return live, prepared, artifact, configured
+
+
+def test_signal_quota_removed_without_scanning_payload_or_unenrolling_physical_guard(
+        monkeypatch, signal_capacity):
+    live, prepared, artifact, configured = signal_capacity
+    namespace = live / "stocks/panel_cache_v2"
+    ordinary = artifact / "research/panel_cache_v2"
+    measured, scanned = [], []
+    monkeypatch.setattr(capacity, "_admit_backing_volume", lambda _, size: measured.append(size) or {})
+    monkeypatch.setattr(capacity, "allocated_tree_bytes", lambda root, **_: scanned.append(root) or 0)
+    # The original artificial quota is 50 MiB, the physical room is 100 MiB.
+    for root, family in (
+        (namespace, "panel"), (capacity.TRADING_PANEL_ROOT, "panel"),
+        (live / "features/tw_public_stock_daily.parquet.parts", "panel"), (prepared, "prepared")
+    ):
+        with capacity.reserve_cache_write(root, key="signal", maximum_growth_bytes=60 * MIB,
+                                          family=family, policy=configured) as lease:
+            assert lease["namespace_budget"] == "physical_only"
+            assert lease["filesystem"]["maximum_growth_bytes"] == 60 * MIB
+    assert not scanned and len(measured) == 4
+    assert all(size > 60 * MIB for size in measured)
+    status = capacity.cache_capacity_status(namespace, family="panel")
+    assert status["inventory_complete"] and status["capacity_bytes"] is None
+    with pytest.raises(CapacityDeferred, match="capacity_exhausted"):
+        with capacity.reserve_cache_write(ordinary, key="ordinary", maximum_growth_bytes=60 * MIB, family="panel"):
+            pytest.fail("ordinary research namespace lost its original quota")
+    assert scanned == [namespace, ordinary]
+
+
+def test_unlimited_signal_keeps_real_physical_and_mount_failures(monkeypatch, signal_capacity):
+    live, _, _, _ = signal_capacity
+    root = live / "stocks/panel_cache_v2"
+    def denied(*_):
+        raise CapacityDeferred("physical_backing_reserve")
+    monkeypatch.setattr(capacity, "_admit_backing_volume", denied)
+    with pytest.raises(CapacityDeferred, match="physical_backing_reserve"):
+        with capacity.reserve_cache_write(root, key="signal", maximum_growth_bytes=MIB, family="panel"):
+            pytest.fail("physical refusal cannot write")
+    monkeypatch.setattr(capacity, "_mountinfo",
+        lambda: f"1 0 1:1 / {root}/nested rw - ext4 /dev/root rw\n")
+    with pytest.raises(CapacityDeferred, match="nested_cache_mount"):
+        with capacity.reserve_cache_write(root, key="signal", maximum_growth_bytes=MIB, family="panel"):
+            pytest.fail("an unmeasured nested mount cannot use the parent reserve")
+
+
+def test_signal_policy_rollout_waits_for_an_older_reservation(monkeypatch, signal_capacity):
+    live, _, _, configured = signal_capacity
+    root = live / "stocks/panel_cache_v2"
+    selected = [False]
+    monkeypatch.setattr(capacity, "_signal_storage_physical_only", lambda: selected[0])
+    with capacity.reserve_cache_write(root, key="old", maximum_growth_bytes=MIB,
+                                      family="panel", policy=configured) as old:
+        assert old["namespace_budget"] == "fixed"
+        selected[0] = True
+        with pytest.raises(CapacityDeferred, match="capacity_policy_changed_while_busy"):
+            with capacity.reserve_cache_write(root, key="new", maximum_growth_bytes=MIB, family="panel"):
+                pytest.fail("the older reservation was bypassed")
+    with capacity.reserve_cache_write(root, key="new", maximum_growth_bytes=MIB, family="panel") as upgraded:
+        assert upgraded["namespace_budget"] == "physical_only"
+
+
+def test_signal_prepared_write_reserves_incrementally_and_preserves_real_headroom(
+        tmp_path, monkeypatch, signal_capacity):
+    _, prepared, _, _ = signal_capacity
+    # Remove the fixed 1 MiB generation ceiling only for this native owner.
+    monkeypatch.setattr(capacity, "load_prepared_capacity_policy", lambda: {
+        "maximum_generation_bytes": MIB, "family_capacity_bytes": 2 * MIB})
+    monkeypatch.setattr(capacity, "PREPARED_RESERVATION_QUANTUM", MIB)
+    observations = []
+    def backing(_, requested):
+        observations.append(requested)
+        if requested > 4 * MIB:
+            raise CapacityDeferred("physical_backing_reserve")
+        return {}
+    monkeypatch.setattr(capacity, "_admit_backing_volume", backing)
+    prepared.mkdir(parents=True)
+    accepted = prepared / "last-good"
+    accepted.write_bytes(b"verified")
+    with pytest.raises(CapacityDeferred, match="physical_backing_reserve"):
+        with ExitStack() as leases:
+            budget, admission = capacity.reserve_prepared_generation_budget(
+                prepared, key="candidate", leases=leases)
+            assert not observations
+            with budget.open(prepared / "candidate") as payload:
+                payload.write(b"x" * (MIB + 1))
+                assert budget.charged_bytes > MIB and admission["reservation_count"] == 2
+                payload.write(b"x" * (4 * MIB))
+    assert accepted.read_bytes() == b"verified"
+    assert (prepared / "candidate").stat().st_size == MIB + 1
+    assert not list(tmp_path.glob("**/*.capacity-*.json"))
+
+
+def test_elastic_quantum_can_shrink_to_the_actual_write(monkeypatch, signal_capacity):
+    _, prepared, _, _ = signal_capacity
+    monkeypatch.setattr(capacity, "PREPARED_RESERVATION_QUANTUM", 5 * MIB)
+    tested = []
+    def backing(_, requested):
+        tested.append(requested)
+        if requested > 2 * MIB:
+            raise CapacityDeferred("physical_backing_reserve")
+        return {}
+    monkeypatch.setattr(capacity, "_admit_backing_volume", backing)
+    with ExitStack() as leases:
+        budget, admission = capacity.reserve_prepared_generation_budget(prepared, key="small", leases=leases)
+        budget.charge(0)
+        assert admission["reserved_growth_bytes"] == 65536
+    assert len(tested) == 2 and tested[0] > 2 * MIB > tested[1]
+
+
 def test_acquisition_dispatch_low_capacity_defers_without_scan_or_backing_call(tmp_path, monkeypatch, policy):
     configured = {**policy, "nodes": ["authority"], "minimum_free_bytes": 101 * MIB}
     monkeypatch.setattr(capacity.socket, "gethostname", lambda: "authority")
@@ -44,6 +171,23 @@ def test_acquisition_dispatch_low_capacity_defers_without_scan_or_backing_call(t
     assert result["state"] == "deferred" and result["reason"] == "filesystem_reserve"
     assert result["minimum_free_bytes"] == 101 * MIB and result["data_paths_removed"] == 0
     assert not list(tmp_path.glob("**/*.capacity-*"))
+
+
+def test_bound_provider_uses_requested_E_floor_before_a_provider_call(tmp_path, monkeypatch, policy):
+    from types import SimpleNamespace
+    from stockagent.data_sync import provider_workspace, workspace_volume
+    gib = 1024**3
+    configured = {**policy, 'nodes':['authority'], 'minimum_free_bytes':32*gib}
+    monkeypatch.setattr(capacity.socket, 'gethostname', lambda:'authority')
+    monkeypatch.setattr(capacity, 'load_capacity_policy', lambda:configured)
+    monkeypatch.setattr(capacity, 'load_acquisition_verification_reserve', lambda:64*gib)
+    monkeypatch.setattr(provider_workspace, 'check_path', lambda path:{'physical_volume':'E:'})
+    monkeypatch.setattr(workspace_volume, 'catalog_write_reserve', lambda cfg:96*gib)
+    monkeypatch.setattr(workspace_volume, 'catalog_reclaim_target', lambda floor:floor)
+    monkeypatch.setattr(capacity.os, 'statvfs', lambda p:SimpleNamespace(f_bavail=90, f_frsize=gib))
+    monkeypatch.setattr(capacity, '_admit_backing_volume', lambda *arg:pytest.fail('unfunded guest'))
+    result = capacity.acquisition_dispatch_status(tmp_path)
+    assert result['reason'] == 'filesystem_reserve' and result['minimum_free_bytes'] == 96*gib
 
 
 def test_acquisition_dispatch_rechecks_physical_backing_and_resumes_when_available(tmp_path, monkeypatch, policy):
@@ -343,6 +487,7 @@ def test_public_panel_compatibility_writer_is_also_enrolled(tmp_path, monkeypatc
     source = tmp_path / "public"
     monkeypatch.setattr(capacity.socket, "gethostname", lambda: "penguin")
     monkeypatch.setattr(capacity, "PANEL_COMPATIBILITY_ROOT", source)
+    monkeypatch.setattr(capacity, "_signal_storage_physical_only", lambda: False)
     configured = capacity.load_capacity_policy()
     assert capacity._enrolled_capacity(source / "stocks/panel_cache_v2", "panel", configured) == configured["panel_family_capacity_bytes"]
     assert capacity._enrolled_capacity(source / "stocks/other", "panel", configured) is None

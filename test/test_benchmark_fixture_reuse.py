@@ -756,6 +756,51 @@ def test_public_builder_rejects_changed_incomplete_or_mixed_evidence(tmp_path, p
         fixtures.completed_benchmark_evidence(source)
 
 
+def test_capture_batches_directory_durability_before_its_commit_receipt(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.write_bytes(b"fixed original observation")
+    root = tmp_path / "capture"
+    root.mkdir()
+    events = []
+    sync = fixtures._fsync_directory
+    publish = fixtures.atomic_write_json
+
+    def sync_directory(path):
+        events.append(("directory", Path(path).relative_to(root).as_posix()))
+        return sync(path)
+
+    def publish_receipt(path, *args, **kwargs):
+        events.append(("receipt", Path(path).name))
+        return publish(path, *args, **kwargs)
+
+    monkeypatch.setattr(fixtures, "_fsync_directory", sync_directory)
+    monkeypatch.setattr(fixtures, "atomic_write_json", publish_receipt)
+    with ImmutableFixtureInputs(root) as inputs:
+        for name in ("provider/a", "provider/b", "provider/nested/c"):
+            inputs.copy(source, name)
+        assert events == []
+        assert not (root / RECEIPT).exists()
+        result = inputs.commit()
+    assert result["copied_files"] == 3
+    assert events == [("directory", "provider/nested"), ("directory", "provider"), ("receipt", RECEIPT)]
+
+
+def test_capture_directory_sync_failure_never_publishes_a_receipt(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.write_bytes(b"preserve these bytes")
+    root = tmp_path / "capture"
+    root.mkdir()
+    with ImmutableFixtureInputs(root) as inputs:
+        inputs.copy(source, "nested/data")
+        def fail(_path):
+            raise OSError(errno.EIO, "directory durability failed")
+        monkeypatch.setattr(fixtures, "_fsync_directory", fail)
+        with pytest.raises(OSError):
+            inputs.commit()
+    assert not (root / RECEIPT).exists()
+    assert (root / "nested/data").read_bytes() == source.read_bytes()
+
+
 def _capture(parent, name, sources):
     root = parent / name
     root.mkdir()

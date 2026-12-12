@@ -23,15 +23,15 @@ def test_deployment_and_source_identity_changes_are_not_ignored():
     assert before != snapshot_contract_digest({"checkpoint_fingerprint": "second", "positions": []})
 
 
-def test_public_price_frontend_advances_both_immutable_asset_versions():
+def test_public_price_frontend_uses_exact_immutable_asset_versions():
     root = Path(__file__).resolve().parents[1]
     html = (root / "services/tw_day_trade_dashboard/index.html").read_text()
-    # Both immutable assets use exact content identities; a version-shaped
-    # but stale token must fail independently for each file.
-    renderer = hashlib.sha256((root / "services/tw_day_trade_dashboard/detail-components.js").read_bytes()).hexdigest()[:12]
-    assert f'src="detail-components.js?v={renderer}"' in html
-    expected = hashlib.sha256((root / "services/tw_day_trade_dashboard/app.js").read_bytes()).hexdigest()[:12]
-    assert f'src="app.js?v={expected}"' in html
+    # A version-shaped but stale token must fail independently for every
+    # script that carries the public execution disclosure or its refresh.
+    for name in ("detail-components.js", "app.js", "presentation.js", "execution-notifications.js",
+                 "published-signals.js", "live-snapshot.js"):
+        expected = hashlib.sha256((root / "services/tw_day_trade_dashboard" / name).read_bytes()).hexdigest()[:12]
+        assert f'src="{name}?v={expected}"' in html, name
 
 
 def test_independent_price_distance_oracle_rejects_wrong_bands_and_hidden_price_leaks():

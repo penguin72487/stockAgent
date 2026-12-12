@@ -24,6 +24,24 @@ def endpoints(monkeypatch, tmp_path, names):
     return signatures
 
 
+@pytest.mark.parametrize('alternative',[False, True])
+def test_failed_payload_startup_requires_a_fresh_bridge_or_fresh_sole_probe(tmp_path,monkeypatch,alternative):
+    names = ['20_interop','30_interop'] if alternative else ['20_interop']
+    endpoints(monkeypatch,tmp_path,names)
+    failed = str(tmp_path/'20_interop')
+    monkeypatch.setenv('WSL_INTEROP',failed)
+    calls=[]
+    def probe(args,**kwargs):
+        assert kwargs['input']==b'[]\n'
+        calls.append(kwargs['env']['WSL_INTEROP'])
+        return SimpleNamespace(returncode=0,stdout=native._INTEROP_MARKER)
+    monkeypatch.setattr(native,'_interop_probe',probe)
+    assert native._windows_process_environment()['WSL_INTEROP']==failed
+    expected = str(tmp_path/'30_interop') if alternative else failed
+    assert native._windows_process_environment(retry_after=failed)['WSL_INTEROP']==expected
+    assert calls==[failed,expected]
+
+
 def test_stale_existing_endpoint_selects_verified_bridge_then_reuses_it(monkeypatch, tmp_path):
     signatures = endpoints(monkeypatch, tmp_path, ['1_interop', '20_interop'])
     preferred = str(tmp_path / '1_interop')
@@ -35,32 +53,51 @@ def test_stale_existing_endpoint_selects_verified_bridge_then_reuses_it(monkeypa
         calls.append(kwargs['env']['WSL_INTEROP'])
         assert argv[-2] == '-EncodedCommand'
         command = base64.b64decode(argv[-1]).decode('utf-16le')
-        assert command == native._native_command([], batched=True) + "\n[Console]::Write('stockagent-cold-interop-v1')"
-        assert native.SCRIPT.read_text() in command
-        assert kwargs['input'] == b'[]\n'  # Execute the actual wrapper, with no files.
+        assert "[Console]::In.ReadLine() -cne '[]'" in command
+        assert "[Console]::Write('stockagent-cold-interop-v1')" in command
+        assert native.SCRIPT.read_text() not in command
+        assert len(command) < 256 and 'FileStream' not in command
+        assert kwargs['input'] == b'[]\n'  # No target paths or file payload.
         assert kwargs['timeout'] == 15
         ok = calls[-1] == good
         return SimpleNamespace(returncode=0 if ok else 1,
                                stdout=native._INTEROP_MARKER if ok else b'')
 
-    monkeypatch.setattr(native.subprocess, 'run', probe)
+    monkeypatch.setattr(native, '_interop_probe', probe)
     assert native._windows_process_environment()['WSL_INTEROP'] == good
-    assert calls == [preferred, good]
+    assert calls == [good]
     assert native._windows_process_environment()['WSL_INTEROP'] == good
-    assert calls == [preferred, good]
+    assert calls == [good]
     assert os.environ['WSL_INTEROP'] == preferred  # Other activities keep their env.
     signatures[good] = (good, 1, 999)  # Recreated socket must be checked again.
     assert native._windows_process_environment()['WSL_INTEROP'] == good
-    assert calls == [preferred, good, preferred, good]
+    assert calls == [good, good]
 
 
 def test_success_exit_with_wrong_marker_is_not_a_usable_bridge(monkeypatch, tmp_path):
     endpoints(monkeypatch, tmp_path, ['1_interop'])
     monkeypatch.setenv('WSL_INTEROP', str(tmp_path / '1_interop'))
-    monkeypatch.setattr(native.subprocess, 'run', lambda *a, **k:
+    monkeypatch.setattr(native, '_interop_probe', lambda *a, **k:
                         SimpleNamespace(returncode=0, stdout=b'other process output'))
     with pytest.raises(SnapshotError, match='not started'):
         native._windows_process_environment()
+
+
+def test_cross_process_marker_cache_keeps_capacity_fresh_and_rechecks_socket(monkeypatch,tmp_path):
+    signatures=endpoints(monkeypatch,tmp_path,['20_interop'])
+    good=str(tmp_path/'20_interop');monkeypatch.setenv('WSL_INTEROP',good)
+    calls=[]
+    monkeypatch.setattr(native,'_interop_probe',lambda *_a,**_k:
+        calls.append(1) or SimpleNamespace(returncode=0,stdout=native._INTEROP_MARKER))
+    assert native._windows_process_environment()['WSL_INTEROP']==good
+    assert stat.S_IMODE(native._shared_interop_path().stat().st_mode)==0o600
+    monkeypatch.setattr(native,'_INTEROP_CACHE',None)  # A second interpreter.
+    assert native._windows_process_environment()['WSL_INTEROP']==good and len(calls)==1
+    signatures[good]=(good,1,999)
+    monkeypatch.setattr(native,'_INTEROP_CACHE',None)
+    assert native._windows_process_environment()['WSL_INTEROP']==good and len(calls)==2
+    value=__import__('json').loads(native._shared_interop_path().read_bytes())
+    assert not {'free_bytes','capacity','members','credentials','account'} & value.keys()
 
 
 def test_healthy_bridge_with_eleven_second_startup_is_admitted_without_file_io(monkeypatch, tmp_path):
@@ -75,7 +112,7 @@ def test_healthy_bridge_with_eleven_second_startup_is_admitted_without_file_io(m
             raise native.subprocess.TimeoutExpired(argv, kwargs['timeout'])
         return SimpleNamespace(returncode=0, stdout=native._INTEROP_MARKER)
 
-    monkeypatch.setattr(native.subprocess, 'run', probe)
+    monkeypatch.setattr(native, '_interop_probe', probe)
     monkeypatch.setattr(native.subprocess, 'Popen', lambda *a, **k: pytest.fail('file I/O started'))
     assert native._windows_process_environment()['WSL_INTEROP'] == good
     assert calls == [b'[]\n']
@@ -94,14 +131,14 @@ def test_probe_and_file_launch_do_not_depend_on_login_windows_path(monkeypatch, 
         calls.append('probe')
         return SimpleNamespace(returncode=0, stdout=native._INTEROP_MARKER)
 
-    process = object()
+    process = SimpleNamespace(stdout=None)
     def launch(argv, **kwargs):
         assert argv[0] == native.POWERSHELL
         assert kwargs['env']['WSL_INTEROP'] == str(tmp_path / '20_interop')
         calls.append('file-launch')
         return process
 
-    monkeypatch.setattr(native.subprocess, 'run', probe)
+    monkeypatch.setattr(native, '_interop_probe', probe)
     monkeypatch.setattr(native.subprocess, 'Popen', launch)
     returned, errors = native._launch([], batched=True)
     errors.close()
@@ -118,7 +155,7 @@ def test_failed_probe_is_bounded_and_never_launches_file_operation(monkeypatch, 
         calls.append(kwargs['env']['WSL_INTEROP'])
         raise native.subprocess.TimeoutExpired(argv, kwargs['timeout'])
 
-    monkeypatch.setattr(native.subprocess, 'run', timeout)
+    monkeypatch.setattr(native, '_interop_probe', timeout)
     monkeypatch.setattr(native.subprocess, 'Popen', lambda *a, **k:
                         pytest.fail('File operation launched before bridge admission'))
     monkeypatch.setattr(native.tempfile, 'TemporaryFile', lambda:
@@ -142,7 +179,7 @@ def test_one_transient_empty_admission_timeout_retries_without_any_file_configur
         if len(calls) == 1:
             raise native.subprocess.TimeoutExpired(argv, options['timeout'])
         return SimpleNamespace(returncode=0, stdout=native._INTEROP_MARKER)
-    monkeypatch.setattr(native.subprocess, 'run', probe)
+    monkeypatch.setattr(native, '_interop_probe', probe)
     assert native._windows_process_environment()['WSL_INTEROP'] == good
     assert len(calls) == 2 and waits == [.25]
     assert native._windows_process_environment()['WSL_INTEROP'] == good
@@ -156,11 +193,55 @@ def test_single_unavailable_bridge_has_three_attempts_and_never_starts_file_IO(m
     def probe(argv, **options):
         calls.append(options['input'])
         raise native.subprocess.TimeoutExpired(argv, options['timeout'])
-    monkeypatch.setattr(native.subprocess, 'run', probe)
+    monkeypatch.setattr(native, '_interop_probe', probe)
     monkeypatch.setattr(native.subprocess, 'Popen', lambda *_a, **_k: pytest.fail('file I/O started'))
     with pytest.raises(SnapshotError, match='not started'):
         native._windows_process_environment()
     assert calls == [b'[]\n'] * 3 and waits == [.25, 1.0]
+
+
+def test_busy_empty_probe_reuses_peer_marker_published_during_backoff(monkeypatch,tmp_path):
+    signatures=endpoints(monkeypatch,tmp_path,['20_interop'])
+    good=str(tmp_path/'20_interop');calls=[];clock=[100.0]
+    monkeypatch.setattr(native.time,'monotonic',lambda:clock[0])
+    monkeypatch.setattr(native.time,'sleep',lambda delay:clock.__setitem__(0,clock[0]+delay))
+    monkeypatch.setattr(native,'_shared_interop_admission',
+        lambda now:(signatures[good],now) if now>=101 else None)
+    def busy(*_a,**options):
+        assert options['input']==b'[]\n'
+        calls.append(options);raise BlockingIOError('peer owns empty probe')
+    monkeypatch.setattr(native,'_interop_probe',busy)
+    monkeypatch.setattr(native.subprocess,'Popen',lambda *_a,**_kw:pytest.fail('file operation started'))
+    assert native._windows_process_environment()['WSL_INTEROP']==good
+    assert len(calls)==2 and clock[0]==101.25
+
+
+def test_permanently_busy_empty_probe_remains_bounded_without_bypassing_admission(monkeypatch,tmp_path):
+    endpoints(monkeypatch,tmp_path,['20_interop']);calls=[];clock=[100.0]
+    monkeypatch.setattr(native.time,'monotonic',lambda:clock[0])
+    monkeypatch.setattr(native.time,'sleep',lambda delay:clock.__setitem__(0,clock[0]+delay))
+    def busy(*_a,**options):
+        calls.append(options['input']);raise BlockingIOError('peer still owns startup')
+    monkeypatch.setattr(native,'_interop_probe',busy)
+    with pytest.raises(SnapshotError,match='not started'):native._windows_process_environment()
+    assert calls==[b'[]\n']*3 and clock[0]==117.0
+    assert native._INTEROP_CACHE is None
+
+
+def test_busy_empty_probe_accepts_late_peer_without_starting_another_probe(monkeypatch,tmp_path):
+    signatures=endpoints(monkeypatch,tmp_path,['20_interop'])
+    good=str(tmp_path/'20_interop');calls=[];clock=[100.0]
+    monkeypatch.setattr(native.time,'monotonic',lambda:clock[0])
+    monkeypatch.setattr(native.time,'sleep',lambda delay:clock.__setitem__(0,clock[0]+delay))
+    monkeypatch.setattr(native,'_shared_interop_admission',
+        lambda now:(signatures[good],now) if now>=111 else None)
+    def busy(*_a,**options):
+        assert options['input']==b'[]\n'
+        calls.append(options);raise BlockingIOError('peer completing a valid cold startup')
+    monkeypatch.setattr(native,'_interop_probe',busy)
+    monkeypatch.setattr(native.subprocess,'Popen',lambda *_a,**_kw:pytest.fail('file operation started'))
+    assert native._windows_process_environment()['WSL_INTEROP']==good
+    assert len(calls)==3 and 111<=clock[0]<=112
 
 
 @pytest.mark.parametrize('failure', ['partial-output-timeout', 'wrong-marker', 'script-error', 'permission-error'])
@@ -175,7 +256,7 @@ def test_ambiguous_or_permanent_admission_failure_is_not_retried(monkeypatch, tm
         if failure == 'permission-error':
             raise PermissionError('fixture permission rejection')
         return SimpleNamespace(returncode=1 if failure == 'script-error' else 0, stdout=b'wrong marker')
-    monkeypatch.setattr(native.subprocess, 'run', probe)
+    monkeypatch.setattr(native, '_interop_probe', probe)
     with pytest.raises(SnapshotError, match='not started'):
         native._windows_process_environment()
     assert calls == [b'[]\n']
@@ -189,7 +270,7 @@ def test_replaced_socket_is_never_retried_or_admitted_after_a_probe(monkeypatch,
         calls.append(options['input'])
         signatures[good] = (good, 1, 999)
         return SimpleNamespace(returncode=0, stdout=native._INTEROP_MARKER)
-    monkeypatch.setattr(native.subprocess, 'run', probe)
+    monkeypatch.setattr(native, '_interop_probe', probe)
     with pytest.raises(SnapshotError, match='not started'):
         native._windows_process_environment()
     assert calls == [b'[]\n'] and native._INTEROP_CACHE is None
@@ -203,7 +284,7 @@ def test_cached_bridge_is_revalidated_after_timeout(monkeypatch, tmp_path):
     monkeypatch.setattr(native.time, 'monotonic', lambda: clock[0])
     monkeypatch.setattr(native, '_INTEROP_CACHE', (signatures[good], 100.0))
     calls = []
-    monkeypatch.setattr(native.subprocess, 'run', lambda *a, **k:
+    monkeypatch.setattr(native, '_interop_probe', lambda *a, **k:
                         calls.append(k['env']['WSL_INTEROP']) or
                         SimpleNamespace(returncode=0, stdout=native._INTEROP_MARKER))
     assert native._windows_process_environment()['WSL_INTEROP'] == good
@@ -215,7 +296,7 @@ def test_cached_bridge_is_revalidated_after_timeout(monkeypatch, tmp_path):
 
 def test_non_wsl_does_not_probe_or_change_process_environment(monkeypatch, tmp_path):
     monkeypatch.setattr(native, '_INTEROP_DIRECTORY', tmp_path / 'absent')
-    monkeypatch.setattr(native.subprocess, 'run', lambda *a, **k: pytest.fail('Not WSL'))
+    monkeypatch.setattr(native, '_interop_probe', lambda *a, **k: pytest.fail('Not WSL'))
     assert native._windows_process_environment() is None
 
 
@@ -284,7 +365,7 @@ def test_expired_verified_generation_gets_fresh_probe_before_eight_newer_endpoin
         assert kwargs['input'] == b'[]\n'
         return SimpleNamespace(returncode=0, stdout=native._INTEROP_MARKER if calls[-1] == good else b'')
 
-    monkeypatch.setattr(native.subprocess, 'run', probe)
+    monkeypatch.setattr(native, '_interop_probe', probe)
     assert native._windows_process_environment()['WSL_INTEROP'] == good
     assert calls == [good]
     assert native._INTEROP_CACHE == (signatures[good], 100.0)
@@ -306,7 +387,7 @@ def test_previous_success_never_bypasses_new_failed_empty_admission(monkeypatch,
             raise native.subprocess.TimeoutExpired(argv, kwargs['timeout'], output=b'partial')
         return SimpleNamespace(returncode=1 if failure == 'script-error' else 0, stdout=b'wrong')
 
-    monkeypatch.setattr(native.subprocess, 'run', probe)
+    monkeypatch.setattr(native, '_interop_probe', probe)
     with pytest.raises(SnapshotError, match='not started'):
         native._windows_process_environment()
     assert calls == [b'[]\n'] and native._INTEROP_CACHE is None
@@ -319,7 +400,7 @@ def test_changed_previous_generation_does_not_displace_original_preferred_probe(
     monkeypatch.setenv('WSL_INTEROP', preferred)
     monkeypatch.setattr(native, '_INTEROP_CACHE', ((old, 1, 999999), 0.0))
     calls = []
-    monkeypatch.setattr(native.subprocess, 'run', lambda *a, **kw: calls.append(kw['env']['WSL_INTEROP']) or
+    monkeypatch.setattr(native, '_interop_probe', lambda *a, **kw: calls.append(kw['env']['WSL_INTEROP']) or
         SimpleNamespace(returncode=0, stdout=native._INTEROP_MARKER))
     assert native._windows_process_environment()['WSL_INTEROP'] == preferred
     assert calls == [preferred]

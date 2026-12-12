@@ -100,6 +100,178 @@ def local_testing_policy(tmp_path, relative='benchmarks/closed-case', **changes)
     return d.load_policy(path)
 
 
+def workspace_testing_policy(tmp_path,relative='incremental_remaining_20261114T083406Z'):
+    from stockagent.data_sync import testing_disposition as disposition
+    body=dict(contract=disposition.WORKSPACE_TESTING_CONTRACT,authority_node_id='penguin',
+        origin_node_id='penguin',authorization='user permits disposal of completed performance work copies',
+        decision='discard_without_preservation',targets=[dict(base='workspace-benchmark',
+            relative=relative,kind='directory',reason='benchmark')])
+    path=tmp_path/'E-testing-policy.json'
+    path.write_text(json.dumps({**body,'identity_sha256':d.identity(body)}))
+    return d.load_policy(path)
+
+
+@pytest.mark.parametrize(('relative', 'directory'), [
+    ('storage-monitor-coverage-20261108-v1', 'verify/storage-monitor-coverage-20261108-v1'),
+    ('verification/storage-monitor-20261107-D-admission', 'verification/storage-monitor-20261107-D-admission'),
+])
+def test_old_monitor_disposition_keeps_acceptance_and_rejects_non_test_payload(
+        setup, tmp_path, monkeypatch, relative, directory):
+    from scripts.discard_local_testing_artifacts import retain_small_receipts
+    from stockagent.data_sync import testing_disposition as disposition, workspace_volume
+
+    _, _, args = setup
+    workspace = tmp_path/'E'
+    monkeypatch.setattr(workspace_volume, 'configuration', lambda: {'mount_point': str(workspace)})
+    monkeypatch.setattr(workspace_volume, 'check', lambda **_: None)
+    target = {'base': 'workspace-monitor-capture', 'relative': relative,
+              'kind': 'directory', 'reason': 'validation-test'}
+    body = {'contract': disposition.WORKSPACE_TESTING_CONTRACT, 'authority_node_id': 'penguin',
+            'origin_node_id': 'penguin', 'authorization': 'old browser tests',
+            'decision': 'discard_without_preservation', 'targets': [target]}
+    manifest = tmp_path/'disposition.json'
+    manifest.write_text(json.dumps({**body, 'identity_sha256': d.identity(body)}))
+    selected = d.load_policy(manifest)
+    source = workspace/directory
+    source.mkdir(parents=True)
+    receipt = source/'browser_acceptance.json'
+    receipt.write_text(json.dumps({'state': 'passed', 'renderer_profile': 'cpu-2d',
+                                  'provider_calls': 0, 'cases': [{'width': 1440}]}))
+    original = receipt.read_bytes()
+    (source/'storage-1440.png').write_bytes(b'test render')
+    unknown = source/'real_data.parquet'
+    unknown.touch()
+    with pytest.raises(SnapshotError, match='unfamiliar'):
+        d.discard_target(selected, target, **args)
+    unknown.unlink()
+    plan = d.discard_target(selected, target, **args)
+    assert not plan['blockers']
+    facts = tmp_path/'facts'
+    retain_small_receipts(source, facts)
+    assert d.discard_target(selected, target, **args, apply=True, expected_plan_identity=plan['identity_sha256'])['deleted']
+    assert (facts/receipt.name).read_bytes() == original and not source.exists()
+
+
+@pytest.mark.parametrize('relative',['incremental_remaining_20261114T083406Z',
+    'performance_kernel_round2_20261114T0855',
+    'performance_cleanup_20261115/maps_flow',
+    'performance_batch_recovery_20261115/response_cache',
+    'performance_batch_recovery_20261115/openbb_key_lookup',
+    'performance_batch_recovery_20261115/full_flow',
+    'performance_batch_recovery_20261115/openbb_key_lookup_retry'])
+def test_workspace_discard_uses_same_transaction_and_preserves_neighbour_sources(setup,tmp_path,monkeypatch,relative):
+    from stockagent.data_sync import workspace_volume
+    _,_,args=setup
+    workspace=tmp_path/'E';workspace.mkdir();checks=[]
+    monkeypatch.setattr(workspace_volume,'configuration',lambda:{'mount_point':str(workspace)})
+    monkeypatch.setattr(workspace_volume,'check',lambda **kw:checks.append(kw))
+    policy=workspace_testing_policy(tmp_path,relative);target=policy['targets'][0]
+    root=workspace/'benchmarks'/target['relative'];root.mkdir(parents=True)
+    (root/'disposable-copy').write_bytes(b'benchmark copy'*100)
+    rollback=root.parent/'native_rollback';rollback.mkdir()
+    (rollback/'source-index').write_bytes(b'protected original rollback')
+    keep=workspace/'unknown-247';keep.mkdir();(keep/'original').write_bytes(b'keep')
+    plan=d.discard_target(policy,target,**args)
+    assert not plan['blockers'] and root.exists()
+    result=d.discard_target(policy,target,**args,apply=True,expected_plan_identity=plan['identity_sha256'])
+    assert result['deleted'] and not root.exists() and (keep/'original').read_bytes()==b'keep'
+    assert (rollback/'source-index').read_bytes()==b'protected original rollback'
+    assert len(checks)>=2
+
+
+@pytest.mark.parametrize('relative',['.','../data','downloads','incremental_remaining_20261114T083406Z/child','unreviewed'])
+def test_workspace_discard_rejects_any_unreviewed_or_broader_scope(tmp_path,relative):
+    with pytest.raises(SnapshotError):workspace_testing_policy(tmp_path,relative)
+
+
+@pytest.mark.parametrize('name',['incremental-native-backup-20261115',
+    'incremental-costs-native-rollback-20261115','minute-image-acceptance-20261116',
+    'readonly-recursive-lvbtxrhw','performance_batch_recovery_20261115',
+    'performance_cleanup_20261115',
+    'performance_cleanup_20261115/native_rollback',
+    'performance_batch_recovery_20261115/native_rollback',
+    'performance_cleanup_20261115/maps_flow/child'])
+def test_expanded_workspace_disposition_still_excludes_rescue_and_mounted_trials(tmp_path,name):
+    with pytest.raises(SnapshotError):workspace_testing_policy(tmp_path,name)
+
+
+def test_watch_retries_busy_original_owner_then_exits_after_completion(tmp_path,monkeypatch):
+    from scripts import discard_local_testing_artifacts as cleanup
+    from scripts import run_bounded_storage_maintenance as bounded
+    import sys
+    events=[];replies=iter([BlockingIOError(),{'state':'waiting_protected_targets'},{'state':'completed'}])
+    class Guard:
+        def check(self):events.append('guard')
+    monkeypatch.setattr(bounded,'TradingPriorityGuard',Guard)
+    monkeypatch.setattr(sys,'argv',['discard','--policy',str(tmp_path/'policy'),
+        '--state',str(tmp_path/'state'),'--apply','--watch'])
+    def cycle(*_args,**kwargs):
+        assert kwargs['apply'] is True
+        events.append('cycle')
+        result=next(replies)
+        if isinstance(result,Exception):raise result
+        return result
+    monkeypatch.setattr(cleanup,'cycle',cycle)
+    monkeypatch.setattr(cleanup.time,'sleep',lambda seconds:events.append(('released_wait',seconds)))
+    assert cleanup.main()==0
+    assert events==['guard','cycle',('released_wait',60),'guard','cycle',
+                    ('released_wait',60),'guard','cycle']
+
+
+def test_disjoint_test_root_keeps_live_gates_without_probing_unrelated_cold_pins(setup,tmp_path,monkeypatch):
+    _,_,args=setup
+    source=tmp_path/'E/benchmarks/closed-test';source.mkdir(parents=True)
+    (source/'copy').write_bytes(b'copy')
+    monkeypatch.setattr(d,'_pinned_snapshot_ids',lambda _: {'fixed-pin'})
+    monkeypatch.setattr(d,'_pinned_manifest_paths',
+        lambda *_:pytest.fail('a project-relative pin cannot intersect a disjoint E test root'))
+    observed=d._observed(source,'directory')
+    assert d._gates(source,observed,args['repo_root'],args['materialized_root'],args['cold_root'])==[]
+    monkeypatch.setattr(d,'artifact_process_references',lambda *_:['live'])
+    assert 'active-process-config-hold-or-shared-inode' in d._gates(
+        source,observed,args['repo_root'],args['materialized_root'],args['cold_root'])
+
+
+def test_disjoint_pin_scope_still_rejects_malformed_control_names(setup,tmp_path,monkeypatch):
+    _,_,args=setup
+    source=tmp_path/'E/benchmarks/closed-test';source.mkdir(parents=True)
+    monkeypatch.setattr(d,'_pinned_snapshot_ids',lambda _: {'../escape'})
+    with pytest.raises(SnapshotError,match='exact manifest filename'):
+        d._gates(source,d._observed(source,'directory'),args['repo_root'],
+                 args['materialized_root'],args['cold_root'])
+
+
+def test_missing_workspace_identity_never_falls_back_to_a_C_directory(tmp_path,monkeypatch):
+    from stockagent.data_sync import testing_disposition,workspace_volume
+    policy=workspace_testing_policy(tmp_path)
+    monkeypatch.setattr(workspace_volume,'configuration',lambda:{'mount_point':str(tmp_path/'missing-E')})
+    def unavailable(**_kw):raise SnapshotError('E identity unavailable')
+    monkeypatch.setattr(workspace_volume,'check',unavailable)
+    with pytest.raises(SnapshotError,match='identity unavailable'):
+        testing_disposition.target_path(policy,policy['targets'][0],repo_root=tmp_path,engineering_root=tmp_path)
+
+
+def test_workspace_cleanup_retains_nested_trial_conclusions(setup,tmp_path,monkeypatch):
+    from scripts import discard_local_testing_artifacts as cleanup
+    from stockagent.data_sync import workspace_volume
+    _,_,args=setup
+    workspace=tmp_path/'E';workspace.mkdir()
+    monkeypatch.setattr(workspace_volume,'configuration',lambda:{'mount_point':str(workspace)})
+    monkeypatch.setattr(workspace_volume,'check',lambda **_kw:None)
+    common=tmp_path/'common.lock';common.touch()
+    monkeypatch.setattr(cleanup,'COMMON_OWNER',common)
+    monkeypatch.setattr(d,'_pinned_snapshot_ids',lambda _root:set())
+    policy=workspace_testing_policy(tmp_path)
+    source=workspace/'benchmarks'/policy['targets'][0]['relative'];(source/'trial').mkdir(parents=True)
+    (source/'trial/comparison.json').write_text('{"verified":true}')
+    (source/'trial/bulk-copy').write_bytes(b'benchmark copy'*100)
+    state=tmp_path/'cleanup-state'
+    result=cleanup.cycle(tmp_path/'E-testing-policy.json',state,apply=True,repo=args['repo_root'])
+    assert result['targets_completed']==1 and not source.exists()
+    copies=list((state/'retained-evidence').glob('*/trial/comparison.json'))
+    assert len(copies)==1 and copies[0].read_text()=='{"verified":true}'
+
+
 def test_local_performance_discard_unlinks_only_aliases_and_preserves_external_targets(setup, tmp_path):
     _, _, args = setup
     p = local_testing_policy(tmp_path)
@@ -257,6 +429,9 @@ def d_workflow_policy(tmp_path, relative='benchmarks/round69/full_trial_0_baseli
     'benchmarks', 'benchmarks/round69/full_trial_0_baseline/comparison.json',
     'benchmarks/round69/source/reported_metrics.csv',
     'benchmarks/round999/full_trial_0_baseline/reported_metrics.csv',
+    'benchmarks/round142/full_trial_0_baseline/evidence_manifest.json',
+    'benchmarks/round142/full_trial_8_baseline/reported_metrics.csv',
+    'benchmarks/round142/full_trial_0_candidate/reported_metrics.csv',
     'benchmarks/round69/full_trial_0_baseline/../reported_metrics.csv',
     'objects/blobs/00/reported_metrics.csv',
 ])
@@ -589,8 +764,21 @@ def test_explicit_completed_benchmark_discard_uses_the_same_guards(setup, tmp_pa
 def test_overlapping_and_duplicate_targets_rejected(tmp_path):
     target = {"base": "artifact", "relative": "smoke/trial", "kind": "directory", "reason": "smoke-test"}
     for other in [target, {**target, "relative": "smoke/trial/output"}]:
-        with pytest.raises(SnapshotError, match="overlapping"):
-            policy(tmp_path, [target, other])
+        for targets in ([target, other], [other, target]):
+            with pytest.raises(SnapshotError, match="overlapping"):
+                policy(tmp_path, targets)
+
+
+def test_disposition_overlap_uses_components_and_preserves_independent_targets(tmp_path):
+    target = {"base": "artifact", "relative": "smoke/trial", "kind": "directory", "reason": "smoke-test"}
+    targets = [target, {**target, 'relative': 'smoke/trial-extra'},
+               {**target, 'relative': 'smoke/other/trial'},
+               *[{**target, 'relative': f'smoke/sibling-{i}/output'} for i in range(400)]]
+    _, loaded = policy(tmp_path, targets)
+    assert loaded['targets'] == targets
+    for nested in ['smoke/trial/deep/output', 'smoke/sibling-399']:
+        with pytest.raises(SnapshotError, match='overlapping'):
+            policy(tmp_path, [*targets, {**target, 'relative': nested}])
 
 
 def local_preparation_policy(tmp_path, relative, **changes):

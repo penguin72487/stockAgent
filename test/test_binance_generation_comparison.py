@@ -44,3 +44,32 @@ def test_duplicate_and_unregistered_grains_are_never_merged():
         compare.compare_parquet('partitions/x.parquet', rows, rows)
     with pytest.raises(SnapshotError, match='unregistered'):
         compare.compare_parquet('other.parquet', rows, rows)
+
+
+def test_latest_union_preserves_older_unique_rows_and_latest_nulls_and_raw_values():
+    old = parquet([{'key': 'a', 'value': -12.5}, {'key': 'b', 'value': 4.0}])
+    new = parquet([{'key': 'b', 'value': None}, {'key': 'c', 'value': -3.0}])
+    payload, counts = compare.merge_parquet_latest('archive_plan.parquet', old, new)
+    merged = pl.read_parquet(io.BytesIO(payload))
+    assert merged.to_dicts() == [{'key': 'a', 'value': -12.5},
+                                {'key': 'b', 'value': None}, {'key': 'c', 'value': -3.0}]
+    assert counts['retained_older_rows'] == 1 and counts['merged_rows'] == 3
+    assert counts['overlap_rows_with_any_change'] == 1
+    assert not counts['latest_bytes_reused']
+
+
+def test_latest_superset_reuses_original_bytes_without_reencoding():
+    old = parquet([candle(1)])
+    latest = parquet([candle(1, price=-2.0), candle(2)])
+    payload, counts = compare.merge_parquet_latest('partitions/spot/X/2026-11.parquet', old, latest)
+    assert payload is latest and counts['latest_bytes_reused']
+    assert counts['retained_older_rows'] == 0 and counts['merged_rows'] == 2
+
+
+def test_latest_union_rejects_ambiguous_keys_and_incompatible_units_or_types():
+    with pytest.raises(SnapshotError, match='duplicate'):
+        compare.merge_parquet_latest('archive_plan.parquet', parquet([{'key': 'a'}, {'key': 'a'}]),
+                                     parquet([{'key': 'b'}]))
+    with pytest.raises(SnapshotError, match='incompatible'):
+        compare.merge_parquet_latest('archive_plan.parquet', parquet([{'key': 'a', 'value': 1}]),
+                                     parquet([{'key': 'a', 'value': '1'}]))

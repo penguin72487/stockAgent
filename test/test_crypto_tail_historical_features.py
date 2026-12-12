@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,7 +8,7 @@ from types import SimpleNamespace
 from downloader import binance_historical_features as binance
 from downloader import download_okx_perp_daily as okx_downloader
 from downloader import okx_historical_features as okx
-from downloader.common import PersistentProgress
+from downloader.common import PersistentProgress, feature_capacity_deferral, pending_feature_capacity_codes
 from downloader.feature_stage_timing import (
     feature_run_summary_path,
     stage_latency_summary,
@@ -18,6 +19,25 @@ from downloader.ohlcv_hot_tail import hot_tail_path
 def _touch(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"test")
+
+
+def test_only_actual_capacity_deferrals_resume_without_new_candles(tmp_path):
+    report = tmp_path / 'historical_feature_report.csv'
+    assert pending_feature_capacity_codes(report) == set()
+    old_error = {'worker': 'SourceWorkingCapacityDeferred: provider_working_source_capacity_deferred'}
+    admission = {'state': 'capacity_deferred', 'volume': 'E', 'available_bytes': 100}
+    with report.open('w', newline='') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(['code', 'status', 'errors_json'])
+        writer.writerows([
+            ['OLD', 'failed', json.dumps(old_error)], ['NEW', 'capacity_deferred', json.dumps({'admission': admission})],
+            ['OTHER', 'failed', json.dumps({'worker': 'timeout'})], ['OK', 'updated', '{}'],
+            ['BROKEN', 'failed', '{'], ['', 'capacity_deferred', '{}'],
+        ])
+    assert pending_feature_capacity_codes(report) == {'OLD', 'NEW'}
+    assert feature_capacity_deferral([SimpleNamespace(status='updated')]) is None
+    result = SimpleNamespace(status='capacity_deferred', errors_json=json.dumps({'admission': admission}))
+    assert feature_capacity_deferral([result]).admission == admission
 
 
 def test_feature_latency_summary_rejects_invalid_worker_samples() -> None:

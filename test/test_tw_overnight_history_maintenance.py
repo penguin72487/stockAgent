@@ -59,6 +59,8 @@ def test_disabled_overnight_history_is_idle_without_calendar_or_rebuild(
     assert len(receipts) == 1
     assert receipts[0][0].name == "latest_attempt.json"
     assert not (tmp_path / "state/overnight_history.json").exists()
+    assert (tmp_path / "state/.maintenance.lock").is_file()
+    assert not (tmp_path / "work").exists()
 
 
 def _market(config: str, checkpoint: str = "c" * 64) -> dict[str, str]:

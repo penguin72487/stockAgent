@@ -243,6 +243,31 @@ def test_malformed_local_inventory_still_fails_closed(workflow, damage):
         workflow.runs()
 
 
+def test_filtered_inventory_does_not_probe_unrelated_runtime(workflow, monkeypatch):
+    run = prepare_run(workflow, monkeypatch, ["true"], name="chosen")
+    other = {**run, "run_id": "other", "name": "other", "state": "running",
+             "process": {"pid": 12345}, "log": str(workflow.root / "unrelated.log")}
+    save(workflow.run_path("other"), other)
+    monkeypatch.setattr(workflow_module, "process_identity",
+                        lambda _: pytest.fail("unrelated PID queried"))
+    original_stat = Path.stat
+
+    def stat(path, *args, **kwargs):
+        if path == Path(other["log"]):
+            pytest.fail("unrelated log queried")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    assert [row["run_id"] for row in workflow.runs("repair", name="chosen")] == [run["run_id"]]
+
+
+def test_filtered_inventory_still_checks_unrelated_metadata(workflow, monkeypatch):
+    prepare_run(workflow, monkeypatch, ["true"], name="chosen")
+    save(workflow.run_path("broken"), {"schema_version": 999})
+    with pytest.raises(ValueError, match="incompatible"):
+        workflow.runs("repair", name="chosen")
+
+
 def test_empty_or_changed_evidence_cannot_become_current_proof(tmp_path, monkeypatch):
     path = tmp_path / "receipt.json"
     path.write_text("")

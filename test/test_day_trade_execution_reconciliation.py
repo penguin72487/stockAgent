@@ -55,6 +55,32 @@ def _rules(root: Path, venue: str, symbol: str):
     }).write_parquet(root / f"{venue}_day_trade_eligibility.parquet")
 
 
+def test_current_eligibility_uses_selected_generation_not_preserved_legacy(tmp_path, monkeypatch):
+    from stockagent.data.working_parquet import store_table
+
+    monkeypatch.setattr('stockagent.data_sync.cache_capacity.acquisition_dispatch_status',
+                        lambda *args, **kwargs: {'state': 'admitted'})
+
+    spec = _spec(tmp_path)
+    for venue, symbol in (("twse", "2330"), ("tpex", "9999")):
+        _rules(tmp_path, venue, symbol)
+        path = tmp_path / f"{venue}_day_trade_eligibility.parquet"
+        current = pl.concat([
+            pl.read_parquet(path),
+            pl.DataFrame({
+                "date": ["2026-11-17"], "證券代號": [symbol],
+                "暫停現股賣出後現款買進當沖註記": [""],
+            }),
+        ])
+        store_table(path, current.to_arrow(), source_identity={"provider": "test"})
+    rules, coverage = load_live_eligibility(
+        rule_data_dir=tmp_path, parquet_root=spec.parquet_root,
+        symbols=["2330"], trading_date=date(2026, 11, 17),
+    )
+    assert rules["2330"].covered and rules["2330"].eligible
+    assert all(row["latest_date"] == "2026-11-17" for row in coverage.values())
+
+
 def test_historical_exact_rule_rows_are_not_replaced_by_latest(tmp_path):
     spec = _spec(tmp_path)
     for venue, symbol in (("twse", "2330"), ("tpex", "9999")):

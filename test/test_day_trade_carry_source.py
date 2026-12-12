@@ -152,6 +152,43 @@ def _write_share_replacement_receipts(public, rows=None):
     }), encoding="utf-8")
 
 
+def test_carry_source_uses_receipted_partition_lineage_without_legacy_alias(tmp_path):
+    from stockagent.data.parquet_lineage import ParquetLineage
+    from stockagent.data.working_parquet import store_table
+
+    _write_share_replacement_receipts(tmp_path)
+    logical = tmp_path / "tw_share_replacement_reference.parquet"
+    receipt_path = logical.with_suffix(".summary.json")
+    dates = np.asarray(["2026-11-19", "2026-11-20"], dtype="datetime64[D]")
+    kwargs = {"public_root": tmp_path, "dates": dates, "symbols": ("9999",)}
+    before = _share_replacement_arrays(**kwargs)
+    frame = pl.read_parquet(logical)
+    store_table(logical, frame.to_arrow(), source_identity={
+        "contract": "provider_native_working_table_v1", "root": "data_tw_public",
+        "logical_name": logical.name,
+    })
+    logical.unlink()
+    receipt = json.loads(receipt_path.read_text())
+    with ParquetLineage(logical) as lineage:
+        first, member = lineage.identity["files"]
+        receipt["output_receipt"] = {
+            "path": str(tmp_path / first["path"]), "sha256": first["sha256"],
+            "size": first["bytes"], "source_byte_lineage": lineage.identity,
+        }
+    receipt_path.write_text(json.dumps(receipt))
+
+    after = _share_replacement_arrays(**kwargs)
+    for legacy, partitioned in zip(before[:-1], after[:-1], strict=True):
+        np.testing.assert_array_equal(legacy, partitioned)
+    inputs = after[-1]["_source_receipts"]
+    assert inputs["share_replacement"]["sha256"] == first["sha256"]
+    assert inputs["share_replacement_member_0001"]["sha256"] == member["sha256"]
+    receipt["output_receipt"]["source_byte_lineage"]["files"][1]["sha256"] = "0" * 64
+    receipt_path.write_text(json.dumps(receipt))
+    with pytest.raises(ValueError, match="lineage differs"):
+        _share_replacement_arrays(**kwargs)
+
+
 def test_share_replacement_maps_halt_conversion_and_unresolved_prefix(tmp_path):
     public = tmp_path / "public-release"
     _write_share_replacement_receipts(public, [{

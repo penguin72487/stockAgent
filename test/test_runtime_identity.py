@@ -238,6 +238,26 @@ def test_frozen_release_verifies_without_git_and_rejects_source_change(tmp_path)
         verify_source_release(receipt, tmp_path)
 
 
+def test_parallel_frozen_verification_keeps_all_member_and_mutation_checks(tmp_path,monkeypatch):
+    from stockagent import runtime_identity as runtime
+    receipt=_release(tmp_path,{f'stockagent/module_{i:03d}.py':f'value={i}\n'.encode() for i in range(130)})
+    original=runtime.stable_source_sha256
+    checked=[]
+    def observe(root,name):
+        checked.append(name)
+        return original(root,name)
+    monkeypatch.setattr(runtime,'stable_source_sha256',observe)
+    assert verify_source_release(receipt,tmp_path)['verified_file_count']==130
+    assert len(checked)==len(set(checked))==130
+    changed=tmp_path/'stockagent/module_100.py';changed.write_bytes(b'changed late member')
+    with pytest.raises(ValueError,match='source mismatch'):
+        verify_source_release(receipt,tmp_path)
+    outside=tmp_path.parent/'outside-parallel-source.py';outside.write_bytes(b'external')
+    changed.unlink();changed.symlink_to(outside)
+    with pytest.raises(ValueError,match='escapes repository'):
+        verify_source_release(receipt,tmp_path)
+
+
 def test_frozen_release_rejects_changed_inventory_and_path_escape(tmp_path):
     import json
     receipt = _release(tmp_path, {"stockagent/module.py": b"value=1\n"})

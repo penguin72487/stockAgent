@@ -132,8 +132,11 @@ def test_expensive_recovery_jobs_are_timer_only_and_staggered() -> None:
     minute_timer = _read(
         "deploy/systemd/stockagent-shioaji-minute-backfill.timer.in"
     )
-    assert "Persistent=true" not in minute_timer
+    # Missed minute refreshes resume through the same guarded oneshot.
+    assert "OnBootSec=" not in minute_timer
+    assert "Persistent=true" in minute_timer
     assert "OnCalendar=Mon..Fri *-*-* 14:31:00 Asia/Taipei" in minute_timer
+    assert "OnCalendar=*-*-* *:10:00 Asia/Taipei" in minute_timer
     for service_path in (
         "deploy/systemd/stockagent-shioaji-minute-backfill.service.in",
         "deploy/systemd/stockagent-shioaji-historical-market-data.service.in",

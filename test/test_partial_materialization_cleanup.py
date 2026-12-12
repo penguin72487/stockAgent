@@ -211,3 +211,106 @@ def test_native_partial_reads_cannot_target_unenrolled_cold_namespace(tmp_path):
         cache.prune_partial_materialization(cold, hot, "example", sid, target.name,
             receipt_dir=hot / "receipts", apply=True, manual_immediate=True, d_primary_native_reads=True)
     assert (target / "good.txt").exists()
+
+
+def test_many_interrupted_copies_share_one_complete_cold_reconstruction(tmp_path, monkeypatch):
+    cold, hot, sid, first, release = staging_fixture(tmp_path)
+    second = first.parent / (f".{sid}.partial." + "b" * 32)
+    second.mkdir()
+    for name in ("good.txt", "large.txt"):
+        (second / name).write_bytes((first / name).read_bytes())
+    (second / "unknown.txt").write_bytes(b"unique evidence")
+    verify = cache.verify_packed_snapshot
+    calls = []
+    def measured_verify(*args, **kwargs):
+        calls.append(kwargs)
+        return verify(*args, **kwargs)
+    monkeypatch.setattr(cache, "verify_packed_snapshot", measured_verify)
+    result = cache.prune_partial_materializations(cold, hot, "example", sid,
+        [first.name, second.name], receipt_dir=hot / "receipts", apply=True,
+        manual_immediate=True)
+    assert len(calls) == result["cold_verification_passes"] == 1
+    assert calls[0]["reconstruct_all"] is True and "reconstruct_paths" not in calls[0]
+    assert result["deleted_files"] == 4 and result["deleted_allocated_bytes"] > 0
+    assert not first.exists() and (second / "unknown.txt").read_bytes() == b"unique evidence"
+    assert len(result["results"]) == 2
+    assert all(row["cold_files_removed"] == row["source_files_removed"] == 0
+               for row in result["results"])
+    assert all((cold / row["relpath"]).exists() for row in release.manifest["archive"]["objects"])
+
+
+@pytest.mark.parametrize("change", ["pin", "process", "hardlink"])
+def test_batch_rechecks_each_copy_after_cold_proof(tmp_path, monkeypatch, change):
+    cold, hot, sid, target, _ = staging_fixture(tmp_path)
+    verify = cache.verify_packed_snapshot
+    pinned = []
+    monkeypatch.setattr(cache, "_pinned_snapshot_ids", lambda _: set(pinned))
+    active = []
+    monkeypatch.setattr(cache, "process_references", lambda _: list(active))
+    def changed(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        if change == "pin":
+            pinned.append(sid)
+        elif change == "process":
+            active.append("pid=1:fd")
+        else:
+            os.link(target / "good.txt", tmp_path / "new-consumer.txt")
+        return result
+    monkeypatch.setattr(cache, "verify_packed_snapshot", changed)
+    if change == "hardlink":
+        result = prune(cold, hot, sid, target, apply=True)
+        assert result["deleted_files"] == 1
+        assert (target / "good.txt").exists()
+    else:
+        with pytest.raises(SnapshotError, match="referenced or pinned"):
+            prune(cold, hot, sid, target, apply=True)
+        assert (target / "good.txt").exists() and (target / "large.txt").exists()
+
+
+@pytest.mark.parametrize("names", [[], ["invalid"], [[], "x"], ["x", "x"], "not-a-list"])
+def test_batch_rejects_invalid_scope_before_cold_reads(tmp_path, names):
+    cold, hot, sid, target, _ = staging_fixture(tmp_path)
+    with pytest.raises(SnapshotError):
+        cache.prune_partial_materializations(cold, hot, "example", sid, names,
+            receipt_dir=hot / "receipts", apply=True, manual_immediate=True)
+    assert (target / "good.txt").exists()
+
+
+def test_cleanup_progress_is_coalesced_without_losing_terminal_events(tmp_path,monkeypatch):
+    cold,hot,sid,target,_=staging_fixture(tmp_path)
+    original=cache.verify_packed_snapshot;events=[]
+    monkeypatch.setattr(cache.time,'monotonic',lambda:100.)
+    def many_updates(*args,**kwargs):
+        result=original(*args,**kwargs)
+        for count in range(1001):
+            kwargs['progress']({'stage':'mock-source-sha','completed_items':count,'total_items':1000})
+        return result
+    monkeypatch.setattr(cache,'verify_packed_snapshot',many_updates)
+    result=cache.prune_partial_materializations(cold,hot,'example',sid,[target.name],
+        receipt_dir=hot/'receipts',apply=True,progress=events.append)
+    sampled=[row for row in events if row['stage']=='mock-source-sha']
+    assert [row['completed_items'] for row in sampled]==[0,1000]
+    assert result['deleted_files']==2 and events[-1]['stage']=='partial-copy-retirement'
+    retiring=[row for row in events if row['stage']=='partial-copy-file-retirement']
+    assert [row['completed_items'] for row in retiring]==[0,2]
+    assert retiring[-1]['completed_bytes']==retiring[-1]['total_bytes']==8011
+
+
+def test_cleanup_reports_real_file_retirement_and_resumes_after_callback_cancellation(tmp_path,monkeypatch):
+    cold,hot,sid,target,release=staging_fixture(tmp_path)
+    ticks=iter(range(100,100000,2));events=[]
+    monkeypatch.setattr(cache.time,'monotonic',lambda:float(next(ticks)))
+    def cancel(event):
+        events.append(event)
+        if event['stage']=='partial-copy-file-retirement' and event['completed_items']==1:
+            raise InterruptedError('original owner cancelled at a file boundary')
+    with pytest.raises(InterruptedError,match='file boundary'):
+        cache.prune_partial_materializations(cold,hot,'example',sid,[target.name],
+            receipt_dir=hot/'receipts',apply=True,progress=cancel)
+    assert len(list(target.iterdir()))==1
+    assert (tmp_path/'source/good.txt').read_text()=='recoverable'
+    assert all((cold/obj['relpath']).is_file() for obj in release.manifest['archive']['objects'])
+    assert [r['completed_items'] for r in events if r['stage']=='partial-copy-file-retirement']==[0,1]
+    result=cache.prune_partial_materializations(cold,hot,'example',sid,[target.name],
+        receipt_dir=hot/'receipts',apply=True,progress=events.append)
+    assert result['deleted_files']==1 and not target.exists()

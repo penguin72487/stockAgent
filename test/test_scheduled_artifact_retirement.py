@@ -21,9 +21,33 @@ def test_pinned_retired_encoding_continues_with_original_recovery_and_is_idempot
     rows = scheduled.prune_retired_stages([spec], packed, **options, apply=True)
     assert rows[0]['action'] == 'encoding-stage-pruned'
     assert rows[0]['reclaimed_allocated_file_bytes'] > 0
+    retry_path = options['state_root'] / 'stage-pruning' / spec.dataset / 'retry.json'
+    retry = json.loads(retry_path.read_bytes())
+    retry.update(attempts=3, next_retry_epoch=time.time()+3600)
+    retry_path.write_text(json.dumps(retry))
     rows = scheduled.prune_retired_stages([spec], packed, **options, apply=True)
     assert rows == [{'dataset': spec.dataset, 'action': 'already-pruned', 'deleted': False}]
+    assert json.loads(retry_path.read_bytes())['attempts']==0
     assert verify_cold_archive(spec, packed)['decoded_originals_verified']
+
+
+def test_stage_owner_overlap_and_transport_wait_do_not_consume_proof_attempts(tmp_path,monkeypatch):
+    from test_legacy_archive_stage_prune import reviewed_legacy_fixture
+    from stockagent.data_sync.packed_snapshots import _try_publication_lock
+    from stockagent.data_sync.windows_cold_io import _NO_INTEROP_MESSAGE
+    spec, packed, options, _, _ = reviewed_legacy_fixture(tmp_path,monkeypatch)
+    root = options['state_root'] / 'stage-pruning' / spec.dataset
+    root.mkdir(parents=True,exist_ok=True)
+    with _try_publication_lock(root/'stage-prune-owner.lock'):
+        row,=scheduled.prune_retired_stages([spec],packed,**options,apply=True)
+    assert row['blockers']==['stage-prune-owner-busy'] and not (root/'retry.json').exists()
+    def unavailable(*args, **kwargs):
+        raise SnapshotError(_NO_INTEROP_MESSAGE)
+    monkeypatch.setattr(scheduled,'plan_archive_stage_prune',unavailable)
+    row,=scheduled.prune_retired_stages([spec],packed,**options,apply=True)
+    retry=json.loads((root/'retry.json').read_bytes())
+    assert row['blockers']==['stage-prune-native-unavailable']
+    assert retry['availability_waits']==1 and retry['attempts']==0 and not row['deleted']
 
 
 def test_failed_stage_does_not_block_disjoint_stage_and_retries_are_bounded(tmp_path, monkeypatch):

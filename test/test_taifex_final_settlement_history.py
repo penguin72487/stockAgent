@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sys
 
-import polars as pl
+from stockagent.data import polars_io as pl
 import pytest
 
 from scripts import download_taifex_final_settlement_history as downloader
@@ -45,6 +45,18 @@ def test_parse_official_txo_final_settlement_table() -> None:
     ]
     assert result["option_series"].to_list() == ["201305W1", "201305W2"]
     assert result["final_settlement_price"].to_list() == [8_230, 8_350]
+
+
+def test_raw_revision_reuses_identical_objects_and_preserves_originals(tmp_path,monkeypatch):
+    target=tmp_path/'2002_2026_TXO.html';url='https://www.taifex.com.tw/cht/5/optIndxFSP?start_year=2002'
+    first=downloader._retain_html(url,target,b'first-original',mode='upstream_response')
+    repeated=downloader._retain_html(url,target,b'first-original',mode='upstream_response')
+    changed=downloader._retain_html(url,target,b'corrected-original',mode='upstream_response')
+    assert first==repeated and first!=changed
+    assert first.read_bytes()==b'first-original'
+    monkeypatch.setattr(downloader,'ResilientHttpTransport',lambda *a:pytest.fail('cached head needs no API'))
+    assert downloader._download_html(url,target)==changed
+    assert len(list((tmp_path/'receipt_history'/target.stem).glob('*.json')))==2
 
 
 def test_live_settlement_receipt_and_projection_work_without_e(tmp_path, monkeypatch):

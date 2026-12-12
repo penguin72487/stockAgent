@@ -825,6 +825,26 @@ def test_mis_half_open_never_bypasses_permission_or_quota_refusal(owner, tmp_pat
     fetch(owner, tmp_path, ["A", "B"], {"official_mis": lambda *_: pytest.fail("refusal cooldown")})
 
 
+@pytest.mark.parametrize("status", [None, 403, 429])
+def test_server_retry_after_fences_both_sweep_and_half_open_without_harming_other_sources(owner, tmp_path, status):
+    def mis(names, *_):
+        value = _mis_transport_outage(len(names), status=status)
+        value.transport_timing["mis_http_retry_after_seconds"] = 120.
+        return value
+    fetch(owner, tmp_path, ["A", "B"], {"official_mis": mis})
+    assert owner.wait_idle(timeout_seconds=1)
+    metric = next(iter(owner._sessions.values())).metrics["official_mis"]
+    assert metric["retry_delay_seconds"] == 120.
+    assert metric["server_retry_after_seconds"] == 120.
+    assert metric["failure_class"] == ("permission_required" if status == 403
+        else "provider_quota" if status == 429 else "transport_or_upstream")
+    if status is None:
+        assert metric["transport_probe_delay_seconds"] == 120.
+    else:
+        assert "transport_probe_after_monotonic" not in metric
+    fetch(owner, tmp_path, ["A", "B"], {"official_mis": lambda *_: pytest.fail("server cooldown")})
+
+
 def test_mis_half_open_old_row_is_health_only_not_new_opening_input(owner, tmp_path):
     calls = []
     def mis(names, *_args):
@@ -1496,6 +1516,34 @@ def test_fugle_permission_failure_is_closed_timed_and_does_not_block_other_sourc
     assert "private-test-token" not in journal and "private-error-must-not-be-persisted" not in journal
 
 
+def test_fugle_explicit_json_denial_is_shared_only_for_one_market_credential_and_day(owner, tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(acquisition, "_FUGLE_PERMISSION_REFUSALS", {})
+    monkeypatch.setenv("FUGLE_API_KEY", "restricted-market-test-key")
+
+    def request(url, **kwargs):
+        calls.append((url.rsplit("/", 1)[-1], kwargs["headers"]["X-API-KEY"]))
+        return SimpleNamespace(status_code=403, headers={"Content-Type": "application/json; charset=utf-8"},
+                               json=lambda: {"statusCode": 403, "message": "Forbidden"})
+
+    monkeypatch.setattr(acquisition, "_http_session", lambda: SimpleNamespace(get=request))
+    tse = acquisition.fugle_market_provider("TSE")
+    result = fetch(owner, tmp_path, ["A"], {"fugle_tse": tse, "other": lambda *args: snapshot([100.])})
+    assert result.transport_timing["opening_quorum_ready"] and owner.wait_idle(timeout_seconds=2)
+    assert tse.is_entitlement_refused()
+    for _ in range(4):
+        with pytest.raises(acquisition._FugleSnapshotEntitlementDenied) as failure:
+            acquisition.fugle_market_provider("TSE")(["A"], np.array([99.]), lambda *a: None)
+        assert failure.value.opening_transport_timing["provider_failure_reused"]
+    assert len(calls) == 1
+    assert not acquisition.fugle_market_provider("OTC").is_entitlement_refused()
+    monkeypatch.setenv("FUGLE_API_KEY", "different-authorized-test-credential")
+    assert not tse.is_entitlement_refused()
+    with pytest.raises(acquisition._FugleSnapshotEntitlementDenied):
+        tse(["A"], np.array([99.]), lambda *a: None)
+    assert len(calls) == 2
+
+
 def test_shioaji_wall_clock_is_localized_not_shifted(owner):
     now = acquisition.datetime.now(TAIPEI)
     row = SimpleNamespace(code="A", ts=int(np.datetime64(now.replace(tzinfo=None), "ns").astype(np.int64)), open=100, close=100)
@@ -1674,7 +1722,7 @@ def test_finmind_retries_inside_one_wait_without_waiting_for_slow_provider(owner
             assert retried.wait(1)
             result = future.result(timeout=1)
             assert not release.is_set()
-            assert result.transport_timing["opening_snapshot_poll_owner"] == "bounded_shared_fan_in"
+            assert result.transport_timing["opening_snapshot_poll_owner"] == "independent_bounded_shared_fan_in_v2"
             assert quotes.tw_session_open_observed_mask(result).all()
             assert len(calls) == 2 and calls[1] - calls[0] >= .025
     finally:
@@ -1696,6 +1744,112 @@ def test_finmind_one_wait_retries_only_unknown_and_stops_at_quorum(owner, tmp_pa
     assert owner.wait_idle(timeout_seconds=1)
     assert calls == [["A", "B"], ["B"]]
     np.testing.assert_array_equal(result.open_prices, [100., 101.])
+
+
+def test_finmind_retries_after_consumer_returns_without_a_second_consumer(owner, tmp_path, monkeypatch):
+    """An old-date response after a short fetch must not wait for observer I/O."""
+    release, second = threading.Event(), threading.Event()
+    calls = []
+    monkeypatch.setattr(acquisition, "_snapshot_poll_interval", lambda *a: .025)
+
+    def provider(symbols, fallback, progress):
+        calls.append(time.monotonic())
+        if len(calls) == 1:
+            assert release.wait(2)
+            result = snapshot([np.nan] * len(symbols), source="finmind:opening")
+        else:
+            result = snapshot([101.] * len(symbols), source="finmind:opening")
+            second.set()
+        result.transport_timing = {"response_schema_valid": True}
+        return result
+
+    try:
+        result = fetch(owner, tmp_path, ["A", "B"], {"finmind_snapshot": provider},
+            minimum_coverage=1., poll_opening_snapshots=True, timeout_seconds=.015)
+        assert not result.transport_timing["opening_quorum_ready"]
+        assert len(calls) == 1
+        release.set()
+        assert second.wait(1), "no caller/observer should be needed to trigger the next request"
+        assert owner.wait_idle(timeout_seconds=1)
+        assert len(calls) == 2 and calls[1] - calls[0] >= .02
+        current = quotes.fetch_tw_mis_opening_snapshot(["A", "B"], np.array([99., 99.]),
+            parquet_root=tmp_path, allow_network=False)
+        np.testing.assert_array_equal(current.open_prices, [101., 101.])
+    finally:
+        release.set()
+
+
+def test_finmind_wakeup_deadline_never_slides_and_scope_does_not_shrink(owner, tmp_path, monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(acquisition, "_snapshot_poll_interval", lambda *a: .5)
+
+    def provider(symbols, *_args):
+        assert release.wait(2)
+        return snapshot([np.nan] * len(symbols), source="finmind:opening")
+
+    try:
+        providers = {"finmind_snapshot": provider}
+        fetch(owner, tmp_path, ["A", "B"], providers, poll_opening_snapshots=True, timeout_seconds=.01)
+        state = next(iter(owner._sessions.values()))
+        original_deadline, thread = state.snapshot_poll_until, state.snapshot_poll_thread
+        fetch(owner, tmp_path, ["A"], providers, poll_opening_snapshots=True, timeout_seconds=.01)
+        assert state.snapshot_poll_thread is thread
+        assert state.snapshot_poll_until <= original_deadline
+        assert set(state.snapshot_poll_contexts) == {frozenset(["A", "B"])}
+    finally:
+        release.set()
+
+
+def test_finmind_wakeup_stops_when_wall_clock_passes_opening_window(owner, tmp_path, monkeypatch):
+    release, calls = threading.Event(), []
+
+    def provider(symbols, *_args):
+        calls.append(list(symbols))
+        assert release.wait(2)
+        result = snapshot([np.nan] * len(symbols), source="finmind:opening")
+        result.transport_timing = {"response_schema_valid": True}
+        return result
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return quotes.datetime.now(tz).replace(hour=9, minute=0, second=12)
+
+    try:
+        fetch(owner, tmp_path, ["A"], {"finmind_snapshot": provider},
+            poll_opening_snapshots=True, timeout_seconds=.01)
+        monkeypatch.setattr(acquisition, "datetime", Later)
+        release.set()
+        assert owner.wait_idle(timeout_seconds=1)
+        assert calls == [["A"]]
+    finally:
+        release.set()
+
+
+def test_finmind_wakeup_keeps_new_larger_scope_without_overlapping_requests(owner, tmp_path, monkeypatch):
+    release, calls = threading.Event(), []
+    monkeypatch.setattr(acquisition, "_snapshot_poll_interval", lambda *_: .03)
+
+    def provider(symbols, *_args):
+        calls.append(list(symbols))
+        if len(calls) == 1:
+            assert release.wait(2)
+        result = snapshot([101. if name == "A" else 102. for name in symbols], source="finmind:opening")
+        result.transport_timing = {"response_schema_valid": True}
+        return result
+
+    providers = {"finmind_snapshot": provider}
+    try:
+        fetch(owner, tmp_path, ["A"], providers, poll_opening_snapshots=True, timeout_seconds=.01)
+        fetch(owner, tmp_path, ["A", "B"], providers, poll_opening_snapshots=True, timeout_seconds=.01)
+        state = next(iter(owner._sessions.values()))
+        assert set(state.snapshot_poll_contexts) == {frozenset(["A", "B"])}
+        assert calls == [["A"]]
+        release.set()
+        assert owner.wait_idle(timeout_seconds=1)
+        assert calls == [["A"], ["B"]]
+    finally:
+        release.set()
 
 
 @pytest.mark.parametrize("failure", ["quota", "permission"])
@@ -1732,10 +1886,23 @@ def test_finmind_inside_wait_is_bounded_and_closed_owner_wakes(owner, tmp_path, 
         poll_opening_snapshots=True, timeout_seconds=.08)
     assert not result.transport_timing["opening_quorum_ready"]
     assert 1 <= len(calls) <= 3
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    waiting = threading.Event()
+    session = next(iter(owner._sessions.values()))
+    original_wait = session.condition.wait
+
+    def observed_wait(timeout=None):
+        if threading.current_thread().name.startswith("test-close-consumer"):
+            waiting.set()
+        return original_wait(timeout)
+
+    monkeypatch.setattr(session.condition, "wait", observed_wait)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-close-consumer") as pool:
         future = pool.submit(fetch, owner, tmp_path, ["B"], {"finmind_snapshot": provider},
-            poll_opening_snapshots=True)
-        time.sleep(.01)
+            poll_opening_snapshots=True, timeout_seconds=5.)
+        # Signal while holding the real condition; close() cannot acquire it
+        # until wait() releases it. A sleep could outlast the entire request
+        # under CPU load and incorrectly expect a completed fetch to raise.
+        assert waiting.wait(2.), "consumer never entered the source wait"
         owner.close()
         with pytest.raises(RuntimeError, match="superseded|closed"):
             future.result(timeout=1)
@@ -1973,6 +2140,17 @@ def test_finmind_equal_timestamps_do_not_reuse_prices_or_skip_row_validation():
     second = acquisition._decode_finmind_opening_payload(body, **options)
     assert second["rows"]["1"][0] == 999.
     assert first["rows"]["1"][0] == 101., "next response must not mutate an earlier source observation"
+
+
+def test_one_provider_conflicting_same_day_open_is_not_a_canonical_observation():
+    now = datetime.fromisoformat("2026-11-24T09:00:05+08:00")
+    row = {"stock_id": "2330", "date": "2026-11-24 09:00:02", "open": 100., "total_volume": 1}
+    rows = [row, {**row, "open": 108.}, row,
+            {**row, "stock_id": "2317"}, {**row, "stock_id": "2317", "date": "2026-11-24 09:00:01"}]
+    result = acquisition._decode_finmind_opening_payload({"status": 200, "data": rows},
+        received_ms=int(now.timestamp()*1000), session_date="2026-11-24")
+    assert result["states"]["2330"] == "conflicting_open_rows" and "2330" not in result["rows"]
+    assert result["rows"]["2317"][0] == 100. and len(result["rows"]) == 1
 
 
 def test_opening_projection_single_bounds_preserves_scalar_timestamp_contract():

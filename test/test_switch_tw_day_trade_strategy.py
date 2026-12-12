@@ -89,6 +89,30 @@ def test_new_mode_default_is_the_first_verified_session_of_the_current_year(
     assert calls == [{"tw_public_dir": tmp_path, "start_date": date(year, 1, 1)}]
 
 
+def test_addition_calendar_does_not_cap_working_generation_at_legacy_parquet(monkeypatch, tmp_path):
+    day = date(2026, 11, 18)
+    (tmp_path / "twse_taiex_ohlc.parquet").write_text("not the resolved generation")
+    (tmp_path / "twse_taiex_ohlc.summary.json").write_text(json.dumps({
+        "effective_end_date": day.isoformat(),
+    }))
+
+    class AfterClose(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 18, 20, 0, tzinfo=tz)
+
+    def validated(root, first, last):
+        assert root == tmp_path
+        assert first == last == day
+        return [day], "verified-selected-generation"
+
+    monkeypatch.setattr(strategy_switch, "datetime", AfterClose)
+    monkeypatch.setattr(strategy_switch, "_validated_taiex_session_dates", validated)
+    assert strategy_switch._latest_completed_session(tw_public_dir=tmp_path, start_date=day) == (
+        day, [day], "verified-selected-generation",
+    )
+
+
 def test_explicit_and_existing_replacement_start_dates_never_query_the_default_calendar(monkeypatch):
     def unavailable(**_kwargs):
         pytest.fail("explicit or legacy replacement date must not query the default calendar")
@@ -667,7 +691,7 @@ def test_candidate_preflight_retains_modes_and_reports_blockers(monkeypatch, tmp
     state_path = tmp_path / "state.json"
     state_path.write_text(json.dumps(state))
     before = state_path.read_bytes()
-    monkeypatch.setattr(strategy_switch, "_active_specs", lambda _path: ([], {}, sorted(existing)))
+    monkeypatch.setattr(strategy_switch, "_active_specs", lambda _path, **_kwargs: ([], {}, sorted(existing)))
     config_path = tmp_path / "experiment.yaml"
     config_path.write_text("source-config")
     checkpoint = tmp_path / "checkpoint.pt"
@@ -757,7 +781,7 @@ def test_forward_candidate_exposes_metadata_only_and_remains_non_applicable(monk
     config_path, checkpoint = tmp_path / "experiment.yaml", tmp_path / "checkpoint.pt"
     config_path.write_text("test")
     checkpoint.write_bytes(b"selected-checkpoint")
-    monkeypatch.setattr(strategy_switch, "_active_specs", lambda _: ([], {}, ["existing"]))
+    monkeypatch.setattr(strategy_switch, "_active_specs", lambda _, **_kwargs: ([], {}, ["existing"]))
     monkeypatch.setattr(strategy_switch, "_market_config_paths", lambda _: {})
     monkeypatch.setattr(strategy_switch, "_flat_live_state", lambda *_: {"flat_markets": ["existing"]})
     monkeypatch.setattr(strategy_switch, "resolved_live_output_dir", lambda _: tmp_path / "signals")
@@ -857,7 +881,7 @@ def test_current_session_candidate_becomes_completed_only_on_actual_receipt(monk
 
 def test_candidate_preflight_requires_a_disabled_new_market(monkeypatch, tmp_path):
     args = strategy_switch.build_parser().parse_args(["plan", "--candidate-preflight"])
-    monkeypatch.setattr(strategy_switch, "_active_specs", lambda _path: ([], {}, ["existing"]))
+    monkeypatch.setattr(strategy_switch, "_active_specs", lambda _path, **_kwargs: ([], {}, ["existing"]))
     for config in (SimpleNamespace(enabled=True, market="new"), SimpleNamespace(enabled=False, market="existing")):
         with pytest.raises(ValueError, match="disabled independent market"):
             strategy_switch._candidate_preflight(
@@ -925,6 +949,13 @@ def test_dashboard_acceptance_keeps_data_gaps_visible(
     expected_markets = {"target", "control"}
 
     def fake_get(url: str) -> dict[str, object]:
+        if "encoding=v2" in url:
+            return {"history_encoding": "minute_columns_v2"}
+        if url.endswith(("/api/live-snapshot", "/api/live-events")):
+            return {"schema_version": 1, "simulation_only": True, "production_order_possible": False,
+                "scope": "committed_open_positions_only" if url.endswith("snapshot") else "recent_committed_events_only",
+                "as_of": "2026-09-04T14:00:00+08:00", "state_revision": 1, "rows": [],
+                "modes": [{"market": market, "open_position_count": 0} for market in sorted(expected_markets)]}
         if "/api/signals?" in url:
             return {"total": 1}
         if url.endswith("/api/status"):
@@ -956,6 +987,48 @@ def test_dashboard_acceptance_keeps_data_gaps_visible(
 
     assert result["local_status"]["health"] == "degraded"
     assert result["local_status"]["operational_issues"] == [{"code": "entry_no_fill"}]
+    assert result["public_live_snapshot"]["returned_rows"] == 0
+    assert result["public_live_events"]["scope"] == "recent_committed_events_only"
+
+
+@pytest.mark.parametrize("kind,damage", [("live-snapshot", "scope"), ("live-snapshot", "clock"),
+    ("live-snapshot", "market"), ("live-snapshot", "count"), ("live-events", "scope"),
+    ("live-events", "clock"), ("live-events", "market")])
+def test_deployment_checks_committed_panels_not_only_status_200(monkeypatch, kind, damage):
+    def get(url):
+        if "api/history" in url:
+            return {"history_encoding": "minute_columns_v2"} if "encoding=v2" in url else {}
+        if "api/signals?" in url:
+            return {"total": 1}
+        if url.endswith("api/status"):
+            return {"service_sync": {"synchronized": True, "revision_lag": 0, "enabled_markets": ["target"]},
+                "ledger_integrity": {"ready": True, "divergence_count": 0}}
+        payload = {"schema_version": 1, "simulation_only": True, "production_order_possible": False,
+            "scope": "committed_open_positions_only" if url.endswith("snapshot") else "recent_committed_events_only",
+            "as_of": "2026-11-09T14:00:00+08:00", "state_revision": 1, "rows": [],
+            "modes": [{"market": "target", "open_position_count": 0}]}
+        if url.endswith(kind):
+            if damage == "scope": payload["scope"] = "uncommitted"
+            elif damage == "clock": payload["as_of"] = "2026-11-09T14:00:00"
+            elif damage == "market": payload["rows"] = [{"market": "another"}]
+            elif damage == "count": payload["modes"][0]["open_position_count"] = 1
+        return payload
+    monkeypatch.setattr(strategy_switch, "_json_get", get)
+    monkeypatch.setattr(strategy_switch, "_visible_history_dates", lambda *_: ["2026-01-02", "2026-11-09"])
+    with pytest.raises(RuntimeError, match="public_live_"):
+        strategy_switch._verify_dashboard(market="target", start_date="2026-01-02", end_date="2026-11-09", expected_markets={"target"})
+
+
+def test_encoded_history_dates_use_only_selected_series_indexes():
+    from scripts.deploy_tw_day_trade_multi_basis_22_history import _visible_history_dates
+    at = lambda day: int(datetime.fromisoformat(f"{day}T09:01:00+08:00").timestamp() // 60)
+    payload = {"history_encoding": "minute_columns_v2", "minute_axis": [at("2026-01-02"), at("2026-01-05")],
+        "minute_series": [{"series_id": "target", "minute_indexes": [0]}, {"series_id": "other", "minute_indexes": [1]}]}
+    assert _visible_history_dates(payload, "target") == ["2026-01-02"]
+    assert _visible_history_dates(payload, "absent") == []
+    payload["minute_series"][0]["minute_indexes"] = [2]
+    with pytest.raises(RuntimeError, match="minute index"):
+        _visible_history_dates(payload, "target")
 
 
 @pytest.fixture
@@ -1074,12 +1147,14 @@ def test_history_extension_reuses_candidate_without_regenerating_retained_signal
     assert stages[0]["stage"] == "retain_decisions_and_accept_prepared_history"
 
 
-@pytest.mark.parametrize("clock", ["2000-01-01T00:00:00+08:00", "2999-01-01T00:00:00+08:00", "invalid", "2026-01-01T00:00:00"])
+@pytest.mark.parametrize("clock", ["2000-01-01T00:00:00+08:00", "2999-01-01T00:00:00+08:00", "invalid", "2026-01-01T00:00:00", None])
 def test_engine_sync_never_accepts_a_replay_or_stale_heartbeat(monkeypatch, tmp_path, clock):
     from datetime import datetime
     calls = []
     def read(_path):
         calls.append(_path)
+        if clock is None and len(calls) == 1:
+            raise OSError("paper state changed while being read")
         return {"enabled_markets": ["target"], "mode_count": 1, "ledger_integrity_ready": True,
                 "heartbeat_at": clock if len(calls) == 1 else datetime.now(strategy_switch.TAIPEI).isoformat()}
     monkeypatch.setattr(strategy_switch, "_object", read)
@@ -1088,11 +1163,14 @@ def test_engine_sync_never_accepts_a_replay_or_stale_heartbeat(monkeypatch, tmp_
     assert len(calls) == 2 and result["heartbeat_at"] != clock
 
 
-def test_discord_sync_never_accepts_a_stale_ready_receipt(monkeypatch):
+@pytest.mark.parametrize("racing_writer", [False, True])
+def test_discord_sync_requires_stable_fresh_receipt(monkeypatch, racing_writer):
     from datetime import datetime
     calls = []
     def read(_path):
         calls.append(_path)
+        if racing_writer and len(calls) == 1:
+            raise OSError("paper state changed while being read")
         return {"updated_at": "2000-01-01T00:00:00+08:00" if len(calls) == 1 else datetime.now(strategy_switch.TAIPEI).isoformat(),
                 "run_id": "new-owner", "discord_connected": True, "core_health": "ready",
                 "scheduled_day_trade_markets": ["target"], "engine_run_id": "current-engine",
@@ -1193,6 +1271,7 @@ def consumer_recovery(tmp_path, monkeypatch):
     monkeypatch.setattr(strategy_switch, "_atomic_json", write)
     monkeypatch.setattr(strategy_switch, "_flat_live_state", lambda *_args: events.append("flat"))
     monkeypatch.setattr(strategy_switch, "_wait_engine_sync", lambda *_args: {"engine_run_id": "engine"})
+    monkeypatch.setattr(strategy_switch, "_native_engine_env_input_current", lambda: True)
     monkeypatch.setattr(strategy_switch, "_ensure_discord_deployment_schedule", lambda *_a, **_k: {"market": "target"})
     def restart(service):
         events.append(service)
@@ -1231,6 +1310,79 @@ def test_promoted_consumer_recovery_reuses_only_admitted_current_owner(consumer_
     assert all(held for _, held in fixture.writes)
     assert json.loads(fixture.status_path.read_text()) == result
     assert json.loads(Path(result["consumer_recovery_receipt"]).read_text())["status"] == "complete"
+
+
+@pytest.mark.parametrize("environment_changed,binding_current", [(True, True), (False, False)])
+def test_consumer_recovery_rebinds_engine_only_for_env_generation_change(
+    consumer_recovery, monkeypatch, environment_changed, binding_current,
+):
+    fixture = consumer_recovery
+    monkeypatch.setattr(strategy_switch, "_native_engine_env_input_current", lambda: binding_current)
+    requests, waits, syncs = [], [], []
+    def ensure(*_args, **kwargs):
+        requests.append(kwargs["request_warmup"])
+        return {"environment_changed": environment_changed}
+    def sync(*_args):
+        syncs.append(True)
+        return {"engine_run_id": "old-engine" if len(syncs) == 1 else "rebound-engine"}
+    def ready(**kwargs):
+        waits.append(kwargs)
+        return {"run_id": "current-owner", "startup_inference_warmup": {"status": "ready"}}
+    monkeypatch.setattr(strategy_switch, "_ensure_discord_deployment_schedule", ensure)
+    monkeypatch.setattr(strategy_switch, "_wait_engine_sync", sync)
+    monkeypatch.setattr(strategy_switch, "_wait_discord_ready", ready)
+    result = strategy_switch._recover_promoted_consumers(fixture.args, fixture.plan, fixture.previous)
+    assert fixture.events.count(strategy_switch.SIMULATION_SERVICE) == 1
+    assert fixture.events.count(strategy_switch.DISCORD_SERVICE) == 1
+    assert len(syncs) == 2 and waits[-1]["expected_engine_run_id"] == "rebound-engine"
+    assert result["second_ledger_promotion_performed"] is False
+    assert requests == [not binding_current]
+
+
+def test_ready_consumer_recovery_never_replaces_env_just_to_refresh_deadline(consumer_recovery, monkeypatch):
+    fixture = consumer_recovery
+    requests = []
+    monkeypatch.setattr(strategy_switch, "_ensure_discord_deployment_schedule", lambda *_a, **kw:
+        requests.append(kw["request_warmup"]) or {"environment_changed": False})
+    monkeypatch.setattr(strategy_switch, "_wait_discord_ready", lambda **_kw:
+        {"run_id": "current-owner", "startup_inference_warmup": {"status": "ready"}})
+    result = strategy_switch._recover_promoted_consumers(fixture.args, fixture.plan, fixture.previous)
+    assert requests == [False]
+    assert strategy_switch.SIMULATION_SERVICE not in fixture.events
+    assert strategy_switch.DISCORD_SERVICE not in fixture.events
+    assert result["discord"]["restart"]["restarted"] is False
+
+
+def test_unknown_engine_env_identity_does_not_authorize_restart(consumer_recovery, monkeypatch):
+    fixture = consumer_recovery
+    def unknown():
+        raise RuntimeError("engine env identity unverified")
+    monkeypatch.setattr(strategy_switch, "_native_engine_env_input_current", unknown)
+    with pytest.raises(RuntimeError, match="identity unverified"):
+        strategy_switch._recover_promoted_consumers(fixture.args, fixture.plan, fixture.previous)
+    assert fixture.events == ["lease", "flat", "release"]
+    assert json.loads(fixture.status_path.read_text())["promotion_completed"] is True
+
+
+def test_cold_history_timeout_keeps_canonical_index_owner_and_failure_evidence(consumer_recovery, monkeypatch):
+    fixture = consumer_recovery
+    promotion = (fixture.live / "promotion_receipt.json").read_bytes()
+    monkeypatch.setattr(strategy_switch, "_wait_discord_ready", lambda **_kw:
+        {"run_id": "current-owner", "startup_inference_warmup": {"status": "ready"}})
+    def timeout(**_kwargs):
+        raise TimeoutError("real cold source index exceeded HTTP deadline")
+    monkeypatch.setattr(strategy_switch, "_verify_dashboard", timeout)
+    with pytest.raises(TimeoutError, match="cold source index"):
+        strategy_switch._recover_promoted_consumers(fixture.args, fixture.plan, fixture.previous)
+    assert strategy_switch.PUBLIC_SERVICE not in fixture.events
+    assert strategy_switch.SIMULATION_SERVICE not in fixture.events
+    assert strategy_switch.DISCORD_SERVICE not in fixture.events
+    failed = json.loads(fixture.status_path.read_text())
+    assert failed["status"] == "failed_retryable" and failed["promotion_completed"] is True
+    assert failed["second_ledger_promotion_performed"] is False
+    assert failed["consumer_recovery"]["stage"] == "dashboard_readback_timeout"
+    assert failed["consumer_recovery"]["public_restart"]["restarted"] is False
+    assert (fixture.live / "promotion_receipt.json").read_bytes() == promotion
 
 
 @pytest.mark.parametrize("stage", ["flat_and_engine_sync", "promoted_minute_scope", "schedule_update",

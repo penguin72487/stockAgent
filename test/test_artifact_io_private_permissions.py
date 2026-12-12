@@ -38,3 +38,27 @@ def test_unspecified_mode_preserves_the_existing_artifact_interface(tmp_path):
     artifact_io.atomic_write_text(target, "plain artifact\n", durable=True)
     assert target.read_text() == "plain artifact\n"
     assert not artifact_io._temporary_path(target).exists()
+
+
+@pytest.mark.parametrize('format', ['parquet', 'json', 'streamed-json'])
+def test_structured_private_publication_and_temporary_collision(tmp_path, monkeypatch, format):
+    import pyarrow as pa
+    target = tmp_path / 'original'
+    temporary = artifact_io._temporary_path(target)
+    def write():
+        if format == 'parquet':
+            artifact_io.atomic_write_parquet(target, pa.table({'value':[1]}), durable=True, mode=0o600)
+        else:
+            artifact_io.atomic_write_json(target, {'value':1}, compact=True, stream=format == 'streamed-json', mode=0o600)
+    replace = os.replace
+    def inspect(source, destination):
+        assert Path(source).stat().st_mode & 0o777 == 0o600
+        replace(source, destination)
+    monkeypatch.setattr(artifact_io.os, 'replace', inspect)
+    write()
+    original = target.read_bytes()
+    temporary.write_bytes(b'other writer')
+    with pytest.raises(FileExistsError):
+        write()
+    assert temporary.read_bytes() == b'other writer'
+    assert target.read_bytes() == original

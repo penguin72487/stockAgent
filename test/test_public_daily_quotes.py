@@ -127,6 +127,18 @@ def test_official_next_bounds_preserve_no_limit_sentinels_and_actual_zero_volume
     assert (quote["volume_shares"], quote["turnover"], quote["trade_count"]) == (0, 0, 0)
 
 
+def test_zeros_are_receipts_for_valuation_not_daily_quote_prices(tmp_path):
+    zero = official_row(證券代號="00734B", 開盤價="--", 最高價="--", 最低價="--", 收盤價="--",
+                        成交股數="0", 成交筆數="0")
+    has_prints = {**zero, "證券代號": "1423", "成交股數": "274", "成交筆數": "12"}
+    unknown = {**zero, "證券代號": "8929", "成交筆數": "--"}
+    source = source_at(tmp_path, [zero, has_prints, unknown])
+    evidence = source.verified_nontrade(DAY, {"00734B", "1423", "8929", "unlisted"})
+    assert set(evidence) == {"00734B"}
+    assert evidence["00734B"]["volume_shares"] == evidence["00734B"]["trade_count"] == 0
+    assert source.session(DAY) == {}
+
+
 def test_optional_columns_do_not_authorize_unlicensed_twse_final_quotes(tmp_path):
     quote = source_at(tmp_path, [official_row(最後揭示買價="2475", 最後揭示賣價="2480",
         成交股數="1,000", 成交金額="2,480,000", 成交筆數="1")]).session(DAY)["2330"]
@@ -278,6 +290,46 @@ def test_concurrent_modes_share_one_session_load_and_bound_cache(tmp_path, monke
     source.session("2026-09-18")
     source.session("2026-09-17")
     assert len(source._sessions) == 2
+
+
+def test_parquet_footer_prunes_absent_days_and_confirms_prior_official_receipt(tmp_path, monkeypatch):
+    source = source_at(tmp_path)
+    pq.write_table(pa.Table.from_pylist([tpex_row()]), tmp_path / "tpex_daily_ohlcv.parquet")
+    projected = quote_module._projected_daily_quote_rows
+    scans = []
+
+    def count_projected(*args, **kwargs):
+        scans.append(kwargs["sessions"])
+        return projected(*args, **kwargs)
+
+    def no_historical_scan(*args, **kwargs):
+        pytest.fail("a complete earlier date envelope should not scan historical rows for dates")
+
+    monkeypatch.setattr(quote_module, "_projected_daily_quote_rows", count_projected)
+    monkeypatch.setattr(pq, "read_table", no_historical_scan)
+    assert source.session("2026-09-25") == {}
+    assert not scans
+    assert source.prior_completed_session("2026-09-25") == DAY
+    assert scans == [{DAY}, {DAY}]
+
+
+@pytest.mark.parametrize("why_fallback", ["unverified_last", "straddling", "missing_statistics"])
+def test_parquet_footer_never_hides_an_eligible_prior_session(tmp_path, monkeypatch, why_fallback):
+    day = "2026-09-25"
+    last = "2026-09-24" if why_fallback == "unverified_last" else "2026-09-28"
+    rows = [official_row(), official_row(date=last, _source="Shioaji")]
+    pq.write_table(pa.Table.from_pylist(rows), tmp_path / "twse_daily_ohlcv.parquet",
+                   write_statistics=why_fallback != "missing_statistics")
+    pq.write_table(pa.Table.from_pylist([tpex_row(_source="Shioaji")]), tmp_path / "tpex_daily_ohlcv.parquet")
+    original, scans = pq.read_table, []
+
+    def counted(*args, **kwargs):
+        scans.append(kwargs.get("columns"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(pq, "read_table", counted)
+    assert OfficialDailyQuoteSource(tmp_path).prior_completed_session(day) == DAY
+    assert scans == [["date"], ["date"]]
 
 
 def test_benchmark_uses_selected_session_without_overwriting_old_private_mark(tmp_path):
@@ -508,13 +560,38 @@ def test_multi_session_response_batches_dates_symbols_and_nested_roles(tmp_path,
     output_rows = output["positions" if sanitize is public.sanitize_tw_status else "rows"]
     assert {item["session_date"]: item["official_daily_quote"]["close"] for item in output_rows} == {
         day: 2480. + index for index, day in enumerate(dates)}
-    batch_calls = [(path, query) for path, query in calls if len(query["sessions"]) > 1]
-    assert len(batch_calls) == 2  # One batch per venue, not one per record/date.
-    assert all(query["sessions"].issubset(dates) for _, query in batch_calls)
+    batch_calls = [(path, query) for path, query in calls if query["symbols"] is not None]
+    session_batches = {os.path.basename(path): query["sessions"] for path, query in batch_calls}
+    assert len(session_batches) == len(batch_calls)  # At most one partial batch per venue.
+    assert session_batches["twse_daily_ohlcv.parquet"] == set(dates)
+    assert session_batches["tpex_daily_ohlcv.parquet"] == {DAY}
+    if sanitize is public.sanitize_tw_status:
+        assert not any(query["symbols"] is None for _,query in calls)  # positive named observation proves the date exists
     expected_symbols = ["0050", "2330"] if sanitize is public.sanitize_tw_status else ["2330"]
     assert all(query["symbols"] == set(expected_symbols) for _, query in batch_calls)
     assert len(source._sessions) <= 1  # Partial symbol batches never fill the LRU.
     assert output == expected  # Entire public DTO, including disclosure/role proof.
+
+
+@pytest.mark.parametrize('selected_symbol,expected_reference,full_probe',[
+    ('2330','2026-09-22',False), ('7777','2026-09-22',True), (None,DAY,True)])
+def test_status_selected_reference_only_falls_back_after_confirmed_market_absence(
+    tmp_path,monkeypatch,selected_symbol,expected_reference,full_probe
+):
+    selected='2026-09-22'
+    rows=[official_row()]
+    if selected_symbol:
+        rows.append(official_row(date=selected,**{'證券代號':selected_symbol},_downloaded_at_utc='2026-09-23T05:30:00+00:00'))
+    src=source_at(tmp_path,rows)
+    full=[]; original=src._load
+    def tracked(day):
+        full.append(day);return original(day)
+    monkeypatch.setattr(src,'_load',tracked)
+    data=public.sanitize_tw_status({'simulation_only':True,'production_order_possible':False,
+        'session_date':selected,'positions':[]},quote_source=src)
+    assert data['official_price_reference']['session_date']==expected_reference
+    assert (selected in full) is full_probe
+    assert data['official_price_reference']['requested_session_date']==selected
 
 
 def test_batch_conflicts_are_per_day_and_keep_other_day_and_venue(tmp_path):
@@ -531,7 +608,8 @@ def test_batch_conflicts_are_per_day_and_keep_other_day_and_venue(tmp_path):
 
 
 @pytest.mark.parametrize("phase", ["load", "enrich"])
-def test_source_replacement_during_batch_projection_fails_closed(tmp_path, monkeypatch, phase):
+@pytest.mark.parametrize("live_inventory", [False, True])
+def test_source_replacement_during_batch_projection_fails_closed(tmp_path, monkeypatch, phase, live_inventory):
     source = source_at(tmp_path)
     original = source._load_sessions
     def replace():
@@ -545,7 +623,7 @@ def test_source_replacement_during_batch_projection_fails_closed(tmp_path, monke
             return result
         monkeypatch.setattr(source, "_load_sessions", changed)
     with pytest.raises(OSError, match="official daily source changed"):
-        with source.read_view([{"symbol": "2330", "session_date": DAY}]) as view:
+        with source.read_view([{"symbol": "2330", "session_date": DAY}], live_inventory=live_inventory) as view:
             assert view.enrich({"symbol": "2330", "session_date": DAY})
             if phase == "enrich":
                 replace()
@@ -580,3 +658,67 @@ def test_concurrent_batch_views_keep_independent_symbol_projections(tmp_path):
     with ThreadPoolExecutor(max_workers=4) as pool:
         assert list(pool.map(read, ["2330", "0050"] * 3)) == [2480., 2500.] * 3
     assert source._sessions == {}
+
+
+def test_inventory_close_is_exact_granted_and_never_looks_up_yesterday(tmp_path, monkeypatch):
+    source = source_at(tmp_path, [official_row(), official_row(證券代號="0050")])
+    pq.write_table(pa.Table.from_pylist([tpex_row()]), tmp_path / "tpex_daily_ohlcv.parquet")
+    monkeypatch.setattr(source, "prior_completed_session", lambda *_: pytest.fail("not a same-day price"))
+    rows = [{"symbol": "2330", "session_date": DAY}, {"symbol": "8888", "session_date": DAY}]
+    original = source._load_sessions
+    calls = []
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(source, "_load_sessions", counted)
+    for _ in range(2):
+        with source.read_view(rows, live_inventory=True, live_close_day=DAY) as view:
+            assert view.published_closes(DAY, ["2330", "8888"], public_quote_display_policy()) == {"2330": 2480.}
+            assert view.published_closes(DAY, ["2330"], PublicQuoteDisplayPolicy()) == {}
+            assert "0050" not in view.session(DAY)
+    assert len(calls) == 1 and not source._sessions
+    assert "0050" in source.session(DAY)
+
+
+def test_inventory_cold_read_does_not_queue_behind_unrelated_history(tmp_path):
+    from threading import Event
+    source = source_at(tmp_path)
+    busy, release = Event(), Event()
+    def unrelated_history():
+        with source._lock:
+            busy.set()
+            assert release.wait(6)
+    def inventory():
+        with source.read_view([{"symbol": "2330", "session_date": DAY}], live_inventory=True) as view:
+            return view.session(DAY)["2330"]["close"]
+    with ThreadPoolExecutor(2) as pool:
+        holder = pool.submit(unrelated_history)
+        try:
+            assert busy.wait(2)
+            assert pool.submit(inventory).result(timeout=3) == 2480.
+        finally:
+            release.set()
+        holder.result()
+
+
+def test_inventory_retries_failed_venue_and_does_not_cache_premature_absence(tmp_path, monkeypatch):
+    source = source_at(tmp_path)
+    row = {"symbol": "6168", "session_date": DAY}
+    pq.write_table(pa.Table.from_pylist([tpex_row()]), tmp_path / "tpex_daily_ohlcv.parquet")
+    original = source._load_sessions
+    calls = []
+    def transient(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            source._failed_source_reads += 1
+            return {DAY: {}}
+        return original(*args, **kwargs)
+    monkeypatch.setattr(source, "_load_sessions", transient)
+    for expected in ({}, {"6168": 28.2}):
+        with source.read_view([row], live_inventory=True) as view:
+            assert view.published_closes(DAY, ["6168"], public_quote_display_policy()) == expected
+    assert calls == [1, 1]
+    future = "2100-12-31"
+    with source.read_view([dict(row, session_date=future)], live_inventory=True) as view:
+        assert not view.session(future)
+    assert future not in source._live_projection[0][1]

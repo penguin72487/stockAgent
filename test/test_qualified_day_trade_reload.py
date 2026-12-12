@@ -12,6 +12,20 @@ from scripts import reload_tw_day_trade_services_if_flat as reload
 NOW = datetime(2026, 10, 15, 10, 15, tzinfo=ZoneInfo("Asia/Taipei"))
 
 
+def test_discord_overlay_cannot_replace_a_newer_pin(tmp_path):
+    base = tmp_path / "reviewed-base.json"
+    candidate = tmp_path / "reviewed-overlay.json"
+    candidate.write_text(json.dumps({"source_overlay": {"base_receipt": str(base),
+        "unselected_workspace_changes_promoted": False}}))
+    reload.require_current_discord_overlay_base(candidate, base)
+    for current in (None, tmp_path / "new-release.json"):
+        with pytest.raises(ValueError, match="no longer matches the installed base"):
+            reload.require_current_discord_overlay_base(candidate, current)
+    candidate.write_text("{}")
+    with pytest.raises(ValueError, match="no longer matches the installed base"):
+        reload.require_current_discord_overlay_base(candidate, base)
+
+
 @pytest.mark.parametrize("changed,expected", [
     ({"scripts/serve_tw_day_trade_dashboard.py"}, True),
     (set(reload.READ_MODEL_MEMBERS), True),
@@ -122,7 +136,8 @@ def test_candidate_engine_mode_probe_accepts_only_real_exact_mode_specs(monkeypa
         expected_capitals={"b": 10_000_000, "a": 2_000_000})
     assert result["status"] == "passed"
     assert result["ledger_opened"] is result["native_readiness_claimed"] is False
-    assert calls[0][2][-2] == str(tmp_path / "services/discord_bot/markets")
+    assert calls[0][2][-3] == str(tmp_path / "services/discord_bot/markets")
+    assert calls[0][2][-1] == "0"
     assert calls[0][3] == 90
 
 
@@ -226,6 +241,72 @@ def test_every_interactive_job_state_prevents_cutover(field):
         reload.reload_plan(state, bot, sync, now=NOW, discord_only=True)
 
 
+def test_code_only_cutover_waits_for_fresh_idle_after_prefix_hash(monkeypatch):
+    state, bot, sync = receipts()
+    busy = deepcopy(bot)
+    busy["interactive_signal_jobs"]["running_count"] = 1
+    observed = iter(((sync, busy, {"matched": True}), (sync, bot, {"matched": True})))
+    calls = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    monkeypatch.setattr(reload, "datetime", Clock)
+    monkeypatch.setattr(reload.time, "sleep", lambda delay: calls.append(delay))
+    actual_state, actual_sync, actual_bot, plan = reload.wait_for_discord_idle_cutover(
+        lambda: state, lambda: next(observed), events_path=None)
+    assert (actual_state, actual_sync, actual_bot) == (state, sync, bot)
+    assert plan["code_admission_only"] is True
+    assert len(calls) == 1
+
+
+def test_owner_snapshot_retries_transport_and_requires_exact_owner_set(monkeypatch):
+    from types import SimpleNamespace
+    from scripts import reload_tw_day_trade_services_if_flat as reload
+
+    def render(name):
+        return f"Id={name}\nActiveState=active\nMainPID=111\nInvocationID=example"
+
+    calls = []
+    def show(command, **kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            raise reload.subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return SimpleNamespace(stdout=render("b.service") + "\n\n" + render("a.service"))
+
+    monkeypatch.setattr(reload.subprocess, "run", show)
+    owners = reload.owner_snapshot(("a.service", "b.service"))
+    assert len(calls) == 2 and calls[-1][-2:] == ["a.service", "b.service"]
+    assert owners["b.service"] == {"ActiveState": "active", "MainPID": "111", "InvocationID": "example"}
+    with pytest.raises(ValueError, match="exact service set"):
+        reload.owner_snapshot(("c.service",))
+
+
+def test_code_only_cutover_never_accepts_persistently_busy_or_semantically_bad_owner(monkeypatch):
+    state, bot, sync = receipts()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    monkeypatch.setattr(reload, "datetime", Clock)
+    busy = deepcopy(bot)
+    busy["interactive_signal_jobs"]["running_count"] = 1
+    with pytest.raises(ValueError, match="active, pending or unknown work"):
+        reload.wait_for_discord_idle_cutover(
+            lambda: state, lambda: (sync, busy, {"matched": True}),
+            events_path=None, timeout_seconds=0.)
+    disconnected = deepcopy(bot)
+    disconnected["discord_connected"] = False
+    with pytest.raises(ValueError, match="not connected"):
+        reload.wait_for_discord_idle_cutover(
+            lambda: state, lambda: (sync, disconnected, {"matched": True}),
+            events_path=None, timeout_seconds=5.)
+
+
 @pytest.mark.parametrize("change", ["stale_bot", "future_sync", "missing_mode", "malformed_mode",
                                     "unknown_shares", "pending_commit", "research_pending", "divergence", "wrong_signal",
                                     "broker_enabled", "warming", "maintenance_running",
@@ -281,6 +362,189 @@ def test_engine_still_requires_offsession_flat_and_no_pending_orders():
         reload.reload_plan(state, bot, sync, now=closed, discord_only=False)
     mode["pending_entry_orders"].clear()
     assert len(reload.reload_plan(state, bot, sync, now=closed, discord_only=False)["services"]) == 2
+
+
+@pytest.mark.parametrize("damage", [None, "position", "pending", "divergence", "wrong_owner", "opening"])
+def test_explicit_intraday_recovery_keeps_financial_and_opening_guards(damage):
+    state, bot, sync = receipts()
+    mode = state["modes"]["tw_day_trade_100m"]
+    mode["positions"]["2330"]["signed_shares"] = 0
+    mode["pending_entry_orders"] = {}
+    now = NOW
+    if damage == "position": mode["positions"]["2330"]["signed_shares"] = 1000
+    if damage == "pending": mode["pending_entry_orders"] = {"2330": {"status": "working"}}
+    if damage == "divergence": mode["ledger_state_divergence"] = {"bad": True}
+    if damage == "opening":
+        now = NOW.replace(hour=9, minute=0)
+        bot["updated_at"] = bot["engine_published_at"] = sync["published_at"] = now.isoformat()
+    with pytest.raises(ValueError):
+        reload.reload_plan(state, bot, sync, now=now, engine_only=True)
+    if damage:
+        with pytest.raises(ValueError):
+            reload.reload_plan(state, bot, sync, now=now, engine_only=damage != "wrong_owner",
+                               active_session_recovery=True)
+    else:
+        plan = reload.reload_plan(state, bot, sync, now=now, engine_only=True, active_session_recovery=True)
+        assert plan["services"] == ["stockagent-tw-day-trade-simulation.service"]
+        assert plan["active_session_recovery"] is True
+        assert plan["nonflat_count"] == plan["pending_orders"] == 0
+
+
+@pytest.mark.parametrize("case", ["qualified", "other_owner", "unheld", "nonflat", "unknown_quantity",
+                                  "preserving_nonflat", "preserving_flat"])
+def test_engine_startup_handshake_only_waits_for_qualified_flat_reload(monkeypatch, case):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from scripts import run_tw_day_trade_simulation as runner
+    from stockagent.live import day_trade_maintenance
+    held = {"active": True, "holder": {"owner": "qualified-paper-service-reload"}}
+    if case == "other_owner": held["holder"]["owner"] = "other"
+    if case.startswith("preserving_"): held["holder"]["owner"] = "qualified-paper-service-preserving-recovery"
+    if case == "unheld": held = {"active": False}
+    leases = iter((held, held, {"active": False}))
+    @contextmanager
+    def lease():
+        yield next(leases)
+    monkeypatch.setattr(day_trade_maintenance, "control_lease", lease)
+    calls = []
+    state = {"modes": {"m": {"positions": {"p": {"signed_shares": 0}}}}}
+    if case in {"nonflat", "preserving_nonflat"}: state["modes"]["m"]["positions"]["p"]["signed_shares"] = 1000
+    if case == "unknown_quantity": state["modes"]["m"]["positions"]["p"]["signed_shares"] = "0"
+    original = deepcopy(state)
+    engine = SimpleNamespace(state=state, _persist=lambda now: calls.append("commit"),
+                             publish_liveness=lambda now: calls.append("heartbeat"))
+    monkeypatch.setattr(runner, "notify_systemd", lambda text: calls.append(text))
+    monkeypatch.setattr(runner.time_module, "sleep", lambda seconds: None)
+    expected = case in {"qualified", "preserving_nonflat", "preserving_flat"}
+    assert runner._await_controlled_flat_restart_admission(engine) is expected
+    assert state == original
+    assert calls.count("commit") == (1 if expected else 0)
+    assert calls.count("heartbeat") == (1 if expected else 0)
+
+
+@pytest.mark.parametrize("damage", [None, "opening", "intraday", "wrong_role", "uncommitted", "divergence", "mixed_scope"])
+def test_explicit_preserving_plan_retains_nonflat_orders_but_no_other_exemption(damage):
+    state, bot, sync = receipts()
+    now = NOW.replace(hour=20)
+    if damage == "opening": now = now.replace(hour=9, minute=0)
+    if damage == "intraday": now = NOW
+    if damage == "uncommitted": state["modes"]["tw_day_trade_100m"]["entry_retry_pending_commit"] = {"id": "pending"}
+    if damage == "divergence": state["modes"]["tw_day_trade_100m"]["ledger_state_divergence"] = {"bad": True}
+    bot["updated_at"] = bot["engine_published_at"] = sync["published_at"] = now.isoformat()
+    original = deepcopy(state)
+    kwargs = dict(now=now, engine_only=damage != "wrong_role", preserve_open_inventory=True,
+                  active_session_recovery=damage == "mixed_scope")
+    if damage:
+        with pytest.raises(ValueError): reload.reload_plan(state, bot, sync, **kwargs)
+    else:
+        plan = reload.reload_plan(state, bot, sync, **kwargs)
+        assert plan["nonflat_count"] == plan["pending_orders"] == 1
+        assert plan["preserve_open_inventory"] is True
+    assert state == original
+
+
+@pytest.mark.parametrize("field", ["pending_reduction_orders", "positions", "entry_completed_at", "fees"])
+def test_complete_mode_restore_proof_preserves_all_financial_fields(field):
+    from scripts.audit_tw_day_trade_restart import mode_values
+    state, _, _ = receipts()
+    changed = deepcopy(state)
+    changed["modes"]["tw_day_trade_100m"][field] = {"changed": True}
+    assert mode_values(state) != mode_values(changed)
+    changed = deepcopy(state)
+    changed["modes"]["tw_day_trade_100m"]["executed_positions_path"] = "private-fixture"
+    assert mode_values(state) != mode_values(changed)
+    assert mode_values(state, isolated_restore=True) == mode_values(changed, isolated_restore=True)
+
+
+def test_preserving_post_start_failure_stops_before_the_caller_can_release_lease(monkeypatch):
+    calls = []
+    monkeypatch.setattr(reload.subprocess, "run", lambda args, **kw: calls.append(args))
+    receipt = {"restart_requested": True, "status": "starting_preserved_inventory"}
+    with pytest.raises(ValueError, match="bad inventory"):
+        with reload.preserving_recovery_failure_stop(receipt):
+            raise ValueError("bad inventory")
+    assert calls == [["systemctl", "stop", reload.SERVICES[1]]]
+    assert receipt["new_engine_stopped_after_failed_acceptance"] is True
+
+
+def test_long_freshness_observation_keeps_each_canonical_ack_call_within_its_ten_second_api(monkeypatch):
+    calls = []
+    def observe(*a, timeout_seconds):
+        calls.append(timeout_seconds)
+        assert 0 < timeout_seconds <= 10
+        return {}, {}, {"matched": False}
+    monkeypatch.setattr(reload, "read_service_ack_pair", observe)
+    assert reload.read_fresh_ack_pair(timeout_seconds=120)[2]["matched"] is False
+    assert calls == [10.]
+
+
+@pytest.mark.parametrize("damage", [None, "journal_ahead", "state_ahead", "wrong_ack", "owner_changed"])
+def test_preserving_stop_boundary_requires_the_exact_frozen_commit_and_always_thaws(tmp_path, monkeypatch, damage):
+    from stockagent.live import tw_day_trade_service_sync as sync_module
+    state, bot, sync = receipts()
+    now = NOW.replace(hour=20)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None): return now
+    monkeypatch.setattr(reload, "datetime", Clock)
+    bot["updated_at"] = bot["engine_published_at"] = sync["published_at"] = now.isoformat()
+    state.update(state_revision=100, engine_run_id="unchanged-engine")
+    if damage == "state_ahead": state["state_revision"] += 1
+    sync["journal_generations"] = {"orders.jsonl": [1, 2, 3, 4, 5]}
+    monkeypatch.setattr(sync_module, "paper_journal_generations", lambda _: {} if damage == "journal_ahead" else sync["journal_generations"])
+    monkeypatch.setattr(reload, "read_object", lambda _: state)
+    ack_timeouts = []
+    def observe(*a, **kw):
+        ack_timeouts.append(kw["timeout_seconds"])
+        return sync, bot, {"matched": damage != "wrong_ack"}
+    monkeypatch.setattr(reload, "read_service_ack_pair", observe)
+    original_owner = {"ActiveState": "active", "MainPID": "123", "InvocationID": "old"}
+    owner_calls = []
+    def owner(_):
+        owner_calls.append(1)
+        return {**original_owner, "InvocationID": "changed"} if damage == "owner_changed" and len(owner_calls) > 1 else original_owner
+    monkeypatch.setattr(reload, "owner", owner)
+    monkeypatch.setattr(reload, "wait_for_stopped_engine", lambda: None)
+    monkeypatch.setattr(reload, "journal_generation_fence", lambda *_: {"exact": True})
+    calls = []
+    monkeypatch.setattr(reload.subprocess, "run", lambda args, **kw: calls.append(args))
+    if damage:
+        with pytest.raises((ValueError, RuntimeError)):
+            with reload.committed_engine_boundary(): pytest.fail("invalid boundary was accepted")
+    else:
+        with reload.committed_engine_boundary() as values:
+            assert values[0] == state and values[3]["preserve_open_inventory"] is True
+    assert calls == [["systemctl", "kill", "--kill-whom=all", "--signal=SIGSTOP", reload.SERVICES[1]],
+                     ["systemctl", "kill", "--kill-whom=all", "--signal=SIGCONT", reload.SERVICES[1]]]
+    if damage != "owner_changed":
+        # A real stopped commit lets the existing canonical observer wait for
+        # the unchanged Discord owner's next status publish (not just 1s).
+        assert len(ack_timeouts) == 1 and 7 < ack_timeouts[0] <= 8
+
+
+@pytest.mark.parametrize("damage", [None, "caught", "ignored", "blocked"])
+def test_stopped_writer_requires_default_unblocked_term(monkeypatch, damage):
+    from stockagent.live import service_code_release
+    monkeypatch.setattr(service_code_release, "native_owner_pid", lambda *a, **kw: 123)
+    masks = {"SigCgt": "0", "SigIgn": "0", "SigBlk": "0"}
+    if damage: masks[{"caught": "SigCgt", "ignored": "SigIgn", "blocked": "SigBlk"}[damage]] = "4000"
+    body = "State:\tT (stopped)\n" + "\n".join(k + ":\t" + v for k, v in masks.items())
+    monkeypatch.setattr(Path, "read_text", lambda *a, **kw: body)
+    if damage:
+        with pytest.raises(ValueError, match="SIGTERM"): reload.wait_for_stopped_engine()
+    else: reload.wait_for_stopped_engine()
+
+
+def test_preserving_boundary_wait_freezes_a_real_commit_before_waiting_for_observer_ack(monkeypatch):
+    from stockagent.live import tw_day_trade_service_sync as sync_module
+    _, _, sync = receipts()
+    sync["published_at"] = datetime.now(ZoneInfo("Asia/Taipei")).isoformat()
+    sync.update(journal_generations={"journal": [1]}, projection_generations={"state": [2]})
+    monkeypatch.setattr(reload, "read_object", lambda _: sync)
+    monkeypatch.setattr(sync_module, "paper_journal_generations", lambda _: sync["journal_generations"])
+    monkeypatch.setattr(sync_module, "paper_projection_generations", lambda _: sync["projection_generations"])
+    monkeypatch.setattr(reload, "read_service_ack_pair", lambda *a, **kw: pytest.fail("ACK must be awaited only after stopping the writer"))
+    reload.wait_for_committed_engine_boundary(timeout_seconds=.1)
 
 
 @pytest.mark.parametrize("damage", [None, "missing_event", "wrong_quantity", "open", "not_completed", "pending_total"])
@@ -712,6 +976,56 @@ def test_preserved_filled_rows_are_not_active_orders_but_ambiguous_rows_block(fi
     assert state == before
 
 
+@pytest.mark.parametrize("damage", [None, "remaining", "unconsumed", "open_position",
+                                     "missing_cohort", "wrong_fill", "pending_counter"])
+def test_canonical_filled_entry_is_terminal_even_if_minute_coverage_is_provisional(
+    tmp_path, damage,
+):
+    state, bot, sync = receipts()
+    mode = state["modes"]["tw_day_trade_100m"]
+    mode.update(market="tw_day_trade_100m", session_date="2026-10-15",
+                engine_status="waiting_09_00_signal", execution_evidence_complete=False,
+                closing_auction_settled_at="2026-10-15T13:30:00+08:00",
+                pending_entry_shares=0, pending_entry_source_count=0,
+                pending_reduction_shares=0, closing_auction_pending_count=0,
+                unresolved_exit_count=0, processed_signal_ids=["immutable"],
+                pending_reduction_orders={})
+    current = {"position_id": "cohort", "market": "tw_day_trade_100m",
+               "symbol": "2330", "session_date": "2026-10-15",
+               "entry_order_id": "entry", "filled_shares": 5000,
+               "signed_shares": 0, "status": "closed"}
+    mode["positions"] = {"cohort": current}
+    mode["pending_entry_orders"] = {"2330": {
+        "status": "filled", "remaining_shares": 0, "sizing_pending": False,
+        "position": {**current, "filled_shares": 3000, "signed_shares": 3000,
+                     "signal_id": "immutable", "status": "open"},
+    }}
+    order = mode["pending_entry_orders"]["2330"]
+    if damage == "remaining":
+        order["remaining_shares"] = 1000
+    elif damage == "unconsumed":
+        order["position"]["signal_id"] = "unknown"
+    elif damage == "open_position":
+        current["signed_shares"] = 1000
+    elif damage == "missing_cohort":
+        mode["positions"].clear()
+    elif damage == "wrong_fill":
+        current["filled_shares"] = 2000
+    elif damage == "pending_counter":
+        mode["pending_entry_shares"] = 1000
+    observed = NOW.replace(hour=0, minute=15) + timedelta(days=1)
+    bot["updated_at"] = bot["engine_published_at"] = sync["published_at"] = observed.isoformat()
+    if damage is None:
+        plan = reload.reload_plan(state, bot, sync, now=observed, engine_only=True,
+                                  events_path=tmp_path / "events.jsonl")
+        assert plan["pending_orders"] == 0 and plan["retained_terminal_orders"] == 1
+        assert mode["execution_evidence_complete"] is False
+    else:
+        with pytest.raises(ValueError, match="nonflat|pending orders"):
+            reload.reload_plan(state, bot, sync, now=observed, engine_only=True,
+                               events_path=tmp_path / "events.jsonl")
+
+
 def test_opening_protection_applies_even_to_discord_only():
     state, bot, sync = receipts()
     opening = NOW.replace(hour=9, minute=0)
@@ -771,6 +1085,7 @@ def test_cli_default_is_plan_not_restart(tmp_path, monkeypatch):
         monkeypatch.setattr(reload, field, path)
     monkeypatch.setattr(reload, "control_lease", lambda **_: nullcontext())
     monkeypatch.setattr(reload, "owner", lambda _: {"ActiveState": "active"})
+    monkeypatch.setattr(reload, "owner_snapshot", lambda names: {name: reload.owner(name) for name in names})
     monkeypatch.setattr(reload.subprocess, "run", lambda *a, **kw: pytest.fail("plan restarted a service"))
     output = tmp_path / "plan.json"
     monkeypatch.setattr("sys.argv", ["reload", "--discord-only", "--output", str(output)])
@@ -971,6 +1286,7 @@ def test_apply_restarts_only_selected_owner_and_requires_independent_acceptance(
             (tmp_path / "signals.jsonl").write_text("changed un-hashed signals\n")
 
     monkeypatch.setattr(reload, "owner", owner)
+    monkeypatch.setattr(reload, "owner_snapshot", lambda names: {name: owner(name) for name in names})
     monkeypatch.setattr(reload.subprocess, "run", restart)
     prefix_completed = [False]
     stale_final_samples = []
@@ -1088,6 +1404,70 @@ def code_drift_receipts():
     return state, bot, sync
 
 
+@pytest.mark.parametrize("change", [None, "no_proof", "other_run", "mixed_error", "running", "stale",
+                                   "future", "no_kernel", "no_device", "trading_hours", "no_code_only"])
+def test_cuda_context_recovery_requires_fresh_pinned_compute_and_terminal_owner(change):
+    state, bot, sync = code_drift_receipts()
+    now = NOW.replace(hour=17) if change != "trading_hours" else NOW
+    bot["updated_at"] = bot["engine_published_at"] = sync["published_at"] = now.isoformat()
+    warm = bot["startup_inference_warmup"]
+    warm.update(started_at=(now-timedelta(minutes=15)).isoformat(),completed_at=(now-timedelta(minutes=14)).isoformat())
+    for row in warm["markets"]:
+        row.update(error_type="AcceleratorError", error="CUDA error: unknown error\nmore context")
+    proof = {"verified":True,"candidate":"pinned","device_uuid":"uuid","measured_at":now.isoformat(),
+             "run":reload.failed_cuda_run(bot, state["enabled_markets"])}
+    if change=="other_run": bot["run_id"] = "other"
+    if change=="mixed_error": warm["markets"][0]["error_type"]="OutOfMemoryError"
+    if change=="running": warm["status"]="running"
+    if change=="stale": proof["measured_at"]=(now-timedelta(seconds=121)).isoformat()
+    if change=="future": proof["measured_at"]=(now+timedelta(seconds=1)).isoformat()
+    if change=="no_kernel": proof["verified"]=False
+    if change=="no_device": proof["device_uuid"]=""
+    if change=="no_proof": proof=None
+    kwargs=dict(now=now,discord_only=True,code_admission_only=change!="no_code_only",cuda_proof=proof)
+    if change is None:
+        assert reload.reload_plan(state,bot,sync,**kwargs)["services"] == [reload.SERVICES[0]]
+    else:
+        with pytest.raises(ValueError): reload.reload_plan(state,bot,sync,**kwargs)
+
+
+@pytest.mark.parametrize("change", [None, "source_wait", "legacy_size", "wrong_error", "wrong_message", "old_run", "busy"])
+def test_exact_corporate_source_warmup_allows_only_idle_code_admission(change):
+    state, bot, sync = receipts()
+    bot["startup_inference_warmup"].update(
+        status="degraded", ready_count=0, model_cache_resident_ready=False,
+        markets=[{"market": "tw_day_trade_100m", "status": "failed",
+                  "error_type": "ValueError",
+                  "error": "TW corporate-action reference row count does not match its receipt",
+                  "retryable": True}],
+    )
+    if change == "source_wait":
+        bot["startup_inference_warmup"]["markets"][0].update(
+            error_type="TWPublicSourceUpdatePending",
+            error="台股官方來源正在更新相依資料，等待一致版本完成；尚未執行模型，不是資料已驗收。")
+    elif change == "legacy_size":
+        bot["startup_inference_warmup"]["markets"][0]["error"] = (
+            "TW corporate-action reference size does not match its receipt (375897 != 1657)"
+        )
+    elif change == "wrong_error":
+        bot["startup_inference_warmup"]["markets"][0]["error_type"] = "OutOfMemoryError"
+    elif change == "wrong_message":
+        bot["startup_inference_warmup"]["markets"][0]["error"] = "missing source"
+    elif change == "old_run":
+        bot["startup_inference_warmup"]["run_id"] = "old"
+    elif change == "busy":
+        bot["opening_input_dispatch"]["inflight_mode_count"] = 1
+    with pytest.raises(ValueError):
+        reload.reload_plan(state, bot, sync, now=NOW, discord_only=True)
+    if change in {None, "source_wait", "legacy_size"}:
+        assert reload.reload_plan(state, bot, sync, now=NOW, discord_only=True,
+                                  code_admission_only=True)["code_admission_only"]
+    else:
+        with pytest.raises(ValueError):
+            reload.reload_plan(state, bot, sync, now=NOW, discord_only=True,
+                               code_admission_only=True)
+
+
 @pytest.mark.parametrize("change", [None, "old_run", "unknown_error", "not_retryable", "missing_mode",
     "duplicate_mode", "wrong_mode", "unknown_status", "not_degraded", "resident", "ready_count",
     "bool_ready_count", "bool_market_count", "nonlist_rows", "malformed_market", "duplicate_enabled"])
@@ -1151,6 +1531,22 @@ def test_code_admission_never_claims_deferred_gpu_residency(status):
     assert not reload.native_ready(bot, sync, plan, now=NOW, expected_code="qualified", expected_entrypoint="bot")
 
 
+def test_code_admission_accepts_coherent_progress_without_changing_the_market_set():
+    state, bot, sync = receipts()
+    plan = reload.reload_plan(state, bot, sync, now=NOW, discord_only=True, code_admission_only=True)
+    bot.update(run_id="fresh", live_implementation_admission={"code_sha256": "qualified", "entrypoint_sha256": "bot"})
+    bot["startup_inference_warmup"].update(run_id="fresh", status="running")
+    market = next(iter(plan["signal_ids"]))
+    sync["modes"][market]["signal_id"] = "coherent-new-revision"
+    bot["mode_signal_ids"][market] = "coherent-new-revision"
+    assert reload.native_ready(bot, sync, plan, now=NOW, expected_code="qualified", expected_entrypoint="bot")
+    bot["mode_signal_ids"][market] = "unacknowledged"
+    assert not reload.native_ready(bot, sync, plan, now=NOW, expected_code="qualified", expected_entrypoint="bot")
+    bot["mode_signal_ids"][market] = "coherent-new-revision"
+    bot["mode_signal_ids"]["unplanned-market"] = "extra"
+    assert not reload.native_ready(bot, sync, plan, now=NOW, expected_code="qualified", expected_entrypoint="bot")
+
+
 def test_code_admission_cannot_select_an_engine(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="independent Discord"):
         reload.reload_plan(*receipts(), now=NOW, code_admission_only=True)
@@ -1207,6 +1603,7 @@ def test_plan_uses_original_coherent_pair_not_three_independent_reads(tmp_path, 
         return sync, bot, {"matched": matched}
     monkeypatch.setattr(reload, "read_service_ack_pair", pair)
     monkeypatch.setattr(reload, "owner", lambda _: {"ActiveState": "active"})
+    monkeypatch.setattr(reload, "owner_snapshot", lambda names: {name: reload.owner(name) for name in names})
     monkeypatch.setattr(reload.subprocess, "run", lambda *a, **kw: pytest.fail("plan changed a service"))
     output = tmp_path / "plan.json"
     monkeypatch.setattr("sys.argv", ["reload", "--discord-only", "--code-admission-only", "--output", str(output)])

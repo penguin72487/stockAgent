@@ -73,7 +73,6 @@ def test_snapshot_main_isolates_journal_framing_from_status_publication(
     monkeypatch.setattr(snapshot, "_refresh_service_states", lambda **_: {
         "fixture": {"evidence_source": "systemd_live"},
     })
-    monkeypatch.setattr(snapshot, "InventorySnapshot", lambda *_: object())
     inventory = {
         "datasets": {}, "cached_files": 0, "refreshed_files": 0,
         "identity_rechecked_files": 0, "identity_unbound_files": 0,

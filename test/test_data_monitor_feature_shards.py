@@ -43,6 +43,190 @@ def _snapshot(root):
     return frame
 
 
+@pytest.mark.parametrize('change', ['nulls','type','schema','membership','removed','lineage_gap','noop'])
+def test_source_events_preserve_full_factored_public_readback(setup,change):
+    from stockagent.live.source_event_index import SourceObserver,SourceFrame,inventory_rules
+    from stockagent.live.data_monitor_feature_projection import load_feature_projection
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    root,first,second,status,output=setup
+    with SourceObserver(root/'event-index.sqlite3',inventory_rules(root)) as observer:
+        def observed():
+            observer.barrier();source=SourceFrame(observer.database,epoch=observer.epoch)
+            frame=inventory.InventorySnapshot(root,source_frame=source)
+            inventory.build_record_inventory(root,refresh=True,snapshot=frame,capture_features=True)
+            return frame
+        before=observed()
+        shards.publish_feature_shards(root,output,snapshot=before,monitor_status=status,factored=True)
+        before.source_frame.close()
+        if change=='lineage_gap':
+            _write(first,values=(3.,4.));discarded=observed();discarded.source_frame.close()
+            _write(first,values=(None,4.))
+        elif change=='membership':_write(first.with_name('C_features.parquet'))
+        elif change=='removed':first.unlink()
+        elif change=='schema':pq.write_table(pa.table({'date':[date(2026,1,1)],'new_field':[2]}),first)
+        elif change=='type':pq.write_table(pa.table({'date':[date(2026,1,1)],'close':[2]}),first)
+        elif change=='nulls':_write(first,values=(None,None))
+        current=observed()
+        expected=build_data_monitor_feature_inventory(root,monitor_status=status,
+            inventory=inventory.build_feature_inventory(root,snapshot=current))
+        shards.publish_feature_shards(root,output,snapshot=current,monitor_status=status,factored=True)
+        assert load_feature_projection(output).materialize()==expected
+        current.source_frame.close()
+
+
+@pytest.mark.parametrize("change", ["nulls", "type", "schema", "membership", "removed", "lineage_gap"])
+@pytest.mark.parametrize('factored', [False, True])
+def test_count_delta_preserves_complete_feature_rows_and_input_boundaries(setup, change, factored):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    root, first, _second, status, output = setup
+
+    def observed():
+        frame = inventory.InventorySnapshot(root)
+        inventory.build_record_inventory(root, refresh=True, snapshot=frame, capture_features=True)
+        return frame
+
+    shards.publish_feature_shards(root, output, snapshot=observed(), monitor_status=status, factored=factored)
+    if change == "lineage_gap":
+        _write(first, values=(3., 4.))
+        observed()  # The record owner advanced without publishing feature rows.
+    if change == "membership":
+        _write(first.with_name("C_features.parquet"))
+    elif change == "removed":
+        first.unlink()
+    elif change == "schema":
+        pq.write_table(pa.table({"date":[date(2026,9,30),date(2026,10,1)],
+                                 "new_field":[None,2.]}), first)
+    elif change == "type":
+        pq.write_table(pa.table({"date":[date(2026,9,30),date(2026,10,1)],
+                                 "close":[1,2]}), first)
+    else:
+        _write(first, values=(None, None))
+    frame = observed()
+    expected = build_data_monitor_feature_inventory(
+        root, monitor_status=status, inventory=inventory.build_feature_inventory(root, snapshot=frame))
+    result = shards.publish_feature_shards(root, output, snapshot=frame, monitor_status=status, factored=factored)
+    if factored:
+        from stockagent.live.data_monitor_feature_projection import load_feature_projection
+        assert load_feature_projection(output).materialize() == expected
+    else:
+        assert json.loads(output.read_bytes()) == expected
+    assert result.reuse_observation["count_delta_datasets"] == 1
+
+
+def test_factored_invalid_new_member_and_label_change_do_not_rewrite_unchanged_facts(setup):
+    from stockagent.live.data_monitor_feature_projection import load_feature_projection
+    root, first, _, status, output = setup
+    def publish():
+        frame = inventory.InventorySnapshot(root)
+        inventory.build_record_inventory(root,refresh=True,snapshot=frame,capture_features=True)
+        expected = build_data_monitor_feature_inventory(root,monitor_status=status,
+            inventory=inventory.build_feature_inventory(root,snapshot=frame))
+        result = shards.publish_feature_shards(root,output,snapshot=frame,monitor_status=status,factored=True)
+        assert load_feature_projection(output).materialize() == expected
+        return result
+    publish()
+    first.with_name('invalid_features.parquet').write_bytes(b'invalid-footer')
+    result = publish()
+    assert result.reuse_observation['publication']['field_rows_written'] == 0
+    assert 'yahoo:us_stocks' not in result.reuse_observation['math']
+    assert all(row['non_null_count'] is None for row in load_feature_projection(output).materialize()['rows']
+               if row['dataset_id'] == 'yahoo:us_stocks')
+    status['sources'][0]['title'] = '新標籤'
+    assert publish().reuse_observation['publication']['field_rows_written'] == 0
+
+
+@pytest.mark.parametrize('second_change',[False,True])
+def test_factored_outbox_survives_math_commit_before_sql_publication_failure(setup,monkeypatch,second_change):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from stockagent.live.data_monitor_feature_projection import FeatureProjectionStore,load_feature_projection
+    root,first,_,status,output=setup
+    def observe():
+        frame=inventory.InventorySnapshot(root)
+        inventory.build_record_inventory(root,refresh=True,snapshot=frame,capture_features=True)
+        return frame
+    def publish(frame):
+        return shards.publish_feature_shards(root,output,snapshot=frame,monitor_status=status,factored=True)
+    publish(observe());old=output.read_bytes()
+    _write(first,values=(None,None))
+    original=FeatureProjectionStore.publish
+    def fail(*a,**kw):raise OSError('after durable math commit, before SQL publication')
+    monkeypatch.setattr(FeatureProjectionStore,'publish',fail)
+    with pytest.raises(OSError):publish(observe())
+    assert output.read_bytes()==old
+    if second_change:
+        pq.write_table(pa.table({'date':[date(2026,9,30),date(2026,10,1)],'replacement':[1,None]}),first)
+    frame=observe()
+    expected=build_data_monitor_feature_inventory(root,monitor_status=status,
+        inventory=inventory.build_feature_inventory(root,snapshot=frame))
+    monkeypatch.setattr(FeatureProjectionStore,'publish',original)
+    result=publish(frame)
+    assert load_feature_projection(output).materialize()==expected
+    assert result.reuse_observation['math']['yahoo:us_stocks']['projection_recovery'] is False
+
+
+@pytest.mark.parametrize('factored',[False,True])
+def test_footer_content_proof_is_independent_of_file_identity_root(setup,monkeypatch,factored):
+    from stockagent.live.data_monitor_feature_projection import load_feature_projection
+    root,_,_,status,output=setup
+    info=dict(count=2,schema_id='s',non_null=[1],first=None,last=None,time_column=None)
+    current=[inventory.FeatureDataset('yahoo:us_stocks',1,1,'f'*32,{'s':[info]},
+                                      {'s':[['close','double']]},{'bounds_state':'unavailable'})]
+    class Scan:
+        def __init__(self,*a,**kw):pass
+        def __iter__(self):return iter(current)
+        def summary(self,**kw):
+            return dict(datasets_total=1,datasets_with_schema=1,files_total=1,files_with_schema=1,
+                source_observation_root='f'*32,source_observation_matches_cache=True,state='verified',basis='synthetic fixture')
+    monkeypatch.setattr(inventory,'FeatureInventoryScan',Scan)
+    def publish():
+        frame=inventory.InventorySnapshot(root,payload={'feature_revision':'a'*32})
+        shards.publish_feature_shards(root,output,snapshot=frame,monitor_status=status,factored=factored)
+        return load_feature_projection(output).materialize() if factored else json.loads(output.read_bytes())
+    assert publish()['rows'][0]['non_null_count']==1
+    current[0]=inventory.FeatureDataset('yahoo:us_stocks',1,1,'f'*32,{'s':[{**info,'non_null':[2]}]},
+                                       current[0].schemas,current[0].dataset_info)
+    assert publish()['rows'][0]['non_null_count']==2
+
+
+def test_count_row_decoder_preserves_python_integer_range():
+    value = 2**90
+    body = json.dumps({"dataset_id":"owner", "field":"close", "non_null_known_files":1,
+                       "verified_partial_non_null":value, "ignored_label":"kept in public output"}).encode()
+    assert list(shards._count_rows(body)) == [("owner", "close", 1, value)]
+
+
+def test_count_delta_owner_reassignment_uses_owner_block_multisets(setup, monkeypatch):
+    root, first, _second, status, output=setup
+    frame=inventory.InventorySnapshot(root)
+    inventory.build_record_inventory(root,refresh=True,snapshot=frame,capture_features=True)
+    shards.publish_feature_shards(root,output,snapshot=frame,monitor_status=status)
+    selected=inventory._selected_files(root)
+    selected['yahoo:us_stocks']=[]
+    selected['yahoo:crypto']=sorted([*selected['yahoo:crypto'],first])
+    monkeypatch.setattr(inventory,'_selected_files',lambda _:selected)
+    changed=inventory.InventorySnapshot(root)
+    inventory.build_record_inventory(root,refresh=True,snapshot=changed,capture_features=True)
+    result=_publish(root,output,status,changed)
+    assert result.reuse_observation['count_delta_datasets']==2
+    expected = build_data_monitor_feature_inventory(
+        root, monitor_status=status, inventory=inventory.build_feature_inventory(root, snapshot=changed))
+    assert json.loads(output.read_bytes()) == expected
+
+
+def test_reused_frame_releases_prior_observation_on_unchanged_fast_path(setup):
+    root, _first, _second, status, output=setup
+    frame=inventory.InventorySnapshot(root)
+    inventory.build_record_inventory(root,refresh=True,snapshot=frame,capture_features=True)
+    shards.publish_feature_shards(root,output,snapshot=frame,monitor_status=status)
+    inventory.build_record_inventory(root,refresh=True,snapshot=frame,capture_features=True)
+    assert frame.payload is None and frame.verified_features is None
+    _publish(root,output,status,frame)
+
+
 def test_unchanged_generation_rechecks_all_sources_without_decoding_footer_cache(setup, monkeypatch):
     root, first, second, status, output = setup
     initial = _snapshot(root)
@@ -195,21 +379,35 @@ def test_capture_reconciles_a_tail_that_changes_before_record_aggregation(setup,
     assert next(row for row in fields["rows"] if row["dataset_id"] == "yahoo:us_stocks" and row["field"] == "close")["non_null_count"] == 1
 
 
-def test_capture_refuses_tail_movement_between_record_and_feature_checks(setup, monkeypatch):
+def test_capture_shares_record_observation_even_if_source_changes_after_aggregation(setup, monkeypatch):
     root, first, _, _, _ = setup
-    original = inventory._scan_feature_dataset
-    def moving(dataset, paths, *args):
+    original = inventory._aggregate
+    def moving(paths, cache, **options):
+        result=original(paths,cache,**options)
         if first in paths:
-            _write(first, values=(None, None))
-        return original(dataset, paths, *args)
-    monkeypatch.setattr(inventory, "_scan_feature_dataset", moving)
+            _write(first, values=(3., 4.))
+        return result
+    monkeypatch.setattr(inventory, "_aggregate", moving)
     frame = inventory.InventorySnapshot(root)
     result = inventory.build_record_inventory(root, refresh=True, snapshot=frame, capture_features=True)
     assert result["source_observation_matches_cache"] is True
-    assert frame.verified_features is None
+    assert frame.verified_features is not None
     raw = inventory.build_feature_inventory(root, snapshot=frame)
-    with pytest.raises(inventory.SourceRevisionChanged):
-        inventory.require_coherent_feature_source(raw, result["source_observation_root"])
+    inventory.require_coherent_feature_source(raw, result['source_observation_root'])
+    close=next(row for row in raw['rows'] if row['dataset_id']=='yahoo:us_stocks' and row['field']=='close')
+    assert close['non_null_count']==1  # The actual observed generation, not the later replacement.
+    monkeypatch.setattr(inventory,'_aggregate',original)
+    fresh=inventory.build_feature_inventory(root,snapshot=_snapshot(root))
+    assert fresh['source_observation_root']!=raw['source_observation_root']
+    assert next(row for row in fresh['rows'] if row['dataset_id']=='yahoo:us_stocks' and row['field']=='close')['non_null_count']==2
+
+
+def test_captured_record_never_starts_a_second_feature_identity_scan(setup,monkeypatch):
+    root,_,_,_,_=setup
+    monkeypatch.setattr(inventory,'_scan_feature_dataset',lambda *a,**k:pytest.fail('duplicate identity scan'))
+    frame=inventory.InventorySnapshot(root)
+    inventory.build_record_inventory(root,refresh=True,snapshot=frame,capture_features=True)
+    assert frame.verified_features is not None
 
 
 def test_captured_features_cannot_bind_to_a_replaced_frame(setup):
@@ -319,7 +517,7 @@ def test_source_disappears_and_recovers_without_cache_revision_change(setup):
 
 
 @pytest.mark.parametrize("change", ["base", "unknown_delta", "abi", "corrupt_manifest"])
-def test_unproven_generation_rebuilds_all(setup, monkeypatch, change):
+def test_generation_changes_reuse_only_freshly_proven_owner_roots(setup, monkeypatch, change):
     root, _, _, status, output = setup
     cold = _publish(root, output, status)
     frame = _snapshot(root)
@@ -333,11 +531,16 @@ def test_unproven_generation_rebuilds_all(setup, monkeypatch, change):
         store = shards.ProjectionStore(output)
         (store.root / "current.json").write_bytes(b"{torn")
     result = _publish(root, output, status, frame)
-    assert result.reused_datasets == 0
-    assert result.rebuilt_datasets == cold.rebuilt_datasets
+    if change == 'abi':
+        assert result.reused_datasets == 0
+        assert result.rebuilt_datasets == cold.rebuilt_datasets
+        assert all(item['block_terms_decoded'] == 0 for item in result.reuse_observation['math'].values())
+    else:
+        assert result.rebuilt_datasets == 0
+        assert result.reused_datasets == cold.rebuilt_datasets
 
 
-def test_bad_object_recovers_by_canonical_cold_rebuild(setup):
+def test_bad_object_repairs_only_affected_owner(setup):
     root, _, _, status, output = setup
     _publish(root, output, status)
     old = output.read_bytes()
@@ -345,7 +548,9 @@ def test_bad_object_recovers_by_canonical_cold_rebuild(setup):
     owner = store.manifest()["datasets"]["yahoo:crypto"]
     (store.objects / f"{owner['sha256']}.rows").write_bytes(b"torn")
     result = _publish(root, output, status)
-    assert result.reused_datasets == 0
+    assert result.rebuilt_datasets == 1
+    assert result.reused_datasets > 0
+    assert result.reuse_observation['repaired_owners'] == ['yahoo:crypto']
     assert "object_recovery_total" in result.timing_ms
     assert output.read_bytes() == old
     assert not list(output.parent.glob("*.shards.*.tmp"))
@@ -375,7 +580,8 @@ def test_cache_moves_between_quick_frame_and_decode_cannot_reuse_empty_delta(set
     _write(second, values=(2.0, 3.0))
     _snapshot(root)
     result = _publish(root, output, status, old_frame)
-    assert result.reused_datasets == 0
+    assert result.rebuilt_datasets == 1
+    assert result.reuse_observation['math']['yahoo:crypto']['changed_block_keys'] > 0
     assert old_frame.changed_dataset_ids is None
 
 
@@ -415,28 +621,27 @@ def test_shared_producer_publishes_trusted_receipt_and_complete_pages(setup, mon
     assert frame.payload is None and frame.selected is None
 
 
-def test_shared_producer_falls_back_without_corrupting_public_contract(setup, monkeypatch):
+def test_shared_producer_never_automatically_runs_full_fallback(setup, monkeypatch):
     from scripts import snapshot_data_refresh_services as producer
     from stockagent.live.data_monitor_dashboard import feature_source_metadata_sha256
 
     root, _, _, status, output = setup
     frame = _snapshot(root)
-    expected = build_data_monitor_feature_inventory(
-        root, monitor_status=status, inventory=inventory.build_feature_inventory(root, snapshot=frame),
-    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(b'previous-public-generation\n')
 
     def unavailable(*args, **kwargs):
         raise OSError("injected cache unavailable")
 
     monkeypatch.setattr(shards, "publish_feature_shards", unavailable)
-    result = producer.publish_feature_inventory_snapshot(
-        root, output, snapshot=frame, public_status=status,
-        feature_revision=frame.payload["feature_revision"],
-        source_metadata_sha256=feature_source_metadata_sha256(status, frame.payload["datasets"]),
-    )
-    assert result["projection_cache"]["state"] == "full_fallback"
-    assert result["projection_cache"]["error_type"] == "OSError"
-    assert json.loads(output.read_bytes()) == expected
+    monkeypatch.setattr(producer, 'build_feature_inventory', lambda *a, **k: pytest.fail('automatic full fallback'))
+    with pytest.raises(shards.FeatureProjectionUnavailable, match='OSError'):
+        producer.publish_feature_inventory_snapshot(
+            root, output, snapshot=frame, public_status=status,
+            feature_revision=frame.payload["feature_revision"],
+            source_metadata_sha256=feature_source_metadata_sha256(status, frame.payload["datasets"]),
+        )
+    assert output.read_bytes() == b'previous-public-generation\n'
 
 
 def test_complete_source_and_receipt_publication_share_lock(setup, monkeypatch):

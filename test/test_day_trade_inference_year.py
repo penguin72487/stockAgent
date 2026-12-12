@@ -108,7 +108,8 @@ def test_execution_tape_leaves_unrequested_history_unknown(tmp_path, cached, pol
     np.testing.assert_array_equal(again, scoped)
 
 
-def test_year_inference_skips_old_validation_but_keeps_real_forward_and_artifacts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("physical", [True, False])
+def test_year_inference_skips_old_validation_but_keeps_real_forward_and_artifacts(tmp_path, monkeypatch, physical):
     panel = physical_panel()
     panel.dates[:3] = np.array(["2023-12-27", "2023-12-28", "2023-12-29"], dtype="datetime64[D]")
     original = panel.day_trade_carry_source
@@ -117,6 +118,11 @@ def test_year_inference_skips_old_validation_but_keeps_real_forward_and_artifact
         for session, day in zip(original.sessions, panel.dates, strict=True)))
     panel.day_trade_carry_source = source
     config = inference_config()
+    config.trading.tw_day_trade_unlimited_margin_conversion = physical
+    if not physical:
+        from test_tw_day_trade_minute_execution import _tape
+        panel.day_trade_minute_execution = _tape(panel.num_dates, panel.num_symbols).numpy()
+        panel.daily_volumes[:] = 1_000_000.0
     fold = WalkForwardFold(fold_id=1, train_indices=np.array([0]),
         val_indices=np.array([1, 2]), test_indices=np.array([3, 4, 5]),
         train_years=[2022], val_years=[2023], test_years=[2024])
@@ -136,7 +142,12 @@ def test_year_inference_skips_old_validation_but_keeps_real_forward_and_artifact
     baseline = trainer.run_inference(panel, [fold], config, tmp_path)
     with np.load(fold_dir / "test_backtest.npz", allow_pickle=False) as archive:
         expected = {name: archive[name].copy() for name in archive.files}
-    assert np.any(expected["shares_history"] != 0), "parity must include real simulated positions"
+    if physical:
+        assert np.any(expected["shares_history"] != 0), "parity must include real simulated positions"
+    else:
+        # This executor is flat after every session; turnover, not closing
+        # shares, proves the parity oracle exercised nonempty executions.
+        assert np.any(expected["turnovers"] > 0), "parity must include real simulated trades"
     old_validation = baseline[0].val_metrics.copy()
     loaded_rows = []
     def scoped_session(row):
@@ -146,7 +157,10 @@ def test_year_inference_skips_old_validation_but_keeps_real_forward_and_artifact
     panel.day_trade_carry_source = replace(source, sessions=(),
         session_days=source.session_days, session_loader=scoped_session)
     actual = trainer.run_inference(panel, [fold], config, tmp_path, inference_year=2024)
-    assert loaded_rows and set(loaded_rows) <= {3, 4, 5}
+    if physical:
+        assert loaded_rows and set(loaded_rows) <= {3, 4, 5}
+    else:
+        assert not loaded_rows
     assert actual[0].val_metrics == old_validation
     assert hashlib.sha256(checkpoint_path.read_bytes()).hexdigest() == before_hash
     with np.load(fold_dir / "test_backtest.npz", allow_pickle=False) as archive:

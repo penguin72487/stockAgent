@@ -4,6 +4,71 @@ import hashlib
 import json
 import os
 import pytest
+
+
+def test_verified_empty_history_shard_is_not_a_cache_miss_or_proof_of_missing_financial_rows(tmp_path,monkeypatch):
+    from stockagent.live import tw_day_trade_dashboard as dashboard
+
+    monkeypatch.setenv("STOCKAGENT_DASHBOARD_INDEX_CACHE_DIR",str(tmp_path))
+    state, day, generation = tmp_path/"state", "2026-12-10", "e"*64
+    value = {"schema_version":dashboard._HISTORY_SESSION_PROJECTION_SCHEMA_VERSION,
+             "session_date":day,"source_fingerprint":generation,"minute_axis":[],"minute_series":[],
+             "series_summary":[]}
+    entry = dashboard._persist_history_session_shard(state,value)
+    def read(data):
+        return dashboard._load_history_session_shard(state,session_date=day,entry=data,source_fingerprint=generation)
+    assert entry["point_count"] == 0 and read(entry) == value
+    for invalid in (None,False,-1,"0",1):
+        assert read({**entry,"point_count":invalid}) is None
+    assert read({**entry,"sha256":"0"*64}) is None
+
+
+def test_date_picker_admits_actual_dated_projection_without_treating_roster_or_future_as_evidence(tmp_path,monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+    from stockagent.live import tw_day_trade_dashboard as dashboard
+    day,today="2026-12-03",date(2026,12,11)
+    calls=[]
+    def selected(**kwargs):
+        assert kwargs["selected_sessions"]==(day,)
+        calls.append(day)
+        return SimpleNamespace(marks_by_session={day:({"series":"benchmark"},)})
+    monkeypatch.setattr(dashboard,"load_benchmark_projection",selected)
+    assert dashboard._qualified_chart_date(tmp_path,day,today=today)
+    assert not dashboard._qualified_chart_date(tmp_path,"2026-12-11",today=today)
+    assert not dashboard._qualified_chart_date(tmp_path,"2026-12-12",today=today)
+    assert calls==[day]
+    monkeypatch.setattr(dashboard,"load_benchmark_projection",lambda **_: SimpleNamespace(marks_by_session={}))
+    monkeypatch.setattr(dashboard.carried_valuation_view,"accepted",lambda *a,**k:{})
+    assert not dashboard._qualified_chart_date(tmp_path,day,today=today)
+
+
+def test_complete_benchmark_source_is_not_an_account_snapshot(tmp_path, monkeypatch):
+    import stockagent.live.benchmark_history_projection as owner
+    import stockagent.live.paper_mode_snapshot as snapshots
+    from scripts.rebuild_tw_day_trade_minute_curves import _read_json
+
+    path = tmp_path / "benchmark_history.json"
+    payload = {"origins": {}, "marks": [{"audit_field_not_in_chart_projection": "x" * 100}]}
+    path.write_text(json.dumps(payload))
+    monkeypatch.setattr(snapshots, "MAX_SNAPSHOT_BYTES", 32)
+    assert _read_json(path) == payload
+    monkeypatch.setattr(owner, "MAX_HISTORY_SOURCE_BYTES", 32)
+    with pytest.raises(ValueError, match="bounded regular"):
+        _read_json(path)
+
+
+def test_complete_benchmark_source_refuses_redirected_or_wrong_named_files(tmp_path):
+    from stockagent.live.benchmark_history_projection import read_benchmark_history_payload
+
+    path = tmp_path / "other.json"
+    path.write_text('{"origins": {}, "marks": []}')
+    with pytest.raises(ValueError, match="canonical filename"):
+        read_benchmark_history_payload(path)
+    alias = tmp_path / "benchmark_history.json"
+    alias.symlink_to(path)
+    with pytest.raises(OSError):
+        read_benchmark_history_payload(alias)
 from datetime import datetime, timedelta
 from pathlib import Path
 

@@ -419,6 +419,8 @@ def test_rule_archive_renders_on_existing_provider_desktop_and_mobile(tmp_path, 
                     page.route("**/data-monitor/api/provider?*", provider_route)
                     page.goto(f"http://127.0.0.1:{protocol_server.port}/data-monitor/providers/TAIFEX/",
                               wait_until="domcontentloaded")
+                    page.locator("#acq-catalog > summary").click()
+                    page.locator("#provider-sources").scroll_into_view_if_needed()
                     table = page.locator("#provider-source-rows")
                     table.get_by_text("期交所公告與契約規則歷史", exact=True).wait_for(timeout=8000)
                     for text in ("公告 300 筆", "文件 80/100 份", "解析缺口 4", "PIT", "1997-09-01"):

@@ -415,6 +415,39 @@ def test_truncated_xml_is_not_repaired_into_a_successful_metadata_page(config, t
         http.close(); q.close()
 
 
+def test_repeat_feed_response_preserves_both_original_generations(config, tmp_path):
+    queue, http, session = setup(config, tmp_path, {})
+    response = Response(LTN_FEEDS[0], 200, {'content-type': 'text/xml'}, xml())
+    def replay():
+        return accept_discovery(queue, task(queue), response, [], [], [])
+    def generation(path):
+        info = path.stat()
+        return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+    try:
+        replay()
+        parquet, = (tmp_path/'metadata_feeds').rglob('*.parquet')
+        receipt, = parquet.parent.glob('*.parquet.receipt.json')
+        files = [parquet, receipt]
+        assert all(path.stat().st_mode & 0o777 == 0o600 for path in files)
+        assert pq.read_table(parquet).num_rows > 0
+        assert json.loads(receipt.read_text())['sha256'] == hashlib.sha256(parquet.read_bytes()).hexdigest()
+        original = [generation(path) for path in files]
+        replay()
+        assert [generation(path) for path in files] == original
+        for path in files:
+            path.chmod(0o644)
+        replay()
+        repaired = [generation(path) for path in files]
+        assert all(path.stat().st_mode & 0o777 == 0o600 for path in files)
+        assert [item[:3] for item in repaired] == [item[:3] for item in original]
+        replay()
+        assert [generation(path) for path in files] == repaired
+        assert not session.calls
+    finally:
+        http.close()
+        queue.close()
+
+
 def test_crash_before_receipt_replays_without_duplicate_body_or_forged_success(config, tmp_path, monkeypatch):
     import downloader.news_fulltext_metadata_feeds as module
     q, http, session = setup(config, tmp_path, {})

@@ -8,7 +8,7 @@ import zipfile
 from dataclasses import dataclass
 from types import SimpleNamespace
 
-import polars as pl
+from stockagent.data import polars_io as pl
 import pytest
 
 from downloader import okx_historical_features as features

@@ -41,6 +41,30 @@ def fixed_catalog(tmp_path):
     return cold, member, catalog, observation, ledger
 
 
+def test_automatic_D_to_E_waits_before_discovery_under_workspace_pressure(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from stockagent.data_sync import cold_primary, packed_object_placement
+
+    migration = tmp_path/'migration'
+    migration.mkdir()
+    GiB = 1024**3
+    monkeypatch.setattr(sys, 'argv', ['stage', '--automatic', '--fast', '--handoff'])
+    monkeypatch.setattr(cold_primary, '_check_d_primary_mount', lambda _: None)
+    monkeypatch.setattr(staging.volume, 'configuration', lambda: {'minimum_free_bytes':64*GiB})
+    monkeypatch.setattr(staging.volume, 'path', lambda *a, **kw: migration)
+    monkeypatch.setattr(staging.shutil, 'disk_usage', lambda _: SimpleNamespace(free=94*GiB))
+    monkeypatch.setattr(packed_object_placement, 'load_policy', lambda: {'reserve_bytes':64*GiB,
+        'workspace_headroom':{'available_bytes':96*GiB, 'requested_at_epoch':1}})
+    def discover(*a, **kw):
+        pytest.fail('catalog discovery should wait for the E capacity gate')
+    monkeypatch.setattr(staging, 'select', discover)
+    assert staging.main() == 0
+    status = json.loads((migration/'d-cold-object-staging-v1/scheduler-status.json').read_bytes())
+    assert status['state'] == 'waiting_E_headroom'
+    assert status['available_E_bytes'] == 94*GiB
+
+
 def test_acknowledged_object_stages_with_native_source_portable_E_verify(fixed_catalog, tmp_path):
     cold, member, catalog, observation, ledger = fixed_catalog
     plan = staging.select(catalog, observation, ledger, 1024)
@@ -107,6 +131,23 @@ def test_changed_original_is_not_accepted_or_deleted(fixed_catalog, tmp_path):
     with pytest.raises(SnapshotError):
         staging.stage(plan, cold=cold, destination=tmp_path/'failed-wave', native_source_read=True)
     assert member.read_bytes() == b'changed'
+
+
+def test_large_member_stream_progress_does_not_publish_a_durable_completion(fixed_catalog, tmp_path):
+    cold, member, catalog, observation, ledger = fixed_catalog
+    plan = staging.select(catalog, observation, ledger, 1024)
+    destination = tmp_path/'stream-progress'
+    events = []
+    def streamed(files, size):
+        events.append((files, size))
+        assert member.exists()
+        assert not (destination/'write-complete.json').exists()
+        assert not (destination/'write-progress.json').exists()
+    result = staging.stage_fast(plan, cold=cold, destination=destination, stream_progress=streamed)
+    assert events and all(files == 0 for files, _ in events)
+    assert events[-1][1] == plan['bytes']
+    assert result['state'] == 'E_write_complete_source_hashed'
+    assert member.exists() and (destination/'write-complete.json').is_file()
 
 
 def test_handoff_removes_only_unreferenced_D_name_after_E_is_closed(fixed_catalog, tmp_path):

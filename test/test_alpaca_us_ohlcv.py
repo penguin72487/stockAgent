@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from datetime import date
 
-import polars as pl
-import pyarrow.parquet as pq
+from stockagent.data import polars_io as pl
+from stockagent.data import parquet_io as pq
 
 from downloader.download_alpaca_us_ohlcv import (
     AlpacaClient,

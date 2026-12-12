@@ -55,6 +55,26 @@ def test_only_old_head_moves_and_exact_new_version_remains(tmp_path, monkeypatch
     assert handoff.withdraw(*args, apply=True, **options)['state'] == 'handed_off'
 
 
+def test_historical_successor_and_distinct_current_head_survive_handoff(tmp_path, monkeypatch):
+    import hashlib
+    args, options, old, current = setup_case(tmp_path, monkeypatch)
+    cold, materialized, state, req = args
+    result = stream_repack.repack(cold, tmp_path/'history-stage', 'fixture', old.manifest_sha256,
+        historical_snapshot_id=old.manifest['snapshot_id'], historical_retention_state=tmp_path/'retention',
+        materialized_pin_root=materialized)
+    req = {**req, 'new_manifest_sha256':result['new_manifest_sha256'], 'new_snapshot_id':result['snapshot_id'],
+           'current_manifest_sha256':current.manifest_sha256, 'current_snapshot_id':current.manifest['snapshot_id']}
+    fixed_args = (cold, materialized, state, req)
+    old_head_sha = hashlib.sha256(old.head_path.read_bytes()).hexdigest()
+    assert handoff.withdraw(*fixed_args, **options)['state'] == 'ready'
+    with pytest.raises(SnapshotError):
+        handoff.withdraw(cold, materialized, state, {k:v for k,v in req.items() if not k.startswith('current_')}, **options)
+    assert handoff.withdraw(*fixed_args, apply=True, **options)['state'] == 'handed_off'
+    assert handoff.confirm(*fixed_args, head_sha=old_head_sha, **options)['state'] == 'peer_confirmed'
+    assert packed.resolve_packed_snapshot_id(cold, 'fixture', result['snapshot_id']).manifest_sha256 == result['new_manifest_sha256']
+    assert packed.resolve_latest_packed(cold, 'fixture').manifest_sha256 == current.manifest_sha256
+
+
 def test_fixed_retired_peer_uses_original_handoff_and_remote_guards(tmp_path, monkeypatch):
     import hashlib
     from stockagent.data_sync import authoritative_head_handoff as authority, materialized_cache

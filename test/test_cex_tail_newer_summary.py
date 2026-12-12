@@ -188,6 +188,36 @@ def test_canonical_date_frame_does_not_trust_sorted_metadata():
     assert canonical_date_frame(frame) is None
 
 
+@pytest.mark.parametrize("close_values,dates", [
+    ([BASE_MS + 59999, BASE_MS + 119999], ["2026-01-01 00:00:00", "2026-01-01 00:01:00"]),
+    ([BASE_MS + 119999], ["2026-01-01 00:00:00"]),
+    ([BASE_MS + 119999], ["bad"]),
+    ([None, "bad", "0"], ["2026-01-01 00:00:00", "2026-01-01 00:01:00", "2026-01-01 00:02:00"]),
+    ([BASE_MS + 59999, BASE_MS + 59999], ["2026-01-01 00:01:00", "2026-01-01 00:00:00"]),
+    ([BASE_MS + 59999], ["2026-01-01 00:00:00.123456"]),
+])
+def test_binance_reuse_matches_independent_redundant_clock_oracle(close_values, dates):
+    frame = pl.DataFrame({"date": pl.Series(dates, dtype=pl.String),
+                          "binance_close_time_ms": close_values,
+                          "sparse": pl.Series([None] * len(dates), dtype=pl.Float64)})
+    parsed = pl.col("date").str.to_datetime(strict=False)
+    close = pl.col("binance_close_time_ms").cast(pl.Int64, strict=False)
+    expected_date = pl.when(close.is_not_null() & (close % 60000 == 59999)).then(
+        pl.from_epoch(close - 59999, time_unit="ms")
+    ).otherwise(parsed)
+    try:
+        oracle = frame.with_columns(expected_date.dt.strftime("%Y-%m-%d %H:%M:%S").alias("date")).drop_nulls("date").sort("date")
+    except Exception as error:
+        with pytest.raises(type(error)):
+            binance._normalize_date_frame(frame)
+        return
+    before = frame.clone()
+    actual = binance._normalize_date_frame(frame)
+    assert actual.equals(oracle)
+    assert actual.schema == oracle.schema
+    assert frame.equals(before)
+
+
 def _legacy_date_normalizer(frame):
     if frame.is_empty() or "date" not in frame.columns:
         return frame
@@ -261,6 +291,43 @@ def test_complete_merge_benchmark_preserves_all_sources_and_output_schema(tmp_pa
     assert reused["output_sha256"] == result["output_sha256"]
     assert reused["input_receipt_sha256"] == result["input_receipt_sha256"]
     assert not (reused_output / "bybit").exists()
+
+
+def test_local_roundtrip_compares_current_collectors_and_sealed_reference_helper(tmp_path, monkeypatch):
+    from scripts import benchmark_cex_tail_overlap as helper
+
+    source_root = Path(helper.__file__).resolve().parents[1]
+    code = tmp_path / "downloader"
+    reference = tmp_path / "reference"
+    code.mkdir()
+    reference.mkdir()
+    shutil.copyfile(source_root / "downloader/ohlcv_hot_tail.py", code / "ohlcv_hot_tail.py")
+    shutil.copyfile(code / "ohlcv_hot_tail.py", reference / "reference_helper.py")
+    for provider, module in (("bybit", bybit), ("okx", okx), ("binance", binance)):
+        shutil.copyfile(Path(module.__file__), reference / f"reference_{provider}.py")
+        shutil.copyfile(Path(module.__file__), code / Path(module.__file__).name)
+        root = tmp_path / f"data_{provider}" / "1m"
+        (root / "_hot_tail").mkdir(parents=True)
+        frame = pl.DataFrame({"date": ["2026-01-01 00:00:00", "2026-01-01 00:01:00", "2026-01-01 00:02:00"],
+                              "close": [-0.0, None, 2.0], "sparse": [None, 1.0, None]})
+        frame.head(1).write_parquet(root / "TEST_features.parquet")
+        frame.write_parquet(root / "_hot_tail" / "TEST_features.parquet")
+    monkeypatch.setattr(helper, "ROOT", tmp_path)
+    output = tmp_path / "roundtrip"
+    result = helper.benchmark_normalization(reference, output,
+        reference_helper=reference / "reference_helper.py", roundtrip=True)
+    assert result["contract"] == "complete_cex_local_tail_update_v4"
+    assert result["local_parquet_roundtrip"] is True
+    assert result["binance_normalizer_unchanged"] is False
+    assert result["source_writes"] == result["provider_calls"] == 0
+    from stockagent.data.partitioned_parquet import ParquetSource
+    references = list(output.glob("trial-*/*/*.parquet.source.json"))
+    assert len(references) == 12
+    for reference in references:
+        logical = reference.with_name(reference.name.removesuffix('.source.json'))
+        with ParquetSource(logical, verify_cache=False) as snapshot:
+            assert snapshot.read().num_rows > 0
+    assert len({row["output_sha256"] for row in result["measurements"]}) == 1
 
 
 def test_complete_value_digest_ignores_string_view_storage_not_data():

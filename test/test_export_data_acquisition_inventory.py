@@ -55,6 +55,12 @@ def test_export_routing_is_not_duplicate_or_completeness_proof():
     assert summary["providers"]["FinMind"]["registered_rows"] == 2
 
 
+def test_tej_desktop_and_trial_api_do_not_share_an_invented_request_limit():
+    from scripts.export_data_acquisition_inventory import quota_scope
+    assert quota_scope({'id':'tej:table', 'provider':'TEJ'}).startswith('tej_smart_wizard_single_desktop')
+    assert quota_scope({'id':'tej-api:table', 'provider':'TEJ API'}).startswith('tej_api_account_daily_calls_and_rows')
+
+
 def test_schedule_does_not_become_source_publication():
     row = rows_from_snapshot({"sources": [{"id": "x", "data_through": "2099-01-01",
         "automation": {"next_run_at_utc": "2026-09-28T01:00:00Z", "service_keys": ["x"]},
@@ -115,3 +121,49 @@ def test_bundle_does_not_sum_aliases_or_claim_global_complete(tmp_path):
     assert summary["exhaustive_all_internet_data"] is False
     assert (tmp_path / "data_inventory.csv").exists()
     assert "不是零" in (tmp_path / "README.md").read_text()
+
+
+def test_runtime_inventory_keeps_missing_roots_templates_and_private_fields_separate(tmp_path, monkeypatch):
+    import csv
+    from types import SimpleNamespace
+    from scripts import export_data_acquisition_inventory as inventory
+    (tmp_path / 'configs').mkdir()
+    (tmp_path / 'configs/data_readmes.yaml').write_text(
+        'datasets:\n  data_absent:\n    sources: []\n  data_observed:\n    sources: [scripts/download_x.py]\n')
+    (tmp_path / 'data_observed').mkdir()
+    (tmp_path / 'scripts').mkdir()
+    (tmp_path / 'scripts/download_x.py').write_text('# source only\n')
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        if args[0] == 'git':
+            return SimpleNamespace(stdout=b'scripts/download_x.py\0scripts/fetch_other.py\0')
+        if args[1] == 'list-unit-files':
+            return SimpleNamespace(returncode=0, stdout='stockagent-owner.service enabled\nstockagent-worker@.service static\n')
+        assert args[:2] == ['systemctl', 'show']
+        assert 'stockagent-worker@.service' not in args
+        assert 'Environment' not in args[-1] and 'ExecStart' not in args[-1]
+        return SimpleNamespace(stdout='Id=stockagent-owner.service\nActiveState=active\nEnvironment=SECRET_MUST_NOT_EXPORT\n')
+
+    monkeypatch.setattr(inventory.subprocess, 'run', run)
+    summary = inventory.write_runtime_inventory(tmp_path / 'inventory', tmp_path)
+    assert summary['dataset_roots'] == 2 and summary['program_candidates'] == 2
+    assert summary['systemd_units'] == 2 and summary['provider_calls'] == 0
+    assert summary['all_native_incremental_or_complete_claim'] is False
+    def rows(name):
+        with (tmp_path / 'inventory' / name).open() as stream:
+            return list(csv.DictReader(stream))
+    roots = {row['dataset_root']: row for row in rows('data_roots.csv')}
+    assert roots['data_absent']['exists'] == 'False'
+    assert roots['data_absent']['observation_error'] == 'FileNotFoundError'
+    assert roots['data_absent']['filesystem_available_bytes'] == ''
+    units = rows('service_units.csv')
+    assert any(row['LoadState'] == 'template_not_instantiated' for row in units)
+    assert 'SECRET_MUST_NOT_EXPORT' not in (tmp_path / 'inventory/service_units.csv').read_text()
+    limits = rows('rate_limit_buckets.csv')
+    assert len(limits) == summary['rate_limit_policies']
+    assert all('not_independent_additive_quota' in row['scope'] for row in limits)
+    assert any(row['bucket'] == 'binance_usdm_request_weight' for row in limits)
+    assert any(row['bucket'] == 'oecd' and row['seconds'] == '3600' for row in limits)
+    assert len(calls) == 3

@@ -10,6 +10,31 @@ from stockagent.data_sync.desync_snapshots import SnapshotError
 from stockagent.data_sync.packed_backup import signature
 
 
+def test_local_lookup_setting_is_scoped_and_strict(tmp_path, monkeypatch):
+    monkeypatch.setattr(attribution, 'ROOT', tmp_path)
+    config = tmp_path/'configs/data_sync/staged_object_attribution.json'
+    config.parent.mkdir(parents=True)
+    scope = tmp_path/'portable'
+    assert attribution.lookup_settings(scope) == (False, 600)
+    scope = attribution.Path('/srv/stockagent-workspace/migration/d-cold-object-staging-v1')
+    value = {'schema_version': 1, 'lookup_scope': 'local_only', 'local_scan_interval_seconds': 600}
+    config.write_text(json.dumps(value))
+    assert attribution.lookup_settings(scope) == (True, 600)
+    for invalid in ({**value, 'schema_version': True}, {**value, 'local_scan_interval_seconds': 0},
+                    {**value, 'extra_scope': 'unknown'}):
+        config.write_text(json.dumps(invalid))
+        with pytest.raises(SnapshotError, match='settings are invalid'):
+            attribution.lookup_settings(scope)
+
+
+def test_portable_attribution_does_not_implicitly_scan_production_authorities(tmp_path, monkeypatch):
+    from scripts import attribute_staged_recovery_index as index
+    from scripts import attribute_staged_manifest_sources as manifests
+    monkeypatch.setattr(index, 'refresh_with_status', lambda *_a, **_kw:None)
+    monkeypatch.setattr(manifests, 'refresh', lambda *_a, **_kw:pytest.fail('portable caller acquired production scope'))
+    attribution._refresh_recovery_candidates(tmp_path, {}, {}, [])
+
+
 def test_attribution_binds_inventories_to_staged_objects_without_reading_payloads(tmp_path):
     inventory, payload = tmp_path/'inventory.jsonl.gz', tmp_path/'data.blob'
     payload.write_bytes(b'opaque')

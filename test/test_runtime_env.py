@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -54,7 +55,7 @@ def test_wsl_publication_bootstrap_restores_native_reader_with_existing_identity
 
 @pytest.mark.parametrize('mode', ['daily', 'intraday', 'features', 'backfill'])
 @pytest.mark.parametrize('bootstrap_exit,capacity_exit,expected_exit,expected_order', [
-    (0, 0, 0, ['interop', 'capacity', 'credentials', 'credential-audit', 'downloader']),
+    (0, 0, 0, ['interop', 'capacity', 'settings', 'credential-audit', 'downloader']),
     (65, 0, 75, ['interop']),
     (0, 75, 75, ['interop', 'capacity']),
     (0, 2, 2, ['interop', 'capacity']),
@@ -67,6 +68,7 @@ def test_registered_refresh_initializes_before_capacity_credentials_and_provider
     scripts.mkdir()
     entrypoint = scripts / 'run_registered_data_refresh.sh'
     entrypoint.write_text((root / 'scripts/run_registered_data_refresh.sh').read_text())
+    (scripts/'registered_refresh_settings.py').write_bytes((root/'scripts/registered_refresh_settings.py').read_bytes())
     (scripts / 'runtime_env.sh').write_text(f'''
 ensure_enrolled_wsl_identity() {{
   [[ "$1" == "$PWD" ]] || return 99
@@ -74,6 +76,11 @@ ensure_enrolled_wsl_identity() {{
   return {bootstrap_exit}
 }}
 run_fintech_python() {{
+  if [[ "$1" == "-m" && "$2" == "scripts.registered_refresh_settings" ]]; then
+    printf 'settings\\n' >> work-order
+    PYTHONPATH={shlex.quote(str(root))} {shlex.quote(sys.executable)} scripts/registered_refresh_settings.py
+    return $?
+  fi
   if [[ "$1" == "$PWD/scripts/audit_data_credentials.py" ]]; then
     printf 'credential-audit\\n' >> work-order
     return 0
@@ -83,10 +90,10 @@ run_fintech_python() {{
   return {capacity_exit}
 }}
 ''')
-    (tmp_path / '.env').write_text("printf 'credentials\\n' >> work-order\n")
+    (tmp_path / '.env').write_text("CRYPTO_BACKGROUND_LOCK_WAIT_SECONDS=37\nprintf 'executed as shell' >> work-order\n")
     downloader = tmp_path / 'downloader/run_daily_all_markets.sh'
     downloader.parent.mkdir()
-    downloader.write_text("#!/usr/bin/env bash\nprintf 'downloader\\n' >> work-order\n")
+    downloader.write_text("#!/usr/bin/env bash\n[[ \"$CRYPTO_BACKGROUND_LOCK_WAIT_SECONDS\" == 37 ]] || exit 97\nprintf 'downloader\\n' >> work-order\n")
     downloader.chmod(0o700)
     result = subprocess.run(['bash', str(entrypoint), mode], cwd=tmp_path,
                             capture_output=True, text=True, timeout=10)

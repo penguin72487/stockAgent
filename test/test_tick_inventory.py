@@ -333,3 +333,33 @@ def test_catalog_transaction_keeps_legacy_unreadable_cache_rebuild(tmp_path, raw
         return {"rebuilt": True}, {"version": 1}
     assert producer._catalog_snapshot(output, name="bar", builder=build,
         observed=datetime.now(UTC), audit_seconds=2.) == {"rebuilt": True}
+def test_rolled_back_minute_provider_does_not_ack_shared_date_history():
+    from scripts import snapshot_data_refresh_services as producer
+
+    assert producer._bar_dates_committed({'collection': {}})
+    inventory = {'collection': {'finmind_events': {
+        'complement': {'state': 'unavailable'},
+        'sponsor': {'state': 'incremental'},
+    }}}
+    assert not producer._bar_dates_committed(inventory)
+    inventory['collection']['finmind_events']['complement'] = {'state': 'incremental'}
+    assert producer._bar_dates_committed(inventory)
+
+
+def test_status_can_refresh_during_observer_enrollment_without_certifying_old_minutes():
+    from types import SimpleNamespace
+    from scripts import snapshot_data_refresh_services as producer
+
+    original_time = "2026-11-28T07:16:52+00:00"
+    catalog = {"observed_at_utc": original_time, "revision": "previous", "collection": {
+        "source_errors": 0, "finmind_events": {owner: {"state": "incremental"}
+                                            for owner in ("sponsor", "complement")},
+    }}
+    held = producer._bar_publication_evidence(catalog, None, retained_state="retained_observer_unavailable")
+    assert held["catalog_observed_at_utc"] == original_time and not held["fresh"]
+    assert held["source_sequence"] is None
+    frame = SimpleNamespace(head={"epoch": "event_actor", "sequence": 19, "observed_at_ns": 15})
+    confirmed = producer._bar_publication_evidence(catalog, frame)
+    assert confirmed["fresh"] and confirmed["source_sequence"] == 19
+    catalog["collection"]["source_errors"] = 1
+    assert producer._bar_publication_evidence(catalog, frame)["state"] == "partial_source"

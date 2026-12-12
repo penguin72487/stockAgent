@@ -171,6 +171,25 @@ def test_unsupported_abi_and_incomplete_generations_are_retained(tmp_path):
     assert {row["reason"] for row in result["skipped_generations"]} == {"incomplete", "unsupported_abi"}
 
 
+def test_mounted_generation_stays_with_its_storage_owner_while_local_siblings_are_compacted(tmp_path, monkeypatch):
+    root, receipts = tmp_path/"cache", tmp_path/"receipts"
+    _generation(root, "a")
+    _generation(root, "b")
+    mounted = _generation(root, "c")
+    original_stat = Path.stat
+    def mounted_stat(path, *args, **kwargs):
+        st = original_stat(path, *args, **kwargs)
+        if path != mounted:
+            return st
+        fields = list(st)
+        fields[2] += 1
+        return os.stat_result(fields)
+    monkeypatch.setattr(Path, "stat", mounted_stat)
+    result = _run(root, receipts, apply=True)
+    assert result["replaced_paths"] > 0
+    assert {"generation":mounted.name, "reason":"separate_generation_filesystem"} in result["skipped_generations"]
+
+
 def test_stale_dry_run_cannot_apply(tmp_path):
     root, receipts = tmp_path / "cache", tmp_path / "receipts"
     _generation(root, "a"), _generation(root, "b")
@@ -326,6 +345,26 @@ def test_policy_uses_only_enrolled_cache_root_alias_and_rejects_descendant_links
     (tmp_path/'artifacts/cache').unlink()
     (tmp_path/'artifacts/cache').symlink_to(tmp_path, target_is_directory=True)
     with pytest.raises(ValueError, match='unregistered service compatibility'):
+        compaction.policy_roots(policy, tmp_path)
+
+
+def test_daily_compaction_never_activates_archived_minute_reader(tmp_path, monkeypatch):
+    from stockagent.data_sync import working_set_policy as working
+    root = tmp_path/'artifacts/cache/old-minute'
+    policy = tmp_path/'policy.json'
+    policy.write_text(json.dumps({'schema_version': 1, 'contract': compaction.CONTRACT,
+                                  'cache_roots': ['artifacts/cache/old-minute']}))
+    monkeypatch.setattr(working, 'on_demand_mounts', lambda: {root})
+    monkeypatch.setattr(working, 'enrollments', lambda: {'archived': {'source': str(root)}})
+    stat = Path.stat
+    def reject_activation(path, *args, **kwargs):
+        if path == root or root in path.parents:
+            pytest.fail('compaction attempted to materialize a cold working set')
+        return stat(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'stat', reject_activation)
+    assert compaction.policy_roots(policy, tmp_path) == []
+    monkeypatch.setattr(working, 'enrollments', lambda: {})
+    with pytest.raises(ValueError, match='unregistered'):
         compaction.policy_roots(policy, tmp_path)
 
 

@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 import numpy as np
-import polars as pl
+from stockagent.data import polars_io as pl
 import pytest
 import torch
 
@@ -40,14 +40,16 @@ if str(DOWNLOADER_DIR) not in sys.path:
 from materialize_bybit_perpetual_daily import (  # noqa: E402
     MaterializeResult,
     _attach_funding_total_return,
+    _closed_tail_digest,
     _daily_bars,
     _file_identity,
     _incremental_daily_bars,
+    _read_daily_source,
     _run_symbol_jobs,
     _sha256,
     _write_parquet_atomic,
 )
-from ohlcv_hot_tail import hot_tail_path  # noqa: E402
+from ohlcv_hot_tail import CandleBaseProofs, hot_tail_path, hot_tail_write_options  # noqa: E402
 from download_bybit_funding_history import (  # noqa: E402
     _quarantine_unmarked_launch_prefix,
 )
@@ -863,9 +865,33 @@ def test_daily_features_stop_five_minutes_before_execution_open(tmp_path: Path) 
     )
 
 
+def test_bybit_daily_reads_one_sealed_base_proof_and_preserves_hot_tail(tmp_path, monkeypatch):
+    from stockagent.data.partitioned_parquet import ParquetSource
+    from stockagent.data.working_parquet import write_working_parquet
+
+    source = tmp_path / "BTCUSDT_features.parquet"
+    data = pl.DataFrame({
+        "date": ["2026-12-01 00:00:00", "2026-12-01 00:01:00"], "open": [10.0, 11.0],
+        "max": [12.0, 13.0], "min": [9.0, 10.0], "close": [11.0, 12.0], "Trading_Volume": [5.0, 6.0],
+    })
+    write_working_parquet(source, data)
+    tail = data.tail(1).with_columns(pl.lit(12.5).alias("close"))
+    write_working_parquet(hot_tail_path(source), tail)
+    monkeypatch.setattr(CandleBaseProofs, "_binding", lambda self: [None, None, None, tmp_path.stat().st_dev])
+    witness = CandleBaseProofs(tmp_path)
+    with ParquetSource(source, _member_witness=witness):
+        pass
+    start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    independent = _read_daily_source(source, read_from_utc=start, base_proofs=None)
+    pinned = _read_daily_source(source, read_from_utc=start, base_proofs=witness)
+    assert witness.hits == 1
+    assert pinned.equals(independent) and pinned["close"].to_list() == [11.0, 12.5]
+
+
 @pytest.mark.parametrize("execution_minutes_utc,contract_version", [(5, 6), (0, 7)])
+@pytest.mark.parametrize("gap_in_verified_prefix", [False, True])
 def test_bounded_bybit_minute_read_matches_full_after_policy_lookback(
-    tmp_path: Path, execution_minutes_utc: int, contract_version: int,
+    tmp_path: Path, execution_minutes_utc: int, contract_version: int, gap_in_verified_prefix: bool,
 ) -> None:
     timestamps = pl.datetime_range(
         datetime(2024, 1, 1),
@@ -875,7 +901,7 @@ def test_bounded_bybit_minute_read_matches_full_after_policy_lookback(
     )
     prices = np.arange(len(timestamps), dtype=np.float64) * 0.01 + 100.0
     source = tmp_path / "BTCUSDT_features.parquet"
-    pl.DataFrame(
+    raw = pl.DataFrame(
         {
             "date": timestamps.dt.strftime("%Y-%m-%d %H:%M:%S"),
             "open": prices,
@@ -884,7 +910,10 @@ def test_bounded_bybit_minute_read_matches_full_after_policy_lookback(
             "close": prices + 0.5,
             "Trading_Volume": np.ones(len(timestamps)),
         }
-    ).write_parquet(source)
+    )
+    if gap_in_verified_prefix:
+        raw = raw.filter(pl.col("date") != f"2024-01-20 00:{execution_minutes_utc:02d}:00")
+    raw.write_parquet(source)
 
     full, _, _ = _daily_bars(source, execution_minutes_utc=execution_minutes_utc)
     bounded, _, _ = _daily_bars(
@@ -974,6 +1003,7 @@ def test_bounded_bybit_minute_read_matches_full_after_policy_lookback(
     )
     assert not output_full.equals(initial_output)
     assert output_incremental.equals(output_full)
+    assert daily_full.tail(1)["policy_tradable"].item() is not gap_in_verified_prefix
     proof = json.loads(sidecar.read_text())
     sidecar.write_text(json.dumps({**proof, "output_sha256": "wrong"}))
     assert _incremental_daily_bars(
@@ -984,6 +1014,29 @@ def test_bounded_bybit_minute_read_matches_full_after_policy_lookback(
     assert _incremental_daily_bars(
         source, target, sidecar, execution_minutes_utc=execution_minutes_utc
     ) is None
+
+
+def test_bybit_closed_tail_proof_uses_execution_boundary_and_preserves_late_session_presence(tmp_path):
+    from stockagent.data.working_parquet import write_working_parquet
+
+    boundary = datetime(2026, 12, 5, 0, 5, tzinfo=timezone.utc)
+    path = hot_tail_path(tmp_path / "BTCUSDT_features.parquet")
+    frame = pl.DataFrame({"date": ["2026-12-04 23:59:00", "2026-12-05 00:05:00", "2026-12-05 00:06:00"],
+                         "open": [1.0, 2.0, 3.0], "max": [2.0, 3.0, 4.0], "min": [0.5, 1.5, 2.5],
+                         "close": [1.0, 2.0, 3.0], "Trading_Volume": [4.0, 5.0, 6.0]})
+
+    def digest(rows):
+        write_working_parquet(path, rows, **hot_tail_write_options(path))
+        return _closed_tail_digest(path, boundary)
+
+    original = digest(frame)
+    assert original is not None
+    late = frame.tail(1).with_columns(pl.lit("2026-12-05 01:06:00").alias("date"), pl.lit(99.0).alias("close"))
+    assert digest(pl.concat([frame, late])) == original
+    assert digest(frame.head(2)) != original
+    assert digest(frame.with_columns((pl.col("open") + 1.0).alias("open"))) != original
+    assert digest(pl.concat([frame, frame.tail(1)])) is None
+    assert digest(pl.concat([frame, late.with_columns(pl.lit("2026-12-06 00:05:00").alias("date"))])) is None
 
 
 def test_bybit_daily_precommit_source_guard_keeps_previous_output(tmp_path: Path) -> None:
@@ -1002,7 +1055,11 @@ def test_bybit_daily_precommit_source_guard_keeps_previous_output(tmp_path: Path
             before_replace=reject_changed_source,
         )
     assert _sha256(target) == original_sha
-    assert set(tmp_path.iterdir()) == {target}
+    from stockagent.data.working_parquet import reference_path
+    assert not reference_path(target).exists()
+    # Sealed, unpublished parts are retained for retry; failure cannot make
+    # them the current source or replace the accepted legacy bytes.
+    assert set(tmp_path.iterdir()) == {target,tmp_path/'_working_incremental_v1'}
 
 
 def test_daily_features_can_execute_at_midnight_without_using_current_bar(

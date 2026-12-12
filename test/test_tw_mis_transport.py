@@ -18,6 +18,7 @@ def isolated_transport(monkeypatch):
     monkeypatch.setattr(quotes, "_TW_MIS_BATCH_LIMITS", {})
     monkeypatch.setattr(quotes, "_TW_MIS_BOOTSTRAP_COOKIES", {})
     monkeypatch.setattr(quotes, "_TW_MIS_BOOTSTRAP_AT", 0.)
+    monkeypatch.setattr(quotes, "_TW_MIS_SERVER_RETRY_PROOF", None)
     monkeypatch.setattr(quotes, "load_symbol_yahoo_map", lambda _: {})
     monkeypatch.setattr(quotes, "_tw_mis_candidates", lambda symbol, _: [f"tse_{symbol}.tw"])
 
@@ -468,3 +469,151 @@ def test_successful_soft_retries_free_next_priority_batch_without_closing_origin
         worker.join(4.)
     assert not worker.is_alive() and result[0].available_count == 4
     assert seen[0] == symbols[:2] and symbols[2:] in seen
+
+
+def test_fast_peer_close_uses_one_fresh_connection_while_other_originals_remain_receivable(monkeypatch, tmp_path):
+    release, rescue_received = threading.Event(), threading.Event()
+    started = threading.Barrier(4)
+    guard = threading.Lock()
+    calls, progress, output = [], [], []
+    symbols = [str(1000 + index) for index in range(8)]
+
+    class Session:
+        def __init__(self):
+            self.headers, self.cookies = {}, requests.cookies.RequestsCookieJar()
+
+        def close(self):
+            pass
+
+        def get(self, _url, **kwargs):
+            names = [channel.split("_")[1].split(".")[0]
+                     for channel in kwargs["params"]["ex_ch"].split("|")]
+            with guard:
+                attempt = 1 + sum(previous == names for previous, _client in calls)
+                calls.append((names, self))
+            if attempt == 1:
+                started.wait(2.)
+            if names == symbols[:2]:
+                if attempt == 1:
+                    raise requests.ConnectionError(RemoteDisconnected("do not persist private text"))
+                rescue_received.set()
+            else:
+                assert release.wait(3.)
+            return response([row(name) for name in names])
+
+    monkeypatch.setattr(quotes.requests, "Session", Session)
+    worker = threading.Thread(target=lambda: output.append(quotes.fetch_tw_mis_last_prices(
+        symbols, np.ones(8), parquet_root=tmp_path, chunk_size=2, max_parallel_requests=4,
+        request_timeout_seconds=4., soft_retry_seconds=1., empty_chunk_retry_attempts=0,
+        on_progress=lambda names, snapshot: progress.append((names, snapshot)))))
+    worker.start()
+    try:
+        assert rescue_received.wait(2.), "fresh GET must not wait for unrelated hard timeouts"
+        assert worker.is_alive(), "the other original responses must remain receivable"
+    finally:
+        release.set()
+        worker.join(4.)
+    assert not worker.is_alive() and output[0].available_count == 8
+    retries = [client for names, client in calls if names == symbols[:2]]
+    assert len(retries) == 2 and retries[0] is not retries[1]
+    timing = output[0].transport_timing
+    assert timing["mis_connection_retry_requests"] == 1
+    assert timing["mis_failed_request_count"] == 1
+    assert timing["mis_request_count"] == 5
+    assert timing["mis_soft_retry_requests"] == 0
+    rescued = [item for item in timing["mis_requests"] if item["request_role"] == "connection_retry"]
+    assert len(rescued) == 1 and rescued[0]["http_session_origin"] == "fresh_connection_rescue"
+    assert rescued[0]["request_family_index"] == 0 and rescued[0]["http_status"] == 200
+    assert len({item["request_index"] for item in timing["mis_requests"]}) == 5
+    assert "do not persist private text" not in str(timing)
+    assert sorted(name for names, _snapshot in progress for name in names) == symbols
+    np.testing.assert_array_equal(output[0].open_prices, np.full(8, 100.))
+
+
+def test_fresh_connection_rescue_is_bounded_and_circuit_retains_all_failures(monkeypatch, tmp_path):
+    calls = []
+
+    def get(params, _timeout):
+        calls.append(params["ex_ch"])
+        raise requests.ConnectionError(RemoteDisconnected("not an HTTP status"))
+
+    install_session(monkeypatch, get)
+    snapshot = quotes.fetch_tw_mis_last_prices([str(1000 + index) for index in range(10)], np.ones(10),
+        parquet_root=tmp_path, chunk_size=1, max_parallel_requests=1, soft_retry_seconds=.05,
+        empty_chunk_retry_attempts=0, on_progress=lambda *_: None)
+    timing = snapshot.transport_timing
+    assert timing["mis_connection_retry_requests"] == 1
+    assert timing["mis_failed_request_count"] == len(calls) == 4
+    assert calls.count("tse_1000.tw") == 2
+    assert timing["mis_dispatch_stopped"] and snapshot.available_count == 0
+    assert not quotes.tw_session_no_open_print_mask(snapshot).any()
+
+
+@pytest.mark.parametrize("failure", ["timeout", "schema", 403, 429, 500, 504])
+def test_fresh_connection_rescue_does_not_bypass_other_failure_classes(monkeypatch, tmp_path, failure):
+    def get(_params, _timeout):
+        if failure == "timeout":
+            raise requests.ReadTimeout("not a closed keep-alive connection")
+        if failure == "schema":
+            return response([], rtcode="9999")
+        denied = requests.Response()
+        denied.status_code = failure
+        raise requests.HTTPError(response=denied)
+
+    install_session(monkeypatch, get)
+    snapshot = quotes.fetch_tw_mis_last_prices(["2330"], np.ones(1), parquet_root=tmp_path,
+        soft_retry_seconds=.05, empty_chunk_retry_attempts=0, on_progress=lambda *_: None)
+    assert snapshot.transport_timing["mis_connection_retry_requests"] == 0
+    assert snapshot.available_count == 0
+
+
+@pytest.mark.parametrize("retry_after", [None, "60"])
+def test_gateway_502_one_fresh_rescue_keeps_failure_and_respects_server_deadline(monkeypatch, tmp_path, retry_after):
+    calls = []
+    def get(params, _timeout):
+        calls.append(params["ex_ch"])
+        if len(calls) == 1:
+            failed = requests.Response()
+            failed.status_code = 502
+            failed._content, failed._content_consumed = b"gateway fixture", True
+            if retry_after is not None:
+                failed.headers["Retry-After"] = retry_after
+            return failed
+        return response([row("2330")])
+    install_session(monkeypatch, get)
+    snapshot = quotes.fetch_tw_mis_last_prices(["2330"], np.ones(1), parquet_root=tmp_path,
+        soft_retry_seconds=.05, empty_chunk_retry_attempts=0, on_progress=lambda *_: None)
+    timing = snapshot.transport_timing
+    assert timing["mis_failed_request_count"] == 1
+    assert timing["mis_http_error_statuses"] == [502]
+    expected = 1 if retry_after is None else 0
+    assert timing["mis_gateway_retry_requests"] == expected
+    assert timing["mis_connection_retry_requests"] == expected
+    assert snapshot.available_count == expected
+    assert len(calls) == 1 + expected
+    if expected:
+        rescued = next(item for item in timing["mis_requests"] if item["request_role"] == "connection_retry")
+        assert rescued["fast_retry_reason"] == "transient_gateway_502"
+        assert rescued["http_session_origin"] == "fresh_connection_rescue"
+    else:
+        assert timing["mis_dispatch_stop_reason"] == "server_retry_after"
+        assert not quotes.tw_session_no_open_print_mask(snapshot).any()
+
+
+def test_repeated_502_cannot_create_unbounded_fast_retries(monkeypatch, tmp_path):
+    calls = []
+    def get(params, _timeout):
+        calls.append(params["ex_ch"])
+        failed = requests.Response()
+        failed.status_code = 502
+        failed._content, failed._content_consumed = b"gateway fixture", True
+        return failed
+    install_session(monkeypatch, get)
+    snapshot = quotes.fetch_tw_mis_last_prices([str(1000 + i) for i in range(12)], np.ones(12),
+        parquet_root=tmp_path, chunk_size=1, max_parallel_requests=1,
+        soft_retry_seconds=.05, empty_chunk_retry_attempts=0, on_progress=lambda *_: None)
+    timing = snapshot.transport_timing
+    assert timing["mis_gateway_retry_requests"] == 1
+    assert timing["mis_request_count"] == timing["mis_failed_request_count"] == len(calls) == 4
+    assert calls.count("tse_1000.tw") == 2
+    assert timing["mis_dispatch_stopped"] and snapshot.available_count == 0

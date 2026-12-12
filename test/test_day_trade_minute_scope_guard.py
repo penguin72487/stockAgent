@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 import json
 from pathlib import Path
 import sys
@@ -33,6 +33,78 @@ def _settlement() -> dict:
 def test_scope_accepts_explicit_completed_paper_settlement(tmp_path: Path) -> None:
     _scope_fixture(tmp_path, _settlement())
     assert maintenance._completed_scope(tmp_path) == (["2026-09-29"], {"active"})
+
+
+@pytest.mark.parametrize("verified_calendar", [True, False])
+def test_maintenance_discovers_total_session_failure_from_independent_opening_audit(
+    tmp_path: Path, monkeypatch, verified_calendar: bool,
+) -> None:
+    from scripts import prepare_tw_day_trade_recovery_batch as recovery
+
+    day = "2026-11-20"
+    observed = datetime.fromisoformat("2026-11-21T00:15:00+08:00")
+    live = tmp_path / "live"
+    audit = live / "opening_audits" / day / "latest.json"
+    audit.parent.mkdir(parents=True)
+    (live / "marks.jsonl").touch()
+    markets = {f"mode{i}" for i in range(8)}
+    audit.write_text(json.dumps({"contract": "daily_native_opening_latency_audit_v1",
+        "session_date": day, "scope_matches_preopen": True, "simulation_only": True, "ledger_modified": False,
+        "expected_markets": sorted(markets), "observed_at": f"{day}T09:15:00+08:00",
+        "calendars": {m: [verified_calendar, "fixture"] for m in markets}}))
+    status = tmp_path / "status.json"
+    monkeypatch.setattr(maintenance, "parse_args", lambda: SimpleNamespace(
+        state_dir=live, output_root=tmp_path / "output", status_path=status, automatic_postclose_recovery=True,
+    ))
+    monkeypatch.setattr(maintenance, "datetime", SimpleNamespace(now=lambda _: observed))
+    monkeypatch.setattr(maintenance, "_completed_scope", lambda _: ([], markets))
+    monkeypatch.setattr(recovery, "latest_postclose_recovery_session", lambda _: date.fromisoformat(day))
+    calls = []
+
+    def queue(**values):
+        assert values["target_markets"] == values["expected_markets"] == markets
+        assert values["observed"] == observed
+        calls.append(True)
+        return {"status": "waiting_verified_candidates"}
+
+    monkeypatch.setattr(recovery, "run_automatic_postclose_recovery", queue)
+    maintenance.main()
+    payload = json.loads(status.read_text())
+    if verified_calendar:
+        assert calls == [True]
+        assert payload["completed_session_dates"] == []
+        assert payload["expected_endpoint_session_dates"] == [day]
+        assert payload["missing_endpoint_pairs"] == 8
+    else:
+        assert not calls and payload["status"] == "waiting_completed_session"
+
+
+def test_maintenance_retries_a_gap_between_valid_endpoints(tmp_path: Path, monkeypatch) -> None:
+    from scripts import prepare_tw_day_trade_recovery_batch as recovery
+
+    date_key = "2026-11-20"
+    day = date.fromisoformat(date_key)
+    observed = datetime.fromisoformat(f"{day}T22:00:00+08:00")
+    status = tmp_path / "status.json"
+    (tmp_path / "marks.jsonl").write_text("".join(json.dumps({"market": "active", "session_date": date_key,
+        "minute": f"{day}T{clock}+08:00"}) + "\n" for clock in ("09:01", "13:30")))
+    monkeypatch.setattr(maintenance, "parse_args", lambda: SimpleNamespace(state_dir=tmp_path,
+        output_root=tmp_path / "output", status_path=status, automatic_postclose_recovery=True))
+    monkeypatch.setattr(maintenance, "datetime", SimpleNamespace(now=lambda _: observed))
+    monkeypatch.setattr(maintenance, "_completed_scope", lambda _: ([date_key], {"active"}))
+    monkeypatch.setattr(recovery, "latest_postclose_recovery_session", lambda _: day)
+    calls = []
+
+    def recover(**values):
+        assert json.loads(status.read_bytes())["status"] == "waiting_verified_interior_repair"
+        calls.append(values["target_markets"])
+        return {"status": "waiting_verified_candidates"}
+
+    monkeypatch.setattr(recovery, "run_automatic_postclose_recovery", recover)
+    maintenance.main()
+    payload = json.loads(status.read_bytes())
+    assert calls == [{"active"}] and payload["missing_endpoint_pairs"] == 0
+    assert payload["latest_postclose_minute_grid"]["modes"]["active"]["observed_points"] == 2
 
 
 @pytest.mark.parametrize("invalid", [
@@ -115,7 +187,8 @@ def test_wrong_scope_never_reaches_live_publication(tmp_path: Path, monkeypatch)
                                 "minute": f"2026-09-29T{clock}+08:00"}) + "\n"
                     for clock in ("09:01", "13:30"))
     for name, content in (("marks.jsonl", marks), ("fills.jsonl", ""),
-                          ("orders.jsonl", ""), ("benchmark_history.json", '{"marks":[]}')):
+                          ("state.json", '{"modes":{"active":{}}}'),
+                          ("orders.jsonl", ""), ("benchmark_history.json", '{"origins":{},"marks":[]}')):
         (live / name).write_text(content)
     originals = {path.name: path.read_bytes() for path in live.iterdir()}
     output = tmp_path / "output"
@@ -128,6 +201,7 @@ def test_wrong_scope_never_reaches_live_publication(tmp_path: Path, monkeypatch)
         kbar_roots = ()
         tick_minute_roots = ()
         finmind_source_records = {}
+        opening_backup_records = {}
 
         def __init__(self, *args, **kwargs):
             pass

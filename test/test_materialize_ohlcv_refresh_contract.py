@@ -12,6 +12,8 @@ import pytest
 
 from downloader import materialize_ohlcv_daily as materializer
 from downloader.ohlcv_hot_tail import hot_tail_path
+from downloader.source_parquet_io import read_parquet
+from stockagent.data.working_parquet import SourceWorkingCapacityDeferred, reference_path
 
 
 class FixedDateTime(datetime):
@@ -62,6 +64,29 @@ def run_main(monkeypatch, source, target, *, refresh):
     return summary, report
 
 
+def test_disk_deferral_preserves_previous_receipt_and_stops_other_symbols(tmp_path, monkeypatch):
+    source, target = seed_target(tmp_path, minute_frame([1, 2]))
+    minute_frame([1, 2]).write_parquet(source.with_name("Y_features.parquet"))
+    (target.parent / "download_summary.json").write_text('{"previous_receipt":true}')
+    (target.parent / "download_report.csv").write_text("previous_report\n")
+    seen = []
+
+    def capacity_closes_on_write(frame, path):
+        seen.append(path.name)
+        raise SourceWorkingCapacityDeferred({"state": "deferred", "reason": "physical_backing_reserve"})
+
+    monkeypatch.setattr(materializer, "_write_parquet_atomic", capacity_closes_on_write)
+    with pytest.raises(SourceWorkingCapacityDeferred):
+        run_main(monkeypatch, source, target, refresh=True)
+
+    progress = json.loads((target.parent / "progress.json").read_bytes())
+    assert seen == [source.name]
+    assert progress["state"] == "source_deferred" and progress["estimated_complete_at_utc"] is None
+    assert progress["current"] == 0 and progress["total"] == 2 and not progress["status_counts"]
+    assert json.loads((target.parent / "download_summary.json").read_bytes()) == {"previous_receipt": True}
+    assert (target.parent / "download_report.csv").read_text() == "previous_report\n"
+
+
 @pytest.mark.parametrize("change", ["new_head", "old_middle_correction", "removed_source_day"])
 def test_refresh_rebuilds_all_completed_source_days_despite_newer_target_mtime(
     tmp_path, monkeypatch, change,
@@ -79,7 +104,7 @@ def test_refresh_rebuilds_all_completed_source_days_despite_newer_target_mtime(
 
     summary, report = run_main(monkeypatch, source, target, refresh=True)
 
-    assert_frame_equal(pl.read_parquet(target), expected)
+    assert_frame_equal(read_parquet(target), expected)
     assert source.read_bytes() == source_bytes
     assert summary["status_counts"] == {"updated": 1}
     assert summary["requested_reconciliation_scope"] == "full_source"
@@ -107,11 +132,11 @@ def test_nonrefresh_keeps_incremental_tail_window_and_existing_older_days(tmp_pa
     monkeypatch.setattr(materializer, "read_logical_parquet", read)
     summary, _ = run_main(monkeypatch, source, target, refresh=False)
 
-    assert_frame_equal(pl.read_parquet(target), expected)
+    assert_frame_equal(read_parquet(target), expected)
     assert len(reads) == 1 and str(reads[0][0][2])[:10] == "2026-08-04"
     assert summary["status_counts"] == {"updated": 1}
     assert summary["requested_reconciliation_scope"] == "incremental"
-    assert pl.read_parquet(target).filter(pl.col("date") == "2026-08-02")["open"].item() == 2.0
+    assert read_parquet(target).filter(pl.col("date") == "2026-08-02")["open"].item() == 2.0
 
 
 def test_nonrefresh_retains_existing_up_to_date_skip(tmp_path, monkeypatch):
@@ -119,6 +144,9 @@ def test_nonrefresh_retains_existing_up_to_date_skip(tmp_path, monkeypatch):
     newer = source.stat().st_mtime_ns + 10_000_000_000
     os.utime(target, ns=(newer, newer))
     before = target.read_bytes()
+    (target.parent / "download_summary.json").write_text(json.dumps({
+        "latest_completed_utc_day": "2026-08-19", "status_counts": {"updated": 1},
+    }))
 
     def unexpected_read(*args, **kwargs):
         raise AssertionError("up-to-date nonrefresh must not decode minute rows")
@@ -143,7 +171,7 @@ def test_refresh_preserves_full_partial_grid_and_closed_utc_day_contract(tmp_pat
     )
     source_frame.write_parquet(source)
     summary, _ = run_main(monkeypatch, source, target, refresh=True)
-    result = pl.read_parquet(target)
+    result = read_parquet(target)
 
     assert result["date"].to_list() == ["2026-08-18", "2026-08-19"]
     assert result["source_minute_rows"].to_list() == [1440, 2]
@@ -166,7 +194,7 @@ def test_refresh_keeps_logical_hot_tail_override_without_deleting_sources(tmp_pa
 
     run_main(monkeypatch, source, target, refresh=True)
 
-    assert_frame_equal(pl.read_parquet(target), expected)
+    assert_frame_equal(read_parquet(target), expected)
     assert source.read_bytes() == source_bytes and tail.read_bytes() == tail_bytes
     assert expected.filter(pl.col("date") == "2026-08-03")["Trading_Volume"].item() == 30.0
 
@@ -185,7 +213,7 @@ def test_refresh_repairs_corrupt_projection_without_reading_unused_adjclose(tmp_
     monkeypatch.setattr(materializer, "read_logical_parquet", read)
     summary, _ = run_main(monkeypatch, source, target, refresh=True)
 
-    assert_frame_equal(pl.read_parquet(target), expected)
+    assert_frame_equal(read_parquet(target), expected)
     assert selected == [["date", "open", "max", "min", "close", "Trading_Volume"]]
     assert summary["status_counts"] == {"updated": 1}
 
@@ -229,7 +257,7 @@ def test_refresh_failure_keeps_prior_daily_bytes_and_persists_failed_report(
         original_replace = os.replace
 
         def fail_target_replace(src, dst, *args, **kwargs):
-            if Path(dst) == target:
+            if Path(dst) == reference_path(target):
                 raise OSError("fixture replace_error")
             return original_replace(src, dst, *args, **kwargs)
 
@@ -239,6 +267,7 @@ def test_refresh_failure_keeps_prior_daily_bytes_and_persists_failed_report(
         run_main(monkeypatch, source, target, refresh=True)
 
     assert target.read_bytes() == before
+    assert not reference_path(target).exists()
     assert not list(target.parent.glob(f".{target.name}.*.tmp"))
     summary = json.loads((target.parent / "download_summary.json").read_text())
     report = pl.read_csv(target.parent / "download_report.csv")

@@ -96,16 +96,15 @@ def test_scheduled_entrypoint_uses_the_canonical_cache_and_records_actual_pools(
 
     monkeypatch.setattr(updater.subprocess, "run", source_command)
     monkeypatch.setattr(updater, "prepare", prepare)
-    monkeypatch.setattr(updater, "verify_preopen_projection", prepare)
+    monkeypatch.setattr(updater, "verified_projected_opening_inputs", prepare)
     monkeypatch.setattr(updater, "_processing_pools", lambda: pools)
     updater.main()
-    assert len(commands) == len(preparation) == 1
-    expected_script = ("activate_tw_public_opening_data.py" if phase == "preopen"
-                       else "finalize_tw_public_completed_session.py")
-    assert commands[0][:2] == [sys.executable, str(tmp_path / "scripts" / expected_script)]
+    assert len(preparation) == 1
     if phase == "completed":
+        assert commands == [[sys.executable, str(tmp_path / "scripts/finalize_tw_public_completed_session.py")]]
         assert preparation[0]["annual_cache_root"] == tmp_path / "artifacts/cache/tw_factorized_live/annual"
     else:
+        assert commands == []  # validated immutable prior session; no global relink
         assert "annual_cache_root" not in preparation[0] and "finlab" not in preparation[0]
     assert preparation[0]["start_date"] == "2014-01-06"
     receipt = tmp_path / "artifacts/data_preparation/tw_factorized_scale_cash_live_v1/updater_status.json"

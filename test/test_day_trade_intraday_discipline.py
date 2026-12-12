@@ -275,6 +275,45 @@ def test_quote_stream_carries_book_trial_and_auction_evidence(monkeypatch):
     assert quote["trade_quote_at"] == provider._SHIOAJI_STREAM_ROWS["2330"]["auction"]["received_at"]
 
 
+def test_regular_closing_print_survives_rotation_and_reconnect_without_reusing_a_book(monkeypatch):
+    import stockagent.live.quote_provider as provider
+
+    class API:
+        contracts = SimpleNamespace(get=lambda code: None)
+
+        def set_on_quote_stk_v1_callback(self, callback):
+            self.callback = callback
+
+    api = [API()]
+    monkeypatch.setattr(provider, "_shioaji_stock_api", lambda: api[0])
+    monkeypatch.setattr(provider, "_SHIOAJI_STREAM_API", None)
+    monkeypatch.setattr(provider, "_SHIOAJI_STREAM_ROWS", {})
+    monkeypatch.setattr(provider, "_SHIOAJI_STREAM_SUBSCRIPTIONS", set())
+    monkeypatch.setattr(provider, "_load_prepared_tw_price_limits", lambda day: ({}, None))
+    at = _now(13, 30)
+    day = at.date()
+    provider.fetch_shioaji_stock_live_quotes(["2330"], trading_date=day)
+    event = dict(code="2330", datetime=at, open=1000, close=995, volume=10,
+                 total_volume=113, simtrade=False, suspend=False, bid_price=[994], ask_price=[995])
+    receipt = at + timedelta(seconds=1)
+    provider._record_stock_stream_event("quote", SimpleNamespace(**event), received=receipt)
+    for variant in ({"simtrade": True}, {"volume": 0}, {"suspend": True}):
+        provider._record_stock_stream_event("quote", SimpleNamespace(**(
+            event | {"datetime": at + timedelta(seconds=2), "close": 999} | variant)),
+            received=at + timedelta(seconds=3))
+    provider.fetch_shioaji_stock_live_quotes([], trading_date=day)
+    api[0] = API()
+    quote = provider.fetch_shioaji_stock_live_quotes(["2330"], trading_date=day)["2330"]
+    assert quote["available"] is False
+    assert quote["quote_at"] is quote["bid"] is quote["ask"] is quote["last"] is None
+    assert "auction_volume_lots" not in quote
+    assert quote["shioaji_closing_print"] == dict(last=995, auction_volume_lots=10,
+        auction_volume_source="exchange_non_trial_quote_trade", simtrade=False,
+        exchange_quote_at=at.isoformat(), quote_at=receipt.isoformat())
+    later = provider.fetch_shioaji_stock_live_quotes(["2330"], trading_date=day + timedelta(days=1))
+    assert "shioaji_closing_print" not in later["2330"]
+
+
 def test_quote_stream_rotates_without_exceeding_subscription_limit(monkeypatch):
     import stockagent.live.quote_provider as provider
     calls = []

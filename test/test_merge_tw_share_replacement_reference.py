@@ -130,7 +130,11 @@ def test_merge_preserves_baseline_and_replaces_verified_overlap(tmp_path: Path) 
     )
     assert len(rows) == 3
     assert next(row for row in rows if row["symbol"] == "2222")["new_shares_per_1000_old"] == 900.0
-    assert _merge(root, tail, apply=True)["output_sha256"] == result["output_sha256"]
+    summary = root / "tw_share_replacement_reference.summary.json"
+    before = summary.read_bytes()
+    again = _merge(root, tail, apply=True)
+    assert again["output_sha256"] == result["output_sha256"] and again["unchanged"]
+    assert summary.read_bytes() == before  # no duplicate receipt/archive work on retry
 
 
 def test_merge_rejects_missing_overlap_identity(tmp_path: Path) -> None:
@@ -151,3 +155,36 @@ def test_merge_rejects_corrupt_raw_receipt(tmp_path: Path) -> None:
     (tail / "raw/tw_share_replacement_reference/source.json").write_bytes(b"corrupt")
     with pytest.raises(ValueError, match="raw response/request receipt is invalid"):
         _merge(root, tail, apply=False)
+
+
+@pytest.mark.parametrize("case", ["matching", "absent_in_prior", "changed_reason", "wrong_row_pin", "wrong_request"])
+def test_projection_omission_requires_both_exact_official_listings(tmp_path, case):
+    from downloader.download_tw_share_replacement_reference import LIST_URL
+    from scripts.merge_tw_share_replacement_reference import _proven_projection_omissions
+
+    def listing(root, reason, *, end, empty=False, wrong_request=False):
+        root.mkdir()
+        (root / "raw").mkdir()
+        path = root / "raw" / "listing.json"
+        raw = json.dumps({"stat": "OK", "fields": ["恢復買賣日期", "股票代號", "名稱", "減資原因", "詳細資料"],
+                          "data": [] if empty else [["115/01/02", "2222", "test", reason, "2222,20260102"]]}).encode()
+        path.write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        item = {"path": "raw/listing.json", "request": {"url": LIST_URL, "method": "GET", "data": {
+            "response": "json", "startDate": "20260102" if wrong_request else "20260101",
+            "endDate": end.replace("-", "")}}, "response_sha256": digest, "response_size": len(raw)}
+        return (root, {"coverage_start": "2026-01-01", "announced_resumption_query_end": end}, [item]), digest
+
+    old, before = listing(tmp_path / "old", "old" if case == "changed_reason" else "loss", end="2026-06-01",
+                          empty=case == "absent_in_prior", wrong_request=case == "wrong_request")
+    new, after = listing(tmp_path / "new", "loss", end="2026-06-02")
+    key = ("twse", "2222", date(2026, 1, 2))
+    rows = {key: {"list_source_sha256": "bad" if case == "wrong_row_pin" else after, "name": "test",
+                  "reason": "loss", "source_url": LIST_URL, "detail_file_date": "20260102"}}
+    if case == "matching":
+        assert _proven_projection_omissions({key}, rows, old, new) == [{
+            "identity": ["twse", "2222", "2026-01-02"], "historical_listing_sha256": before,
+            "tail_listing_sha256": after, "reason": "previous_projection_omitted_official_row"}]
+    else:
+        with pytest.raises(ValueError, match="official"):
+            _proven_projection_omissions({key}, rows, old, new)

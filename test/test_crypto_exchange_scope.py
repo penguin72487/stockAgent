@@ -6,10 +6,13 @@ from pathlib import Path
 import polars as pl
 import pytest
 
+from downloader.artifact_io import sha256_file
 from scripts import build_bybit_venue_daily_features as venue_builder
 from scripts.build_bybit_venue_daily_features import build
 from stockagent.config import load_config
 from stockagent.data.crypto_exchange_scope import validate_crypto_exchange_scope
+from stockagent.data.polars_io import read_parquet
+from stockagent.data.working_parquet import migrate_existing_tables, source_is_file, write_working_parquet
 
 
 @pytest.mark.parametrize('kind', ['repaired', 'midnight'])
@@ -62,7 +65,7 @@ def test_retained_external_feature_contract_matches_scoped_config(name: str) -> 
     config = load_config(root / "configs/markets" / name)
     source = root / config.data.external_feature_path
     receipt = source.with_name(f"{source.stem}_summary.json")
-    if not source.exists() and not receipt.exists():
+    if not source_is_file(source) and not receipt.exists():
         pytest.skip("integration requires the retained Bybit feature table and source receipt")
     validate_crypto_exchange_scope(config.data, repo_root=root, check_schema=True)
 
@@ -131,6 +134,34 @@ def test_scope_rejects_hidden_foreign_external_schema(tmp_path: Path) -> None:
         validate_crypto_exchange_scope(data, repo_root=tmp_path, check_schema=True)
 
 
+def test_scope_preserves_receipt_for_verified_legacy_migration_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "stockagent.data_sync.cache_capacity.acquisition_dispatch_status",
+        lambda *args, **kwargs: {"state": "admitted"},
+    )
+    external = tmp_path / "data_bybit/public_features/bybit_venue_daily.parquet"
+    external.parent.mkdir(parents=True)
+    frame = pl.DataFrame({"date": ["2024-01-01"], "symbol": ["BTCUSDT"], "crypto_bybit_funding": [0.01]})
+    frame.write_parquet(external)
+    external.with_name(f"{external.stem}_summary.json").write_text(json.dumps({
+        "output_sha256": sha256_file(external), "output_rows": 1,
+        "output_columns": frame.columns, "exchange_scope": "bybit",
+    }))
+    data = {
+        "crypto_exchange_scope": "bybit", "parquet_root": "data_bybit/perpetual_daily",
+        "use_external_features": True, "external_feature_path": str(external),
+        "feature_include": ["crypto_bybit_funding"], "feature_availability_indicators": ["crypto_bybit_funding"],
+    }
+
+    migration = migrate_existing_tables([external], source_identity={"provider": "bybit", "contract": "local_working_migration_v1"})
+
+    assert len(migration["migrated"]) == 1
+    validate_crypto_exchange_scope(data, repo_root=tmp_path, check_schema=True)
+    write_working_parquet(external, frame.with_columns(pl.lit(0.02).alias("crypto_bybit_funding")))
+    with pytest.raises(ValueError, match="external feature bytes do not match venue receipt"):
+        validate_crypto_exchange_scope(data, repo_root=tmp_path, check_schema=True)
+
+
 def test_bybit_venue_builder_outputs_only_own_funding(tmp_path: Path) -> None:
     daily = tmp_path / "data_bybit/perpetual_daily"
     daily.mkdir(parents=True)
@@ -153,13 +184,17 @@ def test_bybit_venue_builder_outputs_only_own_funding(tmp_path: Path) -> None:
     assert result["elapsed_seconds_before_summary"] >= 0
     assert result["stage_seconds"]["source_load"] >= 0
     assert result["started_at_utc"] <= result["ended_at_utc"]
-    assert set(pl.read_parquet(output).columns) == {
+    assert set(read_parquet(output).columns) == {
         "date", "symbol", "crypto_bybit_funding_rate_sum_1d",
         "crypto_bybit_funding_realized_annualized",
         "crypto_bybit_funding_cashflow_coefficient_1d",
         "crypto_bybit_funding_last_rate", "crypto_bybit_funding_age_hours",
         "crypto_bybit_funding_event_count_1d", "crypto_bybit_funding_available",
     }
+    validate_crypto_exchange_scope(
+        load_config(Path(__file__).resolve().parents[1] / "configs/markets/bybit_perpetual_daily_0005_historical_pit_v1.yaml").data,
+        repo_root=tmp_path, check_schema=True,
+    )
 
 
 def test_bybit_venue_quality_failure_preserves_prior_output(

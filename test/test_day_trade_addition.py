@@ -162,6 +162,30 @@ def test_completed_entry_expiry_changes_intentions_not_recorded_economics(staged
         addition.validate_completed_replay_entry_finalization(component)
 
 
+def test_same_day_completed_entry_finalization_is_only_a_noop_after_close(staged):
+    from datetime import date, datetime
+
+    live, component, _target = staged
+    path = component / "state.json"
+    state = json.loads(path.read_text())
+    state.update(simulation_only=True, production_order_possible=False)
+    state["modes"]["added"].update(pending_entry_shares=0,
+        pending_entry_orders={"6971": {"status": "cancelled_exit_priority", "remaining_shares": 1000}})
+    write(path, state)
+    original = path.read_bytes()
+    def finalize(clock):
+        return addition.finalize_completed_replay_entries(component, live=live, market="added",
+            completed_day=date(2026, 10, 12), recorded_at=datetime.fromisoformat(f"2026-10-12T{clock}+08:00"))
+    with pytest.raises(ValueError, match="not complete before the close"):
+        finalize("13:29:59")
+    assert finalize("15:00:00") is None
+    assert path.read_bytes() == original
+    state["modes"]["added"]["pending_entry_orders"]["6971"]["status"] = "working"
+    write(path, state)
+    with pytest.raises(ValueError, match="unresolved paper activity"):
+        finalize("15:00:00")
+
+
 def test_accepted_component_preserves_only_the_exact_independent_rows(staged, monkeypatch):
     from datetime import date
     from scripts.rebuild_tw_day_trade_minute_curves import accepted_addition_curve_component
@@ -334,11 +358,36 @@ def test_research_model_pin_rejects_unapproved_or_changed_cost(staged, tmp_path)
         addition._pin_research_model(mode)
 
 
-def _promoted_research_fixture(staged, tmp_path):
+def _promoted_research_fixture(staged, tmp_path, *, finalize_entries=False, original_close=None):
     from contextlib import nullcontext
 
     old, new, _ = staged
     checkpoint, config, _fold = _pinned_research_component(new, tmp_path)
+    if finalize_entries:
+        from datetime import date, datetime
+        from stockagent.live.tw_day_trade_simulation import (
+            ENTRY_FILL_POLICY_0901_MINUTE_PRICE, REPLAY_FILL_CONTRACT_0901_MINUTE_PRICE)
+        state = json.loads((new / "state.json").read_text())
+        state.update(simulation_only=True, production_order_possible=False)
+        state["modes"]["added"].update(market="added", execution_evidence_complete=False,
+            simulation_replay=True, entry_fill_policy=ENTRY_FILL_POLICY_0901_MINUTE_PRICE,
+            entry_fill_contract=REPLAY_FILL_CONTRACT_0901_MINUTE_PRICE, pending_entry_shares=5000,
+            pending_entry_orders={"6971": {"status": "working", "remaining_shares": 5000}})
+        write(new / "state.json", state)
+        addition.finalize_completed_replay_entries(new, live=old, market="added",
+            completed_day=date(2026, 10, 12), recorded_at=datetime.fromisoformat("2026-11-10T19:00:00+08:00"))
+    if original_close is not None:
+        state = json.loads((new / "state.json").read_text())
+        settled_at = f"{state['modes']['added']['session_date']}T13:30:00+08:00"
+        state["modes"]["added"].update(market="added", closing_auction_pending_count=0,
+            execution_evidence_complete=False,
+            closing_auction_settled_at=settled_at, last_mark_at=settled_at,
+            pending_entry_orders={"6971": {"status": "cancelled_exit_priority", "remaining_shares": 1000}})
+        write(new / "state.json", state)
+        replay = json.loads((new / "rebuild_receipt.json").read_text())
+        replay["sessions"][-1].update(close={"status": original_close},
+            modes=[{"market": "added", "after_close": {"open_position_rows": 0}}])
+        write(new / "rebuild_receipt.json", replay)
     candidate = tmp_path / "promoted-research"
     rebuild = addition.merge_addition(old, new, candidate, added_market="added",
         allow_provisional_research_market="added", pin_research_model=True)
@@ -360,6 +409,159 @@ def _promoted_research_fixture(staged, tmp_path):
     return candidate, checkpoint, config
 
 
+def test_promoted_expiry_is_not_mistaken_for_live_work_or_complete_source(staged, tmp_path):
+    from datetime import datetime
+    from scripts.repair_tw_day_trade_flat_opening import _previous_terminal_orders_proven
+
+    candidate, _, _ = _promoted_research_fixture(staged, tmp_path, finalize_entries=True)
+    mode = json.loads((candidate / "state.json").read_text())["modes"]["added"]
+    before = deepcopy(mode)
+    now = datetime.fromisoformat("2026-11-11T04:00:00+08:00")
+    proof = addition.promoted_completed_replay_orders_proof(candidate, mode, now=now)
+    assert proof["expired_orders"] == [{"symbol": "6971", "remaining_shares": 5000}]
+    assert proof["execution_evidence_complete"] is False
+    assert proof["source_or_runtime_readiness_claimed"] is False
+    args = dict(completed_same_day_at=now)
+    assert not _previous_terminal_orders_proven(mode, now.date(), candidate / "events.jsonl", **args)
+    assert _previous_terminal_orders_proven(mode, now.date(), candidate / "events.jsonl",
+        **args, promoted_replay_state_dir=candidate)
+    assert mode == before
+
+
+@pytest.mark.parametrize("defect", [None, "unverified_close", "order_changed", "position_open", "in_session"])
+def test_promoted_original_terminal_close_requires_no_synthetic_expiry(staged, tmp_path, defect):
+    from datetime import datetime
+    close = ("current_session_left_open_for_live_service" if defect == "unverified_close"
+             else "session_flat_with_nontrade_book_assumptions")
+    candidate, _, _ = _promoted_research_fixture(staged, tmp_path, original_close=close)
+    mode = json.loads((candidate / "state.json").read_text())["modes"]["added"]
+    if defect == "order_changed":
+        mode["pending_entry_orders"]["6971"]["remaining_shares"] += 1000
+    elif defect == "position_open":
+        mode["positions"] = {"6971": {"signed_shares": 1000}}
+    clock = "09:00:00" if defect == "in_session" else "04:00:00"
+    proof = addition.promoted_completed_replay_orders_proof(candidate, mode,
+        now=datetime.fromisoformat(f"2026-11-11T{clock}+08:00"))
+    assert (proof is not None) is (defect is None)
+    if proof:
+        assert proof["terminal_order_evidence"] == "accepted_original_close"
+        assert proof["expired_orders"] == [] and proof["execution_evidence_complete"] is False
+
+
+@pytest.mark.parametrize("damage", [None, "no_opt_in", "too_early", "cash", "working_order",
+                                    "future_mark", "old_mark", "position", "status"])
+def test_off_session_reload_only_accepts_exact_prior_replay_with_valid_cash_mark(
+    staged, tmp_path, monkeypatch, damage,
+):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from stockagent.live import market_config
+    from stockagent.live.tw_day_trade_simulation import (
+        ENTRY_FILL_POLICY_CAUSAL_MARKET_FULL_TARGET, SIGNAL_UPDATE_PROGRESSIVE)
+    from scripts.repair_tw_day_trade_flat_opening import _previous_terminal_orders_proven
+
+    candidate, _, _ = _promoted_research_fixture(
+        staged, tmp_path, original_close="session_flat_with_nontrade_book_assumptions")
+    mode = json.loads((candidate / "state.json").read_text())["modes"]["added"]
+    output = tmp_path / "live_signals"
+    monkeypatch.setattr(market_config, "load_market_config", lambda _: SimpleNamespace(
+        market="added", enabled=True, day_trade_signal_update_policy=SIGNAL_UPDATE_PROGRESSIVE))
+    monkeypatch.setattr(market_config, "resolved_live_output_dir", lambda _: output)
+    mode.update(checkpoint_ready=True, configured_enabled=True, readiness_error=None,
+        configured_entry_fill_policy=ENTRY_FILL_POLICY_CAUSAL_MARKET_FULL_TARGET,
+        configured_signal_update_policy=SIGNAL_UPDATE_PROGRESSIVE,
+        engine_status="session_complete", last_mark_at="2026-11-11T13:31:00+08:00",
+        executed_positions_path=str(candidate / "positions.json"), live_output_dir=str(output),
+        current_eligibility_coverage={venue: {"covered": True,
+            "dataset": f"{venue}_day_trade_eligibility", "error": None, "latest_date": "2026-11-11",
+            "member_count": 1, "path": f"/rules/{venue}.parquet",
+            "target_date": "2026-11-11"} for venue in ("twse", "tpex")})
+    clock = "13:39:59" if damage == "too_early" else "14:41:00"
+    now = datetime.fromisoformat(f"2026-11-11T{clock}+08:00")
+    if damage == "cash":
+        mode["total_equity_twd"] += 1
+    elif damage == "working_order":
+        mode["pending_entry_orders"]["6971"]["status"] = "working"
+    elif damage == "future_mark":
+        mode["last_mark_at"] = "2026-11-11T15:00:00+08:00"
+    elif damage == "old_mark":
+        mode["last_mark_at"] = "2026-11-10T13:31:00+08:00"
+    elif damage == "position":
+        mode["positions"] = {"6971": {"signed_shares": 1_000}}
+    elif damage == "status":
+        mode["engine_status"] = "waiting_signal"
+    kwargs = {"allow_after_close_reload": damage != "no_opt_in"}
+    proof = addition.promoted_completed_replay_orders_proof(candidate, mode, now=now, **kwargs)
+    assert (proof is not None) is (damage is None)
+    assert _previous_terminal_orders_proven(mode, now.date(), candidate / "events.jsonl",
+        completed_same_day_at=now, promoted_replay_state_dir=candidate, **kwargs) is (damage is None)
+    if proof:
+        assert proof["admission_scope"] == "off_session_reload_only"
+        assert proof["execution_evidence_complete"] is proof["broker_fill_claimed"] is False
+
+
+@pytest.mark.parametrize("defect", ["cash", "intent", "open", "commit", "new_field", "other_mode",
+    "component", "receipt", "before_image", "execution_journal", "future_expiry", "in_session"])
+def test_promoted_expiry_does_not_waive_account_identity_or_proof(staged, tmp_path, defect):
+    from datetime import datetime
+    candidate, _, _ = _promoted_research_fixture(staged, tmp_path, finalize_entries=True)
+    mode = json.loads((candidate / "state.json").read_text())["modes"]["added"]
+    receipt = json.loads((candidate / "rebuild_receipt.json").read_text())
+    component = candidate / receipt["new_mode_component"]
+    now = datetime.fromisoformat("2026-11-11T04:00:00+08:00")
+    if defect == "cash": mode["total_equity_twd"] += 0.01
+    elif defect == "intent": mode["pending_entry_orders"]["6971"]["remaining_shares"] += 1000
+    elif defect == "open": mode["positions"] = {"6971": {"signed_shares": 1000}}
+    elif defect == "commit": mode["entry_retry_pending_commit"] = {"id": "pending"}
+    elif defect == "new_field": mode["new_execution_intent"] = True
+    elif defect == "other_mode": mode["market"] = "retained"
+    elif defect == "component": write(component / "state.json", {"modes": {"added": {}}})
+    elif defect == "receipt": write(candidate / "promotion_receipt.json", {})
+    elif defect == "before_image":
+        write(component / "completion_evidence/expired_entries/state.before.json", {})
+    elif defect == "execution_journal": (component / "events.jsonl").write_text('{"changed":true}\n')
+    elif defect == "future_expiry": now = datetime.fromisoformat("2026-11-10T04:00:00+08:00")
+    elif defect == "in_session": now = datetime.fromisoformat("2026-11-11T09:00:00+08:00")
+    assert addition.promoted_completed_replay_orders_proof(candidate, mode, now=now) is None
+
+
+@pytest.mark.parametrize("damage", [None, "financial", "path", "future_coverage", "readiness_error", "mode_error",
+                                   "working_order", "disabled", "policy"])
+def test_promoted_expiry_binds_native_projection_without_claiming_eligibility(
+    staged, tmp_path, monkeypatch, damage,
+):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from stockagent.live import market_config
+    from stockagent.live.tw_day_trade_simulation import (
+        ENTRY_FILL_POLICY_CAUSAL_MARKET_FULL_TARGET, SIGNAL_UPDATE_PROGRESSIVE)
+    candidate, _, _ = _promoted_research_fixture(staged, tmp_path, finalize_entries=True)
+    mode = json.loads((candidate / "state.json").read_text())["modes"]["added"]
+    output = tmp_path / "signals/added/training/fold_10"
+    monkeypatch.setattr(market_config, "load_market_config", lambda _: SimpleNamespace(
+        market="added", enabled=True, day_trade_signal_update_policy=SIGNAL_UPDATE_PROGRESSIVE))
+    monkeypatch.setattr(market_config, "resolved_live_output_dir", lambda _: output)
+    mode.update(checkpoint_ready=True, configured_enabled=True, readiness_error=None,
+        configured_entry_fill_policy=ENTRY_FILL_POLICY_CAUSAL_MARKET_FULL_TARGET,
+        configured_signal_update_policy=SIGNAL_UPDATE_PROGRESSIVE,
+        engine_status="waiting_09_00_signal", executed_positions_path=str(candidate / "positions.json"),
+        live_output_dir=str(output), current_eligibility_coverage={venue: {
+            "covered": False, "dataset": f"{venue}_day_trade_eligibility", "error": None,
+            "latest_date": "2026-11-10", "member_count": 0, "path": f"/rules/{venue}.parquet",
+            "target_date": "2026-11-11"} for venue in ("twse", "tpex")})
+    if damage == "financial": mode["total_equity_twd"] += 1
+    elif damage == "path": mode["executed_positions_path"] = str(tmp_path / "other.json")
+    elif damage == "future_coverage": mode["current_eligibility_coverage"]["twse"]["latest_date"] = "2026-11-12"
+    elif damage == "readiness_error": mode["current_eligibility_coverage"]["twse"]["error"] = "source failure"
+    elif damage == "mode_error": mode["readiness_error"] = "source failure"
+    elif damage == "working_order": mode["pending_entry_orders"]["6971"]["status"] = "working"
+    elif damage == "disabled": mode["configured_enabled"] = False
+    elif damage == "policy": mode["configured_signal_update_policy"] = "unknown"
+    proof = addition.promoted_completed_replay_orders_proof(candidate, mode,
+        now=datetime.fromisoformat("2026-11-11T04:00:00+08:00"))
+    assert (proof is not None) is (damage is None)
+
+
 def test_promoted_research_admission_requires_exact_receipts_model_and_journals(staged, tmp_path):
     candidate, checkpoint, config = _promoted_research_fixture(staged, tmp_path)
     args = {"market": "added", "initial_capital": 10_000_000.0,
@@ -371,6 +573,37 @@ def test_promoted_research_admission_requires_exact_receipts_model_and_journals(
         addition.verify_promoted_research_admission(candidate, **(args | {"rate": 0.08}))
     config.write_text("changed model config\n")
     with pytest.raises(ValueError, match="model, capital or cost"):
+        addition.verify_promoted_research_admission(candidate, **args)
+
+
+def test_following_addition_retains_exact_previous_research_admission(staged, tmp_path):
+    candidate, checkpoint, config = _promoted_research_fixture(staged, tmp_path)
+    evidence = candidate / "retained_proof"
+    evidence.mkdir()
+    old_promotion = evidence / "promotion_receipt.json"
+    old_rebuild = evidence / "rebuild_receipt.json"
+    for name, target in (("promotion_receipt.json", old_promotion), ("rebuild_receipt.json", old_rebuild)):
+        target.write_bytes((candidate / name).read_bytes())
+    retained = ["added", "retained"]
+    rebuild = {"contract": addition.CONTRACT, "added_market": "next", "retained_markets": retained,
+        "prior_rebuild_receipt": str(old_rebuild.relative_to(candidate)),
+        "retained_prior_promotion": {"contract": "retained_atomic_promotion_lineage_v1",
+            "receipt": str(old_promotion.relative_to(candidate)),
+            "receipt_sha256": addition._stable_regular_sha(old_promotion),
+            "rebuild_sha256": addition._stable_regular_sha(old_rebuild)}}
+    write(candidate / "rebuild_receipt.json", rebuild)
+    newest = json.loads(old_promotion.read_text())
+    newest["acceptance"].update(added_market="next", mode_set=[*retained, "next"], retained_markets=retained,
+        rebuild_receipt_sha256=addition._stable_regular_sha(candidate / "rebuild_receipt.json"),
+        old_signal_pins_and_executions_unchanged=True, session_count=2,
+        minute_curve_validation={"validated_rows": 1620, "duplicate_minute_rows": 0,
+                                 "unverified_historical_interior_rows": 0})
+    write(candidate / "promotion_receipt.json", newest)
+    args = {"market": "added", "initial_capital": 10_000_000.0,
+            "checkpoint": checkpoint, "config": config, "rate": 0.07}
+    assert addition.verify_promoted_research_admission(candidate, **args)["market"] == "added"
+    old_promotion.write_bytes(old_promotion.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="promotion evidence changed"):
         addition.verify_promoted_research_admission(candidate, **args)
 
 

@@ -26,6 +26,7 @@ def test_projection_scope_matches_successful_source_scope(
         "RUN_CEX_PERP=1 RUN_BINANCE_PERP=1",
         f"CRYPTO_TAIL_ONLY={tail_only} RUN_CRYPTO_DAILY_MATERIALIZE={enabled}",
         "CRYPTO_COLUMNAR_THREADS=2 CRYPTO_DAILY_MATERIALIZE_WORKERS=3",
+        "CRYPTO_SOURCE_LOCK_TIMEOUT_SECONDS=4321",
         f"BYBIT_SOURCE_LOCK_FILE={shlex.quote(str(tmp_path / 'source.lock'))}",
         "flock() { :; }",
         "run_step() {",
@@ -55,5 +56,6 @@ def test_projection_scope_matches_successful_source_scope(
     assert command[command.index("--input-dir") + 1] == f"data_{provider}/1m"
     assert command[command.index("--output-dir") + 1] == f"data_{provider}/daily"
     assert command[command.index("--workers") + 1] == "3"
+    assert command[command.index("--lock-timeout-seconds") + 1] == "4321"
     for setting in ["POLARS_MAX_THREADS=2", "OMP_NUM_THREADS=2", "OMP_THREAD_LIMIT=2"]:
         assert setting in command

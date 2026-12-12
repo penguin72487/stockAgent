@@ -95,6 +95,32 @@ def setup_case(tmp_path, monkeypatch, *, private=False, publisher='penguin'):
     return source, cold, stage, old, kwargs, refs
 
 
+def test_private_relief_waits_on_the_public_inode_without_occupying_its_other_lock(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import fcntl
+    from stockagent.data_sync.cold_tiers import ColdTierOwnerBusy
+    _, cold, stage, old, kwargs, _ = setup_case(tmp_path, monkeypatch, private=True)
+    earlier = tmp_path/'backup-owner.lock'
+    earlier.touch(mode=0o600)
+    public = cold.parent/'locks/publish-retention-global.lock'
+    wait = ColdTierOwnerBusy.acquire_after_wait
+    grants = []
+    with public.open('r+b') as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        @contextmanager
+        def release_on_wait(contention, seconds):
+            assert contention.path == public
+            with retirement.old_retirement._existing_lock(earlier):
+                fcntl.flock(other, fcntl.LOCK_UN)
+            with wait(contention, seconds) as acquired:
+                grants.append(acquired)
+                yield acquired
+        monkeypatch.setattr(ColdTierOwnerBusy, 'acquire_after_wait', release_on_wait)
+        result = relief.relieve_private(cold, stage, 'fixture', old.manifest_sha256, public_cold=cold.parent.parent,
+            extra_locks=(earlier,), apply=True, owner_attempts=4, **kwargs)
+    assert grants == [True] and result['state'] == 'completed'
+
+
 def test_private_E_first_cutover_reconciles_exact_pre_retirement(tmp_path, monkeypatch):
     from stockagent.data_sync import private_handoff_retirement as private_retirement
     source, cold, stage, old, kwargs, refs = setup_case(tmp_path, monkeypatch, private=True)
@@ -122,6 +148,25 @@ def test_private_E_first_cutover_reconciles_exact_pre_retirement(tmp_path, monke
     assert retired['state'] == 'completed'
     assert set(retired['plan']['already_removed_by_E_first_relief']) == set(removed['removed'])
     assert packed.resolve_latest_packed(cold, 'fixture').manifest_sha256 == receipt['new_manifest_sha256']
+
+
+@pytest.mark.parametrize('private', [False, True])
+def test_D_turnover_repays_the_initial_free_space_before_install(tmp_path, monkeypatch, private):
+    _, cold, stage, old, kwargs, _ = setup_case(tmp_path, monkeypatch, private=private)
+    gib = 2**30
+    floor, free, controls = 32*gib, 30*gib, 512
+    monkeypatch.setattr(relief, 'HEADROOM', controls)
+    kwargs.update(reserve_bytes=floor, free_bytes=free, headroom=controls)
+    run = relief.relieve
+    if private:
+        run = relief.relieve_private
+        kwargs['public_cold'] = cold.parent.parent
+    assert run(cold, stage, 'fixture', old.manifest_sha256, **kwargs)['state'] == 'insufficient_exclusive_space'
+    planned = run(cold, stage, 'fixture', old.manifest_sha256, allow_turnover=True, **kwargs)
+    assert planned['plan']['D_turnover_reserve_bytes'] == free
+    assert relief.completed_turnover_reserve(floor, planned) == floor
+    completed = run(cold, stage, 'fixture', old.manifest_sha256, allow_turnover=True, apply=True, **kwargs)
+    assert relief.completed_turnover_reserve(floor, completed) == free + controls
 
 
 def test_private_E_first_keeps_research_pin_and_external_hardlinks(tmp_path, monkeypatch):
@@ -196,6 +241,27 @@ def test_private_E_first_does_not_bypass_public_authority_lock(tmp_path, monkeyp
         with pytest.raises(SnapshotError, match='owner busy'):
             relief.relieve_private(cold, stage, 'fixture', old.manifest_sha256,
                                     public_cold=public, apply=True, **kwargs)
+    assert all((cold/x['relpath']).exists() for x in refs)
+
+
+def test_private_relief_refreshes_a_new_public_cache_lease_missing_from_catalog(tmp_path, monkeypatch):
+    source, cold, stage, old, kwargs, refs = setup_case(tmp_path, monkeypatch, private=True)
+    public = cold.parent.parent
+    release = packed.publish_packed_snapshot(public, 'public-new', source, node_id='public-owner')
+    leases = kwargs['materialized']/'.cache-state/leases/public-new'
+    leases.mkdir(parents=True)
+    snapshot = release.manifest['snapshot_id']
+    lease = leases/(snapshot+'.json')
+    lease.write_text(json.dumps({'snapshot_id': snapshot, 'target': str(source), 'state': 'hot'}))
+    result = relief.relieve_private(cold, stage, 'fixture', old.manifest_sha256,
+                                   public_cold=public, **kwargs)
+    assert result['state'] == 'planned'
+
+    # A true missing identity still prevents any unlink.
+    lease.write_text(json.dumps({'snapshot_id': 'missing-live-source', 'target': str(source), 'state': 'hot'}))
+    with pytest.raises(SnapshotError, match='protection metadata is unknown'):
+        relief.relieve_private(cold, stage, 'fixture', old.manifest_sha256, public_cold=public,
+                               apply=True, **kwargs)
     assert all((cold/x['relpath']).exists() for x in refs)
 
 

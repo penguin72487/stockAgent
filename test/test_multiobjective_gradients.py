@@ -301,7 +301,7 @@ def test_scratch_calmar_surgery_inherits_measured_neural_recipe_without_old_weig
         "gradient__pcgrad_parameter", "gradient__mgda_parameter",
     ]
     assert {row["overrides"]["training"]["loss_type"] for row in rows} == (
-        MULTIOBJECTIVE_OBJECTIVES - {"trajectory_mgda_l2_parameter"} - {
+        MULTIOBJECTIVE_OBJECTIVES - {"trajectory_mgda_l2_parameter", "trajectory_mgda_l2_return"} - {
             f"trajectory_{method}_parameter" for method in FRONTIER_L2_METHODS})
     assert spec["fold_selection"] == "last"
     fixed = spec["matrix"]["fixed_overrides"]["training"]

@@ -280,6 +280,7 @@ def test_post_placement_rollout_keeps_original_owner_and_runs_once(tmp_path,monk
     from stockagent.data_sync import transport_relocation as relocation
     (tmp_path/'handoff.json').write_text(json.dumps({'state':'completed'}))
     monkeypatch.setattr(manage_lakehouse,'worker_code_identity',lambda:'fixed-E-code')
+    monkeypatch.setattr(relocation,'_accepted_worker_still_running',lambda _receipt,_candidate:True)
     monkeypatch.setattr(placement,'check_transport',lambda **kw:None)
     calls=[]
     def run(argv,**kwargs):
@@ -301,6 +302,45 @@ def test_post_placement_rollout_keeps_original_owner_and_runs_once(tmp_path,monk
     assert relocation.finish_worker_handoff(tmp_path, restart_active_owner=restart)['state']=='accepted'
     assert relocation.finish_worker_handoff(tmp_path, restart_active_owner=restart)['state']=='accepted'
     assert len(calls)==1
+
+
+def test_old_placement_receipt_expires_when_a_matching_binary_has_a_different_pid(tmp_path,monkeypatch):
+    from stockagent.data_sync import packed_object_placement as objects, transport_relocation as relocation
+
+    candidate='1'*64
+    monkeypatch.setattr(relocation,'_polling_worker_pid',lambda _sha:'20')
+    monkeypatch.setattr(objects,'load_policy',lambda:{'state_root':str(tmp_path)})
+    reader={'worker_pid':20,'loaded_worker_code_identity':candidate}
+    monkeypatch.setattr(objects,'require_reader_rollout',lambda _state:reader)
+    assert not relocation._accepted_worker_still_running({'current_pid':'19'},candidate)
+    assert relocation._accepted_worker_still_running({'current_pid':'20'},candidate)
+    reader['worker_pid']=19
+    assert not relocation._accepted_worker_still_running({'current_pid':'20'},candidate)
+    def expired(*args):
+        raise SnapshotError('invalidated reader')
+    monkeypatch.setattr(objects, 'require_reader_rollout', expired)
+    assert not relocation._accepted_worker_still_running({'current_pid':'20'},candidate)
+
+
+def test_sender_probes_accepted_worker_in_lakehouse_role_and_preserves_receipt_on_failure(tmp_path, monkeypatch):
+    from scripts import manage_lakehouse
+    from stockagent.data_sync import transport_relocation as relocation
+    candidate = 'c' * 64
+    saved = tmp_path/'worker-reload.json'
+    original = json.dumps({'state': 'accepted', 'loaded_code_identity_sha256': candidate, 'current_pid': '12'})
+    saved.write_text(original)
+    monkeypatch.setattr(manage_lakehouse, 'worker_code_identity', lambda: candidate)
+    def fail(command, **kwargs):
+        assert command[1].endswith('/scripts/run_lakehouse_control.sh')
+        assert command[2] == 'python' and command[-1] == candidate
+        assert 'polling_candidate(configuration()' in command[-2]
+        assert kwargs['check'] and 0 < kwargs['timeout'] <= 30
+        raise subprocess.CalledProcessError(1, command)
+    import subprocess
+    monkeypatch.setattr(relocation.subprocess, 'run', fail)
+    with pytest.raises(subprocess.CalledProcessError):
+        relocation.finish_worker_handoff(tmp_path)
+    assert saved.read_text() == original
 
 
 def test_busy_rollout_does_not_spend_failure_budget_and_errors_are_bounded(tmp_path,monkeypatch):
@@ -326,6 +366,29 @@ def test_busy_rollout_does_not_spend_failure_budget_and_errors_are_bounded(tmp_p
     assert not json.loads((tmp_path/'worker-reload.json').read_bytes())['original_active_owner_forced']
 
 
+@pytest.mark.parametrize('changed', [True, False])
+@pytest.mark.parametrize('error', [
+    b'ValueError: worker handoff observation belongs to another candidate',
+    b'ValueError: worker candidate changed while waiting for the owner boundary',
+])
+def test_worker_candidate_change_requalifies_before_charging_a_failure(tmp_path, monkeypatch, changed, error):
+    from types import SimpleNamespace
+    from scripts import manage_lakehouse
+    from stockagent.data_sync import transport_relocation as relocation
+
+    (tmp_path/'handoff.json').write_text(json.dumps({'state':'completed'}))
+    revisions = iter(('original', 'updated' if changed else 'original'))
+    monkeypatch.setattr(manage_lakehouse, 'worker_code_identity', lambda: next(revisions))
+    monkeypatch.setattr(placement, 'check_transport', lambda **_: None)
+    monkeypatch.setattr(relocation.subprocess, 'run', lambda *_, **__: SimpleNamespace(
+        returncode=1, stdout=b'', stderr=error))
+
+    result = relocation.finish_worker_handoff(tmp_path)
+    assert result['candidate_code_identity_sha256'] == ('updated' if changed else 'original')
+    assert result['state'] == ('waiting_for_original_owner' if changed else 'worker_reload_failed')
+    assert result['failures'] == (0 if changed else 1)
+
+
 def test_old_accepted_rollout_does_not_mask_a_changed_candidate(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from scripts import manage_lakehouse
@@ -344,6 +407,28 @@ def test_old_accepted_rollout_does_not_mask_a_changed_candidate(tmp_path, monkey
     result = relocation.finish_worker_handoff(tmp_path)
     assert len(called) == 1 and result['state'] == 'waiting_for_original_owner'
     assert result['candidate_code_identity_sha256'] == 'current-code'
+
+
+def test_reader_change_requalifies_without_exhausting_unchanged_worker_budget(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from scripts import manage_lakehouse
+    from stockagent.data_sync import packed_object_placement, transport_relocation as relocation
+
+    (tmp_path/'handoff.json').write_text(json.dumps({'state': 'completed'}))
+    (tmp_path/'worker-reload.json').write_text(json.dumps({
+        'state': 'worker_reload_failed', 'candidate_code_identity_sha256': 'worker',
+        'candidate_reader_code_identity_sha256': 'older-readers', 'failures': 3}))
+    reader_revisions = iter(('untested-readers', 'current-readers'))
+    monkeypatch.setattr(packed_object_placement, 'reader_code_identity', lambda: next(reader_revisions))
+    monkeypatch.setattr(manage_lakehouse, 'worker_code_identity', lambda: 'worker')
+    monkeypatch.setattr(placement, 'check_transport', lambda **_: None)
+    monkeypatch.setattr(relocation.subprocess, 'run', lambda *_, **__: SimpleNamespace(
+        returncode=1, stdout=b'', stderr=b'ValueError: placement reader source changed during semantic validation'))
+
+    result = relocation.finish_worker_handoff(tmp_path)
+    assert result['state'] == 'waiting_for_original_owner'
+    assert result['candidate_reader_code_identity_sha256'] == 'current-readers'
+    assert result['failures'] == 0
 
 
 @pytest.mark.parametrize('error', [b'TimeoutError: worker never became ready',

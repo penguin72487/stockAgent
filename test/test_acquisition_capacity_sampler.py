@@ -79,6 +79,20 @@ def test_probe_failure_and_invalid_result_are_not_admission(tmp_path: Path):
     assert result["state"] == "deferred" and result["reason"] == "capacity_probe_failed"
     assert result["error_type"] == "ValueError" and "private diagnostic" not in str(result)
 
+
+def test_waiter_uses_remaining_deadline_when_first_completed_probe_is_already_stale(tmp_path):
+    clock = [0.]
+    calls = []
+    def probe(_):
+        calls.append(clock[0])
+        if len(calls) == 1:
+            clock[0] = 31.
+        return {'state':'admitted', 'available_bytes':len(calls)}
+    sampler = AcquisitionCapacitySampler(tmp_path, clock=lambda:clock[0], probe=probe)
+    answer = sampler.initial_sample(timeout_seconds=2)
+    assert calls == [0.,31.]
+    assert answer['state'] == 'admitted' and answer['available_bytes'] == 2
+
     sampler = AcquisitionCapacitySampler(tmp_path, probe=lambda _: {"state": "unknown"})
     assert sampler.initial_sample(timeout_seconds=2)["state"] == "deferred"
 

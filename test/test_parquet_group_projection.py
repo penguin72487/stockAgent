@@ -19,6 +19,22 @@ def _parse(frame):
     return frame.select("date", pl.col("value").cast(pl.Float64), pl.col("name").str.strip_chars())
 
 
+def test_projection_never_uses_preserved_legacy_when_working_head_advances(tmp_path, monkeypatch):
+    from stockagent.data.working_parquet import store_table
+
+    monkeypatch.setattr('stockagent.data_sync.cache_capacity.acquisition_dispatch_status',
+                        lambda *args, **kwargs: {'state': 'admitted'})
+    source = tmp_path / "source.parquet"
+    old = _raw(2)
+    old.write_parquet(source)
+    current = _raw(3)
+    store_table(source, current.to_arrow(), source_identity={"provider": "test"})
+    projection = ParquetGroupProjection(tmp_path / "cache", {"code": "v1"})
+    assert_frame_equal(projection.project(source, _parse, parser="test"),
+                       _parse(current), check_exact=True)
+    assert projection.stats()["unsupported_sources"] == 1
+
+
 @pytest.mark.parametrize("kind", ["row", "merge"])
 def test_registered_service_cache_alias_keeps_same_owner_and_rejects_other_links(tmp_path, monkeypatch, kind):
     from stockagent import service_layout

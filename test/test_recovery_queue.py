@@ -375,8 +375,13 @@ def test_windows_capacity_uses_encoded_fixed_registry_query(queue_configuration,
     def execute(argv, **kwargs):
         assert "-EncodedCommand" in argv and kwargs["timeout"] == 30
         assert kwargs["env"] is bridge
+        # The former 1744-character native argument was rejected by WSL
+        # interop in the Discord service namespace. Keep the verified
+        # physical-capacity query within the measured working envelope.
+        assert len(argv[-1]) <= 1700
         program = base64.b64decode(argv[-1]).decode("utf-16-le")
         assert "ext4.vhdx" in program and "AvailableFreeSpace" in program and "HKCU:" in program
+        assert "DistributionName -ceq $distribution" in program
         assert program.endswith(" 'Ubuntu'")
         return subprocess.CompletedProcess(argv, 0, stdout=b'{"free_bytes":99999999,"distribution":"Ubuntu"}', stderr="無關的中文診斷".encode("cp950"))
     monkeypatch.setattr(module.subprocess, "run", execute)
@@ -399,12 +404,18 @@ def test_physical_capacity_retry_never_substitutes_virtual_space(queue_configura
     original_read=Path.read_text
     monkeypatch.setattr(Path,'read_text',lambda self,*a,**k:'microsoft-standard-WSL2' if str(self)=='/proc/sys/kernel/osrelease' else original_read(self,*a,**k))
     monkeypatch.setenv('WSL_DISTRO_NAME','Ubuntu')
-    bridge={**os.environ,'WSL_INTEROP':'/run/WSL/2468_interop'}
-    monkeypatch.setattr(windows_io,'_windows_process_environment',lambda:bridge)
+    bridges = []
+    def qualify(*, retry_after=None):
+        if bridges:
+            assert retry_after == bridges[-1]['WSL_INTEROP']
+        bridge = {**os.environ, 'WSL_INTEROP': f'/run/WSL/{2468+len(bridges)}_interop'}
+        bridges.append(bridge)
+        return bridge
+    monkeypatch.setattr(windows_io, '_windows_process_environment', qualify)
     monkeypatch.setattr(module.time,'sleep',lambda n:None)
     calls=[]
     def execute(argv,**kwargs):
-        assert kwargs['env'] is bridge
+        assert kwargs['env'] is bridges[-1]
         calls.append(argv)
         if failure=='startup-once' and len(calls)>1:
             return subprocess.CompletedProcess(argv,0,stdout=b'{"free_bytes":12345,"distribution":"Ubuntu"}',stderr=b'')

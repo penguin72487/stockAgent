@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 from pathlib import Path
+import json
+import sys
 
 import polars as pl
 import pytest
@@ -94,3 +96,35 @@ def test_daily_materializer_includes_deduplicated_hot_tail(tmp_path: Path) -> No
 
     assert result["source_minute_rows"].item() == 3
     assert result["Trading_Volume"].item() == 6.0
+
+
+def test_sealed_daily_projection_writes_the_logical_symbol(tmp_path, monkeypatch):
+    from downloader import materialize_ohlcv_daily as daily
+    from stockagent.data.working_parquet import read_frame, write_working_parquet
+
+    minute_dir, daily_dir = tmp_path / "1m", tmp_path / "daily"
+    source = minute_dir / "BTCUSDT_features.parquet"
+    tail = hot_tail_path(source)
+    first = datetime(2026, 8, 13, tzinfo=timezone.utc)
+    last = datetime(2026, 8, 13, 0, 1, tzinfo=timezone.utc)
+    write_working_parquet(source, _minute_frame([first]))
+    write_working_parquet(tail, _minute_frame([last]))
+    original = daily._daily_frame
+
+    def verify_frozen_source(path, **kwargs):
+        # Simulate the original producer advancing the hot tail after capture.
+        write_working_parquet(tail, _minute_frame([last]).with_columns(pl.lit(20.0).alias("Trading_Volume")))
+        assert kwargs["pinned_parts"]
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(daily, "_daily_frame", verify_frozen_source)
+    monkeypatch.setattr(sys, "argv", [
+        "materialize_ohlcv_daily", "--input-dir", str(minute_dir), "--output-dir",
+        str(daily_dir), "--provider", "test", "--immutable-source-snapshot",
+    ])
+    daily.main()
+    assert read_frame(daily_dir / source.name)["Trading_Volume"].item() == 2.0
+    receipt = json.loads((daily_dir / "download_summary.json").read_text())
+    assert receipt["source_read_mode"] == "sealed_generations"
+    assert receipt["last_data_date"] == "2026-08-13"
+    assert not list(daily_dir.glob("generation_*.json.source.json"))

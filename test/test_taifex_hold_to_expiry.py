@@ -10,7 +10,29 @@ from scripts.backtest_taifex_opening_straddle_hold_to_expiry import (
     _build_cycle_results,
     _build_daily_results,
     _plan_cycles,
+    _load_official_final_settlements,
 )
+
+
+@pytest.mark.parametrize('retained_baseline',[True,False])
+def test_official_settlement_reader_pins_current_native_source(tmp_path,retained_baseline):
+    import hashlib
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from stockagent.data.working_parquet import store_table
+    path = tmp_path/'settlements.parquet'
+    def table(value):
+        return pa.table({'settlement_date':[date(2004,1,28)],'option_series':['200401'],
+                         'final_settlement_price':[value],'product':['TXO']})
+    if retained_baseline:
+        pq.write_table(table(17_000.),path)
+    saved = store_table(path,table(18_000.1234),source_identity={'provider':'test'})
+    rows = _load_official_final_settlements(path)
+    row = rows[(date(2004,1,28),'200401')]
+    assert row['settlement_price'] == 18_000.1234
+    assert row['source_file'] == saved['source_path']
+    from pathlib import Path
+    assert row['source_sha256'] == hashlib.sha256(Path(saved['source_path']).read_bytes()).hexdigest()
 
 
 def _source_row(

@@ -170,6 +170,8 @@ def test_worker_identity_can_qualify_future_catalog_bytes_without_installation(m
 def test_handoff_holds_all_original_owners_and_loads_the_reviewed_future_catalog(cutover, monkeypatch, active_restart):
     import fcntl
     import subprocess
+    from stockagent.data_sync import packed_object_placement
+
     repo, source, candidate, catalog, c, before = cutover
     state = repo / 'state'
     state.mkdir()
@@ -185,6 +187,7 @@ def test_handoff_holds_all_original_owners_and_loads_the_reviewed_future_catalog
     monkeypatch.setattr(rollout, 'configuration', lambda: c)
     monkeypatch.setattr(rollout, 'guard', lambda *_: None)
     monkeypatch.setattr(rollout, 'source_wave_policy', lambda *_: None)
+    monkeypatch.setattr(packed_object_placement, 'load_policy', lambda: None)
     def identity(**options):
         raw = options.get('source_overrides', {}).get(rollout.CATALOG_RELATIVE, catalog.read_bytes())
         return hashlib.sha256(raw).hexdigest()

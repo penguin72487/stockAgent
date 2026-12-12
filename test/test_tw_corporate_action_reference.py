@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from stockagent.data.working_parquet import source_is_file
+
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 from io import BytesIO
@@ -7,7 +9,7 @@ import json
 from types import SimpleNamespace
 from zipfile import ZIP_DEFLATED, ZipFile
 
-import polars as pl
+from stockagent.data import polars_io as pl
 import pytest
 from requests.exceptions import HTTPError, ReadTimeout
 
@@ -472,7 +474,7 @@ def _annual_daily_fixture(tmp_path, monkeypatch):
     path = reference._annual_cache_path(
         tmp_path / "raw" / "tw_corporate_action_reference", "twse", 2026, date(2026, 10, 27)
     )
-    assert path.is_file()
+    assert source_is_file(path)
     return args, original, path
 
 
@@ -528,6 +530,25 @@ def test_annual_retry_never_hides_permission_or_semantic_failures(tmp_path, monk
     result = reference._fetch_year("twse", 2026, date(2026, 10, 27), args)
     assert result.error and type(failure).__name__ in result.error
     assert result.raw_receipt is None
+
+
+@pytest.mark.parametrize('fault', ['EROFS','ENOSPC','EDQUOT','EIO','essential_raw'])
+def test_existing_immutable_raw_remains_required_but_retry_hint_is_optional(tmp_path,monkeypatch,fault):
+    import errno
+    args,previous,_=_annual_daily_fixture(tmp_path,monkeypatch)
+    raw=reference.Path(previous.raw_path);sig=raw.stat()
+    def fail(*_args,**_kwargs):
+        raise OSError(getattr(errno, 'EROFS' if fault=='essential_raw' else fault),'fixture storage failure')
+    monkeypatch.setattr(reference,'_write_immutable_raw' if fault=='essential_raw' else '_write_json_atomic',fail)
+    result=reference._fetch_year('twse',2026,date(2026,10,27),args)
+    if fault in ('EIO','essential_raw'):
+        assert result.error and result.raw_receipt is None
+    else:
+        assert result.error is None and result.rows and not result.raw_receipt['retry_cache_reused']
+        assert result.raw_receipt['sha256']==previous.raw_receipt['sha256']
+        assert result.raw_receipt['retry_cache_write_errno']==fault
+        assert result.raw_receipt['retry_cache_write_status']=='unavailable'
+    assert (raw.stat().st_ino,raw.stat().st_mtime_ns,raw.stat().st_size)==(sig.st_ino,sig.st_mtime_ns,sig.st_size)
 
 
 def test_annual_retry_is_daily_only_and_rejects_foreign_query_bounds(tmp_path, monkeypatch):

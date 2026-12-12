@@ -15,6 +15,38 @@ from types import SimpleNamespace
 from io import BytesIO
 
 
+def test_legacy_failed_forecast_tails_get_new_adapter_identity_without_resetting_success(tmp_path, monkeypatch):
+    from downloader import download_openbb_archive as archive
+    context = SimpleNamespace(commands={}, output_dir=tmp_path, end_date='2026-07-18')
+    monkeypatch.setattr(queue, 'ENERGY_ROUTES', {})
+    manifest = archive.Manifest(tmp_path / 'state.sqlite3')
+    try:
+        manifest.set_meta_value('active_plan_token', 'test')
+        tasks = [archive.make_task(context, 'economy.gdp.forecast', scope,
+                    {'country': 'all', 'start_date': '2026-06-17', 'end_date': '2026-09-27',
+                     'frequency': 'quarter', 'units': 'growth'}, ('oecd',))
+                 for scope in ['legacy/incremental=2026-09-27', 'other-error', 'success',
+                               'already-new/adapter=latest_signed_raw_v1']]
+        manifest.upsert_tasks(tasks, plan_token='test')
+        for task, state, error in zip(tasks, ['failed','failed','success','failed'],
+                                      ['OECD request: 404','OECD request: 429',None,'OECD request: 404']):
+            manifest.connection.execute('UPDATE tasks SET status=?,error=? WHERE task_id=?',
+                                         (state,error,task.task_id))
+        manifest.connection.commit()
+        repaired, tails, entries = queue.build_work(manifest, context, end='2026-11-15')
+        assert len(repaired) == 1 and not tails
+        assert repaired[0].task_id != tasks[0].task_id
+        assert repaired[0].kwargs == tasks[0].kwargs
+        assert repaired[0].scope_key.endswith('/adapter=latest_signed_raw_v1')
+        assert entries[0]['supersedes_failed_task'] == tasks[0].task_id
+        assert manifest.connection.execute('SELECT status FROM tasks WHERE task_id=?',
+                                           (tasks[2].task_id,)).fetchone()[0] == 'success'
+        assert manifest.connection.execute('SELECT error FROM tasks WHERE task_id=?',
+                                           (tasks[0].task_id,)).fetchone()[0] == 'OECD request: 404'
+    finally:
+        manifest.connection.close()
+
+
 def test_frankfurter_singleflight_all_quotes(monkeypatch):
     calls = []
     fx._BASE_RESPONSES.clear()

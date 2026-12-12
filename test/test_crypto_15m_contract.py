@@ -233,6 +233,56 @@ def test_bybit_inventory_retains_delisted_files_without_hiding_rows(
     }
 
 
+def test_bybit_inventory_reuses_only_unique_current_writer_results(tmp_path, monkeypatch):
+    actual_rows = {'CURRENT': 2, 'FAILED': 3, 'DELISTED': 4, 'DUPLICATE': 5, 'UNSEEN': 6}
+    for code, rows in actual_rows.items():
+        bybit._write_parquet(
+            bybit.pl.DataFrame({'date': [f'2026-08-16 00:{i:02d}:00' for i in range(rows)]}),
+            tmp_path / f'{code}_features.parquet',
+        )
+    current_codes = {'CURRENT', 'FAILED', 'DUPLICATE', 'UNSEEN', 'REMOVED'}
+    expected = bybit._stored_parquet_inventory(tmp_path, current_codes=current_codes)
+    reads = []
+    loader = bybit._load_logical_existing_candle_info
+
+    def load(path, **kwargs):
+        reads.append(bybit.source_name(path).removesuffix('_features.parquet'))
+        return loader(path, **kwargs)
+
+    def result(code, status, rows):
+        return bybit.DownloadResult(
+            'crypto_bybit_perp', code, code, 'linear', status, rows,
+            str(tmp_path / f'{code}_features.parquet'),
+        )
+
+    monkeypatch.setattr(bybit, '_load_logical_existing_candle_info', load)
+    updated = bybit._stored_parquet_inventory(
+        tmp_path, current_codes=current_codes,
+        locked_results=[result('CURRENT', 'updated', 2), result('FAILED', 'failed', 0),
+                        result('DUPLICATE', 'updated', 100),
+                        result('DUPLICATE', 'skipped_up_to_date', 101),
+                        result('REMOVED', 'skipped_up_to_date', 400)],
+    )
+    assert updated == expected
+    assert sorted(reads) == ['DELISTED', 'DUPLICATE', 'FAILED', 'UNSEEN']
+
+
+@pytest.mark.parametrize("base_overlap", [True, False])
+def test_bybit_hot_tail_gap_requires_exact_base_coverage(tmp_path, base_overlap):
+    from downloader.ohlcv_hot_tail import hot_tail_path
+
+    base = tmp_path / "TEST_features.parquet"
+    tail = hot_tail_path(base)
+    tail.parent.mkdir()
+    dates = [f"2024-01-01 00:{minute:02d}:00" for minute in range(5)]
+    bybit.pl.DataFrame({"date": dates[:3] if base_overlap else [dates[0], dates[2]]}).write_parquet(base)
+    bybit.pl.DataFrame({"date": [dates[0], *dates[2:]]}).write_parquet(tail)
+
+    result = bybit._load_logical_existing_candle_info(base, require_contiguous=False)
+    assert result.interval_ok is base_overlap
+    assert result.rows == (5 if base_overlap else 4)
+
+
 def test_bybit_retries_truncated_http_body(monkeypatch) -> None:
     class Response:
         headers: dict[str, str] = {}

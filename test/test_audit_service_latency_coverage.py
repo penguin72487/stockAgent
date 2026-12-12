@@ -11,6 +11,35 @@ import pytest
 from scripts import audit_service_latency_coverage as audit
 
 
+@pytest.mark.parametrize('first', ['empty_timeout', 'startup', 'denied', 'complete_empty', 'partial'])
+def test_wsl_holder_observer_retries_only_an_empty_transport_failure(monkeypatch, first):
+    from stockagent.data_sync import windows_cold_io as transport
+
+    calls = []
+    def execute(command, **options):
+        calls.append(options.get('env'))
+        if len(calls) > 1:
+            return subprocess.CompletedProcess(command, 0, 'fresh', '')
+        if first in ('empty_timeout', 'partial'):
+            raise subprocess.TimeoutExpired(command, 15, output=b'{' if first == 'partial' else b'')
+        if first == 'complete_empty':
+            return subprocess.CompletedProcess(command, 0, '{"holders":[]}', '')
+        return subprocess.CompletedProcess(command, 1, '', 'permission denied' if first == 'denied'
+                                           else 'WSL ERROR UtilAcceptVsock accept4 failed 110')
+
+    def requalify(*, retry_after):
+        assert retry_after == 'old'
+        return {'WSL_INTEROP': 'fresh'}
+    monkeypatch.setenv('WSL_INTEROP', 'old')
+    monkeypatch.setattr(audit.subprocess, 'run', execute)
+    monkeypatch.setattr(transport, '_windows_process_environment', requalify)
+    result = audit._windows_probe(audit.WINDOWS_WSL_RUNTIME_QUERY)
+    if first in ('empty_timeout', 'startup'):
+        assert result == 'fresh' and calls == [None, {'WSL_INTEROP': 'fresh'}]
+    else:
+        assert calls == [None] and result == ('{"holders":[]}' if first == 'complete_empty' else None)
+
+
 def test_gpu_telemetry_does_not_treat_unknown_values_as_zero(monkeypatch):
     monkeypatch.setattr(audit.shutil, 'which', lambda name: '/usr/bin/nvidia-smi')
     def run(args, **kwargs):

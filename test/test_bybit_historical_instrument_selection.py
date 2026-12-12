@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, replace
+from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
 import sys
@@ -192,6 +193,56 @@ def test_historical_identity_does_not_bypass_missing_funding_coverage(tmp_path, 
     assert not (output_dir / "ICXUSDT_features.parquet").exists()
 
 
+def test_bybit_refresh_reuses_closed_output_across_live_minute_appends(tmp_path, monkeypatch):
+    from ohlcv_hot_tail import hot_tail_path, hot_tail_write_options
+    from stockagent.data.working_parquet import write_working_parquet
+
+    input_dir, funding_dir, output = (tmp_path / name for name in ("minute", "funding", "daily"))
+    input_dir.mkdir()
+    funding_dir.mkdir()
+    today = datetime.now(UTC).date()
+    prior = today - timedelta(days=1)
+    _csv(funding_dir / "instruments.csv", [_record("BTCUSDT")])
+    pl.DataFrame([{"symbol": "BTCUSDT", "head_complete": True,
+                   "coverage_start_utc": f"{prior} 00:00:00", "coverage_end_utc": f"{today} 00:05:00"}]).write_csv(
+        funding_dir / "funding_coverage.csv"
+    )
+    pl.DataFrame({"funding_time_utc": [f"{prior} 08:00:00"], "funding_rate": [0.001],
+                  "funding_mark_price": [100.0], "bybit_funding_contract_version": [3]}).write_parquet(
+        funding_dir / "BTCUSDT_funding.parquet"
+    )
+    prices = pl.DataFrame({"date": [f"{prior} 23:59:00", f"{today} 00:05:00", f"{today} 00:06:00"],
+                           "open": [1.0, 2.0, 3.0], "max": [2.0, 3.0, 4.0], "min": [0.5, 1.5, 2.5],
+                           "close": [1.0, 2.0, 3.0], "Trading_Volume": [4.0, 5.0, 6.0],
+                           "bybit_turnover": [4.0, 10.0, 18.0]})
+    source = input_dir / "BTCUSDT_features.parquet"
+    prices.head(1).write_parquet(source)
+    tail = hot_tail_path(source)
+    current = prices.tail(2)
+    write_working_parquet(tail, current, **hot_tail_write_options(tail))
+    monkeypatch.setattr(sys, "argv", ["script", "--input-dir", str(input_dir), "--funding-dir", str(funding_dir),
+                                     "--output-dir", str(output), "--workers", "1"])
+    daily.main()
+    target = output / source.name
+    previous = daily._sha256(target)
+    prior_summary = json.loads((output / "materialize_summary.json").read_bytes())
+    appended = current.tail(1).with_columns(pl.lit(f"{today} 01:06:00").alias("date"))
+    write_working_parquet(tail, pl.concat([current, appended]), **hot_tail_write_options(tail))
+    daily.main()
+    summary = json.loads((output / "materialize_summary.json").read_bytes())
+    assert summary["build_mode_counts"]["reused_closed_input"] == 1
+    for field in ("incomplete_feature_sessions_retained", "execution_sessions_excluded"):
+        assert summary[field] == prior_summary[field] == 1
+    assert daily._sha256(target) == previous
+
+    corrected = current.with_columns(pl.when(pl.col("date") == f"{today} 00:05:00").then(2.5)
+                                     .otherwise(pl.col("open")).alias("open"))
+    write_working_parquet(tail, corrected, **hot_tail_write_options(tail))
+    daily.main()
+    assert daily.read_source_parquet(target)["execution_price"].item() == 2.5
+    assert daily._sha256(target) != previous
+
+
 def test_funding_main_never_relabels_history_as_current_snapshot(tmp_path, monkeypatch):
     historical = _record(status="Closed")
     current = _record("BTCUSDT")
@@ -221,3 +272,30 @@ def test_funding_main_never_relabels_history_as_current_snapshot(tmp_path, monke
     summary = json.loads((output_dir / "funding_summary.json").read_text())
     assert summary["historical_instruments"]["role"] == "historical_product_identity_only_not_current_trading_eligibility"
     assert summary["historical_instruments"]["sha256"] == funding._sha256(history_path)
+
+
+def test_funding_batch_records_a_late_symbol_failure_without_losing_the_receipt(tmp_path, monkeypatch):
+    instruments = [_record(f"N{i:03d}USDT") for i in range(102)]
+    monkeypatch.setattr(sys, "argv", ["script", "--output-dir", str(tmp_path), "--workers", "1"])
+    monkeypatch.setattr(funding, "BybitClient", lambda *args: object())
+    monkeypatch.setattr(funding, "_fetch_perp_symbols", lambda *args, **kwargs: instruments)
+
+    def download(client, record, **kwargs):
+        if record == instruments[-1]:
+            raise FileNotFoundError("missing sealed funding member")
+        return funding.FundingResult(
+            symbol=record.code, status="updated", rows=1, requested_start_utc="2019-01-01",
+            coverage_start_utc=record.launch_time, coverage_end_utc="2026-09-18 09:00:00",
+            first_funding_utc=None, last_funding_utc=None, head_complete=True,
+            quarantined_prefix_events=0, output_path=None, sha256=None,
+        )
+
+    monkeypatch.setattr(funding, "_download_symbol", download)
+    with pytest.raises(RuntimeError, match="failed for 1 symbols"):
+        funding.main()
+    report = pl.read_csv(tmp_path / "funding_coverage.csv")
+    assert report.height == 102
+    assert report["message"][-1] == "FileNotFoundError: missing sealed funding member"
+    summary = json.loads((tmp_path / "funding_summary.json").read_bytes())
+    assert summary["completed_symbols"] == 101
+    assert summary["failed_symbols"] == 1

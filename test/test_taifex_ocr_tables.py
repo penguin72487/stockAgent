@@ -2,6 +2,28 @@
 import pytest
 
 
+def test_reconciled_ocr_text_does_not_count_empty_or_unverified_pages(tmp_path):
+    import hashlib
+    import json
+    from scripts.reconcile_taifex_pending_ocr import verified_text
+
+    source = {"content_sha256": "source", "raw_sha256": "encoded"}
+    body = " \n[PAGE 1]\n部位限額 500\n[PAGE 2]\n"
+    text = tmp_path / "candidate.txt"
+    text.write_text(body)
+    receipt = tmp_path / "receipt.json"
+    receipt.write_text(json.dumps({
+        "content_sha256": "source", "source_raw_sha256": "encoded", "profile": "fixture",
+        "status": "complete", "candidate_only": True, "point_in_time_verified": False,
+        "document_pages": 2, "pages": [{"page": 1}, {"page": 2}],
+        "files": [{"path": text.name, "sha256": hashlib.sha256(body.encode()).hexdigest(),
+                   "bytes": len(body.encode())}],
+    }))
+    assert verified_text(receipt, source, 2)["pages"] == [1]
+    text.write_text(body + "unverified")
+    assert verified_text(receipt, source, 2) is None
+
+
 def complete_position_tokens():
     def token(x,y,w,text):
         return dict(txt=text,box=[[x,y],[x+w,y],[x+w,y+20],[x,y+20]])

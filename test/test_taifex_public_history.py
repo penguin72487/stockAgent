@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 
 import pandas as pd
-import pyarrow.parquet as pq
+from stockagent.data import parquet_io as pq
 import pytest
 
 from scripts import download_taifex_public_history as collector
@@ -260,7 +260,7 @@ def test_verified_merge_calendar_change_and_corrupt_output_rebuild(tmp_path):
     second = collector._merge_dataset(tmp_path, "institutional_futures", {day: following})
     assert not second["merge_reused"]
     assert second["availability_pending_rows"] == 0
-    output = tmp_path / first["output_path"]
+    output = tmp_path / second["output_path"]
     import os
     before = output.stat()
     body = output.read_bytes()

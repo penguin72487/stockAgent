@@ -1,12 +1,42 @@
 """Source-context clocks must invalidate a prepared projection, even on hits."""
 import json
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from scripts.prepare_tw_day_trade_factorized_live import (
-    _fixed_seed_event_paths, _native_context_identity, _verify_preparation_inputs,
+    _fixed_seed_event_paths, _native_context_identity, _verified_calendar_input_digest,
+    _verified_public_feature_receipt, _verify_preparation_inputs,
 )
 from stockagent.data.factorized_panel import file_sha256
+from stockagent.data.working_parquet import byte_object_receipt, store_table
+
+
+def test_public_feature_receipt_fences_selected_working_generation(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "stockagent.data_sync.cache_capacity.acquisition_dispatch_status",
+        lambda *args, **kwargs: {"state": "admitted"},
+    )
+    path = tmp_path / "tw_public_stock_daily.parquet"
+    pq.write_table(pa.table({"value": [1]}), path)
+    legacy = {"sha256": file_sha256(path), "size": path.stat().st_size}
+    assert _verified_public_feature_receipt(path, legacy) == legacy["sha256"]
+    old_calendar = _verified_calendar_input_digest(path)
+
+    store_table(path, pa.table({"value": [2, 3]}),
+                source_identity={"provider": "test"}, partition_rows=1)
+    selected = byte_object_receipt(path)
+    lineage = selected["source_byte_lineage"]
+    declared = {"name": path.name, "basis": "explicit_parquet_byte_lineage_v1",
+                "size": sum(member["bytes"] for member in lineage["files"]),
+                "source": lineage}
+    assert _verified_public_feature_receipt(path, declared) == selected["sha256"]
+    assert _verified_calendar_input_digest(path) == selected["sha256"] != old_calendar
+    with pytest.raises(ValueError, match="canonical summary"):
+        _verified_public_feature_receipt(path, legacy)
+    with pytest.raises(ValueError, match="canonical summary"):
+        _verified_public_feature_receipt(path, {**declared, "size": declared["size"] + 1})
 
 
 def context(tmp_path):

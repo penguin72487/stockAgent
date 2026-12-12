@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from stockagent.data.working_parquet import path_exists
+
 import json
 from types import SimpleNamespace
 
-import polars as pl
+from stockagent.data import polars_io as pl
 import pyarrow as pa
-import pyarrow.parquet as pq
+from stockagent.data import parquet_io as pq
 import pytest
 
 from downloader import download_bybit_perp_daily as bybit
@@ -288,7 +290,7 @@ def test_split_folds_real_hot_tail_and_preserves_its_middle_overrides(tmp_path, 
     ])
     assert result.status == "updated" and result.rows == 43
     assert pl.read_parquet(output).equals(expected)
-    assert not tail.exists()
+    assert pl.read_parquet(tail).is_empty()
 
 
 def test_split_launch_between_minutes_never_accepts_prelaunch_candle(tmp_path, monkeypatch):

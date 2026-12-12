@@ -15,7 +15,10 @@ from stockagent.data_sync.desync_snapshots import SnapshotError
 
 
 @pytest.fixture(autouse=True)
-def isolated_physical_capacity(monkeypatch):
+def isolated_physical_capacity(tmp_path, monkeypatch):
+    from stockagent.data_sync import workspace_volume
+
+    monkeypatch.setattr(workspace_volume, 'ENROLLMENT', tmp_path / 'absent-workspace-enrollment.json')
     monkeypatch.setattr(native, "admit_workspace", lambda *_: {})
 
 
@@ -40,10 +43,10 @@ def test_inventory_uses_existing_native_adapter_only_for_large_enrolled_D(tmp_pa
     digest = hashlib.sha256(payload).hexdigest()
     # Byte-reader internals are independently tested below. This dispatch test
     # substitutes only that verified boundary, without allocating a large file.
-    descriptor = {'bytes': 8 * 1024**2 if large else 1, 'sha256': digest,
+    descriptor = {'bytes': 8 * 1024**2 if large else len(payload), 'sha256': digest,
                   'relpath': 'objects/inventories/aa/test.jsonl.gz'}
     manifest = {'archive': {'inventory': descriptor}}
-    monkeypatch.setattr(packed, '_path_under', lambda *_: path)
+    monkeypatch.setattr(packed, '_read_object_path', lambda *_: path)
     real_is_file = Path.is_file
     marker = Path('/srv/stockagent-packed/.stockagent-d-primary')
     monkeypatch.setattr(Path, 'is_file', lambda value: True if value == marker else real_is_file(value))
@@ -60,10 +63,10 @@ def test_inventory_uses_existing_native_adapter_only_for_large_enrolled_D(tmp_pa
     rows = packed._load_inventory(Path(root), manifest)
     assert rows == [{'path': 'raw/values.parquet', 'kind': 'file'}]
     assert bool(native_calls) is use_native
-    assert hashes == ([] if use_native else [path])
+    assert hashes == ([] if use_native or not large else [path])
     if use_native:
         assert native_calls == [(path, {'bytes': descriptor['bytes'], 'sha256': digest},
-                                 {'enabled': True, 'prefer_memory': False})]
+                                 {'enabled': True})]
 
 
 def test_native_pack_sha_precedes_zip_and_scratch_is_unlinked(tmp_path, monkeypatch):
@@ -71,7 +74,8 @@ def test_native_pack_sha_precedes_zip_and_scratch_is_unlinked(tmp_path, monkeypa
     monkeypatch.setattr(packed.shutil, "disk_usage", lambda _: SimpleNamespace(free=64 * 1024**3))
     calls = []
     @contextmanager
-    def reader(source):
+    def reader(source, *, expected_bytes):
+        assert expected_bytes == item['bytes']
         calls.append(source)
         with source.open("rb") as handle:
             yield handle
@@ -85,11 +89,53 @@ def test_native_pack_sha_precedes_zip_and_scratch_is_unlinked(tmp_path, monkeypa
     assert source.closed and calls == [path] and path.exists()
 
 
+def test_enrolled_e_readback_spends_a_lease_only_while_scratch_exists(tmp_path, monkeypatch):
+    from stockagent.data_sync import workspace_volume
+    from stockagent.data_sync.completed_forward_capacity import CapacityDeferred
+
+    path, item = sample(tmp_path)
+    workspace_volume.ENROLLMENT.touch()
+    monkeypatch.setattr(workspace_volume, 'path', lambda *_a, **_kw: tmp_path)
+    events = []
+
+    @contextmanager
+    def reserve(amount, **_options):
+        assert amount == item['bytes']
+        events.append('reserved')
+        try:
+            yield
+        finally:
+            events.append('released')
+
+    @contextmanager
+    def reader(source, *, expected_bytes):
+        assert events == ['reserved']
+        with source.open('rb') as stream:
+            yield stream
+
+    monkeypatch.setattr(workspace_volume, 'reserve_write', reserve)
+    monkeypatch.setattr(native, 'binary_reader', reader)
+    with packed._native_pack_source(path, item, enabled=True) as source:
+        with zipfile.ZipFile(source) as archive:
+            assert archive.testzip() is None
+        assert events == ['reserved']
+    assert source.closed and events == ['reserved', 'released']
+
+    def defer(*_a, **_kw):
+        raise CapacityDeferred('filesystem_headroom_exhausted')
+
+    monkeypatch.setattr(workspace_volume, 'reserve_write', defer)
+    monkeypatch.setattr(native, 'hash_file', lambda _: item['sha256'])
+    with packed._native_pack_source(path, item, enabled=True) as source:
+        assert source == path
+
+
 def test_native_pack_rejects_corrupt_native_pipe_before_zip(tmp_path, monkeypatch):
     path, item = sample(tmp_path)
     monkeypatch.setattr(packed.shutil, "disk_usage", lambda _: SimpleNamespace(free=64 * 1024**3))
     @contextmanager
-    def corrupt(_):
+    def corrupt(_, *, expected_bytes):
+        assert expected_bytes == item['bytes']
         yield io.BytesIO(b"x" * item["bytes"])
     monkeypatch.setattr(native, "binary_reader", corrupt)
     with pytest.raises(SnapshotError, match="checksum"):
@@ -107,13 +153,51 @@ def test_native_pack_checks_ram_disk_reserve_and_mutation(tmp_path, monkeypatch)
             assert archive.read("tiny/a.json") == b'{"value":1}'
     monkeypatch.setattr(packed.shutil, "disk_usage", lambda _: SimpleNamespace(free=64 * 1024**3))
     @contextmanager
-    def reader(source):
+    def reader(source, *, expected_bytes):
+        assert expected_bytes == item['bytes']
         with source.open("rb") as handle:
             yield handle
     monkeypatch.setattr(native, "binary_reader", reader)
     with pytest.raises(SnapshotError, match="changed during"):
         with packed._native_pack_source(path, item, enabled=True):
             os.utime(path, ns=(1, 1))
+
+
+@pytest.mark.parametrize('condition', ['unavailable', 'failed_after_read', 'wrong_digest', 'outside'])
+def test_mounted_pack_reader_requires_pre_read_bridge_failure_and_exact_object(tmp_path, monkeypatch, condition):
+    root = tmp_path/'original-cold'
+    directory = root/'objects'/'packs' if condition != 'outside' else tmp_path/'unrelated'
+    directory.mkdir(parents=True)
+    path, item = sample(directory)
+    monkeypatch.setattr(packed, '_NATIVE_IMMUTABLE_ROOTS', {root})
+    checked = []
+    monkeypatch.setattr(packed, '_check_native_pack_read_authority', checked.append)
+    monkeypatch.setattr(packed, '_native_pack_buffer_allowed', lambda *_: True)
+    monkeypatch.setattr(native, 'admit_workspace', lambda *_: None)
+
+    @contextmanager
+    def bridge(selected, *, expected_bytes):
+        assert selected == path and expected_bytes == item['bytes']
+        if condition == 'failed_after_read':
+            with path.open('rb') as handle:
+                yield handle
+        raise SnapshotError(native._NO_INTEROP_MESSAGE)
+
+    monkeypatch.setattr(native, 'binary_reader', bridge)
+    if condition == 'unavailable':
+        with packed._native_pack_source(path, item, enabled=True) as source:
+            with zipfile.ZipFile(source) as archive:
+                assert archive.read('tiny/a.json') == b'{"value":1}'
+        assert checked == [root,root]
+    else:
+        if condition == 'wrong_digest':
+            item['sha256'] = '0'*64
+        with pytest.raises(SnapshotError, match={
+                'failed_after_read': 'native file I/O not started', 'wrong_digest': 'checksum',
+                'outside': 'original immutable D object'}[condition]):
+            with packed._native_pack_source(path, item, enabled=True):
+                pytest.fail('an unverified object was exposed')
+        assert checked == ([root,root] if condition == 'wrong_digest' else [])
 
 
 @pytest.mark.parametrize("problem", [None, "corrupt", "changed-during-hash", "changed-during-use"])

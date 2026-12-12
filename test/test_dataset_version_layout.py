@@ -61,7 +61,7 @@ def test_source_catalog_has_only_explicit_v3_opt_in_without_enabling_private_pub
         expected = ({"file_chunk_bytes": 8 * 1024**2} if names or "file_chunk_bytes" in entry else {})
         legacy = ({"file_chunk_bytes": entry["file_chunk_bytes"]} if "file_chunk_bytes" in entry else {})
         if entry.get('reader_contract') == 'packed-v3-content-alias':
-            assert entry['dataset'] == 'tw-index-futures' and 'file_chunk_bytes' in entry
+            assert 'publication_family' not in entry and 'file_chunk_bytes' in entry
             expected['allow_content_alias_v3'] = legacy['allow_content_alias_v3'] = True
         assert options == expected
         assert publication_version_options(layout_repo, entry, reader_contract="packed-v1") == legacy
@@ -77,7 +77,7 @@ def test_actual_source_entries_are_enrolled_without_enrolling_artifact_families(
         options = publication_version_options(layout_repo, entry, reader_contract=None)
         expected = ({"file_chunk_bytes": 8 * 1024**2} if "publication_family" not in entry else {})
         if entry.get('reader_contract') == 'packed-v3-content-alias':
-            assert entry['dataset'] == 'tw-index-futures'
+            assert 'publication_family' not in entry and 'file_chunk_bytes' in entry
             expected['allow_content_alias_v3'] = True
         assert options == expected
 
@@ -324,7 +324,7 @@ def test_existing_publisher_can_read_back_all_root_layout_without_creating_versi
     output = json.loads(capsys.readouterr().out)
     assert output["root_count"] == 1
     row = output["roots"][0]
-    assert row["native_layout"] == "content_addressed_whole_table_revisions"
+    assert row["native_layout"] == "ordered_general_row_parts_and_retained_original_streams"
     assert row["native_workspace_migrated"] is False
     assert row["shared_v2_head_observed"] is False
 

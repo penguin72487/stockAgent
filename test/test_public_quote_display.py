@@ -215,6 +215,24 @@ def test_owner_reports_do_not_invent_fills_or_clocks(change):
     assert policy.transaction_report_price(row, "entry_price", row["entry_price"], record_kind="paper_position", now=NOW) is None
 
 
+def test_subscription_capacity_paper_proxy_is_not_permission_to_republish_a_quote():
+    from stockagent.live.tw_day_trade_simulation import CAPACITY_OPEN_ENTRY_PROXY_CONTRACT
+    from stockagent.live.public_dashboards import _scrub_public_value
+
+    policy = quotes.PublicQuoteDisplayPolicy(paper_transaction_reports=True)
+    position = paper_position(entry_price_source=CAPACITY_OPEN_ENTRY_PROXY_CONTRACT,
+                              entry_open_capacity_proxy_shares=1000)
+    fill = {"symbol": "2330", "quantity": 1000, "simulation_only": True, "status": "filled",
+            "event_kind": "fill", "fill_at": position["entry_at"],
+            "fill_contract": CAPACITY_OPEN_ENTRY_PROXY_CONTRACT,
+            "entry_capacity_proxy_evidence": {"source_available_by": position["entry_at"]}}
+    assert policy.transaction_report_price(position, "entry_price", position["entry_price"],
+                                           record_kind="paper_position", now=NOW) is None
+    assert policy.transaction_report_price(fill, "price", position["entry_price"],
+                                           record_kind="paper_event", now=NOW) is None
+    assert "entry_capacity_proxy_evidence" not in _scrub_public_value(fill)
+
+
 @pytest.mark.parametrize("field", ["bid", "ask", "last_mark_price", "open", "close", "sizing_open_price",
                                     "take_profit_price", "order_limit_price", "price"])
 def test_own_transaction_report_is_not_a_blanket_quote_grant(field):

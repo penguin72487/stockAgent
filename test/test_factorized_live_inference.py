@@ -38,6 +38,70 @@ def assert_tree_bits(a, b):
         assert a == b
 
 
+@pytest.mark.parametrize("device_name", ["cpu", "cuda"])
+def test_resident_exact_forward_only_reuses_unchanged_factorized_model_inputs(tmp_path, monkeypatch, device_name):
+    from types import SimpleNamespace
+    from stockagent.live import signal_engine as engine
+
+    panel, path, _ = example(tmp_path)
+    attach_factorized_features(panel, path, host_cache_bytes=4096)
+    panel.features.base.setflags(write=False)
+    panel.features._live_prepared_packet_owner = True
+    view = FactorizedDateView(panel.features, [1, 3, 4, 5, 6])
+    window = FactorizedLiveWindow(view, 1, 5)
+    if device_name == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    device = torch.device(device_name)
+    model = make_model().to(device)
+    mask = np.array([True, False, True])
+    monkeypatch.setattr(engine, "_cached_live_model", lambda **_: (model, True))
+    monkeypatch.setattr(engine, "resolve_device", lambda _: device)
+    forwards = []
+    def real_forward(*args, **kwargs):
+        forwards.append(1)
+        return call_model(*args, **kwargs)
+    monkeypatch.setattr(engine, "call_model", real_forward)
+    def run(overlay, active=mask, source=window):
+        spans = {}
+        output, raw, model_hit, disk = engine._live_forward_outputs(
+            config=SimpleNamespace(trading=SimpleNamespace(execution_mode="tw_day_trade")),
+            config_path="unused", checkpoint=path, checkpoint_key="immutable", state_dict={},
+            panel=panel, x_np=source.with_last_feature(1, overlay), mask_np=active,
+            runtime_device=device, amp_dtype=None, non_blocking=False, include_unconstrained=False,
+            completed_cache=False, panel_idx=6, source_fingerprint=None, factorized_reuse_telemetry=spans)
+        assert model_hit and raw is disk is None
+        return output, spans
+    values = [-.02, -0., .025]
+    first, first_spans = run(values)
+    second, same = run(values.copy())
+    assert len(forwards) == 1 and not first_spans["hit"] and same["hit"]
+    assert first_spans["opening_pair_input"] == same["opening_pair_input"]
+    assert set(same["source_aux_fields"]) > set(first[2])
+    assert_tree_bits(first, second)
+    with torch.inference_mode():
+        uncached = call_model(model, window.with_last_feature(1, values),
+            torch.from_numpy(mask).unsqueeze(0).to(device), return_aux=True, materialize_candle_aux=False)
+        projected = engine._completed_signal_projection(uncached)["output"]
+        assert_tree_bits(second, engine._materialize_live_output_cpu(projected))
+    with torch.inference_mode():
+        first[0].fill_(1)
+    third, _ = run(values)
+    assert_tree_bits(second, third)
+    _, with_overlay = run([-.02, 0., .025])  # signed zero is intentionally not merged
+    _, with_mask = run([-.02, 0., .025], np.ones(3, dtype=bool))
+    assert not with_overlay["hit"] and not with_mask["hit"]
+    assert with_overlay["opening_pair_input"]["fixed_inputs"] == same["opening_pair_input"]["fixed_inputs"]
+    assert with_overlay["opening_pair_input"]["overlay"] != same["opening_pair_input"]["overlay"]
+    assert with_mask["opening_pair_input"]["fixed_inputs"] != with_overlay["opening_pair_input"]["fixed_inputs"]
+    changed_date = FactorizedLiveWindow(FactorizedDateView(panel.features, [1, 2, 4, 5, 6]), 1, 5)
+    assert not run([-.02, 0., .025], np.ones(3, dtype=bool), changed_date)[1]["hit"]
+    with torch.no_grad():
+        next(model.parameters()).add_(0.001)
+    assert not run([-.02, 0., .025], np.ones(3, dtype=bool), changed_date)[1]["hit"]
+    assert len(forwards) == 5
+    assert not view.rows.flags.writeable
+
+
 @pytest.mark.parametrize("ready", [False, True])
 def test_device_timing_observes_without_waiting_or_claiming_enqueue_completion(ready):
     from types import SimpleNamespace

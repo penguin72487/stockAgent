@@ -39,7 +39,8 @@ run_fintech_python() {{
     assert (tmp_path / 'initialization-order').read_text().splitlines() == expected
     if identity_exit == 0:
         assert (tmp_path / 'dispatch.argv').read_text().splitlines() == [
-            'scripts/maintain_cold_tiers.py', '--apply', '--seed-existing', '--yield-to-migration']
+            'scripts/maintain_cold_tiers.py', '--apply', '--seed-existing', '--yield-to-migration',
+            '--fund-archive-returns']
     else:
         assert not (tmp_path / 'dispatch.argv').exists()
 
@@ -291,6 +292,34 @@ def test_shared_publisher_defers_physical_encoding_and_releases_partial_owners(e
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def test_private_capacity_wave_can_share_public_read_lock_only_for_scoped_objects(environment):
+    root, _, _ = environment
+    public = root / ".local-state/locks/publish-retention-global.lock"
+    private = root / tiers.PRIVATE_PREFIX / ".local-state/locks/publish-retention-global.lock"
+    private.parent.mkdir(parents=True)
+    private.touch()
+    item = {"path": blob(root, b"closed", private=True), "device": 1, "inode": 2, "mode": 3,
+            "bytes": 6, "mtime": 1, "state": "ready"}
+    with public.open('r+') as publisher, private.open('r+') as consumer:
+        fcntl.flock(publisher, fcntl.LOCK_SH)
+        with tiers.publication_window([item]):
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(consumer, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        for wave in ([{'path': item['path']}], [item, {'path': blob(root, b'ordinary')}]):
+            with pytest.raises(tiers.ColdTierOwnerBusy, match='public_publisher'):
+                with tiers.publication_window(wave):
+                    pytest.fail('unscoped wave entered')
+        fcntl.flock(consumer, fcntl.LOCK_SH)
+        with pytest.raises(tiers.ColdTierOwnerBusy, match='private_publisher'):
+            with tiers.publication_window([item]):
+                pytest.fail('active private reader')
+        fcntl.flock(consumer, fcntl.LOCK_UN)
+        fcntl.flock(publisher, fcntl.LOCK_EX)
+        with pytest.raises(tiers.ColdTierOwnerBusy, match='public_publisher'):
+            with tiers.publication_window([item]):
+                pytest.fail('active retirement')
+
+
 def test_physical_encoding_excludes_shared_readers_and_retirement(environment, monkeypatch):
     root, policy, path = environment
     name = blob(root, b"x"*2*1024**2)
@@ -446,17 +475,18 @@ def test_missing_cohort_does_not_block_other_stable_objects(environment, monkeyp
     (root/missing).unlink()  # Simulate a pre-existing unavailable object.
     monkeypatch.setattr(tiers, "native_compress", verified_native)
     result = tiers.cycle(policy, policy_path=path, apply=True, force_window=True)
-    assert result["state"] == "partial_failures_preserved"
-    assert result["failed_intents"] == result["objects_completed"] == 1
+    assert result["state"] == "bounded_cycle_complete"
+    assert result["failed_intents"] == 0
+    assert result["objects_completed"] == result["deferred_missing_members"] == 1
     incoming = list((Path(policy["state_root"])/"incoming").glob("*.json"))
     assert len(incoming) == 1 and tiers.read_intent(incoming[0])["objects"] == [missing]
-    failure = tiers.read_document(Path(policy["state_root"])/"failures"/incoming[0].name)
-    assert failure["cohort_acknowledged"] is False
-    assert failure["original_objects_deleted"] == 0
+    progress = tiers.read_document(Path(policy["state_root"])/"work"/incoming[0].name)
+    assert not progress["completed"] and progress["deferred_missing_members"] == 1
+    assert result["original_objects_deleted"] == 0
     assert (root/good).read_bytes() == b"y"*2*1024**2
 
 
-def test_failed_intent_attempts_have_a_bound_even_without_payloads(environment, monkeypatch):
+def test_deferred_intents_keep_a_bounded_fair_cursor_even_without_payloads(environment, monkeypatch):
     root, policy, path = environment
     for i in range(3):
         name = blob(root, bytes([i])*2*1024**2)
@@ -465,8 +495,36 @@ def test_failed_intent_attempts_have_a_bound_even_without_payloads(environment, 
     policy["maximum_cycle_objects"] = 1
     monkeypatch.setattr(tiers, "native_compress", lambda *_: pytest.fail("missing objects cannot be encoded"))
     result = tiers.cycle(policy, policy_path=path, apply=True, force_window=True)
-    assert result["intent_waves_attempted"] == result["failed_intents"] == 1
-    assert len(list((Path(policy["state_root"])/"incoming").glob("*.json"))) == 3
+    state = Path(policy["state_root"])
+    assert result["intent_waves_attempted"] == result["deferred_missing_members"] == 1
+    assert result["state"] == "waiting_local_objects" and result["failed_intents"] == 0
+    visited = [tiers.read_document(state/"queue-cursor.json")["name"]]
+    for _ in range(2):
+        tiers.cycle(policy, policy_path=path, apply=True, force_window=True)
+        visited.append(tiers.read_document(state/"queue-cursor.json")["name"])
+    assert len(set(visited)) == 3
+    assert len(list((state/"incoming").glob("*.json"))) == 3
+
+
+def test_missing_member_in_same_intent_resumes_after_materialization(environment, monkeypatch):
+    root, policy, enrollment = environment
+    names = sorted(blob(root, bytes([n])*2*1024**2) for n in range(3))
+    missing, present = names[0], names[1:]
+    body = (root/missing).read_bytes()
+    enqueue(environment,names)
+    (root/missing).unlink()
+    monkeypatch.setattr(tiers, "native_compress", verified_native)
+    result = tiers.cycle(policy, policy_path=enrollment, apply=True, force_window=True)
+    state = Path(policy["state_root"])
+    intent = next((state/"incoming").glob("*.json"))
+    progress = tiers.read_document(state/"work"/intent.name)
+    assert set(progress["completed"]) == set(present)
+    assert result["deferred_missing_members"] == 1 and not (state/"cold"/intent.name).exists()
+    (root/missing).write_bytes(body)
+    os.utime(root/missing,(0,0))
+    done = tiers.cycle(policy, policy_path=enrollment, apply=True, force_window=True)
+    assert done["objects_completed"] == 1 and done["deferred_missing_members"] == 0
+    assert set(tiers.read_document(state/"cold"/intent.name)["proof"]["completed"]) == set(names)
 
 
 def test_fifo_or_redirected_control_document_is_rejected_without_blocking(tmp_path):

@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import csv
 from datetime import date
+import hashlib
+import json
 import math
 from pathlib import Path
 import zipfile
 
 import pyarrow.parquet as pq
+import pytest
 
 from scripts.download_taifex_option_daily_history import (
     _builder_fingerprint,
@@ -24,6 +27,7 @@ from stockagent.data.tw_index_futures import (
     build_taifex_index_futures_day_session,
 )
 from stockagent.data.tw_index_options_daily import (
+    _checked_projection_read,
     _read_txo_rows,
     build_taifex_opening_atm_straddles,
     build_taifex_monthly_atm_straddles,
@@ -34,6 +38,31 @@ from stockagent.data.tw_index_options_daily import (
     load_taifex_tx_opening_reference,
     load_taifex_weekly_atm_straddles,
 )
+
+
+def test_atm_reader_rejects_a_partially_replaced_committed_generation(tmp_path):
+    payload = tmp_path / 'monthly_opening_atm_pairs.parquet'
+    payload.write_bytes(b'new generation from failed normalization')
+    (tmp_path / 'manifest.json').write_text(json.dumps({
+        'status': 'complete', 'normalized_path': str(payload),
+        'normalized_sha256': hashlib.sha256(b'previous generation').hexdigest()}))
+    with pytest.raises(ValueError, match='differs from its committed manifest'):
+        load_taifex_monthly_atm_straddles(payload)
+
+
+@pytest.mark.parametrize('changed', ['payload', 'manifest'])
+def test_projection_reader_fences_changes_during_decode(tmp_path, changed):
+    payload = tmp_path / 'chain.parquet'
+    payload.write_bytes(b'committed payload')
+    manifest = tmp_path / 'manifest.json'
+    manifest.write_text(json.dumps({'status': 'complete',
+        'full_chain_path': '/old/host/chain.parquet',
+        'full_chain_sha256': hashlib.sha256(payload.read_bytes()).hexdigest()}))
+    with _checked_projection_read(payload, 'full_chain'):
+        assert payload.read_bytes() == b'committed payload'
+    with pytest.raises(ValueError, match='changed during read'):
+        with _checked_projection_read(payload, 'full_chain'):
+            (payload if changed == 'payload' else manifest).write_bytes(b'changed')
 
 
 def test_atm_source_cache_matches_direct_and_invalidates_affected_futures(tmp_path: Path) -> None:
@@ -295,6 +324,33 @@ def test_full_chain_rejects_traded_series_after_nominal_expiry(tmp_path: Path) -
         build_taifex_option_full_chain([source], futures, target, series_scope="weekly")
     assert not target.exists()
     assert not target.with_suffix(".parquet.tmp").exists()
+
+
+def test_full_chain_stream_reuses_payload_and_its_training_reader_accepts_sealed_parts(tmp_path):
+    from stockagent.data.partitioned_parquet import ParquetSource
+    from stockagent.data.tw_index_options_daily import load_taifex_option_full_chain
+    futures = _futures(tmp_path)
+    source = tmp_path / 'one.csv'
+    _write(source, _OPTION_HEADER, [
+        _option_row('2025/01/02', '202501', 20200, right, 100, 110)
+        for right in ('買權', '賣權')])
+    reference = load_taifex_tx_opening_reference(futures)
+    shards, _ = _prepare_full_chain_shards(
+        [{'path': str(source), 'sha256': sha256_path(source)}], reference,
+        tmp_path/'cache', scope='monthly', builder_fingerprint=_builder_fingerprint())
+    target = tmp_path/'chain.parquet.manifest.json'
+    sealed = _merge_full_chain_shards(shards, target, scope='monthly',
+        futures_reference=reference, incremental=True)
+    with ParquetSource(sealed) as snapshot:
+        assert snapshot.rows == 2
+        member = snapshot.members[0]
+        generation = member.stat().st_mtime_ns
+    loaded = load_taifex_option_full_chain(sealed, expected_series_scope='monthly',
+                                         panel_dates=['2025-01-02'])
+    assert len(loaded.slot_indices) == 2
+    assert _merge_full_chain_shards(shards, target, scope='monthly',
+        futures_reference=reference, incremental=True) == sealed
+    assert member.stat().st_mtime_ns == generation
 
 
 _FUTURES_HEADER = [

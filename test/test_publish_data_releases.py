@@ -27,6 +27,27 @@ from stockagent.data_sync.packed_snapshots import (
 )
 
 
+@pytest.mark.parametrize('dataset,folder', [('tw-minute-source-cold', 'shioaji_1m'),
+                                             ('tw-minute-train', 'research_dataset')])
+def test_minute_publisher_checks_the_mounted_D_before_source_locks(monkeypatch, dataset, folder):
+    from types import SimpleNamespace
+    from stockagent.data_sync import cold_primary, dataset_migration
+    module = _module()
+    root = Path('/srv/stockagent-packed')
+    entry = {'dataset': dataset, 'source': 'data_tw_minute/' + folder, 'publish': True}
+    checked = []
+    monkeypatch.setattr(cold_primary, '_check_d_primary_mount', checked.append)
+    monkeypatch.setattr(dataset_migration, '_source_cold_minimum', lambda _: 12345)
+    monkeypatch.setattr(module.shutil, 'disk_usage', lambda _: SimpleNamespace(free=12345))
+    monkeypatch.setattr(module, '_publication_source_locks', lambda *_a, **_k: pytest.fail('premature lock'))
+    with pytest.raises(dataset_migration._PublicationObjectCapacity):
+        module._publish_entry(entry, argparse.Namespace(), root)
+    assert checked == [root]
+    assert not module._minute_publication_budget({**entry, 'source':'another-tree'}, root)
+    monkeypatch.setattr(module.shutil, 'disk_usage', lambda _: SimpleNamespace(free=12346))
+    assert module._minute_publication_budget(entry, root)
+
+
 def test_writer_gate_uses_script_argv_not_waiting_shell_text():
     module = _module()
     entry = {"active_process_substrings": ["download_tw_corporate_action_entitlements.py"]}
@@ -331,7 +352,8 @@ def test_bybit_release_keeps_data_but_excludes_rebuildable_panel_cache(
     )
     runner = (catalog.parents[2] / "downloader/run_daily_all_markets.sh").read_text()
     assert "artifacts/daily_downloader/bybit_source_publish.lock" in runner
-    assert 'flock -w 180 "$bybit_lock_fd"' in runner
+    assert 'CRYPTO_SOURCE_LOCK_TIMEOUT_SECONDS="${CRYPTO_SOURCE_LOCK_TIMEOUT_SECONDS:-180}"' in runner
+    assert 'flock -E 75 -w "$CRYPTO_SOURCE_LOCK_TIMEOUT_SECONDS" "$bybit_lock_fd"' in runner
 
     source = tmp_path / "data_bybit"
     daily = source / "perpetual_daily"
@@ -1337,3 +1359,32 @@ def test_finlab_native_reuse_dispatch_is_narrow_and_uses_the_original_publisher(
     assert len(calls) == 1 and calls[0][0][:3] == (Path(root), dataset, source)
     assert calls[0][1].get('d_primary_native_chunk_reuse', False) is enabled
     assert calls[0][1].get('d_primary_native_chunk_reuse_pipeline', False) is enabled
+
+
+@pytest.mark.parametrize('canonical', [True, False])
+def test_scheduled_tw_cold_publisher_admits_each_object_through_the_physical_writer(tmp_path, monkeypatch, canonical):
+    from contextlib import nullcontext
+    from stockagent.data_sync import dataset_migration, parquet_publication
+    module = _module()
+    source = _source(tmp_path, '2026-08-18')
+    entry = {**_entry(source), 'dataset':'tw-public', 'loose_threshold_mib':8, 'pack_buckets':1}
+    if canonical:
+        entry['source'] = '/srv/stockagent-live/data_tw_public'
+    monkeypatch.setattr(module, '_publication_source_locks', lambda *a, **kw: nullcontext(
+        {'primary_fd':None, 'native_lock_fds':()}))
+    monkeypatch.setattr(module, '_status', lambda *a, **kw: {'publish_ready': True, 'source_freshness': None})
+    from types import SimpleNamespace
+    monkeypatch.setattr(parquet_publication, 'ParquetPublicationSnapshot',
+                        lambda *a, **kw: SimpleNamespace(applicable=False, metadata={}))
+    calls = []
+    monkeypatch.setattr(module, 'publish_packed_snapshot', lambda *a, **kw: calls.append(kw))
+    sentinel = object()
+    monkeypatch.setattr(dataset_migration, '_publication_write_admission',
+                        lambda size, **kw: sentinel if size == 456 else pytest.fail('wrong allocation'))
+    cold = Path('/srv/stockagent-packed')
+    args = module.build_parser().parse_args(['publish', 'tw-public', '--sync-root', str(cold), '--node-id', 'fixture'])
+    module._publish_entry(entry, args, cold)
+    if canonical:
+        assert calls[0]['write_admission'](456) is sentinel
+    else:
+        assert 'write_admission' not in calls[0]

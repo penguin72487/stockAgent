@@ -20,6 +20,62 @@ from downloader.common import provider_rate_limit
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_indexed_usdc_uses_directional_fallback_and_finishes_full_pages(monkeypatch):
+    from scripts import recover_usdc_issuance_history as recovery
+
+    monkeypatch.setattr(recovery, 'INDEX_PAGE_ROWS', 2)
+    address = '0x' + 'f' * 64
+    topic = recovery.TRANSFER
+    zero = recovery.ZERO
+
+    def event(index, topics):
+        return dict(address=recovery.USDC, topics=topics, blockNumber='0x5', logIndex=hex(index),
+                    blockHash='0x' + '1' * 64, transactionHash='0x' + '2' * 64, data='0x' + '0' * 63 + 'f')
+
+    mint = [event(0, [topic, zero, address]), event(1, [topic, zero, address])]
+    burn = [event(2, [topic, address, zero])]
+    foreign = event(3, ['0x' + '3' * 64, address, zero])
+    replies = iter([[*burn, foreign], mint, [], burn])
+    queries = []
+
+    def fetch(**params):
+        queries.append(params)
+        return next(replies), Path(str(len(queries)))
+
+    index = object.__new__(recovery.Explorer)
+    index.fetch = fetch
+    events, evidence = index.events(5, 6)
+    assert [entry[2] for entry in events.values()] == ['mint', 'mint', 'burn']
+    assert [query['page'] for query in queries] == [1, 1, 2, 1]
+    assert all(query['topic0'] == topic and query['toBlock'] == 5 for query in queries)
+    assert len(evidence) == 4
+
+
+def test_retired_etf_filer_uses_official_cik_without_reassigning_reused_ticker(tmp_path):
+    from downloader import download_crypto_etf_history as etf
+
+    historical = {"cik": 1868282, "name": "Osprey Solana Trust",
+                  "filing_index_url": "https://www.sec.gov/Archives/edgar/data/1868282/000149315226041230/0001493152-26-041230-index.htm"}
+    fund = {"ticker": "OSOL", "asset": "SOL", "issuer": "Osprey", "historical_sec_filer": historical}
+
+    class Client:
+        def get(self, url, **kwargs):
+            if url.endswith("company_tickers.json"):
+                return b'{"0":{"ticker":"OSOL","cik_str":123,"title":"New ticker owner"}}', None
+            return b'{"cik":"0001868282","name":"Different filing entity"}', None
+
+    config = {"company_tickers_url": "https://www.sec.gov/files/company_tickers.json",
+              "submissions_url_template": "https://data.sec.gov/submissions/CIK{cik10}.json"}
+    entities, missing, requests = etf._resolve_sec_entities(Client(), tmp_path, config, [fund], "tester")
+    assert not missing and requests == 1
+    assert entities[0]["cik"] == historical["cik"]
+    assert entities[0]["historical_sec_filer"] == historical
+    with pytest.raises(ValueError, match="does not match the official submissions response"):
+        etf._sec_entity(Client(), tmp_path, config, **entities[0], user_agent="tester",
+                        download_documents=False, max_documents=0)
+    assert not (tmp_path / "normalized").exists()
+
+
 def test_dune_contracts_are_versioned_and_bound_to_three_active_cex_labels() -> None:
     contracts = dune._load_contracts(
         ROOT / "configs/dune_crypto_queries.json",
@@ -42,6 +98,27 @@ def test_dune_contracts_are_versioned_and_bound_to_three_active_cex_labels() -> 
     lowered = cex.sql.lower()
     assert all(name in lowered for name in ("binance", "okx", "bybit"))
     assert all(name not in lowered for name in ("coinbase", "kraken", "bitfinex", "hyperliquid"))
+
+
+def test_dune_old_window_keeps_its_observed_end_and_does_not_reuse_unbound_query(tmp_path):
+    contract = dune._load_contracts(ROOT / "configs/dune_crypto_queries.json", selected=None)[0]
+    partition = dune.Partition(contract, date(2026, 1, 1), date(2026, 4, 1))
+    binding = dict(query_id=contract.query_id, sql_sha256=contract.sql_sha256,
+                   contract_id=contract.query_id, dune_query_id=contract.dune_query_id,
+                   partition_id=partition.partition_id, window_start=partition.start.isoformat(),
+                   window_end_exclusive="2026-03-30")
+    done = dune._parquet_path(tmp_path, partition)
+    done.parent.mkdir(parents=True)
+    pl.DataFrame({"_dune_contract_id": [contract.query_id]}).write_parquet(done)
+    dune._atomic_json(dune._receipt_path(tmp_path, partition), {
+        **binding, "status": "complete", "completed_at_utc": "2026-03-31T00:00:00+00:00",
+    })
+    assert dune._partition_due(tmp_path, partition, force=False, today=date(2026, 11, 24))
+    dune._atomic_json(dune._execution_state_path(tmp_path, partition), {
+        **binding, "status": "submitted", "execution_id": "older-window",
+    })
+    with pytest.raises(dune.DuneExecutionUnconfirmed, match="exact window"):
+        dune._run_partition(None, tmp_path, partition)
 
 
 def test_dune_partition_validation_rejects_duplicate_and_out_of_window_rows() -> None:
@@ -173,6 +250,32 @@ def test_dune_subscription_tier_error_is_a_non_retryable_global_gate(
     with pytest.raises(dune.DuneSubscriptionBlocked, match="subscription"):
         client.execute("select 1", "small")
     assert calls == 1
+
+
+@pytest.mark.parametrize('status', [401, 403])
+def test_dune_denied_sql_access_is_a_gate_before_partition_fanout(tmp_path, monkeypatch, status):
+    calls = []
+
+    def reject(request, **_):
+        calls.append(request.full_url)
+        raise HTTPError(request.full_url, status, "denied", {}, BytesIO(b'private upstream body'))
+
+    monkeypatch.setattr(dune, "urlopen", reject)
+    monkeypatch.setattr(dune.SharedRateLimiter, "wait", lambda *args: None)
+    monkeypatch.setenv("DUNE_API_KEY", "fixture")
+    monkeypatch.setattr(dune, "parse_args", lambda: SimpleNamespace(
+        config=ROOT / "configs/dune_crypto_queries.json", output_dir=tmp_path, env_file=tmp_path / ".env",
+        queries=None, start_date=None, end_date="2026-12-05", force=False, max_partitions=3,
+        workers=3, max_retries=5, retry_base=0.1, poll_seconds=1, page_size=100,
+    ))
+    assert dune.main() == 0
+    summary = json.loads((tmp_path / "download_summary.json").read_bytes())
+    assert summary["state"] == "blocked" and summary["blocked_subscription_partitions"] == 3
+    refusal = next(row for row in summary["results"] if row["status"] == "blocked_subscription")
+    assert f"HTTP {status}" in refusal["message"] and "private upstream body" not in refusal["message"]
+    assert len(calls) == 1
+    assert dune.main() == 0
+    assert len(calls) == 1
 
 
 def test_crypto_etf_retries_remote_disconnect_without_dropping_source(
@@ -481,6 +584,90 @@ def test_ishares_holdings_and_bitwise_page_adapters_are_source_timestamped() -> 
     }
     assert bitwise.reserves[0]["ripcord"] is False
     assert "not independently" in bitwise.reserves[0]["definition"]
+
+
+@pytest.mark.parametrize("show_reserves", [False, True])
+def test_bitwise_current_public_page_preserves_dates_and_accounting_units(show_reserves):
+    fund = {"ticker": "BITB", "details": {"asOfDate": "2026-08-14", "netAssets": 100},
+            "navMarketPrice": {"chart": {"nav": [{"t": 1704844800000, "v": 25.0}]}},
+            "holdings": "$b:props:holdings"}
+    holdings = {"asOfDate": "2026-08-15", "basket": [{"ticker": "BTC", "name": "Bitcoin",
+                 "assetInTrust": 1.25, "weight": 1.0}]}
+    stream = "a:" + json.dumps({"fund": {"aggregate": fund}}) + "\nb:" + json.dumps(holdings) + "\n"
+    html = "".join("<script>self.__next_f.push(" + json.dumps([1, part]) + ")</script>"
+                   for part in (stream[:17], stream[17:])).encode()
+    if show_reserves:
+        html += b"""<section><h2>Proof of Reserves Transparency</h2>
+        <div>Data as of: 08/14/2026</div><div><span>Trust Net Assets</span><span>34,347 BTC</span></div>
+        <div><span>Bitcoin Reserve</span><span>34,348 BTC</span></div></section>
+        <section><h2>Holdings</h2><div>Data as of: 08/15/2026</div></section>"""
+
+    captured_at = "2026-08-17T00:00:00+00:00"
+    result = etf._parse_bitwise(
+        {"id": "bitwise_fixture", "provider": "Bitwise", "ticker": "BITB", "asset": "BTC"},
+        html, captured_at, "b" * 64,
+    )
+
+    if show_reserves:
+        assert result.result.status == "complete"
+        assert len(result.reserves) == 1
+        reserve = result.reserves[0]
+        assert reserve["snapshot_date"] == "2026-08-14"
+        assert reserve["snapshot_at_utc"] is None and reserve["ripcord"] is None
+        assert reserve["available_at_utc"] == captured_at
+        assert (reserve["reserve_asset_units"], reserve["nav_asset_units"]) == (34348.0, 34347.0)
+    else:
+        assert result.result.status == "degraded" and not result.reserves
+    assert result.daily_metrics[0]["event_date"] == "2024-01-10"
+    assert result.daily_metrics[0]["available_at_utc"] == captured_at
+    assert result.holdings[0]["as_of_date"] == "2026-08-15"
+    assert result.holdings[0]["quantity"] == 1.25 and result.holdings[0]["currency"] == "BTC"
+
+
+@pytest.mark.parametrize("other_fund", [False, True])
+def test_bitwise_component_chart_requires_one_identified_fund(other_fund):
+    observed = "2026-12-01T00:00:00+00:00"
+    fund = {"ticker": "BITB", "factSheetUrl": "https://fixture/bitb.pdf", "sections": []}
+    components = [fund, {"navSeries": [[1704844800000, 25]], "marketPriceSeries": [[1704844800000, 25.5]]},
+                  {"holdings": {"asOfDate": "2026-11-30", "basket": [{"ticker": "BTC", "weight": 1,
+                                                                         "assetInTrust": 1.25}]}}]
+    if other_fund:
+        components.append({**fund, "ticker": "ETHW"})
+    records = "".join(f"{i:x}:{json.dumps(component)}\n" for i, component in enumerate(components))
+    html = ("<script>self.__next_f.push(" + json.dumps([1, records]) + ")</script>").encode()
+    spec = {"id": "bitwise_fixture", "provider": "Bitwise", "ticker": "BITB", "asset": "BTC"}
+    if other_fund:
+        with pytest.raises(ValueError, match="unique"):
+            etf._parse_bitwise(spec, html, observed, "b" * 64)
+        return
+    frame = etf._parse_bitwise(spec, html, observed, "b" * 64)
+    assert [(r["metric"], r["value"]) for r in frame.daily_metrics] == [
+        ("nav_per_share", 25), ("market_price_per_share", 25.5)]
+    assert {r["available_at_utc"] for r in frame.daily_metrics} == {observed}
+    assert [(r["as_of_date"], r["quantity"], r["weight_percent"]) for r in frame.holdings] == [
+        ("2026-11-30", 1.25, 100)]
+    assert frame.result.status == "degraded" and not frame.reserves
+
+
+def test_no_new_issuer_rows_still_reports_the_retained_inventory(tmp_path):
+    path = tmp_path / "issuer_reserves.parquet"
+    rows = [{"snapshot_at_utc": "2026-08-17T00:00:00+00:00",
+             "observed_at_utc": "2026-08-17T01:00:00+00:00"}]
+
+    assert etf._upsert_rows(path, rows, ["snapshot_at_utc"]) == 1
+    assert etf._upsert_rows(path, [], ["snapshot_at_utc"]) == 1
+
+
+def test_reserve_upsert_preserves_existing_timestamps_and_distinct_dated_disclosures(tmp_path):
+    path = tmp_path / "issuer_reserves.parquet"
+    original = {"source_id": "bitwise", "ticker": "BITB", "snapshot_at_utc": "2026-08-17T00:00:00+00:00",
+                "observed_at_utc": "2026-08-17T01:00:00+00:00"}
+    etf._upsert_rows(path, [original], ["source_id", "ticker", "snapshot_at_utc"])
+    dates = [{**original, "snapshot_at_utc": None, "snapshot_date": day} for day in ("2026-08-18", "2026-08-19")]
+    keys = ["source_id", "ticker", "snapshot_at_utc", "snapshot_date"]
+    assert etf._upsert_rows(path, dates, keys) == 3
+    assert etf._upsert_rows(path, dates, keys) == 3
+    assert etf.read_frame(path).get_column("snapshot_date").drop_nulls().to_list() == ["2026-08-18", "2026-08-19"]
 
 
 @pytest.mark.parametrize("date_kind", ["text", "timestamp"])

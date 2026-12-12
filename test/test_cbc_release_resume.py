@@ -102,11 +102,20 @@ class _Provider:
 
 @pytest.fixture
 def archive_factory(tmp_path, monkeypatch):
+    from stockagent.data import working_parquet
+
+    def write_legacy(path, frame):
+        frame.write_parquet(path)
+        return path
+
     def create(*, raw_only=False):
         root = tmp_path / "data_tw_public"
         provider = _Provider(raw_only=raw_only)
         monkeypatch.setattr(money, "_fetch", provider.fetch)
-        with money._writer_lock(root):
+        # Legacy corruption and recovery tests bind raw Parquet bytes. The
+        # succeeding generation still uses the production incremental writer.
+        with money._writer_lock(root), monkeypatch.context() as legacy:
+            legacy.setattr(working_parquet, "write_working_parquet", write_legacy)
             summary = money.collect(root, workers=1, refresh_recent=0)
         assert summary["complete"] is True
         assert summary["scan_scope"] == "full_index"
@@ -129,6 +138,8 @@ def _retain_failure(root: Path) -> None:
 def test_full_failure_restart_uses_verified_checkpoint_and_only_recent_pages(
     archive_factory, monkeypatch,
 ):
+    from stockagent.data.partitioned_parquet import resolve_source
+
     fixture = archive_factory()
     root, provider = fixture.root, fixture.provider
     full = deepcopy(_read_state(root))
@@ -171,7 +182,7 @@ def test_full_failure_restart_uses_verified_checkpoint_and_only_recent_pages(
         money.LIST_URL.format(page=1), money.LIST_URL.format(page=2), provider.url(4),
     ]
     assert resumed["listing_receipts"][2] == full["listing_receipts"][2]
-    assert resumed["parquet_sha256"] == _sha(fixture.parquet)
+    assert resumed["parquet_sha256"] == _sha(resolve_source(fixture.parquet))
     assert _read_state(root)["complete"] is True
     assert "resume_checkpoint" not in _read_state(root)
     assert receipts.read_release_resume_state(root, DATASET) == resumed
@@ -529,6 +540,27 @@ def test_failed_current_with_nested_success_is_not_dashboard_or_audit_completion
     assert row["status"] == "degraded"
     assert row["publishable"] is False
     assert audit_one(fixture.root, DATASET)["coverage_complete"] is False
+
+
+def test_audit_reads_receipted_working_generation_with_legacy_present(archive_factory):
+    from scripts.audit_tw_official_release_archives import audit_one
+    from stockagent.data.working_parquet import write_working_parquet
+
+    fixture = archive_factory()
+    rows = pl.read_parquet(fixture.parquet)
+    generation = write_working_parquet(fixture.parquet, rows)
+    state = _read_state(fixture.root)
+    state["parquet_sha256"] = _sha(generation)
+    _write_fixture_state(fixture.root, state)
+
+    result = audit_one(fixture.root, DATASET)
+    assert fixture.parquet.is_file()
+    assert result["integrity_ok"] and result["coverage_complete"]
+    assert result["saved_releases"] == 3
+
+    state["parquet_sha256"] = _sha(fixture.parquet)
+    _write_fixture_state(fixture.root, state)
+    assert not audit_one(fixture.root, DATASET)["integrity_ok"]
 
 
 def test_synthetic_resume_verification_local_timing(archive_factory):

@@ -28,6 +28,19 @@ OBJECTIVES = sorted(TRAJECTORY_OBJECTIVES)
 BASE = "configs/deployments/tw_day_trade_factorized_values_20261007_scale_separated_cash_annual_v1.yaml"
 
 
+def test_dated_mgda_engines_have_distinct_resume_contracts_and_report_true_pass_counts():
+    objective = "trajectory_mgda_l2_parameter"
+    serial = return_adjoint_contract(objective, dated_futures=True)
+    joint = return_adjoint_contract(objective, dated_futures=True, record_log_gradient=True)
+    returns = return_adjoint_contract("trajectory_mgda_l2_return", dated_futures=True)
+    assert [x["model_forward_passes"] for x in (serial, joint, returns)] == [5, 4, 2]
+    assert len({x["abi"] for x in (serial, joint, returns)}) == 3
+    assert returns["space"] == "return" and joint["space"] == serial["space"] == "parameter"
+    assert returns["tasks"] == joint["tasks"] == serial["tasks"]
+    with pytest.raises(ValueError, match="joint log gradient"):
+        return_adjoint_contract("trajectory_mgda_l2_return", dated_futures=True, record_log_gradient=True)
+
+
 def numpy_loss(r, objective):
     if objective == "trajectory_return":
         return -np.expm1(r.sum())

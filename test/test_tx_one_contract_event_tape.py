@@ -3,14 +3,17 @@
 The intraday times below are synthetic test inputs, not historical receipts.
 """
 import copy
-from dataclasses import replace
+from dataclasses import asdict, replace
+from datetime import UTC, datetime
 import hashlib
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from stockagent.data.tw_futures_benchmark import (
+    TX_ONE_CONTRACT_INITIAL_MARGIN_POLICY,
     TxOneContractReplayContext,
     replay_tx_one_contract_on_account_calendar,
     replay_tx_one_contract_event_tape,
@@ -19,11 +22,20 @@ from stockagent.data.tw_futures_benchmark import (
     tx_one_contract_replay_from_payload,
     tx_one_contract_replay_input_fingerprint,
     tx_one_contract_continuous_report_segment,
+    tx_one_contract_event_cost,
 )
 from stockagent.data.tw_futures_account_calendar import (
     build_futures_account_calendar,
     slice_futures_account_calendar,
 )
+
+
+def test_tx_event_cost_selects_taipei_rate_at_the_actual_event_boundary():
+    fees = {'exchange_fee_twd': 20, 'broker_fee_twd': 40, 'fee_evidence': 'dated fixture'}
+    prior = tx_one_contract_event_cost(10_000, when=datetime(2013, 3, 31, 15, 59, tzinfo=UTC), **fees)
+    current = tx_one_contract_event_cost(10_000, when=datetime(2013, 3, 31, 16, tzinfo=UTC), **fees)
+    assert (prior['tax_twd'], prior['cost_twd']) == (80, 140)
+    assert (current['tax_twd'], current['cost_twd']) == (40, 100)
 
 
 def event(time, kind, contract, price=None, *, cost=0, margin=None):
@@ -267,7 +279,7 @@ def test_account_calendar_retains_holiday_event_and_attributes_it_to_next_market
 
 
 @pytest.mark.parametrize("independent", [False, True])
-def test_source_bound_replay_json_roundtrip_preserves_event_funding_and_scope(tmp_path, independent):
+def test_source_bound_replay_json_roundtrip_preserves_event_funding_and_scope(tmp_path, independent, monkeypatch):
     from downloader.artifact_io import atomic_write_json
 
     events, args = sample()
@@ -286,6 +298,8 @@ def test_source_bound_replay_json_roundtrip_preserves_event_funding_and_scope(tm
     path = tmp_path / "tx_one_contract_benchmark.json"
     atomic_write_json(path, payload)
     saved = json.loads(path.read_text())
+    original_log = np.log
+    monkeypatch.setattr(np, "log", lambda value: np.nextafter(original_log(value), np.inf))
     restored = tx_one_contract_replay_from_payload(saved, context=context)
     for key in expected:
         np.testing.assert_array_equal(restored[key], expected[key])
@@ -342,6 +356,119 @@ def test_continuous_report_segment_owns_prior_holiday_and_preserves_funding():
         initial_capital_twd=100, multiplier_twd_per_point=1, opening_event=events[0])
     with pytest.raises(ValueError, match="continuous"):
         tx_one_contract_continuous_report_segment(reset_payload, context=reset_context, start=1, stop=2)
+
+
+def test_report_plan_uses_flat_reset_and_funded_continuous_accounts_at_same_boundary(tmp_path):
+    from downloader.artifact_io import atomic_write_json, sha256_file
+    from stockagent.training.futures_tx_reporting import TX_REPORT_PLAN, load_tx_account_report_plan
+
+    dates = np.array(["2011-03-15", "2011-03-16", "2011-03-17"], dtype="datetime64[D]")
+    full_calendar = build_futures_account_calendar(dates[[0, 2]], dates, np.array([False, True, False]))
+    fold_calendar = slice_futures_account_calendar(full_calendar, 1, 2)
+    full_events = [
+        event("2011-03-15T09:00:00", "open", "201103", 100, margin=100),
+        event("2011-03-15T13:00:00", "mark", "201103", 105, margin=100),
+        event("2011-03-16T13:00:00", "mark", "201103", 102, margin=150),
+        event("2011-03-17T13:00:00", "mark", "201103", 102, margin=150),
+    ]
+    opening = event("2011-03-17T09:00:00", "open", "201103", 101, margin=150)
+
+    def source(name, events, calendar, opening_event, capital):
+        params = dict(initial_capital_twd=capital, multiplier_twd_per_point=1, opening_event=opening_event)
+        context = TxOneContractReplayContext("1" * 64, "2" * 64, calendar.fingerprint,
+            tx_one_contract_replay_input_fingerprint(events, **params))
+        path = tmp_path / name
+        atomic_write_json(path, tx_one_contract_replay_payload(events, calendar=calendar, context=context, **params))
+        return {"path": name, "sha256": sha256_file(path), "context": asdict(context)}
+
+    continuous = source("continuous.json", full_events, full_calendar, None, 100)
+    independent = source("fold.json", [opening, full_events[-1]], fold_calendar, opening, 150)
+    manifest = tmp_path / "plan.json"
+
+    def load(fold_spec=independent, clock="09:00"):
+        atomic_write_json(manifest, {"contract": TX_REPORT_PLAN, "decision_time": clock,
+                                     "independent_folds": {"2": fold_spec}, "continuous": continuous})
+        return load_tx_account_report_plan(SimpleNamespace(
+            tw_futures_tx_account_report_plan_path=str(manifest),
+            tw_futures_tx_account_report_plan_sha256=sha256_file(manifest),
+            tw_futures_portfolio_decision_time="09:00",
+        ))
+
+    plan = load()
+    plan.validate_calendar(full_calendar, {})
+    reset = plan.independent(2)
+    carried = plan.stitched(dates[-1:])
+    np.testing.assert_array_equal(reset["dates"], carried["dates"])
+    assert reset["account_calendar_fingerprint"] == carried["account_calendar_fingerprint"]
+    assert reset["benchmark_log_returns"][0] == 0
+    assert carried["external_deposit_twd"][0] == 48
+    assert carried["benchmark_log_returns"][0] == pytest.approx(np.log(102 / 105))
+    assert carried["incoming_contract_month"] == "201103"
+    with pytest.raises(ValueError, match="independent_window_reset"):
+        load(continuous).independent(2)
+    with pytest.raises(ValueError, match="clock"):
+        load(clock="08:45")
+    with pytest.raises(ValueError, match="continuous account window"):
+        plan.stitched(dates[-1:], require_account_start=True)
+    with pytest.raises(ValueError, match="decision dates differ for fold 2"):
+        plan.validate_calendar(full_calendar, {2: dates[[0, 2]]})
+
+
+def test_full_initial_margin_plan_carries_held_contract_and_cash_across_fold(tmp_path):
+    from downloader.artifact_io import atomic_write_json, sha256_file
+    from stockagent.backtest.report import TX_CONTINUOUS_MARGIN_LABEL
+    from stockagent.training.futures_tx_reporting import (
+        TX_CONTINUOUS_MARGIN_REPORT_PLAN, load_tx_account_report_plan, tx_account_report_metadata,
+    )
+
+    events, _ = sample()
+    events[-1]["time"] = "2011-03-18T13:45:00+08:00"
+    dates = np.arange("2011-03-15", "2011-03-19", dtype="datetime64[D]")
+    nonmarket = np.array([False, False, True, False])
+    calendar = build_futures_account_calendar(dates[~nonmarket], dates, nonmarket)
+    params = dict(initial_capital_twd=100, multiplier_twd_per_point=2,
+                  account_policy=TX_ONE_CONTRACT_INITIAL_MARGIN_POLICY)
+    context = TxOneContractReplayContext("1" * 64, "2" * 64, calendar.fingerprint,
+        tx_one_contract_replay_input_fingerprint(events, **params))
+    replay_path = tmp_path / "account.json"
+    atomic_write_json(replay_path, tx_one_contract_replay_payload(
+        events, calendar=calendar, context=context, **params,
+    ))
+    plan_path = tmp_path / "report_plan.json"
+    atomic_write_json(plan_path, {
+        "contract": TX_CONTINUOUS_MARGIN_REPORT_PLAN, "decision_time": "08:45",
+        "fold_windows": {"1": [0, 3], "2": [2, 3]},
+        "continuous": {"path": replay_path.name, "sha256": sha256_file(replay_path), "context": asdict(context)},
+    })
+    trading = SimpleNamespace(
+        tw_futures_portfolio_decision_time="08:45", tw_futures_flat_holiday_scope_path="strategy_only",
+        tw_futures_tx_account_report_plan_path=plan_path,
+        tw_futures_tx_account_report_plan_sha256=sha256_file(plan_path),
+    )
+    plan = load_tx_account_report_plan(trading)
+    plan.validate_calendar(calendar, {1: dates[~nonmarket], 2: dates[-1:]})
+    assert tx_account_report_metadata(trading)["label"] == TX_CONTINUOUS_MARGIN_LABEL
+    assert tx_account_report_metadata(trading)["contract"] == TX_CONTINUOUS_MARGIN_REPORT_PLAN
+    whole, _ = plan.continuous_replay
+    np.testing.assert_allclose(whole["peak_reserved_margin_twd"], [105, 120, 0, 130])
+    np.testing.assert_allclose(whole["external_deposit_twd"], [5, 11, 0, 4])
+    np.testing.assert_allclose(whole["transaction_and_settlement_cost_twd"], [5, 5, 0, 0])
+    np.testing.assert_allclose(whole["equity_twd"], [110, 120, 120, 130])
+    np.testing.assert_allclose(np.exp(whole["benchmark_log_returns"]),
+                               [110 / 105, (112 / 110) * (120 / 123), 1, 126 / 120])
+    assert whole["end_contract_months"].tolist() == ["201103", "201104", "201104", "201104"]
+    fold = plan.independent(2)
+    assert fold["incoming_equity_twd"] == 120
+    assert fold["incoming_cumulative_external_deposit_twd"] == 16
+    assert fold["incoming_contract_month"] == "201104"
+    np.testing.assert_array_equal(fold["dates"], dates[2:])
+    np.testing.assert_array_equal(fold["benchmark_log_returns"], whole["benchmark_log_returns"][2:])
+
+    closed_session_mark = event("2011-03-17T13:45:00", "mark", "201104", 8289, margin=120)
+    with pytest.raises(ValueError, match="books marks only on trading sessions"):
+        replay_tx_one_contract_on_account_calendar(
+            [*events[:-1], closed_session_mark, events[-1]], calendar=calendar, **params,
+        )
 
 
 @pytest.mark.parametrize("alter", [

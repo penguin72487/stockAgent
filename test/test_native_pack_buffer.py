@@ -146,6 +146,7 @@ def physically_full_pack(tmp_path, monkeypatch, request):
         enrollment.write_text('{}')
         expected_scratch = tmp_path/'e-verify'
         expected_scratch.mkdir()
+        monkeypatch.setattr(workspace_volume, 'configuration', lambda: {'minimum_free_bytes': 96 * 1024**3})
         def workspace_path(name, *, create=False):
             assert name == 'verify' and create is True
             return expected_scratch
@@ -153,7 +154,8 @@ def physically_full_pack(tmp_path, monkeypatch, request):
     else:
         expected_scratch = Path('/var/lib')
     def reject_scratch(selected, required):
-        assert selected == expected_scratch and required == item['bytes'] + 32 * 1024**3
+        floor = 96 if request.param == 'with_e_workspace' else 32
+        assert selected == expected_scratch and required == item['bytes'] + floor * 1024**3
         raise native.WorkspaceCapacityDeferred('training return workspace lacks real physical free space')
     monkeypatch.setattr(native, 'admit_workspace', reject_scratch)
     return path, item, payload
@@ -176,6 +178,20 @@ def test_large_virtual_disk_with_full_backing_uses_full_sha_then_portable_zip(ph
     after = path.stat()
     assert (before.st_ino, before.st_ctime_ns, before.st_mtime_ns, before.st_size) == (
         after.st_ino, after.st_ctime_ns, after.st_mtime_ns, after.st_size)
+
+
+def test_no_reserved_disk_scratch_reads_verified_pack_in_place(physically_full_pack, monkeypatch):
+    path, item, payload = physically_full_pack
+    monkeypatch.setattr(native, 'admit_workspace', lambda *_: pytest.fail('unreserved scratch considered'))
+    with packed._native_pack_source(path, item, enabled=True, prefer_memory=False,
+                                    allow_disk_scratch=False) as selected:
+        assert selected == path
+        with zipfile.ZipFile(selected) as archive:
+            assert archive.read('raw/original') == payload
+    with pytest.raises(SnapshotError, match='checksum'):
+        with packed._native_pack_source(path, {**item, 'sha256': '0' * 64}, enabled=True,
+                                        prefer_memory=False, allow_disk_scratch=False):
+            pytest.fail('unverified source exposed')
 
 
 @pytest.mark.parametrize('failure', [SnapshotError('unverified backing'),

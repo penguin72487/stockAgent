@@ -8,6 +8,24 @@ import pytest
 from scripts import rollout_lakehouse_source_policy as rollout
 
 
+def test_busy_temporal_handoff_releases_every_file_lock_before_retry(tmp_path, monkeypatch):
+    import fcntl
+    import time
+    lock = tmp_path/'owner.lock'
+    checks, sleeps = [], []
+    def admitted():
+        checks.append(True)
+        return len(checks)>1
+    def retry(_):
+        with lock.open('r+') as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX|fcntl.LOCK_NB)
+            sleeps.append(True)
+    monkeypatch.setattr(rollout.time,'sleep',retry)
+    with rollout.publication_boundary([lock], time.monotonic()+5, admitted=admitted) as held:
+        assert lock in held
+    assert len(checks)==2 and sleeps==[True]
+
+
 def setup(tmp_path, monkeypatch, row):
     from stockagent.data_sync import packed_snapshots
     (tmp_path/'progress.json').write_text(json.dumps({'datasets': {'source':row}}))

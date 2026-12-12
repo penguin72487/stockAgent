@@ -115,6 +115,103 @@ def test_corporate_action_reference_uses_cumulative_coverage_start(tmp_path) -> 
     assert reference.coverage_start == np.datetime64("2000-01-01")
 
 
+def test_corporate_action_reference_reads_receipted_working_generation(tmp_path, monkeypatch) -> None:
+    from stockagent.data.working_parquet import byte_object_receipt, store_table
+
+    monkeypatch.setattr('stockagent.data_sync.cache_capacity.acquisition_dispatch_status',
+                        lambda *args, **kwargs: {'state': 'admitted'})
+    public_dir = tmp_path / "data_tw_public"
+    public_dir.mkdir()
+    first = {"date": date(2025, 1, 2), "symbol": "2330", "market": "twse",
+             "reference_price": 100.0, "opening_reference_price": 100.0,
+             "previous_close": 100.0, "event_type": "除息",
+             "source_url": "https://example.invalid/official"}
+    _write_corporate_action_reference(public_dir, rows=[first])
+    path = public_dir / "tw_corporate_action_reference.parquet"
+    latest = pa.concat_tables([
+        pq.read_table(path),
+        pa.Table.from_pylist([{**first, "date": date(2026, 11, 16),
+                               "reference_price": 101.0}], schema=pq.read_schema(path)),
+    ])
+    store_table(path, latest, source_identity={"provider": "test"})
+    summary_path = path.with_suffix(".summary.json")
+    summary = json.loads(summary_path.read_text())
+    summary.update(rows=2, end_date="2026-11-16", output_receipt=byte_object_receipt(path))
+    summary_path.write_text(json.dumps(summary), encoding="utf-8")
+
+    reference = _load_corporate_action_reference(
+        _CorporateActionReferencePaths(parquet=path, summary=summary_path))
+    assert reference is not None
+    assert reference.event_dates_by_symbol["2330"].astype("datetime64[D]").astype(str).tolist() == [
+        "2025-01-02", "2026-11-16"]
+
+
+def test_corporate_working_receipt_reconciliation_preserves_rows(tmp_path, monkeypatch) -> None:
+    from downloader.artifact_io import sha256_file
+    from scripts.reconcile_tw_corporate_working_receipts import reconcile
+    from stockagent.data.working_parquet import store_table
+
+    monkeypatch.setattr('stockagent.data_sync.cache_capacity.acquisition_dispatch_status',
+                        lambda *args, **kwargs: {'state': 'admitted'})
+    first = {"date": date(2026, 11, 13), "symbol": "2330", "market": "twse",
+             "reference_price": 100.0, "opening_reference_price": 100.0,
+             "previous_close": 100.0, "event_type": "除息",
+             "source_url": "https://example.invalid/official"}
+    _write_corporate_action_reference(tmp_path, rows=[first], requested_start_year=2026)
+    reference = tmp_path / "tw_corporate_action_reference.parquet"
+    reference_summary = reference.with_suffix(".summary.json")
+    old_ref = json.loads(reference_summary.read_bytes())
+    current_ref = pa.concat_tables([
+        pq.read_table(reference),
+        pa.Table.from_pylist([{**first, "date": date(2026, 11, 16)}],
+                             schema=pq.read_schema(reference)),
+    ])
+    store_table(reference, current_ref, source_identity={"provider": "test"})
+    old_ref.update(rows=2, end_date="2026-11-16")
+    reference_summary.write_text(json.dumps(old_ref), encoding="utf-8")
+
+    entitlement = tmp_path / "tw_corporate_action_entitlements.parquet"
+    ent_schema = pa.schema([
+        ("date", pa.date32()), ("symbol", pa.string()), ("handling", pa.string()),
+        ("cash_payment_date", pa.date32()),
+    ])
+    old_ent = pa.Table.from_pylist([
+        {"date": date(2026, 11, 13), "symbol": "2330", "handling": "avoid",
+         "cash_payment_date": None}], schema=ent_schema)
+    pq.write_table(old_ent, entitlement)
+    ent_receipt = {"path": str(entitlement), "size": entitlement.stat().st_size,
+                   "sha256": sha256_file(entitlement)}
+    current_ent = pa.concat_tables([
+        old_ent,
+        pa.Table.from_pylist([{"date": date(2026, 11, 16), "symbol": "2330",
+                               "handling": "avoid", "cash_payment_date": None}], schema=ent_schema),
+    ])
+    store_table(entitlement, current_ent, source_identity={"provider": "test"})
+    raw = tmp_path / "raw-receipts.jsonl"
+    raw.write_text("{}\n", encoding="utf-8")
+    entitlement_summary = entitlement.with_suffix(".summary.json")
+    entitlement_summary.write_text(json.dumps({
+        "baseline_established": True, "coverage_complete": True, "failure_count": 0,
+        "rows": 2, "reference_rows": 2, "coverage_start": "2026-01-01",
+        "coverage_end": "2026-11-16", "output_receipt": ent_receipt,
+        "reference_receipt": {**old_ref["output_receipt"],
+                              "summary_sha256": sha256_file(reference_summary), "rows": 2},
+        "raw_receipt_manifest": {"relative_path": raw.name, "size": raw.stat().st_size,
+                                 "sha256": sha256_file(raw)},
+    }), encoding="utf-8")
+    evidence = tmp_path / "evidence"
+    candidate = reconcile(tmp_path, apply=False, evidence_root=evidence)
+    assert candidate["status"] == "verified_candidate"
+    assert not evidence.exists()
+    applied = reconcile(tmp_path, apply=True, evidence_root=evidence)
+    assert applied["status"] == "applied"
+    updated_ref = json.loads(reference_summary.read_bytes())
+    updated_ent = json.loads(entitlement_summary.read_bytes())
+    assert updated_ref["output_receipt"]["source_byte_lineage"]["rows"] == 2
+    assert updated_ent["reference_receipt"]["summary_sha256"] == sha256_file(reference_summary)
+    assert len(list(evidence.glob("*.before"))) == 2
+
+
 def _make_panel(*, include_day_trade_inputs: bool = True) -> PanelData:
     rows = 6
     symbols = 2

@@ -214,7 +214,8 @@ def test_generation_requires_feature_revision_binding(
         _read_generation(tmp_path)
 
 
-def test_shadow_accepts_metadata_bound_producer_receipt(tmp_path: Path) -> None:
+@pytest.mark.parametrize('compact_cache',[False,True])
+def test_shadow_accepts_metadata_bound_producer_receipt(tmp_path: Path,compact_cache) -> None:
     directory = tmp_path / "artifacts/live/data_monitor"
     directory.mkdir(parents=True)
     revision = "b" * 32
@@ -233,7 +234,7 @@ def test_shadow_accepts_metadata_bound_producer_receipt(tmp_path: Path) -> None:
         source_metadata_sha256=metadata_digest,
         source_observation_root="d" * 32,
     )
-    assert _read_generation(tmp_path)[2] == revision
+    assert _read_generation(tmp_path,compact_cache=compact_cache)[2] == revision
 
 
 def test_closed_generation_survives_next_cache_head_without_accepting_mixed_revision(

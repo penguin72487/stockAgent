@@ -73,6 +73,13 @@ def test_alias_planned_stream_and_pit_are_not_duplicate_acquisition_debt():
     assert source_admission_class(row("tw-public:cbc_money_release_vintages")) == "required_acquisition"
 
 
+def test_acquired_moi_quality_flags_keep_missing_archive_in_the_acquisition_queue():
+    economic = {'requested_archive_acquired': True, 'suspicious_transaction_dates': 1}
+    assert source_admission_class(row('economic:moi:101S4', economic_history=economic)) == 'quality_only_values_already_observed'
+    assert source_admission_class(row('economic:moi:101S4', economic_history={**economic,
+        'requested_archive_acquired': False})) == 'required_acquisition'
+
+
 def test_finlab_uses_fresh_local_core_not_catalog_alias_completion():
     rows = [row(), row("finlab:catalog-acquisition")]
     assert not evaluate(rows, finlab=None)["allowed"]

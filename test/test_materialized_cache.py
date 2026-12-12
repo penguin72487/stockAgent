@@ -71,6 +71,36 @@ def test_use_creates_verified_hot_lease_and_stable_link(tmp_path: Path) -> None:
     )["state"] == "hot"
 
 
+@pytest.mark.parametrize('native_available', [True, False])
+def test_scheduled_D_eviction_enables_native_readback_without_shell_environment(tmp_path, monkeypatch, native_available):
+    from stockagent.data_sync import windows_cold_io
+
+    sync_root, snapshot_id = _release(tmp_path)
+    hot = tmp_path/'hot'
+    lease = use_materialized_snapshot(sync_root, hot, 'prices', snapshot_id=snapshot_id, now_ns=BASE_NS)
+    powershell = tmp_path/'powershell.exe'
+    if native_available:
+        powershell.touch()
+    monkeypatch.setattr(windows_cold_io, 'POWERSHELL', str(powershell))
+    monkeypatch.setattr(materialized_cache_module, '_NATIVE_IMMUTABLE_ROOTS', {sync_root})
+    monkeypatch.delenv('WSL_DISTRO_NAME', raising=False)
+    readback = materialized_cache_module.verify_packed_snapshot
+    events = []
+
+    def routed(root, release, **options):
+        assert options.pop('d_primary_native_blob_reads') is native_available
+        assert options.pop('d_primary_native_pack_reads') is native_available
+        assert options.pop('adaptive_inventory_memory') is native_available
+        assert options['reconstruct_all'] is True and options['materialized_path'] == Path(lease['target'])
+        return readback(root, release, **options)
+
+    monkeypatch.setattr(materialized_cache_module, 'verify_packed_snapshot', routed)
+    plan = evict_materialized_snapshots(sync_root, hot, dry_run=True, now_ns=BASE_NS + 8*DAY_NS,
+                                        build_progress=events.append)
+    assert plan['would_evict'] == 1 and Path(lease['target']).is_dir()
+    assert any(event['stage'] == 'verify-cold-objects' and event['completed_items'] == 1 for event in events)
+
+
 @pytest.mark.parametrize("collision", ["file", "directory", "other_link", "dangling_link", "parent_link"])
 def test_recovery_preserves_existing_names_before_any_materialization(tmp_path, monkeypatch, collision):
     sync_root, snapshot_id = _release(tmp_path)

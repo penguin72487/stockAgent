@@ -1,11 +1,12 @@
 from datetime import date
+import hashlib
 import json
 from types import SimpleNamespace
 
 import pytest
-import polars as pl
 
 from downloader.download_tw_share_replacement_reference import parse_detail, parse_list, parse_issuer_payment, parse_tpex
+from stockagent.data.working_parquet import read_frame, source_exists
 
 
 @pytest.fixture(autouse=True)
@@ -186,6 +187,108 @@ def listing():
         "data": [["115/08/03", "1459", "聯發", "退還股款", "1459  ,20260722"]]}
 
 
+@pytest.mark.parametrize("bad_body", [
+    b"<html><head><title>TWSE maintenance</title></head></html>",
+    b'{"stat":"OK","fields":[],"data":[]}',
+    b'[]',
+    json.dumps({k:v for k,v in listing().items() if k != "data"}).encode(),
+])
+def test_invalid_listing_cache_is_retained_but_refetched(tmp_path, monkeypatch, bad_body):
+    import hashlib
+    from downloader import download_tw_corporate_action_entitlements as transport
+    from downloader import download_tw_share_replacement_reference as collector
+
+    path = tmp_path / "listed-v2.json"
+    path.write_bytes(bad_body)
+    calls = []
+    body = json.dumps(listing()).encode()
+
+    def get(url, **kwargs):
+        calls.append((url, kwargs["params"]))
+        response = collector.requests.Response()
+        response.status_code = 200
+        response._content = body
+        response._content_consumed = True
+        return response
+
+    monkeypatch.setattr(transport, "_http_session", lambda: SimpleNamespace(get=get))
+    monkeypatch.setattr(transport, "_global_tw_public_rate_limiter", lambda: SimpleNamespace(wait=lambda: None))
+    monkeypatch.setattr(transport, "_record_raw_receipt_request", lambda *args, **kwargs: None)
+    request = dict(parse=collector.parse_list, start=date(2026, 1, 1), end=date(2026, 9, 9),
+                   url=collector.LIST_URL, data={"response": "json"}, timeout=5, retries=0, method="GET")
+    rows = collector._validated_listing(path, **request)
+    assert [r["symbol"] for r in rows] == ["1459"]
+    assert path.read_bytes() == body
+    rejected = path.parent / "rejected" / (hashlib.sha256(bad_body).hexdigest() + ".response")
+    assert rejected.read_bytes() == bad_body
+    # A healthy cached listing still avoids a provider request.
+    assert collector._validated_listing(path, **request) == rows
+    assert calls == [(collector.LIST_URL, {"response": "json"})]
+
+
+def test_live_invalid_listing_is_not_promoted_into_raw_cache(tmp_path, monkeypatch):
+    from downloader import download_tw_corporate_action_entitlements as transport
+    from downloader import download_tw_share_replacement_reference as collector
+
+    response = collector.requests.Response()
+    response.status_code = 200
+    response._content = b"<html><title>TWSE maintenance</title></html>"
+    response._content_consumed = True
+    monkeypatch.setattr(transport, "_http_session", lambda: SimpleNamespace(get=lambda *args, **kwargs: response))
+    monkeypatch.setattr(transport, "_global_tw_public_rate_limiter", lambda: SimpleNamespace(wait=lambda: None))
+    path = tmp_path / "listed-v2.json"
+    with pytest.raises(ValueError):
+        collector._validated_listing(path, parse=collector.parse_list, start=date(2026, 1, 1), end=date(2026, 9, 9),
+            url=collector.LIST_URL, data={"response": "json"}, timeout=5, retries=0, method="GET")
+    assert not path.exists()
+    assert len(list((tmp_path / "rejected").glob("*.response"))) == 1
+
+
+@pytest.mark.parametrize("temporary", [
+    "<html><title>網站維護中 - 臺灣證券交易所</title></html>".encode(), b"", b" \r\n",
+])
+def test_twse_listing_recovers_same_request_after_explicit_transient_200(tmp_path, monkeypatch, temporary):
+    from downloader import download_tw_corporate_action_entitlements as transport
+    from downloader import download_tw_share_replacement_reference as collector
+
+    path = tmp_path / "twse-list.json"
+    # Interrupted/invalid local bytes should not permanently poison the owner.
+    path.write_bytes(b"")
+    good = json.dumps(listing()).encode()
+    returned = iter([temporary, good])
+    calls, waits, recorded = [], [], []
+    def get(url, **kwargs):
+        calls.append((url, kwargs["params"].copy(), kwargs["headers"]["Accept"]))
+        response = collector.requests.Response()
+        response.status_code = 200
+        response._content, response._content_consumed = next(returned), True
+        return response
+    monkeypatch.setattr(transport, "_http_session", lambda: SimpleNamespace(get=get))
+    monkeypatch.setattr(transport, "_global_tw_public_rate_limiter",
+                        lambda: SimpleNamespace(wait=lambda: None, defer=waits.append))
+    monkeypatch.setattr(transport.time, "sleep", lambda _: None)
+    monkeypatch.setattr(transport, "_record_raw_receipt_request",
+                        lambda _, **kw: recorded.append(kw["content"]))
+    req = dict(parse=collector.parse_list, start=date(2026, 1, 1), end=date(2026, 9, 9),
+               url=collector.LIST_URL, data={"response":"json"}, method="GET", timeout=3, retries=1)
+    assert [r["symbol"] for r in collector._validated_listing(path, **req)] == ["1459"]
+    assert calls == [(collector.LIST_URL, {"response":"json"}, "application/json")] * 2
+    assert waits == [5.0] and recorded == [good] and path.read_bytes() == good
+    assert (tmp_path/"rejected"/(hashlib.sha256(temporary).hexdigest()+".response")).read_bytes() == temporary
+    assert collector._validated_listing(path, **req) and len(calls) == 2
+
+
+def test_twse_transient_failure_never_admits_access_denials_or_empty_membership():
+    from downloader import download_tw_corporate_action_entitlements as transport
+    from downloader import download_tw_share_replacement_reference as collector
+
+    body = "<title>網站維護中</title>".encode()
+    assert transport._official_response_problem(body, url=collector.LIST_URL) == "maintenance"
+    assert transport._official_response_problem(body, url="https://example.org/") is None
+    assert transport._official_response_problem(b"For security reasons, this page can not be accessed" + body,
+                                                url=collector.LIST_URL) == "throttle/access-denial"
+
+
 def detail():
     return {"stat": "OK", "fields": ["股票代號：", "停止買賣日期：", "每壹仟股換發新股票：",
         "每股退還股款：", "原股每股配發現金股利：", "按股東持股比例每千股認購："],
@@ -337,7 +440,8 @@ def test_source_failure_is_isolated_and_never_replaces_accepted_output(tmp_path,
     assert failed["failures"][0]["stage"] == broken_stage
     attempt = accepted.with_suffix(".attempt.parquet")
     if failed.get("completed_reference_rows", 0):
-        assert attempt.is_file()
+        assert source_exists(attempt)
+        assert read_frame(attempt).height == failed["completed_reference_rows"]
         assert failed["partial_reference_contract"] == (
             "successful_rows_only_not_complete_or_accepted"
         )
@@ -400,7 +504,7 @@ def test_accounting_failure_preserves_complete_lifecycle_catalogue(
     assert ready["lifecycle_catalog_complete"]
     assert ready["failure_count"] == 0
     assert ready["accounting_failure_count"] == 1
-    row = pl.read_parquet(
+    row = read_frame(
         tmp_path / "tw_share_replacement_reference.parquet"
     ).to_dicts()[0]
     if broken_stage == "twse_detail":
@@ -458,6 +562,6 @@ def test_official_issuer_recovery_preserves_provenance_and_bounds_primary_retrie
     assert ready["official_issuer_reference_recovery_count"] == 2
     assert not ready["accounting_ready"]
     assert [row["primary_attempted"] for row in ready["recovered_exchange_detail_failures"]] == [True, False]
-    frame = pl.read_parquet(tmp_path / "tw_share_replacement_reference.parquet")
+    frame = read_frame(tmp_path / "tw_share_replacement_reference.parquet")
     assert frame["reference_only"].to_list() == [True, True]
     assert frame["cash_dividend_per_old_share"].null_count() == 2
