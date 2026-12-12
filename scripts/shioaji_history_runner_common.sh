@@ -27,6 +27,9 @@ PY
 
 history_wait() {
   local delay="$1" reason="$2"
+  # Observe changing quotas and connection reservations at least hourly.
+  # The next iteration re-runs all guards before any broker request.
+  if (( delay > 3600 )) && [[ "$reason" != live_priority_window ]]; then delay=3600; fi
   run_fintech_python - "$run_root/scheduler.json" "$delay" "$reason" <<'PY'
 from pathlib import Path
 import sys
@@ -67,20 +70,16 @@ PY
 
 history_quota_delay() {
   run_fintech_python - <<'PY'
-from datetime import datetime, time, timedelta
-from zoneinfo import ZoneInfo
-now = datetime.now(ZoneInfo('Asia/Taipei'))
-if now.weekday() >= 5:
+from datetime import datetime
+from stockagent.live.shioaji_schedule import TAIPEI, next_postreset_historical_window
+
+now = datetime.now(TAIPEI)
+try:
+    target = next_postreset_historical_window(now)
+except RuntimeError:
     print(300)
 else:
-    day = now.date()
-    target = datetime.combine(day, time(14, 31), tzinfo=now.tzinfo)
-    if now >= target:
-        day += timedelta(days=1)
-        while day.weekday() >= 5:
-            day += timedelta(days=1)
-        target = datetime.combine(day, time(14, 31), tzinfo=now.tzinfo)
-    print(max(60, int((target-now).total_seconds())))
+    print(max(60, int((target - now).total_seconds())))
 PY
 }
 

@@ -14,6 +14,11 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet, read_parquet_schema as read_source_parquet_schema
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet, read_parquet_schema as read_source_parquet_schema
+from stockagent.data.working_parquet import path_exists, source_is_file
 import requests
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -235,9 +240,9 @@ def _load_company_symbol_lookup(output_dir: Path) -> CompanySymbolLookup:
     lookup: CompanySymbolLookup = {}
     for market in ("twse", "tpex"):
         path = output_dir / f"{market}_delisted_company.parquet"
-        if not path.exists():
+        if not path_exists(path):
             continue
-        frame = pl.read_parquet(path)
+        frame = read_source_parquet(path)
         if not {"symbol", "company_name"} <= set(frame.columns):
             continue
         for row in frame.select(["symbol", "company_name"]).iter_rows(named=True):
@@ -280,9 +285,9 @@ def _load_company_symbol_lookup(output_dir: Path) -> CompanySymbolLookup:
     )
     for filename, market, symbol_column, name_columns in source_specs:
         source_path = output_dir / filename
-        if not source_path.is_file():
+        if not source_is_file(source_path):
             continue
-        schema = set(pl.read_parquet_schema(source_path).names())
+        schema = set(read_source_parquet_schema(source_path).names())
         available_names = [column for column in name_columns if column in schema]
         if symbol_column not in schema or not available_names:
             continue
@@ -292,7 +297,7 @@ def _load_company_symbol_lookup(output_dir: Path) -> CompanySymbolLookup:
             and "_name_decode_status" in schema
             else None
         )
-        scan = pl.scan_parquet(source_path)
+        scan = scan_source_parquet(source_path)
         if name_status_column is not None:
             scan = scan.filter(
                 pl.col(name_status_column)
@@ -323,8 +328,8 @@ def _load_company_symbol_lookup(output_dir: Path) -> CompanySymbolLookup:
                     symbols=[symbol],
                 )
     existing_path = output_dir / "tw_delisting_short_sale_announcements.parquet"
-    if existing_path.exists():
-        existing = pl.read_parquet(existing_path)
+    if path_exists(existing_path):
+        existing = read_source_parquet(existing_path)
         required = {"market", "symbols", "subject"}
         if required <= set(existing.columns):
             selected = sorted(required | ({"body_text"} & set(existing.columns)))
@@ -1587,7 +1592,7 @@ def _announcement_data_quality(
     }
     for dataset, (market, archive_start) in coverage_specs.items():
         path = output_dir / f"{dataset}.parquet"
-        if not path.exists():
+        if not path_exists(path):
             coverage[dataset] = {
                 "available": False,
                 "market": market,
@@ -1612,7 +1617,7 @@ def _announcement_data_quality(
             coverage_complete = False
             archive_cohort_coverage_complete = False
             continue
-        official = pl.read_parquet(path)
+        official = read_source_parquet(path)
         if "symbol" not in official.columns:
             coverage[dataset] = {
                 "available": False,
@@ -1841,8 +1846,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {failure}", file=sys.stderr)
         if not args.allow_partial:
             existing = (
-                pl.read_parquet(announcement_path)
-                if announcement_path.exists()
+                read_source_parquet(announcement_path)
+                if path_exists(announcement_path)
                 else pl.DataFrame()
             )
             data_quality = _announcement_data_quality(existing, output_dir=output_dir)
@@ -1865,8 +1870,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     announcements = pl.DataFrame(records, infer_schema_length=None) if records else pl.DataFrame()
-    if announcement_path.exists():
-        existing = pl.read_parquet(announcement_path)
+    if path_exists(announcement_path):
+        existing = read_source_parquet(announcement_path)
         announcements = existing if announcements.is_empty() else pl.concat([existing, announcements], how="diagonal_relaxed")
     merge_filtered_irrelevant = 0
     merge_unparseable = 0
@@ -1892,17 +1897,20 @@ def main(argv: list[str] | None = None) -> int:
             announcements = announcements.unique(
                 ["market", "document_number", "source_url"], keep="last"
             ).sort(["announcement_date", "market"])
-            announcements.write_parquet(announcement_path)
-        elif announcement_path.exists():
-            announcement_path.unlink()
+            from stockagent.data.working_parquet import write_working_parquet
+            write_working_parquet(announcement_path,announcements)
+        elif path_exists(announcement_path):
+            from stockagent.data.working_parquet import write_working_parquet,read_frame
+            write_working_parquet(announcement_path,read_frame(announcement_path).clear())
     if not terms.is_empty():
-        terms.write_parquet(output_dir / "tpex_short_sale_suspension_terms.parquet")
+        from stockagent.data.working_parquet import write_working_parquet
+        write_working_parquet(output_dir / "tpex_short_sale_suspension_terms.parquet",terms)
     data_quality = _announcement_data_quality(announcements, output_dir=output_dir)
     data_quality["merge_filtered_irrelevant_dropped"] = merge_filtered_irrelevant
     data_quality["merge_unparseable_dropped"] = merge_unparseable
     data_output_written = bool(
-        announcement_path.exists()
-        or (output_dir / "tpex_short_sale_suspension_terms.parquet").exists()
+        path_exists(announcement_path)
+        or path_exists(output_dir / "tpex_short_sale_suspension_terms.parquet")
     )
     report_path = _write_completeness_report(
         output_dir,

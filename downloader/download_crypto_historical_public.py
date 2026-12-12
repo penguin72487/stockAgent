@@ -35,8 +35,10 @@ if str(SCRIPT_DIR) not in sys.path:
 from artifact_io import (  # noqa: E402
     atomic_write_bytes,
     atomic_write_json,
-    atomic_write_parquet,
     sha256_bytes,
+)
+from stockagent.data.working_parquet import (
+    write_working_parquet as atomic_write_parquet, read_frame, source_exists,
 )
 from common import SharedRateLimiter  # noqa: E402
 from http_transport import HttpRequestPolicy, ResilientHttpTransport  # noqa: E402
@@ -139,9 +141,9 @@ def _upsert_history(path: Path, fresh: pl.DataFrame, keys: list[str]) -> pl.Data
     """
     if fresh.select(pl.struct(keys).n_unique()).item() != fresh.height:
         raise ValueError(f"duplicate incoming historical keys: {keys}")
-    if not path.is_file():
+    if not source_exists(path):
         return fresh
-    old = pl.read_parquet(path)
+    old = read_frame(path)
     if old.select(pl.struct(keys).n_unique()).item() != old.height:
         raise ValueError(f"duplicate existing historical keys: {keys}")
     clock = "strict_available_at_utc"
@@ -476,6 +478,8 @@ def main() -> None:
     }
     _preserve_previous(summary_path)
     atomic_write_json(summary_path, summary)
+    from stockagent.data.source_working_inventory import migrate_after_collector
+    migrate_after_collector(output_dir,'crypto_historical_public')
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 

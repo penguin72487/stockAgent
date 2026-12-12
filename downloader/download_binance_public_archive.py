@@ -26,6 +26,11 @@ import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import source_is_file
 
 try:
     from downloader.artifact_io import atomic_write_parquet
@@ -39,7 +44,7 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(1, str(REPO_ROOT))
 
-from dataset_lock import (  # noqa: E402
+from downloader.dataset_lock import (  # noqa: E402
     DEFAULT_LOCK_TIMEOUT_SECONDS,
     exclusive_dataset_lock,
     parse_lock_timeout_seconds,
@@ -776,7 +781,7 @@ def execute_download(
     def one_partition(group: tuple[str, str, str]) -> None:
         market, symbol, partition = group
         target = root / "partitions" / market / symbol / f"{partition}.parquet"
-        existing = pl.read_parquet(target) if target.is_file() else None
+        existing = read_source_parquet(target) if source_is_file(target) else None
         frames: list[pl.DataFrame] = []
         successes: list[tuple[ArchiveObject, str, int]] = []
         for item in sorted(groups[group], key=lambda value: value.source_priority):

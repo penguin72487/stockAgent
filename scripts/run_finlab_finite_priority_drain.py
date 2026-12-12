@@ -15,6 +15,11 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from stockagent.data.finlab_futures_sdk import FUTURES_RANGE_MAX_DAYS, FUTURES_REQUESTS_PER_PASS
+
 OWNER = ROOT / "scripts/download_finlab_market_intraday.py"
 CAPACITY_GUARD = ROOT / "scripts/check_acquisition_capacity.py"
 MAX_PASSES = 32
@@ -69,7 +74,7 @@ def _batch(kind: str = "tw_minute", *, futures_workspace_only: bool = False,
            preferred_futures_request_ids: tuple[str, ...] = ()) -> tuple[int, dict | None]:
     if kind not in {"tw_minute", "tw_tick"}:
         raise ValueError("unsupported finite priority family")
-    limit = PER_PASS if kind == "tw_minute" else 1
+    limit = FUTURES_RANGE_MAX_DAYS if futures_workspace_only else (PER_PASS if kind == 'tw_minute' else 1)
     command = [sys.executable, str(OWNER), "--priority-only", "--capacity-deferred-priority",
                "--kind", kind, "--limit", str(limit), "--max-run-seconds", "1200"]
     if futures_workspace_only:
@@ -106,7 +111,7 @@ def drain(max_passes: int, *, kind: str = "tw_minute", run_batch=None, owner_dig
         raise ValueError("futures workspace requires minute priority")
     if preferred_futures_request_ids and not futures_workspace_only:
         raise ValueError("preferred request order requires futures workspace")
-    limit = PER_PASS if kind == "tw_minute" else 1
+    limit = FUTURES_RANGE_MAX_DAYS if futures_workspace_only else (PER_PASS if kind == 'tw_minute' else 1)
     run = run_batch or (lambda: _batch(kind, futures_workspace_only=futures_workspace_only,
                                       preferred_futures_request_ids=preferred_futures_request_ids))
     digest = owner_digest or (lambda: _digest(OWNER))
@@ -117,6 +122,7 @@ def drain(max_passes: int, *, kind: str = "tw_minute", run_batch=None, owner_dig
               "owner_sha256": source, "capacity_guard_sha256": capacity_source, "maximum_passes": max_passes,
               "kind": kind, "partitions_per_pass": limit, "passes": 0, "attempted": 0,
               "successful": 0, "busy_retries": 0, "admission_waits": 0,
+              "futures_sdk_requests": 0, "futures_sdk_range_requests": 0, "futures_grouped_partition_days": 0,
               "futures_workspace_only": futures_workspace_only, "full_history_completion_claim": False}
     while result["passes"] < max_passes:
         if digest() != source:
@@ -147,16 +153,27 @@ def drain(max_passes: int, *, kind: str = "tw_minute", run_batch=None, owner_dig
         result["passes"] += 1
         attempts = summary.get("attempted_this_run") if isinstance(summary, dict) else None
         successes = summary.get("successes_this_run") if isinstance(summary, dict) else None
+        requests = summary.get('futures_priority_sdk_requests', attempts) if isinstance(summary, dict) else None
         valid_counts = bool(isinstance(summary, dict)
             and summary.get("contract") == "finlab_finite_intraday_priority_pass_v1"
             and summary.get("selection_scope") == "finite_registered_priority"
             and summary.get("kind") == kind
             and (not futures_workspace_only or summary.get("futures_workspace_only") is True)
             and type(attempts) is int and type(successes) is int
-            and 0 <= successes <= attempts <= limit)
+            and 0 <= successes <= attempts <= limit
+            and (not futures_workspace_only or type(requests) is int
+                 and 0 <= requests <= min(attempts, FUTURES_REQUESTS_PER_PASS)))
         if valid_counts:
             result["attempted"] += attempts
             result["successful"] += successes
+            if futures_workspace_only:
+                result['futures_sdk_requests'] += requests
+            ranges = summary.get("futures_priority_sdk_range_requests", 0)
+            grouped_days = summary.get("futures_priority_grouped_partition_days", 0)
+            if (type(ranges) is int and type(grouped_days) is int
+                    and 0 <= 2 * ranges <= grouped_days <= attempts and (ranges or not grouped_days)):
+                result["futures_sdk_range_requests"] += ranges
+                result["futures_grouped_partition_days"] += grouped_days
         if (code == 75 and capacity_wait is not None and valid_counts
                 and summary.get("state") in {"waiting_required_general_data", "waiting_required_minutes",
                                              "opening_window_yield"}):
@@ -217,7 +234,7 @@ def drain(max_passes: int, *, kind: str = "tw_minute", run_batch=None, owner_dig
         if not valid_counts or summary.get("state") != "finite_priority_pass_complete":
             result.update(state="unexpected_child_result", child_state=summary.get("state"))
             return 1, result
-        if attempts < limit:
+        if attempts < limit and (not futures_workspace_only or requests < FUTURES_REQUESTS_PER_PASS):
             result["state"] = "no_more_actionable_in_pass"
             return 0, result
     result["state"] = "pass_limit_reached"

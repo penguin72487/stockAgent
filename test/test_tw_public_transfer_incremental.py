@@ -7,6 +7,9 @@ import pytest
 
 import stockagent.data.tw_public_incremental as planner
 import stockagent.data.tw_public_features as features
+from stockagent.data.partitioned_parquet import resolve_source
+from stockagent.data.polars_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import write_working_parquet
 
 build = features.build_tw_public_training_features
 
@@ -48,7 +51,7 @@ def test_transfer_semantics_against_full_builder(tmp_path, change):
                   allow_daily_publication_lag=True, end_date=date(2024, 1, 8))
     first = build(**common, incremental_auto=True)
     assert first.input_partitions["sources"][path.name]["session_clock"]["column"] == "canonical_tpex_transfer_availability"
-    prior_bytes = target.read_bytes()
+    prior_bytes = resolve_source(target).read_bytes()
     rows = [dict(row) for row in rows]
     if change == "future":
         rows.append({**rows[0], "Date": "1130109", "_downloaded_at_utc": "2024-01-09T01:30:00Z"})
@@ -74,14 +77,15 @@ def test_transfer_semantics_against_full_builder(tmp_path, change):
     elif change == "extend_end":
         common["end_date"] = date(2024, 1, 9)
     elif change == "invalid_output":
-        pl.read_parquet(target).with_columns(pl.lit(1.0).alias("twpub_insider_transfer_shares_log")).write_parquet(target)
+        write_working_parquet(target,read_source_parquet(target).with_columns(
+            pl.lit(1.0).alias("twpub_insider_transfer_shares_log")))
     elif change == "source_added":
         pl.DataFrame({"x": [1]}).write_parquet(root / "unknown_dependency.parquet")
     actual = build(**common, incremental_auto=True)
-    result = pl.read_parquet(target)
+    result = read_source_parquet(target)
     if change in {"future", "cosmetic", "empty_symbol"}:
         assert actual.build_mode == "unchanged_verified"
-        assert target.read_bytes() == prior_bytes
+        assert resolve_source(target).read_bytes() == prior_bytes
     elif change in {"invalid_output", "source_added"}:
         assert actual.build_mode == "full"
     else:
@@ -91,7 +95,7 @@ def test_transfer_semantics_against_full_builder(tmp_path, change):
         } else ("2024-01-06" if change == "weekend_collision" else "2024-01-04"))
     reference = tmp_path / "reference.parquet"
     build(**{**common, "output_path": reference})
-    assert_frame_equal(result, pl.read_parquet(reference), check_exact=True,
+    assert_frame_equal(result, read_source_parquet(reference), check_exact=True,
                        check_row_order=True, check_column_order=True)
 
 
@@ -99,7 +103,7 @@ def test_transfer_proof_fails_closed_on_receipt_schema_and_concurrent_mutation(t
     path = tmp_path / "tpex_api_mopsfin_t187ap12_o.parquet"
     pl.DataFrame({"Date": ["1130102"]}).write_parquet(path)
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
-    with pytest.raises(ValueError, match="captured receipt"):
+    with pytest.raises(ValueError, match="captured.*receipt"):
         planner._tpex_transfer_feature_session_fingerprints(path, source_sha256="0" * 64)
     with pytest.raises(ValueError, match="feature column"):
         planner._tpex_transfer_feature_session_fingerprints(path, source_sha256=sha)
@@ -118,7 +122,7 @@ def test_transfer_proof_fails_closed_on_receipt_schema_and_concurrent_mutation(t
 
 
 def test_transfer_proof_reuses_existing_audited_exclusions():
-    assert planner.proven_non_feature_sources() == planner.NON_FEATURE_SOURCES
+    assert planner.proven_non_feature_sources() == features.RECEIPT_ONLY_FEATURE_SOURCES
 
 
 @pytest.mark.parametrize("values", [["0.5"], ["NaN"], ["inf"], [str(2**52)], [str(2**52 - 1), "1"]])
@@ -150,7 +154,7 @@ def test_fractional_transfer_change_falls_back_to_full_builder(tmp_path):
     assert actual.incremental_plan["reason"] == "source_partition_proof_missing_or_schema_changed"
     reference = tmp_path / "reference.parquet"
     build(**{**common, "output_path": reference})
-    assert_frame_equal(pl.read_parquet(target), pl.read_parquet(reference), check_exact=True,
+    assert_frame_equal(read_source_parquet(target), read_source_parquet(reference), check_exact=True,
                        check_row_order=True, check_column_order=True)
 
 
@@ -170,7 +174,7 @@ def test_audited_unused_sources_preserve_output_and_refresh_receipts(tmp_path, c
     common = dict(input_dir=root, output_path=target, symbols_root=None,
                   allow_daily_publication_lag=True, end_date=date(2024, 1, 8))
     first = build(**common, incremental_auto=True)
-    prior_bytes = target.read_bytes()
+    prior_bytes = resolve_source(target).read_bytes()
     selected = names if change in {"both", "mixed_future"} else (names[0 if change == "ap13" else 1],)
     for name in selected:
         pl.DataFrame({"raw": ["new"]}).write_parquet(root / name)
@@ -179,10 +183,10 @@ def test_audited_unused_sources_preserve_output_and_refresh_receipts(tmp_path, c
         pl.DataFrame(rows).write_parquet(path)
     actual = build(**common, incremental_auto=True)
     assert actual.build_mode == "unchanged_verified"
-    assert target.read_bytes() == prior_bytes
+    assert resolve_source(target).read_bytes() == prior_bytes
     assert actual.source_receipts != first.source_receipts
     assert set(actual.incremental_plan["non_feature_sources"]) == set(selected)
     reference = tmp_path / "reference.parquet"
     build(**{**common, "output_path": reference})
-    assert_frame_equal(pl.read_parquet(target), pl.read_parquet(reference), check_exact=True,
+    assert_frame_equal(read_source_parquet(target), read_source_parquet(reference), check_exact=True,
                        check_row_order=True, check_column_order=True)

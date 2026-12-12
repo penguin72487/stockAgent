@@ -29,8 +29,11 @@ import time
 from downloader.finmind_runtime import idle_heartbeat, wait_for_next_cycle, retryable_queue_error, optimize_queue
 from downloader.finmind_queue_indexes import (dispatch_indexes, ensure_status_index, ensure_release_reserve_index,
                                              ensure_us_publication_index, ensure_periodic_index,
-                                             ensure_eta_read_indexes, periodic_index, PERIODIC_PREDICATE)
+                                             ensure_eta_read_indexes, periodic_index, PERIODIC_PREDICATE,
+                                             ensure_priority_zero_dispatch_index, priority_zero_candidate,
+                                             priority_zero_due, background_candidate, deadline_index)
 from downloader.finmind_status_aggregates import StatusConnection, task_status_aggregates
+from stockagent.data_sync.completed_forward_capacity import CapacityDeferred
 from typing import Any, Callable
 
 import pyarrow as pa
@@ -40,6 +43,7 @@ import requests
 from urllib3.exceptions import ReadTimeoutError
 from stockagent.data_sync.acquisition_capacity_sampler import (
     AcquisitionCapacitySampler, capacity_retry_delay_seconds,
+    capacity_probe_pending as _capacity_probe_pending,
 )
 
 from downloader.artifact_io import (atomic_write_bytes, atomic_write_json, atomic_write_parquet,
@@ -47,7 +51,7 @@ from downloader.artifact_io import (atomic_write_bytes, atomic_write_json, atomi
 from downloader.finmind_parent_recovery import repair_content_addressed_collision
 from downloader.common import SharedRateLimiter, load_env_file
 from downloader.download_finmind_free import API_URL, TAIPEI, ProviderError, _record_request_start
-from downloader.finmind_account import backfill_budget, pacing_interval, rate_limiter, verified_account, refresh_dispatch_account
+from downloader.finmind_account import backfill_budget, pacing_interval, rate_limiter, verified_account, refresh_dispatch_account, reconcile_queue_entitlement
 from downloader.finmind_errors import SourceError
 from downloader.finmind_batching import RangeBatch
 from downloader.finmind_scheduling import (
@@ -56,7 +60,7 @@ from downloader.finmind_scheduling import (
 )
 from downloader.finmind_volume_units import annotate_stock_share_units
 from downloader.finmind_history_refresh import (
-    DAILY_EQUITY, canonical_us_id, migrate_us_aliases, read_baseline,
+    DAILY_EQUITY, INCREMENTAL_HISTORY, canonical_us_id, migrate_us_aliases, read_baseline,
     request_plan, merge_response, adjusted_history_changed,
 )
 from downloader.finmind_updates import received_rows, retain_observation, record_success, set_next_check, record_failure
@@ -96,7 +100,7 @@ BULK_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 BULK_MAX_RESPONSE_ROWS = 1_000_000
 STATUS_INTERVAL_SECONDS = 20
 GOLD_TIMESTAMP_CONTRACT_VERSION = 1
-DISPATCH_CONTRACT_VERSION = 12  # Backing-volume admission also protects continuous refill.
+DISPATCH_CONTRACT_VERSION = 28  # Resume truncated option histories from their verified windows.
 # One shared-quota probe plus hash-verified local replay establishes the upper
 # bound at inclusive midnight, not at the end of that calendar day.
 GOLD_RANGE_PROOF = "artifacts/data_quality/finmind_gold_range_20260927T030804094218Z.json"
@@ -116,6 +120,8 @@ def _publication_error(exception):
     """Same allowlisted diagnostics for serial/parallel validation failures."""
     if isinstance(exception, SourceError):
         return exception
+    if isinstance(exception, CapacityDeferred):
+        return SourceError('source_write_headroom', retry_after=60)
     validation_codes = {
         'news_invalid_timestamp', 'news_response_outside_day', 'news_identity_type_mismatch', 'news_invalid_link',
         'history_response_outside_range', 'history_wrong_data_id', 'history_duplicate_date',
@@ -124,7 +130,21 @@ def _publication_error(exception):
         'supplemental_missing_market_identity', 'supplemental_wrong_data_id',
     }
     code = str(exception) if isinstance(exception, ValueError) and str(exception) in validation_codes else 'storage_or_schema_error'
-    return SourceError(code, retry_after=900)
+    error = SourceError(code, retry_after=900)
+    if code == 'storage_or_schema_error':
+        # Retain the failure stage, never exception text, request arguments,
+        # frame locals, credentials or source body. Repeated retries of an
+        # opaque umbrella error supplied no evidence for repairing its cause.
+        frames, trace = [], exception.__traceback__
+        while trace is not None:
+            frame = trace.tb_frame.f_code
+            frames.append({'file': Path(frame.co_filename).name,
+                           'function': frame.co_name, 'line': trace.tb_lineno})
+            trace = trace.tb_next
+        error.local_diagnostic = {'exception_type': type(exception).__name__, 'frames': frames[-12:]}
+        if isinstance(exception, OSError) and type(exception.errno) is int:
+            error.local_diagnostic['errno'] = exception.errno
+    return error
 
 
 def _now() -> datetime:
@@ -176,9 +196,14 @@ def _db(path: Path) -> sqlite3.Connection:
         ensure_us_publication_index(connection)
         ensure_periodic_index(connection)
         ensure_eta_read_indexes(connection)
+        ensure_priority_zero_dispatch_index(connection)
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_finmind_denied_dataset ON tasks(dataset) "
+                           "WHERE state='not_entitled' AND kind!='year'")
         retry_cohorts.ensure_schema(connection)
         retry_policy.migrate(connection, path.parent, _now())
         retry_cohorts.reconcile(connection, _now())
+        from downloader.finmind_monitor_contributions import install_journal
+        install_journal(connection)
         # Reusing this connection every normal batch also maintains evolving
         # cardinalities. Missing statistics previously defeated deadline seeks.
         optimize_queue(connection)
@@ -223,8 +248,8 @@ def _snapshot_ids(root: Path, dataset: str, column: str) -> list[str]:
     if parquet_receipt_error(root, receipt):
         return []
     try:
-        table = pq.read_table(path, columns=[column, "type"] if dataset == "TaiwanFutOptDailyInfo" else [column],
-                              use_threads=False)
+        from stockagent.data.partitioned_parquet import read_table
+        table = read_table(path, columns=[column, "type"] if dataset == "TaiwanFutOptDailyInfo" else [column])
     except (OSError, ValueError, KeyError, pa.ArrowException):
         return []
     rows = table.to_pylist()
@@ -243,7 +268,8 @@ def _derivative_ids(root: Path, kind: str) -> list[str]:
         if (path.stat().st_size != receipt.get("parquet_size_bytes")
                 or _sha256(path) != receipt.get("sha256")):
             return []
-        rows = pq.read_table(path, columns=["code", "type"]).to_pylist()
+        from stockagent.data.partitioned_parquet import read_table
+        rows = read_table(path, columns=["code", "type"]).to_pylist()
     except (OSError, ValueError, KeyError, pa.ArrowException):
         return []
     return sorted({str(row["code"]).strip() for row in rows
@@ -259,7 +285,8 @@ def _official_delisted_ids(root: Path) -> set[str]:
         if not path.is_file():
             continue
         try:
-            values = pq.read_table(path, columns=["symbol"]).column("symbol").to_pylist()
+            from stockagent.data.partitioned_parquet import read_table
+            values = read_table(path, columns=["symbol"]).column("symbol").to_pylist()
         except (OSError, ValueError, KeyError, pa.ArrowException):
             continue
         symbols.update(str(value).strip() for value in values
@@ -273,7 +300,8 @@ def _snapshot_derivative_products(root: Path) -> dict[str, list[str]]:
     if not receipt or parquet_receipt_error(root, receipt):
         return {}
     groups = {dataset: set() for dataset in DERIVATIVE_SNAPSHOTS}
-    for row in pq.read_table(root / receipt['parquet_path'], columns=['code','callput']).to_pylist():
+    from stockagent.data.partitioned_parquet import read_table
+    for row in read_table(root / receipt['parquet_path'], columns=['code','callput']).to_pylist():
         code, callput = str(row.get('code','')), str(row.get('callput',''))
         if not re.fullmatch(r'[A-Z0-9]{3}', code[:3]) or len(code) < 5:
             continue
@@ -599,10 +627,6 @@ def _next_task(connection: sqlite3.Connection, now: datetime,
                     and (not background_only or row[4] > 0):
                 return Task(*row)
         return None
-    if source_verification_priority and not incremental_only and datasets is None:
-        verified = product_verification.next_task(connection, now, retry_filter, retry_args)
-        if verified is not None:
-            return Task(*verified)
     if not incremental_only and datasets is None:
         from downloader.provider_priority import finmind_candidate
         requested = finmind_candidate(connection, now, delegated=delegated,
@@ -611,18 +635,19 @@ def _next_task(connection: sqlite3.Connection, now: datetime,
                                       preempt_foreign_history=finite_query_priority)
         if requested is not None:
             return Task(*requested)
+        if source_verification_priority and (background_only or not product_verification.release_due(
+                connection, now, delegated, retry_filter, retry_args, yield_foreign_history=True)):
+            verified = product_verification.next_task(connection, now, retry_filter, retry_args)
+            if verified is not None:
+                return Task(*verified)
     # A finite, operator-requested backfill shares this worker and its quota.
     # Never bypass the caller's incremental-only reserve or terminal failures.
     if not incremental_only and datasets is None and connection.execute(
             "SELECT 1 FROM sqlite_master WHERE name='finmind_priority_tasks'").fetchone():
         excluded_due = (' AND dataset NOT IN (' + ','.join('?' for _ in delegated) + ')'
                         if delegated else '')
-        if background_only or not connection.execute(
-                "SELECT 1 FROM tasks WHERE priority=0 AND "
-                "((state='pending' AND next_attempt_at_utc IS NULL) OR "
-                "(state IN ('pending','complete','observed_empty','failed') "
-                "AND next_attempt_at_utc<=?))" + excluded_due + retry_filter + " LIMIT 1",
-                (_iso(now), *sorted(delegated), *retry_args)).fetchone():
+        if background_only or not priority_zero_due(connection, _iso(now), excluded_due + retry_filter,
+                                                     (*sorted(delegated), *retry_args)):
             # A registered source-quality comparison requests a different
             # query shape; a healthy whole-market owner cannot complete it.
             # It remains finite and below due refreshes and the same quota.
@@ -666,12 +691,15 @@ def _next_task(connection: sqlite3.Connection, now: datetime,
         excluded += ' AND tasks.priority>0'
     first_history = None
     if not incremental_only:
-        first_history = first_unfinished_dataset(connection, now, delegated=delegated, datasets=datasets)
+        first_history = first_unfinished_dataset(connection, now, delegated=delegated, datasets=datasets,
+                                                 admissible_only=True)
         if first_history:
             # Keep primary refresh/core work and local derivations independent.
             # Do not let a later ready history leap past an earlier lazy cursor
-            # or cooling failure merely because its working set was drained.
-            first_rank = next(index for index, stage in enumerate(HISTORY_STAGES) if stage.dataset == first_history)
+            # merely because its working set was drained. A cooling source
+            # may yield capacity, without clearing its unfinished work.
+            first_rank = next((index for index, stage in enumerate(HISTORY_STAGES)
+                               if stage.dataset == first_history), -1)
             # Earlier completed stages may renew on their existing due clocks;
             # their maintenance is included in the cumulative ETA capacity.
             others = tuple(stage.dataset for stage in HISTORY_STAGES[first_rank + 1:])
@@ -716,6 +744,38 @@ def _next_task(connection: sqlite3.Connection, now: datetime,
     has_cursor = connection.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch_cursor'").fetchone()
     cursor = ("SELECT priority,last_dataset FROM dispatch_cursor" if has_cursor else
               "SELECT -1 AS priority,'' AS last_dataset WHERE 0")
+    derived_guard = ("kind!='derived' OR "
+        "(dataset='TaiwanStockTradingDailyReportSecIdAgg' AND EXISTS (SELECT 1 FROM tasks AS source "
+        "WHERE source.dataset='TaiwanStockTradingDailyReport' AND source.data_id=tasks.data_id "
+        "AND source.partition=tasks.partition AND source.state='complete')) OR (dataset=? AND EXISTS (SELECT 1 FROM tasks AS source "
+        "WHERE source.dataset=? AND source.data_id=tasks.data_id "
+        "AND source.partition='history' AND source.state='complete'))")
+    if not background_only:
+        last = connection.execute('SELECT last_dataset FROM dispatch_cursor WHERE priority=0').fetchone() if has_cursor else None
+        urgent = priority_zero_candidate(connection, _iso(now), allowed, last[0] if last else '',
+            retry_filter=retry_filter, retry_args=retry_args, derived_guard=derived_guard,
+            derived_args=(WIDE_INSTITUTIONAL, LONG_INSTITUTIONAL))
+        if urgent is not None:
+            if advance_cursor:
+                connection.execute('INSERT OR REPLACE INTO dispatch_cursor VALUES (?,?)', (0, urgent[0]))
+                connection.commit()
+            return Task(*urgent)
+    if not incremental_only and (background_only or (
+            not connection.execute(f'SELECT 1 FROM tasks{deadline_index(connection)} WHERE priority<0 LIMIT 1').fetchone()
+            and not priority_zero_due(connection, _iso(now),
+                                      ' AND dataset IN (' + ','.join('?' for _ in allowed) + ')', allowed))):
+        # A positive outstanding task beats every positive finished recheck.
+        # If an unfamiliar queue still has an eligible nonpositive key, keep
+        # the full legacy selector and its ordering.
+        history_datasets = tuple(key for key in allowed if key not in others)
+        row = background_candidate(connection, _iso(now), history_datasets, has_cursor=has_cursor,
+                                   retry_filter=retry_filter, retry_args=retry_args, derived_guard=derived_guard,
+                                   derived_args=(WIDE_INSTITUTIONAL, LONG_INSTITUTIONAL))
+        if row is not None:
+            if advance_cursor:
+                connection.execute('INSERT OR REPLACE INTO dispatch_cursor VALUES (?,?)', (row[4], row[0]))
+                connection.commit()
+            return Task(*row)
     pending_index, zero_due_index, due_index = dispatch_indexes(connection)
     query = (
         "WITH eligible AS ("
@@ -726,12 +786,7 @@ def _next_task(connection: sqlite3.Connection, now: datetime,
         "cursors AS (" + cursor + ") "
         "SELECT tasks.dataset,data_id,partition,kind,tasks.priority,state FROM eligible tasks "
         "LEFT JOIN cursors c ON c.priority=tasks.priority WHERE 1=1 "
-        + excluded + " AND (kind!='derived' OR "
-        "(dataset='TaiwanStockTradingDailyReportSecIdAgg' AND EXISTS (SELECT 1 FROM tasks AS source "
-        "WHERE source.dataset='TaiwanStockTradingDailyReport' AND source.data_id=tasks.data_id "
-        "AND source.partition=tasks.partition AND source.state='complete')) OR (dataset=? AND EXISTS (SELECT 1 FROM tasks AS source "
-        "WHERE source.dataset=? AND source.data_id=tasks.data_id "
-        "AND source.partition='history' AND source.state='complete'))) "
+        + excluded + " AND (" + derived_guard + ") "
         # A due recheck of accepted historical data is maintenance, not a new
         # missing partition. It cannot beat acquisition merely because its
         # original source priority was numerically lower. Current renewals and
@@ -768,7 +823,8 @@ def _next_task(connection: sqlite3.Connection, now: datetime,
 
 
 def _refill_current_history(connection, root, now, *, delegated=frozenset(), datasets=None):
-    dataset = first_unfinished_dataset(connection, now, delegated=delegated, datasets=datasets)
+    dataset = first_unfinished_dataset(connection, now, delegated=delegated, datasets=datasets,
+                                      admissible_only=True)
     if not dataset or not has_unseeded_frontier(connection, dataset, now):
         return 0
     from stockagent.live.market_status import tw_stock_day_decision
@@ -1062,6 +1118,8 @@ def _fail_bulk_years(connection: sqlite3.Connection, batch: _GlobalYearBatch,
 def _request(session: requests.Session, limiter: SharedRateLimiter, root: Path,
              task: Task, token: str, *, today: date,
              full_history: bool = False) -> list[dict[str, Any]]:
+    from downloader.finmind_pacing import for_task
+    limiter = for_task(limiter, task)
     params: dict[str, str] = {"dataset": task.dataset}
     if task.dataset in LIVE_SNAPSHOT_ENDPOINTS and task.kind == 'snapshot':
         return _fetch_rows(session, limiter, root, task.dataset, token, {'data_id': task.data_id},
@@ -1179,12 +1237,19 @@ def _fetch_rows(session: requests.Session, limiter: SharedRateLimiter, root: Pat
 
 
 def _request_independent(session: requests.Session, limiter: SharedRateLimiter, root: Path,
-                         task: Task, token: str, *, today: date) -> tuple[list[dict[str, Any]], dict]:
+                         task: Task, token: str, *, today: date,
+                         history_options: dict | None = None) -> tuple[list[dict[str, Any]], dict]:
     """Shared serial/parallel path for requests with no overlapping baseline.
 
     Range coalescing and daily-history merge remain in their existing owner
     paths. This helper changes neither dates, identity, units nor validation.
     """
+    from downloader.finmind_pacing import for_task
+    limiter = for_task(limiter, task)
+    if task.dataset in INCREMENTAL_HISTORY and task.kind == 'id_history':
+        from downloader.finmind_history_refresh import fetch_history
+        return fetch_history(session, limiter, root, task, token, now=_now(), today=today,
+                             **(history_options or {}))
     metadata = None
     if task.dataset == news.DATASET:
         params, metadata = news.request_contract(task.partition)
@@ -1299,6 +1364,79 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _capture_schema_failure(root: Path, task: Task, rows, exception) -> SourceError:
+    """Retain a private parsed-record witness instead of spending blind retries.
+
+    This is the post-unit-normalization record list, not original HTTP bytes.
+    Field types are safe diagnostics; field values stay in the private capture.
+    """
+    from collections import Counter
+    types = {}
+    for row in rows:
+        for key, value in row.items():
+            types.setdefault(key, Counter())[type(value).__name__] += 1
+    body = json.dumps(rows, ensure_ascii=True, separators=(',', ':'), allow_nan=True).encode()
+    digest = hashlib.sha256(body).hexdigest()
+    error = SourceError('source_field_type_conflict', retry_after=900)
+    error.local_diagnostic = {'contract': 'finmind_parsed_conversion_failure_v1',
+        'exception_type': type(exception).__name__, 'field_types': types,
+        'record_count': len(rows), 'decoded_bytes': len(body), 'decoded_sha256': digest,
+        'original_http_bytes': False}
+    if len(body) <= BULK_MAX_RESPONSE_BYTES:
+        identifier = hashlib.sha256(task.data_id.encode()).hexdigest()[:12]
+        path = root / 'schema_failures' / task.dataset / identifier / task.partition / (digest + '.json.zst')
+        encoded = pa.compress(body, codec='zstd').to_pybytes()
+        if not path.exists():
+            atomic_write_bytes(path, encoded, durable=True, mode=0o600)
+        elif hashlib.sha256(pa.decompress(path.read_bytes(), decompressed_size=len(body),
+                                         codec='zstd').to_pybytes()).hexdigest() != digest:
+            raise SourceError('schema_failure_capture_changed', retry_after=0)
+        error.local_diagnostic.update(capture_path=str(path.relative_to(root)),
+                                      capture_sha256=_sha256(path))
+    return error
+
+
+def _working_root(root: Path, task: Task) -> Path:
+    """Keep the retained US-minute baseline read-only; new work belongs to E.
+
+    The original placement explicitly excludes this historical subtree. Do
+    not remount it writable, copy all its history, or retry provider requests
+    against it. Queue receipts point to the new exact objects; old receipts
+    remain readable at their original paths. This is a storage ABI beneath
+    the same collector, queue, volume admission and publication owner.
+    """
+    if task.dataset != 'USStockPriceMinute':
+        return root
+    target = root / 'working_incremental_v1'
+    if (target.is_symlink() or target.resolve().parent != root.resolve()
+            or target.exists() and (not target.is_dir() or target.stat().st_dev != root.stat().st_dev)):
+        raise SourceError('incremental_workspace_identity_mismatch', retry_after=0)
+    return target
+
+
+def _task_receipt_path(root: Path, task: Task, *, writing=False) -> Path:
+    relative = Path('receipts') / task.dataset / (
+        hashlib.sha256(task.data_id.encode()).hexdigest()[:12] if task.data_id else 'all'
+    ) / f'{task.partition}.json'
+    current = _working_root(root, task) / relative
+    # Once a new head exists, corruption must fail closed rather than falling
+    # back to an older source observation. This also fences a broken symlink.
+    return current if writing or current.exists() or current.is_symlink() else root / relative
+
+
+def _prior_receipt_bytes(root: Path, task: Task):
+    path = _task_receipt_path(root, task)
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise SourceError('receipt_history_corrupt', retry_after=0)
+        if task.dataset == 'USStockPriceMinute':
+            from stockagent.data_sync.finmind_history_reader import retained_receipt
+            return retained_receipt(root, path)
+        return None
+
+
 def _store(root: Path, task: Task, rows: list[dict[str, Any]], now: datetime, *,
            request_metadata: dict[str, Any] | None = None,
            correction: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1316,11 +1454,9 @@ def _store(root: Path, task: Task, rows: list[dict[str, Any]], now: datetime, *,
     # Historical ranges and reference masters retain the stronger empty guard.
     live_capture = task.kind == 'snapshot' and task.dataset in LIVE_SNAPSHOT_ENDPOINTS
     if not rows and not live_capture and not (correction and correction.get('allow_empty')):
-        previous_path = root / 'receipts' / task.dataset / (
-            hashlib.sha256(task.data_id.encode()).hexdigest()[:12] if task.data_id else 'all'
-        ) / f'{task.partition}.json'
-        if previous_path.is_file():
-            previous = json.loads(previous_path.read_bytes())
+        prior = _prior_receipt_bytes(root, task)
+        if prior is not None:
+            previous = json.loads(prior)
             if int(previous.get('rows') or 0) > 0:
                 raise SourceError('unexpected_empty_after_nonempty', retry_after=900)
     rows, volume_units = annotate_stock_share_units(task.dataset, rows)
@@ -1372,18 +1508,76 @@ def _store(root: Path, task: Task, rows: list[dict[str, Any]], now: datetime, *,
             receipt['coverage_claim'] = 'official_correction_exact_day_authoritative_empty'
     if rows:
         id_hash = hashlib.sha256(task.data_id.encode()).hexdigest()[:12] if task.data_id else "all"
-        folder = root / "parquet" / task.dataset / id_hash / task.partition
+        folder = _working_root(root, task) / "parquet" / task.dataset / id_hash / task.partition
         folder.mkdir(parents=True, exist_ok=True)
         staged = folder / "latest.parquet"
-        table = rows if isinstance(rows, pa.Table) else table_from_records(rows)
+        try:
+            table = rows if isinstance(rows, pa.Table) else table_from_records(rows)
+        except pa.ArrowException as error:
+            raise _capture_schema_failure(root, task, rows, error) from None
         field_non_null = {name: table.num_rows - column.null_count
                           for name, column in zip(table.column_names, table.columns)}
         if not any(field_non_null.values()):
             raise SourceError("all_null_response", retry_after=3600)
+        if (task.kind == 'id_history' or table.num_rows > 512
+                or (folder/'history.parquet.manifest.json').is_file()):
+            from stockagent.data.partitioned_parquet import ParquetSource, write_partitioned_table, MAX_MEMBERS
+            from stockagent.data_sync.cache_capacity import GenerationWriteBudget
+            # This is a source writer admitted by the existing acquisition
+            # sampler, not a panel cache. Keep that owner and physical guard;
+            # the shared serializer additionally bounds its own write growth.
+            growth = 3 * table.nbytes + 64 * 1024**2
+            if shutil.disk_usage(root).free < MIN_FREE_BYTES + growth:
+                raise SourceError('source_write_headroom', retry_after=60)
+            schema_sha = hashlib.sha256(table.schema.serialize().to_pybytes()).hexdigest()
+            with GenerationWriteBudget(growth) as write_budget:
+                pointer = folder / 'history.parquet.manifest.json'
+                # The writer verifies and intentionally advances this pointer.
+                # Its read-only context would reject that expected advancement;
+                # construction owns no open Parquet readers.
+                previous = ParquetSource(pointer) if pointer.is_file() else None
+                if previous is not None and not previous.schema.equals(table.schema, check_metadata=True):
+                    # A provider may add fields or change a formerly all-null
+                    # type. Keep both typed generations; never discard the
+                    # new column or coerce it into an old storage schema.
+                    pointer = folder / f'history-schema-{schema_sha}.parquet.manifest.json'
+                    previous = ParquetSource(pointer) if pointer.is_file() else None
+                chunk_rows = (previous.manifest['partition_rows'] if previous is not None else
+                              512 if task.kind == 'id_history' else 8192)
+                minimum_rows = max(1,(table.num_rows+MAX_MEMBERS-1)//MAX_MEMBERS)
+                required_grain = 1 << (minimum_rows-1).bit_length()
+                if required_grain > chunk_rows:
+                    chunk_rows = required_grain
+                    pointer = folder/f'history-schema-{schema_sha}-r{chunk_rows}.parquet.manifest.json'
+                    previous = ParquetSource(pointer) if pointer.is_file() else None
+                delta = write_partitioned_table(table, pointer,
+                    period='rows', date_column=None,
+                    partition_rows=chunk_rows, write_budget=write_budget,
+                    previous_source=previous,
+                    # Retain Arrow list field names as well as values. Parquet
+                    # otherwise rewrites `item` to `element`, which changes the
+                    # typed IPC digest for snapshots with depth arrays.
+                    parquet_options={'compression': 'zstd', 'use_compliant_nested_type': False},
+                    source_identity={'contract': ('finmind_equity_working_rows_v3' if task.dataset in DAILY_EQUITY
+                                                  else 'finmind_history_working_rows_v3'),
+                                     'dataset': task.dataset, 'data_id': task.data_id, 'kind': task.kind})
+            final = Path(delta['immutable_manifest'])
+            receipt.update({'parquet_path': str(final.relative_to(root.absolute())),
+                'parquet_size_bytes': final.stat().st_size, 'sha256': _sha256(final),
+                'storage_contract_version': 3, 'storage_format': delta['contract'],
+                'storage_schema_sha256': schema_sha,
+                'logical_payload_bytes': delta['current_payload_bytes'],
+                'new_payload_bytes': delta['written_payload_bytes'],
+                'reused_rows': delta['reused_rows'], 'written_rows': delta['written_rows'],
+                'field_non_null_counts': field_non_null,
+                'all_null_fields': [name for name, count in field_non_null.items() if count == 0]})
+            return _publish_receipt(root, task, rows, receipt, now, transport=transport,
+                                    fingerprint_basis='typed_ordered_row_parts_v3')
         # The staging name is unacknowledged preparation. durable_replace
         # syncs the final bytes and directory before any receipt is published;
         # syncing this intermediate name as well repeats the same I/O fence.
-        atomic_write_parquet(staged, table, compression="zstd", durable=False)
+        atomic_write_parquet(staged, table, compression="zstd", durable=False,
+                             use_compliant_nested_type=False)
         digest = _sha256(staged)
         final = folder / f"{digest}.parquet"
         if final.exists():
@@ -1410,36 +1604,45 @@ def _publish_receipt(root: Path, task: Task, rows, receipt: dict, now: datetime,
                      transport=None, fingerprint=None,
                      fingerprint_basis='provider_parquet_bytes_v1_not_semantic_rows') -> dict:
     """One append-only receipt/update publication path for JSON and Parquet."""
-    receipt_path = root / "receipts" / task.dataset / (
-        hashlib.sha256(task.data_id.encode()).hexdigest()[:12] if task.data_id else "all"
-    ) / f"{task.partition}.json"
+    from stockagent.data_sync.source_seals import index_finmind_receipt
+
+    receipt_path = _task_receipt_path(root, task, writing=True)
+    archived_members = ()
     # Refreshing mutable provider values must not erase the old fetch-time /
     # source-hash proof. Raw Parquet was already content-addressed; preserve
     # the corresponding exact-byte receipt before advancing its current head.
-    if receipt_path.is_file():
-        previous = receipt_path.read_bytes()
+    previous = _prior_receipt_bytes(root, task)
+    if previous is not None:
         previous_digest = hashlib.sha256(previous).hexdigest()
-        archived = root / "receipt_history" / receipt_path.relative_to(root / "receipts").with_suffix('') / f"{previous_digest}.json"
+        archived = _working_root(root, task) / "receipt_history" / receipt_path.relative_to(
+            _working_root(root, task) / "receipts").with_suffix('') / f"{previous_digest}.json"
         if archived.exists():
             if archived.read_bytes() != previous:
                 raise SourceError("receipt_history_corrupt", retry_after=0)
         else:
             atomic_write_bytes(archived, previous, durable=True)
+        archived_members = ((archived, previous_digest),)
     observation = record_success(root, task, rows, receipt, now, transport=transport,
                                  **({'fingerprint': fingerprint,
                                      'fingerprint_basis': fingerprint_basis}
                                     if fingerprint else {}))
     if observation is not None:
         receipt['update_observation'] = observation
+    if _working_root(root, task) != root:
+        receipt['workspace_layout'] = 'finmind_retained_baseline_incremental_work_v1'
     atomic_write_json(receipt_path, receipt)
+    index_finmind_receipt(root, receipt_path, receipt, archived=archived_members)
     receipt["receipt_path"] = str(receipt_path.relative_to(root))
     return receipt
 
 
 def _store_streamed_option(root: Path, task: Task, value, now: datetime, *, request_metadata, correction=None) -> dict:
-    """Install a validated exact-day stream under the normal receipt owner."""
-    if (task.dataset != 'TaiwanOptionTick' or task.kind != 'id_day' or not task.data_id
-            or value.source_date != task.partition or not value.rows):
+    """Install a validated option stream under the normal receipt owner."""
+    from downloader.finmind_option_stream import eligible
+    last_date = value.last_source_date or value.source_date
+    if (not eligible(task) or not value.rows or not value.source_date <= last_date
+            or (task.kind == 'id_day' and value.source_date != task.partition)
+            or (task.kind == 'id_history' and value.last_source_date is None)):
         value.path.unlink(missing_ok=True)
         raise SourceError('option_stream_identity_mismatch')
     if correction and any(correction.get(key) != getattr(task, key) for key in ('dataset', 'data_id', 'partition')):
@@ -1460,7 +1663,7 @@ def _store_streamed_option(root: Path, task: Task, value, now: datetime, *, requ
         receipt = {
             'schema_version': 1, 'dataset': task.dataset, 'data_id': task.data_id,
             'partition': task.partition, 'kind': task.kind, 'status': 'complete', 'rows': value.rows,
-            'source_first_date': task.partition, 'source_last_date': task.partition,
+            'source_first_date': value.source_date, 'source_last_date': last_date,
             'fetched_at_utc': _iso(now), 'historical_point_in_time': False,
             'coverage_claim': 'observed_response_only_not_provider_completeness',
             'volume_units': annotate_stock_share_units(task.dataset, [])[1],
@@ -1552,7 +1755,11 @@ def _derive_wide(root: Path, connection: sqlite3.Connection, task: Task) -> list
     if _sha256(source_path) != receipt.get("sha256"):
         raise SourceError("corrupt_long_parquet", retry_after=900)
     grouped: dict[tuple[str, str], dict[str, Any]] = {}
-    for row in pq.read_table(source_path).to_pylist():
+    from downloader.parquet_integrity import parquet_receipt_error
+    from stockagent.data.partitioned_parquet import read_table
+    if parquet_receipt_error(root, receipt):
+        raise SourceError('corrupt_long_parquet', retry_after=900)
+    for row in read_table(source_path).to_pylist():
         name = row.get("name")
         stock_id = str(row.get("stock_id", ""))
         stamp = row.get("date")
@@ -1583,18 +1790,21 @@ def _derive_broker_aggregate(root: Path, task: Task) -> tuple[list[dict] | pa.Ta
             or parquet_receipt_error(root, parent)):
         raise SourceError('invalid_broker_parent', retry_after=900)
     def parent_rows():
-        for batch in pq.ParquetFile(root / parent['parquet_path']).iter_batches(batch_size=65536, use_threads=False):
-            rows = batch.to_pylist()
-            if task.data_id:
-                supplemental.validate_response('TaiwanStockTradingDailyReport', task.data_id, task.partition,
-                                               date.fromisoformat(task.partition), rows)
-            elif parent.get('request', {}).get('endpoint') != 'storage_objects':
-                raise SourceError('unverified_market_broker_parent', retry_after=900)
-            yield from rows
+        from stockagent.data.partitioned_parquet import ParquetSource
+        with ParquetSource(root / parent['parquet_path']) as source:
+            for batch in source.iter_batches(batch_size=65536, use_threads=False):
+                rows = batch.to_pylist()
+                if task.data_id:
+                    supplemental.validate_response('TaiwanStockTradingDailyReport', task.data_id, task.partition,
+                                                   date.fromisoformat(task.partition), rows)
+                elif parent.get('request', {}).get('endpoint') != 'storage_objects':
+                    raise SourceError('unverified_market_broker_parent', retry_after=900)
+                yield from rows
     rows = None
     if not task.data_id and parent.get('request', {}).get('endpoint') == 'storage_objects':
         from downloader.finmind_broker_aggregation import FIELDS, aggregate_brokers_table
-        table = pq.read_table(root / parent['parquet_path'], columns=list(FIELDS), use_threads=True)
+        from stockagent.data.partitioned_parquet import read_table
+        table = read_table(root / parent['parquet_path'], columns=list(FIELDS))
         rows = aggregate_brokers_table(table)
     columnar = rows is not None
     if rows is None:
@@ -1806,6 +2016,16 @@ def _save_result(connection: sqlite3.Connection, task: Task, receipt: dict[str, 
                             request.get('aggregation_engine', 'python_decimal_reference')))
     next_at = _next_refresh(task, now, empty=receipt['status'] == 'observed_empty',
                             latest_date=receipt.get('source_last_date'))
+    publication_watch = None
+    if task.kind == 'id_day' and receipt['status'] == 'observed_empty':
+        source = supplemental.SOURCES.get(task.dataset)
+        if source is not None and source.universe == 'market' and not task.data_id:
+            latest = connection.execute("SELECT MAX(partition) FROM tasks WHERE dataset=? AND data_id='' "
+                "AND state='complete' AND rows>0", (task.dataset,)).fetchone()[0]
+            publication_watch = supplemental.publication_recheck(task.dataset, task.data_id,
+                task.partition, now, latest_nonempty=latest)
+            if publication_watch is not None:
+                next_at = publication_watch
     # Retained history after an empty incremental response is not evidence that
     # the failed full-history endpoint recovered.
     if receipt.get('request', {}).get('response_rows', receipt['rows']) > 0:
@@ -1816,11 +2036,17 @@ def _save_result(connection: sqlite3.Connection, task: Task, receipt: dict[str, 
         "rows=?,bytes=?,first_data_date=?,last_data_date=?,receipt_path=?,error_code=NULL "
         "WHERE dataset=? AND data_id=? AND partition=?",
         (receipt["status"], next_at,
-         _iso(now), receipt["rows"], receipt.get("parquet_size_bytes", 0),
+         _iso(now), receipt["rows"], receipt.get("logical_payload_bytes", receipt.get("parquet_size_bytes", 0)),
          receipt.get("source_first_date"), receipt.get("source_last_date"), receipt["receipt_path"],
          task.dataset, task.data_id, task.partition),
     )
     queue_path = connection.execute('PRAGMA database_list').fetchone()[2]
+    if task.kind == 'id_day' and task.dataset in supplemental.SOURCES:
+        # A finished day is now history; a not-yet-published market day keeps
+        # the release lane. The receipt/rows and exact retry states stay intact.
+        connection.execute('UPDATE tasks SET priority=? WHERE dataset=? AND data_id=? AND partition=?',
+            (0 if publication_watch is not None else supplemental.SOURCES[task.dataset].priority,
+             task.dataset, task.data_id, task.partition))
     if queue_path:
         set_next_check(Path(queue_path).parent, task, next_at)
     if task.dataset in {*PRODUCT_HISTORY_STARTS, *DAILY_EQUITY} and receipt["status"] == "complete" and receipt["rows"] > 0:
@@ -1846,6 +2072,13 @@ def _save_result(connection: sqlite3.Connection, task: Task, receipt: dict[str, 
 
 def _save_failure(connection: sqlite3.Connection, task: Task, error: SourceError, now: datetime,
                   *, commit: bool = True) -> None:
+    diagnostic = getattr(error, 'local_diagnostic', None)
+    if diagnostic is not None:
+        connection.execute('CREATE TABLE IF NOT EXISTS finmind_failure_diagnostics ('
+            'dataset TEXT,data_id TEXT,partition TEXT,observed_at_utc TEXT,diagnostic_json TEXT NOT NULL,'
+            'PRIMARY KEY(dataset,data_id,partition,observed_at_utc))')
+        connection.execute('INSERT OR IGNORE INTO finmind_failure_diagnostics VALUES (?,?,?,?,?)',
+            (task.dataset, task.data_id, task.partition, _iso(now), json.dumps(diagnostic, sort_keys=True)))
     queue_path = connection.execute('PRAGMA database_list').fetchone()[2]
     if queue_path:
         record_failure(Path(queue_path).parent, task, error.code, now)
@@ -1865,7 +2098,7 @@ def _save_failure(connection: sqlite3.Connection, task: Task, error: SourceError
             "next_attempt_at_utc=NULL WHERE dataset=? AND state IN ('pending','failed')",
             (task.dataset,),
         )
-    permanent = error.code in {"not_entitled", "invalid_token", "provider_bad_request",
+    permanent = error.code in {"not_entitled", "provider_bad_request",
                                 "invalid_bulk_date", "invalid_bulk_range"}
     connection.execute(
         "UPDATE tasks SET state=?, error_code=?, last_attempt_at_utc=?, next_attempt_at_utc=? "
@@ -1881,15 +2114,91 @@ def _save_failure(connection: sqlite3.Connection, task: Task, error: SourceError
         connection.commit()
 
 
-def _status(connection: sqlite3.Connection, root: Path, *, state: str,
-            active: Task | None = None, last: dict[str, Any] | None = None,
-            delegated: frozenset[str] = frozenset()) -> dict[str, Any]:
-    # Starting an idle/bounded cycle must not erase its last completed result or
-    # give that result a new timestamp.  Keep the bounded local observation.
-    if last is None:
-        previous = _read_metadata(root / "status.json").get("last_task")
-        if isinstance(previous, dict):
-            last = previous
+def _reopen_repaired_tasks(connection: sqlite3.Connection, now: datetime) -> int:
+    """One owner migration for previously diagnosed transport and schema failures."""
+    from downloader.finmind_product_query_verification import permits
+
+    version = 2  # Migration 1 established the per-key retry histories.
+    if connection.execute('SELECT 1 FROM finmind_retry_policy_migrations WHERE version=?', (version,)).fetchone():
+        return 0
+    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    option_keys = ()
+    if 'finmind_product_query_verifications' in tables:
+        option_keys = [key for key in connection.execute(
+            'SELECT t.dataset,t.data_id,t.partition FROM tasks t JOIN finmind_product_query_verifications v '
+            'USING(dataset,data_id,partition) WHERE t.dataset=? AND t.partition=? AND t.kind=? AND t.state=? '
+            "AND t.error_code IN ('response_size_limit','http_504')",
+            ('TaiwanOptionDaily', 'history', 'id_history', retry_policy.EXHAUSTED)) if permits(connection, key)]
+    changed = retry_policy.reopen_keys(connection, option_keys, now, repair='option_daily_bounded_stream_v1')
+    if 'finmind_failure_diagnostics' in tables:
+        key = ('taiwan_stock_tick_snapshot', '', 'latest')
+        failure = connection.execute(
+            'SELECT d.diagnostic_json,t.last_attempt_at_utc FROM tasks t JOIN finmind_failure_diagnostics d '
+            'USING(dataset,data_id,partition) WHERE t.dataset=? AND t.data_id=? AND t.partition=? '
+            "AND t.state=? AND t.error_code='storage_or_schema_error' AND t.last_attempt_at_utc=d.observed_at_utc",
+            (*key, retry_policy.EXHAUSTED)).fetchone()
+        if failure:
+            diagnostic = json.loads(failure[0])
+            frames = diagnostic.get('frames', [])
+            # The retained Nov 24 Parquet members reproduce this exact error.
+            if (failure[1].startswith('2026-11-24T') and diagnostic.get('exception_type') == 'ValueError'
+                    and frames and frames[-1] == {'file': 'partitioned_parquet.py',
+                                                 'function': 'write_partitioned_table', 'line': 724}):
+                changed += retry_policy.reopen_keys(connection, (key,), now, repair='snapshot_nested_fields_v1')
+    connection.execute('INSERT INTO finmind_retry_policy_migrations VALUES (?,?)', (version, _iso(now)))
+    return changed
+
+
+def _advance_timed_out_option_windows(connection, now):
+    """Try the newly supported range path once without replaying a failed full request."""
+    from downloader.finmind_product_query_verification import permits
+
+    version = 3
+    if connection.execute('SELECT 1 FROM finmind_retry_policy_migrations WHERE version=?', (version,)).fetchone():
+        return
+    for key in connection.execute(
+            "SELECT dataset,data_id,partition FROM tasks WHERE dataset='TaiwanOptionDaily' "
+            "AND kind='id_history' AND partition='history' AND state='failed' AND error_code='http_504'").fetchall():
+        if permits(connection, key):
+            connection.execute("UPDATE tasks SET next_attempt_at_utc=? WHERE dataset=? AND data_id=? AND partition=?",
+                               (_iso(now), *key))
+    connection.execute('INSERT INTO finmind_retry_policy_migrations VALUES (?,?)', (version, _iso(now)))
+
+
+def _recover_truncated_option_history(connection, root, now):
+    from downloader.finmind_option_history_ranges import split_truncated_window
+    from downloader.finmind_product_query_verification import permits
+
+    version = 4
+    if connection.execute('SELECT 1 FROM finmind_retry_policy_migrations WHERE version=?', (version,)).fetchone():
+        return 0
+    ready = []
+    deferred = False
+    for dataset, product, partition, priority, failed_at in connection.execute(
+            "SELECT dataset,data_id,partition,priority,last_attempt_at_utc FROM tasks WHERE dataset='TaiwanOptionDaily' "
+            "AND kind='id_history' AND partition='history' AND state=? AND error_code='ChunkedEncodingError'",
+            (retry_policy.EXHAUSTED,)):
+        key = (dataset, product, partition)
+        if not failed_at or not permits(connection, key):
+            continue
+        task = Task(*key, 'id_history', priority, retry_policy.EXHAUSTED)
+        try:
+            split = split_truncated_window(root, task, today=now.astimezone(TAIPEI).date(), failed_at=failed_at)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            deferred = True
+            print(json.dumps({'event': 'finmind_option_window_repair_deferred', 'data_id': product,
+                              'error_type': type(error).__name__}), flush=True)
+            continue
+        if split:
+            ready.append(key)
+    changed = retry_policy.reopen_keys(connection, ready, now, repair='option_daily_truncated_window_v1')
+    if not deferred:
+        connection.execute('INSERT INTO finmind_retry_policy_migrations VALUES (?,?)', (version, _iso(now)))
+    return changed
+
+
+def _status_summary(connection: sqlite3.Connection, root: Path, now: datetime,
+                    delegated: frozenset[str]) -> dict[str, Any]:
     summary: dict[str, dict[str, Any]] = {
         dataset: {"target": 0, "complete": 0, "observed_empty": 0, "failed": 0, "retry_exhausted": 0,
                   "retained_rows": 0, "retained_bytes": 0,
@@ -1921,18 +2230,16 @@ def _status(connection: sqlite3.Connection, root: Path, *, state: str,
                 item["last_data_date"] = last_date
         if attempted and (item["last_attempt_at_utc"] is None or attempted > item["last_attempt_at_utc"]):
             item["last_attempt_at_utc"] = attempted
-    next_task = _next_task(connection, _now(), delegated=delegated)
     current_stock_ids = set(_snapshot_ids(root, "TaiwanStockInfo", "stock_id"))
     delisted_stock_ids = _official_delisted_ids(root)
-    result = {
-        "schema_version": 1, "state": state, "observed_at_utc": _iso(_now()),
-        "dispatch_contract_version": DISPATCH_CONTRACT_VERSION,
+    return {
+        "source_status_observed_at_utc": _iso(now),
         "history_order": history_order_metadata(),
         "delegated_to_sponsor": sorted(delegated),
         "catalog_source": SOURCE_CATALOG, "scheduled_datasets": list(ALL_DATASETS),
         "news": "enabled_whole_market_calendar_day", "training": "raw_not_pit_validated",
         "series": summary,
-        "historical_frontiers": supplemental.frontier_status(connection, _now()),
+        "historical_frontiers": supplemental.frontier_status(connection, now),
         "storage_objects": {'contract_version': storage_objects.CONTRACT_VERSION,
                             'enabled_datasets': sorted(storage_objects.active_datasets(connection)),
                             'api_calls_per_day': 1, 'transfer_calls_per_day': 1,
@@ -1945,14 +2252,16 @@ def _status(connection: sqlite3.Connection, root: Path, *, state: str,
             "additional_official_delisted_ids": len(delisted_stock_ids - current_stock_ids),
             "historical_universe_verified_complete": False,
         },
-        "active_task": {"dataset": active.dataset, "data_id": active.data_id,
-                        "partition": active.partition} if active else None,
-        "next_task": {"dataset": next_task.dataset, "data_id": next_task.data_id,
-                      "partition": next_task.partition} if next_task else None,
-        "last_task": last,
     }
-    atomic_write_json(root / "status.json", result)
-    return result
+
+
+def _status(connection: sqlite3.Connection, root: Path, *, state: str,
+            active: Task | None = None, last: dict[str, Any] | None = None,
+            delegated: frozenset[str] = frozenset()) -> dict[str, Any]:
+    summary = _status_summary(connection, root, _now(), delegated)
+    next_task = _next_task(connection, _now(), delegated=delegated)
+    return _carried_status(root, state=state, scope='full_queue', active=active, last=last,
+                           delegated=delegated, summary=summary, next_task=next_task)
 
 
 def _capacity_pause(root: Path, admission: dict[str, Any]) -> dict[str, Any]:
@@ -1970,24 +2279,72 @@ def _capacity_pause(root: Path, admission: dict[str, Any]) -> dict[str, Any]:
 
 def _carried_status(root: Path, *, state: str, scope: str,
                     active: Task | None = None, last: dict[str, Any] | None = None,
-                    delegated: frozenset[str] = frozenset()) -> dict[str, Any]:
+                    delegated: frozenset[str] = frozenset(), summary: dict[str, Any] | None = None,
+                    next_task: Task | None = None) -> dict[str, Any]:
     """Publish activity with the original clock on the last global summary."""
     previous = _read_metadata(root / 'status.json')
     source_stamp = previous.get('source_status_observed_at_utc', previous.get('observed_at_utc'))
+    aggregate_state = 'carried_previous_snapshot' if source_stamp else 'unavailable'
+    if summary:
+        previous = {**previous, **summary}
+        source_stamp = summary['source_status_observed_at_utc']
+        aggregate_state = 'full_snapshot'
     if last is None and isinstance(previous.get('last_task'), dict):
         last = previous['last_task']
     result = {**previous, 'schema_version': 1, 'state': state, 'observed_at_utc': _iso(_now()),
               'dispatch_contract_version': DISPATCH_CONTRACT_VERSION,
               'source_status_observed_at_utc': source_stamp,
-              'status_aggregate_state': 'carried_previous_snapshot' if source_stamp else 'unavailable',
+              'status_aggregate_state': aggregate_state,
               'status_scope': scope,
               'current_delegated_to_sponsor': sorted(delegated),
               'active_task': {'dataset': active.dataset, 'data_id': active.data_id,
                               'partition': active.partition} if active else None,
-              'next_task': None, 'last_task': last}
+              'next_task': {'dataset': next_task.dataset, 'data_id': next_task.data_id,
+                            'partition': next_task.partition} if next_task else None, 'last_task': last}
     result.pop('capacity_admission', None)
     atomic_write_json(root / 'status.json', result)
     return result
+
+
+class _ScheduledStatus:
+    """One read-only census at a time. Only the queue owner publishes status."""
+
+    def __init__(self, root):
+        self.root = root
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='finmind-status')
+        self.stop = threading.Event()
+        self.pending = None
+        self.next_snapshot = 0.0
+
+    def _read(self, delegated):
+        path = (self.root / 'queue.sqlite3').resolve()
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=.5)) as conn:
+            conn.set_progress_handler(self.stop.is_set, 10000)
+            now = _now()
+            conn.execute('BEGIN')  # All queue totals use the same committed SQLite snapshot.
+            return _status_summary(conn, self.root, now, delegated)
+
+    def report(self, connection, root, *, state, active=None, last=None, delegated=frozenset()):
+        summary = None
+        if self.pending is not None and self.pending.done():
+            try:
+                summary = self.pending.result()
+            except (OSError, sqlite3.Error, ValueError, RuntimeError, pa.ArrowException) as error:
+                print(json.dumps({'event': 'finmind_status_snapshot_deferred',
+                                  'error_type': type(error).__name__}), flush=True)
+            self.pending = None
+        now = time.monotonic()
+        if self.pending is None and now >= self.next_snapshot:
+            self.pending = self.pool.submit(self._read, delegated)
+            self.next_snapshot = now + 120
+        next_task = (_next_task(connection, _now(), delegated=delegated)
+                     if state == 'batch_complete' else None)
+        return _carried_status(root, state=state, scope='background_dispatch', active=active, last=last,
+                               delegated=delegated, summary=summary, next_task=next_task)
+
+    def close(self):
+        self.stop.set()
+        self.pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _finite_status(connection: sqlite3.Connection, root: Path, *, state: str,
@@ -2002,10 +2359,7 @@ def _finite_status(connection: sqlite3.Connection, root: Path, *, state: str,
 def _background_transient_capacity(capacity: AcquisitionCapacitySampler,
                                    admission: dict[str, Any]) -> dict[str, Any] | None:
     """Wait only on a running unknown-capacity probe; never override a reserve."""
-    if (admission.get('probe_inflight') is True and admission.get('reason') in {
-            'capacity_sample_pending', 'capacity_sample_expired',
-            'physical_backing_headroom_unconfirmed', 'capacity_probe_failed',
-    }):
+    if _capacity_probe_pending(admission):
         return capacity.wait_for_refresh(timeout_seconds=29)
     return None
 
@@ -2069,8 +2423,11 @@ def run_once(root: Path, *, max_requests: int = 0,
              capacity_sampler: AcquisitionCapacitySampler | None = None,
              finite_option_priority: bool = False,
              finite_option_validate: Callable[[], None] | None = None,
-             finite_priority_request_id: str | None = None) -> dict[str, Any]:
+             finite_priority_request_id: str | None = None,
+             local_storage_turn: Callable[[sqlite3.Connection], bool | None] | None = None,
+             scheduled_status: _ScheduledStatus | None = None) -> dict[str, Any]:
     cycle_started = time.monotonic()
+    from downloader.finmind_pacing import for_task
     if finite_option_priority != (finite_option_validate is not None):
         raise ValueError('finite option priority requires a per-dispatch plan validator')
     if required_keys is not None:
@@ -2083,6 +2440,8 @@ def run_once(root: Path, *, max_requests: int = 0,
         unknown = set(datasets) - set(ALL_DATASETS)
         if not datasets or unknown:
             raise ValueError(f"datasets must select existing Complement sources; unknown={sorted(unknown)}")
+    if local_storage_turn is not None and (required_keys is not None or datasets is not None):
+        raise ValueError('local storage turns belong to the ordinary background owner only')
     if finite_option_priority:
         from downloader.finmind_option_finite_priority import MAX_OPTION_KEYS
         if (datasets is not None or not required_keys or len(required_keys) > MAX_OPTION_KEYS
@@ -2093,7 +2452,8 @@ def run_once(root: Path, *, max_requests: int = 0,
             finite_option_priority or datasets is not None or not required_keys
             or not 0 < max_requests <= len(required_keys)):
         raise ValueError('registered priority requires bounded exact keys and no capacity exception')
-    report_status = _finite_status if required_keys is not None else _status
+    report_status = (scheduled_status.report if scheduled_status is not None
+                     else _finite_status if required_keys is not None else _status)
     root.mkdir(parents=True, exist_ok=True)
     if capacity_sampler is not None and capacity_sampler.root != root.absolute():
         raise ValueError('capacity sampler belongs to a different workspace')
@@ -2102,15 +2462,17 @@ def run_once(root: Path, *, max_requests: int = 0,
                  if finite_option_priority or finite_priority_request_id is not None else capacity.initial_sample())
     if admission.get('state') not in {'admitted', 'not_enrolled'}:
         return _capacity_pause(root, admission)
-    load_env_file(Path(__file__).resolve().parents[1] / ".env", allowed_names=("FINMIND_TOKEN",))
-    token = os.environ.get("FINMIND_TOKEN", "").strip()
+    credentials = {"FINMIND_TOKEN": os.environ.get("FINMIND_TOKEN", "")}
+    load_env_file(Path(__file__).resolve().parents[1] / ".env", allowed_names=credentials, environment=credentials)
+    token = credentials["FINMIND_TOKEN"].strip()
     if not token:
-        raise RuntimeError("FINMIND_TOKEN is required for the complementary all-free catalog")
+        return _carried_status(root, state="account_unverified", scope="missing_token")
     completed = 0
     last: dict[str, Any] | None = None
     pipeline_config = object_pipeline.settings()
     json_config = json_pipeline.settings(max_requests_per_cycle=max_requests)
-    with closing(_db(root / "queue.sqlite3")) as connection, connection, requests.Session() as session, \
+    from downloader.finmind_scheduling import ReservationReads
+    with ReservationReads(root.parent), closing(_db(root / "queue.sqlite3")) as connection, connection, requests.Session() as session, \
             json_pipeline.CycleCosts(connection, cycle_started) as cycle_costs, \
             json_pipeline.Sessions(traffic_root=root.parent) as json_sessions, \
             ThreadPoolExecutor(max_workers=json_config['download_workers'], thread_name_prefix='finmind-json-fetch') as json_downloads, \
@@ -2123,27 +2485,41 @@ def run_once(root: Path, *, max_requests: int = 0,
         try:
             account = verified_account(session, token, root.parent)
             limiter = rate_limiter(account)
-        except (requests.RequestException, RuntimeError, ValueError):
-            account = {"tier": "Free", "official_requests_per_hour": 600}
-            limiter = rate_limiter(account)
+        except (requests.RequestException, OSError, RuntimeError, ValueError):
+            return _carried_status(root, state="account_unverified", scope="awaiting_official_account")
         from downloader.finmind_corrections import apply_worker_corrections, correction_context, reconcile_worker_corrections
+        from downloader.finmind_option_stream import fetch_turn as fetch_option_turn, transport as option_transport
 
         if required_keys is None and account.get('observed_at_utc'):
             storage_objects.configure(connection, account, _now())
+            reconcile_queue_entitlement(connection, account)
+            repaired = _reopen_repaired_tasks(connection, _now())
+            if repaired:
+                print(json.dumps({'event': 'finmind_known_failures_reopened', 'keys': repaired}), flush=True)
+            _advance_timed_out_option_windows(connection, _now())
+            _recover_truncated_option_history(connection, root, _now())
         if required_keys is None:
+            if keep_prepared_on_priority_wait:
+                _carried_status(root, state='running', scope='background_prepare_queue')
             _populate(connection, root, today=_now().astimezone(TAIPEI).date())
         from downloader.finmind_integrity import audit_completed_batch
         from downloader.finmind_scheduling import protected_stock_opening
 
         if required_keys is None and not protected_stock_opening(_now()):
             audit_completed_batch(connection, root)
-        reconcile_worker_corrections(connection, root, 'complement', _now())
+            reconcile_worker_corrections(connection, root, 'complement', _now(), max_receipts=8)
         correction_summary = apply_worker_corrections(connection, root, 'complement', _now())
         connection.commit()
         atomic_write_json(root / 'correction_status.json', {'observed_at_utc': _iso(_now()), **correction_summary})
         delegated = _sponsor_delegated(root, _now()) if account["tier"] in {"Sponsor", "SponsorPro"} else frozenset()
         admission = (capacity.initial_sample(timeout_seconds=29)
                      if finite_option_priority or finite_priority_request_id is not None else capacity.initial_sample())
+        if (keep_prepared_on_priority_wait and required_keys is None
+                and admission.get('state') not in {'admitted', 'not_enrolled'}):
+            # Preparation has already populated the queue. Keep it open
+            # across a transient in-flight physical probe and admit only the
+            # actual fresh result, instead of redoing preparation next cycle.
+            admission = _background_transient_capacity(capacity, admission) or admission
         if admission.get('state') not in {'admitted', 'not_enrolled'}:
             return _capacity_pause(root, admission)
         if keep_prepared_on_priority_wait and required_keys is None:
@@ -2168,6 +2544,7 @@ def run_once(root: Path, *, max_requests: int = 0,
                 limiter.interval_seconds = pacing_interval(account)
             if required_keys is None and account.get('tier') != previous_tier:
                 storage_objects.configure(connection, account, now)
+                reconcile_queue_entitlement(connection, account)
                 _populate(connection, root, today=now.astimezone(TAIPEI).date())
             delegated = _sponsor_delegated(root, now) if account["tier"] in {"Sponsor", "SponsorPro"} else frozenset()
             local = now.astimezone(TAIPEI)
@@ -2191,6 +2568,12 @@ def run_once(root: Path, *, max_requests: int = 0,
                         continue
                     if refreshed is not None:
                         admission = refreshed
+                    if _capacity_probe_pending(admission):
+                        # No source call is admitted. Keep the already seeded
+                        # owner and pools while this *same* probe runs; starting
+                        # a fresh cycle here repeats a long population scan and
+                        # can expire every otherwise valid capacity sample.
+                        continue
                 else:
                     report_status(connection, root, state='disk_guard', last=last, delegated=delegated)
                 return _capacity_pause(root, admission)
@@ -2221,9 +2604,11 @@ def run_once(root: Path, *, max_requests: int = 0,
                                       'reserved_requests': marker[2], 'owner_service_state_changed': False,
                                       'provider_calls_by_observation': 0}), flush=True)
                     paused_priority_marker = marker
+            from downloader.finmind_pacing import work_conserving, live_priority_ready
             budget = backfill_budget(
                 account, root.parent, fixed_incremental_requests=reservation['reserve_requests'],
                 in_flight=0, now=now, prioritize_due=True, reservation_plan=reservation,
+                priority_pacing_verified=work_conserving(limiter) and live_priority_ready(root.parent, now),
             )
             if budget.get('remaining', 1) <= 0:
                 return report_status(connection, root, state='incremental_reserve', last=last, delegated=delegated)
@@ -2276,6 +2661,12 @@ def run_once(root: Path, *, max_requests: int = 0,
                 return report_status(connection, root,
                                state="current_queue" if budget["allowed"] else "incremental_reserve",
                                last=last, delegated=delegated)
+            if (task.dataset=='USStockPriceMinute' and local_storage_turn is not None
+                    and local_storage_turn(connection)):
+                # Unrequested US minute history is below pending local source
+                # conversion. No API claim/call has started. Re-select after
+                # each bounded turn so newly requested/due work can preempt.
+                continue
             if ((completed or not keep_prepared_on_priority_wait)
                     and time.monotonic() - last_status_at >= STATUS_INTERVAL_SECONDS):
                 report_status(connection, root, state="running", active=task, last=last, delegated=delegated)
@@ -2298,19 +2689,26 @@ def run_once(root: Path, *, max_requests: int = 0,
             if parallel is not None:
                 completed += parallel['calls']
                 last = parallel['last'] or last
-                reconcile_worker_corrections(connection, root, 'complement', _now())
+                reconcile_worker_corrections(connection, root, 'complement', _now(), max_receipts=8)
                 connection.commit()
-                if parallel['state'] in {'disk_guard', 'protected_opening', 'rate_limited', 'invalid_token', 'ip_banned', 'local_cpu_worker_interrupted'}:
+                if parallel['state'] in {'disk_guard', 'protected_opening', 'rate_limited', 'invalid_token', 'ip_banned',
+                                         'local_cpu_worker_interrupted'} | json_pipeline.LOCAL_PREFLIGHT_ERRORS:
                     cycle_costs.calibration_invalid = True
                     if parallel['state'] == 'disk_guard':
                         admission = _pipeline_capacity_recheck(root, capacity)
                         if admission.get('state') in {'admitted', 'not_enrolled'}:
                             continue  # Recheck the normal calendar, quota and queue before dispatch.
+                        if keep_prepared_on_priority_wait and _capacity_probe_pending(admission):
+                            continue
                         report_status(connection, root, state='disk_guard', last=last, delegated=delegated)
                         return _capacity_pause(root, admission)
                     return report_status(connection, root, state=parallel['state'], last=last, delegated=delegated)
                 report_status(connection, root, state='running', last=last, delegated=delegated)
                 last_status_at = time.monotonic()
+                if parallel['state'] == 'incremental_reserve' and not parallel['calls']:
+                    return report_status(connection, root, state='incremental_reserve', last=last, delegated=delegated)
+                if local_storage_turn is not None and parallel['calls']:
+                    local_storage_turn(connection)
                 cycle_costs.exclude_elapsed(other_started)
                 continue
             parallel_json = json_pipeline.run_batch(
@@ -2318,6 +2716,7 @@ def run_once(root: Path, *, max_requests: int = 0,
                 config=json_config, max_calls=max_requests-completed if max_requests else json_config['max_batch_requests'],
                 delegated=delegated, datasets=datasets, required_keys=dispatch_keys,
                 capacity_sampler=capacity,
+                overlap_options=keep_prepared_on_priority_wait and required_keys is None and datasets is None,
                 heartbeat=lambda active, result: report_status(connection, root, state='running', active=active,
                                                          last=result or last, delegated=delegated))
             if parallel_json is not None:
@@ -2325,14 +2724,19 @@ def run_once(root: Path, *, max_requests: int = 0,
                     cycle_costs.calibration_invalid = True
                 completed += parallel_json['calls']
                 last = parallel_json['last'] or last
-                reconcile_worker_corrections(connection, root, 'complement', _now())
+                reconcile_worker_corrections(connection, root, 'complement', _now(), trigger_since=now)
                 connection.commit()
-                if parallel_json['state'] in {'disk_guard', 'protected_opening', 'rate_limited', 'invalid_token', 'ip_banned', 'not_entitled'} | json_pipeline.LOCAL_PREFLIGHT_ERRORS:
+                # run_batch stops issuing calls from a denied cohort and saves
+                # its dataset-wide hold. Let the normal planner select another
+                # entitled dataset, just as the sequential path does.
+                if parallel_json['state'] in {'disk_guard', 'protected_opening', 'rate_limited', 'invalid_token', 'ip_banned'} | json_pipeline.LOCAL_PREFLIGHT_ERRORS:
                     if parallel_json['state'] == 'disk_guard':
                         cycle_costs.calibration_invalid = True
                         admission = _pipeline_capacity_recheck(root, capacity)
                         if admission.get('state') in {'admitted', 'not_enrolled'}:
                             continue  # Resume through the same owner and all normal admission checks.
+                        if keep_prepared_on_priority_wait and _capacity_probe_pending(admission):
+                            continue
                         report_status(connection, root, state='disk_guard', last=last, delegated=delegated)
                         return _capacity_pause(root, admission)
                     return report_status(connection, root, state=parallel_json['state'], last=last, delegated=delegated)
@@ -2341,16 +2745,29 @@ def run_once(root: Path, *, max_requests: int = 0,
                 if time.monotonic() - last_status_at >= STATUS_INTERVAL_SECONDS:
                     report_status(connection, root, state='running', last=last, delegated=delegated)
                     last_status_at = time.monotonic()
+                if local_storage_turn is not None and parallel_json['calls']:
+                    # run_batch has drained fetch/publication claims and the
+                    # owner transaction is committed. Do not wait for all
+                    # 9,600 requests in the outer preparation cycle to end.
+                    local_storage_turn(connection)
                 continue
             other_started = time.monotonic()
             bulk = None
+            source_calls = int(task.kind != 'derived')
+            from downloader.provider_priority import finmind_request_limiter
+            from downloader.parquet_integrity import parquet_receipt_error
+            request_limiter = finmind_request_limiter(connection, limiter, task, now)
+            previous_master = (_snapshot_receipt(root, task.dataset)
+                if task.kind == 'snapshot' and task.dataset not in LIVE_SNAPSHOT_ENDPOINTS else {})
+            previous_master_valid = bool(previous_master and not parquet_receipt_error(root, previous_master))
             try:
                 # Exact-key repair must not claim neighbouring year tasks or
                 # expand its provider query into an unrelated history batch.
                 bulk = (_claim_bulk_years(connection, task, now, allow_history=budget["allowed"])
                         if dispatch_keys is None else None)
                 if bulk is not None:
-                    rows = _fetch_rows(session, limiter, root.parent, task.dataset, token, bulk.params(),
+                    from downloader.finmind_pacing import for_task
+                    rows = _fetch_rows(session, for_task(request_limiter, task), root.parent, task.dataset, token, bulk.params(),
                                        max_response_bytes=BULK_MAX_RESPONSE_BYTES)
                     stored_rows = _store_bulk_years(connection, root, task, rows, _now(), local.date(), batch=bulk)
                     result_status = "complete" if stored_rows else "observed_empty"
@@ -2360,81 +2777,36 @@ def run_once(root: Path, *, max_requests: int = 0,
                         rows, history_metadata = _derive_broker_aggregate(root, task)
                     elif task.dataset in storage_objects.active_datasets(connection) and not task.data_id:
                         rows, history_metadata = storage_objects.fetch(
-                            session, limiter, root, task, token,
+                            session, request_limiter, root, task, token,
                             heartbeat=lambda: report_status(connection, root, state='running', active=task,
                                                       last=last, delegated=delegated))
-                    elif task.dataset == news.DATASET or task.dataset in supplemental.SOURCES:
-                        previous_error = connection.execute(
-                            'SELECT error_code FROM tasks WHERE dataset=? AND data_id=? AND partition=?',
-                            (task.dataset, task.data_id, task.partition)).fetchone()
-                        if task.dataset == 'TaiwanOptionTick' and task.kind == 'id_day':
-                            from downloader.finmind_option_stream import requires_stream
-                            large_option = requires_stream(connection, task,
-                                previous_error[0] if previous_error else None, _now())
-                        else:
-                            large_option = False
-                        if large_option:
-                            from downloader.finmind_option_stream import fetch as fetch_large_option
-                            rows, history_metadata = fetch_large_option(
-                                session, limiter, root, task, token, today=local.date(), capacity_sampler=capacity)
-                        else:
-                            rows, history_metadata = _request_independent(session, limiter, root, task, token, today=local.date())
-                    elif task.dataset in DAILY_EQUITY and task.kind == "id_history":
-                        baseline_error = None
-                        try:
-                            baseline, old_rows = read_baseline(root, task)
-                        except (OSError, ValueError, pa.ArrowException):
-                            # Integrity failure is repair work, not a permanent
-                            # retry of an unreadable incremental baseline.
-                            baseline, old_rows = {}, []
-                            baseline_error = "invalid_local_baseline_full_refetch"
-                        history_metadata = request_plan(baseline, now, local.date())
-                        context = correction_context(connection, task)
-                        if context or retry_cohorts.full_probe_required(connection, task):
-                            # Correction notices require their complete historical scope.
-                            history_metadata = request_plan({}, now, local.date())
-                            history_metadata['baseline_sha256'] = baseline.get('sha256')
-                            if not context:
-                                history_metadata['full_refetch_reason'] = 'unexpected_empty_history_retry'
-                        incoming = _fetch_rows(
-                            session, limiter, root.parent, task.dataset, token,
-                            {"dataset": task.dataset, "data_id": task.data_id,
-                             "start_date": history_metadata["request_start_date"],
-                             "end_date": history_metadata["request_end_date"]},
-                            max_response_bytes=BULK_MAX_RESPONSE_BYTES,
-                        )
-                        if len(incoming) > BULK_MAX_RESPONSE_ROWS:
-                            raise SourceError("response_row_limit")
-                        if baseline_error and not incoming and connection.execute(
-                                'SELECT 1 FROM tasks WHERE dataset=? AND data_id=? AND partition=? AND rows>0',
-                                (task.dataset, task.data_id, task.partition)).fetchone():
-                            # A broken local baseline plus a blank response is
-                            # not a validated zero-history replacement. Keep its
-                            # source evidence and retry without claiming repair.
-                            raise SourceError('empty_response_without_valid_baseline', retry_after=300)
-                        if history_metadata['query_shape'] == 'per_id_incremental_overlap' and adjusted_history_changed(old_rows, incoming):
-                            history_metadata = request_plan({}, now, local.date())
-                            history_metadata['baseline_sha256'] = baseline.get('sha256')
-                            incoming = _fetch_rows(session, limiter, root.parent, task.dataset, token,
-                                                   {"dataset": task.dataset, "data_id": task.data_id,
-                                                    "start_date": history_metadata['request_start_date'],
-                                                    "end_date": history_metadata['request_end_date']},
-                                                   max_response_bytes=BULK_MAX_RESPONSE_BYTES)
-                            if len(incoming) > BULK_MAX_RESPONSE_ROWS:
-                                raise SourceError("response_row_limit")
-                            history_metadata.update(request_count=2, full_refetch_reason='adjusted_history_changed')
-                            completed += 1
-                        rows = retain_observation(merge_response(
-                            old_rows, incoming, task.data_id, history_metadata,
-                            authoritative_replace=bool(context)), incoming)
-                        history_metadata["response_rows"] = len(incoming)
-                        if baseline_error:
-                            history_metadata['baseline_recovery'] = baseline_error
                     else:
-                        if task.kind == 'derived':
+                        mode = option_transport(connection, root, task, mark_at=_now())
+                        if mode:
+                            rows, history_metadata, source_calls = fetch_option_turn(
+                                session, request_limiter, root, task, token, today=local.date(),
+                                mode=mode, capacity_sampler=capacity)
+                            if rows is None:
+                                completed += source_calls
+                                last = {'dataset': task.dataset, 'data_id': task.data_id, 'partition': task.partition,
+                                        'status': 'option_history_windows_in_progress', **history_metadata,
+                                        'observed_at_utc': _iso(_now())}
+                                report_status(connection, root, state='running', last=last, delegated=delegated)
+                                continue
+                        elif task.dataset in INCREMENTAL_HISTORY and task.kind == 'id_history':
+                            context = correction_context(connection, task)
+                            had_prior = bool(connection.execute('SELECT 1 FROM tasks WHERE dataset=? '
+                                'AND data_id=? AND partition=? AND rows>0',
+                                (task.dataset, task.data_id, task.partition)).fetchone())
+                            rows, history_metadata = _request_independent(session, request_limiter, root, task, token,
+                                today=local.date(), history_options={'correction': context,
+                                    'force_full_history': retry_cohorts.full_probe_required(connection, task),
+                                    'had_prior_rows': had_prior})
+                            completed += history_metadata.get('request_count', 1) - 1
+                        elif task.kind == 'derived':
                             rows = _derive_wide(root, connection, task)
                         else:
-                            rows, history_metadata = _request_independent(session, limiter, root, task, token, today=local.date())
+                            rows, history_metadata = _request_independent(session, request_limiter, root, task, token, today=local.date())
                     if not rows and ((task.kind == "year" and task.dataset in BULK_GLOBAL_HISTORY)
                                      or task.dataset in PRODUCT_HISTORY_STARTS):
                         previous = connection.execute(
@@ -2467,9 +2839,11 @@ def run_once(root: Path, *, max_requests: int = 0,
                 if bulk is not None:
                     last["request_batch"] = bulk.metadata()
                     last["request_batch"].update({"response_rows": len(rows), "stored_rows": stored_rows})
-                if task.kind == "snapshot" and rows and required_keys is None:
+                if (task.kind == 'snapshot' and task.dataset in SNAPSHOTS
+                        and task.dataset not in LIVE_SNAPSHOT_ENDPOINTS and rows and required_keys is None
+                        and (not previous_master_valid or previous_master.get('sha256') != receipt.get('sha256'))):
                     _populate(connection, root, today=local.date())
-                reconcile_worker_corrections(connection, root, 'complement', _now())
+                reconcile_worker_corrections(connection, root, 'complement', _now(), max_receipts=8)
                 connection.commit()
             except SourceError as error:
                 cycle_costs.calibration_invalid = True
@@ -2482,7 +2856,7 @@ def run_once(root: Path, *, max_requests: int = 0,
                         "observed_at_utc": _iso(_now())}
                 if error.code in {"rate_limited", "invalid_token", "ip_banned"}:
                     return report_status(connection, root, state=error.code, last=last, delegated=delegated)
-            except (OSError, ValueError, pa.ArrowException) as exc:
+            except (OSError, ValueError, pa.ArrowException, CapacityDeferred) as exc:
                 cycle_costs.calibration_invalid = True
                 # Only allowlisted parser codes are persisted; arbitrary
                 # exception text can contain credentials or source content.
@@ -2499,7 +2873,10 @@ def run_once(root: Path, *, max_requests: int = 0,
                 if bulk is not None:
                     _release_bulk_years(connection, bulk)
                 cycle_costs.exclude_elapsed(other_started)
-            completed += int(task.kind != "derived")
+            completed += source_calls
+            if local_storage_turn is not None and task.kind!='derived' and completed and completed%256==0:
+                connection.commit()
+                local_storage_turn(connection)
             if time.monotonic() - last_status_at >= STATUS_INTERVAL_SECONDS:
                 report_status(connection, root, state="running", last=last, delegated=delegated)
                 last_status_at = time.monotonic()
@@ -2584,6 +2961,7 @@ def main(argv: list[str] | None = None) -> int:
             print("FinMind complement worker already running", file=sys.stderr)
             return 2
         old_term_handler = None
+        scheduled_status = None
         try:
             if threading.current_thread() is threading.main_thread():
                 old_term_handler = signal.signal(signal.SIGTERM, _interrupt_on_sigterm)
@@ -2619,12 +2997,44 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 capacity = AcquisitionCapacitySampler(root) if args.loop or args.finite_priority_request_id else None
                 finite_option_validate = None
+            if args.loop and required_keys is None and args.dataset is None:
+                from stockagent.data_sync import workspace_identity_session
+                workspace_identity_session.enable()
+                scheduled_status = _ScheduledStatus(root)
+
+            def history_storage_turn(connection=None):
+                from downloader.finmind_working_storage import background_turn
+                from downloader.finmind_runtime import mark_running
+                try:
+                    mark_running(root)
+                    migration = background_turn(root,handle.fileno(),connection=connection)
+                except (OSError,ValueError,RuntimeError,sqlite3.Error,pa.ArrowException) as error:
+                    # This optional local maintenance must not stop source
+                    # acquisition. Preserve the exact old key for its retry.
+                    print(json.dumps({'event':'local_storage_between_history_batches_deferred',
+                        'provider_calls':0,'error_type':type(error).__name__}),flush=True)
+                    return False
+                finally:
+                    mark_running(root)
+                if migration['migrated'] or migration['issues']:
+                    print(json.dumps({'event':'local_storage_between_history_batches',
+                        'provider_calls':0,'migrated':len(migration['migrated']),
+                        'issues':len(migration['issues']),
+                        'remaining_candidates':migration['remaining_candidates'],
+                        'yielded_to_priority':migration['yielded_to_priority']}),flush=True)
+                return bool(not migration.get('deferred') and (migration.get('yielded_during_table') or migration['migrated'] or
+                    migration['examined'] and migration['remaining_candidates']))
+
             while True:
+                from downloader.finmind_runtime import mark_running
+                mark_running(root)
                 try:
                     result = run_once(root, max_requests=args.max_requests,
                                       datasets=tuple(args.dataset) if args.dataset is not None else None,
                                       required_keys=required_keys,
-                                      **({'keep_prepared_on_priority_wait': True, 'capacity_sampler': capacity}
+                                      **({'keep_prepared_on_priority_wait': True, 'capacity_sampler': capacity,
+                                          **({'local_storage_turn':history_storage_turn, 'scheduled_status': scheduled_status}
+                                             if required_keys is None and args.dataset is None else {})}
                                          if args.loop else {'capacity_sampler': capacity, 'finite_option_priority': True,
                                                             'finite_option_validate': finite_option_validate}
                                          if finite_option_priority else {'capacity_sampler': capacity,
@@ -2641,11 +3051,33 @@ def main(argv: list[str] | None = None) -> int:
                                  ensure_ascii=False), flush=True)
                 if not args.loop:
                     return 0
-                if result["state"] == "invalid_token":
-                    return 0  # Requires token replacement and an explicit restart.
+                if (result['state']=='batch_complete' and required_keys is None
+                        and args.dataset is None):
+                    # Continuous history must not starve local conversion.
+                    # This is the same account owner, between drained batches;
+                    # priority is checked before every small atomic table.
+                    history_storage_turn()
+                local_migration = None
+                if result['state'] in {'current_queue','rate_limited','incremental_reserve','waiting_history_retry','disk_guard'}:
+                    def local_migration(seconds):
+                        from downloader.finmind_working_storage import migrate_local,capacity_wait_turn
+                        try:
+                            migration = (capacity_wait_turn(root,handle.fileno(),seconds=seconds)
+                                if result['state']=='disk_guard' else
+                                migrate_local(root,handle.fileno(),limit=256,seconds=seconds))
+                        except (OSError,ValueError,RuntimeError,sqlite3.Error,pa.ArrowException) as error:
+                            print(json.dumps({'event':'local_storage_idle_turn_deferred',
+                                'provider_calls':0,'error_type':type(error).__name__}),flush=True)
+                            return False
+                        if migration['migrated'] or migration['issues']:
+                            print(json.dumps({'event':'local_storage_migration','provider_calls':0,
+                                'migrated':len(migration['migrated']),'issues':len(migration['issues']),
+                                'remaining_candidates':migration['remaining_candidates']},sort_keys=True),flush=True)
+                        return bool(migration['examined'] and not migration.get('deferred'))
                 delay = (3600 if result["state"] == "current_queue"
                          else 60 if result["state"] == "disk_guard"
                          else 1800 if result["state"] == "ip_banned"
+                         else 300 if result["state"] in {"account_unverified", "invalid_token"}
                          else 600 if result["state"] in {"rate_limited", "protected_opening", "not_entitled"}
                          else 60 if result["state"] in {"incremental_reserve", "waiting_history_retry"}
                          else 0 if result['state'] == 'batch_complete' and result.get('next_task') else 5)
@@ -2662,11 +3094,17 @@ def main(argv: list[str] | None = None) -> int:
                     assert refreshed is not None
                     delay = (0 if refreshed.get('state') in {'admitted', 'not_enrolled'}
                              else capacity_retry_delay_seconds(refreshed))
+                if scheduled_status is not None and delay >= 60:
+                    workspace_identity_session.close()
                 wait_for_next_cycle(root, result, delay,
-                                    sources=supplemental.SOURCES.values(), snapshot_hours=(0, 8, 14, 17))
+                                    sources=supplemental.SOURCES.values(), snapshot_hours=(0, 8, 14, 17),
+                                    idle_work=local_migration)
         except KeyboardInterrupt:
             return 130
         finally:
+            if scheduled_status is not None:
+                scheduled_status.close()
+                workspace_identity_session.disable()
             if old_term_handler is not None:
                 signal.signal(signal.SIGTERM, old_term_handler)
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)

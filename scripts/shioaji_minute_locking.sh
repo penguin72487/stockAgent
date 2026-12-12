@@ -23,6 +23,7 @@ minute_runner_sleep_unlocked() {
     return 2
   fi
   flock -u 9
+  if (( delay > 3600 )); then delay=3600; fi
   # Do not let the sleep process retain the singleton after a runner exit.
   sleep "$delay" 8>&- 9>&-
   # When another owner is copying or publishing, wait instead of racing it.

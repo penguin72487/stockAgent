@@ -336,14 +336,9 @@ def _stock_url(year: int, month: int) -> str:
     )
 
 
-def _atomic_write_parquet(frame: pl.DataFrame, target: Path) -> None:
-    atomic_write_parquet(
-        target,
-        frame,
-        compression="zstd",
-        write_statistics=True,
-        durable=True,
-    )
+def _atomic_write_parquet(frame: pl.DataFrame, target: Path) -> Path:
+    from stockagent.data.working_parquet import write_working_parquet
+    return write_working_parquet(target,frame)
 
 
 def _parse_date_arg(value: str) -> date:
@@ -563,7 +558,7 @@ def main() -> int:
         )
 
     normalized_path = output_dir / "futures_final_settlement_history.parquet"
-    _atomic_write_parquet(combined, normalized_path)
+    normalized_path = _atomic_write_parquet(combined, normalized_path)
     output_sha = sha256_path(normalized_path)
     manifest = {
         "schema_version": 2 if args.include_non_equity else TAIFEX_FUTURES_FINAL_SETTLEMENT_SCHEMA_VERSION,
@@ -610,4 +605,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from downloader.common import run_source_cli
+    raise SystemExit(run_source_cli(main))

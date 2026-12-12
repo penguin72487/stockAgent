@@ -51,6 +51,28 @@ def test_finmind_source_preserves_sparse_minutes_and_delayed_auction():
     assert summary["missing_minutes_are_unknown_not_zero"] is True
 
 
+@pytest.mark.parametrize("defect", [None, "missing_lot", "wrong_amount", "wrong_low", "no_odd_lot_report", "afterhours_clock"])
+def test_sparse_tape_needs_exact_scoped_daily_volume_ohlc_and_amount(defect):
+    from scripts.prepare_finmind_tw_day_trade_repair_source import _reconcile_board_lot_coverage
+
+    rows, venues, official = _inputs()
+    raw, selected = pl.DataFrame(rows), {"2330", "6516"}
+    projected, _ = normalize_source(raw, day="2026-11-04", symbols=selected, venues=venues, official=official)
+    reports = {"2330": ("twse", {"開盤價": "100", "最高價": "102", "最低價": "100" if defect == "wrong_low" else "99",
+                                "收盤價": "102", "成交股數": "8,100" if defect == "missing_lot" else "7,100",
+                                "成交金額": "99,999" if defect == "wrong_amount" else "718,000"}),
+               "6516": ("tpex", {"開盤": "50", "最高": "51", "最低": "49", "收盤": "50.4",
+                                 "成交股數": "2,000", "成交金額(元)": "100,400"})}
+    odd = [{"2330": {"成交股數": n, "成交筆數": 1 if n else 0, "成交金額": n * 100}} for n in (100, 0)]
+    if defect == "afterhours_clock":
+        raw = raw.with_columns(pl.col("minute").replace("14:30:00", "14:31:00"))
+    proof = _reconcile_board_lot_coverage(raw, projected, official=reports, oddlot=[] if defect == "no_odd_lot_report" else odd)
+    assert set(proof["symbols"]) == ({"2330", "6516"} if defect is None else {"6516"})
+    if defect is None:
+        assert proof["symbols"]["2330"]["board_lot_shares"] == 6000
+        assert proof["symbols"]["2330"]["separate_fixed_price_shares"] == 1000
+
+
 def _candidate_scope_fixture(tmp_path):
     import hashlib
 
@@ -176,7 +198,7 @@ def test_repair_requires_exact_verified_finmind_session_and_pins(tmp_path, monke
     from scripts import prepare_finmind_tw_day_trade_repair_source as source
 
     marker = tmp_path / source.MANIFEST
-    marker.write_text("{}")
+    marker.write_text(json.dumps({"contract": source.CONTRACT}))
     projection = tmp_path / "data.parquet"
     projection.write_bytes(b"projection")
     native = tmp_path / "native.parquet"

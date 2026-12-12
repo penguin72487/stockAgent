@@ -58,16 +58,22 @@ class VerifiedMergeProjection:
 
     def load(self) -> dict[str, Any] | None:
         try:
+            from stockagent.data.partitioned_parquet import ParquetSource, resolve_source
             saved = json.loads(self.checkpoint.read_bytes())
             result = saved["result"]
-            before = self.target.stat()
-            if (saved["schema_version"] != 1
+            actual = resolve_source(self.target)
+            before = actual.stat()
+            if (saved["schema_version"] not in {1,2}
                     or saved["inputs_sha256"] != self.fingerprint
                     or saved["target"] != str(self.target.resolve())
+                    or (saved['schema_version'] == 2 and saved.get('resolved_target') != str(actual))
                     or before.st_size != result["output_bytes"]
-                    or sha256_file(self.target) != result["output_sha256"]):
+                    or sha256_file(actual) != result["output_sha256"]):
                 return None
-            after = self.target.stat()
+            with ParquetSource(actual) as source:
+                if source.rows != result.get('rows',source.rows):
+                    return None
+            after = actual.stat()
             if (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
                     after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
                 return None
@@ -80,8 +86,10 @@ class VerifiedMergeProjection:
         # on an interrupted checkpoint write; the next run simply recomputes.
         result = {**result, "merge_reused": False}
         try:
+            from stockagent.data.partitioned_parquet import resolve_source
             atomic_write_json(self.checkpoint, {
-                "schema_version": 1, "inputs_sha256": self.fingerprint,
+                "schema_version": 2, "inputs_sha256": self.fingerprint,
+                "resolved_target":str(resolve_source(self.target)),
                 "target": str(self.target.resolve()), "result": result,
             })
         except OSError as exc:

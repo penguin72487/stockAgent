@@ -41,6 +41,19 @@ def has_intents(con: sqlite3.Connection) -> bool:
     return con.execute("SELECT 1 FROM sqlite_master WHERE name='provider_query_intents'").fetchone() is not None
 
 
+def finmind_request_limiter(con, limiter, task, now):
+    """Assign only this exact unexpired intent to the shared priority queue."""
+    if (task.priority == 0 or not callable(getattr(type(limiter), 'for_priority', None))
+            or not has_intents(con)):
+        return limiter
+    key = task_key({'dataset': task.dataset, 'data_id': task.data_id, 'partition': task.partition})
+    if con.execute('SELECT 1 FROM provider_query_intents WHERE task_key=? '
+                   'AND created_at_utc<=? AND expires_at_utc>? LIMIT 1',
+                   (key, now.isoformat(), now.isoformat())).fetchone():
+        return limiter.for_priority(1)
+    return limiter
+
+
 def task_key(item: dict | str) -> str:
     if isinstance(item, dict):
         fields = ("dataset", "data_id", "partition") if "data_id" in item else ("dataset", "partition")
@@ -80,13 +93,17 @@ def _finlab_partition(item: dict) -> tuple[str, date]:
 
 
 def finlab_futures_candidates(con: sqlite3.Connection, now: datetime, *,
-                              prefer_request_ids: tuple[str, ...] = ()) -> list[tuple[str, date]]:
+                              prefer_request_ids: tuple[str, ...] = (),
+                              newest_first: bool = False) -> list[tuple[str, date]]:
     """Read existing intents; optional exact-request preference changes order only."""
     if (not isinstance(prefer_request_ids, tuple) or len(set(prefer_request_ids)) != len(prefer_request_ids)
             or any(not isinstance(value, str) or re.fullmatch(r'[0-9a-f]{64}', value) is None
                    for value in prefer_request_ids)):
         raise ValueError('Preferred requests require unique exact request identities')
+    if type(newest_first) is not bool:
+        raise ValueError('Explicit FinLab date ordering required')
     result = []
+    selected = set()
     keys = active_keys(con, now)
     if prefer_request_ids and has_intents(con):
         placeholders = ','.join('?' for _ in prefer_request_ids)
@@ -103,7 +120,54 @@ def finlab_futures_candidates(con: sqlite3.Connection, now: datetime, *,
                 result.append(_finlab_futures_partition(dict(dataset=values[0], partition=values[1])))
         except (ValueError, TypeError, KeyError):
             continue
+    if newest_first:
+        # Futures are published from the recent official window backwards.
+        # Rank exact requested dates, not table names/contract alphabetically;
+        # preserve preferred callers and every older requested partition.
+        result.sort(key=lambda item: (
+            task_key({'dataset': item[0], 'partition': item[1].isoformat()}) not in selected,
+            -item[1].toordinal(), item[0]))
     return result
+
+
+def finlab_partition_intent_active(con: sqlite3.Connection, key: str, day: date,
+                                   now: datetime, *, created_after: datetime | None = None) -> bool:
+    """Recheck one registered partition at dispatch without rebuilding the queue.
+
+    Registration stores canonical task keys. The existing task/expiry index
+    bounds this check independently of the number of other finite requests.
+    Selection order, receipt validation, retry, quota and account ownership
+    remain with the native collector.
+    """
+    try:
+        item = {'dataset': key, 'partition': day.isoformat()}
+        _finlab_partition(item)
+    except (ValueError, TypeError, AttributeError):
+        return False
+    if not has_intents(con):
+        return False
+    query = ('SELECT 1 FROM provider_query_intents WHERE task_key=? '
+             'AND created_at_utc<=? AND expires_at_utc>?')
+    params = (task_key(item), now.isoformat(), now.isoformat())
+    if created_after is not None:
+        query += ' AND created_at_utc>?'
+        params += (created_after.astimezone(UTC).isoformat(),)
+    return con.execute(query + ' LIMIT 1', params).fetchone() is not None
+
+
+def finlab_historical_publication_retry(con: sqlite3.Connection, key: str, day: date,
+                                       now: datetime, attempt: dict) -> bool:
+    """Recognize a historical source miss already answered for this intent."""
+    from stockagent.data.finlab_acquisition_contract import RECENT_PUBLICATION_DAYS, TAIPEI, utc_time
+
+    if (not key.startswith('tw_futures_minute:')
+            or day >= now.astimezone(TAIPEI).date() - timedelta(days=RECENT_PUBLICATION_DAYS)
+            or attempt.get('dataset') != key or attempt.get('trade_date') != day.isoformat()
+            or attempt.get('status') != 'partition_not_ready' or attempt.get('provider_code') != 'not_ready'):
+        return False
+    checked = utc_time(attempt.get('attempted_at_utc'))
+    return (checked is not None and checked <= now
+            and not finlab_partition_intent_active(con, key, day, now, created_after=checked))
 
 
 def finlab_stock_candidates(con: sqlite3.Connection, now: datetime, kind: str) -> list[tuple[str, date]]:
@@ -135,30 +199,37 @@ def active_keys(con: sqlite3.Connection, now: datetime) -> list[str]:
 
 def finmind_candidate(con, now, *, delegated, retry_filter, retry_args, background_only=False,
                       preempt_foreign_history=False):
+    from downloader.finmind_product_query_verification import TABLE, permits, release_due
     if not has_intents(con):
         return None
-    excluded = " AND dataset NOT IN (" + ",".join("?" for _ in delegated) + ")" if delegated else ""
-    priority_excluded = excluded
-    priority_args = tuple(sorted(delegated))
-    if preempt_foreign_history:
-        from downloader.finmind_product_query_verification import FOREIGN_HISTORY_BACKFILLS
-        priority_excluded += " AND NOT (kind='id_history' AND dataset IN (" + ','.join('?' for _ in FOREIGN_HISTORY_BACKFILLS) + '))'
-        priority_args += tuple(FOREIGN_HISTORY_BACKFILLS)
-    if not background_only and con.execute(
-            "SELECT 1 FROM tasks WHERE priority=0 AND ((state='pending' AND next_attempt_at_utc IS NULL) "
-            "OR (state IN ('pending','complete','observed_empty','failed') AND next_attempt_at_utc<=?))"
-            + priority_excluded + retry_filter + " LIMIT 1", (now.isoformat(), *priority_args, *retry_args)).fetchone():
+    at = now.isoformat()
+    if not con.execute("SELECT 1 FROM provider_query_intents "
+                       "WHERE created_at_utc<=? AND expires_at_utc>? LIMIT 1", (at, at)).fetchone():
         return None
-    return con.execute(
+    scope = ""
+    if delegated:
+        scope = "t.dataset NOT IN (" + ",".join("?" for _ in delegated) + ")"
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE,)).fetchone():
+            # A delegated whole-market publication cannot fulfill a separately
+            # registered per-product source comparison. Its source plan is
+            # still checked before admitting a candidate from that scope.
+            scope += (f" OR (t.kind='id_history' AND EXISTS (SELECT 1 FROM {TABLE} v "
+                      "WHERE v.dataset=t.dataset AND v.data_id=t.data_id AND v.partition=t.partition))")
+        scope = ' AND (' + scope + ')'
+    if not background_only and release_due(con, now, delegated, retry_filter, retry_args,
+                                           yield_foreign_history=preempt_foreign_history):
+        return None
+    candidates = con.execute(
         "SELECT t.dataset,t.data_id,t.partition,t.kind,t.priority,t.state "
         "FROM provider_query_intents p JOIN tasks t "
         "ON t.dataset=json_extract(p.task_key,'$[0]') "
         "AND t.data_id=json_extract(p.task_key,'$[1]') AND t.partition=json_extract(p.task_key,'$[2]') "
         "WHERE p.created_at_utc<=? AND p.expires_at_utc>? AND t.state IN ('pending','failed') "
         "AND (t.next_attempt_at_utc IS NULL OR t.next_attempt_at_utc<=?)"
-        + excluded.replace("dataset", "t.dataset") + retry_filter.replace("tasks.", "t.")
-        + " ORDER BY p.created_at_utc,t.dataset,t.data_id,t.partition LIMIT 1",
-        (now.isoformat(), now.isoformat(), now.isoformat(), *sorted(delegated), *retry_args)).fetchone()
+        + scope + retry_filter.replace("tasks.", "t.")
+        + " ORDER BY p.created_at_utc,t.dataset,t.data_id,t.partition",
+        (at, at, at, *sorted(delegated), *retry_args))
+    return next((row for row in candidates if row[0] not in delegated or permits(con, tuple(row[:3]))), None)
 
 
 def finmind_reservation(con, plan, now, delegated):
@@ -317,10 +388,13 @@ def _register_finlab(root, plan, digest, created, expires, now):
         _register_finlab_intraday(root, plan, digest, created, expires, now)
         return
     from stockagent.data.finlab_gap_priority import CONTRACT as GAP, pending_gap_requests
+    from stockagent.data.finlab_plan_access import catalog_access, is_windowed_key
     from scripts.download_finlab_history import has_local_download
     discovery = json.loads((root / "catalog/discovery.json").read_text())
-    allowed = set(discovery["keys"])
-    if any(key not in allowed or key.startswith(("tw_minute:", "tw_tick:")) for key in plan["items"]):
+    access = catalog_access(root)
+    allowed = set(discovery["keys"]) | set(access)
+    if any(key not in allowed or is_windowed_key(key)
+           or (key in access and access[key].requires_date_range) for key in plan["items"]):
         raise ValueError("Use registered general FinLab keys; intraday is owned by its partition scheduler")
     with (root / ".gap_priority.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

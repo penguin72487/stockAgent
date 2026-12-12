@@ -9,7 +9,9 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
 import json
+import os
 import re
+import stat
 import time
 from itertools import islice
 from urllib.parse import urlsplit
@@ -309,6 +311,23 @@ def record_failure_observation(queue, task, error):
         return False  # Best-effort diagnostics cannot undo the source failure.
 
 
+def _private_original_mode(path):
+    """Repair older file modes without changing an already verified generation's ctime."""
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('metadata_original_not_regular')
+    if stat.S_IMODE(info.st_mode) != 0o600:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            if not os.path.samestat(info,os.fstat(fd)):
+                raise ValueError('metadata_original_changed_before_mode_repair')
+            os.fchmod(fd,0o600)
+            if not os.path.samestat(os.fstat(fd),path.lstat()):
+                raise ValueError('metadata_original_changed_during_mode_repair')
+        finally:
+            os.close(fd)
+
+
 def accept(queue, task, response, rows, records, errors, *, _checkpoint_id=None, _checked=None):
     """Commit durable metadata before scheduling success; safe to replay a crash."""
     from downloader.news_fulltext import (_article_links_started_after_heads, _discovery_head_fields,
@@ -383,7 +402,7 @@ def accept(queue, task, response, rows, records, errors, *, _checkpoint_id=None,
                 'authorization_json': json.dumps(source.metadata_feed_authorization, ensure_ascii=False, sort_keys=True),
                 'observed_at_utc': checked, 'content_kind': 'rss_information_not_fulltext',
                 'article_bodies_accepted': 0, 'publish': False, 'remote_training_export': False,
-            }]), compression='zstd', compression_level=9, durable=True)
+            }]), compression='zstd', compression_level=9, durable=True, mode=0o600)
         witness = {'head': {'url': task['url']}, 'response_sha256': digest,
                    'metadata_fingerprint': fingerprint, 'response_bytes': len(response.body),
                    'headers': {'content-type': response.headers.get('content-type')}}
@@ -400,12 +419,12 @@ def accept(queue, task, response, rows, records, errors, *, _checkpoint_id=None,
                 'metadata_fingerprint': fingerprint, 'rows': len(rows), 'response_bytes': len(response.body),
                 'xml_value_preservation': preservation,
                 'article_bodies_accepted': 0, 'publish': False, 'remote_training_export': False,
-            }, durable=True)
+            }, durable=True, mode=0o600)
             # Read back both files after publishing the receipt, including the
             # original's content, instead of trusting a partial write.
             _, _, _, receipt = verified_original(witness, parsed=parsed, details=True)
-        target.chmod(0o600)
-        receipt_file.chmod(0o600)
+        _private_original_mode(target)
+        _private_original_mode(receipt_file)
         clocks = [datetime.fromisoformat(row['publication_aware']) for row in rows if row['publication_aware']]
     else:
         raise NewsError('metadata_feed_invalid_acceptance_status')

@@ -145,6 +145,26 @@ def test_failed_relay_then_ready_relay_invokes_one_bridge_only(launch_request, m
     assert timing['request_sha256'] == hashlib.sha256(request.read_bytes()).hexdigest()
 
 
+def test_multi_relay_negative_proof_may_exceed_old_size_limit(launch_request, monkeypatch):
+    _relay_candidates(monkeypatch)
+    monkeypatch.setattr(transport, '_excel_relay_candidates', lambda _:
+                        [f'/run/WSL/{index}_interop' for index in range(1, 9)])
+    monkeypatch.setattr(transport.subprocess, 'Popen', lambda argv, **_:
+                        Process(argv[-1], acknowledgement=False))
+    with pytest.raises(transport.UnpermittedWindowsLaunch) as caught:
+        transport.run_guarded_windows('SOURCE_ACTION', request=launch_request, windows_path=str,
+            readiness_seconds=.1, windows_session_id=1, interop_socket='/run/WSL/1_interop',
+            excel_context={'workbook': 'Book2', 'window': 1})
+    evidence = caught.value.evidence
+    assert evidence.stat().st_size > 4096
+    root = launch_request.parent.parent
+    proof = transport.validate_unpermitted(root, launch_request, evidence)
+    assert len(proof['launches']) == 8
+    (root/proof['launches'][-1]['permit_path']).touch()
+    with pytest.raises(ValueError, match='durable launch permit'):
+        transport.validate_unpermitted(root, launch_request, evidence)
+
+
 def test_owned_relay_can_fall_back_only_before_permit_and_with_session_gate(launch_request, monkeypatch):
     request = launch_request
     _relay_candidates(monkeypatch)
@@ -161,6 +181,44 @@ def test_owned_relay_can_fall_back_only_before_permit_and_with_session_gate(laun
     assert [socket for _, socket in calls] == ['/run/WSL/123_interop', '/run/WSL/1_interop']
     assert not calls[0][0].permit.exists() and calls[1][0].permit.exists()
     assert result.windows_interop_socket == '/run/WSL/1_interop'
+
+
+def test_excel_relay_requires_session_and_exact_workbook_before_permit(launch_request, monkeypatch):
+    _relay_candidates(monkeypatch)
+    monkeypatch.setattr(transport,'_excel_relay_candidates',lambda owned:[owned,'/run/WSL/456_interop'])
+    calls=[]
+    def launch(argv,**kwargs):
+        command=argv[-1]
+        assert command.index('SessionId -ne 1') < command.index("GetActiveObject('Excel.Application')")
+        assert command.index("GetActiveObject('Excel.Application')") < command.index('[IO.File]::WriteAllText($tmp,')
+        assert command.index("Workbooks.Item('Book2')") < command.index('[IO.File]::WriteAllText($tmp,')
+        assert '$stockagentBook.Windows.Item(1).Hwnd -ne 90' in command
+        assert '$stockagentExcel.Hwnd' not in command  # Another active workbook must not change the pinned book.
+        assert command.index('if([IO.File]::ReadAllText($permit)') < command.index('SOURCE_ACTION')
+        process=Process(command,acknowledgement=bool(calls));calls.append((process,kwargs['env']['WSL_INTEROP']))
+        return process
+    monkeypatch.setattr(transport.subprocess,'Popen',launch)
+    result=transport.run_guarded_windows('SOURCE_ACTION',request=launch_request,windows_path=str,
+        readiness_seconds=.1,windows_session_id=1,interop_socket='/run/WSL/123_interop',
+        excel_context={'workbook':'Book2','window':90})
+    assert [item[1] for item in calls]==['/run/WSL/123_interop','/run/WSL/456_interop']
+    assert not calls[0][0].permit.exists() and calls[1][0].permit.exists()
+    assert result.windows_interop_socket=='/run/WSL/456_interop'
+
+
+def test_excel_relay_readonly_selection_checks_same_session_and_exact_window(monkeypatch):
+    _relay_candidates(monkeypatch)
+    monkeypatch.setattr(transport,'_excel_relay_candidates',lambda owned:[owned,'/run/WSL/456_interop'])
+    calls=[]
+    def run(argv,**kwargs):
+        calls.append(kwargs['env']['WSL_INTEROP']); command=argv[-1]
+        assert 'SessionId -ne 1' in command and '$stockagentBook.Windows.Item(1).Hwnd -ne 90' in command
+        assert "Workbooks.Item('Book2')" in command
+        return subprocess.CompletedProcess(argv,79 if len(calls)==1 else 0,
+                                           b'' if len(calls)==1 else b'owned-excel-ok',b'')
+    monkeypatch.setattr(transport.subprocess,'run',run)
+    assert transport.verified_excel_relay('/run/WSL/123_interop',1,{'workbook':'Book2','window':90})=='/run/WSL/456_interop'
+    assert len(calls)==2
 
 
 def test_owned_relay_admitted_failure_never_falls_back(launch_request, monkeypatch):

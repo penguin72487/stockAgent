@@ -7,6 +7,7 @@ import argparse
 from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
+import json
 from pathlib import Path
 import sys
 
@@ -18,6 +19,7 @@ from stockagent.data.tw_public_research_features import (  # noqa: E402
     build_tw_public_research_features,
 )
 from stockagent.live.tw_public_source_guard import TWPublicSourceUpdatePending  # noqa: E402
+from stockagent.data.working_parquet import SourceWorkingCapacityDeferred  # noqa: E402
 
 
 @contextmanager
@@ -80,5 +82,14 @@ def main() -> int:
     return 0
 
 
+def cli() -> int:
+    try:
+        return main()
+    except SourceWorkingCapacityDeferred as error:
+        print(json.dumps({"event": "public_research_feature_capacity_deferred",
+                          "capacity": error.admission}, sort_keys=True), file=sys.stderr)
+        return 75
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(cli())

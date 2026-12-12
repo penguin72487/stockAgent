@@ -15,6 +15,11 @@ from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import path_exists, source_is_file
 import requests
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
@@ -199,7 +204,7 @@ def collect(root: Path, *, request_interval: float = 0.5,
     if request_interval <= 0 or recent_pages < 0:
         raise ValueError("request interval must be positive and recent-pages nonnegative")
     output = root / "supplemental" / f"{NAME}.parquet"
-    old = pl.read_parquet(output).to_dicts() if output.is_file() else []
+    old = read_source_parquet(output).to_dicts() if source_is_file(output) else []
     old_by_key = {(row["series"], row["period"]): row for row in old}
     state_path = root / "state" / f"{NAME}.json"
     try:
@@ -283,7 +288,7 @@ def collect(root: Path, *, request_interval: float = 0.5,
                     digest = hashlib.sha256(body).hexdigest()
                     raw_path = root / "raw" / NAME / "tax_pdfs" / f"{code}-{digest[:16]}.pdf"
                     raw_path.parent.mkdir(parents=True, exist_ok=True)
-                    if raw_path.exists():
+                    if path_exists(raw_path):
                         if hashlib.sha256(raw_path.read_bytes()).hexdigest() != digest:
                             raise RuntimeError(f"MOF tax PDF cache checksum mismatch: {raw_path}")
                     else:
@@ -306,7 +311,7 @@ def collect(root: Path, *, request_interval: float = 0.5,
             if previous is None or not str(previous.get("raw_path") or "").endswith(".pdf"):
                 continue
             prior_path = Path(str(previous["raw_path"]))
-            if not prior_path.is_file():
+            if not source_is_file(prior_path):
                 continue
             body = prior_path.read_bytes()
             if hashlib.sha256(body).hexdigest() != previous["index_sha256"]:
@@ -328,9 +333,8 @@ def collect(root: Path, *, request_interval: float = 0.5,
         raise ValueError("MOF indexes yielded no trade/tax releases")
     output.parent.mkdir(parents=True, exist_ok=True)
     if rows != old:
-        temporary = output.with_suffix(".parquet.tmp")
-        pl.DataFrame(rows).write_parquet(temporary, compression="zstd")
-        os.replace(temporary, output)
+        from stockagent.data.working_parquet import write_working_parquet
+        write_working_parquet(output,pl.DataFrame(rows))
     state = {"dataset": NAME, "status": "complete" if fully_scanned or completed_all else "partial",
              "full_history_scanned": fully_scanned or completed_all,
              "distinct_release_periods": len(rows), "categories": category_receipts,

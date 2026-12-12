@@ -40,7 +40,10 @@ def test_history_tail_preserves_older_rows_and_replaces_overlap(tmp_path):
     plan = refresh.request_plan(receipt, NOW, NOW.date())
     assert plan['request_start_date'] == '2026-09-18'
     result = refresh.merge_response(loaded, [row('2026-09-24', 4), row('2026-09-28', 5)], 'BRK-A', plan)
-    assert result == [row('2014-01-02'), row('2026-09-24', 4), row('2026-09-28', 5)]
+    assert result == [row('2014-01-02'), row('2026-09-24', 4), row('2026-09-25', 3), row('2026-09-28', 5)]
+    assert plan['overlap_response_policy'] == 'retain_unreturned_verified_observations'
+    assert refresh.merge_response(loaded, [row('2026-09-24', 4), row('2026-09-28', 5)],
+        'BRK-A', plan, authoritative_replace=True) == [row('2014-01-02'), row('2026-09-24', 4), row('2026-09-28', 5)]
     assert refresh.adjusted_history_changed(loaded, [row('2026-09-24', 4)])
     assert not refresh.adjusted_history_changed(loaded, [row('2026-09-24', 2)])
 
@@ -49,6 +52,45 @@ def test_weekly_full_refresh_and_future_clock_fail_safe():
     for age in (timedelta(days=8), timedelta(days=-1)):
         receipt = {'fetched_at_utc': (NOW - age).isoformat(), 'source_last_date': '2026-09-25'}
         assert refresh.request_plan(receipt, NOW, NOW.date())['query_shape'] == 'per_id_full_history'
+
+
+def test_broker_concentration_reuses_verified_history_and_fetches_only_its_tail(tmp_path, monkeypatch):
+    task = worker.Task(refresh.BROKER_CONCENTRATION, '2330', 'history', 'id_history', 0, 'complete')
+
+    def concentration(day, volume):
+        return {'date': day, 'stock_id': '2330', 'top_k': 15,
+                'top_buy_volume': volume, 'top_sell_volume': 20000}
+
+    original = [concentration('2021-06-30', 21), concentration('2026-09-28', 200)]
+    accepted = worker._store(tmp_path, task, original, NOW - timedelta(days=20))
+    params = []
+    received = [concentration('2026-09-28', 201), concentration('2026-09-29', 302)]
+
+    def fetch(_session, _limiter, _root, dataset, _token, scope, **_):
+        assert dataset == task.dataset and scope['data_id'] == task.data_id
+        params.append(scope)
+        return received[:]
+
+    monkeypatch.setattr(worker, '_fetch_rows', fetch)
+    monkeypatch.setattr(worker, '_now', lambda: NOW)
+    rows, receipt = worker._request_independent(
+        None, object(), tmp_path, task, 'unused', today=NOW.date())
+    assert len(params) == receipt['request_count'] == 1
+    assert (params[0]['start_date'], params[0]['end_date']) == ('2026-09-28', '2026-09-29')
+    assert receipt['query_shape'] == 'per_id_incremental_overlap'
+    assert receipt['baseline_sha256'] == accepted['sha256'] and receipt['response_rows'] == 2
+    assert rows == [original[0], *received]
+
+    received.clear()
+    rows, receipt = worker._request_independent(
+        None, object(), tmp_path, task, 'unused', today=NOW.date())
+    assert receipt['response_rows'] == 0 and rows == original
+
+    task = worker.Task(task.dataset, 'NEW', 'history', 'id_history', 2, 'pending')
+    rows, receipt = worker._request_independent(
+        None, object(), tmp_path, task, 'unused', today=NOW.date())
+    assert params[-1]['start_date'] == '2021-06-30'
+    assert receipt['query_shape'] == 'per_id_full_history' and not rows
 
 
 @pytest.mark.parametrize('incoming', [[row('2026-09-29'), row('2026-09-29')],
@@ -140,7 +182,7 @@ def test_failed_history_worker_recovery_cannot_publish_a_tail_as_full_history(tm
     assert receipt['request']['baseline_sha256'] == original['sha256']
     assert receipt['request']['retained_baseline_rows'] == 2
     assert receipt['request']['response_rows'] == 1
-    assert receipt['request']['history_refresh_contract_version'] == 3
+    assert receipt['request']['history_refresh_contract_version'] == 4
 
 
 def test_empty_incremental_does_not_bless_invalid_old_values():
@@ -181,15 +223,25 @@ def test_frontiers_bound_queue_growth_and_continue_every_intervening_day(tmp_pat
     monkeypatch.setattr(supplemental, 'WORKING_SET', 2)
     with worker._db(tmp_path / 'queue.sqlite3') as conn:
         stats = supplemental.seed(conn, {'stocks': ['2330', '2317', '0050']}, NOW)
-        assert conn.execute('SELECT COUNT(*) FROM tasks').fetchone()[0] == 2
+        latest = conn.execute('SELECT data_id,partition,priority FROM tasks ORDER BY data_id').fetchall()
+        assert latest == [(code, '2026-09-29', 0) for code in ('0050', '2317', '2330')]
         assert stats['TaiwanStockPriceTick']['unseeded_partition_candidates'] > 1000
         supplemental.seed(conn, {'stocks': ['2330', '2317', '0050']}, NOW)
-        assert conn.execute('SELECT COUNT(*) FROM tasks').fetchone()[0] == 2
+        assert conn.execute('SELECT data_id,partition,priority FROM tasks ORDER BY data_id').fetchall() == latest
         conn.execute("UPDATE tasks SET state='complete'")
         supplemental.seed(conn, {'stocks': ['2330', '2317', '0050']}, NOW + timedelta(days=3))
-        dates = {row[0] for row in conn.execute("SELECT partition FROM tasks WHERE state='pending'")}
-        assert dates == {'2026-09-30'}  # No silent leap to October 2.
-        assert conn.execute("SELECT COUNT(*) FROM tasks WHERE state='pending'").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM tasks WHERE state='pending' AND priority=0 "
+                            "AND partition='2026-10-02'").fetchone()[0] == 3
+        history = conn.execute("SELECT partition FROM tasks WHERE state='pending' AND priority>0").fetchall()
+        assert 0 < len(history) <= 2 and {date for date, in history} == {'2026-09-30'}
+        # Priority work and historical cursors use different bounds. Every
+        # intermediate day must still be admitted for every identifier.
+        for _ in range(12):
+            conn.execute("UPDATE tasks SET state='complete' WHERE state='pending'")
+            supplemental.seed(conn, {'stocks': ['2330', '2317', '0050']}, NOW + timedelta(days=3))
+        rows = conn.execute("SELECT partition,count(DISTINCT data_id) FROM tasks "
+                            "WHERE partition BETWEEN '2026-09-30' AND '2026-10-02' GROUP BY partition").fetchall()
+        assert rows == [('2026-09-30', 3), ('2026-10-01', 3), ('2026-10-02', 3)]
 
 
 def test_month_frontier_covers_first_partial_month(tmp_path, monkeypatch):

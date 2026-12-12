@@ -6,7 +6,7 @@ if(Test-Path -LiteralPath $Output){throw 'Retain original startup acceptance'}
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($Script,[ref]$tokens,[ref]$errors)
 if($errors.Count -ne 0){throw 'Startup syntax invalid'}
-foreach($name in @('Same-Session','Launcher-RetryBasis')) {
+foreach($name in @('Same-Session','Launcher-RetryBasis','Menu-RestoreAllowed','External-LinkNoticeMatches')) {
     $functions=@($ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name},$true))
     if($functions.Count -ne 1){throw 'Unique current startup policy required'}
     Invoke-Expression $functions[0].Extent.Text
@@ -17,6 +17,36 @@ $proof=@{contract='owned_interactive_tej_desktop_startup_v1';windows_boot_at_utc
 $base=@{contract=$proof.contract;windows_boot_at_utc=$proof.windows_boot_at_utc;workbook=$book;
     state='prepared';method='owned_uia_toggle_once_v1';observed_at_utc=$now.AddSeconds(-61).ToString('o')}
 $checks=[Collections.Generic.List[object]]::new()
+foreach($case in @('exact_disable_links','with_window_chrome','foreign_title','macro_notice','missing_disable','duplicate_enable','unknown_button')) {
+    $title='Microsoft Excel Security Notice'
+    $texts=@('Microsoft Office has identified a potential security concern.','Automatic update of links has been disabled. Untrusted links remain disabled.')
+    $buttons=@('Enable','Disable')
+    switch($case){
+        'with_window_chrome' {$buttons=@('Enable','Disable','Context help','Close')}
+        'foreign_title' {$title='Other notice'}
+        'macro_notice' {$texts[1]='Macros have been disabled.'}
+        'missing_disable' {$buttons=@('Enable','Cancel')}
+        'duplicate_enable' {$buttons=@('Enable','Disable','Enable')}
+        'unknown_button' {$buttons=@('Enable','Disable','Trust all')}
+    }
+    $accepted=External-LinkNoticeMatches $title $texts $buttons
+    if($accepted -ne ($case -cin @('exact_disable_links','with_window_chrome'))){throw ('External-link policy failed: '+$case)}
+    $checks.Add(@{name=('notice_'+$case);accepted=$true;allowed=$accepted})
+}
+foreach($case in @('owned_only','foreign_book','extra_book','not_ready','dialog','addin_running','missing_menu')) {
+    $books=@($book);$ready=$true;$dialogs=0;$processes=0;$exists=$true
+    switch($case){
+        'foreign_book' {$books=@('other.xlsx')}
+        'extra_book' {$books=@($book,'other.xlsx')}
+        'not_ready' {$ready=$false}
+        'dialog' {$dialogs=1}
+        'addin_running' {$processes=1}
+        'missing_menu' {$exists=$false}
+    }
+    $allowed=Menu-RestoreAllowed $books $book $ready $dialogs $processes $exists
+    if($allowed -ne ($case -ceq 'owned_only')){throw ('Menu restore policy failed: '+$case)}
+    $checks.Add(@{name=('menu_'+$case);accepted=$true;allowed=$allowed})
+}
 foreach($case in @('prepared','confirmed','invoke','wrong_contract','wrong_boot','wrong_workbook','live_window',
                    'live_process','live_addin','excel_unavailable','too_young','future','invalid_time','foreign_method',
                    'foreign_state','foreign_confirmed_session')) {

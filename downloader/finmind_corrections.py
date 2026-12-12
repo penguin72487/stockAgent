@@ -20,6 +20,12 @@ from typing import Any
 from uuid import uuid4
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import scan_parquet as scan_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import scan_parquet as scan_source_parquet
+from stockagent.data.working_parquet import path_exists, source_name
+from stockagent.data.partitioned_parquet import ParquetSource, is_partition_manifest
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -97,7 +103,7 @@ def _load_plan(root: Path, owner: str) -> tuple[dict[str, Any], str]:
         raise ValueError('unsupported correction worker owner')
     base = root if owner == 'free' else root.parent
     path = base / 'announcements' / 'repair_plan.json'
-    if not path.exists():
+    if not path_exists(path):
         return {'schema_version': 1, 'plan_id': None, 'requests': []}, ''
     if not path.resolve().is_relative_to(base.resolve()) or path.stat().st_size > MAX_PLAN_BYTES:
         raise ValueError('unsafe or oversized correction plan')
@@ -329,9 +335,20 @@ def _post_notice_proven(receipt: dict[str, Any], request: dict[str, Any], owner:
         return False
 
 
-@lru_cache(maxsize=32768)
 def _parquet_verified(path_text: str, signature: tuple[int, ...], digest: str, rows: int) -> bool:
-    """An unchanged inode/content signature may reuse its exact-byte proof."""
+    path = Path(path_text)
+    if is_partition_manifest(path):
+        # Use the source reader's generation fence for both the manifest and
+        # its members. The manifest inode alone cannot validate the parts.
+        with ParquetSource(path) as source:
+            return (source.byte_sha256 == digest and source.rows == rows
+                    and _file_signature(path) == signature)
+    return _raw_parquet_verified(path_text, signature, digest, rows)
+
+
+@lru_cache(maxsize=32768)
+def _raw_parquet_verified(path_text: str, signature: tuple[int, ...], digest: str, rows: int) -> bool:
+    """An unchanged single-file signature may reuse its exact-byte proof."""
     path = Path(path_text)
     if _sha(path) != digest or pq.ParquetFile(path).metadata.num_rows != rows:
         return False
@@ -366,7 +383,7 @@ def _option_contract_proof(prior: Path, prior_signature: tuple[int, ...], prior_
         else:
             names = ['option_id', 'contract_date', 'ExercisePrice', 'PutCall']
             def distinct_keys(source: Path):
-                return (pl.scan_parquet(source).select(
+                return (scan_source_parquet(source).select(
                     pl.col('option_id').str.strip_chars().str.to_uppercase(),
                     vendor_option_series(pl.col('contract_date')).alias('contract_date'),
                     pl.col('ExercisePrice').cast(pl.Float32),
@@ -443,7 +460,8 @@ def _verified_receipt(root: Path, task: dict[str, Any], request: dict[str, Any],
             if (not isinstance(expected, list) or not expected
                     or any(not isinstance(value, str) or not value for value in expected)):
                 return None
-            column = pq.read_table(path, columns=['option_id']).column('option_id')
+            with ParquetSource(path) as source:
+                column = source.read(columns=['option_id']).column('option_id')
             found = {str(value).strip() for value in pc.unique(column).to_pylist() if value is not None}
             if not set(expected).issubset(found):
                 return None
@@ -453,7 +471,7 @@ def _verified_receipt(root: Path, task: dict[str, Any], request: dict[str, Any],
             if (task['dataset'] != 'TaiwanOptionDaily' or not isinstance(expected_positive, list)
                     or not expected_positive or any(not isinstance(x, str) or not x for x in expected_positive)):
                 return None
-            positive = (pl.scan_parquet(path).filter(pl.col('volume') > 0)
+            positive = (scan_source_parquet(path).filter(pl.col('volume') > 0)
                         .select(pl.col('option_id').drop_nulls().unique()).collect(engine='streaming'))
             if not set(expected_positive).issubset({str(x).strip() for x in positive['option_id'].to_list()}):
                 return None
@@ -469,7 +487,7 @@ def _verified_receipt(root: Path, task: dict[str, Any], request: dict[str, Any],
                 return None
             names = ['option_id', 'contract_date', 'strike_price', 'call_put', 'trading_session']
             def daily_contract_keys(source: Path):
-                return (pl.scan_parquet(source).select(
+                return (scan_source_parquet(source).select(
                     *(vendor_option_series(pl.col(name)).alias(name) if name == 'contract_date' else pl.col(name)
                       for name in names)).unique().collect(engine='streaming'))
             old = daily_contract_keys(prior)
@@ -507,7 +525,7 @@ def _verified_receipt(root: Path, task: dict[str, Any], request: dict[str, Any],
                 return None
             names = ['futures_id', 'contract_date']
             def futures_keys(source: Path):
-                return (pl.scan_parquet(source).filter(pl.col('volume') > 0).select(
+                return (scan_source_parquet(source).filter(pl.col('volume') > 0).select(
                     pl.col('futures_id').cast(pl.String).str.strip_chars().str.to_uppercase(),
                     pl.col('contract_date').cast(pl.String).str.strip_chars().str.to_uppercase(),
                 ).drop_nulls().unique().collect(engine='streaming'))
@@ -660,7 +678,7 @@ def apply_worker_corrections(connection: sqlite3.Connection, root: Path, owner: 
                         results.append(_apply_worker_plan(connection, root, owner, now,
                                                           product_plan, product_digest, max_receipts=max_receipts))
                 except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
-                    results.append({'state': 'rejected', 'reason': str(exc)[:256], 'batch': path.name})
+                    results.append({'state': 'rejected', 'reason': str(exc)[:256], 'batch': source_name(path)})
             if results:
                 summary['source_product_conflicts'] = results
         contract_paths = sorted((root / CONTRACT_BATCHES).glob('*.json'))
@@ -676,7 +694,7 @@ def apply_worker_corrections(connection: sqlite3.Connection, root: Path, owner: 
                         results.append(_apply_worker_plan(connection, root, owner, now,
                                                           contract_plan, contract_digest, max_receipts=max_receipts))
                 except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
-                    results.append({'state': 'rejected', 'reason': str(exc)[:256], 'batch': path.name})
+                    results.append({'state': 'rejected', 'reason': str(exc)[:256], 'batch': source_name(path)})
             if results:
                 summary['source_contract_conflicts'] = results
         recent_paths = sorted((root / RECENT_BATCHES).glob('*.json'))
@@ -692,7 +710,7 @@ def apply_worker_corrections(connection: sqlite3.Connection, root: Path, owner: 
                         results.append(_apply_worker_plan(connection, root, owner, now,
                                                           recent_plan, recent_digest, max_receipts=max_receipts))
                 except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
-                    results.append({'state': 'rejected', 'reason': str(exc)[:256], 'batch': path.name})
+                    results.append({'state': 'rejected', 'reason': str(exc)[:256], 'batch': source_name(path)})
             if results:
                 summary['source_recent_tick_conflicts'] = results
         futures_paths = sorted((root / FUTURES_BATCHES).glob('*.json'))
@@ -709,7 +727,7 @@ def apply_worker_corrections(connection: sqlite3.Connection, root: Path, owner: 
                                                           futures_plan, futures_digest, max_receipts=max_receipts))
                 except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError,
                         pl.exceptions.PolarsError) as exc:
-                    results.append({'state': 'rejected', 'reason': str(exc)[:256], 'batch': path.name})
+                    results.append({'state': 'rejected', 'reason': str(exc)[:256], 'batch': source_name(path)})
             if results:
                 summary['source_futures_tick_conflicts'] = results
     return summary
@@ -811,20 +829,30 @@ def _apply_worker_plan(connection: sqlite3.Connection, root: Path, owner: str,
 
 
 def reconcile_worker_corrections(connection: sqlite3.Connection, root: Path, owner: str,
-                                 now: datetime, *, max_receipts: int = 128) -> dict[str, int]:
+                                 now: datetime, *, max_receipts: int = 128,
+                                 trigger_since: datetime | None = None) -> dict[str, int]:
     """Persist verified completion evidence; status-only successes do not pass."""
     summary = {'checked': 0, 'repaired': 0, 'unverified': 0}
     if owner not in OWNERS:
         raise ValueError('unsupported correction worker owner')
     if not _has_schema(connection):
         return summary
+    ready = ("FROM finmind_correction_tasks c JOIN tasks t "
+             "ON t.dataset=c.dataset AND t.data_id=c.data_id AND t.partition=c.partition "
+             "WHERE c.owner=? AND ((c.state='queued' AND t.state IN "
+             "('complete','observed_empty','non_session','not_observation_date')) "
+             "OR (c.state IN ('observed_empty_unverified','calendar_excluded_unverified') AND t.state='complete'))")
+    if trigger_since is not None and connection.execute(
+            "SELECT 1 " + ready + " AND t.last_attempt_at_utc>=? LIMIT 1",
+            (owner, trigger_since.astimezone(UTC).isoformat())).fetchone() is None:
+        # An unrelated download batch cannot create a new correction receipt.
+        # The normal full-cycle/startup reconciliation still checks older
+        # evidence and sweeps outstanding rows without another source call.
+        return summary
     with queue_transaction(connection):
         records = connection.execute(
-            "SELECT c.correction_id,c.dataset,c.data_id,c.partition,c.request_json FROM finmind_correction_tasks c "
-            "JOIN tasks t ON t.dataset=c.dataset AND t.data_id=c.data_id AND t.partition=c.partition "
-            "WHERE c.owner=? AND ((c.state='queued' AND t.state IN ('complete','observed_empty','non_session','not_observation_date')) "
-            "OR (c.state IN ('observed_empty_unverified','calendar_excluded_unverified') AND t.state='complete')) "
-            "ORDER BY COALESCE(c.last_checked_at_utc,''),c.first_seen_at_utc,c.correction_id,c.dataset,c.data_id,c.partition LIMIT ?",
+            "SELECT c.correction_id,c.dataset,c.data_id,c.partition,c.request_json " + ready
+            + " ORDER BY COALESCE(c.last_checked_at_utc,''),c.first_seen_at_utc,c.correction_id,c.dataset,c.data_id,c.partition LIMIT ?",
             (owner, max_receipts),
         ).fetchall()
         for correction_id, dataset, data_id, partition, request_json in records:

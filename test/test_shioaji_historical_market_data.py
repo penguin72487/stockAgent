@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from contextlib import nullcontext
 
-import polars as pl
+from stockagent.data import polars_io as pl
 import pytest
 
 from downloader.download_shioaji_historical_market_data import (
@@ -147,14 +147,15 @@ def test_option_inventory_scopes_cannot_be_silently_mixed(tmp_path: Path, monkey
 
     row = _row(collection="latest_monthly_option", priority=1, code="OLD")
     manifest = _write_inventory(tmp_path, [row], completed_session=date(2026, 8, 28))
-    original = (tmp_path / "inventory/contracts.parquet").read_bytes()
+    from stockagent.data.partitioned_parquet import resolve_source
+    original = resolve_source(tmp_path / "inventory/contracts.parquet").read_bytes()
     with pytest.raises(ValueError, match="incompatible"):
         _write_inventory(tmp_path, [row], completed_session=date(2026, 8, 28), option_scope="all_available")
     monkeypatch.setattr(sys, "argv", ["collector", "--dry-run", "--option-scope", "all_available",
                                       "--output-dir", str(tmp_path)])
     with pytest.raises(ValueError, match="incompatible"):
         collector.main()
-    assert (tmp_path / "inventory/contracts.parquet").read_bytes() == original
+    assert resolve_source(tmp_path / "inventory/contracts.parquet").read_bytes() == original
     # Historical manifests without a scope marker mean the original TXO-only ABI.
     for key in ("option_scope", "option_scope_version", "option_scope_fingerprint"):
         manifest.pop(key)
@@ -212,7 +213,8 @@ def test_old_inventory_never_invents_native_lifecycle_dates(tmp_path: Path) -> N
     directory = tmp_path / "inventory"
     # Simulate a v1 retained inventory without the newly recorded fields.
     path = directory / "contracts.parquet"
-    pl.read_parquet(path).drop("source_begin_date", "last_trading_date").write_parquet(path)
+    from stockagent.data.working_parquet import write_working_parquet
+    write_working_parquet(path,pl.read_parquet(path).drop("source_begin_date", "last_trading_date"))
     assert load_inventory(tmp_path)[0].last_trading_date is None
     _write_inventory(tmp_path, [current], completed_session=date(2026, 8, 28))
     rows = {row.code: row for row in load_inventory(tmp_path)}
@@ -439,8 +441,11 @@ def test_summary_actual_tick_days_are_a_union_not_contract_days(tmp_path, monkey
             return {"status": "source_empty", "rows": 0, "size": 0}
         return {"status": "complete", "rows": 5 if code == "A" else 4, "size": 20}
     monkeypatch.setattr(collector, "_valid_receipt", valid)
+    heartbeats = []
     result = collector._write_summary(tmp_path, rows, chunk_days=29, state="observed",
-        usage=None, progress_path=tmp_path / "progress.json", persist=False)
+        usage=None, progress_path=tmp_path / "progress.json", persist=False,
+        on_progress=lambda: heartbeats.append('read_only_receipt_audit'))
+    assert heartbeats
     bucket = result["by_collection"]["exact_futures"]
     assert bucket["tick_dates"] == 4 and bucket["tick_rows"] == 9
     assert bucket["tick_data_days"] == 1 and bucket["tick_symbols_with_data"] == 2
@@ -473,3 +478,32 @@ def test_summary_only_uses_original_writer_lock_and_never_logs_in(tmp_path, monk
             collector.main()
     assert collector.main() == 0
     assert (tmp_path / "summary.json").is_file()
+
+
+@pytest.mark.parametrize("used,limit,expected,state", [
+    (90, 100, 75, "waiting_traffic"),
+    (0, 0, 77, "waiting_traffic_sample"),
+])
+def test_startup_traffic_gate_does_not_rescan_retained_coverage(tmp_path, monkeypatch, used, limit, expected, state):
+    import json
+    import sys
+    import shioaji
+    from downloader import download_shioaji_historical_market_data as collector
+
+    path = tmp_path / "summary.json"
+    previous = {"source": collector.SOURCE, "written_at_utc": "2026-12-03T15:00:00Z", "pending_queries": 10}
+    path.write_text(json.dumps(previous))
+    monkeypatch.setattr(sys, "argv", ["collector", "--output-dir", str(tmp_path)])
+    monkeypatch.setenv("SHIOAJI_API_KEY", "fixture")
+    monkeypatch.setenv("SHIOAJI_SECRET_KEY", "fixture")
+    monkeypatch.setattr(collector, "historical_query_is_protected", lambda: False)
+    monkeypatch.setattr(collector, "latest_completed_session", lambda *_: pytest.fail("calendar scanned under quota veto"))
+    monkeypatch.setattr(shioaji, "Shioaji", lambda **_: SimpleNamespace(
+        set_event_callback=lambda *_: None, login=lambda **_: None, logout=lambda: None,
+        usage=lambda: SimpleNamespace(bytes=used, limit_bytes=limit)))
+    assert collector.main() == expected
+    summary = json.loads(path.read_text())
+    assert summary["state"] == state
+    assert summary["written_at_utc"] == previous["written_at_utc"]
+    assert summary["pending_queries"] == previous["pending_queries"]
+    assert summary["traffic_used_bytes"] == (used if limit else None)

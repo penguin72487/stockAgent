@@ -9,6 +9,8 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import time
 from typing import Iterator
@@ -49,6 +51,8 @@ def exclusive_dataset_lock(
     provider: str,
     timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
     poll_interval_seconds: float = 0.25,
+    kernel_wait: bool = False,
+    storage_maintenance: bool = True,
 ) -> Iterator[DatasetLockAcquisition]:
     """Hold one writer lock for the entire body, including error unwinding.
 
@@ -56,9 +60,19 @@ def exclusive_dataset_lock(
     writer acquire a different lock. Only this coordination file (and its
     parent when new) is created before acquisition; callers publish no source
     artifacts until this context yields.
+
+    Explicit maintenance waiters may queue in the kernel rather than repeatedly
+    missing a busy collector's very short unlocked boundary. util-linux flock
+    waits on the SAME inherited open file description, with its own deadline;
+    the parent retains the acquired lock after that helper exits. Normal
+    collector polling and zero-timeout admission stay unchanged.
     """
 
     timeout_seconds = parse_lock_timeout_seconds(timeout_seconds)
+    if type(kernel_wait) is not bool:
+        raise ValueError('kernel_wait must be boolean')
+    if type(storage_maintenance) is not bool:
+        raise ValueError('storage_maintenance must be boolean')
     poll_interval_seconds = float(poll_interval_seconds)
     if not math.isfinite(poll_interval_seconds) or poll_interval_seconds <= 0:
         raise ValueError("lock polling interval must be finite and positive")
@@ -109,6 +123,36 @@ def exclusive_dataset_lock(
             remaining = deadline - now
             if remaining <= 0:
                 timed_out()
+            if kernel_wait:
+                executable = shutil.which('flock')
+                if executable is None:
+                    raise RuntimeError('Kernel lock waiting requires util-linux flock')
+                helper = subprocess.Popen(
+                    [executable, '--exclusive', '--timeout', str(remaining), str(handle.fileno())],
+                    pass_fds=(handle.fileno(),), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    while True:
+                        try:
+                            code = helper.wait(timeout=min(30.0, max(0.05, deadline-time.monotonic())+1))
+                            break
+                        except subprocess.TimeoutExpired:
+                            if time.monotonic() >= deadline + 1:
+                                timed_out()
+                            emit('waiting', 'dataset_writer_lock_kernel_wait')
+                    if code == 1:
+                        timed_out()
+                    if code != 0:
+                        raise RuntimeError('Kernel lock helper failed; refusing source work')
+                finally:
+                    if helper.poll() is None:
+                        helper.terminate()
+                        try:
+                            helper.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            helper.kill()
+                            helper.wait()
+                break
             if now >= next_report:
                 emit("waiting", "dataset_writer_lock_busy")
                 next_report = now + 30.0
@@ -127,5 +171,18 @@ def exclusive_dataset_lock(
                 raise DatasetLockPathChanged(f"{provider} lock path changed; retry on its owner")
             waited = emit("acquired", "exclusive_dataset_lock_acquired")
             yield DatasetLockAcquisition(wait_seconds=waited)
+            if not storage_maintenance:
+                return  # Metadata fences and explicit maintenance own their work.
+            # Storage-only maintenance follows the completed acquisition
+            # batch under the SAME lock; no parallel writer is introduced.
+            from stockagent.data.source_working_inventory import migrate_after_collector
+            try:
+                migration = migrate_after_collector(path.parent,provider)
+            except (OSError,ValueError,KeyError,TypeError) as error:
+                migration = {'migrated':[],'issues':[{'error_type':type(error).__name__}]}
+            if migration is not None and (migration['migrated'] or migration['issues']):
+                print(json.dumps({'event':'source_working_migration','provider':provider,
+                    'provider_calls':0,'migrated':len(migration['migrated']),
+                    'issues':len(migration['issues'])},sort_keys=True),file=sys.stderr,flush=True)
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)

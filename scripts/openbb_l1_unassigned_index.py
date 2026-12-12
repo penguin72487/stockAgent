@@ -8,6 +8,7 @@ active plan does not hide previously pending work.
 from __future__ import annotations
 
 import json
+import hashlib
 
 POLICY = 'openbb_l1_transactional_unassigned_workset_v1'
 TABLE = 'l1_unassigned_success_v1'
@@ -102,11 +103,19 @@ def install_unassigned_index(connection):
         legacy = _schema_valid(connection, triggers=_LEGACY_TRIGGERS)
         if legacy and not _schema_valid(connection):
             _migrate_private_hooks(connection)
+        cookie = int(connection.execute('PRAGMA schema_version').fetchone()[0])
+        before = dict(connection.execute('SELECT name,sql FROM sqlite_schema'))
         connection.execute(_DDL)
         for ddl in (*_INDEXES.values(), *_TRIGGERS.values()):
             connection.execute(ddl)
         if not _schema_valid(connection):
             raise RuntimeError('OpenBB pending workset schema changed')
+        after = dict(connection.execute('SELECT name,sql FROM sqlite_schema'))
+        allowed = {TABLE,f'sqlite_autoindex_{TABLE}_1',*_INDEXES,*_TRIGGERS}
+        if (all(after.get(name)==ddl for name,ddl in before.items())
+                and after.keys()-before.keys() <= allowed):
+            _rebind_schema_checkpoints(connection,cookie,
+                int(connection.execute('PRAGMA schema_version').fetchone()[0]))
 
 
 def _migrate_private_hooks(connection):
@@ -130,6 +139,13 @@ def _migrate_private_hooks(connection):
             or not _schema_valid(connection)):
         raise RuntimeError('OpenBB private hook migration changed unrelated schema')
     new_cookie = int(connection.execute('PRAGMA schema_version').fetchone()[0])
+    _rebind_schema_checkpoints(connection, cookie, new_cookie)
+
+
+def _rebind_schema_checkpoints(connection, cookie, new_cookie):
+    """Caller proved its exact private DDL preserved all source/capture SQL."""
+    if not connection.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='archive_meta'").fetchone():
+        return
     keys = (KEY, 'l1_member_endpoint_counts_checkpoint_v1', 'l1_source_audit_checkpoint_v1')
     for key in keys:
         row = connection.execute('SELECT value FROM archive_meta WHERE key=?', (key,)).fetchone()
@@ -140,6 +156,27 @@ def _migrate_private_hooks(connection):
         if type(proof) is dict and type(proof.get('schema_version')) is int and proof['schema_version'] == cookie:
             proof['schema_version'] = new_cookie
             connection.execute('UPDATE archive_meta SET value=? WHERE key=?', (json.dumps(proof,sort_keys=True),key))
+    # This independently checksummed projection uses the same source schema
+    # cookie. Keep its SQL/parameter contract, timestamp and task cutoff exact;
+    # private DDL is not a reason to count the entire task table again.
+    key = 'l1_task_endpoint_counts_v1'
+    row = connection.execute('SELECT value FROM archive_meta WHERE key=?',(key,)).fetchone()
+    try:
+        envelope = json.loads(row[0]) if row else None
+        body = envelope['body']
+        if not isinstance(body,str) or hashlib.sha256(body.encode()).hexdigest() != envelope['sha256']:
+            return
+        proof = json.loads(body)
+        marker = proof['marker']
+        if (proof.get('policy') != 'openbb_l1_unchanged_task_journal_counts_v1'
+                or type(marker) is not list or len(marker)!=4 or type(marker[2]) is not int or marker[2]!=cookie):
+            return
+        marker[2] = new_cookie
+        body = json.dumps(proof,separators=(',',':'),allow_nan=False)
+        envelope = json.dumps(dict(body=body,sha256=hashlib.sha256(body.encode()).hexdigest()),separators=(',',':'))
+        connection.execute('UPDATE archive_meta SET value=? WHERE key=?',(envelope,key))
+    except (ValueError,TypeError,KeyError):
+        pass
 
 
 def baseline_unassigned_index(connection):

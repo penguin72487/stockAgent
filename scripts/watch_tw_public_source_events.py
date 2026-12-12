@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 import csv
 from dataclasses import dataclass
 from datetime import datetime, time as datetime_time, timedelta
@@ -48,12 +48,15 @@ from downloader.common import (  # noqa: E402
     resolve_request_interval,
 )
 from downloader.download_tw_public_data import (  # noqa: E402
+    CUSTOMS_TRADE_WIRE_CONTRACT,
     DATA_GOV_DATASET_API,
     DAILY_SUPERSEDED_DATASETS,
     DEFAULT_DATASETS,
     DatasetSpec,
     TPEX_OFFICIAL_CALENDAR_DATASET,
     TPEX_SESSION_DEPENDENT_DATASETS,
+    customs_publisher_requires_verified_tls,
+    validate_customs_trade_monthly,
 )
 from scripts.watch_tw_public_publication_group import (  # noqa: E402
     PublicationPhase,
@@ -66,7 +69,9 @@ from scripts.watch_tw_public_publication_group import (  # noqa: E402
 from stockagent.live.service_notify import notify_systemd  # noqa: E402
 from stockagent.data.tw_public_source_receipts import (  # noqa: E402
     DERIVED_INPUT_RECEIPTS,
+    feature_receipt_is_archive_only,
     iter_input_receipts,
+    model_feature_receipt_exclusions,
 )
 from stockagent.live.tw_public_source_guard import (  # noqa: E402
     TWPublicSourceUpdatePending,
@@ -156,7 +161,12 @@ CLOSE_EVENT_PHASE = "close_event"
 CLOSE_PROBE_WINDOW_START = datetime_time(13, 25)
 CLOSE_PROBE_WINDOW_END = datetime_time(14, 10)
 COMPLETED_RECONCILE_COALESCE_SECONDS = 60.0
+COMPLETED_RECONCILE_OVERNIGHT_END = datetime_time(4)
 DEPENDENCY_SUMMARY_MAX_BYTES = 256 * 1024
+# The feature summary carries verified partition history as well as source
+# dependencies (about 11 MiB in production). Bound this one receipt separately
+# so routine archive updates do not route through the conservative fallback.
+FEATURE_DEPENDENCY_SUMMARY_MAX_BYTES = 32 * 1024 * 1024
 _STOP = threading.Event()
 
 
@@ -182,6 +192,7 @@ class ProbeResult:
     response_bytes: int | None = None
     response_sha256: str | None = None
     error_kind: str | None = None
+    failed_leg: dict[str, Any] | None = None
 
 
 class SourceProbeError(RuntimeError):
@@ -578,6 +589,8 @@ def _request(
                     verify=True,
                 )
             except requests.exceptions.SSLError:
+                if customs_publisher_requires_verified_tls(url):
+                    raise
                 # A small set of official DGBAS resource hosts serves an
                 # incomplete certificate chain.  Match the established
                 # downloader contract: strict verification is always tried
@@ -666,6 +679,22 @@ def _request(
     raise SourceProbeError(detail, evidence=evidence) from last_error
 
 
+def _gov_probe_failure(exc, *, stage, url, metadata=None, index=None, response=None):
+    # The per-resource HTTP evidence is not a metadata response, or vice versa.
+    # Diagnostic URLs must never carry signed query strings or embedded userinfo.
+    target = urlparse(url)
+    leg = {"stage": stage, "target_host": target.hostname, "target_path": target.path,
+           "resource_index": index, "all_resources_verified": False}
+    if metadata is not None:
+        leg.update(catalog_http_status=metadata.get("http_status"),
+                   catalog_body_sha256=metadata.get("body_sha256"))
+    evidence = dict(exc.evidence) if isinstance(exc, SourceProbeError) else {"error_kind": "invalid_source_payload"}
+    if response is not None:
+        evidence.update(http_status=response.get("http_status"), response_sha256=response.get("body_sha256"),
+                        response_bytes=len(response["content"]) if isinstance(response.get("content"), bytes) else None)
+    return SourceProbeError(str(exc), evidence={**evidence, "failed_leg": leg})
+
+
 def _probe_data_gov(
     spec: DatasetSpec,
     *,
@@ -680,21 +709,25 @@ def _probe_data_gov(
     metadata_previous = (
         dict(metadata_previous) if isinstance(metadata_previous, Mapping) else {}
     )
-    metadata = _request(
-        session,
-        url=url,
-        previous=metadata_previous,
-        expected_json=True,
-        limiter=limiter,
-        args=args,
-    )
+    try:
+        metadata = _request(session, url=url, previous=metadata_previous, expected_json=True,
+                            limiter=limiter, args=args)
+    except SourceProbeError as exc:
+        raise _gov_probe_failure(exc, stage="catalog", url=url) from exc
     resource_urls: list[str] = []
     if metadata.get("content") is not None:
-        payload = json.loads(metadata["content"])
+        try:
+            payload = json.loads(metadata["content"])
+        except (ValueError, UnicodeError) as exc:
+            raise _gov_probe_failure(exc, stage="catalog", url=url, response=metadata) from exc
         result = payload.get("result") if isinstance(payload, dict) else None
         distributions = result.get("distribution") if isinstance(result, dict) else None
+        if spec.data_gov_id == "6053" and (not isinstance(result, Mapping) or str(result.get("datasetId")) != "6053"):
+            raise _gov_probe_failure(ValueError("catalog identity does not match dataset 6053"),
+                                     stage="catalog", url=url, response=metadata)
         if not isinstance(distributions, list):
-            raise RuntimeError("data.gov.tw metadata has no distribution list")
+            raise _gov_probe_failure(ValueError("data.gov.tw metadata has no distribution list"),
+                                     stage="catalog", url=url, response=metadata)
         for distribution in distributions:
             if not isinstance(distribution, Mapping):
                 continue
@@ -708,24 +741,39 @@ def _probe_data_gov(
         if isinstance(saved_urls, list):
             resource_urls = [str(item) for item in saved_urls if str(item)]
     if not resource_urls:
-        raise RuntimeError("data.gov.tw dataset has no downloadable resource")
+        raise _gov_probe_failure(ValueError("data.gov.tw dataset has no downloadable resource"),
+                                 stage="catalog", url=url, response=metadata)
 
     prior_resources = previous.get("resources")
     prior_resources = (
         dict(prior_resources) if isinstance(prior_resources, Mapping) else {}
     )
     resources: dict[str, dict[str, Any]] = {}
-    for resource_url in resource_urls:
+    for index, resource_url in enumerate(resource_urls):
         prior = prior_resources.get(resource_url)
         prior = dict(prior) if isinstance(prior, Mapping) else {}
-        resource = _request(
-            session,
-            url=resource_url,
-            previous=prior,
-            expected_json=False,
-            limiter=limiter,
-            args=args,
-        )
+        physical = prior.get("wire_proof")
+        if spec.data_gov_id == "6053" and (not isinstance(physical, Mapping)
+                or physical.get("wire_contract") != CUSTOMS_TRADE_WIRE_CONTRACT
+                or not prior.get("body_sha256") or physical.get("sha256") != prior["body_sha256"]):
+            # HTTP 304 can attest identity only after the actual distribution
+            # was parsed with this schema. Once requalified, no parse on 304.
+            prior, physical = {}, None
+        resource = None
+        try:
+            resource = _request(session, url=resource_url, previous=prior, expected_json=False,
+                                limiter=limiter, args=args)
+            if spec.data_gov_id == "6053":
+                if physical is not None and physical["sha256"] == resource.get("body_sha256"):
+                    resource["wire_proof"] = physical
+                else:
+                    body = resource.get("content")
+                    if not isinstance(body, bytes) or not resource.get("body_sha256"):
+                        raise ValueError("6053 distribution has no qualified current or prior body")
+                    resource["wire_proof"] = {**validate_customs_trade_monthly(body), "sha256": resource["body_sha256"]}
+        except (SourceProbeError, ValueError) as exc:
+            raise _gov_probe_failure(exc, stage="resource", url=resource_url, metadata=metadata,
+                                     index=index, response=resource) from exc
         resource.pop("content", None)
         resources[resource_url] = resource
     metadata.pop("content", None)
@@ -940,7 +988,21 @@ def _load_state(path: Path, specs: list[DatasetSpec], args: argparse.Namespace) 
     state = _read_json(path)
     if state.get("schema_version") != SCHEMA_VERSION:
         return _new_state(specs, args)
-    registry_changed = state.get("registry_sha256") != expected_sha
+    prior_sha = state.get("registry_sha256")
+    registry_changed = prior_sha != expected_sha
+    prior_registry = state.get("registry")
+    existing: set[str] | None = None
+    if registry_changed and isinstance(prior_registry, list) and prior_registry:
+        # Pure admission of new endpoints does not invalidate an unchanged
+        # endpoint's successful observation, acknowledgement or next probe.
+        # Do not preserve a cadence based on a corrupt or changed registry.
+        if hashlib.sha256(json.dumps(prior_registry, sort_keys=True, separators=(",", ":")).encode()).hexdigest() == prior_sha:
+            new_by_name = {row["dataset"]: row for row in registry}
+            if all(isinstance(row, dict) and type(row.get("dataset")) is str
+                   and new_by_name.get(row["dataset"]) == row for row in prior_registry):
+                names = {row["dataset"] for row in prior_registry}
+                if len(names)==len(prior_registry) and len(new_by_name)==len(registry) and names<new_by_name.keys():
+                    existing = names
     prior_rows = state.get("datasets")
     prior_rows = dict(prior_rows) if isinstance(prior_rows, Mapping) else {}
     state["registry_sha256"] = expected_sha
@@ -954,8 +1016,13 @@ def _load_state(path: Path, specs: list[DatasetSpec], args: argparse.Namespace) 
     }
     _migrate_version_contract(state)
     if registry_changed:
-        for row in state["datasets"].values():
-            row.pop("next_probe_at_taipei", None)
+        for name, row in state["datasets"].items():
+            if existing is None:
+                row.pop("next_probe_at_taipei", None)
+            elif name not in existing:
+                # A row outside the previous accepted registry cannot qualify
+                # a newly added source. The normal original owner must probe it.
+                state["datasets"][name] = {}
     return state
 
 
@@ -998,6 +1065,7 @@ def _apply_probe_results(
                 "last_probe_response_bytes": result.response_bytes,
                 "last_probe_response_sha256": result.response_sha256,
                 "last_probe_error_kind": result.error_kind,
+                "last_probe_failed_leg": result.failed_leg,
             }
         )
         if result.status == "ok" and result.version:
@@ -1188,6 +1256,16 @@ def _deferred_opening_refresh(
     return payload
 
 
+def _deferred_source_lease(names, scope):
+    now = datetime.now(TAIPEI)
+    return {
+        "status": "waiting_source_lease", "lease": scope, "datasets": list(names),
+        "accepted_datasets": [], "provider_calls": 0,
+        "observed_at_taipei": now.isoformat(timespec="seconds"),
+        "next_retry_at_taipei": (now + timedelta(seconds=5)).isoformat(timespec="seconds"),
+    }
+
+
 def _refresh_pending(
     names: list[str],
     *,
@@ -1208,6 +1286,8 @@ def _refresh_pending(
                 )
                 break
             except BlockingIOError:
+                if getattr(args, "once", True) is False:
+                    return _deferred_source_lease(names, "opening_revision_gate")
                 notify_systemd(
                     "WATCHDOG=1\n"
                     "STATUS=waiting for stable TW public opening revision gate "
@@ -1228,6 +1308,18 @@ def _refresh_pending(
                 state_root=state_root,
                 freeze=freeze,
             )
+        if getattr(args, "once", True) is False:
+            # Do not scan the historical calendar or build download commands
+            # each time an existing immutable cold release holds its lease.
+            # This is only a cheap negative preflight: the writer below still
+            # acquires the real lock before it hashes, downloads or publishes.
+            source_lock = live_root.parent / ".locks" / "tw-public-refresh.lock"
+            source_lock.parent.mkdir(parents=True, exist_ok=True)
+            with source_lock.open("a+") as probe:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return _deferred_source_lease(names, "canonical_source")
         return _refresh_pending_serialized(
             names,
             state=state,
@@ -1359,6 +1451,8 @@ def _refresh_pending_serialized(
                 )
                 break
             except BlockingIOError:
+                if getattr(args, "once", True) is False:
+                    return _deferred_source_lease(names, "canonical_source")
                 notify_systemd(
                     "WATCHDOG=1\nSTATUS=waiting for canonical TW public refresh lock"
                 )
@@ -1454,10 +1548,13 @@ def _refresh_pending_serialized(
 
 def _parquet_max_date(path: Path) -> str | None:
     try:
+        # Same canonical alias/manifest resolution as the completed-session
+        # consumer. The older adjacent physical Parquet may still exist.
         import polars as pl
+        from stockagent.data.polars_io import scan_parquet
 
         value = (
-            pl.scan_parquet(path)
+            scan_parquet(path)
             .select(pl.col("date").cast(pl.Date, strict=False).max())
             .collect()
             .item()
@@ -1680,8 +1777,12 @@ def _finalize_completed_session_close_event(
         and isinstance(after, Mapping)
         and after.get("current") is True
     )
+    capacity_deferred = (
+        process.returncode == 75 and after_receipt is not None and before_receipt != after_receipt
+        and completed.get("expected_date") == expected_date and completed.get("status") == "capacity_deferred"
+    )
     return {
-        "status": "ok" if accepted else "failed",
+        "status": "ok" if accepted else "capacity_deferred" if capacity_deferred else "failed",
         "expected_date": expected_date,
         "return_code": int(process.returncode),
         "elapsed_seconds": round(time.monotonic() - started, 3),
@@ -1702,11 +1803,13 @@ def _derived_event_dependencies(live_root: Path) -> set[str] | None:
     names: set[str] = set()
     try:
         with live_tw_public_source_read_guard(root / "stocks"):
-            for relative, keys in DERIVED_INPUT_RECEIPTS.values():
+            for label, (relative, keys) in DERIVED_INPUT_RECEIPTS.items():
                 path = root / relative
+                limit = (FEATURE_DEPENDENCY_SUMMARY_MAX_BYTES if label == "public_features"
+                         else DEPENDENCY_SUMMARY_MAX_BYTES)
                 with path.open("rb") as handle:
-                    payload = handle.read(DEPENDENCY_SUMMARY_MAX_BYTES + 1)
-                if len(payload) > DEPENDENCY_SUMMARY_MAX_BYTES:
+                    payload = handle.read(limit + 1)
+                if len(payload) > limit:
                     return None
                 summary = json.loads(payload)
                 if not isinstance(summary, Mapping):
@@ -1714,7 +1817,10 @@ def _derived_event_dependencies(live_root: Path) -> set[str] | None:
                 receipts = list(iter_input_receipts(summary, keys))
                 if not receipts:
                     return None
+                archive_only = model_feature_receipt_exclusions(summary) if label == "public_features" else frozenset()
                 for _key, receipt in receipts:
+                    if _key == "source_receipts" and feature_receipt_is_archive_only(receipt, archive_only):
+                        continue
                     raw_path = receipt.get("path") or receipt.get("name")
                     if not raw_path:
                         return None
@@ -1738,6 +1844,8 @@ def _queue_completed_session_reconcile(
 ) -> None:
     pending = state.get("completed_session_pending")
     pending = dict(pending) if isinstance(pending, Mapping) else {}
+    # Dataset names alone cannot distinguish two revisions of the same table.
+    pending["request_id"] = uuid.uuid4().hex
     pending.setdefault("first_pending_at_taipei", observed.isoformat(timespec="seconds"))
     pending["datasets"] = sorted(set(pending.get("datasets") or ()) | set(datasets))
     pending["reasons"] = sorted(set(pending.get("reasons") or ()) | {reason})
@@ -1774,6 +1882,65 @@ def _queue_completed_source_refresh(
         )
 
 
+def _queue_unfinalized_stock_close_revision(
+    state: dict[str, Any], *, state_root: Path, observed: datetime,
+) -> None:
+    """Use version ACKs to catch a late stock close missed by file-change routing.
+
+    A weekend revision of the latest session cannot publish a same-day close
+    event. The existing finalizer can verify and accept it with its real clock.
+    These status files only enqueue work; the finalizer owns the source fence.
+    """
+    if state.get("completed_session_pending"):
+        return
+    path = state_root.parent / "completed_session" / "latest.json"
+    receipt = _read_json(path)
+    declared = receipt.get("source_publication_evidence")
+    if receipt.get("source_publication_phase") != CLOSE_EVENT_PHASE or not isinstance(declared, dict):
+        return
+    prior = declared.get("source_versions")
+    rows = state.get("datasets")
+    close = _parse_timestamp(f"{receipt.get('expected_date')}T13:30:00+08:00")
+    if not isinstance(prior, dict) or not isinstance(rows, dict) or close is None or observed < close:
+        return
+    changed = []
+    for name in sorted(CLOSE_EVENT_DATASETS):
+        previous, current = prior.get(name), rows.get(name)
+        if not isinstance(previous, dict) or not isinstance(current, dict):
+            return
+        revision = current.get("applied_version")
+        applied_at = _parse_timestamp(current.get("last_applied_at_taipei"))
+        if (not isinstance(revision, str) or not revision
+                or current.get("observed_version") != revision
+                or current.get("last_download_status") not in {"ok", "up_to_date"}
+                or applied_at is None or not close <= applied_at <= observed):
+            return
+        if revision != previous.get("applied_version"):
+            changed.append(name)
+    needs_retry = receipt.get("status") in {"failed", "capacity_deferred"}
+    if changed or needs_retry:
+        _queue_completed_session_reconcile(
+            state, datasets=changed or sorted(CLOSE_EVENT_DATASETS),
+            reason="stock_close_revision_unfinalized", observed=observed,
+        )
+
+
+@dataclass
+class _CloseFlight:
+    """Only the scanner owns/writes event state. The worker owns one finalizer."""
+    pool: ThreadPoolExecutor
+    future: Future | None = None
+    claimed: dict[str, Any] | None = None
+
+
+def _derive_completed_close(*, live_root, state_root, heartbeat_seconds, observed):
+    expected_date = _latest_completed_taiex_session(live_root, observed=observed)
+    return _finalize_completed_session_close_event(
+        {"status": "ok", "expected_date": expected_date, "reused": False},
+        live_root=live_root, state_root=state_root, heartbeat_seconds=heartbeat_seconds,
+    )
+
+
 def _drain_completed_session_reconcile(
     state: dict[str, Any],
     *,
@@ -1781,12 +1948,29 @@ def _drain_completed_session_reconcile(
     state_root: Path,
     heartbeat_seconds: float,
     observed: datetime,
+    flight: _CloseFlight | None = None,
 ) -> dict[str, Any] | None:
     pending = state.get("completed_session_pending")
+    if flight is not None and flight.future is not None:
+        if not flight.future.done():
+            return {"status": "running", "request_id": flight.claimed["request_id"]}
+        future, claimed = flight.future, flight.claimed
+        flight.future = flight.claimed = None
+        try:
+            result = future.result()
+        except Exception as exc:
+            if _STOP.is_set():
+                raise
+            result = {"status": "failed", "error": str(exc)}
+        return _finish_completed_session_reconcile(state, claimed, result)
     if not isinstance(pending, Mapping):
         return None
-    # Preserve the original opening/intraday owner; this lane is postclose only.
-    if observed.astimezone(TAIPEI).timetz().replace(tzinfo=None) < datetime_time(13, 30):
+    # A close generation is tied to the completed exchange session, not
+    # midnight. Permit its queued correction in the early quiet window, well
+    # before protected source preparation. The original finalizer resolves and
+    # verifies the completed session again; this does not permit today's close.
+    local_time = observed.astimezone(TAIPEI).timetz().replace(tzinfo=None)
+    if COMPLETED_RECONCILE_OVERNIGHT_END <= local_time < datetime_time(13, 30):
         return {"status": "waiting_close_window"}
     retry_at = _parse_timestamp(pending.get("next_retry_at_taipei"))
     if retry_at is not None and observed < retry_at:
@@ -1810,22 +1994,33 @@ def _drain_completed_session_reconcile(
         if remaining:
             return {"status": "coalescing", "pending_source_datasets": sorted(remaining)}
     try:
+        if flight is not None and not pending.get("request_id"):
+            pending = state["completed_session_pending"] = {**pending, "request_id": uuid.uuid4().hex}
         _atomic_json(state_root / "latest.json", state)
-        expected_date = _latest_completed_taiex_session(live_root, observed=observed)
-        result = _finalize_completed_session_close_event(
-            {"status": "ok", "expected_date": expected_date, "reused": False},
-            live_root=live_root,
-            state_root=state_root,
-            heartbeat_seconds=heartbeat_seconds,
-        )
+        args = dict(live_root=live_root, state_root=state_root, heartbeat_seconds=heartbeat_seconds,
+                    observed=observed)
+        if flight is not None:
+            flight.claimed = dict(pending)
+            flight.future = flight.pool.submit(_derive_completed_close, **args)
+            return {"status": "running", "request_id": pending["request_id"]}
+        result = _derive_completed_close(**args)
     except Exception as exc:
         if _STOP.is_set():
             raise
         result = {"status": "failed", "error": str(exc)}
+    return _finish_completed_session_reconcile(state, pending, result)
+
+
+def _finish_completed_session_reconcile(state, pending, result):
     result["triggered_datasets"] = list(pending.get("datasets") or ())
     result["reasons"] = list(pending.get("reasons") or ())
     result["completed_at_taipei"] = datetime.now(TAIPEI).isoformat(timespec="seconds")
-    if result["status"] == "ok":
+    result["request_id"] = pending.get("request_id")
+    current = state.get("completed_session_pending")
+    if not isinstance(current, Mapping) or current.get("request_id") != pending.get("request_id"):
+        # Audit the older result but neither ACK nor back off newer work.
+        result["superseded_request"] = True
+    elif result["status"] == "ok":
         state.pop("completed_session_pending", None)
     else:
         pending = dict(pending)
@@ -2021,6 +2216,20 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
 
+    # One-shot checks must return their real result. Only the continuing
+    # scanner overlaps HTTP observation with the existing fenced subprocess.
+    if args.once or args.probe_only:
+        return _run_source_monitor(args, flight=None)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="tw-close-finalizer") as pool:
+        flight = _CloseFlight(pool)
+        try:
+            return _run_source_monitor(args, flight=flight)
+        finally:
+            if flight.future is not None and not flight.future.done():
+                _STOP.set()  # the existing subprocess supervisor terminates/joins the child
+
+
+def _run_source_monitor(args, *, flight):
     live_root = args.live_root.expanduser().resolve(strict=True)
     state_root = (
         args.state_root
@@ -2032,6 +2241,7 @@ def main() -> int:
     specs_by_name = {spec.name: spec for spec in specs}
     state = _load_state(state_path, specs, args)
     state["runtime_contract"] = "completed_dependency_reconcile_v2"
+    state["close_dispatch_contract"] = "observations_during_generation_fenced_close_v1"
     state["runtime_source_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     if not args.probe_only:
         # Recover already-applied non-close revisions and interrupted finalizers
@@ -2081,6 +2291,11 @@ def main() -> int:
                 specs_by_name=specs_by_name,
                 args=args,
             )
+        lease_wait = state.get("source_apply_lease_wait") or {}
+        retry_at = _parse_timestamp(lease_wait.get("next_retry_at_taipei"))
+        retry_apply = (not args.once and not args.probe_only and retry_at is not None
+                       and observed >= retry_at and (flight is None or flight.future is None))
+        if due or retry_apply:
             rows = state.get("datasets", {})
             pending = sorted(
                 name
@@ -2088,7 +2303,10 @@ def main() -> int:
                 if row.get("observed_version")
                 and row.get("applied_version") != row.get("observed_version")
             )
-            if args.no_bootstrap_refresh:
+            deriving = flight is not None and flight.future is not None
+            if not pending:
+                state.pop("source_apply_lease_wait", None)
+            if args.no_bootstrap_refresh and not deriving:
                 baseline_names = [
                     name
                     for name in pending
@@ -2118,7 +2336,12 @@ def main() -> int:
                     getattr(args, "max_refresh_datasets_per_cycle", 12)
                 ),
             )
-            if refreshable_pending and not args.probe_only:
+            if retry_apply and not refreshable_pending:
+                state.pop("source_apply_lease_wait", None)
+            # A downloader would wait on the same canonical write lease. Keep
+            # observing real provider versions now; leave every unapplied
+            # version visible and resume its original downloader after join.
+            if refreshable_pending and not args.probe_only and not deriving:
                 refresh_observed = datetime.now(TAIPEI)
                 freeze = active_opening_revision_freeze(
                     live_root, observed=refresh_observed
@@ -2188,7 +2411,11 @@ def main() -> int:
                             reason="official_close_accepted",
                             observed=datetime.now(TAIPEI),
                         )
-                state["last_refresh"] = refresh
+                if refresh["status"] == "waiting_source_lease":
+                    state["source_apply_lease_wait"] = refresh
+                else:
+                    state.pop("source_apply_lease_wait", None)
+                    state["last_refresh"] = refresh
                 if refresh["status"] == "deferred_opening_revision":
                     state["opening_apply_deferred_until_taipei"] = (
                         refresh.get("deferred_apply_until_taipei")
@@ -2199,17 +2426,23 @@ def main() -> int:
                     state["opening_apply_deferred_datasets"] = sorted(
                         refreshable_pending
                     )
-                elif refresh["failed_dataset_count"] == 0:
+                elif refresh["status"] != "waiting_source_lease" and refresh["failed_dataset_count"] == 0:
                     state.setdefault(
                         "bootstrap_completed_at_taipei",
                         refresh["completed_at_taipei"],
                     )
                 state["refresh_in_progress"] = False
-            state["cycle_completed_at_taipei"] = datetime.now(TAIPEI).isoformat(
-                timespec="seconds"
+            if due:
+                state["cycle_completed_at_taipei"] = datetime.now(TAIPEI).isoformat(
+                    timespec="seconds"
+                )
+                cycles += 1
+        if due and not args.probe_only:
+            _queue_unfinalized_stock_close_revision(
+                state, state_root=state_root, observed=datetime.now(TAIPEI),
             )
-            cycles += 1
-        if not args.probe_only and state.get("completed_session_pending"):
+        if not args.probe_only and (state.get("completed_session_pending") or
+                                    (flight is not None and flight.future is not None)):
             # Commit the work before launching the existing serial finalizer.
             # A crash/stop between apply and build cannot lose its retry lane.
             finalize = _drain_completed_session_reconcile(
@@ -2218,11 +2451,12 @@ def main() -> int:
                 state_root=state_root,
                 heartbeat_seconds=float(args.heartbeat_seconds),
                 observed=datetime.now(TAIPEI),
+                flight=flight,
             )
             if finalize is not None and state.get("completed_session_dispatch") != finalize:
                 state["completed_session_dispatch"] = finalize
                 _atomic_json(state_path, state)
-        if due:
+        if due or retry_apply:
             _summarize_state(state, specs=specs, changed=changed)
             _atomic_json(state_path, state)
         if time.monotonic() - last_heartbeat >= float(args.heartbeat_seconds):

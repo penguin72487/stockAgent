@@ -138,7 +138,11 @@ def test_int96_and_nanoseconds_have_same_arrow_but_distinct_identity(
             "SELECT epoch_ns(t) FROM read_parquet(?, union_by_name=false)", [paths]
         ).fetchall()
         assert original == [(1234567890123456000,), (1234567890123456789,)]
-        assert unguarded == [(1234567890123456000,), (1234567890123456000,)]
+        # Reader versions can round or truncate the incorrectly unified INT96
+        # type. Both lose the second file's exact nanoseconds; the guarded
+        # grouping must preserve the canonical per-file result instead.
+        assert unguarded != original
+        assert all(row[0] % 1000 == 0 for row in unguarded)
 
 
 def test_geo_metadata_changes_duckdb_type_without_changing_physical_schema(
@@ -484,6 +488,12 @@ def test_actual_grouped_view_preserves_mixed_blob_geometry_read_failure(
             database.execute("DESCRIBE " + original).fetchall()
             == database.execute("DESCRIBE " + candidate).fetchall()
         )
-        for query in (original, candidate):
+        # New readers may implement the former BLOB -> GEOMETRY conversion.
+        # Preserve the current canonical reader's values OR its actual error.
+        try:
+            expected = database.execute(original).fetchall()
+        except duckdb.ConversionException:
             with pytest.raises(duckdb.ConversionException, match="BLOB -> GEOMETRY"):
-                database.execute(query).fetchall()
+                database.execute(candidate).fetchall()
+        else:
+            assert database.execute(candidate).fetchall() == expected

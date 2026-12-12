@@ -14,6 +14,7 @@ from scripts import reconcile_tw_public_training_features as reconcile
 from scripts import rebuild_tw_public_data_layer as rebuild
 from scripts.refresh_tw_public_release_archives import _source_update_lock as archive_update_lock
 from stockagent.data.tw_public_features import build_tw_public_training_features
+from stockagent.data.working_parquet import read_frame, reference_path, write_working_parquet
 
 
 def test_reconcile_skips_only_receipt_compatible_current_output(
@@ -31,9 +32,9 @@ def test_reconcile_skips_only_receipt_compatible_current_output(
     monkeypatch.setattr(reconcile, "_source_content_receipts", lambda _root: [])
     monkeypatch.setattr(reconcile, "_symbol_universe_receipt", lambda _root: {})
     monkeypatch.setattr(reconcile, "_incremental_base_is_compatible", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(reconcile, "parquet_footer_stats", lambda _path: {"last": "2026-09-16"})
+    monkeypatch.setattr(reconcile, "stock_close_max_date", lambda _path: "2026-09-16")
     assert reconcile.needs_rebuild(input_dir, tmp_path, output) == (False, "2026-09-16", False)
-    monkeypatch.setattr(reconcile, "parquet_footer_stats", lambda _path: {"last": "2026-09-15"})
+    monkeypatch.setattr(reconcile, "stock_close_max_date", lambda _path: "2026-09-15")
     assert reconcile.needs_rebuild(input_dir, tmp_path, output) == (True, "2026-09-16", False)
     monkeypatch.setattr(reconcile, "_incremental_base_is_compatible", lambda *_args, **_kwargs: False)
     assert reconcile.needs_rebuild(input_dir, tmp_path, output) == (True, "2026-09-16", False)
@@ -161,6 +162,57 @@ def test_reconcile_keeps_accepted_close_when_only_publication_lag_remains(
     with pytest.raises(RuntimeError, match="would regress"):
         reconcile.needs_rebuild(input_dir, tmp_path, output)
 
+
+@pytest.mark.parametrize("receipt_kind", ["aggregate", "downloader_events"])
+def test_reconcile_uses_sealed_current_close_not_preserved_baselines(tmp_path, monkeypatch, receipt_kind):
+    source = tmp_path / "data_tw_public"
+    source.mkdir()
+    old_day, new_day = date(2024, 1, 2), date(2024, 1, 3)
+    old = pl.DataFrame({"date": [old_day]})
+    latest = pl.DataFrame({"date": [old_day, new_day]})
+    (source / "download_summary.json").write_text(json.dumps({
+        "coverage_complete": True, "blocking_failed_count": 0, "end_date": old_day.isoformat(),
+    }))
+    output = tmp_path / "features.parquet"
+    for logical in (output, *(source / f"{name}.parquet" for name in reconcile.STOCK_CLOSE_SOURCES)):
+        old.write_parquet(logical)
+        write_working_parquet(logical, latest)
+        assert pl.read_parquet(logical)["date"].max() == old_day  # Physical file is retained.
+        assert read_frame(logical)["date"].max() == new_day
+    output.with_suffix(".summary.json").write_text(json.dumps({
+        "requested_end_date": new_day.isoformat(),
+    }))
+    publications = tmp_path / "artifacts/data_refresh/tw_public/publications"
+    monkeypatch.setattr(reconcile, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(reconcile, "_incremental_base_is_compatible", lambda *_a, **_k: False)
+
+    with pytest.raises(RuntimeError, match="target=2024-01-02 existing=2024-01-03"):
+        reconcile.needs_rebuild(source, tmp_path, output)
+
+    if receipt_kind == "aggregate":
+        receipt = publications / "close_final/latest.json"
+        body = {"status": "ok", "phase": "close_final", "live_root": str(source),
+                "selected_datasets": list(reconcile.STOCK_CLOSE_SOURCES), "download_summary": {
+                    "end_date": new_day.isoformat(), "daily_close_ready": True,
+                    "blocking_failed_count": 0, "incomplete_count": 0,
+                }}
+    else:
+        receipt = publications.parent / "events/latest.json"
+        body = {"datasets": {name: {
+            "dataset": name, "source": venue, "last_download_status": "ok",
+            "last_applied_at_taipei": "2024-01-03T14:00:00+08:00",
+            "applied_version": "receipt-sha", "observed_version": "receipt-sha",
+        } for name, venue in reconcile.STOCK_CLOSE_SOURCES.items()}}
+    receipt.parent.mkdir(parents=True)
+    receipt.write_text(json.dumps(body))
+    assert reconcile.needs_rebuild(source, tmp_path, output) == (True, new_day.isoformat(), True)
+
+    # A receipt alone cannot overcome wrong active bytes from one venue.
+    write_working_parquet(source / "tpex_daily_ohlcv.parquet", old)
+    with pytest.raises(RuntimeError, match="would regress feature coverage"):
+        reconcile.needs_rebuild(source, tmp_path, output)
+
+
 def test_timer_market_hours_catch_up_gate() -> None:
     assert not reconcile._inside_taiwan_market_hours(time(8, 59, 59))
     assert reconcile._inside_taiwan_market_hours(time(9, 0))
@@ -210,7 +262,7 @@ def test_feature_owners_execute_proven_incremental_path_and_full_fallback(
     common = dict(input_dir=source, symbols_root=symbols, end_date=date(2024, 1, 4),
                   allow_daily_publication_lag=owner == "daily_data_layer")
     build_tw_public_training_features(**common, output_path=output, incremental_auto=True)
-    old_output = output.stat()
+    old_output = reference_path(output).stat()
     pl.DataFrame({"value": [2]}).write_parquet(unrelated)
     if change == "dated_and_non_feature":
         write_daily(["100", "101", "108"])
@@ -244,7 +296,7 @@ def test_feature_owners_execute_proven_incremental_path_and_full_fallback(
     summary = json.loads(output.with_suffix(".summary.json").read_text())
     if change == "non_feature":
         assert summary["build_mode"] == "unchanged_verified"
-        current_output = output.stat()
+        current_output = reference_path(output).stat()
         assert (current_output.st_ino, current_output.st_size,
                 current_output.st_mtime_ns, current_output.st_ctime_ns) == (
             old_output.st_ino, old_output.st_size,
@@ -258,7 +310,7 @@ def test_feature_owners_execute_proven_incremental_path_and_full_fallback(
 
     reference = tmp_path / "full.parquet"
     build_tw_public_training_features(**common, output_path=reference)
-    assert_frame_equal(pl.read_parquet(output), pl.read_parquet(reference))
+    assert_frame_equal(read_frame(output), read_frame(reference))
     if owner == "reconcile":
         assert reconcile.needs_rebuild(source, symbols, output) == (False, "2024-01-04", False)
 
@@ -283,6 +335,42 @@ def test_research_reconcile_refreshes_macro_before_wide_table(
     assert len(commands) == 2
     assert commands[0][1].endswith("build_tw_public_provisional_macro.py")
     assert commands[1][1].endswith("build_tw_public_research_features.py")
+
+
+@pytest.mark.parametrize("returncode", [75, 1])
+def test_known_build_capacity_defer_releases_source_lock_without_readiness_or_research(monkeypatch, tmp_path, returncode):
+    from contextlib import contextmanager
+
+    actions = []
+
+    @contextmanager
+    def source_lock(_root):
+        actions.append("locked")
+        try:
+            yield
+        finally:
+            actions.append("released")
+
+    def needs(*_args):
+        actions.append("needs_rebuild")
+        return True, "2026-12-03", False
+
+    def run(command, **_kwargs):
+        actions.append(Path(command[1]).name)
+        raise subprocess.CalledProcessError(returncode, command)
+
+    monkeypatch.setattr(reconcile, "_source_update_lock", source_lock)
+    monkeypatch.setattr(reconcile, "needs_rebuild", needs)
+    monkeypatch.setattr(reconcile.subprocess, "run", run)
+    monkeypatch.setattr(reconcile.sys, "argv", ["reconcile", "--input-dir", str(tmp_path),
+                                             "--research-output-path", str(tmp_path / "research.parquet")])
+    if returncode == 75:
+        assert reconcile.main() == 75
+    else:
+        with pytest.raises(subprocess.CalledProcessError) as error:
+            reconcile.main()
+        assert error.value.returncode == 1
+    assert actions == ["locked", "needs_rebuild", "build_tw_public_training_features.py", "released"]
 
 
 def test_research_reconcile_refreshes_all_features_after_taifex(

@@ -21,8 +21,10 @@ import re
 import sys
 import time
 from typing import Final
+from zoneinfo import ZoneInfo
 
 import pandas as pd
+import pyarrow as pa
 import requests
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +32,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from downloader.common import SharedRateLimiter  # noqa: E402
+from downloader.parquet_integrity import parquet_receipt_error  # noqa: E402
+from stockagent.data.partitioned_parquet import ParquetSource, resolve_source  # noqa: E402
 from scripts.download_taifex_public_history import (  # noqa: E402
     _atomic_write_bytes,
     _atomic_write_parquet,
@@ -115,8 +119,12 @@ def _normalized_frame(
     return frame
 
 
-def _valid_receipt(root: Path, capture_date: date, endpoint: str) -> dict[str, object] | None:
-    receipt_path = root / "receipts" / "openapi" / capture_date.isoformat() / f"{_slug(endpoint)}.json"
+def _receipt_path(root: Path, capture_date: date, endpoint: str, finite: bool) -> Path:
+    return root / "receipts" / ("openapi_finite" if finite else "openapi") / capture_date.isoformat() / f"{_slug(endpoint)}.json"
+
+
+def _valid_receipt(root: Path, capture_date: date, endpoint: str, *, finite: bool = False) -> dict[str, object] | None:
+    receipt_path = _receipt_path(root, capture_date, endpoint, finite)
     if not receipt_path.is_file():
         return None
     try:
@@ -136,12 +144,9 @@ def _valid_receipt(root: Path, capture_date: date, endpoint: str) -> dict[str, o
         ):
             return None
         if payload.get("status") == "complete":
-            normalized_path = root / str(payload["normalized_path"])
-            if (
-                not normalized_path.is_file()
-                or normalized_path.stat().st_size != int(payload["normalized_bytes"])
-                or sha256_path(normalized_path) != payload["normalized_sha256"]
-            ):
+            if parquet_receipt_error(root, {"parquet_path": payload["normalized_path"],
+                    "parquet_size_bytes": payload["normalized_bytes"], "sha256": payload["normalized_sha256"],
+                    "rows": payload["rows"]}):
                 return None
         return payload
     except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
@@ -156,7 +161,12 @@ def _parse_structured_content(content: bytes, content_type: str) -> tuple[object
     # Two endpoints advertised by the official Swagger catalog currently return
     # UTF-8 CSV with application/octet-stream. Sniff the body instead of
     # trusting the inconsistent Content-Type header.
-    decoded = content.decode("utf-8-sig")
+    try:
+        decoded = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        decoded = content.decode("cp950")
+    if "\x00" in decoded or decoded.lstrip().startswith("<"):
+        raise ValueError("expected tabular OpenAPI data")
     sample = decoded[:8192]
     try:
         dialect = csv.Sniffer().sniff(sample, delimiters=",")
@@ -226,13 +236,19 @@ def _persist(
     captured_at: str,
     headers: dict[str, str],
     payload_format: str,
+    pending: Path | None = None,
+    finite: bool = False,
 ) -> dict[str, object]:
     digest = _sha256_bytes(content)
     slug = _slug(endpoint)
     stored = gzip.compress(content, compresslevel=9, mtime=0)
     raw_path = root / "raw" / "openapi" / slug / f"{digest}.{payload_format}.gz"
-    receipt_path = root / "receipts" / "openapi" / capture_date.isoformat() / f"{slug}.json"
+    receipt_path = _receipt_path(root, capture_date, endpoint, finite)
     _atomic_write_bytes(raw_path, stored)
+    if pending is not None and not pending.exists():
+        _write_json(pending, dict(endpoint=endpoint, capture_date=capture_date.isoformat(),
+            response_sha256=digest, format=payload_format, captured_at_utc=captured_at,
+            content_type=headers.get("content-type") or ""))
     frame = _normalized_frame(
         payload,
         endpoint=endpoint,
@@ -257,9 +273,10 @@ def _persist(
         "point_in_time_rule": "not_available_before_captured_at_utc",
     }
     if not frame.empty:
-        normalized_path = root / "shards" / "openapi" / slug / f"{digest}.parquet"
+        logical = root / "shards" / "openapi" / slug / f"{digest}.parquet"
+        normalized_path = resolve_source(logical)
         if not normalized_path.is_file():
-            _atomic_write_parquet(frame, normalized_path)
+            normalized_path = _atomic_write_parquet(frame, logical)
         receipt.update(
             normalized_path=_relative(normalized_path, root),
             normalized_bytes=normalized_path.stat().st_size,
@@ -269,12 +286,151 @@ def _persist(
     return receipt
 
 
+def _recover_saved_capture(root: Path, day: date, failure: dict, manifest_time: datetime):
+    """Recover only a capture bound by the failed run, raw response and dated normalized rows."""
+    endpoint = failure["endpoint"]
+    slug = _slug(endpoint)
+    prefix = str(root / "shards/openapi" / slug) + "/"
+    match = re.fullmatch(r"\[Errno 2\] No such file or directory: '"
+                         + re.escape(prefix) + r"([a-f0-9]{64})\.parquet'", str(failure.get("error", "")))
+    if not match:
+        return None
+    digest = match[1]
+    raw_files = list((root / "raw/openapi" / slug).glob(digest + ".*.gz"))
+    if len(raw_files) != 1 or raw_files[0].name not in {digest + ".json.gz", digest + ".csv.gz"}:
+        return None
+    raw = raw_files[0]
+    content = gzip.decompress(raw.read_bytes())
+    if _sha256_bytes(content) != digest:
+        raise ValueError(f"stored response hash differs for {endpoint}")
+    payload, fmt = _parse_structured_content(content, "")
+    logical = root / "shards/openapi" / slug / (digest + ".parquet")
+    current = resolve_source(logical)
+    if not current.is_file():
+        return None
+    generations = [current]
+    if current.name.startswith("generation_"):
+        generations.extend(p for p in sorted(current.parent.glob("generation_*.json")) if p != current)
+    for generation in generations:
+        with ParquetSource(generation) as source:
+            table = pa.Table.from_batches(source.iter_batches(use_threads=False), schema=source.schema)
+            if not table.num_rows:
+                continue
+            stamp = table.column("_captured_at_utc")[0].as_py()
+            observed = datetime.fromisoformat(stamp)
+            if (observed.tzinfo is None or observed.astimezone(ZoneInfo("Asia/Taipei")).date() != day
+                    or observed > manifest_time):
+                continue
+            expected = pa.Table.from_pandas(_normalized_frame(payload, endpoint=endpoint, captured_at=stamp,
+                content_sha256=digest), preserve_index=False)
+            if not table.equals(expected):
+                continue
+            receipt = dict(contract_version=CONTRACT_VERSION, capture_date=day.isoformat(), endpoint=endpoint,
+                source_url=API_BASE + endpoint, status="complete", rows=source.rows, captured_at_utc=stamp,
+                response_content_type=None, response_format=fmt, response_bytes=len(content),
+                response_sha256=digest, raw_path=_relative(raw, root), raw_bytes=raw.stat().st_size,
+                raw_sha256=sha256_path(raw), normalized_path=_relative(generation, root),
+                normalized_bytes=generation.stat().st_size, normalized_sha256=sha256_path(generation),
+                point_in_time_rule="not_available_before_captured_at_utc",
+                recovery_basis="stored_raw_and_all_observed_rows_verified", reconciled_at_utc=_utc_now())
+        _write_json(root / "receipts/openapi" / day.isoformat() / (slug + ".json"), receipt)
+        return receipt
+    return None
+
+
+def recover_local(root: Path) -> dict:
+    daily = root / "manifests/openapi"
+    latest_path = root / "openapi_latest.json"
+    latest = json.loads(latest_path.read_bytes())["capture_date"] if latest_path.is_file() else None
+    repaired = {}
+    for path in sorted(daily.glob("????-??-??.json")):
+        before = path.read_bytes()
+        manifest = json.loads(before)
+        failures = manifest.get("failed_endpoints", [])
+        day = date.fromisoformat(path.stem)
+        if manifest.get("capture_date") != day.isoformat():
+            raise ValueError("OpenAPI manifest date differs from its partition")
+        if not failures:
+            continue
+        stamp = datetime.fromisoformat(manifest["captured_at_utc"])
+        records = {row["endpoint"]: row for row in manifest["datasets"]}
+        remaining = []
+        for failure in failures:
+            endpoint = failure["endpoint"]
+            receipt = _valid_receipt(root, day, endpoint) or _recover_saved_capture(root, day, failure, stamp)
+            if receipt is None:
+                remaining.append(failure)
+                continue
+            records[endpoint] = {key: receipt[key] for key in ("endpoint", "status", "rows", "response_sha256")}
+        count = len(failures) - len(remaining)
+        if count:
+            if len(records) + len(remaining) + len(manifest["delegated_endpoints"]) != manifest["catalog_endpoints"]:
+                raise ValueError("OpenAPI recovered endpoint cardinality differs")
+            evidence = root / "versions/openapi_receipt_repair" / path.stem / (_sha256_bytes(before) + ".json")
+            _atomic_write_bytes(evidence, before)
+            manifest.update(status="partial" if remaining else "complete", captured_endpoints=len(records),
+                datasets=[records[k] for k in sorted(records)], failed_endpoints=remaining,
+                reconciled_at_utc=_utc_now(), prior_manifest=_relative(evidence, root))
+            _write_json(path, manifest)
+            repaired[path.stem] = count
+        if path.stem == latest and manifest.get("prior_manifest"):
+            _write_json(latest_path, manifest)
+    # Also finish a latest-pointer update interrupted after the dated commit.
+    if latest and (daily / (latest + ".json")).is_file():
+        newest = json.loads((daily / (latest + ".json")).read_bytes())
+        if newest.get("prior_manifest") and newest != json.loads(latest_path.read_bytes()):
+            _write_json(latest_path, newest)
+    return {"provider_calls": 0, "repaired_by_capture_date": repaired, "repaired_receipts": sum(repaired.values())}
+
+
+def _capture_missing_endpoint(root, day, endpoint, session, limiter, attempts, *, finite=False):
+    import fcntl
+    lock = root / "state/openapi_endpoint_locks" / (day.isoformat() + "-" + _slug(endpoint) + ".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        prior = _valid_receipt(root, day, endpoint)
+        if prior is None and finite:
+            prior = _valid_receipt(root, day, endpoint, finite=True)
+        if prior is not None:
+            return prior
+        # Bind the observation clock before the working-Parquet capacity gate. A retry can
+        # publish exactly the original bytes and capture time without another provider call.
+        slug = _slug(endpoint)
+        pending = root / "state/openapi_pending" / ("finite" if finite else "daily") / day.isoformat() / (slug + ".json")
+        if pending.is_file():
+            record = json.loads(pending.read_bytes())
+            digest, fmt = record["response_sha256"], record["format"]
+            if (record["endpoint"] != endpoint or record["capture_date"] != day.isoformat()
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest) or fmt not in ("json", "csv")):
+                raise ValueError("pending OpenAPI capture has a different identity")
+            raw = root / "raw/openapi" / slug / (digest + "." + fmt + ".gz")
+            content = gzip.decompress(raw.read_bytes())
+            if _sha256_bytes(content) != digest:
+                raise ValueError("pending OpenAPI response hash mismatch")
+            captured_at = record["captured_at_utc"]
+            headers = {"content-type": record["content_type"]}
+            payload, detected = _parse_structured_content(content, headers["content-type"])
+            if detected != fmt:
+                raise ValueError("pending OpenAPI response format mismatch")
+        else:
+            content, payload, captured_at, headers, fmt = _fetch_structured(
+                session, limiter, endpoint, attempts=attempts)
+        result = _persist(root, capture_date=day, endpoint=endpoint, content=content, payload=payload,
+                          captured_at=captured_at, headers=headers, payload_format=fmt, pending=pending, finite=finite)
+        pending.unlink(missing_ok=True)
+        return result
+
+
 def _main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", default="data_taifex_public_history")
-    parser.add_argument("--capture-date", type=date.fromisoformat, default=date.today())
+    today = datetime.now(ZoneInfo("Asia/Taipei")).date()
+    parser.add_argument("--capture-date", type=date.fromisoformat, default=today)
+    parser.add_argument("--repair-local", action="store_true", help="recover dated receipts from existing captures")
     parser.add_argument("--request-interval", type=float, default=1.0)
     parser.add_argument("--attempts", type=int, default=5)
+    parser.add_argument("--endpoint", action="append", help="Capture a finite set through this owner without advancing the full catalog")
     args = parser.parse_args()
     if args.request_interval < 0.1:
         parser.error("--request-interval must be at least 0.1 seconds")
@@ -283,6 +439,11 @@ def _main() -> int:
 
     root = Path(args.output_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
+    if args.repair_local:
+        print(json.dumps(recover_local(root)))
+        return 0
+    if args.capture_date != today:
+        parser.error("a historical capture date requires stored observations; use --repair-local")
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json"})
     limiter = SharedRateLimiter(args.request_interval, name="taifex_openapi_catalog")
@@ -297,6 +458,12 @@ def _main() -> int:
     )
     if not endpoints:
         raise RuntimeError("official TAIFEX Swagger catalog contains no GET endpoints")
+    all_endpoints = endpoints
+    if args.endpoint:
+        selected = set(args.endpoint)
+        if not selected.issubset(set(endpoints) - set(DELEGATED_ENDPOINTS)):
+            parser.error("--endpoint must select a GET endpoint owned by this collector")
+        endpoints = sorted(selected)
     swagger_content = swagger_response.content
     swagger_digest = _sha256_bytes(swagger_content)
     swagger_path = root / "raw" / "openapi" / "swagger" / f"{swagger_digest}.json"
@@ -310,19 +477,8 @@ def _main() -> int:
         receipt = _valid_receipt(root, args.capture_date, endpoint)
         if receipt is None:
             try:
-                content, payload, captured_at, headers, payload_format = _fetch_structured(
-                    session, limiter, endpoint, attempts=args.attempts
-                )
-                receipt = _persist(
-                    root,
-                    capture_date=args.capture_date,
-                    endpoint=endpoint,
-                    content=content,
-                    payload=payload,
-                    captured_at=captured_at,
-                    headers=headers,
-                    payload_format=payload_format,
-                )
+                receipt = _capture_missing_endpoint(root, args.capture_date, endpoint, session, limiter,
+                                                    args.attempts, finite=bool(args.endpoint))
             except Exception as exc:
                 failures.append({"endpoint": endpoint, "error": str(exc)})
                 print(f"[openapi] failed {endpoint}: {exc}", flush=True)
@@ -357,6 +513,13 @@ def _main() -> int:
         "datasets": completed,
         "point_in_time_rule": "not_available_before_receipt_captured_at_utc",
     }
+    if args.endpoint:
+        identity = _sha256_bytes("\n".join(endpoints).encode())
+        manifest.update(dataset="taifex_openapi_finite_capture", requested_endpoints=endpoints,
+                        catalog_endpoints=len(all_endpoints), delegated_endpoints=[])
+        _write_json(root / "manifests/openapi_scopes" / args.capture_date.isoformat() / f"{identity}.json", manifest)
+        print(json.dumps(manifest, ensure_ascii=False), flush=True)
+        return 0 if not failures else 1
     manifest_path = root / "manifests" / "openapi" / f"{args.capture_date.isoformat()}.json"
     _write_json(manifest_path, manifest)
     _write_json(root / "openapi_latest.json", manifest)
@@ -373,4 +536,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from downloader.common import run_source_cli
+    raise SystemExit(run_source_cli(main))

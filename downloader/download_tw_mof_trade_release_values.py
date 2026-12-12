@@ -20,6 +20,11 @@ from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import path_exists, source_is_file
 from pypdf import PdfReader
 import requests
 
@@ -125,16 +130,16 @@ def collect(root: Path, *, request_interval: float = 0.5) -> dict:
         raise ValueError("request interval must be positive")
     releases = root / "supplemental/mof_macro_release_dates.parquet"
     bulk = root / "mof_customs_trade.parquet"
-    if not releases.is_file() or not bulk.is_file():
+    if not source_is_file(releases) or not source_is_file(bulk):
         raise FileNotFoundError("MOF release-date index and customs bulk CSV are required")
     bulk_periods = {
         f"{int(row['年度']) + 1911:04d}-{int(row['月份']):02d}"
-        for row in pl.read_parquet(bulk, columns=["年度", "月份"]).to_dicts()
+        for row in read_source_parquet(bulk, columns=["年度", "月份"]).to_dicts()
     }
     output = root / "supplemental" / f"{NAME}.parquet"
-    old = pl.read_parquet(output).to_dicts() if output.is_file() else []
+    old = read_source_parquet(output).to_dicts() if source_is_file(output) else []
     by_period = {row["period"]: row for row in old}
-    missing = [row for row in pl.read_parquet(releases).to_dicts()
+    missing = [row for row in read_source_parquet(releases).to_dicts()
                if row["series"] == "trade" and row["period"] not in bulk_periods]
     limiter = SharedRateLimiter(request_interval, name="mof_trade_release_pdfs")
     failures = []
@@ -155,7 +160,7 @@ def collect(root: Path, *, request_interval: float = 0.5) -> dict:
             digest = hashlib.sha256(pdf).hexdigest()
             raw_path = root / "raw" / NAME / "pdf" / f"{period}-{digest[:16]}.pdf"
             raw_path.parent.mkdir(parents=True, exist_ok=True)
-            if raw_path.exists():
+            if path_exists(raw_path):
                 if hashlib.sha256(raw_path.read_bytes()).hexdigest() != digest:
                     raise RuntimeError(f"MOF cached PDF checksum mismatch: {raw_path}")
             else:
@@ -172,9 +177,8 @@ def collect(root: Path, *, request_interval: float = 0.5) -> dict:
     rows = [by_period[period] for period in sorted(by_period)]
     if rows and rows != old:
         output.parent.mkdir(parents=True, exist_ok=True)
-        temporary = output.with_suffix(".parquet.tmp")
-        pl.DataFrame(rows).write_parquet(temporary, compression="zstd")
-        os.replace(temporary, output)
+        from stockagent.data.working_parquet import write_working_parquet
+        write_working_parquet(output,pl.DataFrame(rows))
     unresolved = [release["period"] for release in missing if release["period"] not in by_period]
     state = {"dataset": NAME, "status": "complete" if not unresolved else "degraded",
              "bulk_latest_period": max(bulk_periods), "pdf_value_periods": len(rows),

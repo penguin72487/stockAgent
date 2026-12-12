@@ -78,7 +78,8 @@ def test_repeated_save_of_same_attempt_is_idempotent_and_verified_success_resets
 
 
 @pytest.mark.parametrize('owner', [worker, sponsor])
-@pytest.mark.parametrize('code', ['rate_limited', 'ip_banned', 'local_traffic_busy', 'local_traffic_unavailable'])
+@pytest.mark.parametrize('code', ['rate_limited', 'ip_banned', 'local_traffic_busy', 'local_traffic_unavailable',
+                                  'object_disk_guard', 'source_write_headroom'])
 def test_account_or_local_accounting_holds_never_retire_real_source_work(tmp_path, owner, code):
     with worker._db(tmp_path / 'queue.sqlite3') as conn:
         task = seed(conn) if owner is worker else seed(conn, 'TaiwanStockPrice', '', 'day', 2)

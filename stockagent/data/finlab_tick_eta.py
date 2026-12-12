@@ -17,6 +17,8 @@ TICK_ETA_VERSION = 1
 BATCH_METRICS_VERSION = 1
 MIB = 1024**2
 PHASES = ("latest_session", "observed_history", "older_discovery")
+RECENT_SAMPLE_DAYS = 7
+FALLBACK_SAMPLE_DAYS = 14
 ACCEPTED = {"downloaded_unverified_for_pit", "verified_closed_date", "verified_no_trade"}
 
 
@@ -73,8 +75,8 @@ def measured_capacity(batches: list[dict], *, now: datetime, kind: str = "tw_tic
 
     Empty-response batches cannot accelerate the data-acquisition estimate.
     Same-partition rechecks cannot masquerade as newly acquired partitions.
-    Recent data-bearing full batches calibrate acquisition; empty full batches
-    calibrate only candidate queries. No average of per-batch rates.
+    Completed dispatch-budget batches calibrate acquisition and discovery
+    separately. Fall back to older runs only within the same worker identity.
     """
     valid = []
     previous_end = None
@@ -105,17 +107,21 @@ def measured_capacity(batches: list[dict], *, now: datetime, kind: str = "tw_tic
         # inherit the much larger Tick object's throughput or billing cost.
         if row.get("kind", "tw_tick") != kind:
             continue
+        if row.get("selection_scope", "full_market") != "full_market":
+            continue
         if current_version is not None and row.get("acquisition_policy_version") != current_version:
             continue
         if identity(row) != engine:
             continue
         start, end = timestamp(row.get("started_at_utc")), timestamp(row.get("finished_at_utc"))
-        if not start or not end or not timedelta(0) <= now - end <= timedelta(days=7):
+        if (not start or not end or end < start
+                or not timedelta(0) <= now - end <= timedelta(days=FALLBACK_SAMPLE_DAYS)):
             continue
         if previous_end and start < previous_end:  # overlapping/duplicate work cannot add capacity
             continue
         elapsed = number(row.get("elapsed_seconds"))
-        if not elapsed or row.get("completed_attempts") != row.get("attempted"):
+        attempts = number(row.get("attempted"))
+        if not elapsed or not attempts or row.get("completed_attempts") != attempts:
             continue
         if parallel:
             # Consecutive passes share one account owner; a minute timer gap
@@ -127,11 +133,18 @@ def measured_capacity(batches: list[dict], *, now: datetime, kind: str = "tw_tic
         # Quota/long offline waits belong to the daily model, not per-batch cost.
         if gap > 3600:
             gap = 0.0 if parallel else 60.0
-        if row.get("state") != "batch_limit" or row.get("attempted", 0) < row.get("attempt_limit", 256):
+        hit_limit = (row.get("state") == "batch_limit"
+                     and row.get("attempted", 0) >= row.get("attempt_limit", 256))
+        completed_timed_batch = parallel and row.get("state") == "run_time_budget_reached"
+        if not (hit_limit or completed_timed_batch):
             continue
-        valid.append({**row, "wall_seconds": elapsed + gap})
+        valid.append({**row, "wall_seconds": elapsed + gap,
+                      "recent": now - end <= timedelta(days=RECENT_SAMPLE_DAYS)})
     data = [row for row in valid if row.get("new_receipted_partitions", 0) >= row["attempted"] / 4]
-    empty = [row for row in valid if row.get("successful", 0) == 0]
+    recent_data = [row for row in data if row["recent"]]
+    if len(recent_data) >= 2:
+        data = recent_data
+    empty = [row for row in valid if row["recent"] and row.get("successful", 0) == 0]
     received = sum(row.get("new_receipted_partitions", 0) for row in data)
     attempts = sum(row["attempted"] for row in empty)
     quota_samples = [row for row in data if (number(row.get("account_delta_bytes")) is not None
@@ -151,6 +164,8 @@ def measured_capacity(batches: list[dict], *, now: datetime, kind: str = "tw_tic
         "account_bytes_per_acquired_partition_proxy": billed_bytes / billed_received
             if len(quota_samples) >= 2 and billed_received and billed_bytes > 0 else None,
         "latest_batch_at_utc": valid[-1]["finished_at_utc"] if valid else None,
+        "latest_data_batch_at_utc": data[-1]["finished_at_utc"] if data else None,
+        "uses_older_data_samples": any(not row["recent"] for row in data),
         "basis": "sum_completed_full_batch_wall_and_dispatch_gaps_over_new_receipts_or_queries",
         "kind": kind,
         "acquisition_policy_version": current_version,
@@ -269,9 +284,7 @@ def estimate_tick_progress(market: dict, *, batches: list[dict], quota: dict, wo
                    and reset is not None and reset > now and limit is not None and limit > 0
                    and room is not None and room <= limit)
     generals = [row["general_bytes_proxy"] for row in cycles]
-    general_pending = workload.get("scenarios", {}).get("reference", {})
-    general_finish = timestamp(general_pending.get("finish_at_utc"))
-    start = max(now + timedelta(seconds=60), general_finish or now)
+    general_scenarios = workload.get("scenarios", {})
     result = {
         "contract_version": TICK_ETA_VERSION, "generated_at_utc": now.isoformat(),
         "kind": kind, "acquisition_policy_version": market.get("acquisition_policy_version", 1),
@@ -285,6 +298,7 @@ def estimate_tick_progress(market: dict, *, batches: list[dict], quota: dict, wo
         "assumptions": {
             "fixed_candidate_scope": True, "future_new_sessions_included": False,
             "recent_candidates_assumed_available": True, "older_estimate_is_first_pass_queries_only": True,
+            "known_unpublished_excluded_from_minute_eta": kind == "tw_minute",
             "minute_derivation_included_in_batch_wall": kind == "tw_tick",
             "scenario_factors": {"fast": 0.75, "reference": 1.0, "slow": 1.5},
             "range_is_sensitivity_not_confidence_interval": True,
@@ -299,8 +313,9 @@ def estimate_tick_progress(market: dict, *, batches: list[dict], quota: dict, wo
         "minute_coverage_phases" if kind == "tw_minute" else "coverage_phases", []) if isinstance(row, dict)}
     priority_wait = (kind == "tw_tick" and market.get("acquisition_mode") == "minute_first_tick_residual"
                      and market.get("minute_priority", {}).get("tick_residual_allowed") is not True)
-    general_wait = (kind == "tw_tick" and market.get("acquisition_mode") == "minute_first_tick_residual"
-                    and market.get("general_acquisition_admission", {}).get("supplemental_allowed") is False)
+    admission_key = "minute_residual_allowed" if kind == "tw_minute" else "supplemental_allowed"
+    general_wait = (market.get("acquisition_mode") == "minute_first_tick_residual"
+                    and market.get("general_acquisition_admission", {}).get(admission_key) is False)
     if priority_wait:
         result["state"] = "waiting_higher_priority_minutes"
     elif general_wait:
@@ -311,7 +326,13 @@ def estimate_tick_progress(market: dict, *, batches: list[dict], quota: dict, wo
         remaining = max(0, (number(row.get("candidate_partitions")) or 0) -
                         (number(row.get("receipted_partitions")) or 0))
         discovery = identity == "older_discovery"
-        work_items = (number(row.get("untested_candidate_partitions")) or 0) if discovery else remaining
+        unpublished = number(row.get("provider_not_ready_partitions")) or 0
+        if discovery:
+            work_items = number(row.get("untested_candidate_partitions")) or 0
+        elif kind == "tw_minute":
+            work_items = max(0, remaining - unpublished)
+        else:
+            work_items = remaining
         cost = measured.get("seconds_per_candidate_query" if discovery else "seconds_per_acquired_partition")
         transfer_per = None if discovery else measured.get("account_bytes_per_acquired_partition_proxy")
         seconds = 0.0 if work_items == 0 else work_items * cost if cost is not None else None
@@ -328,15 +349,21 @@ def estimate_tick_progress(market: dict, *, batches: list[dict], quota: dict, wo
         cumulative_work = cumulative_work + seconds if cumulative_work is not None and seconds is not None else None
         cumulative_bytes = cumulative_bytes + (traffic or 0) if cumulative_bytes is not None and (discovery or traffic is not None) else None
         for name, factor in result["assumptions"]["scenario_factors"].items():
+            general = general_scenarios.get(name, {})
+            general_finish = (timestamp(general.get("finish_at_utc"))
+                              if general.get("state") in {"complete", "conditional"} else None)
+            start = max(now, general_finish or now) + timedelta(seconds=60)
             budget_general = (min(generals) if name == "fast" else max(generals) if name == "slow"
                               else fmean(generals)) if generals else None
             daily = max(0.0, limit * MIB - budget_general - 50 * MIB) if limit and budget_general is not None else None
             first_room = max(0.0, (room - reserve_mb) * MIB) if room is not None else None
             assumptions = {"duration_and_size_factor": factor, "general_daily_bytes_proxy": budget_general,
-                           "tick_daily_budget_bytes_estimate": daily, "tick_remaining_today_bytes_estimate": first_room}
+                           "tick_daily_budget_bytes_estimate": daily, "tick_remaining_today_bytes_estimate": first_room,
+                           "general_queue_finish_at_utc": general_finish.isoformat() if general_finish else None}
             state = ("unscheduled" if not timer_active else "waiting_higher_priority_minutes" if priority_wait
-                     else "waiting_required_general_data" if general_wait
+                     else "waiting_required_general_data" if general_wait and (kind == "tw_tick" or general_finish is None)
                      else "bounded_source_discovery" if kind == "tw_minute" and discovery
+                     else "awaiting_source_publication" if work_items == 0 and remaining > 0
                      else "insufficient_samples" if cumulative_work is None
                      else "quota_unverified" if not quota_valid else
                      "general_budget_unmeasured" if daily is None else

@@ -24,20 +24,13 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import requests
 
+from downloader.finmind_supplemental import OBJECT_FIRST
+
 
 CONTRACT_VERSION = 2  # Whole-market files include TAIEX; legacy index history ends before them.
 ENDPOINT = 'https://api.finmindtrade.com/api/v4/storage_objects'
 MAX_OBJECT_BYTES = 8 * 1024**3
 MAX_TRANSFER_SECONDS = 900
-OBJECT_FIRST = {
-    'TaiwanStockKBar': date(2019, 1, 2),
-    'TaiwanFuturesKBar': date(2011, 1, 3),
-    'TaiwanStockTradingDailyReport': date(2021, 6, 30),
-    'TaiwanStockWarrantTradingDailyReport': date(2023, 6, 21),
-    'TaiwanStockPriceTick': date(2018, 12, 7),
-    'TaiwanFuturesTick': date(2011, 1, 3),
-    'TaiwanOptionTick': date(2011, 1, 3),
-}
 CASH_OBJECTS = frozenset(name for name in OBJECT_FIRST if name.startswith('TaiwanStock'))
 DOCUMENTATION = {
     name: 'https://finmind.github.io/tutor/TaiwanMarket/' + (
@@ -310,6 +303,8 @@ def transfer_statistics(connection: sqlite3.Connection) -> dict:
 
 
 def fetch(session, limiter, root: Path, task, token: str, *, heartbeat=None):
+    from downloader.finmind_pacing import for_task
+    limiter = for_task(limiter, task)
     from downloader.download_finmind_complement import MIN_FREE_BYTES, _response_rows
     from downloader.finmind_errors import SourceError
     from downloader.download_finmind_free import _record_request_start

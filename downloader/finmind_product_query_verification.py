@@ -20,6 +20,21 @@ DATASETS = frozenset({'TaiwanFuturesDaily', 'TaiwanOptionDaily'})
 FOREIGN_HISTORY_BACKFILLS = ('EuropeStockPrice', 'JapanStockPrice', 'UKStockPrice', 'USStockPrice')
 
 
+def release_due(connection, now, delegated, retry_filter, retry_args, *, yield_foreign_history):
+    """A finite query may yield past whitelisted renewals, never real releases."""
+    from downloader.finmind_queue_indexes import priority_zero_due
+
+    scope = " AND kind!='derived'"
+    args = tuple(sorted(delegated))
+    if args:
+        scope += ' AND dataset NOT IN (' + ','.join('?' for _ in args) + ')'
+    if yield_foreign_history:
+        scope += " AND NOT (kind='id_history' AND dataset IN (" + ','.join(
+            '?' for _ in FOREIGN_HISTORY_BACKFILLS) + '))'
+        args += FOREIGN_HISTORY_BACKFILLS
+    return priority_zero_due(connection, now.isoformat(), scope + retry_filter, (*args, *retry_args))
+
+
 def _read(path: Path) -> tuple[dict, str]:
     if path.is_symlink() or any(p.is_symlink() for p in path.parents):
         raise ValueError('redirected_product_query_plan')

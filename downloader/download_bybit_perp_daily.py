@@ -1,11 +1,23 @@
 from __future__ import annotations
 
+try:
+    from downloader.source_parquet_io import parquet as _source_parquet_reader
+except ModuleNotFoundError:
+    from source_parquet_io import parquet as _source_parquet_reader
+from stockagent.data.working_parquet import logical_path, path_exists, source_is_file, source_name
+from stockagent.data.working_parquet import SourceWorkingCapacityDeferred
+from stockagent.data_sync.workspace_volume import WorkspaceMountProbeTimeout
+from stockagent.data.partitioned_parquet import discover_sources
+
+
 import argparse
 import json
 import os
 import sys
 import threading
 import time
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,7 +27,12 @@ from urllib.parse import urlencode
 from urllib.request import Request
 
 import polars as pl
-import pyarrow.parquet as pq
+import pyarrow as pa
+try:
+    from downloader.source_parquet_io import parquet as pq
+except ModuleNotFoundError:
+    from source_parquet_io import parquet as pq
+from stockagent.data.working_parquet import write_working_parquet
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -37,7 +54,7 @@ from common import (
     run_parallel_tasks,
 )
 from artifact_io import archive_run_reports
-from dataset_lock import (
+from downloader.dataset_lock import (
     DEFAULT_LOCK_TIMEOUT_SECONDS,
     exclusive_dataset_lock,
     parse_lock_timeout_seconds,
@@ -48,13 +65,17 @@ from quality_priority import collect_with_quality_priority, prioritize_records
 from http_transport import RETRYABLE_NETWORK_ERRORS
 from http_pool import close_pooled_connections, pooled_urlopen as urlopen
 from ohlcv_hot_tail import (
+    CandleBaseCoverage,
+    CandleBaseProofs,
     canonical_date_frame,
     has_contiguous_timestamps,
     hot_tail_path,
+    hot_tail_write_options,
     plan_candle_reconcile_windows,
     read_logical_parquet,
     remove_hot_tail,
     tail_newer_summary,
+    validated_candle_timestamps,
 )
 
 
@@ -82,22 +103,55 @@ def _stored_parquet_inventory(
     output_dir: Path,
     *,
     current_codes: set[str],
+    locked_results: Sequence[DownloadResult] = (),
+    base_proofs: CandleBaseProofs | None = None,
 ) -> dict[str, Any]:
-    """Count current and retained historical files without deleting delistings."""
+    """Census current membership, reusing exact counts within this writer lock."""
 
+    started = time.monotonic()
+    # A catalogue selector can intentionally expose another generation of the
+    # same name. Only reuse counts for ordinary heads owned by this download.
+    ordinary_heads = not (output_dir / '.source_membership.json').is_file()
+    verified_rows = {}
+    if locked_results and ordinary_heads:
+        multiplicity = Counter(result.code for result in locked_results)
+        for result in locked_results:
+            name = f'{result.code}_features.parquet'
+            if (result.status in {'updated', 'skipped_up_to_date'}
+                    and result.code in current_codes and multiplicity[result.code] == 1
+                    and result.output_path == str(output_dir / name)):
+                verified_rows[name] = result.rows
+    output_roots = {output_dir, output_dir.resolve()}
+    reused = 0
     stored_rows = 0
     retained_rows = 0
     retained_symbols: list[str] = []
-    paths = sorted(output_dir.glob("*_features.parquet"))
+    paths = sorted(discover_sources(output_dir, '*_features.parquet'))
     for path in paths:
-        code = path.name.removesuffix("_features.parquet")
-        rows = _load_logical_existing_candle_info(
-            path, require_contiguous=False
-        ).rows
+        name = source_name(path)
+        code = name.removesuffix("_features.parquet")
+        logical = logical_path(path)
+        ordinary_head = ordinary_heads and logical.parent in output_roots
+        if ordinary_head and name in verified_rows:
+            rows = verified_rows[name]
+            reused += 1
+        else:
+            coverage = (
+                CandleBaseCoverage(output_dir / name, _load_existing_candle_info,
+                                   proofs=base_proofs, require_contiguous=False)
+                if ordinary_head and base_proofs is not None else None
+            )
+            rows = _load_logical_existing_candle_info(
+                path, require_contiguous=False, base_coverage=coverage,
+            ).rows
         stored_rows += rows
         if code not in current_codes:
             retained_symbols.append(code)
             retained_rows += rows
+    if locked_results:
+        print(f'[bybit-inventory] files={len(paths)} reused={reused} '
+              f'read={len(paths) - reused} elapsed_seconds={time.monotonic() - started:.6f}',
+              flush=True)
     return {
         "stored_symbol_count": len(paths),
         "stored_row_count": stored_rows,
@@ -112,16 +166,7 @@ def _read_date_column(path: Path) -> pl.DataFrame:
 
 
 def _write_parquet(frame: pl.DataFrame, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        pq.write_table(
-            frame.to_arrow(), tmp_path, compression="snappy", write_statistics=True
-        )
-        tmp_path.replace(path)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
+    write_working_parquet(path, frame,**hot_tail_write_options(path))
 
 
 @dataclass(slots=True)
@@ -398,9 +443,10 @@ def _load_existing_candle_info(
     path: Path,
     *,
     require_contiguous: bool = True,
+    open_file=None,
 ) -> ExistingCandleInfo:
     try:
-        parquet = pq.ParquetFile(path, memory_map=True)
+        parquet = (open_file or pq.ParquetFile)(path, memory_map=True)
         row_count, earliest_ms, latest_ms, interval_likely_ok = (
             parquet_temporal_metadata(
                 parquet,
@@ -433,13 +479,16 @@ def _load_existing_candle_info(
                 interval_ok=True,
                 earliest_ms=earliest_ms,
             )
-        date_frame = _read_date_column(path)
+        date_frame = (pl.from_arrow(parquet.read(columns=["date"])) if open_file is not None
+                      else _read_date_column(path))
         return ExistingCandleInfo(
             rows=row_count,
             latest_ms=_latest_ms_from_date_frame(date_frame),
             interval_ok=_frame_matches_1m_interval(date_frame),
             earliest_ms=_earliest_ms_from_date_frame(date_frame),
         )
+    except (SourceWorkingCapacityDeferred, WorkspaceMountProbeTimeout):
+        raise
     except Exception as exc:
         return ExistingCandleInfo(
             rows=0,
@@ -449,14 +498,55 @@ def _load_existing_candle_info(
         )
 
 
+def _base_covers_tail_gaps(
+    path: Path, tail_dates: pl.DataFrame, base: ExistingCandleInfo, tail: ExistingCandleInfo,
+) -> bool:
+    if base.latest_ms is None:
+        return False
+    timestamps = validated_candle_timestamps(
+        tail_dates, earliest_ms=tail.earliest_ms, latest_ms=tail.latest_ms,
+        interval_ms=CANDLE_INTERVAL_MS,
+    )
+    if timestamps is None or timestamps.n_unique() != len(timestamps):
+        return False
+    timestamps_ms = timestamps // 1_000_000
+    gaps = timestamps_ms.diff().drop_nulls() > CANDLE_INTERVAL_MS
+    if not gaps.any():
+        return False
+    first_missing = timestamps_ms.head(-1).filter(gaps) + CANDLE_INTERVAL_MS
+    last_missing = timestamps_ms.slice(1).filter(gaps) - CANDLE_INTERVAL_MS
+    if last_missing[-1] > base.latest_ms:
+        return False
+
+    dtype = pq.read_schema(path).field("date").type
+    for start, end in zip(first_missing, last_missing, strict=True):
+        if pa.types.is_timestamp(dtype):
+            bounds = [datetime.fromtimestamp(value / 1000, tz=timezone.utc) for value in (start, end)]
+            if dtype.tz is None:
+                bounds = [bound.replace(tzinfo=None) for bound in bounds]
+        else:
+            bounds = [_ms_to_date_string(value) for value in (start, end)]
+        rows = pq.read_table(
+            path, columns=["date"], filters=[("date", ">=", bounds[0]), ("date", "<=", bounds[1])],
+        )
+        if not has_contiguous_timestamps(
+            pl.from_arrow(rows), earliest_ms=start, latest_ms=end, interval_ms=CANDLE_INTERVAL_MS,
+        ):
+            return False
+    return True
+
+
 def _load_logical_existing_candle_info(
     path: Path,
     *,
     require_contiguous: bool = True,
+    base_coverage=None,
 ) -> ExistingCandleInfo:
-    base = _load_existing_candle_info(path, require_contiguous=require_contiguous)
+    base = (base_coverage.read()
+            if base_coverage is not None else
+            _load_existing_candle_info(path, require_contiguous=require_contiguous))
     tail_path = hot_tail_path(path)
-    if not tail_path.is_file() or base.error is not None:
+    if not source_is_file(tail_path) or base.error is not None:
         return base
     tail = _load_existing_candle_info(tail_path)
     if tail.error is not None:
@@ -470,9 +560,9 @@ def _load_logical_existing_candle_info(
     if base.latest_ms is None:
         return tail
 
+    tail_dates = _read_date_column(tail_path)
     newer_count, first_new = tail_newer_summary(
-        _read_date_column(tail_path), base_latest_ms=base.latest_ms,
-        normalize=_normalize_date_frame,
+        tail_dates, base_latest_ms=base.latest_ms, normalize=_normalize_date_frame,
     )
     contiguous = first_new is None or int(
         first_new.replace(tzinfo=timezone.utc).timestamp() * 1000
@@ -483,10 +573,15 @@ def _load_logical_existing_candle_info(
     latest_values = [
         value for value in (base.latest_ms, tail.latest_ms) if value is not None
     ]
+    # A sparse overlay can still have complete coverage where the base has
+    # every absent key. Only read those exact base keys on the uncommon path.
+    tail_ok = tail.interval_ok or (
+        base.interval_ok and _base_covers_tail_gaps(path, tail_dates, base, tail)
+    )
     return ExistingCandleInfo(
         rows=base.rows + newer_count,
         latest_ms=max(latest_values) if latest_values else None,
-        interval_ok=bool(base.interval_ok and tail.interval_ok and contiguous),
+        interval_ok=bool(base.interval_ok and tail_ok and contiguous),
         earliest_ms=min(earliest_values) if earliest_values else None,
     )
 
@@ -823,8 +918,12 @@ def _download_symbol_1m(
     refresh: bool,
     tail_only: bool = False,
     page_progress_callback: Any = None,
+    base_proofs: CandleBaseProofs | None = None,
 ) -> DownloadResult:
     output_path = output_dir / f"{record.code}_features.parquet"
+    base_coverage = (CandleBaseCoverage(output_path, _load_existing_candle_info,
+                                       proofs=base_proofs, require_contiguous=False)
+                     if tail_only and base_proofs is not None else None)
     existing_info: ExistingCandleInfo | None = None
     missing_head = False
     effective_start_ms = start_ms
@@ -842,10 +941,11 @@ def _download_symbol_1m(
 
     requested_start_ms = effective_start_ms
 
-    if output_path.exists() and not refresh:
+    if path_exists(output_path) and not refresh:
         existing_info = _load_logical_existing_candle_info(
             output_path,
             require_contiguous=False,
+            base_coverage=base_coverage,
         )
         if existing_info.error is not None or not existing_info.interval_ok:
             if tail_only:
@@ -1008,7 +1108,7 @@ def _download_symbol_1m(
             tail_path = hot_tail_path(output_path)
             fresh_latest = _latest_ms_from_date_frame(df)
             if (
-                not tail_path.is_file()
+                not source_is_file(tail_path)
                 and fresh_latest is not None
                 and existing_info.latest_ms is not None
                 and fresh_latest <= existing_info.latest_ms
@@ -1023,9 +1123,9 @@ def _download_symbol_1m(
                     output_path=str(output_path),
                     message=probe_message,
                 )
-            if tail_path.is_file():
+            if source_is_file(tail_path):
                 df, changed = _merge_existing_with_fresh(
-                    _read_parquet(tail_path), df, effective_start_ms
+                    _read_parquet(tail_path), df, effective_start_ms, preserve_existing=True,
                 )
             else:
                 changed = True
@@ -1041,7 +1141,7 @@ def _download_symbol_1m(
                 )
             _write_parquet(df, tail_path)
             logical = _load_logical_existing_candle_info(
-                output_path, require_contiguous=False
+                output_path, require_contiguous=False, base_coverage=base_coverage,
             )
             return DownloadResult(
                 asset_class="crypto_bybit_perp",
@@ -1058,7 +1158,7 @@ def _download_symbol_1m(
             preserve_existing=preserve_existing,
         )
         if not changed:
-            if not hot_tail_path(output_path).is_file():
+            if not source_is_file(hot_tail_path(output_path)):
                 return DownloadResult(
                     asset_class="crypto_bybit_perp",
                     code=record.code,
@@ -1093,11 +1193,8 @@ def main() -> None:
     if args.tail_only and (args.refresh or args.mode == "full"):
         raise ValueError("--tail-only cannot be combined with --refresh or --mode full")
     output_dir = Path(args.output_dir)
-    from stockagent.data_sync.bybit_workspace_guard import writer_guard
-    with writer_guard(output_dir, timeout_seconds=args.lock_timeout_seconds), exclusive_dataset_lock(
-        output_dir / ".download.lock", provider="bybit",
-        timeout_seconds=args.lock_timeout_seconds,
-    ) as acquisition:
+    from stockagent.data_sync.bybit_workspace_guard import dataset_writer_guard
+    with dataset_writer_guard(output_dir,timeout_seconds=args.lock_timeout_seconds) as acquisition:
         _run_locked_download(
             args, output_dir, started_at=started_at,
             lock_wait_seconds=acquisition.wait_seconds,
@@ -1108,6 +1205,9 @@ def _run_locked_download(
     args: argparse.Namespace, output_dir: Path, *,
     started_at: datetime, lock_wait_seconds: float,
 ) -> None:
+    from stockagent.data.working_parquet import require_source_acquisition_capacity
+    require_source_acquisition_capacity(output_dir)
+    base_proofs = CandleBaseProofs(output_dir) if args.tail_only and not args.refresh else None
     work_started_at = datetime.now(timezone.utc)
     work_started = time.monotonic()
     categories = _resolve_categories(args.categories)
@@ -1144,6 +1244,7 @@ def _run_locked_download(
         symbols = symbols[: max(0, int(args.limit))]
     if not symbols:
         raise RuntimeError("No Bybit perpetual symbols found for selected categories.")
+    full_scope = not requested_symbols and args.limit is None and set(categories) == {"inverse", "linear"}
     symbols = prioritize_records(symbols, output_dir, tail_only=args.tail_only)
 
     report_root = output_dir
@@ -1201,6 +1302,7 @@ def _run_locked_download(
             args.refresh,
             tail_only=args.tail_only,
             page_progress_callback=page,
+            base_proofs=base_proofs,
         ), root=output_dir, code=record.code, tail_only=args.tail_only,
             page_observer=lambda _code: pipeline_progress.observe('candles', 'request_pages'))
         pipeline_progress.update("candles", result.status)
@@ -1238,8 +1340,10 @@ def _run_locked_download(
         desc="download:bybit",
         unit="symbol",
         on_error=_on_error,
+        on_deferred=lambda: pipeline_progress.finish(state="source_deferred"),
+        minute_capacity_report=report_root,
+        resume_full_minute_pass=args.tail_only and full_scope,
     )
-
     report_path = report_root / "download_report.csv"
     summary_path = report_root / "download_summary.json"
 
@@ -1260,14 +1364,18 @@ def _run_locked_download(
     stored_inventory = _stored_parquet_inventory(
         output_dir,
         current_codes={record.code for record in symbols},
+        locked_results=results,
+        base_proofs=base_proofs,
     )
+    if base_proofs is not None:
+        base_proofs.finish()
 
     ended_at = datetime.now(timezone.utc)
     summary = {
         "asset_class": "crypto_bybit_perp",
         "interval": KLINE_INTERVAL_LABEL,
         "requested_symbol_filter": sorted(requested_symbols) or None,
-        "provider_scope_is_complete": not bool(requested_symbols),
+        "provider_scope_is_complete": full_scope,
         "symbol_count": len(symbols),
         "row_count": row_count,
         "current_symbol_count": len(symbols),
@@ -1316,4 +1424,5 @@ def _run_locked_download(
 
 
 if __name__ == "__main__":
-    main()
+    from downloader.common import run_source_cli
+    raise SystemExit(run_source_cli(main))

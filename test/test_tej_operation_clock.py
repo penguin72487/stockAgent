@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import json
 import os
+from uuid import uuid4
 
 import pytest
 
@@ -51,6 +52,36 @@ def test_changed_clock_validator_rechecks_only_local_evidence_cooldown(failed_me
     result = recover_failed_metadata(root, FreshBridge(), policy=metadata_recovery_policy(CONFIG))
     assert result["state"] == RETRY_SCHEDULED
     assert result["backoff_seconds"] == 60  # Local validator failures are not source failures.
+
+
+@pytest.mark.parametrize("fault", [None, "late_native_evidence", "competing_plan"])
+def test_delayed_queue_failure_uses_only_unique_bounded_native_evidence(failed_metadata, fault):
+    _, root, task, prepared, outcome, *_ = failed_metadata
+    started = datetime.now(UTC) - timedelta(hours=3)
+    native = started + timedelta(minutes=21 if fault == "late_native_evidence" else 3)
+    finished = started + timedelta(hours=2)
+    original = json.loads(outcome.read_bytes())
+    atomic_write_json(outcome, {**original, "observed_at_utc": native.isoformat()})
+    for path, stamp in ((prepared, started + timedelta(seconds=1)), (outcome, native)):
+        os.utime(path, (stamp.timestamp(), stamp.timestamp()))
+    with closing(connect(root)) as con, con:
+        con.execute("UPDATE tasks SET attempted_at_utc=? WHERE task_id=?", (started.isoformat(), task["task_id"]))
+        con.execute("UPDATE traffic SET started_at_utc=?,completed_at_utc=?", (started.isoformat(), finished.isoformat()))
+    task["attempted_at_utc"] = started.isoformat()
+    if fault == "competing_plan":
+        rival = prepared.with_name(f"{task['task_id']}-{uuid4().hex}.json")
+        rival.write_bytes(prepared.read_bytes())
+        stamp = (started + timedelta(hours=1)).timestamp()
+        os.utime(rival, (stamp, stamp))
+    if fault is None:
+        assert failed_plan_proof(root, task)["prepared"] == prepared
+        bridge = FreshBridge()
+        result = recover_failed_metadata(root, bridge, policy=metadata_recovery_policy(CONFIG))
+        assert result["state"] == RETRY_SCHEDULED
+        assert bridge.calls == ["inspect_notices", "confirm_metadata_error_cleared"]
+    else:
+        with pytest.raises(ValueError):
+            failed_plan_proof(root, task)
 
 
 @pytest.mark.parametrize("offset,accepted", [(-0.208, True), (-5.0, True), (-5.1, False)])

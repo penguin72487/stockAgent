@@ -42,6 +42,8 @@ REVIEWED_RUNTIME_NOTICES = {
     'Cannot find table 0.':'vendor_source_table_unresolved',
     "MySql:request error : The remote name could not be resolved: 'pro-119.tej.com.tw'":
         'vendor_source_dns_resolution_failed',
+    'MySql:request error : The remote server returned an error: (503) Server Unavailable.':
+        'vendor_source_metadata_http_503',
 }
 PREVIEW_SUBMISSION_CONTRACT = 'owned_msaa_default_action_once_no_foreground_result_transition_v2'
 DESKTOP_INPUT_CONTRACT = 'owned_edit_messages_acknowledged_date_model_no_foreground_v6'
@@ -1138,7 +1140,10 @@ class DesktopBridge:
                 from downloader.tej_startup import interactive_transport
                 try:
                     relay = interactive_transport(root)
-                    launch_options = {'windows_session_id': relay['windows_session_id'], 'interop_socket': relay['interop_socket']}
+                    launch_options = {'windows_session_id': relay['windows_session_id'],
+                                      'interop_socket': relay['interop_socket'],
+                                      'excel_context': {'workbook': self.session['ExpectedWorkbook'],
+                                                        'window': self.session['ExpectedExcelWindow']}}
                 except (OSError, ValueError, KeyError, TypeError):
                     # We have not called Popen, so this exact local result is
                     # safely classifiable before Preview, not unknown.
@@ -1588,6 +1593,7 @@ def restore_owned_metadata_interface(root: Path, task: dict, req: dict, bridge: 
         handle = notice.get('handle')
         if (not code or not isinstance(handle,int) or isinstance(handle,bool) or handle <= 0
                 or owner is None or notice.get('owner') != owner or len(buttons) != 1
+                or (code == 'vendor_source_metadata_http_503' and notice.get('name') != 'TEJProConnector')
                 or buttons[0].get('name') != 'OK' or buttons[0].get('enabled') is not True):
             raise RuntimeError('unreviewed_metadata_notice_not_acknowledged')
         ack = {**req, 'action':'ack_source_memory_error','error_window':handle,'error_code':code}
@@ -2062,6 +2068,29 @@ def configure_runtime_policy(root: Path, config: dict) -> dict:
     return policy
 
 
+def put_registered_request_first(root: Path, request_id: str, *, now: datetime | None = None) -> dict:
+    """Prioritize one enrolled finite request in the existing TEJ desktop owner."""
+    from downloader.provider_priority import inspect
+
+    now = now or datetime.now(UTC)
+    request = inspect(root, request_id, now=now)
+    if request['provider'] != 'tej' or not request['priority_active']:
+        raise ValueError('An active registered TEJ desktop request is required')
+    with closing(connect(root)) as con, con:
+        registered = con.execute(
+            'SELECT COUNT(*) FROM provider_query_intents WHERE request_id=? '
+            'AND created_at_utc<=? AND expires_at_utc>?',
+            (request_id, now.isoformat(), now.isoformat()),
+        ).fetchone()[0]
+        if not registered:
+            raise ValueError('The request has no active native desktop tasks')
+        con.execute("INSERT INTO meta(key,value) VALUES ('scheduler_first_finite_request',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (request_id,))
+    return {'contract': 'tej_first_finite_request_v1', 'request_id': request_id,
+            'native_tasks': registered, 'expires_at_utc': request['expires_at_utc'],
+            'observed_at_utc': now.isoformat(), 'provider_calls': 0}
+
+
 def _ready_task(con: sqlite3.Connection, now: str, kind: str | None, policy: dict, table_id: str | None=None) -> sqlite3.Row | None:
     """Interleave the best priority band; bounded equal-value table locality.
 
@@ -2121,8 +2150,28 @@ def _ready_task(con: sqlite3.Connection, now: str, kind: str | None, policy: dic
 
     requested_where = ("tasks.state='pending' "
         "AND (tasks.next_attempt_at_utc IS NULL OR tasks.next_attempt_at_utc<=?)" + isolation + extra)
-    requested = requested_candidate(requested_where, args)
     from downloader.tej_incremental import PRIORITY as incremental_priority
+    first_request = con.execute("SELECT value FROM meta WHERE key='scheduler_first_finite_request'").fetchone()
+    if first_request is not None:
+        first = queued_candidate(con, now, provider='tej', where=requested_where + ' AND p.request_id=?',
+                                 args=(*args, first_request[0]))
+        if first is not None:
+            if (kind is None and first['kind'] == 'discover'
+                    and first['last_error_code'] == 'metadata_retry_scheduled'):
+                # A proved-unsent discovery can remain the first finite
+                # request for days. Give already resolved tables a turn
+                # between its retries while preserving the original request.
+                download = candidate('download')
+                if download is not None:
+                    streak = con.execute("SELECT value FROM meta WHERE key='scheduler_consecutive_downloads'").fetchone()
+                    if int(streak[0] if streak else 0) < policy.get('download_burst', 4):
+                        # A registered read that is already due at this same
+                        # priority can use the turn without postponing a higher
+                        # priority native refresh.
+                        bound = requested_where + " AND tasks.kind='download' AND tasks.priority<=?"
+                        return requested_candidate(bound, (*args, download['priority'])) or download
+            return first
+    requested = requested_candidate(requested_where, args)
     finite_after = policy.get('finite_query_after_incremental_attempts')
     if finite_after is not None:
         streak = con.execute("SELECT value FROM meta WHERE key='scheduler_incremental_attempt_streak'").fetchone()

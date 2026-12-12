@@ -15,6 +15,11 @@ import sys
 from typing import Any
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import scan_parquet as scan_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import scan_parquet as scan_source_parquet
+from stockagent.data.working_parquet import source_is_file
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -31,13 +36,15 @@ except ModuleNotFoundError:  # direct script execution
 from stockagent.live.shioaji_traffic_ledger import shioaji_query
 from stockagent.live.shioaji_schedule import (
     HISTORICAL_MAX_TRAFFIC_FRACTION,
+    admit_historical_traffic,
+    validate_historical_traffic_fraction,
 )
 from stockagent.live.shioaji_storage_epoch import history_storage_writer
 
 from downloader.download_shioaji_tw_kbars import (
     TrafficBudgetReached,
+    TrafficUsageUnavailable,
     _atomic_write_json,
-    _check_traffic_budget,
     _sha256,
     _taiwan_market_hours_now,
     _write_parquet_atomic,
@@ -115,7 +122,7 @@ def parse_args() -> argparse.Namespace:
 
 def _calendar(path: Path, start: date, end: date) -> list[date]:
     frame = (
-        pl.scan_parquet(path)
+        scan_source_parquet(path)
         .filter(
             (pl.col("product") == "TX")
             & (pl.col("date") >= pl.lit(start))
@@ -159,7 +166,7 @@ def _valid_receipt(root: Path, trading_date: date) -> dict[str, Any] | None:
         return payload
     data_path = _data_path(root, trading_date)
     try:
-        valid_data = data_path.is_file() and verified_sha(data_path) == payload.get("sha256")
+        valid_data = source_is_file(data_path) and verified_sha(data_path) == payload.get("sha256")
     except OSError:
         # A writer may publish between discovery and hashing; retry normally.
         return None
@@ -212,6 +219,7 @@ def _write_manifest(
     stopped_for_market_hours: bool,
     usage: tuple[int, int] | None,
     positive_dates: set[date] | None = None,
+    traffic_sample_unavailable: bool = False,
 ) -> dict[str, Any]:
     resolved: list[dict[str, Any]] = []
     for trading_date in expected:
@@ -243,6 +251,7 @@ def _write_manifest(
         "rows": sum(int(item.get("rows", 0)) for item in available),
         "bytes": sum(int(item.get("size", 0)) for item in available),
         "stopped_for_traffic": stopped_for_traffic,
+        "traffic_sample_unavailable": traffic_sample_unavailable,
         "stopped_for_market_hours": stopped_for_market_hours,
         "traffic_used_bytes": usage[0] if usage else None,
         "traffic_limit_bytes": usage[1] if usage else None,
@@ -353,8 +362,7 @@ def main(args=None, *, shared_api=None, activity: FuturesActivity | None = None)
     end = date.fromisoformat(args.end_date)
     if start > end:
         raise ValueError("start date must not be after end date")
-    if not 0.0 < args.max_traffic_fraction < 1.0:
-        raise ValueError("max traffic fraction must be between zero and one")
+    validate_historical_traffic_fraction(args.max_traffic_fraction)
     if args.timeout_ms < 1 or args.max_dates < 0:
         raise ValueError("timeout and max dates must be valid")
     if _taiwan_market_hours_now() and not args.allow_market_hours:
@@ -424,6 +432,7 @@ def _download_selected(args, *, expected, pending, positive_dates, rate_limiter,
     api = shared_api if shared_api is not None else sj.Shioaji(simulation=bool(args.simulation))
     logged_in = False
     stopped_for_traffic = False
+    traffic_sample_unavailable = False
     stopped_for_market_hours = False
     args.completed_queries = 0
     usage: tuple[int, int] | None = None
@@ -464,35 +473,33 @@ def _download_selected(args, *, expected, pending, positive_dates, rate_limiter,
             if _taiwan_market_hours_now() and not args.allow_market_hours:
                 stopped_for_market_hours = True
                 break
-            try:
-                usage = _check_traffic_budget(
-                    api,
-                    max_fraction=float(args.max_traffic_fraction),
-                )
-            except TrafficBudgetReached:
-                stopped_for_traffic = True
-                break
             rate_limiter.wait()
             if _taiwan_market_hours_now() and not args.allow_market_hours:
                 stopped_for_market_hours = True
                 break
-            with shioaji_query(
-                api,
-                consumer="futures_history_backfill",
-                method="ticks",
-                asset_class="futures",
-                details={
-                    "contract": str(args.contract),
-                    "date": trading_date.isoformat(),
-                },
-            ) as set_ledger_result:
-                args.completed_queries += 1
-                ticks = api.ticks(
-                    contract=contract,
-                    date=trading_date.isoformat(),
-                    timeout=int(args.timeout_ms),
-                )
-                set_ledger_result(ticks)
+
+            def admit(sample):
+                nonlocal usage
+                usage = admit_historical_traffic(sample, max_fraction=args.max_traffic_fraction)
+
+            samples = {}
+            try:
+                with shioaji_query(
+                    api, consumer="futures_history_backfill", method="ticks", asset_class="futures",
+                    details={"contract": str(args.contract), "date": trading_date.isoformat()},
+                    admit_usage=admit, usage_samples=samples,
+                ) as set_ledger_result:
+                    args.completed_queries += 1
+                    ticks = api.ticks(contract=contract, date=trading_date.isoformat(), timeout=int(args.timeout_ms))
+                    set_ledger_result(ticks)
+            except TrafficBudgetReached as exc:
+                stopped_for_traffic = True
+                usage = exc.usage
+                break
+            except TrafficUsageUnavailable:
+                traffic_sample_unavailable = True
+                usage = None
+                break
             frame, source_order_monotonic = _ticks_frame(
                 ticks, trading_date=trading_date, contract_code=str(args.contract)
             )
@@ -503,15 +510,15 @@ def _download_selected(args, *, expected, pending, positive_dates, rate_limiter,
                 trading_date, contract=str(args.contract)
             )
             if frame.is_empty():
-                current_usage = api.usage()
-                usage = int(current_usage.bytes), int(current_usage.limit_bytes)
                 try:
-                    _check_traffic_budget(
-                        api,
-                        max_fraction=float(args.max_traffic_fraction),
-                    )
-                except TrafficBudgetReached:
+                    usage = admit_historical_traffic(samples.get("after"), max_fraction=args.max_traffic_fraction)
+                except TrafficBudgetReached as exc:
                     stopped_for_traffic = True
+                    usage = exc.usage
+                    break
+                except TrafficUsageUnavailable:
+                    traffic_sample_unavailable = True
+                    usage = None
                     break
                 _atomic_write_json(
                     _receipt_path(args.output_dir, trading_date),
@@ -553,9 +560,6 @@ def _download_selected(args, *, expected, pending, positive_dates, rate_limiter,
                 f"traffic={usage[0]:,}/{usage[1]:,}",
                 flush=True,
             )
-        if usage is None:
-            current = api.usage()
-            usage = int(current.bytes), int(current.limit_bytes)
     finally:
         if logged_in and shared_api is None:
             api.logout()
@@ -567,6 +571,7 @@ def _download_selected(args, *, expected, pending, positive_dates, rate_limiter,
         stopped_for_market_hours=stopped_for_market_hours,
         usage=usage,
         positive_dates=positive_dates,
+        traffic_sample_unavailable=traffic_sample_unavailable,
     )
     print(
         "[shioaji-futures-history] "
@@ -579,6 +584,8 @@ def _download_selected(args, *, expected, pending, positive_dates, rate_limiter,
     )
     if manifest["status"] == "complete":
         return 0
+    if traffic_sample_unavailable:
+        return 77
     return 76 if stopped_for_market_hours else (75 if stopped_for_traffic else 0)
 
 
@@ -750,7 +757,7 @@ def _run_batch(args) -> int:
                         manifest = json.loads((root / 'manifest.json').read_text())
                         stats['missing_dates_after_batch'] = len(manifest['missing_trading_dates'])
                         stats['positive_empty_dates_after_batch'] = len(manifest.get('positive_activity_empty_dates', []))
-                    if rc in (75, 76, 79):
+                    if rc in (75, 76, 77, 79):
                         exit_code = rc
                 except Exception as exc:
                     if getattr(exc, 'code', None) == 451 or 'Too Many Connections' in str(exc):

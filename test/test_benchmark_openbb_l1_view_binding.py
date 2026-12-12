@@ -12,7 +12,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from scripts.benchmark_openbb_l1_view_binding import benchmark
-from scripts.benchmark_openbb_l1_view_binding import ordered_arrow_values_sha256
+from scripts.benchmark_openbb_l1_view_binding import ordered_arrow_values_sha256, ORDERED_ARROW_VALUES_CONTRACT
 
 
 @pytest.mark.parametrize("dtype,values", [
@@ -69,6 +69,35 @@ def test_ordered_arrow_digest_keeps_null_positions_types_and_all_null_columns():
     assert digest([None,None]) != digest([None,None],pa.string())
     assert digest([1,None,2]) != digest([1,None,2],pa.uint64())
     assert digest([]) == digest([])
+
+
+def test_ordered_arrow_digest_keeps_variable_value_boundaries_and_ignores_null_bytes():
+    import numpy as np
+    def table(body):
+        values=pa.Array.from_buffers(pa.string(),3,[pa.py_buffer(b'\x05'),
+            pa.py_buffer(np.array([0,1,3,4],dtype='<i4')),pa.py_buffer(body)],null_count=1)
+        return pa.table({'s':values})
+    assert ordered_arrow_values_sha256(table(b'a!!b'))==ordered_arrow_values_sha256(table(b'a??b'))
+    assert ordered_arrow_values_sha256(pa.table({'s':['ab','c']}))!=ordered_arrow_values_sha256(pa.table({'s':['a','bc']}))
+
+
+def test_ordered_arrow_digest_streams_over_2gib_shared_string_chunks():
+    # >2 GiB logical values occupy about 1 MiB: repeated immutable chunk
+    # references exercise the real 32-bit overflow boundary without allocating
+    # a giant fixture or ever merging that column into one StringArray.
+    body=b'x'*(1024**2);count=2049
+    chunk=pa.array([body.decode()],type=pa.string())
+    table=pa.table({'s':pa.chunked_array([chunk]*count)})
+    assert table.nbytes>2**31 and table.get_total_buffer_size()<2*1024**2
+    expected=hashlib.sha256(ORDERED_ARROW_VALUES_CONTRACT.encode())
+    def part(value):expected.update(len(value).to_bytes(8,'little'));expected.update(value)
+    part(table.schema.serialize().to_pybytes())
+    part(count.to_bytes(8,'little'));part((0).to_bytes(8,'little'))
+    part(b'\x00'*count);part(b'variable-lengths-u64')
+    part(len(body).to_bytes(8,'little')*count)
+    expected.update((len(body)*count).to_bytes(8,'little'))
+    for _ in range(count):expected.update(body)
+    assert ordered_arrow_values_sha256(table)==expected.hexdigest()
 
 
 def _manifest(

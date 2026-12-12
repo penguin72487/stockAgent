@@ -15,18 +15,21 @@ import os
 from pathlib import Path
 import sqlite3
 import threading
+import time
 
 import requests
 
 from downloader.artifact_io import atomic_write_json
 from downloader.common import SharedRateLimiter
+from downloader.finmind_pacing import FinMindRateLimiter
 
 
 USER_INFO_URL = "https://api.web.finmindtrade.com/v2/user_info"
 _CACHE: tuple[str, datetime, dict[str, object]] | None = None
 ACCOUNT_CACHE_SECONDS = 60
+TIER_RANK = {"Free": 0, "Backer": 1, "Sponsor": 2, "SponsorPro": 3}
 _DISPATCH_REFRESH_RETRY: dict[str, datetime] = {}
-_LIMITER: SharedRateLimiter | None = None
+_LIMITER: FinMindRateLimiter | None = None
 _LIMITER_LOCK = threading.Lock()
 
 
@@ -60,7 +63,8 @@ def _cached_account(path: Path, fingerprint: str, now: datetime) -> dict[str, ob
         return None
 
 
-def verified_account(session: requests.Session, token: str, root: Path) -> dict[str, object]:
+def verified_account(session: requests.Session, token: str, root: Path,
+                     *, lock_timeout: float | None = None) -> dict[str, object]:
     """Fail closed when a token's actual tier or quota cannot be verified."""
     global _CACHE
     if not token:
@@ -76,7 +80,19 @@ def verified_account(session: requests.Session, token: str, root: Path) -> dict[
     # per minute. Cross-process locking avoids a simultaneous cache-miss burst.
     # A token rotation cannot inherit another token's tier or remaining quota.
     with os.fdopen(os.open(root / 'account_status.lock', os.O_CREAT | os.O_RDWR, 0o600), 'a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if lock_timeout is None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + lock_timeout
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError('FinMind account sampling lock is busy') from None
+                    time.sleep(min(0.05, remaining))
         now = datetime.now(UTC)
         result = _cached_account(root / 'account_probe_cache.json', fingerprint, now)
         if result is None:
@@ -112,7 +128,7 @@ def _probe_account(session: requests.Session, token: str) -> dict[str, object]:
     return result
 
 
-def rate_limiter(account: dict[str, object]) -> SharedRateLimiter:
+def rate_limiter(account: dict[str, object]) -> FinMindRateLimiter:
     """One process-shared pacing key across Free and Sponsor workers.
 
     Provider usage admission reserves in-flight requests separately. Do not
@@ -126,7 +142,7 @@ def rate_limiter(account: dict[str, object]) -> SharedRateLimiter:
     # named host-global state/cooldown. A tier change changes cadence, not owner.
     with _LIMITER_LOCK:
         if _LIMITER is None:
-            _LIMITER = SharedRateLimiter(interval, name="finmind-v4-data")
+            _LIMITER = FinMindRateLimiter(interval, name="finmind-v4-data")
         else:
             _LIMITER.interval_seconds = interval
         return _LIMITER
@@ -137,6 +153,57 @@ def pacing_interval(account: dict) -> float:
     if type(limit) is not int or not 0 < limit <= 100_000:
         raise ValueError('verified hourly FinMind quota required')
     return 3600.0 / limit
+
+
+def reconcile_queue_entitlement(connection: sqlite3.Connection, account: dict, *, sponsor: bool = False) -> int:
+    """Re-admit only prior entitlement denials once per confirmed upgrade.
+
+    Run on the canonical owner's connection, after its paid object/grain migration.
+    Queue state changes and the observation are atomic. Historical storage evidence,
+    invalid parameters, exhausted retries and superseded query shapes stay intact.
+    """
+    tier = account.get("tier")
+    if tier not in TIER_RANK or account.get("source") != USER_INFO_URL:
+        return 0
+    try:
+        observed = datetime.fromisoformat(account["observed_at_utc"])
+        if observed.tzinfo is None:
+            return 0
+    except (KeyError, TypeError, ValueError):
+        return 0
+    connection.execute("CREATE TABLE IF NOT EXISTS finmind_queue_entitlements ("
+                       "id INTEGER PRIMARY KEY, tier TEXT NOT NULL, observed_at_utc TEXT NOT NULL, "
+                       "previous_tier TEXT, reopened INTEGER NOT NULL)")
+    previous = connection.execute("SELECT tier,observed_at_utc FROM finmind_queue_entitlements "
+                                  "ORDER BY id DESC LIMIT 1").fetchone()
+    if previous and (tier == previous[0] or observed <= datetime.fromisoformat(previous[1])):
+        return 0
+    reopened = 0
+    connection.execute("SAVEPOINT finmind_verified_plan_change")
+    try:
+        # Legacy queues may predate entitlement observations. On first verified
+        # paid use, review access denials once. A fresh denial is dataset-wide.
+        eligible = not sponsor or tier in {"Sponsor", "SponsorPro"}
+        if eligible and TIER_RANK[tier] > (TIER_RANK[previous[0]] if previous else 0):
+            state = "blocked" if sponsor else "not_entitled"
+            reopened = connection.execute(
+                "UPDATE tasks SET state='pending',error_code=NULL,next_attempt_at_utc=NULL "
+                "WHERE state=? AND error_code='not_entitled'", (state,)).rowcount
+        # Older binaries classified an expired credential as an invalid query.
+        # Fresh user_info authenticates it; real request/schema errors remain blocked.
+        if eligible:
+            reopened += connection.execute(
+                "UPDATE tasks SET state='pending',error_code=NULL,next_attempt_at_utc=NULL "
+                "WHERE state=? AND error_code='invalid_token'",
+                ("blocked" if sponsor else "invalid_request",)).rowcount
+        connection.execute("INSERT INTO finmind_queue_entitlements(tier,observed_at_utc,previous_tier,reopened) "
+                           "VALUES (?,?,?,?)", (tier, observed.isoformat(), previous[0] if previous else None, reopened))
+    except BaseException:
+        connection.execute("ROLLBACK TO finmind_verified_plan_change")
+        raise
+    finally:
+        connection.execute("RELEASE finmind_verified_plan_change")
+    return reopened
 
 
 def refresh_dispatch_account(account: dict, token: str, root: Path, now: datetime) -> dict:
@@ -158,7 +225,7 @@ def refresh_dispatch_account(account: dict, token: str, root: Path, now: datetim
                 refreshed = verified_account(session, token, root)
                 _DISPATCH_REFRESH_RETRY.pop(retry_key, None)
                 return refreshed
-        except (requests.RequestException, RuntimeError, ValueError):
+        except (requests.RequestException, OSError, RuntimeError, ValueError):
             _DISPATCH_REFRESH_RETRY[retry_key] = now + timedelta(seconds=60)
     return account
 
@@ -168,6 +235,7 @@ def backfill_budget(
     fixed_incremental_requests: int, in_flight: int = 0,
     now: datetime | None = None, prioritize_due: bool = False,
     reservation_plan: dict | None = None,
+    priority_pacing_verified: bool = False,
 ) -> dict[str, int | bool | str]:
     """Admit historical work only after protecting the fixed incremental lane.
 
@@ -224,9 +292,14 @@ def backfill_budget(
         if reservation_plan is not None:
             schedule_verified = bool(schedule_verified and plan.get('observed_at_utc') == current.isoformat()
                                      and plan.get('reserve_requests') == fixed_incremental_requests)
-        priority_wait = ready > 0 or not schedule_verified
+        # A due backlog reserves its entire quota, but only actual waiting
+        # requests hold the next pacing slots. Updated canonical owners use
+        # the same priority-aware host bucket; legacy callers stay strict.
+        priority_wait = (ready > 0 and not priority_pacing_verified) or not schedule_verified
     return {"allowed": remaining > reserve + in_flight and not priority_wait,
             "remaining": remaining, "reserve": reserve,
             "ready_incremental_requests": ready, "priority_wait": priority_wait,
             "schedule_verified": schedule_verified,
+            "dispatch_policy": ('priority_pacing_work_conserving' if priority_pacing_verified
+                                else 'strict_due_barrier'),
             "used_estimate": used, "basis": "provider_observation_plus_local_starts"}

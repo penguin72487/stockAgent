@@ -39,7 +39,9 @@ def main() -> int:
     with lock.open("a+") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         lock_wait_seconds = time.monotonic() - started
+        from scripts.refresh_tw_public_release_archives import report_archive_progress
         summary = build_all_research_features(
+            on_year=lambda year, rows: report_archive_progress(f'Research partition {year} written, {rows} rows processed'),
             wide_path=args.wide_path,
             official_path=args.official_path,
             output_path=args.output_path,

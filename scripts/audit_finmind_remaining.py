@@ -37,17 +37,44 @@ REPAIRED_SOURCE_RANGES = {
 }
 
 
+def _native_task_presence(repo: Path, contracts: dict) -> dict[str, bool]:
+    """Indexed existence checks; a new registry row is not a completed plan."""
+    result = {}
+    for owner in ('complement', 'sponsor'):
+        queue = repo / 'data_finmind' / owner / 'queue.sqlite3'
+        if not queue.is_file():
+            continue
+        try:
+            with closing(sqlite3.connect(queue.resolve().as_uri() + '?mode=ro', uri=True, timeout=.15)) as conn:
+                for dataset, contract in contracts.items():
+                    if contract['primary_owner'] == owner:
+                        if dataset == 'TaiwanStockFinancialReportFile':
+                            table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='report_file_tasks'").fetchone()
+                            result[dataset] = bool(table and conn.execute('SELECT 1 FROM report_file_tasks LIMIT 1').fetchone())
+                            continue
+                        result[dataset] = bool(conn.execute(
+                            'SELECT 1 FROM tasks WHERE dataset=? LIMIT 1', (dataset,)).fetchone())
+        except sqlite3.Error:
+            # Missing/unreadable evidence must stay unknown.
+            for dataset, contract in contracts.items():
+                if contract['primary_owner'] == owner:
+                    result.pop(dataset, None)
+    return result
+
+
 def inventory(repo: Path, now: datetime) -> dict[str, Any]:
     public = build_finmind_public_status(repo, now=now)
     workload = build_finmind_workload(repo / 'data_finmind', now)
     plans = {row['dataset']: row for row in workload['datasets']}
+    contracts = registry()
+    native_tasks = _native_task_presence(repo, contracts)
     object_samples = {}
     queue = repo / 'data_finmind' / 'complement' / 'queue.sqlite3'
     if queue.is_file():
         with closing(sqlite3.connect(queue.resolve().as_uri() + '?mode=ro', uri=True, timeout=0.15)) as conn:
             object_samples = transfer_statistics(conn)
     result = []
-    for dataset, contract in sorted(registry().items()):
+    for dataset, contract in sorted(contracts.items()):
         matches = [row for row in public['datasets'] if row['id'].split(':', 1)[0] == dataset]
         # Owner aliases remain in the public catalog, not extra downloads.
         expected_id = dataset + ':all_market' if contract['primary_owner'] == 'sponsor' else dataset
@@ -61,11 +88,16 @@ def inventory(repo: Path, now: datetime) -> dict[str, Any]:
         release = row.get('update_monitor', {}).get('release', {})
         measured = object_samples.get(dataset, {})
         object_calls = plan.get('object_requests', 0)
+        unseeded = native_tasks.get(dataset) is False and not plan.get('candidate_requests')
+        planned = plan.get('current_plan_requests')
+        if unseeded and not planned:
+            planned = None
         result.append({
             'dataset': dataset, 'owner': contract['primary_owner'], 'stage': stage,
             'dataset_label': history_stage.label if history_stage else row.get('label', dataset),
             'history_rank': HISTORY_STAGES.index(history_stage) + 1 if history_stage else None,
-            'state': row.get('state', plan.get('state', 'unknown')),
+            'state': 'awaiting_owner_seeding' if unseeded else row.get('state', plan.get('state', 'unknown')),
+            'native_owner_has_tasks': native_tasks.get(dataset),
             'query_shape': plan.get('query_shape', contract['query_shape']), 'configured_first_date': contract['configured_first_date'],
             'first_observed_date': row.get('first_data_date'), 'last_observed_date': row.get('last_data_date'),
             'rows': row.get('rows'), 'local_bytes': row.get('local_bytes'),
@@ -79,15 +111,15 @@ def inventory(repo: Path, now: datetime) -> dict[str, Any]:
             'raw_calendar_candidates': frontier.get('raw_unseeded_calendar_candidates'),
             'excluded_calendar_candidates': frontier.get('excluded_calendar_candidates'),
             'already_materialized_candidates': frontier.get('already_materialized_candidates'),
-            'planned_requests': plan.get('current_plan_requests'),
-            'remaining_api_calls': plan.get('current_plan_requests'),
+            'planned_requests': planned,
+            'remaining_api_calls': planned,
             'remaining_object_api_calls': plan.get('object_requests', 0),
             'remaining_signed_file_gets': plan.get('object_requests', 0),
-            'additional_legacy_or_other_api_calls': (plan.get('current_plan_requests', 0) or 0) - plan.get('object_requests', 0),
+            'additional_legacy_or_other_api_calls': planned - plan.get('object_requests', 0) if planned is not None else None,
             'fastest_plan_api_calls': plan.get('fastest_requests'),
             'retry_exhausted_tasks': plan.get('retry_exhausted_tasks'),
             'call_estimate_basis': 'registered_disjoint_queue_and_search_frontier_not_proven_missing_observations',
-            'call_estimate_state': 'unknown' if plan.get('current_plan_requests') is None else 'enumerated_plan',
+            'call_estimate_state': 'unknown' if planned is None else 'enumerated_plan',
             'user_priority': '',
             'sponsor_pro_whole_day_supported': dataset in OBJECT_FIRST,
             'object_first_date': OBJECT_FIRST[dataset].isoformat() if dataset in OBJECT_FIRST else None,
@@ -113,8 +145,20 @@ def inventory(repo: Path, now: datetime) -> dict[str, Any]:
             'historical_universe_verified_complete': plan.get('historical_universe_verified_complete'),
             'all_history_complete_claim': False,
         })
+        if dataset == 'TaiwanStockFinancialReportFile':
+            from downloader.finmind_report_files import status as report_file_status
+            queue = repo/'data_finmind/sponsor/queue.sqlite3'
+            if queue.is_file():
+                with closing(sqlite3.connect(queue.resolve().as_uri()+'?mode=ro', uri=True, timeout=.15)) as con:
+                    files = report_file_status(con)
+                counts = files['states']
+                result[-1].update(state='scheduled_private_originals', source_file_states=counts,
+                    materialized_tasks=files['candidate_files'], nonempty_partitions=counts.get('complete', 0),
+                    remaining_api_calls=files.get('remaining_initial_lookup_requests'),
+                    query_shape='company_report_binary', source_kind='pdf_or_legacy_word_not_table',
+                    call_estimate_basis='company_period_category_candidates_not_proven_existing_files')
     return {
-        'schema_version': 5, 'observed_at_utc': now.isoformat(),
+        'schema_version': 6, 'observed_at_utc': now.isoformat(),
         'provider_calls': 0, 'queue_writes': 0, 'parquet_history_scans': 0,
         'datasets': result, 'catalog_rows': len(public['datasets']),
         'unique_datasets': len(result), 'acquisition': public['acquisition'],
@@ -132,7 +176,10 @@ def inventory(repo: Path, now: datetime) -> dict[str, Any]:
 
 def write_report(output: Path, report: dict[str, Any]) -> None:
     output.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(output / 'inventory.json', report)
+    # This is reconstructible, read-only monitoring output, never a source
+    # receipt or acquisition acknowledgement. Keep atomic replacement without
+    # forcing the host's journal to flush for a generated report.
+    atomic_write_json(output / 'inventory.json', report, durable=False)
     stream = io.StringIO()
     rows = report['datasets']
     writer = csv.DictWriter(stream, fieldnames=list(rows[0]) if rows else ['dataset'])
@@ -155,7 +202,8 @@ def write_report(output: Path, report: dict[str, Any]) -> None:
              '| 資料集 | 最早設定搜尋日 | 已取得首日 | 已取得末日 | 已抓筆數 | 已建待辦 | 未建候選 | 受阻 | 重試耗盡 |',
              '| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |']
     for row in rows:
-        if any(row.get(key) for key in ('planned_requests', 'blocked_tasks', 'inflight_tasks', 'retry_exhausted_tasks')):
+        if row.get('planned_requests') is None or any(row.get(key) for key in (
+                'planned_requests', 'blocked_tasks', 'inflight_tasks', 'retry_exhausted_tasks')):
             lines.append('| ' + ' | '.join(str(row.get(key)) if row.get(key) is not None else '未知' for key in (
                 'dataset', 'configured_first_date', 'first_observed_date', 'last_observed_date',
                 'rows', 'pending_queued_tasks', 'unseeded_candidates', 'blocked_tasks', 'retry_exhausted_tasks')) + ' |')

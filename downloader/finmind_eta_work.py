@@ -276,6 +276,9 @@ def _queue(path: Path, owner: str, now: datetime, *,
                     "WHERE t.state='inflight' GROUP BY c.dataset"
                 ):
                     aggregate[dataset]["inflight_network"] -= parts - requests
+            if owner == 'sponsor' and 'report_file_tasks' in tables:
+                from downloader.finmind_report_files import DATASET
+                aggregate[DATASET] = {'report_file_work': _report_file_work(conn, now)}
             if queue_snapshots is not None:
                 queue_snapshots[owner] = QueueAggregateSnapshot(
                     path.resolve(), now, dict(sorted(states.items())),
@@ -333,6 +336,8 @@ def _range_groups(rows: list[tuple[Any, ...]], owner: str, now: datetime,
 def _observed_row(dataset: str, owner: str, contract: dict[str, Any], item: dict[str, Any],
                   now: datetime) -> dict[str, Any]:
     row = _row(dataset, owner, contract)
+    if 'report_file_work' in item:
+        return {**row, **item['report_file_work']}
     unbatched = item["classes"]
     central = unbatched.copy()
     fast = unbatched.copy()
@@ -380,6 +385,32 @@ def _observed_row(dataset: str, owner: str, contract: dict[str, Any], item: dict
     if row["blocked_tasks"]:
         row["state"] = "partially_blocked"
     return row
+
+
+def _report_file_work(conn: sqlite3.Connection, now: datetime) -> dict:
+    """Account for native binary lookups without mixing files with table rows."""
+    counts = dict(conn.execute('SELECT state,count(*) FROM report_file_tasks GROUP BY state'))
+    retries, latest = conn.execute(
+        "SELECT count(*),max(next_check_at_utc) FROM report_file_tasks WHERE state='failed' "
+        'AND next_check_at_utc IS NOT NULL').fetchone()
+    due = conn.execute(
+        "SELECT count(*) FROM report_file_tasks WHERE state IN ('complete','source_missing') "
+        'AND next_check_at_utc<=?', (now.isoformat(),)).fetchone()[0]
+    wait = max(0, (stamp - now).total_seconds()) if (stamp := _stamp(latest)) else 0
+    pending = counts.get('pending', 0) + retries
+    planned = pending + due
+    accepted = counts.get('complete', 0)
+    missing = counts.get('source_missing', 0)
+    return {
+        **dict.fromkeys(('required_requests', 'backfill_requests', 'current_plan_requests',
+                         'unbatched_requests', 'fastest_requests'), planned),
+        'basis': 'sponsor_report_native_queue_one_grant_per_document',
+        'pending_tasks': pending, 'completed_tasks': accepted + missing, 'retry_tasks': retries,
+        'retry_tasks_by_class': {'backfill': retries}, 'max_retry_wait_seconds': wait,
+        'retry_wait_seconds_by_class': {'backfill': wait}, 'blocked_tasks': counts.get('failed', 0) - retries,
+        'state_counts': counts, 'verified_report_files': accepted, 'source_missing_report_files': missing,
+        'due_report_refresh_requests': due,
+    }
 
 
 def _free_rows(root: Path, now: datetime, catalog: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:

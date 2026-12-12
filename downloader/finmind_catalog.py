@@ -106,4 +106,4 @@ ALL_DATASETS = (
     *GLOBAL_HISTORY[8:], "InterestRate", "CrudeOilPrices", "GovernmentBondsYield",
     *supplemental.SOURCES, news.DATASET,
 )
-assert len(ALL_DATASETS) == len(set(ALL_DATASETS)) == 69
+assert len(ALL_DATASETS) == len(set(ALL_DATASETS)) == 71

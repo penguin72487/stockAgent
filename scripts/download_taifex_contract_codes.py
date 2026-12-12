@@ -7,7 +7,9 @@ import argparse
 from datetime import datetime, timezone
 from io import StringIO
 import json
+import hashlib
 from pathlib import Path
+import stat
 import sys
 
 import pandas as pd
@@ -18,7 +20,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from downloader.artifact_io import (  # noqa: E402
     atomic_write_json,
-    atomic_write_text,
+    atomic_write_bytes,
     sha256_file,
 )
 from downloader.http_transport import (  # noqa: E402
@@ -36,6 +38,24 @@ DEFAULT_URL = "https://www.taifex.com.tw/cht/4/contractName"
 DEFAULT_OUTPUT = "data_tw_futures/taifex_contract_codes.csv"
 
 
+def _publish_catalog_bytes(path: Path, payload: bytes, *, immutable=False) -> str:
+    """Leave a byte-identical published member readable under its original inode."""
+    digest = hashlib.sha256(payload).hexdigest()
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('catalog destination is not a regular file')
+        if info.st_size == len(payload) and sha256_file(path) == digest:
+            return digest
+        if immutable:
+            raise ValueError('existing content-addressed catalog source differs')
+    atomic_write_bytes(path, payload, durable=True)
+    return digest
+
+
 def download_stock_futures_catalog(transport: ResilientHttpTransport, output: Path) -> dict:
     body = transport.request_bytes(STOCK_FUTURES_URL).body
     rows = parse_stock_futures_catalog(body.decode("utf-8"))
@@ -47,11 +67,9 @@ def download_stock_futures_catalog(transport: ResilientHttpTransport, output: Pa
         previous = json.loads(previous_path.read_text())
         if len(rows) < int(previous.get("row_count", 0)) * .9:
             raise ValueError("stock futures catalog shrank more than 10%; review required")
-    import hashlib
-
     source_sha = hashlib.sha256(body).hexdigest()
     raw_path = output.parent / "stock_futures_catalog_sources" / f"{source_sha}.html"
-    atomic_write_text(raw_path, body.decode("utf-8"), durable=True)
+    _publish_catalog_bytes(raw_path, body, immutable=True)
     payload = {
         "schema_version": 1, "source_url": STOCK_FUTURES_URL,
         "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -108,8 +126,7 @@ def main() -> None:
         raise RuntimeError(f"TAIFEX code table unexpectedly small: {len(output)}")
 
     path = Path(args.output)
-    atomic_write_text(path, output.to_csv(index=False), durable=True)
-    sha256 = sha256_file(path)
+    sha256 = _publish_catalog_bytes(path, output.to_csv(index=False).encode('utf-8'))
     receipt = {
         "dataset": "taifex_contract_codes",
         "source_url": str(args.url),

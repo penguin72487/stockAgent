@@ -17,6 +17,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+import dis
 import hashlib
 from io import BytesIO
 import json
@@ -29,13 +30,18 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Iterable
-from types import CodeType
+from typing import Any, Callable, Iterable, Mapping
+from types import CodeType, FunctionType
 from zoneinfo import ZoneInfo
 
 import bs4
 from bs4 import BeautifulSoup
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet
+from stockagent.data.working_parquet import path_exists, source_is_file, source_name
 import requests
 import soupsieve
 
@@ -48,7 +54,10 @@ from downloader.common import describe_rate_limit
 from downloader.artifact_io import atomic_write_bytes, atomic_write_json, atomic_write_parquet
 from downloader.download_tw_public_data import (
     _configure_tw_public_rate_limiter,
+    _discard_http_session,
     _global_tw_public_rate_limiter,
+    _http_session,
+    _mops_handshake_alert, _mops_system_tls_response,
 )
 
 
@@ -58,6 +67,7 @@ MOPS_DETAIL_URL = f"{MOPS_BASE}/ajax_t108sb22"
 MOPS_BULK_DIVIDEND_URL = f"{MOPS_BASE}/ajax_t108sb27"
 MOPS_STOCK_DELIVERY_URL = f"{MOPS_BASE}/ajax_t59sb09"
 TWSE_ETF_DIVIDEND_URL = "https://www.twse.com.tw/zh/ETFortune/dividendList"
+TWSE_ETF_DIVIDEND_ALTERNATE = "https://wwwc.twse.com.tw/zh/ETFortune/dividendList"
 TPEX_ETF_DIVIDEND_URL = "https://info.tpex.org.tw/api/etfExDiv"
 SCHEMA_VERSION = 5
 PARSER_CONTRACT_VERSION = 4
@@ -102,7 +112,7 @@ def _loaded_code_identity(code: CodeType) -> str:
 # after import. All local parser helpers/constants belong to this module. A
 # conservative module-wide invalidation is cheap compared with reparsing HTML.
 _LOADED_MODULE_SHA256 = _loaded_code_identity(sys._getframe().f_code)
-_BULK_PARSE_CACHE_VERSION = 1
+_BULK_PARSE_CACHE_VERSION = 2
 _BULK_PARSE_CACHE_MAX_BYTES = 64 << 20
 SYMBOL_PATTERN = re.compile(r"[0-9A-Z]{4,6}")
 DETAIL_BUTTON_PATTERN = re.compile(
@@ -176,6 +186,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--end-date", default=date.today().isoformat())
     parser.add_argument("--retained-source-dir", type=Path, action="append", default=[],
                         help="Import only hash-verified retained official responses for missing events.")
+    parser.add_argument("--same-session-receipt-dir", type=Path,
+                        help="Accepted native execution-actions output; reuse identical dated MOPS requests only.")
+    parser.add_argument("--finlab-etf-corroboration-root", type=Path,
+                        help="Existing private FinLab owner root; verify retained TWSE ETF terms in daily mode.")
     parser.add_argument(
         "--mode",
         choices=("rebuild", "repair", "daily"),
@@ -220,6 +234,9 @@ def _sha256_bytes(content: bytes) -> str:
 
 
 def _file_receipt(path: Path) -> dict[str, Any]:
+    if path.suffix == ".parquet":
+        from stockagent.data.working_parquet import byte_object_receipt
+        return byte_object_receipt(path)
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         while chunk := handle.read(1 << 20):
@@ -234,7 +251,7 @@ def _file_receipt(path: Path) -> dict[str, Any]:
 def _write_bytes_atomic(path: Path, content: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = tempfile.NamedTemporaryFile(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent, delete=False
+        prefix=f".{source_name(path)}.", suffix=".tmp", dir=path.parent, delete=False
     )
     temporary = Path(handle.name)
     try:
@@ -268,13 +285,8 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
 def _write_parquet_atomic(frame: pl.DataFrame, path: Path) -> None:
     """Replace a canonical parquet only after a complete file is durable."""
 
-    atomic_write_parquet(
-        path,
-        frame,
-        compression="zstd",
-        write_statistics=True,
-        durable=True,
-    )
+    from stockagent.data.working_parquet import write_working_parquet
+    return write_working_parquet(path,frame)
 
 
 def _record_raw_receipt_request(
@@ -360,7 +372,7 @@ def _write_content_addressed_receipt_manifest(
     content, entries = _raw_receipt_manifest_bytes(output_dir=output_dir)
     digest = _sha256_bytes(content)
     path = raw_root / "manifests" / f"{digest}.jsonl"
-    if path.exists():
+    if path_exists(path):
         if path.read_bytes() != content:
             raise RuntimeError(f"content-addressed manifest collision: {path}")
     else:
@@ -402,11 +414,46 @@ def _public_access_denial_response(content: bytes) -> bool:
     ))
 
 
+_DOCUMENT_START = re.compile(rb"<html(?=[\s>])", re.IGNORECASE)
+_DOCUMENT_END = re.compile(rb"</html\s*>\s*\Z", re.IGNORECASE)
+_TWSE_MAINTENANCE_TITLE = re.compile(
+    rb"<title\b[^>]*>\s*" + "網站維護中".encode("utf-8") + rb"[^<]*</title>",
+    re.IGNORECASE,
+)
+
+
+class OfficialTemporaryResponse(RuntimeError):
+    """An official report is unavailable, distinct from access denial."""
+
+
+def _official_response_problem(content: bytes, *, url: str) -> str | None:
+    # An access refusal has priority even when its HTML is itself incomplete.
+    # Do not classify a denied response as a transport failover candidate.
+    if _mops_throttle_response(content) or _public_access_denial_response(content):
+        return "throttle/access-denial"
+    if not content or content.isspace():
+        return "empty body"
+    # TWSE uses the same 200/maintenance interstitial on JSON listings
+    # (including share-replacement TWTAUU) and HTML reports. Classify the
+    # exchange's explicit title, not arbitrary HTML or a changed report schema.
+    if url.startswith(("https://www.twse.com.tw/", "https://wwwc.twse.com.tw/")) and (
+            _TWSE_MAINTENANCE_TITLE.search(content[:4096])):
+        return "maintenance"
+    if url in (MOPS_BULK_DIVIDEND_URL, TWSE_ETF_DIVIDEND_URL, TWSE_ETF_DIVIDEND_ALTERNATE):
+        header = content[:4096]
+        # Published responses for these two reports carry a full HTML frame.
+        # Do not accept a dropped tail (even after a complete table row) as a
+        # smaller report. Other endpoints legitimately return HTML fragments.
+        if _DOCUMENT_START.search(header) and not _DOCUMENT_END.search(content[-4096:]):
+            return "truncated HTML"
+    return None
+
+
 def _retain_rejected_source_response(path: Path, content: bytes) -> None:
-    """Keep denial evidence without admitting it to a successful raw manifest."""
+    """Keep failed bytes without admitting them to a successful raw manifest."""
 
     rejected = path.parent / "rejected" / f"{_sha256_bytes(content)}.response"
-    if not rejected.exists():
+    if not path_exists(rejected):
         _write_bytes_atomic(rejected, content)
     elif rejected.read_bytes() != content:
         raise RuntimeError(f"rejected-response hash collision: {rejected}")
@@ -421,25 +468,29 @@ def _cached_or_post(
     retries: int,
     method: str = "POST",
     verify: bool | str | Path = True,
+    validate: Callable[[bytes], None] | None = None,
 ) -> bytes:
     if method not in {"GET", "POST"}:
         raise ValueError("unsupported public-data request method")
-    if path.exists():
+    if path_exists(path):
         content = path.read_bytes()
-        if not content.strip():
-            raise ValueError(f"empty cached MOPS receipt: {path}")
-        if _mops_throttle_response(content) or _public_access_denial_response(content):
-            # Retain the exact failed response as diagnostic evidence, but
-            # never register it as a successful issuer/source receipt. Retry
-            # the canonical endpoint; do not treat cached denial as permanent
-            # data or try to bypass the publisher's access controls.
+        if _official_response_problem(content, url=url):
+            # A prior failed response must not short-circuit every subsequent
+            # retry of the original official request. Preserve the exact bytes.
             _retain_rejected_source_response(path, content)
         else:
-            _record_raw_receipt_request(path, url=url, data=data, content=content, method=method)
-            return content
+            try:
+                if validate is not None:
+                    validate(content)
+            except ValueError:
+                _retain_rejected_source_response(path, content)
+            else:
+                _record_raw_receipt_request(path, url=url, data=data, content=content, method=method)
+                return content
     limiter = _global_tw_public_rate_limiter()
     headers = {
-        "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+        "Accept": ("application/json" if data.get("response") == "json"
+                   else "text/html,application/xhtml+xml,*/*;q=0.8"),
         "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
         "Referer": f"{MOPS_BASE}/t108sb19_q1",
         "User-Agent": "stockAgent-official-data/1.0",
@@ -451,13 +502,22 @@ def _cached_or_post(
     for attempt in range(max(0, int(retries)) + 1):
         try:
             limiter.wait()
-            response = (requests.get(
+            client = _http_session()
+            try:
+                response = (client.get(
                             url, params=data, headers=headers,
                             timeout=(int(timeout), int(timeout)), verify=verify,
+                            **({"allow_redirects": False} if url == TWSE_ETF_DIVIDEND_ALTERNATE else {}),
                         )
-                        if method == "GET" else requests.post(url, data=data, headers=headers,
-                                                             timeout=(int(timeout), int(timeout)),
-                                                             verify=verify))
+                            if method == "GET" else client.post(url, data=data, headers=headers,
+                                                               timeout=(int(timeout), int(timeout)), verify=verify))
+            except requests.exceptions.SSLError as error:
+                if not _mops_handshake_alert(url, error):
+                    raise
+                _discard_http_session()
+                limiter.wait()
+                response = _mops_system_tls_response(url, method, headers=headers, timeout=timeout,
+                    params=data if method == "GET" else None, form=data if method == "POST" else None, verify=verify)
             if response.status_code in {403, 408, 429, 500, 502, 503, 504}:
                 retry_after = response.headers.get("Retry-After", "").strip()
                 delay = (
@@ -470,13 +530,18 @@ def _cached_or_post(
                 if attempt < int(retries):
                     continue
             response.raise_for_status()
+            if url == TWSE_ETF_DIVIDEND_ALTERNATE and response.status_code != 200:
+                response.close()
+                raise ValueError("unexpected status/redirect from TWSE alternate")
             candidate = response.content
             response.close()
             response = None
-            if _mops_throttle_response(candidate) or _public_access_denial_response(candidate):
+            problem = _official_response_problem(candidate, url=url)
+            if problem:
                 _retain_rejected_source_response(path, candidate)
-                last_error = RuntimeError(
-                    "official source returned an HTTP-200 throttle/access-denial page"
+                error_type = OfficialTemporaryResponse if problem in {"maintenance", "truncated HTML", "empty body"} else RuntimeError
+                last_error = error_type(
+                    f"official source returned an HTTP-200 {problem} page"
                 )
                 delay = min(60.0, max(5.0, 2.0**attempt))
                 limiter.defer(delay)
@@ -484,10 +549,21 @@ def _cached_or_post(
                     time.sleep(delay)
                     continue
                 raise last_error
+            if validate is not None:
+                try:
+                    validate(candidate)
+                except ValueError:
+                    _retain_rejected_source_response(path, candidate)
+                    raise
             content = candidate
             break
         except requests.RequestException as exc:
             last_error = exc
+            if response is not None:
+                response.close()
+                response = None
+            if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+                _discard_http_session()
             if attempt >= int(retries):
                 raise
             delay = min(60.0, 2.0**attempt)
@@ -609,16 +685,306 @@ def _collapse_etf_event_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]
     return [result[key] for key in sorted(result)]
 
 
-def _fetch_etf_distributions(raw_root: Path, key: BulkDividendKey, args: argparse.Namespace) -> list[dict[str, Any]]:
+def _etf_request(key: BulkDividendKey, *, alternate: bool = False) -> tuple[str, dict[str, str], str]:
     year = key.roc_year + 1911
-    identity = f"{key.market}-{year}-asof-{args.end_date}-etf-v{ETF_PARSER_CONTRACT_VERSION}"
-    url = TWSE_ETF_DIVIDEND_URL if key.market == "twse" else TPEX_ETF_DIVIDEND_URL
-    data = ({"stkNo": "", "startDate": str(year), "endDate": str(year)} if key.market == "twse"
-            else {"stkNo": "", "startDate": f"{year}0101", "endDate": f"{year}1231", "lang": "zh-tw"})
-    content = _cached_or_post(_raw_path(raw_root, "etf_distributions", identity), url=url,
-                             data=data, timeout=args.timeout, retries=args.retries,
-                             method="GET" if key.market == "twse" else "POST")
-    return parse_etf_distributions(content, key=key)
+    if key.market == "twse":
+        url = TWSE_ETF_DIVIDEND_ALTERNATE if alternate else TWSE_ETF_DIVIDEND_URL
+        return url, {"stkNo": "", "startDate": str(year), "endDate": str(year)}, "GET"
+    if alternate:
+        raise ValueError("unsupported ETF alternate market")
+    return TPEX_ETF_DIVIDEND_URL, {"stkNo": "", "startDate": f"{year}0101", "endDate": f"{year}1231", "lang": "zh-tw"}, "POST"
+
+
+def _parse_received_etf(content, *, key, url):
+    parsed = parse_etf_distributions(content, key=key)
+    return [{**row, "source_url": url} for row in parsed] if url == TWSE_ETF_DIVIDEND_ALTERNATE else parsed
+
+
+def _etf_alternate_path(path):
+    return f"-alternate-etf-v{ETF_PARSER_CONTRACT_VERSION}.html" in path.name
+
+
+_ETF_TRANSPORT_ERRORS = (requests.ConnectionError, requests.Timeout, OfficialTemporaryResponse)
+
+
+def _fetch_etf_distributions(
+    raw_root: Path, key: BulkDividendKey, args: argparse.Namespace,
+    *, retained: tuple[Path, int, str] | None = None, prefer_alternate: bool = False,
+) -> list[dict[str, Any]]:
+    year = key.roc_year + 1911
+    url, data, method = _etf_request(key)
+    if retained is not None:
+        path, expected_size, expected_digest = retained
+        try:
+            url, data, method = _etf_request(key, alternate=_etf_alternate_path(path))
+            content = path.read_bytes()
+            if (len(content) == expected_size and _sha256_bytes(content) == expected_digest
+                    and not _official_response_problem(content, url=url)):
+                parsed = _parse_received_etf(content, key=key, url=url)
+                # Cite the original dated observation, not a newly minted
+                # receipt asserting the exchange gave us this answer today.
+                _record_raw_receipt_request(path, url=url, data=data, content=content, method=method)
+                return parsed
+        except (OSError, ValueError):
+            pass  # A suspect former response must take the ordinary live path.
+    alternate_allowed = (getattr(args, "mode", None) == "daily" and key.market == "twse"
+                         and year in {date.fromisoformat(args.end_date).year - 1, date.fromisoformat(args.end_date).year})
+    def fetch(alternate, retries):
+        url, data, method = _etf_request(key, alternate=alternate)
+        tag = "-alternate" if alternate else ""
+        identity = f"{key.market}-{year}-asof-{args.end_date}{tag}-etf-v{ETF_PARSER_CONTRACT_VERSION}"
+        parsed = None
+        anchored_keys = set()
+        if alternate:
+            old = _accepted_etf_receipts(raw_root, args, [key], closed_only=False).get(key)
+            if old is not None:
+                old_path, old_size, old_digest = old
+                old_raw = old_path.read_bytes()
+                if len(old_raw) != old_size or _sha256_bytes(old_raw) != old_digest:
+                    raise ValueError("accepted ETF coverage anchor changed")
+                target = date.fromisoformat(args.end_date)
+                anchored_keys = {(row["symbol"], row["date"]) for row in parse_etf_distributions(old_raw, key=key)
+                                 if row["date"] <= target and row["cash_dividend_per_share"] is not None}
+        def validate(content):
+            nonlocal parsed
+            rows = _parse_received_etf(content, key=key, url=url)
+            if alternate and not rows:
+                raise ValueError("TWSE alternate returned an empty annual report")
+            if anchored_keys and not anchored_keys <= {(row["symbol"], row["date"]) for row in rows
+                                                        if row["cash_dividend_per_share"] is not None}:
+                raise ValueError("TWSE alternate dropped previously verified cash events")
+            parsed = rows
+        content = _cached_or_post(_raw_path(raw_root, "etf_distributions", identity), url=url,
+                                  data=data, timeout=args.timeout, retries=retries, method=method,
+                                  validate=validate)
+        return parsed if parsed is not None else _parse_received_etf(content, key=key, url=url)
+
+    if not alternate_allowed:
+        return fetch(False, args.retries)
+    first = bool(prefer_alternate)
+    # Only transient transport/maintenance triggers switching. A denial is not
+    # a reason to route around provider policy. Both paths share the same limiter.
+    try:
+        return fetch(first, 0)
+    except _ETF_TRANSPORT_ERRORS:
+        return fetch(not first, 0)
+
+
+def _manifest_response_rows(content: bytes, kind: str):
+    """Filter canonical JSONL by its first field before decoding JSON objects."""
+    token = f"/{kind}/"
+    needle = token.encode("ascii")
+    prefix = b'{"path":"'
+    for line in content.splitlines():
+        if line.startswith(prefix):
+            end = line.find(b'"', len(prefix))
+            if end >= 0:
+                name = line[len(prefix):end]
+                # Escaped or legacy layouts still use the full JSON decoder.
+                if b"\\" not in name and needle not in name:
+                    continue
+        item = json.loads(line)
+        if token in item["path"]:
+            yield item
+
+
+def _accepted_raw_response_manifest(raw_root: Path, args: argparse.Namespace) -> tuple[date, bytes] | None:
+    if getattr(args, "mode", None) != "daily":
+        return None
+    target = date.fromisoformat(args.end_date)
+    summary_path = args.output_dir / "tw_corporate_action_entitlements.summary.json"
+    try:
+        summary = json.loads(summary_path.read_bytes())
+        if (summary.get("coverage_complete") is not True or summary.get("baseline_established") is not True
+                or summary.get("failure_count") != 0):
+            return None
+        accepted_date = date.fromisoformat(summary["coverage_end"])
+        if accepted_date > target:
+            return None
+        receipt = summary["raw_receipt_manifest"]
+        manifest = (args.output_dir / receipt["relative_path"]).resolve()
+        if not manifest.is_relative_to(raw_root.resolve() / "manifests"):
+            return None
+        content = manifest.read_bytes()
+        if len(content) != receipt["size"] or _sha256_bytes(content) != receipt["sha256"] or manifest.stem != receipt["sha256"]:
+            return None
+        return accepted_date, content
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _accepted_closed_etf_receipts(
+    raw_root: Path, args: argparse.Namespace, keys: list[BulkDividendKey],
+) -> dict[BulkDividendKey, tuple[Path, int, str]]:
+    """Reuse only the proven past-year part of the last complete daily build."""
+    return _accepted_etf_receipts(raw_root, args, keys, closed_only=True)
+
+
+def _same_session_mops_sources(args):
+    """Index exact raw slots, never import another job's coverage or parsed rows."""
+    donor = getattr(args, "same_session_receipt_dir", None)
+    if not donor or args.mode != "daily":
+        return {}
+    try:
+        donor = Path(donor).resolve(strict=True)
+        raw = donor / "raw" / "tw_corporate_action_entitlements"
+        summary = json.loads(_read_regular_cache_bytes(
+            donor / "tw_corporate_action_entitlements.summary.json", maximum=8 << 20))
+        if (summary.get("coverage_end") != args.end_date or summary.get("coverage_complete") is not True
+                or summary.get("baseline_established") is not True or summary.get("failure_count") != 0
+                or summary.get("parser_contract_version") != PARSER_CONTRACT_VERSION):
+            return {}
+        ref = summary["raw_receipt_manifest"]
+        digest = ref["sha256"]
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            return {}
+        manifest = raw / "manifests" / (digest + ".jsonl")
+        if (ref["relative_path"] != manifest.relative_to(donor).as_posix()
+                or manifest.resolve() != manifest):
+            return {}
+        content = _read_regular_cache_bytes(manifest, maximum=64 << 20)
+        if len(content) != ref["size"] or _sha256_bytes(content) != digest:
+            return {}
+        rows = content.splitlines()
+        if len(rows) != ref["entries"]:
+            return {}
+        suffix = f"-asof-{date.fromisoformat(args.end_date):%Y%m%d}-v{PARSER_CONTRACT_VERSION}.html"
+        result = {}
+        for line in rows:
+            item = json.loads(line)
+            rel = Path(item["path"])
+            if (len(rel.parts) != 4 or rel.parts[:2] != ("raw", "tw_corporate_action_entitlements")
+                    or rel.parts[2] not in {"bulk_dividends", "stock_delivery_lists", "stock_delivery_details"}
+                    or not rel.name.endswith(suffix)):
+                continue
+            slot = (rel.parts[2], rel.name)
+            if slot in result:
+                return {}
+            result[slot] = (donor, rel, item, digest)
+        return result
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {}
+
+
+def _verified_mops_donor(entry, url, data):
+    if entry is None or url not in (MOPS_BULK_DIVIDEND_URL, MOPS_STOCK_DELIVERY_URL):
+        return None
+    donor, relative, item, _ = entry
+    request = {"url": url, "data": data}
+    canonical = json.dumps(request, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode()
+    try:
+        path = donor / relative
+        if (item.get("request") != request or item.get("request_sha256") != _sha256_bytes(canonical)
+                or path.resolve() != path):
+            return None
+        raw = _read_regular_cache_bytes(path, maximum=8 << 20)
+        if (not raw.strip() or len(raw) != item["response_size"]
+                or _sha256_bytes(raw) != item["response_sha256"] or _official_response_problem(raw, url=url)):
+            return None
+        return raw
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _same_session_mops_or_post(path, args, *, url, data):
+    """Materialize only an actually requested cache miss. Do not replace a native observation."""
+    entry = getattr(args, "_same_session_sources", {}).get((path.parent.name, path.name))
+    if entry is not None and not path_exists(path):
+        content = _verified_mops_donor(entry, url, data)
+        if content is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".verified-mops-") as temporary:
+                temporary.write(content)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+                try:
+                    os.link(temporary.name, path)
+                except FileExistsError:
+                    pass  # A native writer won; consume its result below.
+                else:
+                    with _RAW_RECEIPT_REQUESTS_LOCK:
+                        args._same_session_used[path] = entry[3]
+    # Normal response checks, request registration and business parser run even on a receipt hit.
+    return _cached_or_post(path, url=url, data=data, timeout=args.timeout, retries=args.retries)
+
+
+def _accepted_etf_receipts(raw_root, args, keys, *, closed_only):
+    if args.mode != "daily":
+        return {}
+    target = date.fromisoformat(args.end_date)
+    keys = {key for key in keys if not closed_only or key.roc_year + 1911 < target.year - 1}
+    accepted = _accepted_raw_response_manifest(raw_root, args) if keys else None
+    if accepted is None:
+        return {}
+    accepted_date, content = accepted
+    try:
+        matched: dict[BulkDividendKey, tuple[date, Path, int, str]] = {}
+        for item in _manifest_response_rows(content, "etf_distributions"):
+            path = args.output_dir / item["path"]
+            match = re.fullmatch(r"(twse|tpex)-(\d{4})-asof-(\d{4}-\d{2}-\d{2})(-alternate)?-etf-v(\d+)\.html", path.name)
+            if not match or int(match[5]) != ETF_PARSER_CONTRACT_VERSION or (match[4] and match[1] != "twse"):
+                continue
+            key = BulkDividendKey(match[1], int(match[2]) - 1911)
+            observed_date = date.fromisoformat(match[3])
+            # A snapshot captured before the disclosure year aged out of the
+            # two mutable annual windows is not complete closed-year evidence.
+            if (key not in keys or (closed_only and observed_date.year < int(match[2]) + 2)
+                    or observed_date > accepted_date
+                    or not path.resolve().is_relative_to(raw_root.resolve() / "etf_distributions")):
+                continue
+            url, data, method = _etf_request(key, alternate=bool(match[4]))
+            request = {"url": url, "data": data}
+            if method != "POST":
+                request["method"] = method
+            canonical = json.dumps(request, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode()
+            if item["request"] != request or _sha256_bytes(canonical) != item["request_sha256"]:
+                continue
+            if key not in matched or observed_date > matched[key][0]:
+                matched[key] = (observed_date, path, int(item["response_size"]), item["response_sha256"])
+        return {key: (path, size, digest) for key, (_, path, size, digest) in matched.items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def _recover_twse_etf_terms(raw_root, args, failed_keys, etf_rows, etf_events):
+    """Retain official public raw reports only when the fresh private witness agrees."""
+    root = getattr(args, "finlab_etf_corroboration_root", None)
+    if root is None or args.mode != "daily" or not failed_keys:
+        return [], {"status": "not_applicable"}
+    target = date.fromisoformat(args.end_date)
+    start = date.fromisoformat(args.start_date)
+    keys = sorted(failed_keys, key=lambda key: key.roc_year)
+    if any(key.market != "twse" or key.roc_year + 1911 not in {target.year - 1, target.year} for key in keys):
+        return [], {"status": "unsupported_failed_scope"}
+    retained = _accepted_etf_receipts(raw_root, args, keys, closed_only=False)
+    if set(retained) != set(keys):
+        return [], {"status": "retained_official_report_missing"}
+    pending, recovered = [], []
+    try:
+        for key in keys:
+            path, size, digest = retained[key]
+            raw = path.read_bytes()
+            url, data, method = _etf_request(key, alternate=_etf_alternate_path(path))
+            if len(raw) != size or _sha256_bytes(raw) != digest or _official_response_problem(raw, url=url):
+                return [], {"status": "retained_official_report_invalid"}
+            recovered.extend(_parse_received_etf(raw, key=key, url=url))
+            pending.append((path, url, data, method, raw))
+        normalized = _collapse_etf_event_rows([*etf_rows, *recovered])
+    except (OSError, ValueError):
+        return [], {"status": "retained_official_report_invalid"}
+
+    required_cash = {(row["date"], row["symbol"]) for row in etf_events.iter_rows(named=True)
+                     if row["market"] == "twse" and row["date"].year >= target.year - 1
+                     and "息" in str(row["event_type"])}
+    from downloader.tw_etf_finlab_corroboration import corroborate_twse_etf_terms
+
+    proof = corroborate_twse_etf_terms(root, target=target, start=start,
+                                      exchange_rows=normalized, required_twse_cash=required_cash)
+    if proof["status"] != "verified":
+        return [], proof
+    for path, url, data, method, raw in pending:
+        _record_raw_receipt_request(path, url=url, data=data, content=raw, method=method)
+    return recovered, {**proof, "recovered_market_years": [key.roc_year + 1911 for key in keys]}
 
 
 def _roc_date(value: str) -> date | None:
@@ -1199,6 +1565,76 @@ def _read_regular_cache_bytes(path: Path, *, maximum: int) -> bytes:
     return content
 
 
+def _bulk_parser_scope_sha256(parser: FunctionType) -> str | None:
+    """Fingerprint the loaded pure parser, its transitively used helper code and globals.
+
+    Transport, source planning and publication must not invalidate successful
+    parses. Unknown/dynamic globals instead keep the conservative full-module
+    identity. Interpreter and parser dependency versions are keyed separately.
+    """
+    namespace = parser.__globals__
+    bindings: dict[str, Any] = {}
+    standard = (re, date, bs4.BeautifulSoup)
+
+    def global_names(code: CodeType):
+        for operation in dis.get_instructions(code):
+            if operation.opname in {"LOAD_GLOBAL", "LOAD_NAME"}:
+                yield operation.argval
+        for item in code.co_consts:
+            if isinstance(item, CodeType):
+                yield from global_names(item)
+
+    def visit(name: str, value: Any) -> bool:
+        if name in bindings:
+            return True
+        if name in {"__builtins__", "eval", "exec", "globals", "locals", "vars", "__import__"}:
+            return False
+        if isinstance(value, FunctionType) and value.__globals__ is namespace:
+            # Today the pure helpers take explicit arguments. New mutable
+            # closure/default state must not evade the conservative fallback.
+            if value.__closure__ or value.__defaults__ or value.__kwdefaults__:
+                return False
+            bindings[name] = ["loaded_code", _loaded_code_identity(value.__code__)]
+            return all(visit(item, namespace[item]) if item in namespace else
+                       item not in {"__builtins__", "eval", "exec", "globals", "locals", "vars", "__import__"}
+                       for item in set(global_names(value.__code__)))
+        if isinstance(value, re.Pattern):
+            if not isinstance(value.pattern, str):
+                return False
+            bindings[name] = ["pattern", value.pattern, value.flags]
+        elif any(value is item for item in standard):
+            bindings[name] = ["versioned_dependency", getattr(value, "__module__", None), value.__name__]
+        elif isinstance(value, (str, bool, int)) or value is None:
+            bindings[name] = ["constant", value]
+        else:
+            return False
+        return True
+
+    if not visit(parser.__name__, parser):
+        return None
+    return _sha256_bytes(json.dumps(bindings, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode())
+
+
+_BULK_PARSER_SCOPE_SHA256 = _bulk_parser_scope_sha256(parse_mops_bulk_dividends)
+
+
+def _bulk_parse_cache_identity(content: bytes, key: BulkDividendKey) -> dict[str, Any]:
+    return {
+        "cache_version": _BULK_PARSE_CACHE_VERSION,
+        "response_sha256": _sha256_bytes(content),
+        "response_size": len(content),
+        "market": key.market,
+        "roc_year": key.roc_year,
+        "parser_contract_version": PARSER_CONTRACT_VERSION,
+        "loaded_parser_sha256": _BULK_PARSER_SCOPE_SHA256,
+        "loaded_module_sha256": _LOADED_MODULE_SHA256 if _BULK_PARSER_SCOPE_SHA256 is None else None,
+        "python": sys.version,
+        "beautifulsoup": bs4.__version__,
+        "soupsieve": soupsieve.__version__,
+        "polars": pl.__version__,
+    }
+
+
 def _parse_mops_bulk_dividends_cached(
     content: bytes, *, key: BulkDividendKey, cache_root: Path
 ) -> list[dict[str, Any]]:
@@ -1209,19 +1645,7 @@ def _parse_mops_bulk_dividends_cached(
     stock-delivery enrichment remain outside this disposable derived cache.
     Source bytes, key, loaded code or parser dependency changes all invalidate it.
     """
-    identity = {
-        "cache_version": _BULK_PARSE_CACHE_VERSION,
-        "response_sha256": _sha256_bytes(content),
-        "response_size": len(content),
-        "market": key.market,
-        "roc_year": key.roc_year,
-        "parser_contract_version": PARSER_CONTRACT_VERSION,
-        "loaded_module_sha256": _LOADED_MODULE_SHA256,
-        "python": sys.version,
-        "beautifulsoup": bs4.__version__,
-        "soupsieve": soupsieve.__version__,
-        "polars": pl.__version__,
-    }
+    identity = _bulk_parse_cache_identity(content, key)
     digest = _sha256_bytes(json.dumps(identity, sort_keys=True).encode())
     data_path = cache_root / f"{digest}.parquet"
     receipt_path = cache_root / f"{digest}.json"
@@ -1235,7 +1659,7 @@ def _parse_mops_bulk_dividends_cached(
         if (receipt.get("bytes") != len(payload)
                 or receipt.get("sha256") != _sha256_bytes(payload)):
             raise ValueError("parsed dividend cache payload mismatch")
-        frame = pl.read_parquet(BytesIO(payload))
+        frame = read_source_parquet(BytesIO(payload))
         schema = [[name, str(dtype)] for name, dtype in frame.schema.items()]
         if (receipt.get("rows") != frame.height or receipt.get("schema") != schema
                 or receipt_bytes != _read_regular_cache_bytes(receipt_path, maximum=65536)):
@@ -1350,7 +1774,7 @@ def _collapse_bulk_event_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]
 
 def _verified_reference_receipt(reference_path: Path) -> dict[str, Any]:
     summary_path = reference_path.with_suffix(".summary.json")
-    if not summary_path.exists():
+    if not path_exists(summary_path):
         raise FileNotFoundError(summary_path)
     try:
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -1376,11 +1800,14 @@ def _verified_reference_receipt(reference_path: Path) -> dict[str, Any]:
         raise ValueError("corporate-action reference size receipt mismatch")
     if str(expected.get("sha256", "")).strip().lower() != actual["sha256"]:
         raise ValueError("corporate-action reference SHA-256 receipt mismatch")
-    rows = int(pl.scan_parquet(reference_path).select(pl.len()).collect().item())
+    if expected.get("source_byte_lineage") != actual.get("source_byte_lineage"):
+        raise ValueError("corporate-action reference lineage receipt mismatch")
+    rows = int(scan_source_parquet(reference_path).select(pl.len()).collect().item())
     if int(summary.get("rows", -1)) != rows:
         raise ValueError("corporate-action reference row receipt mismatch")
     return {
         **actual,
+        "logical_path": str(reference_path),
         "summary_path": str(summary_path),
         "summary_sha256": _file_receipt(summary_path)["sha256"],
         "rows": rows,
@@ -1396,9 +1823,9 @@ def _load_reference(
     universe_path = args.universe_report or (
         args.output_dir / "stocks" / "official_symbol_build_report.csv"
     )
-    if not reference_path.exists():
+    if not path_exists(reference_path):
         raise FileNotFoundError(reference_path)
-    if not universe_path.exists():
+    if not path_exists(universe_path):
         raise FileNotFoundError(universe_path)
     reference_receipt = _verified_reference_receipt(reference_path)
     universe_receipt = _file_receipt(universe_path)
@@ -1407,7 +1834,7 @@ def _load_reference(
     if end < start:
         raise ValueError("end-date must not precede start-date")
     reference = (
-        pl.read_parquet(reference_path)
+        read_source_parquet(reference_path)
         .with_columns(
             pl.col("symbol").cast(pl.String).str.strip_chars().str.to_uppercase(),
             pl.col("market").cast(pl.String).str.to_lowercase(),
@@ -1459,14 +1886,16 @@ def _entitlement_input_change_errors(
         ("universe", universe_receipt),
     ):
         try:
-            path = Path(expected["path"])
+            # A working receipt's byte path is the sealed generation JSON,
+            # while its adjacent summary belongs to the logical parquet.
+            path = Path(expected.get("logical_path") or expected["path"])
             actual = (
                 _verified_reference_receipt(path)
                 if label == "reference"
                 else _file_receipt(path)
             )
             keys = (
-                ("size", "sha256", "summary_sha256", "rows")
+                ("path", "size", "sha256", "source_byte_lineage", "summary_sha256", "rows")
                 if label == "reference"
                 else ("size", "sha256")
             )
@@ -1522,8 +1951,8 @@ def _fetch_bulk_dividends(
         f"{_mutable_receipt_suffix(disclosure_year=disclosure_year, args=args)}"
         f"-v{PARSER_CONTRACT_VERSION}"
     )
-    content = _cached_or_post(
-        _raw_path(raw_root, "bulk_dividends", identity),
+    content = _same_session_mops_or_post(
+        _raw_path(raw_root, "bulk_dividends", identity), args,
         url=MOPS_BULK_DIVIDEND_URL,
         data={
             "step": "1",
@@ -1532,8 +1961,6 @@ def _fetch_bulk_dividends(
             "year": str(key.roc_year),
             "type": "2",
         },
-        timeout=args.timeout,
-        retries=args.retries,
     )
     return _parse_mops_bulk_dividends_cached(
         content, key=key,
@@ -1554,42 +1981,55 @@ def _recover_retained_bulk_rows(
     """
     if not missing:
         return []
+    years = {year for day, _ in missing for year in (day.year - 1911, day.year - 1912)}
+    end_token = end.strftime("%Y%m%d")
     known = {}
     for manifest in (raw_root / "manifests").glob("*.jsonl"):
         content = manifest.read_bytes()
         if _sha256_bytes(content) != manifest.stem:
             continue
-        for line in content.splitlines():
-            item = json.loads(line)
+        for item in _manifest_response_rows(content, "bulk_dividends"):
             match = re.fullmatch(
                 r"(twse|tpex)-(\d+)(?:-asof-(\d{8}))?-v(?:3|4)\.html",
                 Path(item["path"]).name,
             )
-            if (not match or "/bulk_dividends/" not in item["path"]
-                    or (match[3] and match[3] > end.strftime("%Y%m%d"))):
+            if not match or (match[3] and match[3] > end_token):
                 continue
             key = BulkDividendKey(match[1], int(match[2]))
-            if not any(day.year - 1911 in {key.roc_year, key.roc_year + 1} for day, _ in missing):
+            if key.roc_year not in years:
                 continue
-            known[item["path"]] = (item, key)
+            # Several manifests can point to one request slot, especially
+            # failed attempts. Never let filesystem enumeration order pick
+            # which response digest is checked for the same path.
+            known[(item["path"], item["response_sha256"])] = (item, key)
     with _RAW_RECEIPT_REQUESTS_LOCK:
         seen_hashes = {row["response_sha256"] for row in _RAW_RECEIPT_REQUESTS.values()}
     recovered = []
     remaining = set(missing)
-    for name, (item, key) in sorted(known.items(), reverse=True):
+    for (name, digest), (item, key) in sorted(known.items(), reverse=True):
         if not remaining:
             break
-        digest = item["response_sha256"]
         if digest in seen_hashes:
             continue
         seen_hashes.add(digest)
         path = (output_dir / name).resolve()
         if not path.is_relative_to(raw_root.resolve()):
             raise ValueError("retained corporate-action receipt escapes source root")
-        if not path.is_file():
+        if not source_is_file(path):
             continue
         content = path.read_bytes()
         if len(content) != item["response_size"] or _sha256_bytes(content) != digest:
+            # Old downloaders recorded defective HTTP-200 bodies in failed
+            # attempt manifests. A successful retry replaced the request slot
+            # but kept the bad bytes under their original digest. Only skip
+            # that old manifest row with both the byte and rejection proofs.
+            if re.fullmatch(r"[0-9a-f]{64}", digest):
+                rejected = (path.parent / "rejected" / f"{digest}.response").resolve()
+                if rejected.is_relative_to(raw_root.resolve()) and source_is_file(rejected):
+                    previous = rejected.read_bytes()
+                    if (len(previous) == item["response_size"] and _sha256_bytes(previous) == digest
+                            and _official_response_problem(previous, url=MOPS_BULK_DIVIDEND_URL)):
+                        continue
             raise ValueError(f"retained corporate-action receipt changed: {name}")
         request = item["request"]
         if (request.get("url") != MOPS_BULK_DIVIDEND_URL
@@ -1599,6 +2039,8 @@ def _recover_retained_bulk_rows(
         canonical = json.dumps(request, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode()
         if _sha256_bytes(canonical) != item["request_sha256"]:
             raise ValueError("retained corporate-action request hash mismatch")
+        if _official_response_problem(content, url=request["url"]):
+            continue
         parsed = _parse_mops_bulk_dividends_cached(
             content, key=key,
             cache_root=(target_output_dir or output_dir) / "state" / "parsed_corporate_actions" / "bulk_dividends",
@@ -1610,9 +2052,9 @@ def _recover_retained_bulk_rows(
                 target = target_output_dir / name
                 if not target.resolve().is_relative_to(target_output_dir.resolve() / "raw"):
                     raise ValueError("retained corporate-action destination escapes raw root")
-                if target.exists() and target.read_bytes() != content:
+                if path_exists(target) and target.read_bytes() != content:
                     raise ValueError("retained corporate-action destination collision")
-                if not target.exists():
+                if not path_exists(target):
                     _write_bytes_atomic(target, content)
                 path = target
             _record_raw_receipt_request(path, url=request["url"], data=request["data"], content=content)
@@ -1721,24 +2163,10 @@ def _fetch_stock_delivery_listing(
     key: ListingKey,
     args: argparse.Namespace,
 ) -> list[StockDeliveryDetailKey]:
-    disclosure_year = key.roc_year + 1911
-    identity = (
-        f"{key.market}-{key.symbol}-{key.roc_year:03d}"
-        f"{_mutable_receipt_suffix(disclosure_year=disclosure_year, args=args)}"
-        f"-v{PARSER_CONTRACT_VERSION}"
-    )
-    content = _cached_or_post(
-        _raw_path(raw_root, "stock_delivery_lists", identity),
+    content = _same_session_mops_or_post(
+        _stock_delivery_list_slot(raw_root, key, args), args,
         url=MOPS_STOCK_DELIVERY_URL,
-        data={
-            "step": "1",
-            "firstin": "1",
-            "TYPEK": _market_typek(key.market),
-            "co_id": key.symbol,
-            "year": str(key.roc_year),
-        },
-        timeout=args.timeout,
-        retries=args.retries,
+        data=_stock_delivery_list_request(key),
     )
     return parse_mops_stock_delivery_listing(content, key=key)
 
@@ -1766,10 +2194,103 @@ def _fetch_stock_delivery_listing_with_market_fallback(
         return []
 
 
+def _stock_delivery_list_request(key: ListingKey) -> dict[str, str]:
+    return {"step": "1", "firstin": "1", "TYPEK": _market_typek(key.market), "co_id": key.symbol,
+            "year": str(key.roc_year)}
+
+
+def _stock_delivery_detail_request(key: StockDeliveryDetailKey) -> dict[str, str]:
+    return {"step": "2", "firstin": "1", "TYPEK": _market_typek(key.market), "co_id": key.symbol,
+            "year": str(key.roc_year), "DATE1": key.announcement_date.strftime("%Y%m%d"), "SKEY": str(key.sequence)}
+
+
+def _stock_delivery_list_slot(raw_root: Path, key: ListingKey, args: argparse.Namespace) -> Path:
+    asof = _mutable_receipt_suffix(disclosure_year=key.roc_year + 1911, args=args)
+    return _raw_path(raw_root, "stock_delivery_lists", f"{key.market}-{key.symbol}-{key.roc_year:03d}{asof}-v{PARSER_CONTRACT_VERSION}")
+
+
+def _retained_stock_delivery_detail(
+    raw_root: Path, key: StockDeliveryDetailKey, args: argparse.Namespace,
+    evidence: tuple[date, Mapping[Path, dict[str, Any]]],
+) -> dict[str, Any] | None:
+    """Recover an unchanged, already published document, not an old annual listing.
+
+    The fresh native listing must still select this exact prior-year document,
+    including its title. Published prior listing and body receipts must match.
+    Keep the original observation path rather than minting a new as-of file.
+    """
+    accepted_day, manifest = evidence
+    current_day = date.fromisoformat(args.end_date)
+    if (key.announcement_date.year != current_day.year - 1 or key.announcement_date > accepted_day
+            or key.roc_year != key.announcement_date.year - 1911 or accepted_day > current_day):
+        return None
+    list_key = ListingKey(key.market, key.symbol, key.roc_year)
+    current_list = _stock_delivery_list_slot(raw_root, list_key, args)
+    prior_list = _stock_delivery_list_slot(raw_root, list_key, argparse.Namespace(mode="daily", end_date=accepted_day.isoformat()))
+    list_request = {"url": MOPS_STOCK_DELIVERY_URL, "data": _stock_delivery_list_request(list_key)}
+    detail_request = {"url": MOPS_STOCK_DELIVERY_URL, "data": _stock_delivery_detail_request(key)}
+
+    def verified(path: Path, item: dict[str, Any], request: dict[str, Any], *, retained: bool) -> bytes | None:
+        if item.get("request") != request or not path.resolve().is_relative_to(raw_root.resolve()):
+            return None
+        if retained:
+            request_bytes = json.dumps(request, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode()
+            if item.get("request_sha256") != _sha256_bytes(request_bytes):
+                return None
+        raw = _read_regular_cache_bytes(path, maximum=8 << 20)
+        if (len(raw) == item.get("response_size") and _sha256_bytes(raw) == item.get("response_sha256")
+                and raw.strip() and not _official_response_problem(raw, url=MOPS_STOCK_DELIVERY_URL)):
+            return raw
+        return None
+
+    try:
+        with _RAW_RECEIPT_REQUESTS_LOCK:
+            selected = _RAW_RECEIPT_REQUESTS.get(current_list)
+        if selected is None or prior_list not in manifest:
+            return None
+        latest = verified(current_list, selected, list_request, retained=False)
+        prior = verified(prior_list, manifest[prior_list], list_request, retained=True)
+        if not latest or not prior or key not in parse_mops_stock_delivery_listing(latest, key=list_key) or key not in parse_mops_stock_delivery_listing(prior, key=list_key):
+            return None
+        prefix = f"{key.market}-{key.symbol}-{key.announcement_date:%Y%m%d}-{key.sequence}-asof-"
+        for path, item in sorted(manifest.items(), reverse=True):
+            if path.parent != raw_root / "stock_delivery_details" or not path.name.startswith(prefix):
+                continue
+            stamp = re.fullmatch(rf"(\d{{8}})-v{PARSER_CONTRACT_VERSION}\.html", path.name[len(prefix):])
+            if not stamp:
+                continue
+            observed = date.fromisoformat(stamp[1])
+            if not key.announcement_date <= observed <= accepted_day:
+                continue
+            content = verified(path, item, detail_request, retained=True)
+            if content is None:
+                continue
+            row = parse_mops_stock_delivery_detail(content, key=key)
+            _record_raw_receipt_request(path, url=MOPS_STOCK_DELIVERY_URL, data=detail_request["data"], content=content)
+            return {**row, "retained_official_detail_as_of": observed.isoformat()}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return None
+
+
+def _accepted_stock_delivery_manifest(raw_root: Path, args: argparse.Namespace) -> tuple[date, dict[Path, dict[str, Any]]] | None:
+    accepted = _accepted_raw_response_manifest(raw_root, args)
+    if accepted is None:
+        return None
+    day, content = accepted
+    try:
+        return day, {args.output_dir / item["path"]: item
+                    for kind in ("stock_delivery_lists", "stock_delivery_details")
+                    for item in _manifest_response_rows(content, kind)}
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
 def _fetch_stock_delivery_detail(
     raw_root: Path,
     key: StockDeliveryDetailKey,
     args: argparse.Namespace,
+    *, retained: tuple[date, Mapping[Path, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     identity = (
         f"{key.market}-{key.symbol}-{key.announcement_date:%Y%m%d}-"
@@ -1777,21 +2298,17 @@ def _fetch_stock_delivery_detail(
         f"{_mutable_receipt_suffix(disclosure_year=key.announcement_date.year, args=args)}"
         f"-v{PARSER_CONTRACT_VERSION}"
     )
-    content = _cached_or_post(
-        _raw_path(raw_root, "stock_delivery_details", identity),
-        url=MOPS_STOCK_DELIVERY_URL,
-        data={
-            "step": "2",
-            "firstin": "1",
-            "TYPEK": _market_typek(key.market),
-            "co_id": key.symbol,
-            "year": str(key.roc_year),
-            "DATE1": key.announcement_date.strftime("%Y%m%d"),
-            "SKEY": str(key.sequence),
-        },
-        timeout=args.timeout,
-        retries=args.retries,
-    )
+    try:
+        content = _same_session_mops_or_post(
+            _raw_path(raw_root, "stock_delivery_details", identity), args, url=MOPS_STOCK_DELIVERY_URL,
+            data=_stock_delivery_detail_request(key),
+        )
+    except (requests.ConnectionError, requests.Timeout):
+        if retained is not None:
+            recovered = _retained_stock_delivery_detail(raw_root, key, args, retained)
+            if recovered is not None:
+                return recovered
+        raise
     return parse_mops_stock_delivery_detail(content, key=key)
 
 
@@ -1813,12 +2330,48 @@ def _print_stock_delivery_progress(
     )
 
 
+def _prior_failure_work_order(
+    args: argparse.Namespace, reference: dict[str, Any], universe: dict[str, Any],
+) -> dict[str, set[str]]:
+    """Only prioritize known misses for this date and exact dependency generation.
+
+    The persisted keys are opaque equality hints. Never execute their contents,
+    add a new request from them, or treat a prior failure as a coverage proof.
+    """
+    if args.mode != "daily":
+        return {}
+    path = args.output_dir / "tw_corporate_action_entitlements.attempt.summary.json"
+    try:
+        prior = json.loads(_read_regular_cache_bytes(path, maximum=8 << 20))
+        if (prior.get("coverage_end") != args.end_date or prior.get("coverage_complete") is not False
+                or prior.get("reference_receipt") != reference or prior.get("universe_receipt") != universe):
+            return {}
+        stages = {"bulk_dividend", "stock_delivery_listing", "stock_delivery_detail", "etf_distributions"}
+        failures: dict[str, set[str]] = {}
+        for row in prior.get("failures", ()):
+            stage, key = row.get("stage"), row.get("key")
+            if stage in stages and isinstance(key, str) and key:
+                failures.setdefault(stage, set()).add(key)
+                if stage == "etf_distributions" and str(row.get("error", "")).startswith(
+                        ("ReadTimeout:", "ConnectTimeout:", "ConnectionError:", "SSLError:", "OfficialTemporaryResponse:")):
+                    failures.setdefault("etf_transport", set()).add(key)
+        return failures
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def _order_missing_first(keys: list, stage: str, prior: Mapping[str, set[str]] | None) -> list:
+    missing = (prior or {}).get(stage)
+    return sorted(keys, key=lambda key: repr(key) not in missing) if missing else keys
+
+
 def _attach_exact_stock_delivery_dates(
     rows: list[dict[str, Any]],
     *,
     raw_root: Path,
     args: argparse.Namespace,
     workers: int,
+    prior_failures: Mapping[str, set[str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]], dict[str, int | float], bool]:
     """Bind bulk stock ratios to an independent issuer delivery disclosure."""
     candidates = [
@@ -1837,6 +2390,7 @@ def _attach_exact_stock_delivery_dates(
             "requested_stock_delivery_company_years": 0,
             "discovered_stock_delivery_details": 0,
             "parsed_stock_delivery_details": 0,
+            "retained_verified_stock_delivery_details": 0,
             "resolved_stock_delivery_events": 0,
             "unresolved_stock_delivery_events": 0,
             "stock_delivery_listing_elapsed_seconds": 0.0,
@@ -1863,6 +2417,8 @@ def _attach_exact_stock_delivery_dates(
     listing_limited = int(args.max_list_requests) > 0
     if listing_limited:
         listing_keys = listing_keys[: int(args.max_list_requests)]
+    else:
+        listing_keys = _order_missing_first(listing_keys, "stock_delivery_listing", prior_failures)
     failures: list[dict[str, str]] = []
     detail_keys: list[StockDeliveryDetailKey] = []
     listing_failures = 0
@@ -1911,16 +2467,19 @@ def _attach_exact_stock_delivery_dates(
     selected_detail_keys = (
         detail_keys[: int(args.max_detail_requests)]
         if detail_limited
-        else detail_keys
+        else _order_missing_first(detail_keys, "stock_delivery_detail", prior_failures)
     )
     detail_rows: list[dict[str, Any]] = []
     detail_failures = 0
+    retained = (_accepted_stock_delivery_manifest(raw_root, args)
+                if not detail_limited and not listing_limited else None)
     detail_started = time.monotonic()
     print(f"[corporate-action] stock delivery details 0/{len(selected_detail_keys)}", flush=True)
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {
             executor.submit(
-                _fetch_stock_delivery_detail, raw_root, key, args
+                _fetch_stock_delivery_detail, raw_root, key, args,
+                **({"retained": retained} if retained is not None else {}),
             ): key
             for key in selected_detail_keys
         }
@@ -1978,6 +2537,7 @@ def _attach_exact_stock_delivery_dates(
         "requested_stock_delivery_company_years": len(listing_keys),
         "discovered_stock_delivery_details": len(detail_keys),
         "parsed_stock_delivery_details": len(detail_rows),
+        "retained_verified_stock_delivery_details": sum("retained_official_detail_as_of" in row for row in detail_rows),
         "resolved_stock_delivery_events": resolved,
         "unresolved_stock_delivery_events": len(candidates) - resolved,
         "stock_delivery_disclosure_through_year": disclosure_end_year,
@@ -1993,6 +2553,9 @@ def _run(args: argparse.Namespace) -> None:
     print(describe_rate_limit("tw_public", request_interval))
 
     reference, universe, reference_receipt, universe_receipt = _load_reference(args)
+    prior_failures = _prior_failure_work_order(args, reference_receipt, universe_receipt)
+    args._same_session_sources = _same_session_mops_sources(args)
+    args._same_session_used = {}
     joined = reference.join(universe, on="symbol", how="left")
     company_events = joined.filter(
         pl.col("security_type").eq("stock") & pl.col("market").is_in(["twse", "tpex"])
@@ -2015,6 +2578,8 @@ def _run(args: argparse.Namespace) -> None:
     limited = int(args.max_list_requests) > 0
     if limited:
         bulk_keys = bulk_keys[: int(args.max_list_requests)]
+    else:
+        bulk_keys = _order_missing_first(bulk_keys, "bulk_dividend", prior_failures)
     failures: list[dict[str, str]] = []
     parsed_rows: list[dict[str, Any]] = []
     workers = max(1, int(args.workers))
@@ -2065,15 +2630,21 @@ def _run(args: argparse.Namespace) -> None:
         raw_root=raw_root,
         args=args,
         workers=workers,
+        prior_failures=prior_failures,
     )
     failures.extend(stock_delivery_failures)
     failures.sort(key=lambda item: (item["stage"], item["key"], item["error"]))
     etf_events = joined.filter(pl.col("security_type").eq("etf"))
     etf_keys = sorted({BulkDividendKey(str(r["market"]), r["date"].year - 1911)
                        for r in etf_events.iter_rows(named=True)}, key=lambda k: (k.market, k.roc_year))
+    etf_keys = _order_missing_first(etf_keys, "etf_distributions", prior_failures)
+    retained_etf = _accepted_closed_etf_receipts(raw_root, args, etf_keys)
     etf_rows: list[dict[str, Any]] = []
+    retryable_twse_etf: set[BulkDividendKey] = set()
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = {executor.submit(_fetch_etf_distributions, raw_root, key, args): key for key in etf_keys}
+        futures = {executor.submit(_fetch_etf_distributions, raw_root, key, args,
+                                   retained=retained_etf.get(key),
+                                   prefer_alternate=repr(key) in prior_failures.get("etf_transport", set())): key for key in etf_keys}
         for index, future in enumerate(as_completed(futures), start=1):
             key = futures[future]
             try:
@@ -2081,7 +2652,19 @@ def _run(args: argparse.Namespace) -> None:
             except Exception as exc:
                 failures.append({"stage": "etf_distributions", "key": repr(key),
                                  "error": f"{type(exc).__name__}: {exc}"})
+                if key.market == "twse" and isinstance(exc, _ETF_TRANSPORT_ERRORS):
+                    retryable_twse_etf.add(key)
             print(f"[corporate-action] ETF years {index}/{len(etf_keys)} events={len(etf_rows)} failures={len(failures)}", flush=True)
+    etf_corroboration = {"status": "not_applicable"}
+    if retryable_twse_etf and not limited and not detail_limited and not getattr(args, "max_detail_requests", 0):
+        recovered, etf_corroboration = _recover_twse_etf_terms(raw_root, args, retryable_twse_etf, etf_rows, etf_events)
+        if etf_corroboration["status"] == "verified":
+            keys = {repr(key) for key in retryable_twse_etf}
+            etf_corroboration["original_failures"] = [item for item in failures
+                if item["stage"] == "etf_distributions" and item["key"] in keys]
+            failures = [item for item in failures if item not in etf_corroboration["original_failures"]]
+            etf_rows.extend(recovered)
+        print(f"[corporate-action] ETF fallback {json.dumps(etf_corroboration, ensure_ascii=False)}", flush=True)
     etf_rows = _collapse_etf_event_rows(etf_rows)
     parsed_rows.extend(etf_rows)
     parsed = (
@@ -2265,13 +2848,21 @@ def _run(args: argparse.Namespace) -> None:
         "bulk_source": MOPS_BULK_DIVIDEND_URL,
         "stock_delivery_source": MOPS_STOCK_DELIVERY_URL,
         **stock_delivery_counts,
-        "etf_sources": [TWSE_ETF_DIVIDEND_URL, TPEX_ETF_DIVIDEND_URL],
+        "etf_sources": [TWSE_ETF_DIVIDEND_URL, TWSE_ETF_DIVIDEND_ALTERNATE, TPEX_ETF_DIVIDEND_URL],
+        "etf_alternate_events": sum(row["source_url"] == TWSE_ETF_DIVIDEND_ALTERNATE for row in etf_rows),
         "etf_parser_contract_version": ETF_PARSER_CONTRACT_VERSION,
-        "source_acquisition_contract": "session_bounded_delivery_years_and_dependency_fence_v1",
+        "source_acquisition_contract": "session_bounded_delivery_years_and_dependency_fence_v5",
+        "same_session_verified_raw_reuse": {"slots": len(args._same_session_used),
+                                             "manifests": sorted(set(args._same_session_used.values()))},
+        "twse_etf_corroboration": etf_corroboration,
+        "prior_failed_requests_prioritized": {stage: len(keys) for stage, keys in prior_failures.items()},
         "etf_source_issues": [{"date": str(row["date"]), "symbol": row["symbol"],
                               "issue": row["source_issue"]}
                              for row in etf_rows if row.get("source_issue")],
         "requested_etf_market_years": len(etf_keys),
+        "reused_verified_closed_etf_market_years": sum(
+            path in _RAW_RECEIPT_REQUESTS for path, _, _ in retained_etf.values()
+        ),
         "etf_reference_rows": etf_events.height,
         "exact_etf_cash_events": ledger.filter(pl.col("handling_reason") == "exchange_etf_exact_cash").height,
         "unresolved_etf_events": ledger.filter(pl.col("handling_reason") == "etf_terms_unavailable_or_noncash_action").height,
@@ -2295,7 +2886,7 @@ def _run(args: argparse.Namespace) -> None:
         "failure_count": len(failures),
         "failures": failures[:200],
         "coverage_complete": bool(complete),
-        "baseline_established": bool(complete and output.exists()),
+        "baseline_established": bool(complete and path_exists(output)),
         "rows": int(ledger.height),
         "output_receipt": _file_receipt(output) if complete else None,
         "raw_receipt_manifest": raw_receipt_manifest,

@@ -12,6 +12,8 @@ from pathlib import Path
 import re
 
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import source_is_file
 import numpy as np
 
 from downloader.artifact_io import sha256_file
@@ -21,7 +23,7 @@ SCHEMA_VERSION = 1
 BULK_SOURCE = 'finmind_whole_market_stock_prints_v1'
 BULK_EQUITY_SOURCE = 'finmind_whole_market_dated_equity_prints_v2'
 BULK_PRICE_POLICY = 'unique_dated_legal_quote_with_identical_float32_encoding_raw_retained_v1'
-BULK_ALL_TWD_SOURCE = 'finmind_whole_market_dated_all_twd_prints_v3'
+BULK_ALL_TWD_SOURCE = 'finmind_whole_market_dated_all_twd_prints_v4'
 BULK_DATED_PRICE_POLICY = 'unique_source_bound_tick_float32_quote_including_subcent_ticks_v3'
 BULK_INVENTORY = 'finmind_whole_market_tick_inventory_v1'
 PRODUCT_FALLBACK_INVENTORY = 'finmind_product_day_tick_fallback_inventory_v1'
@@ -39,7 +41,7 @@ def pin_bulk_tick_inventory(root: Path, dates: list[date]) -> list[dict]:
     root = Path(root).resolve()
     wanted = {str(d) for d in dates}
     inventory = None
-    if root.is_file():
+    if source_is_file(root):
         inventory_path = root
         inventory_sha = sha256_file(inventory_path)
         document = json.loads(inventory_path.read_text())
@@ -314,12 +316,13 @@ def normalize_bulk_stock_ticks(frame: pl.DataFrame, *, day: date, expected: pl.D
     opening reference, an order fill, or an admitted execution clock.
     """
     from stockagent.data.tw_price_rules import taifex_futures_day_session_minutes
-    from stockagent.data.tw_futures_decision_clock import clock_asset_classes
+    from stockagent.data.tw_futures_decision_clock import FINMIND_DISJOINT_REGULAR_BOOK, clock_asset_classes
     classes = clock_asset_classes(asset_scope)
-    if (unknown_final_mode != 'intersection'
-            and (unknown_final_mode != 'union_for_full_book_verification'
-                 or price_representation != 'native_decimal' or asset_scope != 'all_twd')):
-        raise ValueError('unknown-final union requires native all-TWD full-book verification')
+    union_price = {'union_for_full_book_verification': 'native_decimal',
+                   FINMIND_DISJOINT_REGULAR_BOOK: 'finmind_float32'}
+    if unknown_final_mode != 'intersection' and (asset_scope != 'all_twd'
+            or union_price.get(unknown_final_mode) != price_representation):
+        raise ValueError('unknown-final union requires corresponding native all-TWD full-book verification')
     if not isinstance(return_unverified_observations, bool):
         raise ValueError('unverified observation diagnostic flag must be boolean')
     if return_unverified_observations and unknown_final_mode != 'intersection':
@@ -426,16 +429,44 @@ def normalize_bulk_stock_ticks(frame: pl.DataFrame, *, day: date, expected: pl.D
     return bars, coverage, events
 
 
+def reconcile_finmind_bulk_day(frame: pl.DataFrame, *, day: date, expected: pl.DataFrame,
+                               source_sha256: str, asset_scope: str):
+    """Check the common session first, then recover only fully reconciled late day books."""
+    args = dict(day=day, source_sha256=source_sha256, asset_scope=asset_scope)
+    bars, coverage, events = normalize_bulk_stock_ticks(frame, expected=expected, **args)
+    if asset_scope != 'all_twd' or coverage['verified'].all():
+        return bars, coverage, events
+
+    from stockagent.data.tw_futures_decision_clock import FINMIND_DISJOINT_REGULAR_BOOK, dated_entry_sessions
+
+    keys = ['date', 'physical_contract']
+    gaps = expected.join(coverage.filter(~pl.col('verified')).select(keys), on=keys, how='semi')
+    common = dated_entry_sessions(gaps).select(*keys, pl.col('_end').alias('_common_end'))
+    extended = (dated_entry_sessions(gaps, unknown_final_mode=FINMIND_DISJOINT_REGULAR_BOOK)
+                .join(common, on=keys, how='inner', validate='1:1').filter(pl.col('_end') > pl.col('_common_end')))
+    if extended.is_empty():
+        return bars, coverage, events
+    selected = gaps.join(extended.select(keys), on=keys, how='semi')
+    extra_bars, extra_coverage, extra_events = normalize_bulk_stock_ticks(
+        frame, expected=selected, unknown_final_mode=FINMIND_DISJOINT_REGULAR_BOOK, **args)
+    repaired = extra_coverage.filter(pl.col('verified'))
+    if repaired.is_empty():
+        return bars, coverage, events
+    return (pl.concat([bars, extra_bars]),
+            pl.concat([coverage.join(repaired.select(keys), on=keys, how='anti'), repaired]).sort(keys),
+            pl.concat([events, extra_events]))
+
+
 def read_bulk_stock_tick_day(item: dict, expected: pl.DataFrame, *, asset_scope='stock_only'):
     """Independent SHA/row/stability readback of a pinned active source object."""
     path, receipt_path = Path(item['path']), Path(item['receipt_path'])
     before = path.stat()
     if sha256_file(receipt_path) != item['receipt_sha256'] or sha256_file(path) != item['sha256']:
         raise ValueError('pinned global tick SHA mismatch')
-    frame = pl.read_parquet(path)
+    frame = read_source_parquet(path)
     if frame.height != item['rows'] or before.st_size != item['bytes']:
         raise ValueError('pinned global tick row/byte count mismatch')
-    result = normalize_bulk_stock_ticks(frame, day=date.fromisoformat(item['date']),
+    result = reconcile_finmind_bulk_day(frame, day=date.fromisoformat(item['date']),
         expected=expected, source_sha256=item['sha256'], asset_scope=asset_scope)
     after = path.stat()
     if ((before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
@@ -463,7 +494,7 @@ def read_product_fallback_tick_day(item: dict, expected: pl.DataFrame, *, asset_
         before = path.stat()
         if sha256_file(receipt_path) != member['receipt_sha256'] or sha256_file(path) != member['sha256']:
             raise ValueError('product fallback original SHA mismatch')
-        raw = pl.read_parquet(path)
+        raw = read_source_parquet(path)
         if (raw.height != member['rows'] or before.st_size != member['bytes']
                 or raw.schema.get('price') != pl.Float64):
             raise ValueError('product fallback native rows, bytes or decimal representation differs')
@@ -579,7 +610,7 @@ def read_finmind_contract_day(root: Path, row: dict,
                     alias=f'FinMind:{physical}', source_file_sha256='', receipt_sha256='',
                     official_volume=row.get('volume'), tick_volume=None, tick_rows=None,
                     detail='', source_row_observed=bool(row.get('source_row_observed')))
-    if not receipt_path.is_file():
+    if not source_is_file(receipt_path):
         return empty, evidence
     try:
         receipt_sha = sha256_file(receipt_path)
@@ -599,7 +630,7 @@ def read_finmind_contract_day(root: Path, row: dict,
         digest = sha256_file(data_path)
         if digest != receipt.get('sha256'):
             raise ValueError('FinMind tick data SHA mismatch')
-        raw = pl.read_parquet(data_path)
+        raw = read_source_parquet(data_path)
         if raw.height != receipt.get('rows'):
             raise ValueError('FinMind tick row count mismatch')
         bars, stats = normalize_finmind_futures_ticks(raw, day=day, product=product,

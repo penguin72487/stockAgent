@@ -16,6 +16,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import polars as pl
+from stockagent.data.working_parquet import source_is_file
+from stockagent.data.partitioned_parquet import discover_sources
+from stockagent.data.polars_io import (read_parquet as read_source_parquet, scan_parquet as scan_source_parquet)
 
 from stockagent.data.tw_public_provisional_macro import RAW_FEATURE_BY_SERIES
 from stockagent.data.parquet_lineage import ParquetLineage, receipt_fields
@@ -124,6 +127,8 @@ def research_source_columns(columns: list[str]) -> list[str]:
 
 
 def _sha256(path: Path) -> str:
+    from stockagent.data.partitioned_parquet import resolve_source
+    path = resolve_source(path)
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
@@ -137,7 +142,7 @@ def research_input_receipts(
 ) -> dict:
     base_source = base_source or ParquetLineage(base_path)
     fact_root = xbrl_root / "normalized" / "ifrs"
-    facts = sorted(fact_root.glob("*/*/facts.parquet"))
+    facts = sorted(discover_sources(fact_root, '*/*/facts.parquet'))
     if not facts:
         raise FileNotFoundError(f"no normalized IFRS XBRL facts: {fact_root}")
     paths = [
@@ -146,7 +151,7 @@ def research_input_receipts(
     ]
     paths.extend(
         path for group in _EVENT_SOURCE_GROUPS.values() for stem in group
-        if (path := xbrl_root.parent / f"{stem}.parquet").is_file()
+        if source_is_file(path := xbrl_root.parent / f"{stem}.parquet")
     )
     files = {str(path.resolve()): {"bytes": path.stat().st_size, "sha256": _sha256(path)} for path in paths}
     source = base_source.source
@@ -164,7 +169,7 @@ def research_input_receipts(
 
 
 def _macro_wide(events_path: Path, minimum_year: int) -> tuple[pl.DataFrame, dict]:
-    events = pl.read_parquet(events_path).filter(
+    events = read_source_parquet(events_path).filter(
         pl.col("effective_session").is_not_null()
         & (pl.col("effective_session").dt.year() >= minimum_year)
     )
@@ -202,10 +207,10 @@ def _xbrl_wide(
     root: Path, sessions: list[date], minimum_year: int,
 ) -> tuple[pl.DataFrame, dict]:
     candidates_path = root / "publication_candidates.parquet"
-    fact_paths = sorted((root / "normalized" / "ifrs").glob("*/*/facts.parquet"))
-    if not candidates_path.is_file() or not fact_paths:
+    fact_paths = sorted(discover_sources(root / "normalized" / "ifrs", '*/*/facts.parquet'))
+    if not source_is_file(candidates_path) or not fact_paths:
         raise FileNotFoundError("MOPS XBRL facts and publication candidates are required")
-    candidates = pl.scan_parquet(candidates_path).select(
+    candidates = scan_source_parquet(candidates_path).select(
         "archive_sha256", "document_sha256", "source_member", "company_id",
         "period", "report_period_end", "publication_date_taipei",
         "publication_time_basis",
@@ -218,7 +223,7 @@ def _xbrl_wide(
                            if concept.startswith("ifrs-full:")]
     tifrs_local_concepts = [concept.split(":", 1)[1] for concept in concepts
                             if concept.startswith("tifrs-ci:")]
-    facts = pl.scan_parquet(fact_paths).filter(
+    facts = scan_source_parquet(fact_paths).filter(
         (
             pl.col("concept").is_in(concepts)
             | (
@@ -372,11 +377,11 @@ def _event_source_coverage(
         by_source: list[set[date]] = []
         for stem in stems:
             path = input_dir / f"{stem}.parquet"
-            if not path.is_file():
+            if not source_is_file(path):
                 source_counts[stem] = 0
                 by_source.append(set())
                 continue
-            frame = pl.read_parquet(path, columns=["_downloaded_at_utc"])
+            frame = read_source_parquet(path, columns=["_downloaded_at_utc"])
             observed: set[date] = set()
             for value in frame.get_column("_downloaded_at_utc").drop_nulls().unique().to_list():
                 try:
@@ -424,7 +429,7 @@ def build_tw_public_research_features(
         base_path, macro_events_path, xbrl_root, calendar_path, minimum_year, base_source=base_source
     )
     receipt = output_path.with_suffix(".research.json")
-    if output_path.is_file() and receipt.is_file():
+    if source_is_file(output_path) and source_is_file(receipt):
         try:
             prior = json.loads(receipt.read_text())
         except (OSError, ValueError):
@@ -432,7 +437,12 @@ def build_tw_public_research_features(
         if prior.get("inputs") == inputs and prior.get("output_sha256") == _sha256(output_path):
             base_source.verify()
             return {**prior, "reused": True}
-    sessions = sorted(set(pl.read_parquet(calendar_path, columns=["date"]).get_column("date").to_list()))
+    from stockagent.data.working_parquet import require_working_stream_headroom, store_lazy
+
+    # Do not build the XBRL/market joins when the registered output volume is
+    # below its write floor. An already verified head remains readable above.
+    require_working_stream_headroom(output_path.parent)
+    sessions = sorted(set(read_source_parquet(calendar_path, columns=["date"]).get_column("date").to_list()))
     if not sessions:
         raise ValueError("official TAIEX session calendar is empty")
     macro, macro_summary = _macro_wide(macro_events_path, minimum_year)
@@ -475,10 +485,13 @@ def build_tw_public_research_features(
     )
     combined = pl.concat([joined.select(output_cols), missing_xbrl], how="vertical_relaxed")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output_path.with_suffix(output_path.suffix + ".tmp")
-    combined.sink_parquet(temporary, compression="zstd", statistics=True)
-    base_source.verify()
-    os.replace(temporary, output_path)
+    count = base_source.source.rows + missing_xbrl.select(pl.len()).collect().item()
+    growth = 64*1024**2 + 8*sum(path.stat().st_size for path in base_source.source.source_paths())
+    growth += 4*(macro.estimated_size()+xbrl.estimated_size()+coverage.estimated_size())
+    saved = store_lazy(output_path,combined,rows=count,maximum_growth_bytes=growth,
+        source_identity={'dataset':'tw_public_research_features','version':RESEARCH_CONTRACT_VERSION},
+        before_commit=base_source.verify, reserve_as_written=True)
+    output_path = Path(saved['source_path'])
     summary = {
         "contract_version": inputs["contract_version"],
         "output_path": str(output_path),

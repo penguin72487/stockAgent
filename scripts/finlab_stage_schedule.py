@@ -79,6 +79,13 @@ def forecast(rows: list[dict], *, now: datetime, quota: dict, reserve_mb: float,
     by_key = {r["key"]: dict(r, queue_order=r.get("queue_order", i))
               for i, r in enumerate(rows) if not r["blocked_reason"]}
 
+    def priority_of(row, checked, observed):
+        # The live owner drains the native discovery first, then paid and
+        # free additions. An unknown US history table must not hide an ETA
+        # for Taiwan checks it cannot preempt.
+        return row.get('scope_tier', 0)*len(STAGE_PRIORITY) + queue_priority(
+            row['queue_role'], checked=checked, now=observed)
+
     def arrive(key, due, *, initial=False):
         heapq.heappush(future, (due, key, initial))
 
@@ -86,25 +93,26 @@ def forecast(rows: list[dict], *, now: datetime, quota: dict, reserve_mb: float,
         return max(now, utc_time(row.get("retry_at_utc")) or now,
                    utc_time(row.get("ready_at_utc")) or now)
 
+    next_cycle = quota_cycle_start(now) + timedelta(days=1)
+    static_groups = {}
     for key, row in by_key.items():
-        if key in targets:
-            arrive(key, initial_slot(row), initial=True)
-        else:
-            arrive(key, max(now, utc_time(row.get("next_source_check_at_utc")) or
-                            quota_cycle_start(now) + timedelta(days=1)))
+        initial = key in targets
+        due = initial_slot(row) if initial else max(now, utc_time(row.get("next_source_check_at_utc")) or next_cycle)
+        arrive(key, due, initial=initial)
+        static_rank = row.get('scope_tier', 0)*len(STAGE_PRIORITY) + STAGE_PRIORITY[row['queue_role']]
+        static_groups.setdefault(static_rank, []).append((due, _number(row.get('transfer_bytes'), positive=True)))
     horizon = now + timedelta(days=horizon_days)
     daily_capacity = {}
-    for priority in STAGE_PRIORITY.values():
-        higher = [r for r in by_key.values() if STAGE_PRIORITY[r["queue_role"]] < priority]
-        costs = [_number(r.get("transfer_bytes"), positive=True) for r in higher]
-        # Before every higher-priority key's first observed future slot has
-        # passed, there can still be an earlier tail window. Do not prematurely
-        # declare starvation from a catalog-size average.
-        last_first_slot = max((initial_slot(r) if r["key"] in targets else
-                               max(now, utc_time(r.get("next_source_check_at_utc")) or
-                                   quota_cycle_start(now) + timedelta(days=1)) for r in higher), default=now)
-        daily_capacity[priority] = (sum(c or 0 for c in costs) if all(c is not None for c in costs) else 0,
-                                    last_first_slot)
+    recurring_total, unknown_cost, latest_first_slot = 0, False, now
+    tiers = sorted({row.get('scope_tier', 0) for row in by_key.values()})
+    for priority in (tier*len(STAGE_PRIORITY)+stage for tier in tiers for stage in STAGE_PRIORITY.values()):
+        # Keep a prefix of higher-priority first arrivals. A future high
+        # priority key may still leave an earlier tail window before it runs.
+        daily_capacity[priority] = (0 if unknown_cost else recurring_total, latest_first_slot)
+        for due, cost in static_groups.get(priority, ()):
+            latest_first_slot = max(latest_first_slot, due)
+            unknown_cost |= cost is None
+            recurring_total += cost or 0
 
     # The old forecast rescanned all unfinished targets several times for
     # every simulated request. Priority can change only at the quota-cycle
@@ -130,7 +138,7 @@ def forecast(rows: list[dict], *, now: datetime, quota: dict, reserve_mb: float,
         target_heaps, target_priorities, target_exempt_counts = {}, {}, {}
         for key in targets:
             row = by_key[key]
-            priority = queue_priority(row['queue_role'], checked=target_checked[key], now=cursor)
+            priority = priority_of(row, target_checked[key], cursor)
             target_priorities[key] = priority
             target_heaps.setdefault(priority, []).append((target_admission[key], key))
             if row.get('incremental_quota_exempt') is True:
@@ -148,7 +156,7 @@ def forecast(rows: list[dict], *, now: datetime, quota: dict, reserve_mb: float,
             resets += 1
             reset_changed = True
         if reset_changed and ready:
-            ready = [(queue_priority(by_key[key]["queue_role"], checked=age, now=cursor),
+            ready = [(priority_of(by_key[key], age, cursor),
                       age, sequence, key, initial) for _, age, sequence, key, initial in ready]
             heapq.heapify(ready)
         if target_cycle != quota_cycle_start(cursor):
@@ -180,7 +188,7 @@ def forecast(rows: list[dict], *, now: datetime, quota: dict, reserve_mb: float,
             row = by_key[key]
             # Stalest checks first within the same stage, matching acquisition.
             age = utc_time(row.get("source_checked_at_utc")) or datetime.min.replace(tzinfo=UTC)
-            heapq.heappush(ready, (queue_priority(row["queue_role"], checked=age, now=cursor),
+            heapq.heappush(ready, (priority_of(row, age, cursor),
                                    age, row["queue_order"], key, initial))
             arrivals += not initial
         if not ready:
@@ -261,7 +269,7 @@ def forecast(rows: list[dict], *, now: datetime, quota: dict, reserve_mb: float,
         if key in targets:
             stages_started.setdefault(row["queue_role"], cursor.isoformat())
             starts[key] = cursor.isoformat()
-        duration = seconds * duration_factor
+        duration = seconds if row.get("time_basis") == "active_attempt_deadline" else seconds * duration_factor
         cursor += timedelta(seconds=duration)
         work += duration
         room -= cost

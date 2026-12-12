@@ -10,17 +10,14 @@ if [[ ! -f "$FUTURES_ENV_FILE" ]]; then
   echo "[shioaji-taifex] missing futures env file: $FUTURES_ENV_FILE" >&2
   exit 2
 fi
-set -a
-source "$FUTURES_ENV_FILE"
-set +a
+source scripts/service_env_data.sh
+stockagent_service_env "$FUTURES_ENV_FILE" shioaji
 if [[ -z "${SHIOAJI_API_KEY:-}" && -z "${SHIOAJI_SECRET_KEY:-}" ]]; then
   if [[ ! -f "$FALLBACK_ENV_FILE" ]]; then
     echo "[shioaji-taifex] futures credentials are empty and fallback is missing: $FALLBACK_ENV_FILE" >&2
     exit 2
   fi
-  set -a
-  source "$FALLBACK_ENV_FILE"
-  set +a
+  stockagent_service_env "$FALLBACK_ENV_FILE" shioaji
   CREDENTIAL_SOURCE="$FALLBACK_ENV_FILE"
 else
   CREDENTIAL_SOURCE="$FUTURES_ENV_FILE"

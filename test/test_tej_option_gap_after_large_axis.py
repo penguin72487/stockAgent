@@ -7,6 +7,38 @@ from downloader.artifact_io import atomic_write_json, sha256_file
 from scripts import run_tej_option_gap_after_large_axis as relay
 
 
+def test_backlog_continues_inside_retained_native_dates(tmp_path, monkeypatch):
+    root, stage = tmp_path / 'source', tmp_path / 'output'
+    (root / 'requests').mkdir(parents=True)
+    stage.mkdir()
+    atomic_write_json(root / 'requests' / 'attempt.json', {'start': '1900-01-01', 'end': '2026-10-01'})
+    atomic_write_json(stage / 'batch_progress.json', {'phase': 'market_batches_registered', 'registered_requests': {'day': 'id'}})
+    receipt = tmp_path / 'receipt.json'
+    atomic_write_json(receipt, {'snapshot_manifest_path': str(tmp_path / 'snapshot.json')})
+    groups = []
+    for month, dates in (('2026-11', ['2026-11-13']), ('2026-10', ['2026-10-01', '2026-10-02'])):
+        manifest = tmp_path / month / 'manifest.json'
+        manifest.parent.mkdir()
+        atomic_write_json(manifest, {'match_status_by_date': {day: {'unique_label_candidate': 3} for day in dates}})
+        groups.append({'month': month, 'source_manifest': str(manifest), 'source_manifest_sha256': sha256_file(manifest)})
+    backlog = tmp_path / 'backlog.json'
+    atomic_write_json(backlog, {'contract': 'tej_option_retained_archive_backlog_v1', 'offline_candidate_batches': groups})
+    monkeypatch.setattr(relay, 'audit_large', lambda *_: {'query_attempt_id': 'attempt'})
+    monkeypatch.setattr(relay, 'inspect', lambda *_: {'priority_active': True})
+    calls = []
+
+    def record(_root, _receipt, _priority, directory, _output, _hours, *, native_bounds):
+        calls.append((directory.name, native_bounds))
+        return 0
+
+    monkeypatch.setattr(relay, 'run_archive_batches', record)
+    assert relay.run_backlog(root, receipt, 'id', backlog, stage, 1) == 0
+    assert calls == [('2026-10', ('1900-01-01', '2026-10-01'))]
+    progress = json.loads((stage / 'backlog_progress.json').read_text())
+    assert progress['phase'] == 'batches_registered_with_scope_gaps'
+    assert progress['deferred_scope_by_month'] == {'2026-11': 1, '2026-10': 1}
+
+
 def test_prepare_binds_profile_and_candidates_to_exact_native_source(tmp_path, monkeypatch):
     root = tmp_path / 'source'
     root.mkdir()

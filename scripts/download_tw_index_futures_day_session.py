@@ -432,7 +432,7 @@ def _select_rebuild_receipts(raw_dir: Path) -> list[Path]:
 
 def _all_futures_quality(path: Path, *, include_valuation_rows: bool = False,
                          include_reference_evidence: bool = False) -> dict[str, object]:
-    import pyarrow.parquet as pq
+    from stockagent.data import parquet_io as pq
 
     parquet = pq.ParquetFile(path)
     metadata = parquet.schema_arrow.metadata or {}
@@ -610,13 +610,14 @@ def main() -> int:
                 time.sleep(args.request_interval)
 
     normalized = output_dir / "day_session_contracts.parquet"
-    build_taifex_index_futures_day_session(
+    normalized = build_taifex_index_futures_day_session(
         receipts,
         normalized,
         products=TAIFEX_INDEX_FUTURES_PRODUCTS,
+        incremental=True,
     )
     all_futures = output_dir / "all_futures_daily_sessions.parquet"
-    build_taifex_all_futures_daily_sessions(receipts, all_futures)
+    all_futures = build_taifex_all_futures_daily_sessions(receipts, all_futures,incremental=True)
     all_futures_quality = _all_futures_quality(all_futures)
     manifest = {
         "dataset": "tw_index_futures_day_session_contracts",
@@ -631,6 +632,7 @@ def main() -> int:
         "end_date": args.end_date.isoformat(),
         "normalized_path": str(normalized),
         "normalized_sha256": _sha256(normalized),
+        "working_storage_contract":"provider_working_parquet_reference_v1",
         "all_futures_daily": {
             "contract_version": TAIFEX_ALL_FUTURES_DAILY_CONTRACT_VERSION,
             "path": str(all_futures),
@@ -667,4 +669,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from downloader.common import run_source_cli
+    raise SystemExit(run_source_cli(main))

@@ -38,6 +38,7 @@ from packaging.version import Version
 
 from downloader.artifact_io import atomic_write_json
 from stockagent.live.day_trade_maintenance import control_lease
+from stockagent.live.shioaji_schedule import sdk_market_active, us_cash_market_open
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 STATE = ROOT / "artifacts/operations/shioaji_sdk"
@@ -50,8 +51,9 @@ OWNERS = (
     "stockagent-shioaji-minute-backfill.service",
     "stockagent-shioaji-historical-market-data.service",
     "stockagent-shioaji-tx-history-backfill.service",
+    "stockagent-shioaji-us-history.service",
 )
-TIMERS = tuple(name.replace(".service", ".timer") for name in OWNERS[-3:])
+TIMERS = tuple(name.replace(".service", ".timer") for name in OWNERS[-4:])
 TESTS = (
     "test/test_shioaji_sdk_maintenance.py",
     "test/test_shioaji_stock_quote_provider.py",
@@ -61,6 +63,7 @@ TESTS = (
     "test/test_shioaji_historical_market_data.py",
     "test/test_shioaji_microstructure.py",
     "test/test_shioaji_tw_minute_kbars.py",
+    "test/test_shioaji_us_history.py",
     "test/test_tw_stock_simulation_execution.py",
 )
 SOURCES = (
@@ -71,6 +74,8 @@ SOURCES = (
     "downloader/download_shioaji_tw_kbars.py",
     "downloader/download_shioaji_tw_minute_kbars.py",
     "downloader/download_shioaji_historical_market_data.py",
+    "downloader/download_shioaji_us_history.py", "downloader/finmind_us_calendar.py",
+    "configs/finmind_us_cash_calendar.json",
     "downloader/stream_shioaji_tw_microstructure.py",
     "downloader/stream_shioaji_taifex_bidask.py",
 )
@@ -81,14 +86,15 @@ def now() -> datetime:
 
 
 def maintenance_window(value: datetime) -> bool:
-    """Night session has ended; finish well before stock/FOP preopen preparation.
-
-    Do not enlarge this window on guessed holidays. Persistent timer catch-up
-    outside it checks versions only, never authorizes a daytime restart.
-    """
+    """Leave time for validation/recovery before preopen and protect Friday night."""
     if value.tzinfo is None:
         raise ValueError("maintenance clock must be timezone-aware")
-    return time(5, 15) <= value.astimezone(TAIPEI).time() < time(6, 30)
+    local = value.astimezone(TAIPEI)
+    if us_cash_market_open(value):
+        return False
+    if local.weekday() == 6 or (local.weekday() == 5 and local.time() >= time(5, 15)):
+        return True
+    return time(5, 15) <= local.time() < time(7, 25)
 
 
 def sha(path: Path) -> str:
@@ -229,6 +235,12 @@ def probe(version: str) -> dict:
     if Version(sj.__version__) != Version(version) or Version(metadata.version("shioaji")) != Version(version):
         raise ValueError("native import and installed distribution versions disagree")
     api = sj.Shioaji(simulation=True)
+    if Version(version) >= Version("1.8.0"):
+        required = {"full", "sessions", "offset"}
+        if not required <= set(inspect.signature(api.ticks).parameters) or "sessions" not in inspect.signature(api.kbars).parameters:
+            raise ValueError("US full tick pagination or session-aware K-bars are unavailable")
+        for name in ("PreMarket", "Regular", "AfterHours", "Overnight"):
+            getattr(sj.UsTradingSession, name)
     for name in ("login", "logout", "snapshots", "ticks", "kbars", "usage", "subscribe", "unsubscribe",
                  "set_event_callback", "set_order_callback", "set_on_quote_stk_v1_callback",
                  "set_on_tick_stk_v1_callback", "set_on_bidask_stk_v1_callback",
@@ -426,6 +438,13 @@ def maintain(state: Path, *, apply: bool = False, validate: bool = False) -> dic
             with control_lease(owner="shioaji-sdk-maintenance", timeout_seconds=0.):
                 recovered = recover(state)
         installed = metadata.version("shioaji")
+        if apply and sdk_market_active(now()):
+            # Keep the last verified PyPI observation, clearly dated. Market
+            # deferrals are written separately and must not backdate a check.
+            result = {"state": "deferred_market_session", "installed_version": installed,
+                      "official_release_checked": False}
+            evidence(state, "schedule.json", result)
+            return result
         release = official_release()
         row = select_wheel(release)
         version = release["info"]["version"]
@@ -433,7 +452,7 @@ def maintain(state: Path, *, apply: bool = False, validate: bool = False) -> dic
         stale_native = any(not item["matches_installed_native"] for item in users)
         result = {"installed_version": installed, "available_version": version,
                   "python": sys.executable, "official_source": "https://pypi.org/project/shioaji/",
-                  "maintenance_window_taipei": "05:15..06:30", "native_owners": users,
+                  "maintenance_window_taipei": "05:15..07:25 and closed weekends; outside US regular session", "native_owners": users,
                   "state": ("loaded_version_mismatch" if stale_native else "latest")
                            if Version(installed) >= Version(version) else "update_available"}
         if recovered:
@@ -453,6 +472,7 @@ def maintain(state: Path, *, apply: bool = False, validate: bool = False) -> dic
                 result["candidate_wheel_sha256"] = row["digests"]["sha256"]
         result["installed_version"] = metadata.version("shioaji")
         evidence(state, "status.json", result)
+        evidence(state, "schedule.json", {"state": result["state"], "official_release_checked": True})
         evidence(state / "checks", f"{now().strftime('%Y%m%dT%H%M%SZ')}.json", result)
         return result
 

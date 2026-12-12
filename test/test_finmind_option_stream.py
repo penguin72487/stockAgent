@@ -73,6 +73,109 @@ def test_stream_avoids_old_decoded_size_limit_without_requery(tmp_path, monkeypa
     assert pq.read_table(tmp_path / 'complement' / receipt['parquet_path']).to_pylist() == rows
 
 
+def test_large_option_daily_history_keeps_query_grain_dates_and_receipt(tmp_path, monkeypatch):
+    from downloader import finmind_json_pipeline
+
+    monkeypatch.setattr(owner, 'MIN_FREE_BYTES', 0)
+    root = tmp_path / 'complement'
+    root.mkdir()
+    task = owner.Task('TaiwanOptionDaily', 'TXO', 'history', 'id_history', 5, 'failed')
+    rows = [{'date': '2020-01-02', 'option_id': 'TXO', 'close': 10.5},
+            {'date': '2026-10-29', 'option_id': 'TXO', 'close': 20.5, 'volume': 5}]
+    response = Response([json.dumps({'status': 200, 'msg': 'success', 'data': rows}).encode()])
+    session = Session(response)
+    with owner._db(root / 'queue.sqlite3') as conn:
+        owner._add_tasks(conn, [(task.dataset, task.data_id, task.partition, task.kind, task.priority)])
+        conn.execute("UPDATE tasks SET error_code='response_size_limit'")
+        assert not finmind_json_pipeline.supported(conn, task)
+    value, metadata = streaming.fetch(session, Limiter(), root, task, 'test', today=NOW.date(), batch_rows=1)
+    assert session.calls[0][1]['params'] == {'dataset': 'TaiwanOptionDaily', 'data_id': 'TXO',
+                                             'start_date': '1900-01-01'}
+    receipt = owner._store(root, task, value, NOW, request_metadata=metadata)
+    assert receipt['source_first_date'] == '2020-01-02' and receipt['source_last_date'] == '2026-10-29'
+    assert pq.read_table(root / receipt['parquet_path']).to_pylist() == [{'volume': None, **row} for row in rows]
+    assert receipt['update_observation']['fingerprint'] == row_fingerprint(rows)
+
+
+@pytest.mark.parametrize('range_error', ['http_504', 'ChunkedEncodingError'])
+def test_option_history_windows_split_resume_and_publish_only_the_complete_union(tmp_path, monkeypatch, range_error):
+    from downloader import finmind_option_history_ranges as ranges
+    from downloader.finmind_updates import received_rows
+    import pyarrow as pa
+
+    monkeypatch.setattr(owner, 'MIN_FREE_BYTES', 0)
+    monkeypatch.setattr(ranges, 'FIRST_DATE', date(2026, 10, 22))
+    task = owner.Task('TaiwanOptionDaily', 'TXO', 'history', 'id_history', 3, 'failed')
+    root = tmp_path / 'complement'
+    calls, original = [], []
+    def fetch(*_args, window, **_kwargs):
+        calls.append(window)
+        lo, hi = window
+        if (lo, hi) == (date(2026, 10, 22), date(2026, 10, 25)):
+            raise owner.SourceError(range_error)
+        if lo == date(2026, 10, 26):
+            return received_rows([], NOW), {}
+        row = {'date': lo.isoformat(), 'option_id': 'TXO', 'close': len(calls)+0.5}
+        original.append(row)
+        path = root / f'temporary-{len(calls)}.parquet'
+        pq.write_table(pa.Table.from_pylist([row]), path)
+        import hashlib
+        digest = int.from_bytes(hashlib.sha256(json.dumps(row, sort_keys=True, ensure_ascii=False,
+                                     separators=(',', ':')).encode()).digest(), 'big')
+        return streaming.StreamedOptionRows(path, 1, owner._sha256(path), row_fingerprint([row]),
+                                            {key: 1 for key in row}, received_rows([row], NOW).observation,
+                                            lo.isoformat(), lo.isoformat(), digest), {}
+    monkeypatch.setattr(ranges, 'fetch', fetch)
+    for count in range(4):
+        value, progress = ranges.advance(None, None, root, task, 'test', today=NOW.date())
+        assert value is None and progress['request_calls_this_turn'] == 1
+        assert not (root / 'receipts').exists()
+        assert len(calls) == count + 1
+    value, metadata = ranges.advance(None, None, root, task, 'test', today=NOW.date())
+    assert metadata.pop('request_calls_this_turn') == 0
+    assert len(calls) == 4 and len(set(calls)) == 4
+    receipt = owner._store(root, task, value, NOW, request_metadata=metadata)
+    assert receipt['rows'] == 2
+    assert receipt['update_observation']['fingerprint'] == row_fingerprint(original)
+    assert pq.read_table(root / receipt['parquet_path']).to_pylist() == original
+
+
+def test_truncated_history_migration_reopens_only_the_registered_split_once(tmp_path, monkeypatch):
+    from contextlib import closing
+    from downloader.artifact_io import atomic_write_json
+    from downloader import finmind_option_history_ranges as ranges, finmind_product_query_verification, finmind_retry_policy
+
+    monkeypatch.setattr(ranges, 'FIRST_DATE', date(2026, 10, 22))
+    key = ('TaiwanOptionDaily', 'TXO', 'history')
+    task = owner.Task(*key, 'id_history', 2, finmind_retry_policy.EXHAUSTED)
+    folder = ranges._folder(tmp_path, task)
+    folder.mkdir(parents=True)
+    path, plan = ranges._load_plan(folder, task, NOW.date())
+    plan['windows'][0].update(rows=20, sha256='a'*64)
+    atomic_write_json(path, plan)
+    failed_at = '2026-10-28T00:00:00+00:00'
+    # At startup, the plan may already have committed while the prior queue transaction did not.
+    assert ranges.split_truncated_window(tmp_path, task, today=NOW.date(), failed_at=failed_at)
+    split_plan = json.loads(path.read_bytes())
+    assert split_plan['windows'][0] == plan['windows'][0] and len(split_plan['windows']) == 3
+    monkeypatch.setattr(finmind_product_query_verification, 'permits', lambda _db, candidate: candidate == key)
+    monkeypatch.setattr(ranges, 'fetch', lambda *_a, **_kw: pytest.fail('migration may not fetch data'))
+    with closing(owner._db(tmp_path/'queue.sqlite3')) as db:
+        for product in ('TXO', 'TX1'):
+            owner._add_tasks(db, [(key[0], product, key[2], 'id_history', 2)])
+            db.execute("UPDATE tasks SET state='retry_exhausted',error_code='ChunkedEncodingError',"
+                       'last_attempt_at_utc=? WHERE dataset=? AND data_id=?', (failed_at, key[0], product))
+            db.execute('INSERT INTO finmind_task_retries '
+                       '(dataset,data_id,partition,failures,exhausted_at_utc) VALUES (?,?,?,?,?)',
+                       (key[0], product, key[2], 5, failed_at))
+        assert owner._recover_truncated_option_history(db, tmp_path, NOW) == 1
+        assert owner._recover_truncated_option_history(db, tmp_path, NOW) == 0
+        assert db.execute('SELECT data_id,state FROM tasks ORDER BY data_id').fetchall() == [
+            ('TX1', 'retry_exhausted'), ('TXO', 'failed')]
+        assert streaming.transport(db, tmp_path, task) == 'windows'
+    assert json.loads(path.read_bytes()) == split_plan
+
+
 @pytest.mark.parametrize('raw,code', [
     (b'{"status":200,"msg":"success","data":[{"date":', 'invalid_json'),
     (b'{"status":200,"msg":"success","data":[1]}', 'invalid_rows'),

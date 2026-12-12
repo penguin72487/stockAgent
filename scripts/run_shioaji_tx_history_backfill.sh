@@ -2,9 +2,8 @@
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
-set -a
-source "${SHIOAJI_TAIFEX_ENV_FILE:-$repo_root/.env.futures}"
-set +a
+source scripts/service_env_data.sh
+stockagent_service_env "${SHIOAJI_TAIFEX_ENV_FILE:-$repo_root/.env.futures}" shioaji
 source scripts/runtime_env.sh
 source scripts/shioaji_history_runner_common.sh
 
@@ -94,6 +93,8 @@ PY
     delay="$(history_protected_delay)"
     (( delay > 0 )) || delay=60
     history_wait "$delay" live_priority_window
+  elif (( rc == 77 )); then
+    history_wait 60 traffic_sample_unavailable
   elif (( rc == 79 )); then
     history_wait 60 connection_capacity
   else

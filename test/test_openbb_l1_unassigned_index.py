@@ -95,6 +95,23 @@ def test_non_success_writer_transitions_do_not_touch_pending_rows():
     assert unassigned_rows(connection,None,'',(),100)==reference(connection,None,100)
 
 
+@pytest.mark.parametrize('prior_gap',[False,True])
+def test_count_plan_hook_preserves_only_exact_existing_pending_checkpoint(prior_gap):
+    from scripts.openbb_l1_source_journal import _install_journal
+    from scripts import openbb_l1_unassigned_index as owner
+    connection=database()
+    _install_journal(connection)
+    assert baseline_unassigned_index(connection)
+    if prior_gap:
+        value=json.loads(connection.execute('SELECT value FROM archive_meta WHERE key=?',(owner.KEY,)).fetchone()[0])
+        value['schema_version']-=1
+        connection.execute('UPDATE archive_meta SET value=? WHERE key=?',(json.dumps(value),owner.KEY));connection.commit()
+    _install_journal(connection,count_plan_changes=True)
+    assert baseline_unassigned_index(connection) is prior_gap
+    assert unassigned_rows(connection,None,'',(),100)==reference(connection,None,100)
+    connection.close()
+
+
 @pytest.mark.parametrize('prior_gap', [False, True])
 def test_witnessed_private_hook_migration_preserves_only_current_schema_watermarks(prior_gap):
     from scripts import openbb_l1_unassigned_index as owner

@@ -19,6 +19,102 @@ from scripts.finlab_incremental_refresh import checked_get
 from test_finlab_stage_schedule import sdk_mock
 
 
+def test_incremental_history_second_timestamps_roundtrip_exactly(tmp_path, monkeypatch):
+    from scripts.finlab_columnar import store_incremental_history
+    from stockagent.data.partitioned_parquet import ParquetSource
+    from stockagent.data_sync import cache_capacity
+
+    monkeypatch.setattr(cache_capacity, 'CONTROL_ROOT', tmp_path / 'controls')
+    monkeypatch.setattr(cache_capacity, '_admit_backing_volume', lambda *_: {})
+    source = pa.table({
+        "source_index": ["first", "second", "third"],
+        "date": pa.array([-1, None, 1795482005], type=pa.timestamp("s")),
+        "event_time": pa.array([0, 1795482005, None], type=pa.timestamp("s", "Asia/Taipei")),
+        "precise": pa.array([1795482005000001, None, 0], type=pa.timestamp("us", "UTC")),
+        "price": [10.25, None, -2.0],
+    })
+    key = "tw_option_recent_trades"
+    receipt = store_incremental_history(key, tmp_path, source, {})
+    with ParquetSource(tmp_path / receipt["parquet_path"]) as stored:
+        actual = stored.table()
+    assert actual.schema.field("date").type == pa.timestamp("ms")
+    assert actual.schema.field("event_time").type == pa.timestamp("ms", "Asia/Taipei")
+    assert actual.to_pydict() == source.to_pydict()
+
+    repeated = store_incremental_history(key, tmp_path, source, {
+        "dataset": key, **receipt,
+    })
+    assert repeated["written_rows"] == 0
+    assert repeated["new_payload_bytes"] == 0
+    assert repeated["reused_rows"] == source.num_rows
+
+
+def test_integer_source_index_preserves_labels_and_non_null_bounds():
+    source = pd.DataFrame(
+        {"left": [None, 0.0, None, None], "right": [None, None, -2.0, None]},
+        index=pd.Index([-7, 14, 5, -30], dtype="int64"),
+    )
+    table, stats = serialize_provider_frame(source)
+    assert table["source_index"].to_pylist() == ["-7", "14", "5", "-30"]
+    assert stats["rows_with_values"] == 2
+    assert stats["non_null_values"] == 2
+    assert stats["first_non_null_source_index"] == "5"
+    assert stats["last_non_null_source_index"] == "14"
+
+
+def test_incremental_finlab_source_preserves_receipts_counts_projection_and_raw_values(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    import pyarrow.parquet as pq
+    from scripts.download_finlab_history import has_local_download, local_plan_reads, safe_stem
+    from scripts.finlab_workload import record_measure
+    from scripts.build_tw_release_schedule_dataset import normalize_source
+    from stockagent.data.finlab_acquisition_contract import read_receipt_bound_source
+    from stockagent.data.finlab_research_overlay import read_source_frame
+    from stockagent.data.partitioned_parquet import ParquetSource, write_partitioned_table
+    from stockagent.data_sync import cache_capacity
+    controls = tmp_path / 'capacity-controls'
+    controls.mkdir()
+    monkeypatch.setattr(cache_capacity, 'CONTROL_ROOT', controls)
+    monkeypatch.setattr(cache_capacity, '_admit_backing_volume', lambda *_: {})
+
+    key = 'foreign_investors_shareholding:全體外資及陸資持股比率'
+    value = pa.table({'source_index': ['2026-11-09', '2026-11-10'],
+                      '2330': [-0.0, 17.125], '0050': [None, -13.5]})
+    legacy = tmp_path / 'plain.parquet'
+    pq.write_table(value, legacy)
+    result = write_partitioned_table(value, tmp_path / 'datasets/history.parquet',
+        period='rows', date_column=None, partition_rows=1,
+        source_identity={'provider': 'finlab', 'dataset': key})
+    path = Path(result['immutable_manifest'])
+    receipt = {'storage_contract_version': 3, 'dataset': key,
+        'status': 'downloaded_unverified_for_pit', 'rows': 2, 'rows_with_values': 2,
+        'field_columns': 2, 'non_null_values': 3, 'source_index_columns': ['source_index'],
+        'parquet_path': str(path.relative_to(tmp_path)), 'parquet_size_bytes': path.stat().st_size,
+        'sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'publication_time_status': 'not_verified'}
+    receipt_path = tmp_path / 'receipts' / (safe_stem(key) + '.json')
+    receipt_path.parent.mkdir();receipt_path.write_text(json.dumps(receipt))
+    assert read_receipt_bound_source(tmp_path, key, receipt_path) == (path, receipt)
+    assert has_local_download(key, tmp_path)
+    assert record_measure(path, receipt)['count'] == 3
+    projected = read_source_frame(path, columns=['source_index', '2330'])
+    assert projected.columns == ['source_index', '2330']
+    assert np.signbit(projected['2330'].to_numpy()[0])
+    sessions = [date(2026, 11, n) for n in (9, 10, 11, 12)]
+    plain, _ = normalize_source(legacy, key, sessions, ['2330', '0050'])
+    incremental, _ = normalize_source(path, key, sessions, ['2330', '0050'])
+    assert incremental.equals(plain)
+    source = ParquetSource(path)
+    with local_plan_reads():
+        assert has_local_download(key, tmp_path)
+        source.members[0].chmod(0o644)
+        source.members[0].write_bytes(b'corrupt part; immutable head unchanged')
+        assert has_local_download(key, tmp_path)
+    assert not has_local_download(key, tmp_path)
+    with pytest.raises(ValueError, match='member proof'):
+        read_receipt_bound_source(tmp_path, key, receipt_path)
+
+
 @pytest.mark.parametrize('period,expected', [
     ('year', [('2024', 0, 2), ('2025', 2, 1)]),
     ('month', [('2024-01', 0, 1), ('2024-12', 1, 1), ('2025-01', 2, 1)]),
@@ -222,22 +318,26 @@ def test_general_collector_commits_qualified_volume_layout_without_rewriting_old
         first = fetch_one(key, tmp_path)
         unchanged = fetch_one(key, tmp_path)
     path = tmp_path / first['parquet_path']
-    assert pq.ParquetFile(path).metadata.num_row_groups == 2
-    assert first['parquet_storage_layout'] == {
-        'contract': 'finlab_observed_wide_history_byte_planes_v1',
-        'row_group_size': 4096, 'use_dictionary': False, 'use_byte_stream_split': True,
-        'raw_values_or_processing_contract_changed': False,
-    }
+    from stockagent.data.partitioned_parquet import ParquetSource
+    with ParquetSource(path) as snapshot:
+        assert snapshot.rows == 4097
+        assert len(snapshot.members) == 9
+    assert first['storage_format'] == 'ordered_row_parts_parquet_v1'
+    assert unchanged['new_payload_bytes'] == 0
     assert first['volume_units']['canonical_unit'] == 'shares'
     assert unchanged['sha256'] == first['sha256'] and unchanged['last_check_result'] == 'unchanged'
     original_bytes = path.read_bytes()
     with patch('finlab.data.get', return_value=source.iloc[:-1]):
         previous = fetch_one(key, tmp_path)
-    assert pq.ParquetFile(tmp_path / previous['parquet_path']).metadata.num_row_groups == 1
+    with ParquetSource(tmp_path / previous['parquet_path']) as snapshot:
+        assert snapshot.rows == 4096
+    assert previous['reused_rows'] == 4096
+    assert previous['written_rows'] == 0
     assert (tmp_path / 'versions' / safe_stem(key) / (first['sha256'] + '.json')).is_file()
     assert path.read_bytes() == original_bytes
     expected, _ = serialize_provider_frame(source)
-    assert pq.read_table(path).equals(expected, check_metadata=False)
+    with ParquetSource(path) as snapshot:
+        assert snapshot.read().equals(expected, check_metadata=False)
 
 
 def test_minute_validator_rejects_sub_microsecond_alignment():

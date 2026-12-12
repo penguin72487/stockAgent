@@ -14,6 +14,11 @@ from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import source_is_file
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -37,7 +42,11 @@ from downloader.shioaji_daily_calendar import (
 from stockagent.live.shioaji_traffic_ledger import record_avoided_query, shioaji_query
 from stockagent.live.shioaji_schedule import (
     HISTORICAL_MAX_TRAFFIC_FRACTION,
+    TrafficBudgetReached,
+    TrafficUsageUnavailable,
+    admit_historical_traffic,
     historical_query_is_protected,
+    validate_historical_traffic_fraction,
 )
 
 
@@ -53,10 +62,6 @@ LOCAL_MINUTE_TERMINAL_STATUSES = {
     *LOCAL_MINUTE_AVAILABLE_STATUSES,
     "contract_unavailable",
 }
-
-
-class TrafficBudgetReached(RuntimeError):
-    """Raised after a successful usage check reaches the configured budget."""
 
 
 @dataclass(slots=True, frozen=True)
@@ -251,7 +256,7 @@ def _load_local_minute_catalog(
         raise RuntimeError(
             f"local minute summary failed checks {failed}: {summary_path}"
         )
-    if not report_path.is_file():
+    if not source_is_file(report_path):
         raise FileNotFoundError(f"local minute report is missing: {report_path}")
     report_frame = pl.read_csv(report_path, infer_schema_length=0)
     required = {"symbol", "status"}
@@ -321,7 +326,7 @@ def _receipt_valid(
     output_path = Path(str(output.get("path", "")))
     try:
         return (
-            output_path.is_file()
+            source_is_file(output_path)
             and int(output.get("size", -1)) == int(output_path.stat().st_size)
             and str(output.get("sha256", "")) == _sha256(output_path)
         )
@@ -331,7 +336,7 @@ def _receipt_valid(
 
 def _load_universe(root: Path) -> list[UniverseRow]:
     manifest_path = root / "symbols.csv"
-    if not manifest_path.is_file():
+    if not source_is_file(manifest_path):
         raise FileNotFoundError(
             f"TW public symbol manifest is missing: {manifest_path}"
         )
@@ -347,7 +352,7 @@ def _load_universe(root: Path) -> list[UniverseRow]:
             continue
         symbol = str(item.get("code") or "").strip().upper()
         base_path = root / f"{symbol}_features.parquet"
-        if not base_path.is_file():
+        if not source_is_file(base_path):
             raise FileNotFoundError(f"base symbol parquet is missing: {base_path}")
         rows.append(
             UniverseRow(
@@ -562,7 +567,7 @@ def aggregate_daily(frame: pl.DataFrame, *, name: str) -> pl.DataFrame:
 
 
 def _positive_volume_dates(path: Path, start: date, end: date) -> set[date]:
-    frame = pl.read_parquet(path, columns=["date", "Trading_Volume"]).with_columns(
+    frame = read_source_parquet(path, columns=["date", "Trading_Volume"]).with_columns(
         pl.col("date").cast(pl.Date, strict=False),
         pl.col("Trading_Volume").cast(pl.Float64, strict=False),
     )
@@ -577,11 +582,14 @@ def _positive_volume_dates(path: Path, start: date, end: date) -> set[date]:
 
 
 def _usage_values(api: Any) -> tuple[int, int]:
-    usage = api.usage()
-    used = int(getattr(usage, "bytes"))
-    limit = int(getattr(usage, "limit_bytes"))
+    try:
+        usage = api.usage()
+        used = int(getattr(usage, "bytes"))
+        limit = int(getattr(usage, "limit_bytes"))
+    except Exception as exc:
+        raise TrafficUsageUnavailable("Shioaji traffic sample unavailable") from exc
     if used < 0 or limit <= 0:
-        raise RuntimeError(f"invalid Shioaji usage response: used={used} limit={limit}")
+        raise TrafficUsageUnavailable("Shioaji traffic sample invalid")
     return used, limit
 
 
@@ -593,14 +601,12 @@ def _taiwan_market_hours_now() -> bool:
 
 
 def _check_traffic_budget(api: Any, *, max_fraction: float) -> tuple[int, int]:
-    used, limit = _usage_values(api)
-    ceiling = int(limit * max_fraction)
-    if used >= ceiling:
-        raise TrafficBudgetReached(
-            f"Shioaji daily traffic fraction reached: used={used} limit={limit} "
-            f"ceiling={ceiling}"
-        )
-    return used, limit
+    validate_historical_traffic_fraction(max_fraction)
+    return _admit_traffic_budget(_usage_values(api), max_fraction=max_fraction)
+
+
+def _admit_traffic_budget(usage: tuple[int, int] | None, *, max_fraction: float) -> tuple[int, int]:
+    return admit_historical_traffic(usage, max_fraction=max_fraction)
 
 
 def _contract_for_symbol(api: Any, row: UniverseRow) -> tuple[Any | None, float, str]:
@@ -636,7 +642,13 @@ def _query_chunk(
     retry_backoff: float,
     expected_dates: set[date],
     rate_limiter: SharedRateLimiter,
+    max_traffic_fraction: float = HISTORICAL_MAX_TRAFFIC_FRACTION,
 ) -> pl.DataFrame:
+    max_traffic_fraction = validate_historical_traffic_fraction(max_traffic_fraction)
+
+    def admit_usage(sample):
+        admit_historical_traffic(sample, max_fraction=max_traffic_fraction)
+
     last_error: Exception | None = None
     for attempt in range(max(0, retries) + 1):
         try:
@@ -651,6 +663,7 @@ def _query_chunk(
                     "start": start.isoformat(),
                     "end": end.isoformat(),
                 },
+                admit_usage=admit_usage,
             ) as set_ledger_result:
                 payload = api.kbars(
                     contract=contract,
@@ -673,6 +686,8 @@ def _query_chunk(
                     f"sessions for {row.symbol}: {missing_dates[:10]}"
                 )
             return frame
+        except (TrafficBudgetReached, TrafficUsageUnavailable):
+            raise
         except Exception as exc:  # API exceptions vary by SDK/runtime version.
             last_error = exc
             if attempt >= max(0, retries):
@@ -723,14 +738,14 @@ def _cached_minute_chunk(
         expected_sha = str(entry.get("data_sha256") or "")
         try:
             if (
-                not data_path.is_file()
+                not source_is_file(data_path)
                 or not expected_sha
                 or _sha256(data_path) != expected_sha
             ):
                 return None
             frames.append(
                 with_stock_share_volume(
-                    pl.read_parquet(data_path).filter(
+                    read_source_parquet(data_path).filter(
                         (pl.col("date") >= pl.lit(start)) & (pl.col("date") <= pl.lit(end))
                     ),
                     tolerance=VOLUME_NOTIONAL_TOLERANCE,
@@ -773,7 +788,7 @@ def _aggregate_symbol_from_receipts(
             raise RuntimeError(f"missing complete Shioaji receipt: {receipt_path}")
         source_minute_rows += int(payload.get("source_minute_rows", 0))
         if payload["status"] == "ok":
-            frames.append(pl.read_parquet(daily_chunk_path))
+            frames.append(read_source_parquet(daily_chunk_path))
     daily = (
         pl.concat(frames, how="vertical_relaxed").sort("date")
         if frames
@@ -871,7 +886,7 @@ def _completed_daily_result(
         and summary.get("requested_end") == requested_end.isoformat()
         and int(summary.get("chunks", -1)) == len(chunks)
         and isinstance(output, dict)
-        and daily_path.is_file()
+        and source_is_file(daily_path)
         and int(output.get("size", -1)) == int(daily_path.stat().st_size)
         and str(output.get("sha256", "")) == _sha256(daily_path)
         and local_lineage_ok
@@ -960,12 +975,12 @@ def _verified_minute_symbol_frame(
         data_path = Path(str(data_path_text))
         expected_sha = str(entry.get("data_sha256") or "")
         if (
-            not data_path.is_file()
+            not source_is_file(data_path)
             or not expected_sha
             or _sha256(data_path) != expected_sha
         ):
             raise RuntimeError(f"minute chunk checksum mismatch: {data_path}")
-        frame = pl.read_parquet(data_path).filter(
+        frame = read_source_parquet(data_path).filter(
             (pl.col("date") >= pl.lit(requested_start))
             & (pl.col("date") <= pl.lit(requested_end))
         )
@@ -1095,7 +1110,7 @@ def _incremental_local_daily_plan(
         and int(summary.get("source_minute_chunks_verified", -1)) == len(old_chunks)
         and isinstance(old_output, dict)
         and old_output.get("path") == str(daily_path)
-        and daily_path.is_file()
+        and source_is_file(daily_path)
         and int(old_output.get("size", -1)) == daily_path.stat().st_size
         and old_output.get("sha256") == _sha256(daily_path)
     ):
@@ -1133,7 +1148,7 @@ def _incremental_local_daily_plan(
         removed_rows = sum(int(entry["rows"]) for entry in old_chunks[first_changed:])
         if removed_rows > old_source_rows:
             return None
-        old_daily = pl.read_parquet(daily_path)
+        old_daily = read_source_parquet(daily_path)
         if old_daily.height != old_daily_rows or old_daily.is_empty():
             return None
         if (
@@ -1274,7 +1289,7 @@ def _upgrade_local_daily_calendar(
         and date.fromisoformat(str(manifest["requested_end"])) >= end
     ):
         return None
-    daily = pl.read_parquet(path)
+    daily = read_source_parquet(path)
     if not (
         daily.height == previous.daily_rows
         and not daily.is_empty()
@@ -1326,7 +1341,7 @@ def _run_local_materialization(
     progress_path = args.output_dir / "progress.json"
     started = time.monotonic()
     for symbol_index, row in enumerate(selected, start=1):
-        base_dates = pl.read_parquet(row.base_path, columns=["date"]).get_column("date")
+        base_dates = read_source_parquet(row.base_path, columns=["date"]).get_column("date")
         first_public_date = base_dates.min()
         last_public_date = base_dates.max()
         if last_public_date < start:
@@ -1399,7 +1414,7 @@ def _run_local_materialization(
         manifest_path = (
             args.minute_cache_root / "symbols" / f"{row.symbol}.manifest.json"
         )
-        manifest_sha = _sha256(manifest_path) if manifest_path.is_file() else ""
+        manifest_sha = _sha256(manifest_path) if source_is_file(manifest_path) else ""
         completed = _completed_daily_result(
             args.output_dir,
             row,
@@ -1716,8 +1731,7 @@ def main() -> None:
         )
     if start > end:
         raise ValueError("--start-date must not be after --end-date")
-    if not 0.0 < float(args.max_traffic_fraction) < 1.0:
-        raise ValueError("--max-traffic-fraction must be between 0 and 1")
+    validate_historical_traffic_fraction(args.max_traffic_fraction)
     if args.request_interval is not None and float(args.request_interval) < 0.0:
         raise ValueError("--request-interval must be >= 0")
     request_interval = resolve_request_interval(
@@ -1753,7 +1767,7 @@ def main() -> None:
                     iter_date_chunks(
                         max(
                             start,
-                            pl.read_parquet(item.base_path, columns=["date"])[
+                            read_source_parquet(item.base_path, columns=["date"])[
                                 "date"
                             ].min(),
                         ),
@@ -1880,16 +1894,13 @@ def main() -> None:
         )
     except TrafficBudgetReached as exc:
         stopped_for_traffic = True
-        try:
-            traffic = _usage_values(api)
-        except Exception:
-            pass
+        traffic = exc.usage
         try:
             api.logout()
         finally:
             # Preserve the previous resumable full report when a same-day rerun
             # starts after the quota reserve has already been reached.
-            if not (args.output_dir / "download_summary.json").is_file():
+            if not source_is_file(args.output_dir / "download_summary.json"):
                 _write_summary(
                     args.output_dir,
                     args=args,
@@ -1910,7 +1921,7 @@ def main() -> None:
             force=True,
         )
         for symbol_index, row in enumerate(selected, start=1):
-            base_dates = pl.read_parquet(row.base_path, columns=["date"]).get_column(
+            base_dates = read_source_parquet(row.base_path, columns=["date"]).get_column(
                 "date"
             )
             symbol_start = max(start, base_dates.min())
@@ -1993,10 +2004,6 @@ def main() -> None:
                     )
                     cache_reused = minute_frame is not None
                     if minute_frame is None:
-                        traffic = _check_traffic_budget(
-                            api,
-                            max_fraction=float(args.max_traffic_fraction),
-                        )
                         minute_frame = _query_chunk(
                             api,
                             contract,
@@ -2009,6 +2016,7 @@ def main() -> None:
                             retry_backoff=float(args.retry_backoff),
                             expected_dates=expected_dates,
                             rate_limiter=rate_limiter,
+                            max_traffic_fraction=float(args.max_traffic_fraction),
                         )
                     else:
                         record_avoided_query(
@@ -2083,6 +2091,7 @@ def main() -> None:
                 )
             except TrafficBudgetReached as exc:
                 stopped_for_traffic = True
+                traffic = exc.usage
                 results.append(
                     SymbolResult(
                         symbol=row.symbol,

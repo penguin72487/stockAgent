@@ -70,7 +70,7 @@ def test_compactor_copies_only_complete_source_audits(tmp_path, monkeypatch):
     monkeypatch.setattr(snapshot,'available_memory',lambda:10**12)
     _publish_tasks(tmp_path,['aa','bb'])
     args = [*_incremental_args(tmp_path),'--memory-source-audit']
-    assert c.run(args)==0
+    assert c.run([*args,'--force-full-source-audit'])==0
     attempt_path = tmp_path/'_state/l1_compaction_attempt_latest.json'
     assert json.loads(attempt_path.read_bytes())['source_sql_snapshot']['state']=='complete_snapshot_query'
     assert c.run(args)==0

@@ -148,18 +148,28 @@ def test_audit_cache_miss_builds_the_original_canonical_key(tmp_path, monkeypatc
     assert observed == [{**_panel_kwargs(cfg, external, resolve_projection=False), "panel_cache_root": root}]
 
 
-def test_audit_explicitly_reports_an_uncached_capacity_deferred_build(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("reason", "origin", "measurements"), [
+    ("physical_backing_reserve", "built_uncached_physical_reserve",
+     {"physical_free_bytes": 12, "required_bytes_including_reserve": 15}),
+    ("capacity_exhausted", "built_uncached_capacity_exhausted",
+     {"capacity_bytes": 100, "external_usage_bytes": 97, "maximum_growth_bytes": 12, "required_bytes": 111}),
+    ("filesystem_headroom_exhausted", "built_uncached_filesystem_headroom_exhausted",
+     {"available_bytes": 20, "reserved_and_requested_growth_bytes": 10, "minimum_free_bytes": 15}),
+])
+def test_audit_explicitly_reports_an_uncached_capacity_deferred_build(tmp_path, monkeypatch, reason, origin, measurements):
     stocks, external, cfg = _fixture(tmp_path)
     sentinel = object()
     monkeypatch.setattr(audit, "load_cached_panel", lambda *a, **kw: None)
     def build(*args, **kwargs):
         assert kwargs['allow_cache_write_deferred'] is True
-        kwargs['on_cache_write_deferred']({'reason': 'physical_backing_reserve'})
+        kwargs['on_cache_write_deferred']({"reason": reason, **measurements, "path": str(stocks)})
         return sentinel
     monkeypatch.setattr(audit, 'build_panel', build)
-    actual, origin = audit._load_or_build_panel(cfg, stocks, external,
-        build_if_missing=True, allow_uncached_panel_on_capacity=True)
-    assert actual is sentinel and origin == 'built_uncached_physical_reserve'
+    evidence = {}
+    actual, source = audit._load_or_build_panel(cfg, stocks, external,
+        build_if_missing=True, allow_uncached_panel_on_capacity=True, cache_write_evidence=evidence)
+    assert actual is sentinel and source == origin
+    assert evidence == {"status": "deferred", "reason": reason, "allocation_admitted": False, **measurements}
 
 
 def test_preopen_audit_keeps_strict_checks_with_optional_capacity_cache(tmp_path):
@@ -170,14 +180,15 @@ def test_preopen_audit_keeps_strict_checks_with_optional_capacity_cache(tmp_path
     assert '--require-live-selected-features' in command
 
 
-def test_optional_cache_deferral_keeps_every_panel_value_and_reserve(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reason", ["physical_backing_reserve", "capacity_exhausted", "filesystem_headroom_exhausted"])
+def test_optional_cache_deferral_keeps_every_panel_value_and_reserve(tmp_path, monkeypatch, reason):
     from stockagent.data_sync.completed_forward_capacity import CapacityDeferred
     stocks, external, cfg = _fixture(tmp_path)
     cfg.data.feature_include, cfg.data.feature_exclude = ["twpub_keep"], []
     kwargs = _panel_kwargs(cfg, external, resolve_projection=False)
     expected = build_panel(stocks, panel_cache_root=tmp_path/'baseline', **kwargs)
     def deferred(*_args, **_kwargs):
-        raise CapacityDeferred('physical_backing_reserve')
+        raise CapacityDeferred(reason)
     monkeypatch.setattr(panel_module, '_save_panel_cache', deferred)
     notices = []
     actual = build_panel(stocks, panel_cache_root=tmp_path/'uncached', **kwargs,
@@ -187,7 +198,7 @@ def test_optional_cache_deferral_keeps_every_panel_value_and_reserve(tmp_path, m
     assert expected.content_fingerprints is not None and actual.content_fingerprints is None
     _assert_panel_bits(replace(expected, content_fingerprints=None), actual)
     assert len(notices) == 1 and notices[0]['allocation_admitted'] is False
-    assert notices[0]['reason'] == 'physical_backing_reserve'
+    assert notices[0]['reason'] == reason
     with pytest.raises(CapacityDeferred):
         build_panel(stocks, panel_cache_root=tmp_path/'required', **kwargs)
 

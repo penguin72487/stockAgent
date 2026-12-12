@@ -103,4 +103,4 @@ def test_general_table_progress_never_claims_minute_history_is_complete():
     view = render("renderWorkload", {"state": "available", "transfer": {"ratio": 1},
         "actionable_complete": True, "blocked_count": 1})
     assert "一般表" in view["volume-progress-label"]["text"] and "分鐘另列" in view["volume-progress-label"]["text"]
-    assert view["download-global-eta"]["text"] == "一般表本輪已查核；另有 1 個來源問題"
+    assert view["download-global-eta"]["text"] == "一般表本輪已查核，另有 1 個來源問題"

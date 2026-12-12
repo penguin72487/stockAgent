@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 import hashlib
 import json
 import os
@@ -81,8 +81,12 @@ def test_unknown_bridge_outcome_is_evidence_not_a_fake_empty_partition(tmp_path,
     assert _checked_this_cycle(attempt, 'attempted_at_utc', datetime.now(UTC))
 
 
-@pytest.mark.parametrize('workspace_mode', [False, True])
-def test_isolated_sdk_bridge_writes_a_native_receipt_without_login(tmp_path, workspace_mode):
+@pytest.mark.parametrize('workspace_mode,days', [
+    (False, ['2016-11-08']),
+    (True, ['2016-11-08']),
+    (True, ['2016-11-08', '2016-11-09', '2016-11-10']),
+])
+def test_isolated_sdk_bridge_writes_native_receipts_without_login(tmp_path, workspace_mode, days):
     """Exercise the real versioned bridge; the provider response is a local fixture."""
     overlay = adapter.validated_overlay(Path('data_finlab'))
     if overlay is None:
@@ -91,11 +95,13 @@ def test_isolated_sdk_bridge_writes_a_native_receipt_without_login(tmp_path, wor
     env = dict(os.environ)
     env['PYTHONPATH'] = os.pathsep.join((str(overlay.resolve()), str(repo)))
     env['PYTHONDONTWRITEBYTECODE'] = '1'
+    env['FINLAB_TEST_DAYS'] = json.dumps(days)
     env['FINLAB_TEST_WORKSPACE'] = str(tmp_path / 'intraday/objects/futures-workspace-v1') if workspace_mode else ''
     if workspace_mode:
         Path(env['FINLAB_TEST_WORKSPACE']).mkdir(parents=True)
     fixture = r'''
 import os
+import json
 from pathlib import Path
 import pandas as pd
 from finlab import data
@@ -105,18 +111,22 @@ if os.environ['FINLAB_TEST_WORKSPACE']:
     from stockagent.data_sync import workspace_volume
     workspace_volume.FINLAB_FUTURES_ALIAS = Path(os.environ['FINLAB_TEST_WORKSPACE'])
     workspace_volume.check_finlab_futures = lambda: {'target': os.environ['FINLAB_TEST_WORKSPACE']}
+days = json.loads(os.environ['FINLAB_TEST_DAYS'])
+calls = []
 def get(key, **kwargs):
     assert key == 'tw_futures_minute:I5F_201611'
-    assert kwargs['start'] == kwargs['end'] == '2016-11-08'
+    assert not calls
+    calls.append(key)
+    assert (kwargs['start'], kwargs['end']) == (days[0], days[-1])
     assert kwargs['force_download'] is False
     # The canonical Parquet plus receipt is the retained object. The isolated
     # child must not make a second copy in the SDK's default disk cache.
     assert isinstance(context._default_context._storage, data.CacheStorage)
     result = pd.DataFrame({
-        'stock_id': ['I5F_201611'], 'trade_date': ['2016-11-08'],
-        'timestamp': pd.to_datetime(['2016-11-08T08:45:00+08:00']),
-        'session': ['regular'], 'open': [100.], 'high': [100.],
-        'low': [100.], 'close': [100.], 'volume': [1],
+        'stock_id': 'I5F_201611', 'trade_date': days,
+        'timestamp': pd.to_datetime([f'{day}T08:45:00+08:00' for day in days]),
+        'session': 'regular', 'open': 100., 'high': 100.,
+        'low': 100., 'close': 100., 'volume': 1,
     })
     result.attrs['volume_scope'] = 'outright_only'
     return result
@@ -124,21 +134,90 @@ data.get = get
 raise SystemExit(bridge.main())
 '''
     payload = {'root': str(tmp_path), 'key': 'tw_futures_minute:I5F_201611',
-               'day': '2016-11-08', 'session': {'session_id': 'private-fixture'},
+               'session': {'session_id': 'private-fixture'},
                'futures_workspace': workspace_mode}
+    payload.update({'days': days} if len(days) > 1 else {'day': days[0]})
     result = subprocess.run([sys.executable, '-B', '-c', fixture], input=json.dumps(payload),
                             capture_output=True, text=True, cwd=repo, env=env, timeout=30)
     assert result.returncode == 0, result.stderr
     assert 'private-fixture' not in result.stdout + result.stderr
-    assert json.loads(result.stdout) == {'sdk_version': '2.2.18', 'status': 'downloaded_unverified_for_pit'}
+    status = {'status': 'downloaded_unverified_for_pit'}
+    expected = {'outcomes': {day: status for day in days}} if len(days) > 1 else status
+    assert json.loads(result.stdout) == {'sdk_version': '2.2.18', **expected}
     from scripts.download_finlab_intraday import _partition_paths
-    receipt = json.loads(_partition_paths(tmp_path, payload['key'], date(2016, 11, 8))[0].read_text())
-    assert receipt['rows'] == 1 and receipt['source_sdk_version'] == '2.2.18'
-    assert receipt['publication_time_status'] == 'not_verified_for_training'
-    assert (tmp_path / receipt['parquet_path']).exists()
-    if workspace_mode:
-        assert receipt['storage_contract'] == 'finlab_futures_workspace_objects_v1'
-        assert (tmp_path / receipt['parquet_path']).parent == Path(env['FINLAB_TEST_WORKSPACE'])
+    for day in days:
+        receipt = json.loads(_partition_paths(tmp_path, payload['key'], date.fromisoformat(day))[0].read_text())
+        assert receipt['rows'] == 1 and receipt['source_sdk_version'] == '2.2.18'
+        assert receipt['publication_time_status'] == 'not_verified_for_training'
+        assert (tmp_path / receipt['parquet_path']).exists()
+        if workspace_mode:
+            assert receipt['storage_contract'] == 'finlab_futures_workspace_objects_v1'
+            assert (tmp_path / receipt['parquet_path']).parent == Path(env['FINLAB_TEST_WORKSPACE'])
+
+
+def test_futures_range_preserves_exact_not_ready_and_reschedules_other_dates(tmp_path, monkeypatch):
+    from finlab import data
+    from scripts import download_finlab_intraday as native
+
+    key = 'tw_futures_minute:I5F_201611'
+    days = [date(2016, 11, 8), date(2016, 11, 9), date(2016, 11, 10)]
+    monkeypatch.setattr(native, '_futures_workspace_objects', lambda *_: tmp_path)
+    calls = []
+
+    def get(key, **kwargs):
+        calls.append((key, kwargs['start'], kwargs['end']))
+        raise RuntimeError("not_ready: missing dates ['2016-11-09']")
+
+    monkeypatch.setattr(data, 'get', get)
+    result = native.fetch_futures_range(tmp_path, key, days)
+    assert calls == [(key, '2016-11-08', '2016-11-10')]
+    assert result['2016-11-09'] == {'failure': 'partition_not_ready'}
+    assert result['2016-11-08'] == result['2016-11-10'] == {'failure': 'provider_error'}
+    receipt, attempt = native._partition_paths(tmp_path, key, days[0])
+    assert not receipt.exists()
+    assert json.loads(attempt.read_bytes())['provider_code'] == 'futures_window_single_retry'
+    assert native._checked_this_cycle(attempt, 'attempted_at_utc', datetime.now(UTC))
+    assert not native._checked_this_cycle(attempt, 'attempted_at_utc', datetime.now(UTC) + timedelta(seconds=61))
+
+
+def test_futures_range_joins_friday_and_monday_without_recording_skipped_dates(tmp_path, monkeypatch):
+    from finlab import data
+    from scripts import download_finlab_intraday as native
+
+    friday, monday = date(2018, 12, 21), date(2018, 12, 24)
+    key = 'tw_futures_minute:I5F_201901'
+    monkeypatch.setattr(native, '_futures_workspace_objects', lambda *_: tmp_path)
+
+    def get(dataset, *, start, end, **kwargs):
+        assert (dataset, start, end) == (key, str(friday), str(monday))
+        raise RuntimeError("not_ready: missing dates ['2018-12-22', '2018-12-24']")
+
+    monkeypatch.setattr(data, 'get', get)
+    assert native.fetch_futures_range(tmp_path, key, [monday, friday]) == {
+        str(friday): {'failure': 'provider_error'}, str(monday): {'failure': 'partition_not_ready'}}
+    assert not native._partition_paths(tmp_path, key, date(2018, 12, 22))[1].exists()
+    with pytest.raises(ValueError, match='unrequested weekday'):
+        native.fetch_futures_range(tmp_path, key, [friday, date(2018, 12, 25)])
+
+
+def test_futures_range_child_interruption_preserves_committed_daily_receipts_and_failures(tmp_path, monkeypatch):
+    from scripts import download_finlab_intraday as native
+
+    key = 'tw_futures_minute:I5F_201611'
+    days = [date(2016, 11, 8), date(2016, 11, 9), date(2016, 11, 10)]
+
+    def stopped(root, key, query, **kwargs):
+        assert query == {'days': [day.isoformat() for day in days]}
+        atomic_write_json(native._partition_paths(root, key, days[0])[0], {
+            'dataset': key, 'trade_date': days[0].isoformat(), 'status': 'verified_no_trade', 'rows': 0})
+        native.record_failed_partition(root, key, days[1], RuntimeError('not_ready: exact day'))
+        return {}
+
+    monkeypatch.setattr(adapter, '_bridge_reply', stopped)
+    outcomes = adapter.fetch_futures_range_with_owner_session(tmp_path, key, days, overlay=tmp_path)
+    assert outcomes[days[0]]['receipt']['status'] == 'verified_no_trade'
+    assert outcomes[days[1]] == {'failure': 'partition_not_ready'}
+    assert outcomes[days[2]] == {'failure': 'source_outcome_unknown'}
 
 
 @pytest.mark.parametrize('failure_phase', ['before_source', 'after_source'])

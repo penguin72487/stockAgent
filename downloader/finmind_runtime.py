@@ -15,13 +15,30 @@ import time
 from typing import Any, Callable, Iterable
 
 from downloader.artifact_io import atomic_write_json
+from downloader.finmind_pacing import live_priority_ready, runtime_identity
 from downloader.finmind_queue_indexes import deadline_index
 from downloader.finmind_scheduling import (
     TAIPEI, STOCK_OPENING_PROTECTION_END, Source, calendar_next_check,
     stock_opening_protection_deadline,
 )
+from stockagent.data_sync import source_seals
 
 LOADED_RUNTIME_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+LOADED_SOURCE_SEALS_SHA256 = hashlib.sha256(Path(source_seals.__file__).read_bytes()).hexdigest()
+
+
+def mark_running(root: Path, *, clock=lambda: datetime.now(UTC)) -> None:
+    """Invalidate an old idle lease and attest this owner's loaded pacing.
+
+    A first history cycle can run for hours before its first wait. Publish
+    process identity before entering that cycle, not only after sleeping.
+    Acquisition counts and source timestamps remain in their own receipts.
+    """
+    atomic_write_json(root / 'worker_status.json', {
+        'schema_version': 1, 'phase': 'running', 'observed_at_utc': clock().isoformat(),
+        **runtime_identity(), 'loaded_runtime_sha256': LOADED_RUNTIME_SHA256,
+        'loaded_source_seals_sha256': LOADED_SOURCE_SEALS_SHA256,
+    })
 
 
 def optimize_queue(connection: sqlite3.Connection) -> None:
@@ -156,14 +173,24 @@ def _backfill_ready(root: Path, now: datetime) -> bool:
     account = _read_metadata(shared / 'account_status.json')
     try:
         return backfill_budget(account, shared, now=now, prioritize_due=True,
-                               fixed_incremental_requests=fixed_incremental_demand(shared, now))['allowed']
+                               fixed_incremental_requests=fixed_incremental_demand(shared, now),
+                               priority_pacing_verified=live_priority_ready(shared, now))['allowed']
     except (ValueError, OSError):
         return False
+
+
+def _credential_generation():
+    try:
+        stamp = Path(__file__).resolve().parents[1].joinpath('.env').stat()
+        return stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns
+    except OSError:
+        return None
 
 
 def wait_for_next_cycle(root: Path, result: dict[str, Any], seconds: float, *,
                         sources: Iterable[Source] = (), snapshot_hours: tuple[int, ...] = (),
                         wake_if: Callable[[], bool] | None = None,
+                        idle_work: Callable[[float], bool] | None = None,
                         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
                         sleep: Callable[[float], None] = time.sleep,
                         monotonic: Callable[[], float] = time.monotonic) -> None:
@@ -193,7 +220,8 @@ def wait_for_next_cycle(root: Path, result: dict[str, Any], seconds: float, *,
             deadline = min(deadline, max(now + timedelta(seconds=1), calendar_next_check(root, now)))
         delay = max(0.0, (deadline - now).total_seconds()) if deadline is not None else 0.0
     else:
-        delay = (seconds if seconds == 0 or result.get('state') in {'rate_limited', 'ip_banned', 'queue_busy', 'disk_guard'} else
+        delay = (seconds if seconds == 0 or result.get('state') in {'rate_limited', 'ip_banned', 'queue_busy', 'disk_guard',
+                                                                   'not_entitled', 'invalid_token', 'invalid_request', 'account_unverified'} else
                  next_cycle_delay(root, now, seconds, sources=sources, snapshot_hours=snapshot_hours))
     until = now + timedelta(seconds=delay)
     if opening_wait:
@@ -202,24 +230,45 @@ def wait_for_next_cycle(root: Path, result: dict[str, Any], seconds: float, *,
             'until_utc': until.isoformat(), 'calendar_recheck_seconds': 30,
         }}), flush=True)
     stop = monotonic() + delay
+    watching_credentials = result.get('state') in {'invalid_token', 'account_unverified', 'not_entitled'}
+    credentials = _credential_generation() if watching_credentials else None
     while (remaining := stop - monotonic()) > 0:
         atomic_write_json(root / 'worker_status.json', {
             'schema_version': 1, 'phase': 'waiting', 'reason': result.get('state'),
+            **runtime_identity(),
             'loaded_runtime_sha256': LOADED_RUNTIME_SHA256,
+            'loaded_source_seals_sha256': LOADED_SOURCE_SEALS_SHA256,
             'observed_at_utc': clock().isoformat(), 'next_check_at_utc': until.isoformat(),
             'cycle_observed_at_utc': cycle_observed,
         })
         if wake_if is not None and wake_if():
             break
+        if watching_credentials and _credential_generation() != credentials:
+            break  # The next owner cycle reads and verifies the new credentials.
         if opening_wait and stock_opening_protection_deadline(clock()) is None:
             break  # A newly verified holiday/closure must not wait until 09:10.
         priority_wait = result.get('state') == 'incremental_reserve'
         if priority_wait and _backfill_ready(root, clock()):
             break
+        if idle_work is not None and not opening_wait:
+            # The same account owner may convert accepted local sources while
+            # it would otherwise sleep. Never expose an idle/reload lease
+            # during a storage commit; check priority again between turns.
+            atomic_write_json(root / 'worker_status.json', {
+                'schema_version':1,'phase':'local_maintenance','reason':result.get('state'),
+                **runtime_identity(),'loaded_runtime_sha256':LOADED_RUNTIME_SHA256,
+                'loaded_source_seals_sha256': LOADED_SOURCE_SEALS_SHA256,
+                'observed_at_utc':clock().isoformat(),'next_check_at_utc':until.isoformat(),
+                'cycle_observed_at_utc':cycle_observed,
+            })
+            turn_started = monotonic()
+            worked = idle_work(min(5.0,remaining))
+            if worked and monotonic() > turn_started:
+                continue
+            remaining = stop-monotonic()
+            if remaining <= 0:
+                break
         sleep(min(5.0 if priority_wait else 30.0, remaining))
     # Invalidate the old idle lease before executing a new cycle. Existing
     # running-task status heartbeats then own acquisition liveness as before.
-    atomic_write_json(root / 'worker_status.json', {
-        'schema_version': 1, 'phase': 'running', 'observed_at_utc': clock().isoformat(),
-        'loaded_runtime_sha256': LOADED_RUNTIME_SHA256,
-    })
+    mark_running(root, clock=clock)

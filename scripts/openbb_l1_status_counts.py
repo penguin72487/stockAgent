@@ -10,7 +10,112 @@ from __future__ import annotations
 
 import sqlite3
 import json
+import hashlib
+import os
+import time
 from typing import MutableMapping, Sequence
+
+from scripts import openbb_l1_source_journal as source_journal
+
+
+TASK_COUNT_KEY = 'l1_task_endpoint_counts_v1'
+TASK_COUNT_POLICY = 'openbb_l1_unchanged_task_journal_counts_v1'
+TASK_COUNT_MAX_AGE_NS = 24 * 60 * 60 * 1_000_000_000
+
+
+def _task_count_marker(connection):
+    """Bind all count inputs without treating unrelated DB writes as changes."""
+    if connection.execute("SELECT 1 FROM sqlite_temp_schema WHERE name IN "
+                          "('tasks','archive_meta','l1_source_task_changes') LIMIT 1").fetchone():
+        raise ValueError('temporary count source')
+    expected = {**source_journal._TRIGGERS,
+                source_journal.PLAN_COUNT_TRIGGER: source_journal.PLAN_COUNT_SQL}
+    actual = {row[0]: source_journal._canonical_sql(row[1]) for row in connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' AND name IN ("
+        + ','.join('?' for _ in expected) + ')', tuple(expected))}
+    if actual != {name: source_journal._canonical_sql(sql) for name, sql in expected.items()}:
+        raise ValueError('count mutation hooks unavailable')
+    table = connection.execute("SELECT sql FROM main.sqlite_schema WHERE name=? AND type='table'",
+                               (source_journal.JOURNAL_TABLE,)).fetchone()
+    ddl = f'CREATE TABLE {source_journal.JOURNAL_TABLE} (seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL)'
+    if table is None or source_journal._canonical_sql(table[0]) != ddl:
+        raise ValueError('count mutation journal unavailable')
+    database = next(row[2] for row in connection.execute('PRAGMA database_list') if row[1] == 'main')
+    metadata = os.stat(database)
+    return [metadata.st_dev, metadata.st_ino,
+            int(connection.execute('PRAGMA main.schema_version').fetchone()[0]),
+            source_journal._latest_seq(connection)]
+
+
+def task_endpoint_counts(connection, sql, parameters, *, enabled=False, audit=None, now_ns=None,incremental=False):
+    """Reuse one exact full result only while no relevant task has changed.
+
+    The original SQL is the bootstrap and every mutation/expiry fallback. No
+    extra task index, per-task shadow table or ordinary completion write is
+    added. Archive-meta/segment writes do not invalidate an unchanged tasks
+    proof; plan-only changes feed the original journal through its optional hook.
+    """
+    if enabled and incremental:
+        from scripts.openbb_l1_task_counts import incremental_task_counts
+        return incremental_task_counts(connection,sql,parameters,audit=audit)
+    audit = {} if audit is None else audit
+    audit.update(policy=TASK_COUNT_POLICY, state='canonical_full_query', proofs_written=0)
+    marker = None
+    now_ns = time.time_ns() if now_ns is None else now_ns
+    contract = hashlib.sha256(json.dumps([sql, list(parameters)], separators=(',', ':')).encode()).hexdigest()
+    if enabled and not connection.in_transaction:
+        try:
+            marker = _task_count_marker(connection)
+            row = connection.execute('SELECT value FROM main.archive_meta WHERE key=?', (TASK_COUNT_KEY,)).fetchone()
+            envelope = json.loads(row[0]) if row else None
+            if isinstance(envelope, dict) and set(envelope) == {'body', 'sha256'}:
+                body = envelope['body']
+                if type(body) is str and hashlib.sha256(body.encode()).hexdigest() == envelope['sha256']:
+                    proof = json.loads(body)
+                    if (isinstance(proof, dict) and proof.get('policy') == TASK_COUNT_POLICY
+                            and proof.get('contract') == contract and proof.get('marker') == marker
+                            and type(proof.get('at_ns')) is int and 0 <= now_ns-proof['at_ns'] < TASK_COUNT_MAX_AGE_NS
+                            and type(proof.get('rows')) is list
+                            and all(type(r) is list and len(r) == 3 and type(r[0]) is str
+                                    and type(r[1]) is int and r[1] >= 0
+                                    and (r[2] is None or type(r[2]) is int) for r in proof['rows'])
+                            and len({r[0] for r in proof['rows']}) == len(proof['rows'])
+                            and _task_count_marker(connection) == marker):
+                        audit.update(state='unchanged_journal_reused', cutoff_seq=marker[-1])
+                        return [tuple(r) for r in proof['rows']]
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
+            marker = None
+            audit['fallback_reason'] = type(error).__name__
+    rows = [tuple(row) for row in connection.execute(sql, parameters)]
+    if marker is not None:
+        timeout = int(connection.execute('PRAGMA busy_timeout').fetchone()[0])
+        try:
+            # This optional write owns its short transaction only. A source
+            # writer between the query and checkpoint prevents reuse rather
+            # than certifying a mixed result or committing caller work.
+            connection.execute('PRAGMA busy_timeout=0')
+            with connection:
+                connection.execute('BEGIN IMMEDIATE')
+                if _task_count_marker(connection) == marker:
+                    body = json.dumps(dict(policy=TASK_COUNT_POLICY, contract=contract,
+                                           marker=marker, at_ns=now_ns, rows=rows),
+                                      separators=(',', ':'), allow_nan=False)
+                    envelope = json.dumps(dict(body=body, sha256=hashlib.sha256(body.encode()).hexdigest()),
+                                          separators=(',', ':'))
+                    columns = {row[1] for row in connection.execute('PRAGMA main.table_info(archive_meta)')}
+                    if 'updated_at' in columns:
+                        connection.execute('INSERT INTO main.archive_meta(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) '
+                            'ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at',
+                            (TASK_COUNT_KEY, envelope))
+                    else:
+                        connection.execute('INSERT INTO main.archive_meta(key,value) VALUES(?,?) '
+                            'ON CONFLICT(key) DO UPDATE SET value=excluded.value', (TASK_COUNT_KEY, envelope))
+                    audit.update(proofs_written=1, cutoff_seq=marker[-1])
+        except (OSError, ValueError, TypeError, sqlite3.Error) as error:
+            audit['checkpoint_error'] = type(error).__name__
+        finally:
+            connection.execute(f'PRAGMA busy_timeout={timeout}')
+    return rows
 
 
 MEMBER_TABLE = "l1_compaction_members"
@@ -74,11 +179,20 @@ def install_member_count_proof(connection):
             connection.execute('BEGIN IMMEDIATE')
         if not _canonical_seek_schema(connection):
             raise RuntimeError('Incremental member counts require the canonical endpoint schema')
+        cookie = int(connection.execute('PRAGMA schema_version').fetchone()[0])
+        before = dict(connection.execute('SELECT name,sql FROM sqlite_schema'))
         connection.execute(_COUNT_DDL)
         for ddl in _TRIGGERS.values():
             connection.execute(ddl)
         if not _count_schema_valid(connection):
             raise RuntimeError('OpenBB member count proof schema changed')
+        after = dict(connection.execute('SELECT name,sql FROM sqlite_schema'))
+        allowed = {COUNT_TABLE, f'sqlite_autoindex_{COUNT_TABLE}_1', *_TRIGGERS}
+        if (all(after.get(name) == ddl for name,ddl in before.items())
+                and after.keys()-before.keys() <= allowed):
+            from scripts.openbb_l1_unassigned_index import _rebind_schema_checkpoints
+            _rebind_schema_checkpoints(connection,cookie,
+                int(connection.execute('PRAGMA schema_version').fetchone()[0]))
 
 
 def _count_proof_valid(connection):

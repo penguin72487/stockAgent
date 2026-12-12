@@ -13,7 +13,8 @@ from downloader.http_transport import HttpResponse, HttpStatusError, sanitized_u
 from downloader.tej_api import TejAPIError, TejTrialAPI, connect, sanitize_account
 from downloader.tej_api_catalog import HEADERS, collect_catalog, publish_catalog
 from downloader.download_tej_api import (_advance, run_queue, seed_queue, status,
-    publish_financial_reference_fields, requeue_rejected_pages_once)
+    publish_financial_reference_fields, requeue_rejected_pages_once, repartition_expired_cursor,
+    refresh_exhausted_row_quota)
 from downloader.tej_api_ownership import FIELD_PAIRS, remaining_rectangles, record_price_coverage, EXPECTED_UNITS
 
 NOW = datetime(2026, 10, 4, 2, tzinfo=UTC)
@@ -156,6 +157,78 @@ def test_unconfirmed_midnight_does_not_release_reserved_quota(tmp_path):
     assert status(api)["quota"]["rows_remaining"] == 50_000
 
 
+def _fresh_daily_account(api, observed, *, source_stat=None, rows=0, calls=0):
+    account_info=account(todayRows=rows,todayReqCount=calls,
+        lastStatTime=int((source_stat or observed).timestamp()*1000))
+    clean=sanitize_account(account_info,now=observed)
+    with closing(connect(api.root)) as con,con:
+        con.execute("INSERT OR REPLACE INTO meta VALUES('account',?)",(json.dumps(clean),))
+
+
+def test_fresh_official_daily_counter_releases_previous_day_only(tmp_path):
+    api=client(tmp_path);previous=NOW-timedelta(hours=12)
+    with closing(connect(api.root)) as con,con:
+        con.execute("INSERT INTO requests VALUES(?,?,?,?,?,?)",
+                    ('a'*32,api._account_id,previous.timestamp(),50_000,50_000,'received'))
+    _fresh_daily_account(api,NOW,source_stat=NOW-timedelta(seconds=1))
+    budget=status(api)['quota']
+    assert budget['rows_remaining']==50_000 and budget['calls_used']==1
+    assert budget['reset_basis']=='fresh_source_daily_counter_plus_local_calendar_guard'
+    api.now=lambda:NOW+timedelta(seconds=1)
+    api._claim(10_000)
+    assert status(api)['quota']['rows_remaining']==40_000
+
+
+@pytest.mark.parametrize('kind',['unknown','reserved','stale_snapshot','stale_clock','old_snapshot_day','data_after_stat'])
+def test_unverified_counter_never_releases_rolling_reservation(tmp_path,kind):
+    api=client(tmp_path);previous=NOW-timedelta(hours=12)
+    state=kind if kind in {'unknown','reserved'} else 'received'
+    if state=='unknown':state='unknown_transport_outcome'
+    with closing(connect(api.root)) as con,con:
+        con.execute("INSERT INTO requests VALUES(?,?,?,?,?,?)",('a'*32,api._account_id,
+            (NOW-timedelta(seconds=1) if kind=='data_after_stat' else previous).timestamp(),50_000,
+            50_000 if state=='received' else None,state))
+    observed=NOW-timedelta(hours=2) if kind=='stale_snapshot' else (
+        NOW-timedelta(days=1) if kind=='old_snapshot_day' else NOW)
+    stat=observed-timedelta(minutes=10) if kind=='stale_clock' else (
+        NOW-timedelta(seconds=5) if kind=='data_after_stat' else observed)
+    _fresh_daily_account(api,observed,source_stat=stat)
+    assert status(api)['quota']['rows_remaining']==0
+    assert status(api)['quota']['reset_basis']=='calendar_plus_rolling_24h_until_vendor_reset_verified'
+
+
+def test_exhausted_row_quota_refreshes_once_and_immediately_dispatches(tmp_path,monkeypatch):
+    later=NOW+timedelta(hours=18)
+    api=client(tmp_path,account(lastStatTime=int(later.timestamp()*1000)),
+               native([['2330','2025-01-02T00:00:00Z',1]]))
+    with closing(connect(api.root)) as con,con:
+        con.execute("INSERT INTO requests VALUES(?,?,?,?,?,?)",
+                    ('a'*32,api._account_id,NOW.timestamp(),50_000,50_000,'received'))
+        con.execute("INSERT INTO tasks(id,table_id,params_json,priority,state) VALUES('new','TRAIL/TAPRCD','{}',0,'pending')")
+    api.now=lambda:later
+    monkeypatch.setattr('downloader.tej_value_priority.refresh_if_due',lambda *a,**k:None)
+    result=run_queue(api,max_pages=1)
+    assert result['pages_received_this_run']==1
+    assert len(api.transport.calls)==3  # initial info, one fresh info, one data page
+    assert status(api)['stored_rows']==1
+
+
+def test_date_boundary_refreshes_official_counter_even_with_recent_sample(tmp_path):
+    before=datetime(2026,10,3,15,59,tzinfo=UTC);after=before+timedelta(minutes=2)
+    args={'startDate':'2026-01-01'}
+    transport=Transport(account(lastStatTime=int(before.timestamp()*1000),**args),
+                        account(lastStatTime=int(after.timestamp()*1000),**args))
+    api=TejTrialAPI(tmp_path/'api',KEY,transport=transport,now=lambda:before);api.authenticate()
+    with closing(connect(api.root)) as con,con:
+        con.execute("INSERT INTO requests VALUES(?,?,?,?,?,?)",
+                    ('a'*32,api._account_id,(before-timedelta(seconds=10)).timestamp(),50_000,50_000,'received'))
+    api.now=lambda:after
+    with closing(connect(api.root)) as con:budget=api.budget(con,after)
+    assert budget['rows_remaining']==0
+    budget,refreshed=refresh_exhausted_row_quota(api,budget,after)
+    assert refreshed and budget['rows_remaining']==50_000 and len(transport.calls)==2
+
+
 def test_gzip_and_decimal_precision_are_preserved(tmp_path):
     body = b'{"datatable":{"columns":[{"name":"price","type":"decimal(20,8)"}],"data":[[123456789012.12345678]]},"meta":{"next_cursor_id":null}}'
     api = client(tmp_path, HttpResponse(200, gzip.compress(body), {"Content-Encoding": "gzip"}, 1))
@@ -252,6 +325,100 @@ def test_http_rejection_keeps_private_diagnostic_without_key_or_cursor(tmp_path)
     assert proof['credential_redaction'] == 'request_query_values_and_known_api_key'
 
 
+@pytest.mark.parametrize('kind',['normal','oversize','invalid'])
+def test_gzip_http_rejection_has_bounded_redacted_diagnostic(tmp_path,kind):
+    cursor='test-private-cursor'
+    body=(gzip.compress(f'cursor expired {cursor}; key={KEY}'.encode()) if kind=='normal' else
+          gzip.compress(b'x'*65537) if kind=='oversize' else b'bad-gzip')
+    api=client(tmp_path,HttpResponse(400,body,{'Content-Encoding':'gzip'},1))
+    with pytest.raises(TejAPIError,match='query_rejected'):
+        api.page('TRAIL/TAPRCD',{'opts.cursor_id':cursor},wanted_rows=1)
+    path,=(api.root/'diagnostics').glob('*.http-error.json');raw=path.read_text();proof=json.loads(raw)
+    assert KEY not in raw and cursor not in raw and proof['body_encoding']=='gzip'
+    assert ('expired' in proof['body_preview']) if kind=='normal' else proof['body_preview'] is None
+
+
+def _expired_cursor_fixture(tmp_path,*,single_day=False):
+    error={'error':{'code':'PARM01','message':'Cursor Id不存在(opts.cursor_id)。'}}
+    response=HttpResponse(400,gzip.compress(json.dumps(error,ensure_ascii=False).encode()),{'Content-Encoding':'gzip'},1)
+    api=client(tmp_path,native([['2330','2025-01-15T13:30:00Z',1],
+                                ['2450','2025-01-15T13:30:00Z',2]],'expired'),response)
+    task_id='a'*32
+    params={'mdate.gte':'2025-01-15' if single_day else '2025-01-01',
+            'mdate.lte':'2025-01-15' if single_day else '2025-01-31',
+            'coid.gte':'23','coid.lt':'25','opts.sort':'coid.asc'}
+    with closing(connect(api.root)) as con,con:
+        con.execute("INSERT INTO tasks(id,table_id,params_json,priority,state) VALUES(?,?,?,0,'running')",
+                    (task_id,'TRAIL/TAPRCD',json.dumps(params,sort_keys=True)))
+    page=api.page('TRAIL/TAPRCD',params,wanted_rows=2,task_id=task_id)
+    with closing(connect(api.root)) as con,con:
+        task=dict(con.execute('select * from tasks where id=?',(task_id,)).fetchone());_advance(con,task,page,api)
+        con.execute("update tasks set state='running' where id=?",(task_id,))
+    with pytest.raises(TejAPIError,match='query_rejected'):
+        api.page('TRAIL/TAPRCD',{**params,'opts.cursor_id':'expired'},wanted_rows=2,task_id=task_id)
+    with closing(connect(api.root)) as con,con:
+        con.execute("update tasks set state='blocked',error_code='query_rejected' where id=?",(task_id,))
+    from downloader.artifact_io import atomic_write_json
+    atomic_write_json(api.root/'metadata'/'TAPRCD.json',{'filters':['coid','mdate']})
+    return api,task_id,page,params
+
+
+@pytest.mark.parametrize('single_day',[False,True])
+def test_expired_cursor_repartitions_exact_scope_without_erasing_pages(tmp_path,single_day):
+    api,task_id,page,params=_expired_cursor_fixture(tmp_path,single_day=single_day)
+    before=len(api.transport.calls);result=repartition_expired_cursor(api,task_id)
+    assert result['original_pages_preserved'] and result['full_child_scope_refetch_required']
+    assert len(api.transport.calls)==before and len(result['child_ids'])==2
+    with closing(connect(api.root)) as con:
+        parent=dict(con.execute('select * from tasks where id=?',(task_id,)).fetchone())
+        children=[json.loads(con.execute('select params_json from tasks where id=?',(child,)).fetchone()[0])
+                  for child in result['child_ids']]
+        assert parent['state']=='superseded_disjoint_partition' and parent['query_rows']==2
+        assert con.execute('select count(*) from pages where task_id=?',(task_id,)).fetchone()[0]==1
+    assert (api.root/page['raw_path']).is_file() and (api.root/page['parquet_path']).is_file()
+    if single_day:
+        assert children[0]['coid.lt']==children[1]['coid.gte']=='2450'
+        assert children[0]['coid.gte']==params['coid.gte'] and children[1]['coid.lt']==params['coid.lt']
+    else:
+        assert children[0]['mdate.lt']==children[1]['mdate.gte']=='2025-01-17'
+        assert all(child['mdate.lte']==params['mdate.lte'] for child in children)
+        assert children[0]['mdate.gte']==params['mdate.gte']
+
+
+def test_owner_repartitions_verified_expired_cursor_and_continues_children(tmp_path):
+    api,task_id,_,_=_expired_cursor_fixture(tmp_path)
+    requeue_rejected_pages_once(api,[task_id])
+    error={'error':{'code':'PARM01','message':'Cursor Id不存在(opts.cursor_id)。'}}
+    api.transport.responses.extend([account(),
+        HttpResponse(400,gzip.compress(json.dumps(error,ensure_ascii=False).encode()),{'Content-Encoding':'gzip'},1),
+        native([['2330','2025-01-15T13:30:00Z',1]]),native([['2450','2025-01-20T13:30:00Z',2]])])
+    result=run_queue(api,max_pages=3)
+    assert result['expired_cursor_repartitions_this_run']==1 and result['pages_received_this_run']==2
+    with closing(connect(api.root)) as con:
+        assert con.execute('select state from tasks where id=?',(task_id,)).fetchone()[0]=='superseded_disjoint_partition'
+        assert con.execute("select count(*) from tasks where state='complete'").fetchone()[0]==2
+
+
+@pytest.mark.parametrize('mutation',['wrong_error','wrong_intent','corrupt_page','missing_metadata','unbounded_entity'])
+def test_expired_cursor_repartition_rejects_unproved_scope(tmp_path,mutation):
+    api,task_id,page,params=_expired_cursor_fixture(tmp_path,single_day=mutation=='unbounded_entity')
+    with closing(connect(api.root)) as con,con:
+        task=dict(con.execute('select * from tasks where id=?',(task_id,)).fetchone());rid=task['active_request_id']
+        if mutation=='unbounded_entity':
+            params.pop('coid.gte');con.execute('update tasks set params_json=? where id=?',(json.dumps(params,sort_keys=True),task_id))
+            p=api.root/'requests'/(rid+'.intent.json');v=json.loads(p.read_bytes());v['params'].pop('coid.gte');p.write_text(json.dumps(v))
+    if mutation=='wrong_error':
+        p=api.root/'diagnostics'/(rid+'.http-error.json');v=json.loads(p.read_bytes());v['body_preview']='{"error":{"code":"other"}}';p.write_text(json.dumps(v))
+    elif mutation=='wrong_intent':
+        p=api.root/'requests'/(rid+'.intent.json');v=json.loads(p.read_bytes());v['params']['opts.cursor_id']='foreign';p.write_text(json.dumps(v))
+    elif mutation=='corrupt_page':(api.root/page['parquet_path']).write_bytes(b'corrupt')
+    elif mutation=='missing_metadata':(api.root/'metadata'/'TAPRCD.json').unlink()
+    with pytest.raises(ValueError):repartition_expired_cursor(api,task_id)
+    with closing(connect(api.root)) as con:
+        assert con.execute('select state from tasks where id=?',(task_id,)).fetchone()[0]=='blocked'
+        assert con.execute('select count(*) from tasks').fetchone()[0]==1
+
+
 def test_rejected_cursor_recheck_is_once_only_and_retains_prior_pages(tmp_path):
     api = client(tmp_path)
     task_id, request_id = 'a' * 32, 'b' * 32
@@ -309,6 +476,39 @@ def test_full_budget_has_no_hourly_api_calls(tmp_path):
     before = len(api.transport.calls)
     assert run_queue(api)["reason"] == "waiting_quota"
     assert len(api.transport.calls) == before
+
+
+def test_one_scoped_400_does_not_stop_other_api_work(tmp_path,monkeypatch):
+    api=client(tmp_path,account(),HttpResponse(400,b'bad filter',{},1),
+               native([['2330','2025-01-02T00:00:00Z',1]]))
+    with closing(connect(api.root)) as con,con:
+        for tid,priority in [('bad',0),('good',1)]:
+            con.execute("INSERT INTO tasks(id,table_id,params_json,priority,state) VALUES(?, 'TRAIL/TAPRCD','{}',?,'pending')",(tid,priority))
+    monkeypatch.setattr('downloader.tej_value_priority.refresh_if_due',
+                        lambda *a,**k:pytest.fail('API must not rescan provider inventories under its lock'))
+    result=run_queue(api,max_pages=2)
+    assert result['pages_received_this_run']==1 and result['scoped_rejections_this_run']=={'query_rejected':1}
+    assert result['priority_refresh_owner']=='smart_wizard_background_last_committed_order'
+    with closing(connect(api.root)) as con:
+        assert con.execute("select state,error_code from tasks where id='bad'").fetchone()[:]==('blocked','query_rejected')
+        assert con.execute("select state from tasks where id='good'").fetchone()[0]=='complete'
+
+
+def test_repeated_scoped_400_circuit_preserves_remaining_call_quota(tmp_path,monkeypatch):
+    error=HttpResponse(400,b'bad filter',{},1)
+    api=client(tmp_path,account(),error,error,error)
+    with closing(connect(api.root)) as con,con:
+        for priority in range(4):
+            con.execute("INSERT INTO tasks(id,table_id,params_json,priority,state) VALUES(?, 'TRAIL/TAPRCD','{}',?,'pending')",
+                        (str(priority),priority))
+    monkeypatch.setattr('downloader.tej_value_priority.refresh_if_due',lambda *a,**k:None)
+    result=run_queue(api,max_pages=4)
+    assert result['reason']=='repeated_scope_rejections'
+    assert result['scoped_rejections_this_run']=={'query_rejected':3}
+    with closing(connect(api.root)) as con:
+        assert con.execute("select count(*) from tasks where state='blocked'").fetchone()[0]==3
+        assert con.execute("select count(*) from tasks where state='pending'").fetchone()[0]==1
+    assert len(api.transport.calls)==5  # Initial info, run info, three rejected pages.
 
 
 @pytest.mark.parametrize('gate',['quota','cooldown','auth'])

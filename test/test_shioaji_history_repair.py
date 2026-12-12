@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 from datetime import UTC, date, datetime, timedelta
+import fcntl
 import json
 from pathlib import Path
 import sys
@@ -37,14 +38,29 @@ def test_recent_login_waiter_only_accepts_a_fresh_lock_wait_receipt(tmp_path):
 
 def test_bounded_history_batch_does_not_duplicate_its_final_receipt_audit():
     check = exact._needs_intermediate_summary
-    assert check(1, max_queries=500, pending_tasks=True)
-    assert check(250, max_queries=500, pending_tasks=True)
+    assert not check(1, max_queries=500, pending_tasks=True)
+    assert not check(250, max_queries=500, pending_tasks=True)
     assert not check(100, max_queries=500, pending_tasks=True)
     assert not check(400, max_queries=500, pending_tasks=True)
     assert not check(500, max_queries=500, pending_tasks=True)
     assert not check(250, max_queries=0, pending_tasks=False)
     assert check(250, max_queries=0, pending_tasks=True)
     assert not check(101, max_queries=500, pending_tasks=True)
+
+
+@pytest.mark.parametrize('logout,matching',[(False,True),(True,False),(True,True)])
+def test_offline_audit_releases_only_its_inherited_history_slot_after_logout(tmp_path,logout,matching):
+    from downloader.shioaji_history_repair import release_history_slot_after_logout
+    lock=tmp_path/'login.lock';lock.touch();other=tmp_path/'other.lock';other.touch()
+    with lock.open('a+b') as owner,lock.open('a+b') as contender:
+        fcntl.flock(owner.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+        released=release_history_slot_after_logout(logout_complete=logout,descriptor=owner.fileno(),
+                                                  lock_path=lock if matching else other)
+        assert released==(logout and matching)
+        if released:
+            fcntl.flock(contender.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+        else:
+            with pytest.raises(BlockingIOError):fcntl.flock(contender.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
 
 
 def test_task_planning_reuses_verified_kbar_dates_without_second_scan(
@@ -214,10 +230,11 @@ def test_quota_empty_response_does_not_create_success_receipt(tmp_path,monkeypat
         return payload
     api = SimpleNamespace(contracts=SimpleNamespace(get=lambda _:object()), kbars=empty_response,
                           usage=lambda:SimpleNamespace(bytes=next(usage),limit_bytes=100))
-    monkeypatch.setattr(exact,'shioaji_query',lambda *a,**kw:nullcontext(lambda _:None))
-    with pytest.raises(exact.TrafficBudgetReached):
+    monkeypatch.setenv('STOCKAGENT_SHIOAJI_TRAFFIC_LEDGER_ROOT', str(tmp_path / 'traffic'))
+    with pytest.raises(exact.TrafficBudgetReached) as exc:
         exact._query_task(api,task,output_root=tmp_path,timeout_ms=100,retries=0,retry_backoff=0,
                           rate_limiter=SimpleNamespace(wait=lambda:None),max_traffic_fraction=0.9)
+    assert exc.value.usage == (90, 100)
     assert len(calls) == 1
     assert not exact._kbar_paths(tmp_path,row,row.begin_date,row.end_date)[1].exists()
 
@@ -235,9 +252,9 @@ def test_interrupt_is_not_retried():
 def test_retry_rechecks_protected_window_before_another_api_request(tmp_path, monkeypatch):
     row = future_row()
     task = exact.build_tasks(tmp_path, [row], chunk_days=29, kbars_only=True)[0]
-    protected = iter([False, True])
+    protected = iter([False, False, True])
     monkeypatch.setattr(exact, 'historical_query_is_protected', lambda: next(protected))
-    monkeypatch.setattr(exact, 'shioaji_query', lambda *a, **kw: nullcontext(lambda _: None))
+    monkeypatch.setenv('STOCKAGENT_SHIOAJI_TRAFFIC_LEDGER_ROOT', str(tmp_path / 'traffic'))
     calls = []
     def failed(**kwargs):
         calls.append(1)
@@ -340,7 +357,8 @@ def test_continuous_batch_uses_one_login_and_then_reuses_verified_data(tmp_path,
         '--batch-receipt',str(tmp_path/'batch.json'),'--max-dates','1'])
     monkeypatch.setattr(continuous,'_calendar',lambda *a:[day])
     monkeypatch.setattr(continuous,'_taiwan_market_hours_now',lambda:False)
-    monkeypatch.setattr(continuous,'shioaji_query',lambda *a,**kw:nullcontext(lambda _:None))
+    from stockagent.live import shioaji_traffic_ledger
+    monkeypatch.setattr(shioaji_traffic_ledger, 'record_traffic_event', lambda _: None)
     monkeypatch.setattr(continuous,'SharedRateLimiter',lambda *a,**kw:SimpleNamespace(wait=lambda:None))
     calls=[]
     tick=SimpleNamespace(ts=[1788482760000000000],close=[100.],volume=[1],bid_price=[99.],

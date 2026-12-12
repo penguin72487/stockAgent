@@ -137,6 +137,28 @@ def test_finite_priority_obeys_real_release_quota_and_future_reservations(tmp_pa
         assert budget(selected, dict(account, observed_at_utc=(NOW-timedelta(minutes=6)).isoformat()))['remaining'] == 0
         assert worker._next_task(conn, NOW, datasets=('USStockPrice',),
                                  source_verification_priority=True).dataset == 'USStockPrice'
+        worker._add_tasks(conn, [('taiwan_stock_tick_snapshot', '', 'latest', 'snapshot', 0)])
+        # Real releases retain the ordinary priority-zero dataset rotation.
+        assert worker._next_task(conn, NOW, source_verification_priority=True, advance_cursor=True).priority == 0
+        assert worker._next_task(conn, NOW, source_verification_priority=True,
+                                 advance_cursor=True).dataset == 'taiwan_stock_tick_snapshot'
+
+
+def test_active_intent_can_reach_verified_product_under_whole_market_delegation(tmp_path):
+    from downloader import provider_priority
+
+    with worker._db(tmp_path / 'queue.sqlite3') as conn:
+        seed(conn)
+        source_plan = plan(tmp_path)
+        verification.register(conn, source_plan, NOW)
+        provider_priority.ensure_schema(conn)
+        key = provider_priority.task_key(dict(zip(('dataset', 'data_id', 'partition'), KEY, strict=True)))
+        conn.execute('INSERT INTO provider_query_intents VALUES (?,?,?,?)',
+                     ('exact-product', key, NOW.isoformat(), (NOW + timedelta(hours=1)).isoformat()))
+        kwargs = {'delegated': frozenset({KEY[0]}), 'retry_filter': '', 'retry_args': (), 'background_only': True}
+        assert provider_priority.finmind_candidate(conn, NOW, **kwargs)[:3] == KEY
+        source_plan.write_text(source_plan.read_text() + '\n')
+        assert provider_priority.finmind_candidate(conn, NOW, **kwargs) is None
 
 
 @pytest.mark.parametrize('change', ['unregistered', 'changed_plan', 'cooling', 'complete', 'queue_error', 'stale'])

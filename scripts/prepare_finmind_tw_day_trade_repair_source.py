@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
@@ -36,6 +37,7 @@ from stockagent.data_sync import workspace_volume
 
 
 CONTRACT = "finmind_tw_day_trade_private_replay_source_v1"
+SPARSE_COVERAGE_CONTRACT = "finmind_board_lot_daily_volume_ohlc_reconciled_v1"
 MANIFEST = "finmind_replay_source.json"
 
 
@@ -214,15 +216,96 @@ def normalize_source(raw: pl.DataFrame, *, day: str, symbols: set[str],
                     "missing_minutes_are_unknown_not_zero": True}
 
 
+def _reconcile_board_lot_coverage(raw: pl.DataFrame, projected: pl.DataFrame, *,
+                                   official: dict[str, tuple[str, dict]], oddlot: list[dict]) -> dict:
+    """Certify sparse tape independently; never generate a price or a zero bar."""
+    from downloader.download_tw_public_data import twse_report_trade_totals
+
+    guards = {}
+    raw_by_symbol = raw.partition_by("stock_id", as_dict=True)
+    for (symbol,), bars in projected.sort("ts").partition_by("symbol", as_dict=True).items():
+        if symbol not in official or (symbol,) not in raw_by_symbol:
+            continue
+        venue, published = official[symbol]
+        if venue not in {"twse", "tpex"}:
+            continue
+        source_rows = raw_by_symbol[symbol,]
+        positive = bars.filter(pl.col("volume_shares") > 0)
+        after = source_rows.filter((pl.col("minute") == "14:30:00") & (pl.col("volume") > 0))
+        if positive.is_empty() or after.height > 1:
+            continue
+        unit = FINMIND_CASH_INTRADAY_SHARE_MULTIPLIERS[venue]
+        regular_shares = sum(positive["volume_shares"].to_list())
+        later_shares = sum(after["volume"].to_list()) * unit
+        if regular_shares <= 0 or regular_shares + later_shares != sum(source_rows["volume"].to_list()) * unit:
+            continue  # an unexplained or overlapping trading phase was dropped
+        odd = [twse_report_trade_totals(table.get(symbol, {})) for table in oddlot] if venue == "twse" else []
+        if venue == "twse" and (len(odd) != 2 or None in odd):
+            continue
+        try:
+            as_decimal = lambda value: Decimal(str(value).replace(",", "").strip())
+            names = ("開盤價", "最高價", "最低價", "收盤價") if venue == "twse" else ("開盤", "最高", "最低", "收盤")
+            ohlc = tuple(as_decimal(published[name]) for name in names)
+            observed_ohlc = tuple(as_decimal(p) for p in (positive["Open"][0], positive["High"].max(),
+                                                       positive["Low"].min(), positive["Close"][-1]))
+            shares = as_decimal(published["成交股數"]) - sum(item[0] for item in odd)
+            money = as_decimal(published["成交金額" if venue == "twse" else "成交金額(元)"])
+            money -= sum(item[2] for item in odd)
+            if venue == "twse" and later_shares:
+                quote = {as_decimal(after[field][0]) for field in ("open", "high", "low", "close")}
+                if len(quote) != 1:
+                    continue
+                money -= quote.pop() * as_decimal(later_shares)
+                shares -= as_decimal(later_shares)
+            low_money = sum(as_decimal(row["Low"]) * int(row["volume_shares"]) for row in positive.iter_rows(named=True))
+            high_money = sum(as_decimal(row["High"]) * int(row["volume_shares"]) for row in positive.iter_rows(named=True))
+            if (shares != regular_shares or ohlc != observed_ohlc or not low_money <= money <= high_money):
+                continue
+        except (InvalidOperation, ValueError, TypeError, KeyError):
+            continue
+        guards[symbol] = {"venue": venue, "board_lot_shares": int(regular_shares),
+                          "separate_fixed_price_shares": int(later_shares), "odd_lot_shares": sum(item[0] for item in odd),
+                          "official_regular_amount_twd": str(money),
+                          "observed_positive_minutes": positive.height}
+    return {"contract": SPARSE_COVERAGE_CONTRACT, "symbols": guards}
+
+
+def _board_lot_coverage_inputs(day: str, public_root: Path, records: list[dict], symbols: set[str]) -> tuple[dict, list, list]:
+    from downloader.download_tw_public_data import TWSE_ODDLOT_PROOF_SPECS
+    from stockagent.data.tw_minute_unit_evidence import read_official_dated_report
+
+    official = {}
+    for record in records:
+        venue = record["venue"]
+        identity = "證券代號" if venue == "twse" else "代號"
+        report = read_official_dated_report(record).filter(pl.col(identity).is_in(sorted(symbols)))
+        official.update({row[identity]: (venue, row) for row in report.iter_rows(named=True)})
+    paths = [(spec, public_root / "raw" / name / f"{day}.json") for name, spec in TWSE_ODDLOT_PROOF_SPECS.items()]
+    oddlot, pins = [], []
+    if all(path.is_file() for _, path in paths) and any(venue == "twse" for venue, _ in official.values()):
+        for spec, path in paths:
+            pin = _pin(path)
+            body = path.read_bytes()
+            if hashlib.sha256(body).hexdigest() != pin["sha256"]:
+                raise RuntimeError("odd-lot report changed during volume reconciliation")
+            frame, _ = _parse_historical_response_content(spec, date.fromisoformat(day), body, "json")
+            oddlot.append({row["證券代號"]: row for row in frame.filter(pl.col("證券代號").is_in(sorted(symbols))).iter_rows(named=True)})
+            pins.append(pin)
+    return official, oddlot, pins
+
+
 def _inputs(day: str, finmind_root: Path, public_root: Path,
             inventory_root: Path | None, *, candidate_signal_preflight: Path | None = None,
-            candidate_market: str | None = None) -> tuple[pl.DataFrame, dict, list[dict]]:
+            candidate_market: str | None = None,
+            inventory_missing_only: bool = False, certify_board_lot_coverage: bool = False) -> tuple[pl.DataFrame, dict, list[dict]]:
     if finmind_root.resolve(strict=True) != (ROOT / "data_finmind/complement").resolve(strict=True):
         raise ValueError("FinMind source is not the canonical complement owner")
     if public_root.resolve(strict=True) != (ROOT / "data_tw_public").resolve(strict=True):
         raise ValueError("official market source is not the canonical public owner")
     if (inventory_root is None) == (candidate_signal_preflight is None):
         raise ValueError("choose exactly one revision inventory or candidate signal preflight")
+    if inventory_missing_only and inventory_root is None:
+        raise ValueError("the missing-symbol projection requires a verified revision inventory")
     if candidate_signal_preflight is not None:
         symbols, pins = _candidate_signal_scope(day, candidate_signal_preflight, candidate_market)
     else:
@@ -240,8 +323,60 @@ def _inputs(day: str, finmind_root: Path, public_root: Path,
             values = item.get("minute_symbols")
             if not isinstance(values, list) or any(not isinstance(x, str) or not x for x in values):
                 raise ValueError("invalid inventory symbol scope")
+            if inventory_missing_only:
+                missing = item.get("missing_minute_symbols")
+                if (not isinstance(missing, list) or not missing or any(not isinstance(x, str) for x in missing)
+                        or not set(missing) <= set(values)):
+                    raise ValueError("invalid inventory missing-symbol subset")
+                values = missing
             symbols.update(values)
             pins.extend((_pin(path), _pin(plan)))
+    return read_scoped_minutes(day=day, symbols=symbols, finmind_root=finmind_root,
+        public_root=public_root, scope_pins=pins, certify_board_lot_coverage=certify_board_lot_coverage)
+
+
+def _add_observed_tick_minutes(raw, observed):
+    """Add only absent native KBar keys. Never replace a contradictory price or quantity."""
+    keys=["stock_id","date","minute"]
+    if any(frame.select(pl.struct(keys).is_duplicated().any()).item() for frame in (raw,observed)):
+        raise ValueError("duplicate source minute before tick recovery")
+    extra=observed.join(raw.select(keys),on=keys,how="anti")
+    if extra.is_empty():
+        return raw,[]
+    if "volume" in extra.columns and extra.filter(pl.col("volume").is_null()
+            | ~pl.col("volume").is_finite() | (pl.col("volume")<=0)
+            | (pl.col("volume")!=pl.col("volume").floor())).height:
+        raise ValueError("reconstructed tick minute has no integral positive source volume")
+    return pl.concat([raw,extra.select(raw.columns).cast(raw.schema,strict=True)]),extra.select(keys).to_dicts()
+
+
+def read_scoped_minutes(*, day: str, symbols: set[str], finmind_root: Path,
+                        public_root: Path, scope_pins=(), certify_board_lot_coverage=False):
+    data,summary,pins,_ = _read_scoped_sources(day=day,symbols=symbols,finmind_root=finmind_root,
+        public_root=public_root,scope_pins=scope_pins,certify_board_lot_coverage=certify_board_lot_coverage)
+    return data,summary,pins
+
+
+def read_scoped_minutes_and_tape(*, day, symbols, finmind_root, public_root):
+    return _read_scoped_sources(day=day,symbols=symbols,finmind_root=finmind_root,public_root=public_root,
+                               certify_board_lot_coverage=True,include_native_tape=True)
+
+
+def _read_scoped_sources(*, day: str, symbols: set[str], finmind_root: Path,
+                         public_root: Path, scope_pins=(), certify_board_lot_coverage=False,include_native_tape=False):
+    """Read a finite set from the downloader, without a new login or a fake signal inventory.
+
+    Source/units/venue validation is identical for an opening signal and an
+    already committed, interrupted position. This does not certify that every
+    unobserved minute had zero trades, or that a broker executed an order.
+    """
+    if (not symbols or any(not isinstance(s, str) or not s or s.strip() != s for s in symbols)
+            or date.fromisoformat(day).isoformat() != day):
+        raise ValueError("a dated, finite symbol scope is required")
+    if (finmind_root.resolve(strict=True) != (ROOT / 'data_finmind/complement').resolve(strict=True)
+            or public_root.resolve(strict=True) != (ROOT / 'data_tw_public').resolve(strict=True)):
+        raise ValueError("scoped minutes require the original download owners")
+    pins = list(scope_pins)
     finmind_root = finmind_root.resolve(strict=True)
     receipt_path = finmind_root / "receipts/TaiwanStockKBar/all" / f"{day}.json"
     if receipt_path.is_symlink() or not receipt_path.resolve(strict=True).is_relative_to(finmind_root):
@@ -274,8 +409,25 @@ def _inputs(day: str, finmind_root: Path, public_root: Path,
     official = _official_prices(records, symbols)
     venues = pl.concat([read_official_market_evidence(row, symbols=sorted(symbols))
                         for row in records], how="vertical")
-    raw = pl.read_parquet(source_path)
+    raw = (pl.scan_parquet(source_path).filter((pl.col("date") == day)
+            & pl.col("stock_id").is_in(sorted(symbols))).collect())
+    added,tape=[],None
+    if include_native_tape:
+        from scripts import prepare_finmind_tw_day_trade_tick_repair_source as ticks
+        tick_path,tick_pins,_=ticks._native_object(finmind_root,ticks.TICK_DATASET,day)
+        tape=pl.scan_parquet(tick_path).filter(pl.col("stock_id").is_in(sorted(symbols)) & (pl.col("date")==day)).collect()
+        native_tick_minutes=ticks._tick_minutes(tape,day=day,symbols=symbols)
+        pins.extend(tick_pins)
+        raw,added=_add_observed_tick_minutes(raw,native_tick_minutes)
     data, summary = normalize_source(raw, day=day, symbols=symbols, venues=venues, official=official)
+    if include_native_tape:
+        summary.update(observed_tick_reconstructed_minutes=added,original_kbars_replaced=0)
+    if certify_board_lot_coverage:
+        dated_rows, oddlot, coverage_pins = _board_lot_coverage_inputs(day, public_root, records, symbols)
+        summary["board_lot_coverage"] = _reconcile_board_lot_coverage(
+            raw.filter(pl.col("stock_id").is_in(sorted(symbols)) & (pl.col("date") == day)), data,
+            official=dated_rows, oddlot=oddlot)
+        pins.extend(coverage_pins)
     pins.extend((receipt_pin, source_pin))
     for record in records:
         official_pin = _pin(Path(record["path"]))
@@ -294,12 +446,13 @@ def _inputs(day: str, finmind_root: Path, public_root: Path,
     summary.update({"provider_receipt_fetched_at_utc": receipt.get("fetched_at_utc"),
                     "native_source_sha256": source_pin["sha256"],
                     "historical_availability_not_proven": True})
-    return data, summary, pins
+    return data, summary, pins, tape
 
 
 def build(*, day: str, finmind_root: Path, public_root: Path,
           inventory_root: Path | None, output_root: Path,
-          candidate_signal_preflight: Path | None = None, candidate_market: str | None = None) -> dict:
+          candidate_signal_preflight: Path | None = None, candidate_market: str | None = None,
+          inventory_missing_only: bool = False, certify_board_lot_coverage: bool = False) -> dict:
     workspace = workspace_volume.configuration()
     expected = Path(workspace["mount_point"]) / "build"
     destination = output_root.resolve()
@@ -307,7 +460,8 @@ def build(*, day: str, finmind_root: Path, public_root: Path,
         raise ValueError("private projection must use a new E build subdirectory")
     workspace_volume.admit(required_bytes=128 * 1024**2, c=workspace)
     data, summary, pins = _inputs(day, finmind_root, public_root, inventory_root,
-        candidate_signal_preflight=candidate_signal_preflight, candidate_market=candidate_market)
+        candidate_signal_preflight=candidate_signal_preflight, candidate_market=candidate_market,
+        inventory_missing_only=inventory_missing_only, certify_board_lot_coverage=certify_board_lot_coverage)
     workspace_volume.admit(required_bytes=max(128 * 1024**2, data.estimated_size() * 2), c=workspace)
     destination.mkdir(mode=0o700, parents=True, exist_ok=False)
     partition = destination / f"trade_date={day}"
@@ -322,6 +476,8 @@ def build(*, day: str, finmind_root: Path, public_root: Path,
         "production_order_possible": False, "public_export_authorized": False,
         "finmind_root": str(finmind_root.resolve()), "public_root": str(public_root.resolve()),
         "inventory_root": str(inventory_root.resolve()) if inventory_root is not None else None,
+        "inventory_missing_only": inventory_missing_only,
+        **({"certify_board_lot_coverage": True} if certify_board_lot_coverage else {}),
         "candidate_signal_preflight": str(candidate_signal_preflight.resolve()) if candidate_signal_preflight else None,
         "candidate_market": candidate_market, "output": _pin(output),
         "source_pins": pins, "summary": summary}
@@ -346,11 +502,16 @@ def verify(output_root: Path) -> dict:
         if _pin(Path(pin["path"])) != pin:
             raise RuntimeError(f"pinned replay input changed: {pin['path']}")
     inventory_root = Path(manifest["inventory_root"]) if manifest.get("inventory_root") else None
+    missing_only = manifest.get("inventory_missing_only", False)
+    certify_coverage = manifest.get("certify_board_lot_coverage", False)
+    if type(missing_only) is not bool or type(certify_coverage) is not bool:
+        raise ValueError("invalid private replay inventory selection")
     candidate_preflight = (Path(manifest["candidate_signal_preflight"])
                            if manifest.get("candidate_signal_preflight") else None)
     data, summary, pins = _inputs(manifest["session_date"], Path(manifest["finmind_root"]),
         Path(manifest["public_root"]), inventory_root, candidate_signal_preflight=candidate_preflight,
-        candidate_market=manifest.get("candidate_market"))
+        candidate_market=manifest.get("candidate_market"), inventory_missing_only=missing_only,
+        certify_board_lot_coverage=certify_coverage)
     if (pins != manifest["source_pins"] or summary != manifest["summary"]
             or not data.equals(pl.read_parquet(manifest["output"]["path"]))):
         raise RuntimeError("private replay projection differs from its source reconstruction")

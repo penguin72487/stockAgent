@@ -39,9 +39,20 @@ def next_check(now: datetime) -> str:
 
 
 def run_once(root: Path, *, now: datetime | None = None, dry_run: bool = False) -> dict[str, Any]:
+    from stockagent.data_sync.desync_snapshots import SnapshotError
+    from stockagent.data_sync.provider_workspace import check_path
+
     now = now or datetime.now(UTC)
     if now.tzinfo is None:
         raise ValueError('now must include a timezone')
+    try:
+        check_path(root)
+    except (SnapshotError, OSError, ValueError):
+        # A missing bind can expose the old C tree. Leave both copies intact
+        # and let the existing timer's restart policy wait for the E owner.
+        return {'state': 'degraded', 'checked_at_utc': now.astimezone(UTC).isoformat(),
+                'error_code': 'provider_workspace_unavailable', 'previous_plan_preserved': True,
+                'data_api_requests': 0}
     root.mkdir(parents=True, exist_ok=True)
     with (root / 'watcher.lock').open('a') as lock:
         try:

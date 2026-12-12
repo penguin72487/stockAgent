@@ -7,8 +7,10 @@ from datetime import UTC, date, datetime, timedelta
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
+from zoneinfo import ZoneInfo
 
-from downloader.artifact_io import atomic_write_json
+from downloader.artifact_io import atomic_write_json, sha256_file
 from downloader.dataset_lock import exclusive_dataset_lock
 from downloader.tej_api import TejAPIError, TejTrialAPI, connect
 from downloader.tej_api_catalog import collect_catalog, publish_catalog, write_csv
@@ -195,6 +197,156 @@ def _partition_at_cap(con, task: dict, receipt: dict, api: TejTrialAPI) -> str:
     return "superseded_disjoint_partition"
 
 
+def repartition_expired_cursor(api: TejTrialAPI, task_id: str) -> dict:
+    """Replace one proven expired-cursor scope with complete disjoint children.
+
+    Original pages and the rejected cursor stay immutable evidence. Children
+    repeat their full scope because this provider did not declare a unique
+    native key for these tables; a partial page cannot prove a safe resume key.
+    """
+    import re
+    import pyarrow.parquet as pq
+    if not isinstance(task_id,str) or not re.fullmatch(r'[0-9a-f]{32}',task_id):
+        raise ValueError('Exact TEJ task ID required')
+    with closing(connect(api.root)) as con, con:
+        row=con.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
+        if row is None:
+            raise ValueError('Exact cursor task missing')
+        task=dict(row);rid=task.get('active_request_id')
+        request=con.execute('SELECT account,state,actual_rows FROM requests WHERE id=?',(rid,)).fetchone()
+        if (task['state']!='blocked' or task['error_code']!='query_rejected' or not task.get('cursor')
+                or task.get('query_rows',0)<=0 or request is None or request['account']!=api._account_id
+                or request['state']!='http_400' or request['actual_rows']!=0
+                or not isinstance(rid,str) or not re.fullmatch(r'[0-9a-f]{32}',rid)):
+            raise ValueError('Exact blocked HTTP-400 cursor task required')
+        diag=api.root/'diagnostics'/(rid+'.http-error.json');intent=api.root/'requests'/(rid+'.intent.json')
+        if any(p.is_symlink() or not p.is_file() or p.stat().st_size>65536 for p in (diag,intent)):
+            raise ValueError('Exact bounded source rejection and request required')
+        diagnostic=json.loads(diag.read_bytes()); prepared=json.loads(intent.read_bytes())
+        try:
+            source_error=json.loads(diagnostic.get('body_preview') or '')['error']
+        except (ValueError,KeyError,TypeError):
+            raise ValueError('Source cursor-expiry reason unavailable') from None
+        from downloader.tej_api_catalog import BASE
+        from downloader.http_transport import sanitized_url
+        params=json.loads(task['params_json']);expected={**params,'opts.cursor_id':task['cursor']}
+        if (diagnostic.get('request_id')!=rid or diagnostic.get('task_id')!=task_id
+                or diagnostic.get('http_status')!=400 or source_error!={
+                    'code':'PARM01','message':'Cursor Id不存在(opts.cursor_id)。'}
+                or prepared.get('request_id')!=rid or prepared.get('task_id')!=task_id
+                or prepared.get('endpoint')!=sanitized_url(BASE+'/api/datatables/'+task['table_id']+'.json')
+                or prepared.get('params')!=expected):
+            raise ValueError('Exact source cursor-expiry proof differs')
+        page=con.execute('SELECT * FROM pages WHERE task_id=? ORDER BY rowid DESC LIMIT 1',(task_id,)).fetchone()
+        if page is None:
+            raise ValueError('Original cursor page not retained')
+        receipt_path=api.root/page['receipt_path']
+        if (not receipt_path.resolve().is_relative_to(api.root) or receipt_path.is_symlink()
+                or not receipt_path.is_file() or receipt_path.stat().st_size>4*1024**2):
+            raise ValueError('Original cursor receipt unavailable')
+        receipt=json.loads(receipt_path.read_bytes())
+        if (receipt.get('request_id')!=page['request_id'] or receipt.get('task_id')!=task_id
+                or receipt.get('table_id')!=task['table_id'] or receipt.get('rows')!=page['rows']
+                or receipt.get('raw_path')!=page['raw_path'] or receipt.get('parquet_path')!=page['parquet_path']
+                or receipt.get('next_cursor')!=task['cursor'] or not receipt.get('parquet_path')):
+            raise ValueError('Original page does not bind the rejected cursor')
+        for name in ('raw','parquet'):
+            path=api.root/receipt.get(name+'_path','')
+            if (not path.resolve().is_relative_to(api.root) or path.is_symlink() or not path.is_file()
+                    or sha256_file(path)!=receipt.get(name+'_sha256')):
+                raise ValueError('Original cursor page checksum differs')
+        metadata_path=api.root/'metadata'/(task['table_id'].split('/')[1]+'.json')
+        if metadata_path.is_symlink() or not metadata_path.is_file() or metadata_path.stat().st_size>4*1024**2:
+            raise ValueError('Source filter metadata unavailable')
+        metadata=json.loads(metadata_path.read_bytes());filters=metadata.get('filters',[])
+        lower,upper=params.get('mdate.gte'),params.get('mdate.lte')
+        parts=None
+        if isinstance(lower,str) and isinstance(upper,str) and 'mdate' in filters:
+            try:
+                lo,hi=date.fromisoformat(lower),date.fromisoformat(upper)
+                if params.get('mdate.lt'):
+                    hi=min(hi,date.fromisoformat(params['mdate.lt'])-timedelta(days=1))
+            except (ValueError,TypeError):
+                raise ValueError('Original date bounds cannot be repartitioned') from None
+            if lo<hi:
+                boundary=(lo+(hi-lo)//2+timedelta(days=1)).isoformat()
+                # Keep the parent's <= upper bound on BOTH children, and use
+                # < / >= at midnight so intraday timestamps are never lost.
+                parts=[{**params,'mdate.lt':boundary},{**params,'mdate.gte':boundary}]
+        if parts is None:
+            lo,hi=params.get('coid.gte'),params.get('coid.lt')
+            if not isinstance(lo,str) or not isinstance(hi,str) or lo>=hi or 'coid' not in filters:
+                raise ValueError('Cannot prove a disjoint bounded entity partition')
+            frame=pq.read_table(api.root/receipt['parquet_path'],columns=['coid'])
+            values=frame.column(0).to_pylist()
+            if any(not isinstance(v,str) or not lo<=v<hi for v in values):
+                raise ValueError('Source entity values differ from original bounds')
+            codes=sorted(set(values))
+            if len(codes)<2:
+                raise ValueError('One entity requires a finer verified source key')
+            boundary=codes[len(codes)//2]
+            if not lo<boundary<hi:
+                raise ValueError('Entity split is outside original bounds')
+            parts=[{**params,'coid.lt':boundary},{**params,'coid.gte':boundary}]
+        from downloader.tej_incremental import partition_child
+        from downloader.provider_priority import inherit
+        children=[]
+        for part in parts:
+            child=partition_child(con,task_id,task['table_id'],part,_task_id(task['table_id'],part))
+            con.execute("INSERT OR IGNORE INTO tasks(id,table_id,params_json,priority,state) VALUES(?,?,?,?,'pending')",
+                        (child,task['table_id'],json.dumps(part,sort_keys=True),task['priority']))
+            inherit(con,task_id,[child]);children.append(child)
+        con.execute('''CREATE TABLE IF NOT EXISTS expired_cursor_repartitions (
+            task_id TEXT NOT NULL,request_id TEXT NOT NULL,created_at_utc TEXT NOT NULL,
+            diagnostic_sha256 TEXT NOT NULL,original_receipt_sha256 TEXT NOT NULL,
+            child_ids_json TEXT NOT NULL,PRIMARY KEY(task_id,request_id))''')
+        con.execute('INSERT INTO expired_cursor_repartitions VALUES(?,?,?,?,?,?)',
+                    (task_id,rid,api.now().isoformat(),sha256_file(diag),sha256_file(receipt_path),json.dumps(children)))
+        changed=con.execute("UPDATE tasks SET state='superseded_disjoint_partition',error_code='cursor_expired_repartitioned',"
+                            "next_attempt_utc=NULL WHERE id=? AND state='blocked' AND active_request_id=?",
+                            (task_id,rid)).rowcount
+        if changed!=1:
+            raise ValueError('Cursor task changed before disjoint partition')
+    return {'state':'superseded_disjoint_partition','task_id':task_id,'child_ids':children,
+            'original_pages_preserved':True,'provider_requests_sent':0,
+            'full_child_scope_refetch_required':True}
+
+
+def refresh_exhausted_row_quota(api: TejTrialAPI, budget: dict, now: datetime) -> tuple[dict, bool]:
+    """Recheck uncertain quota; a verified full daily counter waits for rollover.
+
+    The account-info request reserves zero data rows and still uses the same
+    account call ledger. A fresh server counter is necessary, but is not by
+    itself sufficient to bypass unknown local request reservations.
+    """
+    if budget['rows_remaining'] or not budget['calls_remaining']:
+        return budget,False
+    with closing(connect(api.root)) as con:
+        account = api._account(con)
+    try:
+        stamp = datetime.fromisoformat(account['observed_at_utc']) if account else None
+        local_day = now.astimezone(ZoneInfo('Asia/Taipei')).date()
+        snapshot = budget.get('official_usage_snapshot') or {}
+        stat_ms = snapshot.get('lastStatTime')
+        stat = datetime.fromtimestamp(stat_ms / 1000, UTC) if type(stat_ms) is int and stat_ms > 0 else None
+        if (stamp is not None and stamp.tzinfo is not None and stamp <= now
+                and stamp.astimezone(ZoneInfo('Asia/Taipei')).date() == local_day
+                and stat is not None and stat <= now and stat.astimezone(ZoneInfo('Asia/Taipei')).date() == local_day
+                and type(snapshot.get('todayRows')) is int
+                and snapshot['todayRows'] >= budget['quota']['rows_per_day']):
+            return budget, False
+        due = (stamp is None or stamp.tzinfo is None or (now-stamp).total_seconds() >= 900
+               or now.astimezone(ZoneInfo('Asia/Taipei')).date()
+               != stamp.astimezone(ZoneInfo('Asia/Taipei')).date())
+    except (ValueError, TypeError, KeyError, OSError, OverflowError):
+        due = True
+    if not due:
+        return budget,False
+    api.authenticate()
+    with closing(connect(api.root)) as con:
+        return api.budget(con,api.now()),True
+
+
 def run_queue(api: TejTrialAPI, *, max_pages: int = 500, incremental_config: dict | None = None) -> dict:
     # Received source pages must still be recovered locally without quota.
     # Global inventory/ranking is useful only when this owner can acquire new
@@ -210,19 +362,32 @@ def run_queue(api: TejTrialAPI, *, max_pages: int = 500, incremental_config: dic
                   "next_attempt_utc": cooldown.isoformat()}
         atomic_write_json(api.root / "worker_status.json", result)
         return result
+    refreshed_account = False
+    if not before['rows_remaining'] and before['calls_remaining']:
+        try:
+            before,refreshed_account = refresh_exhausted_row_quota(api, before, api.now())
+        except TejAPIError as exc:
+            result = {**status(api), 'pages_received_this_run':0, 'reason':str(exc)}
+            atomic_write_json(api.root/'worker_status.json', result)
+            return result
     if not before["rows_remaining"] or not before["calls_remaining"]:
         result = {**status(api), "pages_received_this_run": 0, "reason": "waiting_quota"}
         atomic_write_json(api.root / "worker_status.json", result)
         return result
     try:
-        api.authenticate()
+        if not refreshed_account:
+            api.authenticate()
     except TejAPIError as exc:
         result = {**status(api), "pages_received_this_run": 0, "reason": str(exc)}
         atomic_write_json(api.root / "worker_status.json", result)
         return result
-    from downloader.tej_value_priority import refresh_if_due
-    refresh_if_due(api.root.parent)
+    # The Smart Wizard owner refreshes both installed priority tables in its
+    # nonblocking local background. Reuse the last committed ordering here:
+    # scanning all providers while holding the API lock stalls paid quota use.
     attempted = 0
+    scoped_rejections: dict[str,int] = {}
+    consecutive_scoped_rejections = 0
+    expired_cursor_repartitions = 0
     reason = "bounded_batch_finished"
     for _ in range(max_pages):
         now = api.now()
@@ -272,6 +437,7 @@ def run_queue(api: TejTrialAPI, *, max_pages: int = 500, incremental_config: dic
             with closing(connect(api.root)) as con, con:
                 _advance(con, task, receipt, api)
             attempted += 1
+            consecutive_scoped_rejections = 0
         except (TejAPIError, OSError, ValueError, ArithmeticError) as exc:
             code = str(exc) if isinstance(exc, TejAPIError) else "local_materialization_failed"
             retryable = code in {"transient_provider_error", "unknown_transport_outcome", "waiting_quota", "provider_cooldown"}
@@ -282,10 +448,32 @@ def run_queue(api: TejTrialAPI, *, max_pages: int = 500, incremental_config: dic
                     retry_at = cooldown
                 con.execute("UPDATE tasks SET state=?,error_code=?,next_attempt_utc=? WHERE id=?",
                     ("retry" if retryable else "blocked", code, retry_at.isoformat(), task["id"]))
+            if code in {'query_rejected','table_or_endpoint_missing'}:
+                # This exact scope is blocked and its source diagnostic is
+                # retained. Keep serving other work, but stop a repeated
+                # rejection pattern instead of burning the entire call quota.
+                scoped_rejections[code] = scoped_rejections.get(code,0)+1
+                if code == 'query_rejected':
+                    try:
+                        repartition_expired_cursor(api,task['id'])
+                    except (OSError,ValueError,KeyError,TypeError,sqlite3.Error):
+                        pass  # Unverified scopes stay blocked with their evidence.
+                    else:
+                        expired_cursor_repartitions += 1
+                        consecutive_scoped_rejections = 0
+                        continue
+                consecutive_scoped_rejections += 1
+                if consecutive_scoped_rejections < 3:
+                    continue
+                reason = 'repeated_scope_rejections'
+                break
             reason = code
             break
     result = status(api)
-    result.update(pages_received_this_run=attempted, reason=reason)
+    result.update(pages_received_this_run=attempted, reason=reason,
+                  scoped_rejections_this_run=scoped_rejections,
+                  expired_cursor_repartitions_this_run=expired_cursor_repartitions,
+                  priority_refresh_owner='smart_wizard_background_last_committed_order')
     atomic_write_json(api.root / "worker_status.json", result)
     return result
 
@@ -355,7 +543,7 @@ def publish_financial_reference_fields(api: TejTrialAPI, output: Path) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("inventory", "seed", "run", "status", "allocate", "reindex", "enable-allocation", "recover", "reference-fields", "recheck-rejected"))
+    parser.add_argument("action", choices=("inventory", "seed", "run", "status", "allocate", "reindex", "enable-allocation", "recover", "reference-fields", "recheck-rejected", "repartition-expired"))
     parser.add_argument("--root", type=Path, default=Path("data_tej/api_trial_v1"))
     parser.add_argument("--env", type=Path, default=Path(".env"))
     parser.add_argument("--output", type=Path, default=Path("artifacts/data_quality/tej_trial_api_inventory_2026-10-04"))
@@ -363,8 +551,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-pages", type=int, default=500)
     parser.add_argument('--task-id', action='append', default=[], help='Exact rejected task ID; repeat for each sample')
     args = parser.parse_args(argv)
-    if (args.action == 'recheck-rejected') != bool(args.task_id):
-        parser.error('--task-id is required only for recheck-rejected')
+    if (args.action in {'recheck-rejected','repartition-expired'}) != bool(args.task_id):
+        parser.error('--task-id is required only for exact rejected-cursor actions')
     # The client constructor opens and can migrate the SQLite queue. Admit the
     # actual provider workspace before credentials, locks, or local writes.
     if args.action == 'status':
@@ -410,6 +598,8 @@ def main(argv: list[str] | None = None) -> int:
             result = publish_financial_reference_fields(api, args.output)
         elif args.action == 'recheck-rejected':
             result = requeue_rejected_pages_once(api, args.task_id)
+        elif args.action == 'repartition-expired':
+            result = {'results':[repartition_expired_cursor(api,task_id) for task_id in args.task_id]}
         else:
             result = status(api)
     print(json.dumps(result, ensure_ascii=False))

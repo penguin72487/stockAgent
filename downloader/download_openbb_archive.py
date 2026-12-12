@@ -56,6 +56,7 @@ try:
         _request_checkpoint_path, _load_request_checkpoint, _save_request_checkpoint, _clear_request_checkpoints,
     )
     from downloader.openbb_credentials import apply_openbb_environment_credentials
+    from downloader.openbb_fred_deltas import AFTER as FRED_UPDATED_AFTER, THROUGH as FRED_OBSERVE_THROUGH, observation_windows, source_date
     from downloader.openbb_archive_contracts import (
         ARCHIVE_TIME_SHARD_PROVIDER_ALLOWLIST,
         CATALOG_FOLLOWUP_ENDPOINTS,
@@ -76,6 +77,7 @@ except ModuleNotFoundError:  # Direct execution from downloader/.
         _request_checkpoint_path, _load_request_checkpoint, _save_request_checkpoint, _clear_request_checkpoints,
     )
     from openbb_credentials import apply_openbb_environment_credentials
+    from openbb_fred_deltas import AFTER as FRED_UPDATED_AFTER, THROUGH as FRED_OBSERVE_THROUGH, observation_windows, source_date
     from openbb_archive_contracts import (
         ARCHIVE_TIME_SHARD_PROVIDER_ALLOWLIST,
         CATALOG_FOLLOWUP_ENDPOINTS,
@@ -1157,6 +1159,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Create catalog/manifest without API calls",
     )
     parser.add_argument(
+        "--quarantine-stale-temporaries",
+        action="store_true",
+        help=("Explicit maintenance scan of all data directories for dead-writer temporaries. "
+              "Normal acquisition preserves these files and starts without a full-tree scan."),
+    )
+    parser.add_argument(
         "--resume-existing-plan",
         action="store_true",
         help=(
@@ -1607,10 +1615,13 @@ def _fred_release_continuation_task(
         return None
     next_offset = int(task.kwargs.get("offset") or 0) + FRED_RELEASE_PAGE_SIZE
     kwargs = dict(task.kwargs, offset=next_offset, limit=FRED_RELEASE_PAGE_SIZE)
+    scope = f"release={int(release_id)}"
+    if FRED_OBSERVE_THROUGH in kwargs:
+        scope += '/incremental=' + str(kwargs[FRED_OBSERVE_THROUGH])
     return make_task(
         context,
         task.endpoint,
-        f"release={int(release_id)}/offset={next_offset:07d}",
+        f"{scope}/offset={next_offset:07d}",
         kwargs,
         ("fred",),
     )
@@ -2438,10 +2449,18 @@ def _singleton_tasks(
 
     if endpoint == "commodity.petroleum_status_report":
         for category, table in _petroleum_status_dimensions():
+            scope = f"category={category}/table={table}"
+            if 'eia' in providers:
+                try:
+                    from .openbb_eia_petroleum import TABLES, CONTRACT
+                except ImportError:
+                    from openbb_eia_petroleum import TABLES, CONTRACT
+                if category in TABLES:
+                    scope += '/adapter=' + CONTRACT
             yield make_task(
                 context,
                 endpoint,
-                f"category={category}/table={table}",
+                scope,
                 dict(base, category=category, table=table),
                 providers,
             )
@@ -3651,12 +3670,18 @@ def populate_initial_plan(
     return total, coverage
 
 
+class ManifestCompletionBusy(RuntimeError):
+    """The archive can resume its existing plan when the shared writer releases SQLite."""
+
+
 class Manifest:
-    def __init__(self, path: Path, *, show_progress: bool = False) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, path: Path, *, show_progress: bool = False, open_existing: bool = False) -> None:
+        if not open_existing:
+            path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self.show_progress = show_progress
-        self.connection = sqlite3.connect(path, timeout=60.0)
+        self.connection = (sqlite3.connect(path.absolute().as_uri() + "?mode=rw", uri=True, timeout=60.0)
+                           if open_existing else sqlite3.connect(path, timeout=60.0))
         self.connection.row_factory = sqlite3.Row
         self.connection.create_function(
             "openbb_capability_domain",
@@ -3664,9 +3689,15 @@ class Manifest:
             _sqlite_provider_capability_domain,
             deterministic=True,
         )
-        self.connection.execute("PRAGMA journal_mode=WAL")
+        if open_existing:
+            if self.connection.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+                self.connection.close()
+                raise RuntimeError("Existing archive is not in its enrolled WAL mode")
+        else:
+            self.connection.execute("PRAGMA journal_mode=WAL")
         self.connection.execute("PRAGMA synchronous=FULL")
-        self._create_schema()
+        if not open_existing:
+            self._create_schema()
         self._schedule_keys: list[tuple[str, str]] = []
         self._schedule_token: str | None = None
         self._schedule_calls = 0
@@ -4593,15 +4624,22 @@ class Manifest:
         ).fetchone()
         return int(row[0])
 
+    def has_active_tasks(self, plan_token: str) -> bool:
+        """Admission needs existence, not a count of millions of accepted rows."""
+        return self.connection.execute(
+            'SELECT 1 FROM tasks WHERE active=1 AND plan_token=? LIMIT 1',
+            (plan_token,),
+        ).fetchone() is not None
+
     def has_active_tasks_outside_plan(self, plan_token: str) -> bool:
         """Cheaply detect an interrupted replacement plan before fast resume."""
-        return (
-            self.connection.execute(
-                "SELECT 1 FROM tasks WHERE active=1 AND plan_token!=? LIMIT 1",
-                (plan_token,),
-            ).fetchone()
-            is not None
-        )
+        # SQLite treats != as an active-prefix scan. Two ordered ranges use
+        # the existing (active, plan_token, ...) index even when NO foreign
+        # task exists, independently of the accepted history's size.
+        return any(self.connection.execute(
+            f'SELECT 1 FROM tasks WHERE active=1 AND plan_token{comparison}? LIMIT 1',
+            (plan_token,),
+        ).fetchone() is not None for comparison in ('<', '>'))
 
     def upsert_tasks(
         self,
@@ -4935,6 +4973,7 @@ class Manifest:
               AND endpoint='economy.fred_search'
               AND status='success' AND rows>=?
               AND scope_key LIKE 'release=%'
+              AND scope_key NOT LIKE 'release=%/incremental=%'
             ORDER BY scope_key
             """,
                 (plan_token, FRED_RELEASE_PAGE_SIZE),
@@ -5119,6 +5158,7 @@ class Manifest:
                   AND endpoint='economy.fred_search'
                   AND status='success'
                   AND scope_key LIKE 'release=%'
+                  AND scope_key NOT LIKE 'release=%/incremental=%'
                 ORDER BY scope_key
                 """,
                 (plan_token,),
@@ -6028,6 +6068,11 @@ class Manifest:
             transient_failures=int(row["transient_failures"] or 0),
         )
 
+    def invalidate_pending_schedule(self) -> None:
+        """An external committed enqueue invalidates only local route misses."""
+        self._schedule_keys = []
+        self._schedule_token = None
+
     def _refresh_schedule(self, max_total_attempts: int, plan_token: str) -> None:
         _ = max_total_attempts
         now = datetime.now(timezone.utc).isoformat()
@@ -6440,6 +6485,22 @@ class Manifest:
         outermost = self._completion_batch_depth == 0
         if outermost:
             self._completion_batch_quarantines = []
+            if not self.connection.in_transaction:
+                # Keep the already returned provider results in this bounded
+                # batch. Acquire the writer before applying any attempt count
+                # or queuing any terminal file for quarantine.
+                deadline = time.monotonic() + 300
+                while True:
+                    try:
+                        self.connection.execute("BEGIN IMMEDIATE")
+                        break
+                    except sqlite3.OperationalError as error:
+                        code = getattr(error, "sqlite_errorcode", 0)
+                        if code & 255 not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                            raise
+                        if time.monotonic() >= deadline:
+                            raise ManifestCompletionBusy("completion batch still waiting for the manifest writer") from error
+                        time.sleep(0.25)
         self._completion_batch_depth += 1
         try:
             yield
@@ -11205,7 +11266,7 @@ def _fetch_tiingo_news_workaround(
     return _provider_result_rows(fetcher.transform_data(query, records))
 
 
-def _fetch_eia_petroleum_status_workaround(kwargs: Mapping[str, Any]) -> list[Any]:
+def _fetch_eia_petroleum_status_workaround(kwargs: Mapping[str, Any], *, use_release_zip=False) -> list[Any]:
     """Fetch a real EIA workbook table hidden by provider schema drift."""
     import asyncio
 
@@ -11223,10 +11284,19 @@ def _fetch_eia_petroleum_status_workaround(kwargs: Mapping[str, Any]) -> list[An
     if post_filter:
         query_kwargs.update(start_date=None, end_date=None)
     query = EiaPetroleumStatusReportFetcher.transform_query(query_kwargs)
-    raw = asyncio.run(EiaPetroleumStatusReportFetcher.aextract_data(query, None))
-    rows = _provider_result_rows(
-        EiaPetroleumStatusReportFetcher.transform_data(query, raw)
-    )
+    if use_release_zip:
+        if __package__:
+            from .openbb_eia_petroleum import LEGACY_MEMBERS, legacy_workbook
+        else:
+            from openbb_eia_petroleum import LEGACY_MEMBERS, legacy_workbook
+    if use_release_zip and query.category in LEGACY_MEMBERS:
+        book, provenance = legacy_workbook(query.category)
+        with book:
+            parsed = _provider_result_rows(EiaPetroleumStatusReportFetcher.transform_data(query, {'file':book}))
+        rows = [{**(row if isinstance(row, Mapping) else row.model_dump()), **provenance} for row in parsed]
+    else:
+        raw = asyncio.run(EiaPetroleumStatusReportFetcher.aextract_data(query, None))
+        rows = _provider_result_rows(EiaPetroleumStatusReportFetcher.transform_data(query, raw))
     if post_filter:
         selected = []
         for row in rows:
@@ -15916,7 +15986,7 @@ def _fetch_bls_series_labstat_table(
             # across independent archive tasks, so N workers consume about N
             # cores instead of each query recursively oversubscribing the host.
             connection.execute("PRAGMA threads=1")
-            table = connection.execute(
+            table = connection.sql(
                 r"""
                 WITH normalized AS (
                     SELECT
@@ -16035,7 +16105,7 @@ def _fetch_bls_series_labstat_table(
                 WHERE d.observation_date BETWEEN ? AND ?
                 ORDER BY list_position(?, d.series_id), d.observation_date DESC
                 """,
-                [
+                params=[
                     prefix_symbols,
                     start.year - 1,
                     end.year,
@@ -16346,6 +16416,8 @@ def _is_http_status_500(exc: Exception) -> bool:
 
 def classify_error(exc: Exception) -> str:
     text = f"{type(exc).__name__}: {exc}".lower()
+    if 'eiaworkbooktransienterror' in text:
+        return 'rate' if getattr(exc,'code',None) == 429 else 'transient'
     if "__archive_provider_deferred__" in text:
         return "deferred"
     if (
@@ -17247,17 +17319,20 @@ class OpenBBWorker:
                             else:
                                 from openbb_oecd_history import fetch_gdp_forecast
                             result = ColumnarTaskPayload(fetch_gdp_forecast(provider_kwargs))
+                        elif task.endpoint == 'commodity.petroleum_status_report' and provider == 'eia' and provider_kwargs.get('category') in {
+                            'spot_prices_crude_gas_heating', 'spot_prices_diesel_jet_fuel_propane', 'retail_prices',
+                        }:
+                            if __package__:
+                                from .openbb_eia_petroleum import fetch_prices
+                            else:
+                                from openbb_eia_petroleum import fetch_prices
+                            result = ColumnarTaskPayload(fetch_prices(provider_kwargs))
                         elif (
                             task.endpoint == "commodity.petroleum_status_report"
                             and provider == "eia"
-                            and str(provider_kwargs.get("table"))
-                            in (_eia_petroleum_schema_mismatch_tables() | {
-                                "ulta_low_sulfur_distillate_reclassification",
-                                "ulta_low_sulfur_distillate_reclassification_avg",
-                            })
                         ):
                             result = _fetch_eia_petroleum_status_workaround(
-                                provider_kwargs
+                                provider_kwargs, use_release_zip=True
                             )
                         elif (
                             task.endpoint == "economy.central_bank_holdings"
@@ -17800,6 +17875,23 @@ def discover_followup_tasks(
             _command_providers(context, "economy.fred_series"),
             context,
         )
+        if FRED_OBSERVE_THROUGH in result.task.kwargs:
+            after = date.fromisoformat(result.task.kwargs[FRED_UPDATED_AFTER])
+            through = date.fromisoformat(result.task.kwargs[FRED_OBSERVE_THROUGH])
+            tasks = [make_task(context, 'economy.fred_series', series, kwargs, providers)
+                     for series, kwargs in observation_windows(context.output_dir, records,
+                         after=after, through=through, floor=date.fromisoformat(context.start_date))]
+            dates = [source_date(record.get('last_updated')) for record in records]
+            # The official page is ordered by latest change. Early termination
+            # requires dates for the entire page and the declared descending order.
+            past_boundary = (all(value is not None for value in dates)
+                             and all(left >= right for left, right in zip(dates, dates[1:]))
+                             and dates[-1] < after)
+            if not past_boundary:
+                continuation = _fred_release_continuation_task(context, result.task, result.rows)
+                if continuation is not None:
+                    tasks.append(continuation)
+            return tasks
         for record in _followup_record_progress(context, result, records):
             series_id = _first_present(record, ("series_id", "symbol", "id"))
             if not series_id:
@@ -18447,7 +18539,7 @@ def _load_resumable_plan(
     saved_version = manifest.meta_value(version_key)
     if saved_version not in {None, str(PLANNER_STATE_VERSION)}:
         return None
-    if manifest.active_task_count(plan_token) <= 0:
+    if not manifest.has_active_tasks(plan_token):
         return None
 
     catalog_dir = output_dir / "catalog"
@@ -19294,7 +19386,15 @@ def execute_download_tasks(
         nonlocal external_queue_revision
         # Capture before the query: an event arriving during that query must
         # still wake the next refill rather than being accidentally consumed.
-        external_queue_revision = _external_queue_revision(context.output_dir)
+        revision = _external_queue_revision(context.output_dir)
+        if revision != external_queue_revision:
+            # External planners have a different Manifest instance. Their
+            # upsert cannot invalidate this instance's endpoint list, nor a
+            # provider's cached empty-route probe. Waking alone otherwise
+            # consumes the event and goes back to an unrelated quota wait.
+            manifest.invalidate_pending_schedule()
+            provider_seed_miss_until_wave.clear()
+        external_queue_revision = revision
         last_full_refill_monotonic = time.monotonic()
         capacity = target_inflight - len(futures) - buffered_task_count()
         if max_tasks is not None:
@@ -20213,7 +20313,12 @@ def run(argv: Sequence[str] | None = None) -> int:
             "updated_at": datetime.now(timezone.utc).isoformat(),
         },
     )
-    quarantined_stale_temps = quarantine_stale_atomic_parquet_temps(args.output_dir)
+    # Unpublished .tmp files are never valid data shards. Scanning millions of
+    # accepted files before every resume delayed the first provider request by
+    # minutes. Keep legacy evidence in place; quarantine is explicit maintenance,
+    # independent of the unchanged manifest/shard acceptance checks below.
+    quarantined_stale_temps = (quarantine_stale_atomic_parquet_temps(args.output_dir)
+                               if args.quarantine_stale_temporaries else [])
     if quarantined_stale_temps:
         print(
             "[openbb-storage] quarantined_stale_atomic_temps="
@@ -20706,7 +20811,7 @@ def run(argv: Sequence[str] | None = None) -> int:
                 f"candidate_plan={candidate_plan_token} "
                 f"live_universe_drift_ignored="
                 f"{str(resume_mode == 'compatible_scope').lower()} "
-                f"active_tasks={manifest.active_task_count(plan_token):,}",
+                "active_tasks=present count_basis=deferred_to_manifest_summary",
                 flush=True,
             )
         _print_plan_summary(context, task_count, coverage)
@@ -20820,7 +20925,7 @@ def run(argv: Sequence[str] | None = None) -> int:
                 flush=True,
             )
         print(
-            f"[openbb-manifest] plan={plan_token} counts={manifest.counts(plan_token)}",
+            f"[openbb-manifest] plan={plan_token} counts=deferred_until_round_complete",
             flush=True,
         )
         if args.plan_only:
@@ -21278,4 +21383,8 @@ def run(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(run())
+    try:
+        raise SystemExit(run())
+    except ManifestCompletionBusy as error:
+        print(f"[openbb-manifest] {error}", file=sys.stderr, flush=True)
+        raise SystemExit(75)

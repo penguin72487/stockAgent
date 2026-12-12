@@ -120,11 +120,18 @@ def _local_receipt(root: Path, key: str) -> dict:
 
 
 def schedule_due(root: Path, keys: list[str], *, now: datetime) -> list[str]:
+    from stockagent.data.finlab_plan_access import account_plan, catalog_access, free_scope_hold
+
     catalog = set(_json(root / "catalog/discovery.json")["keys"])
     if not set(keys).issubset(catalog):
         raise ValueError("selected model has FinLab keys absent from the existing catalog")
-    active = pending_gap_requests(root, now=now, available=catalog)
-    due = [key for key in keys if source_check_due(_local_receipt(root, key), now=now, days=1)]
+    local = {key: _local_receipt(root, key) for key in keys}
+    if account_plan(root, now) == "free":
+        access = catalog_access(root)
+        keys = [key for key in keys if not free_scope_hold(
+            access.get(key), has_retained_value=bool(local[key].get("sha256")))]
+    active = pending_gap_requests(root, now=now, available=set(keys))
+    due = [key for key in keys if source_check_due(local[key], now=now, days=1)]
     new = [key for key in due if key not in active]
     for offset in range(0, len(new), 64):
         plan = {"contract": "provider_priority_query_v1", "provider": "finlab",

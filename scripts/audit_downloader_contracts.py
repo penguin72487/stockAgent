@@ -218,18 +218,30 @@ def discover_python_entrypoints(root: Path) -> list[Path]:
     for pattern in ("download_*.py", "fetch_*.py", "watch_*.py", "refresh_*.py",
                     "backfill_*.py", "process_*.py", "run_*.py"):
         paths.update(scripts_dir.glob(pattern))
+    # Include the actual dataset owners, including stagers/writers whose names
+    # do not match a downloader prefix.
+    registry = root / "configs/data_readmes.yaml"
+    if registry.is_file():
+        import yaml
+        for spec in yaml.safe_load(registry.read_text(encoding="utf-8"))["datasets"].values():
+            for relative in spec.get("sources", ()):
+                candidate = root / relative
+                if relative.endswith(".py") and candidate.is_file() and candidate.resolve().is_relative_to(root.resolve()):
+                    paths.add(candidate)
+    for prefix in ("stage_tw_etf_", "stage_yuanta_etf_"):
+        paths.update(scripts_dir.glob(f"{prefix}*.py"))
     return sorted(path for path in paths if path.name != "__init__.py")
 
 
 def script_references(source: str, root: Path, paths: Iterable[Path], *,
-                      source_path: Path | None = None) -> set[str]:
+                      source_path: Path | None = None, index=None) -> set[str]:
     """Static references, not proof that every branch ran or loaded this code.
 
     Emit known repository paths only, never ExecStart arguments, env values,
     URLs or credentials. Shell wrappers often use SCRIPT_DIR plus a basename.
     """
-    candidates = {path.relative_to(root).as_posix() for path in paths}
-    names = set(re.findall(r"[A-Za-z0-9_-]+\.(?:py|sh)\b", source))
+    candidates, by_name = index if index is not None else _reference_index(root, paths)
+    names = set(re.findall(r"[A-Za-z0-9_-]+\.(?:py|sh|ps1)\b", source, re.IGNORECASE))
     modules = set(re.findall(r"\b(?:downloader|scripts)\.[A-Za-z0-9_.]+", source))
     module_paths = {module.replace(".", "/") + ".py" for module in modules}
     if source_path is not None and source_path.suffix == ".py":
@@ -243,7 +255,15 @@ def script_references(source: str, root: Path, paths: Iterable[Path], *,
             module_paths.add("/".join(package) + ".py")
             module_paths.update("/".join([*package, alias.name]) + ".py"
                                 for alias in node.names)
-    return {name for name in candidates if Path(name).name in names or name in module_paths}
+    return (candidates & module_paths).union(*(by_name.get(name, ()) for name in names))
+
+
+def _reference_index(root, paths):
+    candidates = {path.relative_to(root).as_posix() for path in paths}
+    by_name = {}
+    for relative in candidates:
+        by_name.setdefault(Path(relative).name, set()).add(relative)
+    return candidates, by_name
 
 
 def runtime_schedule_snapshot(root: Path, paths: list[Path]) -> tuple[dict, dict[str, set[str]]]:
@@ -279,13 +299,15 @@ def runtime_schedule_snapshot(root: Path, paths: list[Path]) -> tuple[dict, dict
              **_unit_blocks(shown.stdout, suffix=".timer")}
     shells = sorted(set((root / "scripts").glob("run_*.sh")) |
                     set((root / "scripts").glob("*runner*.sh")) |
-                    set((root / "downloader").glob("*.sh")))
+                    set((root / "downloader").glob("*.sh")) |
+                    set((root / "scripts").glob("*tej*.ps1")))
     all_paths = sorted(set(paths) | set(shells))
+    index = _reference_index(root, all_paths)
     graph = {path.relative_to(root).as_posix(): script_references(
-        path.read_text(encoding="utf-8"), root, all_paths, source_path=path) for path in all_paths}
+        path.read_text(encoding="utf-8-sig"), root, all_paths, source_path=path, index=index) for path in all_paths}
     by_file: dict[str, set[str]] = {}
     for unit, values in units.items():
-        roots = script_references(values.pop("ExecStart", ""), root, all_paths)
+        roots = script_references(values.pop("ExecStart", ""), root, all_paths, index=index)
         visited: set[str] = set()
         pending = list(roots)
         while pending:
@@ -357,7 +379,7 @@ def main() -> None:
     payload = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "scope": (
-            "downloader/*.py plus scripts/{download,fetch,watch,refresh,backfill,process,run}_*.py"
+            "downloader modules, named collection/refresh runners, declared Python data owners and ETF filing stagers"
         ),
         "file_count": len(rows),
         "networked_file_count": sum(row.networked for row in rows),

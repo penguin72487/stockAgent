@@ -18,6 +18,11 @@ import sys
 from types import CodeType
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import path_exists
 
 CONTRACT = 'fred_closed_projection_v1'
 MAX_FRAME_BYTES = 64 * 1024**2
@@ -119,9 +124,10 @@ def _groups(frame: pl.DataFrame) -> dict:
 
 
 class ClosedProjection:
-    def __init__(self, output, records, groups, guards):
+    def __init__(self, output, records, groups, guards, source_snapshot=None):
         self.output, self.records, self.groups, self.guards = output, records, groups, guards
         self.reused_windows = 0
+        self.source_snapshot = source_snapshot
 
     @classmethod
     def load(cls, output: Path, *, identity: str, schema) -> ClosedProjection | None:
@@ -135,13 +141,24 @@ class ClosedProjection:
                     or len(records) > 4096):
                 return None
             path = output / 'observations.parquet'
-            raw, before = _read(path, MAX_FRAME_BYTES)
+            from stockagent.data.partitioned_parquet import ParquetSource,resolve_source,is_partition_manifest
+            actual = resolve_source(path)
+            raw, before = _read(actual, MAX_FRAME_BYTES)
             if _sha(raw) != summary['output_sha256']:
                 return None
-            frame = pl.read_parquet(io.BytesIO(raw), n_rows=MAX_FRAME_ROWS + 1)
+            snapshot = None
+            if is_partition_manifest(actual):
+                snapshot = ParquetSource(path)
+                if snapshot.rows > MAX_FRAME_ROWS or sum(item['bytes'] for item in snapshot.manifest['members']) > MAX_FRAME_BYTES:
+                    return None
+                frame = pl.from_arrow(snapshot.read())
+                if frame.estimated_size() > MAX_FRAME_BYTES:
+                    return None
+            else:
+                frame = read_source_parquet(io.BytesIO(raw), n_rows=MAX_FRAME_ROWS + 1)
             if frame.schema != schema or frame.height != summary['rows'] or frame.height > MAX_FRAME_ROWS:
                 return None
-            return cls(output, records, _groups(frame), {path: before})
+            return cls(output, records, _groups(frame), {actual: before},snapshot)
         except (OSError, ValueError, TypeError, KeyError, pl.exceptions.PolarsError):
             return None
 
@@ -158,7 +175,7 @@ class ClosedProjection:
             if len(rows) != record['rows'] or _rows_sha(rows) != record['rows_sha256']:
                 return None
             path = _raw_path(self.output, record['raw_path'])
-            if path.exists() or path.is_symlink():
+            if path_exists(path) or path.is_symlink():
                 before = _identity(path)
                 if list(before) != record['raw_signature']:
                     return None
@@ -173,6 +190,8 @@ class ClosedProjection:
             return None
 
     def check_generation(self):
+        if self.source_snapshot is not None:
+            self.source_snapshot.verify()
         if any(_identity(path) != before for path, before in self.guards.items()):
             raise ValueError('FRED projection source/control generation changed during collection')
 
@@ -196,7 +215,7 @@ def build_manifest(output: Path, results, frame: pl.DataFrame, *, identity: str,
                 continue
             name = str(receipt['raw_path'])
             path = _raw_path(output, name)
-            if path.exists() or path.is_symlink():
+            if path_exists(path) or path.is_symlink():
                 encoded, before = _read(path, MAX_FRAME_BYTES)
                 if _sha(gzip.decompress(encoded)) != result.raw_sha256:
                     continue

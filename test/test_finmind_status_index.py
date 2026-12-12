@@ -104,12 +104,13 @@ def test_index_is_idempotent_and_changes_no_rows_or_triggers(tmp_path):
                            "VALUES ('GoldPrice','','2026','year',1,'complete',?,?)", (2**52, 2**55))
         connection.commit()
         before = connection.execute("SELECT * FROM tasks").fetchall()
+        hooks = connection.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' ORDER BY name").fetchall()
         changes = connection.total_changes
         ensure_status_index(connection)
         ensure_status_index(connection)
         assert connection.total_changes == changes
         assert connection.execute("SELECT * FROM tasks").fetchall() == before
-        assert not connection.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
+        assert connection.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' ORDER BY name").fetchall() == hooks
         columns = connection.execute(f"PRAGMA index_info({STATUS_INDEX})").fetchall()
         assert tuple(row[2] for row in columns) == STATUS_COLUMNS
         assert any("COVERING INDEX " + STATUS_INDEX in row[3]

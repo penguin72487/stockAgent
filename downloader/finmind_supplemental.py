@@ -17,13 +17,24 @@ from typing import Any
 
 CATALOG_URL = "https://finmind.github.io/llms-full.txt"
 API_BASE = "https://api.finmindtrade.com/api/v4/"
-CONTRACT_VERSION = 6  # Per-ID history floors and the US next-morning release clock.
+CONTRACT_VERSION = 9  # Source query/receipt semantics; scheduling must not invalidate downloaded data.
+RELEASE_SCHEDULING_VERSION = 11  # Apply the verified cash closure to bulk latest heads as well.
 WORKING_SET = 128
 MAX_FRONTIER_VISITS = WORKING_SET * 32
 MARKET_HISTORY_DATASETS = frozenset({'TaiwanStockConvertibleBondMonthlyAnalysis'})
 MARKET_HISTORY_PROOF = 'artifacts/data_quality/finmind_call_efficiency_2026-09-30/range_acceptance.json'
-MARKET_DAY_DATASETS = frozenset({'TaiwanFuturesSpreadTick'})
+MARKET_DAY_DATASETS = frozenset({'TaiwanFuturesSpreadTick', 'TaiwanStockDayTradingBorrowingFeeRate'})
 MARKET_DAY_PROOF = 'artifacts/data_quality/finmind_tick_efficiency_2026-10-03/market_tick_probe.json'
+# These whole-market day endpoints use the same empty-identifier task shape.
+OBJECT_FIRST = {
+    'TaiwanStockKBar': date(2019, 1, 2),
+    'TaiwanFuturesKBar': date(2011, 1, 3),
+    'TaiwanStockTradingDailyReport': date(2021, 6, 30),
+    'TaiwanStockWarrantTradingDailyReport': date(2023, 6, 21),
+    'TaiwanStockPriceTick': date(2018, 12, 7),
+    'TaiwanFuturesTick': date(2011, 1, 3),
+    'TaiwanOptionTick': date(2011, 1, 3),
+}
 
 
 @dataclass(frozen=True)
@@ -37,10 +48,15 @@ class Source:
     identity_field: str = "stock_id"
     release_minute: int = 0
     publication_day_lag: int = 0
+    release_priority: int = 0
 
 
 SOURCES = {
     "TaiwanFuturesSpreadTrading": Source("futures", date(2007, 10, 8), "history", 2, 17, identity_field="futures_id"),
+    # Dated probes prove end_date is silently ignored, despite the catalog.
+    # One day still covers every symbol. 18:00 is only our polling policy.
+    "TaiwanStockDayTradingBorrowingFeeRate": Source("market", date(2015, 6, 1), "day", 2, 18),
+    "TaiwanStockBrokerDailyConcentration": Source("stocks", date(2021, 6, 30), "history", 2, 21),
     # Optional data_id filters this table; omitting it returns every bond over
     # the full date range. Verified against the per-ID response and end date.
     "TaiwanStockConvertibleBondMonthlyAnalysis": Source("market", date(2026, 5, 1), "history", 0, 18, identity_field="cb_id"),
@@ -59,7 +75,8 @@ SOURCES = {
                                                              identity_field="securities_trader_id"),
     # Taipei midnight still falls inside the US core cash session. Request the
     # preceding US/UTC date at the existing 08:00 Taipei release, not at 00:00.
-    "USStockPriceMinute": Source("us", date(2021, 4, 28), "day", 8, 8, publication_day_lag=1),
+    "USStockPriceMinute": Source("us", date(2021, 4, 28), "day", 8, 8,
+                                 publication_day_lag=1, release_priority=8),
     "TaiwanStockPriceTick": Source("stocks", date(2018, 12, 7), "day", 10, 15, release_minute=30),
     # Physical-date tick files include 15:00-24:00 trades, unlike daily
     # trading-day bars. The 06:00 release is therefore for the preceding date.
@@ -128,7 +145,10 @@ def request_contract(dataset: str, identifier: str, partition: str, today: date)
     }
     if source.universe == 'market':
         metadata.update(query_shape='whole_market_day' if source.grain == 'day' else 'whole_market_inclusive_date_range',
-                        query_contract_evidence=MARKET_DAY_PROOF if source.grain == 'day' else MARKET_HISTORY_PROOF,
+                        query_contract_evidence=(
+                            'artifacts/data_quality/finmind_incremental_workspaces_2026-11-11/borrowing-fee-range-acceptance.json'
+                            if dataset == 'TaiwanStockDayTradingBorrowingFeeRate' else
+                            MARKET_DAY_PROOF if source.grain == 'day' else MARKET_HISTORY_PROOF),
                         identifier_filter=None, universe_basis='all_ids_returned_by_provider_not_master_filtered')
     return API_BASE + source.endpoint, params, metadata
 
@@ -174,6 +194,35 @@ def _migrate_market_history(connection: sqlite3.Connection, now: datetime) -> No
                  json.dumps(prior, sort_keys=True), now.isoformat()))
         connection.execute("UPDATE tasks SET state='deprecated_query_shape',next_attempt_at_utc=NULL "
                            "WHERE dataset=? AND data_id!='' AND state!='deprecated_query_shape'", (dataset,))
+    dataset = 'TaiwanStockDayTradingBorrowingFeeRate'
+    if dataset in SOURCES and SOURCES[dataset].grain == 'day':
+        cursor = connection.execute("SELECT * FROM tasks WHERE dataset=? AND partition='history' "
+                                    "AND state!='deprecated_query_shape'", (dataset,))
+        names = [item[0] for item in cursor.description]
+        previous = [dict(zip(names, row)) for row in cursor.fetchall()]
+        for row in previous:
+            connection.execute('INSERT OR IGNORE INTO finmind_query_shape_migrations VALUES (?,?,?,?,?,?)',
+                (CONTRACT_VERSION, dataset, row['data_id'], row['partition'],
+                 json.dumps(row, sort_keys=True), now.isoformat()))
+        if previous:
+            connection.execute("UPDATE tasks SET state='deprecated_query_shape',next_attempt_at_utc=NULL "
+                               "WHERE dataset=? AND partition='history'", (dataset,))
+            # Same identifiers, different query grain: the former history
+            # fingerprint has no day frontier. Only this scope is re-seeded.
+            connection.execute('DELETE FROM finmind_frontier_universes WHERE dataset=?', (dataset,))
+
+
+def _early_empty_partitions(connection: sqlite3.Connection, dataset: str, anchor: str):
+    """Seek the small date suffix per ID through the native queue primary key."""
+    return connection.execute(
+        "WITH RECURSIVE symbols(data_id) AS ("
+        "SELECT min(data_id) FROM tasks WHERE dataset=? UNION ALL "
+        "SELECT (SELECT min(data_id) FROM tasks WHERE dataset=? AND data_id>symbols.data_id) "
+        "FROM symbols WHERE data_id IS NOT NULL) "
+        "SELECT t.data_id,t.partition FROM symbols CROSS JOIN tasks t "
+        "ON t.dataset=? AND t.data_id=symbols.data_id AND t.partition>? "
+        "WHERE t.rows=0 AND t.state IN ('pending','failed','observed_empty')",
+        (dataset, dataset, dataset, anchor))
 
 
 def seed(connection: sqlite3.Connection, universes: dict[str, list[str]], now: datetime,
@@ -201,6 +250,8 @@ def seed(connection: sqlite3.Connection, universes: dict[str, list[str]], now: d
     sources = effective_sources(connection, SOURCES)
     closures = reconcile_closures(connection, sources, official_sessions, now, day_decision=day_decision,
                                    additional_calendars=additional_calendars)
+    connection.execute('CREATE TABLE IF NOT EXISTS finmind_latest_release_heads ('
+        'dataset TEXT PRIMARY KEY,partition TEXT,universe_fingerprint TEXT,contract_version INTEGER)')
     # Previous code queued today's 06:00 tick file before that physical day
     # ended. Keep the existing empty receipt, but correct its next check rather
     # than silently cooling an unpublished file for 90 days.
@@ -209,14 +260,13 @@ def seed(connection: sqlite3.Connection, universes: dict[str, list[str]], now: d
         if not source.publication_day_lag:
             continue
         anchor = _eligible_anchor(source, now).isoformat()
-        for identifier, partition in connection.execute(
-                'SELECT data_id,partition FROM tasks WHERE dataset=? AND partition>? '
-                "AND rows=0 AND state IN ('pending','failed','observed_empty')", (dataset, anchor)):
+        for identifier, partition in _early_empty_partitions(connection, dataset, anchor):
             publication = datetime.combine(date.fromisoformat(partition) + timedelta(days=source.publication_day_lag),
                                            datetime.min.time(), TAIPEI).replace(hour=source.release_hour,
                                                                                minute=source.release_minute)
-            connection.execute('UPDATE tasks SET next_attempt_at_utc=? WHERE dataset=? AND data_id=? AND partition=?',
-                               (publication.astimezone(UTC).isoformat(), dataset, identifier, partition))
+            due = publication.astimezone(UTC).isoformat()
+            connection.execute('UPDATE tasks SET next_attempt_at_utc=? WHERE dataset=? AND data_id=? AND partition=? '
+                               'AND next_attempt_at_utc IS NOT ?', (due, dataset, identifier, partition, due))
         if source.universe == 'us':
             # Retain an early intraday observation, but do not seal the session
             # for 90 days. The old US anchor advanced at Taipei midnight while
@@ -253,6 +303,52 @@ def seed(connection: sqlite3.Connection, universes: dict[str, list[str]], now: d
                 connection.executemany("INSERT OR IGNORE INTO finmind_source_frontiers VALUES (?,?,?,?)",
                                        [(dataset, identifier, anchor.isoformat(), anchor.isoformat()) for identifier in ids])
             connection.execute("INSERT OR REPLACE INTO finmind_frontier_universes VALUES (?,?)", (dataset, fingerprint))
+        latest_released_day = closures.advance(dataset, anchor, direction=-1)
+        if source.grain == 'day' and latest_released_day >= floor:
+            marker = (latest_released_day.isoformat(),fingerprint,RELEASE_SCHEDULING_VERSION)
+            head = connection.execute('SELECT partition,universe_fingerprint,contract_version '
+                                     'FROM finmind_latest_release_heads WHERE dataset=?', (dataset,)).fetchone()
+            if head != marker:
+                if source.release_priority:
+                    # Adopt the explicit US-last policy once per source head.
+                    # Preserve running claims, receipts and retry clocks; an
+                    # exact finite query still preempts through its own intent.
+                    connection.execute('UPDATE tasks SET priority=? WHERE dataset=? '
+                        "AND priority=0 AND state!='inflight'", (source.release_priority,dataset))
+                # Retained frontiers can contain superseded symbol aliases.
+                # Latest work follows this exact observed universe; historical
+                # frontiers/receipts remain intact. A TEMP PK avoids an
+                # unbounded SQL IN parameter list or a Python task product.
+                connection.execute('CREATE TEMP TABLE IF NOT EXISTS finmind_latest_ids '
+                                   '(data_id TEXT PRIMARY KEY)')
+                connection.execute('DELETE FROM finmind_latest_ids')
+                connection.executemany('INSERT INTO finmind_latest_ids VALUES (?)', ((identifier,) for identifier in ids))
+                if head is not None and head[0] != marker[0]:
+                    # A missed older release remains queued for continuity,
+                    # while today's head owns the highest-priority lane.
+                    connection.execute('UPDATE tasks SET priority=? WHERE dataset=? AND partition=? '
+                        "AND priority=0 AND state IN ('pending','failed')",
+                        (source.priority, dataset, head[0]))
+                # At most ONE released date x the known, already registered
+                # universe. Do not expand all historical ID/day pairs or move
+                # either continuity cursor past an unqueried intervening day.
+                state = _initial_partition_state(dataset, latest_released_day, source, day_decision)
+                connection.execute('INSERT OR IGNORE INTO tasks '
+                    '(dataset,data_id,partition,kind,priority,state) '
+                    "SELECT dataset,data_id,?,'id_day',?,? FROM finmind_source_frontiers "
+                    'WHERE dataset=? AND data_id IN (SELECT data_id FROM finmind_latest_ids)',
+                    (latest_released_day.isoformat(),source.release_priority,state,dataset))
+                if state == 'non_session':
+                    connection.execute("UPDATE tasks SET state='non_session' WHERE dataset=? AND partition=? "
+                                       "AND state='pending' AND receipt_path IS NULL "
+                                       "AND data_id IN (SELECT data_id FROM finmind_latest_ids)",
+                                       (dataset, latest_released_day.isoformat()))
+                connection.execute('UPDATE tasks SET priority=? WHERE dataset=? AND partition=? '
+                    "AND state IN ('pending','failed') AND data_id IN (SELECT data_id FROM finmind_latest_ids)",
+                    (source.release_priority,dataset,latest_released_day.isoformat()))
+                connection.execute('INSERT OR REPLACE INTO finmind_latest_release_heads VALUES (?,?,?,?)',
+                                   (dataset, *marker))
+        reconcile_empty_publication(connection, dataset, now, closures=closures)
         if dataset == 'TaiwanStockKBar' and source.endpoint == 'storage_objects':
             limit_benchmark_frontier(connection)
         if source.grain == "history":
@@ -263,6 +359,66 @@ def seed(connection: sqlite3.Connection, universes: dict[str, list[str]], now: d
     # Do not aggregate all identifiers/tasks twice when the caller discards it.
     # Independent audit callers keep the existing complete return by default.
     return frontier_status(connection, now) if include_status else {}
+
+
+def publication_recheck(dataset: str, identifier: str, partition: str, now: datetime,
+                        *, latest_nonempty: str | None, last_attempt: datetime | None = None) -> str | None:
+    """An empty latest whole-market day is not proof publication has finished.
+
+    Never multiply this watch by every stock ID. Older checked-empty days
+    below a nonempty source watermark retain the existing history policy.
+    Dates are provider observation dates, not assumed publication timestamps.
+    """
+    from downloader.finmind_scheduling import TAIPEI
+    source = SOURCES.get(dataset)
+    if identifier or source is None or source.grain != 'day' or source.universe != 'market':
+        return None
+    day = date.fromisoformat(partition)
+    if latest_nonempty and partition < latest_nonempty:
+        return None
+    anchor = _eligible_anchor(source, now)
+    if day > anchor:
+        return datetime.combine(day + timedelta(days=source.publication_day_lag),
+            datetime.min.time(), TAIPEI).replace(hour=source.release_hour,
+                minute=source.release_minute).astimezone(UTC).isoformat()
+    delay = timedelta(minutes=5) if day == anchor else timedelta(hours=1)
+    return ((last_attempt or now).astimezone(UTC) + delay).isoformat()
+
+
+def reconcile_empty_publication(connection, dataset, now, *, closures):
+    """Shorten obsolete 90-day sleeps under the original writer transaction."""
+    source = SOURCES.get(dataset)
+    if source is None or source.grain != 'day' or source.universe != 'market':
+        return
+    latest = connection.execute("SELECT MAX(partition) FROM tasks WHERE dataset=? AND data_id='' "
+                                "AND state='complete' AND rows>0", (dataset,)).fetchone()[0]
+    candidates = connection.execute("SELECT * FROM tasks WHERE dataset=? AND data_id='' "
+        "AND partition>=? AND partition<=? AND state='observed_empty' AND kind='id_day'",
+        (dataset, latest or source.first.isoformat(), _eligible_anchor(source, now).isoformat()))
+    columns = [item[0] for item in candidates.description]
+    for row in candidates.fetchall():
+        prior = dict(zip(columns, row))
+        if closures.count(dataset, date.fromisoformat(prior['partition']), date.fromisoformat(prior['partition'])):
+            continue
+        try:
+            attempted = datetime.fromisoformat(prior['last_attempt_at_utc'])
+            if attempted.tzinfo is None or attempted > now:
+                continue
+        except (TypeError, ValueError):
+            continue
+        target = publication_recheck(dataset, '', prior['partition'], now,
+                                     latest_nonempty=latest, last_attempt=attempted)
+        previous_due = prior['next_attempt_at_utc']
+        if target is None or prior['priority'] == 0 and previous_due is not None and previous_due <= target:
+            continue
+        connection.execute('CREATE TABLE IF NOT EXISTS finmind_publication_watch_migrations ('
+            'prior_sha256 TEXT PRIMARY KEY,prior_task_json TEXT,changed_at_utc TEXT)')
+        body = json.dumps(prior, sort_keys=True)
+        connection.execute('INSERT OR IGNORE INTO finmind_publication_watch_migrations VALUES (?,?,?)',
+                           (hashlib.sha256(body.encode()).hexdigest(), body, now.isoformat()))
+        connection.execute("UPDATE tasks SET priority=0,next_attempt_at_utc=? "
+            "WHERE dataset=? AND data_id='' AND partition=? AND state='observed_empty'",
+            (min(previous_due, target) if previous_due else target, dataset, prior['partition']))
 
 
 def unfinalized_us_observations(connection, dataset, source):
@@ -379,16 +535,20 @@ def _refill_source(connection, dataset, source, anchor, closures, *, day_decisio
     return inserted_total
 
 
-def _insert(connection: sqlite3.Connection, dataset: str, identifier: str, day: date, source: Source,
-            *, day_decision=None) -> bool:
+def _initial_partition_state(dataset, day, source, day_decision):
     from downloader.finmind_storage_objects import CASH_OBJECTS
-    state = 'pending'
     cash = (source.universe in {'stocks', 'brokers'} or
             (source.endpoint == 'storage_objects' and dataset in CASH_OBJECTS))
     if source.grain == 'day' and cash and day_decision:
         decision = day_decision(day)
         if decision.status == 'closed' and ('receipt-verified' in decision.reason or 'official TWSE' in decision.reason):
-            state = 'non_session'
+            return 'non_session'
+    return 'pending'
+
+
+def _insert(connection: sqlite3.Connection, dataset: str, identifier: str, day: date, source: Source,
+            *, day_decision=None) -> bool:
+    state = _initial_partition_state(dataset, day, source, day_decision)
     inserted = connection.execute("INSERT OR IGNORE INTO tasks(dataset,data_id,partition,kind,priority,state) "
                                   "VALUES (?,?,?,?,?,?)",
                                   (dataset, identifier, day.isoformat(), f"id_{source.grain}", source.priority, state)).rowcount

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left, bisect_right
+import json
 from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 import math
@@ -8,12 +10,18 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 from queue import Empty
+import re
 import sys
 import threading
 import time
 from typing import Any, Callable
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import path_exists, source_is_file
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -27,6 +35,8 @@ from stockagent.live.shioaji_traffic_ledger import shioaji_query
 from stockagent.live.shioaji_schedule import (
     HISTORICAL_MAX_TRAFFIC_FRACTION,
     TAIPEI,
+    admit_historical_traffic,
+    validate_historical_traffic_fraction,
 )
 
 from downloader.download_shioaji_tw_kbars import (  # noqa: E402
@@ -35,7 +45,9 @@ from downloader.download_shioaji_tw_kbars import (  # noqa: E402
     SOURCE_NAME,
     SymbolResult,
     TrafficBudgetReached,
+    TrafficUsageUnavailable,
     UniverseRow,
+    _admit_traffic_budget,
     VOLUME_NOTIONAL_TOLERANCE,
     _atomic_write_json,
     _check_traffic_budget,
@@ -49,6 +61,7 @@ from downloader.download_shioaji_tw_kbars import (  # noqa: E402
     normalize_kbars,
 )
 from downloader.stock_volume_units import with_stock_share_volume
+from downloader.parquet_integrity import signature
 
 
 STORAGE_FREQUENCY = "minute"
@@ -224,7 +237,7 @@ class SharedTrafficBudgetGuard:
         max_fraction: float,
         check_interval_seconds: float,
     ) -> None:
-        self.max_fraction = float(max_fraction)
+        self.max_fraction = validate_historical_traffic_fraction(max_fraction)
         self.check_interval_seconds = float(check_interval_seconds)
         self._lock = context.Lock()
         self._last_check = context.Value("d", 0.0, lock=False)
@@ -238,11 +251,17 @@ class SharedTrafficBudgetGuard:
                 self._last_check.value > 0.0
                 and now - self._last_check.value < self.check_interval_seconds
             ):
-                return self.last_usage_locked()
-            used, limit = _check_traffic_budget(
-                api,
-                max_fraction=self.max_fraction,
-            )
+                return _admit_traffic_budget(self.last_usage_locked(), max_fraction=self.max_fraction)
+            try:
+                used, limit = _check_traffic_budget(api, max_fraction=self.max_fraction)
+            except TrafficBudgetReached as exc:
+                self._used.value, self._limit.value = exc.usage
+                self._last_check.value = now
+                raise
+            except TrafficUsageUnavailable:
+                self._used.value = self._limit.value = -1
+                self._last_check.value = now
+                raise
             self._used.value = used
             self._limit.value = limit
             self._last_check.value = now
@@ -293,6 +312,13 @@ def query_minute_chunk(
     They are removed with explicit receipt counters; every other malformed row
     still fails closed in ``normalize_kbars``.
     """
+
+    max_traffic_fraction = validate_historical_traffic_fraction(max_traffic_fraction)
+
+    def admit_usage(sample):
+        admit_historical_traffic(sample, max_fraction=max_traffic_fraction)
+        if request_started is not None:
+            request_started()
 
     def clean_payload(payload: Any) -> tuple[pl.DataFrame, dict[str, int]]:
         values = _payload_dict(payload)
@@ -386,9 +412,8 @@ def query_minute_chunk(
 
     last_error: Exception | None = None
     for attempt in range(max(0, retries) + 1):
+        usage_samples: dict[str, Any] = {}
         try:
-            if request_started is not None:
-                request_started()
             with shioaji_query(
                 api,
                 consumer="stock_minute_backfill",
@@ -399,6 +424,8 @@ def query_minute_chunk(
                     "start": start.isoformat(),
                     "end": end.isoformat(),
                 },
+                admit_usage=admit_usage,
+                usage_samples=usage_samples,
             ) as set_ledger_result:
                 payload = api.kbars(
                     contract=contract,
@@ -408,6 +435,8 @@ def query_minute_chunk(
                 )
                 set_ledger_result(payload)
             frame, stats = clean_payload(payload)
+            if not frame.height:
+                admit_historical_traffic(usage_samples.get("after"), max_fraction=max_traffic_fraction)
             returned_dates = set(frame["date"].to_list()) if frame.height else set()
             missing_dates = sorted(expected_dates - returned_dates)
             if missing_dates:
@@ -418,8 +447,7 @@ def query_minute_chunk(
                     # adding any evidence about the missing session.
                     if start == end == missing_date:
                         continue
-                    if request_started is not None:
-                        request_started()
+                    fallback_usage: dict[str, Any] = {}
                     with shioaji_query(
                         api,
                         consumer="stock_minute_gap_recovery",
@@ -430,6 +458,8 @@ def query_minute_chunk(
                             "start": missing_date.isoformat(),
                             "end": missing_date.isoformat(),
                         },
+                        admit_usage=admit_usage,
+                        usage_samples=fallback_usage,
                     ) as set_fallback_ledger_result:
                         fallback_payload = api.kbars(
                             contract=contract,
@@ -439,6 +469,8 @@ def query_minute_chunk(
                         )
                         set_fallback_ledger_result(fallback_payload)
                     fallback, fallback_stats = clean_payload(fallback_payload)
+                    if not fallback.height:
+                        admit_historical_traffic(fallback_usage.get("after"), max_fraction=max_traffic_fraction)
                     for key, value in fallback_stats.items():
                         stats[key] += value
                     if fallback.height:
@@ -486,11 +518,12 @@ def query_minute_chunk(
                 value.isoformat() for value in unresolved_dates
             ]
             return frame, stats
-        except (DownloadStopRequested, TrafficBudgetReached, MarketHoursReached):
+        except (DownloadStopRequested, TrafficBudgetReached, TrafficUsageUnavailable, MarketHoursReached):
             raise
         except Exception as exc:
             last_error = exc
             if tick_fallback_root is not None and "Data not found" in str(exc):
+                admit_historical_traffic(usage_samples.get("after"), max_fraction=max_traffic_fraction)
                 return query_tick_minute_fallback(
                     api, contract, row, contract_unit=contract_unit,
                     days=sorted(expected_dates | set(provisional_dates or ())),
@@ -623,7 +656,7 @@ def _write_immutable_raw_ticks(
     staging = directory / f".{day}.{os.getpid()}.{time.time_ns()}.parquet"
     written = _write_minute_parquet(frame, staging)
     destination = directory / f"{day}.{written['sha256']}.parquet"
-    if destination.exists():
+    if path_exists(destination):
         if _sha256(destination) != written["sha256"]:
             raise RuntimeError(f"raw tick evidence digest collision: {destination}")
         staging.unlink()
@@ -638,21 +671,28 @@ def query_tick_minute_fallback(api: Any, contract: Any, row: UniverseRow, *,
                               output_root: Path,
                               max_traffic_fraction: float) -> tuple[pl.DataFrame, dict[str, Any]]:
     """Fallback only after an explicit missing-KBar response, retaining raw trades."""
+    max_traffic_fraction = validate_historical_traffic_fraction(max_traffic_fraction)
+
+    def admit_usage(sample):
+        admit_historical_traffic(sample, max_fraction=max_traffic_fraction)
+        if request_started is not None:
+            request_started()
+
     frames, sources = [], []
     zero_placeholders_dropped = 0
     for day in days:
         if _taiwan_market_hours_now():
             raise MarketHoursReached("tick recovery reached protected live window")
-        if request_started:
-            request_started()
-        _check_traffic_budget(api, max_fraction=max_traffic_fraction)
+        usage_samples: dict[str, Any] = {}
         try:
             with shioaji_query(api, consumer="stock_minute_tick_recovery", method="ticks",
-                              asset_class="stock", details={"contract": row.symbol, "date": str(day)}) as record:
+                              asset_class="stock", details={"contract": row.symbol, "date": str(day)},
+                              admit_usage=admit_usage, usage_samples=usage_samples) as record:
                 ticks = api.ticks(contract=contract, date=str(day), timeout=timeout_ms)
                 record(ticks)
         except Exception as exc:
             if "Data not found" in str(exc):
+                admit_historical_traffic(usage_samples.get("after"), max_fraction=max_traffic_fraction)
                 continue
             raise
         raw = pl.DataFrame(_payload_dict(ticks))
@@ -664,11 +704,13 @@ def query_tick_minute_fallback(api: Any, contract: Any, row: UniverseRow, *,
         bars = ticks_to_minute_kbars(ticks, symbol=row.symbol, market=row.market,
                                     session_date=str(day), contract_unit=contract_unit,
                                     audit=tick_audit)
+        if not bars.height:
+            admit_historical_traffic(usage_samples.get("after"), max_fraction=max_traffic_fraction)
         zero_placeholders_dropped += tick_audit.get("zero_placeholder_rows_dropped", 0)
         if bars.height:
             # The official day total includes additional trading mechanisms;
             # regular-session tick volume cannot exceed that independent bound.
-            official = pl.read_parquet(row.base_path).filter(pl.col("date").cast(pl.Date) == day)
+            official = read_source_parquet(row.base_path).filter(pl.col("date").cast(pl.Date) == day)
             if (official.height != 1 or bars["Volume"].sum() * contract_unit
                     > float(official["Trading_Volume"][0]) + 1e-6):
                 raise ValueError(f"tick volume exceeds official day volume: {row.symbol}/{day}")
@@ -1002,11 +1044,6 @@ def unresolved_source_gap_dates_after_retry(
     ]
 
 
-def _retryable_source_gap_receipt(path: Path) -> bool:
-    payload = _read_json(path) or {}
-    return bool(payload.get("status") == "source_gap" and payload.get("source_gap_dates"))
-
-
 def minute_receipt_valid(
     path: Path,
     *,
@@ -1016,6 +1053,19 @@ def minute_receipt_valid(
     simulation: bool | None = None,
     required_dates: set[date] | None = None,
 ) -> bool:
+    return _verified_minute_receipt(path, symbol=symbol, start=start, end=end,
+                                    simulation=simulation, required_dates=required_dates) is not None
+
+
+def _verified_minute_receipt(
+    path: Path,
+    *,
+    symbol: str,
+    start: date,
+    end: date,
+    simulation: bool | None = None,
+    required_dates: set[date] | None = None,
+) -> dict[str, Any] | None:
     payload = _read_json(path)
     if payload is None or not (
         payload.get("schema_version") == RECEIPT_SCHEMA_VERSION
@@ -1027,7 +1077,7 @@ def minute_receipt_valid(
         and payload.get("status") in {"ok", "empty", "source_gap"}
         and (simulation is None or payload.get("simulation") is bool(simulation))
     ):
-        return False
+        return None
     if required_dates:
         try:
             terminal_dates = {
@@ -1036,47 +1086,54 @@ def minute_receipt_valid(
                 for value in payload.get(field, [])
             }
         except (TypeError, ValueError):
-            return False
+            return None
         if not required_dates.issubset(terminal_dates):
-            return False
+            return None
+    try:
+        rows = int(payload.get("rows", -1))
+    except (TypeError, ValueError):
+        return None
+    if rows < 0:
+        return None
     if payload["status"] == "empty":
-        return int(payload.get("rows", -1)) == 0
+        return payload if rows == 0 else None
     if payload["status"] == "source_gap" and not payload.get("source_gap_dates"):
-        return False
+        return None
     sources = payload.get("raw_tick_sources", [])
     if payload.get("underlying_data_method") in {
         "observed_ticks_aggregated_to_right_labelled_1m",
         "mixed_provider_kbars_and_observed_ticks",
     } and not sources:
-        return False
+        return None
     if sources:
         if not isinstance(sources, list):
-            return False
+            return None
         for source in sources:
             if not isinstance(source, dict):
-                return False
+                return None
             raw = Path(str(source.get("path", "")))
-            if (source.get("symbol") != symbol or not raw.is_file()
+            if (source.get("symbol") != symbol or not source_is_file(raw)
                     or raw.stat().st_size != source.get("size") or _sha256(raw) != source.get("sha256")):
-                return False
-    if int(payload.get("rows", -1)) == 0:
-        return payload["status"] == "source_gap"
+                return None
+    if rows == 0:
+        return payload if payload["status"] == "source_gap" else None
     output = payload.get("output_receipt")
     if not isinstance(output, dict):
-        return False
+        return None
     output_path = Path(str(output.get("path", "")))
     try:
-        return (
-            output_path.is_file()
+        valid = (
+            source_is_file(output_path)
             and int(output.get("size", -1)) == output_path.stat().st_size
             and str(output.get("sha256", "")) == _sha256(output_path)
         )
-    except OSError:
-        return False
+    except (OSError, TypeError, ValueError):
+        return None
+    return payload if valid else None
 
 
 def _symbols_from_csv(path: Path) -> set[str]:
-    if not path.is_file():
+    if not source_is_file(path):
         raise FileNotFoundError(f"minute universe CSV does not exist: {path}")
     frame = pl.read_csv(path, infer_schema_length=0)
     column = "symbol" if "symbol" in frame.columns else "code"
@@ -1141,6 +1198,75 @@ def stock_contract_map(api: Any) -> dict[str, Any]:
     return result
 
 
+def paper_exposure_queue(selected, projection: Path, *, observed: datetime):
+    """Reorder only; preserve the complete accepted universe and original result indices.
+
+    The resumable daily job has a finite window. Alphabetically late held
+    securities should not wait behind thousands of unrelated repairs. This
+    optional hint is never a source of prices, order authority or eligibility.
+    """
+    items=list(enumerate(selected,start=1))
+    try:
+        with projection.open("rb") as stream:
+            raw=stream.read(16*1024**2+1)
+        if len(raw)>16*1024**2: raise ValueError("oversize")
+        data=json.loads(raw)
+        if not isinstance(data,dict): raise ValueError("invalid projection")
+        at=datetime.fromisoformat(data["generated_at"])
+        if (at.utcoffset() is None or not 0<=(observed-at).total_seconds()<=900
+                or data.get("simulation_only") is not True or data.get("production_order_possible") is not False
+                or not data.get("engine_run_id") or not isinstance(data.get("modes"),dict)):
+            raise ValueError("unverified or stale projection")
+        symbols=set()
+        for market,mode in data["modes"].items():
+            rows=mode["positions"]
+            if (mode["market"]!=market or not isinstance(rows,list)
+                    or type(mode["open_position_count"]) is not int or mode["open_position_count"]!=len(rows)):
+                raise ValueError("incomplete book")
+            for row in rows:
+                if not isinstance(row.get("symbol"),str) or type(row.get("signed_shares")) is not int or not row["signed_shares"]:
+                    raise ValueError("invalid position")
+                symbols.add(row["symbol"])
+    except (TypeError,AttributeError,KeyError,ValueError,OSError,OverflowError,RecursionError):
+        return items,{"source":"ordinary_order_hint_unavailable","prioritized":0,"selected":len(items)}
+    priority=[entry for entry in items if entry[1].symbol in symbols]
+    return priority+[entry for entry in items if entry[1].symbol not in symbols],{
+        "source":"fresh_paper_positions_order_only","prioritized":len(priority),"selected":len(items)}
+
+
+def prioritize_opening_repair(queue, receipt: Path, *, target_session: date, observed: datetime):
+    """Order an exact-day operator scope within the original collector, never add work."""
+    try:
+        if receipt.is_symlink() or not receipt.is_file():
+            return queue, 0
+        with receipt.open("rb") as stream:
+            raw = stream.read((128 << 10) + 1)
+        if len(raw) > 128 << 10:
+            return queue, 0
+        scope = json.loads(raw)
+        if (not isinstance(scope, dict) or scope.get("contract") != "tw_paper_opening_repair_priority_v1"
+                or scope.get("session_date") != str(target_session)
+                or scope.get("simulation_only") is not True or scope.get("production_order_possible") is not False):
+            return queue, 0
+        created, expires = (datetime.fromisoformat(scope[key]) for key in ("created_at", "expires_at"))
+        if (any(stamp.utcoffset() is None for stamp in (observed, created, expires))
+                or not created <= observed < expires or expires - created > timedelta(days=2)
+                or created.astimezone(TAIPEI).date() != target_session):
+            return queue, 0
+        symbols = scope["symbols"]
+        if (not isinstance(symbols, list) or not symbols
+                or not all(isinstance(s, str) and re.fullmatch(r"[0-9A-Z]{4,6}", s) for s in symbols)
+                or len(symbols) != len(set(symbols))):
+            return queue, 0
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        return queue, 0
+    required = set(symbols)
+    first, other = [], []
+    for entry in queue:
+        (first if entry[1].symbol in required else other).append(entry)
+    return first + other, len(first)
+
+
 def contract_for_stock_symbol(
     api: Any,
     row: UniverseRow,
@@ -1191,7 +1317,7 @@ def historical_stock_identity(row: UniverseRow, unit: float) -> tuple[Any, float
     import shioaji as sj
     exchange = {"twse": "TSE", "tpex": "OTC"}.get(row.market)
     if (exchange is None or row.security_type not in {"stock", "etf"}
-            or not row.base_path.is_file() or not math.isfinite(unit)
+            or not source_is_file(row.base_path) or not math.isfinite(unit)
             or unit <= 0 or unit != int(unit)):
         raise ValueError(f"unverified historical stock identity: {row.symbol}")
     return (sj.BaseContract(security_type="STK", region="TW", exchange=exchange, code=row.symbol),
@@ -1232,16 +1358,15 @@ def _write_symbol_manifest(
         data_path, receipt_path = minute_chunk_paths(
             output_dir, row.symbol, chunk_start, chunk_end
         )
-        if not minute_receipt_valid(
+        receipt = _verified_minute_receipt(
             receipt_path,
             symbol=row.symbol,
             start=chunk_start,
             end=chunk_end,
             simulation=simulation,
-        ):
+        )
+        if receipt is None:
             raise RuntimeError(f"incomplete minute chunk receipt: {receipt_path}")
-        receipt = _read_json(receipt_path)
-        assert receipt is not None
         total_rows += int(receipt.get("rows", 0))
         entries.append(
             {
@@ -1392,12 +1517,12 @@ def completed_symbol_manifest_result(
         ):
             return None
         receipt_path = Path(str(entry.get("receipt_path", "")))
-        if not receipt_path.is_file():
+        if not source_is_file(receipt_path):
             return None
         if entry["status"] in {"ok", "source_gap"} and int(entry.get("rows", 0)) > 0:
             data_path = Path(str(entry.get("data_path", "")))
             if not (
-                data_path.is_file()
+                source_is_file(data_path)
                 and int(entry.get("rows", 0)) > 0
                 and str(entry.get("data_sha256", ""))
             ):
@@ -1425,6 +1550,79 @@ def completed_symbol_manifest_result(
             )
         ),
     )
+
+
+def _verified_incremental_minute_prefix(
+    output_dir: Path,
+    row: UniverseRow,
+    *,
+    requested_start: date,
+    chunk_start: date,
+    chunk_end: date,
+    simulation: bool,
+    unit: float,
+    candidate_dates: set[date],
+) -> tuple[date, pl.DataFrame, dict[str, Any]] | None:
+    """Reuse the last sealed broker chunk only when its entire prefix is verified."""
+    try:
+        manifest_path = output_dir / "symbols" / f"{row.symbol}.manifest.json"
+        manifest = _read_json(manifest_path)
+        if not manifest or not (
+            manifest.get("schema_version") == MANIFEST_SCHEMA_VERSION
+            and manifest.get("source") == SOURCE_NAME
+            and manifest.get("storage_frequency") == STORAGE_FREQUENCY
+            and manifest.get("simulation") is simulation
+            and manifest.get("symbol") == row.symbol
+            and manifest.get("requested_start") == requested_start.isoformat()
+        ):
+            return None
+        tail = manifest["chunks"][-1]
+        old_end = date.fromisoformat(tail["end_date"])
+        if not (
+            tail["start_date"] == chunk_start.isoformat()
+            and manifest["requested_end"] == tail["end_date"]
+            and chunk_start <= old_end < chunk_end
+            and tail["status"] == "ok"
+            and not tail.get("source_gap_dates")
+            and any(day > old_end for day in candidate_dates)
+        ):
+            return None
+        data_path, receipt_path = minute_chunk_paths(output_dir, row.symbol, chunk_start, old_end)
+        if (Path(tail["data_path"]).resolve() != data_path.resolve()
+                or Path(tail["receipt_path"]).resolve() != receipt_path.resolve()):
+            return None
+        data_before, receipt_before = signature(data_path), signature(receipt_path)
+        proof = _verified_minute_receipt(receipt_path, symbol=row.symbol, start=chunk_start, end=old_end,
+            simulation=simulation, required_dates={day for day in candidate_dates if day <= old_end})
+        if (not proof or proof["status"] != "ok" or proof.get("source_gap_dates")
+                or proof.get("underlying_data_method", "provider_kbars") != "provider_kbars"
+                or proof.get("raw_tick_sources") or proof.get("contract_unit") != unit):
+            return None
+        output = proof["output_receipt"]
+        if (Path(output["path"]).resolve() != data_path.resolve()
+                or output["sha256"] != tail["data_sha256"] or proof["rows"] != tail["rows"]):
+            return None
+        frame = read_source_parquet(data_path)
+        receipt_sha = _sha256(receipt_path)
+        if (signature(data_path) != data_before or signature(receipt_path) != receipt_before
+                or frame.height != proof["rows"] or not frame.height):
+            return None
+        empty = normalize_kbars({key: [] for key in ("ts", "Open", "High", "Low", "Close", "Volume", "Amount")},
+                                symbol=row.symbol, market=row.market, contract_unit=unit)
+        if dict(frame.schema) != dict(empty.schema):
+            return None
+        observed = set(frame["date"].to_list())
+        if (observed != {date.fromisoformat(value) for value in proof["returned_dates"]}
+                or min(observed) < chunk_start or max(observed) > old_end
+                or frame["symbol"].unique().to_list() != [row.symbol]
+                or frame["market"].unique().to_list() != [row.market]
+                or frame["contract_unit"].unique().to_list() != [unit]):
+            return None
+        return old_end, frame, {"start_date": str(chunk_start), "end_date": str(old_end),
+            "rows": frame.height, "data_path": str(data_path), "data_sha256": output["sha256"],
+            "receipt_path": str(receipt_path), "receipt_sha256": receipt_sha}
+    except (OSError, TypeError, ValueError, KeyError, IndexError, pl.exceptions.PolarsError):
+        return None  # Missing or changed inputs take the original full query path.
 
 
 def restore_extended_tail_from_archived_manifest(
@@ -1464,12 +1662,12 @@ def restore_extended_tail_from_archived_manifest(
         return False
     current_reference_dates = (
         _positive_volume_dates(row.base_path, requested_start, requested_end)
-        if row.base_path.is_file()
+        if source_is_file(row.base_path)
         else set()
     )
     if official_dates is not None:
         current_reference_dates &= set(official_dates)
-    if not row.base_path.is_file() or expected_dates != current_reference_dates:
+    if not source_is_file(row.base_path) or expected_dates != current_reference_dates:
         return False
     reference_receipt = {"path": str(row.base_path), "size": row.base_path.stat().st_size,
                          "sha256": _sha256(row.base_path)}
@@ -1499,7 +1697,7 @@ def restore_extended_tail_from_archived_manifest(
     ):
         return False
     old_path = Path(str(old_tail["data_path"]))
-    if not old_path.is_file() or _sha256(old_path) != str(
+    if not source_is_file(old_path) or _sha256(old_path) != str(
         old_tail.get("data_sha256", "")
     ):
         return False
@@ -1509,7 +1707,7 @@ def restore_extended_tail_from_archived_manifest(
                                 end=old_end, simulation=simulation)
             or Path(str((old_proof.get("output_receipt") or {}).get("path", ""))).resolve() != old_path.resolve()):
         return False
-    frame = pl.read_parquet(old_path).filter(
+    frame = read_source_parquet(old_path).filter(
         (pl.col("date") >= pl.lit(old_start)) & (pl.col("date") <= pl.lit(old_end))
     )
     returned = set(frame["date"].to_list()) if frame.height else set()
@@ -1615,6 +1813,7 @@ def _write_run_summary(
     rate: dict[str, float | int],
     fatal_error: str,
     stopped_for_schedule: bool = False,
+    traffic_sample_unavailable: bool = False,
 ) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     strict_complete = len(results) == len(selected) and all(
@@ -1681,6 +1880,7 @@ def _write_run_summary(
             "resumable_collection_complete": collection_complete,
             "published_terminal_catalog": collection_complete,
             "stopped_for_traffic": stopped_for_traffic,
+            "traffic_sample_unavailable": traffic_sample_unavailable,
             "stopped_for_market_hours": stopped_for_market_hours,
             "stopped_for_schedule": bool(stopped_for_schedule and not collection_complete),
             "scheduled_stop_at": getattr(args, "stop_at", None),
@@ -1841,23 +2041,25 @@ def _download_symbol(
             retry_source_gaps and sealed_result.status == "complete_with_source_gaps"
         )):
             return sealed_result
-        completed = sum(
-            minute_receipt_valid(
-                minute_chunk_paths(args.output_dir, row.symbol, a, b)[1],
+        expected_sorted = sorted(expected_all)
+        pending_chunks = []
+        for index, (chunk_start, chunk_end) in enumerate(chunks, start=1):
+            data_path, receipt_path = minute_chunk_paths(args.output_dir, row.symbol, chunk_start, chunk_end)
+            expected_dates = set(expected_sorted[bisect_left(expected_sorted, chunk_start):
+                                                 bisect_right(expected_sorted, chunk_end)])
+            previous = _verified_minute_receipt(
+                receipt_path,
                 symbol=row.symbol,
-                start=a,
-                end=b,
+                start=chunk_start,
+                end=chunk_end,
                 simulation=bool(args.simulation),
-                required_dates={value for value in expected_all if a <= value <= b},
-            ) and not (
-                retry_source_gaps
-                and _retryable_source_gap_receipt(
-                    minute_chunk_paths(args.output_dir, row.symbol, a, b)[1]
-                )
+                required_dates=expected_dates,
             )
-            for a, b in chunks
-        )
-        if completed == len(chunks):
+            if previous is not None and not (retry_source_gaps and previous.get("source_gap_dates")):
+                completed += 1
+            else:
+                pending_chunks.append((index, chunk_start, chunk_end, data_path, receipt_path, expected_dates, previous))
+        if not pending_chunks:
             return _write_symbol_manifest(
                 args.output_dir,
                 row,
@@ -1932,25 +2134,10 @@ def _download_symbol(
             if stop_event.is_set():
                 raise DownloadStopRequested("scheduled or global stop requested")
 
-        for chunk_index, (chunk_start, chunk_end) in enumerate(chunks, start=1):
-            data_path, receipt_path = minute_chunk_paths(
-                args.output_dir, row.symbol, chunk_start, chunk_end
-            )
-            expected_dates = {
-                value for value in expected_all if chunk_start <= value <= chunk_end
-            }
+        for chunk_index, chunk_start, chunk_end, data_path, receipt_path, expected_dates, old_receipt in pending_chunks:
             provisional_dates = {
                 value for value in provisional_all if chunk_start <= value <= chunk_end
             }
-            existing_valid = minute_receipt_valid(
-                receipt_path,
-                symbol=row.symbol,
-                start=chunk_start,
-                end=chunk_end,
-                simulation=bool(args.simulation),
-                required_dates=expected_dates,
-            )
-            old_receipt = _read_json(receipt_path) if existing_valid else None
             retry_gap_chunk = bool(
                 retry_source_gaps and old_receipt
                 and old_receipt.get("source_gap_dates")
@@ -1960,8 +2147,6 @@ def _download_symbol(
                 if retry_gap_chunk and old_receipt else set()
             )
             retry_days = retained_gap_dates
-            if existing_valid and not retry_days:
-                continue
             if stop_event.is_set():
                 raise DownloadStopRequested("another worker requested a global stop")
             if _taiwan_market_hours_now() and not args.allow_market_hours:
@@ -1970,6 +2155,8 @@ def _download_symbol(
                     "resume after 14:30 Asia/Taipei"
                 )
             query_performed = bool(retry_days if retry_gap_chunk else expected_dates or provisional_dates)
+            incremental_prefix = None
+            requested_from = chunk_start
             if query_performed:
                 traffic_guard.check(api)
                 assert contract is not None
@@ -1991,17 +2178,31 @@ def _download_symbol(
                         **query_options,
                     )
                 else:
+                    prefix = None
+                    if not retry_source_gaps and chunk_end == end:
+                        prefix = _verified_incremental_minute_prefix(args.output_dir, row,
+                            requested_start=start, chunk_start=chunk_start, chunk_end=chunk_end,
+                            simulation=bool(args.simulation), unit=unit,
+                            candidate_dates=expected_dates | provisional_dates)
+                    if prefix is not None:
+                        prefix_end, prefix_frame, incremental_prefix = prefix
+                        requested_from = prefix_end + timedelta(days=1)
                     frame, query_audit = query_minute_chunk(
-                        api, contract, row, start=chunk_start, end=chunk_end,
-                        expected_dates=expected_dates,
-                        provisional_dates=provisional_dates,
+                        api, contract, row, start=requested_from, end=chunk_end,
+                        expected_dates={day for day in expected_dates if day >= requested_from},
+                        provisional_dates={day for day in provisional_dates if day >= requested_from},
                         **query_options,
                     )
+                    if prefix is not None:
+                        # The old prefix and the newly queried dates are disjoint.
+                        frame = pl.concat([prefix_frame, frame.select(prefix_frame.columns)]) if frame.height else prefix_frame
+                        if query_audit.get("underlying_data_method") == "observed_ticks_aggregated_to_right_labelled_1m":
+                            query_audit["underlying_data_method"] = "mixed_provider_kbars_and_observed_ticks"
                 if contract_message == "explicit_public_historical_identity_read_only_v1":
                     validate_historical_unit_amount(frame, unit)
                 if retry_gap_chunk and old_receipt is not None:
                     old_frame = (
-                        pl.read_parquet(data_path) if int(old_receipt.get("rows", 0)) else frame.head(0)
+                        read_source_parquet(data_path) if int(old_receipt.get("rows", 0)) else frame.head(0)
                     )
                     new_frame = frame
                     frame = merge_retried_source_gap_chunk(old_frame, frame)
@@ -2120,6 +2321,9 @@ def _download_symbol(
                     ),
                     "returned_dates": returned_dates,
                     "query_performed": query_performed,
+                    **({"incremental_source_prefix": incremental_prefix,
+                        "source_query_start_date": requested_from.isoformat()}
+                       if incremental_prefix is not None else {}),
                     "query_skipped_reason": (
                         None if query_performed else "no_public_positive_volume_session"
                     ),
@@ -2174,13 +2378,14 @@ def _download_symbol(
             requested_end=end,
             simulation=bool(args.simulation),
         )
-    except TrafficBudgetReached as exc:
-        stopped_for_traffic.value = 1
+    except (TrafficBudgetReached, TrafficUsageUnavailable) as exc:
+        exhausted = isinstance(exc, TrafficBudgetReached)
+        stopped_for_traffic.value = int(exhausted) or 2
         stop_event.set()
         _emit_worker_log(
             f"[shioaji-minute] worker={worker_index} symbol={row.symbol} "
             f"symbol_index={symbol_index}/{selected_count} "
-            f"status=stopped_for_traffic reason={exc}"
+            f"status={'stopped_for_traffic' if exhausted else 'traffic_sample_unavailable'} reason={exc}"
         )
         return _partial_symbol_result(
             row, chunks, completed=completed, message=str(exc)
@@ -2373,8 +2578,7 @@ def _run(args: argparse.Namespace) -> None:
         raise ValueError("--request-interval must be nonnegative")
     if float(args.traffic_check_interval) <= 0.0:
         raise ValueError("--traffic-check-interval must be positive")
-    if not 0 < float(args.max_traffic_fraction) < 1:
-        raise ValueError("--max-traffic-fraction must be between 0 and 1")
+    validate_historical_traffic_fraction(args.max_traffic_fraction)
 
     universe = _load_universe(args.base_stock_root)
     selected = select_universe(
@@ -2472,7 +2676,20 @@ def _run(args: argparse.Namespace) -> None:
     task_queue = context.Queue()
     result_queue = context.Queue()
     error_queue = context.Queue()
-    for symbol_index, row in enumerate(selected, start=1):
+    pending=enumerate(selected,start=1)
+    if (args.all_symbols and args.simulation and not args.retry_source_gaps
+            and args.output_dir.resolve()==(REPO_ROOT/"data_tw_minute/shioaji_1m").resolve()):
+        observed = datetime.now(TAIPEI)
+        pending,priority=paper_exposure_queue(selected,REPO_ROOT/"artifacts/live/tw_day_trade_simulation/positions.json",
+                                             observed=observed)
+        print(f"[shioaji-minute] priority={priority['source']} count={priority['prioritized']}/{priority['selected']}",flush=True)
+        pending, recovery_count = prioritize_opening_repair(
+            pending, REPO_ROOT / "artifacts/data_repair/shioaji_minute_full/priority" / f"{end}.json",
+            target_session=end, observed=observed,
+        )
+        if recovery_count:
+            print(f"[shioaji-minute] priority=requested_session_opening_repair date={end} count={recovery_count}", flush=True)
+    for symbol_index, row in pending:
         task_queue.put((symbol_index, row))
     for _ in range(workers):
         task_queue.put(None)
@@ -2636,18 +2853,19 @@ def _run(args: argparse.Namespace) -> None:
         selected=selected,
         results=results,
         traffic=traffic,
-        stopped_for_traffic=bool(stopped_for_traffic.value),
+        stopped_for_traffic=stopped_for_traffic.value == 1,
         stopped_for_market_hours=bool(stopped_for_market_hours.value),
         stopped_for_schedule=deadline_reached.is_set() and incomplete_results,
         counters=counter_snapshot,
         rate=rate_snapshot,
         fatal_error=fatal_error,
+        traffic_sample_unavailable=stopped_for_traffic.value == 2,
     )
     state = (
         "failed"
         if fatal_error
         else (
-            "stopped_for_traffic"
+            ("stopped_for_traffic" if stopped_for_traffic.value == 1 else "traffic_sample_unavailable")
             if stopped_for_traffic.value
             else (
                 "stopped_for_market_hours"

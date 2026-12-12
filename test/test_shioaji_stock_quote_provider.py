@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
 from collections import deque
 from datetime import date
 import sys
@@ -157,7 +156,8 @@ def test_avoided_accounting_is_outside_cache_lock_after_native_submission(monkey
     assert len(accounting) == 1 and accounting[0]["count"] == 1 and accounting[0]["rows"] == 500
 
 
-def test_stock_snapshot_does_not_wait_for_quota_observations(monkeypatch, tmp_path):
+@pytest.mark.parametrize("used", [950, None])
+def test_stock_snapshot_does_not_wait_for_quota_observations(monkeypatch, tmp_path, used):
     from stockagent.live import shioaji_traffic_ledger as traffic
 
     contract = SimpleNamespace(code="2330", reference=100.0, limit_up=110.0, limit_down=90.0)
@@ -169,7 +169,9 @@ def test_stock_snapshot_does_not_wait_for_quota_observations(monkeypatch, tmp_pa
 
         def usage(self):
             self.usage_calls += 1
-            raise AssertionError("slow quota meter must not delay a valid quote")
+            if used is None:
+                raise TimeoutError("slow quota meter must not delay a valid quote")
+            return SimpleNamespace(bytes=used, limit_bytes=1_000)
 
     api, events = MeterApi(), []
     _reset_shioaji_connection_state(monkeypatch)
@@ -236,14 +238,18 @@ def test_shioaji_login_failure_uses_fast_bounded_adaptive_retry(monkeypatch):
 def test_historical_stock_entry_books_preserve_taipei_wall_clock_and_each_side(
     monkeypatch,
 ) -> None:
+    from stockagent.live import shioaji_traffic_ledger as traffic
+
     contract = SimpleNamespace(code="2330")
     bid_ts = int(np.datetime64("2026-08-13T09:00:07", "ns").astype(np.int64))
     ask_ts = int(np.datetime64("2026-08-13T09:00:09", "ns").astype(np.int64))
 
     class HistoricalApi:
         contracts = _Contracts({"2330": contract})
+        usage_calls = 0
 
         def usage(self):
+            self.usage_calls += 1
             return SimpleNamespace(bytes=100, limit_bytes=1_000)
 
         def ticks(self, **kwargs):
@@ -260,14 +266,11 @@ def test_historical_stock_entry_books_preserve_taipei_wall_clock_and_each_side(
                 ask_volume=np.asarray([0.0, 7.0]),
             )
 
-    @contextmanager
-    def fake_query(*_args, **_kwargs):
-        yield lambda _result: None
-
-    api = HistoricalApi()
+    api, events = HistoricalApi(), []
     _reset_shioaji_connection_state(monkeypatch)
+    monkeypatch.setattr(quote_provider, "_defer_live_0901_history", lambda *_a, **_kwargs: False)
     monkeypatch.setattr(quote_provider, "_shioaji_stock_api", lambda: api)
-    monkeypatch.setattr(quote_provider, "shioaji_query", fake_query)
+    monkeypatch.setattr(traffic, "record_traffic_event", events.append)
     monkeypatch.setitem(
         sys.modules,
         "shioaji",
@@ -286,6 +289,40 @@ def test_historical_stock_entry_books_preserve_taipei_wall_clock_and_each_side(
     assert "+08:00" in str(books["2330"]["ask_quote_at"])
     assert receipt["resolved_book_symbols"] == 1
     assert receipt["stopped_for_traffic"] is False
+    assert receipt["traffic_budget_state"] == "admitted"
+    assert api.usage_calls == 2 and events[0]["request_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("used", "protected", "state"),
+    [(899, True, "not_queried"), (900, False, "live_reserve"),
+     (None, False, "usage_unverified")],
+)
+def test_historical_entry_book_preserves_unqueried_symbols_at_live_reserve(
+    monkeypatch, used, protected, state,
+):
+    def usage():
+        if used is None:
+            raise TimeoutError("quota meter unavailable")
+        return SimpleNamespace(bytes=used, limit_bytes=1_000)
+
+    def no_ticks(**_kwargs):
+        pytest.fail("historical tick requests cannot enter the live reserve")
+
+    api = SimpleNamespace(usage=usage, ticks=no_ticks,
+                          contracts=_Contracts({"2330": SimpleNamespace(code="2330")}))
+    _reset_shioaji_connection_state(monkeypatch)
+    monkeypatch.setattr(quote_provider, "_defer_live_0901_history", lambda *_a, **_k: protected)
+    monkeypatch.setattr(quote_provider, "_shioaji_stock_api",
+                        lambda: pytest.fail("do not log in during live") if protected else api)
+    monkeypatch.setitem(sys.modules, "shioaji", SimpleNamespace())
+    books, receipt = quote_provider.fetch_shioaji_historical_stock_entry_books(
+        ["2330"], trading_date=date(2026, 8, 13))
+
+    assert books == {}
+    assert receipt["traffic_budget_state"] == state
+    assert receipt["deferred_for_live_session"] is protected
+    assert receipt["unqueried_symbols"] == 1 and receipt["source_empty_symbols"] == 0
 
 
 def test_shioaji_warm_client_validates_and_replaces_expired_session(monkeypatch):
@@ -974,6 +1011,36 @@ def test_prepare_tw_price_limits_persists_only_static_metadata(monkeypatch, tmp_
     assert (cache_before.st_ino, cache_before.st_mtime_ns, cache_before.st_ctime_ns) == (
         cache_after.st_ino, cache_after.st_mtime_ns, cache_after.st_ctime_ns
     )
+
+
+def test_prepare_tw_price_limits_extension_preserves_prior_source_clock(monkeypatch, tmp_path):
+    import polars as pl
+
+    monkeypatch.setenv("STOCKAGENT_TW_PRICE_LIMIT_ROOT", str(tmp_path))
+    monkeypatch.setattr(quote_provider, "_TW_LIMIT_CACHE_KEY", None)
+    monkeypatch.setattr(quote_provider, "_TW_LIMIT_CACHE", {})
+    path = tmp_path / "2026-11-17.parquet"
+    pl.DataFrame([{"trading_date": "2026-11-17", "symbol": "2330",
+        "reference_price": 100.0, "upper_limit_price": 110.0,
+        "lower_limit_price": 90.0, "prepared_at": "2026-11-17T08:00:00+08:00",
+        "source": "twse_tpex:mis_static_limits"}]).write_parquet(path)
+
+    def fake_mis(symbols, fallback_prices, **_kwargs):
+        assert symbols == ["9960"]
+        return quote_provider.PriceSnapshot(
+            prices=np.asarray(fallback_prices, dtype=np.float64),
+            source="twse_tpex:mis", available_count=1,
+            reference_prices=np.asarray([40.1]), upper_limit_prices=np.asarray([44.1]),
+            lower_limit_prices=np.asarray([36.1]))
+
+    monkeypatch.setattr(quote_provider, "fetch_tw_mis_last_prices", fake_mis)
+    receipt = quote_provider.prepare_tw_price_limit_snapshot(
+        ["2330", "9960"], np.asarray([100.0, 40.1]),
+        parquet_root=tmp_path, trading_date="2026-11-17")
+    data = pl.read_parquet(path)
+    assert receipt["missing_count"] == 0
+    assert data.filter(pl.col("symbol") == "2330")["prepared_at"].item() == "2026-11-17T08:00:00+08:00"
+    assert data.filter(pl.col("symbol") == "9960")["upper_limit_price"].item() == 44.1
 
 
 def test_prepare_tw_price_limits_counts_only_requested_gaps(monkeypatch, tmp_path):

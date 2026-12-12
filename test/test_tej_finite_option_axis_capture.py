@@ -158,6 +158,22 @@ def test_empty_date_menu_is_not_market_no_trade_proof(captured):
     assert 'not proof' in proof['limitations'][1]
 
 
+def test_live_exact_label_binding_allows_unrelated_menu_growth(captured):
+    root, path, obs = captured
+    claim = root / 'finite_axis_capture_intents' / 'claimed' / (obs['query_attempt_id'] + '.json')
+    intent = json.loads(claim.read_text())
+    intent['company_binding'] = registrar.LIVE_COMPANY_BINDING
+    _write(claim, intent)
+    obs.update(company_binding=registrar.LIVE_COMPANY_BINDING, intent_sha256=sha256_file(claim),
+               available_company_count=519659, company_indices=[111, 998])
+    _write(path, obs)
+    assert auditor.audit(root, path)['date_menu_contains_day'] is True
+    obs['company_indices'] = [111, 519659]
+    _write(path, obs)
+    with pytest.raises(ValueError, match='Finite menu labels'):
+        auditor.audit(root, path)
+
+
 @pytest.fixture
 def registration(tmp_path, monkeypatch):
     monkeypatch.setattr(registrar, 'REPO', tmp_path)
@@ -209,6 +225,21 @@ def test_registration_is_one_shot_and_cannot_authorize_market_query(registration
     assert result['source_calls'] == 0 and result['source_data_admitted'] is False
     with pytest.raises(FileExistsError):
         registrar.register(root, snapshot, snapshot, priority, date(2011, 2, 16))
+
+
+def test_retained_finite_success_reuses_this_date_and_allows_the_next(captured):
+    root, observation, obs = captured
+    task = obs['task_id']
+    captured_day = date(2011, 2, 16)
+    proof = registrar.retained_readback(root, task, captured_day, 'd' * 64, 'e' * 64)
+    assert proof['observation_sha256'] == sha256_file(observation)
+    assert registrar.retained_readback(root, task, date(2011, 2, 17), 'd' * 64, 'e' * 64) is None
+    with pytest.raises(ValueError, match='exact finite worklist'):
+        registrar.retained_readback(root, task, captured_day, 'd' * 64, 'f' * 64)
+    obs['market_data_query_submitted'] = True
+    _write(observation, obs)
+    with pytest.raises(ValueError, match='source binding'):
+        registrar.retained_readback(root, task, date(2011, 2, 17), 'd' * 64, 'e' * 64)
 
 
 def test_registration_reuses_only_attested_unsent_failure(registration, monkeypatch, tmp_path):

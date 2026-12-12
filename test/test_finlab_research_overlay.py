@@ -80,3 +80,16 @@ def test_research_overlay_joins_without_leakage_or_row_multiplication():
         assert build_finlab_research_overlay(
             finlab_root=finlab, base_path=base_path, output_path=output_path,
         )["reused"] is True
+def test_identical_year_parts_share_bytes_and_corrections_preserve_history(tmp_path):
+    from stockagent.data.finlab_research_overlay import _publish_year_part
+
+    old, current, staged = (tmp_path / name for name in ("old.parquet", "current.parquet", "stage.tmp"))
+    staged.write_bytes(b"old year")
+    first = _publish_year_part(staged, old, None)
+    staged.write_bytes(b"old year")
+    assert _publish_year_part(staged, current, old) == first
+    assert current.samefile(old) and not old.stat().st_mode & 0o222
+    staged.write_bytes(b"corrected year")
+    assert _publish_year_part(staged, current, old) != first
+    assert not current.samefile(old)
+    assert old.read_bytes() == b"old year" and current.read_bytes() == b"corrected year"

@@ -21,9 +21,34 @@ from downloader.common import load_env_file
 from downloader.download_finmind_complement import _fetch_rows, SourceError
 from downloader.finmind_account import backfill_budget, rate_limiter, verified_account
 from downloader.finmind_scheduling import fixed_incremental_demand
+from downloader.finmind_pacing import live_priority_ready
 
 
 PROBES = {
+    'borrow_fee_first_day': ('data', {'dataset': 'TaiwanStockDayTradingBorrowingFeeRate',
+                                    'start_date': '2015-06-01'}),
+    'borrow_fee_next_day': ('data', {'dataset': 'TaiwanStockDayTradingBorrowingFeeRate',
+                                   'start_date': '2015-06-02'}),
+    'borrow_fee_two_days': ('data', {'dataset': 'TaiwanStockDayTradingBorrowingFeeRate',
+                                   'start_date': '2015-06-01', 'end_date': '2015-06-02'}),
+    'borrow_fee_recent_day': ('data', {'dataset': 'TaiwanStockDayTradingBorrowingFeeRate',
+                                     'start_date': '2026-11-10'}),
+    'borrow_fee_recent_range': ('data', {'dataset': 'TaiwanStockDayTradingBorrowingFeeRate',
+                                       'start_date': '2026-11-09', 'end_date': '2026-11-10'}),
+    'borrow_fee_full_closed_day': ('data', {'dataset': 'TaiwanStockDayTradingBorrowingFeeRate',
+                                          'start_date': '2015-06-01', 'end_date': '2026-11-10'}),
+    'borrow_fee_first_year': ('data', {'dataset': 'TaiwanStockDayTradingBorrowingFeeRate',
+                                     'start_date': '2015-06-01', 'end_date': '2016-06-01'}),
+    'borrow_fee_first_five_years': ('data', {'dataset': 'TaiwanStockDayTradingBorrowingFeeRate',
+                                           'start_date': '2015-06-01', 'end_date': '2020-06-01'}),
+    'us_minute_current_one': ('data', {'dataset': 'USStockPriceMinute', 'data_id': 'AAPL',
+                                      'start_date': '2026-11-04'}),
+    'us_minute_current_next': ('data', {'dataset': 'USStockPriceMinute', 'data_id': 'AAPL',
+                                       'start_date': '2026-11-05'}),
+    'us_minute_current_range': ('data', {'dataset': 'USStockPriceMinute', 'data_id': 'AAPL',
+                                        'start_date': '2026-11-04', 'end_date': '2026-11-05'}),
+    'futures_live_all': ('taiwan_futures_snapshot', {'data_id': ''}),
+    'options_live_all': ('taiwan_options_snapshot', {'data_id': ''}),
     'us_minute_datalist': ('datalist', {'dataset': 'USStockPriceMinute'}),
     # End-date support is dataset-specific. Compare the range with both
     # independently retrieved days; a successful HTTP response is not proof.
@@ -35,6 +60,12 @@ PROBES = {
                                 'start_date': '2024-06-03', 'end_date': '2024-06-04'}),
     'us_minute_market': ('data', {'dataset': 'USStockPriceMinute',
                                  'start_date': '2024-06-03'}),
+    # The November quality report publishes a no-data_id query with both
+    # date bounds. Verify account behavior before changing the production grain.
+    'us_minute_quality_report_market_day': ('data', {'dataset': 'USStockPriceMinute',
+        'start_date': '2026-11-13', 'end_date': '2026-11-13'}),
+    'us_minute_quality_report_symbol_range': ('data', {'dataset': 'USStockPriceMinute', 'data_id': 'AAPL',
+        'start_date': '2026-11-12', 'end_date': '2026-11-13'}),
     'bond_month_boundary': ('data', {'dataset': 'TaiwanStockConvertibleBondMonthlyAnalysis',
                                     'start_date': '2026-05-01', 'end_date': '2026-07-01'}),
     'spread_all_range': ('data', {'dataset': 'TaiwanFuturesSpreadTrading',
@@ -75,9 +106,15 @@ def main(argv=None):
             else:
                 now = datetime.now(UTC)
                 budget = backfill_budget(account, args.root,
-                    fixed_incremental_requests=fixed_incremental_demand(args.root, now), now=now)
+                    fixed_incremental_requests=fixed_incremental_demand(args.root, now), now=now,
+                    priority_pacing_verified=live_priority_ready(args.root, now))
                 if not budget['allowed']:
                     report['halted'] = budget['basis']
+                    break
+                from stockagent.data_sync.cache_capacity import acquisition_dispatch_status
+                capacity = acquisition_dispatch_status(args.root.absolute())
+                if capacity.get('state') not in {'admitted', 'not_enrolled'}:
+                    report['halted'] = capacity.get('reason', 'capacity_unconfirmed')
                     break
                 item = {'name': name, 'endpoint': endpoint, 'params': params,
                         'observed_at_utc': now.isoformat(), 'reused_cached_probe': False}
@@ -88,7 +125,7 @@ def main(argv=None):
                     payload = json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
                     digest = hashlib.sha256(payload).hexdigest()
                     payload_path = cache / (digest + '.rows.json')
-                    atomic_write_bytes(payload_path, payload, durable=True)
+                    atomic_write_bytes(payload_path, payload, durable=True, mode=0o600)
                     days = Counter(str(row.get('date', ''))[:10] for row in rows)
                     item.update(state='nonempty' if rows else 'observed_empty', rows=len(rows),
                                 dates=dict(sorted(days.items())), columns=sorted({k for row in rows for k in row}),

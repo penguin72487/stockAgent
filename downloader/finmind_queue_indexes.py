@@ -36,6 +36,111 @@ ETA_RECENT_COLUMNS = ("last_attempt_at_utc", "state", "kind", "rows", "bytes")
 ETA_RECENT_PREDICATE = "last_attempt_at_utc IS NOT NULL"
 DEADLINE_INDEX = "idx_finmind_complement_queue"
 DEADLINE_COLUMNS = ("priority", "next_attempt_at_utc", "state")
+PRIORITY_ZERO_INDEX = "idx_finmind_priority_zero_order_v1"
+INTEGRITY_ORDER = "CASE WHEN error_code LIKE 'local_integrity:%' THEN 0 ELSE 1 END"
+STATE_ORDER = "CASE WHEN state='failed' THEN 0 WHEN state='pending' THEN 1 ELSE 2 END"
+PRIORITY_ZERO_PREDICATE = "priority=0 AND state IN ('pending','failed','complete','observed_empty')"
+PRIORITY_ZERO_COLUMNS = ("dataset", INTEGRITY_ORDER, STATE_ORDER,
+                         "COALESCE(next_attempt_at_utc,'')", "data_id", "partition DESC",
+                         "kind", "state", "priority", "error_code", "next_attempt_at_utc")
+BACKGROUND_INDEX = "idx_finmind_background_order_v1"
+BACKGROUND_PREDICATE = "priority>0 AND state IN ('pending','failed')"
+BACKGROUND_COLUMNS = ("priority", *PRIORITY_ZERO_COLUMNS[:8], "error_code", "next_attempt_at_utc")
+
+
+def ensure_priority_zero_dispatch_index(connection: sqlite3.Connection) -> None:
+    """Original owner only; cover the exact release ordering, then optimize_queue."""
+    connection.execute(f"CREATE INDEX IF NOT EXISTS {PRIORITY_ZERO_INDEX} "
+                       f"ON tasks({','.join(PRIORITY_ZERO_COLUMNS)}) WHERE {PRIORITY_ZERO_PREDICATE}")
+    connection.execute(f"CREATE INDEX IF NOT EXISTS {BACKGROUND_INDEX} "
+                       f"ON tasks({','.join(BACKGROUND_COLUMNS)}) WHERE {BACKGROUND_PREDICATE}")
+
+
+def priority_zero_candidate(connection, now, datasets, last_dataset, *, retry_filter,
+                            retry_args, derived_guard, derived_args):
+    """Seek ordered release cohorts instead of sorting the whole pending head.
+
+    The six finite error/state lanes are the original CASE order. Within a
+    lane the deadline, ID and descending partition order matches its index.
+    Deadline bounds skip future rows; failed/accepted NULL clocks stay ineligible.
+    All current retry and parent checks are still SQL predicates. A legacy or
+    differently defined index uses the original selector, with no reader DDL.
+    """
+    if not datasets or not _eta_index(connection, PRIORITY_ZERO_INDEX, PRIORITY_ZERO_COLUMNS,
+                      PRIORITY_ZERO_PREDICATE):
+        return None
+    # Unknown historical priority values must retain the original ordering.
+    if connection.execute("SELECT 1 FROM tasks WHERE priority<0 AND "
+                          "state IN ('pending','failed','complete','observed_empty') AND "
+                          "((state='pending' AND next_attempt_at_utc IS NULL) OR "
+                          "next_attempt_at_utc<=?) LIMIT 1", (now,)).fetchone():
+        return None
+    table_sql = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone()
+    if not table_sql or 'WITHOUTROWID' in ''.join(table_sql[0].upper().split()):
+        return None  # The canonical queue has rowids; unknown legacy schemas keep their original query.
+    ordered = [key for key in datasets if key > last_dataset] + [key for key in datasets if key <= last_dataset]
+    lane = (f"SELECT rowid FROM tasks INDEXED BY {PRIORITY_ZERO_INDEX} "
+             f"WHERE {PRIORITY_ZERO_PREDICATE} AND dataset=release_datasets.dataset AND ({INTEGRITY_ORDER})={{integrity}} "
+             f"AND ({STATE_ORDER})={{state}} AND COALESCE(next_attempt_at_utc,'')<=? "
+             "AND (state='pending' OR next_attempt_at_utc IS NOT NULL) "
+             + " AND (state IN ('complete','observed_empty') OR (1=1 " + retry_filter + ")) "
+             "AND (" + derived_guard + ") "
+             "ORDER BY COALESCE(next_attempt_at_utc,''),data_id,partition DESC LIMIT 1")
+    lanes = [lane.format(integrity=integrity, state=state) for integrity in (0, 1) for state in (0, 1, 2)]
+    # Evaluate all finite seeks in SQLite, rather than crossing Python/SQLite
+    # hundreds of times per request. Each scalar subquery takes one ordered
+    # index winner; only the small dataset catalog is sorted at the end.
+    query = ("WITH release_datasets(dataset,ordinal) AS (VALUES "
+             + ','.join(f'(?,{ordinal})' for ordinal in range(len(ordered)))
+             + "), winners AS MATERIALIZED (SELECT ordinal,COALESCE("
+             + ','.join('(' + item + ')' for item in lanes)
+             + ") AS task_row FROM release_datasets) "
+             "SELECT tasks.dataset,data_id,partition,kind,priority,state FROM winners "
+             "JOIN tasks ON tasks.rowid=winners.task_row ORDER BY ordinal LIMIT 1")
+    return connection.execute(query, (*ordered, *((now, *retry_args, *derived_args) * len(lanes)))).fetchone()
+
+
+def background_candidate(connection, now, datasets, *, has_cursor, retry_filter,
+                         retry_args, derived_guard, derived_args):
+    """One indexed winner per dataset and priority, with the original tie-breaks."""
+    if not datasets or not _eta_index(connection, BACKGROUND_INDEX, BACKGROUND_COLUMNS, BACKGROUND_PREDICATE):
+        return None
+    table = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone()
+    if not table or 'WITHOUTROWID' in ''.join(table[0].upper().split()):
+        return None
+    tasks = f"tasks INDEXED BY {BACKGROUND_INDEX}"
+    select_priority = f"SELECT min(priority) FROM {tasks} WHERE {BACKGROUND_PREDICATE}"
+    lane = (f"SELECT rowid FROM {tasks} WHERE {BACKGROUND_PREDICATE} AND priority=:priority "
+            f"AND dataset=eligible_datasets.dataset AND ({INTEGRITY_ORDER})={{integrity}} "
+            f"AND ({STATE_ORDER})={{state}} AND COALESCE(next_attempt_at_utc,'')<=:now "
+            "AND (state='pending' OR next_attempt_at_utc IS NOT NULL) " + retry_filter +
+            " AND (" + derived_guard + ") "
+            "ORDER BY COALESCE(next_attempt_at_utc,''),data_id,partition DESC LIMIT 1")
+    # All repeated lanes share the same bound retry and parent parameters.
+    args = {'now': now, **{f'd{i}': key for i, key in enumerate(datasets)}}
+    for ordinal, value in enumerate((*retry_args, *derived_args)):
+        key = f'a{ordinal}'
+        lane = lane.replace('?', ':' + key, 1)
+        args[key] = value
+    assert '?' not in lane
+    lanes = [lane.format(integrity=integrity, state=state) for integrity in (0, 1) for state in (0, 1)]
+    query = ("WITH eligible_datasets(dataset) AS (VALUES "
+             + ','.join(f'(:d{i})' for i in range(len(datasets)))
+             + "), winners AS MATERIALIZED (SELECT COALESCE("
+             + ','.join('(' + item + ')' for item in lanes)
+             + ") AS task_row FROM eligible_datasets) "
+             "SELECT dataset,data_id,partition,kind,priority,state FROM winners "
+             "JOIN tasks ON tasks.rowid=winners.task_row "
+             f"ORDER BY {INTEGRITY_ORDER},{STATE_ORDER},dataset<=:last_dataset,dataset LIMIT 1")
+    priority = connection.execute(select_priority).fetchone()[0]
+    while priority is not None:
+        last = (connection.execute('SELECT last_dataset FROM dispatch_cursor WHERE priority=?', (priority,)).fetchone()
+                if has_cursor else None)
+        row = connection.execute(query, {**args, 'priority': priority, 'last_dataset': last[0] if last else ''}).fetchone()
+        if row is not None:
+            return row
+        priority = connection.execute(select_priority + ' AND priority>?', (priority,)).fetchone()[0]
+    return None
 
 
 def ensure_eta_read_indexes(connection: sqlite3.Connection) -> None:
@@ -74,6 +179,20 @@ def eta_recent_index(connection: sqlite3.Connection) -> str:
 def deadline_index(connection: sqlite3.Connection) -> str:
     """The original priority/time projection, shared by both queue owners."""
     return _eta_index(connection, DEADLINE_INDEX, DEADLINE_COLUMNS)
+
+
+def priority_zero_due(connection: sqlite3.Connection, now: str, scope: str,
+                      scope_args: tuple) -> bool:
+    """Seek the two disjoint release cohorts, including on large retired queues."""
+    select = (f"SELECT 1 FROM tasks{deadline_index(connection)} WHERE priority=0 AND ")
+    return connection.execute(
+        select + "next_attempt_at_utc IS NULL AND state='pending'" + scope + " LIMIT 1",
+        scope_args,
+    ).fetchone() is not None or connection.execute(
+        select + "next_attempt_at_utc IS NOT NULL AND next_attempt_at_utc<=? "
+        "AND state IN ('pending','complete','observed_empty','failed')" + scope + " LIMIT 1",
+        (now, *scope_args),
+    ).fetchone() is not None
 
 
 def ensure_monitor_counts_index(connection: sqlite3.Connection) -> None:

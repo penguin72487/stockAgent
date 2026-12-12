@@ -19,6 +19,20 @@ from stockagent.data.finlab_quota_policy import load_policy
 NOW = datetime(2026, 10, 4, 3, tzinfo=UTC)  # Sunday, not the account reset slot.
 
 
+def test_busy_account_skips_dispatch_before_catalog_and_capacity(tmp_path, monkeypatch):
+    root = tmp_path / 'data_finlab'
+    root.mkdir()
+    lock = root / '.sync.lock'
+    lock.touch()
+    monkeypatch.setattr(dispatch, 'load_policy', lambda *_: pytest.fail('busy account should be checked first'))
+    with lock.open('rb') as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        assert refresh_due(tmp_path, now=NOW) == (False, 'finlab_account_owner_busy')
+        assert os.path.samestat(os.fstat(owner.fileno()), lock.stat())
+        assert dispatch._writer_busy(lock) is True
+    assert dispatch._writer_busy(lock) is False
+
+
 @pytest.mark.parametrize("free,allowed", [(0, False), (25 * 1024**3 - 1, False),
                                            (25 * 1024**3, True), (26 * 1024**3, True)])
 def test_intraday_disk_preflight_uses_collector_floor_without_import_or_scan(tmp_path, monkeypatch, free, allowed):

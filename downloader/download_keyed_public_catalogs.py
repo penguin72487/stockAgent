@@ -52,6 +52,11 @@ class CatalogSpec:
     implementation: str = "implemented"
 
 
+RETRYABLE_PROVIDER_STATES = frozenset({
+    "http_408", "http_429", "http_500", "http_502", "http_503", "http_504",
+    "provider_throttled", "provider_cooldown",
+})
+
 SPECS = (
     CatalogSpec("noaa_cdo", "datasets", "NOAA_CDO_TOKEN",
                 "https://www.ncei.noaa.gov/cdo-web/api/v2/datasets",
@@ -479,7 +484,7 @@ def _active_cooldown(root: Path, spec: CatalogSpec, now: datetime) -> str | None
         attempt = json.loads((root / "attempts" / f"{spec.provider}.json").read_text())
         retry_at = datetime.fromisoformat(attempt["retry_at_utc"])
         if (attempt.get("provider") == spec.provider
-                and attempt.get("status") in {"http_429", "provider_throttled", "provider_cooldown"}
+                and attempt.get("status") in RETRYABLE_PROVIDER_STATES
                 and retry_at.tzinfo is not None and retry_at > now):
             return retry_at.isoformat()
     except (OSError, ValueError, KeyError, TypeError):
@@ -583,7 +588,7 @@ def execute(root: Path, specs: list[CatalogSpec], credentials: dict[str, str], *
                 except CatalogError as exc:
                     row["status"] = str(exc)
                     row["requests_this_run"] = budget.used_for(spec.provider) - requests_before
-                    if str(exc) in {"http_429", "provider_throttled", "provider_cooldown"}:
+                    if str(exc) in RETRYABLE_PROVIDER_STATES:
                         delay = max(60.0, getattr(client, "retry_after_seconds", 0.0))
                         row["retry_at_utc"] = (_now() + timedelta(seconds=delay)).isoformat()
                     atomic_write_json(root / "attempts" / f"{spec.provider}.json", row)
@@ -605,7 +610,10 @@ def execute(root: Path, specs: list[CatalogSpec], credentials: dict[str, str], *
             row["status"] in {"acquired", "current_cached"}
             and (row["kind"] != "metadata_catalog" or row.get("catalog_complete") is True)
             for row in implemented)
+        retryable_count = sum(row["status"] in RETRYABLE_PROVIDER_STATES for row in implemented)
         summary = {"schema_version": 2, "mode": "bounded_catalog_or_snapshot",
+                   "only_retryable_providers_pending": (
+                       retryable_count > 0 and implemented_complete + retryable_count == len(implemented)),
                    "started_at_utc": started.isoformat(), "ended_at_utc": _now().isoformat(),
                    "requests": budget.used, "max_requests": max_requests,
                    "requested_workers": workers, "effective_workers": effective_workers,
@@ -661,6 +669,8 @@ def main(argv=None) -> int:
             # Even local OSError paths must not be allowed to expose SDK/request text.
             result = {"state": "local_setup_failed", "requests": 0}
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    if result.get("state") == "partial" and result.get("only_retryable_providers_pending"):
+        return 75
     return int(result.get("state") in {"partial", "local_setup_failed"})
 
 

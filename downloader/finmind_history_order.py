@@ -6,11 +6,11 @@ They never change a source's query shape, acquisition priority or receipts.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 import sqlite3
 
 
-CONTRACT_VERSION = 1
+CONTRACT_VERSION = 2  # Phase priority is not a barrier while a source is cooling.
 
 
 @dataclass(frozen=True)
@@ -72,24 +72,49 @@ def has_unseeded_frontier(connection: sqlite3.Connection, dataset: str, now: dat
 
 
 def first_unfinished_dataset(connection: sqlite3.Connection, now: datetime, *,
-                             delegated=frozenset(), datasets=None) -> str | None:
+                             delegated=frozenset(), datasets=None,
+                             admissible_only=False) -> str | None:
     """Bounded seeks, not an ID x day expansion or a full frontier count.
 
-    A drained 128-item working set is NOT a finished history. Keep later stages
-    behind unseeded cursors and cooling failures, until the worker refills the
-    same frontier. This read-only guard also applies to status previews.
+    A drained window is not a finished history. Dispatch may explicitly seek
+    admissible work: cooling failures keep their debt and exact retry clocks,
+    while independent later stages can use otherwise idle account capacity.
+    This read-only guard never advances a cursor or marks data complete.
     """
-    from downloader.finmind_supplemental import SOURCES
+    from downloader.finmind_supplemental import SOURCES, WORKING_SET
     from downloader.finmind_storage_objects import effective_sources
     sources = effective_sources(connection, SOURCES)
+
+    # New core day/month tables also own lazy history. A drained 128-item
+    # window must be refilled before a many-million-request detail stage.
+    # A full cooling window yields its unused slots rather than blocking the
+    # account until a retry clock; due/finite queries still preempt normally.
+    for dataset, source in sorted(sources.items(), key=lambda item: (item[1].priority, item[0])):
+        if (dataset in BY_DATASET or dataset in delegated
+                or datasets is not None and dataset not in datasets
+                or source.grain in {'history', 'derived'}):
+            continue
+        if (has_unseeded_frontier(connection, dataset, now, sources=sources)
+                and (not admissible_only or not connection.execute("SELECT 1 FROM tasks WHERE dataset=? "
+                    "AND state IN ('pending','failed','inflight') LIMIT 1 OFFSET ?",
+                    (dataset, WORKING_SET - 1)).fetchone())):
+            return dataset
 
     for stage in HISTORY_STAGES:
         dataset = stage.dataset
         if dataset in delegated or (datasets is not None and dataset not in datasets):
             continue
-        if connection.execute("SELECT 1 FROM tasks WHERE dataset=? "
-                              "AND state IN ('pending','failed','inflight') LIMIT 1", (dataset,)).fetchone():
+        ready = (connection.execute("SELECT 1 FROM tasks WHERE dataset=? AND state IN ('pending','failed') "
+                                    "AND ((state='pending' AND next_attempt_at_utc IS NULL) OR next_attempt_at_utc<=?) LIMIT 1",
+                                    (dataset, now.astimezone(UTC).isoformat())).fetchone() if admissible_only else
+                 connection.execute("SELECT 1 FROM tasks WHERE dataset=? "
+                                    "AND state IN ('pending','failed','inflight') LIMIT 1", (dataset,)).fetchone())
+        if ready:
             return dataset
         if has_unseeded_frontier(connection, dataset, now, sources=sources):
+            if admissible_only and connection.execute("SELECT 1 FROM tasks WHERE dataset=? "
+                    "AND state IN ('pending','failed','inflight') LIMIT 1 OFFSET ?",
+                    (dataset, WORKING_SET - 1)).fetchone():
+                continue
             return dataset
     return None

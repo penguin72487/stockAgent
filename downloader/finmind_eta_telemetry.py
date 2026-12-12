@@ -55,6 +55,26 @@ def _read_json(path: Path) -> dict[str, Any]:
         return {}
 
 
+def shared_download_storage_hold(root: Path, now: datetime) -> dict[str, Any]:
+    """An estimate may assume a release only after the common hold is lifted."""
+    owners = ("free", "complement", "sponsor")
+    observations = {}
+    for owner in owners:
+        directory = root if owner == "free" else root / owner
+        status = _read_json(directory / "status.json")
+        admission = status.get("capacity_admission")
+        age = _age(status.get("observed_at_utc"), now)
+        if (status.get("state") != "disk_guard" or age is None or not -5 <= age <= 180
+                or not isinstance(admission, dict) or admission.get("state") != "deferred"
+                or admission.get("reason") not in {"filesystem_reserve", "physical_backing_reserve"}):
+            return {}
+        observations[owner] = {key: admission[key] for key in
+                               ("reason", "available_bytes", "required_bytes") if key in admission}
+    if len({row["reason"] for row in observations.values()}) != 1:
+        return {}
+    return observations
+
+
 @contextmanager
 def _connect(path: Path) -> Iterator[sqlite3.Connection]:
     connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
@@ -465,7 +485,13 @@ def recurring_forecast(root: Path, now: datetime | None = None, *,
                             hours = (30 * 24 if empty else
                                      3 * 7 / len(PERIODIC_RELEASE_CLOCKS[dataset]['weekdays']))
                         elif dataset in SUPPLEMENTAL:
-                            hours = ((90 if empty else 365) * 24 if kind == 'id_day'
+                            watching_market = (kind == 'id_day' and empty and priority == 0
+                                               and SUPPLEMENTAL[dataset].universe == 'market')
+                            # An upper model while the source remains empty;
+                            # successful publication removes this watch. Do not
+                            # model an urgent five-minute check as 90 days.
+                            hours = (5 / 60 if watching_market else
+                                     (90 if empty else 365) * 24 if kind == 'id_day'
                                      else 7 * 24 if empty else 24)
                         elif kind == 'year':
                             hours = 24 if priority == 0 else 90 * 24
@@ -523,8 +549,10 @@ def build_finmind_eta_telemetry(root: Path, now: datetime, *,
     plan = incremental_reservation(root, now)
     demand = plan['reserve_requests']
     reserve = min(limit, demand + 2) if limit is not None else None
+    from downloader.finmind_pacing import live_priority_ready
     budget = backfill_budget(account, root, fixed_incremental_requests=demand, now=now,
-                             prioritize_due=True, reservation_plan=plan) if limit else None
+                             prioritize_due=True, reservation_plan=plan,
+                             priority_pacing_verified=live_priority_ready(root, now)) if limit else None
     quota = {
         "official_requests_per_hour": limit,
         "account_tier": account.get("tier") if account.get("tier") in {"Free", "Backer", "Sponsor", "SponsorPro"} else None,
@@ -576,6 +604,7 @@ def build_finmind_eta_telemetry(root: Path, now: datetime, *,
         "schema_version": 1, "observed_at_utc": now.isoformat(),
         "state": "observed" if fresh and limit and traffic["state"] == "observed" else "insufficient_evidence",
         "quota": quota, "traffic": traffic, "workers": workers,
+        "shared_download_storage_hold": shared_download_storage_hold(root, now),
         "object_transfer_statistics": object_transfers,
         "json_service_statistics": json_service_statistics(root, now),
         "json_pipeline_statistics": json_pipelines,

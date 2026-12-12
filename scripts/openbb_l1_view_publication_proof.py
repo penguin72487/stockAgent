@@ -41,13 +41,24 @@ def _encode(value):
 
 
 class ViewPublicationProof:
-    def __init__(self, connection, path, contract, *, now_ns=None):
+    def __init__(self, connection, path, contract, *, now_ns=None,input_root=None,sql_input_root=None):
         self.connection, self.path, self.contract = connection, path, contract
+        self.input_root=input_root
+        self.sql_input_root=sql_input_root
+        if input_root is not None and (type(input_root) is not str or len(input_root)!=64):raise ValueError('invalid view input binding')
+        if sql_input_root is not None and (input_root is None or type(sql_input_root) is not str or len(sql_input_root)!=64):raise ValueError('invalid SQL input binding')
         self.now_ns = time.time_ns() if now_ns is None else now_ns
-        self.observation = dict(policy=POLICY,state='not_reused',proofs_written=0,
+        self.policy=POLICY if input_root is None else 'openbb_complete_view_input_identity_v2' if sql_input_root is None else 'openbb_complete_view_input_identity_v3'
+        self.observation = dict(policy=self.policy,state='not_reused',proofs_written=0,
                                 scope='OS-visible file mutation; not payload checksums or media corruption')
 
-    def read(self):
+    def _contract(self):
+        if self.input_root is None:return self.contract
+        value=dict(reader=self.contract,input_root=self.input_root)
+        if self.sql_input_root is not None:value['sql_input_root']=self.sql_input_root
+        return value
+
+    def read(self,*,allow_input_change=False):
         try:
             row = self.connection.execute('SELECT value FROM archive_meta WHERE key=?',(KEY,)).fetchone()
             envelope = private_json.loads(row[0]) if row else None
@@ -57,14 +68,21 @@ class ViewPublicationProof:
             if type(body) is not str or hashlib.sha256(body.encode()).hexdigest()!=envelope['sha256']:
                 return None
             proof = private_json.loads(body)
-            if (type(proof) is not list or len(proof)!=7 or proof[0]!=POLICY
-                    or proof[1]!=os.path.abspath(self.path) or proof[2]!=self.contract
-                    or type(proof[3]) is not int or not 0<=self.now_ns-proof[3]<INTERVAL_NS
+            if type(proof) is not list or len(proof)!=7:return None
+            policy=self.policy;contract=self._contract()
+            contract_matches=(proof[2]==contract if type(proof) is list and len(proof)==7 else False)
+            if allow_input_change and self.input_root is not None and type(proof[2]) is dict:
+                contract_matches=proof[2].get('reader')==self.contract
+            if (type(proof) is not list or len(proof)!=7 or proof[0]!=policy
+                    or proof[1]!=os.path.abspath(self.path) or not contract_matches
+                    or type(proof[3]) is not int or self.input_root is None and not 0<=self.now_ns-proof[3]<INTERVAL_NS
                     or proof[4]!=identity(self.path) or type(proof[5]) is not list
                     or any(type(row) is not list or len(row)!=13 for row in proof[5])
                     or proof[6]!='persisted_sql_and_complete_catalog_validated'):
                 return None
             self.observation['state']='identity_proof_validated'
+            self.observation['input_root_matches']=proof[2]==contract
+            self.observation['sql_input_root_matches']=(self.sql_input_root is not None and type(proof[2]) is dict and proof[2].get('sql_input_root')==self.sql_input_root)
             return proof[4], [tuple(row) for row in proof[5]]
         except (OSError,ValueError,TypeError,OverflowError,KeyError):
             return None
@@ -73,7 +91,8 @@ class ViewPublicationProof:
         before = identity(self.path)
         if before != list(expected_identity):
             raise RuntimeError('L1 view catalog changed after complete validation')
-        body = _encode([POLICY,os.path.abspath(self.path),self.contract,self.now_ns,before,rows,
+        policy=self.policy;contract=self._contract()
+        body = _encode([policy,os.path.abspath(self.path),contract,self.now_ns,before,rows,
                         'persisted_sql_and_complete_catalog_validated'])
         envelope = _encode(dict(body=body,sha256=hashlib.sha256(body.encode()).hexdigest()))
         with self.connection:

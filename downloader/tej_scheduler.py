@@ -420,7 +420,8 @@ def replay_authorized_unknown(root: Path, bridge, config: dict) -> dict | None:
     """
     from downloader.tej_desktop_attempts import (AUTHORIZED_REPLAY_CONTRACT,
         authorized_replay_policy, authorized_replay_window, query_stage,
-        retry_unknown_download, unstaged_interop_diagnostic, interrupted_stage_write_proof)
+        retry_unknown_download, unstaged_interop_diagnostic, interrupted_stage_write_proof,
+        unstaged_native_exit_proof)
     from downloader.tej_history import SOURCE_SCOPE_CONTRACT, task_request
     import re
     policy = authorized_replay_policy(config)
@@ -485,7 +486,7 @@ def replay_authorized_unknown(root: Path, bridge, config: dict) -> dict | None:
         if raw.exists():
             raise ValueError('Saved original result must be reconciled, never replayed')
         request = task_request(root, task)
-        interop = script_prepare = orphan_loss = worker_loss = interrupted_write = False
+        interop = script_prepare = orphan_loss = worker_loss = interrupted_write = native_exit = False
         from downloader.tej_startup import orphan_desktop_loss_proof, surviving_desktop_worker_loss_proof
         try:
             orphan_desktop_loss_proof(root, task, request, prepared)
@@ -516,15 +517,19 @@ def replay_authorized_unknown(root: Path, bridge, config: dict) -> dict | None:
                 unstaged_interop_diagnostic(root, task, request, prepared)
                 interop = True
             except ValueError:
-                unstaged_interop_diagnostic(root, task, request, prepared, script_preparation=True)
-                script_prepare = True
+                try:
+                    unstaged_interop_diagnostic(root, task, request, prepared, script_preparation=True)
+                    script_prepare = True
+                except ValueError:
+                    unstaged_native_exit_proof(root, task, request, prepared)
+                    native_exit = True
         failure_phase = 'fresh_runtime_readback_and_replay'
         result = retry_unknown_download(root, task['task_id'], bridge, prepared,
             allow_unstaged_interop=interop, allow_unstaged_script_preparation=script_prepare,
             allow_orphaned_desktop_loss=orphan_loss,
             allow_orphaned_worker_loss=worker_loss,
             allow_retained_preview_preservation=worker_loss,
-            allow_interrupted_stage_write=interrupted_write,
+            allow_interrupted_stage_write=interrupted_write, allow_unstaged_native_exit=native_exit,
             standing_authorization=policy)
         status.update(state=result['state'], performed=True, failures=0,
                       authorization_id=result['authorization_id'], next_check_at_utc=None,
@@ -609,7 +614,9 @@ def watch_queue(root: Path, bridge, config: dict, *, stop: Event | None = None,
     from downloader.tej_startup import desktop_ready
     replay_policy = authorized_replay_policy(config)
     from downloader.tej_metadata_recovery import metadata_recovery_policy, recover_failed_metadata
+    from downloader.tej_value_priority import BackgroundPriorityRefresh
     metadata_policy = metadata_recovery_policy(config)
+    value_refresh = BackgroundPriorityRefresh(root)
     stop = stop if stop is not None else Event()
     started = datetime.now(UTC).isoformat()
     owner_ticks = Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(") ", 1)[1].split()[19]
@@ -719,6 +726,21 @@ def watch_queue(root: Path, bridge, config: dict, *, stop: Event | None = None,
                             raise ValueError('Exact private desktop session required')
                         bridge.session = session  # Recovered private identity before replay too.
                     barrier = local_barrier()
+                    if barrier == 'source_validation_failed':
+                        # Older transport releases could reject their own
+                        # multi-relay negative proof before saving the outcome.
+                        # Reconcile only exact prelaunch proof; keep real
+                        # invalid responses and unknown attempts fenced.
+                        from downloader.tej_desktop_attempts import recover_prequery_outcome
+                        with closing(connect(root)) as con:
+                            candidates = con.execute("SELECT task_id FROM tasks WHERE state='blocked' "
+                                "AND last_error_code='source_validation_failed'").fetchall()
+                        for candidate in candidates:
+                            try:
+                                recover_prequery_outcome(root, candidate['task_id'])
+                            except (ValueError, OSError, RuntimeError, TypeError, KeyError):
+                                pass  # Missing/contradictory admission keeps the original barrier.
+                        barrier = local_barrier()
                     if barrier == "inflight_requires_recovery":
                         # Reconcile saved positive/negative outcomes BEFORE
                         # choosing the matching interface-recovery path. A
@@ -780,8 +802,7 @@ def watch_queue(root: Path, bridge, config: dict, *, stop: Event | None = None,
                         wait_state, delay = 'waiting_desktop', policy.blocked_seconds
                     else:
                         paused_reason = None
-                        from downloader.tej_value_priority import refresh_if_due
-                        refresh_if_due(root, on_refresh=lambda: publish('refreshing_priorities'))
+                        value_refresh.poll(on_refresh=lambda: publish('refreshing_priorities'))
                         from downloader.tej_incremental import seed_wizard
                         with closing(connect(root)) as incremental_con, incremental_con:
                             seed_wizard(incremental_con, config, datetime.now(UTC))

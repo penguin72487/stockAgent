@@ -15,6 +15,11 @@ import time
 from typing import Any
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import path_exists, source_is_file
 import requests
 from tqdm import tqdm
 
@@ -574,19 +579,13 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _write_parquet_atomic(path: Path, frame: pl.DataFrame) -> None:
-    atomic_write_parquet(path, frame, compression="snappy", write_statistics=True)
+    from stockagent.data.working_parquet import write_working_parquet
+    return write_working_parquet(path,frame)
 
 
 def _file_receipt(path: Path) -> dict[str, Any]:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return {
-        "path": str(path),
-        "size": int(path.stat().st_size),
-        "sha256": digest.hexdigest(),
-    }
+    from stockagent.data.working_parquet import byte_object_receipt
+    return byte_object_receipt(path)
 
 
 def _summary_still_certifies_canonical(
@@ -608,7 +607,7 @@ def _summary_still_certifies_canonical(
         or summary.get("replacement_promoted") is not True
         or int(summary.get("unresolved_month_count", -1)) != 0
         or int(summary.get("failed_count", -1)) != 0
-        or not canonical_path.is_file()
+        or not source_is_file(canonical_path)
     ):
         return False
     receipt = summary.get("output_receipt")
@@ -620,9 +619,11 @@ def _summary_still_certifies_canonical(
         return False
     expected_sha256 = str(receipt.get("sha256") or "").lower()
     receipt_path = Path(str(receipt.get("path") or ""))
+    from stockagent.data.partitioned_parquet import resolve_source
+    actual = resolve_source(canonical_path)
     if (
-        receipt_path.name != canonical_path.name
-        or expected_size != canonical_path.stat().st_size
+        receipt_path.name != actual.name
+        or expected_size != actual.stat().st_size
         or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256)
     ):
         return False
@@ -747,7 +748,7 @@ def _append_jsonl(path: Path, payload: dict[str, Any]) -> None:
 
 def _load_journal_latest(path: Path) -> dict[str, dict[str, Any]]:
     latest: dict[str, dict[str, Any]] = {}
-    if not path.exists():
+    if not path_exists(path):
         return latest
     raw_text = path.read_text(encoding="utf-8")
     lines = raw_text.splitlines()
@@ -784,7 +785,7 @@ def _load_journal_latest_data(path: Path) -> dict[str, dict[str, Any]]:
     """Load the newest accepted data receipt per month after the last reset."""
 
     latest_data: dict[str, dict[str, Any]] = {}
-    if not path.exists():
+    if not path_exists(path):
         return latest_data
     raw_text = path.read_text(encoding="utf-8")
     lines = raw_text.splitlines()
@@ -826,7 +827,7 @@ def _event_for_result(
     raw_receipt: dict[str, Any] | None = None
     if result.raw_path:
         path = Path(result.raw_path)
-        if path.is_file():
+        if source_is_file(path):
             raw_receipt = _file_receipt(path)
             if output_dir is not None:
                 try:
@@ -951,9 +952,9 @@ def _validate_output_frame(
 
 
 def _read_output_frame(path: Path) -> pl.DataFrame:
-    if not path.exists():
+    if not path_exists(path):
         return _empty_output_frame()
-    return _validate_output_frame(pl.read_parquet(path), path=path)
+    return _validate_output_frame(read_source_parquet(path), path=path)
 
 
 def _overlay_frame(
@@ -1010,7 +1011,7 @@ def _bootstrap_raw_month(
     end: date,
 ) -> MonthResult | None:
     path = _raw_path(output_dir, month)
-    if not path.is_file():
+    if not source_is_file(path):
         return None
     window_start, window_end = _month_window(month, start, end)
     try:
@@ -1039,7 +1040,7 @@ def _bootstrap_raw_month(
 
 
 def _read_summary(path: Path) -> dict[str, Any]:
-    if not path.exists():
+    if not path_exists(path):
         return {}
     payload = json.loads(path.read_text(encoding="utf-8"))
     return payload if isinstance(payload, dict) else {}
@@ -1124,7 +1125,7 @@ def _run(args: argparse.Namespace) -> int:
         start, end = _effective_range(args)
         months = _iter_months(start, end)
         if args.mode == "daily" and (
-            not canonical_path.is_file()
+            not source_is_file(canonical_path)
             or previous_summary.get("baseline_established") is not True
         ):
             raise RuntimeError(
@@ -1297,11 +1298,12 @@ def _run(args: argparse.Namespace) -> int:
     )
     output_receipt = _file_receipt(canonical_path) if promoted else None
     if output_receipt is not None:
-        output_receipt["path"] = canonical_path.name
+        from stockagent.data.partitioned_parquet import resolve_source
+        output_receipt["path"] = str(resolve_source(canonical_path).relative_to(output_dir))
     try:
         output_rows = (
             int(_read_output_frame(canonical_path).height)
-            if canonical_path.is_file()
+            if source_is_file(canonical_path)
             else 0
         )
     except Exception as exc:
@@ -1370,7 +1372,8 @@ def _run(args: argparse.Namespace) -> int:
             recovered_from_journal = False
         if recovered_from_journal:
             receipt = _file_receipt(canonical_path)
-            receipt["path"] = canonical_path.name
+            from stockagent.data.partitioned_parquet import resolve_source
+            receipt["path"] = str(resolve_source(canonical_path).relative_to(output_dir))
             latest_refresh_failures = dict(failed_months)
             summary.update(
                 {
@@ -1395,6 +1398,12 @@ def _run(args: argparse.Namespace) -> int:
         not coverage_complete
         and _summary_still_certifies_canonical(previous_summary, canonical_path)
     )
+    if recovered_from_journal and previous_summary:
+        # The attempt receipt records the new observation. Keep the exact
+        # canonical bytes when the recovery proves the same calendar again.
+        published_fields = {key: value for key, value in summary.items() if key != "updated_at_utc"}
+        previous_fields = {key: value for key, value in previous_summary.items() if key != "updated_at_utc"}
+        preserve_previous = preserve_previous or published_fields == previous_fields
     attempt_summary["preserved_previous_canonical_summary"] = bool(
         preserve_previous or recovered_from_journal
     )

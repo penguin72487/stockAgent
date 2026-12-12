@@ -2,11 +2,12 @@
 from datetime import date
 import hashlib
 import json
+from pathlib import Path
 
 import numpy as np
-import polars as pl
+from stockagent.data import polars_io as pl
 import pyarrow as pa
-import pyarrow.parquet as pq
+from stockagent.data import parquet_io as pq
 from polars.testing import assert_frame_equal
 import pytest
 
@@ -14,6 +15,9 @@ from stockagent.data.tw_public_incremental import session_fingerprints
 import stockagent.data.tw_public_incremental as incremental_module
 import stockagent.data.tw_public_features as feature_module
 from stockagent.data.tw_public_features import build_tw_public_training_features
+from stockagent.data.partitioned_parquet import resolve_source, write_partitioned_table
+from stockagent.data.working_parquet import source_stat, write_working_parquet
+from stockagent.data_sync.cache_capacity import GenerationWriteBudget
 
 
 def write_daily(root, days, closes):
@@ -24,9 +28,19 @@ def write_daily(root, days, closes):
 
 
 def _unchanged_file_evidence(path):
-    info = path.stat()
+    info = source_stat(path)
     return ((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns),
-            hashlib.sha256(path.read_bytes()).hexdigest())
+            hashlib.sha256(resolve_source(path).read_bytes()).hexdigest())
+
+
+def _publish_partitioned_fixture(path, frame):
+    table = frame.to_arrow()
+    with GenerationWriteBudget(8 * 1024**2) as budget:
+        return write_partitioned_table(
+            table, path, period="rows", date_column=None, partition_rows=2,
+            source_identity={"fixture": incremental_module.table_content_sha256(table)},
+            write_budget=budget,
+        )
 
 
 def _write_cbc_money(path, scenario="original"):
@@ -72,7 +86,7 @@ def test_cbc_money_change_reuses_only_verified_stock_rows(tmp_path, scenario):
     if scenario == "mixed_stock":
         write_daily(source, days, ["100", "101", "108"])
     if scenario == "invalid_output_receipt":
-        before.with_columns(pl.lit(1.0).alias("twpub_cbc_m1b_raw")).write_parquet(target)
+        write_working_parquet(target,before.with_columns(pl.lit(1.0).alias("twpub_cbc_m1b_raw")))
     if scenario == "source_file_removed":
         money.unlink()
     if scenario == "unrelated_dependency_added":
@@ -153,7 +167,7 @@ def test_dated_market_only_change_reuses_verified_stock_rows(tmp_path, change):
     elif change == "end_extended":
         common["end_date"] = date(2024, 1, 5)
     elif change == "invalid_output_receipt":
-        prior.with_columns(pl.lit(1.0).alias("twpub_official_close_logret_1d")).write_parquet(target)
+        write_working_parquet(target,prior.with_columns(pl.lit(1.0).alias("twpub_official_close_logret_1d")))
     elif change == "changed_feature_fingerprint":
         summary_path = target.with_suffix(".summary.json")
         summary = json.loads(summary_path.read_text())
@@ -198,9 +212,9 @@ def test_market_only_change_during_build_does_not_publish(tmp_path, monkeypatch,
     common = dict(input_dir=source, output_path=target, symbols_root=None,
                   allow_daily_publication_lag=True, end_date=date(2024, 1, 3), incremental_auto=True)
     build_tw_public_training_features(**common)
-    old_output = target.read_bytes()
+    old_output = resolve_source(target).read_bytes()
     summary = target.with_suffix(".summary.json")
-    old_summary = summary.read_bytes()
+    old_summary = resolve_source(summary).read_bytes()
     write_futures("18200")
     original_builder = feature_module._build_taifex_tx_features
 
@@ -209,15 +223,15 @@ def test_market_only_change_during_build_does_not_publish(tmp_path, monkeypatch,
         if changed_during_build == "source":
             write_futures("18300")
         else:
-            target.touch()
+            resolve_source(target).touch()
         return frame
 
     monkeypatch.setattr(feature_module, "_build_taifex_tx_features", change_after_build)
     expected = "source parquet changed" if changed_during_build == "source" else "feature base changed"
     with pytest.raises(RuntimeError, match=expected):
         build_tw_public_training_features(**common)
-    assert target.read_bytes() == old_output
-    assert summary.read_bytes() == old_summary
+    assert resolve_source(target).read_bytes() == old_output
+    assert resolve_source(summary).read_bytes() == old_summary
 
 
 @pytest.mark.parametrize("change", [
@@ -260,7 +274,7 @@ def test_tpex_shorting_semantic_partitions_match_full_builder(tmp_path, change):
     common = dict(input_dir=source, output_path=target, symbols_root=None,
                   allow_daily_publication_lag=True, end_date=date(2024, 1, 8), incremental_auto=True)
     first = build_tw_public_training_features(**common)
-    prior_bytes = target.read_bytes()
+    prior_bytes = resolve_source(target).read_bytes()
     assert first.input_partitions["sources"][shorting.name]["session_clock"]["column"] == (
         "canonical_tpex_shorting_availability"
     )
@@ -294,7 +308,7 @@ def test_tpex_shorting_semantic_partitions_match_full_builder(tmp_path, change):
     candidate = pl.read_parquet(target)
     if change in {"cosmetic_only", "after_end", "after_end_and_nonfeature", "reorder_collision_days"}:
         assert actual.build_mode == "unchanged_verified"
-        assert target.read_bytes() == prior_bytes
+        assert resolve_source(target).read_bytes() == prior_bytes
     else:
         assert actual.build_mode == "incremental_tail"
         assert actual.incremental_start_date == ("2024-01-02" if change in {
@@ -310,7 +324,7 @@ def test_tpex_shorting_semantic_partitions_match_full_builder(tmp_path, change):
 def test_tpex_shorting_proof_rejects_receipt_mismatch(tmp_path):
     path = tmp_path / "tpex_api_tpex_margin_sbl.parquet"
     pl.DataFrame({"Date": ["1130102"]}).write_parquet(path)
-    with pytest.raises(ValueError, match="does not match its captured receipt"):
+    with pytest.raises(ValueError, match="does not match its captured byte receipt"):
         incremental_module._tpex_shorting_feature_session_fingerprints(path, source_sha256="0" * 64)
 
 
@@ -347,35 +361,183 @@ def test_tpex_semantic_proof_rejects_missing_feature_columns(tmp_path):
     assert proof["sources"][path.name]["unsupported"] == "ValueError"
 
 
-def test_six_unused_tpex_sources_update_receipts_without_rebuilding(tmp_path):
+@pytest.mark.parametrize("partitioned", [False, True])
+@pytest.mark.parametrize("old_partition_proof", [False, True])
+def test_six_unused_tpex_sources_update_receipts_without_rebuilding(tmp_path, partitioned, old_partition_proof):
     names = {
         "tpex_api_tpex_3insti_qfii.parquet", "tpex_api_tpex_3insti_qfii_industry.parquet",
         "tpex_api_tpex_margin_trading_margin_mark.parquet", "tpex_api_tpex_margin_trading_margin_used.parquet",
-        "tpex_api_tpex_margin_trading_short_sell.parquet", "tpex_api_tpex_short_sell.parquet",
+        "tpex_api_tpex_margin_trading_short_sell.parquet", "tpex_api_tpex_margin_trading_marginspot.parquet",
     }
     source = tmp_path / "source"
     source.mkdir()
     write_daily(source, ["2024-01-02", "2024-01-03"], ["100", "101"])
+    def publish(name, values):
+        frame = pl.DataFrame(values)
+        if partitioned:
+            _publish_partitioned_fixture(source / name, frame)
+        else:
+            frame.write_parquet(source / name)
+
     for name in names:
-        pl.DataFrame({"original": [1]}).write_parquet(source / name)
+        publish(name, {"original": [1]})
     target = tmp_path / "candidate.parquet"
     common = dict(input_dir=source, output_path=target, symbols_root=None,
                   allow_daily_publication_lag=True, end_date=date(2024, 1, 3), incremental_auto=True)
-    build_tw_public_training_features(**common)
-    original = target.read_bytes()
+    first = build_tw_public_training_features(**common)
+    original = _unchanged_file_evidence(target)
+    if old_partition_proof:
+        summary_path = target.with_suffix(".summary.json")
+        summary = json.loads(summary_path.read_text())
+        summary["input_partitions"]["implementation_sha256"] = "prior-planner-proof-format"
+        summary_path.write_text(json.dumps(summary))
     for name in names:
-        pl.DataFrame({"original": [2]}).write_parquet(source / name)
+        # The partitioned raw writer enforces schema ABI across generations.
+        publish(name, {"original": [2, 3]} if partitioned else {"revised_schema": ["new", "new"]})
     actual = build_tw_public_training_features(**common)
     assert actual.build_mode == "unchanged_verified"
     assert set(actual.incremental_plan["non_feature_sources"]) == names
-    assert target.read_bytes() == original
-    receipts = {entry["name"]: entry["sha256"] for entry in actual.source_receipts}
+    assert _unchanged_file_evidence(target) == original
+    before = {entry["name"]: entry for entry in first.source_receipts}
+    after = {entry["name"]: entry for entry in actual.source_receipts}
+    current = {entry["name"]: entry for entry in feature_module._source_content_receipts(source)}
     for name in names:
-        assert receipts[name] == hashlib.sha256((source / name).read_bytes()).hexdigest()
+        assert after[name] != before[name]
+        assert after[name] == current[name]
+        assert ("source" if partitioned else "sha256") in after[name]
     reference = tmp_path / "full.parquet"
     build_tw_public_training_features(source, reference, symbols_root=None,
         allow_daily_publication_lag=True, end_date=common["end_date"])
     assert_frame_equal(pl.read_parquet(target), pl.read_parquet(reference), check_exact=True)
+
+
+def test_receipt_only_paths_reject_payload_reads_in_each_parquet_abi(tmp_path):
+    source = tmp_path / "tpex_api_tpex_margin_trading_marginspot.parquet"
+    published = _publish_partitioned_fixture(source, pl.DataFrame({"original": [1]}))
+    for name in (source, resolve_source(source), Path(published["immutable_manifest"])):
+        for read in (feature_module.read_source_parquet, feature_module.scan_source_parquet,
+                     feature_module.read_source_parquet_schema):
+            with pytest.raises(ValueError, match="receipt-only"):
+                read(name)
+    with pytest.raises(ValueError, match="receipt-only"):
+        feature_module._read_optional(tmp_path, source.stem)
+    with pytest.raises(ValueError, match="undeclared TW public feature glob"):
+        feature_module._read_glob(tmp_path, "tpex_api*.parquet")
+    with pytest.raises(ValueError, match="one explicit table"):
+        feature_module.read_source_parquet(tmp_path / "*.parquet")
+    assert feature_module._source_content_receipts(tmp_path)[0]["source"]["rows"] == 1
+
+
+def test_separate_etf_archive_families_are_fenced_from_daily_features(tmp_path):
+    from downloader.download_tw_public_data import (
+        OFFICIAL_ETF_FILING_HOLDINGS, OFFICIAL_ETF_FILING_INDEXES, OFFICIAL_ETF_ISSUER_HOLDINGS,
+        OFFICIAL_RESEARCH_REPORTS,
+    )
+
+    specs = (OFFICIAL_ETF_FILING_HOLDINGS, OFFICIAL_ETF_ISSUER_HOLDINGS, *OFFICIAL_ETF_FILING_INDEXES,
+             *(report for report in OFFICIAL_RESEARCH_REPORTS if report.kind == "etf_quarterly_holdings"))
+    assert {f"{spec.name}.parquet" for spec in specs} <= incremental_module.proven_non_feature_sources()
+    for spec in specs:
+        with pytest.raises(ValueError, match="receipt-only"):
+            feature_module._read_optional(tmp_path, spec.name)
+    # Ex-dividend and distribution inputs are deliberately not on this roster.
+    assert {"twse_ex_dividend_preview.parquet", "twse_listed_dividend.parquet",
+            "tpex_dividend.parquet"}.isdisjoint(incremental_module.proven_non_feature_sources())
+
+
+def test_registered_catalog_projection_covers_fund_master_without_exempting_model_inputs(tmp_path):
+    from stockagent.live.market_status import TW_ACTUAL_SESSION_NAME, TW_HOLIDAY_SCHEDULE_NAME
+
+    archive = incremental_module.proven_non_feature_sources()
+    assert {"twse_etf_fund_basic.parquet", "yuanta_passive_etf_daily_holdings.parquet"} <= archive
+    assert archive.isdisjoint(incremental_module.DATED_SOURCES | {TW_HOLIDAY_SCHEDULE_NAME, TW_ACTUAL_SESSION_NAME})
+    assert "unverified_dependency.parquet" not in archive
+    with pytest.raises(ValueError, match="receipt-only"):
+        feature_module._read_optional(tmp_path, "twse_etf_fund_basic")
+    assert feature_module._read_optional(tmp_path, "twse_daily_ohlcv").is_empty()
+
+
+def test_model_safety_audit_reports_archive_lag_without_accepting_stale_model_inputs(tmp_path):
+    from scripts.audit_tw_public_data_layer import audit_feature_build_receipt
+
+    source = tmp_path / "source"
+    source.mkdir()
+    write_daily(source, ["2024-01-02", "2024-01-03"], ["100", "101"])
+    archive = source / "yuanta_passive_etf_daily_holdings.parquet"
+    pl.DataFrame({"value": [1]}).write_parquet(archive)
+    output = tmp_path / "features.parquet"
+    symbols = tmp_path / "no-symbols"
+    build_tw_public_training_features(source, output, symbols_root=symbols,
+        end_date=date(2024, 1, 3), allow_daily_publication_lag=True, incremental_auto=True)
+    pl.DataFrame({"value": [2]}).write_parquet(archive)
+    accepted, findings = audit_feature_build_receipt(output, source, symbols)
+    assert accepted["valid"] is True and findings == []
+    assert accepted["all_archive_source_receipts_current"] is False
+
+    write_daily(source, ["2024-01-02", "2024-01-03"], ["100", "108"])
+    blocked, findings = audit_feature_build_receipt(output, source, symbols)
+    assert blocked["checks"]["source_bytes"] is False
+    assert [finding.code for finding in findings] == ["stale_feature_build_receipt"]
+
+
+def test_dated_partition_lineage_reuses_verified_tail_and_rejects_wrong_generation(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    baseline = source / "twse_daily_ohlcv.parquet"
+    days = ["2024-01-02", "2024-01-03", "2024-01-04"]
+    write_daily(source, days, ["100", "101", "102"])
+    table = pl.read_parquet(baseline)
+    baseline.unlink()
+    _publish_partitioned_fixture(baseline, table)
+    target = tmp_path / "candidate.parquet"
+    common = dict(input_dir=source, symbols_root=None,
+                  allow_daily_publication_lag=True, end_date=date(2024, 1, 4))
+    first = build_tw_public_training_features(**common, output_path=target, incremental_auto=True)
+    old_summary = json.loads(target.with_suffix(".summary.json").read_text())
+    _publish_partitioned_fixture(baseline, table.with_columns(
+        pl.when(pl.col("date") == days[1]).then(pl.lit("105")).otherwise(pl.col("收盤價")).alias("收盤價")))
+    stale_capture = incremental_module.capture_partitions(source, first.source_receipts, None)
+    assert stale_capture["sources"][baseline.name]["unsupported"] == "ValueError"
+    updated = build_tw_public_training_features(**common, output_path=target, incremental_auto=True)
+    assert updated.build_mode == "incremental_tail"
+    assert updated.incremental_start_date == days[1]
+    assert updated.incremental_plan["affected_source_sessions"] == {baseline.name: [days[1]]}
+    reference = tmp_path / "full.parquet"
+    build_tw_public_training_features(**common, output_path=reference)
+    assert_frame_equal(pl.read_parquet(target), pl.read_parquet(reference), check_exact=True)
+
+    actual_proof = updated.input_partitions["sources"][baseline.name]
+    old_binding = first.input_partitions["sources"][baseline.name]["source_byte_lineage"]
+    assert actual_proof["source_byte_lineage"] != old_binding
+    actual_proof["source_byte_lineage"] = old_binding
+    start, plan = incremental_module.affected_start(
+        old_summary, updated.source_receipts, updated.input_partitions, common["end_date"])
+    assert start is None
+    assert plan["reason"] == "source_partition_proof_missing_or_schema_changed"
+
+
+def test_incremental_writer_refuses_to_republish_an_older_cutoff(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    write_daily(source, ["2024-01-02", "2024-01-03"], ["100", "101"])
+    target = tmp_path / "candidate.parquet"
+    common = dict(input_dir=source, output_path=target, symbols_root=None,
+                  allow_daily_publication_lag=True, incremental_auto=True)
+    build_tw_public_training_features(**common, end_date=date(2024, 1, 3))
+    original = _unchanged_file_evidence(target)
+    path = target.with_suffix(".summary.json")
+    summary = json.loads(path.read_text())
+    summary["feature_implementation_sha256"] = "no-longer-compatible"
+    path.write_text(json.dumps(summary))
+
+    def unexpected_heavy_read(_root):
+        pytest.fail("refusing a stale target must happen before reading any inputs")
+
+    monkeypatch.setattr(feature_module, "_source_content_receipts", unexpected_heavy_read)
+    with pytest.raises(RuntimeError, match="would regress feature coverage"):
+        build_tw_public_training_features(**common, end_date=date(2024, 1, 2))
+    assert _unchanged_file_evidence(target) == original
+    assert json.loads(path.read_text()) == summary
 
 
 @pytest.mark.parametrize("change", ["new_day", "old_revision", "remove_old", "long_halt"])
@@ -433,12 +595,12 @@ def test_unchanged_proofs_are_reused_and_unknown_dependency_forces_full_build(tm
     build_tw_public_training_features(**common)
     original = _unchanged_file_evidence(target)
     summary = target.with_suffix(".summary.json")
-    summary_stat = summary.stat()
+    summary_stat = source_stat(summary)
     unchanged = build_tw_public_training_features(**common)
     assert unchanged.build_mode == "unchanged_verified"
     assert unchanged.input_partitions["work"] == {"reused_sources": 1, "scanned_sources": 0}
     assert _unchanged_file_evidence(target) == original
-    after = summary.stat()
+    after = source_stat(summary)
     assert (after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) == (
         summary_stat.st_ino, summary_stat.st_size, summary_stat.st_mtime_ns, summary_stat.st_ctime_ns)
     pl.DataFrame({"date": days, "value": [2, 3]}).write_parquet(unknown)
@@ -447,7 +609,12 @@ def test_unchanged_proofs_are_reused_and_unknown_dependency_forces_full_build(tm
     assert rebuilt.incremental_plan["reason"] == "non_dated_or_global_dependency_changed"
 
 
-@pytest.mark.parametrize("name", sorted(incremental_module.NON_FEATURE_SOURCES))
+@pytest.mark.parametrize("name", [
+    "tpex_api_mopsfin_t187ap02_o.parquet", "tpex_api_tpex50_constituents.parquet",
+    "tpex_api_tpex_short_sell.parquet", "tpex_api_tpex_margin_trading_marginspot.parquet",
+    "twse_etf_fund_basic.parquet", "mops_etf_quarterly_filing_holdings.parquet",
+    "yuanta_passive_etf_daily_holdings.parquet", "mops_tpex_balanced_etf_quarterly_filings.parquet",
+])
 def test_audited_non_feature_source_updates_receipt_without_rewriting_output(tmp_path, name):
     source = tmp_path / "source"
     source.mkdir()
@@ -474,7 +641,7 @@ def test_audited_non_feature_source_updates_receipt_without_rewriting_output(tmp
     old_receipt = next(row for row in before["source_receipts"] if row["name"] == name)
     new_receipt = next(row for row in after["source_receipts"] if row["name"] == name)
     assert old_receipt != new_receipt
-    assert new_receipt["sha256"] == hashlib.sha256(unrelated.read_bytes()).hexdigest()
+    assert new_receipt["sha256"] == hashlib.sha256(resolve_source(unrelated).read_bytes()).hexdigest()
     assert after["source_receipts"] == actual.source_receipts
     reference = tmp_path / "full.parquet"
     build_tw_public_training_features(**common, output_path=reference)
@@ -488,6 +655,7 @@ def test_audited_non_feature_source_updates_receipt_without_rewriting_output(tmp
 @pytest.mark.parametrize("scenario", [
     "dated_change", "end_extended", "unknown_changed", "source_added",
     "source_removed", "unverified_output", "feature_changed", "proof_expired",
+    "dated_partition_proof_expired",
 ])
 def test_non_feature_proof_preserves_dated_work_and_rejects_unknowns(tmp_path, scenario, monkeypatch, non_feature_source):
     source = tmp_path / "source"
@@ -514,7 +682,7 @@ def test_non_feature_proof_preserves_dated_work_and_rejects_unknowns(tmp_path, s
     elif scenario == "source_removed":
         unrelated.unlink()
     elif scenario == "unverified_output":
-        pl.read_parquet(target).with_columns(pl.lit(1.0).alias("twpub_cbc_m1b_raw")).write_parquet(target)
+        write_working_parquet(target,pl.read_parquet(target).with_columns(pl.lit(1.0).alias("twpub_cbc_m1b_raw")))
     elif scenario == "feature_changed":
         summary_path = target.with_suffix(".summary.json")
         summary = json.loads(summary_path.read_text())
@@ -522,6 +690,12 @@ def test_non_feature_proof_preserves_dated_work_and_rejects_unknowns(tmp_path, s
         summary_path.write_text(json.dumps(summary))
     elif scenario == "proof_expired":
         monkeypatch.setattr(incremental_module, "NON_FEATURE_CONSUMPTION_PROOF", "expired")
+    elif scenario == "dated_partition_proof_expired":
+        write_daily(source, days, ["100", "101", "108"])
+        summary_path = target.with_suffix(".summary.json")
+        summary = json.loads(summary_path.read_text())
+        summary["input_partitions"]["implementation_sha256"] = "expired"
+        summary_path.write_text(json.dumps(summary))
     actual = build_tw_public_training_features(**common, output_path=target, incremental_auto=True)
     if scenario in {"dated_change", "end_extended"}:
         assert actual.build_mode == "incremental_tail"
@@ -582,7 +756,7 @@ def test_non_feature_source_change_during_proof_cannot_publish(tmp_path, monkeyp
                   allow_daily_publication_lag=True, end_date=date(2024, 1, 3), incremental_auto=True)
     build_tw_public_training_features(**common)
     summary_path = target.with_suffix(".summary.json")
-    prior_summary = summary_path.read_bytes()
+    prior_summary = resolve_source(summary_path).read_bytes()
     prior_output = _unchanged_file_evidence(target)
     pl.DataFrame({"original": [2]}).write_parquet(unrelated)
     original = feature_module._source_content_receipts
@@ -599,7 +773,7 @@ def test_non_feature_source_change_during_proof_cannot_publish(tmp_path, monkeyp
     with pytest.raises(RuntimeError, match="source parquet changed"):
         build_tw_public_training_features(**common)
     assert _unchanged_file_evidence(target) == prior_output
-    assert summary_path.read_bytes() == prior_summary
+    assert resolve_source(summary_path).read_bytes() == prior_summary
 
 
 def test_partition_sha_does_not_depend_on_parquet_chunking_but_retains_null_and_duplicate_order(tmp_path):
@@ -821,8 +995,8 @@ def test_loaded_dependency_drift_never_relabels_or_replaces_the_verified_output(
     common = dict(input_dir=source, output_path=target, symbols_root=None,
                   allow_daily_publication_lag=True, incremental_auto=True)
     build_tw_public_training_features(**common, end_date=date(2024, 1, 2))
-    original = target.read_bytes()
-    summary = target.with_suffix(".summary.json").read_bytes()
+    original = resolve_source(target).read_bytes()
+    summary = resolve_source(target.with_suffix(".summary.json")).read_bytes()
     write_daily(source, ["2024-01-02", "2024-01-03"], ["100", "101"])
     if when == "before":
         monkeypatch.setattr(builder, "_feature_implementation_sha256", lambda: "changed_dependency")
@@ -837,5 +1011,5 @@ def test_loaded_dependency_drift_never_relabels_or_replaces_the_verified_output(
         monkeypatch.setattr(builder, "_build_official_ohlcv_features", change)
     with pytest.raises(RuntimeError, match="implementation changed"):
         build_tw_public_training_features(**common, end_date=date(2024, 1, 3))
-    assert target.read_bytes() == original
-    assert target.with_suffix(".summary.json").read_bytes() == summary
+    assert resolve_source(target).read_bytes() == original
+    assert resolve_source(target.with_suffix(".summary.json")).read_bytes() == summary

@@ -28,10 +28,13 @@ import polars as pl
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+if str(SCRIPT_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR.parent))
 
 from common import (  # noqa: E402
     PersistentProgress,
     SharedRateLimiter,
+    run_source_cli,
     load_env_file,
     provider_rate_limit,
     retry_delay_seconds,
@@ -39,9 +42,15 @@ from common import (  # noqa: E402
 from artifact_io import (  # noqa: E402
     atomic_write_bytes as _atomic_bytes,
     atomic_write_json as _atomic_json,
-    atomic_write_parquet as _atomic_parquet,
     sha256_bytes as _sha256,
 )
+from stockagent.data import parquet_io as pq  # noqa: E402
+from stockagent.data.working_parquet import (  # noqa: E402
+    SourceWorkingCapacityDeferred,
+    write_working_parquet as _atomic_parquet, read_frame,
+    require_source_acquisition_capacity, source_exists,
+)
+from stockagent.data_sync.workspace_volume import WorkspaceMountProbeTimeout
 
 
 SCHEMA_VERSION = 1
@@ -375,6 +384,7 @@ def _sec_entity(
     user_agent: str,
     download_documents: bool,
     max_documents: int,
+    historical_sec_filer: dict[str, Any] | None = None,
 ) -> SourceResult:
     cik10 = f"{cik:010d}"
     requests = 0
@@ -390,6 +400,11 @@ def _sec_entity(
     )
     output_paths.append(str(path))
     submissions = _json(raw)
+    if historical_sec_filer is not None and (
+        str(submissions.get("cik", "")).lstrip("0") != str(cik)
+        or str(submissions.get("name", "")).strip().casefold() != title.casefold()
+    ):
+        raise ValueError("Historical SEC filer does not match the official submissions response")
     filings = _filing_rows(submissions)
     for file_spec in (submissions.get("filings") or {}).get("files", []):
         name = str(file_spec.get("name") or "") if isinstance(file_spec, dict) else ""
@@ -441,7 +456,7 @@ def _sec_entity(
         else pl.DataFrame()
     )
     filings_path = output_dir / "normalized" / "sec" / cik10 / "filings.parquet"
-    _atomic_parquet(filings_path, filings_frame)
+    filings_path = _atomic_parquet(filings_path, filings_frame)
     output_paths.append(str(filings_path))
 
     facts_url = str(config["companyfacts_url_template"]).format(cik10=cik10)
@@ -472,7 +487,7 @@ def _sec_entity(
         else pl.DataFrame()
     )
     facts_path = output_dir / "normalized" / "sec" / cik10 / "companyfacts.parquet"
-    _atomic_parquet(facts_path, facts_frame)
+    facts_path = _atomic_parquet(facts_path, facts_frame)
     output_paths.append(str(facts_path))
 
     documents_downloaded = 0
@@ -677,6 +692,7 @@ def _sec_entity(
             "assets": sorted(set(assets)),
             "issuers": sorted(set(issuers)),
             "entity_name": str(submissions.get("name") or title),
+            **({"historical_sec_filer": historical_sec_filer} if historical_sec_filer else {}),
             "filing_rows": filings_frame.height,
             "companyfact_rows": facts_frame.height,
             "documents_downloaded_this_run": documents_downloaded,
@@ -839,16 +855,97 @@ def _parse_ishares_holdings(
     )
 
 
+def _bitwise_current_page(html: str, *, ticker: str, asset: str) -> dict[str, Any]:
+    """Read Bitwise's embedded public fund data without another HTTP call."""
+    decoder = json.JSONDecoder()
+    chunks = []
+    for match in re.finditer(r"<script[^>]*>\s*self\.__next_f\.push\(", html):
+        item, _ = decoder.raw_decode(html, match.end())
+        if isinstance(item, list) and len(item) == 2 and item[0] == 1 and isinstance(item[1], str):
+            chunks.append(item[1])
+    funds = []
+    holdings = []
+    fund_tickers = set()
+    charts = []
+    for record in "".join(chunks).splitlines():
+        label, _, payload = record.partition(":")
+        if not re.fullmatch(r"[0-9a-f]+", label) or not payload.startswith(("{", "[")):
+            continue
+        if not any(key in payload for key in ('"navMarketPrice"', '"basket"', '"navSeries"', '"factSheetUrl"')):
+            continue
+        nodes = [json.loads(payload)]
+        while nodes:
+            node = nodes.pop()
+            if isinstance(node, list):
+                nodes.extend(node)
+            elif isinstance(node, dict):
+                if node.get("factSheetUrl") and isinstance(node.get("sections"), list) and isinstance(node.get("ticker"), str):
+                    fund_tickers.add(node["ticker"])
+                nav, prices = node.get("navSeries"), node.get("marketPriceSeries")
+                if isinstance(nav, list) and nav and isinstance(prices, list) and prices:
+                    chart = {"nav": nav, "marketPrice": prices}
+                    if chart not in charts:
+                        charts.append(chart)
+                if (node.get("ticker") == ticker and isinstance(node.get("navMarketPrice"), dict)
+                        and isinstance(node.get("details"), dict) and node not in funds):
+                    funds.append(node)
+                basket = node.get("basket")
+                if (isinstance(basket, list) and basket and node.get("asOfDate")
+                        and all(isinstance(row, dict) and row.get("ticker") == asset for row in basket)
+                        and node not in holdings):
+                    holdings.append(node)
+                nodes.extend(node.values())
+    if len(holdings) == 1 and not funds and fund_tickers == {ticker} and len(charts) == 1:
+        return {"navAndMarketPrice": {"chart": charts[0]}, "holdings": holdings[0]}
+    if len(funds) != 1 or len(holdings) != 1:
+        raise ValueError(f"Bitwise {ticker}: unique embedded fund and holdings evidence required")
+    fund = funds[0]
+    return {"navAndMarketPrice": fund["navMarketPrice"], "fundDetails": fund["details"],
+            "holdings": holdings[0]}
+
+
+def _bitwise_reserve_disclosure(page: str) -> dict[str, Any]:
+    """Extract the issuer's date-only BTC balances from the public HTML section."""
+    from lxml import html
+
+    sections = html.fromstring(page).xpath(
+        '//section[.//h2[normalize-space(.)="Proof of Reserves Transparency"]]'
+    )
+    if len(sections) != 1:
+        return {}
+    text = " ".join(" ".join(sections[0].itertext()).split())
+    dates = re.findall(r"\bData as of:\s*(\d{2}/\d{2}/\d{4})\b", text)
+    amount = r"([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)\s+BTC\b"
+    navs = re.findall(r"\bTrust Net Assets\s+" + amount, text)
+    reserves = re.findall(r"\bBitcoin Reserve\s+" + amount, text)
+    if len(dates) != 1 or len(navs) != 1 or len(reserves) != 1:
+        return {}
+    try:
+        snapshot_date = datetime.strptime(dates[0], "%m/%d/%Y").date().isoformat()
+    except ValueError:
+        return {}
+    return {
+        "snapshot_date": snapshot_date,
+        "snapshot_at_utc": None,
+        "reserve_asset_units": _safe_float(reserves[0].replace(",", "")),
+        "nav_asset_units": _safe_float(navs[0].replace(",", "")),
+        "ripcord": None,
+        "definition": "Issuer-published BTC balances rounded as displayed; date only, with T+1 final settlement.",
+    }
+
+
 def _parse_bitwise(
     spec: dict[str, Any], raw: bytes, observed_at: str, raw_sha: str
 ) -> IssuerFrames:
     parser = _NextDataParser()
-    parser.feed(raw.decode("utf-8", errors="replace"))
-    if not parser.parts:
-        raise RuntimeError(f"{spec['id']}: __NEXT_DATA__ is missing")
-    payload = json.loads("".join(parser.parts))
-    page_props = payload["props"]["pageProps"]
-    data = page_props["fundData"]["data"]
+    html = raw.decode("utf-8", errors="replace")
+    parser.feed(html)
+    page_props = {}
+    if parser.parts:
+        page_props = json.loads("".join(parser.parts))["props"]["pageProps"]
+        data = page_props["fundData"]["data"]
+    else:
+        data = _bitwise_current_page(html, ticker=spec["ticker"], asset=spec["asset"])
     context = _issuer_context(spec, observed_at, raw_sha)
     metrics: list[dict[str, Any]] = []
     chart = (data.get("navAndMarketPrice") or {}).get("chart") or {}
@@ -856,7 +953,8 @@ def _parse_bitwise(
         ("nav", "nav_per_share"),
         ("marketPrice", "market_price_per_share"),
     ):
-        for timestamp_ms, value in chart.get(field, []):
+        for point in chart.get(field, []):
+            timestamp_ms, value = (point["t"], point["v"]) if isinstance(point, dict) else point
             event_date = (
                 datetime.fromtimestamp(float(timestamp_ms) / 1000.0, tz=UTC)
                 .date()
@@ -871,6 +969,8 @@ def _parse_bitwise(
                     "unit": "USD/share",
                 }
             )
+    if not metrics:
+        raise ValueError(f"{spec['id']}: no issuer NAV or market-price chart observations")
     details = data.get("fundDetails") or {}
     as_of = str(details.get("asOfDate") or "")
     for field, metric, unit in (
@@ -892,17 +992,18 @@ def _parse_bitwise(
     holding_payload = data.get("holdings") or {}
     holding_as_of = str(holding_payload.get("asOfDate") or as_of)
     for row in holding_payload.get("basket") or []:
+        weight = _safe_float(row.get("weight"))
         holdings.append(
             {
                 **context,
                 "as_of_date": holding_as_of,
                 "holding_ticker": row.get("ticker") or spec.get("asset"),
-                "holding_name": row.get("companyName"),
+                "holding_name": row.get("companyName") or row.get("name"),
                 "asset_class": "Digital Asset",
                 "market_value_usd": _safe_float(row.get("marketValue")),
-                "weight_percent": (_safe_float(row.get("weight")) or 0.0) * 100.0,
+                "weight_percent": weight * 100.0 if weight is not None else None,
                 "notional_value_usd": _safe_float(row.get("notionalValue")),
-                "quantity": _safe_float(row.get("shares")),
+                "quantity": _safe_float(row.get("shares", row.get("assetInTrust"))),
                 "currency": spec.get("asset"),
             }
         )
@@ -912,6 +1013,7 @@ def _parse_bitwise(
         reserves.append(
             {
                 **context,
+                "snapshot_date": None,
                 "snapshot_at_utc": reserve.get("timestamp"),
                 "reserve_asset_units": _safe_float(reserve.get("totalReserve")),
                 "nav_asset_units": _safe_float(reserve.get("totalNAV")),
@@ -919,13 +1021,18 @@ def _parse_bitwise(
                 "definition": "Issuer-published proof-of-reserves snapshot; not independently asserted as solvency.",
             }
         )
+    elif spec["ticker"] == "BITB" and spec["asset"] == "BTC":
+        disclosure = _bitwise_reserve_disclosure(html)
+        if disclosure:
+            reserves.append({**context, **disclosure})
     result = SourceResult(
         str(spec["id"]),
         str(spec["provider"]),
-        "complete",
+        "complete" if reserves else "degraded",
         len(metrics) + len(holdings) + len(reserves),
         1,
         [],
+        "Issuer reserves disclosure unavailable on the current page" if not reserves else None,
     )
     return IssuerFrames(result, metrics, holdings, reserves)
 
@@ -998,10 +1105,10 @@ def _issuer_source(
 
 def _upsert_rows(path: Path, rows: list[dict[str, Any]], keys: list[str]) -> int:
     if not rows:
-        return 0
+        return pq.read_metadata(path).num_rows if source_exists(path) else 0
     incoming = pl.from_dicts(rows, infer_schema_length=None, strict=False)
-    if path.is_file():
-        existing = pl.read_parquet(path)
+    if source_exists(path):
+        existing = read_frame(path)
         all_columns = list(dict.fromkeys([*existing.columns, *incoming.columns]))
         existing = existing.select(
             [
@@ -1048,13 +1155,23 @@ def _resolve_sec_entities(
     }
     entities: dict[int, dict[str, Any]] = {}
     missing: list[str] = []
+    historical_mappings: dict[str, Any] = {}
     for fund in funds:
         ticker = str(fund["ticker"]).upper()
         item = mapping.get(ticker)
-        if item is None:
+        historical = fund.get("historical_sec_filer")
+        if historical is not None:
+            cik, title, source = historical["cik"], historical["name"], historical["filing_index_url"]
+            if (type(cik) is not int or cik <= 0 or not isinstance(title, str) or not title.strip()
+                    or not re.fullmatch(rf"https://www\.sec\.gov/Archives/edgar/data/{cik}/[0-9]+/[0-9-]+-index\.htm", source)):
+                raise ValueError(f"Invalid historical SEC filer declaration for {ticker}")
+            historical_mappings[ticker] = historical
+        elif item is None:
             missing.append(ticker)
             continue
-        cik = int(item["cik_str"])
+        else:
+            cik = int(item["cik_str"])
+            title = str(item.get("title") or "")
         entity = entities.setdefault(
             cik,
             {
@@ -1062,9 +1179,13 @@ def _resolve_sec_entities(
                 "tickers": [],
                 "assets": [],
                 "issuers": [],
-                "title": str(item.get("title") or ""),
+                "title": title,
             },
         )
+        if historical is not None:
+            if entity.get("historical_sec_filer", historical) != historical:
+                raise ValueError("Conflicting declarations for the same historical filer")
+            entity.update(title=title, historical_sec_filer=historical)
         entity["tickers"].append(ticker)
         entity["assets"].append(str(fund["asset"]))
         entity["issuers"].append(str(fund["issuer"]))
@@ -1076,6 +1197,7 @@ def _resolve_sec_entities(
             "raw_sha256": digest,
             "resolved_entities": len(entities),
             "missing_tickers": sorted(missing),
+            "historical_sec_mappings": historical_mappings,
             "observed_at_utc": datetime.now(UTC).isoformat(),
         },
     )
@@ -1146,6 +1268,7 @@ def main() -> int:
     if not _lock_still_owns_output(lock_handle, output_dir):
         print("[crypto-etf] source lock path changed; retry on its current owner", flush=True)
         return 75
+    require_source_acquisition_capacity(output_dir)
     client = HttpClient(max_retries=args.max_retries, retry_base=args.retry_base)
     results: list[SourceResult] = []
     sec_entities: list[dict[str, Any]] = []
@@ -1211,6 +1334,7 @@ def main() -> int:
                     user_agent=sec_user_agent,
                     download_documents=args.primary_documents,
                     max_documents=max(0, args.max_primary_documents_per_entity),
+                    historical_sec_filer=entity.get("historical_sec_filer"),
                 ): entity
                 for entity in sec_entities
             }
@@ -1218,6 +1342,8 @@ def main() -> int:
                 entity = futures[future]
                 try:
                     result = future.result()
+                except (SourceWorkingCapacityDeferred, WorkspaceMountProbeTimeout):
+                    raise
                 except Exception as exc:
                     result = SourceResult(
                         f"sec_cik_{int(entity['cik']):010d}",
@@ -1253,6 +1379,8 @@ def main() -> int:
                 spec = futures[future]
                 try:
                     parsed = future.result()
+                except (SourceWorkingCapacityDeferred, WorkspaceMountProbeTimeout):
+                    raise
                 except Exception as exc:
                     parsed = IssuerFrames(
                         SourceResult(
@@ -1287,7 +1415,7 @@ def main() -> int:
         reserves_total = _upsert_rows(
             output_dir / "normalized" / "issuer_reserve_snapshots.parquet",
             reserve_rows,
-            ["source_id", "ticker", "snapshot_at_utc"],
+            ["source_id", "ticker", "snapshot_at_utc", "snapshot_date"],
         )
     else:
         daily_total = holdings_total = reserves_total = 0
@@ -1325,6 +1453,8 @@ def main() -> int:
         ],
     }
     _atomic_json(output_dir / "download_summary.json", summary)
+    from stockagent.data.source_working_inventory import migrate_after_collector
+    migrate_after_collector(output_dir,'crypto_etf')
     print(
         json.dumps(
             {
@@ -1349,4 +1479,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_source_cli(main))

@@ -380,6 +380,29 @@ def test_existing_independent_retry_uses_shared_capacity_once_not_extra_backlog(
     assert abs(model['active_work_seconds'] - 6002 * 3600 / 5600) < 3
 
 
+def test_shared_storage_hold_removes_dates_without_erasing_service_time(tmp_path):
+    from downloader.finmind_eta import apply_storage_wait
+    from downloader.finmind_eta_telemetry import shared_download_storage_hold
+    from downloader.artifact_io import atomic_write_json
+
+    status = {'state': 'disk_guard', 'observed_at_utc': NOW.isoformat(), 'capacity_admission': {
+        'state': 'deferred', 'reason': 'filesystem_reserve', 'available_bytes': 10, 'required_bytes': 20}}
+    for base in (tmp_path, tmp_path / 'complement', tmp_path / 'sponsor'):
+        atomic_write_json(base / 'status.json', status)
+    hold = shared_download_storage_hold(tmp_path, NOW)
+    assert set(hold) == {'free', 'complement', 'sponsor'}
+    work, telemetry = independent_inputs(history_calls=6000)
+    result = run(work, telemetry)
+    active = result['stages'][3]['scenarios']['central']['active_work_seconds']
+    apply_storage_wait(result, hold)
+    assert 'retry_condition' not in result
+    assert result['state'] == 'waiting_storage'
+    assert result['stages'][3]['scenarios']['central']['active_work_seconds'] == active
+    assert all(row['estimated_complete_at_utc'] is None for row in result['stages'][3]['scenarios'].values())
+    atomic_write_json(tmp_path / 'sponsor/status.json', {**status, 'state': 'running'})
+    assert shared_download_storage_hold(tmp_path, NOW) == {}
+
+
 def test_independent_retry_with_unknown_clock_has_no_made_up_full_completion():
     work, telemetry = independent_inputs(clock_known=False)
     result = run(work, telemetry)

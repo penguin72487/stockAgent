@@ -84,6 +84,20 @@ def test_mid_batch_defer_preserves_committed_progress_without_publishing(tmp_pat
     assert not (tmp_path / "openbb_l1.duckdb").exists()
 
 
+def test_fred_publication_survives_two_busy_turns_without_opening_source(tmp_path, monkeypatch):
+    _published_marker(tmp_path)
+    last = tmp_path / '_state/l1_compaction_attempt_latest.json'
+    last.write_text(json.dumps({'attempt_id': 'b'*32, 'state': 'deferred', 'reason': 'archive_resumed',
+        'concurrent_acquisition_endpoint': compactor.FRED_ENDPOINT, 'new_segments': 128}))
+    monkeypatch.setattr(compactor, '_archive_compaction_allowed', lambda _: (False, 'running'))
+    monkeypatch.setattr(compactor, '_open_manifest', lambda _: pytest.fail('unexpected source open'))
+    for _ in range(2):
+        assert compactor.run(_args(tmp_path) + ['--archive-idle-only']) == 0
+        receipt = _receipt(tmp_path)
+        assert (receipt['state'], receipt['pending_fred_publication'], receipt['new_segments']) == (
+            'deferred', 'b'*32, 0)
+
+
 def test_zero_batch_still_publishes_and_has_new_attempt_identity(tmp_path):
     _publish_tasks(tmp_path, ["A", "B"])
     assert compactor.run(_args(tmp_path)) == 0

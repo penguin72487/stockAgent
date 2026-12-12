@@ -170,15 +170,15 @@ def test_finite_priority_stops_at_handoff_expiry_and_backing_reserve(tmp_path, m
     if boundary == 'daytrade':
         monkeypatch.setattr(finlab_gap_priority, 'pending_daytrade_priority', lambda *a, **kw: True)
     elif boundary == 'expired':
-        candidates = iter([[(key, dates[0])], []])
-        monkeypatch.setattr(provider_priority, 'finlab_futures_candidates', lambda *a, **kw: next(candidates))
+        monkeypatch.setattr(provider_priority, 'finlab_futures_candidates', lambda *a, **kw: [(key, dates[0])])
+        monkeypatch.setattr(provider_priority, 'finlab_partition_intent_active', lambda *a, **kw: False)
     else:
         monkeypatch.setattr(module, 'check_dispatch', lambda *a, **kw: 75)
     result = module.sync_market(root, public, start=date(2026, 8, 19), end=date(2026, 9, 24),
         limit=64, reserve_mb=50, minimum_free_gb=0, now=now, fetch=fetch, kind='tw_minute',
         finite_priority_only=True)
     if boundary == 'physical_capacity':
-        assert calls == [(key, dates[0])]
+        assert calls == [(key, dates[-1])]  # Newest requested source day is attempted first.
         assert result['state'] == 'capacity_deferred'
     else:
         assert not calls
@@ -244,6 +244,62 @@ def test_finite_priority_refreshes_stale_catalog_only_with_account_work_due(
         assert result['state'] == ('priority_handoff' if catalog_outcome == 'handoff' else 'priority_catalog_unavailable')
         assert 'private account secret' not in capsys.readouterr().out
     assert result['futures_priority_attempts'] == 0
+
+
+@pytest.mark.parametrize('due_prices,registered_general,remaining,capacity,expected_state', [
+    (0, 0, 2500, 0, 'finite_priority_pass_complete'),
+    (1, 0, 2500, 0, 'waiting_required_general_data'),
+    (0, 1, 2500, 0, 'waiting_required_general_data'),
+    (0, 0, 2000, 0, 'quota_margin_reached'),
+    (0, 0, 2500, 75, 'capacity_deferred'),
+])
+def test_stock_minute_handoff_runs_only_due_registered_stock_under_normal_capacity(
+        tmp_path, monkeypatch, due_prices, registered_general, remaining, capacity, expected_state):
+    from downloader.artifact_io import atomic_write_json
+    from downloader.provider_priority import CONTRACT, register
+    from scripts import download_finlab_market_intraday as module
+
+    public = tmp_path / 'public'
+    _fixture(public)
+    root = tmp_path / 'finlab'
+    index = root / 'intraday/market_index.sqlite3'
+    index.parent.mkdir(parents=True)
+    module._open_index(index).close()
+    now = datetime.now(UTC)
+    day = date(2026, 9, 24)
+    key = 'tw_minute:2330'
+    register(root, {'contract': CONTRACT, 'provider': 'finlab', 'reason': 'minute handoff test',
+        'created_at_utc': (now-timedelta(seconds=1)).isoformat(),
+        'expires_at_utc': (now+timedelta(hours=1)).isoformat(),
+        'items': [{'dataset': stock, 'partition': day.isoformat()}
+                  for stock in (key, 'tw_futures_minute:TXF_202609', 'tw_tick:2330')]}, now=now)
+    calls = []
+    capacity_checks = []
+
+    def fetch(output, dataset, partition, *, now, force_download=False):
+        calls.append((dataset, partition))
+        receipt = {'dataset': dataset, 'trade_date': partition.isoformat(),
+                   'status': 'verified_no_trade', 'rows': 0}
+        atomic_write_json(_partition_paths(output, dataset, partition)[0], receipt)
+        return receipt
+
+    monkeypatch.setattr(module, 'credential_available', lambda: True)
+    monkeypatch.setattr(module, '_general_work_admission', lambda *args, **kwargs: {
+        'state': 'general_work_pending', 'minute_residual_allowed': False, 'supplemental_allowed': False,
+        'priority_queue_contract': 'finlab_general_priority_counts_v1', 'actionable_pending': 9,
+        'priority_updates_pending': due_prices, 'registered_general_priority_pending': registered_general,
+    })
+    monkeypatch.setattr(module, 'check_dispatch', lambda *args, **kwargs: capacity_checks.append(kwargs) or capacity)
+    monkeypatch.setattr(module, 'quota_room_mb', lambda: (remaining, 5000))
+    monkeypatch.setattr(module, 'opening_admission', lambda *args, **kwargs: {'allowed': True})
+    result = module.sync_market(root, public, start=date(2026, 8, 19), end=day, limit=4,
+        reserve_mb=0, minimum_free_gb=0, now=now, fetch=fetch, kind='tw_minute',
+        finite_priority_only=True, stock_minute_handoff=True)
+    assert result['state'] == expected_state
+    assert calls == ([(key, day)] if expected_state == 'finite_priority_pass_complete' else [])
+    assert all(check['priority'] is False for check in capacity_checks)
+    if expected_state in {'capacity_deferred', 'quota_margin_reached', 'finite_priority_pass_complete'}:
+        assert capacity_checks
 
 
 @pytest.mark.parametrize('ordinary,quota,priority_guard,expected,state', [
@@ -392,7 +448,7 @@ def test_registered_workspace_futures_yield_only_verified_paused_general_owner(
     module._open_index(db).close()
     now = datetime.now(UTC)
     key = 'tw_futures_minute:I5F_201611'
-    days = [date(2016, 11, 8), date(2016, 11, 9)]
+    days = [date(2016, 11, 8), date(2016, 11, 10)]
     register(root, {'contract': CONTRACT, 'provider': 'finlab', 'reason': 'paused owner fixture',
         'created_at_utc': (now-timedelta(seconds=1)).isoformat(),
         'expires_at_utc': (now+timedelta(hours=1)).isoformat(),
@@ -425,9 +481,73 @@ def test_registered_workspace_futures_yield_only_verified_paused_general_owner(
         finite_priority_only=True, capacity_deferred_priority=True, futures_workspace_only=True)
     assert len(calls) == expected and result['state'] == state
     assert result['general_acquisition_admission']['actionable_pending'] == 9
-    assert checks
+    assert len(checks) == sum(pause_results)
     if expected or state == 'quota_margin_reached':
         assert result['quota_policy']['effective_reserve_mb'] >= 2000
+
+
+@pytest.mark.parametrize('prices,general_intents,quota,guard,publication,expected,state',[
+    (0,0,2500,0,None,1,'finite_priority_pass_complete'),
+    (1,0,2500,0,None,0,'waiting_required_general_data'),
+    (0,1,2500,0,None,0,'waiting_required_general_data'),
+    (0,0,1999,0,None,0,'quota_margin_reached'),
+    (0,0,2500,75,None,0,'capacity_deferred'),
+    (0,0,2500,0,'checked_since_registration',0,'waiting_required_general_data'),
+    (0,0,2500,0,'new_intent_after_check',1,'finite_priority_pass_complete'),
+])
+def test_registered_workspace_query_precedes_history_and_preserves_funding_guards(
+        tmp_path,monkeypatch,prices,general_intents,quota,guard,publication,expected,state):
+    from downloader.artifact_io import atomic_write_json
+    from downloader.provider_priority import CONTRACT,register
+    from downloader import paused_provider_owners
+    from scripts import download_finlab_market_intraday as module
+    from stockagent.data import finlab_futures_sdk as adapter
+    public=tmp_path/'public';public.mkdir();_fixture(public)
+    root=tmp_path/'finlab';db=root/'intraday/market_index.sqlite3';db.parent.mkdir(parents=True)
+    module._open_index(db).close();now=datetime.now(UTC)
+    key,day='tw_futures_minute:I5F_201611',date(2016,11,8)
+    request_age = timedelta(days=2) if publication == 'checked_since_registration' else timedelta(seconds=1)
+    register(root,dict(contract=CONTRACT,provider='finlab',reason='registered historical recovery',
+        created_at_utc=(now-request_age).isoformat(),
+        expires_at_utc=(now+timedelta(hours=1)).isoformat(),
+        items=[dict(dataset=key,partition=day.isoformat())]),now=now)
+    if publication:
+        from scripts.check_finlab_refresh_due import actionable_futures_priority
+        atomic_write_json(_partition_paths(root, key, day)[1], {
+            'dataset': key, 'trade_date': day.isoformat(), 'status': 'partition_not_ready',
+            'provider_code': 'not_ready', 'attempted_at_utc': (now-timedelta(days=1)).isoformat(),
+        })
+        assert actionable_futures_priority(tmp_path, now=now, finlab_root=root) is True
+        assert actionable_futures_priority(tmp_path, now=now, finlab_root=root,
+            before_general_history=True) is (publication == 'new_intent_after_check')
+    calls=[]
+    def fetch(output,dataset,partition,*,overlay,futures_workspace):
+        assert futures_workspace and dataset==key
+        calls.append(partition)
+        receipt=dict(dataset=dataset,trade_date=partition.isoformat(),status='verified_no_trade',rows=0)
+        atomic_write_json(_partition_paths(output,dataset,partition)[0],receipt)
+        return receipt
+    monkeypatch.setattr(module,'credential_available',lambda:True)
+    monkeypatch.setattr(module,'_general_work_admission',lambda *a,**kw:dict(
+        priority_queue_contract='finlab_general_priority_counts_v1',
+        priority_updates_pending=prices,registered_general_priority_pending=general_intents,
+        state='general_work_pending',minute_residual_allowed=False,supplemental_allowed=False,
+        actionable_pending=9,scheduled_reserve_mb=500))
+    monkeypatch.setattr(module,'acquisition_dispatch_status',lambda _:dict(state='admitted'))
+    monkeypatch.setattr(paused_provider_owners,'explicitly_paused',lambda _:frozenset())
+    monkeypatch.setattr(module,'check_futures_workspace_dispatch',lambda *a,**kw:guard)
+    monkeypatch.setattr(module,'quota_room_mb',lambda:(quota,5000))
+    monkeypatch.setattr(module,'opening_admission',lambda *a,**kw:dict(allowed=True))
+    monkeypatch.setattr(adapter,'validated_overlay',lambda _:tmp_path/'overlay')
+    monkeypatch.setattr(adapter,'fetch_with_owner_session',fetch)
+    result=module.sync_market(root,public,start=date(2026,8,19),end=date(2026,9,24),
+        limit=4,reserve_mb=0,minimum_free_gb=0,now=now,kind='tw_minute',
+        finite_priority_only=True,capacity_deferred_priority=True,futures_workspace_only=True)
+    assert len(calls)==expected and result['state']==state
+    assert result['general_acquisition_admission'].get('actionable_pending',9)==9
+    if expected:
+        assert result['quota_policy']['effective_reserve_mb']>=2000
+        assert result['general_acquisition_admission']['registered_futures_priority']['allowed'] is True
 
 
 def test_workspace_owner_executes_the_preferred_registered_request_first(tmp_path, monkeypatch):
@@ -469,6 +589,69 @@ def test_workspace_owner_executes_the_preferred_registered_request_first(tmp_pat
         finite_priority_only=True, capacity_deferred_priority=True, futures_workspace_only=True,
         preferred_futures_request_ids=(requests[1]['request_id'],))
     assert result['futures_priority_attempts'] == 1 and calls == [items[1]['dataset']]
+
+
+@pytest.mark.parametrize('limit,expected', [(4, [(10, 11), (9,), (8,)]),
+                                           (31, [(10, 11), (9,), (5, 7, 8), (2,)])])
+def test_workspace_owner_merges_dates_across_weekends_without_pending_single_retry(
+        tmp_path, monkeypatch, limit, expected):
+    from downloader.artifact_io import atomic_write_json
+    from downloader.provider_priority import CONTRACT, register
+    from scripts import download_finlab_market_intraday as module
+    from stockagent.data import finlab_futures_sdk as adapter
+
+    public = tmp_path / 'public'
+    public.mkdir()
+    _fixture(public)
+    root = tmp_path / 'finlab'
+    db = root / 'intraday/market_index.sqlite3'
+    db.parent.mkdir(parents=True)
+    module._open_index(db).close()
+    now = datetime.now(UTC)
+    key = 'tw_futures_minute:I5F_201611'
+    days = [date(2016, 11, day) for day in (2, 5, 7, 8, 9, 10, 11)]
+    register(root, {'contract': CONTRACT, 'provider': 'finlab', 'reason': 'range owner fixture',
+        'created_at_utc': (now - timedelta(seconds=1)).isoformat(),
+        'expires_at_utc': (now + timedelta(hours=1)).isoformat(),
+        'items': [{'dataset': key, 'partition': day.isoformat()} for day in days]}, now=now)
+    _, attempt = _partition_paths(root, key, date(2016, 11, 9))
+    atomic_write_json(attempt, {'status': 'provider_error', 'provider_code': 'futures_window_single_retry',
+                                'attempted_at_utc': now.isoformat(),
+                                'retry_at_utc': (now - timedelta(seconds=1)).isoformat()})
+    calls = []
+
+    def receipt(root, key, day):
+        row = {'dataset': key, 'trade_date': day.isoformat(), 'status': 'verified_no_trade', 'rows': 0}
+        atomic_write_json(_partition_paths(root, key, day)[0], row)
+        return row
+
+    def fetch_range(root, key, days, *, overlay):
+        calls.append(tuple(days))
+        return {day: {'receipt': receipt(root, key, day)} for day in days}
+
+    def fetch_one(root, key, day, *, overlay, futures_workspace):
+        calls.append((day,))
+        return receipt(root, key, day)
+
+    monkeypatch.setattr(module, 'credential_available', lambda: True)
+    monkeypatch.setattr(module, '_general_work_admission', lambda *a, **kw:
+                        {'state': 'ready', 'minute_residual_allowed': True, 'supplemental_allowed': True})
+    monkeypatch.setattr(module, 'acquisition_dispatch_status', lambda _: {'state': 'admitted'})
+    monkeypatch.setattr(module, 'check_futures_workspace_dispatch', lambda *a, **kw: 0)
+    monkeypatch.setattr(module, 'quota_room_mb', lambda: (2500, 5000))
+    monkeypatch.setattr(module, 'opening_admission', lambda *a, **kw: {'allowed': True})
+    monkeypatch.setattr(adapter, 'validated_overlay', lambda _: tmp_path / 'overlay')
+    monkeypatch.setattr(adapter, 'fetch_futures_range_with_owner_session', fetch_range)
+    monkeypatch.setattr(adapter, 'fetch_with_owner_session', fetch_one)
+    result = module.sync_market(root, public, start=date(2026, 8, 19), end=date(2026, 9, 24),
+        limit=limit, reserve_mb=0, minimum_free_gb=0, now=now, kind='tw_minute',
+        finite_priority_only=True, capacity_deferred_priority=True, futures_workspace_only=True)
+    assert [tuple(d.day for d in call) for call in calls] == expected
+    attempts = sum(map(len, expected))
+    assert result['futures_priority_attempts'] == result['futures_priority_successes'] == attempts
+    assert result['futures_priority_sdk_requests'] == len(expected)
+    assert result['futures_priority_sdk_range_requests'] == sum(len(batch) > 1 for batch in expected)
+    assert result['futures_priority_grouped_partition_days'] == sum(len(batch) for batch in expected if len(batch) > 1)
 
 
 def test_capacity_deferred_exception_rechecks_due_dispatch_before_each_partition(tmp_path, monkeypatch):
@@ -685,6 +868,48 @@ def test_stock_priority_scope_does_not_create_provider_evidence_or_suppress_outs
         assert scope['provider_calls'] == 0 and scope['source_no_trade_claim'] is False
     else:
         assert status['state'] == 'pending_existing_owner'
+
+
+def test_registered_etf_minute_requires_the_exact_official_trading_date(tmp_path, monkeypatch):
+    from downloader.artifact_io import atomic_write_json
+    from downloader.provider_priority import CONTRACT, register
+    from scripts import download_finlab_market_intraday as module
+
+    public = tmp_path / 'public'
+    _fixture(public)
+    symbols_path = public / 'stocks/symbols.csv'
+    with symbols_path.open('a') as stream:
+        stream.write('00708L,ETF,twse,etf,twse_tpex_official\n')
+    earlier, observed = date(2026, 8, 19), date(2026, 9, 24)
+    pl.DataFrame({'date': [observed]}).write_parquet(public / 'stocks/00708L_features.parquet')
+    root = tmp_path / 'finlab'
+    index = root / 'intraday/market_index.sqlite3'
+    index.parent.mkdir(parents=True)
+    module._open_index(index).close()
+    now = datetime.now(UTC)
+    key = 'tw_minute:00708L'
+    register(root, {'contract': CONTRACT, 'provider': 'finlab', 'reason': 'verify ETF minute dates',
+        'created_at_utc': (now-timedelta(seconds=1)).isoformat(),
+        'expires_at_utc': (now+timedelta(hours=1)).isoformat(),
+        'items': [{'dataset': key, 'partition': day.isoformat()} for day in (earlier, observed)]}, now=now)
+    calls = []
+
+    def fetch(output, dataset, day, *, now, force_download=False):
+        calls.append((dataset, day))
+        receipt = {'dataset': dataset, 'trade_date': day.isoformat(),
+                   'status': 'verified_no_trade', 'rows': 0}
+        atomic_write_json(_partition_paths(output, dataset, day)[0], receipt)
+        return receipt
+
+    monkeypatch.setattr(module, 'credential_available', lambda: True)
+    monkeypatch.setattr(module, '_general_work_admission', lambda *args, **kwargs: {'minute_residual_allowed': True})
+    monkeypatch.setattr(module, 'quota_room_mb', lambda: (2500, 5000))
+    monkeypatch.setattr(module, 'opening_admission', lambda *args, **kwargs: {'allowed': True})
+    result = module.sync_market(root, public, start=earlier, end=observed, limit=4,
+        reserve_mb=0, minimum_free_gb=0, now=now, fetch=fetch, kind='tw_minute', finite_priority_only=True)
+    assert calls == [(key, observed)]
+    assert result['stock_priority_attempts'] == 1
+    assert not any(path.exists() for path in _partition_paths(root, key, earlier))
 
 
 def test_cached_and_ineligible_candidates_never_call_account_quota(tmp_path):
@@ -1311,6 +1536,33 @@ def test_pre_2009_sessions_come_from_official_twse_and_tpex_daily_rows(tmp_path)
     days = session_days(tmp_path, start=date(2003, 8, 1), end=date(2026, 9, 24))
     assert days == [date(2003, 8, 1), date(2004, 2, 11),
                     date(2026, 8, 19), date(2026, 9, 24)]
+
+
+def test_session_scope_reads_selected_partition_not_stale_physical_calendar(tmp_path):
+    from stockagent.data.working_parquet import store_table
+
+    _fixture(tmp_path)
+    path = tmp_path / "twse_market_index.parquet"
+    stale = path.read_bytes()
+    store_table(path, pl.DataFrame({"date": ["2026-08-19", "2026-09-24", "2026-11-16"]}).to_arrow(),
+                source_identity={"provider": "official-test"}, partition_rows=1)
+    assert path.read_bytes() == stale
+    assert date(2026, 11, 16) in session_days(
+        tmp_path, start=date(2026, 8, 19), end=date(2026, 11, 17))
+
+
+def test_local_daily_bounds_read_selected_partition(tmp_path):
+    from stockagent.data.working_parquet import store_table
+
+    _fixture(tmp_path)
+    path = tmp_path / "stocks/2330_features.parquet"
+    stale = path.read_bytes()
+    store_table(path, pl.DataFrame({"date": [date(2026, 8, 19), date(2026, 9, 24),
+                                               date(2026, 11, 16)]}).to_arrow(),
+                source_identity={"provider": "official-test"}, partition_rows=1)
+    assert path.read_bytes() == stale
+    by_symbol = {row["symbol"]: row for row in load_universe(tmp_path, start=date(2026, 8, 19))}
+    assert by_symbol["2330"]["last_local_daily_date"] == "2026-11-16"
 
 
 def test_market_sync_counts_per_symbol_receipts_without_catalog_example_limit(tmp_path):

@@ -34,7 +34,7 @@ import requests
 from downloader.artifact_io import atomic_write_bytes, atomic_write_json, atomic_write_parquet, sha256_file
 from downloader.common import SharedRateLimiter, load_env_file
 from downloader.finmind_account import backfill_budget, rate_limiter, verified_account, refresh_dispatch_account
-from downloader.finmind_scheduling import calendar_next_check, fixed_incremental_demand, protected_stock_opening
+from downloader.finmind_scheduling import ReservationReads, calendar_next_check, fixed_incremental_demand, protected_stock_opening
 from downloader.finmind_corrections import free_correction_due, correction_receipt_metadata
 from downloader.finmind_volume_units import (
     ORDER_BOOK_CANONICAL_FIELDS, ORDER_BOOK_DATASET, annotate_stock_share_units,
@@ -130,6 +130,9 @@ def _request(
     token: str,
     traffic_root: Path | None = None,
 ) -> list[dict[str, Any]]:
+    from downloader.finmind_pacing import FinMindRateLimiter
+    if isinstance(limiter, FinMindRateLimiter):
+        limiter = limiter.for_priority(0)
     limiter.wait()
     if traffic_root is not None:
         _record_request_start(traffic_root, dataset)
@@ -593,7 +596,7 @@ def _recover_interrupted_order_book_receipt(
             "canonical_table_equal": True,
         },
     }
-    atomic_write_json(receipt_path, updated)
+    _write_native_receipt(root, receipt_path, updated)
     return True
 
 
@@ -646,7 +649,7 @@ def normalize_units_local(root: Path) -> dict[str, Any]:
                 "parquet_size_bytes": path.stat().st_size, "sha256": sha256_file(path),
                 "unit_normalized_at_utc": _iso(_utc_now()), "unit_normalization_previous_source": archive,
             }
-            atomic_write_json(receipt_path, updated)
+            _write_native_receipt(root, receipt_path, updated)
             result["updated"] += 1
         except (OSError, ValueError, TypeError, KeyError, pa.ArrowException) as exc:
             result["failures"].append({"receipt": receipt_path.name, "error": str(exc)})
@@ -738,7 +741,7 @@ def revalidate_sessions_local(root: Path) -> dict[str, Any]:
             else:
                 updated["retry_at_utc"] = _iso(_utc_now())
             _verified_session_source(root, dataset, day, old)
-            atomic_write_json(receipt_path, updated)
+            _write_native_receipt(root, receipt_path, updated)
             result["updated"] += 1
         except (OSError, ValueError, TypeError, KeyError, pa.ArrowException) as exc:
             result["failures"].append({"dataset": dataset, "receipt": receipt_path.name, "error": str(exc)})
@@ -749,14 +752,15 @@ def revalidate_sessions_local(root: Path) -> dict[str, Any]:
     return result
 
 
-def _archive_free_head(root: Path, receipt_path: Path, data_path: Path) -> None:
+def _archive_free_head(root: Path, receipt_path: Path, data_path: Path) -> tuple:
     """Keep verified previous bytes when correcting non-order-book Free data."""
     if not receipt_path.is_file():
-        return
+        return ()
     previous = receipt_path.read_bytes()
     old = json.loads(previous)
     proof = old if old.get('parquet_path') else old.get('previous_source_receipt', {})
     folder = root / 'receipt_history' / receipt_path.relative_to(root / 'receipts').with_suffix('')
+    members = []
     if data_path.is_file():
         if (proof.get('parquet_path') != str(data_path.relative_to(root)) or
                 proof.get('parquet_size_bytes') != data_path.stat().st_size or
@@ -767,7 +771,19 @@ def _archive_free_head(root: Path, receipt_path: Path, data_path: Path) -> None:
             atomic_write_bytes(archived, data_path.read_bytes(), durable=True)
         elif sha256_file(archived) != proof['sha256']:
             raise ValueError('previous Free archive proof mismatch')
-    atomic_write_bytes(folder / f'{hashlib.sha256(previous).hexdigest()}.json', previous, durable=True)
+        members.append((archived, proof['sha256']))
+    digest = hashlib.sha256(previous).hexdigest()
+    archived_receipt = folder / f'{digest}.json'
+    atomic_write_bytes(archived_receipt, previous, durable=True)
+    members.append((archived_receipt, digest))
+    return tuple(members)
+
+
+def _write_native_receipt(root, path, receipt, archived=()):
+    from stockagent.data_sync.source_seals import index_finmind_receipt
+
+    atomic_write_json(path, receipt)
+    index_finmind_receipt(root, path, receipt, archived=archived)
 
 
 def _record_session(root: Path, dataset: str, day: date, rows: list[dict[str, Any]], *, now: datetime,
@@ -791,11 +807,12 @@ def _record_session(root: Path, dataset: str, day: date, rows: list[dict[str, An
         **correction_receipt_metadata(correction_context or {}),
     }
     path = _session_path(root, dataset, day)
+    archived = ()
     if dataset == ORDER_BOOK_DATASET and path.is_file():
         old = _read_json(root / "receipts" / dataset / f"{day}.json")
         receipt["previous_source"] = _archive_order_book_source(root, day, old)
     elif path.is_file():
-        _archive_free_head(root, root / 'receipts' / dataset / f'{day}.json', path)
+        archived = _archive_free_head(root, root / 'receipts' / dataset / f'{day}.json', path)
     if rows:
         if dataset == ORDER_BOOK_DATASET:
             _, units = annotate_stock_share_units(dataset, rows)
@@ -842,7 +859,7 @@ def _record_session(root: Path, dataset: str, day: date, rows: list[dict[str, An
     else:
         record_failure(root, task, 'partial_session_response', now)
     set_next_check(root, task, receipt.get('retry_at_utc'))
-    atomic_write_json(root / "receipts" / dataset / f"{day}.json", receipt)
+    _write_native_receipt(root, root / 'receipts' / dataset / f'{day}.json', receipt, archived)
     return receipt
 
 
@@ -859,6 +876,7 @@ def _record_failure(root: Path, dataset: str, day: date, error: ProviderError, *
         "retry_at_utc": _iso(now if error.code in {"not_entitled", "invalid_token", "invalid_request"}
                               else now + timedelta(seconds=wait)),
     }
+    archived = ()
     if dataset == ORDER_BOOK_DATASET and _session_path(root, dataset, day).is_file():
         old = _read_json(root / "receipts" / dataset / f"{day}.json")
         receipt["previous_source"] = _archive_order_book_source(root, day, old)
@@ -868,9 +886,9 @@ def _record_failure(root: Path, dataset: str, day: date, error: ProviderError, *
         if data_path.is_file():
             receipt_path = root / 'receipts' / dataset / f'{day}.json'
             old = _read_json(receipt_path)
-            _archive_free_head(root, receipt_path, data_path)
+            archived = _archive_free_head(root, receipt_path, data_path)
             receipt['previous_source_receipt'] = old if old.get('parquet_path') else old.get('previous_source_receipt', {})
-    atomic_write_json(root / "receipts" / dataset / f"{day}.json", receipt)
+    _write_native_receipt(root, root / 'receipts' / dataset / f'{day}.json', receipt, archived)
     return receipt
 
 
@@ -894,7 +912,7 @@ def _record_master(root: Path, rows: list[dict[str, Any]], *, now: datetime,
         raise ProviderError("invalid_master")
     path = root / "snapshots" / MASTER_DATASET / f"snapshot={local_day}-full.parquet"
     receipt_path = root / 'receipts' / MASTER_DATASET / f'{local_day}.json'
-    _archive_free_head(root, receipt_path, path)
+    archived = _archive_free_head(root, receipt_path, path)
     atomic_write_parquet(path, pa.Table.from_pylist(rows), compression="zstd", durable=True)
     receipt = {
         "schema_version": SCHEMA_VERSION,
@@ -913,7 +931,7 @@ def _record_master(root: Path, rows: list[dict[str, Any]], *, now: datetime,
         **correction_receipt_metadata(correction_context or {}),
     }
     receipt['update_observation'] = record_success(root, free_task(MASTER_DATASET, 'latest', kind='snapshot'), rows, receipt, now)
-    atomic_write_json(root / "receipts" / MASTER_DATASET / f"{local_day}.json", receipt)
+    _write_native_receipt(root, receipt_path, receipt, archived)
     return receipt
 
 
@@ -957,39 +975,43 @@ def _capacity_pause(root: Path, *, requests_used: int = 0) -> dict[str, Any] | N
         return None
     # Keep the last queue/receipt counts: low disk is not an empty history.
     # A first blocked cycle must not invent an account tier or quota either.
-    previous = _read_json(root / "status.json")
     capacity = {key: admission[key] for key in (
         "state", "reason", "available_bytes", "required_bytes", "minimum_free_bytes",
         "guard_kind", "error_type", "physical_free_bytes", "required_bytes_including_reserve",
     ) if key in admission}
-    status = {**previous, "schema_version": SCHEMA_VERSION, "state": "disk_guard",
+    return _carried_status(root, 'disk_guard', requests_used, capacity_admission=capacity)
+
+
+def _carried_status(root: Path, state: str, requests_used: int, **evidence) -> dict[str, Any]:
+    previous = _read_json(root / "status.json")
+    status = {**previous, "schema_version": SCHEMA_VERSION, "state": state,
               "observed_at_utc": _iso(_utc_now()), "requests_this_process": requests_used,
-              "active_task": None, "capacity_admission": capacity,
+              "active_task": None, "capacity_admission": None, **evidence,
               "source_status_observed_at_utc": previous.get(
                   "source_status_observed_at_utc", previous.get("observed_at_utc"))}
     atomic_write_json(root / "status.json", status)
-    return {"state": "disk_guard", "requests": requests_used, "retryable": True,
-            "capacity_admission": capacity}
+    return {"state": state, "requests": requests_used, "retryable": True,
+            "observed_at_utc": status['observed_at_utc'], **evidence}
 
 
 def run_once(root: Path, *, max_requests: int = 0) -> dict[str, Any]:
     root.mkdir(parents=True, exist_ok=True)
     if (paused := _capacity_pause(root)) is not None:
         return paused
-    load_env_file(Path(__file__).resolve().parents[1] / ".env", allowed_names=("FINMIND_TOKEN",))
-    token = os.environ.get("FINMIND_TOKEN", "").strip()
+    credentials = {"FINMIND_TOKEN": os.environ.get("FINMIND_TOKEN", "")}
+    load_env_file(Path(__file__).resolve().parents[1] / ".env", allowed_names=credentials, environment=credentials)
+    token = credentials["FINMIND_TOKEN"].strip()
     used = 0
     account: dict[str, Any] = {"official_requests_per_hour": 300}
-    with requests.Session() as session:
+    with ReservationReads(root), requests.Session() as session:
         if token:
             try:
                 account = verified_account(session, token, root)
                 quota = int(account["official_requests_per_hour"])
-            except (requests.RequestException, RuntimeError, ValueError):
-                # Continue the public worker at the registered Free ceiling;
-                # paid access is never inferred from an unreachable account API.
-                quota = 600
-                account = {"official_requests_per_hour": quota}
+            except (requests.RequestException, OSError, RuntimeError, ValueError) as error:
+                # A verified Free account can keep running. An unreachable
+                # entitlement probe supplies neither a new quota nor a reset.
+                return _carried_status(root, 'account_unverified', 0, error_type=type(error).__name__)
         else:
             quota = 300
         limiter = rate_limiter({"official_requests_per_hour": quota})
@@ -1008,9 +1030,8 @@ def run_once(root: Path, *, max_requests: int = 0) -> dict[str, Any]:
             dates, calendar_requests = _load_calendar(root, session, limiter, token, now)
             used += calendar_requests
         except ProviderError as error:
-            _write_status(root, state=f"calendar_{error.code}", counts={"total": 0, "complete": 0, "deferred": 0, "series": {}}, requests_used=1, quota=quota, token=bool(token))
             if error.code in {"invalid_token", "invalid_request", "not_entitled", "ip_banned", "rate_limited"}:
-                return {"state": error.code, "requests": 1}
+                return _carried_status(root, error.code, 1, blocked_dataset=CALENDAR_DATASET)
             raise
         tasks, counts = _candidate_days(dates, root, now=now)
         counts["queue_preview"] = [
@@ -1151,15 +1172,17 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(result, ensure_ascii=False), flush=True)
                 return 1 if result["failures"] else 0
             while True:
+                from downloader.finmind_runtime import mark_running
+                mark_running(root)
                 result = run_once(root, max_requests=args.max_requests)
                 print(json.dumps(result, ensure_ascii=False), flush=True)
                 if not args.loop:
                     return 0
-                if result["state"] in {"invalid_token", "invalid_request", "not_entitled"}:
-                    return 0  # Wait for corrected credentials/parameters and explicit restart.
                 delay = (
                     1800 if result["state"] == "ip_banned"
-                    else 600 if result["state"] in {"rate_limited", "protected_opening", "waiting_retry"}
+                    else 600 if result["state"] in {"rate_limited", "protected_opening", "waiting_retry",
+                                                      "not_entitled", "invalid_request"}
+                    else 300 if result["state"] in {"account_unverified", "invalid_token"}
                     else 3600 if result["state"] == "current"
                     else 60 if result["state"] in {"incremental_reserve", "disk_guard"} else 5
                 )

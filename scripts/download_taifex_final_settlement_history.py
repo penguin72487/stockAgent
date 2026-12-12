@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from datetime import date, datetime, timedelta, timezone
 import io
+import json
 import os
 from pathlib import Path
 import sys
@@ -46,8 +47,18 @@ def _download_html(
     attempts: int = 3,
     refresh: bool = False,
 ) -> Path:
+    head=target.with_suffix('.head.json')
+    if not refresh and head.is_file():
+        info=json.loads(head.read_bytes())
+        path=target.parent/Path(info['path'])
+        if (info.get('source_url')!=url or Path(info['path']).is_absolute()
+                or Path(info['path']).parts[:1]!=('objects',)
+                or '..' in Path(info['path']).parts or not path.resolve().is_relative_to(target.parent.resolve())
+                or sha256_path(path)!=info['sha256']):
+            raise ValueError('TAIFEX settlement immutable raw head differs')
+        return path
     if not refresh and target.is_file() and target.stat().st_size > 1_000:
-        return target
+        return _retain_html(url,target,target.read_bytes(),mode='retained_legacy_response')
     transport = ResilientHttpTransport(
         HttpRequestPolicy(
             provider="taifex_public",
@@ -70,8 +81,28 @@ def _download_html(
         raise RuntimeError(
             "TAIFEX final-settlement response is not a non-empty HTML page"
         )
-    atomic_write_bytes(target, body, durable=True)
-    return target
+    return _retain_html(url,target,body,mode='upstream_response')
+
+
+def _retain_html(url: str,target: Path,body: bytes,*,mode: str) -> Path:
+    """Keep each distinct original once; move only a small current pointer."""
+    import hashlib
+    digest=hashlib.sha256(body).hexdigest()
+    path=target.parent/'objects'/digest[:2]/(digest+'.html')
+    if path.exists():
+        if sha256_path(path)!=digest:
+            raise ValueError('TAIFEX immutable raw object differs')
+    else:
+        atomic_write_bytes(path,body,durable=True)
+    proof={'contract':'taifex_final_settlement_raw_objects_v1','source_url':url,
+           'path':str(path.relative_to(target.parent)),'sha256':digest,'bytes':len(body),
+           'captured_at_utc':datetime.now(timezone.utc).isoformat(),'capture_mode':mode,
+           'historical_publication_time':None}
+    history=target.parent/'receipt_history'/target.stem/(digest+'.json')
+    if not history.exists():
+        atomic_write_json(history,proof)
+    atomic_write_json(target.with_suffix('.head.json'),proof)
+    return path
 
 
 def parse_taifex_txo_final_settlement_html(
@@ -158,7 +189,9 @@ def _receipt_directory(requested: Path) -> tuple[Path, Path]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--start-date", type=_parse_date, default=date(2012, 11, 1))
+    # TXO monthly final settlements begin in January 2002. November 2012 is
+    # only the weekly-contract launch, not the start of monthly history.
+    parser.add_argument("--start-date", type=_parse_date, default=date(2002, 1, 1))
     parser.add_argument(
         "--end-date", type=_parse_date, default=date.today() - timedelta(days=1)
     )
@@ -186,7 +219,7 @@ def main() -> int:
     raw_path = receipt_dir / f"{args.start_date.strftime('%Y-%m')}_{args.end_date.strftime('%Y-%m')}_TXO.html"
     from stockagent.data_sync.tw_option_raw_workspace_guard import writer_guard
     with writer_guard(raw_path):
-        _download_html(source_url, raw_path, refresh=bool(args.refresh))
+        raw_path = _download_html(source_url, raw_path, refresh=bool(args.refresh))
         source_sha256 = sha256_path(raw_path)
         frame = parse_taifex_txo_final_settlement_html(
             raw_path.read_bytes(),
@@ -197,7 +230,8 @@ def main() -> int:
             source_url=source_url,
         )
     normalized_path = output_dir / "txo_final_settlement_history.parquet"
-    atomic_write_parquet(normalized_path, frame, compression="zstd", durable=True)
+    from stockagent.data.working_parquet import write_working_parquet
+    normalized_path = write_working_parquet(normalized_path,frame)
     manifest = {
         "schema_version": OUTPUT_SCHEMA_VERSION,
         "status": "complete",

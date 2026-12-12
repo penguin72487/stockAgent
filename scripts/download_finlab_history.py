@@ -54,6 +54,7 @@ from stockagent.data.finlab_acquisition_contract import (  # noqa: E402
     last_acquisition_success,
     utc_time,
 )
+from stockagent.data.finlab_plan_access import FreePlanScopeLimited  # noqa: E402
 
 
 DEFAULT_CATALOG = ROOT / "configs/finlab_history_candidates.json"
@@ -123,7 +124,7 @@ def release_sdk_frames() -> bool:
     return True
 
 
-def sync_provider_catalog(output_root: Path, *, now: datetime) -> list[str]:
+def sync_provider_catalog(output_root: Path, *, now: datetime, curated: dict | None = None) -> list[str]:
     """Reuse only fresh discovery; membership never proves account entitlement."""
     from stockagent.data.finlab_quota_policy import catalog_current, load_policy
 
@@ -133,7 +134,13 @@ def sync_provider_catalog(output_root: Path, *, now: datetime) -> list[str]:
         discovery = {}
     if catalog_current(discovery, now=now, policy=load_policy()):
         return list(dict.fromkeys(discovery["keys"]))
-    return provider_catalog()
+    available = provider_catalog()
+    if not available or not all(isinstance(key, str) and key for key in available):
+        raise ValueError("FinLab SDK discovery contains no verified catalog keys")
+    # Every fresh SDK lookup has the same receipt contract, including lookups from
+    # the sync path. Reading an existing catalog must never advance its clock.
+    record_provider_catalog(output_root, available, curated or {}, now=datetime.now(UTC))
+    return available
 
 
 @contextmanager
@@ -213,23 +220,23 @@ def persist_local_integrity_cache(output_root: Path) -> bool:
 def has_local_download(key: str, output_root: Path) -> bool:
     from downloader.parquet_integrity import parquet_receipt_error
 
-    stem = safe_stem(key)
-    receipt_path = output_root / "receipts" / f"{stem}.json"
-    if not receipt_path.is_file():
-        return False
+    cache = _PLAN_READS.get()
+    binding = ("verified_download", output_root, key)
+    if cache is not None and binding in cache:
+        return cache[binding]
     receipt = read_key_state(key, output_root)
-    if not isinstance(receipt, dict):
-        return False
     relative = Path(str(receipt.get("parquet_path") or ""))
-    if relative.is_absolute() or ".." in relative.parts or relative.parts[:1] != ("datasets",):
-        return False
-    return (
-        receipt.get("dataset") == key
+    verified = (
+        not relative.is_absolute() and ".." not in relative.parts and relative.parts[:1] == ("datasets",)
+        and receipt.get("dataset") == key
         and receipt.get("status") == "downloaded_unverified_for_pit"
         and type(receipt.get("rows_with_values")) is int and receipt["rows_with_values"] > 0
         and parquet_receipt_error(output_root, receipt,
                                   verification_cache=_local_integrity_cache(str(output_root.resolve()))) is None
     )
+    if cache is not None:
+        cache[binding] = verified
+    return verified
 
 
 def unavailable_attempt(key: str, output_root: Path) -> bool:
@@ -326,6 +333,8 @@ def classify_provider_error(exc: Exception) -> str:
         return "provider_empty"
     if isinstance(exc, FinlabResourceDeferred):
         return "resource_deferred"
+    if isinstance(exc, FreePlanScopeLimited):
+        return "free_plan_scope_limited"
     message = str(exc).lower()
     if "only for vip" in message or (
         "vip" in message and "please" in message and "to vip" in message
@@ -362,19 +371,10 @@ def provider_catalog() -> list[str]:
 
 
 def _atomic_json(path: Path, payload: dict) -> None:
-    from downloader.artifact_io import durable_replace
+    from downloader.artifact_io import atomic_write_text
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=path.parent, prefix=".finlab-",
-        suffix=".json.tmp", delete=False,
-    ) as handle:
-        temp = Path(handle.name)
-        json.dump(payload, handle, ensure_ascii=False, indent=2)
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    durable_replace(temp, path)
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                      durable=True, mode=0o600)
 
 
 def record_provider_catalog(output_root: Path, available: list[str], curated: dict, *, now: datetime) -> list[str]:
@@ -407,20 +407,32 @@ def serialize_provider_frame(frame):
     if set(index_columns) & set(labels):
         raise ValueError("source field conflicts with reserved source_index column")
     arrays = index_metadata["arrays"]
-    valid = pa.array([False] * values.num_rows)
-    observed_per_column = {}
-    for name, column in zip(labels, values.columns):
-        observed_per_column[name] = pc.count(column).as_py()
-        valid = pc.or_(valid, pc.is_valid(column))
-    output = pa.Table.from_arrays(arrays + list(values.columns), names=index_columns + labels)
-    # Scalar source labels are an SDK boundary, not a second dataframe. Keep
-    # numeric and tuple ordering; do not compare formatted dates lexically.
-    observed_index = [value for value, present in zip(index_metadata["labels"], valid.to_pylist()) if present]
-    comparable_index = [value for value in observed_index
-        if value is not None and type(value).__name__ not in {"NAType", "NaTType"}
-        and not (isinstance(value, float) and math.isnan(value))]
-    first = str(min(comparable_index)) if comparable_index else None
-    last = str(max(comparable_index)) if comparable_index else None
+    columns = values.columns
+    observed_per_column = {label: len(column) - column.null_count
+                           for label, column in zip(labels, columns, strict=True)}
+    valid = None
+    observed = values.num_rows
+    if max(observed_per_column.values(), default=-1) != observed:
+        valid = pa.repeat(False, observed)
+        for name, column in zip(labels, columns, strict=True):
+            if observed_per_column[name]:
+                valid = pc.or_(valid, pc.is_valid(column))
+        observed = int(pc.sum(valid).as_py() or 0)
+    output = pa.Table.from_arrays(arrays + columns, names=index_columns + labels)
+    integers = index_metadata.get("integer_labels")
+    if integers is not None:
+        bounds = pc.min_max(integers if valid is None else pc.filter(integers, valid)).as_py()
+        low, high = bounds["min"], bounds["max"]
+    else:
+        index = index_metadata["labels"]
+        if valid is not None:
+            index = (value for value, present in zip(index, valid.to_pylist(), strict=True) if present)
+        # Compare the original index labels, including dates and tuples.
+        comparable = [value for value in index
+                      if value is not None and type(value).__name__ not in {"NAType", "NaTType"}
+                      and not (isinstance(value, float) and math.isnan(value))]
+        low, high = (min(comparable), max(comparable)) if comparable else (None, None)
+    first, last = (str(low) if low is not None else None, str(high) if high is not None else None)
     sample = arrays[0][0].as_py() if values.num_rows else ""
     semantics = (
         "period_label_not_publication_date" if PERIOD_LABEL.fullmatch(sample)
@@ -431,7 +443,7 @@ def serialize_provider_frame(frame):
     event_bounds = _event_bounds(values["date"]) if "date" in labels else {}
     return output, {
         "rows": values.num_rows,
-        "rows_with_values": int(pc.sum(valid).as_py() or 0),
+        "rows_with_values": observed,
         "field_columns": len(labels),
         "non_null_values": sum(observed_per_column.values()),
         "all_null_source_columns": [str(name) for name, count in observed_per_column.items() if count == 0],
@@ -514,7 +526,8 @@ def audit_local(output_root: Path, *, volume_only: bool = False) -> tuple[int, i
                     raw_digest = hashlib.file_digest(handle, "sha256").hexdigest()
                 if raw_digest != receipt.get("raw_sha256"):
                     raise ValueError("stored raw Arrow SHA-256 mismatch")
-            parquet = pq.ParquetFile(data_path)
+            from stockagent.data.partitioned_parquet import ParquetSource
+            parquet = ParquetSource(data_path)
             if parquet.metadata.num_rows != receipt.get("rows"):
                 raise ValueError("stored Parquet row count mismatch")
             fields = parquet.schema_arrow.names
@@ -556,24 +569,71 @@ def audit_local(output_root: Path, *, volume_only: bool = False) -> tuple[int, i
     return passed, failed
 
 
+def _publish_incremental_receipt(key, output_root, previous, stats, storage, started, *, refresh):
+    checked_at = stats.get('source_checked_at_utc', datetime.now(UTC).isoformat())
+    receipt = {'schema_version':3, 'dataset':key, 'status':'downloaded_unverified_for_pit',
+        'fetched_at_utc':checked_at, 'source_checked_at_utc':checked_at,
+        'acquisition_completed_at_utc':datetime.now(UTC).isoformat(),
+        'source_check_mode':stats.get('source_check_mode','upstream_forced' if refresh else 'sdk_cache_allowed'),
+        'last_check_result':'unchanged' if storage['new_payload_bytes'] == 0 else 'downloaded',
+        'last_fetch_elapsed_seconds':round(time.monotonic()-started,3),
+        'account_entitlement':'response_observed_only_not_inferred_from_catalog',
+        'publication_time_status':'not_verified', 'redistribution':'local_only_not_published',
+        **stats, **storage}
+    if previous.get('dataset') == key:
+        losses = {name:previous[name]-stats[name] for name in ('field_columns','non_null_values')
+                  if type(previous.get(name)) is int and type(stats.get(name)) is int
+                  and previous[name] > stats[name]}
+        if losses:
+            receipt['history_scope_regression'] = {'contract':'finlab_native_history_scope_observation_v1',
+                'losses':losses, 'prior_source_sha256':previous.get('sha256'),
+                'omitted_field_count_lower_bound':losses.get('field_columns',0),
+                'non_null_value_decrease':losses.get('non_null_values',0),
+                'source_corruption_proven':False,
+                'next_action':'preserve_both_source_generations; do_not_fill_missing_values'}
+    unit_contract = volume_unit_contract(key)
+    if unit_contract is not None:
+        receipt['volume_units'] = unit_contract
+    _atomic_json(output_root/'receipts'/f'{safe_stem(key)}.json', receipt)
+    return receipt
+
+
 def fetch_one(key: str, output_root: Path, *, refresh: bool = False,
               incremental: bool = False) -> dict:
     from downloader.parquet_integrity import parquet_receipt_error
+    from stockagent.data.finlab_plan_access import account_plan, capped_history_regression, catalog_access, free_scope_hold
 
     started = time.monotonic()
     stem = safe_stem(key)
     receipt_path = output_root / "receipts" / f"{stem}.json"
     previous = read_key_state(key, output_root)
+    has_retained = previous.get("dataset") == key and bool(previous.get("sha256"))
+    if has_retained and previous.get("storage_contract_version") == 3:
+        from scripts.finlab_columnar import restore_receipted_manifest
+        if restore_receipted_manifest(output_root, key, previous):
+            if (memo := _PLAN_READS.get()) is not None:
+                memo.pop(("verified_download", output_root, key), None)
+            if not refresh and not incremental:
+                return previous
+    def narrowed_sdk_scope(data):
+        if getattr(data, "get_role", lambda: None)() != "free":
+            return False
+        access = catalog_access(output_root).get(key)
+        return (has_retained or access is not None) and free_scope_hold(access, has_retained_value=has_retained)
+
+    if account_plan(output_root, datetime.now(UTC)) == "free" and free_scope_hold(
+            catalog_access(output_root).get(key), has_retained_value=has_retained):
+        raise FreePlanScopeLimited()
     datasets_root = output_root / "datasets"
     datasets_root.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        dir=datasets_root, prefix=".finlab-", suffix=".parquet.tmp", delete=False,
-    ) as handle:
-        temp = Path(handle.name)
+    temp = None
     try:
         if key in STREAMING_KEYS:
+            with tempfile.NamedTemporaryFile(dir=datasets_root, prefix=".finlab-", suffix=".parquet.tmp", delete=False) as handle:
+                temp = Path(handle.name)
             reusable_previous = previous if has_local_download(key, output_root) else None
-            stats = prepare_arrow(key, output_root, stem, temp, refresh=refresh, previous=reusable_previous)
+            stats = prepare_arrow(key, output_root, stem, temp, refresh=refresh,
+                                  previous=reusable_previous, incremental=True)
             if stats.pop("reuse_verified_normalized_object", False):
                 previous.update(stats)
                 previous["last_check_result"] = "unchanged"
@@ -581,6 +641,12 @@ def fetch_one(key: str, output_root: Path, *, refresh: bool = False,
                 previous["acquisition_completed_at_utc"] = datetime.now(UTC).isoformat()
                 _atomic_json(receipt_path, previous)
                 return previous
+            storage = stats.pop('incremental_storage', None)
+            if storage is not None:
+                if not stats['rows_with_values']:
+                    raise EmptyProviderFrame(rows=stats['rows'], fields=stats['field_columns'])
+                return _publish_incremental_receipt(key, output_root, previous, stats, storage,
+                                                     started, refresh=refresh)
         else:
             from finlab import data
 
@@ -588,6 +654,8 @@ def fetch_one(key: str, output_root: Path, *, refresh: bool = False,
             if incremental:
                 from scripts.finlab_incremental_refresh import checked_get
                 frame, evidence = checked_get(key, sdk=data)
+                if narrowed_sdk_scope(data):
+                    raise FreePlanScopeLimited()
                 # SDK proof binds the source revision; local integrity binds
                 # our normalized immutable Parquet. Only their conjunction
                 # permits skipping conversion/hashing, never a cache-only read.
@@ -607,22 +675,23 @@ def fetch_one(key: str, output_root: Path, *, refresh: bool = False,
                     return previous
             else:
                 frame = data.get(key, force_download=refresh, progress="silent")
+            # The SDK sees an entitlement change before the next minute quota
+            # sample can observe it. Guard the original head even in that race.
+            if not incremental and narrowed_sdk_scope(data):
+                raise FreePlanScopeLimited()
             table, stats = serialize_provider_frame(frame)
             stats.update(evidence)
+            if has_retained and capped_history_regression(catalog_access(output_root).get(key), previous, stats):
+                raise FreePlanScopeLimited()
             if not stats["rows_with_values"]:
                 evidence = capture_empty_evidence(key, output_root, stem)
                 raise EmptyProviderFrame(rows=stats["rows"], fields=stats["field_columns"], evidence=evidence)
             from scripts.finlab_columnar import (
-                HISTORY_PARQUET_STORAGE_CONTRACT, history_parquet_options, source_attrs, write_parquet,
+                source_attrs, store_incremental_history,
             )
-            storage_options = history_parquet_options(key, table)
-            write_parquet(table, temp, attrs=source_attrs(frame), **storage_options)
-            if storage_options:
-                stats['parquet_storage_layout'] = {
-                    'contract': HISTORY_PARQUET_STORAGE_CONTRACT,
-                    **storage_options,
-                    'raw_values_or_processing_contract_changed': False,
-                }
+            storage = store_incremental_history(key, output_root, table, previous, attrs=source_attrs(frame))
+            return _publish_incremental_receipt(key, output_root, previous, stats, storage,
+                                                 started, refresh=refresh)
         if not stats["rows_with_values"]:
             raise EmptyProviderFrame(rows=stats["rows"], fields=stats["field_columns"])
         digest = hashlib.sha256()
@@ -734,11 +803,14 @@ def fetch_one(key: str, output_root: Path, *, refresh: bool = False,
         _atomic_json(receipt_path, receipt)
         return receipt
     finally:
-        temp.unlink(missing_ok=True)
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def _windowed_dataset(key: str) -> bool:
-    return key.split(":", 1)[0] in {"tw_minute", "tw_tick"}
+    from stockagent.data.finlab_plan_access import is_windowed_key
+
+    return is_windowed_key(key)
 
 
 def _sync_work_plan(
@@ -759,6 +831,10 @@ def _build_sync_work_plan(available, curated, output_root, *, now, refresh_days,
     """
     available_set = set(available)
     from stockagent.data.finlab_gap_priority import pending_gap_requests
+    from stockagent.data.finlab_plan_access import account_plan, catalog_access, free_scope_hold
+
+    free_mode = account_plan(output_root, now) == "free"
+    access = catalog_access(output_root) if free_mode else {}
     gap_requests = pending_gap_requests(output_root, now=now, available=available_set)
     curated_keys = [key for key in curated if key in available_set]
     extra_keys = [key for key in available if key not in curated]
@@ -767,12 +843,16 @@ def _build_sync_work_plan(available, curated, output_root, *, now, refresh_days,
     missing_extra: list[str] = []
     refresh_extra: list[str] = []
     required_outstanding: list[str] = []
+    held_for_plan: list[str] = []
     downloaded_by_key = {}
     for key in [*curated_keys, *extra_keys]:
         if key not in available_set or _windowed_dataset(key):
             continue
         downloaded = has_local_download(key, output_root)
         downloaded_by_key[key] = downloaded
+        if free_mode and free_scope_hold(access.get(key), has_retained_value=downloaded):
+            held_for_plan.append(key)
+            continue
         due = (key in gap_requests or not downloaded
                or source_check_due(read_key_state(key, output_root), now=now, days=refresh_days))
         secondary = downloaded and key in SECONDARY_VALIDATION_REFRESH_KEYS
@@ -824,6 +904,7 @@ def _build_sync_work_plan(available, curated, output_root, *, now, refresh_days,
             "required_outstanding": required_outstanding,
             "required_blocked": sorted(set(required_outstanding) - set(primary)),
             "local_downloads": downloaded_by_key,
+            "free_plan_scope_held": held_for_plan,
             "gap_priority_pending": sorted(gap_requests)}
 
 
@@ -895,6 +976,10 @@ def _general_work_status(discovery, curated, output_root, *, now, refresh_days):
             else:
                 unknown_reserve_keys += 1
     return {
+        "priority_queue_contract": "finlab_general_priority_counts_v1",
+        "priority_updates_pending": sum(key.split(':', 1)[0] == 'price'
+            and plan['local_downloads'].get(key, False) and key not in empty_proofs for key in pending),
+        "registered_general_priority_pending": len(set(pending) & set(plan['gap_priority_pending'])),
         "state": ("general_work_pending" if pending else
                   "general_work_blocked" if plan["required_outstanding"] else
                   "general_work_idle"),
@@ -903,6 +988,7 @@ def _general_work_status(discovery, curated, output_root, *, now, refresh_days):
         "required_pending": len(plan["required_outstanding"]),
         "required_blocked": len(plan["required_blocked"]),
         "required_blocked_keys": plan["required_blocked"],
+        "free_plan_scope_held": len(plan["free_plan_scope_held"]),
         "secondary_validation_pending": len(plan["validation"]),
         "supplemental_allowed": supplemental_allowed,
         # A resource/source retry that cannot execute now must not starve
@@ -1085,6 +1171,8 @@ def sync_catalog(
     retry_unavailable: bool, attempt_id: str | None = None,
     key_timeout_seconds: int = 0, maximum_consecutive_timeouts: int = 2,
     priority_datasets: frozenset[str] | None = None,
+    resume_after_futures_turn: bool = False,
+    allow_stock_minute_handoff: bool = False,
 ) -> dict:
     if type(key_timeout_seconds) is not int or not 0 <= key_timeout_seconds <= 3600:
         raise ValueError("invalid FinLab key timeout")
@@ -1092,20 +1180,30 @@ def sync_catalog(
         raise ValueError("invalid FinLab consecutive timeout limit")
     if not credential_available():
         raise RuntimeError("no usable FinLab session")
+    from stockagent.data.finlab_gap_priority import pending_gap_requests
+    from stockagent.data.finlab_plan_access import account_plan, general_selection_scope
+
     now = datetime.now(UTC)
-    record_core_acquisition_status(available, curated, output_root, now=now,
-                                   refresh_days=refresh_days)
-    pending = sync_selection(
-        available, curated, output_root, now=now,
-        refresh_days=refresh_days, retry_unavailable=retry_unavailable,
-    )
+    base = set(available)
+    with local_plan_reads():
+        selection_scope, external_requests, extension_access = general_selection_scope(output_root, available, now)
+        record_core_acquisition_status(available, curated, output_root, now=now,
+                                       refresh_days=refresh_days)
+        pending = sync_selection(
+            selection_scope, curated, output_root, now=now,
+            refresh_days=refresh_days, retry_unavailable=retry_unavailable,
+        )
+    paid_extensions = {key for key, access in extension_access.items() if key not in base and access.auth == "vip"}
+    free_extensions = {key for key, access in extension_access.items() if key not in base and access.auth == "free"}
+    if len(selection_scope) > len(available):
+        # Taiwan's regular due work keeps its existing slot. The extension
+        # uses the same SDK and quota and never expands the Taiwan release gate.
+        pending.sort(key=lambda key: (key not in base, key in free_extensions))
     if priority_datasets is not None:
         # This mode is only for explicit, unexpired requests already admitted
         # by the canonical priority registry. The full catalogue is still used
         # for the global status above and below; do not label a subset complete.
-        from stockagent.data.finlab_gap_priority import pending_gap_requests
-
-        active_priority = pending_gap_requests(output_root, now=now, available=available)
+        active_priority = pending_gap_requests(output_root, now=now, available=selection_scope)
         pending = [key for key in pending if key in priority_datasets and key in active_priority]
     summary = {
         "started_at_utc": now.isoformat(), "catalog_keys": len(available),
@@ -1122,17 +1220,46 @@ def sync_catalog(
         "key_timeout_seconds": key_timeout_seconds, "sdk_frame_releases": 0,
         "consecutive_timeouts": 0,
         "selection_scope": "explicit_active_priority" if priority_datasets is not None else "catalog",
+        "external_registered": len(external_requests),
+        "external_selected": len(selection_scope) - len(available),
+        "external_pending": sum(key not in base for key in pending),
+        "external_paid_pending": sum(key in paid_extensions for key in pending),
+        "external_free_pending": sum(key in free_extensions for key in pending),
+        "external_attempted": 0,
+        "account_plan_kind": account_plan(output_root, now),
     }
     quota_deferred_state = None
+    quota_recheck_not_before = 0.0
     last_priority_capacity_check = time.monotonic()
     priority_registry_identity = object()
+    intraday_priority_recheck_at = 0.0
+    from stockagent.data.finlab_quota_policy import load_policy
+    catalog_period = timedelta(minutes=load_policy().catalog_refresh_minutes)
+    try:
+        discovered_at = datetime.fromisoformat(json.loads((output_root/"catalog/discovery.json").read_bytes())["observed_at_utc"])
+        check_catalog_at = time.monotonic() + max(0.0, (discovered_at+catalog_period-datetime.now(UTC)).total_seconds())
+    except (OSError, KeyError, ValueError, TypeError):
+        check_catalog_at = math.inf
     try:
         for key in pending:
             # Limit actual attempts, not scanned keys: a quota-blocked history
             # prefix must not starve SDK refreshes later in the same plan.
             if summary["attempted"] >= limit:
                 break
-            if priority_datasets is None:
+            if time.monotonic() >= check_catalog_at:
+                try:
+                    current_keys = sync_provider_catalog(output_root,now=datetime.now(UTC),curated=curated)
+                except Exception as exc:
+                    summary["catalog_refresh_error"] = type(exc).__name__
+                    check_catalog_at = time.monotonic()+60
+                else:
+                    check_catalog_at = time.monotonic()+catalog_period.total_seconds()
+                    if set(current_keys) != base:
+                        summary["catalog_changed_replan"] = True
+                        break
+            if key in external_requests and datetime.now(UTC) >= utc_time(external_requests[key]["expires_at_utc"]):
+                continue
+            if priority_datasets is None and summary["account_plan_kind"] != "free":
                 # Registering an urgent model request does not take the SDK
                 # lock. Observe its atomic plan and sealed proof at each safe
                 # key boundary, then release the account instead of starting
@@ -1151,6 +1278,36 @@ def sync_catalog(
                     if pending_daytrade_priority(output_root, now=datetime.now(UTC), available=available):
                         summary["state"] = "priority_handoff"
                         break
+                if not resume_after_futures_turn and time.monotonic() >= intraday_priority_recheck_at:
+                    # The parent can offer one intraday turn at a key boundary
+                    # under its original account lease, then resume history.
+                    intraday_priority_recheck_at = time.monotonic() + 60
+                    from stockagent.data.finlab_gap_priority import finite_intraday_may_precede_history
+                    from scripts.check_finlab_refresh_due import actionable_futures_priority, stock_minute_handoff_due
+                    boundary = datetime.now(UTC)
+                    handoff_contract = None
+                    if actionable_futures_priority(output_root.parent, now=boundary,
+                            finlab_root=output_root, before_general_history=True) is True:
+                        handoff_contract = 'registered_futures_before_general_history_v1'
+                    elif allow_stock_minute_handoff and stock_minute_handoff_due(output_root, now=boundary):
+                        handoff_contract = 'registered_stock_minutes_before_general_history_v1'
+                    if handoff_contract:
+                        try:
+                            discovery = json.loads((output_root/'catalog/discovery.json').read_bytes())
+                        except (OSError, ValueError):
+                            discovery = {}
+                        # Keep the original catalog observation clock. Merely
+                        # reconsidering a queue does not refresh its source.
+                        if (not isinstance(discovery, dict)
+                                or discovery.get('keys') != available):
+                            discovery = {}
+                        admission = general_work_status(
+                            discovery, curated, output_root,
+                            now=boundary, refresh_days=refresh_days)
+                        if finite_intraday_may_precede_history(admission):
+                            summary.update(state='priority_handoff', handoff_contract=handoff_contract,
+                                ordinary_history_remains_due=True)
+                            break
             if priority_datasets is not None:
                 # The account-scoped pass can run for hours. Recheck the
                 # actual guest and backing volume between keys so competing
@@ -1174,9 +1331,13 @@ def sync_catalog(
                     break
             exempt = incremental_quota_exempt(key, downloaded=has_local_download(key, output_root))
             if not exempt:
+                if time.monotonic() < quota_recheck_not_before:
+                    summary["quota_managed_deferred"] += 1
+                    continue
                 room = quota_room_mb()
                 if room is None:
                     quota_deferred_state = "quota_unknown"
+                    quota_recheck_not_before = time.monotonic() + 15
                     summary["quota_managed_deferred"] += 1
                     continue
                 remaining, total = room
@@ -1184,11 +1345,14 @@ def sync_catalog(
                 summary["quota_limit_mb"] = round(total, 2)
                 if remaining <= min_quota_remaining_mb:
                     quota_deferred_state = quota_deferred_state or "quota_margin_reached"
+                    quota_recheck_not_before = time.monotonic() + 15
                     summary["quota_managed_deferred"] += 1
                     continue
+                quota_deferred_state = None
             # An exempt refresh still goes through the authenticated SDK. Its
             # authoritative quota/auth errors below stop this account sweep.
             summary["attempted"] += 1
+            summary["external_attempted"] += int(key not in base)
             summary["incremental_quota_exempt_attempted"] += int(exempt)
             summary["active_key"] = key
             summary["active_started_at_utc"] = datetime.now(UTC).isoformat()
@@ -1235,17 +1399,17 @@ def sync_catalog(
         summary.pop("active_key", None)
         summary.pop("active_started_at_utc", None)
         summary["pending_after_estimate"] = max(0, len(pending) - summary["attempted"])
-        downloaded = sum(has_local_download(key, output_root) for key in available)
-        vip_only = sum(
-            unavailable_attempt(key, output_root) and not has_local_download(key, output_root)
-            for key in available
-        )
+        with local_plan_reads():
+            core = record_core_acquisition_status(available, curated, output_root,
+                                                   now=datetime.now(UTC), refresh_days=refresh_days)
+            downloaded = sum(has_local_download(key, output_root) for key in available)
+            vip_only = sum(
+                unavailable_attempt(key, output_root) and not has_local_download(key, output_root)
+                for key in available
+            )
         summary["downloaded_total"] = downloaded
         summary["known_vip_only_total"] = vip_only
         summary["not_downloaded_total"] = len(available) - downloaded
-        core = record_core_acquisition_status(available, curated, output_root,
-                                               now=datetime.now(UTC),
-                                               refresh_days=refresh_days)
         summary["required_complete"] = core["required_complete"]
         summary["required_pending"] = core["required_pending"]
         summary["required_blocked"] = core["required_blocked"]
@@ -1267,6 +1431,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dataset", action="append", default=[], help="Exact FinLab key; repeatable")
     parser.add_argument("--priority-only", action="store_true",
                         help="Sync only exact, still-active priority requests; allow these through the opening window")
+    parser.add_argument("--resume-after-futures-turn", action="store_true",
+                        help="Run the ordinary catalog batch after the shared owner has offered a finite intraday turn")
+    parser.add_argument("--allow-stock-minute-handoff", action="store_true",
+                        help="Allow the current account owner to hand off registered stock-minute work")
     parser.add_argument("--all-candidates", action="store_true", help="Fetch all curated candidates")
     parser.add_argument("--missing-candidates", action="store_true", help="Fetch curated candidates without a local data/receipt pair, excluding known VIP-only keys")
     parser.add_argument("--retry-unavailable", action="store_true", help="Retry known VIP-only keys after an entitlement change")
@@ -1284,6 +1452,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.priority_only and (args.action != "sync" or not args.dataset):
         parser.error("--priority-only requires sync and at least one exact --dataset")
+    if (args.resume_after_futures_turn or args.allow_stock_minute_handoff) and (
+            args.action != "sync" or args.priority_only):
+        parser.error("intraday handoff options require ordinary catalog sync")
     catalog = load_catalog()
     candidates = {item["key"]: item for item in catalog["datasets"]}
     if args.action == "catalog":
@@ -1322,13 +1493,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(status, ensure_ascii=False, sort_keys=True), flush=True)
         return 0 if status["state"] != "discovery_unverified" else 2
+    if args.resume_after_futures_turn or args.allow_stock_minute_handoff:
+        from scripts.finlab_working_storage import inherited_owner
+        if not inherited_owner(args.output_root):
+            parser.error("intraday handoff options require the existing account lock")
     # The frozen Bash owner may have been running for hours. Each new bounded
     # Python group rechecks actual backing capacity before catalog/SDK calls.
     # A global refusal is not a per-dataset failure or retry attempt.
     capacity_exit = check_dispatch(args.output_root, report_admitted=False, priority=args.priority_only)
     if capacity_exit:
         return capacity_exit
-    available = (sync_provider_catalog(args.output_root, now=datetime.now(UTC))
+    available = (sync_provider_catalog(args.output_root, now=datetime.now(UTC), curated=candidates)
                  if args.action == "sync" else provider_catalog())
     if args.action == "discover":
         missing = record_provider_catalog(args.output_root, available, candidates, now=datetime.now(UTC))
@@ -1338,7 +1513,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.limit < 0 or args.refresh_days < 1 or args.min_quota_remaining_mb < 0:
             parser.error("sync limit/quota must be nonnegative and refresh-days must be positive")
         if args.priority_only:
-            unknown = sorted(set(args.dataset) - set(available))
+            from stockagent.data.finlab_plan_access import catalog_access
+
+            unknown = sorted(set(args.dataset) - set(available) - set(catalog_access(args.output_root)))
             if unknown:
                 print(f"Unknown SDK dataset keys: {unknown}", file=sys.stderr)
                 return 2
@@ -1352,11 +1529,20 @@ def main(argv: list[str] | None = None) -> int:
                 key_timeout_seconds=args.key_timeout_seconds,
                 maximum_consecutive_timeouts=args.maximum_consecutive_timeouts,
                 priority_datasets=frozenset(args.dataset) if args.priority_only else None,
+                resume_after_futures_turn=args.resume_after_futures_turn,
+                allow_stock_minute_handoff=args.allow_stock_minute_handoff,
             )
         except RuntimeError as exc:
             print(f"FinLab sync unavailable: {type(exc).__name__}", file=sys.stderr)
             return 2
         print("finlab_sync=" + json.dumps(summary, ensure_ascii=False, sort_keys=True), flush=True)
+        if not args.priority_only and summary['state'] not in {'authentication_failed','quota_unknown','priority_handoff'}:
+            from scripts.finlab_working_storage import inherited_owner,migrate_local
+            if inherited_owner(args.output_root):
+                migration=migrate_local(args.output_root)
+                print('finlab_local_incremental=' + json.dumps({
+                    'migrated':len(migration['migrated']),'issues':len(migration['issues']),
+                    'provider_calls':0},sort_keys=True),flush=True)
         # An individual dataset error is durable in attempts/ and should not
         # starve later keys. Authentication/quota uncertainty still stops the
         # account-wide sweep; a provider-specific failure does not.

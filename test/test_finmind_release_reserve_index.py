@@ -39,6 +39,7 @@ def test_candidate_index_idempotent_exact_partial_membership_no_counters(tmp_pat
         add(conn, "derived", kind="derived")
         conn.commit()
         before = conn.execute("SELECT * FROM tasks ORDER BY data_id").fetchall()
+        hooks = conn.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' ORDER BY name").fetchall()
         changes = conn.total_changes
         ensure_release_reserve_index(conn)
         ensure_release_reserve_index(conn)
@@ -46,7 +47,7 @@ def test_candidate_index_idempotent_exact_partial_membership_no_counters(tmp_pat
         assert conn.execute("SELECT * FROM tasks ORDER BY data_id").fetchall() == before
         assert tuple(row[2] for row in conn.execute(f"PRAGMA index_info({RELEASE_RESERVE_INDEX})")) == RELEASE_RESERVE_COLUMNS
         assert release_reserve_index(conn) == f" INDEXED BY {RELEASE_RESERVE_INDEX}"
-        assert not conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
+        assert conn.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' ORDER BY name").fetchall() == hooks
         assert conn.execute(f"SELECT count(*) FROM tasks INDEXED BY {RELEASE_RESERVE_INDEX} "
                             f"WHERE {RELEASE_RESERVE_PREDICATE}").fetchone() == (1,)
         conn.execute("UPDATE tasks SET priority=0 WHERE data_id='history'")

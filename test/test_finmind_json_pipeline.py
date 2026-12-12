@@ -45,10 +45,69 @@ def run(runtime, **changes):
     options.update(changes)
     account = {'tier': 'SponsorPro', 'observed_at_utc': NOW.isoformat(),
                'official_requests_per_hour': 20000, 'provider_used_in_hour': 0}
+    limiter = options.pop('limiter', None) or SharedRateLimiter(0, name='test-finmind-json')
     with pipeline.Sessions() as sessions, ThreadPoolExecutor(options['config']['download_workers']) as executor:
         return pipeline.run_batch(conn, executor, sessions, root, worker._next_task(conn, NOW),
             account, {'allowed': True, 'remaining': 20000, 'reserve': 2}, {'ready_requests': 0}, NOW,
-            SharedRateLimiter(0, name='test-finmind-json'), 'not-a-token', **options)
+            limiter, 'not-a-token', **options)
+
+
+def test_scheduled_catchup_depends_on_both_verified_account_and_local_hour(tmp_path):
+    from downloader.finmind_account import USER_INFO_URL
+    from downloader.download_finmind_free import _record_request_start
+
+    _record_request_start(tmp_path, US)  # Create the same indexed WAL as production.
+    account = {'source': USER_INFO_URL, 'tier': 'SponsorPro', 'official_requests_per_hour': 20_000,
+               'observed_at_utc': NOW.isoformat(), 'provider_used_in_hour': 19_000}
+    with pipeline.Sessions(traffic_root=tmp_path) as sessions:
+        def enabled(stamp=NOW, available=360, configured_account=account, scheduled=True):
+            return pipeline._can_recover_idle_slots(configured_account, available, sessions,
+                                                   stamp, scheduled=scheduled)
+
+        assert enabled()
+        assert not enabled(available=359)
+        assert not enabled(scheduled=False)
+        assert not enabled(configured_account={**account, 'tier': 'Sponsor', 'official_requests_per_hour': 6000})
+        assert not enabled(configured_account={**account, 'source': None})
+        assert not enabled(stamp=NOW + timedelta(seconds=60))
+        with sqlite3.connect(tmp_path / 'request_traffic.sqlite3') as traffic:
+            traffic.executemany('INSERT INTO requests VALUES (?,?)',
+                                [((NOW - timedelta(minutes=30)).isoformat(), US)] * 19_635)
+        assert not enabled(stamp=NOW + timedelta(seconds=1))
+
+    with pipeline.Sessions() as missing_ledger:
+        assert not pipeline._can_recover_idle_slots(account, 1000, missing_ledger, NOW, scheduled=True)
+
+
+def test_new_release_can_run_while_a_scheduled_history_request_is_in_flight(runtime, monkeypatch):
+    from downloader.finmind_pacing import FinMindRateLimiter
+
+    root, conn = runtime
+    release_dataset = 'taiwan_futures_snapshot'
+    release_at = NOW + timedelta(seconds=1)
+    worker._add_tasks(conn, [(release_dataset, 'TX', 'latest', 'snapshot', 0)])
+    conn.execute('UPDATE tasks SET next_attempt_at_utc=? WHERE dataset=?', (release_at.isoformat(), release_dataset))
+    conn.commit()
+    history_started, release_started = threading.Event(), threading.Event()
+    monkeypatch.setattr(worker, '_now', lambda: release_at if history_started.is_set() else NOW)
+    monkeypatch.setattr('downloader.finmind_scheduling.incremental_reservation', lambda _, stamp: {
+        'ready_requests': 0, 'reserve_requests': 0, 'queue_errors': [], 'observed_at_utc': stamp.isoformat()})
+
+    def fetch(_sessions, _limiter, _root, task, *_args):
+        if task.dataset == release_dataset:
+            assert history_started.is_set()
+            release_started.set()
+            return [{'date': '2026-10-07', 'close': 123.456, 'product_id': 'TX'}], {}
+        history_started.set()
+        if task.data_id == 'AAPL':
+            assert release_started.wait(10)
+        return rows(task), {}
+
+    monkeypatch.setattr(pipeline, '_fetch', fetch)
+    result = run(runtime, limiter=FinMindRateLimiter(.18, state_dir=root / 'test-rate'),
+                 overlap_options=True, max_calls=4)
+    assert release_started.is_set() and result['calls'] == result['accepted_requests'] == 4
+    assert conn.execute('SELECT state FROM tasks WHERE dataset=?', (release_dataset,)).fetchone() == ('complete',)
 
 
 def test_parallel_publication_is_bounded_and_acknowledged_after_durable_store(runtime, monkeypatch):
@@ -66,7 +125,9 @@ def test_parallel_publication_is_bounded_and_acknowledged_after_durable_store(ru
         with lock:
             active.add(task.data_id)
             peak = max(peak, len(active))
-        barrier.wait(timeout=5)
+        # Verify overlap/ack ordering, not a five-second shared-host fsync SLA.
+        # A serial publisher still cannot pass this bounded rendezvous.
+        barrier.wait(timeout=30)
         result = original(root, task, *args, **kwargs)
         with lock:
             active.remove(task.data_id)
@@ -84,6 +145,148 @@ def test_parallel_publication_is_bounded_and_acknowledged_after_durable_store(ru
     assert conn.execute('SELECT COUNT(*) FROM finmind_object_prefetch_claims').fetchone()[0] == 0
     status = json.loads((root / 'json_pipeline_last.json').read_bytes())
     assert status['peak_publications'] == 2 and status['peak_inflight_responses'] <= 4
+
+
+def test_oversized_option_retry_cannot_fall_back_into_bounded_json_pool(runtime):
+    from downloader.finmind_option_stream import requires_stream
+    root, conn = runtime
+    task = worker.Task('TaiwanOptionTick', 'TXO', '2026-10-01', 'id_day', 10, 'pending')
+    worker._add_tasks(conn, [(task.dataset, task.data_id, task.partition, task.kind, task.priority)])
+    assert pipeline.supported(conn, task)
+    conn.execute("UPDATE tasks SET error_code='response_size_limit' WHERE dataset=?", (task.dataset,))
+    before = conn.total_changes
+    assert not pipeline.supported(conn, task) and conn.total_changes == before
+    assert requires_stream(conn, task, 'response_size_limit', NOW)
+    conn.execute("UPDATE tasks SET error_code='http_504' WHERE dataset=?", (task.dataset,))
+    before = conn.total_changes
+    assert not pipeline.supported(conn, task) and conn.total_changes == before
+
+
+def test_scheduled_option_recovery_leaves_idle_slots_to_independent_minute_history(runtime, monkeypatch):
+    from downloader.finmind_pacing import FinMindRateLimiter
+    root, conn = runtime
+    dataset = 'TaiwanOptionDaily'
+    worker._add_tasks(conn, [(dataset, code, 'history', 'id_history', 2) for code in ('TAO', 'TXO')])
+    conn.execute("UPDATE tasks SET error_code='response_size_limit' WHERE dataset=?", (dataset,))
+    conn.commit()
+    low_priority_started = threading.Event()
+    observed = []
+
+    def option(_sessions, _limiter, _root, task, _token, _today, mode, *_args):
+        assert mode == 'stream'
+        observed.append(task.data_id)
+        assert low_priority_started.wait(timeout=10)
+        return [{'date': '2024-06-03', 'option_id': task.data_id, 'close': 42}], {}, 1
+
+    def daily(_sessions, _limiter, _root, task, *_args):
+        assert task.dataset == US
+        low_priority_started.set()
+        return rows(task), {}
+
+    monkeypatch.setattr(pipeline, '_fetch_option', option)
+    monkeypatch.setattr(pipeline, '_fetch', daily)
+    result = run(runtime, limiter=FinMindRateLimiter(.18, state_dir=root / 'test-rate'),
+                 overlap_options=True, max_calls=2)
+    assert result['calls'] == result['accepted_requests'] == 2
+    assert observed == ['TAO']
+    assert conn.execute("SELECT data_id,state FROM tasks WHERE dataset=? ORDER BY 1", (dataset,)).fetchall() == [
+        ('TAO', 'complete'), ('TXO', 'pending')]
+    assert conn.execute('SELECT COUNT(*) FROM finmind_object_prefetch_claims').fetchone()[0] == 0
+
+
+def test_option_window_checkpoint_and_local_assembly_keep_request_counts_and_claims(runtime, monkeypatch):
+    from downloader.finmind_pacing import FinMindRateLimiter
+    root, conn = runtime
+    dataset = 'TaiwanOptionDaily'
+    worker._add_tasks(conn, [(dataset, 'TXO', 'history', 'id_history', 2)])
+    conn.execute("UPDATE tasks SET error_code='http_504' WHERE dataset=?", (dataset,))
+    conn.commit()
+    turns = iter([(None, {'verified_windows': 1, 'planned_windows': 1, 'rows': 1}, 1),
+                  ([{'date': '2024-06-03', 'option_id': 'TXO', 'close': 42}], {'request_count': 8}, 0)])
+
+    def option(_sessions, _limiter, _root, task, _token, _today, mode, *_args):
+        assert (task.data_id, mode) == ('TXO', 'windows')
+        return next(turns)
+
+    monkeypatch.setattr(pipeline, '_fetch_option', option)
+    result = run(runtime, limiter=FinMindRateLimiter(.18, state_dir=root / 'test-rate'),
+                 config={**pipeline.settings(), 'download_workers': 1},
+                 overlap_options=True, max_calls=2)
+    assert result['calls'] == 1
+    assert result['accepted_requests'] == 0
+    report = json.loads((root / 'json_pipeline_last.json').read_bytes())
+    assert report['option_window_checkpoints'] == report['option_local_assemblies'] == report['accepted_tasks'] == 1
+    assert not report['batch_capacity_candidate']
+    assert conn.execute("SELECT state FROM tasks WHERE dataset=?", (dataset,)).fetchone() == ('complete',)
+    assert conn.execute('SELECT COUNT(*) FROM finmind_object_prefetch_claims').fetchone()[0] == 0
+
+
+def test_status_snapshot_can_wait_while_dispatch_heartbeat_retains_prior_clock(runtime, monkeypatch):
+    root, conn = runtime
+    prior = (NOW - timedelta(minutes=3)).isoformat()
+    (root / 'status.json').write_text(json.dumps({
+        'source_status_observed_at_utc': prior, 'series': {'saved': {}}}))
+    running = threading.Event()
+    release = threading.Event()
+    readback = {'source_status_observed_at_utc': NOW.isoformat(), 'series': {US: {'target': 4}}}
+
+    def census(reader, _root, now, _delegated):
+        assert reader.in_transaction and now == NOW
+        with pytest.raises(sqlite3.OperationalError, match='readonly'):
+            reader.execute('UPDATE tasks SET rows=0')
+        running.set()
+        assert release.wait(timeout=10)
+        return readback
+
+    monkeypatch.setattr(worker, '_status_summary', census)
+    reporter = worker._ScheduledStatus(root)
+    try:
+        first = reporter.report(conn, root, state='running')
+        assert running.wait(timeout=5)
+        assert first['series'] == {'saved': {}} and first['source_status_observed_at_utc'] == prior
+        worker._add_tasks(conn, [(US, 'EXTRA', '2024-06-03', 'id_day', 8)])
+        conn.commit()
+        active = worker._next_task(conn, NOW)
+        second = reporter.report(conn, root, state='running', active=active)
+        assert second['status_aggregate_state'] == 'carried_previous_snapshot'
+        assert second['active_task']['data_id'] == active.data_id
+        assert second['source_status_observed_at_utc'] == prior
+        release.set()
+        assert reporter.pending.result(timeout=5) == readback
+        third = reporter.report(conn, root, state='batch_complete')
+        assert third['source_status_observed_at_utc'] == NOW.isoformat()
+        assert third['status_aggregate_state'] == 'full_snapshot'
+        assert third['series'] == {US: {'target': 4}} and third['next_task']['dataset'] == US
+    finally:
+        release.set()
+        reporter.close()
+
+
+def test_core_frontier_is_refilled_inside_pipeline_before_us_minutes(runtime, monkeypatch):
+    from dataclasses import replace
+    from datetime import date
+    root, conn = runtime
+    dataset = 'TaiwanStockDayTradingBorrowingFeeRate'
+    source = replace(worker.supplemental.SOURCES[dataset], first=date(2026, 10, 3))
+    monkeypatch.setattr(worker.supplemental, 'SOURCES', {**worker.supplemental.SOURCES, dataset: source})
+    monkeypatch.setattr(worker.supplemental, 'WORKING_SET', 2)
+    worker._add_tasks(conn, [(dataset, '', '2026-10-06', 'id_day', 2)])
+    conn.execute('CREATE TABLE finmind_source_frontiers ('
+                 'dataset TEXT,data_id TEXT,older_than TEXT,newer_than TEXT,PRIMARY KEY(dataset,data_id))')
+    conn.execute('INSERT INTO finmind_source_frontiers VALUES (?,?,?,?)',
+                 (dataset, '', '2026-10-05', '2026-10-06'))
+    conn.commit()
+    seen = []
+    def fetch(_sessions, _limiter, _root, task, *_args):
+        seen.append((task.dataset, task.partition))
+        return [{'date': task.partition, 'stock_id': '2330', 'InvestorBorrowedShares': 3,
+                 'InvestorBorrowingFeeRate': .125}], {}
+    monkeypatch.setattr(pipeline, '_fetch', fetch)
+    result = run(runtime)
+    assert result['accepted_requests'] == 4 and not result['failed_tasks']
+    assert {name for name, _ in seen} == {dataset}
+    assert {day for _, day in seen} == {'2026-10-03', '2026-10-04', '2026-10-05', '2026-10-06'}
+    assert conn.execute("SELECT count(*) FROM tasks WHERE dataset=? AND state='pending'", (US,)).fetchone()[0] == 4
 
 
 def test_independent_due_datasets_overlap_and_never_calibrate_a_mixed_eta(runtime, monkeypatch):
@@ -111,7 +314,8 @@ def test_independent_due_datasets_overlap_and_never_calibrate_a_mixed_eta(runtim
     assert conn.execute("SELECT COUNT(*) FROM tasks WHERE dataset=? AND state='pending'", (US,)).fetchone()[0] == 4
     for dataset in (futures, options):
         receipt = json.loads(next((root / 'receipts' / dataset).glob('*/history.json')).read_bytes())
-        assert pq.read_table(root / receipt['parquet_path'])['settlement_price'].to_pylist() == [123.456]
+        from stockagent.data.partitioned_parquet import read_table
+        assert read_table(root / receipt['parquet_path'])['settlement_price'].to_pylist() == [123.456]
 
 
 @pytest.mark.parametrize('candidate_priority,current_priority,allowed', [(0, 0, True), (8, 0, False),
@@ -122,9 +326,126 @@ def test_only_canonical_due_independent_tasks_cross_dataset_boundaries(runtime, 
     candidate = worker.Task('TaiwanFuturesFinalSettlementPrice', 'TX', 'history', 'id_history', candidate_priority, 'pending')
     assert pipeline.compatible(conn, current, candidate) is allowed
     baseline = worker.Task('USStockPrice', 'AAPL', 'history', 'id_history', 0, 'pending')
-    assert not pipeline.compatible(conn, current, baseline)
+    assert pipeline.compatible(conn, current, baseline) is (current_priority == 0)
     derived = worker.Task('TaiwanStockTradingDailyReportSecIdAgg', '', '2026-10-07', 'derived', 0, 'pending')
     assert not pipeline.compatible(conn, current, derived)
+
+
+def test_independent_equity_refreshes_overlap_and_keep_full_baselines(runtime, monkeypatch):
+    root, conn = runtime
+    conn.execute('DELETE FROM tasks')
+    ids = ('AAPL', 'MSFT')
+    tasks = [worker.Task('USStockPrice', code, 'history', 'id_history', 0, 'pending') for code in ids]
+    worker._add_tasks(conn, [(t.dataset, t.data_id, t.partition, t.kind, 0) for t in tasks])
+    for task in tasks:
+        worker._store(root, task, [{'date': '2020-01-02', 'stock_id': task.data_id, 'Adj_Close': 12.5},
+                                  {'date': '2026-10-06', 'stock_id': task.data_id, 'Adj_Close': 15.5}],
+                      NOW - timedelta(hours=1))
+    conn.commit()
+    barrier = threading.Barrier(2)
+    calls = []
+    def fetch(_session, _limiter, _root, dataset, _token, params, **kwargs):
+        assert threading.current_thread() is not threading.main_thread()
+        calls.append(params.copy())
+        barrier.wait(timeout=5)
+        return [{'date': '2026-10-07', 'stock_id': params['data_id'], 'Adj_Close': 17.5}]
+    monkeypatch.setattr(worker, '_fetch_rows', fetch)
+    result = run(runtime, max_calls=4)
+    assert result['calls'] == result['accepted_requests'] == 2
+    assert len(calls) == 2 and all(p['start_date'] == '2026-09-29' for p in calls)
+    for task in tasks:
+        receipt, retained = worker.read_baseline(root, task)
+        assert [r['date'] for r in retained] == ['2020-01-02', '2026-10-06', '2026-10-07']
+        assert receipt['request']['query_shape'] == 'per_id_incremental_overlap'
+    assert conn.execute('SELECT count(*) FROM finmind_object_prefetch_claims').fetchone()[0] == 0
+
+
+def test_equity_adjustment_fallback_is_reserved_paced_and_counted(runtime, monkeypatch):
+    root, conn = runtime
+    conn.execute('DELETE FROM tasks')
+    task = worker.Task('USStockPrice', 'AAPL', 'history', 'id_history', 0, 'pending')
+    worker._add_tasks(conn, [(task.dataset, task.data_id, task.partition, task.kind, 0)])
+    worker._store(root, task, [{'date': '2020-01-02', 'stock_id': 'AAPL', 'Adj_Close': 12.5},
+                             {'date': '2026-10-06', 'stock_id': 'AAPL', 'Adj_Close': 15.5}],
+                  NOW - timedelta(hours=1))
+    conn.commit()
+    calls = []
+    def fetch(_session, limiter, _root, dataset, _token, params, **kwargs):
+        limiter.wait()
+        calls.append(params.copy())
+        return [{'date': '2026-10-06', 'stock_id': 'AAPL', 'Adj_Close': 14.5}]
+    monkeypatch.setattr(worker, '_fetch_rows', fetch)
+    # One call cannot fund the two-call worst case, so no task is claimed.
+    assert run(runtime, max_calls=1) is None
+    assert calls == []
+    result = run(runtime, max_calls=2)
+    assert result['calls'] == 2 and result['accepted_requests'] == 2
+    assert [p['start_date'] for p in calls] == ['2026-09-29', '1900-01-01']
+    receipt, retained = worker.read_baseline(root, task)
+    assert receipt['request']['request_count'] == 2
+    assert retained[0]['date'] == '2020-01-02'
+
+
+def test_storage_failure_diagnostic_retains_stage_without_message_or_locals(runtime):
+    root, conn = runtime
+    task = worker._next_task(conn, NOW)
+    try:
+        raise ValueError('private_token_and_source_body_must_not_be_stored')
+    except ValueError as failure:
+        error = worker._publication_error(failure)
+    worker._save_failure(conn, task, error, NOW)
+    raw = conn.execute('SELECT diagnostic_json FROM finmind_failure_diagnostics').fetchone()[0]
+    assert 'private_token' not in raw and 'source_body' not in raw
+    value = json.loads(raw)
+    assert value['exception_type'] == 'ValueError'
+    assert value['frames'][-1]['function'] == 'test_storage_failure_diagnostic_retains_stage_without_message_or_locals'
+
+
+def test_independent_live_quotes_parallelize_without_rebuilding_master_universe(runtime, monkeypatch):
+    root, conn = runtime
+    conn.execute('DELETE FROM tasks')
+    worker._add_tasks(conn, [('taiwan_futures_snapshot', 'TX', 'latest', 'snapshot', 0),
+                            ('taiwan_options_snapshot', 'TXO', 'latest', 'snapshot', 0)])
+    conn.commit()
+    barrier = threading.Barrier(2)
+    monkeypatch.setattr(worker, '_populate', lambda *_a, **_kw: pytest.fail('quote is not a master update'))
+    def fetch(_session, limiter, _root, dataset, _token, params, **kwargs):
+        barrier.wait(timeout=5)
+        return [{'date': '2026-10-07', 'close': 123.456, 'product_id': params['data_id']}]
+    monkeypatch.setattr(worker, '_fetch_rows', fetch)
+    result = run(runtime)
+    assert result['calls'] == result['accepted_requests'] == 2
+    assert conn.execute("SELECT count(*) FROM tasks WHERE state='complete'").fetchone()[0] == 2
+    assert conn.execute('SELECT count(*) FROM finmind_object_prefetch_claims').fetchone()[0] == 0
+
+
+def test_transient_capacity_gap_retains_pipeline_and_resumes_without_reclaiming_tasks(runtime, monkeypatch):
+    class Capacity:
+        calls = 0
+        refreshed = False
+        waits = 0
+        def sample(self):
+            self.calls += 1
+            if self.calls <= 3 or self.refreshed:
+                return {'state': 'admitted'}
+            return {'state': 'deferred', 'reason': 'capacity_sample_expired', 'probe_inflight': True}
+        def wait_for_refresh(self, **kwargs):
+            assert kwargs == {'timeout_seconds': 1}
+            self.waits += 1
+            self.refreshed = True
+            return {'state': 'admitted'}
+    capacity = Capacity()
+    fetched = []
+    def fetch(sessions, limiter, root, task, *args):
+        fetched.append(task.data_id)
+        return rows(task), {}
+    monkeypatch.setattr(pipeline, '_fetch', fetch)
+    result = run(runtime, capacity_sampler=capacity)
+    assert result['calls'] == result['accepted_requests'] == 4
+    assert len(set(fetched)) == 4 and capacity.waits == 1
+    assert result['state'] is None
+    _, conn = runtime
+    assert conn.execute('SELECT count(*) FROM finmind_object_prefetch_claims').fetchone()[0] == 0
 
 
 def test_publication_backpressure_keeps_download_slots_and_claims(runtime, monkeypatch):
@@ -406,7 +727,8 @@ def test_interrupted_finalization_keeps_claim_recoverable_and_source_receipt(run
     conn.rollback()  # A killed process loses only its uncommitted finalization.
     assert conn.execute("SELECT COUNT(*) FROM tasks WHERE state='complete'").fetchone()[0] == 0
     assert conn.execute('SELECT COUNT(*) FROM finmind_object_prefetch_claims').fetchone()[0] == 2
-    receipts = list((root / 'receipts' / US).glob('*/*.json'))
+    receipts = list((worker._working_root(root, worker.Task(US, 'AAPL', '2024-06-03', 'id_day', 8, 'pending'))
+                     / 'receipts' / US).glob('*/*.json'))
     assert 1 <= len(receipts) <= min(2, pipeline.settings().get('publication_workers', 1))
     for path in receipts:
         receipt = json.loads(path.read_bytes())
@@ -569,7 +891,11 @@ def test_continuous_refill_does_not_fall_back_to_redundant_old_maintenance(runti
         return rows(task), {}
     monkeypatch.setattr(pipeline, '_fetch', fetch)
     result = run(runtime, max_calls=240, config={**pipeline.settings(), 'max_batch_requests': 240})
+    # Automatic US minute heads now share their last-priority history lane.
+    # The continuous pool can fill one full batch without a one-call urgent
+    # wave; unrelated old maintenance remains untouched.
     assert result['accepted_requests'] == 240
+    assert calls[0] == (US,'AAPL',worker.supplemental._eligible_anchor(worker.supplemental.SOURCES[US],NOW).isoformat())
     assert len(set(calls)) == 240 and {item[0] for item in calls} == {US}
     assert conn.execute("SELECT COUNT(*) FROM tasks WHERE dataset=? AND state IN ('pending','failed','inflight')", (US,)).fetchone()[0] <= worker.supplemental.WORKING_SET * 2
     assert conn.execute("SELECT state FROM tasks WHERE data_id='OLD-BOND'").fetchone()[0] == 'complete'
@@ -626,10 +952,11 @@ def test_measurement_includes_common_cycle_cost_and_only_excludes_measured_preem
 
 def test_cycle_quantum_is_part_of_capacity_fingerprint():
     production = pipeline.settings()
-    assert production['max_requests_per_cycle'] == 1200
-    assert production['max_batch_requests'] == production['max_requests_per_cycle']
+    # Amortize owner preparation over eight bounded batches. This does not
+    # enlarge the response pool or defer each-dispatch release/quota checks.
+    assert production['max_requests_per_cycle'] == 8 * production['max_batch_requests']
     assert pipeline.settings(max_requests_per_cycle=120)['configuration_sha256'] != production['configuration_sha256']
-    assert pipeline.settings(max_requests_per_cycle=1200) == production
+    assert pipeline.settings(max_requests_per_cycle=production['max_requests_per_cycle']) == production
 
 
 def test_schema_migrates_old_measurements_without_touching_them(runtime):
@@ -677,7 +1004,7 @@ def test_loop_cycles_reuse_one_limiter_and_verified_tier_changes(monkeypatch):
         value = type('Limiter', (), {'interval_seconds': interval, 'name': kw['name']})()
         objects.append(value)
         return value
-    monkeypatch.setattr(finmind_account, 'SharedRateLimiter', create)
+    monkeypatch.setattr(finmind_account, 'FinMindRateLimiter', create)
     for _ in range(1000):
         limiter = finmind_account.rate_limiter({'official_requests_per_hour': 20000})
     assert objects == [limiter]

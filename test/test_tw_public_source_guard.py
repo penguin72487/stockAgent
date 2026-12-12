@@ -155,15 +155,29 @@ def test_panel_key_shared_scan_preserves_full_key_and_checks_external_sentinels(
         return canonical(paths, feature_roots=feature_roots)
 
     expected = signal_engine._live_panel_cache_key(config, **kwargs)
+    hash_material = signal_engine._hash_panel_source_members
+    digest_builds = []
+
+    def count_digest(digest, members):
+        digest_builds.append(digest.copy().hexdigest())
+        return hash_material(digest, members)
+
     monkeypatch.setattr(cache, "_parquet_source_generations", counted)
+    monkeypatch.setattr(signal_engine, "_hash_panel_source_members", count_digest)
     with live_tw_public_source_read_guard(stocks, share_generation=True) as epoch:
         first = signal_engine._live_panel_cache_key(config, **kwargs, source_read_generation=epoch)
         second = signal_engine._live_panel_cache_key(config, **kwargs, source_read_generation=epoch)
         assert first == second == expected
         assert scans.count(True) == 1 and scans.count(False) == 2
+        assert len(digest_builds) == 1
+        assert signal_engine._live_panel_cache_key(config, **{
+            **kwargs, "live_tail_rows": 49, "source_read_generation": epoch,
+        }) != first
+        assert len(digest_builds) == 2
         external.write_bytes(b"v2-different-external-generation")
         changed = signal_engine._live_panel_cache_key(config, **kwargs, source_read_generation=epoch)
         assert changed != first
+        assert len(digest_builds) == 3
         assert changed == signal_engine._live_panel_cache_key(config, **kwargs)
     (stocks / "2330_features.parquet").write_bytes(b"repaired-stock")
     with live_tw_public_source_read_guard(stocks, share_generation=True) as epoch:

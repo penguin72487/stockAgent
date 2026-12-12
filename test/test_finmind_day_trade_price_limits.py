@@ -1,10 +1,13 @@
 import math
 import json
+from pathlib import Path
 
 import pytest
+import pyarrow as pa
 
 from scripts.prepare_finmind_tw_day_trade_price_limits import (
     source_price_bounds, _projected_source_row, _selected_priority_items,
+    _dated_native_limit_row, _limit_projection_symbols,
 )
 
 
@@ -15,6 +18,19 @@ def _priority_item(symbol, state="complete"):
 def test_reuses_shared_request_for_exact_daily_scope():
     status = {"items": [_priority_item("0050"), _priority_item("2330", "pending")]}
     assert _selected_priority_items(status, {"0050"}) == [("0050", status["items"][0])]
+
+
+def test_revision_price_limits_can_cover_only_the_executable_missing_scope():
+    inventory = {"minute_symbols": ["1111", "2222", "2330", "8888"],
+                 "official_no_trade_symbols": ["8888"]}
+    assert _limit_projection_symbols(inventory, {"2330"}, None) == {"1111", "2222"}
+    assert _limit_projection_symbols(inventory, {"2330"}, ["1111"]) == {"1111"}
+    for scope in ([], ["1111", "1111"], ["2330"], ["8888"], ["9999"], "1111"):
+        with pytest.raises(ValueError, match="scoped missing price limits"):
+            _limit_projection_symbols(inventory, {"2330"}, scope)
+    with pytest.raises(ValueError, match="scoped missing price limits"):
+        _limit_projection_symbols({**inventory, "contract": "counterfactual_signal_price_limit_scope_v1"},
+                                  {"2330"}, ["1111"])
 
 
 @pytest.mark.parametrize("items", [
@@ -61,3 +77,30 @@ def test_no_limit_and_extreme_sentinels_are_not_fabricated_tp_sl(up, down):
 def test_invalid_price_limit_observations_fail_closed(ref, up, down):
     with pytest.raises(ValueError):
         source_price_bounds({"reference_price": ref, "limit_up": up, "limit_down": down})
+
+
+def test_dated_limit_reads_receipt_pinned_generation_not_newer_alias(tmp_path, monkeypatch):
+    from stockagent.data.partitioned_parquet import write_partitioned_table
+    from stockagent.data_sync import cache_capacity
+
+    controls = tmp_path / "capacity-controls"
+    controls.mkdir()
+    monkeypatch.setattr(cache_capacity, "CONTROL_ROOT", controls)
+    monkeypatch.setattr(cache_capacity, "_admit_backing_volume", lambda *_: {})
+    alias = tmp_path / "limits.parquet"
+    first = pa.table({"stock_id": ["3226"], "date": ["2026-11-17"],
+                      "reference_price": [50.0], "limit_up": [55.0],
+                      "limit_down": [45.0]})
+    pinned = write_partitioned_table(first, alias,
+        source_identity={"test": "original"}, period="rows", date_column=None,
+        partition_rows=1)
+    second = first.set_column(2, "reference_price", pa.array([51.0]))
+    write_partitioned_table(second, alias,
+        source_identity={"test": "newer"}, period="rows", date_column=None,
+        partition_rows=1)
+    row = _dated_native_limit_row(Path(pinned["immutable_manifest"]),
+        receipt_rows=1, symbol="3226", day="2026-11-17")
+    assert row["reference_price"] == 50.0
+    with pytest.raises(ValueError, match="exact same-day"):
+        _dated_native_limit_row(Path(pinned["immutable_manifest"]),
+            receipt_rows=1, symbol="3226", day="2026-11-18")

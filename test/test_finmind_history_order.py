@@ -91,6 +91,29 @@ def test_unseeded_history_precedes_old_core_revalidation_and_preview_is_read_onl
         assert worker._next_task(conn, NOW).dataset == 'USStockPriceMinute'
 
 
+def test_core_lazy_frontier_is_refilled_before_later_detail_without_preview_writes(tmp_path):
+    dataset = 'TaiwanStockDayTradingBorrowingFeeRate'
+    with worker._db(tmp_path / 'queue.sqlite3') as conn:
+        worker._add_tasks(conn, [('USStockPriceMinute', 'AAPL', '2026-09-25', 'id_day', 8)])
+        conn.execute('CREATE TABLE finmind_source_frontiers ('
+                     'dataset TEXT,data_id TEXT,older_than TEXT,newer_than TEXT,PRIMARY KEY(dataset,data_id))')
+        anchor = supplemental._eligible_anchor(supplemental.SOURCES[dataset], NOW)
+        conn.execute('INSERT INTO finmind_source_frontiers VALUES (?,?,?,?)',
+                     (dataset, '', '2026-09-24', anchor.isoformat()))
+        before = conn.total_changes
+        assert first_unfinished_dataset(conn, NOW) == dataset
+        assert worker._next_task(conn, NOW) is None
+        assert conn.total_changes == before
+        assert worker._refill_current_history(conn, tmp_path, NOW) > 0
+        assert worker._next_task(conn, NOW).dataset == dataset
+        # A complete cooling workset has no refill slot; later work can use
+        # the account without sending any of these retries before its clock.
+        conn.execute("UPDATE tasks SET state='failed',next_attempt_at_utc=? WHERE dataset=?",
+                     ((NOW + timedelta(hours=1)).isoformat(), dataset))
+        assert worker._next_task(conn, NOW).dataset == 'USStockPriceMinute'
+        assert worker._next_task(conn, NOW + timedelta(hours=1)).dataset == dataset
+
+
 def test_primary_seek_avoids_sorting_old_maintenance_but_keeps_fallback(tmp_path):
     with worker._db(tmp_path / 'queue.sqlite3') as conn:
         worker._add_tasks(conn, [('TaiwanAssetSwapOptionDaily', str(i), 'history', 'id_history', 2) for i in range(2000)])
@@ -100,20 +123,22 @@ def test_primary_seek_avoids_sorting_old_maintenance_but_keeps_fallback(tmp_path
         conn.set_trace_callback(queries.append)
         assert worker._next_task(conn, NOW).dataset == 'USStockPriceMinute'
         selections = [query for query in queries if query.startswith('WITH eligible')]
-        assert len(selections) == 1 and 'AND priority=0' in selections[0]
+        assert len(selections) == 1 and selections[0].startswith('WITH eligible_datasets')
         conn.execute("UPDATE tasks SET state='complete',next_attempt_at_utc=NULL WHERE dataset='USStockPriceMinute'")
         queries.clear()
         assert worker._next_task(conn, NOW).dataset == 'TaiwanAssetSwapOptionDaily'
-        assert len([query for query in queries if query.startswith('WITH eligible')]) == 2
+        scans = [query for query in queries if query.startswith('WITH eligible AS')]
+        assert len(scans) == 2 and 'AND priority=0' in scans[0]
 
 
-def test_cooling_failure_keeps_later_stage_waiting_without_early_retry(tmp_path):
+def test_cooling_failure_yields_independent_capacity_without_early_retry(tmp_path):
     with worker._db(tmp_path / 'queue.sqlite3') as conn:
         worker._add_tasks(conn, [('TaiwanStockKBar', '2330', '2026-09-25', 'id_day', 8),
                                  ('TaiwanFuturesKBar', 'TX', '2026-09-25', 'id_day', 8)])
         conn.execute("UPDATE tasks SET state='failed',next_attempt_at_utc=? WHERE dataset='TaiwanStockKBar'",
                      ((NOW + timedelta(seconds=60)).isoformat(),))
-        assert worker._next_task(conn, NOW) is None
+        assert first_unfinished_dataset(conn, NOW) == 'TaiwanStockKBar'
+        assert worker._next_task(conn, NOW).dataset == 'TaiwanFuturesKBar'
         assert worker._next_task(conn, NOW + timedelta(seconds=60)).dataset == 'TaiwanStockKBar'
         assert worker._next_task(conn, NOW, delegated=frozenset({'TaiwanStockKBar'})).dataset == 'TaiwanFuturesKBar'
 

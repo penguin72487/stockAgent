@@ -56,3 +56,19 @@ def test_dry_run_does_not_publish_watermarks(tmp_path, monkeypatch):
     assert watcher.run_once(tmp_path, now=NOW, dry_run=True)['dry_run']
     assert not (tmp_path / 'repair_plan.json').exists()
     assert not (tmp_path / 'monitor_status.json').exists()
+
+
+def test_unavailable_workspace_does_not_create_fallback_or_call_provider(tmp_path, monkeypatch):
+    from stockagent.data_sync import provider_workspace
+    from stockagent.data_sync.desync_snapshots import SnapshotError
+
+    def unavailable(_path):
+        raise SnapshotError('missing bind')
+
+    root = tmp_path / 'announcements'
+    monkeypatch.setattr(provider_workspace, 'check_path', unavailable)
+    monkeypatch.setattr(watcher, 'fetch_announcements', lambda *_: None)
+    result = watcher.run_once(root, now=NOW)
+    assert result['error_code'] == 'provider_workspace_unavailable'
+    assert result['data_api_requests'] == 0
+    assert not root.exists()

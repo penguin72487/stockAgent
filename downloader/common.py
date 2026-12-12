@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Callable, Iterable, MutableMapping
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
+import csv
 import hashlib
 import http.client
 import ipaddress
@@ -24,8 +24,10 @@ from typing import TypeVar
 
 try:
     from .artifact_io import atomic_write_text
+    from .http_retry import parse_retry_after_seconds
 except ImportError:  # direct ``python downloader/<script>.py`` execution
     from artifact_io import atomic_write_text
+    from http_retry import parse_retry_after_seconds
 
 try:
     import fcntl
@@ -41,23 +43,79 @@ TResult = TypeVar("TResult")
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
+def feature_capacity_deferral(results):
+    """Return the declined admission recorded by an actual exchange feature worker."""
+    from stockagent.data.working_parquet import SourceWorkingCapacityDeferred
+    for item in results:
+        if item.status == 'capacity_deferred':
+            return SourceWorkingCapacityDeferred(json.loads(item.errors_json)['admission'])
+    return None
+
+
+def pending_feature_capacity_codes(report: Path) -> set[str]:
+    """Retry a closed hot tail even when the next candle poll changes no rows."""
+    try:
+        stream = report.open(encoding='utf-8', newline='')
+    except FileNotFoundError:
+        return set()
+    codes = set()
+    with stream:
+        for row in csv.DictReader(stream):
+            status = row.get('status')
+            if status == 'failed':
+                try:
+                    error = json.loads(row.get('errors_json') or '{}')
+                except ValueError:
+                    continue
+                if error != {'worker': 'SourceWorkingCapacityDeferred: provider_working_source_capacity_deferred'}:
+                    continue
+            elif status != 'capacity_deferred':
+                continue
+            if row.get('code'):
+                codes.add(row['code'])
+    return codes
+
+
+def run_source_cli(entrypoint):
+    """Return a temporary failure only for a declined local admission."""
+    from downloader.dataset_lock import DatasetLockPathChanged, DatasetLockTimeout
+    from stockagent.data.working_parquet import SourceWorkingCapacityDeferred
+    from stockagent.data_sync.workspace_volume import WorkspaceMountProbeTimeout
+    try:
+        return entrypoint()
+    except DatasetLockPathChanged:
+        raise  # A changed inode needs investigation even though the wait also ended.
+    except DatasetLockTimeout:
+        print(json.dumps({"state": "deferred", "reason": "dataset_writer_lock_timeout"}), flush=True)
+        return 75
+    except WorkspaceMountProbeTimeout:
+        print(json.dumps({"state": "deferred", "reason": "workspace_mount_probe_timeout"}), flush=True)
+        return 75
+    except SourceWorkingCapacityDeferred as error:
+        print(json.dumps({"state": "capacity_deferred", "admission": error.admission}), flush=True)
+        return 75
+
+
 def load_env_file(
     path: str | Path,
     *,
     allowed_names: Iterable[str],
     override: bool = False,
+    environment: MutableMapping[str, str] | None = None,
 ) -> set[str]:
     """Load an allowlisted subset of a dotenv file without logging values.
 
     Existing process variables win by default.  The intentionally small parser
     accepts the ordinary ``NAME=value``, ``export NAME=value``, and matching
     single/double quoted forms used by this repository; it does not execute
-    shell expansion.
+    shell expansion. An optional mapping confines changes to a child
+    environment rather than exporting credentials to the caller process.
     """
 
     target = Path(path)
     allowed = {str(name) for name in allowed_names if _ENV_NAME.fullmatch(str(name))}
     loaded: set[str] = set()
+    environment = os.environ if environment is None else environment
     if not target.is_file() or not allowed:
         return loaded
     try:
@@ -79,9 +137,9 @@ def load_env_file(
         value = raw_value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
             value = value[1:-1]
-        if not value or (not override and os.environ.get(name, "").strip()):
+        if not value or (not override and environment.get(name, "").strip()):
             continue
-        os.environ[name] = value
+        environment[name] = value
         loaded.add(name)
     return loaded
 
@@ -144,6 +202,9 @@ class PersistentProgress:
         rate = self.current / elapsed if self.current else 0.0
         remaining = max(0, self.total - self.current)
         eta_seconds = int(math.ceil(remaining / rate)) if rate > 0 else None
+        if state in {"capacity_deferred", "source_deferred"}:
+            eta_seconds = None
+            phase = "waiting_for_admission"
         payload = {
             "schema_version": 1,
             "state": str(state),
@@ -232,6 +293,7 @@ class PersistentProgress:
         failed: bool = False,
         state: str | None = None,
         require_exact: bool = False,
+        phase: str = "complete",
     ) -> None:
         with self._lock:
             final_state = str(state or ("failed" if failed else "complete"))
@@ -243,7 +305,7 @@ class PersistentProgress:
                 final_state = "partial"
             if final_state == "complete":
                 self.current = self.total
-            self._write(final_state, "complete")
+            self._write(final_state, phase)
 
 
 _SYSTEM_GETADDRINFO = socket.getaddrinfo
@@ -1217,33 +1279,6 @@ class SharedRateLimiter:
         return max(0.0, delay)
 
 
-def parse_retry_after_seconds(
-    value: str | None,
-    *,
-    now: datetime | None = None,
-) -> float | None:
-    """Parse an HTTP Retry-After delta or date into non-negative seconds."""
-    text = str(value or "").strip()
-    if not text:
-        return None
-    try:
-        seconds = float(text)
-    except ValueError:
-        try:
-            retry_at = parsedate_to_datetime(text)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        if retry_at.tzinfo is None:
-            retry_at = retry_at.replace(tzinfo=timezone.utc)
-        current = now or datetime.now(timezone.utc)
-        if current.tzinfo is None:
-            current = current.replace(tzinfo=timezone.utc)
-        seconds = (retry_at - current.astimezone(timezone.utc)).total_seconds()
-    if not math.isfinite(seconds):
-        return None
-    return max(0.0, seconds)
-
-
 def retry_delay_seconds(
     attempt: int,
     *,
@@ -1433,6 +1468,25 @@ def resolve_end_date(value: str) -> str:
     return value.strip()
 
 
+def _resume_minute_order(items, report_root):
+    """Start with unserved live symbols after a partial pass, keeping the entire catalog."""
+    try:
+        retry = json.loads((report_root / "acquisition_capacity.json").read_bytes())
+        if retry.get("contract") != "minute_tail_capacity_retry_v1" or not retry.get("resume_from_code"):
+            return items
+        refused_at = datetime.fromisoformat(retry["last_write_refusal_at_utc"])
+        summary = report_root / "download_summary.json"
+        if summary.is_file():
+            completed = json.loads(summary.read_bytes())
+            if (completed.get("provider_scope_is_complete") is True
+                    and datetime.fromisoformat(completed["ended_at_utc"]) >= refused_at):
+                return items
+        index = next(i for i, record in enumerate(items) if record.code == retry["resume_from_code"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration):
+        return items
+    return items[index:] + items[:index] if index else items
+
+
 def run_parallel_tasks(
     items: Iterable[TItem],
     worker: Callable[[TItem], TResult],
@@ -1441,33 +1495,79 @@ def run_parallel_tasks(
     desc: str,
     unit: str = "item",
     on_error: Callable[[TItem, Exception], TResult] | None = None,
+    on_deferred: Callable[[], None] | None = None,
+    minute_capacity_report: Path | None = None,
+    resume_full_minute_pass: bool = False,
+    on_result: Callable[[TResult], None] | None = None,
 ) -> list[TResult]:
+    from stockagent.data.working_parquet import SourceWorkingCapacityDeferred
+    from stockagent.data_sync.workspace_volume import WorkspaceMountProbeTimeout
     item_list = list(items)
     if not item_list:
         return []
+    if minute_capacity_report is not None and resume_full_minute_pass:
+        item_list = _resume_minute_order(item_list, minute_capacity_report)
 
     results: list[TResult] = []
-    with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as executor:
-        futures = {executor.submit(worker, item): item for item in item_list}
+    workers = max(1, int(max_workers))
+    items_remaining = iter(item_list)
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {}
+        def fill_slots():
+            while len(futures) < workers:
+                try:
+                    item = next(items_remaining)
+                except StopIteration:
+                    break
+                futures[executor.submit(worker, item)] = item
+        fill_slots()
         # Journald keeps every carriage-return update as log traffic. Keep
         # interactive feedback responsive, but bound the non-TTY fallback;
         # registered crypto jobs also publish source-backed progress receipts.
         progress = tqdm(
-            total=len(futures), desc=desc, unit=unit,
+            total=len(item_list), desc=desc, unit=unit,
             mininterval=0.1 if sys.stderr.isatty() else 10.0,
         )
+        deferral = None
+        first_refused = None
         try:
-            for future in as_completed(futures):
-                item = futures[future]
-                try:
-                    result = future.result()
-                except Exception as exc:
-                    if on_error is None:
-                        raise
-                    result = on_error(item, exc)
-                results.append(result)
-                progress.update(1)
+            while futures:
+                done, _ = wait(futures, return_when=FIRST_COMPLETED)
+                for future in done:
+                    item = futures.pop(future)
+                    if future.cancelled():
+                        continue
+                    try:
+                        result = future.result()
+                    except (SourceWorkingCapacityDeferred, WorkspaceMountProbeTimeout) as exc:
+                        if deferral is None:
+                            deferral = exc
+                            first_refused = item
+                            for pending in futures:
+                                pending.cancel()
+                        continue
+                    except Exception as exc:
+                        if on_error is None:
+                            raise
+                        result = on_error(item, exc)
+                    results.append(result)
+                    if on_result:
+                        on_result(result)
+                    progress.update(1)
+                if deferral is None:
+                    fill_slots()
+            if deferral is not None:
+                if minute_capacity_report is not None and isinstance(deferral, SourceWorkingCapacityDeferred):
+                    from stockagent.data.working_parquet import record_minute_capacity_refusal
+                    resume = next(items_remaining, first_refused).code if resume_full_minute_pass else None
+                    record_minute_capacity_refusal(minute_capacity_report, deferral.admission, resume_from_code=resume)
+                raise deferral
         finally:
+            for future in futures:
+                future.cancel()
+            if deferral is not None and on_deferred:
+                wait(futures)
+                on_deferred()
             progress.close()
 
     return results

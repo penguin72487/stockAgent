@@ -428,7 +428,7 @@ def main() -> int:
     return 0 if result["state"] == "verified" else 2
 
 
-ORDERED_ARROW_VALUES_CONTRACT = "openbb_ordered_arrow_logical_values_v1"
+ORDERED_ARROW_VALUES_CONTRACT = "openbb_ordered_arrow_logical_values_v2"
 
 
 def ordered_arrow_values_sha256(table) -> str:
@@ -437,8 +437,10 @@ def ordered_arrow_values_sha256(table) -> str:
     This ordered diagnostic identity is separate from the existing SQL row
     multiset and legacy JSON hashes. Primitive float bits (including signed
     zero/NaN payloads), integer widths and clocks remain exact. Null-slot
-    garbage and unreachable sliced buffers are deliberately excluded. Nested
-    or unknown types keep the original complete JSON-value fallback.
+    garbage and unreachable sliced buffers are deliberately excluded. V2
+    streams buffers and uint64 value lengths instead of merging whole string
+    columns through Arrow's 32-bit offsets. Nested/unknown values retain exact
+    complete JSON-value fallback, framed per row independently of chunks.
     """
     import numpy as np
     import pyarrow as pa
@@ -448,38 +450,72 @@ def ordered_arrow_values_sha256(table) -> str:
     def part(body):
         digest.update(len(body).to_bytes(8, "little"))
         digest.update(body)
+    def parts(size, bodies):
+        digest.update(size.to_bytes(8, "little"))
+        written = 0
+        for body in bodies:
+            digest.update(body)
+            written += memoryview(body).nbytes
+        if written != size:
+            raise ValueError("Arrow logical buffer length changed while hashing")
+    def values(column):
+        for chunk in column.iterchunks():
+            if len(chunk) != chunk.null_count:
+                yield pc.drop_null(chunk) if chunk.null_count else chunk
     part(table.schema.serialize().to_pybytes())
     part(table.num_rows.to_bytes(8, "little"))
     for column in table.columns:
         part(column.null_count.to_bytes(8, "little"))
         if column.null_count == len(column):
             continue
-        # A complete normalized null mask preserves exact row positions while
-        # avoiding a Python integer and eight bytes per missing position.
-        part(pc.is_null(column).to_numpy(zero_copy_only=False).tobytes())
-        values = pc.drop_null(column).combine_chunks()
-        dtype = values.type
+        parts(len(column), (memoryview(pc.is_null(chunk).to_numpy(zero_copy_only=False))
+                            for chunk in column.iterchunks()))
+        dtype, count = column.type, len(column) - column.null_count
         if pa.types.is_boolean(dtype):
             part(b"bool")
-            values = pc.cast(values, pa.uint8())
-            part(memoryview(values.buffers()[1])[values.offset:values.offset + len(values)])
+            def booleans():
+                for chunk in values(column):
+                    data = pc.cast(chunk, pa.uint8())
+                    yield memoryview(data.buffers()[1])[data.offset:data.offset + len(data)]
+            parts(count, booleans())
         elif (pa.types.is_integer(dtype) or pa.types.is_floating(dtype)
               or pa.types.is_temporal(dtype) or pa.types.is_decimal(dtype)
               or pa.types.is_fixed_size_binary(dtype)):
             part(b"fixed")
             width = dtype.byte_width if pa.types.is_fixed_size_binary(dtype) else dtype.bit_width // 8
-            part(memoryview(values.buffers()[1])[values.offset * width:(values.offset + len(values)) * width])
+            parts(count * width, (memoryview(chunk.buffers()[1])[
+                chunk.offset * width:(chunk.offset + len(chunk)) * width] for chunk in values(column)))
         elif (pa.types.is_string(dtype) or pa.types.is_large_string(dtype)
               or pa.types.is_binary(dtype) or pa.types.is_large_binary(dtype)):
-            part(b"variable")
+            part(b"variable-lengths-u64")
             large = pa.types.is_large_string(dtype) or pa.types.is_large_binary(dtype)
-            offsets = np.frombuffer(values.buffers()[1], dtype="<i8" if large else "<i4",
-                count=len(values) + 1, offset=values.offset * (8 if large else 4))
-            part((offsets - offsets[0]).tobytes())
-            part(memoryview(values.buffers()[2])[int(offsets[0]):int(offsets[-1])])
+            total_bytes = 0
+            def lengths():
+                nonlocal total_bytes
+                for chunk in column.iterchunks():
+                    if len(chunk) == chunk.null_count:
+                        continue
+                    offsets = np.frombuffer(chunk.buffers()[1], dtype="<i8" if large else "<i4",
+                        count=len(chunk) + 1, offset=chunk.offset * (8 if large else 4))
+                    sizes = np.diff(offsets)
+                    if chunk.null_count:
+                        sizes = sizes[pc.is_valid(chunk).to_numpy(zero_copy_only=False)]
+                    sizes = sizes.astype("<u8", copy=False)
+                    total_bytes += int(sizes.sum(dtype=np.uint64))
+                    yield memoryview(sizes)
+            parts(count * 8, lengths())
+            def data_buffers():
+                for chunk in values(column):
+                    offsets = np.frombuffer(chunk.buffers()[1], dtype="<i8" if large else "<i4",
+                        count=len(chunk) + 1, offset=chunk.offset * (8 if large else 4))
+                    data = chunk.buffers()[2]
+                    yield b"" if data is None else memoryview(data)[int(offsets[0]):int(offsets[-1])]
+            parts(total_bytes, data_buffers())
         else:
-            part(b"legacy-json")
-            part(json.dumps(values.to_pylist(), ensure_ascii=False, default=str).encode())
+            part(b"legacy-json-rows")
+            for chunk in values(column):
+                for value in chunk.to_pylist():
+                    part(json.dumps(value, ensure_ascii=False, default=str).encode())
     return digest.hexdigest()
 
 

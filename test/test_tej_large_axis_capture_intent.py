@@ -121,3 +121,44 @@ def test_large_capture_uses_priority_buffer_and_requires_full_physical_headroom(
         mod.register(root, sample, 'd' * 64)
     assert seen == [(root.resolve(), 24 * 1024 ** 3)]
     assert not (root / 'large_axis_capture_intents' / (task + '.json')).exists()
+
+
+@pytest.mark.parametrize('fault', [None, 'same_count', 'old_clock', 'future_clock', 'changed_scope', 'bad_capture'])
+def test_only_newer_changed_source_sample_may_refresh_verified_menu(setup_intent, monkeypatch, fault):
+    from scripts import audit_tej_large_axis_capture as reader
+    root, sample_path, task = setup_intent
+    now = datetime.now(UTC)
+    sample = json.loads(sample_path.read_text())
+    sample['observed_at_utc'] = (now + timedelta(days=1) if fault == 'future_clock' else
+        now - timedelta(days=2) if fault == 'old_clock' else now).isoformat()
+    sample_path.write_text(json.dumps(sample))
+    previous = task+'-'+'f'*32
+    claim = root/'large_axis_capture_intents/claimed'/(previous+'.json')
+    claim.parent.mkdir(parents=True); claim.write_text('{}')
+    request = root/'requests'/(previous+'.json')
+    request.write_bytes((root/'requests'/(task+'-'+'b'*32+'.json')).read_bytes())
+    manifest = root/'raw'/(previous+'.json.company-axis.snapshot.json')
+    manifest.write_text(json.dumps({'observed_at_utc':(now-timedelta(days=1)).isoformat()}))
+    old = [p.read_bytes() for p in (claim, request, manifest)]
+    def audit(*args):
+        if fault == 'bad_capture': raise ValueError('invalid native capture')
+        return {**{k:sample[k] for k in ('task_id','type','smart_id','table')},
+            'table':'different' if fault == 'changed_scope' else sample['table'],
+            'snapshot_manifest_sha256':hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            'source_proof':{'count':sample['available_count'] if fault == 'same_count' else 510000,
+                            'sha256':'1'*64}}
+    monkeypatch.setattr(reader, 'audit', audit)
+    # Default registration still refuses to repeat an already successful capture.
+    with pytest.raises(ValueError, match='successful'):
+        mod.register(root, sample_path, 'd'*64)
+    if fault:
+        with pytest.raises(ValueError):
+            mod.register(root, sample_path, 'd'*64, refresh_changed_sample=True)
+        assert not (root/'large_axis_capture_intents'/(task+'.json')).exists()
+    else:
+        result = mod.register(root, sample_path, 'd'*64, refresh_changed_sample=True)
+        intent = json.loads((root/'large_axis_capture_intents'/(task+'.json')).read_text())
+        assert result['source_calls'] == 0 and intent['market_data_query_authorized'] is False
+        assert intent['reconciled_prior_captures'][0]['prior_count'] == 510000
+        assert intent['expected_count'] == 510703
+    assert [p.read_bytes() for p in (claim, request, manifest)] == old

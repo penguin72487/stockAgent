@@ -17,6 +17,7 @@ import re
 import sqlite3
 import sys
 import uuid
+from zoneinfo import ZoneInfo
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
@@ -24,7 +25,7 @@ sys.path.insert(0, str(REPO))
 import polars as pl
 
 from downloader.artifact_io import atomic_write_json, sha256_file
-from downloader.tej_capture_claims import require_reconciled_failures
+from downloader.tej_capture_claims import verified_unsent_failure
 from downloader.provider_priority import inspect
 from downloader.tej_company_axis_snapshot import iter_snapshot
 from downloader.tej_history import CONTRACT_VERSION, DESKTOP_INPUT_CONTRACT, task_request
@@ -32,6 +33,10 @@ from scripts.audit_tej_large_axis_capture import audit as audit_snapshot
 from scripts.check_acquisition_capacity import priority_dispatch_status
 
 INTENT = 'tej_finite_company_date_axis_capture_once_v1'
+LIVE_COMPANY_BINDING = 'exact_native_company_labels_twice_v2'
+OFFICIAL_ARCHIVE_SCOPE = 'official_all_product_archive_positive_regular_session'
+ARCHIVE_DATE_EXTENSION = 'tej_official_option_archive_date_extension_v1'
+TAIPEI = ZoneInfo('Asia/Taipei')
 HEADROOM = 2 * 1024 * 1024
 # Preserve the documented finite-priority control/ledger reserve and the
 # observed Windows backing-volume fluctuation buffer. This exception only
@@ -58,7 +63,9 @@ def candidate_labels(manifest_path: Path, snapshot: dict, day: date) -> tuple[li
             or manifest.get('full_axis_admitted_to_plan') is not False or manifest.get('training_ready') is not False):
         raise ValueError('Official gap candidate evidence is incompatible')
     match = re.fullmatch(r'Delisted Option\((\d{4})~(\d{4})\)', snapshot['table'])
-    if not match or not int(match.group(1)) <= day.year <= int(match.group(2)):
+    since = re.fullmatch(r'Delisted Option\(from (\d{4})\)', snapshot['table'])
+    if not ((match and int(match.group(1)) <= day.year <= int(match.group(2)))
+            or (since and int(since.group(1)) <= day.year)):
         raise ValueError('Candidate day is outside this table label; source coverage remains unproved')
     data = _regular(Path(manifest['data_path']), REPO / 'data_tw_index_options_daily')
     if sha256_file(data) != manifest.get('data_sha256'):
@@ -79,8 +86,11 @@ def candidate_labels(manifest_path: Path, snapshot: dict, day: date) -> tuple[li
     if rows.height < 1:
         raise ValueError('No official candidates exist on this exact day')
     labels = []
+    archive_scope = manifest.get('selection_kind') == OFFICIAL_ARCHIVE_SCOPE
     for row in rows.select('candidate_labels', 'candidate_count', 'status').iter_rows(named=True):
         if row['status'] != 'unique_label_candidate' or row['candidate_count'] != 1 or len(row['candidate_labels']) != 1:
+            if archive_scope:
+                continue
             raise ValueError('Ambiguous official/source candidate needs separate reconciliation')
         labels.append(row['candidate_labels'][0])
     if not 1 <= len(labels) <= 2000 or len(set(labels)) != len(labels):
@@ -90,6 +100,60 @@ def candidate_labels(manifest_path: Path, snapshot: dict, day: date) -> tuple[li
     if observed != wanted:
         raise ValueError('A candidate is absent from the retained native menu')
     return labels, sha256_file(manifest_path)
+
+
+def date_extension(request: dict, day: date, manifest_path: Path, created: datetime) -> dict | None:
+    """Extend only a read-only witness for a pinned, completed exchange session."""
+    start, end = (date.fromisoformat(request[key]) for key in ('start', 'end'))
+    if start <= day <= end:
+        return None
+    manifest = json.loads(manifest_path.read_bytes())
+    if (not created.tzinfo or not end < day < created.astimezone(TAIPEI).date()
+            or request.get('action') != 'plan' or request.get('frequency') != 'daily'
+            or request.get('type') != 'Option (ALL)' or request.get('smart_id') != 'TEJ Derivatives'
+            or not re.fullmatch(r'Delisted Option\(from \d{4}\)', request.get('table', ''))
+            or manifest.get('selection_kind') != OFFICIAL_ARCHIVE_SCOPE
+            or manifest.get('match_status_by_date', {}).get(day.isoformat(), {}).get('unique_label_candidate', 0) < 1):
+        raise ValueError('Original native date scope or completed official archive evidence differs')
+    return {'contract': ARCHIVE_DATE_EXTENSION, 'discovery_end': end.isoformat()}
+
+
+def retained_readback(root: Path, task_id: str, day: date, snapshot_sha: str, candidate_sha: str, *,
+                      check_unresolved: bool = True) -> dict | None:
+    """Reconcile a successful claim by scope before arming another date."""
+    from scripts.audit_tej_finite_option_axis_capture import audit
+
+    claimed_dir = root / "finite_axis_capture_intents" / "claimed"
+    exact = None
+    for claim in claimed_dir.glob(task_id + "-*.json"):
+        observation = root / "raw" / (claim.stem + ".json.finite-axis.json")
+        if observation.exists() or observation.is_symlink():
+            if claim.is_symlink() or not claim.is_file() or claim.stat().st_size > 256 * 1024:
+                raise ValueError("Invalid retained finite claim")
+            scope = json.loads(claim.read_bytes())
+            if scope.get('task_id') != task_id:
+                raise ValueError('Retained claim belongs to a different discovery task')
+            if scope.get('date') == day.isoformat() and scope.get('prior_snapshot_sha256') == snapshot_sha:
+                proof = audit(root, observation)
+                if proof["candidate_manifest_sha256"] != candidate_sha or exact is not None:
+                    raise ValueError("Prior date capture differs from or duplicates the exact finite worklist")
+                exact = proof
+            elif check_unresolved:
+                # Other days only need a bound no-query closure. Re-reading the
+                # full native axis and exchange archive for each past day took
+                # longer than the next intent's prearming window.
+                if observation.is_symlink() or observation.stat().st_size > 256 * 1024:
+                    raise ValueError('Invalid retained finite observation')
+                closure = json.loads(observation.read_bytes())
+                if (closure.get('contract') != 'tej_finite_company_date_axis_observation_v1'
+                        or closure.get('task_id') != task_id or closure.get('query_attempt_id') != claim.stem
+                        or closure.get('intent_sha256') != sha256_file(claim)
+                        or closure.get('market_data_query_submitted') is not False
+                        or closure.get('full_axis_admitted') is not False):
+                    raise ValueError('Another date has no bound metadata-only source binding')
+        elif check_unresolved and verified_unsent_failure(root, claim, "finite") is None:
+            raise ValueError("A prior capture outcome is unknown and requires reconciliation")
+    return exact
 
 
 def register(root: Path, snapshot_path: Path, candidate_manifest: Path,
@@ -119,9 +183,9 @@ def register(root: Path, snapshot_path: Path, candidate_manifest: Path,
         current = task_request(root, dict(task), connection=con)
     current = {**current, 'contract_version': CONTRACT_VERSION, 'task_id': task_id,
                'desktop_input_contract': DESKTOP_INPUT_CONTRACT}
-    if (request != current or request.get('action') != 'plan' or request.get('frequency') != 'daily'
-            or not request['start'] <= day.isoformat() <= request['end']):
+    if request != current or request.get('action') != 'plan' or request.get('frequency') != 'daily':
         raise ValueError('Original native source, scope or date changed')
+    extension = date_extension(request, day, candidate_manifest, now)
     capacity = priority_dispatch_status(root, additional_headroom_bytes=PRIORITY_BUFFER)
     backing = capacity.get('backing_volume', {})
     if (capacity.get('state') != 'admitted' or type(capacity.get('available_bytes')) is not int
@@ -140,7 +204,9 @@ def register(root: Path, snapshot_path: Path, candidate_manifest: Path,
     claimed_dir.mkdir(mode=0o700, exist_ok=True)
     if intent_dir.is_symlink() or claimed_dir.is_symlink():
         raise ValueError('A redirected finite-axis directory requires reconciliation')
-    require_reconciled_failures(root, claimed_dir, task_id, 'finite')
+    status = retained_readback(root, task_id, day, snapshot['source_proof']['sha256'], candidate_sha)
+    if status is not None:
+        return {'retained_readback': status, 'source_calls': 0, 'source_data_admitted': False}
     destination = intent_dir / (task_id + '.json')
     body = {'contract': INTENT, 'task_id': task_id, 'priority_request_id': priority_id,
             'type': request['type'], 'smart_id': request['smart_id'], 'table': request['table'],
@@ -149,10 +215,13 @@ def register(root: Path, snapshot_path: Path, candidate_manifest: Path,
             'snapshot_manifest_path': str(snapshot_path.resolve(strict=True)),
             'snapshot_manifest_sha256': snapshot['snapshot_manifest_sha256'],
             'candidate_manifest_path': str(candidate_manifest.resolve()), 'candidate_manifest_sha256': candidate_sha,
-            'expected_count': snapshot['source_proof']['count'], 'date': day.isoformat(),
+            'expected_count': snapshot['source_proof']['count'], 'company_binding': LIVE_COMPANY_BINDING,
+            'date': day.isoformat(),
             'company_labels': labels, 'created_at_utc': now.isoformat(), 'expires_at_utc': expires.isoformat(),
             'capacity': capacity, 'capacity_checked_at_utc': datetime.now(UTC).isoformat(),
             'provider_queries_by_registration': 0, 'market_data_query_authorized': False}
+    if extension is not None:
+        body['date_extension'] = extension
     temporary = intent_dir / ('.' + task_id + '-' + uuid.uuid4().hex + '.tmp')
     try:
         atomic_write_json(temporary, body, durable=True)

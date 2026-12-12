@@ -217,8 +217,24 @@ def test_history_budget_has_only_the_ninety_percent_ceiling() -> None:
     api = UsageApi()
     assert _check_traffic_budget(api, max_fraction=0.90) == (89, 100)
     api.used = 90
-    with pytest.raises(TrafficBudgetReached, match="ceiling=90"):
+    with pytest.raises(TrafficBudgetReached, match="ceiling=90") as stop:
         _check_traffic_budget(api, max_fraction=0.90)
+    assert stop.value.usage == (90, 100)
+
+
+def test_unknown_traffic_sample_does_not_get_reported_as_reached_ceiling():
+    from downloader.download_shioaji_tw_kbars import TrafficUsageUnavailable
+
+    api = SimpleNamespace(usage=lambda: SimpleNamespace(bytes=0, limit_bytes=0))
+    with pytest.raises(TrafficUsageUnavailable):
+        _check_traffic_budget(api, max_fraction=0.90)
+
+
+@pytest.mark.parametrize("fraction", [0.90001, 0.99, 1.0, float("nan"), float("inf"), True])
+def test_background_cli_cannot_use_the_live_reserve(fraction):
+    api = SimpleNamespace(usage=lambda: pytest.fail("an invalid history budget must not contact the account"))
+    with pytest.raises(ValueError, match="historical queries"):
+        _check_traffic_budget(api, max_fraction=fraction)
 
 
 def test_service_runners_do_not_override_the_shared_ninety_percent_policy() -> None:
@@ -280,6 +296,25 @@ def test_top200_terminal_connection_skip_unblocks_postclose_minute_backfill() ->
     assert 'print("0 top200_audit_missing")' in minute_runner
     assert top200_runner.index('if (( required_connections > MAX_CONNECTIONS )); then') < top200_runner.index('if ! wait_for_taifex_priority; then')
     assert '"taifex_priority_window_expired"' in top200_runner
+
+
+def test_top200_loads_shared_dotenv_as_data_before_touching_runtime(tmp_path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    marker = tmp_path / "unexpected-shell-execution"
+    env_file = tmp_path / "shared.env"
+    env_file.write_text(
+        "JUDICIAL_OPEN_DATA_USER = another-provider\n"
+        f"SHIOAJI_API_KEY = '$(touch {marker})'\n"
+        'export SHIOAJI_SECRET_KEY="fixture # literal"\n'
+    )
+    result = subprocess.run(
+        ["bash", "scripts/run_shioaji_top200_stream.sh", "--check-environment"],
+        cwd=root, env={"PATH": "/usr/bin:/bin", "SHIOAJI_ENV_FILE": str(env_file)},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "[shioaji-top200] configuration_present=true provider_requests=0"
+    assert not marker.exists()
 
 
 def test_taifex_strategy_bootstrap_failure_preserves_data_only_capture() -> None:

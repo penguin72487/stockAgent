@@ -20,6 +20,11 @@ from urllib.parse import urljoin, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import source_is_file, source_name
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 import requests
@@ -104,13 +109,13 @@ def select_body_pdf_url(detail: bytes) -> str | None:
 
 def _save_bytes(path: Path, body: bytes) -> str:
     digest = hashlib.sha256(body).hexdigest()
-    if path.is_file():
+    if source_is_file(path):
         with path.open("rb") as handle:
             if hashlib.file_digest(handle, "sha256").hexdigest() != digest:
                 raise RuntimeError(f"immutable MOF archive checksum mismatch: {path}")
         return digest
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary = path.with_name(f".{source_name(path)}.{os.getpid()}.tmp")
     try:
         temporary.write_bytes(body)
         os.replace(temporary, path)
@@ -137,7 +142,7 @@ def _pdf_page_count(body: bytes, *, period: str, series: str) -> tuple[int, bool
 def _verified_previous(row: dict[str, object]) -> bool:
     try:
         pdf = Path(str(row["pdf_raw_path"]))
-        if not pdf.is_file() or pdf.stat().st_size != int(row["pdf_bytes"]):
+        if not source_is_file(pdf) or pdf.stat().st_size != int(row["pdf_bytes"]):
             return False
         with pdf.open("rb") as handle:
             if hashlib.file_digest(handle, "sha256").hexdigest() != row["pdf_sha256"]:
@@ -145,7 +150,7 @@ def _verified_previous(row: dict[str, object]) -> bool:
         detail = row.get("detail_raw_path")
         if detail:
             path = Path(str(detail))
-            if not path.is_file():
+            if not source_is_file(path):
                 return False
             with path.open("rb") as handle:
                 if hashlib.file_digest(handle, "sha256").hexdigest() != row["detail_sha256"]:
@@ -153,7 +158,7 @@ def _verified_previous(row: dict[str, object]) -> bool:
         body = row.get("body_raw_path")
         if body:
             body_file = Path(str(body))
-            if not body_file.is_file() or body_file.stat().st_size != int(row["body_bytes"]):
+            if not source_is_file(body_file) or body_file.stat().st_size != int(row["body_bytes"]):
                 return False
             with body_file.open("rb") as handle:
                 if hashlib.file_digest(handle, "sha256").hexdigest() != row["body_sha256"]:
@@ -236,9 +241,9 @@ def collect(root: Path, *, request_interval: float = 0.5,
     if request_interval <= 0 or recent_periods < 0:
         raise ValueError("request interval must be positive and recent-periods nonnegative")
     index_path = root / "supplemental/mof_macro_release_dates.parquet"
-    if not index_path.is_file():
+    if not source_is_file(index_path):
         raise FileNotFoundError(f"MOF release index is missing: {index_path}")
-    index = pl.read_parquet(index_path).to_dicts()
+    index = read_source_parquet(index_path).to_dicts()
     source: dict[tuple[str, str], dict[str, object]] = {}
     for release in index:
         series, period = release["series"], release["period"]
@@ -251,7 +256,7 @@ def collect(root: Path, *, request_interval: float = 0.5,
     if not source:
         raise ValueError("MOF index has no trade or tax releases")
     output = root / "supplemental" / f"{NAME}.parquet"
-    previous = pl.read_parquet(output).to_dicts() if output.is_file() else []
+    previous = read_source_parquet(output).to_dicts() if source_is_file(output) else []
     by_key = {(row["series"], row["period"]): row for row in previous}
     index_regressions = [f"{series}/{period}" for series, period in sorted(by_key)
                          if (series, period) not in source]

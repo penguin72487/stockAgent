@@ -2,7 +2,7 @@ from datetime import UTC, date, datetime, timedelta
 import json
 from types import SimpleNamespace
 
-import pyarrow.parquet as pq
+from stockagent.data.partitioned_parquet import read_table
 import pytest
 
 from downloader import download_finmind_complement as c
@@ -42,7 +42,7 @@ def test_gold_retains_last_day_intraday_and_discards_only_next_midnight(tmp_path
         stored = []
         for year in [2016, 2017]:
             receipt = json.loads((tmp_path / f'receipts/GoldPrice/all/{year}.json').read_text())
-            stored.extend(pq.read_table(tmp_path / receipt['parquet_path']).to_pylist())
+            stored.extend(read_table(tmp_path / receipt['parquet_path']).to_pylist())
             meta = receipt['request']
             assert meta['query_shape'] == 'whole_market_naive_timestamp_range_client_half_open'
             assert meta['request_end_date'] == '2018-01-01'
@@ -189,7 +189,8 @@ def test_filtered_worker_one_http_preserves_end_day_and_quota_reservation(tmp_pa
         {'date': '2026-09-28 00:00:00', 'Price': 2101.234567},
     ]
     monkeypatch.setattr(c, '_fetch_rows', lambda *_a, **_kw: calls.append((_a[-1], _kw)) or rows)
-    result = c.run_once(tmp_path, max_requests=1, datasets=('GoldPrice',))
+    capacity = c.AcquisitionCapacitySampler(tmp_path, probe=lambda _root: {"state": "admitted"})
+    result = c.run_once(tmp_path, max_requests=1, datasets=('GoldPrice',), capacity_sampler=capacity)
     assert calls == [({'dataset': 'GoldPrice', 'start_date': '2025-01-01' if history_allowed else '2026-01-01',
                       'end_date': '2026-09-28'}, {'max_response_bytes': c.BULK_MAX_RESPONSE_BYTES})]
     assert result['last']['rows'] == (2 if history_allowed else 1)
@@ -200,7 +201,7 @@ def test_filtered_worker_one_http_preserves_end_day_and_quota_reservation(tmp_pa
             'complete' if history_allowed else 'pending',)
         assert conn.execute("SELECT COUNT(*) FROM complement_year_batch_claims").fetchone() == (0,)
     receipt = json.loads((tmp_path / 'receipts/GoldPrice/all/2026.json').read_text())
-    assert pq.read_table(tmp_path / receipt['parquet_path']).to_pylist() == [rows[-2]]
+    assert read_table(tmp_path / receipt['parquet_path']).to_pylist() == [rows[-2]]
 
 
 def test_probe_normalizes_only_timestamp_keys_and_reports_raw_rendering_difference():

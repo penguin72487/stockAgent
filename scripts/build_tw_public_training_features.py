@@ -18,6 +18,7 @@ from stockagent.data.tw_public_features import (
     DEFAULT_MARKET_SYMBOL,
     build_tw_public_training_features,
 )
+from stockagent.data.working_parquet import SourceWorkingCapacityDeferred
 
 
 def _writer_lock_path(output_path: Path) -> Path:
@@ -120,14 +121,29 @@ def main() -> None:
             incremental_start_date=incremental_start_date,
             incremental_auto=bool(args.incremental_auto),
         )
+    decision = {name: result.incremental_plan[name]
+                for name in ("reason", "changed_sources", "start_date") if name in result.incremental_plan}
     print(
         "[tw-public-features] "
         f"rows={result.rows} stock_rows={result.stock_rows} market_rows={result.market_rows} "
         f"features={result.feature_count} mode={result.build_mode} "
         f"reused_rows={result.reused_rows} output={result.output_path} "
-        f"stage_elapsed_seconds={json.dumps(result.stage_elapsed_seconds, sort_keys=True)}"
+        f"stage_elapsed_seconds={json.dumps(result.stage_elapsed_seconds, sort_keys=True)} "
+        f"plan={json.dumps(decision, sort_keys=True)}"
     )
 
 
+def _cli() -> int:
+    try:
+        main()
+    except SourceWorkingCapacityDeferred as error:
+        # The scheduled owner should wait for capacity to change. An ordinary
+        # source/build error still follows the existing bounded retry path.
+        print(json.dumps({"event": "public_feature_panel_capacity_deferred",
+                          "capacity": error.admission}, sort_keys=True), file=sys.stderr)
+        return 75
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(_cli())

@@ -27,10 +27,15 @@ from pathlib import Path
 import re
 import sys
 import time
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 from zoneinfo import ZoneInfo
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet
+from stockagent.data.working_parquet import source_is_file
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -44,6 +49,8 @@ from downloader.common import (  # noqa: E402
 )
 from downloader.download_shioaji_tw_kbars import (  # noqa: E402
     TrafficBudgetReached,
+    TrafficUsageUnavailable,
+    _admit_traffic_budget,
     _atomic_write_json,
     _check_traffic_budget,
     _payload_dict,
@@ -79,6 +86,7 @@ MAX_KBAR_QUERY_DAYS = 29
 CONNECTION_CAPACITY_EXIT = 79
 TRAFFIC_BUDGET_EXIT = 75
 MARKET_WINDOW_EXIT = 76
+TRAFFIC_SAMPLE_EXIT = 77
 WEEKLY_OPTION_ROOT_RE = re.compile(r"^TX(?:[1-5UVWXY])$")
 LEGACY_OPTION_SCOPE = "latest_txo"
 ALL_OPTION_SCOPE = "all_available"
@@ -251,12 +259,12 @@ def _info_dict(info: Any) -> dict[str, Any]:
 
 
 def _completed_from_calendar(path: Path, *, column: str = "date") -> date | None:
-    if not path.is_file():
+    if not source_is_file(path):
         return None
     today = datetime.now(TAIPEI).date()
     try:
         value = (
-            pl.scan_parquet(path)
+            scan_source_parquet(path)
             .select(pl.col(column).cast(pl.Date, strict=False).alias("date"))
             .filter(pl.col("date") <= pl.lit(today))
             .select(pl.col("date").max())
@@ -525,8 +533,8 @@ def _validate_inventory_scope(root: Path, option_scope: str) -> None:
         raise ValueError(f"unknown option scope: {option_scope}")
     inventory = root / "inventory" / "contracts.parquet"
     path = root / "inventory" / "manifest.json"
-    if not path.is_file():
-        if inventory.is_file():
+    if not source_is_file(path):
+        if source_is_file(inventory):
             raise RuntimeError("existing inventory has no scope manifest; inventory preserved")
         return
     manifest = json.loads(path.read_text(encoding="utf-8"))
@@ -553,8 +561,8 @@ def _write_inventory(
         raise RuntimeError('empty contract catalog; previous inventory preserved')
     path = inventory_dir / "contracts.parquet"
     previous: dict[tuple[str, str], dict[str, Any]] = {}
-    if path.is_file():
-        for item in pl.read_parquet(path).to_dicts():
+    if source_is_file(path):
+        for item in read_source_parquet(path).to_dicts():
             item["active_selection"] = False
             item["has_completed_history"] = item["begin_date"] <= item["end_date"]
             previous[(str(item["security_type"]), str(item["code"]))] = item
@@ -579,15 +587,10 @@ def _write_inventory(
     # clipped query bounds and delivery dates cannot reconstruct these values.
     date_fields = {"source_begin_date": pl.Date, "last_trading_date": pl.Date}
     frame = pl.DataFrame(merged, infer_schema_length=None, schema_overrides=date_fields)
-    temporary = path.with_suffix(".parquet.tmp")
-    frame.write_parquet(temporary, compression="snappy", statistics=True)
-    os.replace(temporary, path)
+    from stockagent.data.working_parquet import write_working_parquet
+    path = write_working_parquet(path,frame)
     current_path = inventory_dir / "current_contracts.parquet"
-    current_tmp = current_path.with_suffix(".parquet.tmp")
-    pl.DataFrame(current_records, infer_schema_length=None, schema_overrides=date_fields).write_parquet(
-        current_tmp, compression="snappy"
-    )
-    os.replace(current_tmp, current_path)
+    current_path = write_working_parquet(current_path,pl.DataFrame(current_records,infer_schema_length=None,schema_overrides=date_fields))
     by_collection = {
         collection: sum(row.collection == collection for row in rows)
         for collection in COLLECTION_PRIORITY
@@ -679,9 +682,9 @@ def load_inventory(root: Path, *, current_only: bool = False) -> list[HistoryCon
     path = root / "inventory" / (
         "current_contracts.parquet" if current_only else "contracts.parquet"
     )
-    if not path.is_file():
+    if not source_is_file(path):
         raise FileNotFoundError(f"historical contract inventory missing: {path}")
-    return [_row_from_record(item) for item in pl.read_parquet(path).to_dicts()]
+    return [_row_from_record(item) for item in read_source_parquet(path).to_dicts()]
 
 
 def _contract_root(root: Path, row: HistoryContract) -> Path:
@@ -941,6 +944,7 @@ def _write_summary(
     kbars_only: bool = False,
     refresh_empty: bool = False,
     activity: FuturesActivity | None = None,
+    on_progress: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     collection_rows: dict[str, dict[str, Any]] = {}
     tick_days: dict[str, set[date]] = {}
@@ -962,7 +966,11 @@ def _write_summary(
     source_empty_queries = positive_empty_queries = unavailable_contracts = failed_contracts = 0
     partial_kbar_chunks = missing_kbar_dates = 0
     pending_queries = 0
+    last_heartbeat = 0.0
     for row in rows:
+        if on_progress is not None and time.monotonic()-last_heartbeat >= 2:
+            on_progress()
+            last_heartbeat = time.monotonic()
         official_dates = (activity or FuturesActivity()).exact_dates(row)
         availability = _read_receipt(root / 'availability' / f'{row.code}.json') or {}
         queries_deferred = _contract_queries_deferred(availability, refresh_empty=refresh_empty)
@@ -1129,7 +1137,7 @@ def _needs_intermediate_summary(
 
     return (
         pending_tasks
-        and (not max_queries or completed_queries < max_queries)
+        and not max_queries
         and (completed_queries == 1 or completed_queries % 250 == 0)
     )
 
@@ -1145,7 +1153,7 @@ def _query_with_retries(
         try:
             return call()
         except Exception as exc:  # Interrupts and process exits must not be retried.
-            if isinstance(exc, (TrafficBudgetReached, HistoricalWindowReached)) or getattr(exc, 'code', None) == 451:
+            if isinstance(exc, (TrafficBudgetReached, TrafficUsageUnavailable, HistoricalWindowReached)) or getattr(exc, 'code', None) == 451:
                 raise
             last_error = exc
             if attempt >= max(0, retries):
@@ -1169,6 +1177,7 @@ def _query_task(
     max_traffic_fraction: float | None = None,
     allow_market_hours: bool = True,
     allow_archived_contract: bool = False,
+    observe_traffic=None,
 ) -> tuple[dict[str, Any], list[HistoryTask]]:
     if kbars_only and task.method != "kbars":
         raise ValueError("KBar-only collection cannot execute a tick task")
@@ -1191,20 +1200,39 @@ def _query_task(
     if contract is None:
         raise LookupError(f"contract_not_in_current_catalog:{row.security_type}:{row.code}")
     started = datetime.now(UTC)
-    def query_gate():
+    samples = {}
+
+    def quota_pair(usage):
+        return (usage["used_bytes"], usage["limit_bytes"]) if usage is not None else None
+
+    def admit(usage):
         if not allow_market_hours and historical_query_is_protected():
             raise HistoricalWindowReached('history query entered the live-priority window')
         if max_traffic_fraction is not None:
-            _check_traffic_budget(api, max_fraction=max_traffic_fraction)
+            _admit_traffic_budget(quota_pair(usage), max_fraction=max_traffic_fraction)
+        rate_limiter.wait()
+        if not allow_market_hours and historical_query_is_protected():
+            raise HistoricalWindowReached('history query entered the live-priority window')
+
+    def verify_reply(*, empty: bool):
+        sample = quota_pair(samples.get("after"))
+        if empty and max_traffic_fraction is not None:
+            # An exhausted upstream may return an empty response. Use the
+            # observation already taken immediately after that very response.
+            sample = (_admit_traffic_budget(sample, max_fraction=max_traffic_fraction)
+                      if sample is not None else _check_traffic_budget(api, max_fraction=max_traffic_fraction))
+        if observe_traffic is not None:
+            observe_traffic(sample or quota_pair(samples.get("before")))
+
     if task.method == "kbars":
         def call_kbars():
-            rate_limiter.wait()
-            query_gate()
             with shioaji_query(
                 api,
                 consumer="historical_market_data_backfill",
                 method="kbars",
                 asset_class=row.asset_class,
+                admit_usage=admit,
+                usage_samples=samples,
                 details={
                     "contract": row.code,
                     "start": task.start.isoformat(),
@@ -1227,14 +1255,13 @@ def _query_task(
         data_path, receipt_path = _kbar_paths(
             output_root, row, task.start, task.end
         )
-        if not frame.height and max_traffic_fraction is not None:
-            _check_traffic_budget(api, max_fraction=max_traffic_fraction)
+        verify_reply(empty=not frame.height)
         previous = _read_receipt(receipt_path)
         response_rows = frame.height
         previous_valid = _valid_receipt(receipt_path, data_path, method='kbars', code=row.code)
         if previous_valid and previous_valid['status'] == 'complete':
             # A partial/empty retry cannot discard previously verified minutes.
-            preserved = pl.read_parquet(data_path)
+            preserved = read_source_parquet(data_path)
             frame = (pl.concat([preserved, frame], how='diagonal_relaxed')
                      .unique(subset=['ts'], keep='last', maintain_order=True).sort('ts')) if frame.height else preserved
             trading_dates = list(frame.get_column('trading_date').unique().sort())
@@ -1293,13 +1320,13 @@ def _query_task(
         return receipt, added
 
     def call_ticks():
-        rate_limiter.wait()
-        query_gate()
         with shioaji_query(
             api,
             consumer="historical_market_data_backfill",
             method="ticks",
             asset_class=row.asset_class,
+            admit_usage=admit,
+            usage_samples=samples,
             details={"contract": row.code, "date": task.start.isoformat()},
         ) as set_result:
             payload = api.ticks(
@@ -1324,8 +1351,7 @@ def _query_task(
             pl.lit(row.security_type).alias("security_type"),
         )
     data_path, receipt_path = _tick_paths(output_root, row, task.start)
-    if not frame.height and max_traffic_fraction is not None:
-        _check_traffic_budget(api, max_fraction=max_traffic_fraction)
+    verify_reply(empty=not frame.height)
     previous = _read_receipt(receipt_path)
     output = _write_parquet_atomic(frame, data_path) if frame.height else {}
     receipt = {
@@ -1450,6 +1476,29 @@ def main() -> int:
                 return CONNECTION_CAPACITY_EXIT
             raise
         logged_in = True
+        if not args.inventory_only:
+            try:
+                usage = _check_traffic_budget(api, max_fraction=float(args.max_traffic_fraction))
+            except (TrafficBudgetReached, TrafficUsageUnavailable) as exc:
+                exhausted = isinstance(exc, TrafficBudgetReached)
+                state = "waiting_traffic" if exhausted else "waiting_traffic_sample"
+                path = args.output_dir / ("summary_kbars.json" if args.kbars_only else "summary.json")
+                previous = _read_receipt(path)
+                receipt = {
+                    "state": state,
+                    "traffic_used_bytes": exc.usage[0] if exhausted else None,
+                    "traffic_limit_bytes": exc.usage[1] if exhausted else None,
+                    "traffic_observed_at_utc": utc_stamp(),
+                }
+                # Retain the date and coverage from the last full proof. An
+                # admission veto cannot add coverage, and needs no tree scan.
+                if previous and previous.get("source") == SOURCE:
+                    _atomic_write_json(path, {**previous, **receipt})
+                else:
+                    _atomic_write_json(args.output_dir / "acquisition_admission.json",
+                                       {"source": SOURCE, **receipt})
+                print("[shioaji-history] admission " + json.dumps(receipt, sort_keys=True), flush=True)
+                return TRAFFIC_BUDGET_EXIT if exhausted else TRAFFIC_SAMPLE_EXIT
         completed_session = latest_completed_session(
             args.taifex_calendar, args.twse_calendar
         )
@@ -1528,16 +1577,14 @@ def main() -> int:
         observed_available = set()
         consecutive_failures = 0
         state = "running"
+
+        def observe_traffic(sample):
+            nonlocal usage
+            usage = sample
+
         while heap and (not args.max_queries or completed_queries < args.max_queries):
             if historical_query_is_protected() and not args.allow_market_hours:
                 state = "waiting_market"
-                break
-            try:
-                usage = _check_traffic_budget(
-                    api, max_fraction=float(args.max_traffic_fraction)
-                )
-            except TrafficBudgetReached:
-                state = "waiting_traffic"
                 break
             *_key, task = heapq.heappop(heap)
             if task.code in unavailable_codes:
@@ -1554,12 +1601,18 @@ def main() -> int:
                     kbars_only=args.kbars_only,
                     activity=activity, max_traffic_fraction=float(args.max_traffic_fraction),
                     allow_market_hours=args.allow_market_hours,
+                    observe_traffic=observe_traffic,
                 )
             except HistoricalWindowReached:
                 state = 'waiting_market'
                 break
-            except TrafficBudgetReached:
+            except TrafficBudgetReached as exc:
                 state = 'waiting_traffic'
+                usage = exc.usage
+                break
+            except TrafficUsageUnavailable:
+                state = 'waiting_traffic_sample'
+                usage = None
                 break
             except LookupError as exc:
                 # Retained expired catalog rows remain explicit unresolved gaps.
@@ -1643,6 +1696,14 @@ def main() -> int:
                 f"traffic={usage[0]:,}/{usage[1]:,}",
                 flush=True,
             )
+        # No provider call follows this point. Keep the output owner, but do
+        # not hold an authenticated account/history fence during a full-tree
+        # receipt audit. Logout failure deliberately does not release it.
+        if logged_in:
+            api.logout()
+            logged_in = False
+            from downloader.shioaji_history_repair import release_history_slot_after_logout
+            release_history_slot_after_logout(logout_complete=True)
         summary_started = time.perf_counter()
         summary = _write_summary(
             args.output_dir,
@@ -1653,6 +1714,7 @@ def main() -> int:
             progress_path=progress_path,
             kbars_only=args.kbars_only,
             refresh_empty=args.refresh_empty, activity=activity,
+            on_progress=lambda: progress.heartbeat('source_receipt_audit'),
         )
         print(
             f"[shioaji-history] summary_audit query={completed_queries} "
@@ -1663,10 +1725,13 @@ def main() -> int:
         progress.finish(
             state="complete" if final_state == "complete" else final_state,
             require_exact=final_state == "complete",
+            phase=final_state,
         )
         print(json.dumps(summary, ensure_ascii=False, sort_keys=True), flush=True)
         if final_state == "waiting_traffic":
             return TRAFFIC_BUDGET_EXIT
+        if final_state == "waiting_traffic_sample":
+            return TRAFFIC_SAMPLE_EXIT
         if final_state == "waiting_market":
             return MARKET_WINDOW_EXIT
         if final_state == 'waiting_connection_capacity':

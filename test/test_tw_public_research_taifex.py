@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
-import polars as pl
+from stockagent.data import polars_io as pl
 
 from stockagent.data.tw_public_research_taifex import (
     SOURCE_COLUMNS,
@@ -79,6 +79,7 @@ def test_taifex_research_uses_next_session_and_monthly_tx_only(tmp_path: Path) -
     assert second_market.get_column(TX_FINAL_COLUMN).to_list() == [8990.0]
     assert second_stock.get_column(TX_FINAL_COLUMN).to_list() == [None]
     assert receipt["feature_columns"] == [*SOURCE_COLUMNS.values(), *TX_COLUMNS, TX_FINAL_COLUMN]
-    inode = output.stat().st_ino
+    from stockagent.data.working_parquet import source_stat
+    inode = source_stat(output).st_ino
     assert build_taifex_research_features(**kwargs)["reused"] is True
-    assert output.stat().st_ino == inode
+    assert source_stat(output).st_ino == inode

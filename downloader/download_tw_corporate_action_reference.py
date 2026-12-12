@@ -5,6 +5,7 @@ from calendar import monthrange
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
+import errno
 import hashlib
 from io import BytesIO
 import json
@@ -20,6 +21,11 @@ import xml.etree.ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import path_exists, source_is_file, source_name
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import Timeout as RequestsTimeout
 
@@ -211,13 +217,13 @@ def _write_immutable_raw(
     digest = hashlib.sha256(content).hexdigest()
     raw_dir.mkdir(parents=True, exist_ok=True)
     path = raw_dir / f"{stem}-{digest}{suffix}"
-    if path.exists():
+    if path_exists(path):
         if path.read_bytes() != content:
             raise RuntimeError(f"immutable raw receipt changed unexpectedly: {path}")
         return _content_receipt(content, source_url=source_url, path=path)
 
     handle = tempfile.NamedTemporaryFile(
-        prefix=f".{path.name}.", suffix=".tmp", dir=raw_dir, delete=False
+        prefix=f".{source_name(path)}.", suffix=".tmp", dir=raw_dir, delete=False
     )
     temporary = Path(handle.name)
     try:
@@ -689,15 +695,23 @@ def _fetch_year(
             raw_receipt["transport_attempts"] = transport_attempts
             if getattr(args, "mode", None) == "daily" and scope_verified and rows:
                 cache_path = _annual_cache_path(raw_dir, market, year, end_date)
-                cache_path.parent.mkdir(parents=True, exist_ok=True)
-                _write_json_atomic(cache_path, {
-                    "contract": ANNUAL_RETRY_CACHE_CONTRACT,
-                    "market": market,
-                    "year": year,
-                    "end_date": end_date.isoformat(),
-                    "observed_at_utc": observed_at,
-                    "raw_receipt": raw_receipt,
-                })
+                try:
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    _write_json_atomic(cache_path, {
+                        "contract": ANNUAL_RETRY_CACHE_CONTRACT,
+                        "market": market,
+                        "year": year,
+                        "end_date": end_date.isoformat(),
+                        "observed_at_utc": observed_at,
+                        "raw_receipt": raw_receipt,
+                    })
+                except OSError as error:
+                    # A cache for a FUTURE failed request cannot invalidate
+                    # today's successful transport, parsed rows and verified
+                    # immutable raw bytes. Never suppress a raw/source error.
+                    if error.errno not in {errno.EROFS,errno.ENOSPC,errno.EDQUOT}:raise
+                    raw_receipt["retry_cache_write_status"]="unavailable"
+                    raw_receipt["retry_cache_write_errno"]=errno.errorcode[error.errno]
         return FetchResult(
             market,
             year,
@@ -844,6 +858,9 @@ def _fetch_tpex_monthly_document(
 
 
 def _file_receipt(path: Path) -> dict[str, Any]:
+    if path.suffix == ".parquet":
+        from stockagent.data.working_parquet import byte_object_receipt
+        return byte_object_receipt(path)
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
@@ -856,7 +873,7 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
         json.dumps(payload, ensure_ascii=True, indent=2, sort_keys=True) + "\n"
     ).encode("utf-8")
     handle = tempfile.NamedTemporaryFile(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent, delete=False
+        prefix=f".{source_name(path)}.", suffix=".tmp", dir=path.parent, delete=False
     )
     temporary = Path(handle.name)
     try:
@@ -1202,14 +1219,14 @@ def main() -> None:
     output_path = args.output_dir / "tw_corporate_action_reference.parquet"
     summary_path = args.output_dir / "tw_corporate_action_reference.summary.json"
     previous_summary: dict[str, Any] = {}
-    if summary_path.exists():
+    if path_exists(summary_path):
         try:
             payload = json.loads(summary_path.read_text(encoding="utf-8"))
             previous_summary = payload if isinstance(payload, dict) else {}
         except (OSError, ValueError):
             previous_summary = {}
     if args.mode == "daily":
-        if not output_path.exists() or not bool(previous_summary.get("baseline_established")):
+        if not path_exists(output_path) or not bool(previous_summary.get("baseline_established")):
             raise RuntimeError(
                 "daily corporate-action update requires a complete baseline; run --mode repair first"
             )
@@ -1228,8 +1245,8 @@ def main() -> None:
         else request_start_year
     )
     preserved_existing: pl.DataFrame | None = None
-    if args.mode != "rebuild" and output_path.exists():
-        preserved_existing = pl.read_parquet(output_path)
+    if args.mode != "rebuild" and path_exists(output_path):
+        preserved_existing = read_source_parquet(output_path)
         if not preserved_existing.is_empty():
             requested_start = date(request_start_year, 1, 1)
             existing_date = pl.col("date").cast(pl.Date, strict=False)
@@ -1282,14 +1299,14 @@ def main() -> None:
     monthly_end: date | None = None
     if requested_start_date <= end_date:
         tpex_daily_path = getattr(args, "tpex_daily_path", None) or (args.output_dir / "tpex_daily_ohlcv.parquet")
-        if not tpex_daily_path.is_file():
+        if not source_is_file(tpex_daily_path):
             raise FileNotFoundError(
                 "TPEx monthly corporate-action fallback requires "
                 f"the official daily parquet: {tpex_daily_path}"
             )
         tpex_daily_receipt = _file_receipt(tpex_daily_path)
         candidates = _tpex_event_candidates(
-            pl.read_parquet(tpex_daily_path),
+            read_source_parquet(tpex_daily_path),
             start=requested_start_date,
             end=end_date,
             require_complete_previous_close=False,
@@ -1410,16 +1427,8 @@ def main() -> None:
             frame = frame.sort(["date", "symbol"]).unique(
                 ["date", "symbol"], keep="last", maintain_order=True
             )
-    handle = tempfile.NamedTemporaryFile(
-        prefix=f".{output_path.name}.", suffix=".tmp", dir=output_path.parent, delete=False
-    )
-    temporary_path = Path(handle.name)
-    handle.close()
-    try:
-        frame.write_parquet(temporary_path, compression="zstd")
-        os.replace(temporary_path, output_path)
-    finally:
-        temporary_path.unlink(missing_ok=True)
+    from stockagent.data.working_parquet import write_working_parquet
+    write_working_parquet(output_path,frame)
     previous_baseline = bool(previous_summary.get("baseline_established"))
     baseline_established = previous_baseline or (
         args.mode in {"rebuild", "repair"} and request_start_year <= 2000

@@ -10,6 +10,7 @@ normalized research dataset is rebuilt.
 from __future__ import annotations
 
 import argparse
+import ast
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 import fcntl
@@ -19,6 +20,7 @@ import json
 from pathlib import Path
 import stat
 import sys
+import tempfile
 import time
 from typing import Final, Mapping
 
@@ -55,6 +57,8 @@ from stockagent.data_sync.acquisition_capacity_sampler import (  # noqa: E402
     AcquisitionCapacitySampler,
 )
 from scripts.check_acquisition_capacity import priority_dispatch_status  # noqa: E402
+from stockagent.data.taifex_option_calendar import load_option_calendar  # noqa: E402
+from stockagent.data.partitioned_parquet import ParquetSource, read_table, resolve_source  # noqa: E402
 
 
 TAIFEX_OPTION_DAILY_PAGE: Final[str] = (
@@ -76,11 +80,32 @@ def _builder_fingerprint() -> dict[str, str]:
         "scripts/download_taifex_option_daily_history.py",
         "scripts/taifex_daily_download_common.py",
         "stockagent/data/tw_index_options_daily.py",
+        "stockagent/data/taifex_option_calendar.py",
+        "stockagent/data/ordered_parquet_stream.py",
+        "stockagent/data/partitioned_parquet.py",
+        "configs/calendars/taifex_sessions_2000_2004.json",
         "stockagent/data/tw_index_futures.py",
         "stockagent/data/tw_index_derivatives_tick.py",
         "stockagent/data/tw_price_rules.py",
     )
     return {name: sha256_path(REPO_ROOT / name) for name in relative_paths}
+
+
+def _source_projection_fingerprint(kind):
+    """Cache source semantics independently of CLI/reader/publication changes."""
+    path = REPO_ROOT/'stockagent/data/tw_index_options_daily.py'
+    tree = ast.parse(path.read_text())
+    names = {'_OptionDailyRow', '_series_scope', '_normalize_series_scope', '_parse_right',
+             '_finite_positive', '_read_txo_rows', '_contract_dates', '_series_sort_key'}
+    names |= ({'_select_atm_pair', '_none_row', 'project_taifex_atm_source'} if kind == 'atm'
+              else {'build_taifex_option_full_chain', 'option_slot_index'})
+    nodes = [node for node in tree.body if isinstance(node, (ast.Assign, ast.AnnAssign))
+             or getattr(node, 'name', None) in names]
+    result = {'projection_ast':hashlib.sha256(ast.dump(ast.Module(body=nodes, type_ignores=[])).encode()).hexdigest()}
+    for relative in ('scripts/taifex_daily_download_common.py', 'stockagent/data/taifex_option_calendar.py',
+                     'stockagent/data/tw_index_derivatives_tick.py', 'stockagent/data/tw_price_rules.py'):
+        result[relative] = sha256_path(REPO_ROOT/relative)
+    return result
 
 
 def _file_signature(path: Path) -> tuple[int, int, int, int, int]:
@@ -113,6 +138,111 @@ def _require_unchanged_inputs(
         raise ValueError("TAIFEX normalizer code changed during normalization")
 
 
+def _build_normalized_scope(
+    *, output_dir: Path, series_scope: str, dataset: str, start_year: int, end_date: date,
+    receipts: list[Path], receipt_manifest: list[dict], futures_path: Path,
+    futures_sha256: str, futures_reference: TaifexTxOpeningReference,
+    normalized: Path, full_chain: Path, manifest_name: str,
+    input_signatures: dict, builder_fingerprint: dict,
+    expiry_calendar=None,
+    incremental=False,
+) -> dict:
+    """Finish both projections before changing any committed output.
+
+    A disputed historical expiry must retain the previous ATM/chain/manifest
+    generation. The manifest remains the last commit record; readers still
+    require every referenced hash, including across an interrupted replacement.
+    """
+    targets = ((output_dir / manifest_name,) if incremental else
+               (normalized, full_chain, output_dir / manifest_name))
+    if any(path.parent != output_dir or path.is_symlink() for path in targets):
+        raise ValueError('normalization targets must be regular files in the output root')
+    generations = {path: _file_signature(path) if path.exists() else None for path in targets}
+    with tempfile.TemporaryDirectory(prefix=f'.normalize-{series_scope}-', dir=output_dir) as temporary:
+        staged_atm = Path(temporary) / normalized.name
+        staged_chain = Path(temporary) / full_chain.name
+        stage_started = time.perf_counter()
+        projections, atm_rebuilt = _prepare_atm_source_projections(
+            receipt_manifest, ATM_SOURCE_CACHE, scope=series_scope,
+            tx_by_date=futures_reference.contract_open_by_date,
+            builder_fingerprint=(_source_projection_fingerprint('atm') if incremental else builder_fingerprint),
+            expiry_calendar=expiry_calendar)
+        build_taifex_opening_atm_straddles(
+            receipts, futures_path, staged_atm, series_scope=series_scope,
+            source_projections=projections, futures_reference=futures_reference,
+            expiry_calendar=expiry_calendar)
+        published_atm = normalized
+        published_chain = full_chain
+        if incremental:
+            from stockagent.data.ordered_parquet_stream import write_ordered_stream
+            from stockagent.data_sync.cache_capacity import GenerationWriteBudget
+            with ParquetSource(staged_atm) as snapshot:
+                with GenerationWriteBudget(3 * snapshot.read().nbytes + 64 * 1024**2) as budget:
+                    saved = write_ordered_stream(snapshot.iter_batches(), snapshot.schema,
+                        output_dir/'working'/f'{normalized.name}.manifest.json', partition_rows=512,
+                        source_identity={'contract':'taifex_atm_calendar_parts_v1','scope':series_scope},
+                        write_budget=budget, before_commit=snapshot.verify)
+            published_atm = Path(saved['immutable_manifest'])
+        print(f'[taifex-option-daily-timing] stage={series_scope}.atm '
+              f'seconds={time.perf_counter() - stage_started:.3f} '
+              f'sources_rebuilt={atm_rebuilt} sources_reused={len(projections) - atm_rebuilt}', flush=True)
+        stage_started = time.perf_counter()
+        shards, rebuilt = _prepare_full_chain_shards(
+            receipt_manifest, futures_reference, FULL_CHAIN_SHARD_CACHE,
+            scope=series_scope, builder_fingerprint=(
+                _source_projection_fingerprint('chain') if incremental else builder_fingerprint),
+            expiry_calendar=expiry_calendar)
+        if incremental:
+            published_chain = _merge_full_chain_shards(
+                shards, output_dir/'working'/f'{full_chain.name}.manifest.json',
+                scope=series_scope, futures_reference=futures_reference, incremental=True)
+            staged_chain = published_chain
+        else:
+            _merge_full_chain_shards(shards, staged_chain, scope=series_scope,
+                                     futures_reference=futures_reference)
+        print(f'[taifex-option-daily-timing] stage={series_scope}.full_chain '
+              f'seconds={time.perf_counter() - stage_started:.3f} '
+              f'shards_rebuilt={rebuilt} shards_reused={len(shards) - rebuilt}', flush=True)
+        quality = _quality_summary(staged_atm, series_scope=series_scope)
+        chain_quality = _full_chain_quality_summary(staged_chain)
+        manifest = {
+            'dataset': dataset, 'contract_version': TAIFEX_OPTIONS_DAILY_DATA_CONTRACT_VERSION,
+            'status': 'complete', 'official_page': TAIFEX_OPTION_DAILY_PAGE,
+            'official_download_endpoint': TAIFEX_OPTION_DOWNLOAD_URL,
+            'product': 'TXO', 'session': '一般',
+            'series_scope': ('nearest_unexpired_monthly_only' if series_scope == 'monthly'
+                             else 'nearest_expiry_weekly_only'),
+            'atm_reference': 'official_front_month_TX_day_session_open',
+            'price_source': TAIFEX_OPTIONS_DAILY_PRICE_SOURCE,
+            'price_boundary': "option open/close are each leg's first/last official transaction; "
+                              'they are not simultaneous executable bid/ask quotes',
+            'start_year': start_year, 'end_date': end_date.isoformat(),
+            'futures_path': str(futures_path), 'futures_sha256': futures_sha256,
+            'normalized_path': str(published_atm), 'normalized_sha256': sha256_path(
+                published_atm if incremental else staged_atm),
+            'quality': quality, 'full_chain_path': str(published_chain),
+            'full_chain_sha256': sha256_path(staged_chain), 'full_chain_quality': chain_quality,
+            'receipts': receipt_manifest, 'builder_fingerprint': builder_fingerprint,
+            'calendar_fingerprint': (expiry_calendar.fingerprint(
+                [f'{year}-01-01' for year in range(start_year, end_date.year + 1)])
+                if expiry_calendar is not None else None),
+            'calendar_knowledge': 'reconstructed_dates_not_publication_PIT',
+        }
+        if incremental:
+            manifest.update(working_storage_contract='ordered_row_parts_parquet_v1',
+                normalized_head_path=str(output_dir/'working'/f'{normalized.name}.manifest.json'),
+                full_chain_head_path=str(output_dir/'working'/f'{full_chain.name}.manifest.json'))
+        _require_unchanged_inputs(input_signatures, builder_fingerprint)
+        if any((_file_signature(path) if path.exists() else None) != generation
+               for path, generation in generations.items()):
+            raise ValueError('normalization output generation changed before commit')
+        if not incremental:
+            staged_atm.replace(normalized)
+            staged_chain.replace(full_chain)
+        atomic_write_json(output_dir / manifest_name, manifest)
+        return manifest
+
+
 def _can_reuse_normalized(
     manifest_path: Path,
     *,
@@ -126,6 +256,7 @@ def _can_reuse_normalized(
     full_chain: Path,
     receipts: list[dict[str, object]],
     builder_fingerprint: dict[str, str],
+    expiry_calendar=None,
 ) -> bool:
     """Reuse only byte-verified output built from identical source and code."""
 
@@ -147,12 +278,25 @@ def _can_reuse_normalized(
         "full_chain_path": str(full_chain),
         "receipts": receipts,
         "builder_fingerprint": builder_fingerprint,
+        "calendar_fingerprint": (expiry_calendar.fingerprint(
+            [f'{year}-01-01' for year in range(start_year, end_date.year + 1)])
+            if expiry_calendar is not None else None),
         "series_scope": (
             "nearest_unexpired_monthly_only"
             if scope == "monthly"
             else "nearest_expiry_weekly_only"
         ),
     }
+    if previous.get('working_storage_contract') == 'ordered_row_parts_parquet_v1':
+        for role, logical in (('normalized', normalized), ('full_chain', full_chain)):
+            head = logical.parent/'working'/f'{logical.name}.manifest.json'
+            sealed = Path(str(previous.get(role+'_path', '')))
+            if (previous.get(role+'_head_path') != str(head)
+                    or sealed.parent != Path(str(head)+'.parts')
+                    or not sealed.name.startswith('generation_') or sealed.suffix != '.json'):
+                return False
+            expected[role+'_path'] = str(sealed)
+        normalized, full_chain = (Path(previous[key+'_path']) for key in ('normalized','full_chain'))
     if any(previous.get(key) != value for key, value in expected.items()):
         return False
     if not isinstance(previous.get("quality"), dict) or not isinstance(
@@ -160,6 +304,10 @@ def _can_reuse_normalized(
     ):
         return False
     try:
+        if previous.get('working_storage_contract'):
+            for path in (normalized, full_chain):
+                with ParquetSource(path):
+                    pass
         return (
             sha256_path(normalized) == previous.get("normalized_sha256")
             and sha256_path(full_chain) == previous.get("full_chain_sha256")
@@ -205,6 +353,7 @@ def _prepare_atm_source_projections(
     scope: str,
     tx_by_date: Mapping[date, tuple[str, float]],
     builder_fingerprint: dict[str, str],
+    expiry_calendar=None,
 ) -> tuple[dict[Path, AtmSourceProjection], int]:
     if cache_root.is_symlink() or (cache_root / scope).is_symlink():
         raise ValueError(f"ATM source cache is a symlink: {cache_root}")
@@ -238,6 +387,8 @@ def _prepare_atm_source_projections(
                         source_dates, tx_by_date
                     ),
                     "projection_sha256": _atm_payload_digest(payload),
+                    "calendar_fingerprint": (expiry_calendar.fingerprint(source_dates)
+                                             if expiry_calendar is not None else None),
                 }
                 if any(record.get(key) != value for key, value in expected.items()):
                     raise ValueError("ATM source cache receipt mismatch")
@@ -258,7 +409,8 @@ def _prepare_atm_source_projections(
                 pass
         if cached is None:
             cached = project_taifex_atm_source(
-                source_path, series_scope=scope, tx_by_date=tx_by_date
+                source_path, series_scope=scope, tx_by_date=tx_by_date,
+                expiry_calendar=expiry_calendar,
             )
             payload = _atm_projection_payload(cached)
             record = {
@@ -272,6 +424,8 @@ def _prepare_atm_source_projections(
                 ),
                 "projection_sha256": _atm_payload_digest(payload),
                 "projection": payload,
+                "calendar_fingerprint": (expiry_calendar.fingerprint(payload['source_dates'])
+                                         if expiry_calendar is not None else None),
             }
             atomic_write_json(cache_path, record)
             rebuilt += 1
@@ -311,6 +465,7 @@ def _load_full_chain_shard(
     source_sha256: str,
     tx_open_by_date: Mapping[date, float],
     builder_fingerprint: dict[str, str],
+    expiry_calendar=None,
 ) -> dict[str, object] | None:
     if shard.is_symlink() or receipt_path.is_symlink():
         return None
@@ -333,6 +488,8 @@ def _load_full_chain_shard(
             "source_sha256": source_sha256,
             "shard_path": str(shard),
             "builder_fingerprint": builder_fingerprint,
+            "calendar_fingerprint": (expiry_calendar.fingerprint(source_dates)
+                                     if expiry_calendar is not None else None),
             "futures_open_fingerprint": _futures_open_fingerprint(
                 source_dates, tx_open_by_date
             ),
@@ -353,6 +510,7 @@ def _prepare_full_chain_shards(
     *,
     scope: str,
     builder_fingerprint: dict[str, str],
+    expiry_calendar=None,
 ) -> tuple[list[dict[str, object]], int]:
     futures_path = futures_reference.source_path
     futures_reference.require_unchanged(futures_path)
@@ -371,6 +529,7 @@ def _prepare_full_chain_shards(
             shard, receipt_path, scope=scope, source_path=source_path,
             source_sha256=source_sha256, tx_open_by_date=tx_open_by_date,
             builder_fingerprint=builder_fingerprint,
+            expiry_calendar=expiry_calendar,
         )
         if previous is not None:
             shards.append(previous)
@@ -380,6 +539,8 @@ def _prepare_full_chain_shards(
             [source_path], futures_path, shard,
             series_scope=scope, source_dates=observed_dates, allow_empty=True,
             futures_reference=futures_reference,
+            expiry_calendar=expiry_calendar,
+            allow_unmapped_slots=expiry_calendar is not None,
         )
         if sha256_path(source_path) != source_sha256:
             raise ValueError(f"TAIFEX source changed while building {source_path}")
@@ -397,6 +558,8 @@ def _prepare_full_chain_shards(
                 source_dates, tx_open_by_date
             ),
             "builder_fingerprint": builder_fingerprint,
+            "calendar_fingerprint": (expiry_calendar.fingerprint(source_dates)
+                                     if expiry_calendar is not None else None),
         }
         futures_reference.require_unchanged(futures_path)
         atomic_write_json(receipt_path, receipt)
@@ -409,6 +572,7 @@ def _prepare_full_chain_shards(
 def _merge_full_chain_shards(
     shards: list[dict[str, object]], output_path: Path, *, scope: str,
     futures_reference: TaifexTxOpeningReference,
+    incremental=False,
 ) -> Path:
     import pyarrow.parquet as pq
 
@@ -423,6 +587,46 @@ def _merge_full_chain_shards(
         if overlap := seen_dates & dates:
             raise ValueError(f"overlapping full-chain receipts contain {min(overlap)}")
         seen_dates.update(dates)
+
+    if incremental:
+        from stockagent.data.ordered_parquet_stream import write_ordered_stream
+        from stockagent.data_sync.cache_capacity import GenerationWriteBudget
+        schema = None
+        growth = 64 * 1024**2
+        for receipt in shards:
+            shard = Path(str(receipt['shard_path']))
+            if sha256_path(shard) != receipt['shard_sha256']:
+                raise ValueError('full-chain shard changed before stream publication')
+            with pq.ParquetFile(shard) as parquet:
+                if schema is None:
+                    schema = parquet.schema_arrow
+                elif not schema.equals(parquet.schema_arrow):
+                    raise ValueError('full-chain stream schema drift')
+                growth += 3 * sum(parquet.metadata.row_group(i).total_byte_size
+                                  for i in range(parquet.metadata.num_row_groups))
+        if schema is None:
+            raise ValueError('no full-chain source schema')
+
+        def batches():
+            for receipt in shards:
+                shard = Path(str(receipt['shard_path']))
+                with pq.ParquetFile(shard) as parquet:
+                    yield from parquet.iter_batches(batch_size=65536, use_threads=False)
+                if sha256_path(shard) != receipt['shard_sha256']:
+                    raise ValueError('full-chain shard changed during stream publication')
+
+        def unchanged():
+            futures_reference.require_unchanged(futures_reference.source_path)
+            if any(sha256_path(Path(str(r['shard_path']))) != r['shard_sha256'] for r in shards):
+                raise ValueError('full-chain shard changed before head commit')
+
+        with GenerationWriteBudget(growth) as budget:
+            saved = write_ordered_stream(batches(), schema, output_path, partition_rows=65536,
+                source_identity={'contract':'taifex_full_chain_calendar_parts_v1','scope':scope},
+                write_budget=budget, before_commit=unchanged)
+        if not saved['rows']:
+            raise ValueError('no normalized full-chain rows')
+        return Path(saved['immutable_manifest'])
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = output_path.with_suffix(output_path.suffix + ".tmp")
@@ -664,12 +868,13 @@ def _quality_summary(normalized: Path, *, series_scope: str) -> dict[str, object
 def _full_chain_quality_summary(normalized: Path) -> dict[str, object]:
     import pyarrow.parquet as pq
 
-    table = pq.read_table(
+    table = read_table(
         normalized,
         columns=["date", "option_slot", "executable"],
     )
     dates = np.asarray(table.column("date").to_numpy(), dtype="datetime64[D]")
-    slots = np.asarray(table.column("option_slot").to_numpy(), dtype=np.int32)
+    slots = np.asarray([value for value in table.column('option_slot').to_pylist()
+                        if value is not None], dtype=np.int32)
     executable = np.asarray(table.column("executable").to_numpy(), dtype=bool)
     if dates.size:
         _, daily_counts = np.unique(dates[executable], return_counts=True)
@@ -681,6 +886,8 @@ def _full_chain_quality_summary(normalized: Path) -> dict[str, object]:
         "last_date": str(dates.max()) if dates.size else None,
         "executable_rows": int(executable.sum()),
         "distinct_slots": int(np.unique(slots).size),
+        "legacy_axis_unmapped_rows": table.column('option_slot').null_count,
+        "legacy_training_axis_ready": table.column('option_slot').null_count == 0,
         "maximum_executable_legs_per_day": int(daily_counts.max()) if daily_counts.size else 0,
     }
 
@@ -766,7 +973,7 @@ def main() -> int:
         for cache_root in (FULL_CHAIN_SHARD_CACHE, ATM_SOURCE_CACHE)
     ):
         parser.error("local projection cache must not be inside the published source")
-    futures_path = Path(args.futures_path).expanduser().resolve()
+    futures_path = resolve_source(Path(args.futures_path).expanduser()).resolve()
     if not futures_path.is_file():
         parser.error(f"futures parquet does not exist: {futures_path}")
     raw_dir = output_dir / "raw"
@@ -846,20 +1053,43 @@ def main() -> int:
         f"seconds={time.perf_counter() - manifest_started:.3f}",
         flush=True,
     )
+    # Source acquisition is independently useful even when a historical expiry
+    # or a downstream model contract prevents the normalized projection. Keep
+    # the exact original receipt set visible without claiming a valid model.
+    atomic_write_json(output_dir / 'source_acquisition.json', {
+        'contract': 'taifex_option_verified_original_receipts_v1',
+        'status': 'verified_original_receipts',
+        'observed_at_utc': datetime.now(timezone.utc).isoformat(),
+        'requested_start_year': int(args.start_year),
+        'requested_end_date': args.end_date.isoformat(),
+        'source_receipts': receipt_manifest,
+        'verified_receipt_count': len(receipt_manifest),
+        'normalized_projection_accepted': False,
+        'source_observation_completeness_verified': False,
+    })
+    from stockagent.data.taifex_option_source_parts import materialize as materialize_source_parts
+    source_view = materialize_source_parts(output_dir/'source_parts_v1', receipt_manifest)
+    print(f"[taifex-option-daily] source_view_rows={source_view['rows']} expiry_inferred=False",flush=True)
     futures_receipt, input_signatures[futures_path] = _hashed_source_receipt(
         futures_path
     )
     futures_sha256 = str(futures_receipt["sha256"])
     builder_fingerprint = _builder_fingerprint()
+    expiry_calendar = load_option_calendar()
+    # A calendar correction changes series selection and the feature ABI.
+    # Keep the historical paths used by already-selected models untouched.
+    projection_dir = output_dir / 'projections' / 'calendar_v1'
+    projection_dir.mkdir(parents=True, exist_ok=True)
     futures_reference: TaifexTxOpeningReference | None = None
+    projection_failures = []
     for series_scope in selected_scopes:
-        normalized = output_dir / output_names[series_scope]
-        full_chain = output_dir / full_chain_output_names[series_scope]
+        normalized = projection_dir / output_names[series_scope]
+        full_chain = projection_dir / full_chain_output_names[series_scope]
         manifest_name = (
             "manifest.json" if series_scope == "monthly" else "manifest_weekly.json"
         )
         if _can_reuse_normalized(
-            output_dir / manifest_name,
+            projection_dir / manifest_name,
             dataset=dataset_names[series_scope],
             scope=series_scope,
             start_year=int(args.start_year),
@@ -870,6 +1100,7 @@ def main() -> int:
             full_chain=full_chain,
             receipts=receipt_manifest,
             builder_fingerprint=builder_fingerprint,
+            expiry_calendar=expiry_calendar,
         ):
             _require_unchanged_inputs(input_signatures, builder_fingerprint)
             print(
@@ -878,88 +1109,26 @@ def main() -> int:
                 flush=True,
             )
             continue
-        stage_started = time.perf_counter()
         if futures_reference is None:
             futures_reference = load_taifex_tx_opening_reference(futures_path)
             _require_unchanged_inputs(input_signatures, builder_fingerprint)
-        atm_projections, atm_rebuilt = _prepare_atm_source_projections(
-            receipt_manifest, ATM_SOURCE_CACHE,
-            scope=series_scope, tx_by_date=futures_reference.contract_open_by_date,
-            builder_fingerprint=builder_fingerprint,
-        )
-        build_taifex_opening_atm_straddles(
-            receipts,
-            futures_path,
-            normalized,
-            series_scope=series_scope,
-            source_projections=atm_projections,
-            futures_reference=futures_reference,
-        )
-        print(
-            f"[taifex-option-daily-timing] stage={series_scope}.atm "
-            f"seconds={time.perf_counter() - stage_started:.3f} "
-            f"sources_rebuilt={atm_rebuilt} "
-            f"sources_reused={len(atm_projections) - atm_rebuilt}",
-            flush=True,
-        )
-        stage_started = time.perf_counter()
-        shards, rebuilt_shards = _prepare_full_chain_shards(
-            receipt_manifest, futures_reference, FULL_CHAIN_SHARD_CACHE,
-            scope=series_scope,
-            builder_fingerprint=builder_fingerprint,
-        )
-        _merge_full_chain_shards(
-            shards, full_chain, scope=series_scope,
-            futures_reference=futures_reference,
-        )
-        print(
-            f"[taifex-option-daily-timing] stage={series_scope}.full_chain "
-            f"seconds={time.perf_counter() - stage_started:.3f} "
-            f"shards_rebuilt={rebuilt_shards} shards_reused={len(shards) - rebuilt_shards}",
-            flush=True,
-        )
-        stage_started = time.perf_counter()
-        quality = _quality_summary(normalized, series_scope=series_scope)
-        full_chain_quality = _full_chain_quality_summary(full_chain)
-        _require_unchanged_inputs(input_signatures, builder_fingerprint)
-        manifest = {
-            "dataset": dataset_names[series_scope],
-            "contract_version": TAIFEX_OPTIONS_DAILY_DATA_CONTRACT_VERSION,
-            "status": "complete",
-            "official_page": TAIFEX_OPTION_DAILY_PAGE,
-            "official_download_endpoint": TAIFEX_OPTION_DOWNLOAD_URL,
-            "product": "TXO",
-            "session": "一般",
-            "series_scope": (
-                "nearest_unexpired_monthly_only"
-                if series_scope == "monthly"
-                else "nearest_expiry_weekly_only"
-            ),
-            "atm_reference": "official_front_month_TX_day_session_open",
-            "price_source": TAIFEX_OPTIONS_DAILY_PRICE_SOURCE,
-            "price_boundary": (
-                "option open/close are each leg's first/last official transaction; "
-                "they are not simultaneous executable bid/ask quotes"
-            ),
-            "start_year": int(args.start_year),
-            "end_date": args.end_date.isoformat(),
-            "futures_path": str(futures_path),
-            "futures_sha256": futures_sha256,
-            "normalized_path": str(normalized),
-            "normalized_sha256": sha256_path(normalized),
-            "quality": quality,
-            "full_chain_path": str(full_chain),
-            "full_chain_sha256": sha256_path(full_chain),
-            "full_chain_quality": full_chain_quality,
-            "receipts": receipt_manifest,
-            "builder_fingerprint": builder_fingerprint,
-        }
-        atomic_write_json(output_dir / manifest_name, manifest)
-        print(
-            f"[taifex-option-daily-timing] stage={series_scope}.quality_manifest "
-            f"seconds={time.perf_counter() - stage_started:.3f}",
-            flush=True,
-        )
+        try:
+            manifest = _build_normalized_scope(
+                output_dir=projection_dir, series_scope=series_scope, dataset=dataset_names[series_scope],
+                start_year=int(args.start_year), end_date=args.end_date,
+                receipts=receipts, receipt_manifest=receipt_manifest, futures_path=futures_path,
+                futures_sha256=futures_sha256, futures_reference=futures_reference,
+                normalized=normalized, full_chain=full_chain, manifest_name=manifest_name,
+                input_signatures=input_signatures, builder_fingerprint=builder_fingerprint,
+                expiry_calendar=expiry_calendar, incremental=True)
+        except ValueError as error:
+            if 'positive TXO day-session volume after nominal expiry requires dated point-in-time expiry evidence' not in str(error):
+                raise
+            projection_failures.append({'scope':series_scope,'state':'expiry_evidence_required','error':str(error)})
+            print(f'[taifex-option-daily] projection={series_scope} expiry_evidence_required; '
+                  'source view accepted; other scopes continue',flush=True)
+            continue
+        quality = manifest['quality']
         print(
             f"built {normalized} from {len(receipts)} official receipt(s); "
             f"{quality['executable_rows']:,}/{quality['rows']:,} candidate sessions executable",
@@ -970,7 +1139,13 @@ def main() -> int:
         f"seconds={time.perf_counter() - run_started:.3f}",
         flush=True,
     )
-    return 0
+    atomic_write_json(output_dir/'projection_status.json', {
+        'observed_at_utc':datetime.now(timezone.utc).isoformat(),
+        'state':'blocked_expiry_evidence' if projection_failures else 'accepted',
+        'projection_root':str(projection_dir),
+        'source_view':'source_parts_v1/current.json','source_rows':source_view['rows'],
+        'failures':projection_failures,'training_ready':False})
+    return 1 if projection_failures else 0
 
 
 if __name__ == "__main__":

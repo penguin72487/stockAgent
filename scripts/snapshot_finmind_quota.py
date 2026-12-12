@@ -3,7 +3,9 @@
 from pathlib import Path
 import argparse
 from datetime import UTC, datetime
+import json
 import os
+import sqlite3
 import time
 
 import requests
@@ -20,6 +22,7 @@ ETA_ERROR_CODES = frozenset({
     'priority_override_must_be_subset_of_required_history',
     'stage_request_counts_do_not_reconcile',
 })
+ETA_REFRESH_INTERVAL_SECONDS = 110  # About every second quota tick; the estimate expires after five minutes.
 
 
 def sample_local_dispatch(root: Path, account: dict, *, now: datetime | None = None) -> dict:
@@ -31,9 +34,11 @@ def sample_local_dispatch(root: Path, account: dict, *, now: datetime | None = N
     """
     now = now or datetime.now(UTC)
     from stockagent.live.finmind_dashboard import _traffic
+    from downloader.finmind_pacing import live_priority_ready
     plan = incremental_reservation(root, now)
     budget = backfill_budget(account, root, fixed_incremental_requests=plan['reserve_requests'],
-                             now=now, prioritize_due=True, reservation_plan=plan)
+                             now=now, prioritize_due=True, reservation_plan=plan,
+                             priority_pacing_verified=live_priority_ready(root, now))
     receipt = {'schema_version': 2, 'observed_at_utc': now.isoformat(),
                'account_observed_at_utc': account.get('observed_at_utc'),
                'official_requests_per_hour': account['official_requests_per_hour'],
@@ -74,6 +79,51 @@ def sample_local_eta(root: Path) -> dict | None:
     return estimate
 
 
+def _eta_due(root: Path, now: datetime) -> bool:
+    try:
+        status = json.loads((root / 'eta_refresh_status.json').read_bytes())
+        started = datetime.fromisoformat(status['attempt_started_at_utc'])
+        return (status['state'] != 'ok' or not (root / 'eta_status.json').is_file()
+                or not 0 <= (now-started).total_seconds() < ETA_REFRESH_INTERVAL_SECONDS)
+    except (OSError, ValueError, KeyError, TypeError):
+        return True
+
+
+def sample_cycle(root: Path, *, token: str, audit_path: Path) -> int:
+    """Keep quota, local dispatch, ETA and health diagnostics independently recoverable."""
+    started = datetime.now(UTC)
+    failures = []
+    account = None
+    try:
+        with requests.Session() as session:
+            account = verified_account(session, token, root, lock_timeout=4)
+    except (OSError, RuntimeError, ValueError) as error:
+        failures.append('account_sample_failed')
+        print(f'FinMind quota sample failed ({type(error).__name__})')
+    if account is not None:
+        print(f"FinMind {account['tier']}: {account['provider_used_in_hour']}/"
+              f"{account['official_requests_per_hour']} requests in provider hour")
+        try:
+            sample_local_dispatch(root, account)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
+            failures.append('dispatch_sample_failed')
+            print(f'FinMind local dispatch sample failed ({type(error).__name__})')
+    if _eta_due(root, started) and sample_local_eta(root) is None:
+        failures.append('eta_sample_failed')
+    atomic_write_json(root / 'quota_refresh_status.json', {
+        'schema_version': 1, 'state': 'failed' if failures else 'ok',
+        'attempt_started_at_utc': started.isoformat(), 'finished_at_utc': datetime.now(UTC).isoformat(),
+        'failures': failures,
+    })
+    from scripts.check_finmind_health import sample
+    try:
+        sample(root, audit_path=audit_path)
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f'FinMind health receipt failed ({type(error).__name__})')
+        return 1
+    return int(bool(failures))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--eta-only', action='store_true', help='estimate from local receipts only; no provider call')
@@ -83,19 +133,8 @@ def main() -> int:
         return 0 if sample_local_eta(repo_root / 'data_finmind') is not None else 1
     load_env_file(repo_root / ".env", allowed_names=("FINMIND_TOKEN",))
     token = os.environ.get("FINMIND_TOKEN", "").strip()
-    if not token:
-        return 2
-    with requests.Session() as session:
-        account = verified_account(session, token, repo_root / "data_finmind")
-    print(f"FinMind {account['tier']}: {account['provider_used_in_hour']}/"
-          f"{account['official_requests_per_hour']} requests in provider hour")
-    sample_local_dispatch(repo_root / 'data_finmind', account)
-    # One bounded local snapshot per existing quota observation, not per browser
-    # refresh. Estimation cannot trigger a market-data API or alter a queue.
-    # Bootstrap missing estimates too; a removed/never-created ETA file must
-    # not permanently disable every following minute's refresh.
-    sample_local_eta(repo_root / 'data_finmind')
-    return 0
+    return sample_cycle(repo_root / 'data_finmind', token=token,
+                        audit_path=repo_root / 'artifacts/data_quality/finmind_sponsor_source_audit/latest.json')
 
 
 if __name__ == "__main__":

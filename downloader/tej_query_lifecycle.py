@@ -1,6 +1,6 @@
 """Explicit, scoped desktop recovery; never a periodic or automatic restart."""
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import os
@@ -82,8 +82,66 @@ def _unknown_download(root: Path, task_id: str, prepared: Path) -> dict:
     return task
 
 
+def _known_source_error_window(root: Path, task: dict, prepared: Path) -> int | None:
+    """Bind a restart exception to the retained original attempt and notice.
+
+    A matching diagnostic does not prove the query was empty or unsent. The
+    explicit operator replay continues to preserve and account for that unknown.
+    """
+    from downloader.tej_desktop_attempts import query_stage
+    status_path = root / 'desktop_response_recovery.json'
+    if not status_path.is_file() or status_path.is_symlink():
+        return None
+    if status_path.stat().st_size > 16384:
+        raise ValueError('Oversized source-error recovery status')
+    status = json.loads(status_path.read_bytes())
+    if status.get('state') != 'vendor_source_database_unavailable':
+        return None
+    attempt = task.get('active_attempt_id')
+    if (status.get('contract') != 'exact_retained_preview_no_resubmission_recovery_v1'
+            or status.get('task_id') != task['task_id'] or status.get('query_attempt_id') != attempt
+            or status.get('source_error_code') != 'vendor_database_wscap_unavailable'
+            or status.get('data_query_repeated') is not False):
+        raise ValueError('Original source-error identity differs')
+    stamp = datetime.fromisoformat(status['observed_at_utc'].replace('Z', '+00:00'))
+    if stamp.tzinfo is None or not 0 <= (datetime.now(UTC) - stamp).total_seconds() <= 600:
+        raise ValueError('Original source-error observation is stale')
+    _, stage_path = query_stage(root, task, task_request(root, task), prepared)
+    if hashlib.sha256(stage_path.read_bytes()).hexdigest() != status.get('original_stage_sha256'):
+        raise ValueError('Original source-error stage changed')
+    expected = status.get('notice_evidence_sha256')
+    if not isinstance(expected, str) or len(expected) != 64:
+        raise ValueError('Original source-error evidence hash missing')
+    evidence = None
+    for path in (root / 'raw').glob(task['task_id'] + '-*.json'):
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 2 * 1024**2:
+            continue
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() == expected:
+            evidence = json.loads(raw)
+            break
+    if not isinstance(evidence, dict):
+        raise ValueError('Original source-error evidence unavailable')
+    notices = evidence.get('notices')
+    if (evidence.get('provider') != 'tej_smart_wizard' or evidence.get('action') != 'inspect_notices'
+            or evidence.get('task_id') != task['task_id'] or evidence.get('data_query_repeated') is not False
+            or evidence.get('credentials_read') is not False or evidence.get('root_enabled') is not False
+            or not isinstance(notices, list) or len(notices) != 1):
+        raise ValueError('Original source-error inspection differs')
+    notice = notices[0]
+    controls = notice.get('controls', []) if isinstance(notice, dict) else []
+    if (not isinstance(controls, list) or any(not isinstance(item, dict) for item in controls)
+            or sorted((item.get('class'), item.get('name')) for item in controls) != sorted([
+                ('Button', 'OK'), ('Static', ''),
+                ('Static', 'ERROR TEJD:GetFullDbId : 查無此DB(wscap)(wscap)\r\n')])
+            or notice.get('name') != 'TEJAddin' or notice.get('owner') != 0
+            or type(notice.get('handle')) is not int or notice['handle'] <= 0):
+        raise ValueError('Original source-error notice differs')
+    return notice['handle']
+
+
 def _execute_phase(bridge, root: Path, phase: str, output: Path, *, restart_pins: dict | None = None,
-                   launch_after_utc: str | None = None) -> dict:
+                   launch_after_utc: str | None = None, known_source_error_window: int | None = None) -> dict:
     source=bridge.quote(bridge.windows_path(bridge.repo/'scripts/reopen_tej_smart_wizard_query.ps1'))
     args=' '.join(f'-{key} {bridge.quote(str(value))}' for key,value in bridge.session.items())
     if launch_after_utc is not None:
@@ -92,6 +150,11 @@ def _execute_phase(bridge, root: Path, phase: str, output: Path, *, restart_pins
         if set(restart_pins)!={'ExpectedProcessStartUtc','ExpectedImageSha256'}:
             raise ValueError('Unreviewed process restart identity fields')
         args+=' -AllowRestartAddin '+ ' '.join(f'-{key} {bridge.quote(value)}' for key,value in restart_pins.items())
+    if known_source_error_window is not None:
+        if (type(known_source_error_window) is not int or known_source_error_window <= 0
+                or phase not in {'inspect-addin', 'stop-addin'} or restart_pins is None):
+            raise ValueError('Exact retained source-error window required for restart inspection')
+        args += ' -KnownSourceErrorWindow ' + str(known_source_error_window)
     command=("$ErrorActionPreference='Stop';$s="+source+";"
         "$d=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('StockAgent\\TEJSmartWizard\\reopen-'+[Guid]::NewGuid().ToString('N'));"
         "[void](New-Item -ItemType Directory -Path $d);$p=Join-Path $d 'reopen.ps1';Copy-Item -LiteralPath $s -Destination $p;"
@@ -109,10 +172,13 @@ def _execute_phase(bridge, root: Path, phase: str, output: Path, *, restart_pins
     startup = (json.loads(stored[0]).get('desktop_startup') or {}) if stored else {}
     if startup.get('enabled') is True:
         from downloader.tej_startup import interactive_transport
+        from downloader.tej_windows_transport import verified_excel_relay
         relay = interactive_transport(root)
+        selected = verified_excel_relay(relay['interop_socket'], relay['windows_session_id'],
+            {'workbook':bridge.session['ExpectedWorkbook'], 'window':bridge.session['ExpectedExcelWindow']})
         command = ("if([Diagnostics.Process]::GetCurrentProcess().SessionId -ne "
                    + str(relay['windows_session_id']) + "){exit 77};" + command)
-        environment = {**os.environ, 'WSL_INTEROP': relay['interop_socket']}
+        environment = {**os.environ, 'WSL_INTEROP': selected}
     try:
         result=subprocess.run(['/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe',
             '-NoProfile','-NonInteractive','-Command',command],capture_output=True,timeout=60,env=environment)
@@ -236,6 +302,8 @@ def restart_addin(root: Path, task_id: str, bridge, session_path: Path, *, allow
     if unknown_prepared is not None and acknowledge_unknown_usage is not True:
         raise ValueError('Unknown query reset requires explicit usage acknowledgement')
     unknown=_unknown_download(root,task_id,unknown_prepared) if unknown_prepared is not None else None
+    known_source_error = (_known_source_error_window(root, unknown, unknown_prepared)
+                          if unknown is not None else None)
     with closing(connect(root)) as con:
         if con.execute('SELECT 1 FROM tasks WHERE task_id=?',(task_id,)).fetchone() is None:
             raise ValueError('Exact registered interface-verification task required')
@@ -284,7 +352,10 @@ def restart_addin(root: Path, task_id: str, bridge, session_path: Path, *, allow
             payload=resumed[phase]
             atomic_write_json(run/(phase+'.json'),payload)
         else:
-            payload=_execute_phase(bridge,root,phase,run/(phase+'.json'),restart_pins=pins)
+            options = {'restart_pins': pins}
+            if known_source_error is not None and phase in {'inspect-addin', 'stop-addin'}:
+                options['known_source_error_window'] = known_source_error
+            payload=_execute_phase(bridge,root,phase,run/(phase+'.json'),**options)
         if (payload.get('contract')!=RESTART_CONTRACT or payload.get('action')!=phase
                 or payload.get('old_query_window')!=bridge.session['ExpectedWindow']
                 or payload.get('addin_process_restart_authorized') is not True
@@ -292,6 +363,9 @@ def restart_addin(root: Path, task_id: str, bridge, session_path: Path, *, allow
                 or any(payload.get(k) is not False for k in ('workbook_closed','workbook_saved','credentials_read','market_data_query_submitted'))):
             raise ValueError('Unverified exact-addin restart phase; barrier retained')
         if phase=='inspect-addin':
+            if known_source_error is not None and (payload.get('source_error_window') != known_source_error
+                    or payload.get('connector_identity_basis') != 'exact_retained_source_error_and_query_v1'):
+                raise ValueError('Exact source-error restart inspection differs')
             stamp=payload.get('process_start_utc');digest=payload.get('image_sha256')
             if (payload.get('process_name')!='TEJAddin' or payload.get('process_id')!=bridge.session['TejProcessId']
                     or not isinstance(stamp,str) or not datetime.fromisoformat(stamp.replace('Z','+00:00')).tzinfo
@@ -299,6 +373,9 @@ def restart_addin(root: Path, task_id: str, bridge, session_path: Path, *, allow
                 raise ValueError('Live add-in process identity not verified; stop refused')
             pins={'ExpectedProcessStartUtc':stamp,'ExpectedImageSha256':digest}
         elif phase=='stop-addin':
+            if known_source_error is not None and (payload.get('source_error_window') != known_source_error
+                    or payload.get('connector_identity_basis') != 'exact_retained_source_error_and_query_v1'):
+                raise ValueError('Exact source-error restart stop proof differs')
             if (payload.get('process_name')!='TEJAddin' or payload.get('process_id')!=bridge.session['TejProcessId']
                     or payload.get('addin_stopped_verified') is not True or payload.get('process_start_utc')!=pins['ExpectedProcessStartUtc']
                     or payload.get('image_sha256')!=pins['ExpectedImageSha256']):
@@ -323,9 +400,87 @@ def restart_addin(root: Path, task_id: str, bridge, session_path: Path, *, allow
             'raw_source_changed':False,'recovery_run':str(run.relative_to(root))}
 
 
+def _adopt_restarted_unknown(root: Path, task_id: str, bridge, session_path: Path,
+                             prepared: Path, previous: Path) -> dict:
+    """Inspect a previously launched replacement; never repeat the launcher."""
+    task = _unknown_download(root, task_id, prepared)
+    run = previous.resolve()
+    if (run.parent != (root/'query_lifecycle').resolve() or len(run.name) != 32
+            or any(c not in '0123456789abcdef' for c in run.name)
+            or session_path.resolve() != (root/'desktop_session.json').resolve()
+            or json.loads(session_path.read_bytes()) != bridge.session or (run/'open.json').exists()):
+        raise ValueError('Exact unresolved add-in launch required')
+    old_session = json.loads((run/'original_session.json').read_bytes())
+    current_session = json.loads(session_path.read_bytes())
+    if (set(old_session) != set(current_session) or set(old_session) != {
+            'TejProcessId','ExpectedWindow','ExpectedTitle','ExpectedWorkbook','ExpectedExcelWindow'}
+            or any(old_session[k] != current_session[k] for k in
+                   ('ExpectedTitle','ExpectedWorkbook','ExpectedExcelWindow'))):
+        raise ValueError('Original workbook and session scope changed')
+    with closing(connect(root)) as con:
+        if not con.execute('SELECT 1 FROM meta WHERE key=?', (BARRIER,)).fetchone():
+            raise ValueError('Existing add-in recovery barrier required')
+    proofs = {}
+    for name in ('inspect-addin', 'stop-addin', 'open.json.submission'):
+        path = run/(name+'.json')
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 16384:
+            raise ValueError('Exact bounded add-in recovery proof required')
+        value = json.loads(path.read_bytes())
+        if (value.get('contract') != RESTART_CONTRACT or value.get('old_query_window') != old_session['ExpectedWindow']
+                or value.get('addin_process_restart_authorized') is not True
+                or value.get('discard_scratch_query_settings_authorized') is not True
+                or any(value.get(k) is not False for k in ('workbook_closed','workbook_saved','credentials_read','market_data_query_submitted'))):
+            raise ValueError('Original add-in recovery proof differs')
+        proofs[name] = value
+    inspect, stop, launch = (proofs[name] for name in ('inspect-addin','stop-addin','open.json.submission'))
+    digest, started = inspect.get('image_sha256'), inspect.get('process_start_utc')
+    if (inspect.get('action') != 'inspect-addin' or stop.get('action') != 'stop-addin'
+            or stop.get('addin_stopped_verified') is not True or launch.get('action') != 'open'
+            or launch.get('open_method') not in {'owned_uia_toggle_once_v1','owned_uia_invoke_once_v1'}
+            or inspect.get('process_name') != 'TEJAddin' or stop.get('process_name') != 'TEJAddin'
+            or inspect.get('process_id') != old_session['TejProcessId']
+            or stop.get('process_id') != old_session['TejProcessId']
+            or stop.get('process_start_utc') != started or stop.get('image_sha256') != digest
+            or not isinstance(digest,str) or len(digest) != 64 or any(c not in '0123456789ABCDEF' for c in digest)):
+        raise ValueError('Pinned stop and single launcher intent required')
+    clocks = [datetime.fromisoformat(proofs[name]['observed_at_utc'].replace('Z','+00:00'))
+              for name in ('inspect-addin','stop-addin','open.json.submission')]
+    if any(t.tzinfo is None for t in clocks) or not clocks[0] <= clocks[1] <= clocks[2] <= datetime.now(UTC):
+        raise ValueError('Add-in recovery chronology differs')
+    original = session_path.read_bytes()
+    output = run/('adopt-open-'+uuid.uuid4().hex+'.json')
+    from downloader.tej_history import DesktopBridge
+    inspect_bridge = DesktopBridge(bridge.repo,old_session) if current_session != old_session else bridge
+    payload = _execute_phase(inspect_bridge,root,'inspect-open',output,
+        restart_pins={'ExpectedProcessStartUtc':started,'ExpectedImageSha256':digest},
+        launch_after_utc=launch['observed_at_utc'])
+    new = payload.get('new_session',{}); keys=set(old_session)
+    birth = datetime.fromisoformat(str(payload.get('process_start_utc','')).replace('Z','+00:00'))
+    if (payload.get('contract') != RESTART_CONTRACT or payload.get('action') != 'inspect-open'
+            or payload.get('old_query_window') != old_session['ExpectedWindow']
+            or payload.get('query_open_verified') is not True or payload.get('image_sha256') != digest
+            or payload.get('process_name') != 'TEJAddin' or birth.tzinfo is None
+            or not clocks[2]-timedelta(seconds=5) <= birth <= datetime.now(UTC)
+            or any(payload.get(k) is not False for k in ('workbook_closed','workbook_saved','credentials_read','market_data_query_submitted'))
+            or set(new) != keys or any(new[k] != old_session[k] for k in keys-{'TejProcessId','ExpectedWindow'})
+            or any(type(new[k]) is not int or new[k] <= 0 for k in ('TejProcessId','ExpectedWindow'))
+            or new['TejProcessId'] == old_session['TejProcessId']
+            or new['ExpectedWindow'] == old_session['ExpectedWindow']
+            or current_session not in (old_session,new) or session_path.read_bytes()!=original
+            or _unknown_download(root,task_id,prepared) != task):
+        raise ValueError('Already launched add-in identity not verified; no rebind')
+    if current_session != new:
+        atomic_write_json(session_path,new); session_path.chmod(0o600)
+    bridge.session=new
+    result = _verify_stable_interface(root,task,bridge)
+    return {**result,'addin_restarted':True,'existing_open_adopted':True,'query_open_repeated':False,
+            'workbook_closed':False,'raw_source_changed':False,'recovery_run':str(run.relative_to(root)),
+            'adopted_open_evidence':output.stem}
+
+
 def restart_unknown_download(root: Path, task_id: str, bridge, session_path: Path, prepared: Path, *,
                              allow_restart: bool, allow_discard: bool, acknowledge_unknown_usage: bool,
-                             record_density_prior: int | None = None) -> dict:
+                             record_density_prior: int | None = None, adopt_previous: Path | None = None) -> dict:
     """Operator-only exact add-in reset plus one canonical authorized replay.
 
     Never called by supervision. All old unknown evidence is retained, and an
@@ -336,6 +491,10 @@ def restart_unknown_download(root: Path, task_id: str, bridge, session_path: Pat
     from downloader.tej_history import run_one
     if acknowledge_unknown_usage is not True:
         raise ValueError('Explicit unknown usage acknowledgement required')
+    if allow_restart is not True or allow_discard is not True:
+        raise ValueError('Explicit exact add-in restart and scratch reset authorization required')
+    if adopt_previous is not None and record_density_prior is not None:
+        raise ValueError('Adopted launcher cannot replan native density')
     if record_density_prior is not None and (type(record_density_prior) is not int or not 2<=record_density_prior<=10000):
         raise ValueError('Explicit bounded native-record density prior required')
     task=_unknown_download(root,task_id,prepared)
@@ -349,8 +508,10 @@ def restart_unknown_download(root: Path, task_id: str, bridge, session_path: Pat
             raise ValueError('Existing native-record plan and strictly larger density prior required before restart')
     original_hashes={name:hashlib.sha256(path.read_bytes()).hexdigest()
                      for name,path in (('request',prepared),('stage',stage_path))}
-    restored=restart_addin(root,task_id,bridge,session_path,allow_restart=allow_restart,
-        allow_discard=allow_discard,unknown_prepared=prepared,acknowledge_unknown_usage=True)
+    restored=(_adopt_restarted_unknown(root,task_id,bridge,session_path,prepared,adopt_previous)
+              if adopt_previous is not None else
+              restart_addin(root,task_id,bridge,session_path,allow_restart=allow_restart,
+                  allow_discard=allow_discard,unknown_prepared=prepared,acknowledge_unknown_usage=True))
     if (_unknown_download(root,task_id,prepared)!=task or
             any(hashlib.sha256(path.read_bytes()).hexdigest()!=original_hashes[name]
                 for name,path in (('request',prepared),('stage',stage_path)))):
@@ -369,9 +530,12 @@ def restart_unknown_download(root: Path, task_id: str, bridge, session_path: Pat
         'original_request_sha256':original_hashes['request'],
         'original_stage_path':str(stage_path.relative_to(root)),'original_stage_sha256':original_hashes['stage'],
         'restart_evidence_sha256':{phase:hashlib.sha256((run/(phase+'.json')).read_bytes()).hexdigest()
-                                  for phase in ('inspect-addin','stop-addin','open')},
+                                  for phase in ('inspect-addin','stop-addin',restored.get('adopted_open_evidence','open'))},
         'recovery_run':restored['recovery_run'],'original_outcome':'unknown_retained_not_claimed_unsent',
         'automatic_retry':False,'possible_additional_provider_usage':True,'source_rows_adopted':False}
+    if adopt_previous is not None:
+        audit['open_submission_sha256']=hashlib.sha256((run/'open.json.submission.json').read_bytes()).hexdigest()
+        audit['query_open_repeated']=False
     atomic_write_json(audit_path,audit)
     with closing(connect(root)) as con,con:
         if dict(con.execute('SELECT * FROM tasks WHERE task_id=?',(task_id,)).fetchone())!=task:

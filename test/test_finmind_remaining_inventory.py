@@ -1,7 +1,29 @@
 """Inventory resolves the owning row, never the latest observer as all history."""
 from datetime import UTC, datetime
+import sqlite3
 
 from scripts import audit_finmind_remaining as audit
+
+
+def test_unseeded_native_catalog_row_is_unknown_work_not_finished(monkeypatch, tmp_path):
+    name = 'TaiwanStockDayTradingBorrowingFeeRate'
+    monkeypatch.setattr(audit, 'registry', lambda: {name: {'primary_owner': 'complement',
+        'query_shape': 'whole_market_history', 'configured_first_date': '2015-06-01'}})
+    monkeypatch.setattr(audit, 'build_finmind_public_status', lambda *a, **kw: {
+        'datasets': [{'id': name, 'state': 'complete', 'rows': 0}], 'acquisition': {}, 'quota': {}})
+    monkeypatch.setattr(audit, 'build_finmind_workload', lambda *a: {
+        'datasets': [{'dataset': name, 'current_plan_requests': 0, 'candidate_requests': 0}],
+        'summary': {'current_plan_requests': 0}})
+    queue = tmp_path / 'data_finmind/complement/queue.sqlite3'
+    queue.parent.mkdir(parents=True)
+    with sqlite3.connect(queue) as conn:
+        conn.execute('CREATE TABLE tasks(dataset TEXT PRIMARY KEY)')
+    before = queue.read_bytes()
+    result = audit.inventory(tmp_path, datetime(2026, 11, 11, tzinfo=UTC))['datasets'][0]
+    assert result['state'] == 'awaiting_owner_seeding'
+    assert result['remaining_api_calls'] is None and result['call_estimate_state'] == 'unknown'
+    assert result['native_owner_has_tasks'] is False
+    assert queue.read_bytes() == before
 
 
 def test_inventory_deduplicates_catalog_and_selects_canonical_owner(monkeypatch, tmp_path):
@@ -33,7 +55,10 @@ def test_inventory_deduplicates_catalog_and_selects_canonical_owner(monkeypatch,
     assert result['provider_calls'] == 0 and result['queue_writes'] == 0
 
 
-def test_markdown_inventory_lists_exhausted_history_without_pending_calls(tmp_path):
+def test_markdown_inventory_lists_exhausted_history_without_pending_calls(tmp_path, monkeypatch):
+    import downloader.artifact_io as artifact_io
+    monkeypatch.setattr(artifact_io, '_sync_parent', lambda *_: (_ for _ in ()).throw(
+        AssertionError('reconstructible inventory report must not flush source/storage journals')))
     row = {'dataset': 'UKStockPrice', 'configured_first_date': '1900-01-01',
            'first_observed_date': '2014-11-04', 'last_observed_date': '2026-09-29',
            'rows': 311539, 'pending_queued_tasks': 0, 'unseeded_candidates': 0,

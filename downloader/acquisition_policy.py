@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SNAPSHOT = ROOT / "artifacts/live/data_monitor/public_status.json"
 POLICY_VERSION = 1
 MAX_SNAPSHOT_AGE_SECONDS = 900
-FACT_IDENTITY = "instrument_episode|venue|event_time|grain|field|adjustment|currency|unit|revision"
+FACT_IDENTITY = "instrument_episode|venue|event_time|session_or_coverage|grain|field|adjustment|currency|unit|revision"
 SECONDARY_ENDPOINTS = {"finmind:sponsor:TaiwanStockPrice", "finlab:price:收盤價"}
 # These are projections of existing canonical workers, not substitute datasets.
 # A missing owner still vetoes; no projection is allowed to certify its owner.
@@ -68,6 +68,10 @@ def source_admission_class(source: Mapping[str, Any]) -> str:
         return "reference_not_work"
     if (name.startswith("tw-public:provisional-feature:") or
             name == "tw-public:provisional_macro_feature_events"):
+        return "quality_only_values_already_observed"
+    economic = source.get("economic_history") or {}
+    if (name.startswith("economic:moi:") and economic.get("requested_archive_acquired") is True
+            and (economic.get("rejected_rows") or economic.get("suspicious_transaction_dates"))):
         return "quality_only_values_already_observed"
     if source.get("acquisition_enabled") is False:
         return "disabled_not_acquired"

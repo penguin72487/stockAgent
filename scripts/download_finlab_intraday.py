@@ -97,6 +97,13 @@ def _priority_scope_wait(root: Path, key: str, day: date, *, now: datetime,
 def _checked_this_cycle(path: Path, field: str, now: datetime) -> bool:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return _attempt_checked_this_cycle(payload, field, now)
+
+
+def _attempt_checked_this_cycle(payload: dict, field: str, now: datetime) -> bool:
+    try:
         checked = datetime.fromisoformat(payload[field])
         this_cycle = checked.tzinfo is not None and checked.astimezone(UTC) >= quota_cycle_start(now)
         if this_cycle and (payload.get("provider_code") == "request_conflict"
@@ -108,7 +115,7 @@ def _checked_this_cycle(path: Path, field: str, now: datetime) -> bool:
             retry = datetime.fromisoformat(payload.get("retry_at_utc") or (checked + timedelta(seconds=60)).isoformat())
             return retry.tzinfo is None or now < retry
         return this_cycle
-    except (OSError, ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError):
         return False
 
 
@@ -383,7 +390,7 @@ def _transport_metrics() -> dict:
     return utils.requests.metrics() if isinstance(utils.requests, WorkerHTTPTransport) else {}
 
 
-def missing_window_dates(exc: Exception, days: list[date]) -> set[date] | None:
+def missing_window_dates(exc: Exception, days: list[date], *, bounded_futures_range=False) -> set[date] | None:
     """Use only an explicit, bounded SDK missing-date list; never guess dates.
 
     The SDK renders the provider's ``missing_dates`` as a Python list. Parse
@@ -400,9 +407,95 @@ def missing_window_dates(exc: Exception, days: list[date]) -> set[date] | None:
             return None
         parsed = {date.fromisoformat(value) for value in values
                   if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)}
-        return parsed if len(parsed) == len(values) and parsed <= set(days) else None
+        if len(parsed) != len(values):
+            return None
+        requested = set(days)
+        if bounded_futures_range:
+            # A range error may mention a skipped weekend. Preserve any
+            # requested missing dates and leave the remaining dates to retry.
+            start, end = min(days), max(days)
+            if all(start <= day <= end and day.weekday() >= 5 for day in parsed - requested):
+                return parsed & requested
+        return parsed if parsed <= requested else None
     except (ValueError, TypeError, SyntaxError):
         return None
+
+
+def _validated_range_parts(frame, key: str, days: list[date]):
+    """Validate all returned dates and units before publishing any partition."""
+    attrs = source_attrs(frame)
+    frame = to_polars(frame)
+    if "trade_date" not in frame.columns:
+        raise ValueError("intraday range lacks trade dates")
+    dates = date_column(frame)
+    if dates.null_count() or not dates.is_in(days).all():
+        raise ValueError("intraday range contains unexpected trade dates")
+    partition_key = "__finlab_partition_day"
+    while partition_key in frame.columns:
+        partition_key += "_"
+    grouped = frame.with_columns(dates.alias(partition_key)).partition_by(
+        partition_key, as_dict=True, maintain_order=True)
+    partitions = []
+    for day in days:
+        part = grouped.get((day,))
+        part = part.drop(partition_key) if part is not None else frame.head(0)
+        part_attrs = dict(attrs)
+        for field in ("closed_dates", "no_trade_dates"):
+            if field in part_attrs:
+                part_attrs[field] = [value for value in part_attrs[field] if str(value) == day.isoformat()]
+        _validate_frame(part, key, day, attrs=part_attrs)
+        partitions.append((day, part, part_attrs))
+    return partitions
+
+
+def fetch_futures_range(root: Path, key: str, days: list[date]) -> dict[str, dict]:
+    """One exact-month owner request, with closed day-level evidence semantics."""
+    from finlab import data
+    from downloader.provider_priority import _finlab_futures_partition
+    from stockagent.data.finlab_futures_sdk import validate_futures_range_days
+
+    days = validate_futures_range_days(days)
+    for day in days:
+        _finlab_futures_partition({'dataset': key, 'partition': day.isoformat()})
+    try:
+        _futures_workspace_objects(root, key)
+    except (SnapshotError, OSError, ValueError) as exc:
+        raise FuturesWorkspaceUnavailableBeforeSource() from exc
+    try:
+        frame = data.get(key, start=days[0].isoformat(), end=days[-1].isoformat(),
+                         force_download=False, progress='silent')
+        partitions = _validated_range_parts(frame, key, days)
+    except Exception as exc:
+        reason = intraday_failure_category(exc)
+        missing = missing_window_dates(exc, days, bounded_futures_range=True) if reason == 'partition_not_ready' else None
+        return {day.isoformat(): {'failure': record_failed_partition(root, key, day, exc)
+                if reason in {'authentication_failed', 'quota_exhausted', 'source_rate_limited'}
+                or missing is not None and day in missing
+                else record_futures_window_single_retry(root, key, day, reason)} for day in days}
+
+    outcomes = {}
+    for day, part, attrs in partitions:
+        try:
+            receipt = persist_partition_frame(root, key, day, part, attrs=attrs, futures_workspace=True)
+            outcomes[day.isoformat()] = {'status': receipt['status']}
+        except (SnapshotError, OSError, ValueError):
+            # The request already happened. Retain earlier immutable receipts,
+            # and let the parent recover an interrupted publication by date.
+            break
+    return outcomes
+
+
+def record_futures_window_single_retry(root: Path, key: str, day: date, reason: str) -> str:
+    from downloader.artifact_io import atomic_write_json
+
+    _, attempt = _partition_paths(root, key, day)
+    observed = datetime.now(UTC)
+    atomic_write_json(attempt, {'dataset': key, 'trade_date': day.isoformat(),
+        'status': 'provider_error', 'provider_code': 'futures_window_single_retry',
+        'attempted_at_utc': observed.isoformat(), 'window_failure_classification': reason,
+        'retry_at_utc': (observed + timedelta(seconds=60)).isoformat(),
+        'cycle_attempts': 1, 'message_retained': False})
+    return 'provider_error'
 
 
 def fetch_partitions(root: Path, key: str, days: list[date], *, now: datetime,
@@ -439,31 +532,7 @@ def fetch_partitions(root: Path, key: str, days: list[date], *, now: datetime,
             source_seconds += time.monotonic() - started
         started = time.monotonic()
         try:
-            attrs = source_attrs(frame)
-            frame = to_polars(frame)
-            if "trade_date" not in frame.columns:
-                raise ValueError("intraday range lacks trade dates")
-            dates = date_column(frame)
-            if dates.null_count() or not dates.is_in(days).all():
-                raise ValueError("intraday range contains unexpected trade dates")
-            partition_key = "__finlab_partition_day"
-            while partition_key in frame.columns:
-                partition_key += "_"
-            grouped = frame.with_columns(dates.alias(partition_key)).partition_by(
-                partition_key, as_dict=True, maintain_order=True)
-            partitions = []
-            for day in days:
-                part = grouped.get((day,))
-                part = part.drop(partition_key) if part is not None else frame.head(0)
-                part_attrs = dict(attrs)
-                for field in ("closed_dates", "no_trade_dates"):
-                    if field in part_attrs:
-                        # Canonical per-day Parquet metadata must not depend
-                        # on which neighbouring dates shared the SDK window.
-                        part_attrs[field] = [value for value in part_attrs[field] if str(value) == day.isoformat()]
-                _validate_frame(part, key, day, attrs=part_attrs)  # Validate the full range before any commit.
-                partitions.append((day, part, part_attrs))
-            for day, part, part_attrs in partitions:
+            for day, part, part_attrs in _validated_range_parts(frame, key, days):
                 receipt = persist_partition_frame(root, key, day, part, reference_root=reference_root, attrs=part_attrs)
                 outcomes.append({"trade_date": day.isoformat(), "receipt": receipt})
         finally:
@@ -646,6 +715,10 @@ def _task_days(start: date, end: date) -> list[date]:
 
 def sync(root: Path, *, start: date, end: date, limit: int,
          reserve_mb: float, now: datetime) -> dict:
+    from stockagent.data.finlab_plan_access import account_plan
+
+    if account_plan(root, now) == "free" and not (start == end == date(2026, 6, 1)):
+        return {"state": "free_plan_scope_limited", "provider_calls": 0}
     if not credential_available():
         raise RuntimeError("no usable FinLab session")
     discovered = json.loads((root / "catalog/discovery.json").read_text(encoding="utf-8"))

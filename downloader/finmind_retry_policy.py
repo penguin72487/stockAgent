@@ -18,7 +18,8 @@ from typing import Any
 CONTRACT_VERSION = 1
 EXHAUSTED = 'retry_exhausted'
 COOLDOWNS = frozenset({'rate_limited', 'ip_banned', 'invalid_token', 'not_entitled',
-                       'local_traffic_busy', 'local_traffic_unavailable'})
+                       'local_traffic_busy', 'local_traffic_unavailable',
+                       'object_disk_guard', 'source_write_headroom'})
 CONFIG = Path(__file__).resolve().parents[1] / 'configs/finmind_retry_policy.json'
 
 
@@ -165,21 +166,30 @@ def reopen(conn: sqlite3.Connection, datasets: tuple[str, ...], now: datetime) -
     """Explicit operator action only; retained evidence survives the new cycle."""
     if not datasets:
         raise ValueError('retry_reopen_requires_dataset_scope')
+    keys = [row for dataset in sorted(set(datasets)) for row in conn.execute(
+        'SELECT dataset,data_id,partition FROM tasks WHERE dataset=? AND state=?', (dataset, EXHAUSTED))]
+    return reopen_keys(conn, keys, now)
+
+
+def reopen_keys(conn: sqlite3.Connection, keys, now: datetime, *, repair: str | None = None) -> int:
     stamp, changed = now.astimezone(UTC).isoformat(), 0
-    for dataset in sorted(set(datasets)):
-        for identifier, partition, cycle, failures in conn.execute(
-            'SELECT t.data_id,t.partition,r.cycle,r.failures FROM tasks t JOIN finmind_task_retries r '
-            'USING(dataset,data_id,partition) WHERE t.dataset=? AND t.state=?', (dataset, EXHAUSTED)).fetchall():
-            key = (dataset, identifier, partition)
-            conn.execute('INSERT INTO finmind_retry_events VALUES (?,?,?,?,?,?,?)',
-                         (*key, cycle, 'operator_reopened', stamp, json.dumps({'prior_failures': failures})))
-            conn.execute('UPDATE finmind_task_retries SET cycle=cycle+1,failures=0,first_failure_at_utc=NULL,'
-                         'last_failure_at_utc=NULL,exhausted_at_utc=NULL WHERE dataset=? AND data_id=? AND partition=?', key)
-            # Retain the source error so the canonical worker forces a full
-            # refetch, never an empty tail falsely repairing old nonempty data.
-            conn.execute("UPDATE tasks SET state='failed',next_attempt_at_utc=? "
-                         'WHERE dataset=? AND data_id=? AND partition=?', (stamp, *key))
-            changed += 1
+    for key in dict.fromkeys(keys):
+        row = conn.execute('SELECT r.cycle,r.failures FROM tasks t JOIN finmind_task_retries r '
+                           'USING(dataset,data_id,partition) WHERE t.dataset=? AND t.data_id=? '
+                           'AND t.partition=? AND t.state=?', (*key, EXHAUSTED)).fetchone()
+        if row is None:
+            continue
+        evidence = {'prior_failures': row[1]}
+        if repair:
+            evidence['repair'] = repair
+        conn.execute('INSERT INTO finmind_retry_events VALUES (?,?,?,?,?,?,?)',
+                     (*key, row[0], 'repair_reopened' if repair else 'operator_reopened', stamp, json.dumps(evidence)))
+        conn.execute('UPDATE finmind_task_retries SET cycle=cycle+1,failures=0,first_failure_at_utc=NULL,'
+                     'last_failure_at_utc=NULL,exhausted_at_utc=NULL WHERE dataset=? AND data_id=? AND partition=?', key)
+        # Keep the original error so dispatch chooses the repaired path.
+        conn.execute("UPDATE tasks SET state='failed',next_attempt_at_utc=? "
+                     'WHERE dataset=? AND data_id=? AND partition=?', (stamp, *key))
+        changed += 1
     return changed
 
 

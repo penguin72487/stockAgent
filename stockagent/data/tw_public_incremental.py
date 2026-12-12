@@ -12,13 +12,14 @@ import hashlib
 import io
 import json
 from pathlib import Path
-import re
 
 import numpy as np
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet, read_parquet_schema as read_source_parquet_schema
+from stockagent.data.working_parquet import source_name
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
+from stockagent.data import parquet_io as pq
 
 CONTRACT = "tw_public_exact_dated_source_partitions_v1"
 SOURCE_SESSION_COLUMNS = {f"{name}.parquet": ("date", "iso", False) for name in (
@@ -51,32 +52,15 @@ SEMANTIC_SESSION_SOURCES = frozenset(SEMANTIC_SOURCE_COLUMNS) | {
     TPEX_SHORTING_SOURCE, TPEX_TRANSFER_SOURCE,
 }
 DATED_SOURCES = frozenset(SOURCE_SESSION_COLUMNS) | SEMANTIC_SESSION_SOURCES
-# Audited against the complete feature-reader implementation, its local
-# semantic dependencies and Polars version below. Full raw receipts remain
-# part of the publication contract. Any code/library drift disables this
-# proof until the source-reader audit is repeated and the identity renewed.
-NON_FEATURE_SOURCES = frozenset({
-    "tpex_api_mopsfin_t187ap02_o.parquet",
-    "tpex_api_mopsfin_t187ap13_o.parquet",
-    "tpex_api_mopsfin_t187ap31_o.parquet",
-    "tpex_api_tpex_3insti_qfii.parquet",
-    "tpex_api_tpex_3insti_qfii_industry.parquet",
-    "tpex_api_tpex200_constituents.parquet",
-    "tpex_api_tpex50_constituents.parquet",
-    "tpex_api_tpex_index_consti.parquet",
-    "tpex_api_tpex_margin_trading_margin_mark.parquet",
-    "tpex_api_tpex_margin_trading_margin_used.parquet",
-    "tpex_api_tpex_margin_trading_short_sell.parquet",
-    "tpex_api_tpex_short_sell.parquet",
-    "tpex_api_tphd_constituents.parquet",
-})
-NON_FEATURE_CONSUMPTION_PROOF = "6295e7fbd322f661eb90cec90cdebccd66050c4279c1adbb9902bb0843fa8b67"
+NON_FEATURE_CONSUMPTION_PROOF = "tw_public_declared_feature_sources_v2"
 MAX_SESSION_ROWS = 250_000
 MAX_CACHED_ROW_GROUPS = 16_384
 PHYSICAL_PREFIX_CONTRACT = "tw_public_verified_parquet_groups_v1"
 
 
 def _generation(path):
+    from stockagent.data.partitioned_parquet import resolve_source
+    path = resolve_source(path)
     info = path.stat()
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
@@ -86,30 +70,16 @@ def implementation_sha256():
 
 
 def proven_non_feature_sources():
-    """Return audited exclusions only for the exact reader implementation."""
-    root = Path(__file__).parent
-    try:
-        code = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in (
-            "tw_public_features.py", "tw_delisting_rules.py", "tw_security.py",
-            "partitioned_parquet.py")}
-        code["live/market_status.py"] = hashlib.sha256(
-            (root.parent / "live" / "market_status.py").read_bytes()
-        ).hexdigest()
-        # The proof value cannot hash itself. Normalize only that one literal;
-        # edits anywhere else in this planner invalidate the audit as well.
-        planner = Path(__file__).read_text(encoding="utf-8")
-        normalized, replacements = re.subn(
-            r'^NON_FEATURE_CONSUMPTION_PROOF = "[0-9a-f]{64}"$',
-            'NON_FEATURE_CONSUMPTION_PROOF = "<proof>"', planner, flags=re.MULTILINE,
-        )
-        if replacements != 1:
-            return frozenset()
-        code["tw_public_incremental.py"] = hashlib.sha256(normalized.encode()).hexdigest()
-    except (OSError, UnicodeError):
-        return frozenset()
-    identity = hashlib.sha256(json.dumps({"code": code, "polars": pl.__version__},
-                                        sort_keys=True).encode()).hexdigest()
-    return NON_FEATURE_SOURCES if identity == NON_FEATURE_CONSUMPTION_PROOF else frozenset()
+    """Use the canonical reader's enforced scope, not a frozen source-code hash.
+
+    Output reuse still requires the exact loaded implementation and output SHA;
+    the scope proves only that these raw table mutations cannot affect values.
+    """
+    from stockagent.data.tw_public_features import FEATURE_SOURCE_READ_SCOPE, RECEIPT_ONLY_FEATURE_SOURCES
+
+    if FEATURE_SOURCE_READ_SCOPE == NON_FEATURE_CONSUMPTION_PROOF:
+        return RECEIPT_ONLY_FEATURE_SOURCES
+    return frozenset()
 
 
 class _HashSink(io.RawIOBase):
@@ -141,6 +111,22 @@ def _encoded_row_groups(path, parquet):
     statistics to certify that an unparsed row belongs to a particular day.
     External column files and unbounded group inventories use the full scanner.
     """
+    snapshot = getattr(parquet, 'source', None)
+    if snapshot is not None and snapshot.manifest is not None:
+        groups = []
+        # The snapshot already verified every member's complete byte SHA.
+        # Bind row groups to that proof instead of hashing all compressed
+        # history again on each incremental publication.
+        for proof, footer in zip(snapshot.manifest['members'], snapshot.member_footers, strict=True):
+            for index in range(footer.num_row_groups):
+                group = footer.row_group(index)
+                identity = {'member_sha256':proof['sha256'], 'group_index':index, 'rows':group.num_rows}
+                groups.append({'sha256':hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest(),
+                               'rows':group.num_rows})
+        if len(groups) > MAX_CACHED_ROW_GROUPS:
+            raise ValueError('row-group proof inventory exceeds bound')
+        snapshot.verify()
+        return groups, 0
     metadata = parquet.metadata
     if metadata.num_row_groups > MAX_CACHED_ROW_GROUPS:
         raise ValueError("row-group proof inventory exceeds bound")
@@ -300,9 +286,9 @@ def _notice_feature_session_fingerprints(path: Path) -> dict:
         _optional_num_expr, _snapshot_date_expr, _symbol_expr,
     )
 
-    symbol_col, close_col, pe_col = SEMANTIC_SOURCE_COLUMNS[path.name]
+    symbol_col, close_col, pe_col = SEMANTIC_SOURCE_COLUMNS[source_name(path)]
     before = _generation(path)
-    frame = pl.read_parquet(path)
+    frame = read_source_parquet(path)
     if frame.is_empty():
         projected = pl.DataFrame(schema={
             "date": pl.Date, "symbol": pl.String,
@@ -327,7 +313,22 @@ def _notice_feature_session_fingerprints(path: Path) -> dict:
     return proof
 
 
-def _tpex_shorting_feature_session_fingerprints(path: Path, *, source_sha256: str) -> dict:
+def _verify_captured_source(path, source_sha256=None, source_identity=None):
+    if source_identity is not None:
+        from stockagent.data.parquet_lineage import ParquetLineage
+        with ParquetLineage(path) as source:
+            if source_sha256 is not None or source.identity != source_identity:
+                raise ValueError('source differs from its captured byte lineage')
+    else:
+        digest = hashlib.sha256()
+        with path.open('rb') as stream:
+            for chunk in iter(lambda:stream.read(1024*1024),b''):
+                digest.update(chunk)
+        if digest.hexdigest() != source_sha256:
+            raise ValueError('source does not match its captured byte receipt')
+
+
+def _tpex_shorting_feature_session_fingerprints(path: Path, *, source_sha256=None, source_identity=None) -> dict:
     """Prove the exact TPEx shorting rows visible to the feature builder.
 
     The declared day and observation clock are interpreted by the same
@@ -339,13 +340,8 @@ def _tpex_shorting_feature_session_fingerprints(path: Path, *, source_sha256: st
     )
 
     before = _generation(path)
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    if digest.hexdigest() != source_sha256:
-        raise ValueError("TPEx shorting source does not match its captured receipt")
-    schema = pl.read_parquet_schema(path)
+    _verify_captured_source(path, source_sha256, source_identity)
+    schema = read_source_parquet_schema(path)
     columns = set(schema)
     required = {
         "SaleAvailableVolumes", "SecuritiesBorrowingBalanceOfTheMarketDay",
@@ -359,7 +355,7 @@ def _tpex_shorting_feature_session_fingerprints(path: Path, *, source_sha256: st
         "SaleAvailableVolumes", "SecuritiesBorrowingBalanceOfTheMarketDay",
         "AvailableVolumesForSBLShortSale",
     } & columns
-    frame = pl.read_parquet(path, columns=sorted(needed))
+    frame = read_source_parquet(path, columns=sorted(needed))
     if frame.is_empty():
         projected = pl.DataFrame(schema={
             "date": pl.Date, "symbol": pl.String,
@@ -386,7 +382,7 @@ def _tpex_shorting_feature_session_fingerprints(path: Path, *, source_sha256: st
     return proof
 
 
-def _tpex_transfer_feature_session_fingerprints(path: Path, *, source_sha256: str) -> dict:
+def _tpex_transfer_feature_session_fingerprints(path: Path, *, source_sha256=None, source_identity=None) -> dict:
     """Certify the ordered inputs to the canonical insider-transfer aggregation.
 
     The input rows are projected with the builder's expressions before its
@@ -400,13 +396,8 @@ def _tpex_transfer_feature_session_fingerprints(path: Path, *, source_sha256: st
     )
 
     before = _generation(path)
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    if digest.hexdigest() != source_sha256:
-        raise ValueError("TPEx transfer source does not match its captured receipt")
-    frame = pl.read_parquet(path)
+    _verify_captured_source(path, source_sha256, source_identity)
+    frame = read_source_parquet(path)
     shares_column = "預定轉讓方式及股數-轉讓股數"
     if shares_column not in frame.columns:
         raise ValueError("TPEx transfer feature column is missing")
@@ -494,6 +485,19 @@ def _fingerprint_batches(schema, batches, *, date_column="date", date_format="is
             "session_clock": {"column": date_column, "format": date_format, "ignore_null": ignore_null_dates}}
 
 
+def _source_binding(receipt: dict) -> dict:
+    # A published manifest pins an ordered, verified byte lineage. That is a
+    # different proof type from the original digest of one legacy file.
+    if isinstance(receipt, dict) and isinstance(receipt.get('name'), str):
+        if 'source' in receipt:
+            lineage = receipt['source']
+            if isinstance(lineage, dict) and lineage and 'sha256' not in receipt:
+                return {'source_byte_lineage': lineage}
+        elif isinstance(sha256 := receipt.get('sha256'), str) and sha256:
+            return {'source_sha256': sha256}
+    raise ValueError('invalid dated-source receipt binding')
+
+
 def capture_partitions(root: Path, receipts: list[dict], previous: dict | None) -> dict:
     from stockagent.data.tw_public_features import _feature_implementation_sha256
 
@@ -512,31 +516,40 @@ def capture_partitions(root: Path, receipts: list[dict], previous: dict | None) 
             continue
         old = prior.get(name, {})
         old = old if isinstance(old, dict) else {}
-        if (old.get("source_sha256") == receipt["sha256"] and "sessions" in old
+        binding = _source_binding(receipt)
+        if (all(old.get(key) == value for key,value in binding.items()) and "sessions" in old
                 and (name not in SEMANTIC_SESSION_SOURCES
                      or old.get("semantic_feature_implementation_sha256") == feature_identity)):
             sources[name] = old
             reused += 1
             continue
         try:
+            path = root / name
+            if 'source' in receipt:
+                # Pass the selected generation to the proof reader. A
+                # working reference can advance independently of this read.
+                from stockagent.data.partitioned_parquet import resolve_source
+                path = resolve_source(path)
+                if name not in {TPEX_SHORTING_SOURCE, TPEX_TRANSFER_SOURCE}:
+                    _verify_captured_source(path, source_identity=receipt['source'])
             if name == TPEX_SHORTING_SOURCE:
                 proof = _tpex_shorting_feature_session_fingerprints(
-                    root / name, source_sha256=receipt["sha256"])
+                    path, source_sha256=receipt.get('sha256'), source_identity=receipt.get('source'))
             elif name == TPEX_TRANSFER_SOURCE:
                 proof = _tpex_transfer_feature_session_fingerprints(
-                    root / name, source_sha256=receipt["sha256"])
+                    path, source_sha256=receipt.get('sha256'), source_identity=receipt.get('source'))
             elif name in SEMANTIC_SESSION_SOURCES:
-                proof = _notice_feature_session_fingerprints(root / name)
+                proof = _notice_feature_session_fingerprints(path)
             else:
                 column, fmt, ignore_null = SOURCE_SESSION_COLUMNS[name]
-                proof = session_fingerprints(root / name, date_column=column,
+                proof = session_fingerprints(path, date_column=column,
                                              date_format=fmt, ignore_null_dates=ignore_null,
                                              previous=old, capture_physical=True)
         except (OSError, ValueError, pa.ArrowException, pl.exceptions.PolarsError) as exc:
             proof = {"unsupported": type(exc).__name__}
         if name in SEMANTIC_SESSION_SOURCES:
             proof["semantic_feature_implementation_sha256"] = feature_identity
-        sources[name] = {"source_sha256": receipt["sha256"], **proof}
+        sources[name] = {**binding, **proof}
         scanned += 1
     return {"contract": CONTRACT, "implementation_sha256": implementation_sha256(),
             "arrow_version": pa.__version__, "sources": sources,
@@ -550,40 +563,57 @@ def affected_start(previous_summary: dict, receipts: list[dict], current: dict,
     old = previous_summary.get("input_partitions", {})
     old = old if isinstance(old, dict) else {}
     old_rows = previous_summary.get("source_receipts", [])
-    if not isinstance(old_rows, list) or any(not isinstance(row, dict) or not isinstance(row.get("name"), str)
-                                           or not isinstance(row.get("sha256"), str) for row in old_rows):
-        old_rows = []
-    old_receipts = {row["name"]: row["sha256"] for row in old_rows}
-    new_receipts = {row["name"]: row["sha256"] for row in receipts}
+    try:
+        if not isinstance(old_rows, list):
+            raise ValueError("source receipts must be a list")
+        old_receipts = {row['name']: _source_binding(row) for row in old_rows}
+        new_receipts = {row['name']: _source_binding(row) for row in receipts}
+    except (TypeError, KeyError, ValueError):
+        return None, {"contract": CONTRACT, "changed_sources": [], "affected_source_sessions": {},
+                      "mode": "full", "reason": "invalid_source_receipts"}
     changed = sorted(name for name in new_receipts if old_receipts.get(name) != new_receipts[name])
     plan = {"contract": CONTRACT, "changed_sources": changed, "affected_source_sessions": {}}
 
     def reject(reason):
         return None, {**plan, "mode": "full", "reason": reason}
 
-    if len(old_receipts) != len(old_rows):
+    if len(old_receipts) != len(old_rows) or len(new_receipts) != len(receipts):
         return reject("duplicate_source_receipts")
-    if not old or any(old.get(key) != current.get(key) for key in (
-        "contract", "implementation_sha256", "arrow_version")):
-        return reject("partition_bootstrap_or_implementation_changed")
     if old_receipts.keys() != new_receipts.keys():
         return reject("source_membership_changed")
-    non_feature = set(changed) - DATED_SOURCES
+    try:
+        old_end = date.fromisoformat(previous_summary["requested_end_date"])
+    except (KeyError, TypeError, ValueError):
+        return reject("previous_completed_session_missing")
+    if end_date < old_end:
+        return reject("requested_history_truncated")
+    dated_changed = set(changed) & DATED_SOURCES
+    non_feature = set(changed) - dated_changed
     if non_feature and not non_feature <= proven_non_feature_sources():
         return reject("non_dated_or_global_dependency_changed")
     if non_feature:
         plan["non_feature_sources"] = sorted(non_feature)
         plan["non_feature_consumption_proof"] = NON_FEATURE_CONSUMPTION_PROOF
+    # No dated input changed: only the raw inventory receipts need rebinding.
+    # A previous partition-proof version is irrelevant in this one case. The
+    # caller still verifies the feature implementation, output, ABI and dates.
+    if non_feature and not dated_changed and end_date == old_end:
+        return None, {**plan, "mode": "non_feature_sources_only",
+                      "reason": "guarded_receipt_only_sources_changed"}
+    if not old or any(old.get(key) != current.get(key) for key in (
+        "contract", "implementation_sha256", "arrow_version")):
+        return reject("partition_bootstrap_or_implementation_changed")
     affected = []
-    for name in sorted(set(changed) & DATED_SOURCES):
-        old_sources = old.get("sources", {})
-        if not isinstance(old_sources, dict):
+    old_sources = old.get("sources", {})
+    current_sources = current.get("sources", {})
+    for name in sorted(dated_changed):
+        if not isinstance(old_sources, dict) or not isinstance(current_sources, dict):
             return reject("source_partition_proof_missing_or_schema_changed")
-        before, after = old_sources.get(name, {}), current["sources"].get(name, {})
+        before, after = old_sources.get(name, {}), current_sources.get(name, {})
         if not isinstance(before, dict) or not isinstance(after, dict):
             return reject("source_partition_proof_missing_or_schema_changed")
-        if (before.get("source_sha256") != old_receipts[name]
-                or after.get("source_sha256") != new_receipts[name]
+        if (any(before.get(key) != value for key, value in old_receipts[name].items())
+                or any(after.get(key) != value for key, value in new_receipts[name].items())
                 or not isinstance(before.get("sessions"), dict) or not isinstance(after.get("sessions"), dict)
                 or (name in SEMANTIC_SESSION_SOURCES
                     and before.get("semantic_feature_implementation_sha256")
@@ -598,16 +628,8 @@ def affected_start(previous_summary: dict, receipts: list[dict], current: dict,
         except (TypeError, ValueError):
             return reject("source_partition_dates_invalid")
         plan["affected_source_sessions"][name] = days
-    try:
-        old_end = date.fromisoformat(previous_summary["requested_end_date"])
-    except (KeyError, TypeError, ValueError):
-        return reject("previous_completed_session_missing")
-    if end_date < old_end:
-        return reject("requested_history_truncated")
-    if non_feature and not (set(changed) & DATED_SOURCES) and end_date == old_end:
-        return None, {**plan, "mode": "non_feature_sources_only"}
-    semantic_changed = set(changed) & SEMANTIC_SESSION_SOURCES
-    if (semantic_changed and not ((set(changed) & DATED_SOURCES) - semantic_changed)
+    semantic_changed = dated_changed & SEMANTIC_SESSION_SOURCES
+    if (semantic_changed and dated_changed == semantic_changed
             and end_date == old_end and all(day > end_date for day in affected)):
         # The canonical semantic projections have no changed rows visible by the
         # completed end date. Session mapping can only move availability later.

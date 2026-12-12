@@ -197,6 +197,8 @@ public static class TejBridgeNative {
             case "vendor_source_table_unresolved":expected="Cannot find table 0.";break;
             case "vendor_source_dns_resolution_failed":
                 expected="MySql:request error : The remote name could not be resolved: 'pro-119.tej.com.tw'";break;
+            case "vendor_source_metadata_http_503":
+                expected="MySql:request error : The remote server returned an error: (503) Server Unavailable.";break;
             default:throw new Exception("Unreviewed runtime code; no acknowledgement");
         }
         IntPtr r=new IntPtr(root),d=new IntPtr(dialog),b=new IntPtr(button);uint rp,dp,bp;
@@ -207,6 +209,8 @@ public static class TejBridgeNative {
             throw new Exception("Exact owned runtime modal/control required");
         var name=new StringBuilder(256);GetClassNameW(d,name,256);
         if(name.ToString()!="#32770")throw new Exception("Unreviewed runtime modal class");
+        if(code=="vendor_source_metadata_http_503"&&Text(dialog)!="TEJProConnector")
+            throw new Exception("Unreviewed metadata service notice title");
         int matching=0;
         foreach(long child in Children(dialog,"Static")) {
             string caption=Text(child);
@@ -1647,9 +1651,11 @@ try {
         $knownMessage=@{
             'vendor_mysql_allocation_failed'='MySql:malloc';
             'vendor_source_table_unresolved'='Cannot find table 0.';
-            'vendor_source_dns_resolution_failed'="MySql:request error : The remote name could not be resolved: 'pro-119.tej.com.tw'"
+            'vendor_source_dns_resolution_failed'="MySql:request error : The remote name could not be resolved: 'pro-119.tej.com.tw'";
+            'vendor_source_metadata_http_503'='MySql:request error : The remote server returned an error: (503) Server Unavailable.'
         }[[string]$requestDoc.error_code]
         if([string]::IsNullOrEmpty($knownMessage) -or $texts.Count -ne 1 -or $texts[0].Current.Name -cne $knownMessage -or
+           ($requestDoc.error_code -ceq 'vendor_source_metadata_http_503' -and $notice.Current.Name -cne 'TEJProConnector') -or
            $buttons.Count -ne 1 -or $buttons[0].Current.Name -cne 'OK' -or -not $buttons[0].Current.IsEnabled){throw 'Unreviewed memory-error layout; nothing acknowledged'}
         if(-not [TejBridgeNative]::IsChild([IntPtr]$h,[IntPtr]$buttons[0].Current.NativeWindowHandle)){throw 'Wrong memory-error acknowledgement owner'}
         [TejBridgeNative]::AcknowledgeReviewedRuntimeDialog($ExpectedWindow,$h,$buttons[0].Current.NativeWindowHandle,[string]$requestDoc.error_code)
@@ -1782,7 +1788,7 @@ try {
             try{$i=[TejBridgeNative]::ExactComboIndex($ExpectedWindow,$h,$name)}catch{if([DateTime]::UtcNow -ge $deadline){throw}}
             if($i -ge 0){break};Start-Sleep -Milliseconds 250
         }while([DateTime]::UtcNow -lt $deadline)
-        if($i -lt 0){throw 'SOURCE_BINDING_BEFORE_QUERY: catalog binding unavailable; selection not sent'}
+        if($i -lt 0){throw ('SOURCE_BINDING_BEFORE_QUERY: catalog binding unavailable; selection not sent; expected='+$name+'; count='+(Message $h 0x146))}
         if((Message $h 0x147) -eq $i -and -not $notifyEvenIfSelected){return}
         if([TejBridgeNative]::Dialogs($ExpectedWindow).Count -ne 0 -or
            -not [TejBridgeNative]::IsWindowEnabled([IntPtr]$ExpectedWindow) -or
@@ -1801,14 +1807,15 @@ try {
         throw 'SOURCE_BINDING_BEFORE_QUERY: catalog selection unresolved; notification never repeated'
     }
     function Prepare-SourceBinding {
-        # An unchanged parent can have lost its dependent menu after a vendor
-        # metadata refresh. Re-notify that exact parent once, not the Preview.
+        # An unchanged parent can retain an empty OR stale nonempty dependent
+        # menu after a vendor metadata refresh. Only a native exact-name miss
+        # permits re-notifying that same selected parent once, not the Preview.
         # A notification timeout exits immediately; never repeat that event.
         $pairs=@(@('Type',$requestDoc.type),@('SmartID',$requestDoc.smart_id),@('Data',$requestDoc.table))
         for($index=0;$index -lt $pairs.Count;$index++) {
             Verify-SourceSelectors
             $h=Control $source $pairs[$index][0] '*COMBOBOX*'
-            if($index -gt 0 -and (Message $h 0x146) -eq 0) {
+            if($index -gt 0 -and [TejBridgeNative]::ExactComboIndex($ExpectedWindow,$h,$pairs[$index][1]) -lt 0) {
                 $parentPair=$pairs[$index-1];$parent=Control $source $parentPair[0] '*COMBOBOX*'
                 if([TejBridgeNative]::SelectedComboText($ExpectedWindow,$parent) -ceq $parentPair[1]) {
                     Select-Combo $parent $parentPair[1] $true
@@ -2501,11 +2508,12 @@ try {
             $requestDoc.refresh_company_universe_once -eq $true
         # Historical option universes have repeatedly spent the entire 150 s
         # inside this single metadata callback while the vendor process was
-        # still consuming CPU. Probe a finite longer wait, only for this exact
-        # source/plan; all downloads and other selectors keep their old limit.
+        # still consuming CPU. Use one finite longer wait for the reviewed
+        # metadata or the exact same large-archive download binding.
         $universeNotificationTimeout=[uint32]150000
-        if($requestDoc.action -ceq 'plan' -and $requestDoc.type -ceq 'Option (ALL)' -and
-           $requestDoc.smart_id -ceq 'TEJ Derivatives'){$universeNotificationTimeout=[uint32]600000}
+        if($requestDoc.type -ceq 'Option (ALL)' -and $requestDoc.smart_id -ceq 'TEJ Derivatives' -and
+           ($requestDoc.action -ceq 'plan' -or ($requestDoc.action -ceq 'download' -and
+             $requestDoc.table -ceq 'Delisted Option(from 2026)'))){$universeNotificationTimeout=[uint32]600000}
         Select-Combo $sectorCombo 'ALL' $refreshUniverse $universeNotificationTimeout
         # NotifyBinding has acknowledged the full normal sector callback.
     }
@@ -2576,6 +2584,38 @@ try {
             $ownerRoot=[IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($Output))
             $intentDir=Join-Path $ownerRoot 'large_axis_capture_intents'
             $intentPath=Join-Path $intentDir ([string]$requestDoc.task_id+'.json')
+            # A current menu can grow after the observer arms from an older
+            # source sample. Publish the exact new sample first and allow one
+            # bounded local handoff. All source/count/claim checks below remain
+            # unchanged; no Preview or second desktop owner is introduced.
+            $countHandoff=$false
+            try {
+                if(Test-Path -LiteralPath $intentPath) {
+                    $handoffInfo=Get-Item -LiteralPath $intentPath
+                    if(-not $handoffInfo.PSIsContainer -and $handoffInfo.Length -le 65536 -and
+                       -not ($handoffInfo.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                        $handoff=Get-Content -LiteralPath $intentPath -Raw -Encoding UTF8|ConvertFrom-Json
+                        $countHandoff=($handoff.contract -ceq 'tej_large_company_axis_capture_once_v1' -and
+                            $handoff.task_id -ceq $requestDoc.task_id -and
+                            $handoff.prepared_request_sha256 -ceq (Get-FileHash -LiteralPath $Request).Hash.ToLowerInvariant() -and
+                            [long]$handoff.expected_count -ne $availableCompanyCount -and
+                            (Test-Path -LiteralPath ($Output+'.company-axis-sample.json')))
+                    }
+                }
+                if($countHandoff) {
+                    $handoffClock=[Diagnostics.Stopwatch]::StartNew()
+                    while($handoffClock.Elapsed.TotalSeconds -lt 20) {
+                        if(Test-Path -LiteralPath $intentPath) {
+                            $handoffInfo=Get-Item -LiteralPath $intentPath
+                            if($handoffInfo.PSIsContainer -or $handoffInfo.Length -gt 65536 -or
+                               ($handoffInfo.Attributes -band [IO.FileAttributes]::ReparsePoint)) { break }
+                            $handoff=Get-Content -LiteralPath $intentPath -Raw -Encoding UTF8|ConvertFrom-Json
+                            if([long]$handoff.expected_count -eq $availableCompanyCount) { break }
+                        }
+                        Start-Sleep -Milliseconds 200
+                    }
+                }
+            } catch {} # A failed handoff cannot relax the capture guard.
             if(Test-Path -LiteralPath $intentPath) {
                 $claimed=$false
                 try {
@@ -2705,6 +2745,21 @@ try {
                 $finiteDay=[DateTime]::ParseExact([string]$finiteIntent.date,'yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture)
                 $lower=[DateTime]::ParseExact([string]$requestDoc.start,'yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture)
                 $upper=[DateTime]::ParseExact([string]$requestDoc.end,'yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture)
+                $finiteBaseDate=($null -eq $finiteIntent.date_extension -and $finiteDay -ge $lower -and $finiteDay -le $upper)
+                $finiteArchiveDate=($finiteIntent.date_extension.contract -ceq 'tej_official_option_archive_date_extension_v1' -and
+                    $finiteIntent.date_extension.discovery_end -ceq [string]$requestDoc.end -and
+                    $finiteDay -gt $upper -and $finiteDay -lt $finiteCreated.UtcDateTime.AddHours(8).Date -and
+                    $requestDoc.action -ceq 'plan' -and $requestDoc.type -ceq 'Option (ALL)' -and
+                    $requestDoc.smart_id -ceq 'TEJ Derivatives' -and $requestDoc.table -cmatch '^Delisted Option\(from \d{4}\)$')
+                $finiteCompanyBinding=[string]$finiteIntent.company_binding
+                # A new menu can add unrelated contracts. Preserve the retained
+                # snapshot identity and independently require the exact requested
+                # Unicode labels twice in the live, owned list.
+                $finiteCountBinding=(($finiteCompanyBinding -ceq '' -and
+                    [long]$finiteIntent.expected_count -eq $availableCompanyCount) -or
+                    ($finiteCompanyBinding -ceq 'exact_native_company_labels_twice_v2' -and
+                    [long]$finiteIntent.expected_count -gt 150000 -and [long]$finiteIntent.expected_count -le 2000000 -and
+                    $availableCompanyCount -gt 150000 -and $availableCompanyCount -le 2000000))
                 if($finiteIntent.contract -cne 'tej_finite_company_date_axis_capture_once_v1' -or
                    $finiteIntent.task_id -cne $requestDoc.task_id -or $finiteIntent.type -cne $requestDoc.type -or
                    $finiteIntent.smart_id -cne $requestDoc.smart_id -or $finiteIntent.table -cne $requestDoc.table -or
@@ -2713,7 +2768,7 @@ try {
                    $finiteIntent.bridge_script_sha256 -cne (Get-FileHash -LiteralPath $PSCommandPath).Hash.ToLowerInvariant() -or
                    $finiteIntent.prior_snapshot_sha256 -cnotmatch '^[0-9a-f]{64}$' -or
                    $finiteIntent.candidate_manifest_sha256 -cnotmatch '^[0-9a-f]{64}$' -or
-                   [long]$finiteIntent.expected_count -ne $availableCompanyCount -or
+                   -not $finiteCountBinding -or
                    $finiteIntent.market_data_query_authorized -ne $false -or
                    $finiteIntent.provider_queries_by_registration -ne 0 -or
                    $finiteIntent.capacity.state -cne 'admitted' -or
@@ -2722,7 +2777,7 @@ try {
                        ([long]$finiteIntent.capacity.backing_volume.required_bytes+2097152) -or
                    $finiteCapacityAt -lt $finiteCreated -or $finiteCapacityAt -gt $finiteNow -or
                    $finiteIntent.company_labels.Count -lt 1 -or $finiteIntent.company_labels.Count -gt 2000 -or
-                   $finiteDay -lt $lower -or $finiteDay -gt $upper -or
+                   -not ($finiteBaseDate -or $finiteArchiveDate) -or
                    $requestDoc.frequency -cne 'daily' -or $sourceKeyMode -notin @(2,3) -or
                    $finiteNow -lt $finiteCreated -or $finiteNow -gt $finiteExpires -or
                    ($finiteExpires-$finiteCreated).TotalSeconds -gt 720) {
@@ -2823,6 +2878,7 @@ try {
                 intent_sha256=$finiteAxisContext.intent_sha256;priority_request_id=$finiteAxisContext.intent.priority_request_id;
                 prior_snapshot_sha256=$finiteAxisContext.intent.prior_snapshot_sha256;
                 candidate_manifest_sha256=$finiteAxisContext.intent.candidate_manifest_sha256;
+                company_binding=[string]$finiteAxisContext.intent.company_binding;
                 available_company_count=$availableCompanyCount;company_labels=@($finiteAxisContext.labels);
                 company_indices=@($finiteAxisContext.indices);date_search_start=$dateStart;date_search_end=$dateEnd;
                 date_labels=@($availableDates);fields=@($selectedFields);source_key_mode=$sourceKeyMode;

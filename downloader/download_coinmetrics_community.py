@@ -6,9 +6,8 @@ import json
 import math
 import re
 import sys
-import threading
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import Counter, defaultdict, deque
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -18,9 +17,10 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import polars as pl
-from tqdm import tqdm
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR.parent))
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -29,15 +29,21 @@ from common import (  # noqa: E402
     provider_rate_limit,
     resolve_end_date,
     retry_delay_seconds,
+    run_parallel_tasks, run_source_cli,
 )
 from artifact_io import (  # noqa: E402
     atomic_write_bytes as _atomic_bytes,
     atomic_write_json as _atomic_json,
-    atomic_write_parquet as _atomic_parquet,
     sha256_bytes as _sha256_bytes,
     sha256_file as _sha256_path,
 )
-from dataset_lock import (  # noqa: E402
+from stockagent.data.working_parquet import (
+    write_working_parquet as _atomic_parquet, append_working_parquet, read_frame,
+    require_source_acquisition_capacity, source_exists, SourceWorkingCapacityDeferred,
+)
+from stockagent.data_sync.workspace_volume import WorkspaceMountProbeTimeout
+from stockagent.data.partitioned_parquet import ParquetSource, resolve_source  # noqa: E402
+from downloader.dataset_lock import (  # noqa: E402
     DEFAULT_LOCK_TIMEOUT_SECONDS, exclusive_dataset_lock, parse_lock_timeout_seconds,
 )
 
@@ -289,26 +295,24 @@ def _query_start_for_asset(
     *,
     refresh: bool,
 ) -> str:
-    if refresh or not output_path.is_file():
+    if refresh:
         return spec.catalog_start
     try:
-        frame = pl.read_parquet(output_path)
+        if not source_exists(output_path):
+            return spec.catalog_start
+        frame = read_frame(output_path)
     except Exception:
         return spec.catalog_start
-    latest_dates: list[str] = []
-    for metric in spec.metrics:
-        column = _metric_column(metric)
-        if column not in frame.columns:
-            return spec.catalog_start
-        selected = frame.filter(pl.col(column).is_not_null())
-        if selected.is_empty():
-            return spec.catalog_start
-        latest = selected["date"].max()
-        if latest:
-            latest_dates.append(str(latest))
-    if len(latest_dates) != len(spec.metrics):
+    columns = [_metric_column(metric) for metric in spec.metrics]
+    if not columns or not {"date", *columns}.issubset(frame.columns):
         return spec.catalog_start
-    overlap = date.fromisoformat(min(latest_dates)) - timedelta(days=1)
+    latest_dates = frame.select(
+        pl.col("date").filter(pl.col(column).is_not_null()).max().alias(column)
+        for column in columns
+    ).row(0)
+    if any(latest is None for latest in latest_dates):
+        return spec.catalog_start
+    overlap = date.fromisoformat(str(min(latest_dates))) - timedelta(days=1)
     return max(spec.catalog_start, overlap.isoformat())
 
 
@@ -443,26 +447,14 @@ def _append_vintages(
     observed_at: str,
     raw_sha256: str,
 ) -> int:
-    existing = (
-        pl.read_parquet(path)
-        if path.is_file()
-        else pl.DataFrame(
-            schema={
-                "asset": pl.String,
-                "date": pl.String,
-                "metric": pl.String,
-                "value": pl.Float64,
-                "status": pl.String,
-                "status_time_utc": pl.String,
-                "observed_at_utc": pl.String,
-                "available_at_utc": pl.String,
-                "raw_sha256": pl.String,
-            }
-        )
-    )
     if not rows:
         return 0
-    fresh = pl.DataFrame(rows, infer_schema_length=None).with_columns(
+    keys = ["asset", "date", "metric", "observed_at_utc"]
+    order = ["observed_at_utc", "date", "metric"]
+    fresh = pl.DataFrame(rows, schema={
+        "asset": pl.String, "date": pl.String, "metric": pl.String,
+        "value": pl.Float64, "status": pl.String, "status_time_utc": pl.String,
+    }).with_columns(
         [
             pl.lit(observed_at).alias("observed_at_utc"),
             # Community history is revisioned. Unless the per-metric status
@@ -471,17 +463,33 @@ def _append_vintages(
             pl.lit(observed_at).alias("available_at_utc"),
             pl.lit(raw_sha256).alias("raw_sha256"),
         ]
-    )
+    ).unique(subset=keys, keep="last", maintain_order=True).sort(order)
+    selected = resolve_source(path)
+    if not selected.is_file():
+        _atomic_parquet(path, fresh)
+        return fresh.height
+
+    with ParquetSource(selected) as previous:
+        incoming = fresh.to_arrow()
+        if previous.manifest is not None and previous.schema.remove_metadata().equals(incoming.schema):
+            column = previous.schema.get_field_index("observed_at_utc")
+            # The writer sorts by this string key. Check all existing row
+            # groups to prove the new timestamp cannot repeat an older key.
+            statistics = [footer.row_group(group).column(column).statistics
+                          for footer in previous.member_footers
+                          for group in range(footer.num_row_groups)]
+            if statistics and all(metric is not None and metric.has_min_max
+                                  and isinstance(metric.max, str) and metric.max < observed_at
+                                  for metric in statistics):
+                append_working_parquet(path, incoming)
+                return fresh.height
+        existing = pl.from_arrow(previous.read())
     combined = pl.concat([existing, fresh], how="diagonal_relaxed").unique(
-        subset=["asset", "date", "metric", "observed_at_utc"],
-        keep="last",
-        maintain_order=True,
-    )
+        subset=keys, keep="last", maintain_order=True,
+    ).sort(order)
     added = max(0, combined.height - existing.height)
-    _atomic_parquet(
-        path,
-        combined.sort(["observed_at_utc", "date", "metric"]),
-    )
+    if not combined.equals(existing):
+        _atomic_parquet(path, combined)
     return added
 
 
@@ -496,7 +504,7 @@ def _process_asset(
     safe = _safe_component(spec.asset)
     output_path = output_dir / "assets" / f"{safe}_features.parquet"
     vintage_path = output_dir / "vintages" / f"{safe}_vintages.parquet"
-    existing = pl.read_parquet(output_path) if output_path.is_file() else pl.DataFrame()
+    existing = read_frame(output_path) if source_exists(output_path) else pl.DataFrame()
     fresh, vintage_rows = _fresh_frame_for_asset(spec.asset, spec.metrics, batch_rows)
     if fresh.is_empty() and existing.is_empty():
         return AssetResult(
@@ -563,12 +571,34 @@ def _process_asset(
     )
 
 
+def _failed_asset(
+    spec: AssetSpec, output_dir: Path, error: Exception, *, raw_sha256: str | None = None,
+) -> AssetResult:
+    safe = _safe_component(spec.asset)
+    return AssetResult(
+        asset=spec.asset,
+        status="failed",
+        metrics_registered=len(spec.metrics),
+        metrics_with_data=0,
+        rows=0,
+        rows_added=0,
+        vintage_rows_added=0,
+        first_date=None,
+        last_date=None,
+        output_path=str(output_dir / "assets" / f"{safe}_features.parquet"),
+        vintage_path=str(output_dir / "vintages" / f"{safe}_vintages.parquet"),
+        raw_sha256=raw_sha256,
+        message=f"{type(error).__name__}: {error}",
+    )
+
+
 def _download_batch(
     client: CoinMetricsClient,
     batch: list[AssetSpec],
     output_dir: Path,
     *,
     requested_end: str,
+    on_partial: Callable[[list[AssetResult]], None] | None = None,
 ) -> list[AssetResult]:
     assets = [spec.asset for spec in batch]
     metrics = batch[0].metrics
@@ -590,16 +620,24 @@ def _download_batch(
     run_key = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     raw_path = output_dir / "raw" / run_key[:8] / f"{run_key}-{digest[:16]}.json"
     _atomic_bytes(raw_path, raw)
-    return [
-        _process_asset(
-            spec,
-            rows,
-            output_dir,
-            observed_at=observed_at,
-            raw_sha256=digest,
-        )
-        for spec in batch
-    ]
+    by_asset = defaultdict(list)
+    for row in rows:
+        by_asset[str(row.get("asset") or "")].append(row)
+    results = []
+    for spec in batch:
+        try:
+            result = _process_asset(
+                spec, by_asset.get(spec.asset, []), output_dir,
+                observed_at=observed_at, raw_sha256=digest,
+            )
+        except (SourceWorkingCapacityDeferred, WorkspaceMountProbeTimeout):
+            if results and on_partial is not None:
+                on_partial(results)
+            raise
+        except Exception as error:
+            result = _failed_asset(spec, output_dir, error, raw_sha256=digest)
+        results.append(result)
+    return results
 
 
 def _run_locked_download(args: argparse.Namespace) -> None:
@@ -609,6 +647,7 @@ def _run_locked_download(args: argparse.Namespace) -> None:
     end_date = date.fromisoformat(resolve_end_date(args.end_date)).isoformat()
     if start_date > end_date:
         raise ValueError("start date is after end date")
+    require_source_acquisition_capacity(output_dir)
     selected_assets = set(args.assets) if args.assets else None
     started = datetime.now(timezone.utc)
     progress_path = output_dir / "progress.json"
@@ -635,10 +674,7 @@ def _run_locked_download(args: argparse.Namespace) -> None:
         batch_assets=args.batch_assets,
     )
     results: list[AssetResult] = []
-    results_lock = threading.Lock()
-    progress = tqdm(
-        total=len(specs), desc="download:coinmetrics-community", unit="asset"
-    )
+    status_counts: Counter[str] = Counter()
 
     def write_progress(state: str) -> None:
         observed = datetime.now(timezone.utc)
@@ -646,10 +682,7 @@ def _run_locked_download(args: argparse.Namespace) -> None:
         elapsed = max(0.001, (observed - started).total_seconds())
         rate = completed / elapsed if completed else 0.0
         remaining = len(specs) - completed
-        eta_seconds = int(math.ceil(remaining / rate)) if rate > 0 else None
-        counts: dict[str, int] = {}
-        for item in results:
-            counts[item.status] = counts.get(item.status, 0) + 1
+        eta_seconds = int(math.ceil(remaining / rate)) if rate > 0 and state != "source_deferred" else None
         _atomic_json(
             progress_path,
             {
@@ -670,7 +703,7 @@ def _run_locked_download(args: argparse.Namespace) -> None:
                     if eta_seconds is not None
                     else None
                 ),
-                "status_counts": counts,
+                "status_counts": dict(status_counts),
                 "basis": (
                     "completed assets divided by full elapsed time; catalog paging, "
                     "historical page depth and provider throttling can change the estimate"
@@ -680,65 +713,29 @@ def _run_locked_download(args: argparse.Namespace) -> None:
 
     write_progress("running")
 
-    def failed_batch(batch: list[AssetSpec], exc: Exception) -> list[AssetResult]:
-        return [
-            AssetResult(
-                asset=spec.asset,
-                status="failed",
-                metrics_registered=len(spec.metrics),
-                metrics_with_data=0,
-                rows=0,
-                rows_added=0,
-                vintage_rows_added=0,
-                first_date=None,
-                last_date=None,
-                output_path=str(
-                    output_dir
-                    / "assets"
-                    / f"{_safe_component(spec.asset)}_features.parquet"
-                ),
-                vintage_path=str(
-                    output_dir
-                    / "vintages"
-                    / f"{_safe_component(spec.asset)}_vintages.parquet"
-                ),
-                raw_sha256=None,
-                message=f"{type(exc).__name__}: {exc}",
-            )
-            for spec in batch
-        ]
+    partial_batches: deque[list[AssetResult]] = deque()
 
-    try:
-        with ThreadPoolExecutor(max_workers=max(1, int(args.workers))) as executor:
-            futures = {
-                executor.submit(
-                    _download_batch,
-                    client,
-                    batch,
-                    output_dir,
-                    requested_end=end_date,
-                ): batch
-                for batch in batches
-            }
-            for future in as_completed(futures):
-                batch = futures[future]
-                try:
-                    batch_results = future.result()
-                except Exception as exc:
-                    batch_results = failed_batch(batch, exc)
-                with results_lock:
-                    results.extend(batch_results)
-                    progress.update(len(batch_results))
-                    progress.set_postfix(
-                        updated=sum(
-                            item.status in {"updated", "unchanged"} for item in results
-                        ),
-                        failed=sum(item.status == "failed" for item in results),
-                        refresh=False,
-                    )
-                    write_progress("running")
-    finally:
-        progress.close()
+    def count_batch(batch_results: list[AssetResult]) -> None:
+        results.extend(batch_results)
+        status_counts.update(item.status for item in batch_results)
+
+    def record_batch(batch_results: list[AssetResult]) -> None:
+        count_batch(batch_results)
+        write_progress("running")
+
+    def record_deferral() -> None:
+        for partial in partial_batches:
+            count_batch(partial)
+        write_progress("source_deferred")
+
+    run_parallel_tasks(
+        batches, lambda batch: _download_batch(
+            client, batch, output_dir, requested_end=end_date, on_partial=partial_batches.append,
+        ),
+        max_workers=args.workers, desc="coinmetrics-community", unit="batch",
+        on_error=lambda batch, error: [_failed_asset(spec, output_dir, error) for spec in batch],
+        on_result=record_batch, on_deferred=record_deferral,
+    )
 
     results.sort(key=lambda item: item.asset)
     report_path = output_dir / "download_report.csv"
@@ -751,9 +748,6 @@ def _run_locked_download(args: argparse.Namespace) -> None:
         report_path,
         report_csv.encode("utf-8"),
     )
-    status_counts: dict[str, int] = {}
-    for result in results:
-        status_counts[result.status] = status_counts.get(result.status, 0) + 1
     ended = datetime.now(timezone.utc)
     summary = {
         "asset_class": "coinmetrics_community_daily",
@@ -836,4 +830,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run_source_cli(main))

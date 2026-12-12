@@ -29,9 +29,11 @@ OWNER_FILES = tuple(ROOT / path for path in (
     'scripts/runtime_env.sh', 'scripts/run_finlab_finite_priority_handoff.py',
     'scripts/run_finlab_finite_priority_drain.py', 'scripts/download_finlab_market_intraday.py',
     'scripts/download_finlab_intraday.py', 'scripts/check_acquisition_capacity.py',
+    'scripts/download_finlab_history.py', 'scripts/check_finlab_refresh_due.py',
     'scripts/finlab_futures_sdk_bridge.py', 'downloader/provider_priority.py',
     'downloader/dataset_lock.py', 'downloader/paused_provider_owners.py',
     'stockagent/data/finlab_futures_sdk.py',
+    'stockagent/data/finlab_gap_priority.py',
     'stockagent/data_sync/cache_capacity.py',
     'stockagent/data_sync/provider_workspace.py',
 ))

@@ -1,4 +1,4 @@
-"""Bounded-memory exact option-day JSON transport for the Complement owner.
+"""Bounded-memory exact option JSON transport for the Complement owner.
 
 This is a retry transport, not another downloader or a different query.  It
 stages validated batches and publishes only after the entire provider envelope
@@ -28,6 +28,8 @@ from downloader.finmind_errors import SourceError
 from downloader.finmind_updates import received_rows
 from downloader import finmind_supplemental as supplemental
 
+OPTION_RANGE_ERRORS = frozenset({'http_504', 'ChunkedEncodingError'})
+
 
 @dataclass
 class StreamedOptionRows:
@@ -38,6 +40,8 @@ class StreamedOptionRows:
     field_non_null_counts: dict[str, int]
     observation: dict
     source_date: str
+    last_source_date: str | None = None
+    row_sum: int | None = None
 
     def __len__(self):
         return self.rows
@@ -82,8 +86,31 @@ def _admit(root: Path, sampler, minimum_free: int) -> None:
     sample = sampler.sample() if sampler is not None else {'state': 'not_enrolled'}
     if sample.get('reason') in {'capacity_sample_pending', 'capacity_sample_expired'}:
         sample = sampler.initial_sample(timeout_seconds=29)
+    if sample.get('probe_inflight') is True and sample.get('reason') in {
+            'capacity_sample_pending', 'capacity_sample_expired',
+            'physical_backing_headroom_unconfirmed', 'capacity_probe_failed'}:
+        sample = sampler.wait_for_refresh(timeout_seconds=29)
     if shutil.disk_usage(root).free < minimum_free or sample.get('state') not in {'admitted', 'not_enrolled'}:
         raise SourceError('object_disk_guard', retry_after=300)
+
+
+def eligible(task) -> bool:
+    return bool(task.data_id and ((task.dataset, task.kind) == ('TaiwanOptionTick', 'id_day')
+                                or (task.dataset, task.kind, task.partition) == ('TaiwanOptionDaily', 'id_history', 'history')))
+
+
+def _needs_stream(task, error: str | None) -> bool:
+    return error == 'response_size_limit' or (task.dataset == 'TaiwanOptionDaily' and error in OPTION_RANGE_ERRORS)
+
+
+def stream_marked(connection, task, previous_error: str | None) -> bool:
+    if not eligible(task):
+        return False
+    return _needs_stream(task, previous_error) or bool(connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='finmind_option_stream_required'").fetchone()
+        and connection.execute('SELECT 1 FROM finmind_option_stream_required '
+                               'WHERE dataset=? AND data_id=? AND partition=?',
+                               (task.dataset, task.data_id, task.partition)).fetchone())
 
 
 def requires_stream(connection, task, previous_error: str | None, now: datetime) -> bool:
@@ -93,45 +120,89 @@ def requires_stream(connection, task, previous_error: str | None, now: datetime)
     later capacity or transport failure must not send the same oversized
     response through the bounded legacy JSON reader again.
     """
-    if task.dataset != 'TaiwanOptionTick' or task.kind != 'id_day' or not task.data_id:
+    if not eligible(task):
         return False
-    table = 'finmind_option_stream_required'
-    exists = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
-    if previous_error == 'response_size_limit':
-        if not exists:
-            connection.execute('CREATE TABLE IF NOT EXISTS finmind_option_stream_required ('
-                'dataset TEXT NOT NULL,data_id TEXT NOT NULL,partition TEXT NOT NULL,marked_at_utc TEXT NOT NULL,'
-                'PRIMARY KEY(dataset,data_id,partition))')
+    if _needs_stream(task, previous_error):
+        connection.execute('CREATE TABLE IF NOT EXISTS finmind_option_stream_required ('
+            'dataset TEXT NOT NULL,data_id TEXT NOT NULL,partition TEXT NOT NULL,marked_at_utc TEXT NOT NULL,'
+            'PRIMARY KEY(dataset,data_id,partition))')
         connection.execute('INSERT OR IGNORE INTO finmind_option_stream_required VALUES (?,?,?,?)',
                            (task.dataset, task.data_id, task.partition, now.isoformat()))
         connection.commit()
         return True
-    return bool(exists and connection.execute(
-        'SELECT 1 FROM finmind_option_stream_required WHERE dataset=? AND data_id=? AND partition=?',
-        (task.dataset, task.data_id, task.partition)).fetchone())
+    return stream_marked(connection, task, previous_error)
+
+
+def transport(connection, root: Path, task, *, mark_at: datetime | None = None) -> str | None:
+    """Select the same resumable transport before either serial or pooled work."""
+    if not eligible(task):
+        return None
+    previous = connection.execute(
+        'SELECT error_code FROM tasks WHERE dataset=? AND data_id=? AND partition=?',
+        (task.dataset, task.data_id, task.partition)).fetchone()
+    error = previous[0] if previous else None
+    marked = (requires_stream(connection, task, error, mark_at) if mark_at is not None
+              else stream_marked(connection, task, error))
+    if not marked:
+        return None
+    if task.dataset == 'TaiwanOptionDaily':
+        from downloader import finmind_option_history_ranges as ranges
+        if error in OPTION_RANGE_ERRORS or ranges.planned(root, task):
+            return 'windows'
+    return 'stream'
+
+
+def fetch_turn(session, limiter, root, task, token, *, today, mode, capacity_sampler):
+    """One option request or a local assembly of already verified windows."""
+    if mode == 'windows':
+        from downloader import finmind_option_history_ranges as ranges
+        rows, metadata = ranges.advance(session, limiter, root, task, token,
+                                        today=today, capacity_sampler=capacity_sampler)
+        calls = metadata.pop('request_calls_this_turn')
+        return rows, metadata, calls
+    if mode != 'stream':
+        raise ValueError('unknown_option_transport')
+    rows, metadata = fetch(session, limiter, root, task, token,
+                           today=today, capacity_sampler=capacity_sampler)
+    return rows, metadata, 1
 
 
 def fetch(session, limiter, root: Path, task, token: str, *, today: date,
-          capacity_sampler=None, batch_rows: int = 8192):
-    """Fetch exactly the original per-product day once, then validate/store.
+          capacity_sampler=None, batch_rows: int = 8192, window: tuple[date, date] | None = None):
+    """Fetch the original product/day or registered full history once.
 
     The old 64 MiB Python-JSON limit is not expanded.  Only the separately
     selected retry uses this transport, and it keeps the ordinary quota,
     source identity, physical capacity and owner publication boundaries.
     """
     from downloader.download_finmind_complement import (
-        BULK_MAX_RESPONSE_BYTES, MIN_FREE_BYTES, _client_error,
+        API_URL, BULK_MAX_RESPONSE_BYTES, MIN_FREE_BYTES, _client_error,
         _record_request_start, _response_rows, _sha256,
     )
     from downloader.download_finmind_free import ProviderError
 
-    if (task.dataset != 'TaiwanOptionTick' or task.kind != 'id_day' or not task.data_id
-            or not isinstance(batch_rows, int) or batch_rows <= 0):
+    if not eligible(task) or not isinstance(batch_rows, int) or batch_rows <= 0:
         raise ValueError('option_stream_identity_mismatch')
-    endpoint, params, metadata = supplemental.request_contract(task.dataset, task.data_id, task.partition, today)
+    history = task.kind == 'id_history'
+    if window and (not history or not window[0] <= window[1] <= today):
+        raise ValueError('option_stream_invalid_window')
+    if history:
+        endpoint = API_URL
+        start = window[0].isoformat() if window else '1900-01-01'
+        end = window[1] if window else today
+        params = {'dataset': task.dataset, 'data_id': task.data_id, 'start_date': start}
+        metadata = {'query_shape': 'per_id_full_history', 'request_start_date': params['start_date'],
+                    'data_id': task.data_id, 'request_count': 1}
+        if window:
+            params['end_date'] = end.isoformat()
+            metadata.update(query_shape='per_id_inclusive_date_window', request_end_date=end.isoformat())
+    else:
+        endpoint, params, metadata = supplemental.request_contract(task.dataset, task.data_id, task.partition, today)
     stage_root = root / '.option-json-stream'
     stage_root.mkdir(parents=True, exist_ok=True)
     _admit(stage_root, capacity_sampler, MIN_FREE_BYTES)
+    from downloader.finmind_pacing import for_task
+    limiter = for_task(limiter, task)
     limiter.wait()
     try:
         _record_request_start(root.parent, task.dataset)
@@ -150,13 +221,28 @@ def fetch(session, limiter, root: Path, task, token: str, *, today: date,
             folder = Path(stage)
             batch, pieces, schemas = [], [], []
             count, total = 0, 0
+            first_date, last_date = None, None
 
             def flush():
-                nonlocal batch
+                nonlocal batch, first_date, last_date
                 if not batch:
                     return
                 _admit(stage_root, capacity_sampler, MIN_FREE_BYTES)
-                supplemental.validate_response(task.dataset, task.data_id, task.partition, today, batch)
+                if history:
+                    for row in batch:
+                        observed = row.get('date')
+                        try:
+                            valid = isinstance(observed, str) and date.fromisoformat(observed).isoformat() == observed
+                        except ValueError:
+                            valid = False
+                        if not valid or not start <= observed <= end.isoformat():
+                            raise SourceError('response_outside_partition', retry_after=3600)
+                        if row.get('option_id') != task.data_id:
+                            raise SourceError('wrong_data_id', retry_after=3600)
+                        first_date = min(first_date or observed, observed)
+                        last_date = max(last_date or observed, observed)
+                else:
+                    supplemental.validate_response(task.dataset, task.data_id, task.partition, today, batch)
                 table = table_from_records(batch)
                 piece = folder / f'{len(pieces):08d}.arrow'
                 with ipc.new_file(piece, table.schema, options=ipc.IpcWriteOptions(compression='zstd')) as writer:
@@ -242,7 +328,7 @@ def fetch(session, limiter, root: Path, task, token: str, *, today: date,
             fingerprint = hashlib.sha256(f'{count}:{total:064x}'.encode()).hexdigest()
             metadata['response_processing'] = 'bounded_json_batches_preserve_order_duplicates_v1'
             value = StreamedOptionRows(output_path, count, _sha256(output_path), fingerprint,
-                                       non_null, observed.observation, task.partition)
+                                       non_null, observed.observation, first_date or task.partition, last_date, total)
             output_path = None
             return value, metadata
     except (ijson.JSONError, UnicodeDecodeError, StopIteration, OverflowError):

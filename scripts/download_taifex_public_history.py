@@ -41,12 +41,15 @@ import pandas as pd
 import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 import requests
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+from stockagent.data import parquet_io as pq
+from stockagent.data.partitioned_parquet import ParquetSource
+from stockagent.data.working_parquet import write_working_parquet, WorkingParquetWriter
 
 from downloader.artifact_io import (  # noqa: E402
     _temporary_path,
@@ -216,9 +219,16 @@ def _atomic_write_bytes(path: Path, content: bytes) -> None:
     atomic_write_bytes(path, content, durable=True)
 
 
-def _atomic_write_parquet(frame: pd.DataFrame | pa.Table, path: Path) -> None:
+def _atomic_write_parquet(frame: pd.DataFrame | pa.Table, path: Path) -> Path:
     table = frame if isinstance(frame, pa.Table) else pa.Table.from_pandas(frame, preserve_index=False)
-    atomic_write_parquet(path, table, compression="zstd")
+    # Parquet has no seconds-resolution timestamp physical type. Preserve
+    # the prior collector's lossless millisecond representation explicitly
+    # before calculating typed part identities.
+    schema = pa.schema([pa.field(field.name, pa.timestamp('ms',field.type.tz)
+        if pa.types.is_timestamp(field.type) and field.type.unit == 's' else field.type,
+        nullable=field.nullable,metadata=field.metadata) for field in table.schema],metadata=table.schema.metadata)
+    table = table.cast(schema)
+    return write_working_parquet(path, table)
 
 
 def _write_json(path: Path, payload: object) -> None:
@@ -571,6 +581,10 @@ def _valid_receipt(root: Path, dataset: str, key: str) -> dict[str, object] | No
                 return None
             if sha256_path(artifact) != payload[f"{prefix}_sha256"]:
                 return None
+            if prefix == 'normalized':
+                with ParquetSource(artifact) as source:
+                    if source.rows != int(payload['rows']):
+                        return None
         return payload
     except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
         return None
@@ -602,7 +616,7 @@ def _persist_response(
     shard_path = root / "shards" / dataset / key[:4] / f"{key}.parquet"
     receipt_path = _receipt_path(root, dataset, key)
     _atomic_write_bytes(raw_path, stored)
-    _atomic_write_parquet(frame, shard_path)
+    shard_path = _atomic_write_parquet(frame, shard_path)
     payload: dict[str, object] = {
         "contract_version": CONTRACT_VERSION,
         "dataset": dataset,
@@ -629,6 +643,10 @@ def _persist_response(
     }
     if coverage is not None:
         payload["coverage"] = coverage
+    if receipt_path.is_file():
+        previous = receipt_path.read_bytes()
+        archived = root/'versions'/'receipts'/dataset/(f'{key}_{_sha256_bytes(previous)}.json')
+        _atomic_write_bytes(archived,previous)
     _write_json(receipt_path, payload)
     return payload
 
@@ -1121,7 +1139,7 @@ def _merge_dataset(
     target = root / "normalized" / f"{dataset}.parquet"
     # Preserve the existing Arrow types, nullable integer metadata and clocks.
     output = frame.to_arrow().cast(pandas_timestamp_schema(table.schema))
-    _atomic_write_parquet(output, target)
+    target = _atomic_write_parquet(output, target)
     dates = frame["date"]
     pending = output["available_date"].null_count
     return projection.save({
@@ -1190,8 +1208,7 @@ def _merge_range_dataset(
         return cached
     target = root / "normalized" / f"{dataset}.parquet"
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = _temporary_path(target)
-    writer: pq.ParquetWriter | None = None
+    writer: WorkingParquetWriter | None = None
     rows = pending = publication_floor_rows = source_rule_corrected_rows = 0
     quality_counts: dict[str, int] = {}
     schema: pa.Schema | None = None
@@ -1271,7 +1288,9 @@ def _merge_range_dataset(
                 ))
                 if writer is None:
                     schema = table.schema
-                    writer = pq.ParquetWriter(temporary, schema, compression="zstd")
+                    writer = WorkingParquetWriter(target, schema,
+                        maximum_growth_bytes=64*1024**2 + 48*sum(int(r['normalized_bytes']) for r in receipts),
+                        source_identity={'provider':'taifex','dataset':dataset,'contract':'range_projection_v3'})
                 elif table.schema != schema:
                     raise RuntimeError(f"incompatible range shard schema: {receipt['normalized_path']}")
                 writer.write_table(table, row_group_size=65536)
@@ -1284,12 +1303,12 @@ def _merge_range_dataset(
         if writer is None:
             raise RuntimeError(f"verified range shards have no rows: {dataset}")
         writer.close()
+        target = Path(writer.result['source_path'])
         writer = None
-        os.replace(temporary, target)
-    finally:
+    except BaseException as error:
         if writer is not None:
-            writer.close()
-        temporary.unlink(missing_ok=True)
+            writer.abort(error)
+        raise
     return projection.save({
         "dataset": dataset, "status": "complete", "requests": len(receipts), "rows": rows,
         "first_date": min(seen).isoformat(), "last_date": max(seen).isoformat(),
@@ -1538,4 +1557,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from downloader.common import run_source_cli
+    raise SystemExit(run_source_cli(main))

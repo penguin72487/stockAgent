@@ -46,6 +46,7 @@ from stockagent.data.columnar_lake import (
     verify_source_metadata_proofs,
 )
 from scripts.openbb_l1_source_journal import (
+    checkpoint_database_replaced,
     SourceAuditPlan,
     TRACKED_TASK_COLUMNS,
     finish_source_audit,
@@ -58,7 +59,9 @@ from scripts.openbb_l1_task_contract_index import (
 )
 from scripts.openbb_l1_status_counts import (
     member_endpoint_counts, install_member_count_proof, baseline_member_count_proof,
+    task_endpoint_counts,
 )
+from scripts.openbb_l1_fred_long import ENDPOINT as FRED_ENDPOINT, compactor_selection, compatible_series_group
 from scripts.openbb_l1_footer_io import FooterOpener
 from scripts.openbb_l1_metadata_proof import MetadataProofCache
 from scripts.openbb_l1_view_publication_proof import ViewPublicationProof
@@ -137,6 +140,10 @@ class _CompactionAttempt:
     def phase(self, name: str) -> None:
         self.payload["phase"] = name
         self.phase_started = time.monotonic()
+        self.payload['phase_started_at_utc'] = _now()
+        self.payload['observed_at_utc'] = self.payload['phase_started_at_utc']
+        if self.payload['state'] == 'running':
+            atomic_write_json(self.path, self.payload)
 
     def fail(self, exc: BaseException) -> None:
         interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit))
@@ -192,6 +199,14 @@ class _CompactionAttempt:
         """Called strictly inside the exclusive compactor lock."""
         try:
             try:
+                self.previous = _read_json_object(self.path)
+                pending = self.previous.get('pending_fred_publication')
+                if (not pending and self.previous.get('concurrent_acquisition_endpoint') == FRED_ENDPOINT
+                        and self.previous.get('publication_stage') != 'status_published'
+                        and (self.previous.get('new_segments') or 0) > 0):
+                    pending = self.previous.get('attempt_id')
+                if isinstance(pending, str) and re.fullmatch(r'[a-f0-9]{32}', pending):
+                    self.payload['pending_fred_publication'] = pending
                 atomic_write_json(self.path, self.payload)
             except Exception as exc:
                 raise _AttemptReceiptError("cannot persist compaction start") from exc
@@ -215,6 +230,70 @@ class ViewSourceProof:
     output_rows: int
     arrow_fingerprint: str
     physical_identity: str | None
+
+
+class EventViewProofs(dict):
+    """Reuse unchanged physical receipts while emitting a changed view's SQL.
+
+    A complete path list is part of the existing DuckDB view ABI. Reading that
+    list must not turn missing invocation-local objects into an all-footer
+    union_by_name fallback. Each requested receipt is bound to the accepted
+    segment contribution and the same observer frame used by the audit.
+    """
+    def __init__(self,events,metadata):
+        super().__init__();self.events=events;self.metadata=metadata;self.plain={}
+        self.reused=self.repaired=self.batch_rows=0
+
+    def __bool__(self):return bool(self.events.facts.files.size) or dict.__len__(self)>0
+
+    def get(self,path,default=None):
+        if path in self:return dict.get(self,path)
+        row,observed=self.events.row_for_path(path)
+        if row['endpoint']!=SCHEMA_GROUPED_ENDPOINT:return default
+        return self._accept(path,row,observed)
+
+    def prefetch(self,paths):
+        pending=[(path,key) for path,key in paths if path not in self]
+        for start in range(0,len(pending),400):
+            selected=pending[start:start+400];records=self.events.view_records({key:path for path,key in selected})
+            for path,key in selected:
+                value=records[key]
+                if value is None:
+                    proof=self.get(path)
+                    row,_=self.events.row_for_path(path)
+                    self.events.restore_view_input(row,proof.file_signature,proof.physical_identity)
+                else:
+                    endpoint,fields,plain=value
+                    if endpoint!=SCHEMA_GROUPED_ENDPOINT:raise RuntimeError('grouped view receipt endpoint differs')
+                    fields[2]=tuple(fields[2]);self[path]=ViewSourceProof(*fields);self.plain[path]=plain;self.reused+=1
+            self.batch_rows+=len(records)
+
+    def _accept(self,path,row,observed):
+        before=tuple(observed['identity'][:5])
+        cached=self.metadata.reuse(row,before,physical_required=True)
+        if cached is None:
+            # A missing private receipt repairs only this selected segment.
+            # Any content/contract failure rejects publication; it cannot
+            # silently discard all other source proofs.
+            with pq.ParquetFile(path) as parquet_file:
+                proof=_view_source_proof(Path(path),row['segment_id'],parquet_file,before,
+                    output_rows=row['output_rows'],output_bytes=row['output_bytes'],
+                    arrow_fingerprint=row['schema_fingerprint'])
+            self.metadata.record(row,before,physical_checked=True,physical_identity=proof.physical_identity)
+            self.metadata.finish([]);self.repaired+=1
+        else:
+            proof=ViewSourceProof(row['segment_id'],path,before,row['output_rows'],row['schema_fingerprint'],cached[0])
+            self.reused+=1
+        self.plain[path]=not observed['dependencies']
+        self[path]=proof
+        return proof
+
+    def plain_leaf(self,path):
+        if path not in self.plain:
+            if path in self.events.view_leaf_flags:self.plain[path]=self.events.view_leaf_flags[path]
+            else:
+                _,observed=self.events.row_for_path(path);self.plain[path]=not observed['dependencies']
+        return self.plain[path]
 
 
 def _view_file_signature(path: Path | str) -> tuple[int, int, int, int, int]:
@@ -257,6 +336,7 @@ class TaskShard:
     mtime_ns: int
     schema_fingerprint: str = ""
     metadata_proof: SourceMetadataProof | None = None
+    series_group: str | None = None
 
     def source_contract(self) -> SourceFileContract:
         return SourceFileContract(
@@ -325,8 +405,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--archive-idle-only",
         action="store_true",
         help=(
-            "Run only while the live archive downloader is waiting for quota; "
-            "stop between segments when downloading resumes."
+            "Yield to archive work. The incremental owner may compact a bounded "
+            "FRED wave while FRED alone is network-paced and writes are draining."
         ),
     )
     parser.add_argument(
@@ -339,7 +419,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help=(
             "After a full baseline, audit task changes from same-transaction "
-            "SQLite triggers; periodic/schema-drift fallbacks stay full."
+            "SQLite triggers; missing coverage requires explicit repair, never automatic full SQL."
         ),
     )
     parser.add_argument(
@@ -355,6 +435,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--force-full-metadata-audit", action="store_true",
         help="Reopen every derivative footer and refresh the metadata proof baseline.",
     )
+    parser.add_argument('--incremental-segment-events',action='store_true',
+                        help='Use segment mutations and declared observer scopes for footer, aggregate and view input deltas.')
     parser.add_argument('--incremental-member-counts', action='store_true',
                         help='Maintain exact endpoint member counts with same-transaction SQLite triggers.')
     parser.add_argument('--incremental-unassigned-index', action='store_true',
@@ -550,6 +632,32 @@ def _archive_compaction_allowed(state_dir: Path) -> tuple[bool, str]:
         if int(scheduler.get(key) or 0) > 0:
             return False, f"archive_scheduler_{key}"
     return True, "archive_waiting_for_provider_quota"
+
+
+def _fred_download_has_spare_io(state_dir: Path) -> bool:
+    """Admit a bounded FRED derivative wave only for the current network-paced owner."""
+    phase = _read_json_object(state_dir / 'downloader_phase.json')
+    scheduler = _read_json_object(state_dir / 'provider_scheduler.json')
+    if (phase.get('phase') != 'download' or scheduler.get('phase') != 'running'
+            or not phase.get('plan_token') or scheduler.get('plan_token') != phase['plan_token']
+            or not scheduler.get('pid') or scheduler['pid'] != _live_pid(state_dir / 'downloader.pid')
+            or scheduler.get('completion_backpressure_active') is not False):
+        return False
+    try:
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(scheduler['updated_at'])
+        fred = scheduler['providers']['fred']
+        # A worker finishing one HTTP request briefly increments the completion
+        # buffer. Yield on actual writer pressure, not on a normal transaction.
+        width = fred['execution_limit']
+        return (type(width) is int and width > 0 and timedelta(0) <= age <= timedelta(minutes=1)
+                and 0 < fred['requests_per_second'] <= 2 and fred.get('cooldown') is False
+                and fred['active'] == scheduler['active_total'] > 0
+                and 0 <= scheduler['completed_pending_total'] <= width
+                and scheduler['buffered_total'] == fred.get('buffered', 0)
+                and all(key == 'fred' or row['active'] == row.get('buffered', 0) == 0
+                        for key, row in scheduler['providers'].items()))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
 
 
 def _clean_duckdb_temp_files(path: Path) -> int:
@@ -779,6 +887,7 @@ def _mark_stale_segments(
     metadata_proofs: MetadataProofCache | None = None,
     memory_source_audit: bool = False,
     source_snapshot_audit: dict | None = None,
+    segment_events=None,
 ) -> tuple[set[str], int]:
     stage_started = time.monotonic()
     # Source members store absolute paths while the archive normally records
@@ -888,7 +997,7 @@ def _mark_stale_segments(
     physical_cache = PhysicalSchemaIdentityCache() if view_proofs is not None else None
     footer_open_attempts = 0
     footer_opener = FooterOpener()
-    for row in connection.execute(
+    metadata_rows=(segment_events.audit_rows(filters) if segment_events is not None else connection.execute(
         f"""
         SELECT s.segment_id, s.endpoint, s.output_path, s.output_rows, s.output_bytes,
                s.schema_fingerprint{metadata_proofs.columns if metadata_proofs else ''}
@@ -897,7 +1006,8 @@ def _mark_stale_segments(
         WHERE s.status='success'{filter_clause}
         """,
         filter_parameters,
-    ):
+    ))
+    for row in metadata_rows:
         if str(row["segment_id"]) in known:
             continue
         # The overwhelmingly common proof hit needs only two fresh stat calls.
@@ -912,7 +1022,8 @@ def _mark_stale_segments(
             collect_proof = (
                 view_proofs is not None and row["endpoint"] == SCHEMA_GROUPED_ENDPOINT
             )
-            before = _view_file_signature(path) if collect_proof else None
+            before = (segment_events.signature(row) if segment_events is not None else
+                      _view_file_signature(path) if collect_proof else None)
             if metadata_proofs is not None:
                 before = before if before is not None else _view_file_signature(path)
                 cached = metadata_proofs.reuse(row, before, physical_required=collect_proof)
@@ -924,6 +1035,7 @@ def _mark_stale_segments(
                                                 before, int(row['output_rows']),
                                                 str(row['schema_fingerprint']), cached[0])
                         view_proofs[proof.path] = proof
+                    if segment_events is not None:segment_events.record_view_input(row,before,cached[0] if collect_proof else None)
                     continue
             path = Path(path)
             footer_open_attempts += 1
@@ -956,6 +1068,8 @@ def _mark_stale_segments(
                     raise RuntimeError(f"L1 derivative changed during metadata audit: {path}")
                 metadata_proofs.record(row, before, physical_checked=collect_proof,
                                        physical_identity=proof.physical_identity if collect_proof else None)
+            if segment_events is not None and derivative_error is None:
+                segment_events.record_view_input(row,before,proof.physical_identity if collect_proof else None)
         except MemoryError:
             # Resource exhaustion is not evidence of corrupt/missing data.
             # Abort before stale-state mutations or derivative quarantine.
@@ -1011,6 +1125,11 @@ def _mark_stale_segments(
             )
     if timing is not None:
         timing["stale_state_apply"] = round(time.monotonic() - stage_started, 3)
+    if segment_events is not None:
+        segment_events.finish_audit()
+        if metadata_audit is not None:
+            metadata_audit['segment_events']={**segment_events.metrics,**segment_events.facts.metrics,
+                                             'input_root':segment_events.bound_root()}
     return stale_endpoints, len(known)
 
 
@@ -1192,7 +1311,8 @@ def _load_unassigned_shards(
         disable=not show_progress,
     )
     for row in progress:
-        proof = observe_source_metadata(str(row["output_path"]))
+        is_fred = row['endpoint'] == FRED_ENDPOINT
+        proof = observe_source_metadata(str(row["output_path"]), **({'keep_schema': True} if is_fred else {}))
         path = Path(proof.path)
         metadata_rows = proof.rows
         manifest_rows = int(row["rows"])
@@ -1214,6 +1334,7 @@ def _load_unassigned_shards(
                 mtime_ns=proof.file_signature[3],
                 schema_fingerprint=proof.schema_fingerprint,
                 metadata_proof=proof,
+                series_group=compatible_series_group(proof.schema) if is_fred else None,
             )
         )
     if timing is not None:
@@ -1237,19 +1358,22 @@ def _segment_batches(
     forced = flush_endpoints or set()
     by_endpoint_schema: dict[tuple[str, str], list[TaskShard]] = defaultdict(list)
     for shard in shards:
-        by_endpoint_schema[(shard.endpoint, shard.schema_fingerprint)].append(shard)
+        by_endpoint_schema[(shard.endpoint, shard.series_group or shard.schema_fingerprint)].append(shard)
     for endpoint, schema_fingerprint in sorted(by_endpoint_schema):
+        wide_fred = endpoint == FRED_ENDPOINT and schema_fingerprint.startswith('fred-series:')
+        file_limit = min(32, max_files) if wide_fred else max_files
         batch: list[TaskShard] = []
         bytes_in_batch = 0
         uncompressed_bytes_in_batch = 0
         rows_in_batch = 0
         for shard in by_endpoint_schema[(endpoint, schema_fingerprint)]:
             exceeds = batch and (
-                len(batch) >= max_files
+                len(batch) >= file_limit
                 or bytes_in_batch + shard.bytes > max_bytes
                 or uncompressed_bytes_in_batch + shard.uncompressed_bytes
                 > max_uncompressed_bytes
                 or rows_in_batch + shard.rows > max_rows
+                or (wide_fred and (len(batch) + 1) * (rows_in_batch + shard.rows) * 8 > max_uncompressed_bytes)
             )
             if exceeds:
                 # Resource targets are hard segment boundaries. A source file
@@ -1264,7 +1388,7 @@ def _segment_batches(
             bytes_in_batch += shard.bytes
             uncompressed_bytes_in_batch += shard.uncompressed_bytes
             rows_in_batch += shard.rows
-            if len(batch) >= max_files:
+            if len(batch) >= file_limit:
                 yield batch
                 batch = []
                 bytes_in_batch = 0
@@ -1516,18 +1640,23 @@ def _active_segment_paths(
     view_proofs: Mapping[str, ViewSourceProof] | None = None,
 ) -> dict[str, list[Path]]:
     grouped: dict[str, list[Path]] = defaultdict(list)
-    for row in connection.execute(
+    rows=connection.execute(
         f"""
         SELECT endpoint, output_path, segment_id, output_rows, output_bytes,
                schema_fingerprint FROM {SEGMENT_TABLE}
         WHERE status='success' ORDER BY endpoint, segment_id
         """
-    ):
+    )
+    if isinstance(view_proofs,EventViewProofs):
+        rows=list(rows)
+        view_proofs.prefetch([(_lexical_absolute_path(row['output_path']),str(row['segment_id'])) for row in rows
+                             if row['endpoint']==SCHEMA_GROUPED_ENDPOINT and row['endpoint'] in included_endpoints])
+    for row in rows:
         endpoint = str(row["endpoint"])
         if endpoint not in included_endpoints:
             continue
         path = Path(_lexical_absolute_path(row["output_path"]))
-        proof = (view_proofs or {}).get(str(path))
+        proof = (view_proofs or {}).get(str(path)) if endpoint==SCHEMA_GROUPED_ENDPOINT else None
         if proof is not None and (
             endpoint != SCHEMA_GROUPED_ENDPOINT
             or proof.segment_id != str(row["segment_id"])
@@ -1599,7 +1728,7 @@ def _schema_grouped_view(
             proof.path != str(path)
             or not re.fullmatch(r"[0-9a-f]{24}(?:-r[1-9][0-9]*)?", proof.segment_id)
             or os.fspath(path) != prefix + f"segment-{proof.segment_id}.parquet"
-            or path.is_symlink()
+            or (not proofs.plain_leaf(str(path)) if isinstance(proofs,EventViewProofs) else path.is_symlink())
         ):
             # Only canonical writer output is eligible. Hive partitions, aliases
             # and arbitrary external Parquet retain the original reader path.
@@ -1612,9 +1741,9 @@ def _schema_grouped_view(
     signature = hashlib.sha256(json.dumps(
         # This frozen record contains only immutable scalars and one tuple.
         # A recursive dataclasses.asdict/deepcopy adds no isolation or proof.
-        {"policy": policy, "sources": [
+        ({"policy":policy,"sql_inputs":proofs.events.sql_input_root()} if isinstance(proofs,EventViewProofs) else {"policy": policy, "sources": [
             {name: getattr(proof, name) for name in ViewSourceProof.__dataclass_fields__}
-            for proof in ordered_proofs]},
+            for proof in ordered_proofs]}),
         sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")).hexdigest()
     # A catalog whose persisted SQL was verified already witnessed both
@@ -1717,7 +1846,7 @@ def _reusable_view_catalog(
 def _reuse_unchanged_views(
     path: Path, *, config, previous, previous_identity, statistics, grouped,
     deferred, schema_grouped_sec_views: bool, view_proofs, fenced_sources,
-    witnessed_rows=None,
+    witnessed_rows=None,segment_events=None, fred=None,
 ) -> tuple[dict[str, float], dict[str, str]] | None:
     """Retain the published inode only after proving the complete publication.
 
@@ -1760,9 +1889,9 @@ def _reuse_unchanged_views(
                 actions[endpoint] = 'deferred'
             else:
                 paths = grouped.get(endpoint, [])
-                if not paths or any(not member.is_file() for member in paths):
+                if not paths or (segment_events is None and any(not member.is_file() for member in paths)):
                     return None
-                signature = _view_input_signature(paths)
+                signature = fred["view_signature"] if fred and endpoint == FRED_ENDPOINT else _view_input_signature(paths)
                 groups = None
                 if schema_grouped_sec_views and endpoint == SCHEMA_GROUPED_ENDPOINT:
                     groups = _schema_grouped_view(
@@ -1786,7 +1915,7 @@ def _reuse_unchanged_views(
     # tampering, before retaining its bytes. No writable DuckDB is opened.
     if witnessed_rows is None and _reusable_view_catalog(path, config=config) != previous:
         raise RuntimeError('persisted L1 view catalog failed signature validation')
-    _verify_view_sources(fenced_sources)
+    if segment_events is None:_verify_view_sources(fenced_sources)
     if _view_file_signature(path) != previous_identity:
         raise RuntimeError('L1 view catalog changed during unchanged publication')
     return seconds, actions
@@ -1841,7 +1970,35 @@ def _view_publication_contract(config, schema_grouped_sec_views):
                 schema_grouped_sec_views=schema_grouped_sec_views,
                 sources={name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
                          for name in ('compact_openbb_l1.py', 'openbb_l1_view_schema.py',
-                                      'openbb_l1_view_publication_proof.py')})
+                                      'openbb_l1_fred_long.py',
+                                      'openbb_l1_view_publication_proof.py','openbb_l1_segment_events.py',
+                                      'openbb_l1_metadata_proof.py')})
+
+
+def _segment_event_contract(threads,memory_limit,schema_grouped_sec_views):
+    import pyarrow as pa
+    from scripts.openbb_l1_view_schema import physical_schema_capability
+    return hashlib.sha256(json.dumps([
+        DERIVATIVE_METADATA_AUDIT_POLICY,SCHEMA_IDENTITY_REVISION,pa.__version__,physical_schema_capability(),
+        _view_publication_contract({'threads':threads,'memory_limit':memory_limit},schema_grouped_sec_views),
+    ],sort_keys=True).encode()).hexdigest()
+
+
+def _catalog_metadata_matches(rows,statistics,fred=None,fred_error=None):
+    previous={row[0]:row for row in rows}
+    if len(previous)!=len(rows) or previous.keys()!=statistics.keys():return False
+    for endpoint,totals in statistics.items():
+        if endpoint == FRED_ENDPOINT and fred is not None:
+            reason = None
+            if previous[endpoint][11] != fred["view_signature"]:
+                return False
+        else:
+            reason = (fred_error if endpoint == FRED_ENDPOINT and fred_error else
+                      _query_view_deferred_reason(int(totals['schema_variants'] or 0)))
+        head=(endpoint,None if reason is not None else _view_name(endpoint),'deferred' if reason is not None else 'published',reason,
+              *(int(totals[key] or 0) for key in ('schema_variants','segment_count','source_files','rows','input_bytes','output_bytes')),str(totals['updated_at'] or ''))
+        if previous[endpoint][:11]!=head:return False
+    return True
 
 
 def _publish_views(
@@ -1855,8 +2012,46 @@ def _publish_views(
     incremental_view_publication: bool = False,
     force_full_view_publication: bool = False,
     publication_proof_audit: dict | None = None,
+    segment_events=None,
 ) -> tuple[int, dict[str, str], dict[str, float], dict[str, str]]:
-    endpoint_statistics = {
+    fred_error = None
+    try:
+        fred = compactor_selection(database_path.parent, connection, workers=min(threads, 6))
+    except (OSError, ValueError, KeyError, sqlite3.Error) as error:
+        fred = None
+        fred_error = f"fred_long_projection_unavailable:{type(error).__name__}"
+
+    def bind_fred(root):
+        if root is None or (fred is None and fred_error is None):
+            return root
+        key = fred["view_signature"] if fred is not None else fred_error
+        return hashlib.sha256(f"{root}|{key}".encode()).hexdigest()
+
+    if segment_events is not None and incremental_view_publication and not force_full_view_publication:
+        witness=ViewPublicationProof(connection,database_path,
+            _view_publication_contract({'threads':threads,'memory_limit':memory_limit},schema_grouped_sec_views),
+            input_root=bind_fred(segment_events.bound_root()),sql_input_root=bind_fred(segment_events.sql_input_root()))
+        ready=witness.read()
+        if ready is not None and _catalog_from_witness(ready[1]) is not None:
+            segment_events.fence()
+            if witness.read()!=ready:raise RuntimeError('L1 catalog changed during incremental input reuse')
+            rows=ready[1];deferred={row[0]:row[3] for row in rows if row[2]=='deferred'}
+            actions={row[0]:'deferred' if row[2]=='deferred' else 'reused_incremental_inputs' for row in rows}
+            if publication_proof_audit is not None:publication_proof_audit.update(witness.observation,state='reused_incremental_inputs')
+            return sum(row[2]=='published' for row in rows),deferred,dict.fromkeys(actions,0.),actions
+        ready=witness.read(allow_input_change=True)
+        if (ready is not None and witness.observation.get('sql_input_root_matches')
+                and _catalog_from_witness(ready[1]) is not None
+                and _catalog_metadata_matches(ready[1],segment_events.facts.endpoint_statistics(),fred,fred_error)):
+            segment_events.fence()
+            if witness.read(allow_input_change=True)!=ready or not witness.observation.get('sql_input_root_matches'):
+                raise RuntimeError('L1 SQL-input witness changed during source-root renewal')
+            witness.record(ready[1],expected_identity=ready[0])
+            rows=ready[1];deferred={row[0]:row[3] for row in rows if row[2]=='deferred'}
+            actions={row[0]:'deferred' if row[2]=='deferred' else 'reused_incremental_sql_inputs' for row in rows}
+            if publication_proof_audit is not None:publication_proof_audit.update(witness.observation,state='reused_incremental_sql_inputs')
+            return sum(row[2]=='published' for row in rows),deferred,dict.fromkeys(actions,0.),actions
+    endpoint_statistics = (segment_events.facts.endpoint_statistics() if segment_events is not None else {
         str(row["endpoint"]): row
         for row in connection.execute(
             f"""
@@ -1871,18 +2066,26 @@ def _publish_views(
             ORDER BY endpoint
             """
         )
-    }
+    })
     deferred = {
         endpoint: reason
         for endpoint, row in endpoint_statistics.items()
         if (reason := _query_view_deferred_reason(int(row["schema_variants"] or 0)))
         is not None
     }
+    if FRED_ENDPOINT in endpoint_statistics and fred_error:
+        deferred[FRED_ENDPOINT] = fred_error
+    if fred is not None:
+        deferred.pop(FRED_ENDPOINT, None)
     included = set(endpoint_statistics) - set(deferred)
+    if fred is not None:
+        included.discard(FRED_ENDPOINT)
     grouped = _active_segment_paths(
         connection, included_endpoints=included,
         view_proofs=view_proofs if schema_grouped_sec_views else None,
     )
+    if fred is not None:
+        grouped[FRED_ENDPOINT] = [Path(part["path"]) for part in fred["parts"]]
     names: dict[str, str] = {}
     for endpoint in grouped:
         name = _view_name(endpoint)
@@ -1898,10 +2101,12 @@ def _publish_views(
     # same budget before opening either catalog, including on reuse-only runs.
     database_config = {"threads": threads, "memory_limit": memory_limit}
     witness = (ViewPublicationProof(connection, database_path,
-               _view_publication_contract(database_config, schema_grouped_sec_views))
+               _view_publication_contract(database_config, schema_grouped_sec_views),
+               input_root=bind_fred(segment_events.bound_root()) if segment_events is not None else None,
+               sql_input_root=bind_fred(segment_events.sql_input_root()) if segment_events is not None else None)
                if incremental_view_publication else None)
     previous_identity = _view_file_signature(database_path) if database_path.is_file() else None
-    witnessed = witness.read() if witness is not None and not force_full_view_publication else None
+    witnessed = witness.read(allow_input_change=segment_events is not None) if witness is not None and not force_full_view_publication else None
     previous = _catalog_from_witness(witnessed[1]) if witnessed is not None else None
     witnessed_rows = witnessed[1] if previous is not None else None
     if witnessed_rows is None:
@@ -1920,22 +2125,24 @@ def _publish_views(
             fenced_sources[path] = (
                 proof.file_signature if proof is not None else _view_file_signature(path)
             )
-        _verify_view_sources(fenced_sources)
+        if segment_events is None:_verify_view_sources(fenced_sources)
     if previous is not None:
         unchanged = _reuse_unchanged_views(
             database_path, config=database_config, previous=previous,
             previous_identity=previous_identity, statistics=endpoint_statistics,
             grouped=grouped, deferred=deferred, schema_grouped_sec_views=schema_grouped_sec_views,
             view_proofs=view_proofs or {}, fenced_sources=fenced_sources,
-            witnessed_rows=witnessed_rows,
+            witnessed_rows=witnessed_rows,segment_events=segment_events,fred=fred,
         )
         if unchanged is not None:
+            if segment_events is not None:segment_events.fence()
             if witness is not None:
                 if witnessed_rows is None:
                     _record_view_publication_proof(witness, database_path, config=database_config)
                 else:
-                    if witness.read() is None:
+                    if witness.read(allow_input_change=segment_events is not None) is None:
                         raise RuntimeError('L1 view catalog publication proof changed during reuse')
+                    if segment_events is not None:witness.record(witnessed_rows,expected_identity=previous_identity)
                     witness.observation['state'] = 'reused_complete_publication'
                 if publication_proof_audit is not None:
                     publication_proof_audit.update(witness.observation)
@@ -1976,13 +2183,14 @@ def _publish_views(
                 view_signature: str | None = None
                 view_sql_signature: str | None = None
                 if reason is None:
-                    missing = [str(path) for path in paths if not path.is_file()]
+                    missing = ([str(path) for path in paths if not path.is_file()] if segment_events is None else [])
                     if missing:
                         raise FileNotFoundError(
                             f"active L1 segment files are missing: {missing[:5]}"
                         )
                     view_name = _view_name(endpoint)
-                    view_signature = _view_input_signature(paths)
+                    view_signature = (fred["view_signature"] if fred is not None and endpoint == FRED_ENDPOINT
+                                      else _view_input_signature(paths))
                     query: str | None = None
                     schema_groups = None
                     if schema_grouped_sec_views and endpoint == SCHEMA_GROUPED_ENDPOINT:
@@ -2001,6 +2209,11 @@ def _publish_views(
                         )
                         view_sql_signature = previous[endpoint][3]
                     else:
+                        if endpoint == FRED_ENDPOINT and fred is not None:
+                            query = _parquet_view_query(paths, grouped=True)
+                            if fred["excluded"]:
+                                literals = ", ".join(_sql_string(key) for key in fred["excluded"])
+                                query += f" WHERE source_revision NOT IN ({literals})"
                         if query is None:
                             query = _parquet_view_query(paths)
                         database.execute(
@@ -2072,7 +2285,8 @@ def _publish_views(
             del persisted_sql
         if _reusable_view_catalog(temporary, config=database_config) != expected_catalog:
             raise RuntimeError("persisted L1 view catalog failed signature validation")
-        _verify_view_sources(fenced_sources)
+        if segment_events is None:_verify_view_sources(fenced_sources)
+        if segment_events is not None:segment_events.fence()
         os.replace(temporary, database_path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -2080,6 +2294,8 @@ def _publish_views(
         _record_view_publication_proof(witness, database_path, config=database_config)
         if publication_proof_audit is not None:
             publication_proof_audit.update(witness.observation)
+    if isinstance(view_proofs,EventViewProofs) and publication_proof_audit is not None:
+        publication_proof_audit['physical_receipts']=dict(reused=view_proofs.reused,repaired=view_proofs.repaired,batch_rows=view_proofs.batch_rows)
     return len(grouped), deferred, endpoint_seconds, endpoint_actions
 
 
@@ -2132,6 +2348,8 @@ def _write_status(
     failed_segments: int = 0,
     deferred_failed_segments: int = 0,
     incremental_member_counts: bool = False,
+    incremental_task_counts: bool = False,
+    segment_events=None,
 ) -> dict[str, object]:
     timings = dict(stage_seconds or {})
     status_started = time.monotonic()
@@ -2150,9 +2368,10 @@ def _write_status(
         )
         else ""
     )
+    task_count_audit = {}
     tasks = {
-        str(row["endpoint"]): row
-        for row in connection.execute(
+        str(endpoint): dict(success_files=files, success_rows=rows)
+        for endpoint, files, rows in task_endpoint_counts(connection,
             f"""
             SELECT t.endpoint, COUNT(*) AS success_files,
                    SUM(t.rows) AS success_rows
@@ -2161,6 +2380,8 @@ def _write_status(
             GROUP BY t.endpoint
             """,
             task_parameters,
+            enabled=incremental_task_counts and not filters, audit=task_count_audit,
+            incremental=incremental_task_counts and not filters,
         )
     }
     timings["status_task_count"] = round(time.monotonic() - status_started, 3)
@@ -2180,7 +2401,7 @@ def _write_status(
     )
     timings["status_member_count"] = round(time.monotonic() - status_started, 3)
     status_started = time.monotonic()
-    segments = _grouped_counts(
+    segments = (segment_events.facts.status_statistics(filters) if segment_events is not None else _grouped_counts(
         connection,
         f"""
         SELECT s.endpoint, COUNT(*) AS active_segments,
@@ -2195,7 +2416,7 @@ def _write_status(
         """,
         filters,
         alias="s",
-    )
+    ))
     timings["status_segment_count"] = round(time.monotonic() - status_started, 3)
     for endpoint in sorted(set(member_counts) | set(segments)):
         member_count = member_counts.get(endpoint, 0)
@@ -2332,6 +2553,7 @@ def _write_status(
         "deferred_query_views": dict(sorted(deferred_query_views.items())),
         "stage_seconds": timings,
         "member_count_audit": member_count_audit,
+        "task_count_audit": task_count_audit,
         "view_endpoint_seconds": dict(sorted((view_endpoint_seconds or {}).items())),
         "view_endpoint_actions": dict(sorted((view_endpoint_actions or {}).items())),
         "query_view_policy": {
@@ -2345,7 +2567,19 @@ def _write_status(
         "status_parquet": str(status_path.resolve()),
         "endpoint_status": endpoint_rows,
     }
-    _atomic_json(output_dir / "_state" / "l1_compaction_latest.json", payload)
+    receipt_path = output_dir / "_state" / "l1_compaction_latest.json"
+    previous = _read_json_object(receipt_path)
+    if plan_token and previous.get('active_plan_token') == plan_token:
+        earlier = next((row for row in previous.get('endpoint_status', []) if row.get('endpoint') == FRED_ENDPOINT), {})
+        current = next((row for row in endpoint_rows if row.get('endpoint') == FRED_ENDPOINT), {})
+        old_files, files = earlier.get('compacted_files'), current.get('compacted_files')
+        if (earlier.get('query_view_state') == current.get('query_view_state') == 'published'
+                and type(old_files) is int and type(files) is int and 0 <= old_files <= files):
+            prior = previous.get('fred_previous_publication')
+            if old_files < files or not isinstance(prior, dict):
+                prior = {'at_utc': previous.get('generated_at_utc'), 'files': old_files}
+            payload['fred_previous_publication'] = prior
+    _atomic_json(receipt_path, payload)
     return payload
 
 
@@ -2619,18 +2853,24 @@ def _run_compaction(args: argparse.Namespace, attempt: _CompactionAttempt) -> in
     lock_path = state_dir / "openbb_l1_compaction.lock"
     with _exclusive_lock(lock_path), attempt.record():
         attempt.phase("archive_guard")
+        concurrent_fred = False
         if args.archive_idle_only:
             allowed, reason = _archive_compaction_allowed(state_dir)
             if not allowed:
-                attempt.payload.update(state="deferred", reason="archive_busy", exit_code=0)
-                print(f"[openbb-l1] skipped=archive_busy reason={reason}", flush=True)
-                return 0
+                concurrent_fred = (args.incremental_source_audit and args.incremental_segment_events
+                                   and args.incremental_view_publication and _fred_download_has_spare_io(state_dir))
+                if not concurrent_fred:
+                    attempt.payload.update(state="deferred", reason="archive_busy", exit_code=0)
+                    print(f"[openbb-l1] skipped=archive_busy reason={reason}", flush=True)
+                    return 0
+                attempt.payload['concurrent_acquisition_endpoint'] = FRED_ENDPOINT
         attempt.phase("manifest_open")
         cleaned_temp_files = _clean_duckdb_temp_files(state_dir / "duckdb_l1_tmp")
         manifest = _open_manifest(state_path)
         stage_seconds = attempt.payload["stage_seconds"]
         stage_resources = attempt.payload["stage_resources"]
         journal_plan: SourceAuditPlan | None = None
+        segment_events=None
         view_proofs: dict[str, ViewSourceProof] | None = (
             {} if args.schema_grouped_sec_views else None
         )
@@ -2657,12 +2897,32 @@ def _run_compaction(args: argparse.Namespace, attempt: _CompactionAttempt) -> in
                 )
                 return 0 if failed == 0 else 2
 
+            if (args.incremental_source_audit and not args.force_full_source_audit
+                    and checkpoint_database_replaced(manifest, state_path)):
+                attempt.phase('source_journal_prepare')
+                attempt.payload['source_audit'] = dict(mode='repair_required',reason='database_replaced')
+                raise RuntimeError('OpenBB source coverage needs repair: database_replaced')
+
+            if args.incremental_segment_events:
+                if args.endpoint or not args.incremental_metadata_audit or not args.incremental_source_audit:
+                    raise ValueError('incremental segment events require global incremental source and metadata audits')
+                endpoint=os.environ.get('STOCKAGENT_MONITOR_SOURCE_EVENTS_SOCKET')
+                if not endpoint:raise RuntimeError('incremental segment events require the canonical source observer')
+                from scripts.openbb_l1_segment_events import SegmentEvents
+                segment_contract=_segment_event_contract(args.threads,args.memory_limit,args.schema_grouped_sec_views)
+                event_prepare_started=time.monotonic()
+                segment_events=SegmentEvents(manifest,repository=Path.cwd(),output_dir=output_dir,socket_path=endpoint,
+                                             contract=segment_contract,force_full=args.force_full_metadata_audit)
+                stage_seconds['segment_event_prepare']=round(time.monotonic()-event_prepare_started,3)
             # Install before the source-journal schema watermark is captured.
             metadata_proofs = (MetadataProofCache(
                 manifest,
                 contract=f'{DERIVATIVE_METADATA_AUDIT_POLICY}:{SCHEMA_IDENTITY_REVISION}',
                 force_full=args.force_full_metadata_audit,
+                lazy=segment_events is not None,event_bound=segment_events.contract if segment_events is not None else None,
             ) if args.incremental_metadata_audit else None)
+            if view_proofs is not None and segment_events is not None:
+                view_proofs=EventViewProofs(segment_events,metadata_proofs)
             if args.incremental_member_counts:
                 install_member_count_proof(manifest)
             if args.incremental_unassigned_index:
@@ -2675,10 +2935,15 @@ def _run_compaction(args: argparse.Namespace, attempt: _CompactionAttempt) -> in
                     state_path,
                     contract_fingerprint=_source_audit_fingerprint(),
                     force_full=args.force_full_source_audit,
+                    count_plan_changes=True,
+                    incremental_only=not args.force_full_source_audit,
                 )
                 stage_seconds["source_journal_prepare"] = round(
                     time.monotonic() - journal_started, 3
                 )
+                if journal_plan.mode == 'repair_required':
+                    attempt.payload['source_audit'] = dict(mode=journal_plan.mode,reason=journal_plan.reason)
+                    raise RuntimeError('OpenBB source coverage needs repair: '+journal_plan.reason)
             if args.incremental_member_counts:
                 count_started = time.monotonic()
                 attempt.payload['member_count_bootstrapped'] = baseline_member_count_proof(manifest)
@@ -2711,6 +2976,7 @@ def _run_compaction(args: argparse.Namespace, attempt: _CompactionAttempt) -> in
                 metadata_proofs=metadata_proofs,
                 memory_source_audit=args.memory_source_audit,
                 source_snapshot_audit=source_snapshot_audit,
+                segment_events=segment_events,
             )
             stage_seconds["stale_contract_audit"] = round(time.monotonic() - stage_started, 3)
             attempt.payload["stale_segments"] = stale_segments
@@ -2724,10 +2990,14 @@ def _run_compaction(args: argparse.Namespace, attempt: _CompactionAttempt) -> in
             stage_resources["after_stale_contract_audit"] = _stage_resources()
             attempt.phase("unassigned_source_load")
             stage_started = time.monotonic()
-            shards = _load_unassigned_shards(
+            pending = attempt.payload.get('pending_fred_publication')
+            publish_built_wave = bool(concurrent_fred and pending)
+            if publish_built_wave:
+                attempt.payload['publishing_previous_fred_wave'] = pending
+            shards = [] if publish_built_wave else _load_unassigned_shards(
                 manifest,
-                args.endpoint,
-                limit=args.max_source_files,
+                [FRED_ENDPOINT] if concurrent_fred else args.endpoint,
+                limit=min(args.max_source_files or 8192, 8192) if concurrent_fred else args.max_source_files,
                 show_progress=not args.no_progress,
                 timing=stage_seconds,
                 incremental_index=args.incremental_unassigned_index,
@@ -2759,11 +3029,25 @@ def _run_compaction(args: argparse.Namespace, attempt: _CompactionAttempt) -> in
             failed_segments = 0
             deferred_failed_segments = 0
             stopped_for_archive = False
+            attempt.payload.update(planned_batches=len(batches), planned_source_files=len(shards), processed_batches=0)
             attempt.phase("segment_build")
             stage_started = time.monotonic()
-            for batch in progress:
+            last_sample = stage_started
+            for batch_number, batch in enumerate(progress, 1):
+                if time.monotonic() - last_sample >= 30:
+                    last_sample = time.monotonic()
+                    attempt.payload['processed_batches'] = batch_number - 1
+                    attempt.payload['observed_at_utc'] = _now()
+                    atomic_write_json(attempt.path, attempt.payload)
                 if args.archive_idle_only:
                     allowed, reason = _archive_compaction_allowed(state_dir)
+                    if concurrent_fred and not allowed:
+                        for probe in range(3):
+                            if _fred_download_has_spare_io(state_dir):
+                                allowed = True
+                                break
+                            if probe < 2:
+                                time.sleep(0.5)
                     if not allowed:
                         stopped_for_archive = True
                         print(
@@ -2868,9 +3152,12 @@ def _run_compaction(args: argparse.Namespace, attempt: _CompactionAttempt) -> in
                     refresh=False,
                 )
             stage_seconds["segment_build"] = round(time.monotonic() - stage_started, 3)
+            attempt.payload['processed_batches'] = (batch_number - 1 if stopped_for_archive else len(batches))
             stage_resources["after_segment_build"] = _stage_resources()
 
             if stopped_for_archive:
+                if concurrent_fred and new_segments:
+                    attempt.payload['pending_fred_publication'] = attempt.payload['attempt_id']
                 attempt.payload.update(state="deferred", reason="archive_resumed", exit_code=0)
                 print(
                     "[openbb-l1] deferred_publication=archive_busy "
@@ -2884,6 +3171,10 @@ def _run_compaction(args: argparse.Namespace, attempt: _CompactionAttempt) -> in
             attempt.payload["publication_stage"] = "query_publish_started"
             stage_started = time.monotonic()
             view_publication_proof = {}
+            if segment_events is not None and new_segments:
+                segment_events.refresh()
+                _mark_stale_segments(manifest,(),changed_task_ids=(),view_proofs=view_proofs,metadata_proofs=metadata_proofs,
+                                     segment_events=segment_events,metadata_audit=derivative_metadata_audit)
             (
                 view_count,
                 deferred_query_views,
@@ -2899,6 +3190,7 @@ def _run_compaction(args: argparse.Namespace, attempt: _CompactionAttempt) -> in
                 incremental_view_publication=args.incremental_view_publication,
                 force_full_view_publication=args.force_full_view_publication,
                 publication_proof_audit=view_publication_proof,
+                segment_events=segment_events,
             )
             attempt.payload['view_publication_proof'] = view_publication_proof
             attempt.payload["publication_stage"] = "query_published"
@@ -2932,6 +3224,8 @@ def _run_compaction(args: argparse.Namespace, attempt: _CompactionAttempt) -> in
                 schema_grouped_sec_views=args.schema_grouped_sec_views,
                 derivative_metadata_audit=derivative_metadata_audit,
                 incremental_member_counts=args.incremental_member_counts,
+                incremental_task_counts=args.incremental_source_audit,
+                segment_events=segment_events,
                 source_audit=(
                     {
                         "mode": journal_plan.mode,
@@ -2947,13 +3241,17 @@ def _run_compaction(args: argparse.Namespace, attempt: _CompactionAttempt) -> in
             )
             stage_seconds.update(status["stage_seconds"])
             stage_seconds["status_publish"] = round(time.monotonic() - status_publish_started, 6)
+            fred_action = status.get('view_endpoint_actions', {}).get(FRED_ENDPOINT, '')
+            if (isinstance(fred_action, str) and (fred_action == 'rebuilt' or fred_action.startswith('reused_'))
+                    and FRED_ENDPOINT not in status.get('deferred_query_views', {})):
+                attempt.payload.pop('pending_fred_publication', None)
             attempt.payload.update(
                 state=status["state"], exit_code=0, publication_stage="status_published",
                 **{key: status[key] for key in (
                     "pending_files", "pending_rows", "compacted_files", "compacted_rows",
                     "success_files", "success_rows", "active_segments", "endpoints",
                     "source_bytes", "output_bytes", "query_view_policy",
-                    "member_count_audit",
+                    "member_count_audit", "task_count_audit",
                 ) if key in status},
             )
             # Preserve the monitor's fixed SEC projection without an unbounded
@@ -2977,6 +3275,7 @@ def _run_compaction(args: argparse.Namespace, attempt: _CompactionAttempt) -> in
             )
             return 0
         finally:
+            if segment_events is not None:segment_events.close()
             manifest.close()
 
 

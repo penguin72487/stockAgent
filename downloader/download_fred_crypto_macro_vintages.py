@@ -16,13 +16,19 @@ from typing import Any
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
-import polars as pl
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 if str(SCRIPT_DIR.parent) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR.parent))
+
+from stockagent.data import polars_io as pl
+from stockagent.data.partitioned_parquet import discover_sources,resolve_source
+from stockagent.data.working_parquet import (
+    SourceWorkingCapacityDeferred, logical_stem, require_source_acquisition_capacity, source_is_file, source_stat,
+)
+from stockagent.data_sync.workspace_volume import WorkspaceMountProbeTimeout
 
 from artifact_io import (  # noqa: E402
     atomic_write_bytes as _atomic_bytes,
@@ -33,6 +39,7 @@ from artifact_io import (  # noqa: E402
 )
 from common import (  # noqa: E402
     PersistentProgress,
+    run_source_cli,
     provider_rate_limit,
     retry_delay_seconds,
 )
@@ -116,9 +123,9 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _atomic_parquet(path: Path, frame: pl.DataFrame) -> None:
-    # Preserve the existing dataset codec while sharing collision-safe publish.
-    _atomic_parquet_zstd(path, frame, compression="snappy")
+def _atomic_parquet(path: Path, frame: pl.DataFrame) -> Path:
+    from stockagent.data.working_parquet import write_working_parquet
+    return write_working_parquet(path,frame)
 
 
 def _configured_api_key(env_file: Path) -> str:
@@ -445,7 +452,7 @@ def _fetch_window(
         same_content = False
         raw_locator = None
         encoded = gzip.compress(payload, mtime=0)
-        if raw_path.is_file():
+        if source_is_file(raw_path):
             try:
                 same_content = gzip.decompress(raw_path.read_bytes()) == payload
             except (OSError, gzip.BadGzipFile, EOFError):
@@ -522,6 +529,8 @@ def _fetch_window(
             retrieved_at_utc=content_first_observed_at.isoformat(),
             raw_locator=raw_locator,
         )
+    except (SourceWorkingCapacityDeferred, WorkspaceMountProbeTimeout):
+        raise
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
         _atomic_json(
@@ -551,11 +560,14 @@ def _fetch_window(
 def main() -> None:
     args = parse_args()
     with collector_owner(Path(args.output_dir), 'fred-crypto-macro'):
+        require_source_acquisition_capacity(Path(args.output_dir))
         # A malformed binding fails before credentials/provider calls; never
         # turn a missing/corrupt cold authority into thousands of API refetches.
         retained_raw = load_retained_source(Path(args.output_dir), 'fred-crypto-macro',
             read_originals=False, defer_originals=True)
         _run_collection(args, retained_raw=retained_raw)
+        from stockagent.data.source_working_inventory import migrate_after_collector
+        migrate_after_collector(Path(args.output_dir),'fred-crypto-macro')
 
 
 def _run_collection(args: argparse.Namespace, *, retained_raw: RetainedRawSource | None = None,
@@ -595,7 +607,7 @@ def _run_collection(args: argparse.Namespace, *, retained_raw: RetainedRawSource
         _atomic_json(output_dir / "download_summary.json", {
             "schema_version": SCHEMA_VERSION, "state": "failed",
             "failed_stage": "provider_date_probe", "requested_end_date": args.end_date,
-            "canonical_output_preserved": output_path.is_file(),
+            "canonical_output_preserved": source_is_file(output_path),
             "error": f"{type(exc).__name__}: {exc}",
             "started_at_utc": started.isoformat(),
             "ended_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -741,12 +753,12 @@ def _run_collection(args: argparse.Namespace, *, retained_raw: RetainedRawSource
             "end_date": end_date,
             **date_boundary,
             "failed_windows": len(failed),
-            "canonical_output_preserved": output_path.is_file(),
+            "canonical_output_preserved": source_is_file(output_path),
             "canonical_output_path": str(output_path)
-            if output_path.is_file()
+            if source_is_file(output_path)
             else None,
             "canonical_output_sha256": sha256_file(output_path)
-            if output_path.is_file()
+            if source_is_file(output_path)
             else None,
             "sources": source_receipts,
             "started_at_utc": started.isoformat(),
@@ -766,7 +778,7 @@ def _run_collection(args: argparse.Namespace, *, retained_raw: RetainedRawSource
         .unique(["series_id", "observation_date", "realtime_start"], keep="last")
         .sort(["series_id", "observation_date", "realtime_start"])
     )
-    _atomic_parquet(output_path, frame)
+    output_path = _atomic_parquet(output_path, frame)
     projection_manifest = (build_projection_manifest(output_dir, results, frame, identity=identity,
         end_date=end_date, retained_raw=retained_raw) if reuse_closed_projection else None)
     summary = {
@@ -804,4 +816,4 @@ def _run_collection(args: argparse.Namespace, *, retained_raw: RetainedRawSource
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run_source_cli(main))

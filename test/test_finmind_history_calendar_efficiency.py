@@ -184,7 +184,7 @@ def test_market_tick_contract_keeps_all_ids_dates_duplicates_and_signed_prices()
         supplemental.validate_response(MARKET, '', '2026-10-02', LAST, [{**row, 'date': '2026-10-03'}])
 
 
-def test_forward_work_is_bounded_but_not_suppressed_by_full_history(tmp_path, monkeypatch):
+def test_latest_day_preempts_bounded_history_without_dropping_missed_releases(tmp_path, monkeypatch):
     sources(monkeypatch)
     monkeypatch.setattr(supplemental, 'WORKING_SET', 2)
     with worker._db(tmp_path / 'queue.sqlite3') as conn:
@@ -194,7 +194,11 @@ def test_forward_work_is_bounded_but_not_suppressed_by_full_history(tmp_path, mo
         supplemental.seed(conn, {'stocks': ['2330', '2317']}, next_day)
         assert conn.execute("SELECT COUNT(*) FROM tasks WHERE partition='2026-10-03'").fetchone()[0] == 2
         supplemental.seed(conn, {'stocks': ['2330', '2317']}, datetime(2026, 10, 4, 16, tzinfo=UTC))
-        assert conn.execute("SELECT COUNT(*) FROM tasks WHERE state='pending'").fetchone()[0] == 4
+        # One finite current-date x known-universe head per release. Previous
+        # missed dates remain queued, while only the latest date is urgent.
+        assert conn.execute("SELECT COUNT(*) FROM tasks WHERE state='pending'").fetchone()[0] == 6
+        assert conn.execute("SELECT partition,COUNT(*) FROM tasks WHERE priority=0 GROUP BY partition").fetchall() == [('2026-10-04', 2)]
+        assert conn.execute('SELECT COUNT(*) FROM finmind_latest_release_heads').fetchone()[0] == 1
         assert conn.execute('SELECT MAX(priority) FROM tasks').fetchone()[0] == 10
 
 

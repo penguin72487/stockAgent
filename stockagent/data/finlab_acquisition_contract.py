@@ -21,8 +21,10 @@ from zoneinfo import ZoneInfo
 UPSTREAM_CHECK_MODES = frozenset({"upstream_forced", "upstream_incremental"})
 QUOTA_POLICY_VERSION = 2
 WORKLOAD_CONTRACT_VERSION = 4
+INCREMENTAL_HISTORY_CONTRACT = 'finlab_general_ordered_row_parts_v1'
 INTRADAY_PROGRESS_VERSION = 1
 INTRADAY_MINIMUM_FREE_GB = 25.0
+RECENT_PUBLICATION_DAYS = 30
 DISPATCH_INTERVAL_SECONDS = 60
 FINLAB_RESEARCH_STAGE_LOCK = ".locks/tw-public-research-finlab-2014-v4.lock"
 # These adapters currently sign and stream whole objects, not SDK deltas.
@@ -75,6 +77,11 @@ def read_receipt_bound_source(root: Path, key: str, receipt_path: Path) -> tuple
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
     if digest != receipt.get('sha256'):
         raise ValueError('FinLab captured receipt/source hash mismatch')
+    from stockagent.data.partitioned_parquet import is_partition_manifest
+    if is_partition_manifest(source):
+        from downloader.parquet_integrity import parquet_receipt_error
+        if receipt.get('storage_contract_version') != 3 or parquet_receipt_error(root, receipt):
+            raise ValueError('FinLab captured incremental source/member proof mismatch')
     return source, receipt
 
 

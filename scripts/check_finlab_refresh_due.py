@@ -82,13 +82,15 @@ def _source_wait(priority: dict, now: datetime) -> bool:
             and next_check is not None and now < next_check)
 
 
-def actionable_futures_priority(root: Path, *, now: datetime, stock_kind: str | None = None) -> bool | None:
+def actionable_futures_priority(root: Path, *, now: datetime, stock_kind: str | None = None,
+                               finlab_root: Path | None = None,
+                               before_general_history: bool = False) -> bool | None:
     """Check the finite intraday intent registry without contacting a provider.
 
     An attempt already made in this quota cycle has the same retry semantics
     as the canonical owner. Unknown index state admits recovery, not fake idle.
     """
-    finlab = root / "data_finlab"
+    finlab = finlab_root if finlab_root is not None else root / "data_finlab"
     index = finlab / "intraday/market_index.sqlite3"
     if index.is_symlink():
         return None
@@ -97,45 +99,58 @@ def actionable_futures_priority(root: Path, *, now: datetime, stock_kind: str | 
     if not index.is_file():
         return None
     try:
-        from downloader.provider_priority import finlab_futures_candidates, finlab_stock_candidates
+        from downloader.provider_priority import (
+            finlab_futures_candidates, finlab_historical_publication_retry, finlab_stock_candidates,
+        )
+        from scripts.download_finlab_intraday import (
+            _attempt_checked_this_cycle, _partition_paths, _priority_scope_path, _priority_scope_wait,
+            _stored_receipt,
+        )
         with closing(sqlite3.connect(index.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.2)) as con:
             candidates = (finlab_futures_candidates(con, now) if stock_kind is None
                           else finlab_stock_candidates(con, now, stock_kind))
-        if not candidates:
-            return False
-        from scripts.download_finlab_intraday import (
-            _checked_this_cycle, _partition_paths, _priority_scope_path, _priority_scope_wait, _stored_receipt,
-        )
-        source_identity = None
-        identity_checked = False
-        for key, day in candidates:
-            receipt, attempt = _partition_paths(finlab, key, day)
-            if (_stored_receipt(receipt, finlab, key, day, verify_hash=True) is not None
-                    or _checked_this_cycle(attempt, "attempted_at_utc", now)):
-                continue
-            if stock_kind is not None and _priority_scope_path(finlab, key, day).is_file():
-                if not identity_checked:
-                    source_identity = intraday_source_identity(root)
-                    identity_checked = True
-                if _priority_scope_wait(finlab, key, day, now=now, source_identity=source_identity):
+            source_identity = None
+            identity_checked = False
+            for key, day in candidates:
+                receipt, attempt = _partition_paths(finlab, key, day)
+                if _stored_receipt(receipt, finlab, key, day, verify_hash=True) is not None:
                     continue
-            return True
+                observed = read(attempt)
+                if _attempt_checked_this_cycle(observed, "attempted_at_utc", now):
+                    continue
+                if before_general_history and stock_kind is None and finlab_historical_publication_retry(
+                        con, key, day, now, observed):
+                    continue
+                if stock_kind is not None and _priority_scope_path(finlab, key, day).is_file():
+                    if not identity_checked:
+                        source_identity = intraday_source_identity(root)
+                        identity_checked = True
+                    if _priority_scope_wait(finlab, key, day, now=now, source_identity=source_identity):
+                        continue
+                return True
         return False
     except (OSError, ValueError, sqlite3.Error):
         return None
 
 
-def research_owner_busy(root: Path) -> bool | None:
-    """Probe the existing writer lease, never create/unlink/release its owner.
+def stock_minute_handoff_due(finlab_root: Path, *, now: datetime) -> bool:
+    """Use the existing sampler to avoid starting a priority turn with no quota runway."""
+    from stockagent.data.finlab_gap_priority import FINITE_INTRADAY_RESERVE_MB
 
-    An unknown or redirected inode is not evidence of an idle/blocked producer.
-    The actual builder still acquires this lease again before touching inputs.
-    """
+    sample = read(finlab_root.parent / 'artifacts/live/finlab/quota_latest.json')
+    observed = utc_time(sample.get('observed_at_utc'))
+    remaining = sample.get('remaining_mb')
+    return bool(observed and observed >= quota_cycle_start(now)
+        and timedelta(0) <= now - observed <= timedelta(minutes=3)
+        and type(remaining) in (float, int) and math.isfinite(remaining)
+        and remaining > FINITE_INTRADAY_RESERVE_MB
+        and actionable_futures_priority(finlab_root.parent, now=now, stock_kind='tw_minute',
+                                        finlab_root=finlab_root) is True)
+
+
+def _writer_busy(lock: Path) -> bool | None:
+    """Make a local scheduling observation of an existing lease inode."""
     try:
-        public = (root / "data_tw_public").resolve(strict=True)
-        lock = public.parent / ".locks/tw-public-refresh.lock"
-        if lock.resolve(strict=True) != lock:
-            return None
         fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
         try:
             info = os.fstat(fd)
@@ -144,16 +159,26 @@ def research_owner_busy(root: Path) -> bool | None:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                return True
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return False
+                return True if os.path.samestat(info, lock.lstat()) else None
+            return False if os.path.samestat(info, lock.lstat()) else None
         finally:
             os.close(fd)
     except (OSError, RuntimeError):
         return None
 
 
+def research_owner_busy(root: Path) -> bool | None:
+    try:
+        public = (root / "data_tw_public").resolve(strict=True)
+        lock = public.parent / ".locks/tw-public-refresh.lock"
+        return _writer_busy(lock) if lock.resolve(strict=True) == lock else None
+    except (OSError, RuntimeError):
+        return None
+
+
 def refresh_due(root: Path, *, now: datetime) -> tuple[bool, str]:
+    if _writer_busy(root / "data_finlab/.sync.lock") is True:
+        return False, "finlab_account_owner_busy"
     try:
         policy = load_policy(root / "configs/finlab_quota_policy.json")
     except (OSError, ValueError):
@@ -162,8 +187,39 @@ def refresh_due(root: Path, *, now: datetime) -> tuple[bool, str]:
     if local.hour == 8 and local.minute < 20:
         return True, "reset_confirmation_window"
     from stockagent.data.finlab_gap_priority import pending_gap_requests
+    from stockagent.data.finlab_plan_access import account_plan, catalog_access, free_scope_hold
+
+    finlab = root / "data_finlab"
+    free_mode = account_plan(finlab, now) == "free"
+    access = catalog_access(finlab) if free_mode else {}
+    quota = read(root / "artifacts/live/finlab/quota_latest.json")
+    quota_at = utc_time(quota.get("observed_at_utc"))
+    remaining = quota.get("remaining_mb")
+    prior_run = read(finlab / "runs/latest.json")
+    prior_run_at = utc_time(prior_run.get("finished_at_utc"))
+    floor = prior_run.get("quota_reserve_mb")
+    current_floor = quota_admission(kind="tw_minute", now=now, policy=policy)["effective_reserve_mb"]
+    new_payload_quota_low = (
+        quota_at is not None and quota_at >= quota_cycle_start(now)
+        and timedelta(0) <= now - quota_at <= timedelta(minutes=3)
+        and prior_run_at is not None and quota_cycle_start(now) <= prior_run_at <= now
+        and prior_run.get("state") in {"quota_margin_reached", "quota_exhausted"}
+        and type(remaining) in {int, float} and type(floor) in {int, float}
+        and 0 <= remaining <= min(floor, current_floor)
+    )
     try:
-        if pending_gap_requests(root / "data_finlab", now=now):
+        requests = pending_gap_requests(finlab, now=now)
+        if (free_mode or new_payload_quota_low) and requests:
+            from stockagent.data.finlab_acquisition_contract import safe_stem
+            actionable = {}
+            for key, intent in requests.items():
+                retained = (finlab / "receipts" / f"{safe_stem(key)}.json").is_file()
+                if new_payload_quota_low and not retained:
+                    continue
+                if not free_mode or not free_scope_hold(access.get(key), has_retained_value=retained):
+                    actionable[key] = intent
+            requests = actionable
+        if requests:
             return True, "owner_gap_recheck_due"
     except (OSError, ValueError, TypeError):
         return True, "gap_priority_unverified_recovery"
@@ -178,11 +234,17 @@ def refresh_due(root: Path, *, now: datetime) -> tuple[bool, str]:
     for row in rows:
         if not isinstance(row, dict):
             return True, "workload_unverified_recovery"
+        if free_mode and free_scope_hold(access.get(row.get("key")), has_retained_value=row.get("downloaded") is True):
+            continue
+        if new_payload_quota_low and row.get("downloaded") is False:
+            continue  # New history would hit the known account floor. Retained SDK checks still qualify.
         due = utc_time(row.get("next_source_check_at_utc"))
         if row.get("needs_refresh") or (due and due <= now):
             retry = utc_time(row.get("retry_at_utc"))
             if retry is None or retry <= now:
                 return True, "general_work_due"
+    if free_mode:
+        return False, "free_plan_general_work_idle"
     market = read(root / "data_finlab/intraday/market_status.json")
     if market.get("state") == "disk_reserve_reached":
         try:
@@ -199,9 +261,6 @@ def refresh_due(root: Path, *, now: datetime) -> tuple[bool, str]:
     retry = utc_time(read(root / "data_finlab/intraday/source_backoff.json").get("retry_at_utc"))
     if retry is not None and now < retry:
         return False, "intraday_source_cooldown"
-    quota = read(root / "artifacts/live/finlab/quota_latest.json")
-    quota_at = utc_time(quota.get("observed_at_utc"))
-    remaining = quota.get("remaining_mb")
     if (not quota_at or not timedelta(0) <= now - quota_at <= timedelta(minutes=3)
             or isinstance(remaining, bool) or not isinstance(remaining, (int, float))
             or not math.isfinite(remaining) or remaining < 0):

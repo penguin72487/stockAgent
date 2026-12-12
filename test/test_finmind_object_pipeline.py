@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 import json
 import threading
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -17,8 +18,12 @@ DATASET = pipeline.DATASET
 
 @pytest.fixture
 def runtime(tmp_path, monkeypatch):
-    monkeypatch.setattr('downloader.finmind_scheduling.incremental_reservation', lambda *a: {'ready_requests': 0})
+    monkeypatch.setattr('downloader.finmind_scheduling.incremental_reservation',
+                        lambda *a: {'ready_requests': 0, 'reserve_requests': 0,
+                                    'queue_errors': [], 'observed_at_utc': NOW.isoformat()})
     monkeypatch.setattr('downloader.finmind_scheduling.protected_stock_opening', lambda *a: False)
+    monkeypatch.setattr(worker, '_now', lambda: NOW)
+    monkeypatch.setattr('downloader.finmind_account.refresh_dispatch_account', lambda account, *_a: account)
     root = tmp_path / 'complement'
     root.mkdir()
     with worker._db(root / 'queue.sqlite3') as connection:
@@ -47,7 +52,6 @@ def source(root, task):
 
 
 def run(connection, root, *, config=None, **changes):
-    from types import SimpleNamespace
     options = {'config': config or {**pipeline.settings(), 'download_workers': 2, 'derivation_workers': 2},
                'max_calls': 2, 'heartbeat': lambda *a: None,
                'capacity_sampler': SimpleNamespace(sample=lambda: {'state': 'admitted'})}
@@ -55,9 +59,10 @@ def run(connection, root, *, config=None, **changes):
     current = worker._next_task(connection, NOW)
     with ThreadPoolExecutor(2) as downloads, ThreadPoolExecutor(2) as processors:
         return pipeline.run_batch(connection, downloads, processors, root, current,
-            {'tier': 'SponsorPro', 'observed_at_utc': NOW.isoformat()},
+            {'tier': 'SponsorPro', 'observed_at_utc': NOW.isoformat(),
+             'official_requests_per_hour': 20000, 'provider_used_in_hour': 0},
             {'allowed': True, 'remaining': 20000}, {'ready_requests': 0}, NOW,
-            object(), 'never-a-live-token', **options)
+            SimpleNamespace(), 'never-a-live-token', **options)
 
 
 def test_parallel_download_exact_derived_publication_one_writer_and_max_calls(runtime, monkeypatch):
@@ -92,10 +97,31 @@ def test_exact_key_scope_and_zero_budget_cannot_expand(runtime, monkeypatch, cha
 
 def test_due_incremental_preempts_without_sending_new_calls(runtime, monkeypatch):
     root, connection = runtime
-    monkeypatch.setattr('downloader.finmind_scheduling.incremental_reservation', lambda *a: {'ready_requests': 10})
+    monkeypatch.setattr('downloader.finmind_scheduling.incremental_reservation',
+                        lambda *a: {'ready_requests': 10, 'reserve_requests': 10,
+                                    'queue_errors': [], 'observed_at_utc': NOW.isoformat()})
     monkeypatch.setattr(pipeline, '_fetch', lambda *a: pytest.fail('new call while due refresh waits'))
     result = run(connection, root)
     assert result['calls'] == 0 and result['state'] == 'incremental_reserve'
+
+
+def test_storage_object_tier_downgrade_drains_without_another_grant(runtime, monkeypatch):
+    root, connection = runtime
+    refreshes = 0
+    def refresh(account, *_args):
+        nonlocal refreshes
+        refreshes += 1
+        return account if refreshes == 1 else {**account, 'tier': 'Free', 'official_requests_per_hour': 600}
+    monkeypatch.setattr('downloader.finmind_account.refresh_dispatch_account', refresh)
+    calls = []
+    def fetch(limiter, root, task, token):
+        calls.append(task.partition)
+        return source(root, task)
+    monkeypatch.setattr(pipeline, '_fetch', fetch)
+    result = run(connection, root, config={**pipeline.settings(), 'download_workers': 1})
+    assert result['state'] == 'account_tier_changed'
+    assert result['accepted_requests'] == 1 and len(calls) == 1
+    assert not connection.execute('SELECT 1 FROM finmind_object_prefetch_claims').fetchone()
 
 
 def test_physical_capacity_drop_drains_started_object_and_stops_new_calls(runtime, monkeypatch):

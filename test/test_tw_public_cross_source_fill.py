@@ -10,6 +10,32 @@ from stockagent.data.tw_public_cross_source_fill import (
 )
 
 
+def test_finmind_research_reader_uses_current_row_parts_not_old_generations(tmp_path):
+    from datetime import datetime, UTC, timedelta
+    from downloader import download_finmind_complement as worker
+    from stockagent.data.tw_public_cross_source_fill import read_finmind
+    task = worker.Task(worker.LONG_INSTITUTIONAL, '2330', 'history', 'id_history', 2, 'pending')
+    now = datetime(2026, 11, 11, tzinfo=UTC)
+    old_rows = [{'date': '2026-11-09', 'stock_id': '2330', 'name': 'Foreign_Investor', 'buy': 0, 'sell': 5}]
+    new_rows = [*old_rows, {'date': '2026-11-10', 'stock_id': '2330', 'name': 'Foreign_Investor', 'buy': 13, 'sell': 3}]
+    with worker._db(tmp_path / 'queue.sqlite3') as conn:
+        worker._add_tasks(conn, [(task.dataset, task.data_id, task.partition, task.kind, task.priority)])
+        first = worker._store(tmp_path, task, old_rows, now)
+        worker._save_result(conn, task, first, now)
+        current = worker._store(tmp_path, task, new_rows, now + timedelta(minutes=1))
+        worker._save_result(conn, task, current, now + timedelta(minutes=1))
+        conn.commit()
+    actual, proof = read_finmind(tmp_path, task.dataset, symbols=['2330'])
+    assert actual.to_dicts() == new_rows
+    assert proof['downloaded_observations'] == 2 and len(proof['receipts']) == 1
+    from stockagent.data.partitioned_parquet import ParquetSource
+    source = ParquetSource(tmp_path / current['parquet_path'])
+    source.members[0].chmod(0o644)
+    source.members[0].write_bytes(b'corrupt historic part; head unchanged')
+    with pytest.raises(ValueError):
+        read_finmind(tmp_path, task.dataset)
+
+
 def test_wide_source_repair_protects_zero_and_requires_actual_fill_evidence():
     original = pl.DataFrame({'source_index': ['2024-Q1', '2024-Q2'], '2330': [0., None]})
     repaired = original.with_columns(pl.col('2330').fill_null(7.))

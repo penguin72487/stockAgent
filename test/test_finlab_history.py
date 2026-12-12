@@ -513,7 +513,8 @@ class FinLabHistoryTest(unittest.TestCase):
             self.assertEqual(receipt["publication_time_status"], "not_verified")
             self.assertGreaterEqual(receipt["last_fetch_elapsed_seconds"], 0)
             self.assertGreater(receipt["parquet_size_bytes"], 0)
-            output = pd.read_parquet(root / receipt["parquet_path"])
+            from stockagent.data.partitioned_parquet import read_table
+            output = read_table(root / receipt["parquet_path"]).to_pandas()
             self.assertEqual(output["source_index"].tolist(), ["2014-M01"])
             self.assertTrue((root / "receipts" / f"{safe_stem('monthly_revenue:當月營收')}.json").is_file())
             self.assertEqual(audit_local(root), (1, 0))
@@ -528,7 +529,8 @@ class FinLabHistoryTest(unittest.TestCase):
                 second = fetch_one(key, root)
             self.assertEqual(first["sha256"], second["sha256"])
             self.assertEqual(second["last_check_result"], "unchanged")
-            self.assertEqual(len(list((root / "datasets").glob("*.parquet"))), 1)
+            self.assertEqual(second['new_payload_bytes'], 0)
+            self.assertEqual(first['parquet_path'], second['parquet_path'])
             updated = pd.DataFrame({"2330": [101.0]}, index=pd.Index(["2014-M01"]))
             with patch("finlab.data.get", return_value=updated):
                 third = fetch_one(key, root)

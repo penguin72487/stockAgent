@@ -4,13 +4,14 @@ from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
 import sqlite3
+import threading
 
 import pytest
 
 from downloader.artifact_io import atomic_write_json
 from downloader.tej_history import connect, _ready_task
 from downloader.tej_value_priority import (
-    CONTRACT, PRIORITY_WRITE_CONTRACT, _priority_writes_only,
+    CONTRACT, PRIORITY_WRITE_CONTRACT, BackgroundPriorityRefresh, _priority_writes_only,
     coverage_hint, feature_value, installed_priority, install_priorities,
     rank_feature, refresh_if_due, summarize_table, validate_policy,
 )
@@ -212,6 +213,32 @@ def test_refresh_is_local_periodic_and_failures_do_not_stop_download(tmp_path, m
     assert 'private-path' not in json.dumps(result)
     assert refresh_if_due(tmp_path, now=due + timedelta(seconds=1), on_refresh=lambda: display.append(1)) is None and calls == [1]
     assert display == [1]  # No transient "refreshing" on every healthy query.
+
+
+@pytest.mark.parametrize('superseded',[False,True])
+def test_background_refresh_never_blocks_owner_and_rejects_changed_snapshot(tmp_path,monkeypatch,policy,superseded):
+    now=datetime.now(UTC);doc={**snapshot(),'policy':policy,'next_refresh_at_utc':(now-timedelta(seconds=1)).isoformat()}
+    path=tmp_path/'value_priority.json';atomic_write_json(path,doc)
+    entered=threading.Event();release=threading.Event();installed=[]
+    fresh={**doc,'fingerprint':'new'}
+    def build(*args):
+        entered.set()
+        if not release.wait(5):raise RuntimeError('test release timeout')
+        return fresh,[],[]
+    monkeypatch.setattr('downloader.tej_value_priority.build_ranking',build)
+    monkeypatch.setattr('downloader.tej_value_priority.apply_snapshot',lambda root,value:installed.append(value) or [])
+    controller=BackgroundPriorityRefresh(tmp_path)
+    result=controller.poll(now=now)
+    try:
+        assert result['state']=='local_priority_refresh_started' and entered.wait(2)
+        assert controller.poll(now=now) is None and installed==[]
+        if superseded:atomic_write_json(path,{**doc,'fingerprint':'foreign'})
+    finally:
+        release.set()
+    controller.future.result(timeout=5)
+    result=controller.poll(now=now)
+    assert result['state']==('local_priority_refresh_superseded' if superseded else 'local_value_priorities_refreshed')
+    assert installed==([] if superseded else [fresh])
 
 
 def test_due_refresh_reports_real_inventory_and_install_time_without_source_calls(tmp_path, monkeypatch, policy):

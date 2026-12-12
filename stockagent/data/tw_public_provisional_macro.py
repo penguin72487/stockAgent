@@ -18,6 +18,8 @@ from pathlib import Path
 import re
 
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import source_is_file
 
 
 TRANSFORMED_FEATURES = (
@@ -116,9 +118,9 @@ def _archive_dates(root: Path) -> dict[tuple[str, str], tuple[date, str | None, 
     for dataset in ("cbc_money_release_vintages", "dgbas_release_vintages",
                     "supplemental/mof_macro_release_dates"):
         path = root / f"{dataset}.parquet"
-        if not path.is_file():
+        if not source_is_file(path):
             continue
-        for row in pl.read_parquet(path).to_dicts():
+        for row in read_source_parquet(path).to_dicts():
             period = str(row.get("period") or "")
             source = ("money" if dataset.startswith("cbc_") else
                       str(row.get("series") or "") if dataset.startswith("supplemental/") else
@@ -208,9 +210,9 @@ def _publication(
 
 def _sessions(root: Path) -> list[date]:
     path = root / "twse_taiex_ohlc.parquet"
-    if not path.is_file():
+    if not source_is_file(path):
         raise FileNotFoundError("official TAIEX session calendar is required")
-    rows = pl.read_parquet(path, columns=["date"]).get_column("date").to_list()
+    rows = read_source_parquet(path, columns=["date"]).get_column("date").to_list()
     result = sorted({date.fromisoformat(str(value)[:10]) for value in rows if value is not None})
     if not result:
         raise ValueError("official TAIEX session calendar is empty")
@@ -233,19 +235,19 @@ def build_provisional_macro_events(root: Path) -> tuple[pl.DataFrame, dict]:
     for name in ("cbc_money_release_vintages", "dgbas_release_vintages",
                  "supplemental/mof_macro_release_dates"):
         path = root / f"{name}.parquet"
-        if path.is_file():
+        if source_is_file(path):
             receipts[name] = {"size": path.stat().st_size, "sha256": _sha256(path)}
     mof_state_path = root / "state/mof_macro_release_dates.json"
-    if mof_state_path.is_file():
+    if source_is_file(mof_state_path):
         receipts["state/mof_macro_release_dates"] = {
             "size": mof_state_path.stat().st_size, "sha256": _sha256(mof_state_path)
         }
     for name in _BULK_FILES:
         path = root / f"{name}.parquet"
-        if not path.is_file():
+        if not source_is_file(path):
             raise FileNotFoundError(path)
         receipts[name] = {"size": path.stat().st_size, "sha256": _sha256(path)}
-        for row in pl.read_parquet(path).to_dicts():
+        for row in read_source_parquet(path).to_dicts():
             observed = str(row.get("_downloaded_at_utc") or "")
             values: list[tuple[str, str, float | None]] = []
             if name == "cbc_usdtwd_closing_rate":
@@ -299,12 +301,12 @@ def build_provisional_macro_events(root: Path) -> tuple[pl.DataFrame, dict]:
 
     annual_discrepancies: list[dict] = []
     annual_path = root / "supplemental/cbc_usdtwd_annual_pages.parquet"
-    if annual_path.is_file():
+    if source_is_file(annual_path):
         annual_sha = _sha256(annual_path)
         receipts["cbc_usdtwd_annual_pages"] = {
             "size": annual_path.stat().st_size, "sha256": annual_sha,
         }
-        for row in pl.read_parquet(annual_path).to_dicts():
+        for row in read_source_parquet(annual_path).to_dicts():
             period = _daily_period(row.get("subject_date"))
             rate = _number(row.get("ntd_per_usd"))
             if period is None or rate is None:
@@ -326,12 +328,12 @@ def build_provisional_macro_events(root: Path) -> tuple[pl.DataFrame, dict]:
     # tail or disambiguate a duplicate bulk date. It remains a *current page*
     # read, not proof of what the page contained years ago.
     daily_pages = root / "supplemental" / "cbc_overnight_official_pages.parquet"
-    if daily_pages.is_file():
+    if source_is_file(daily_pages):
         daily_sha = _sha256(daily_pages)
         receipts["cbc_overnight_official_pages"] = {
             "size": daily_pages.stat().st_size, "sha256": daily_sha,
         }
-        for row in pl.read_parquet(daily_pages).to_dicts():
+        for row in read_source_parquet(daily_pages).to_dicts():
             period = _daily_period(row.get("subject_date"))
             rate = _number(row.get("rate_pct"))
             if period is None or rate is None or row.get("status") != "ok":
@@ -347,12 +349,12 @@ def build_provisional_macro_events(root: Path) -> tuple[pl.DataFrame, dict]:
     # published. Keep their rounded NTD values separate and never overwrite a
     # precise bulk month with a whole-hundred-million release figure.
     trade_pdf_path = root / "supplemental/mof_trade_release_values.parquet"
-    if trade_pdf_path.is_file():
+    if source_is_file(trade_pdf_path):
         trade_pdf_sha = _sha256(trade_pdf_path)
         receipts["mof_trade_release_values"] = {
             "size": trade_pdf_path.stat().st_size, "sha256": trade_pdf_sha,
         }
-        for row in pl.read_parquet(trade_pdf_path).to_dicts():
+        for row in read_source_parquet(trade_pdf_path).to_dicts():
             period = _month_period(str(row.get("period") or "").replace("-", "M"))
             if period is None:
                 continue

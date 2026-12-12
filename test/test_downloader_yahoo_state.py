@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from stockagent.data.working_parquet import path_exists, source_stat
+from stockagent.data.partitioned_parquet import resolve_source
+
 import argparse
 from datetime import datetime, timezone
 from datetime import timedelta
@@ -7,8 +10,8 @@ import json
 import threading
 from urllib.error import HTTPError
 
-import polars as pl
-import pyarrow.parquet as pq
+from stockagent.data import polars_io as pl
+from stockagent.data import parquet_io as pq
 import pytest
 
 from downloader import download_yahoo_ohlcv as yahoo
@@ -47,6 +50,65 @@ def test_quality_original_is_preserved_with_exact_hash_before_replacement(tmp_pa
     original.write_bytes(b'subsequent repaired file')
     assert archive.read_bytes() == b'original truncated source bytes'
     assert json.loads((archive.parent / 'receipt.json').read_text())['sha256'] == digest
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_exact_legacy_crypto_daily_priority_preserves_original_and_is_idempotent(tmp_path, monkeypatch, unavailable):
+    from downloader.artifact_io import sha256_file
+    from downloader.quality_priority import CONTRACT, pending_requests
+    from stockagent.data.partitioned_parquet import ParquetSource
+    from stockagent.data.working_parquet import reference_path
+
+    root = tmp_path / "crypto"
+    root.mkdir()
+    head = root / "MTDUSD_features.parquet"
+    head.write_bytes(b"damaged legacy day bars")
+    original_sha = sha256_file(head)
+    request = {"reason": "structural_integrity_failure", "request_id": "a" * 64,
+               "evidence_sha256": "b" * 64, "code": "MTDUSD", "attempts": 1, "state": "legacy_daily_ready",
+               "expires_at_utc": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+               "legacy_daily_recovery": {"yahoo_symbol": "MTD21418-USD", "interval": "1d",
+                                         "asset_identity_sha256": "c" * 64, "damaged_sha256": original_sha}}
+    plan = root / "quality_priority_requests.json"
+    plan.write_text(json.dumps({"contract": CONTRACT, "requests": [request]}))
+    assert pending_requests(root) == []
+    calls = []
+
+    def chart(**kwargs):
+        calls.append(kwargs)
+        if unavailable:
+            raise HTTPError("", 404, "no data", None, None)
+        return pl.DataFrame({"Date": [datetime(2026, 1, 4), datetime(2026, 1, 6), datetime(2026, 1, 7)],
+                             "Open": [1.0, 2.0, 3.0], "High": [1.5, 2.5, 3.5], "Low": [1.0, 2.0, 3.0],
+                             "Close": [1.5, 2.5, 3.5], "Adj Close": [1.5, 2.5, 3.5], "Volume": [0, 20, 30]})
+
+    monkeypatch.setattr(yahoo, "_download_yahoo_chart_frame", chart)
+    monkeypatch.setattr(yahoo, "_build_yfinance_rate_limited_session", lambda _: object())
+    args = argparse.Namespace(mode="repair", asset="crypto", output_root=tmp_path, output_dir=None,
+                              start_date="2020-01-01", end_date="2026-01-06", request_interval=0.125)
+    report = yahoo._recover_legacy_crypto_daily(args)
+    assert report["provider_calls"] == len(calls) == 1
+    assert calls[0]["symbol"] == "MTD21418-USD" and calls[0]["interval"] == "1d"
+    assert calls[0]["verify_crypto_identity"] is True and calls[0]["end_date_exclusive"] == "2026-01-07"
+    assert sha256_file(head) == original_sha
+    assert not (root / "1m").exists()
+    if unavailable:
+        assert report["results"][0]["state"] == "waiting_verified_backup"
+        assert not reference_path(head).exists()
+    else:
+        assert report["results"][0]["state"] == "daily_history_readback_verified"
+        assert report["results"][0]["out_of_window_rows"] == 1
+        assert report["results"][0]["last_date"] == "2026-01-06"
+        with ParquetSource(head) as saved:
+            assert saved.schema.metadata[b"stockagent.yahoo_interval"] == b"1d"
+            assert saved.read()["Trading_Volume"].to_pylist() == [0.0, 20.0]
+        # A missing queue acknowledgement must not incur another chart call.
+        plan.write_text(json.dumps({"contract": CONTRACT, "requests": [request]}))
+        resumed = yahoo._recover_legacy_crypto_daily(args)
+        assert resumed["results"][0]["reused_existing_generation"] is True
+        assert resumed["provider_calls"] == 0
+    assert yahoo._recover_legacy_crypto_daily(args)["provider_calls"] == 0
+    assert len(calls) == 1
 
 
 def test_daily_asset_summary_survives_separate_asset_invocations(
@@ -105,7 +167,7 @@ def test_symbol_repair_budget_blocks_late_parquet_commit_and_retries(tmp_path, m
     assert "timed out" in str(result.message)
     assert len(calls) == 1
     assert 0 < calls[0] <= 0.05
-    assert not (tmp_path / "2330_features.parquet").exists()
+    assert not path_exists(tmp_path / "2330_features.parquet")
 
 
 def test_hard_fetch_timeout_uses_daemon_and_caps_orphan_threads(monkeypatch):
@@ -800,7 +862,7 @@ def test_us_repair_preserves_cached_and_local_history_universe(
     for code in ("LOCAL", "LOCALW", "LOCALR", "LOCALU", "UNKNOWN"):
         path = output_dir / f"{code}_features.parquet"
         path.write_bytes(b"retained historical source, never read by resolver")
-        originals[path] = path.read_bytes()
+        originals[path] = resolve_source(path).read_bytes()
     monkeypatch.setattr(yahoo, "_resolve_cached_manifest", lambda *_: cached)
     monkeypatch.setattr(yahoo, "_records_from_defaults", lambda *_: [])
     monkeypatch.setattr(yahoo, "_load_repo_symbol_fallback", lambda *_: fallback)
@@ -822,7 +884,7 @@ def test_us_repair_preserves_cached_and_local_history_universe(
     assert records["ETF"] == cached[2]
     assert records["LOCAL"].name == "Local Common Stock"
     assert records["UNKNOWN"].name == "UNKNOWN"  # Unknown is not inferred delisted.
-    assert all(path.read_bytes() == content for path, content in originals.items())
+    assert all(resolve_source(path).read_bytes() == content for path, content in originals.items())
 
 
 def test_us_repair_limit_does_not_shrink_manifest_or_add_untracked_fallback(
@@ -1078,8 +1140,12 @@ def test_terminal_unavailable_quarantines_unverified_history_with_jsonl_receipt(
         asset_class="tw_stocks",
         requested_end_date="2026-06-11",
     )
-    original_hash = yahoo._sha256_file(output_path)
-    original_bytes = output_path.stat().st_size
+    from stockagent.data.parquet_lineage import ParquetLineage
+    with ParquetLineage(output_path) as snapshot:
+        original_lineage = snapshot.identity
+    original_source = resolve_source(output_path)
+    original_hash = yahoo._sha256_file(original_source)
+    original_bytes = source_stat(output_path).st_size
     record = yahoo.SymbolRecord("2833", "old bank", "tw_stocks", "2833.TW")
     check = yahoo.RepairCheck(
         record=record,
@@ -1110,13 +1176,13 @@ def test_terminal_unavailable_quarantines_unverified_history_with_jsonl_receipt(
 
     assert transformed.status == "not_found"
     assert transformed.output_path is None
-    assert not output_path.exists()
+    assert not path_exists(output_path)
     quarantine_dir = output_dir / "quarantine" / "unverified_yahoo"
-    quarantined = list(quarantine_dir.glob("2833_features.*.parquet"))
+    quarantined = list(quarantine_dir.glob("2833_features.*.source.json"))
     assert len(quarantined) == 1
     assert original_hash[:16] in quarantined[0].name
-    assert yahoo._sha256_file(quarantined[0]) == original_hash
-    assert quarantined[0].stat().st_size == original_bytes
+    assert yahoo._sha256_file(original_source) == original_hash
+    assert original_source.stat().st_size == original_bytes
     events = [
         json.loads(line)
         for line in (quarantine_dir / "events.jsonl").read_text(
@@ -1130,8 +1196,9 @@ def test_terminal_unavailable_quarantines_unverified_history_with_jsonl_receipt(
         "yahoo_symbol": "2833.TW",
         "original_path": str(output_path),
         "quarantine_path": str(quarantined[0]),
-        "sha256": original_hash,
-        "bytes": original_bytes,
+        "contract": "yahoo_quarantined_working_source_v1",
+        "source_byte_lineage": original_lineage,
+        "preserved_baseline": None,
         "precheck_status": "historical_start_unverified",
         "reason": events[0]["reason"],
     }
@@ -1171,7 +1238,7 @@ def test_unverified_history_is_not_quarantined_on_transport_failure(tmp_path):
     )
 
     assert transformed.status == "failed"
-    assert output_path.exists()
+    assert path_exists(output_path)
 
 
 def test_us_history_head_extension_preserves_local_rows_if_upstream_is_gone(tmp_path):
@@ -1221,8 +1288,8 @@ def test_us_history_head_extension_preserves_local_rows_if_upstream_is_gone(tmp_
     assert transformed.status == "history_extension_unavailable"
     assert transformed.rows == 1
     assert transformed.output_path == str(output_path)
-    assert output_path.exists()
-    assert not (output_dir / "quarantine").exists()
+    assert path_exists(output_path)
+    assert not path_exists(output_dir / "quarantine")
 
 
 def test_us_history_head_verification_is_opt_in(tmp_path):
@@ -1256,7 +1323,7 @@ def test_us_history_head_verification_is_opt_in(tmp_path):
     )
     check = yahoo._resolve_repair_plan("us_stocks", args, [record], output_dir)[0]
     assert check.status == "current"
-    assert not (output_dir / "quarantine").exists()
+    assert not path_exists(output_dir / "quarantine")
 
 
 def test_unverified_yahoo_quarantine_never_overwrites_and_appends_jsonl(tmp_path):
@@ -1278,7 +1345,7 @@ def test_unverified_yahoo_quarantine_never_overwrites_and_appends_jsonl(tmp_path
             )
         )
 
-    assert all(path is not None and path.exists() for path in quarantined_paths)
+    assert all(path is not None and path_exists(path) for path in quarantined_paths)
     assert quarantined_paths[0] != quarantined_paths[1]
     assert yahoo._sha256_file(quarantined_paths[0]) == yahoo._sha256_file(
         quarantined_paths[1]
@@ -1348,8 +1415,8 @@ def test_terminal_unavailable_keeps_valid_metadata_history_active(tmp_path):
     )
 
     assert transformed.status == "not_found"
-    assert output_path.exists()
-    assert not (output_dir / "quarantine").exists()
+    assert path_exists(output_path)
+    assert not path_exists(output_dir / "quarantine")
 
 
 def test_post_repair_coverage_excludes_quarantined_terminal_history(tmp_path):
@@ -1533,13 +1600,13 @@ def test_forex_writer_and_repair_share_optional_volume_contract(tmp_path, mode, 
         frame, path, asset_class="forex",
         requested_start_date="2000-01-01", requested_end_date="2026-06-11",
     )
-    before = path.read_bytes()
+    before = resolve_source(path).read_bytes()
     record = yahoo.SymbolRecord("EURUSD", "EUR/USD", "forex", "EURUSD=X")
     checks = yahoo._resolve_repair_plan(
         "forex", _base_args(tmp_path, asset="forex", mode=mode), [record], tmp_path,
     )
     assert [(c.status, c.repair_start_date) for c in checks] == [("current", None)]
-    assert path.read_bytes() == before
+    assert resolve_source(path).read_bytes() == before
     written = yahoo._read_parquet_frame(path)
     assert ("Trading_Volume" in written.columns) == (volume == [100.0, 200.0])
     assert written["close"].to_list() == [1.15, 1.25]
@@ -1598,14 +1665,14 @@ def test_optional_forex_volume_does_not_waive_source_metadata(tmp_path, source):
         frame, path, asset_class="forex", source=source,
         requested_start_date="2000-01-01", requested_end_date="2026-06-11",
     )
-    before = path.read_bytes()
+    before = resolve_source(path).read_bytes()
     checks = yahoo._resolve_repair_plan(
         "forex", _base_args(tmp_path, asset="forex"),
         [yahoo.SymbolRecord("EURUSD", "EUR/USD", "forex", "EURUSD=X")], tmp_path,
     )
     assert [(c.status, c.merge_existing) for c in checks] == [("metadata_invalid", False)]
     assert source in checks[0].message
-    assert path.read_bytes() == before
+    assert resolve_source(path).read_bytes() == before
     assert yahoo.PARQUET_META_ACQUISITION_FINGERPRINT_KEY not in pq.read_metadata(path).metadata
 
 
@@ -1693,7 +1760,7 @@ def test_repair_plan_removes_delisted_file_without_usable_history(tmp_path):
     assert [(check.record.code, check.status, check.repair_start_date) for check in checks] == [
         ("OLDW", "delisted_removed", None),
     ]
-    assert not output_path.exists()
+    assert not path_exists(output_path)
     assert (output_dir / "yahoo_blacklist.txt").read_text(encoding="utf-8").strip() == "OLDW"
     quarantine_dir = output_dir / "quarantine" / "unverified_yahoo"
     quarantined = list(quarantine_dir.glob("OLDW_features.*.parquet"))
@@ -1732,7 +1799,7 @@ def test_repair_plan_keeps_delisted_file_with_history_without_refetch(tmp_path):
     assert [(check.record.code, check.status, check.repair_start_date) for check in checks] == [
         ("OLDW", "delisted_skip", None),
     ]
-    assert output_path.exists()
+    assert path_exists(output_path)
 
 
 def test_repair_plan_removes_delisted_schema_mismatch_file(tmp_path):
@@ -1759,7 +1826,7 @@ def test_repair_plan_removes_delisted_schema_mismatch_file(tmp_path):
     assert [(check.record.code, check.status, check.repair_start_date) for check in checks] == [
         ("OLDW", "delisted_removed", None),
     ]
-    assert not output_path.exists()
+    assert not path_exists(output_path)
 
 
 def test_daily_repair_plan_treats_weekend_stock_target_as_current(tmp_path):
@@ -1929,7 +1996,7 @@ def test_chart_transport_failure_falls_back_under_same_provider_limit(tmp_path, 
     assert info.requested_start_date == "2000-01-01"
 
 
-def test_yfinance_fallback_uses_raise_errors_single_symbol_history(monkeypatch):
+def test_yfinance_fallback_surfaces_errors_in_single_symbol_history(monkeypatch):
     import pandas as pd
     import yfinance as yf
 
@@ -1964,7 +2031,12 @@ def test_yfinance_fallback_uses_raise_errors_single_symbol_history(monkeypatch):
     )
 
     assert frame.height == 1
-    assert calls[0]["raise_errors"] is True
+    debug = getattr(getattr(yf, "config", None), "debug", None)
+    if hasattr(debug, "hide_exceptions"):
+        assert debug.hide_exceptions is False
+        assert "raise_errors" not in calls[0]
+    else:
+        assert calls[0]["raise_errors"] is True
     assert calls[0]["actions"] is True
 
 

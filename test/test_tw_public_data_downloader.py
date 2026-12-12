@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from stockagent.data.working_parquet import path_exists, source_stat
+from stockagent.data.parquet_lineage import ParquetLineage
+from stockagent.data.working_parquet import store_table
+
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import date
@@ -10,7 +14,7 @@ from pathlib import Path
 import threading
 from types import SimpleNamespace
 
-import polars as pl
+from stockagent.data import polars_io as pl
 import pytest
 
 from downloader import download_tw_public_data as twpub
@@ -297,7 +301,7 @@ def test_rebuild_keeps_previous_parquet_when_any_date_fails(
     assert list(tmp_path.glob("*.rebuild.parquet")) == []
     cache_key = twpub._historical_resume_cache_key(spec)
     partial_path = twpub._historical_partial_path(tmp_path, spec, cache_key)
-    assert partial_path.exists()
+    assert path_exists(partial_path)
     journal_path = twpub._historical_journal_path(tmp_path, spec)
     events = [json.loads(line) for line in journal_path.read_text().splitlines()]
     assert {event["status"] for event in events} == {"data", "failed"}
@@ -2377,6 +2381,24 @@ def test_http_stream_enforces_total_wall_timeout(monkeypatch):
     assert response.closed is True
 
 
+def test_sized_financial_report_bounds_bytes_and_keeps_an_idle_deadline(monkeypatch):
+    from types import SimpleNamespace
+    import requests
+    body = requests.Response()
+    body.status_code, body.url = 200, "https://doc.twse.com.tw/pdf/example.pdf"
+    body._content_consumed = True
+    body.iter_content = lambda chunk_size: iter((b"12", b"", b"34"))
+    def get(url, **opts):
+        assert opts["timeout"] == (3, 3) and opts["stream"] and opts["verify"]
+        return body
+    monkeypatch.setattr(twpub, "_global_tw_public_rate_limiter", lambda: SimpleNamespace(wait=lambda: None))
+    monkeypatch.setattr(twpub, "_http_session", lambda: SimpleNamespace(get=get))
+    assert twpub._http_get(body.url, expected_response_bytes=4, response_body_timeout=0, timeout=3,
+                           verify_ssl=True, retries=0).content == b"1234"
+    with pytest.raises(ValueError, match="exceeds the advertised"):
+        twpub._http_get(body.url, expected_response_bytes=3, timeout=3, verify_ssl=True, retries=0)
+
+
 def test_waf_cooldown_honors_retry_after_when_it_is_longer():
     response = twpub.requests.Response()
     response.status_code = 403
@@ -2683,7 +2705,7 @@ def test_merged_writer_does_not_rewrite_for_fetch_timestamp_only(
         }
     )
     existing.write_parquet(path)
-    before = path.stat()
+    before = source_stat(path)
 
     rows = twpub._write_parquet_merged(
         path,
@@ -2697,7 +2719,7 @@ def test_merged_writer_does_not_rewrite_for_fetch_timestamp_only(
         refresh=False,
     )
 
-    after = path.stat()
+    after = source_stat(path)
     assert rows == 2
     assert after.st_ino == before.st_ino
     assert after.st_mtime_ns == before.st_mtime_ns
@@ -2715,7 +2737,7 @@ def test_merged_writer_unchanged_overlap_avoids_full_archive_read(
             "_downloaded_at_utc": ["old", "old"],
         }
     ).write_parquet(path)
-    before = path.stat()
+    before = source_stat(path)
 
     def forbid_full_read(_path: Path) -> pl.DataFrame:
         raise AssertionError("unchanged overlap must not decode the archive")
@@ -2732,8 +2754,8 @@ def test_merged_writer_unchanged_overlap_avoids_full_archive_read(
     )
 
     assert rows == 2
-    assert path.stat().st_ino == before.st_ino
-    assert path.stat().st_mtime_ns == before.st_mtime_ns
+    assert source_stat(path).st_ino == before.st_ino
+    assert source_stat(path).st_mtime_ns == before.st_mtime_ns
 
 
 def test_merged_writer_unchanged_overlap_allows_legacy_null_columns(
@@ -2746,7 +2768,7 @@ def test_merged_writer_unchanged_overlap_allows_legacy_null_columns(
         "value": ["keep", "same"],
         "_downloaded_at_utc": ["old", "old"],
     }).write_parquet(path)
-    before = path.stat()
+    before = source_stat(path)
 
     def forbid_full_read(_path: Path) -> pl.DataFrame:
         raise AssertionError("null legacy columns must not force a full read")
@@ -2763,8 +2785,8 @@ def test_merged_writer_unchanged_overlap_allows_legacy_null_columns(
     )
 
     assert rows == 2
-    assert path.stat().st_ino == before.st_ino
-    assert path.stat().st_mtime_ns == before.st_mtime_ns
+    assert source_stat(path).st_ino == before.st_ino
+    assert source_stat(path).st_mtime_ns == before.st_mtime_ns
 
 
 def test_merged_writer_legacy_nonnull_value_still_gets_replaced(
@@ -2990,6 +3012,83 @@ def test_snapshot_download_preserves_same_day_corrections_and_immutable_raw(
     assert all(len(path.stem) == 16 for path in raw_paths)
 
 
+@pytest.mark.parametrize("clocks", [["12", "10", "12", "11"], [None, None, None, None]])
+def test_partitioned_snapshot_transition_matches_full_merge_without_reading_all_columns(tmp_path, monkeypatch, clocks):
+    from stockagent.data.partitioned_parquet import ParquetSource, resolve_source
+    from stockagent.data.working_parquet import store_table
+
+    path = tmp_path / "snapshot.parquet"
+    old = pl.DataFrame({"_downloaded_at_utc": pl.Series(clocks, dtype=pl.String),
+                        "_payload_sha256": ["a", "b", "c", "a"], "qty": [0, 1, 2, 3],
+                        "legacy_column": ["kept"] * 4})
+    store_table(path, old, partition_rows=2, source_identity={"contract":"test"})
+    base = resolve_source(path)
+    with ParquetSource(path) as reader:
+        prefix = reader.manifest["members"][0]
+    def reject_wide_read(*_):
+        pytest.fail("a single-resource snapshot must not decode the whole historical table")
+    monkeypatch.setattr(twpub, "_read_existing", reject_wide_read)
+    unchanged = "a" if clocks[0] is None else "c"
+    for digest in (unchanged, "b", unchanged):
+        fresh = pl.DataFrame({"_downloaded_at_utc":["20"], "_payload_sha256":[digest], "qty":[7]})
+        expected = twpub._merge_frames(old, fresh, refresh=False)
+        assert twpub._write_parquet_merged(path, fresh, refresh=False) == expected.height
+        with ParquetSource(path) as reader:
+            assert pl.from_arrow(reader.read()).equals(expected)
+            assert reader.manifest["members"][0] == prefix
+        if expected.height == 4:
+            assert resolve_source(path) == base
+        old = expected
+
+
+def test_snapshot_discards_decision_on_changed_base(tmp_path, monkeypatch):
+    from stockagent.data import working_parquet as working
+    from stockagent.data.partitioned_parquet import ParquetSource, ParquetSourceReferenceChanged
+
+    path = tmp_path / "snapshot.parquet"
+    original = pl.DataFrame({"_downloaded_at_utc":["10"], "_payload_sha256":["a"]})
+    raced = original.with_columns(pl.lit("b").alias("_payload_sha256"))
+    fresh = original.with_columns(pl.lit("c").alias("_payload_sha256"))
+    working.store_table(path, original, source_identity={"contract":"test"})
+    append = working.append_working_parquet
+    def race(path, delta, **options):
+        working.store_table(path, raced, source_identity={"contract":"other_owner"})
+        return append(path, delta, **options)
+    monkeypatch.setattr(working, "append_working_parquet", race)
+    with pytest.raises(ParquetSourceReferenceChanged):
+        twpub._write_parquet_merged(path, fresh, refresh=False)
+    with ParquetSource(path) as reader:
+        assert pl.from_arrow(reader.read()).equals(raced)
+
+
+def test_empty_overlap_reports_accepted_count_even_with_preserved_legacy_file(tmp_path, monkeypatch):
+    import pyarrow.parquet as pq
+    from stockagent.data.working_parquet import store_table
+    path = tmp_path / "dated.parquet"
+    old = pl.DataFrame({"qty":[1]})
+    old.write_parquet(path)
+    store_table(path, pl.DataFrame({"qty":[1,2,3]}), source_identity={"contract":"test"})
+    with pq.ParquetFile(path) as raw_file:
+        assert raw_file.metadata.num_rows == 1
+    monkeypatch.setattr(twpub, "_read_existing", lambda _: pytest.fail("record counts require no row decoding"))
+    assert twpub._write_parquet_merged(path, pl.DataFrame(), refresh=False) == 3
+
+
+def test_elastic_budget_requires_canonical_directory_identity_and_a_daily_update(monkeypatch, tmp_path):
+    checked = []
+    def samefile(path, enrolled):
+        checked.append(enrolled)
+        return path == tmp_path
+    monkeypatch.setattr(Path, "samefile", samefile)
+    spec = SimpleNamespace(name="taifex_daily_options")
+    daily = SimpleNamespace(mode="daily")
+    assert twpub._uses_elastic_daily_public_budget(spec, daily, tmp_path, replace_output=False)
+    assert not twpub._uses_elastic_daily_public_budget(spec, daily, tmp_path/"other", replace_output=False)
+    assert not twpub._uses_elastic_daily_public_budget(spec, daily, tmp_path, replace_output=True)
+    assert not twpub._uses_elastic_daily_public_budget(spec, SimpleNamespace(mode="repair"), tmp_path, replace_output=False)
+    assert checked == ["/srv/stockagent-live/data_tw_public"] * 2
+
+
 def test_payload_hash_prevents_unchanged_snapshot_rewrite(tmp_path: Path) -> None:
     path = tmp_path / "snapshot.parquet"
     row = pl.DataFrame(
@@ -3001,11 +3100,11 @@ def test_payload_hash_prevents_unchanged_snapshot_rewrite(tmp_path: Path) -> Non
         }
     )
     twpub._write_parquet_merged(path, row, refresh=False)
-    before = path.stat()
+    before = source_stat(path)
     later = row.with_columns(pl.lit("2024-06-04T00:00:00+00:00").alias("_downloaded_at_utc"))
     twpub._write_parquet_merged(path, later, refresh=False)
-    assert path.stat().st_ino == before.st_ino
-    assert path.stat().st_mtime_ns == before.st_mtime_ns
+    assert source_stat(path).st_ino == before.st_ino
+    assert source_stat(path).st_mtime_ns == before.st_mtime_ns
     assert pl.read_parquet(path).height == 1
 
 
@@ -3083,6 +3182,31 @@ def test_data_gov_keeps_first_seen_and_later_correction_vintages(
         "2024-06-03T00:59:00+00:00", "2024-06-03T01:05:00+00:00",
     ]
     assert len(list((tmp_path / "raw" / "sample_gov").iterdir())) == 2
+
+
+def test_dated_gov_appends_revisions_and_skips_unchanged_overlap(tmp_path: Path) -> None:
+    spec = twpub.DEFAULT_DATASETS["tdcc_offshore_fund_market_by_category"]
+    path = tmp_path / f"{spec.name}.parquet"
+
+    def observed(months, amounts, observed_at):
+        business = pl.DataFrame({"年月": months, "基金類別": ["股票型"] * len(months),
+                                 "淨申贖總金額": amounts})
+        return twpub._dated_gov_observations(spec, business).with_columns(
+            pl.lit(observed_at).alias("_downloaded_at_utc"),
+        )
+
+    old = observed(["202402"], ["10"], "2024-03-01T01:00:00Z")
+    assert twpub._store_dated_gov_observations(path, spec, old) == 1
+    next_with_overlap = observed(["202403", "202402"], ["30", "10"], "2024-04-01T01:00:00Z")
+    assert twpub._store_dated_gov_observations(path, spec, next_with_overlap) == 2
+    assert twpub._store_dated_gov_observations(path, spec, next_with_overlap) == 2
+    corrected = observed(["202402"], ["11"], "2024-04-02T01:00:00Z")
+    assert twpub._store_dated_gov_observations(path, spec, corrected) == 3
+    restored = observed(["202402"], ["10"], "2024-04-03T01:00:00Z")
+    assert twpub._store_dated_gov_observations(path, spec, restored) == 4
+    rows = pl.read_parquet(path)
+    assert rows["date"].to_list() == ["2024-02-29", "2024-03-31", "2024-02-29", "2024-02-29"]
+    assert rows["淨申贖總金額"].to_list() == ["10", "30", "11", "10"]
 
 
 def test_parse_twse_delisted_company_payload():
@@ -4348,7 +4472,7 @@ def _write_validated_taiex_calendar(
                 "output_rows": rows,
                 "output_receipt": {
                     "path": parquet_path.name,
-                    "size": parquet_path.stat().st_size,
+                    "size": source_stat(parquet_path).st_size,
                     "sha256": receipt_sha256,
                 },
             }
@@ -4356,6 +4480,63 @@ def _write_validated_taiex_calendar(
         encoding="utf-8",
     )
     return receipt_sha256
+
+
+def test_strict_calendar_accepts_exact_working_partition_lineage(tmp_path: Path):
+    import polars as native_pl
+    from scripts.audit_tw_day_trade_margin_replay import _verify_calendar_coverage
+    from scripts.promote_tw_day_trade_replay import _revalidate_margin_sources
+
+    legacy_sha = _write_validated_taiex_calendar(
+        tmp_path, [date(2024, 1, 2)],
+        coverage_start=date(2024, 1, 1), coverage_end=date(2024, 1, 5),
+    )
+    path = tmp_path / "twse_taiex_ohlc.parquet"
+    original = native_pl.read_parquet(path)
+    newest = native_pl.concat([
+        original,
+        original.with_columns(native_pl.lit(date(2024, 1, 4)).alias("date")),
+    ])
+    result = store_table(
+        path, newest.to_arrow(), source_identity={"provider": "test"},
+        partition_rows=1,
+    )
+    selected = Path(result["source_path"])
+    summary_path = tmp_path / "twse_taiex_ohlc.summary.json"
+    summary = json.loads(summary_path.read_text())
+    summary["output_rows"] = newest.height
+    summary["output_receipt"] = {
+        "path": selected.relative_to(tmp_path).as_posix(),
+        "size": selected.stat().st_size,
+        "sha256": twpub._file_sha256(selected),
+        "source_byte_lineage": ParquetLineage(path).identity,
+    }
+    summary_path.write_text(json.dumps(summary))
+
+    sessions, receipt = twpub._validated_taiex_session_dates(
+        tmp_path, date(2024, 1, 1), date(2024, 1, 5),
+    )
+    assert sessions == {date(2024, 1, 2), date(2024, 1, 4)}
+    assert receipt == summary["output_receipt"]["sha256"]
+    assert twpub._file_sha256(path) == legacy_sha
+
+    dates = sorted(day.isoformat() for day in sessions)
+    rebuild = {"official_session_calendar": {"path": str(path), "sha256": receipt,
+               "start_date": dates[0], "end_date": dates[-1], "session_count": len(dates)}}
+    (tmp_path / "rebuild_receipt.json").write_text(json.dumps(rebuild))
+    audit = {"source_hashes": {}, "corporate_action_source_hashes": {},
+             "official_calendar_verification": _verify_calendar_coverage(rebuild, dates, prefix=False)}
+    acceptance = {"strict_intraday_audit": audit, "signal_ledger_validation": {}, "session_dates": dates}
+    _revalidate_margin_sources(tmp_path, acceptance)
+
+    summary["output_receipt"]["source_byte_lineage"]["rows"] = 99
+    summary_path.write_text(json.dumps(summary))
+    with pytest.raises(RuntimeError, match="lineage"):
+        twpub._validated_taiex_session_dates(
+            tmp_path, date(2024, 1, 1), date(2024, 1, 5),
+        )
+    with pytest.raises(RuntimeError, match="calendar.*lineage"):
+        _revalidate_margin_sources(tmp_path, acceptance)
 
 
 def test_direct_cli_does_not_require_taiex_calendar_by_default(monkeypatch):
@@ -4582,7 +4763,7 @@ def test_strict_calendar_hash_read_does_not_treat_atime_as_file_mutation(
         coverage_end=date(2024, 1, 5),
     )
     parquet_path = tmp_path / "twse_taiex_ohlc.parquet"
-    original = parquet_path.stat()
+    original = source_stat(parquet_path)
     os.utime(
         parquet_path,
         ns=(1_000_000_000, int(original.st_mtime_ns)),

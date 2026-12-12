@@ -7,7 +7,7 @@ import pytest
 
 from downloader.provider_priority import CONTRACT, register
 from downloader.tej_history import (_ready_task, _record_incremental_priority_claim, _record_finite_priority_claim,
-                                    configure_runtime_policy, connect, run_one)
+                                    configure_runtime_policy, connect, put_registered_request_first, run_one)
 from test_tej_history import FakeBridge, registry as registry
 
 NOW = datetime(2026, 10, 27, 12, tzinfo=UTC)
@@ -52,6 +52,45 @@ def test_generic_request_rotation_respects_expiry_and_original_due_priority(tmp_
         assert _ready_task(con, NOW.isoformat(), None, {})['task_id'] == 'due'
         assert _ready_task(con, NOW.isoformat(), None, POLICY)['task_id'] == 'requested'
         assert _ready_task(con, (NOW + timedelta(hours=3)).isoformat(), None, POLICY)['task_id'] == 'due'
+
+
+def test_first_discovery_metadata_retry_yields_to_downloads_then_keeps_its_turn(tmp_path):
+    with closing(connect(tmp_path)) as con, con:
+        add(con, 'due', 'financial', -1000)
+        add(con, 'discover', 'options', 201, kind='discover')
+    request = register(tmp_path, {'contract': CONTRACT, 'provider': 'tej', 'reason': 'finite metadata',
+                        'created_at_utc': NOW.isoformat(),
+                        'expires_at_utc': (NOW + timedelta(hours=2)).isoformat(),
+                        'items': ['discover']}, now=NOW)
+    put_registered_request_first(tmp_path, request['request_id'], now=NOW)
+    with closing(connect(tmp_path)) as con, con:
+        assert _ready_task(con, NOW.isoformat(), None, {})['task_id'] == 'discover'
+        con.execute("UPDATE tasks SET last_error_code='metadata_retry_scheduled', attempted_at_utc=? "
+                    "WHERE task_id='discover'", (NOW.isoformat(),))
+        assert _ready_task(con, NOW.isoformat(), None, {})['task_id'] == 'due'
+        con.execute("INSERT INTO meta VALUES('scheduler_consecutive_downloads','4')")
+        assert _ready_task(con, NOW.isoformat(), None, {})['task_id'] == 'discover'
+        con.execute("DELETE FROM meta WHERE key='scheduler_consecutive_downloads'")
+        con.execute("UPDATE tasks SET state='complete' WHERE task_id='due'")
+        assert _ready_task(con, NOW.isoformat(), None, {})['task_id'] == 'discover'
+
+
+def test_retry_can_yield_to_a_requested_download_only_at_its_existing_priority(tmp_path):
+    with closing(connect(tmp_path)) as con, con:
+        add(con, 'a-normal', 'a', -1000)
+        add(con, 'b-requested', 'b', -999)
+        add(con, 'discover', 'metadata', 201, kind='discover')
+        con.execute("UPDATE tasks SET last_error_code='metadata_retry_scheduled' WHERE task_id='discover'")
+    for item in ('discover', 'b-requested'):
+        outcome = register(tmp_path, {'contract': CONTRACT, 'provider': 'tej', 'reason': item,
+            'created_at_utc': NOW.isoformat(), 'expires_at_utc': (NOW + timedelta(hours=2)).isoformat(),
+            'items': [item]}, now=NOW)
+        if item == 'discover':
+            put_registered_request_first(tmp_path, outcome['request_id'], now=NOW)
+    with closing(connect(tmp_path)) as con, con:
+        assert _ready_task(con, NOW.isoformat(), None, {})['task_id'] == 'a-normal'
+        con.execute("UPDATE tasks SET priority=-1000 WHERE task_id='b-requested'")
+        assert _ready_task(con, NOW.isoformat(), None, {})['task_id'] == 'b-requested'
 
 
 def test_requested_tej_tasks_rotate_by_oldest_native_attempt_without_weakening_gates(tmp_path):

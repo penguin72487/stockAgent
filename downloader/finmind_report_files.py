@@ -1,0 +1,378 @@
+"""Financial/annual originals owned by the existing Sponsor queue and quota.
+
+Document identity is company/period/category, not a /data row. Immutable bytes
+and revision receipts stay private; source missing files remain incomplete.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import atexit
+import fcntl
+from datetime import UTC, date, datetime, timedelta
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import threading
+import time
+import uuid
+from types import SimpleNamespace
+from typing import Callable
+
+import requests
+
+from downloader.artifact_io import atomic_write_json, durable_replace, sha256_file
+from downloader.finmind_errors import SourceError
+from downloader.parquet_integrity import signature
+
+DATASET = 'TaiwanStockFinancialReportFile'
+CONTRACT = 'finmind_private_report_originals_v1'
+ENDPOINT = 'https://api.finmindtrade.com/api/v4/storage_objects'
+MAX_BYTES = 96 * 1024**2
+_POOL = None
+_POOL_LOCK = threading.Lock()
+_SESSIONS = []
+_LOCAL = threading.local()
+
+
+def _pool():
+    global _POOL
+    with _POOL_LOCK:
+        if _POOL is None:
+            _POOL = ThreadPoolExecutor(max_workers=8,thread_name_prefix='finmind-report')
+        return _POOL
+
+
+def _session():
+    if not hasattr(_LOCAL,'session'):
+        _LOCAL.session = requests.Session()
+        with _POOL_LOCK:
+            _SESSIONS.append(_LOCAL.session)
+    return _LOCAL.session
+
+
+def _close():
+    if _POOL is not None:
+        _POOL.shutdown(wait=True)
+    for session in _SESSIONS:
+        session.close()
+
+
+atexit.register(_close)
+
+
+def _http_error(response, limiter, *, stage):
+    code = response.status_code
+    if code in {402, 429}:
+        try:
+            retry = max(60, int(float(response.headers.get('Retry-After', '3600'))))
+        except (ValueError, TypeError):
+            retry = 3600
+        limiter.defer(retry)
+        raise SourceError('rate_limited', retry_after=retry)
+    if code == 401:
+        raise SourceError('invalid_token', retry_after=3600)
+    if code == 403:
+        raise SourceError('report_' + stage + '_forbidden', retry_after=3600)
+    raise SourceError('report_' + stage + '_http_' + str(code), retry_after=300)
+
+
+def _accepted(root, row):
+    """Verify the retained receipt and return its exact file generation."""
+    try:
+        receipt = json.loads(_receipt(root, row).read_text())
+        request = receipt['request']
+        if (receipt.get('contract') != CONTRACT or receipt.get('state') != 'complete'
+                or any(str(request[k]) != str(row[v]) for k, v in (
+                    ('data_id', 'stock_id'), ('year', 'year'), ('quarter', 'quarter'),
+                    ('report_category', 'category')))):
+            return None
+        relative = Path(receipt['object_path'])
+        if relative.is_absolute() or '..' in relative.parts:
+            return None
+        path = root / relative
+        observed = signature(path)
+        if observed[2] != receipt['bytes'] or sha256_file(path) != receipt['sha256'] or signature(path) != observed:
+            return None
+        return receipt, observed
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def schema(con):
+    con.execute('CREATE TABLE IF NOT EXISTS report_file_tasks ('
+        'stock_id TEXT,year INTEGER,quarter INTEGER,category TEXT,period TEXT,state TEXT,'
+        'checked_at_utc TEXT,next_check_at_utc TEXT,receipt_path TEXT,error_code TEXT,'
+        'PRIMARY KEY(stock_id,year,quarter,category)) WITHOUT ROWID')
+    con.execute('CREATE INDEX IF NOT EXISTS report_file_due ON report_file_tasks(state,next_check_at_utc,period DESC)')
+    con.execute("CREATE INDEX IF NOT EXISTS report_file_pending_frontier ON report_file_tasks(period DESC,stock_id,category) WHERE state='pending'")
+    con.execute("CREATE INDEX IF NOT EXISTS report_file_refresh_frontier ON report_file_tasks(next_check_at_utc,period DESC,stock_id,category) "
+                "WHERE state IN ('failed','source_missing','complete') AND next_check_at_utc IS NOT NULL")
+    con.execute('CREATE TABLE IF NOT EXISTS report_file_seeds (identity TEXT PRIMARY KEY) WITHOUT ROWID')
+
+
+def seed(con, stocks, now):
+    schema(con)
+    # Company shares include six-digit TDR codes; ETFs/warrants are not
+    # separate corporate report issuers. Match the canonical delisted universe.
+    stocks = sorted({s for s in stocks if re.fullmatch(r'[1-9][0-9]{3}|9[0-9]{5}', s)})
+    quarter = (now.month-1)//3+1
+    fingerprint = hashlib.sha256(json.dumps([stocks, now.year, quarter]).encode()).hexdigest()
+    if con.execute('SELECT 1 FROM report_file_seeds WHERE identity=?', (fingerprint,)).fetchone():
+        return
+    rows = []
+    for year in range(2013, now.year+1):
+        for q in range(1, 5):
+            end = date(year+int(q==4), q*3 % 12+1, 1)-timedelta(days=1)
+            if end > now.date():
+                continue
+            for category in (('financial_report', 'annual_report') if q == 4 else ('financial_report',)):
+                rows.extend((stock, year, q, category, end.isoformat(), 'pending', None, None, None, None)
+                            for stock in stocks)
+    with con:
+        con.executemany('INSERT OR IGNORE INTO report_file_tasks VALUES (?,?,?,?,?,?,?,?,?,?)', rows)
+        con.execute('INSERT INTO report_file_seeds VALUES (?)', (fingerprint,))
+
+
+def _receipt(root, row):
+    return root / 'report_files/receipts' / row['stock_id'] / f"{row['year']}Q{row['quarter']}-{row['category']}.json"
+
+
+def _next_rows(con,now,limit):
+    """Two indexed frontiers: due refresh first, then newest missing originals.
+
+    An OR plus ORDER BY over the entire issuer/quarter grid sorts hundreds of
+    thousands of candidates for every few files. Each branch stops at LIMIT.
+    """
+    def rows(sql,params):
+        cursor=con.execute(sql,params)
+        fields=[field[0] for field in cursor.description]
+        return [dict(zip(fields,row,strict=True)) for row in cursor]
+    selected=rows("SELECT * FROM report_file_tasks INDEXED BY report_file_refresh_frontier "
+        "WHERE state IN ('failed','source_missing','complete') AND next_check_at_utc IS NOT NULL "
+        "AND next_check_at_utc<=? ORDER BY next_check_at_utc,period DESC,stock_id,category LIMIT ?",
+        (now.isoformat(),limit))
+    if len(selected)<limit:
+        selected+=rows("SELECT * FROM report_file_tasks INDEXED BY report_file_pending_frontier "
+                       "WHERE state='pending' ORDER BY period DESC,stock_id,category LIMIT ?",(limit-len(selected),))
+    return selected
+
+
+def fetch(root, row, token, limiter, *, session=None):
+    from downloader.finmind_storage_objects import _safe_object_url
+    from downloader.download_finmind_free import _record_request_start
+    from downloader.finmind_pacing import for_task
+    limiter = for_task(limiter, SimpleNamespace(dataset=DATASET, priority=5, kind='report_file', data_id=row['stock_id']))
+    limiter.wait()
+    _record_request_start(root.parent, DATASET)
+    params = {'dataset': DATASET, 'data_id': row['stock_id'], 'year': row['year'],
+              'quarter': row['quarter'], 'report_category': row['category']}
+    own_session = session is None
+    session = session or requests.Session()
+    temporary = None
+    checked = datetime.now(UTC)
+    result = {'contract': CONTRACT, 'dataset': DATASET, 'request': params,
+              'source_checked_at_utc': checked.isoformat(), 'period_end': row['period'],
+              'historical_publication_time': None, 'raw_source_publish': False,
+              'provider_query_requests': 1, 'signed_transfer_requests': 0}
+    try:
+        with session.get(ENDPOINT, params=params, headers={'Authorization': f'Bearer {token}'},
+                         timeout=(10, 90), stream=True, allow_redirects=False) as response:
+            if response.status_code == 404:
+                return {**result, 'state': 'source_missing', 'next_check_at_utc': _next_check(row,checked),
+                        'missing_basis':'official_file_404_at_observation; not_a_complete_report'}
+            if response.status_code not in {302, 303, 307, 308}:
+                _http_error(response, limiter, stage='api')
+            target = _safe_object_url(response.headers.get('Location', ''))
+        previous, previous_generation = _accepted(root, row) or (None, None)
+        headers = {'Authorization': None}
+        if previous and previous.get('etag'):
+            headers['If-None-Match'] = previous['etag']
+        with session.get(target, headers=headers, auth=(), timeout=(10, 90), stream=True,
+                         allow_redirects=False) as response:
+            result['signed_transfer_requests'] = 1
+            if response.status_code == 304 and previous:
+                path = root / previous['object_path']
+                if signature(path) != previous_generation:
+                    raise ValueError('cached_report_changed_during_refresh')
+                return {**previous, **result, 'state': 'complete', 'unchanged': True,
+                        'next_check_at_utc': _next_check(row, checked)}
+            if response.status_code != 200:
+                _http_error(response, limiter, stage='object')
+            folder = root / 'report_files/.incoming'
+            folder.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(dir=folder, suffix='.part'); temporary = Path(name)
+            digest = hashlib.sha256(); count = 0; magic = b''
+            with os.fdopen(fd, 'wb') as output:
+                for block in response.iter_content(1024**2):
+                    if not block:
+                        continue
+                    count += len(block)
+                    if count > MAX_BYTES:
+                        raise ValueError('report_exceeds_size_bound')
+                    magic = (magic+block[:8])[:8]
+                    digest.update(block); output.write(block)
+                output.flush(); os.fsync(output.fileno())
+            extension = 'pdf' if magic.startswith(b'%PDF-') else 'doc' if magic.startswith(bytes.fromhex('d0cf11e0a1b11ae1')) else None
+            if extension is None or count < 100:
+                raise ValueError('report_is_not_pdf_or_legacy_word')
+            sha = digest.hexdigest(); path = root / 'report_files/objects' / sha[:2] / (sha+'.'+extension)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Serialize only the tiny CAS commit, not network transfers. Two
+            # report identities may legitimately return identical bytes.
+            with (root/'report_files/objects.lock').open('a') as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX)
+                if path.is_symlink():
+                    raise ValueError('report_object_redirected')
+                if path.exists():
+                    unchanged = (previous is not None and path == root / previous['object_path']
+                                 and sha == previous['sha256'] and signature(path) == previous_generation)
+                    actual = sha if unchanged else sha256_file(path)
+                    if actual != sha:
+                        quarantine=root/'report_files/quarantine'/(sha+'-'+uuid.uuid4().hex+'.'+extension)
+                        quarantine.parent.mkdir(parents=True,exist_ok=True)
+                        durable_replace(path,quarantine)
+                        atomic_write_json(quarantine.with_suffix('.json'),{
+                            'expected_sha256':sha,'retained_bad_sha256':actual,
+                            'replacement_response_verified':True,'replacement_sha256':sha})
+                        result['recovered_corrupt_object']=True
+                if not path.exists():
+                    os.chmod(temporary,0o444)
+                    durable_replace(temporary, path); temporary = None
+            result.update(state='complete', sha256=sha, bytes=count, object_path=str(path.relative_to(root)),
+                          media_type=extension, etag=response.headers.get('ETag'), next_check_at_utc=_next_check(row, checked))
+        return result
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        if own_session:
+            session.close()
+
+
+def _next_check(row, now):
+    # Recent originals can be revised; older accepted originals are reused.
+    return (now+timedelta(days=1)).isoformat() if date.fromisoformat(row['period']) >= now.date()-timedelta(days=550) else None
+
+
+def status(con):
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='report_file_tasks'").fetchone():
+        return {'contract': CONTRACT, 'owner': 'sponsor', 'dataset': DATASET,
+                'states': {}, 'candidate_files': None, 'history_complete': False,
+                'state': 'awaiting_owner_seeding', 'raw_source_publish': False}
+    counts = dict(con.execute('SELECT state,count(*) FROM report_file_tasks GROUP BY state'))
+    waiting = con.execute("SELECT count(*) FROM report_file_tasks WHERE state='pending' OR "
+                          "(state='failed' AND next_check_at_utc IS NOT NULL)").fetchone()[0]
+    return {'contract': CONTRACT, 'owner': 'sponsor', 'dataset': DATASET, 'states': counts,
+            'candidate_files': sum(counts.values()), 'history_complete': False,
+            'remaining_initial_lookup_requests':waiting,
+            'checked_candidate_files':counts.get('complete',0)+counts.get('source_missing',0),
+            'source_grain': 'company/fiscal_year/quarter/report_category', 'raw_source_publish': False}
+
+
+def _commit(con, root, row, result):
+    receipt = _receipt(root, row)
+    if result['state'] == 'complete':
+        revision = receipt.parent / 'revisions' / (receipt.stem+'-'+result['sha256']+'.json')
+        if not revision.exists():
+            atomic_write_json(revision, result)
+        atomic_write_json(receipt, result)
+    con.execute('UPDATE report_file_tasks SET state=?,checked_at_utc=?,next_check_at_utc=?,receipt_path=?,error_code=? '
+        'WHERE stock_id=? AND year=? AND quarter=? AND category=?',
+        (result['state'],result.get('source_checked_at_utc', datetime.now(UTC).isoformat()),
+         result.get('next_check_at_utc'), str(receipt.relative_to(root)) if receipt.exists() else None,
+         result.get('error_code'),row['stock_id'],row['year'],row['quarter'],row['category']))
+
+
+def run_batch(con, root, token, account, limiter, capacity, *, maximum=32, workers=4,
+              primary_ready: Callable[[datetime], bool] | None = None):
+    from downloader.download_finmind_complement import _snapshot_ids, _official_delisted_ids
+    from downloader.finmind_account import backfill_budget, pacing_interval, refresh_dispatch_account
+    from downloader.finmind_scheduling import incremental_reservation, protected_stock_opening
+    from downloader.finmind_pacing import live_priority_ready, work_conserving
+    started=time.monotonic()
+    now = datetime.now(UTC)
+    stocks = _snapshot_ids(root.parent/'complement', 'TaiwanStockInfo', 'stock_id')
+    stocks += list(_official_delisted_ids(root.parent/'complement'))
+    seed(con, stocks, now)
+    accepted = calls = reused = 0
+    stopped = False
+    pause_reason = 'batch_complete'
+    capacity_pause = None
+    if account.get('tier') != 'SponsorPro':
+        return {**status(con), 'state': 'not_entitled'}
+    workers = max(1, min(8, workers))
+    for _ in range((maximum+workers-1)//workers):
+        now = datetime.now(UTC)
+        if protected_stock_opening(now):
+            pause_reason='protected_opening'
+            break
+        # The parent owns JSON releases too. Yield between file groups when
+        # its own work becomes due; another owner's backlog may use the shared
+        # priority bucket without stranding this owner's spare API capacity.
+        if primary_ready is not None and primary_ready(now):
+            pause_reason='primary_ready'
+            break
+        admission=capacity.sample()
+        if admission.get('state') not in {'admitted','not_enrolled'}:
+            pause_reason='disk_guard';capacity_pause=admission
+            break
+        account = refresh_dispatch_account(account, token, root.parent, now)
+        if account.get('tier') != 'SponsorPro':
+            pause_reason = 'not_entitled'
+            break
+        limiter.interval_seconds = pacing_interval(account)
+        reservation = incremental_reservation(root.parent, now)
+        budget = backfill_budget(account, root.parent, fixed_incremental_requests=reservation['reserve_requests'],
+                                 now=now, prioritize_due=True, reservation_plan=reservation,
+                                 priority_pacing_verified=(work_conserving(limiter)
+                                     and live_priority_ready(root.parent, now)))
+        if not budget['allowed']:
+            pause_reason='incremental_reserve'
+            break
+        limit = min(workers, maximum-calls, max(0,budget['remaining']-budget['reserve']))
+        if not limit:
+            pause_reason='incremental_reserve'
+            break
+        rows = _next_rows(con,now,limit)
+        if not rows:
+            pause_reason='current_queue'
+            break
+        pending = []
+        for row in rows:
+            retained = _accepted(root, row) if row['state'] == 'pending' else None
+            receipt = retained[0] if retained else None
+            if receipt and (receipt.get('next_check_at_utc') is None or receipt['next_check_at_utc'] > now.isoformat()):
+                _commit(con, root, row, receipt)
+                reused += 1
+            else:
+                pending.append(row)
+        con.commit()
+        if not pending:
+            continue
+        def acquire(row):
+            try:
+                return fetch(root, row, token, limiter,session=_session())
+            except SourceError as error:
+                return {'state':'failed', 'error_code':error.code,
+                        'stop_dispatch':error.code in {'rate_limited','invalid_token','report_api_forbidden'},
+                        'next_check_at_utc':(datetime.now(UTC)+timedelta(seconds=error.retry_after)).isoformat()}
+            except Exception as error:
+                return {'state':'failed', 'error_code':type(error).__name__,
+                        'next_check_at_utc':(datetime.now(UTC)+timedelta(minutes=5)).isoformat()}
+        for row, result in zip(pending, _pool().map(acquire, pending)):
+            calls += 1
+            if result['state'] == 'complete':
+                accepted += 1
+            stopped |= result.get('stop_dispatch', False)
+            _commit(con, root, row, result)
+        con.commit()
+        if stopped:
+            break
+    result = {**status(con), 'observed_at_utc':datetime.now(UTC).isoformat(),
+              'attempted_this_run':calls, 'downloaded_this_run':accepted, 'reused_this_run':reused,
+              'elapsed_seconds':round(time.monotonic()-started,3), 'file_workers':workers,
+              'pause_reason':pause_reason, 'capacity_admission':capacity_pause}
+    atomic_write_json(root/'report_files/status.json', result)
+    return result

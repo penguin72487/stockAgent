@@ -15,6 +15,10 @@ from pathlib import Path
 import re
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet
 
 from downloader.artifact_io import atomic_write_json, sha256_file
 from downloader.common import SharedRateLimiter
@@ -81,7 +85,7 @@ def main():
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
     daily_sha, gaps_sha = sha256_file(args.daily_data_path), sha256_file(args.gaps_path)
-    tasks = repair_tasks(pl.read_parquet(args.daily_data_path), pl.read_parquet(args.gaps_path), method=args.method)
+    tasks = repair_tasks(read_source_parquet(args.daily_data_path), read_source_parquet(args.gaps_path), method=args.method)
     inventory = [dict(physical_contract=f'{t.contract.root}:{t.contract.delivery_month}', code=t.code,
                       start=str(t.start), end=str(t.end), method=t.method) for t in tasks]
     plan = dict(source_daily_sha256=daily_sha, source_gaps_sha256=gaps_sha, tasks=inventory)

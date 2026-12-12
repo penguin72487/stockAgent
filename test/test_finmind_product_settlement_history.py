@@ -82,8 +82,8 @@ def test_product_query_is_bounded_full_history_and_preserves_expiry_precision(
     assert receipt["source_last_date"] == "2025-12-31"
     assert receipt["fetched_at_utc"] == NOW.isoformat()
     assert receipt["historical_point_in_time"] is False
-    import pyarrow.parquet as pq
-    assert pq.read_table(tmp_path / receipt["parquet_path"]).to_pylist() == rows
+    from stockagent.data.partitioned_parquet import read_table
+    assert read_table(tmp_path / receipt["parquet_path"]).to_pylist() == rows
 
 
 def test_product_query_rejects_missing_identifier_before_fetch_and_future_rows(tmp_path, monkeypatch):

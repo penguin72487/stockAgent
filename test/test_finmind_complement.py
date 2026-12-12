@@ -12,6 +12,160 @@ import pytest
 from downloader import download_finmind_complement as complement
 
 
+@pytest.mark.parametrize('priority_arrives',[False,True])
+def test_local_conversion_precedes_automatic_us_minutes_and_reselects_new_finite_demand(
+        tmp_path,monkeypatch,admitted_capacity,priority_arrives):
+    now=datetime(2026,11,17,3,tzinfo=UTC);events=[]
+    monkeypatch.setenv('FINMIND_TOKEN','test-only')
+    monkeypatch.setattr(complement,'load_env_file',lambda *_a,**_kw:None)
+    monkeypatch.setattr(complement,'_now',lambda:now)
+    monkeypatch.setattr(complement,'verified_account',lambda *_a:{'tier':'Free','official_requests_per_hour':600})
+    monkeypatch.setattr(complement,'rate_limiter',lambda *_a:object())
+    monkeypatch.setattr(complement,'incremental_reservation',lambda *_a:{'reserve_requests':0})
+    monkeypatch.setattr(complement,'backfill_budget',lambda *_a,**_kw:{'allowed':True,'remaining':100,'reserve':0})
+    monkeypatch.setattr(complement,'_request',lambda *_a,**_kw:pytest.fail('unexpected live source call'))
+    monkeypatch.setattr(complement,'_populate',lambda con,*_a,**_kw:complement._add_tasks(con,
+        [('USStockPriceMinute','AAPL','2026-11-16','id_day',8)]))
+    def storage(con):
+        assert not con.in_transaction
+        assert con.execute("SELECT count(*) FROM tasks WHERE state='inflight'").fetchone()[0]==0
+        if any(event in {'USStockPriceMinute','TaiwanExchangeRate'} for event in events):
+            events.append('storage_after_batch')
+            return False
+        events.append('storage')
+        if priority_arrives:
+            from downloader import provider_priority
+            complement._add_tasks(con,[('TaiwanExchangeRate','USD','history','id_history',2)])
+            provider_priority.ensure_schema(con)
+            key=provider_priority.task_key({'dataset':'TaiwanExchangeRate','data_id':'USD','partition':'history'})
+            con.execute('INSERT INTO provider_query_intents VALUES (?,?,?,?)',
+                ('test',key,(now-timedelta(minutes=1)).isoformat(),(now+timedelta(hours=1)).isoformat()))
+            con.commit()
+        return priority_arrives or events.count('storage')<3
+    def request(con,_downloads,_processors,_root,task,*_a,**_kw):
+        events.append(task.dataset)
+        with con:con.execute("UPDATE tasks SET state='complete' WHERE dataset=?",(task.dataset,))
+        return {'calls':1,'last':None,'state':None,'failed_tasks':0,'accepted_requests':1}
+    monkeypatch.setattr(complement.object_pipeline,'run_batch',request)
+    result=complement.run_once(tmp_path,max_requests=1,capacity_sampler=admitted_capacity,local_storage_turn=storage)
+    assert result['state']=='batch_complete'
+    assert events==(['storage','TaiwanExchangeRate','storage_after_batch'] if priority_arrives else
+                    ['storage','storage','storage','USStockPriceMinute','storage_after_batch'])
+
+
+@pytest.mark.parametrize('pipeline',['json','object'])
+def test_local_storage_runs_between_drained_batches_without_repeating_preparation(
+        tmp_path,monkeypatch,admitted_capacity,pipeline):
+    now=datetime(2026,10,17,8,tzinfo=UTC)
+    prepared=[];batches=[];turns=[]
+    monkeypatch.setenv('FINMIND_TOKEN','test-only')
+    monkeypatch.setattr(complement,'load_env_file',lambda *_a,**_kw:None)
+    monkeypatch.setattr(complement,'_now',lambda:now)
+    monkeypatch.setattr(complement,'verified_account',lambda *_a:{'tier':'Free','official_requests_per_hour':600})
+    monkeypatch.setattr(complement,'rate_limiter',lambda *_a:object())
+    monkeypatch.setattr(complement,'incremental_reservation',lambda *_a:{'reserve_requests':0})
+    monkeypatch.setattr(complement,'backfill_budget',lambda *_a,**_kw:{'allowed':True,'remaining':100,'reserve':0})
+    monkeypatch.setattr(complement,'_request',lambda *_a,**_kw:pytest.fail('unexpected source call'))
+
+    def populate(connection,*_a,**_kw):
+        prepared.append(True)
+        complement._add_tasks(connection,[('TaiwanExchangeRate','USD','history','id_history',5)])
+
+    def batch(connection,*_a,**_kw):
+        assert not connection.in_transaction
+        batches.append(True)
+        return {'calls':2,'last':None,'state':None,'failed_tasks':0,'accepted_requests':2}
+
+    def storage(prepared_connection):
+        assert len(batches)>len(turns)
+        assert not prepared_connection.in_transaction
+        with complement._db(tmp_path/'queue.sqlite3') as connection:
+            assert connection.execute("SELECT count(*) FROM tasks WHERE state='inflight'").fetchone()[0]==0
+            assert connection.execute('SELECT count(*) FROM tasks').fetchone()[0]==1
+        turns.append(True)
+
+    monkeypatch.setattr(complement,'_populate',populate)
+    monkeypatch.setattr(complement.object_pipeline,'run_batch',batch if pipeline=='object' else lambda *_a,**_kw:None)
+    monkeypatch.setattr(complement.json_pipeline,'run_batch',batch if pipeline=='json' else lambda *_a,**_kw:None)
+    result=complement.run_once(tmp_path,max_requests=4,capacity_sampler=admitted_capacity,local_storage_turn=storage)
+    assert result['state']=='batch_complete'
+    assert len(prepared)==1 and len(batches)==len(turns)==2
+
+
+def test_priority_release_seek_matches_legacy_order_and_is_read_only(tmp_path, monkeypatch):
+    import random
+    choose = complement.priority_zero_candidate
+    now = datetime(2026, 11, 11, 11, tzinfo=UTC)
+    rng = random.Random(1701)
+    datasets = ('TaiwanStockKBar', 'USStockPriceMinute', 'TaiwanFuturesTick',
+                complement.WIDE_INSTITUTIONAL, 'TaiwanStockTradingDailyReportSecIdAgg')
+    with complement._db(tmp_path / 'queue.sqlite3') as conn:
+        conn.execute('CREATE TABLE IF NOT EXISTS dispatch_cursor (priority INTEGER PRIMARY KEY,last_dataset TEXT NOT NULL)')
+        rows = []
+        for index in range(180):
+            dataset = datasets[index % len(datasets)]
+            state = rng.choice(('pending', 'failed', 'complete', 'observed_empty', 'inflight', 'invalid_request'))
+            due = rng.choice((None, complement._iso(now - timedelta(minutes=1)),
+                              complement._iso(now + timedelta(minutes=1))))
+            rows.append((dataset, f'{index:04d}', '2026-11-10',
+                         'derived' if dataset in (complement.WIDE_INSTITUTIONAL, 'TaiwanStockTradingDailyReportSecIdAgg') else 'id_day',
+                         rng.choice((0, 0, 8)), state, due,
+                         rng.choice((None, 'local_integrity:hash', 'LOCAL_INTEGRITY:hash', 'http_503'))))
+        conn.executemany('INSERT INTO tasks (dataset,data_id,partition,kind,priority,state,next_attempt_at_utc,error_code) '
+                         'VALUES (?,?,?,?,?,?,?,?)', rows)
+        # A derived head is ready only when its exact parent is complete.
+        for dataset, identifier, partition, kind, *_ in rows:
+            if kind == 'derived' and int(identifier) % 3 == 0:
+                parent = complement.LONG_INSTITUTIONAL if dataset == complement.WIDE_INSTITUTIONAL else 'TaiwanStockTradingDailyReport'
+                conn.execute('INSERT OR IGNORE INTO tasks(dataset,data_id,partition,kind,priority,state) VALUES (?,?,?,?,?,?)',
+                             (parent, identifier, 'history' if parent == complement.LONG_INSTITUTIONAL else partition,
+                              'id_history', 8, 'complete'))
+        conn.commit()
+        for last in ('', 'TaiwanStockKBar', 'USStockPriceMinute', 'zzzz'):
+            conn.execute('INSERT OR REPLACE INTO dispatch_cursor VALUES (0,?)', (last,))
+            conn.commit()
+            for scope in ({}, {'incremental_only': True}, {'background_only': True},
+                          {'delegated': frozenset({'TaiwanStockKBar'})},
+                          {'datasets': ('USStockPriceMinute',)}, {'datasets': ()}):
+                before = conn.total_changes
+                monkeypatch.setattr(complement, 'priority_zero_candidate', choose)
+                actual = complement._next_task(conn, now, **scope)
+                monkeypatch.setattr(complement, 'priority_zero_candidate', lambda *_a, **_k: None)
+                assert actual == complement._next_task(conn, now, **scope)
+                assert conn.total_changes == before
+
+
+def test_priority_release_seek_skips_future_retries_and_keeps_negative_legacy_priorities(tmp_path):
+    now = datetime(2026, 11, 11, 11, tzinfo=UTC)
+    with complement._db(tmp_path / 'queue.sqlite3') as conn:
+        complement._add_tasks(conn, [('USStockPriceMinute', str(i), '2026-11-10', 'id_day', 0) for i in range(5)])
+        conn.execute("UPDATE tasks SET state='failed' WHERE data_id='0'")  # NULL retry was never admissible.
+        conn.execute("UPDATE tasks SET next_attempt_at_utc=? WHERE data_id='1'", (complement._iso(now + timedelta(days=1)),))
+        conn.execute("UPDATE tasks SET state='inflight' WHERE data_id='2'")
+        conn.commit()
+        assert complement._next_task(conn, now).data_id == '3'
+        conn.execute("UPDATE tasks SET priority=-1 WHERE data_id='4'")
+        conn.commit()
+        assert complement._next_task(conn, now).data_id == '4'
+
+
+def test_priority_release_seek_sorts_only_bounded_dataset_winners(tmp_path):
+    from downloader.finmind_queue_indexes import PRIORITY_ZERO_INDEX
+    with complement._db(tmp_path / 'queue.sqlite3') as conn:
+        statements = []
+        conn.set_trace_callback(statements.append)
+        complement._add_tasks(conn, [('USStockPriceMinute', 'AAPL', '2026-11-10', 'id_day', 0)])
+        conn.commit()
+        assert complement._next_task(conn, datetime(2026, 11, 11, 11, tzinfo=UTC)).data_id == 'AAPL'
+        sql = next(s for s in reversed(statements) if f'FROM tasks INDEXED BY {PRIORITY_ZERO_INDEX}' in s)
+        plan = [r[3] for r in conn.execute('EXPLAIN QUERY PLAN ' + sql)]
+        assert any(f'USING COVERING INDEX {PRIORITY_ZERO_INDEX}' in p for p in plan)
+        # The one final catalog sort is bounded by dataset count. No pending
+        # task sort occurs inside any of the six ordered scalar seeks.
+        assert sum('TEMP B-TREE' in p for p in plan) == 1
+        assert not any(p.startswith('SCAN tasks') for p in plan)
+
+
 @pytest.fixture
 def admitted_capacity(tmp_path):
     """Keep scheduling tests independent of the machine's real disk headroom."""
@@ -112,6 +266,76 @@ def test_background_capacity_wait_never_overrides_a_real_reserve():
     assert calls == [29]
 
 
+def test_slow_capacity_probe_keeps_prepared_owner_without_reseeding(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    now = datetime(2026, 10, 7, 4, tzinfo=UTC)
+    pending = {'state': 'deferred', 'reason': 'capacity_sample_expired', 'probe_inflight': True}
+    values = iter((pending, pending, {'state': 'admitted'}))
+    populated, waits, requests = [], [], []
+    sampler = SimpleNamespace(root=tmp_path.absolute(), initial_sample=lambda: {'state': 'admitted'},
+        sample=lambda: next(values, {'state': 'admitted'}),
+        wait_for_refresh=lambda **kw: waits.append(kw) or pending)
+    def populate(connection, root, **kwargs):
+        populated.append(1)
+        complement._add_tasks(connection, [('TaiwanExchangeRate', 'USD', 'history', 'id_history', 1)])
+    account = {'tier': 'SponsorPro', 'official_requests_per_hour': 20000,
+               'observed_at_utc': now.isoformat(), 'provider_used_in_hour': 0}
+    monkeypatch.setenv('FINMIND_TOKEN', 'test-only')
+    monkeypatch.setattr(complement, 'load_env_file', lambda *_a, **_kw: None)
+    monkeypatch.setattr(complement, '_now', lambda: now)
+    monkeypatch.setattr(complement, '_populate', populate)
+    monkeypatch.setattr(complement, 'verified_account', lambda *_a: account)
+    monkeypatch.setattr(complement, 'refresh_dispatch_account', lambda *_a: account)
+    monkeypatch.setattr(complement, 'backfill_budget', lambda *_a, **_kw: {'allowed': True, 'remaining': 100, 'reserve': 2})
+    monkeypatch.setattr(complement, 'incremental_reservation', lambda *_a: {'reserve_requests': 0})
+    monkeypatch.setattr(complement.json_pipeline, 'run_batch', lambda *_a, **_kw: None)
+    monkeypatch.setattr(complement, '_request_independent',
+                        lambda *_a, **_kw: (requests.append(1) or [], {}))
+    result = complement.run_once(tmp_path, max_requests=1, keep_prepared_on_priority_wait=True,
+                                 capacity_sampler=sampler)
+    assert result['state'] == 'batch_complete'
+    assert len(populated) == len(requests) == 1 and len(waits) == 2
+    assert not complement._capacity_probe_pending({'state': 'deferred', 'reason': 'physical_backing_reserve',
+                                                  'probe_inflight': True})
+
+
+def test_entitlement_reconciliation_seeks_only_denied_keys(tmp_path):
+    with complement._db(tmp_path / 'queue.sqlite3') as conn:
+        complement._add_tasks(conn, [('USStockPriceMinute', str(i), '2020-01-02', 'id_day', 8)
+                                    for i in range(1000)])
+        conn.execute("UPDATE tasks SET state='complete'")
+        complement._add_tasks(conn, [('TaiwanExchangeRate', 'USD', 'history', 'id_history', 1)])
+        conn.execute("UPDATE tasks SET state='not_entitled' WHERE data_id='USD'")
+        query = "SELECT DISTINCT dataset FROM tasks WHERE state='not_entitled' AND kind!='year'"
+        assert conn.execute(query).fetchall() == [('TaiwanExchangeRate',)]
+        plan = ' '.join(row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + query))
+        assert 'idx_finmind_denied_dataset' in plan and 'eta_work_covering' not in plan
+
+
+def test_conversion_failure_preserves_prior_data_and_private_lossless_witness(tmp_path):
+    now = datetime(2026, 10, 7, tzinfo=UTC)
+    task = complement.Task('USStockPriceMinute', 'AAPL', '2026-10-06', 'id_day', 8, 'pending')
+    original = complement._store(tmp_path, task,
+        [{'date': '2026-10-06 13:31:00', 'stock_id': 'AAPL', 'close': 1.25}], now)
+    receipt_path = tmp_path / original['receipt_path']
+    before = receipt_path.read_bytes()
+    incoming = [{'date': '2026-10-06 13:31:00', 'stock_id': 'AAPL', 'close': 1.25},
+                {'date': '2026-10-06 13:32:00', 'stock_id': 'AAPL', 'close': 'n/a'}]
+    with pytest.raises(complement.SourceError) as raised:
+        complement._store(tmp_path, task, incoming, now + timedelta(minutes=1))
+    error = raised.value
+    assert error.code == 'source_field_type_conflict'
+    diagnostic = error.local_diagnostic
+    capture = tmp_path / diagnostic['capture_path']
+    decoded = pa.decompress(capture.read_bytes(), decompressed_size=diagnostic['decoded_bytes'],
+                            codec='zstd').to_pybytes()
+    assert json.loads(decoded) == incoming
+    assert capture.stat().st_mode & 0o077 == 0
+    assert diagnostic['field_types']['close'] == {'float': 1, 'str': 1}
+    assert 'n/a' not in json.dumps(diagnostic)
+    assert receipt_path.read_bytes() == before
+
+
 def test_pipeline_capacity_recheck_resumes_only_after_both_reserves_are_proven(tmp_path, monkeypatch):
     from types import SimpleNamespace
     free = [complement.MIN_FREE_BYTES + 1]
@@ -175,8 +399,8 @@ def test_exact_key_cli_cannot_expand_finite_scope(tmp_path: Path, monkeypatch, e
 
 
 def test_complement_catalog_includes_all_sponsor_per_id_sources_and_news() -> None:
-    assert len(complement.ALL_DATASETS) == 69
-    assert len(set(complement.ALL_DATASETS)) == 69
+    assert len(complement.ALL_DATASETS) == 71
+    assert len(set(complement.ALL_DATASETS)) == 71
     assert "TaiwanStockNews" in complement.ALL_DATASETS
     assert "TaiwanStockPriceTick" in complement.ALL_DATASETS
     assert "TaiwanStockKBar" in complement.ALL_DATASETS
@@ -215,10 +439,16 @@ def test_queue_has_all_reference_and_historical_ranges(tmp_path: Path) -> None:
         ).fetchone()[0]
         assert 0 < market_tick_days <= complement.supplemental.WORKING_SET
         news_days = (date(2026, 9, 25) - complement.news.SEARCH_FLOOR).days + 1
+        fee_days = connection.execute("SELECT count(*) FROM tasks WHERE "
+            "dataset='TaiwanStockDayTradingBorrowingFeeRate' AND kind='id_day' AND data_id=''").fetchone()[0]
+        assert 0 < fee_days <= complement.supplemental.WORKING_SET
         assert count == (news_days + len(complement.SNAPSHOTS) - len(complement.DERIVATIVE_SNAPSHOTS) + sum(2026 - first + 1 for first in complement.GLOBAL_START_YEAR.values())
                          + sum(len(ids) for ids in complement.FIXED_ID_HISTORY.values())
                          + len(complement.CURRENCIES) + len(complement.supplemental.MARKET_HISTORY_DATASETS)
-                         + market_tick_days)
+                         + market_tick_days + fee_days)
+        assert connection.execute("SELECT count(*) FROM tasks WHERE "
+                                  "dataset='TaiwanStockDayTradingBorrowingFeeRate' "
+                                  "AND data_id='' AND kind='id_history'").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM tasks WHERE dataset='TaiwanStockNews'").fetchone()[0] == news_days
         assert connection.execute("SELECT priority FROM tasks WHERE dataset='GoldPrice' AND partition='1900'").fetchone()[0] == 3
         assert connection.execute("SELECT priority FROM tasks WHERE dataset='GoldPrice' AND partition='2014'").fetchone()[0] == 1
@@ -817,7 +1047,10 @@ def test_final_parquet_fence_precedes_update_observation_and_receipt(tmp_path, m
         final = root / receipt['parquet_path']
         assert final.is_file() and complement._sha256(final) == receipt['sha256']
         assert ("directory", final.parent) in events
-        assert sum(kind == 'file' and path.name == 'latest.parquet' for kind, path in events) == 1
+        assert any(kind == 'file' and (path.name.startswith('p_') or path.name=='latest.parquet') and path.suffix == '.parquet'
+                   for kind, path in events)
+        from stockagent.data.partitioned_parquet import read_table
+        assert read_table(final).num_rows == len(rows)
         events.append(('update_observation', final))
         return observe(root, selected, rows, receipt, stamp, **kwargs)
 
@@ -852,7 +1085,7 @@ def test_same_parquet_hash_reuses_durable_final_without_syncing_preparation(tmp_
     assert final.stat().st_ino == inode and final.read_bytes() == content
     assert not any('latest.parquet' in path.name for path in calls)
     assert not (final.parent / 'latest.parquet').exists()
-    assert list((tmp_path / 'receipt_history').rglob('*.json'))
+    assert list((complement._working_root(tmp_path, task) / 'receipt_history').rglob('*.json'))
 
 
 def test_failed_final_fence_cannot_publish_observation_or_replace_prior_receipt(tmp_path, monkeypatch):
@@ -869,8 +1102,72 @@ def test_failed_final_fence_cannot_publish_observation_or_replace_prior_receipt(
         pytest.fail('source observation published before final data fence')
 
     monkeypatch.setattr(complement, 'durable_replace', failed_fence)
+    monkeypatch.setattr('stockagent.data_sync.factorized_projection_reuse.seal_new_file', failed_fence)
     monkeypatch.setattr(complement, 'record_success', unexpected_observation)
     changed = [{**row, 'volume': 2001} for row in _minute_publication_rows()]
     with pytest.raises(OSError, match='injected_final_data_fence_failure'):
         complement._store(tmp_path, task, changed, now + timedelta(seconds=1))
     assert (receipt_path.read_bytes(), final.read_bytes()) == prior
+def test_nested_snapshot_roundtrips_without_renaming_source_fields(tmp_path):
+    import pyarrow as pa
+    from stockagent.data.partitioned_parquet import ParquetSource
+
+    task = complement.Task('taiwan_stock_tick_snapshot', '', 'latest', 'snapshot', 0, 'pending')
+    rows = [{'stock_id': str(i), 'date': '2026-12-02', 'buy_prices': [10.0, None, 9.8],
+             'buy_volumes': [] if i == 3 else [0, 1, 5]} for i in range(520)]
+    receipt = complement._store(tmp_path, task, rows, datetime(2026, 12, 2, 6, tzinfo=UTC))
+    persisted = ParquetSource(tmp_path / receipt['parquet_path']).table()
+    assert persisted.to_pylist() == rows
+    assert persisted.schema.equals(pa.Table.from_pylist(rows).schema, check_metadata=True)
+    assert persisted.schema.field('buy_prices').type.value_field.name == 'item'
+    assert receipt['storage_contract_version'] == 3
+
+
+def test_background_index_keeps_legacy_order_and_release_preemption(tmp_path, monkeypatch):
+    from downloader.finmind_queue_indexes import BACKGROUND_INDEX
+    now = datetime(2026, 12, 2, 6, tzinfo=UTC)
+
+    with complement._db(tmp_path / 'queue.sqlite3') as connection:
+        pending = [
+            ('X', 'p', '2021-01-01', 'id_day', 3),
+            ('X', 'p', '2022-01-01', 'id_day', 3),
+            ('Y', 'p', '2021-01-01', 'id_day', 3),
+            ('Z', 'p', '2021-01-01', 'id_day', 4),
+            ('U', 'p', '2021-01-01', 'id_day', 0),
+        ]
+        complement._add_tasks(connection, pending)
+        connection.execute("UPDATE tasks SET next_attempt_at_utc=? WHERE dataset='U'",
+                           ((now + timedelta(minutes=1)).isoformat(),))
+        connection.execute("UPDATE tasks SET error_code='local_integrity:member' WHERE dataset='Y'")
+        connection.commit()
+        select = complement.background_candidate
+        for timer in (now, now + timedelta(minutes=1)):
+            for background in (True, False):
+                for excluded in (frozenset(), frozenset({'Y'})):
+                    options = {'delegated': excluded, 'background_only': background}
+                    monkeypatch.setattr(complement, 'background_candidate', select)
+                    optimized = complement._next_task(connection, timer, **options)
+                    monkeypatch.setattr(complement, 'background_candidate', lambda *_a, **_kw: None)
+                    assert optimized == complement._next_task(connection, timer, **options)
+        assert connection.execute("SELECT 1 FROM sqlite_master WHERE name=?", (BACKGROUND_INDEX,)).fetchone()
+
+
+def test_repair_migration_reopens_only_original_supported_failure_once(tmp_path, monkeypatch):
+    from downloader import finmind_product_query_verification
+
+    now = datetime(2026, 12, 2, 6, tzinfo=UTC)
+    first = ('TaiwanOptionDaily', 'TXO', 'history')
+    other = ('TaiwanOptionDaily', 'OTHER', 'history')
+    with complement._db(tmp_path / 'queue.sqlite3') as conn:
+        complement._add_tasks(conn, [(*key, 'id_history', 2) for key in (first, other)])
+        conn.execute('CREATE TABLE finmind_product_query_verifications(dataset,data_id,partition)')
+        conn.execute('INSERT INTO finmind_product_query_verifications VALUES (?,?,?)', first)
+        conn.execute("UPDATE tasks SET state='retry_exhausted',error_code='response_size_limit'")
+        conn.executemany('INSERT INTO finmind_task_retries(dataset,data_id,partition,failures) VALUES (?,?,?,5)',
+                         [first, other])
+        monkeypatch.setattr(finmind_product_query_verification, 'permits', lambda _conn, key: key == first)
+        assert complement._reopen_repaired_tasks(conn, now) == 1
+        assert complement._reopen_repaired_tasks(conn, now) == 0
+        assert conn.execute('SELECT data_id,state,error_code FROM tasks ORDER BY data_id').fetchall() == [
+            ('OTHER', 'retry_exhausted', 'response_size_limit'), ('TXO', 'failed', 'response_size_limit')]
+        assert conn.execute("SELECT event FROM finmind_retry_events").fetchall() == [('repair_reopened',)]

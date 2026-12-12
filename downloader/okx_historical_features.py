@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+try:
+    from downloader.source_parquet_io import parquet as _source_parquet_reader
+except ModuleNotFoundError:
+    from source_parquet_io import parquet as _source_parquet_reader
+from stockagent.data.working_parquet import SourceWorkingCapacityDeferred, source_is_file, source_name
+
+
 import csv
 import hashlib
 import io
@@ -17,7 +24,7 @@ from typing import Any, Callable, Protocol
 
 import numpy as np
 import polars as pl
-import pyarrow.parquet as pq
+from stockagent.data import parquet_io as pq
 from tqdm import tqdm
 
 try:
@@ -501,16 +508,8 @@ def _ms_to_date_string(ms: int) -> str:
 
 
 def _write_parquet(frame: pl.DataFrame, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.features.tmp")
-    try:
-        pq.write_table(
-            frame.to_arrow(), tmp_path, compression="snappy", write_statistics=True
-        )
-        tmp_path.replace(path)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
+    from stockagent.data.working_parquet import write_working_parquet
+    write_working_parquet(path, frame)
 
 
 def _read_parquet(path: Path) -> pl.DataFrame:
@@ -1219,6 +1218,8 @@ def enrich_symbol_historical_features(
         status = "ok"
         try:
             fn()
+        except SourceWorkingCapacityDeferred:
+            raise
         except Exception as exc:
             status = "failed"
             errors[stage] = f"{type(exc).__name__}: {exc}"
@@ -1230,7 +1231,7 @@ def enrich_symbol_historical_features(
     base_start_value = original.select(_datetime_ms_expr("date").min()).item()
     base_end_value = original.select(_datetime_ms_expr("date").max()).item()
     if base_start_value is None or base_end_value is None:
-        raise ValueError(f"{output_path.name} has no valid candle timestamps")
+        raise ValueError(f"{source_name(output_path)} has no valid candle timestamps")
     dataset_start_ms = max(start_ms, int(base_start_value))
     closed_end_ms = min(end_ms, int(base_end_value))
     inst_family = str(
@@ -1530,7 +1531,7 @@ def run_historical_feature_downloads(
     eligible = [
         record
         for record in records
-        if (output_dir / f"{record.code}_features.parquet").is_file()
+        if source_is_file(output_dir / f"{record.code}_features.parquet")
     ]
     if not eligible:
         return []
@@ -1541,7 +1542,7 @@ def run_historical_feature_downloads(
     def worker(record: Any) -> HistoricalFeatureResult:
         base_path = output_dir / f"{record.code}_features.parquet"
         tail_path = hot_tail_path(base_path)
-        output_path = tail_path if tail_only and tail_path.is_file() else base_path
+        output_path = tail_path if tail_only and source_is_file(tail_path) else base_path
         return enrich_symbol_historical_features(
             client,
             record,
@@ -1562,23 +1563,25 @@ def run_historical_feature_downloads(
                 try:
                     results.append(future.result())
                 except Exception as exc:
-                    progress.fill_missing(str(record.code), "failed")
+                    deferred = isinstance(exc, SourceWorkingCapacityDeferred)
+                    status = "capacity_deferred" if deferred else "failed"
+                    progress.fill_missing(str(record.code), status)
                     results.append(
                         HistoricalFeatureResult(
                             code=str(record.code),
                             okx_symbol=str(record.okx_symbol),
-                            status="failed",
+                            status=status,
                             rows=0,
                             output_path=str(
                                 hot_tail_path(output_dir / f"{record.code}_features.parquet")
-                                if tail_only and hot_tail_path(output_dir / f"{record.code}_features.parquet").is_file()
+                                if tail_only and source_is_file(hot_tail_path(output_dir / f"{record.code}_features.parquet"))
                                 else output_dir / f"{record.code}_features.parquet"
                             ),
                             changed=False,
                             stage_status_json="{}",
                             coverage_json="{}",
                             errors_json=json.dumps(
-                                {"worker": f"{type(exc).__name__}: {exc}"},
+                                {"admission": exc.admission} if deferred else {"worker": f"{type(exc).__name__}: {exc}"},
                                 ensure_ascii=False,
                             ),
                         )

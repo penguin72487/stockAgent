@@ -4,13 +4,14 @@ Do not turn concurrency into a larger entitlement. Threads use independent,
 reused HTTP sessions and the shared limiter/traffic ledger. Only the owner
 selects, claims and updates its SQLite queue. Independent keys may publish
 through a bounded pool; the owner acknowledges only durable receipts.
-Overlapping history/bulk/derived queries keep their canonical handlers.
+One large option turn may overlap independent work. Bulk ranges, overlapping
+history and derived queries keep their canonical handlers.
 """
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from datetime import UTC, datetime
-from decimal import getcontext, setcontext
+from datetime import UTC, datetime, timedelta
+from decimal import getcontext, localcontext, setcontext
 import hashlib
 import json
 from pathlib import Path
@@ -24,10 +25,18 @@ import pyarrow as pa
 import requests
 from downloader.common import RateLimitWaitCancelled
 from downloader.artifact_io import atomic_write_json
+from downloader.finmind_pacing import CancellableFinMindLimiter
+from stockagent.data_sync.completed_forward_capacity import CapacityDeferred
 
 CONFIG = Path(__file__).resolve().parents[1] / 'configs/finmind_json_pipeline.json'
-CONTRACT_VERSION = 18  # Finite external reads share the canonical reservation/dispatch boundary.
+CONTRACT_VERSION = 33  # Use verified slack to recover idle slots in the shared hourly quota.
 LOCAL_PREFLIGHT_ERRORS = frozenset({'local_traffic_busy', 'local_traffic_unavailable'})
+# A fully occupied 180 ms clock already consumes an entire SponsorPro hour.
+# Allow up to six starts/s only with at least one minute of verified slack
+# after reservation and in-flight deductions. Retain the standard pace near
+# either ceiling and the provider's own cooldown for every lane.
+CATCHUP_INTERVAL = 1 / 6
+CATCHUP_MIN_HEADROOM = 360
 
 
 def settings(path=CONFIG, *, max_requests_per_cycle=None):
@@ -64,6 +73,25 @@ class Sessions:
         self.reservation_reads = None
         self.publication_executor = None
         self.publication_workers = None
+        self._hourly_window_probe = None
+
+    def window_has_slack(self, now, limit):
+        if self.traffic_anchor is None:
+            return False
+        checked = self._hourly_window_probe
+        if checked is None or checked[0] != limit or not 0 <= (now - checked[1]).total_seconds() < 1:
+            try:
+                cutoff = (now - timedelta(hours=1)).isoformat()
+                # Only a bound is needed. Keep one extra second of slack for
+                # starts between checks; never infer slack from a failed read.
+                full = self.traffic_anchor.execute(
+                    'SELECT 1 FROM requests WHERE started_at_utc>? AND started_at_utc<=? LIMIT 1 OFFSET ?',
+                    (cutoff, now.isoformat(), limit - CATCHUP_MIN_HEADROOM - 6),
+                ).fetchone() is not None
+            except sqlite3.Error:
+                full = True
+            self._hourly_window_probe = checked = (limit, now, not full)
+        return checked[2]
 
     def publisher(self, workers):
         """Owner-thread admission only; drain before releasing this account."""
@@ -191,65 +219,94 @@ class CycleCosts:
 
 def supported(connection, task):
     from downloader import download_finmind_complement as worker
-    if task.kind in {'derived', 'snapshot'}:
+    from downloader.finmind_option_stream import eligible, stream_marked
+    if task.kind == 'derived' or task.kind == 'snapshot' and task.dataset not in worker.LIVE_SNAPSHOT_ENDPOINTS:
         return False
-    if task.dataset in worker.DAILY_EQUITY or task.dataset in worker.BULK_GLOBAL_HISTORY:
+    if task.dataset in worker.BULK_GLOBAL_HISTORY:
         return False
     if (task.dataset in worker.storage_objects.active_datasets(connection) and not task.data_id):
         return False
+    if eligible(task):
+        prior = connection.execute('SELECT error_code FROM tasks WHERE dataset=? AND data_id=? AND partition=?',
+                                   (task.dataset, task.data_id, task.partition)).fetchone()
+        if stream_marked(connection, task, prior[0] if prior else None):
+            return False
     return (task.dataset in worker.supplemental.SOURCES or task.dataset == worker.news.DATASET
+            or task.dataset in worker.LIVE_SNAPSHOT_ENDPOINTS
             or task.kind in {'id_history', 'year'})
 
 
-def compatible(connection, current, candidate):
+def compatible(connection, current, candidate, *, interrupt_for_due=False):
     """Overlap independent due releases without reordering history stages.
 
     The canonical selector still picks every task. Its baseline, object and
     derivation handlers remain outside this pool. Only priority-zero work may
-    cross a dataset boundary; background history retains the existing grouping.
+    cross a dataset boundary. The scheduled pool can admit a newly due release
+    without first draining unrelated history. Initial due batches stay due-only.
     """
     return (candidate is not None and supported(connection, candidate)
             and (candidate.dataset == current.dataset
-                 or current.priority == candidate.priority == 0))
+                 or (candidate.priority == 0 and (current.priority == 0 or interrupt_for_due))))
 
 
-class _CancellableLimiter:
-    def __init__(self, limiter, stop):
-        self.limiter, self.stop = limiter, stop
-
-    def wait(self):
-        self.limiter.wait(cancel_event=self.stop)
-
-    def defer(self, seconds):
-        self.stop.set()
-        self.limiter.defer(seconds)
-
-
-def _fetch(sessions, limiter, root, task, token, today):
+def _fetch(sessions, limiter, root, task, token, today, *, history_options=None):
     from downloader import download_finmind_complement as worker
-    return worker._request_independent(sessions.get(), limiter, root, task, token, today=today)
+    return worker._request_independent(sessions.get(), limiter, root, task, token, today=today,
+        **({'history_options': history_options} if history_options is not None else {}))
+
+
+def _fetch_option(sessions, limiter, root, task, token, today, mode, capacity_sampler, decimal_context):
+    from downloader.finmind_option_stream import fetch_turn
+    with localcontext(decimal_context):
+        return fetch_turn(sessions.get(), limiter, root, task, token,
+                          today=today, mode=mode, capacity_sampler=capacity_sampler)
+
+
+def _publish(store, root, task, rows, now, *, capacity_sampler, options):
+    from stockagent.data.working_parquet import use_source_owner_capacity
+    with use_source_owner_capacity(root, capacity_sampler):
+        return store(root, task, rows, now, **options)
+
+
+def _can_recover_idle_slots(account, available, sessions, now, *, scheduled):
+    from downloader.finmind_account import ACCOUNT_CACHE_SECONDS, USER_INFO_URL
+
+    if (not scheduled or available < CATCHUP_MIN_HEADROOM or account.get('tier') != 'SponsorPro'
+            or account.get('source') != USER_INFO_URL or account.get('official_requests_per_hour') != 20_000):
+        return False
+    try:
+        age = (now - datetime.fromisoformat(account['observed_at_utc'])).total_seconds()
+    except (ValueError, TypeError, KeyError):
+        return False
+    return 0 <= age < ACCOUNT_CACHE_SECONDS and sessions.window_has_slack(now, account['official_requests_per_hour'])
 
 
 def run_batch(connection, executor, sessions, root, current, account, budget, reservation, now,
               limiter, token, *, config, max_calls, delegated=frozenset(), datasets=None,
-              required_keys=None, capacity_sampler, heartbeat):
+              required_keys=None, capacity_sampler, heartbeat, overlap_options=False):
     from downloader import download_finmind_complement as worker
     from downloader.finmind_object_pipeline import _claim, _release
     from downloader.finmind_account import backfill_budget, refresh_dispatch_account, pacing_interval
+    from downloader.finmind_pacing import work_conserving, live_priority_ready
     from downloader.finmind_scheduling import incremental_reservation, protected_stock_opening
     from downloader.finmind_corrections import correction_context
+    from downloader.finmind_option_stream import transport
+    from downloader.finmind_product_query_verification import permits
 
     due = current.priority == 0
-    if (not config['enabled'] or not supported(connection, current)
+    overlap_options = overlap_options and datasets is None and work_conserving(limiter)
+    initial_option = transport(connection, root, current) if overlap_options else None
+    if (not config['enabled'] or not (initial_option or supported(connection, current))
             or not account.get('observed_at_utc') or (not due and not budget.get('allowed'))
-            or (not due and reservation.get('ready_requests', 0)) or required_keys is not None):
+            or (not due and reservation.get('ready_requests', 0) and not work_conserving(limiter))
+            or (required_keys is not None and not initial_option)):
         return None
     reserve = 2 if due else budget.get('reserve', 0)
     # This is a continuous work quantum, not a buffer size. Keep refilling the
     # bounded in-flight window instead of draining it every 120 requests. Each
     # admission still checks due work, shared quota, calendars and disk space.
     limit = min(config['max_batch_requests'], max_calls, max(0, budget.get('remaining', 0) - reserve))
-    if limit <= 0:
+    if limit <= 0 or current.dataset in worker.DAILY_EQUITY and limit < 2:
         return None
     # A worst-case response is 64 MiB. Bound admitted responses, not just
     # sockets: completed futures may retain their body until the owner stores it.
@@ -258,20 +315,29 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
     started = time.monotonic()
     jobs = {}
     publishing = set()
+    option_jobs = {}
     peak_inflight = peak_publications = 0
     attempts = accepted = nonempty = rows_total = failures = cancelled = preflight_holds = 0
+    option_attempts = option_checkpoints = option_assemblies = option_local_receipts = 0
+    reserved_calls = extra_calls = 0
     accepted_by_dataset = {}
     attempted_datasets = set()
     failure_codes = {}
+    tier = account.get('tier')
     stop = threading.Event()
-    cancellable = _CancellableLimiter(limiter, stop)
+    cancellable = CancellableFinMindLimiter(limiter, stop)
     last = pause = None
     initial = current
     next_heartbeat = started + worker.STATUS_INTERVAL_SECONDS
+    used_catchup = False
     while True:
+        if pause == 'disk_guard_pending':
+            pause = None
         stamp = worker._now()
         account = refresh_dispatch_account(account, token, root.parent, stamp)
-        limiter.interval_seconds = pacing_interval(account)
+        if account.get('tier') != tier:
+            pause = 'account_tier_changed'
+            stop.set()
         plan = incremental_reservation(root.parent, stamp)
         if not due and datasets is None:
             from downloader.provider_priority import finmind_reservation
@@ -280,22 +346,33 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
             pause = 'protected_opening'
         elif shutil.disk_usage(root).free < worker.MIN_FREE_BYTES:
             pause = 'disk_guard'
-        elif capacity_sampler.sample().get('state') not in {'admitted', 'not_enrolled'}:
-            pause = 'disk_guard'
-        elif (not due and plan.get('ready_requests', 0)) or plan.get('queue_errors'):
+        else:
+            capacity_status = capacity_sampler.sample()
+            if capacity_status.get('state') not in {'admitted', 'not_enrolled'}:
+                pause = 'disk_guard_pending' if worker._capacity_probe_pending(capacity_status) else 'disk_guard'
+        if not pause and ((not due and plan.get('ready_requests', 0) and not work_conserving(limiter)) or plan.get('queue_errors')):
             pause = 'incremental_reserve'
         if not pause:
+            inflight_cost = sum(2 if task.dataset in worker.DAILY_EQUITY else 1 for task in jobs.values())
             admission = backfill_budget(account, root.parent, fixed_incremental_requests=plan['reserve_requests'],
-                                        in_flight=len(jobs), now=stamp, prioritize_due=True, reservation_plan=plan)
+                                        in_flight=inflight_cost, now=stamp, prioritize_due=True, reservation_plan=plan,
+                                        priority_pacing_verified=work_conserving(limiter) and live_priority_ready(root.parent, stamp))
             reserve = 2 if due else admission['reserve']
-            if (not due and not admission['allowed']) or admission['remaining'] <= reserve + len(jobs):
+            if (not due and not admission['allowed']) or admission['remaining'] <= reserve + inflight_cost:
                 pause = 'incremental_reserve'
-            available = max(0, admission['remaining'] - reserve - len(jobs))
+            available = max(0, admission['remaining'] - reserve - inflight_cost)
         else:
             available = 0
-        while not pause and available > 0 and attempts < limit and len(jobs) < workers:
-            if capacity_sampler.sample().get('state') not in {'admitted', 'not_enrolled'}:
-                pause = 'disk_guard'
+        catching_up = _can_recover_idle_slots(account, available, sessions, stamp,
+                                             scheduled=overlap_options and required_keys is None and not pause)
+        interval = CATCHUP_INTERVAL if catching_up else pacing_interval(account)
+        if limiter.interval_seconds != interval:
+            limiter.interval_seconds = interval
+        used_catchup |= catching_up
+        while not pause and available > 0 and reserved_calls < limit and len(jobs) < workers:
+            capacity_status = capacity_sampler.sample()
+            if capacity_status.get('state') not in {'admitted', 'not_enrolled'}:
+                pause = 'disk_guard_pending' if worker._capacity_probe_pending(capacity_status) else 'disk_guard'
                 break
             candidate = initial or worker._next_task(connection, stamp, delegated=delegated,
                 datasets=datasets, incremental_only=due,
@@ -306,23 +383,68 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
                                                                     delegated=delegated, datasets=datasets):
                 candidate = worker._next_task(connection, stamp, delegated=delegated,
                                                datasets=datasets)
-            # The canonical selector is still the authority for preemptions,
-            # nine-stage ordering, repair and cooled/terminal states.
-            if not compatible(connection, current, candidate):
+            mode = transport(connection, root, candidate) if overlap_options and candidate else None
+            if mode and option_jobs:
+                # The one large-response decoder or writer is occupied. Work
+                # of equal/greater priority was selected first. A dated release
+                # still takes precedence, even when its selected transport is busy.
+                candidate = None if due or candidate.priority <= 0 else worker._next_task(
+                    connection, stamp, delegated=delegated, datasets=('USStockPriceMinute',),
+                    background_only=True)
+                mode = None
+            if not (mode or compatible(connection, current, candidate, interrupt_for_due=overlap_options) or (
+                    (initial_option or option_jobs) and candidate is not None and supported(connection, candidate))):
                 break
+            if overlap_options and not mode and permits(
+                    connection, (candidate.dataset, candidate.data_id, candidate.partition)):
+                break  # Keep the canonical exact handler for other registered product checks.
+            # A changed adjustment may legitimately need one extra full
+            # query. Reserve both calls before claiming this independent ID;
+            # do not discover an unfunded retry at the end of the account hour.
+            cost = 2 if candidate.dataset in worker.DAILY_EQUITY else 1
+            if available < cost or reserved_calls + cost > limit:
+                break
+            history_options = None
+            if candidate.dataset in worker.INCREMENTAL_HISTORY and candidate.kind == 'id_history':
+                from downloader import finmind_retry_cohorts
+                had_prior = bool(connection.execute('SELECT 1 FROM tasks WHERE dataset=? '
+                    'AND data_id=? AND partition=? AND rows>0',
+                    (candidate.dataset, candidate.data_id, candidate.partition)).fetchone())
+                history_options = {'correction': correction_context(connection, candidate),
+                    'force_full_history': finmind_retry_cohorts.full_probe_required(connection, candidate),
+                    'had_prior_rows': had_prior}
+            if mode:
+                # Retain the original retry transport before the durable claim.
+                mode = transport(connection, root, candidate, mark_at=stamp)
             _claim(connection, candidate, advance_cursor=True)
             try:
-                future = executor.submit(_fetch, sessions, cancellable, root, candidate, token,
-                                         stamp.astimezone(worker.TAIPEI).date())
+                from downloader.provider_priority import finmind_request_limiter
+                request_limiter = finmind_request_limiter(connection, cancellable, candidate, stamp)
+                today = stamp.astimezone(worker.TAIPEI).date()
+                if mode:
+                    future = executor.submit(_fetch_option, sessions, request_limiter, root, candidate, token,
+                                             today, mode, capacity_sampler, getcontext().copy())
+                    option_jobs[future] = None
+                    option_attempts += 1
+                else:
+                    future = executor.submit(_fetch, sessions, request_limiter, root, candidate, token, today,
+                                             **({'history_options': history_options} if history_options is not None else {}))
                 jobs[future] = candidate
                 peak_inflight = max(peak_inflight, len(jobs))
                 attempts += 1
+                reserved_calls += cost
                 attempted_datasets.add(candidate.dataset)
-                available -= 1
+                available -= cost
             except BaseException:
                 _release(connection, candidate)
                 raise
         if not jobs:
+            if pause == 'disk_guard_pending' and reserved_calls < limit and not stop.is_set():
+                # No provider work is admitted from stale evidence. Await only
+                # the same physical probe, retaining the prepared owner and
+                # queues; calendar/quota checks still run on every iteration.
+                capacity_sampler.wait_for_refresh(timeout_seconds=1)
+                continue
             break
         # Publishing retains its original response slot. When the publication
         # pool is full, wait on it rather than spinning on finished downloads.
@@ -332,13 +454,26 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
             task = jobs.pop(future)
             publication_done = future in publishing
             publishing.discard(future)
+            option = future in option_jobs
+            option_calls = option_jobs.pop(future, None)
             release_task = True
             try:
                 receipt = None
                 if publication_done:
                     receipt = future.result()
                 else:
-                    rows, metadata = future.result()
+                    if option:
+                        rows, metadata, option_calls = future.result()
+                        option_assemblies += int(option_calls == 0)
+                        if rows is None:
+                            option_checkpoints += 1
+                            last = {'dataset': task.dataset, 'data_id': task.data_id, 'partition': task.partition,
+                                    'status': 'option_history_windows_in_progress', **metadata,
+                                    'observed_at_utc': worker._iso(worker._now())}
+                            break
+                    else:
+                        rows, metadata = future.result()
+                        extra_calls += metadata.get('request_count', 1) - 1
                     metadata.update(json_pipeline_contract_version=CONTRACT_VERSION,
                                     pipeline_configuration_sha256=config['configuration_sha256'])
                     context = correction_context(connection, task)
@@ -346,9 +481,12 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
                                **({'correction': context} if context else {})}
                     if publication_workers > 1:
                         published = sessions.publisher(publication_workers).submit(
-                            worker._store, root, task, rows, worker._now(), **options)
+                            _publish, worker._store, root, task, rows, worker._now(),
+                            capacity_sampler=capacity_sampler if overlap_options else None, options=options)
                         jobs[published] = task
                         publishing.add(published)
+                        if option:
+                            option_jobs[published] = option_calls
                         peak_publications = max(peak_publications, len(publishing))
                         release_task = False
                     else:
@@ -358,8 +496,9 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
                     # commit, strictly after the complete durable receipt.
                     worker._save_result(connection, task, receipt, worker._now(), commit=False)
                     accepted += 1
+                    option_local_receipts += int(option_calls == 0)
                     accepted_by_dataset[task.dataset] = accepted_by_dataset.get(task.dataset, 0) + 1
-                    nonempty += int(receipt['rows'] > 0)
+                    nonempty += int(option_calls != 0 and receipt['rows'] > 0)
                     rows_total += receipt['rows']
                     last = {'dataset': task.dataset, 'data_id': task.data_id, 'partition': task.partition,
                             'status': receipt['status'], 'rows': receipt['rows'],
@@ -368,7 +507,7 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
                 # No request/ledger write happened. Restore the prior task;
                 # do not manufacture a failure, retry or consumed API call.
                 cancelled += 1
-            except (worker.SourceError, OSError, ValueError, pa.ArrowException) as exception:
+            except (worker.SourceError, OSError, ValueError, pa.ArrowException, CapacityDeferred) as exception:
                 error = worker._publication_error(exception)
                 worker._save_failure(connection, task, error, worker._now(), commit=False)
                 failures += 1
@@ -392,9 +531,15 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
         if time.monotonic() >= next_heartbeat:
             heartbeat(next(iter(jobs.values()), None), last)
             next_heartbeat = time.monotonic() + worker.STATUS_INTERVAL_SECONDS
+    limiter.interval_seconds = pacing_interval(account)
     elapsed = time.monotonic() - started
+    if pause == 'disk_guard_pending':
+        pause = 'disk_guard'
     mixed = len(attempted_datasets) > 1
+    calls = attempts + extra_calls - cancelled - preflight_holds - option_assemblies
+    accepted_requests = accepted + extra_calls - option_local_receipts
     calibratable = (accepted == attempts and accepted >= 2 and not failures and not cancelled
+                    and not option_attempts
                     and not mixed and pause != 'disk_guard')
     # A batch without an ETA sample still needs observable real outcomes. Do
     # not turn cancellation, failure or an incomplete cycle into capacity.
@@ -402,25 +547,29 @@ def run_batch(connection, executor, sessions, root, current, account, budget, re
         'contract_version': CONTRACT_VERSION, 'observed_at_utc': datetime.now(UTC).isoformat(),
         'configuration_sha256': config['configuration_sha256'], 'dataset': current.dataset,
         'attempted_datasets': sorted(attempted_datasets), 'accepted_by_dataset': accepted_by_dataset,
-        'mixed_due_releases': mixed,
+        'mixed_due_releases': mixed and not option_attempts,
         'download_workers': workers, 'claimed_attempts': attempts, 'cancelled_before_request': cancelled,
         'publication_workers': publication_workers, 'peak_publications': peak_publications,
         'peak_inflight_responses': peak_inflight,
-        'calls': attempts-cancelled-preflight_holds, 'accepted_requests': accepted, 'nonempty_requests': nonempty,
+        'calls': calls, 'accepted_requests': accepted_requests, 'accepted_tasks': accepted,
+        'option_turns': option_attempts, 'option_window_checkpoints': option_checkpoints,
+        'option_local_assemblies': option_assemblies,
+        'nonempty_requests': nonempty, 'fallback_extra_calls': extra_calls,
+        'failed_request_count_is_lower_bound': failures > 0,
         'local_preflight_holds': preflight_holds,
         'rows': rows_total, 'failed_tasks': failures, 'state': pause, 'elapsed_seconds': elapsed,
-        'failure_codes': failure_codes,
+        'failure_codes': failure_codes, 'used_verified_catchup_pacing': used_catchup,
         'batch_capacity_candidate': calibratable, 'whole_cycle_cost_verified': False,
     })
     if calibratable:
         connection.execute('INSERT INTO finmind_json_pipeline_samples '
                            '(dataset,requests,seconds,rows,nonempty_requests,configuration_sha256,observed_at_utc) '
-                           'VALUES (?,?,?,?,?,?,?)', (current.dataset, accepted, elapsed, rows_total, nonempty,
+                           'VALUES (?,?,?,?,?,?,?)', (current.dataset, accepted+extra_calls, elapsed, rows_total, nonempty,
                            config['configuration_sha256'], datetime.now(UTC).isoformat()))
         connection.commit()
-    return {'calls': attempts - cancelled - preflight_holds, 'last': last, 'state': pause, 'seconds': elapsed,
-            'accepted_requests': accepted, 'nonempty_requests': nonempty, 'failed_tasks': failures,
-            'mixed_due_releases': mixed}
+    return {'calls': calls, 'last': last, 'state': pause, 'seconds': elapsed,
+            'accepted_requests': accepted_requests, 'nonempty_requests': nonempty, 'failed_tasks': failures,
+            'mixed_due_releases': mixed and not option_attempts}
 
 
 def measured_rates(connection, dataset, now=None):

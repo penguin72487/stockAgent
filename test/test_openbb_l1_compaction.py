@@ -42,6 +42,80 @@ from scripts.compact_openbb_l1 import (
 ENDPOINT = "equity.price.historical"
 
 
+def test_fred_single_series_shards_share_a_segment_with_exact_lineage_and_nulls(tmp_path):
+    from stockagent.data.columnar_lake import compact_parquet_files, observe_source_metadata
+    from scripts.openbb_l1_fred_long import ENDPOINT as FRED, Segment, _normalized_batches, compatible_series_group
+
+    shards = []
+    for symbol, value in [('ONE', -3.5), ('TWO', None)]:
+        path = tmp_path / f'{symbol}.parquet'
+        table = pa.table({'date': ['2026-01-02'], symbol: pa.array([value], type=pa.float64()),
+            '_scope_key': [symbol], '_provider': ['fred'], '_openbb_endpoint': [FRED],
+            '_retrieved_at': ['2026-01-03T05:00:00Z'], '_query_json': [symbol]})
+        pq.write_table(table, path)
+        proof = observe_source_metadata(path, keep_schema=True)
+        shards.append(TaskShard(symbol, FRED, str(path), 1, 'now', proof.bytes, proof.uncompressed_bytes,
+            proof.file_signature[3], proof.schema_fingerprint, proof, compatible_series_group(proof.schema)))
+    assert shards[0].schema_fingerprint != shards[1].schema_fingerprint
+    batches = list(_segment_batches(shards, max_files=128, max_rows=100, max_bytes=1 << 20,
+        max_uncompressed_bytes=1 << 20, min_files=1, include_tail=True))
+    assert batches == [shards]
+    output = tmp_path / 'combined.parquet'
+    receipt = compact_parquet_files([s.output_path for s in shards], output, expected_rows=2,
+                                    source_metadata_proofs=[s.metadata_proof for s in shards], threads=1)
+    source = Segment('combined', output, 2, receipt.output_bytes, 'revision')
+    rows = pa.concat_tables(list(_normalized_batches(pq.ParquetFile(output), source))).to_pylist()
+    assert sorted((r['series_id'], r['value'], r['query_json']) for r in rows) == [
+        ('ONE', -3.5, 'ONE'), ('TWO', None, 'TWO')]
+    assert compatible_series_group(proof.schema.set(1, pa.field('two', pa.float64()))) is None
+
+
+def test_fred_long_projection_preserves_values_and_excludes_retired_segments(tmp_path):
+    from scripts.openbb_l1_fred_long import ENDPOINT as FRED, normalize
+
+    manifest = sqlite3.connect(":memory:")
+    manifest.row_factory = sqlite3.Row
+    manifest.execute("""CREATE TABLE l1_compaction_segments(
+        segment_id TEXT, output_path TEXT, output_rows INTEGER, output_bytes INTEGER,
+        source_signature TEXT, schema_fingerprint TEXT, updated_at TEXT, endpoint TEXT,
+        status TEXT, source_files INTEGER, source_bytes INTEGER)""")
+
+    def add(key, scope, values):
+        path = tmp_path / f"{key}.parquet"
+        table = pa.table({
+            "date": ["2026-01-01", "2026-01-02"], "_scope_key": scope,
+            "_provider": ["fred", "fred"], "_openbb_endpoint": [FRED, FRED],
+            "_retrieved_at": ["2026-01-03T00:00:00Z"] * 2, "_query_json": ["{}"] * 2,
+            **values,
+        })
+        pq.write_table(table, path)
+        manifest.execute("INSERT INTO l1_compaction_segments VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                         (key, str(path), 2, path.stat().st_size, key, key, key, FRED, "success", 1, 200))
+
+    add("a", ["X", "Y"], {"X": [-0.0, None], "Y": [None, -7.]})
+    add("b", ["X", "X"], {"X": [3., 4.]})
+    initial = normalize(tmp_path, manifest, workers=1)
+    assert initial["rows"] == 4
+    assert len(initial["parts"]) == 1
+    database = tmp_path / "openbb_l1.duckdb"
+    assert compactor._publish_views(manifest, database, threads=1, memory_limit="-1")[0] == 1
+    with duckdb.connect(str(database), read_only=True) as con:
+        rows = con.execute("""SELECT series_id, value FROM openbb_l1_economy_fred_series
+            ORDER BY source_segment_id, source_row""").fetchall()
+    assert rows == [("X", -0.0), ("Y", -7.), ("X", 3.), ("X", 4.)]
+
+    manifest.execute("UPDATE l1_compaction_segments SET status='stale' WHERE segment_id='a'")
+    add("c", ["Z", "Z"], {"Z": [9., None]})
+    updated = normalize(tmp_path, manifest, workers=1)
+    assert updated["parts"][0] in initial["parts"] or updated["parts"][1] in initial["parts"]
+    assert len(updated["excluded"]) == 1
+    assert compactor._publish_views(manifest, database, threads=1, memory_limit="-1")[0] == 1
+    with duckdb.connect(str(database), read_only=True) as con:
+        assert con.execute("""SELECT series_id, value FROM openbb_l1_economy_fred_series
+            ORDER BY source_segment_id, source_row""").fetchall() == [
+                ("X", 3.), ("X", 4.), ("Z", 9.), ("Z", None)]
+
+
 @pytest.mark.parametrize("optional_state", ("available", "missing", "malformed"))
 def test_l1_stage_resources_preserves_cgroup_memory_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, optional_state: str,
@@ -146,6 +220,23 @@ def test_l1_journal_rejects_filtered_global_watermark(tmp_path: Path) -> None:
         parse_args([*_args(tmp_path), "--incremental-source-audit"])
 
 
+def test_replaced_source_is_rejected_before_preparing_segment_events(tmp_path, monkeypatch):
+    from scripts.openbb_l1_source_journal import CHECKPOINT_KEY
+    from scripts import openbb_l1_segment_events
+
+    _publish_tasks(tmp_path, ['aa'])
+    db = tmp_path/'_state/openbb_archive.sqlite3'
+    with sqlite3.connect(db) as connection:
+        connection.execute('INSERT INTO archive_meta(key,value,updated_at) VALUES(?,?,?)',
+                           (CHECKPOINT_KEY, json.dumps({'database_device': -1, 'database_inode': db.stat().st_ino}), 'old'))
+    monkeypatch.setenv('STOCKAGENT_MONITOR_SOURCE_EVENTS_SOCKET', str(tmp_path/'source.sock'))
+    monkeypatch.setattr(openbb_l1_segment_events, 'SegmentEvents',
+                        lambda *_a, **_k: pytest.fail('segment observer touched before source identity veto'))
+    with pytest.raises(RuntimeError, match='database_replaced'):
+        run(['--output-dir',str(tmp_path),'--no-progress','--incremental-source-audit',
+             '--incremental-metadata-audit','--incremental-segment-events'])
+
+
 @pytest.mark.parametrize("corruption", ("delete", "endpoint"))
 def test_l1_status_rejects_member_corruption_before_replacing_receipt(
     tmp_path: Path, corruption: str
@@ -194,11 +285,11 @@ def test_l1_journal_incremental_source_audit_preserves_rebuild_contract(
 ) -> None:
     tasks = _publish_tasks(tmp_path, ["aa", "bb"])
     args = _incremental_args(tmp_path)
-    assert run(args) == 0
+    assert run([*args, '--force-full-source-audit']) == 0
     receipt_path = tmp_path / "_state" / "l1_compaction_latest.json"
     first = json.loads(receipt_path.read_text())
     assert first["source_audit"]["mode"] == "full"
-    assert first["source_audit"]["reason"] == "checkpoint_missing"
+    assert first["source_audit"]["reason"] == "force_full"
     assert first["stale_source_scan_order"] == "member_first"
 
     assert run(args) == 0
@@ -247,12 +338,14 @@ def test_l1_journal_incremental_source_audit_preserves_rebuild_contract(
     assert forced["source_audit"]["reason"] == "force_full"
 
 
-def test_l1_journal_missing_trigger_forces_full_before_source_rebuild(
+def test_l1_journal_missing_trigger_requires_explicit_repair_before_source_rebuild(
     tmp_path: Path,
 ) -> None:
     tasks = _publish_tasks(tmp_path, ["aa", "bb"])
     args = _incremental_args(tmp_path)
-    assert run(args) == 0
+    assert run([*args, '--force-full-source-audit']) == 0
+    receipt_path = tmp_path/'_state/l1_compaction_latest.json'
+    previous = receipt_path.read_bytes()
     pq.write_table(
         pa.Table.from_pylist(
             [
@@ -269,12 +362,15 @@ def test_l1_journal_missing_trigger_forces_full_before_source_rebuild(
             (datetime.now(timezone.utc).isoformat(),),
         )
         connection.commit()
-    assert run(args) == 0
+    with pytest.raises(RuntimeError, match='schema_changed'):
+        run(args)
+    assert receipt_path.read_bytes() == previous
+    assert run([*args, '--force-full-source-audit']) == 0
     receipt = json.loads(
         (tmp_path / "_state" / "l1_compaction_latest.json").read_text()
     )
     assert receipt["source_audit"]["mode"] == "full"
-    assert receipt["source_audit"]["reason"] == "schema_changed"
+    assert receipt["source_audit"]["reason"] == "force_full"
     assert receipt["stale_segments"] == 1
     assert receipt["compacted_rows"] == 3
 
@@ -284,7 +380,7 @@ def test_l1_journal_quiet_source_still_audits_derivative_metadata(
 ) -> None:
     _publish_tasks(tmp_path, ["aa", "bb"])
     args = _incremental_args(tmp_path)
-    assert run(args) == 0
+    assert run([*args, '--force-full-source-audit']) == 0
     with sqlite3.connect(tmp_path / "_state" / "openbb_archive.sqlite3") as connection:
         output = Path(str(connection.execute(
             "SELECT output_path FROM l1_compaction_segments "
@@ -321,6 +417,8 @@ def test_l1_systemd_unrestricted_resources_preserve_source_audit() -> None:
     assert '--incremental-unassigned-index' in unit
     assert "--max-source-files 32768" in unit
     assert "--archive-idle-only" in unit
+    assert "ExecCondition=/usr/bin/systemctl is-active --quiet stockagent-monitor-source-events.service" in unit
+    assert 'ExecCondition=/usr/bin/test -S "__REPO_ROOT__/artifacts/live/data_monitor/source_events.sock"' in unit
 
 
 def _metadata_receipt(root: Path) -> dict:
@@ -333,7 +431,7 @@ def _metadata_warm(root: Path, *, grouped=False) -> list[str]:
     args = [*_incremental_args(root), '--incremental-metadata-audit']
     if grouped:
         args.append('--schema-grouped-sec-views')
-    assert run(args) == run(args) == 0
+    assert run([*args, '--force-full-source-audit']) == run(args) == 0
     assert _metadata_receipt(root)['derivative_metadata_audit']['incremental_proofs']['proofs_written'] == 1
     return args
 
@@ -741,6 +839,28 @@ def test_archive_idle_guard_prioritizes_downloader_work(tmp_path: Path) -> None:
     )
 
 
+def test_fred_compaction_yields_for_other_providers_and_real_write_pressure(tmp_path):
+    from datetime import datetime, timezone, timedelta
+    from scripts.compact_openbb_l1 import _fred_download_has_spare_io
+
+    (tmp_path / 'downloader.pid').write_text(str(os.getpid()))
+    (tmp_path / 'downloader_phase.json').write_text(json.dumps({'phase': 'download', 'plan_token': 'wave'}))
+    now = datetime.now(timezone.utc)
+    owner = {'pid': os.getpid(), 'phase': 'running', 'plan_token': 'wave', 'updated_at': now.isoformat(),
+             'active_total': 25, 'buffered_total': 0, 'completed_pending_total': 1,
+             'completion_backpressure_active': False, 'providers': {
+                 'fred': {'active': 25, 'execution_limit': 10, 'requests_per_second': 2, 'cooldown': False}}}
+    def admitted(**changes):
+        (tmp_path / 'provider_scheduler.json').write_text(json.dumps({**owner, **changes}))
+        return _fred_download_has_spare_io(tmp_path)
+    assert admitted()
+    assert not admitted(completed_pending_total=11)
+    assert not admitted(completion_backpressure_active=True)
+    assert not admitted(providers={**owner['providers'], 'imf': {'active': 1}})
+    assert not admitted(updated_at=(now - timedelta(minutes=2)).isoformat())
+    assert not admitted(plan_token='previous')
+
+
 def _task(root: Path, task_id: str, *, endpoint: str = ENDPOINT) -> DownloadTask:
     return DownloadTask(
         task_id=task_id,
@@ -885,7 +1005,8 @@ def test_l1_sec_grouping_is_opt_in_reuses_audit_and_fences_reuse(
         sql = database.execute("SELECT sql FROM duckdb_views() WHERE view_name=?", (
             compactor._view_name(compactor.SCHEMA_GROUPED_ENDPOINT),
         )).fetchone()[0]
-        assert "union_by_name = CAST('f' AS BOOLEAN)" in sql
+        assert ("union_by_name = CAST('f' AS BOOLEAN)" in sql
+                or "union_by_name = false" in sql)
     assert run(args[:-1]) == 0
     assert _sec_action(tmp_path) == "rebuilt"
     assert json.loads(receipt_path.read_text())["query_view_policy"]["schema_grouped_sec_requested"] is False
@@ -982,7 +1103,8 @@ def test_l1_grouping_never_opts_other_endpoints_in(tmp_path: Path) -> None:
         sql = database.execute("SELECT sql FROM duckdb_views() WHERE view_name=?", (
             compactor._view_name(ENDPOINT),
         )).fetchone()[0]
-        assert "union_by_name = CAST('t' AS BOOLEAN)" in sql
+        assert ("union_by_name = CAST('t' AS BOOLEAN)" in sql
+                or "union_by_name = true" in sql)
 
 
 def test_l1_sec_unknown_physical_proof_falls_back_to_true(

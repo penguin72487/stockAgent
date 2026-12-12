@@ -22,6 +22,7 @@ import polars as pl
 from downloader.artifact_io import atomic_write_json
 from downloader.provider_priority import inspect
 from scripts.prepare_finmind_tw_day_trade_repair_source import _json, _pin
+from stockagent.data.polars_io import read_parquet
 from stockagent.data_sync import workspace_volume
 
 
@@ -76,8 +77,42 @@ def _projected_source_row(*, day: str, symbol: str, ref: float, up: float | None
     return {column: values[column] for column in columns}
 
 
+def _dated_native_limit_row(source_path: Path, *, receipt_rows: int,
+                            symbol: str, day: str) -> dict:
+    """Read the receipt's sealed downloader generation, never a newer alias."""
+    native = read_parquet(source_path)
+    if native.height != receipt_rows:
+        raise ValueError("price-limit source row count mismatch")
+    if set(native["stock_id"].to_list()) != {symbol}:
+        raise ValueError("price-limit source contains a different symbol")
+    same_day = native.filter((pl.col("date") == day) & (pl.col("stock_id") == symbol))
+    if same_day.height != 1:
+        raise ValueError("exact same-day price-limit record missing or duplicated")
+    return same_day.row(0, named=True)
+
+
+def _limit_projection_symbols(inventory: dict, original_symbols: set[str],
+                              scoped_symbols: list[str] | None) -> set[str]:
+    missing = (set(inventory["minute_symbols"]) - set(inventory.get("official_no_trade_symbols", []))
+               - original_symbols)
+    if scoped_symbols is None:
+        if not missing:
+            raise ValueError("no missing price-limit symbols in this scope")
+        return missing
+    # A live-revision repair asks only for its independently computed
+    # executable whole-lot targets. The minute inventory is intentionally
+    # wider; absent limits for zero-size/no-trade targets must not block it.
+    if (not isinstance(scoped_symbols, list) or not scoped_symbols
+            or any(not isinstance(symbol, str) for symbol in scoped_symbols)
+            or sorted(set(scoped_symbols)) != scoped_symbols or not set(scoped_symbols) <= missing
+            or inventory.get("contract") == "counterfactual_signal_price_limit_scope_v1"):
+        raise ValueError("scoped missing price limits do not match the revision inventory")
+    return set(scoped_symbols)
+
+
 def _inputs(*, day: str, finmind_root: Path, baseline: Path,
-            inventory: Path, request_id: str) -> tuple[pl.DataFrame, dict, list[dict]]:
+            inventory: Path, request_id: str,
+            scoped_symbols: list[str] | None = None) -> tuple[pl.DataFrame, dict, list[dict]]:
     if date.fromisoformat(day).isoformat() != day:
         raise ValueError("session date must be canonical")
     if finmind_root.resolve(strict=True) != (ROOT / "data_finmind/complement").resolve(strict=True):
@@ -110,10 +145,7 @@ def _inputs(*, day: str, finmind_root: Path, baseline: Path,
         raise ValueError("unexpected or duplicate original price-limit snapshot")
     if set(original["trading_date"].to_list()) != {day}:
         raise ValueError("original price-limit snapshot has the wrong session")
-    missing = (set(inventory_value["minute_symbols"]) - set(inventory_value.get("official_no_trade_symbols", []))
-               - set(original["symbol"].to_list()))
-    if not missing:
-        raise ValueError("no missing price-limit symbols in this scope")
+    missing = _limit_projection_symbols(inventory_value, set(original["symbol"].to_list()), scoped_symbols)
     status = inspect(finmind_root, request_id)
     if status.get("provider") != "finmind" or status.get("request_id") != request_id:
         raise ValueError("priority request identity mismatch")
@@ -140,15 +172,12 @@ def _inputs(*, day: str, finmind_root: Path, baseline: Path,
         if (source_pin["sha256"] != receipt.get("sha256")
                 or source_pin["size_bytes"] != receipt.get("parquet_size_bytes")):
             raise ValueError("price-limit source differs from receipt")
-        native = pl.read_parquet(source_path)
-        if native.height != receipt.get("rows"):
-            raise ValueError("price-limit source row count mismatch")
-        if set(native["stock_id"].to_list()) != {symbol}:
-            raise ValueError("price-limit source contains a different symbol")
-        same_day = native.filter((pl.col("date") == day) & (pl.col("stock_id") == symbol))
-        if same_day.height != 1:
-            raise ValueError("exact same-day price-limit record missing or duplicated")
-        ref, up, down, state = source_price_bounds(same_day.row(0, named=True))
+        # Downloader receipts may pin an immutable logical generation manifest
+        # instead of physical Parquet bytes. The helper reads only that pinned
+        # generation; a preserved physical alias can be stale or not Parquet.
+        row = _dated_native_limit_row(source_path, receipt_rows=receipt["rows"],
+                                      symbol=symbol, day=day)
+        ref, up, down, state = source_price_bounds(row)
         if up is None:
             unresolved.append(symbol)
         rows.append(_projected_source_row(
@@ -170,7 +199,7 @@ def _inputs(*, day: str, finmind_root: Path, baseline: Path,
 
 
 def build(*, day: str, finmind_root: Path, baseline: Path, inventory: Path,
-          request_id: str, output_root: Path) -> dict:
+          request_id: str, output_root: Path, scoped_symbols: list[str] | None = None) -> dict:
     workspace = workspace_volume.configuration()
     expected = Path(workspace["mount_point"]) / "build"
     destination = output_root.resolve()
@@ -178,7 +207,7 @@ def build(*, day: str, finmind_root: Path, baseline: Path, inventory: Path,
         raise ValueError("private projection must use a new E build subdirectory")
     workspace_volume.admit(required_bytes=128 * 1024**2, c=workspace)
     frame, summary, pins = _inputs(day=day, finmind_root=finmind_root, baseline=baseline,
-                                   inventory=inventory, request_id=request_id)
+                                   inventory=inventory, request_id=request_id, scoped_symbols=scoped_symbols)
     destination.mkdir(mode=0o700, parents=True, exist_ok=False)
     output = destination / f"{day}.parquet"
     frame.write_parquet(output, compression="zstd")
@@ -190,6 +219,7 @@ def build(*, day: str, finmind_root: Path, baseline: Path, inventory: Path,
         "production_order_possible": False, "public_export_authorized": False,
         "finmind_root": str(finmind_root.resolve()), "baseline": str(baseline.resolve()),
         "inventory": str(inventory.resolve()), "request_id": request_id,
+        **({"scoped_missing_symbols": scoped_symbols} if scoped_symbols is not None else {}),
         "output": _pin(output), "source_pins": pins, "summary": summary}
     atomic_write_json(destination / MANIFEST, manifest)
     return verify(destination)
@@ -207,7 +237,7 @@ def verify(root: Path) -> dict:
         raise ValueError("private price-limit projection changed")
     frame, summary, pins = _inputs(day=manifest["session_date"], finmind_root=Path(manifest["finmind_root"]),
         baseline=Path(manifest["baseline"]), inventory=Path(manifest["inventory"]),
-        request_id=manifest["request_id"])
+        request_id=manifest["request_id"], scoped_symbols=manifest.get("scoped_missing_symbols"))
     if pins != manifest.get("source_pins") or summary != manifest.get("summary") or not frame.equals(pl.read_parquet(output)):
         raise ValueError("price-limit projection lineage or contents changed")
     return {"contract": CONTRACT, "root": str(root), "session_date": manifest["session_date"],

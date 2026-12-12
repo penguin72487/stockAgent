@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import sqlite3
+import json
 
 import pytest
 
@@ -9,7 +10,117 @@ from scripts.benchmark_openbb_l1_status_counts import prototype_source
 from scripts.openbb_l1_status_counts import ENDPOINT_INDEX, POLICY, member_endpoint_counts
 from scripts.openbb_l1_status_counts import (
     COUNT_TABLE, install_member_count_proof, baseline_member_count_proof,
+    task_endpoint_counts, TASK_COUNT_KEY,
 )
+from scripts.openbb_l1_source_journal import _install_journal, PLAN_COUNT_TRIGGER
+
+
+_TASK_SQL = "SELECT t.endpoint,COUNT(*),SUM(t.rows) FROM tasks AS t WHERE active=1 AND status='success' AND plan_token=? GROUP BY endpoint"
+
+
+def _task_database(path):
+    c = sqlite3.connect(path)
+    c.executescript('''CREATE TABLE tasks(task_id TEXT PRIMARY KEY, active INTEGER, status TEXT,
+        endpoint TEXT, output_path TEXT, rows INTEGER, updated_at TEXT, plan_token TEXT, attempts INTEGER);
+        CREATE TABLE archive_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL,updated_at TEXT);
+        INSERT INTO tasks VALUES('a',1,'success','e','a.parquet',4,'old','p',0);''')
+    _install_journal(c, count_plan_changes=True)
+    return c
+
+
+def test_witnessed_private_schema_change_preserves_task_count_binding_and_cutoff(tmp_path):
+    from scripts.openbb_l1_unassigned_index import _rebind_schema_checkpoints
+    c=_task_database(tmp_path/'tasks.sqlite3')
+    task_endpoint_counts(c,_TASK_SQL,['p'],enabled=True,now_ns=10**15)
+    old=json.loads(json.loads(c.execute('SELECT value FROM archive_meta WHERE key=?',(TASK_COUNT_KEY,)).fetchone()[0])['body'])
+    cookie=c.execute('PRAGMA schema_version').fetchone()[0]
+    c.execute('CREATE TABLE private_proven_addition(x)')
+    new_cookie=c.execute('PRAGMA schema_version').fetchone()[0]
+    _rebind_schema_checkpoints(c,cookie,new_cookie);c.commit()
+    new=json.loads(json.loads(c.execute('SELECT value FROM archive_meta WHERE key=?',(TASK_COUNT_KEY,)).fetchone()[0])['body'])
+    assert {k:v for k,v in new.items() if k!='marker'}=={k:v for k,v in old.items() if k!='marker'}
+    assert new['marker']==[old['marker'][0],old['marker'][1],new_cookie,old['marker'][3]]
+    audit={}
+    assert task_endpoint_counts(c,_TASK_SQL,['p'],enabled=True,audit=audit,now_ns=10**15)==[('e',1,4)]
+    assert audit['state']=='unchanged_journal_reused'
+    c.close()
+
+
+@pytest.mark.parametrize('mutation', [
+    "INSERT INTO tasks VALUES('b',1,'success','e','b.parquet',7,'new','p',0)",
+    "DELETE FROM tasks WHERE task_id='a'",
+    "UPDATE tasks SET active=0", "UPDATE tasks SET status='pending'",
+    "UPDATE tasks SET endpoint='other'", "UPDATE tasks SET rows=9",
+    "UPDATE tasks SET plan_token='other'", "UPDATE tasks SET task_id='other'",
+    "INSERT OR REPLACE INTO tasks VALUES('a',1,'success','e','a.parquet',8,'new','p',0)",
+])
+def test_task_count_proof_reuses_only_unchanged_complete_input(tmp_path, mutation):
+    c = _task_database(tmp_path/'tasks.sqlite3')
+    assert task_endpoint_counts(c, _TASK_SQL, ['p'], enabled=True) == [('e',1,4)]
+    traces=[]; c.set_trace_callback(traces.append)
+    audit={}
+    assert task_endpoint_counts(c, _TASK_SQL, ['p'], enabled=True, audit=audit) == [('e',1,4)]
+    assert audit['state'] == 'unchanged_journal_reused'
+    assert _TASK_SQL not in '\n'.join(traces)
+    c.execute(mutation); c.commit()
+    expected=[tuple(row) for row in c.execute(_TASK_SQL,['p'])]
+    audit={}
+    assert task_endpoint_counts(c, _TASK_SQL, ['p'], enabled=True, audit=audit) == expected
+    assert audit['state'] == 'canonical_full_query' and audit['proofs_written'] == 1
+    c.close()
+
+
+@pytest.mark.parametrize('change', ['expiry','clock_regressed','checksum','hook','schema','plan_parameter'])
+def test_task_count_optional_proof_never_waives_changed_contract(tmp_path, change):
+    c = _task_database(tmp_path/'tasks.sqlite3')
+    task_endpoint_counts(c,_TASK_SQL,['p'],enabled=True,now_ns=10**15)
+    now,params=10**15,['p']
+    if change=='expiry': now+=25*60*60*10**9
+    elif change=='clock_regressed': now-=1
+    elif change=='checksum':
+        value=json.loads(c.execute('SELECT value FROM archive_meta WHERE key=?',(TASK_COUNT_KEY,)).fetchone()[0])
+        value['sha256']='0'*64
+        c.execute('UPDATE archive_meta SET value=? WHERE key=?',(json.dumps(value),TASK_COUNT_KEY));c.commit()
+    elif change=='hook': c.execute(f'DROP TRIGGER {PLAN_COUNT_TRIGGER}');c.commit()
+    elif change=='schema': c.execute('CREATE TABLE unrelated(x)');c.commit()
+    else: params=['other']
+    audit={}
+    assert task_endpoint_counts(c,_TASK_SQL,params,enabled=True,audit=audit,now_ns=now) == [tuple(r) for r in c.execute(_TASK_SQL,params)]
+    assert audit['state']=='canonical_full_query'
+    c.close()
+
+
+def test_task_count_preserves_caller_transaction_and_captures_plan_only_change(tmp_path):
+    c = _task_database(tmp_path/'tasks.sqlite3')
+    c.execute("UPDATE tasks SET attempts=1")
+    assert c.in_transaction
+    audit={};task_endpoint_counts(c,_TASK_SQL,['p'],enabled=True,audit=audit)
+    assert c.in_transaction and audit['proofs_written']==0
+    c.rollback()
+    before=c.execute('SELECT COUNT(*) FROM l1_source_task_changes').fetchone()[0]
+    c.execute("UPDATE tasks SET plan_token='other',status='pending'");c.commit()
+    assert c.execute('SELECT COUNT(*) FROM l1_source_task_changes').fetchone()[0]==before+1
+    c.execute("UPDATE tasks SET plan_token='p'");c.commit()
+    assert c.execute('SELECT COUNT(*) FROM l1_source_task_changes').fetchone()[0]==before+2
+    c.close()
+
+
+def test_task_count_racing_writer_cannot_reuse_old_counts(tmp_path, monkeypatch):
+    from scripts import openbb_l1_status_counts as module
+    path=tmp_path/'tasks.sqlite3';c=_task_database(path)
+    task_endpoint_counts(c,_TASK_SQL,['p'],enabled=True)
+    original=module._task_count_marker;calls=0
+    def racing(connection):
+        nonlocal calls
+        calls+=1
+        if calls==2:
+            with sqlite3.connect(path) as writer: writer.execute('UPDATE tasks SET rows=8')
+        return original(connection)
+    monkeypatch.setattr(module,'_task_count_marker',racing)
+    audit={}
+    assert task_endpoint_counts(c,_TASK_SQL,['p'],enabled=True,audit=audit)==[('e',1,8)]
+    assert audit['state']=='canonical_full_query'
+    c.close()
 
 
 def _database(*, column="TEXT NOT NULL", index="endpoint", partial=""):

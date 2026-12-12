@@ -101,16 +101,17 @@ def test_local_audit_never_treats_observed_empty_as_broken_file(tmp_path):
 
 
 def test_late_fields_and_legitimate_nulls_survive_store(tmp_path):
+    from stockagent.data.partitioned_parquet import read_table
     task = complement.Task("UKStockPrice", "TEST.L", "history", "id_history", 2, "pending")
     receipt = complement._store(tmp_path, task, [
         {"date": "2026-09-23", "close": 1., "optional": None},
         {"date": "2026-09-24", "close": 2., "optional": None, "new_field": 0.},
     ], NOW)
-    table = pq.read_table(tmp_path / receipt["parquet_path"])
+    table = read_table(tmp_path / receipt["parquet_path"])
     assert table["new_field"].to_pylist() == [None, 0.]
     assert receipt["all_null_fields"] == ["optional"]
     assert receipt["field_non_null_counts"]["new_field"] == 1
-    assert receipt["storage_contract_version"] == 2
+    assert receipt["storage_contract_version"] == 3
 
 
 def test_all_null_response_never_publishes_complete_receipt(tmp_path):
@@ -132,22 +133,47 @@ def test_durable_data_publish_syncs_before_rename_and_directory_after(tmp_path, 
     assert target.read_bytes() == b"data"
 
 
-def test_finlab_stale_receipt_does_not_hide_corruption(tmp_path, monkeypatch):
+@pytest.mark.parametrize("damaged", [b"", b"wrong manifest", None])
+def test_finlab_stale_receipt_does_not_hide_corruption(tmp_path, monkeypatch, damaged):
     from finlab import data
     monkeypatch.setattr(data, "get", lambda *a, **kw: pd.DataFrame({"2330": [0.], "2317": [None]}))
     key = "test:value"
     receipt = finlab.fetch_one(key, tmp_path)
     assert receipt["all_null_source_columns"] == ["2317"]
     assert finlab.has_local_download(key, tmp_path)
-    (tmp_path / receipt["parquet_path"]).write_bytes(b"")
+    archive = tmp_path / receipt["parquet_path"]
+    if damaged is None:
+        archive.unlink()
+    else:
+        archive.write_bytes(damaged)
     assert not finlab.has_local_download(key, tmp_path)
+    monkeypatch.setattr(data, "get", lambda *a, **kw: pytest.fail("a byte-identical private manifest already exists"))
     repaired = finlab.fetch_one(key, tmp_path)
     assert repaired["sha256"] == receipt["sha256"]
     assert finlab.has_local_download(key, tmp_path)
-    preserved = list((tmp_path / "corrupt_parquet_evidence").glob("*/original.parquet"))
-    assert len(preserved) == 1 and preserved[0].read_bytes() == b""
+    assert repaired["source_checked_at_utc"] == receipt["source_checked_at_utc"]
+    proofs = list((tmp_path / "corrupt_parquet_evidence").glob("*/recovery.json"))
+    assert len(proofs) == 1 and json.loads(proofs[0].read_bytes())["expected_sha256"] == receipt["sha256"]
+    preserved = list((tmp_path / "corrupt_parquet_evidence").glob("*/original.manifest.json"))
+    assert [p.read_bytes() for p in preserved] == ([] if damaged is None else [damaged])
 
 
 def test_duplicate_finlab_labels_fail_instead_of_merging_dimensions():
     with pytest.raises(ValueError, match="duplicate"):
         finlab.serialize_provider_frame(pd.DataFrame([[1, 2]], columns=[2330, "2330"]))
+
+
+def test_finlab_recovery_cannot_replace_an_older_receipt_from_a_changed_live_head(tmp_path, monkeypatch):
+    from finlab import data
+    from scripts.finlab_columnar import restore_receipted_manifest
+
+    key = "test:version-sensitive"
+    monkeypatch.setattr(data, "get", lambda *a, **kw: pd.DataFrame({"2330": [1.]}))
+    first = finlab.fetch_one(key, tmp_path)
+    monkeypatch.setattr(data, "get", lambda *a, **kw: pd.DataFrame({"2330": [2.]}))
+    latest = finlab.fetch_one(key, tmp_path, refresh=True)
+    assert latest["sha256"] != first["sha256"]
+    original = tmp_path / first["parquet_path"]
+    original.write_bytes(b"invalid historical pointer")
+    assert not restore_receipted_manifest(tmp_path, key, first)
+    assert original.read_bytes() == b"invalid historical pointer" and finlab.has_local_download(key, tmp_path)

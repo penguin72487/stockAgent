@@ -54,9 +54,10 @@ units=(
   stockagent-rate-limit-directory@.service
   stockagent-tw-trading-universe.service
   stockagent-tw-trading-universe.timer
+  stockagent-tw-trading-universe.path
 )
 if [[ "$universe_only" == true ]]; then
-  units=(stockagent-rate-limit-directory@.service stockagent-tw-trading-universe.service stockagent-tw-trading-universe.timer)
+  units=(stockagent-rate-limit-directory@.service stockagent-tw-trading-universe.service stockagent-tw-trading-universe.timer stockagent-tw-trading-universe.path)
 elif [[ "$publication_only" == true ]]; then
   units=(stockagent-tw-public-publication-sweep.service stockagent-tw-public-publication-sweep.timer)
 fi
@@ -85,7 +86,7 @@ source "$repo_root/scripts/runtime_env.sh"
 run_fintech_python "$repo_root/scripts/ensure_rate_limit_directory.py" --uid "$service_uid"
 if [[ "$universe_only" == true ]]; then
   systemctl daemon-reload
-  systemctl enable --now stockagent-tw-trading-universe.timer
+  systemctl enable --now stockagent-tw-trading-universe.timer stockagent-tw-trading-universe.path
   echo "[tw-public-publication] scoped_universe_install=true discord_restarted=false engine_restarted=false"
   exit 0
 fi
@@ -110,7 +111,7 @@ systemctl enable --now \
   stockagent-tw-public-0830-check.timer \
   stockagent-tw-public-cold-publish.timer \
   stockagent-tw-public-cold-publish.path
-systemctl enable --now stockagent-tw-trading-universe.timer
+systemctl enable --now stockagent-tw-trading-universe.timer stockagent-tw-trading-universe.path
 
 if [[ "${START_ELIGIBILITY_FETCH_NOW:-0}" == "1" ]]; then
   systemctl start stockagent-tw-day-trade-eligibility.service

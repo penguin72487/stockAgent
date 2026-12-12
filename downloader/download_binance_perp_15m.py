@@ -1,5 +1,14 @@
 from __future__ import annotations
 
+try:
+    from downloader.source_parquet_io import parquet as _source_parquet_reader
+except ModuleNotFoundError:
+    from source_parquet_io import parquet as _source_parquet_reader
+from stockagent.data.working_parquet import path_exists, source_is_file, source_name
+from stockagent.data.working_parquet import SourceWorkingCapacityDeferred
+from stockagent.data_sync.workspace_volume import WorkspaceMountProbeTimeout
+
+
 import argparse
 import hashlib
 import json
@@ -17,7 +26,11 @@ from urllib.parse import urlencode
 from urllib.request import Request
 
 import polars as pl
-import pyarrow.parquet as pq
+try:
+    from downloader.source_parquet_io import parquet as pq
+except ModuleNotFoundError:
+    from source_parquet_io import parquet as pq
+from stockagent.data.working_parquet import write_working_parquet
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -27,6 +40,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(1, str(REPO_ROOT))
 
 from common import (  # noqa: E402
+    feature_capacity_deferral,
+    pending_feature_capacity_codes,
     SharedRateLimiter,
     parquet_temporal_metadata,
     provider_rate_limit,
@@ -45,7 +60,7 @@ from candle_columns import numeric_candle_page  # noqa: E402
 from http_transport import RETRYABLE_NETWORK_ERRORS  # noqa: E402
 from http_pool import pooled_urlopen as urlopen  # noqa: E402
 from quality_priority import collect_with_quality_priority, prioritize_records  # noqa: E402
-from dataset_lock import (  # noqa: E402
+from downloader.dataset_lock import (  # noqa: E402
     DEFAULT_LOCK_TIMEOUT_SECONDS,
     exclusive_dataset_lock,
     parse_lock_timeout_seconds,
@@ -60,7 +75,11 @@ from binance_historical_features import (  # noqa: E402
     stage_latency_summary,
 )
 from ohlcv_hot_tail import (  # noqa: E402
+    CandleBaseCoverage,
+    CandleBaseProofs,
+    canonical_date_frame,
     hot_tail_path,
+    hot_tail_write_options,
     invalid_candle_values,
     plan_candle_reconcile_windows,
     read_logical_parquet,
@@ -125,6 +144,7 @@ class SymbolRecord:
     status: str | None
     onboard_time: str | None
     current_exchange_info: bool = True
+    underlying_type: str | None = None
 
 
 @dataclass(slots=True)
@@ -198,6 +218,9 @@ class _PipelineProgress:
         rate = self.current / elapsed if self.current else 0.0
         remaining = max(0, self.total - self.current)
         eta_seconds = int(math.ceil(remaining / rate)) if rate > 0 else None
+        if state == "source_deferred":
+            eta_seconds = None
+            phase = "waiting_for_admission"
         payload = {
             "schema_version": 1,
             "state": state,
@@ -274,13 +297,13 @@ class _PipelineProgress:
             self.total = new_total
             self._write("running", phase)
 
-    def finish(self, *, failed: bool) -> None:
+    def finish(self, *, failed: bool = False, state: str | None = None) -> None:
         with self._lock:
             incomplete = self.current != self.total
             if not failed and not incomplete:
                 self.current = self.total
-            state = "failed" if failed else "partial" if incomplete else "complete"
-            self._write(state, "complete")
+            final_state = state or ("failed" if failed else "partial" if incomplete else "complete")
+            self._write(final_state, "complete")
 
 
 def parse_args() -> argparse.Namespace:
@@ -384,6 +407,18 @@ def _latest_closed_candle_start_ms(now: datetime | None = None) -> int:
 def _normalize_date_frame(frame: pl.DataFrame) -> pl.DataFrame:
     if frame.is_empty() or "date" not in frame.columns:
         return frame
+    expected = None
+    if "binance_close_time_ms" in frame.columns:
+        close_ms = pl.col("binance_close_time_ms").cast(pl.Int64, strict=False)
+        valid_close = close_ms.is_not_null() & (
+            close_ms % CANDLE_INTERVAL_MS == CANDLE_INTERVAL_MS - 1
+        )
+        expected = pl.when(valid_close).then(
+            pl.from_epoch(close_ms - (CANDLE_INTERVAL_MS - 1), time_unit="ms")
+        ).otherwise(None)
+    reused = canonical_date_frame(frame, expected_timestamps=expected)
+    if reused is not None:
+        return reused
     parsed_date = (
         pl.col("date").str.to_datetime(strict=False)
         if frame.schema.get("date") == pl.String
@@ -451,9 +486,9 @@ def _frame_matches_1m_interval(frame: pl.DataFrame) -> bool:
     return median_delta <= (CANDLE_INTERVAL_MS / 1000) * 4
 
 
-def _load_existing_info(path: Path) -> ExistingCandleInfo:
+def _load_existing_info(path: Path, *, open_file=None) -> ExistingCandleInfo:
     try:
-        parquet = pq.ParquetFile(path, memory_map=True)
+        parquet = (open_file or pq.ParquetFile)(path, memory_map=True)
         rows, earliest_ms, latest_ms, interval_likely_ok = parquet_temporal_metadata(
             parquet,
             column="date",
@@ -477,13 +512,16 @@ def _load_existing_info(path: Path) -> ExistingCandleInfo:
                 interval_ok=True,
                 earliest_ms=earliest_ms,
             )
-        dates = pl.from_arrow(pq.read_table(path, columns=["date"], memory_map=True))
+        dates = pl.from_arrow(parquet.read(columns=["date"]) if open_file is not None
+                              else pq.read_table(path, columns=["date"], memory_map=True))
         return ExistingCandleInfo(
             rows=rows,
             latest_ms=_latest_ms(dates),
             interval_ok=_frame_matches_1m_interval(dates),
             earliest_ms=_earliest_ms(dates),
         )
+    except (SourceWorkingCapacityDeferred, WorkspaceMountProbeTimeout):
+        raise
     except Exception as exc:
         return ExistingCandleInfo(
             rows=0,
@@ -493,12 +531,13 @@ def _load_existing_info(path: Path) -> ExistingCandleInfo:
         )
 
 
-def _load_logical_existing_info(path: Path) -> ExistingCandleInfo:
+def _load_logical_existing_info(path: Path, *, base_coverage=None) -> ExistingCandleInfo:
     """Return coverage for the immutable base plus its bounded hot tail."""
 
-    base = _load_existing_info(path)
+    base = (base_coverage.read() if base_coverage is not None
+            else _load_existing_info(path))
     tail_path = hot_tail_path(path)
-    if not tail_path.is_file() or base.error is not None:
+    if not source_is_file(tail_path) or base.error is not None:
         return base
     tail = _load_existing_info(tail_path)
     if tail.error is not None:
@@ -542,7 +581,7 @@ def _write_parquet_atomic(frame: pl.DataFrame, path: Path) -> None:
     # every contributing base/tail source agrees; mixed legacy tails migrate.
     metadata = preserved_statistics_clock([path, hot_tail_path(path)])
     table = frame.to_arrow().replace_schema_metadata(metadata or None)
-    atomic_write_parquet(path, table, compression="snappy", write_statistics=True)
+    write_working_parquet(path, table,**hot_tail_write_options(path))
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
@@ -551,7 +590,7 @@ def _write_text_atomic(path: Path, text: str) -> None:
 
 def _write_csv_atomic(frame: pl.DataFrame, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary = path.with_name(f".{source_name(path)}.{os.getpid()}.tmp")
     try:
         frame.write_csv(temporary)
         os.replace(temporary, path)
@@ -848,11 +887,12 @@ def _symbol_from_exchange_info(row: dict[str, Any]) -> SymbolRecord | None:
         status=row.get("status"),
         onboard_time=_ms_to_date_string(int(onboard)) if onboard else None,
         current_exchange_info=True,
+        underlying_type=row.get("underlyingType"),
     )
 
 
 def _load_prior_symbols(path: Path) -> list[SymbolRecord]:
-    if not path.exists():
+    if not path_exists(path):
         return []
     try:
         rows = pl.read_csv(path).to_dicts()
@@ -880,6 +920,7 @@ def _load_prior_symbols(path: Path) -> list[SymbolRecord]:
                 status=row.get("status"),
                 onboard_time=row.get("onboard_time"),
                 current_exchange_info=False,
+                underlying_type=row.get("underlying_type"),
             )
         )
     return records
@@ -951,8 +992,11 @@ def _download_symbol(
     refresh: bool,
     tail_only: bool = False,
     page_progress_callback: Any = None,
+    base_proofs: CandleBaseProofs | None = None,
 ) -> DownloadResult:
     output_path = output_dir / f"{record.code}_features.parquet"
+    base_coverage = (CandleBaseCoverage(output_path, _load_existing_info, proofs=base_proofs)
+                     if tail_only and base_proofs is not None else None)
     existing: ExistingCandleInfo | None = None
     effective_start = start_ms
     closed_end = min(end_ms, _latest_closed_candle_start_ms())
@@ -969,8 +1013,8 @@ def _download_symbol(
 
     requested_start = effective_start
 
-    if output_path.exists() and not refresh:
-        existing = _load_logical_existing_info(output_path)
+    if path_exists(output_path) and not refresh:
+        existing = _load_logical_existing_info(output_path, base_coverage=base_coverage)
         if existing.error is not None or not existing.interval_ok:
             if tail_only:
                 return DownloadResult(
@@ -1145,7 +1189,7 @@ def _download_symbol(
             tail_path = hot_tail_path(output_path)
             fresh_latest = _latest_ms(fresh)
             if (
-                not tail_path.is_file()
+                not source_is_file(tail_path)
                 and fresh_latest is not None
                 and existing.latest_ms is not None
                 and fresh_latest <= existing.latest_ms
@@ -1165,7 +1209,7 @@ def _download_symbol(
                     if existing.latest_ms is not None
                     else None,
                 )
-            if tail_path.is_file():
+            if source_is_file(tail_path):
                 frame, changed = _merge_existing_with_fresh(
                     _read_parquet(tail_path), fresh, effective_start
                 )
@@ -1189,7 +1233,7 @@ def _download_symbol(
                 )
             _validate_candles(frame)
             _write_parquet_atomic(frame, tail_path)
-            logical = _load_logical_existing_info(output_path)
+            logical = _load_logical_existing_info(output_path, base_coverage=base_coverage)
             return DownloadResult(
                 "crypto_binance_usdm_perp",
                 record.code,
@@ -1210,7 +1254,7 @@ def _download_symbol(
             fresh, effective_start
         )
         if not changed:
-            if not hot_tail_path(output_path).is_file():
+            if not source_is_file(hot_tail_path(output_path)):
                 return DownloadResult(
                     "crypto_binance_usdm_perp",
                     record.code,
@@ -1263,6 +1307,9 @@ def main() -> None:
 def _run_locked_download(
     args: argparse.Namespace, output_dir: Path, *, lock_wait_seconds: float,
 ) -> None:
+    from stockagent.data.working_parquet import require_source_acquisition_capacity
+    require_source_acquisition_capacity(output_dir)
+    base_proofs = CandleBaseProofs(output_dir) if args.tail_only and not args.refresh else None
     work_started = time.monotonic()
     report_root = output_dir
     symbols_path = output_dir / "symbols.csv"
@@ -1281,13 +1328,14 @@ def _run_locked_download(
         max_retries=args.max_retries,
         retry_base=args.retry_base,
     )
+    requested_symbols = getattr(args, "symbols", None)
     symbols, exchange_info = _fetch_symbols(
         client,
         symbols_path,
-        limit=None if args.symbols else args.limit,
+        limit=None if requested_symbols else args.limit,
     )
-    if args.symbols:
-        wanted = {_safe_symbol(value) for value in args.symbols}
+    if requested_symbols:
+        wanted = {_safe_symbol(value) for value in requested_symbols}
         symbols = [row for row in symbols if row.binance_symbol in wanted]
         missing = wanted - {row.binance_symbol for row in symbols}
         if missing:
@@ -1333,6 +1381,7 @@ def _run_locked_download(
             refresh=args.refresh,
             tail_only=args.tail_only,
             page_progress_callback=page,
+            base_proofs=base_proofs,
         ), root=output_dir, code=record.code, tail_only=args.tail_only,
             page_observer=lambda _code: pipeline_progress.observe_request_page('candles'))
         pipeline_progress.update(
@@ -1363,7 +1412,12 @@ def _run_locked_download(
         desc="download:binance",
         unit="symbol",
         on_error=on_error,
+        on_deferred=lambda: pipeline_progress.finish(state="source_deferred"),
+        minute_capacity_report=report_root,
+        resume_full_minute_pass=args.tail_only and not requested_symbols and args.limit is None,
     )
+    if base_proofs is not None:
+        base_proofs.finish()
 
     feature_catalog_path = report_root / "binance_historical_feature_catalog.json"
     _write_text_atomic(
@@ -1377,6 +1431,10 @@ def _run_locked_download(
         # Otherwise a quiet/delisted symbol with no hot tail would make the
         # daily pass rewrite its entire multi-year base Parquet.
         updated_codes = {result.code for result in results if result.status == "updated"}
+        if args.tail_only:
+            retry_codes = pending_feature_capacity_codes(output_dir / 'historical_feature_report.csv')
+            updated_codes.update(record.code for record in symbols if record.code in retry_codes
+                                 and source_is_file(hot_tail_path(output_dir / f'{record.code}_features.parquet')))
         feature_symbols = (
             [record for record in symbols if record.code in updated_codes]
             if args.tail_only
@@ -1384,7 +1442,7 @@ def _run_locked_download(
         )
         feature_symbols = [
             record for record in feature_symbols
-            if (output_dir / f"{record.code}_features.parquet").is_file()
+            if source_is_file(output_dir / f"{record.code}_features.parquet")
         ]
         pipeline_progress.revise_total(
             len(symbols) + len(feature_symbols) * len(FEATURE_STAGE_IDS),
@@ -1424,7 +1482,7 @@ def _run_locked_download(
             }
         )
     )
-    if not args.skip_historical_features or not historical_feature_report_path.is_file():
+    if not args.skip_historical_features or not source_is_file(historical_feature_report_path):
         _write_csv_atomic(feature_report, historical_feature_report_path)
 
     historical_by_code = {result.code: result for result in historical_feature_results}
@@ -1469,8 +1527,8 @@ def _run_locked_download(
     summary = {
         "asset_class": "crypto_binance_usdm_perp",
         "interval": KLINE_INTERVAL,
-        "requested_symbol_filter": args.symbols,
-        "provider_scope_is_complete": not bool(args.symbols),
+        "requested_symbol_filter": requested_symbols,
+        "provider_scope_is_complete": not requested_symbols and args.limit is None,
         "symbol_count": len(symbols),
         "status_counts": status_counts,
         "row_count": sum(int(result.rows) for result in results),
@@ -1478,6 +1536,10 @@ def _run_locked_download(
         "historical_feature_report_is_current_run": not args.skip_historical_features,
         "tail_only": args.tail_only,
         "historical_feature_status_counts": historical_status_counts,
+        "historical_feature_availability_contract": "current_exchange_premarket_index_unavailable_v1",
+        "historical_feature_source_unavailable_symbols": sum(
+            result.status == "source_unavailable" for result in historical_feature_results
+        ),
         "historical_feature_stage_latency": stage_latency_summary(historical_feature_results),
         "historical_feature_report": str(historical_feature_report_path),
         "historical_feature_catalog": str(feature_catalog_path),
@@ -1518,7 +1580,7 @@ def _run_locked_download(
             ),
         },
         "artifacts": {
-            path.name: {"bytes": path.stat().st_size, "sha256": _sha256(path)}
+            source_name(path): {"bytes": path.stat().st_size, "sha256": _sha256(path)}
             for path in (
                 symbols_path,
                 report_path,
@@ -1551,7 +1613,9 @@ def _run_locked_download(
     feature_incomplete = historical_status_counts.get(
         "failed", 0
     ) + historical_status_counts.get("partial", 0)
-    pipeline_progress.finish(failed=bool(failed or feature_incomplete))
+    capacity = feature_capacity_deferral(historical_feature_results)
+    pipeline_progress.finish(failed=bool(failed or feature_incomplete),
+        state='capacity_deferred' if capacity and not (failed or feature_incomplete) else None)
 
     print(f"[binance] symbols -> {symbols_path}")
     print(f"[binance] report -> {report_path}")
@@ -1567,8 +1631,11 @@ def _run_locked_download(
             "Binance historical features incomplete: "
             f"{feature_incomplete} symbols were partial or failed"
         )
+    if capacity:
+        raise capacity
     print("[binance] complete")
 
 
 if __name__ == "__main__":
-    main()
+    from downloader.common import run_source_cli
+    raise SystemExit(run_source_cli(main))

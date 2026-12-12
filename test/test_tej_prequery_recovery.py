@@ -411,13 +411,14 @@ class PrequeryNoticeBridge(HealthyReadback):
 
 @pytest.mark.parametrize('messages',[['MySql:malloc'],['Cannot find table 0.'],
                                     ["MySql:request error : The remote name could not be resolved: 'pro-119.tej.com.tw'"],
+                                    ['MySql:request error : The remote server returned an error: (503) Server Unavailable.'],
                                     ['MySql:malloc','Cannot find table 0.']])
 def test_proved_unsent_download_repairs_only_known_owned_runtime_notices(ready,messages):
     from downloader.tej_desktop_attempts import defer_unsent_prequery
     from test_tej_history import runtime_notice
     root,_,_=ready;task,proof,prepared=exhausted(root)
     retained={p:p.read_bytes() for p in (proof,prepared)}
-    bridge=PrequeryNoticeBridge([runtime_notice(message) for message in messages])
+    bridge=PrequeryNoticeBridge([{**runtime_notice(message), 'name':'TEJProConnector'} for message in messages])
     result=defer_unsent_prequery(root,task['task_id'],bridge,acknowledge_known_notices=True)
     assert result['state']=='prequery_failure_deferred'
     assert bridge.actions==['confirm_metadata_error_cleared',
@@ -435,7 +436,7 @@ def test_proved_unsent_download_repairs_only_known_owned_runtime_notices(ready,m
 
 
 @pytest.mark.parametrize('fault',['permission','quota','auth','foreign','unknown','disabled','provider','clock','policy',
-                                'dns_foreign_host','dns_suffix','dns_changed_message'])
+                                'dns_foreign_host','dns_suffix','dns_changed_message','http_503_wrong_title','http_429'])
 def test_unsent_notice_repair_preserves_barrier_for_unknown_or_unproved_interface(ready,fault):
     from downloader.tej_desktop_attempts import defer_unsent_prequery
     from test_tej_history import runtime_notice
@@ -444,8 +445,11 @@ def test_unsent_notice_repair_preserves_barrier_for_unknown_or_unproved_interfac
         'auth':'Please login','unknown':'Other runtime failure',
         'dns_foreign_host':"MySql:request error : The remote name could not be resolved: 'other.example'",
         'dns_suffix':"MySql:request error : The remote name could not be resolved: 'pro-119.tej.com.tw.evil.example'",
-        'dns_changed_message':"MySql:request error : The remote name could not be resolved: 'pro-119.tej.com.tw' Quota exhausted"
+        'dns_changed_message':"MySql:request error : The remote name could not be resolved: 'pro-119.tej.com.tw' Quota exhausted",
+        'http_503_wrong_title':'MySql:request error : The remote server returned an error: (503) Server Unavailable.',
+        'http_429':'MySql:request error : The remote server returned an error: (429) Too Many Requests.',
         }.get(fault,'MySql:malloc'))
+    notice['name']='Unrelated window' if fault=='http_503_wrong_title' else 'TEJProConnector'
     if fault=='foreign':notice['owner']=999
     inspection=({'root_enabled':False,'root_automation_enabled':False} if fault=='disabled' else
                 {'provider':'foreign'} if fault=='provider' else

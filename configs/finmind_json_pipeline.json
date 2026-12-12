@@ -2,8 +2,8 @@
   "schema_version": 1,
   "enabled": true,
   "download_workers": 16,
-  "publication_workers": 2,
+  "publication_workers": 4,
   "max_batch_requests": 1200,
-  "max_requests_per_cycle": 1200,
+  "max_requests_per_cycle": 9600,
   "max_buffered_response_bytes": 1073741824
 }

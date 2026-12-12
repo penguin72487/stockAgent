@@ -16,9 +16,206 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from stockagent.data.finlab_acquisition_contract import INCREMENTAL_HISTORY_CONTRACT
+
 PROCESSING_CONTRACT_VERSION = 1
 PROCESSING_ENGINE = "polars_arrow_v1"
 HISTORY_PARQUET_STORAGE_CONTRACT = "finlab_observed_wide_history_byte_planes_v1"
+
+
+def restore_receipted_manifest(root, key, receipt):
+    """Restore a damaged generation from its independently verified, byte-identical writer head."""
+    import fcntl
+    import hashlib
+    import os
+    from downloader.artifact_io import atomic_write_bytes, sha256_file
+    from stockagent.data.finlab_acquisition_contract import safe_stem
+    from stockagent.data.partitioned_parquet import MAX_MANIFEST_BYTES, ParquetSource
+    from stockagent.data_sync.immutable_cache_files import payload_info, stable_payload_hash
+
+    root = Path(root).resolve()
+    rel = Path(str(receipt.get("parquet_path") or ""))
+    schema_hash, digest = receipt.get("storage_schema_sha256"), receipt.get("sha256")
+    if (receipt.get("dataset") != key or receipt.get("storage_contract_version") != 3
+            or any(not isinstance(v, str) or not re.fullmatch("[a-f0-9]{64}", v) for v in (schema_hash, digest))):
+        return False
+    head = root / "datasets" / f"{safe_stem(key)}-{schema_hash[:24]}.parquet.manifest.json"
+    archive = root / rel
+    if (rel.is_absolute() or archive.parent != head.with_name(head.name + ".parts")
+            or not re.fullmatch(r"generation_[a-f0-9]{64}\.json", rel.name)
+            or archive.parent.resolve() != archive.parent or archive.is_symlink() or head.is_symlink()
+            or not head.is_file() or not archive.parent.is_dir()):
+        return False
+    # A healthy generation needs only its small manifest check here. The regular
+    # dataset reader and writer retain their full member validation.
+    try:
+        current = payload_info(archive)
+        if (current["size"] == receipt.get("parquet_size_bytes") and current["size"] <= MAX_MANIFEST_BYTES
+                and not current["mode"] & 0o222 and stable_payload_hash(archive, current) == digest):
+            return False
+    except FileNotFoundError:
+        pass
+    with (archive.parent / "writer.lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            source = ParquetSource(head, verify_cache=False)
+        except (ValueError, OSError, KeyError, pa.ArrowException):
+            return False
+        with source:
+            if (source.byte_sha256 != digest or source.rows != receipt.get("rows")
+                    or source.manifest["source_identity"].get("dataset") != key
+                    or rel.name != f"generation_{source.manifest['manifest_sha256']}.json"
+                    or source.before["size"] != receipt.get("parquet_size_bytes")):
+                return False
+            before = payload_info(archive) if archive.exists() else None
+            if before and (before["size"] > MAX_MANIFEST_BYTES or before["uid"] != os.geteuid()):
+                return False
+            original = archive.read_bytes() if before else None
+            if before and hashlib.sha256(original).hexdigest() == digest and not before["mode"] & 0o222:
+                return False
+            body = head.read_bytes()
+            if hashlib.sha256(body).hexdigest() != digest:
+                return False
+            damaged_hash = hashlib.sha256(original).hexdigest() if before else "missing"
+            evidence = root / "corrupt_parquet_evidence" / f"{digest}.{damaged_hash}"
+            if evidence.resolve() != evidence:
+                raise ValueError("FinLab manifest recovery evidence directory is redirected")
+            evidence.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if original is not None:
+                copy = evidence / "original.manifest.json"
+                if not copy.exists():
+                    atomic_write_bytes(copy, original, durable=True, mode=0o400)
+                if copy.is_symlink() or sha256_file(copy) != damaged_hash:
+                    raise ValueError("FinLab damaged manifest evidence failed readback")
+            proof = {"dataset": key, "path": str(rel), "from": head.name,
+                     "damaged_sha256": damaged_hash, "expected_sha256": digest}
+            atomic_write_bytes(evidence / "recovery.json", json.dumps(proof).encode(), durable=True, mode=0o600)
+            source.verify()
+            if archive.is_symlink() or (payload_info(archive) if archive.exists() else None) != before:
+                raise ValueError("FinLab manifest changed during local recovery")
+            atomic_write_bytes(archive, body, durable=True, mode=0o444)
+            if sha256_file(archive) != digest:
+                raise OSError("FinLab restored manifest failed readback")
+            return True
+
+
+def _incremental_receipt_fields(key, root, previous, schema_hash, delta, attrs):
+    import hashlib
+    from downloader.artifact_io import atomic_write_json, sha256_file
+    from stockagent.data.finlab_acquisition_contract import safe_stem
+    source = Path(delta['immutable_manifest'])
+    if previous.get('dataset') == key and previous.get('parquet_path'):
+        payload = json.dumps(previous, ensure_ascii=False, sort_keys=True, default=str).encode()
+        archive = root/'versions'/safe_stem(key)/(str(previous.get('sha256') or hashlib.sha256(payload).hexdigest())+'.json')
+        if not archive.exists():
+            atomic_write_json(archive, previous)
+    return {'storage_contract_version':3, 'storage_format':delta['contract'],
+        'parquet_path':str(source.relative_to(root.absolute())), 'sha256':sha256_file(source),
+        'parquet_size_bytes':source.stat().st_size, 'source_attrs':attrs or {},
+        'storage_schema_sha256':schema_hash, 'logical_payload_bytes':delta['current_payload_bytes'],
+        'new_payload_bytes':delta['written_payload_bytes'], 'reused_rows':delta['reused_rows'],
+        'written_rows':delta['written_rows']}
+
+
+def store_incremental_conversion(key, root, source_path, previous, *, converter):
+    """Run a bounded converter directly into immutable row parts, without a full temporary file."""
+    import hashlib
+    import shutil
+    from stockagent.data.finlab_acquisition_contract import safe_stem
+    from stockagent.data.ordered_parquet_sink import OrderedParquetSink
+    from stockagent.data.partitioned_parquet import ParquetSource
+    from stockagent.data_sync.cache_capacity import GenerationWriteBudget, acquisition_dispatch_status
+    root, source_path = Path(root).absolute(), Path(source_path).absolute()
+    source_before = source_path.stat()
+    growth = max(1024**3, 8*source_before.st_size,
+                 3*int(previous.get('logical_payload_bytes') or previous.get('parquet_size_bytes') or 0)) + 64*1024**2
+    if shutil.disk_usage(root).free < 25*1024**3 + growth:
+        raise OSError('finlab_source_write_headroom')
+    if root == Path(__file__).resolve().parents[1]/'data_finlab':
+        from stockagent.data.working_parquet import admit_source_growth
+        capacity = admit_source_growth(root,growth)
+        if capacity.get('state') != 'admitted':
+            raise OSError('finlab_incremental_conversion_capacity_deferred')
+
+    def unchanged():
+        after = source_path.stat()
+        if (source_before.st_dev, source_before.st_ino, source_before.st_size,
+            source_before.st_mtime_ns, source_before.st_ctime_ns) != (
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise ValueError('FinLab raw source changed during incremental conversion')
+
+    writers, schema_hashes = [], []
+    with GenerationWriteBudget(growth) as budget:
+        def factory(schema):
+            if writers:
+                raise ValueError('FinLab converter must publish one ordered source stream')
+            schema = schema.remove_metadata()
+            schema_hash = hashlib.sha256(schema.serialize().to_pybytes()).hexdigest()
+            pointer = root/'datasets'/f'{safe_stem(key)}-{schema_hash[:24]}.parquet.manifest.json'
+            old = ParquetSource(pointer) if pointer.is_file() else None
+            estimated_row_bytes = sum(8 if pa.types.is_floating(field.type) or pa.types.is_integer(field.type)
+                                      else 32 for field in schema)
+            target_rows = max(512, min(65536, 4*1024**2 // max(1, estimated_row_bytes)))
+            from stockagent.data.partitioned_parquet import MAX_MEMBERS
+            minimum_rows = max(1, (int(previous.get('rows') or 0) + MAX_MEMBERS - 1) // MAX_MEMBERS)
+            required_grain = 1 << (minimum_rows-1).bit_length()
+            grain = max(required_grain, old.manifest['partition_rows'] if old else 1 << (target_rows.bit_length()-1))
+            if grain > 1024**2:
+                raise ValueError('FinLab source exceeds bounded manifest layout')
+            if old is not None and grain != old.manifest['partition_rows']:
+                pointer = pointer.with_name(pointer.name.replace('.parquet.manifest.json', f'-r{grain}.parquet.manifest.json'))
+            sink = OrderedParquetSink(pointer, schema, partition_rows=grain,
+                source_identity={'contract':INCREMENTAL_HISTORY_CONTRACT, 'dataset':key},
+                write_budget=budget, before_commit=unchanged)
+            writers.append(sink)
+            schema_hashes.append(schema_hash)
+            return sink
+        stats = converter(factory)
+    if len(writers) != 1 or writers[0].result is None:
+        raise ValueError('FinLab converter did not finish its source stream')
+    unchanged()
+    storage = _incremental_receipt_fields(key, root, previous, schema_hashes[0], writers[0].result, {})
+    return {**stats, 'incremental_storage':storage}
+
+
+def store_incremental_history(key: str, root: Path, table: pa.Table, previous: dict,
+                              *, attrs: dict | None = None) -> dict:
+    """Retain source row order/nulls, write only changed immutable row parts.
+
+    SDK attributes describe a source response and belong to its receipt. They
+    must not invalidate every unchanged data part when a check clock changes.
+    Schema changes get their own typed lineage, preserving the older one.
+    """
+    import hashlib
+    from downloader.artifact_io import atomic_write_json, sha256_file
+    from stockagent.data.finlab_acquisition_contract import safe_stem
+    from stockagent.data.partitioned_parquet import ParquetSource, write_partitioned_table
+    from stockagent.data_sync.cache_capacity import GenerationWriteBudget
+    import shutil
+    table = canonical_arrow(table).replace_schema_metadata(None)
+    schema_hash = hashlib.sha256(table.schema.serialize().to_pybytes()).hexdigest()
+    pointer = root/'datasets'/f'{safe_stem(key)}-{schema_hash[:24]}.parquet.manifest.json'
+    old = ParquetSource(pointer) if pointer.is_file() else None
+    if old is not None:
+        chunk_rows = old.manifest['partition_rows']
+    elif key == 'price:成交股數':
+        chunk_rows = 512
+    else:
+        # Thin event tables must not create thousands of tiny Parquets;
+        # preserve the chosen power-of-two grain for this schema's lifetime.
+        target = max(512,min(65536,int(4*1024**2/max(1,table.nbytes/max(1,table.num_rows)))))
+        chunk_rows = 1 << (target.bit_length()-1)
+    growth = 3*table.nbytes + 64*1024**2
+    if shutil.disk_usage(root).free < 25*1024**3 + growth:
+        raise OSError('finlab_source_write_headroom')
+    # The original collector performs acquisition admission. This is source
+    # storage, so it uses its bounded budget rather than a panel-cache quota.
+    with GenerationWriteBudget(growth) as budget:
+        delta = write_partitioned_table(table, pointer, period='rows', date_column=None,
+            partition_rows=chunk_rows, previous_source=old, write_budget=budget,
+            parquet_options={'compression':'zstd'},
+            source_identity={'contract':INCREMENTAL_HISTORY_CONTRACT,'dataset':key})
+    return _incremental_receipt_fields(key, root, previous, schema_hash, delta, attrs)
 
 
 def history_period_slices(table: pa.Table, period: str) -> list[tuple[str, int, int]]:
@@ -99,9 +296,15 @@ def sdk_index_metadata(frame) -> dict:
     index = frame.index
     columns = ["source_index" if index.nlevels == 1 else f"source_index_{n}"
                for n in range(index.nlevels)]
+    dtype = str(index.dtype)
+    if index.nlevels == 1 and getattr(index.dtype, "kind", None) in {"i", "u"}:
+        integers = pa.array(index, from_pandas=True)
+        if not integers.null_count:
+            return {"arrays": [pc.cast(integers, pa.string())], "columns": columns,
+                    "integer_labels": integers, "dtype": dtype, "timestamp_index": False}
     return {"arrays": [pa.array([str(value) for value in index.get_level_values(n)], type=pa.string())
                        for n in range(index.nlevels)],
-            "columns": columns, "labels": list(index), "dtype": str(index.dtype),
+            "columns": columns, "labels": index, "dtype": dtype,
             "timestamp_index": getattr(index.dtype, "kind", None) == "M"}
 
 
@@ -109,13 +312,18 @@ def canonical_arrow(frame) -> pa.Table:
     table = (frame if isinstance(frame, pa.Table) else frame.to_arrow()
              if isinstance(frame, pl.DataFrame) else pa.Table.from_batches([frame])
              if isinstance(frame, pa.RecordBatch) else sdk_to_arrow(frame))
-    # Keep the established source schema, rather than widening every string
-    # merely because the in-memory Polars representation uses large offsets.
-    fields = [pa.field(field.name, pa.string() if pa.types.is_large_string(field.type)
-                       else field.type, nullable=field.nullable, metadata=field.metadata)
-              for field in table.schema]
+    fields = []
+    for field in table.schema:
+        dtype = field.type
+        if pa.types.is_large_string(dtype):
+            field = field.with_type(pa.string())
+        elif pa.types.is_timestamp(dtype) and dtype.unit == "s":
+            # Parquet reads seconds-precision timestamps back as milliseconds.
+            # Promote exactly before hashing the schema and proving roundtrip.
+            field = field.with_type(pa.timestamp("ms", tz=dtype.tz))
+        fields.append(field)
     schema = pa.schema(fields, metadata=table.schema.metadata)
-    return table.cast(schema) if schema != table.schema else table
+    return table.cast(schema, safe=True) if schema != table.schema else table
 
 
 def write_parquet(frame, path: Path, *, attrs: dict | None = None,

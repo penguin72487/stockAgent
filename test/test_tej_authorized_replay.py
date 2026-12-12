@@ -46,15 +46,18 @@ def standing(unknown):
 
 
 class FreshReplayBridge(ReplayBridge):
-    def __init__(self, mutation=None, *, stale=False, revoke=False):
+    def __init__(self, mutation=None, *, stale=False, revoke=False, preview_grids=None):
         super().__init__(mutation)
         self.stale, self.revoke = stale, revoke
+        self.preview_grids = preview_grids
 
     def execute(self, root, task):
         payload, output, seconds = super().execute(root, task)
         if payload.get('action') == 'inspect_query_runtime':
             observed = datetime.now(UTC) - timedelta(seconds=60 if self.stale else 0)
             payload['observed_at_utc'] = observed.isoformat()
+            if self.preview_grids is not None:
+                payload['current_preview_grids'] = self.preview_grids
             atomic_write_json(output, payload)
             if self.revoke:
                 configure_runtime_policy(root, {})
@@ -146,6 +149,66 @@ def test_interrupted_stage_is_not_a_new_default_retry_mode(interrupted_write):
         retry_unknown_download(root, task['task_id'], bridge, prepared,
             allow_interrupted_stage_write=True, allow_unstaged_interop=True)
     assert bridge.calls == []
+
+
+@pytest.mark.parametrize('case', ['verified', 'retained_preview', 'late_stage', 'wrong_transport', 'wrong_permit',
+                                  'unreviewed_release'])
+def test_completed_native_exit_keeps_original_unknown_and_only_replays_with_empty_idle_preview(
+        interrupted_write, monkeypatch, case):
+    from downloader import tej_desktop_attempts
+    from downloader.tej_windows_transport import CONTRACT as TRANSPORT_CONTRACT
+
+    root, task, prepared, config, stage, diagnostic, manifest, _ = interrupted_write
+    stage.unlink()
+    diagnostic.write_bytes(b'')
+    bridge_code = Path(__file__).resolve().parents[1] / 'scripts/tej_smart_wizard_bridge.ps1'
+    code = bridge_code.read_bytes()
+    digest = hashlib.sha256(code).hexdigest()
+    release = root/'bridge_releases'/(digest+'.ps1')
+    release.write_bytes(code)
+    monkeypatch.setattr(tej_desktop_attempts, 'NATIVE_PREVIEW_STAGE_RELEASE',
+                        'a'*64 if case=='unreviewed_release' else digest)
+    request_sha = hashlib.sha256(prepared.read_bytes()).hexdigest()
+    binding = json.loads(manifest.read_bytes())
+    binding.update(bridge_script_sha256=digest, bridge_release_path=str(release.relative_to(root)))
+    atomic_write_json(manifest, binding)
+    attempt = task['active_attempt_id']
+    now = datetime.now(UTC)
+    with closing(connect(root)) as con, con:
+        con.execute('INSERT INTO traffic VALUES (?,?,?,?,?)',
+                    ('failed', 'download', task['attempted_at_utc'], now.isoformat(), 'failed'))
+    progress_path = root/'progress'/(prepared.name+'.progress.json')
+    atomic_write_json(progress_path, {'contract':'tej_native_readback_progress_v1', 'task_id':task['task_id'],
+        'attempt_id':attempt, 'stage':'preparing_scope', 'scope_phase':'date_selection_and_verification',
+        'observed_at_utc':(now-timedelta(minutes=10,seconds=30)).isoformat()})
+    transport_path = root/'progress'/(prepared.name+'.transport.json')
+    atomic_write_json(transport_path, {'contract':'tej_monotonic_guarded_transport_timing_v1',
+        'task_id':task['task_id'], 'attempt_id':attempt, 'request_sha256':'0'*64 if case=='wrong_transport' else request_sha,
+        'launches':1, 'observed_at_utc':(now-timedelta(minutes=10,seconds=1)).isoformat()})
+    token = 'f'*32
+    ready = root/'launches'/f'{attempt}-0-{token}.ready.json'
+    atomic_write_json(ready, {'contract':TRANSPORT_CONTRACT, 'request_sha256':request_sha, 'token':token})
+    permit = root/'launches'/f'{attempt}-0-{token}.permit'
+    permit.write_text('a'*32 if case=='wrong_permit' else token)
+    if case == 'late_stage':
+        stage.write_bytes(b'unreconciled original stage')
+    original_files = [prepared, diagnostic, manifest, progress_path, transport_path, ready, permit]
+    original_bytes = [p.read_bytes() for p in original_files]
+    bridge = FreshReplayBridge(preview_grids=[{'native_shape':[2,3]}] if case=='retained_preview' else [])
+    result = replay_authorized_unknown(root, bridge, config)
+    with closing(connect(root)) as con:
+        assert con.execute('SELECT state FROM desktop_attempts WHERE attempt_id=?',(attempt,)).fetchone()[0] == 'unknown_outcome'
+        replay_count = con.execute('SELECT count(*) FROM desktop_replays').fetchone()[0]
+    if case == 'verified':
+        assert result['performed'] and result['state'] == 'completed_task'
+        assert bridge.calls == ['inspect_query_runtime', 'download'] and replay_count == 1
+        audit = json.loads(next((root/'operator_replays').glob('*.json')).read_bytes())
+        assert audit['unstaged_native_exit_replay_proof']['bridge_sha256'] == digest
+        assert audit['original_outcome'] == 'unknown_retained_not_claimed_unsent'
+    else:
+        assert not result['performed'] and replay_count == 0
+        assert bridge.calls == (['inspect_query_runtime'] if case=='retained_preview' else [])
+    assert [path.read_bytes() for path in original_files] == original_bytes
 
 
 def test_standing_replay_retains_unknown_and_adopts_a_new_actual_result(standing):

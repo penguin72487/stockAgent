@@ -12,6 +12,11 @@ import time
 from typing import Any
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import source_is_file
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -21,10 +26,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(1, str(REPO_ROOT))
 
 from common import PersistentProgress, atomic_write_text  # noqa: E402
-from artifact_io import (  # noqa: E402
-    atomic_write_parquet,
-    sha256_file,
-)
+from artifact_io import sha256_file  # noqa: E402
 from feature_stage_timing import stage_latency_summary  # noqa: E402
 from download_bybit_perp_daily import (  # noqa: E402
     BybitClient,
@@ -147,7 +149,7 @@ def _select_funding_instruments(
 ) -> list[SymbolRecord]:
     if historical_path is not None and not requested_symbols:
         raise ValueError("historical instruments require explicit nonempty symbols")
-    if historical_path is not None and not historical_path.is_file():
+    if historical_path is not None and not source_is_file(historical_path):
         raise FileNotFoundError(f"missing historical instrument CSV: {historical_path}")
     selected = [record for record in current if _standard_linear_usdt(record)]
     if not requested_symbols:
@@ -166,12 +168,15 @@ def _select_funding_instruments(
     return selected
 
 
-def _write_parquet_atomic(frame: pl.DataFrame, path: Path) -> None:
-    atomic_write_parquet(path, frame, compression="snappy", write_statistics=True)
+def _write_parquet_atomic(frame: pl.DataFrame, path: Path) -> Path:
+    from stockagent.data.working_parquet import write_working_parquet
+    return write_working_parquet(path, frame)
 
 
 def _sha256(path: Path) -> str:
-    return sha256_file(path)
+    from stockagent.data.partitioned_parquet import resolve_source
+
+    return sha256_file(resolve_source(path))
 
 
 def _utc_text_to_ms(value: str) -> int:
@@ -270,8 +275,8 @@ def _download_symbol(
     coverage_start_text = _ms_to_date_string(effective_start_ms)
     snapshot_text = _ms_to_date_string(snapshot_ms)
     existing: pl.DataFrame | None = None
-    if path.is_file() and not refresh:
-        frame = pl.read_parquet(path)
+    if source_is_file(path) and not refresh:
+        frame = read_source_parquet(path)
         current_schema = {
             "bybit_funding_contract_version",
             "funding_time_utc",
@@ -426,8 +431,8 @@ def _download_symbol(
             }
         )
     )
-    _write_parquet_atomic(frame, path)
-    output_sha256 = _sha256(path)
+    sealed_path = _write_parquet_atomic(frame, path)
+    output_sha256 = sha256_file(sealed_path)
     work_done = time.perf_counter()
     return FundingResult(
         symbol=record.code,
@@ -459,18 +464,21 @@ def _download_symbol(
 
 def main() -> None:
     args = parse_args()
-    from stockagent.data_sync.bybit_workspace_guard import writer_guard
-    with writer_guard(args.output_dir):
+    from stockagent.data_sync.bybit_workspace_guard import dataset_writer_guard
+    with dataset_writer_guard(args.output_dir):
         _run_with_workspace_guard(args)
 
 
 def _run_with_workspace_guard(args) -> None:
+    from stockagent.data.working_parquet import require_source_acquisition_capacity, SourceWorkingCapacityDeferred
+    from stockagent.data_sync.workspace_volume import WorkspaceMountProbeTimeout
     run_started = time.perf_counter()
     started = datetime.now(timezone.utc)
     snapshot_ms = int(started.timestamp() * 1000)
     requested_start_ms = _date_to_ms(args.start_date, end_of_day=False)
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    require_source_acquisition_capacity(output_dir)
     client = BybitClient(args.request_interval, args.max_retries, args.retry_base)
     all_instruments = _fetch_perp_symbols(client, categories=["linear"])
     instrument_discovery_seconds = round(time.perf_counter() - run_started, 6)
@@ -501,16 +509,19 @@ def _run_with_workspace_guard(args) -> None:
     )
     results: list[FundingResult] = []
     lock = threading.Lock()
+    paused = threading.Event()
 
-    def work(record: SymbolRecord) -> FundingResult:
-        return _download_symbol(
-            client,
-            record,
-            requested_start_ms=requested_start_ms,
-            snapshot_ms=snapshot_ms,
-            output_dir=output_dir,
-            refresh=bool(args.refresh),
-        )
+    def work(record: SymbolRecord) -> FundingResult | None:
+        if paused.is_set():
+            return None
+        try:
+            return _download_symbol(
+                client, record, requested_start_ms=requested_start_ms, snapshot_ms=snapshot_ms,
+                output_dir=output_dir, refresh=bool(args.refresh),
+            )
+        except (SourceWorkingCapacityDeferred, WorkspaceMountProbeTimeout):
+            paused.set()
+            raise
 
     with ThreadPoolExecutor(max_workers=max(1, int(args.workers))) as executor:
         futures = {executor.submit(work, item): item for item in selected}
@@ -518,6 +529,13 @@ def _run_with_workspace_guard(args) -> None:
             item = futures[future]
             try:
                 result = future.result()
+                if result is None:
+                    continue
+            except (SourceWorkingCapacityDeferred, WorkspaceMountProbeTimeout):
+                for pending in futures:
+                    pending.cancel()
+                progress.finish(state="capacity_deferred")
+                raise
             except Exception as exc:
                 result = FundingResult(
                     symbol=item.code,
@@ -541,7 +559,10 @@ def _run_with_workspace_guard(args) -> None:
     ordered = sorted(results, key=lambda item: item.symbol)
     atomic_write_text(
         output_dir / "funding_coverage.csv",
-        pl.DataFrame([asdict(item) for item in ordered]).write_csv(),
+        pl.DataFrame([asdict(item) for item in ordered], schema_overrides={
+            "first_funding_utc": pl.String, "last_funding_utc": pl.String,
+            "output_path": pl.String, "sha256": pl.String, "message": pl.String,
+        }).write_csv(),
     )
     failed = [item for item in ordered if item.status == "failed"]
     summary = {
@@ -580,4 +601,5 @@ def _run_with_workspace_guard(args) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    from downloader.common import run_source_cli
+    raise SystemExit(run_source_cli(main))

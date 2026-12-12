@@ -32,28 +32,30 @@ from downloader.common import load_env_file
 from downloader.download_finmind_complement import (
     BULK_MAX_RESPONSE_BYTES, INSTITUTIONAL_NAMES, LONG_INSTITUTIONAL, WIDE_INSTITUTIONAL,
     SourceError, Task, _db, _fetch_rows, _sha256, _store, _preflight_bulk_year_schemas,
+    _capacity_probe_pending, _background_transient_capacity,
 )
 from downloader.download_finmind_free import TAIPEI
-from downloader.finmind_account import backfill_budget, pacing_interval, rate_limiter, verified_account, refresh_dispatch_account
+from downloader.finmind_account import backfill_budget, pacing_interval, rate_limiter, verified_account, refresh_dispatch_account, reconcile_queue_entitlement
 from downloader.finmind_batching import (
     BATCH_CONTRACT_VERSION, RANGE_CONTRACTS, BatchContractError, RangeBatch,
     coalesce_pending_tasks, split_batch_rows,
 )
 from downloader.finmind_parent_recovery import recover_failed_long_parent
+from downloader.finmind_report_files import status as report_file_status
 from downloader.finmind_runtime import wait_for_next_cycle, retryable_queue_error
 from downloader.finmind_updates import retain_observation, empty_retry, set_next_check, record_failure
 from downloader import finmind_retry_policy as retry_policy
 from downloader.finmind_scheduling import (
     SOURCES, SPECS, SESSION_DAY_DATASETS, PRODUCT_HISTORY_STARTS, Source, _s,
     fixed_incremental_demand, incremental_reservation, protected_stock_opening,
-    next_release_check,
+    next_release_check, ReservationReads,
     reconcile_release_deadlines,
 )
 from downloader.finmind_observation_dates import (
     EXCLUDED_STATE, PERIOD_DATASETS, next_period_refresh, reconcile_observation_dates,
 )
 from stockagent.live.market_status import TwStockDayDecision, tw_stock_day_decision
-from stockagent.data_sync.acquisition_capacity_sampler import AcquisitionCapacitySampler
+from stockagent.data_sync.acquisition_capacity_sampler import AcquisitionCapacitySampler, capacity_retry_delay_seconds
 
 
 CATALOG_URL = "https://finmind.github.io/llms-full.txt"
@@ -88,11 +90,13 @@ def _official_session_calendar(catalog_path: Path | None = None) -> OfficialSess
         public_root = Path(source)
         if not public_root.is_absolute():
             public_root = catalog_path.resolve().parents[2] / public_root
-        frame, receipt, _ = _load_verified_taiex_session_calendar(public_root)
+        frame, _, summary_receipt = _load_verified_taiex_session_calendar(public_root)
         days = frozenset(date.fromisoformat(str(value)[:10]) for value in frame["date"].to_list())
         if not days:
             return None
-        return OfficialSessions(min(days), max(days), days, str(receipt["sha256"]))
+        # The verified summary binds either the legacy file or the complete
+        # incremental Parquet lineage. The latter has no single file SHA.
+        return OfficialSessions(min(days), max(days), days, str(summary_receipt["sha256"]))
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, StopIteration):
         return None
 
@@ -145,9 +149,9 @@ def _official_price_coverage(catalog_path: Path | None = None) -> tuple[date, da
     except (OSError, ValueError, KeyError, TypeError, StopIteration):
         return None
 
-# Provider-documented paid datasets that lack an efficient full-history Sponsor
-# query are explicit, not silently absent. SponsorPro objects are a separate tier.
-UNSCHEDULED: dict[str, str] = {}  # Per-ID histories and daily captured snapshots belong to Complement.
+# Binary originals use report_file_tasks; per-ID tables belong to Complement.
+# Keep unresolved shapes explicit rather than inventing /data query support.
+UNSCHEDULED: dict[str, str] = {}
 
 
 def _end(start: date, grain: str) -> date:
@@ -251,6 +255,29 @@ def _migrate_query_shape(conn: sqlite3.Connection, root: Path) -> None:
     conn.commit()
 
 
+def seed_convertible_bond_early_sessions(conn: sqlite3.Connection, sessions: OfficialSessions | None) -> int:
+    """Extend existing queues without resetting their forward cursor or leases."""
+    spec = SPECS["TaiwanStockConvertibleBondDaily"]
+    former_start = date(2011, 1, 1)
+    if (sessions is None or spec.first_date is None or sessions.first > spec.first_date
+            or sessions.last < former_start):
+        return 0
+    if not conn.execute("SELECT 1 FROM seed_state WHERE dataset=?", (spec.dataset,)).fetchone():
+        return 0  # A fresh queue starts at the corrected bound normally.
+    stored = {row[0] for row in conn.execute(
+        "SELECT partition FROM tasks WHERE dataset=? AND data_id='' AND partition>=? AND partition<?",
+        (spec.dataset, spec.first_date.isoformat(), former_start.isoformat()),
+    )}
+    needed = sorted({day.isoformat() for day in sessions.days if spec.first_date <= day < former_start} - stored)
+    if not needed:
+        return 0
+    values = ((spec.dataset, "", day, "day", spec.priority + 2) for day in needed)
+    return conn.executemany(
+        "INSERT OR IGNORE INTO tasks(dataset,data_id,partition,kind,priority,state) "
+        "VALUES (?,?,?,?,?,'pending')", values,
+    ).rowcount
+
+
 def _seed(conn: sqlite3.Connection, now: datetime,
           *, official_price_coverage: tuple[date, date] | None = None,
           official_sessions: OfficialSessions | None = None,
@@ -262,6 +289,7 @@ def _seed(conn: sqlite3.Connection, now: datetime,
         "CREATE TABLE IF NOT EXISTS seed_state (dataset TEXT PRIMARY KEY, "
         "last_partition TEXT NOT NULL)"
     )
+    seed_convertible_bond_early_sessions(conn, official_sessions)
     local = now.astimezone(TAIPEI)
     rows: list[tuple[str, str, str, str, int]] = []
     for spec in SOURCES:
@@ -509,6 +537,15 @@ def _primary_unfinished(conn: sqlite3.Connection) -> bool:
     ).fetchone() is not None
 
 
+def _primary_ready(conn: sqlite3.Connection, now: datetime) -> bool:
+    """Read the same eligible primary frontier without advancing its cursor."""
+    due, values = _due_query(now)
+    return conn.execute(
+        f'SELECT 1 FROM tasks WHERE priority<? AND {due} LIMIT 1',
+        (SECONDARY_VALIDATION_PRIORITY, *values),
+    ).fetchone() is not None
+
+
 def _ready_after_wait(root: Path, now: datetime, *, secondary_admission: Callable[[], dict[str, Any]],
                        datasets: tuple[str, ...] | None = None) -> bool:
     """A primary retry becoming due must wake even while validation is vetoed."""
@@ -631,7 +668,8 @@ def _derive_wide(root: Path, partition: str) -> list[dict[str, Any]]:
     grouped: dict[tuple[str, str], dict[str, Any]] = {}
     start = date.fromisoformat(partition)
     end = _end(start, "day")
-    for row in pq.read_table(source).to_pylist():
+    from stockagent.data.partitioned_parquet import read_table
+    for row in read_table(source).to_pylist():
         stamp, stock_id, name = row.get("date"), row.get("stock_id"), row.get("name")
         if (not isinstance(stamp, str) or not start.isoformat() <= stamp[:10] < end.isoformat() or
                 not isinstance(stock_id, str) or name not in INSTITUTIONAL_NAMES):
@@ -652,6 +690,8 @@ def _derive_wide(root: Path, partition: str) -> list[dict[str, Any]]:
 
 def _fetch(task: Task, token: str, limiter: Any, root: Path,
            today: date, *, max_response_bytes: int | None = None) -> list[dict[str, Any]]:
+    from downloader.finmind_pacing import for_task
+    limiter = for_task(limiter, task)
     if task.dataset in PRODUCT_HISTORY_STARTS:
         raise SourceError("requires_product_id", retry_after=0)
     if task.kind == "derived":
@@ -749,6 +789,8 @@ def _claim_batch(conn: sqlite3.Connection, task: Task,
 def _fetch_batch(batch: RangeBatch[Task], token: str, limiter: Any,
                  root: Path) -> dict[str, list[dict[str, Any]]]:
     """One normal, shared-limited HTTP request; validate every row before store."""
+    from downloader.finmind_pacing import for_task
+    limiter = for_task(limiter, min(batch.tasks, key=lambda task: task.priority))
     session = getattr(_THREAD, "session", None)
     if session is None:
         session = requests.Session()
@@ -928,7 +970,7 @@ def _finish(conn: sqlite3.Connection, root: Path, task: Task,
         "rows=?,bytes=?,first_data_date=?,last_data_date=?,receipt_path=?,error_code=NULL "
         "WHERE dataset=? AND data_id='' AND partition=?",
         (receipt["status"], next_at.isoformat() if next_at else None, now.isoformat(), receipt["rows"],
-         receipt.get("parquet_size_bytes", 0), receipt.get("source_first_date"),
+         receipt.get("logical_payload_bytes", receipt.get("parquet_size_bytes", 0)), receipt.get("source_first_date"),
          receipt.get("source_last_date"), receipt["receipt_path"], task.dataset, task.partition),
     )
     conn.commit()
@@ -940,7 +982,7 @@ def _fail(conn: sqlite3.Connection, task: Task, error: SourceError, now: datetim
     queue_path = conn.execute('PRAGMA database_list').fetchone()[2]
     if queue_path:
         record_failure(Path(queue_path).parent, task, error.code, now)
-    terminal = error.code in {"not_entitled", "invalid_token", "provider_bad_request",
+    terminal = error.code in {"not_entitled", "provider_bad_request",
                               "response_outside_partition"}
     if terminal:
         conn.execute(
@@ -1011,6 +1053,7 @@ def _status(conn: sqlite3.Connection, root: Path, state: str,
         "state": state, "tier": account.get("tier") if account else None,
         "official_requests_per_hour": account.get("official_requests_per_hour") if account else None,
         "series": series, "unscheduled": UNSCHEDULED,
+        "report_files": report_file_status(conn),
         "retry_policy": retry_policy.summary(conn),
         "session_policy": session_policy or {"state": "calendar_unverified"},
         "active_tasks": [{"dataset": task.dataset, "partition": task.partition} for task in active or []],
@@ -1053,7 +1096,7 @@ def _capacity_pause(root: Path, admission: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def run_once(root: Path, *, max_requests: int = 100, workers: int = 4,
+def run_once(root: Path, *, max_requests: int = 100, workers: int = 4, report_workers: int = 8,
              secondary_admission: Callable[[], dict[str, Any]] | None = None,
              datasets: tuple[str, ...] | None = None,
              capacity_sampler: AcquisitionCapacitySampler | None = None,
@@ -1086,25 +1129,30 @@ def run_once(root: Path, *, max_requests: int = 100, workers: int = 4,
     admission = capacity.initial_sample(timeout_seconds=29) if task_keys is not None else capacity.initial_sample()
     if admission.get("state") not in {"admitted", "not_enrolled"}:
         return _capacity_pause(root, admission)
-    load_env_file(Path(__file__).resolve().parents[1] / ".env", allowed_names=("FINMIND_TOKEN",))
-    token = os.environ.get("FINMIND_TOKEN", "").strip()
+    credentials = {"FINMIND_TOKEN": os.environ.get("FINMIND_TOKEN", "")}
+    load_env_file(Path(__file__).resolve().parents[1] / ".env", allowed_names=credentials, environment=credentials)
+    token = credentials["FINMIND_TOKEN"].strip()
     with requests.Session() as session:
         try:
             account = verified_account(session, token, root.parent)
-        except (requests.RequestException, RuntimeError, ValueError) as exc:
+        except (requests.RequestException, OSError, RuntimeError, ValueError) as exc:
             with closing(_db(root / "queue.sqlite3")) as conn, conn:
                 return _status(conn, root, "account_unverified", last={"error_type": type(exc).__name__})
     if account["tier"] not in {"Sponsor", "SponsorPro"}:
         with closing(_db(root / "queue.sqlite3")) as conn, conn:
+            if task_keys is None:
+                reconcile_queue_entitlement(conn, account, sponsor=True)
             return _status(conn, root, "not_entitled", account=account)
     limiter = rate_limiter(account)
     if secondary_admission is None:
         from downloader.acquisition_policy import evaluate_finmind_secondary_admission
 
         secondary_admission = lambda: evaluate_finmind_secondary_admission(root=root.parent)
-    with closing(_db(root / "queue.sqlite3")) as conn, conn:
+    with ReservationReads(root.parent), closing(_db(root / "queue.sqlite3")) as conn, conn:
         from downloader.finmind_corrections import apply_worker_corrections, reconcile_worker_corrections
 
+        if task_keys is None:
+            reconcile_queue_entitlement(conn, account, sponsor=True)
         session_policy = _seed(
             conn, datetime.now(UTC), official_price_coverage=_official_price_coverage(),
             official_sessions=_official_session_calendar(), root=root,
@@ -1122,6 +1170,8 @@ def run_once(root: Path, *, max_requests: int = 100, workers: int = 4,
         # Seeding and audits can outlast one sample. Recheck before dispatch;
         # never repeatedly admit an expired sample after a slow local phase.
         admission = capacity.initial_sample(timeout_seconds=29) if task_keys is not None else capacity.initial_sample()
+        if _capacity_probe_pending(admission):
+            admission = _background_transient_capacity(capacity, admission) or admission
         if admission.get("state") not in {"admitted", "not_enrolled"}:
             return _status(conn, root, "disk_guard", account=account,
                            session_policy=session_policy, capacity_admission=admission)
@@ -1142,6 +1192,9 @@ def run_once(root: Path, *, max_requests: int = 100, workers: int = 4,
             while in_flight or (not halt and (not max_requests or sent < max_requests)):
                 local = datetime.now(TAIPEI)
                 admission = capacity.sample()
+                if not in_flight and not halt and _capacity_probe_pending(admission):
+                    admission = _background_transient_capacity(capacity, admission) or admission
+                draining_for_probe = bool(in_flight and _capacity_probe_pending(admission))
                 if shutil.disk_usage(root).free < MIN_FREE_BYTES:
                     halt = True
                     reason = "disk_guard"
@@ -1149,17 +1202,21 @@ def run_once(root: Path, *, max_requests: int = 100, workers: int = 4,
                                  "minimum_free_bytes": MIN_FREE_BYTES,
                                  "guard_kind": "dispatch_preflight_not_write_reservation"}
                     blocked_admission = admission
-                elif admission.get("state") not in {"admitted", "not_enrolled"}:
+                elif not draining_for_probe and admission.get("state") not in {"admitted", "not_enrolled"}:
                     halt = True
                     reason = "disk_guard"
                     blocked_admission = admission
                 elif protected_stock_opening(local):
                     halt = True
                     reason = "protected_opening"
-                while not halt and len(in_flight) < workers and (not max_requests or sent < max_requests):
+                while not halt and not draining_for_probe and len(in_flight) < workers and (not max_requests or sent < max_requests):
                     if task_keys_validate is not None:
                         task_keys_validate()
                     admission = capacity.sample()
+                    if _capacity_probe_pending(admission):
+                        if in_flight:
+                            break
+                        admission = _background_transient_capacity(capacity, admission) or admission
                     if admission.get("state") not in {"admitted", "not_enrolled"}:
                         halt = True
                         reason = "disk_guard"
@@ -1167,18 +1224,27 @@ def run_once(root: Path, *, max_requests: int = 100, workers: int = 4,
                         break
                     dispatch_now = datetime.now(UTC)
                     previous_quota = account.get('official_requests_per_hour')
+                    previous_tier = account.get('tier')
                     account = refresh_dispatch_account(account, token, root.parent, dispatch_now)
+                    if task_keys is None and account.get('tier') != previous_tier:
+                        reconcile_queue_entitlement(conn, account, sponsor=True)
+                    if account.get('tier') not in {"Sponsor", "SponsorPro"}:
+                        halt = True
+                        reason = "not_entitled"
+                        break  # Drain already submitted calls without issuing more paid requests.
                     if account.get('official_requests_per_hour') != previous_quota:
                         limiter.interval_seconds = pacing_interval(account)
                     reservation = incremental_reservation(root.parent, dispatch_now)
                     if task_keys is not None:
                         from downloader.finmind_option_daily_conflicts import priority_reservation
                         reservation = priority_reservation(root, reservation, dispatch_now)
+                    from downloader.finmind_pacing import work_conserving, live_priority_ready
                     budget = backfill_budget(
                         account, root.parent,
                         fixed_incremental_requests=reservation['reserve_requests'],
                         in_flight=len(in_flight), now=dispatch_now, prioritize_due=True,
                         reservation_plan=reservation,
+                        priority_pacing_verified=work_conserving(limiter) and live_priority_ready(root.parent, dispatch_now),
                     )
                     if budget.get('remaining', len(in_flight) + 1) <= len(in_flight):
                         halt = True
@@ -1275,7 +1341,7 @@ def run_once(root: Path, *, max_requests: int = 100, workers: int = 4,
                                     "error_code": error.code}
                             if recovered is not None:
                                 last["parent_recovery"] = recovered
-                            if error.code in {"rate_limited", "invalid_token", "ip_banned", "not_entitled",
+                            if error.code in {"rate_limited", "invalid_token", "ip_banned",
                                               "provider_bad_request", "response_outside_partition"}:
                                 halt = True
                                 reason = error.code
@@ -1296,9 +1362,38 @@ def run_once(root: Path, *, max_requests: int = 100, workers: int = 4,
             'observed_at_utc': datetime.now(UTC).isoformat(), **correction_summary,
             'verification': correction_progress,
         })
+        if (halt and datasets is None and account.get('tier') == 'SponsorPro'
+                and reason in {'current_queue', 'waiting_necessary_acquisition'}
+                and (not max_requests or sent < max_requests)):
+            from downloader.finmind_report_files import run_batch as run_report_files
+            files = run_report_files(conn, root, token, account, limiter, capacity,
+                                     maximum=max_requests-sent if max_requests else 100, workers=report_workers,
+                                     primary_ready=lambda now: _primary_ready(conn, now))
+            if files.get('pause_reason') in {'disk_guard','protected_opening','incremental_reserve','not_entitled'}:
+                reason=files['pause_reason']
+                if reason=='disk_guard':
+                    blocked_admission=files['capacity_admission']
+            elif files.get('attempted_this_run') or files.get('pause_reason') == 'primary_ready':
+                # A current JSON queue is not a ten-minute sleep while native
+                # report-file work is progressing. Revisit release priority
+                # and the shared account budget between bounded batches.
+                reason = 'batch_complete'
+                last = {'dataset':'TaiwanStockFinancialReportFile',
+                        'attempted':files['attempted_this_run'], 'downloaded':files['downloaded_this_run']}
+            elif files.get('remaining_initial_lookup_requests'):
+                reason='incremental_reserve'
         return _status(conn, root, reason if halt else "batch_complete", account=account,
                        last=last, session_policy=session_policy,
                        capacity_admission=blocked_admission if halt and reason == "disk_guard" else None)
+
+
+def _sponsor_observed_since(shared: Path, observed: str) -> bool:
+    try:
+        account = json.loads((shared / "account_status.json").read_bytes())
+        return (account.get("tier") in {"Sponsor", "SponsorPro"}
+                and datetime.fromisoformat(account["observed_at_utc"]) > datetime.fromisoformat(observed))
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1306,6 +1401,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=Path("data_finmind/sponsor"))
     parser.add_argument("--max-requests", type=int, default=100)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument('--report-workers',type=int,choices=range(1,9),default=8,
+                        help='Bounded streaming file workers; the same account quota and release priority apply')
     parser.add_argument("--dataset", action="append", choices=sorted(spec.dataset for spec in SOURCES),
                         help="Dispatch only this existing dataset; repeat to select more than one")
     parser.add_argument("--loop", action="store_true")
@@ -1349,8 +1446,10 @@ def main(argv: list[str] | None = None) -> int:
                 # Reuse one sampler across cycles to avoid overlapping probes.
                 capacity = AcquisitionCapacitySampler(root)
             while True:
+                from downloader.finmind_runtime import mark_running
+                mark_running(root)
                 try:
-                    result = run_once(root, max_requests=args.max_requests, workers=args.workers,
+                    result = run_once(root, max_requests=args.max_requests, workers=args.workers,report_workers=args.report_workers,
                                       datasets=tuple(args.dataset) if args.dataset is not None else None,
                                       capacity_sampler=capacity, task_keys=keys, task_keys_validate=validate)
                 except sqlite3.OperationalError as error:
@@ -1359,13 +1458,21 @@ def main(argv: list[str] | None = None) -> int:
                     result = {'state': 'queue_busy', 'error_code': 'sqlite_busy'}
                 print(json.dumps({"state": result["state"], "last_task": result.get("last_task")},
                                  ensure_ascii=False), flush=True)
-                if not args.loop or result["state"] in {"account_unverified", "not_entitled", "invalid_token"}:
-                    return 0 if result["state"] not in {"account_unverified", "not_entitled"} else 2
+                account_wait = result["state"] in {"account_unverified", "not_entitled", "invalid_token"}
+                if not args.loop:
+                    return 2 if account_wait else 0
+                if account_wait:
+                    # Preserve the refusal and revalidate through the shared account owner.
+                    wait_for_next_cycle(root, result, 300, wake_if=lambda: _sponsor_observed_since(
+                        root.parent, result.get("observed_at_utc") or ""))
+                    continue
                 delay = (1800 if result["state"] in {"rate_limited", "ip_banned"} else
                          600 if result["state"] in {"current_queue", "protected_opening",
                                                      "waiting_necessary_acquisition"} else
                          60 if result["state"] in {"incremental_reserve", "disk_guard"} else
                          5 if result['state'] == 'queue_busy' else 2)
+                if result['state'] == 'disk_guard':
+                    delay = capacity_retry_delay_seconds(result.get('capacity_admission') or {})
                 from downloader.acquisition_policy import evaluate_finmind_secondary_admission
                 wake_if = (lambda: _ready_after_wait(
                     root, datetime.now(UTC),

@@ -30,13 +30,13 @@ FAILURE_CODES = (
     "metadata_preparation_failed_deferred", "vendor_metadata_allocation_failed_deferred",
 )
 LEGACY_REQUEUE_CONTRACT = 'explicit_exact_legacy_metadata_requeue_v1'
-FILE_CLOCK_CONTRACT = 'bounded_metadata_file_order_clock_v2'
+FILE_CLOCK_CONTRACT = 'bounded_metadata_file_order_clock_v3'
 
 
 def requeue_legacy_metadata(root: Path, task_id: str, bridge, prepared: Path, *,
                            acknowledge_unknown_usage: bool = False,
                            acknowledge_known_notices: bool = False) -> dict:
-    """Operator-authorized migration, NOT an invented historical unsent proof.
+    """Operator-authorized metadata retry, never a historical unsent proof.
 
     Caller holds .download.lock. Early isolated plans predate immutable bridge
     manifests; automatic negative-proof recovery must continue rejecting them.
@@ -44,17 +44,21 @@ def requeue_legacy_metadata(root: Path, task_id: str, bridge, prepared: Path, *,
     interface verification. The normal collector executes it and future failures
     then have current immutable evidence and the existing finite retry policy.
     This never retries a data Preview, adopts axes or erases a failed event.
+    A reviewed reboot quarantine may use the same explicit operation, retaining
+    its unknown traffic and both host-boot proofs instead of inventing a failed
+    or unsent source outcome.
     """
     if acknowledge_unknown_usage is not True or type(acknowledge_known_notices) is not bool:
         raise ValueError('Explicit one-shot legacy metadata usage acknowledgement required')
     from downloader.tej_history import SOURCE_SCOPE_CONTRACT, connect, isolate_failed_metadata, task_request
     from downloader.tej_desktop_attempts import prepared_request_matches
+    from downloader.tej_rebooted_discovery import QUARANTINE, REQUEUE_CONTRACT, quarantined_plan_proof
 
     def original_task(con):
         row = con.execute('SELECT * FROM tasks WHERE task_id=?', (task_id,)).fetchone()
         if (row is None or row['kind'] != 'discover' or row['state'] != 'blocked'
                 or row['last_error_code'] not in {
-                    'metadata_preparation_failed_deferred', 'vendor_metadata_allocation_failed_deferred'}
+                    'metadata_preparation_failed_deferred', 'vendor_metadata_allocation_failed_deferred', QUARANTINE}
                 or row['scope_contract'] != SOURCE_SCOPE_CONTRACT or row['active_attempt_id'] is not None
                 or any(row[k] is not None for k in ('actual_rows', 'receipt_path', 'completed_at_utc'))):
             raise ValueError('Only an exact isolated legacy metadata plan may be explicitly requeued')
@@ -62,22 +66,26 @@ def requeue_legacy_metadata(root: Path, task_id: str, bridge, prepared: Path, *,
                 "(state='blocked' AND last_error_code='unknown_outcome_no_auto_retry') LIMIT 1").fetchone()
                 or con.execute("SELECT 1 FROM meta WHERE key='source_period_replan_required'").fetchone()):
             raise ValueError('Unresolved shared source action blocks legacy metadata requeue')
+        if row['last_error_code'] == QUARANTINE:
+            proof = quarantined_plan_proof(root, dict(row), prepared, con)
+            return dict(row), proof['original_event'], proof
         events = con.execute("SELECT * FROM traffic WHERE action='discover' AND started_at_utc=?",
                              (row['attempted_at_utc'],)).fetchall()
         if (len(events) != 1 or events[0]['state'] != 'failed'
                 or con.execute('SELECT 1 FROM desktop_attempts WHERE task_id=?', (task_id,)).fetchone()):
             raise ValueError('One finished isolated metadata event, never a Preview attempt, required')
-        return dict(row), dict(events[0])
+        return dict(row), dict(events[0]), None
 
     with closing(connect(root)) as con:
-        task, event = original_task(con)
+        task, event, quarantine_proof = original_task(con)
         request = task_request(root, task, connection=con)
-    started, finished = _clock(event['started_at_utc']), _clock(event['completed_at_utc'])
-    if not 0 <= (finished-started).total_seconds() <= 1200:
-        raise ValueError('Original metadata failure must have a finite completed window')
+    if quarantine_proof is None:
+        started, finished = _clock(event['started_at_utc']), _clock(event['completed_at_utc'])
+        if not 0 <= (finished-started).total_seconds() <= 1200:
+            raise ValueError('Original metadata failure must have a finite completed window')
     if (prepared.is_symlink() or prepared.parent.resolve() != (root/'requests').resolve()
             or not re.fullmatch(re.escape(task_id)+r'-[0-9a-f]{32}\.json', prepared.name)
-            or not started.timestamp() <= prepared.stat().st_mtime <= finished.timestamp()):
+            or (quarantine_proof is None and not started.timestamp() <= prepared.stat().st_mtime <= finished.timestamp())):
         raise ValueError('Exact original legacy metadata request required')
     original = _read(prepared)
     if (request.get('action') != 'plan' or original.get('action') != 'plan'
@@ -95,7 +103,8 @@ def requeue_legacy_metadata(root: Path, task_id: str, bridge, prepared: Path, *,
         require_fresh_evidence=True, classify_failure=False)
     now = datetime.now(UTC).isoformat()
     audit_path = root/'diagnostics'/(prepared.stem+'-explicit-metadata-requeue-'+uuid.uuid4().hex+'.json')
-    audit = {'contract': LEGACY_REQUEUE_CONTRACT, 'state': 'prepared',
+    contract = REQUEUE_CONTRACT if quarantine_proof else LEGACY_REQUEUE_CONTRACT
+    audit = {'contract': contract, 'state': 'prepared',
              'task_id': task_id, 'table_id': task['table_id'], 'observed_at_utc': now,
              'original_task': task, 'original_traffic': event,
              'prepared_request_path': str(prepared.resolve().relative_to(root.resolve())),
@@ -105,10 +114,12 @@ def requeue_legacy_metadata(root: Path, task_id: str, bridge, prepared: Path, *,
              'unknown_original_usage_acknowledged': True, 'old_query_proven_unsent': False,
              'source_rows_adopted': False, 'data_preview_replayed': False,
              'original_evidence_preserved': True, 'next_attempt_at_utc': now}
+    if quarantine_proof:
+        audit['retained_quarantine'] = quarantine_proof
     atomic_write_bytes(audit_path, json.dumps(audit, ensure_ascii=False).encode(), durable=True, mode=0o600)
     with closing(connect(root)) as con, con:
-        current, current_event = original_task(con)
-        if (current != task or current_event != event or prepared.is_symlink()
+        current, current_event, current_quarantine = original_task(con)
+        if (current != task or current_event != event or current_quarantine != quarantine_proof or prepared.is_symlink()
                 or hashlib.sha256(prepared.read_bytes()).hexdigest() != digest
                 or raw.exists() or raw.with_suffix('.json.stage.json').exists()):
             raise ValueError('Original metadata task or evidence changed during explicit acknowledgement')
@@ -126,7 +137,7 @@ def requeue_legacy_metadata(root: Path, task_id: str, bridge, prepared: Path, *,
         atomic_write_bytes(audit_path, json.dumps(audit, ensure_ascii=False).encode(), durable=True, mode=0o600)
     except OSError:
         pass  # Durable intent + committed queue; a display failure cannot grant a second replay.
-    return {'contract': LEGACY_REQUEUE_CONTRACT, 'state': RETRY_SCHEDULED, 'task_id': task_id,
+    return {'contract': contract, 'state': RETRY_SCHEDULED, 'task_id': task_id,
             'audit_path': str(audit_path.relative_to(root)), 'next_attempt_at_utc': now,
             'data_preview_replayed': False, 'source_rows_adopted': False}
 
@@ -190,8 +201,12 @@ def _plan_failure_evidence(root: Path, task: dict, started: datetime,
     """The same exact source proof is required before and after its DB commit."""
     from downloader.tej_desktop_attempts import prepared_request_matches
     from downloader.tej_history import CONTRACT_VERSION, DESKTOP_INPUT_CONTRACT, task_request
-    if not 0 <= (finished - started).total_seconds() <= 1200:
-        raise ValueError("Metadata failure is outside its finite attempt window")
+    if finished < started:
+        raise ValueError("Metadata traffic completion predates its start")
+    # A failed worker can leave a native negative outcome before the queue
+    # records the failure. Keep the native evidence window bounded and search
+    # for competing plan requests through the recorded queue completion.
+    evidence_deadline = min(finished, started + timedelta(minutes=20))
     request = task_request(root, task)
     # A small local wall-clock step can put a newly created request just
     # before the recorded transaction start. Its immutable launch binding,
@@ -221,12 +236,13 @@ def _plan_failure_evidence(root: Path, task: dict, started: datetime,
     output = root / "raw" / prepared.name
     outcome_path = output.with_suffix(".json.outcome.json")
     outcome = _read(outcome_path, 4096)
-    clock_evidence = source_operation_clock(outcome["observed_at_utc"], started, finished)
+    clock_evidence = source_operation_clock(outcome["observed_at_utc"], started, evidence_deadline)
     prepared_mtime, outcome_mtime = prepared.stat().st_mtime, outcome_path.stat().st_mtime
-    prepared_clock = source_operation_clock(datetime.fromtimestamp(prepared_mtime, UTC).isoformat(), started, finished)
+    prepared_clock = source_operation_clock(datetime.fromtimestamp(prepared_mtime, UTC).isoformat(),
+                                            started, evidence_deadline)
     if (output.exists() or output.with_suffix(".json.stage.json").exists()
             or prepared_mtime > outcome_mtime
-            or not started.timestamp() <= outcome_path.stat().st_mtime <= finished.timestamp()
+            or not started.timestamp() <= outcome_mtime <= evidence_deadline.timestamp()
             or outcome.get("provider") != "tej_smart_wizard"
             or outcome.get("contract_version") != CONTRACT_VERSION or outcome.get("action") != "plan"
             or outcome.get("task_id") != task["task_id"]
@@ -269,12 +285,49 @@ def _plan_failure_evidence(root: Path, task: dict, started: datetime,
             "file_clock_contract": FILE_CLOCK_CONTRACT}
 
 
-def uncommitted_plan_failure_proof(root: Path, task: dict) -> dict:
-    """Read a caught failure whose SQLite classification transaction rolled back.
+def _interrupted_plan_failure(root: Path, task: dict, worker: dict,
+                              started: datetime, event_id: str) -> dict:
+    """Use a saved native negative outcome after its Linux relay died."""
+    from downloader.tej_startup import owner_alive
 
-    Neither a missing output nor NULL attempt identity is a negative proof.
-    Require BOTH the finished bridge's exact negative outcome and the original
-    exception record written before the failed transaction. No UI is touched.
+    boot = worker.get("linux_boot_id")
+    current_boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    attempt = worker.get("bridge_attempt_id")
+    if (worker.get("contract_version") != 4 or worker.get("state") != "running"
+            or worker.get("kind") != "discover" or worker.get("task_id") != task["task_id"]
+            or worker.get("observed_at_utc") != task["attempted_at_utc"]
+            or not isinstance(boot, str) or boot == current_boot or owner_alive(worker)
+            or not isinstance(attempt, str)
+            or not re.fullmatch(re.escape(task["task_id"]) + r"-[0-9a-f]{32}", attempt)):
+        raise ValueError("Exact previous-boot metadata worker identity required")
+
+    deadline = _clock(worker["deadline_at_utc"], future=True)
+    outcome_path = root / "raw" / (attempt + ".json.outcome.json")
+    outcome = _read(outcome_path, 4096)
+    # Round the local filesystem clock upward by one microsecond so a
+    # nanosecond mtime cannot fall just beyond the stored completion bound.
+    written = datetime.fromtimestamp(outcome_path.stat().st_mtime, UTC) + timedelta(microseconds=1)
+    finished = max(_clock(outcome["observed_at_utc"]), written)
+    if (not 0 < (deadline - started).total_seconds() <= 900
+            or not started <= written <= finished <= min(
+                deadline + timedelta(seconds=MAX_CLOCK_SKEW_SECONDS), datetime.now(UTC))):
+        raise ValueError("Saved negative outcome is outside the worker window")
+    proof = _plan_failure_evidence(root, task, started, finished, event_id)
+    if proof["attempt_id"] != attempt:
+        raise ValueError("Saved negative outcome refers to a different metadata action")
+    return {**proof, "failed_at_utc": finished.isoformat(), "error_code": REQUIRES_RECOVERY,
+            "failure_basis": "previous_linux_boot_native_negative_outcome",
+            "previous_linux_boot_id": boot, "current_linux_boot_id": current_boot,
+            "original_worker": worker}
+
+
+def uncommitted_plan_failure_proof(root: Path, task: dict) -> dict:
+    """Read the finished negative outcome of an uncommitted metadata plan.
+
+    A live relay must have recorded its caught failure. For a relay from a
+    previous Linux boot, a finished bridge response can survive even when the
+    exception record was never written. Both paths bind the original plan,
+    immutable launch and native pre-Preview failure. No UI is touched.
     """
     from downloader.tej_history import SOURCE_SCOPE_CONTRACT
     if (task["kind"] != "discover" or task["state"] != "running"
@@ -283,12 +336,7 @@ def uncommitted_plan_failure_proof(root: Path, task: dict) -> dict:
             or any(task.get(k) is not None for k in ("actual_rows", "receipt_path", "completed_at_utc"))):
         raise ValueError("One uncommitted metadata failure, not a data query, required")
     worker = _read(root / "worker_status.json", 65536)
-    if (worker.get("state") != "waiting_metadata"
-            or worker.get("task_id", task["task_id"]) != task["task_id"]
-            or worker.get("kind", "discover") != "discover"):
-        raise ValueError("Finished metadata-busy worker annotation required")
     started = _clock(task["attempted_at_utc"])
-    caught = _clock(worker["observed_at_utc"])
     with closing(sqlite3.connect((root / 'queue.sqlite3').resolve().as_uri() + '?mode=ro',
                                 uri=True, timeout=2)) as con:
         con.row_factory = sqlite3.Row
@@ -301,6 +349,13 @@ def uncommitted_plan_failure_proof(root: Path, task: dict) -> dict:
     event_id = events[0]["event_id"]
     if not re.fullmatch(r"[0-9a-f]{32}", event_id):
         raise ValueError("Exact failure diagnostic event identity required")
+    if worker.get("state") == "running":
+        return _interrupted_plan_failure(root, task, worker, started, event_id)
+    if (worker.get("state") != "waiting_metadata"
+            or worker.get("task_id", task["task_id"]) != task["task_id"]
+            or worker.get("kind", "discover") != "discover"):
+        raise ValueError("Finished metadata-busy worker annotation required")
+    caught = _clock(worker["observed_at_utc"])
     diagnostic_path = root / "diagnostics" / (event_id + "-adoption.json")
     diagnostic = _read(diagnostic_path, 16384)
     failed = _clock(diagnostic["observed_at_utc"])
@@ -319,8 +374,8 @@ def uncommitted_plan_failure_proof(root: Path, task: dict) -> dict:
             "failure_diagnostic_sha256": hashlib.sha256(diagnostic_path.read_bytes()).hexdigest()}
 
 
-def reconcile_uncommitted_plan_failure(root: Path) -> bool:
-    """Finish ONLY the rolled-back local classification; never requeue a task.
+def reconcile_uncommitted_plan_failure(root: Path, *, task_id: str | None = None) -> bool:
+    """Finish the verified local classification without resubmitting the task.
 
     Caller holds .download.lock. The existing metadata policy still requires
     a fresh owned-interface check before any retry or healthy-source operation.
@@ -328,7 +383,8 @@ def reconcile_uncommitted_plan_failure(root: Path) -> bool:
     from downloader.tej_history import connect
     with closing(connect(root)) as con:
         rows = con.execute("SELECT * FROM tasks WHERE state='running' LIMIT 2").fetchall()
-    if len(rows) != 1 or rows[0]["kind"] != "discover":
+    if (len(rows) != 1 or rows[0]["kind"] != "discover"
+            or task_id is not None and rows[0]["task_id"] != task_id):
         return False
     task = dict(rows[0])
     try:

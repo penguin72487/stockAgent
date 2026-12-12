@@ -1,10 +1,26 @@
 from datetime import UTC, datetime, timedelta
 import json
+import sqlite3
 
 import pytest
 
 from downloader.artifact_io import sha256_file
 from scripts import run_tej_finite_option_axis_capture_wait as waiter
+
+
+def test_pending_capture_is_staged_before_native_dispatch(tmp_path):
+    now = datetime.now(UTC)
+    task = 'a' * 24
+    db = tmp_path / 'queue.sqlite3'
+    with sqlite3.connect(db) as con:
+        con.execute('CREATE TABLE tasks(task_id TEXT, kind TEXT, state TEXT, next_attempt_at_utc TEXT)')
+        con.execute('INSERT INTO tasks VALUES(?,?,?,?)', (task, 'discover', 'pending',
+                    (now + timedelta(minutes=2)).isoformat()))
+    assert waiter.pending_dispatch_soon(tmp_path, task, now)
+    assert not waiter.pending_dispatch_soon(tmp_path, task, now - timedelta(minutes=3))
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE tasks SET state='running'")
+    assert not waiter.pending_dispatch_soon(tmp_path, task, now)
 
 
 def test_waiter_attaches_only_to_existing_exact_owner_and_reads_back(tmp_path, monkeypatch):

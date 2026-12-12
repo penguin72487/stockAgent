@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 import json
 from pathlib import Path
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -63,6 +64,29 @@ def test_source_audit_checks_exact_join_and_never_replaces_source(tmp_path: Path
     assert result["full_history_verified"] is False
     assert result["missing_in_finmind"] == result["missing_in_official"] == 0
     assert all(path.read_bytes() == content for path, content in originals.items())
+
+
+def test_canonical_close_uses_official_conflict_and_keeps_official_null(tmp_path: Path) -> None:
+    _seed(tmp_path, finmind_rows=[
+        {"date": "2026-09-22", "stock_id": stock, "close": price, "Trading_Volume": 123}
+        for stock, price in (("2330", 100.0), ("1234", 51.0), ("9999", 20.0))
+    ], twse_rows=[{
+        "date": "2026-09-22", "證券代號": "2330", "收盤價": "--", "成交股數": "0",
+    }])
+    database = tmp_path / "canonical.duckdb"
+    result = audit(tmp_path, canonical_output=database)
+    assert result["source_hashes_verified"] is True
+    assert result["canonical_close"]["close_conflicts"] == 1
+    with duckdb.connect(str(database), read_only=True) as con:
+        assert con.execute("""
+            SELECT symbol, close, source, official_volume_shares
+            FROM canonical_tw_daily_close ORDER BY symbol
+        """).fetchall() == [("1234", 50.0, "TPEx", 500),
+                            ("2330", None, "TWSE", 0),
+                            ("9999", 20.0, "FinMind", None)]
+        assert con.execute("""
+            SELECT symbol,official_close,finmind_close FROM canonical_tw_daily_close_conflicts
+        """).fetchall() == [("1234", 50.0, 51.0)]
 
 
 def test_source_audit_rejects_same_size_corruption_before_cached_comparison(tmp_path: Path) -> None:
@@ -202,3 +226,53 @@ def test_source_audit_uses_catalog_authority_not_stale_local_alias(tmp_path: Pat
     catalog.write_text(json.dumps({"datasets": [{"dataset": "tw-public", "source": "official-live"}]}))
     (tmp_path / "data_tw_public").rename(tmp_path / "official-live")
     assert audit(tmp_path)["state"] == "compared"
+
+
+def test_source_audit_reads_official_and_sponsor_incremental_members(tmp_path: Path, monkeypatch) -> None:
+    from stockagent.data.partitioned_parquet import write_partitioned_table
+    from stockagent.data.parquet_lineage import ParquetLineage
+    from stockagent.data_sync import cache_capacity
+
+    controls = tmp_path / "controls"
+    controls.mkdir()
+    monkeypatch.setattr(cache_capacity, "CONTROL_ROOT", controls)
+    monkeypatch.setattr(cache_capacity, "_admit_backing_volume", lambda *_: {})
+
+    receipt = _seed(tmp_path)
+    sponsor_root = tmp_path / "data_finmind/sponsor"
+    payload = json.loads(receipt.read_text())
+    original = sponsor_root / payload["parquet_path"]
+    stored = pq.read_table(original)
+    sponsor = original.with_name("sponsor_incremental.parquet")
+    index = stored.schema.get_field_index("date")
+    stored = stored.set_column(index, "date", pa.array([date(2026, 9, 22)] * stored.num_rows, pa.date32()))
+    write_partitioned_table(stored, sponsor, source_identity={"fixture": "FinMind"})
+    source = ParquetLineage(sponsor).source
+    payload.update(parquet_path=str(source.path.relative_to(sponsor_root)),
+                   parquet_size_bytes=source.path.stat().st_size, sha256=source.byte_sha256)
+    receipt.write_text(json.dumps(payload))
+
+    official = tmp_path / "data_tw_public"
+    summary_path = official / "stocks/official_symbol_build_summary.json"
+    summary = json.loads(summary_path.read_text())
+    for item in summary["source_receipts"]:
+        path = official / item["name"]
+        table = pq.read_table(path)
+        idx = table.schema.get_field_index("date")
+        table = table.set_column(idx, "date", pa.array([date(2026, 9, 22)], pa.date32()))
+        path.unlink()
+        write_partitioned_table(table, path, source_identity={"fixture": "official"})
+        identity = ParquetLineage(path).identity
+        del item["sha256"]
+        item.update(source=identity, size=sum(entry["bytes"] for entry in identity["files"]),
+                    basis="explicit_parquet_byte_lineage_v1")
+    summary_path.write_text(json.dumps(summary))
+
+    result = audit(tmp_path)
+    assert result["exact_symbol_date_pairs"] == 2
+    assert result["by_venue"]["TWSE"]["close_equal"] == 1
+    assert result["by_venue"]["TPEx"]["close_equal"] == 0
+    assert result["source_hashes_verified"] is True
+    summary["source_receipts"][0]["source"]["files"][0]["sha256"] = "0" * 64
+    summary_path.write_text(json.dumps(summary))
+    assert audit(tmp_path)["state"] == "official_lineage_mismatch"

@@ -9,9 +9,8 @@ if [[ ! -f "$ENV_FILE" ]]; then
   echo "[shioaji-runner] missing env file: $ENV_FILE" >&2
   exit 2
 fi
-set -a
-source "$ENV_FILE"
-set +a
+source scripts/service_env_data.sh
+stockagent_service_env "$ENV_FILE" shioaji
 source scripts/runtime_env.sh
 
 BACKFILL_END_DATE="${SHIOAJI_BACKFILL_END_DATE:-2026-07-17}"

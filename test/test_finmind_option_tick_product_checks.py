@@ -65,6 +65,83 @@ def sqlite3_connect(root):
     return sqlite3.connect(root / 'queue.sqlite3')
 
 
+def test_offline_readback_can_use_exact_history_but_dispatch_keeps_current_pin(tmp_path, monkeypatch):
+    root, receipt, parquet = fixture(tmp_path, monkeypatch)
+    old = {'dataset': checks.DATASET, 'data_id': '', 'partition': DAY, 'status': 'complete',
+           'sha256': hashlib.sha256(parquet.read_bytes()).hexdigest(),
+           'parquet_path': str(parquet.relative_to(root))}
+    receipt.write_text(json.dumps(old))
+    # The fixture loader's original digest was pinned before the receipt was
+    # made explicit; bind the original evidence just as the native registrar does.
+    original_sha = hashlib.sha256(receipt.read_bytes()).hexdigest()
+    row = {'dataset': checks.DATASET, 'data_id': PRODUCT, 'partition': DAY,
+           'original_receipt': str(receipt), 'original_receipt_sha256': original_sha,
+           'original_parquet': str(parquet), 'original_parquet_sha256': old['sha256']}
+    assert waiter.retained_original_receipt(root, row) == receipt
+    history = root / 'receipt_history' / checks.DATASET / 'all' / DAY / (original_sha + '.json')
+    history.parent.mkdir(parents=True)
+    history.write_bytes(receipt.read_bytes())
+    receipt.write_text('{"new_generation":true}')
+    assert waiter.retained_original_receipt(root, row) == history
+    conflict = root / 'conflict.json'
+    conflict.write_text('{}')
+    source = tmp_path / 'source.json'
+    row.update(audited_missing_contracts=[[PRODUCT, '202012', 20., 'C']],
+               conflict_plan=str(conflict), conflict_plan_sha256=hashlib.sha256(conflict.read_bytes()).hexdigest())
+    expiry = '2026-11-02T17:00:00+00:00'
+    source.write_text(json.dumps({'contract': checks.CONTRACT,
+        'scope': 'per_product_physical_day_source_comparison_only_no_training_injection',
+        'expires_at_utc': expiry, 'checks': [row]}))
+    monkeypatch.setattr(waiter, 'inspect', lambda *_a, **_k: {'provider': 'finmind',
+        'expires_at_utc': expiry, 'items': [{'key': json.dumps([checks.DATASET, PRODUCT, DAY])}]})
+    with pytest.raises(ValueError, match='retained original or conflict evidence changed'):
+        waiter.checked_inputs(source, root, 'request', NOW)
+    checked, _ = waiter.checked_inputs(source, root, 'request', NOW, retained_originals=True)
+    assert checked['audit_original_receipt_resolutions'][0]['read_path'] == str(history)
+    assert receipt.read_text() == '{"new_generation":true}'
+    producer = root.parents[1] / 'scripts/run_finmind_option_corrected_product_backlog.py'
+    producer.parent.mkdir(parents=True)
+    producer.write_text('# new dispatcher version\n')
+    plan = json.loads(source.read_text())
+    plan['additional_evidence_pins'] = {str(producer): 'b' * 64}
+    source.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match='additional source evidence changed'):
+        waiter.checked_inputs(source, root, 'request', NOW)
+    checked, _ = waiter.checked_inputs(source, root, 'request', NOW, retained_originals=True)
+    assert checked['audit_producer_versions'][0]['original_sha256'] == 'b' * 64
+    assert checked['audit_producer_versions'][0]['executed_in_offline_readback'] is False
+    # This exception cannot waive a source or financial parser commitment.
+    plan['additional_evidence_pins'][str(conflict)] = 'c' * 64
+    source.write_text(json.dumps(plan))
+    with pytest.raises(ValueError):
+        waiter.checked_inputs(source, root, 'request', NOW, retained_originals=True)
+    history.write_text('{"altered":true}')
+    with pytest.raises(ValueError, match='absent or changed'):
+        waiter.retained_original_receipt(root, row)
+    history.unlink()
+    with pytest.raises(ValueError, match='absent or changed'):
+        waiter.retained_original_receipt(root, row)
+
+
+def test_retained_history_rejects_wrong_task_or_payload_even_with_matching_hash(tmp_path):
+    root = tmp_path / 'data_finmind/complement'
+    receipt = root / 'receipts' / checks.DATASET / 'all' / f'{DAY}.json'
+    parquet = root / 'parquet' / 'original.parquet'
+    old = {'dataset': checks.DATASET, 'data_id': 'DIFFERENT', 'partition': DAY,
+           'status': 'complete', 'sha256': 'a' * 64, 'parquet_path': str(parquet.relative_to(root))}
+    raw = json.dumps(old).encode(); digest = hashlib.sha256(raw).hexdigest()
+    archived = root / 'receipt_history' / checks.DATASET / 'all' / DAY / (digest + '.json')
+    archived.parent.mkdir(parents=True); archived.write_bytes(raw)
+    row = {'dataset': checks.DATASET, 'partition': DAY, 'original_receipt': str(receipt),
+           'original_receipt_sha256': digest, 'original_parquet': str(parquet),
+           'original_parquet_sha256': 'a' * 64}
+    with pytest.raises(ValueError, match='identity differ'):
+        waiter.retained_original_receipt(root, row)
+    row['original_receipt'] = str(root / 'other.json')
+    with pytest.raises(ValueError, match='whole-market task'):
+        waiter.retained_original_receipt(root, row)
+
+
 def test_product_task_uses_the_existing_per_id_provider_contract(tmp_path, monkeypatch):
     root, _, _ = fixture(tmp_path, monkeypatch)
     checks.register_checks(root, [(DAY, PRODUCT)], NOW, tmp_path / 'source.json')

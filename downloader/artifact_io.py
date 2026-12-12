@@ -10,6 +10,7 @@ store; catalog audit and release publication remain a separate lifecycle.
 from __future__ import annotations
 
 import hashlib
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -154,6 +155,7 @@ def atomic_write_json(
     sort_keys: bool = False,
     compact: bool = False,
     stream: bool = False,
+    mode: int | None = None,
 ) -> None:
     if stream:
         if not compact:
@@ -163,7 +165,7 @@ def atomic_write_json(
             yield from iter_compact_json_bytes(payload, ensure_ascii=ensure_ascii, sort_keys=sort_keys)
             yield b"\n"
 
-        atomic_write_chunks(path, chunks(), durable=durable)
+        atomic_write_chunks(path, chunks(), durable=durable, mode=mode)
         return
     atomic_write_text(
         path,
@@ -176,6 +178,7 @@ def atomic_write_json(
         )
         + "\n",
         durable=durable,
+        mode=mode,
     )
 
 
@@ -234,6 +237,7 @@ def atomic_write_parquet(
     write_statistics: bool = True,
     durable: bool = False,
     before_replace: Callable[[], None] | None = None,
+    mode: int | None = None,
     **writer_options: Any,
 ) -> None:
     """Atomically publish a Polars DataFrame or PyArrow Table as Parquet."""
@@ -253,15 +257,21 @@ def atomic_write_parquet(
         # index out of the storage ABI just like DataFrame.to_parquet(index=False).
         table = pa.Table.from_pandas(frame, preserve_index=False)
     published = False
+    created = mode is None
     try:
-        pq.write_table(
-            table,
-            temporary,
-            compression=compression,
-            write_statistics=write_statistics,
-            **writer_options,
-        )
-        if durable:
+        with (nullcontext(temporary) if mode is None else _open_temporary_stream(temporary,mode)) as output:
+            created = True
+            pq.write_table(
+                table,
+                output,
+                compression=compression,
+                write_statistics=write_statistics,
+                **writer_options,
+            )
+            if durable and mode is not None:
+                output.flush()
+                os.fsync(output.fileno())
+        if durable and mode is None:
             with temporary.open("rb") as handle:
                 os.fsync(handle.fileno())
         if before_replace is not None:
@@ -271,7 +281,7 @@ def atomic_write_parquet(
         if durable:
             _sync_parent(target)
     finally:
-        if not published:
+        if created and not published:
             temporary.unlink(missing_ok=True)
 
 

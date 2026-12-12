@@ -1,9 +1,9 @@
 """Fail-closed task mutation journal for bounded OpenBB L1 source audits.
 
-This module does not enable the journal by itself. Callers must install the
-triggers, complete one exact full source audit, then commit its checkpoint.
-Every fallback reason returns ``full``; no file mtime is used as proof that
-the mutable task table stayed unchanged.
+Install capture before the explicit initial source baseline. The production
+continuous reader has no age/count expiry and returns ``repair_required`` on
+coverage gaps. Legacy/offline callers can still request a full baseline. No
+file mtime proves that the mutable task table stayed unchanged.
 """
 
 from __future__ import annotations
@@ -56,6 +56,30 @@ _TRIGGERS = {
     """,
 }
 
+# Count reuse also depends on plan membership. This hook feeds the existing
+# journal only for plan-only changes that its original update hook cannot see.
+# Ordinary completions retain exactly their original journal/write workload.
+PLAN_COUNT_TRIGGER = 'l1_source_task_plan_count_v1'
+PLAN_COUNT_SQL = f'''CREATE TRIGGER IF NOT EXISTS {PLAN_COUNT_TRIGGER}
+    AFTER UPDATE OF plan_token ON tasks
+    WHEN OLD.plan_token IS NOT NEW.plan_token
+      AND {' AND '.join('OLD.'+name+' IS NEW.'+name for name in sorted(TRACKED_TASK_COLUMNS))}
+    BEGIN INSERT INTO {JOURNAL_TABLE}(task_id) VALUES(NEW.task_id); END'''
+
+# The full monitor also depends on these fields when a task's ordinary audit
+# identity did not change. Cover that case without appending another row for
+# normal task completions, which already advance the existing journal.
+MONITOR_COLUMNS = (
+    'category', 'selected_provider', 'scope_key', 'attempts', 'error', 'providers_json',
+    'provider_outcomes_json', 'retry_not_before', 'execution_started_at',
+)
+MONITOR_TRIGGER = 'l1_source_task_monitor_v1'
+MONITOR_SQL = f'''CREATE TRIGGER IF NOT EXISTS {MONITOR_TRIGGER}
+    AFTER UPDATE OF {','.join(MONITOR_COLUMNS)} ON tasks
+    WHEN {' AND '.join('OLD.'+name+' IS NEW.'+name for name in sorted(TRACKED_TASK_COLUMNS | {'plan_token'}))}
+      AND ({' OR '.join('OLD.'+name+' IS NOT NEW.'+name for name in MONITOR_COLUMNS)})
+    BEGIN INSERT INTO {JOURNAL_TABLE}(task_id) VALUES(NEW.task_id); END'''
+
 
 @dataclass(frozen=True, slots=True)
 class SourceAuditPlan:
@@ -90,7 +114,7 @@ def _database_identity(path: Path) -> tuple[int, int]:
     return int(stat.st_dev), int(stat.st_ino)
 
 
-def _install_journal(connection: sqlite3.Connection) -> None:
+def _install_journal(connection: sqlite3.Connection, *, count_plan_changes: bool = False) -> None:
     """Install all capture hooks atomically; reject name-colliding SQL."""
 
     update_columns = set(re.findall(
@@ -103,6 +127,20 @@ def _install_journal(connection: sqlite3.Connection) -> None:
         # coverage must appear atomically, with one durable commit on install.
         if not connection.in_transaction:
             connection.execute("BEGIN IMMEDIATE")
+        old_schema = _schema_version(connection)
+        hooks = {**_TRIGGERS, **({PLAN_COUNT_TRIGGER: PLAN_COUNT_SQL} if count_plan_changes else {})}
+        if count_plan_changes and set(MONITOR_COLUMNS) <= {
+                row[1] for row in connection.execute('PRAGMA main.table_info(tasks)')}:
+            hooks[MONITOR_TRIGGER] = MONITOR_SQL
+        existing = {row[0]: _canonical_sql(row[1]) for row in connection.execute(
+            "SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND name IN ("
+            + ','.join('?' for _ in hooks) + ')', tuple(hooks))} if count_plan_changes else {}
+        additions = hooks.keys() - existing.keys()
+        adding_only_compatible_hooks = (bool(additions) and count_plan_changes
+            and additions <= {PLAN_COUNT_TRIGGER, MONITOR_TRIGGER}
+            and all(existing[name] == _canonical_sql(hooks[name]) for name in existing))
+        schema_before = (dict(connection.execute('SELECT name,sql FROM sqlite_schema'))
+                         if adding_only_compatible_hooks else {})
         connection.execute(
             f"CREATE TABLE IF NOT EXISTS {JOURNAL_TABLE} "
             "(seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL)"
@@ -117,7 +155,7 @@ def _install_journal(connection: sqlite3.Connection) -> None:
         )
         if table is None or _canonical_sql(str(table[0])) != expected_table:
             raise RuntimeError("OpenBB L1 source journal table schema changed")
-        for name, ddl in _TRIGGERS.items():
+        for name, ddl in hooks.items():
             connection.execute(ddl)
             row = connection.execute(
                 "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?",
@@ -125,6 +163,14 @@ def _install_journal(connection: sqlite3.Connection) -> None:
             ).fetchone()
             if row is None or _canonical_sql(str(row[0])) != _canonical_sql(ddl):
                 raise RuntimeError(f"OpenBB L1 source journal trigger changed: {name}")
+        # Exact additional capture hooks preserve existing checkpoints' source
+        # scope. Keep cutoffs and independent full-audit clocks untouched.
+        if adding_only_compatible_hooks and _schema_version(connection) == old_schema + len(additions):
+            schema_after = dict(connection.execute('SELECT name,sql FROM sqlite_schema'))
+            if schema_before != {key:value for key,value in schema_after.items() if key not in additions}:
+                raise RuntimeError('OpenBB journal hook migration changed unrelated schema')
+            from scripts.openbb_l1_unassigned_index import _rebind_schema_checkpoints
+            _rebind_schema_checkpoints(connection, old_schema, _schema_version(connection))
 
 
 def _checkpoint(connection: sqlite3.Connection) -> dict[str, object] | None:
@@ -140,6 +186,15 @@ def _checkpoint(connection: sqlite3.Connection) -> dict[str, object] | None:
     return value if isinstance(value, dict) else None
 
 
+def checkpoint_database_replaced(connection: sqlite3.Connection, database_path: Path) -> bool:
+    """Check the existing audit's source identity before preparing other indexes."""
+    checkpoint = _checkpoint(connection)
+    if checkpoint is None:
+        return False
+    actual = _database_identity(database_path)
+    return (checkpoint.get('database_device'), checkpoint.get('database_inode')) != actual
+
+
 def prepare_source_audit(
     connection: sqlite3.Connection,
     database_path: Path,
@@ -148,8 +203,15 @@ def prepare_source_audit(
     now: datetime | None = None,
     force_full: bool = False,
     max_task_ids: int = MAX_INCREMENTAL_TASK_IDS,
+    count_plan_changes: bool = False,
+    incremental_only: bool = False,
 ) -> SourceAuditPlan:
-    """Plan a full or journal-scoped source audit using a durable cutoff."""
+    """Plan an exact journal audit; continuous mode never selects full fallback.
+
+    A verified continuous journal has no age or changed-task-count expiry.
+    Missing coverage is explicit repair work, not an automatic global query.
+    The legacy/offline caller can still request an initial full baseline.
+    """
 
     if max_task_ids < 1:
         raise ValueError("max_task_ids must be positive")
@@ -158,7 +220,7 @@ def prepare_source_audit(
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")
-    _install_journal(connection)
+    _install_journal(connection, count_plan_changes=count_plan_changes)
     schema_version = _schema_version(connection)
     device, inode = _database_identity(database_path)
     cutoff = _latest_seq(connection)
@@ -187,7 +249,7 @@ def prepare_source_audit(
                 age = now - last_full_at.astimezone(timezone.utc)
             except (ValueError, TypeError):
                 age = FULL_AUDIT_INTERVAL
-            if age < timedelta(0) or age >= FULL_AUDIT_INTERVAL:
+            if not incremental_only and (age < timedelta(0) or age >= FULL_AUDIT_INTERVAL):
                 reason = "full_audit_due"
             else:
                 prior_seq = int(checkpoint["cutoff_seq"])
@@ -200,18 +262,18 @@ def prepare_source_audit(
                 ).fetchone()[0])
                 if journal_rows != cutoff - prior_seq:
                     return SourceAuditPlan(
-                        "full", "journal_gap", (), cutoff, schema_version,
+                        "repair_required" if incremental_only else "full", "journal_gap", (), cutoff, schema_version,
                         device, inode, contract_fingerprint, last_full,
                     )
                 changed = tuple(
                     str(row[0])
                     for row in connection.execute(
                         f"SELECT DISTINCT task_id FROM {JOURNAL_TABLE} "
-                        "WHERE seq>? AND seq<=? LIMIT ?",
-                        (prior_seq, cutoff, max_task_ids + 1),
+                        "WHERE seq>? AND seq<=?" + ("" if incremental_only else " LIMIT ?"),
+                        (prior_seq, cutoff) if incremental_only else (prior_seq, cutoff, max_task_ids + 1),
                     )
                 )
-                if len(changed) > max_task_ids:
+                if not incremental_only and len(changed) > max_task_ids:
                     reason = "change_budget_exceeded"
                 else:
                     return SourceAuditPlan(
@@ -220,7 +282,7 @@ def prepare_source_audit(
                         last_full,
                     )
     return SourceAuditPlan(
-        "full", reason, (), cutoff, schema_version, device, inode,
+        "repair_required" if incremental_only and not force_full else "full", reason, (), cutoff, schema_version, device, inode,
         contract_fingerprint, last_full,
     )
 
@@ -234,6 +296,8 @@ def finish_source_audit(
 ) -> None:
     """Advance only through the audited cutoff; later task writes stay queued."""
 
+    if plan.mode not in {'full', 'incremental'}:
+        raise RuntimeError('cannot certify an incomplete source audit')
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")
@@ -267,9 +331,26 @@ def finish_source_audit(
                 now.astimezone(timezone.utc).isoformat(),
             ),
         )
-        connection.execute(
-            f"DELETE FROM {JOURNAL_TABLE} WHERE seq<=?", (plan.cutoff_seq,)
-        )
+        prune_source_journal(connection,cutoff=plan.cutoff_seq)
+
+
+def prune_source_journal(connection,*,cutoff=None):
+    """Retire only changes confirmed by every enrolled journal consumer."""
+    if cutoff is None:
+        checkpoint=_checkpoint(connection)
+        if checkpoint is None or type(checkpoint.get('cutoff_seq')) is not int:return 0
+        cutoff=checkpoint['cutoff_seq']
+    row=connection.execute('SELECT value FROM main.archive_meta WHERE key=?',('l1_task_counts_cursor_v2',)).fetchone()
+    if row is not None:
+        try:
+            value=json.loads(row[0])
+            database=next(r[2] for r in connection.execute('PRAGMA database_list') if r[1]=='main')
+            if (value['policy']!='openbb-task-contributions-v2' or type(value['cutoff_seq']) is not int
+                    or value['cutoff_seq']<0 or value['database_identity']!=list(_database_identity(Path(database)))):
+                return 0
+            cutoff=min(cutoff,value['cutoff_seq'])
+        except (ValueError,TypeError,KeyError,OSError):return 0
+    return connection.execute(f'DELETE FROM {JOURNAL_TABLE} WHERE seq<=?',(cutoff,)).rowcount
 
 
 def journal_task_ids(connection: sqlite3.Connection) -> tuple[str, ...]:

@@ -65,6 +65,9 @@ def test_futures_sources_and_panel_fail_independently(
     executable = scripts / 'run_taifex_all_futures_daily.sh'
     shutil.copyfile(ROOT / 'scripts/run_taifex_all_futures_daily.sh', executable)
     (scripts / 'runtime_env.sh').write_text('''
+ensure_enrolled_wsl_identity() {
+  printf '%s\\n' "enrolled-runtime-checked" >> calls.txt
+}
 run_fintech_python() {
   printf '%s\\n' "$*" >> calls.txt
   case "$*" in
@@ -81,10 +84,48 @@ run_fintech_python() {
     result = subprocess.run(['bash', str(executable)], env=env, capture_output=True, text=True)
     calls = (tmp_path / 'calls.txt').read_text().splitlines()
     assert result.returncode == expected
+    assert calls[0] == 'enrolled-runtime-checked'
     membership = next(i for i, call in enumerate(calls) if '--stock-futures-only' in call)
     portfolio = next(i for i, call in enumerate(calls) if 'build_taifex_futures_portfolio_daily.py' in call)
     assert membership < portfolio
     assert any('download_taifex_futures_final_settlement_history.py' in call for call in calls)
+
+
+@pytest.mark.parametrize('name', ['run_taifex_all_futures_daily.sh', 'run_taifex_auxiliary_daily.sh'])
+def test_taifex_missing_enrolled_runtime_defers_before_source_or_capacity_calls(tmp_path, name):
+    scripts = tmp_path / 'scripts'
+    scripts.mkdir()
+    executable = scripts / name
+    shutil.copyfile(ROOT / 'scripts' / name, executable)
+    (scripts / 'runtime_env.sh').write_text('''
+ensure_enrolled_wsl_identity() { return 1; }
+run_fintech_python() { printf 'unexpected provider call' > calls.txt; return 0; }
+''')
+    result = subprocess.run(['bash', str(executable)], capture_output=True, text=True)
+    assert result.returncode == 75 and not (tmp_path / 'calls.txt').exists()
+
+
+def test_options_hold_futures_read_lock_only_for_the_dependent_projection(tmp_path):
+    scripts = tmp_path / 'scripts'
+    scripts.mkdir()
+    executable = scripts / 'run_taifex_auxiliary_daily.sh'
+    shutil.copyfile(ROOT / 'scripts' / executable.name, executable)
+    (scripts / 'runtime_env.sh').write_text('''
+ensure_enrolled_wsl_identity() { return 0; }
+run_fintech_python() {
+  local lock="data_tw_index_futures/state/all_futures_daily.lock"
+  printf '%s\\n' "$*" >> calls.txt
+  case "$*" in
+    *download_taifex_option_daily_history.py*)
+      if flock -n -x "$lock" true; then return 41; fi;;
+    *) flock -n -x "$lock" true || return 42;;
+  esac
+  return 0
+}
+''')
+    result = subprocess.run(['bash', str(executable)], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert len((tmp_path / 'calls.txt').read_text().splitlines()) == 3
 
 
 def test_unverified_rule_archive_is_excluded_from_cold_publication():

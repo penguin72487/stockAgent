@@ -13,13 +13,18 @@ from decimal import getcontext, setcontext
 import hashlib
 import json
 from pathlib import Path
+import threading
 import time
 
 import pyarrow as pa
 import requests
+from downloader.common import RateLimitWaitCancelled
+from downloader.finmind_pacing import CancellableFinMindLimiter
+from stockagent.data_sync.completed_forward_capacity import CapacityDeferred
 
 DATASET = 'TaiwanStockTradingDailyReport'
 CONFIG = Path(__file__).resolve().parents[1] / 'configs/finmind_object_pipeline.json'
+CONTRACT_VERSION = 2  # Live quota and tier checks between admissions.
 
 
 def settings(path=CONFIG):
@@ -31,7 +36,7 @@ def settings(path=CONFIG):
         if type(value.get(key)) is not int or not 1 <= value[key] <= maximum:
             raise ValueError('invalid_object_pipeline_configuration')
     return {**{key: value[key] for key in ('enabled', 'download_workers', 'derivation_workers', 'arrow_threads', 'max_batch_requests')},
-            'configuration_sha256': hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()}
+            'configuration_sha256': hashlib.sha256(json.dumps([CONTRACT_VERSION, value], sort_keys=True).encode()).hexdigest()}
 
 
 def initialize_cpu(threads):
@@ -99,6 +104,7 @@ def run_batch(connection, downloads, processors, root, current, account, budget,
               limiter, token, *, config, max_calls, delegated=frozenset(), datasets=None,
               required_keys=None, capacity_sampler, heartbeat):
     from downloader import download_finmind_complement as worker
+    from downloader.finmind_account import backfill_budget, pacing_interval, refresh_dispatch_account
     from downloader.finmind_storage_objects import active_datasets
     from downloader.finmind_history_order import first_unfinished_dataset
     from downloader.finmind_scheduling import incremental_reservation, protected_stock_opening
@@ -118,7 +124,9 @@ def run_batch(connection, downloads, processors, root, current, account, budget,
         return None
     started = time.monotonic()
     source_jobs, cpu_jobs = {}, {}
-    attempts = accepted = retained_rows = failures = 0
+    attempts = accepted = retained_rows = failures = unsent = 0
+    stop = threading.Event()
+    cancellable = CancellableFinMindLimiter(limiter, stop)
     last = None
     pause = None
     initial = current
@@ -127,14 +135,27 @@ def run_batch(connection, downloads, processors, root, current, account, budget,
         # Actual release/opening/disk clocks stop admission; started work
         # drains and publishes under the same owner, with bounded backpressure.
         stamp = worker._now()
+        account = refresh_dispatch_account(account, token, root.parent, stamp)
+        if account.get('tier') != 'SponsorPro':
+            pause = 'account_tier_changed'
+            stop.set()
         if protected_stock_opening(stamp):
             pause = 'protected_opening'
         if shutil.disk_usage(root).free < worker.MIN_FREE_BYTES:
             pause = 'disk_guard'
         if capacity_sampler.sample().get('state') not in {'admitted', 'not_enrolled'}:
             pause = 'disk_guard'
-        if not pause and incremental_reservation(root.parent, stamp).get('ready_requests', 0):
-            pause = 'incremental_reserve'
+        available = 0
+        if not pause:
+            limiter.interval_seconds = pacing_interval(account)
+            plan = incremental_reservation(root.parent, stamp)
+            admission = backfill_budget(account, root.parent, fixed_incremental_requests=plan['reserve_requests'],
+                                        in_flight=len(source_jobs), now=stamp, prioritize_due=True,
+                                        reservation_plan=plan)
+            if admission['allowed']:
+                available = admission['remaining'] - admission['reserve'] - len(source_jobs)
+            else:
+                pause = 'incremental_reserve'
         while not pause:
             if capacity_sampler.sample().get('state') not in {'admitted', 'not_enrolled'}:
                 pause = 'disk_guard'
@@ -147,7 +168,7 @@ def run_batch(connection, downloads, processors, root, current, account, budget,
             derived = candidate.kind == 'derived' and candidate.dataset == DATASET + 'SecIdAgg'
             if derived and (parent != DATASET or len(cpu_jobs) >= config['derivation_workers'] * 2):
                 break
-            if not derived and (attempts >= limit or len(source_jobs) >= config['download_workers']
+            if not derived and (not available or attempts >= limit or len(source_jobs) >= config['download_workers']
                                 or len(cpu_jobs) >= config['derivation_workers'] * 2):
                 break
             _claim(connection, candidate)
@@ -156,8 +177,11 @@ def run_batch(connection, downloads, processors, root, current, account, budget,
                     fields = tuple(getattr(candidate, key) for key in ('dataset', 'data_id', 'partition', 'kind', 'priority', 'state'))
                     cpu_jobs[processors.submit(_derive, root, fields, getcontext().copy())] = candidate
                 else:
-                    source_jobs[downloads.submit(_fetch, limiter, root, candidate, token)] = candidate
+                    from downloader.provider_priority import finmind_request_limiter
+                    request_limiter = finmind_request_limiter(connection, cancellable, candidate, stamp)
+                    source_jobs[downloads.submit(_fetch, request_limiter, root, candidate, token)] = candidate
                     attempts += 1  # One quota grant, not the signed file GET.
+                    available -= 1
             except BaseException:
                 _release(connection, candidate)
                 raise
@@ -181,18 +205,24 @@ def run_batch(connection, downloads, processors, root, current, account, budget,
                 last = {'dataset': task.dataset, 'data_id': '', 'partition': task.partition,
                         'status': receipt['status'], 'rows': receipt['rows'],
                         'observed_at_utc': worker._iso(worker._now())}
-            except (worker.SourceError, OSError, ValueError, pa.ArrowException, BrokenProcessPool) as exception:
+            except RateLimitWaitCancelled:
+                unsent += 1
+            except (worker.SourceError, OSError, ValueError, pa.ArrowException, BrokenProcessPool, CapacityDeferred) as exception:
                 error = (exception if isinstance(exception, worker.SourceError)
                          else worker.SourceError('local_cpu_worker_interrupted', retry_after=30)
                          if isinstance(exception, BrokenProcessPool)
-                         else worker.SourceError('storage_or_schema_error', retry_after=900))
+                         else worker._publication_error(exception))
+                if error.code in {'local_traffic_busy', 'local_traffic_unavailable', 'object_disk_guard'}:
+                    unsent += int(not derived and error.code != 'object_disk_guard')
                 worker._save_failure(connection, task, error, worker._now())
                 failures += 1
                 last = {'dataset': task.dataset, 'data_id': '', 'partition': task.partition,
                         'status': 'failed', 'error_code': error.code,
                         'observed_at_utc': worker._iso(worker._now())}
-                if error.code in {'rate_limited', 'invalid_token', 'ip_banned', 'object_disk_guard'}:
+                if error.code in {'rate_limited', 'invalid_token', 'ip_banned', 'not_entitled',
+                                  'object_disk_guard', 'local_traffic_busy', 'local_traffic_unavailable'}:
                     pause = 'disk_guard' if error.code == 'object_disk_guard' else error.code
+                    stop.set()
                 if error.code == 'local_cpu_worker_interrupted':
                     pause = error.code
             finally:
@@ -209,7 +239,7 @@ def run_batch(connection, downloads, processors, root, current, account, budget,
                            '(dataset,requests,seconds,rows,configuration_sha256,observed_at_utc) VALUES (?,?,?,?,?,?)',
                            (parent, accepted, elapsed, retained_rows, config['configuration_sha256'], datetime.now(UTC).isoformat()))
         connection.commit()
-    return {'calls': attempts, 'last': last, 'state': pause, 'seconds': elapsed,
+    return {'calls': attempts-unsent, 'last': last, 'state': pause, 'seconds': elapsed,
             'accepted_requests': accepted, 'failed_tasks': failures}
 
 

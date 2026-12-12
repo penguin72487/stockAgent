@@ -223,3 +223,77 @@ def test_other_interactive_intent_does_not_imply_daytrade_handoff(tmp_path):
     register(tmp_path, plan, now=NOW)
     assert pending_gap_requests(tmp_path, now=NOW, available=[key])
     assert not pending_daytrade_priority(tmp_path, now=NOW, available=[key])
+
+
+@pytest.mark.parametrize('higher_priority', [False, True])
+@pytest.mark.parametrize('family', ['futures', 'stock_minutes'])
+def test_history_hands_account_to_registered_intraday_but_preserves_due_prices(
+        tmp_path, monkeypatch, higher_priority, family):
+    from scripts import check_finlab_refresh_due as due
+    now=datetime.now(UTC)
+    key='factor_forge:old_history'
+    write_json(tmp_path/'catalog/discovery.json',{'keys':[key],'observed_at_utc':now.isoformat()})
+    monkeypatch.setattr(collector,'credential_available',lambda:True)
+    monkeypatch.setattr(collector,'sync_selection',lambda *a,**kw:[key])
+    monkeypatch.setattr(collector,'record_core_acquisition_status',lambda *a,**kw:
+        {'required_complete':False,'required_pending':1,'required_blocked':0})
+    monkeypatch.setattr(due,'actionable_futures_priority',lambda *a,**kw:family == 'futures')
+    monkeypatch.setattr(due,'stock_minute_handoff_due',lambda *a,**kw:family == 'stock_minutes')
+    monkeypatch.setattr(collector,'general_work_status',lambda *a,**kw:dict(
+        priority_queue_contract='finlab_general_priority_counts_v1',
+        priority_updates_pending=int(higher_priority),registered_general_priority_pending=0,
+        state='general_work_pending',actionable_pending=1))
+    calls=[]
+    def fetch(*a,**kw):
+        calls.append(True)
+        return {'status':'unchanged'}
+    monkeypatch.setattr(collector,'has_local_download',lambda *a,**kw:True)
+    monkeypatch.setattr(collector,'fetch_one',fetch)
+    result=collector.sync_catalog([key],{},tmp_path,limit=1,refresh_days=1,
+        min_quota_remaining_mb=50,retry_unavailable=False,allow_stock_minute_handoff=True)
+    assert bool(calls) is higher_priority
+    if not higher_priority:
+        assert result['state']=='priority_handoff'
+        assert result['handoff_contract']==f'registered_{family}_before_general_history_v1'
+        assert result['attempted']==0
+
+
+@pytest.mark.parametrize('change',[{}, {'priority_updates_pending':1},
+    {'registered_general_priority_pending':1},{'priority_updates_pending':False},
+    {'priority_updates_pending':-1},{'priority_queue_contract':'unknown'}])
+def test_registered_intraday_order_requires_known_zero_higher_priority_debt(change):
+    from stockagent.data.finlab_gap_priority import finite_intraday_may_precede_history
+    admission=dict(priority_queue_contract='finlab_general_priority_counts_v1',
+        priority_updates_pending=0,registered_general_priority_pending=0,
+        state='general_work_pending',actionable_pending=10)
+    admission.update(change)
+    assert finite_intraday_may_precede_history(admission) is (not change)
+    admission.pop('priority_updates_pending')
+    assert not finite_intraday_may_precede_history(admission)
+
+
+@pytest.mark.parametrize('changed_catalog',[False,True])
+def test_futures_handoff_does_not_retime_stale_or_changed_catalog(tmp_path,monkeypatch,changed_catalog):
+    from scripts import check_finlab_refresh_due as due
+    now=datetime.now(UTC);key='factor_forge:old_history'
+    write_json(tmp_path/'catalog/discovery.json',dict(
+        keys=['another:source'] if changed_catalog else [key],
+        observed_at_utc=(now-timedelta(hours=5)).isoformat()))
+    monkeypatch.setattr(collector,'credential_available',lambda:True)
+    # A stale catalog now attempts an SDK refresh before any handoff. Exercise
+    # the unverified refresh path without using the operator's credentials.
+    def catalog_unavailable(*args, **kwargs):
+        raise OSError("temporary catalog failure")
+    monkeypatch.setattr(collector, 'sync_provider_catalog', catalog_unavailable)
+    monkeypatch.setattr(collector, 'quota_room_mb', lambda: (4000, 5000))
+    monkeypatch.setattr(collector,'sync_selection',lambda *a,**kw:[key])
+    monkeypatch.setattr(collector,'record_core_acquisition_status',lambda *a,**kw:
+        {'required_complete':False,'required_pending':1,'required_blocked':0})
+    monkeypatch.setattr(collector,'has_local_download',lambda *a,**kw:True)
+    monkeypatch.setattr(due,'actionable_futures_priority',lambda *a,**kw:True)
+    calls=[]
+    monkeypatch.setattr(collector,'fetch_one',lambda *a,**kw:calls.append(True) or {'status':'unchanged'})
+    result=collector.sync_catalog([key],{},tmp_path,limit=1,refresh_days=1,
+        min_quota_remaining_mb=50,retry_unavailable=False)
+    assert calls==[True] and result['state']!='priority_handoff'
+    assert result['catalog_refresh_error'] == 'OSError'

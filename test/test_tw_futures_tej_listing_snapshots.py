@@ -6,6 +6,7 @@ import pytest
 from scripts.audit_tw_futures_tej_listing_snapshots import (
     TABLE_ID,
     compare_first_observation,
+    listing_record,
     snapshot_rows,
 )
 
@@ -65,3 +66,15 @@ def test_vendor_snapshot_cannot_override_conflict_or_missing_dates():
     assert compare_first_observation(candidate, [dict(base, listed=None)]) == "vendor_date_or_month_unknown"
     assert compare_first_observation(candidate, [dict(base, month="2011/05")]) == "vendor_date_or_month_unknown"
     assert compare_first_observation(candidate, []) == "vendor_symbol_not_observed"
+
+
+def test_complete_life_listing_uses_native_alias_and_preserves_weekly_generation_identity():
+    row=dict(product='MTX',contract='202601W1',date=date(2025,12,25),
+             physical_contract='MTX:202601W1@2026-01-07#generation=1')
+    native=dict(symbol='MXF202601W1',month='2026/01',listed=date(2025,12,25),task_id='original')
+    record=listing_record(row,{'MXF202601W1':[native]},product_aliases={'MXF':'MTX'})
+    assert record['listing_evidence_state']=='listed_on_first_observation'
+    assert record['physical_contract']==row['physical_contract']
+    assert record['vendor_source_symbols']=='["MXF202601W1"]'
+    assert listing_record(row,{'MXF202601W2':[native]},product_aliases={'MXF':'MTX'})[
+        'listing_evidence_state']=='vendor_symbol_not_observed'

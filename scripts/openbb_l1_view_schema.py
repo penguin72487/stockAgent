@@ -20,7 +20,10 @@ SCHEMA_IDENTITY_REVISION = 1
 # The complete group tree is currently exposed through SchemaDescriptor::ToString
 # inside ParquetSchema.__repr__, not a stable public serialization API. Re-audit
 # that representation before adding a version; an upgrade must not opt itself in.
-_SUPPORTED_ARROW_VERSIONS = frozenset({"25.0.0"})
+# 26.0.1 was re-audited against the installed Cython ToString/Equals binding
+# and complete INT96, nested/group-ID, metadata and native reader parity tests.
+# See docs/performance_kernel_monitor_optimization_2026-11-14.md.
+_SUPPORTED_ARROW_VERSIONS = frozenset({"25.0.0", "26.0.1"})
 _SCHEMA_HEADER = re.compile(
     r"<pyarrow\._parquet\.ParquetSchema object at 0x[0-9a-fA-F]+>"
 )
@@ -44,6 +47,11 @@ _PHYSICAL_TYPES = frozenset(
         "FIXED_LEN_BYTE_ARRAY",
     }
 )
+
+
+def physical_schema_capability():
+    """Invalidate optional physical proofs when reviewed representations change."""
+    return [SCHEMA_IDENTITY_REVISION, sorted(_SUPPORTED_ARROW_VERSIONS)]
 
 
 def _schema_tree(schema: pq.ParquetSchema) -> str | None:

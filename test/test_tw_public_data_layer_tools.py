@@ -10,12 +10,15 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 import downloader.download_tw_public_data as twpub
 
 from scripts.audit_tw_public_data_layer import (
+    _read_parquet as _audit_read_parquet,
+    _scan_parquet as _audit_scan_parquet,
     _audit_tpex_daily_name_provenance,
     _benchmark_sessions,
     _audit_input_signatures,
@@ -60,6 +63,32 @@ from scripts.build_tw_official_symbol_parquets import (
 from stockagent.config import load_config
 from stockagent.data.panel import PanelData, _shift_panel_features_to_next_session
 from stockagent.data.tw_public_features import _file_content_receipt
+from stockagent.data.working_parquet import byte_object_receipt, store_table
+
+
+def test_audit_reads_selected_sealed_generation_not_legacy_parquet(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "stockagent.data_sync.cache_capacity.acquisition_dispatch_status",
+        lambda *args, **kwargs: {"state": "admitted"},
+    )
+    logical = tmp_path / "daily.parquet"
+    pq.write_table(pa.table({"value": [1]}), logical)
+    selected = store_table(
+        logical,
+        pa.table({"value": [2, 3]}),
+        source_identity={"provider": "test"},
+        partition_rows=1,
+    )
+
+    for path in (logical, Path(selected["source_path"])):
+        assert _audit_read_parquet(path, columns=["value"])["value"].to_list() == [2, 3]
+        assert _audit_scan_parquet(path).collect()["value"].to_list() == [2, 3]
+
+    def no_eager_read(*args, **kwargs):
+        raise AssertionError("audit scan must not decode the whole selected table eagerly")
+
+    monkeypatch.setattr("stockagent.data.partitioned_parquet.read_table", no_eager_read)
+    assert _audit_scan_parquet(logical).select(pl.col("value").sum()).collect().item() == 5
 
 
 def test_content_receipt_accepts_live_path_alias_but_rejects_changed_bytes(tmp_path: Path) -> None:
@@ -639,7 +668,7 @@ def test_daily_close_historical_gap_remains_critical(
     )
 
 
-def test_rule_receipt_is_required_and_machine_checked(tmp_path: Path) -> None:
+def test_rule_receipt_is_required_and_machine_checked(tmp_path: Path, monkeypatch) -> None:
     config = load_config("configs/markets/tw_public.yaml")
     (tmp_path / "download_summary.json").write_text(
         json.dumps({"mode": "full", "failed_count": 0}),
@@ -708,6 +737,34 @@ def test_rule_receipt_is_required_and_machine_checked(tmp_path: Path) -> None:
     )
     _, findings = audit_source_receipts(tmp_path, config)
     assert findings == []
+
+    monkeypatch.setattr(
+        "stockagent.data_sync.cache_capacity.acquisition_dispatch_status",
+        lambda *args, **kwargs: {"state": "admitted"},
+    )
+    store_table(
+        taiex_path,
+        pl.read_parquet(taiex_path).to_arrow(),
+        source_identity={"provider": "test"},
+        partition_rows=1,
+    )
+    summary_path = tmp_path / "twse_taiex_ohlc.summary.json"
+    selected_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    selected = byte_object_receipt(taiex_path)
+    selected_summary["output_receipt"] = {
+        "path": str(Path(selected["path"]).relative_to(tmp_path)),
+        "size": selected["size"],
+        "sha256": selected["sha256"],
+        "source_byte_lineage": selected["source_byte_lineage"],
+    }
+    summary_path.write_text(json.dumps(selected_summary), encoding="utf-8")
+    _, findings = audit_source_receipts(tmp_path, config)
+    assert findings == []
+
+    selected_summary["output_receipt"]["path"] = taiex_path.name
+    summary_path.write_text(json.dumps(selected_summary), encoding="utf-8")
+    _, findings = audit_source_receipts(tmp_path, config)
+    assert any(item.code == "incomplete_taiex_archive_receipt" for item in findings)
 
 
 def test_nonblocking_failure_receipt_does_not_fail_model_source_audit(

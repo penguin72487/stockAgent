@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet, parquet as _source_parquet_reader
+except ModuleNotFoundError:
+    from source_parquet_io import read_parquet as read_source_parquet, parquet as _source_parquet_reader
+from stockagent.data.working_parquet import path_exists, require_source_acquisition_capacity, source_is_file, source_name
+from stockagent.data.partitioned_parquet import discover_sources
+
+
 import argparse
 from collections.abc import Callable
 import hashlib
@@ -33,10 +41,13 @@ if str(REPO_ROOT) not in sys.path:
 from tqdm import tqdm
 
 from downloader.artifact_io import atomic_write_json, atomic_write_text, sha256_file
+from stockagent.data.working_parquet import write_working_parquet
 from downloader.quality_priority import pending_requests, prioritize_records, quality_attempt
 from downloader.common import (
     SharedRateLimiter,
+    run_source_cli,
     describe_rate_limit,
+    load_env_file,
     resolve_request_interval,
 )
 from downloader.status import download_counts_failure_reason
@@ -46,7 +57,7 @@ from stockagent.data.us_universe import is_us_broker_tradable_security
 try:
     import pyarrow as pa
     import pyarrow.compute as pc
-    import pyarrow.parquet as pq
+    from stockagent.data import parquet_io as pq
 except Exception:  # pragma: no cover - optional runtime dependency guard
     pa = None
     pc = None
@@ -122,6 +133,8 @@ UNAVAILABLE_TRIGGER_TEXTS = (
     "unavailable or delisted",
 )
 YF_DOWNLOAD_HARD_TIMEOUT_SECONDS = int(os.environ.get("YF_DOWNLOAD_HARD_TIMEOUT_SECONDS", "60"))
+# Yahoo's daily chart rejects ranges longer than 100 years (HTTP 422).
+YAHOO_DAILY_MAX_REQUEST_DAYS = 36_500
 _YAHOO_FETCH_INFLIGHT = threading.BoundedSemaphore(64)
 YAHOO_CHART_429_COOLDOWN_SECONDS = float(
     os.environ.get("YAHOO_CHART_429_COOLDOWN_SECONDS", "600")
@@ -188,6 +201,14 @@ def _build_yfinance_rate_limited_session(
     return session
 
 
+def _strict_yfinance_history(yfinance, ticker, **kwargs):
+    debug = getattr(getattr(yfinance, "config", None), "debug", None)
+    if hasattr(debug, "hide_exceptions"):
+        debug.hide_exceptions = False
+        return ticker.history(**kwargs)
+    return ticker.history(**kwargs, raise_errors=True)
+
+
 def _warm_yfinance_session(session: object, limiter: RequestRateLimiter) -> None:
     """Initialize Yahoo cookie/crumb state once before threaded chart reads."""
 
@@ -198,13 +219,13 @@ def _warm_yfinance_session(session: object, limiter: RequestRateLimiter) -> None
     last_error: BaseException | None = None
     for attempt in range(3):
         try:
-            frame = yf.Ticker("2330.TW", session=session).history(
+            frame = _strict_yfinance_history(
+                yf, yf.Ticker("2330.TW", session=session),
                 period="5d",
                 interval="1d",
                 actions=False,
                 auto_adjust=False,
                 timeout=20,
-                raise_errors=True,
             )
             if frame is None or bool(frame.empty):
                 raise RuntimeError("Yahoo session warmup returned no 2330.TW rows")
@@ -504,7 +525,7 @@ def _whitelist_file_path(output_dir: Path) -> Path:
 
 
 def _load_blacklist(path: Path) -> set[str]:
-    if not path.exists():
+    if not path_exists(path):
         return set()
     symbols: set[str] = set()
     with path.open("r", encoding="utf-8") as handle:
@@ -517,7 +538,7 @@ def _load_blacklist(path: Path) -> set[str]:
 
 
 def _load_whitelist(path: Path) -> set[str]:
-    if not path.exists():
+    if not path_exists(path):
         return set()
     symbols: set[str] = set()
     with path.open("r", encoding="utf-8") as handle:
@@ -638,6 +659,7 @@ def _whitelist_symbol(
 
 
 def parse_args() -> argparse.Namespace:
+    load_env_file(REPO_ROOT / ".env", allowed_names=("ALPHAVANTAGE_API_KEY",))
     parser = argparse.ArgumentParser(description="Download Yahoo Finance OHLCV data into asset-specific parquet directories.")
     parser.add_argument(
         "--mode",
@@ -695,6 +717,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--limit", type=int, default=None, help="Only process the first N symbols after filtering.")
     parser.add_argument("--symbols", nargs="+", default=None, help="Override symbols for the selected asset. Values can be codes or Yahoo symbols.")
     parser.add_argument("--symbols-file", default=None, help="Plain-text file with one symbol per line. Overrides default asset presets.")
+    parser.add_argument(
+        "--repair-legacy-crypto-daily", action="store_true",
+        help="Dispatch exact, identity-verified daily recovery intents from the legacy crypto quality queue.",
+    )
     parser.add_argument(
         "--include-tw-delisted",
         action=argparse.BooleanOptionalAction,
@@ -1208,8 +1234,43 @@ def _quarantine_unverified_yahoo_file(
 ) -> Path | None:
     """Atomically preserve an unverified active Yahoo parquet with an audit event."""
 
-    if not original_path.is_file():
+    if not source_is_file(original_path):
         return None
+    from stockagent.data.working_parquet import reference_path
+    from stockagent.data.parquet_lineage import ParquetLineage
+    reference = reference_path(original_path)
+    if reference.is_file():
+        # Quarantine the selector, preserving every immutable payload and its
+        # real byte lineage. This is evidence JSON, never disguised Parquet.
+        with ParquetLineage(original_path) as source:
+            lineage = source.identity
+        quarantine_dir = output_dir / UNVERIFIED_YAHOO_QUARANTINE_DIR
+        quarantine_dir.mkdir(parents=True, exist_ok=True)
+        token = f'{time.time_ns()}.{os.getpid()}'
+        destination = quarantine_dir / f'{original_path.stem}.{lineage["files"][0]["sha256"][:16]}.{token}.source.json'
+        baseline = None
+        if original_path.is_file():
+            baseline = quarantine_dir / f'{original_path.stem}.{token}.preserved.parquet'
+            os.replace(original_path, baseline)
+        os.replace(reference, destination)
+        try:
+            _fsync_directory(original_path.parent)
+            _fsync_directory(quarantine_dir)
+            _append_jsonl_event(quarantine_dir / UNVERIFIED_YAHOO_QUARANTINE_JOURNAL, {
+                'contract':'yahoo_quarantined_working_source_v1',
+                'timestamp_utc':datetime.now(timezone.utc).isoformat(),
+                'code':record.code, 'yahoo_symbol':record.yahoo_symbol,
+                'original_path':str(original_path), 'quarantine_path':str(destination),
+                'source_byte_lineage':lineage,
+                'preserved_baseline':str(baseline) if baseline else None,
+                'precheck_status':precheck_status, 'reason':reason})
+        except BaseException:
+            os.replace(destination, reference)
+            if baseline is not None:
+                os.replace(baseline, original_path)
+            _fsync_directory(original_path.parent)
+            raise
+        return destination
     quarantine_dir = output_dir / UNVERIFIED_YAHOO_QUARANTINE_DIR
     quarantine_dir.mkdir(parents=True, exist_ok=True)
     original_stat = original_path.stat()
@@ -1223,7 +1284,7 @@ def _quarantine_unverified_yahoo_file(
     quarantine_path = quarantine_dir / (
         f"{original_path.stem}.{digest[:16]}.{unique_token}{original_path.suffix}"
     )
-    while quarantine_path.exists():
+    while path_exists(quarantine_path):
         unique_token = f"{time.time_ns()}.{os.getpid()}"
         quarantine_path = quarantine_dir / (
             f"{original_path.stem}.{digest[:16]}.{unique_token}{original_path.suffix}"
@@ -1248,7 +1309,7 @@ def _quarantine_unverified_yahoo_file(
         _append_jsonl_event(journal_path, event)
         _fsync_directory(quarantine_dir)
     except BaseException:
-        if not original_path.exists() and quarantine_path.exists():
+        if not path_exists(original_path) and path_exists(quarantine_path):
             os.replace(quarantine_path, original_path)
             _fsync_directory(original_path.parent)
             _fsync_directory(quarantine_dir)
@@ -1272,70 +1333,43 @@ def _write_feature_parquet_atomic(
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     first_date, last_date = _frame_date_bounds(frame)
-    handle = tempfile.NamedTemporaryFile(
-        prefix=f".{output_path.name}.",
-        suffix=".tmp",
-        dir=output_path.parent,
-        delete=False,
-    )
-    tmp_path = Path(handle.name)
-    handle.close()
-    try:
-        if pa is not None and pq is not None:
-            table = _prepare_arrow_table_for_write(frame)
-            metadata = dict(table.schema.metadata or {})
-            metadata.update(
-                {
-                    PARQUET_META_SOURCE_KEY: str(source).encode("utf-8"),
-                    PARQUET_META_ASSET_CLASS_KEY: asset_class.encode("utf-8"),
-                    PARQUET_META_REQUESTED_END_KEY: requested_end_date.encode("utf-8"),
-                    PARQUET_META_CHECKED_THROUGH_KEY: requested_end_date.encode("utf-8"),
-                    PARQUET_META_WRITE_TS_UTC_KEY: (
-                        datetime.now(timezone.utc)
-                        .replace(microsecond=0)
-                        .isoformat()
-                        .encode("utf-8")
-                    ),
-                }
+    if pa is not None and pq is not None:
+        table = _prepare_arrow_table_for_write(frame)
+        metadata = dict(table.schema.metadata or {})
+        metadata.update(
+            {
+                PARQUET_META_SOURCE_KEY: str(source).encode("utf-8"),
+                PARQUET_META_ASSET_CLASS_KEY: asset_class.encode("utf-8"),
+                PARQUET_META_REQUESTED_END_KEY: requested_end_date.encode("utf-8"),
+                PARQUET_META_CHECKED_THROUGH_KEY: requested_end_date.encode("utf-8"),
+                PARQUET_META_WRITE_TS_UTC_KEY: (
+                    datetime.now(timezone.utc)
+                    .replace(microsecond=0)
+                    .isoformat()
+                    .encode("utf-8")
+                ),
+            }
+        )
+        if source == "yahoo":
+            contract = acquisition_contract(asset_class)
+            metadata[PARQUET_META_ACQUISITION_VERSION_KEY] = str(
+                contract["version"]
+            ).encode("utf-8")
+            metadata[PARQUET_META_ACQUISITION_FINGERPRINT_KEY] = str(
+                contract["fingerprint"]
+            ).encode("utf-8")
+        if requested_start_date is not None:
+            metadata[PARQUET_META_REQUESTED_START_KEY] = requested_start_date.encode(
+                "utf-8"
             )
-            if source == "yahoo":
-                contract = acquisition_contract(asset_class)
-                metadata[PARQUET_META_ACQUISITION_VERSION_KEY] = str(
-                    contract["version"]
-                ).encode("utf-8")
-                metadata[PARQUET_META_ACQUISITION_FINGERPRINT_KEY] = str(
-                    contract["fingerprint"]
-                ).encode("utf-8")
-            if requested_start_date is not None:
-                metadata[PARQUET_META_REQUESTED_START_KEY] = requested_start_date.encode(
-                    "utf-8"
-                )
-            if first_date is not None:
-                metadata[PARQUET_META_FIRST_DATE_KEY] = first_date.encode("utf-8")
-            if last_date is not None:
-                metadata[PARQUET_META_LAST_DATE_KEY] = last_date.encode("utf-8")
-            table = table.replace_schema_metadata(metadata)
-            pq.write_table(
-                table,
-                tmp_path,
-                compression="snappy",
-                use_dictionary=True,
-                write_statistics=True,
-                row_group_size=128_000,
-                coerce_timestamps="us",
-                allow_truncated_timestamps=True,
-            )
-        else:
-            raise RuntimeError("writing parquet requires pyarrow")
-        _fsync_file(tmp_path)
-        os.replace(tmp_path, output_path)
-        _fsync_directory(output_path.parent)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+        if first_date is not None:
+            metadata[PARQUET_META_FIRST_DATE_KEY] = first_date.encode("utf-8")
+        if last_date is not None:
+            metadata[PARQUET_META_LAST_DATE_KEY] = last_date.encode("utf-8")
+        table = table.replace_schema_metadata(metadata)
+        write_working_parquet(output_path, table)
+    else:
+        raise RuntimeError("writing parquet requires pyarrow")
     return first_date, last_date
 
 
@@ -1678,6 +1712,7 @@ def _download_yahoo_chart_frame(
     interval: str,
     timeout: int = 20,
     session: object | None = None,
+    verify_crypto_identity: bool = False,
 ) -> object:
     _require_polars()
     period1 = _unix_seconds_for_date_key(start_date)
@@ -1725,7 +1760,13 @@ def _download_yahoo_chart_frame(
     if not result:
         return _empty_feature_frame()
 
-    exchange_tz = _chart_exchange_timezone(result.get("meta"))
+    meta = result.get("meta") or {}
+    if verify_crypto_identity and (
+        not isinstance(meta, dict) or meta.get("symbol") != symbol or meta.get("instrumentType") != "CRYPTOCURRENCY"
+        or meta.get("currency") != "USD" or meta.get("dataGranularity") != interval
+    ):
+        raise ValueError("Yahoo chart identity, currency or interval differs")
+    exchange_tz = _chart_exchange_timezone(meta)
     normalize_daily = interval == "1d"
     timestamps = list(result.get("timestamp") or [])
     indicators = result.get("indicators") or {}
@@ -1808,15 +1849,15 @@ def _download_yfinance_frame(
     # ``yf.download`` logs per-symbol failures and collapses both a genuine
     # no-history result and a provider rate-limit failure to an empty frame.
     # The strict TW fallback must distinguish those outcomes, so use the
-    # single-symbol history API with raise_errors=True.
-    frame = yf.Ticker(symbol, session=session).history(
+    # single-symbol history API with errors surfaced on the installed version.
+    frame = _strict_yfinance_history(
+        yf, yf.Ticker(symbol, session=session),
         start=start_date,
         end=end_date_exclusive,
         interval=interval,
         actions=True,
         auto_adjust=False,
         timeout=timeout,
-        raise_errors=True,
     )
     if frame is None or bool(frame.empty):
         return _empty_feature_frame()
@@ -1951,13 +1992,13 @@ def _load_tw_delisted_symbols_from_parquet(
     records: list[SymbolRecord] = []
     seen: set[tuple[str, str]] = set()
     for path, venue in specs:
-        if not path.is_file():
+        if not source_is_file(path):
             continue
         try:
             schema_names = set(pq.read_schema(path).names) if pq is not None else set()
             if not {"symbol", "company_name"} <= schema_names:
                 continue
-            frame = pl.read_parquet(path, columns=["symbol", "company_name"])
+            frame = read_source_parquet(path, columns=["symbol", "company_name"])
         except Exception as exc:
             print(f"[symbols] failed to read official delisted parquet {path}: {exc}")
             continue
@@ -2258,9 +2299,22 @@ def _captured_indicates_unavailable(captured: str) -> bool:
     return any(trigger in captured for trigger in UNAVAILABLE_TRIGGER_TEXTS)
 
 
+def _history_request_windows(start: str, end_exclusive: str, interval: str):
+    """Cover the original range with disjoint, longest supported daily requests."""
+    left = _parse_date(start).date()
+    right = _parse_date(end_exclusive).date()
+    if interval != "1d" or (right - left).days <= YAHOO_DAILY_MAX_REQUEST_DAYS:
+        yield start, end_exclusive
+        return
+    while right > left:
+        boundary = max(left, right - timedelta(days=YAHOO_DAILY_MAX_REQUEST_DAYS))
+        yield boundary.isoformat(), right.isoformat()
+        right = boundary
+
+
 def _load_tw_symbols_from_local_manifest() -> list[SymbolRecord]:
     manifest_path = Path("data_parquet") / "symbols.csv"
-    if not manifest_path.exists():
+    if not path_exists(manifest_path):
         return []
 
     frame = _read_csv_frame(manifest_path)
@@ -2287,14 +2341,14 @@ def _load_tw_symbols_from_local_manifest() -> list[SymbolRecord]:
 
 def _load_tw_symbols_from_local_parquet() -> list[SymbolRecord]:
     data_dir = Path("data_parquet")
-    if not data_dir.exists():
+    if not path_exists(data_dir):
         return []
 
     records: list[SymbolRecord] = []
     seen_codes: set[str] = set()
     suffix = "_features.parquet"
     for output_path in sorted(data_dir.glob(f"*{suffix}")):
-        code = output_path.name[: -len(suffix)].strip().upper()
+        code = source_name(output_path)[: -len(suffix)].strip().upper()
         if not code or code in seen_codes or not TW_GENERIC_CODE_PATTERN.fullmatch(code):
             continue
         record = SymbolRecord(
@@ -2483,7 +2537,7 @@ def _load_symbols_from_file(asset_class: str, file_path: str) -> list[SymbolReco
 
 
 def _load_cached_symbols_from_manifest(manifest_path: Path, asset_class: str) -> list[SymbolRecord]:
-    if not manifest_path.exists():
+    if not path_exists(manifest_path):
         return []
 
     try:
@@ -2507,7 +2561,7 @@ def _load_cached_symbols_from_manifest(manifest_path: Path, asset_class: str) ->
 
 
 def _load_cached_symbols_from_whitelist(whitelist_path: Path, asset_class: str) -> list[SymbolRecord]:
-    if not whitelist_path.exists():
+    if not path_exists(whitelist_path):
         return []
 
     records: list[SymbolRecord] = []
@@ -2538,11 +2592,11 @@ def _load_local_tracked_records(asset_class: str, output_dir: Path, cached: list
     records: list[SymbolRecord] = []
     seen_codes: set[str] = set()
 
-    for output_path in output_dir.glob("*_features.parquet"):
+    for output_path in discover_sources(output_dir, '*_features.parquet'):
         suffix = "_features.parquet"
-        if not output_path.name.endswith(suffix):
+        if not source_name(output_path).endswith(suffix):
             continue
-        code = output_path.name[: -len(suffix)].strip().upper()
+        code = source_name(output_path)[: -len(suffix)].strip().upper()
         if not code or code in seen_codes:
             continue
         cached_record = by_code.get(code)
@@ -2604,13 +2658,13 @@ def _resolve_cached_manifest(output_dir: Path, asset_class: str) -> list[SymbolR
 
 def _asset_output_is_bootstrap_empty(output_dir: Path) -> bool:
     manifest_path = output_dir / "symbols.csv"
-    if manifest_path.exists():
+    if path_exists(manifest_path):
         return False
-    if any(output_dir.glob("*_features.parquet")):
+    if any(discover_sources(output_dir, '*_features.parquet')):
         return False
-    if _blacklist_file_path(output_dir).exists():
+    if path_exists(_blacklist_file_path(output_dir)):
         return False
-    if _whitelist_file_path(output_dir).exists():
+    if path_exists(_whitelist_file_path(output_dir)):
         return False
     return True
 
@@ -3352,10 +3406,10 @@ def _download_symbol(
             market=record.market,
             status=_skip_status_for_unavailable_record(record),
             rows=0,
-            output_path=str(output_path) if output_path.exists() else None,
+            output_path=str(output_path) if path_exists(output_path) else None,
             message="All candidate Yahoo symbols are in blacklist.",
         )
-    if output_path.exists() and not refresh:
+    if path_exists(output_path) and not refresh:
         if merge_existing:
             pass
         else:
@@ -3399,7 +3453,7 @@ def _download_symbol(
 
     existing_frame: object | None = None
     existing_requested_start_date: str | None = None
-    if output_path.exists() and merge_existing:
+    if path_exists(output_path) and merge_existing:
         try:
             existing_requested_start_date = _load_existing_file_info(
                 output_path
@@ -3422,7 +3476,7 @@ def _download_symbol(
                 )
         except Exception as exc:
             existing_frame = None
-            print(f"[download] merge-existing read failed for {output_path.name}: {exc}")
+            print(f"[download] merge-existing read failed for {source_name(output_path)}: {exc}")
 
     yf_interval = YF_CRYPTO_INTRADAY_INTERVAL if asset_class == "crypto" else "1d"
     effective_start_date = start_date
@@ -3438,21 +3492,22 @@ def _download_symbol(
     period_end_exclusive = (_parse_date(end_date) + timedelta(days=1)).strftime("%Y-%m-%d")
     last_error: str | None = None
     for candidate_symbol in candidates_to_try:
+        successful_windows = {}
         for attempt in range(retries + 1):
             if remaining_budget() <= 0:
                 return timed_out_result()
             try:
                 bare_chart_rate_limit_error: BaseException | None = None
 
-                def _download_frame(symbol: str = candidate_symbol) -> object:
+                def _download_frame(window_start: str, window_end: str, symbol: str = candidate_symbol) -> object:
                     nonlocal bare_chart_rate_limit_error
                     def session_chart() -> object:
                         require_budget()
                         if yfinance_session is not None:
                             return _download_yahoo_chart_frame(
                                 symbol=symbol,
-                                start_date=effective_start_date,
-                                end_date_exclusive=period_end_exclusive,
+                                start_date=window_start,
+                                end_date_exclusive=window_end,
                                 interval=yf_interval,
                                 timeout=20,
                                 session=yfinance_session,
@@ -3462,8 +3517,8 @@ def _download_symbol(
                         require_budget()
                         return _download_yfinance_frame(
                             symbol=symbol,
-                            start_date=effective_start_date,
-                            end_date_exclusive=period_end_exclusive,
+                            start_date=window_start,
+                            end_date_exclusive=window_end,
                             interval=yf_interval,
                             timeout=20,
                             session=yfinance_session,
@@ -3483,8 +3538,8 @@ def _download_symbol(
                     try:
                         return _download_yahoo_chart_frame(
                             symbol=symbol,
-                            start_date=effective_start_date,
-                            end_date_exclusive=period_end_exclusive,
+                            start_date=window_start,
+                            end_date_exclusive=window_end,
                             interval=yf_interval,
                             timeout=20,
                         )
@@ -3510,43 +3565,47 @@ def _download_symbol(
                 # stalls. Do not use redirect_stdout/redirect_stderr here:
                 # those mutate process-global streams and are unsafe across
                 # concurrent symbol threads.
-                frame = _fetch_with_hard_timeout(
-                    _download_frame,
-                    timeout=min(
-                        YF_DOWNLOAD_HARD_TIMEOUT_SECONDS,
-                        remaining_budget(),
-                    ),
+                frames = []
+                for window_start, window_end in _history_request_windows(
+                    effective_start_date, period_end_exclusive, yf_interval,
+                ):
+                    window = window_start, window_end
+                    if window in successful_windows:
+                        frames.append(successful_windows[window])
+                        continue
+                    try:
+                        frame = _fetch_with_hard_timeout(
+                            lambda left=window_start, right=window_end: _download_frame(left, right),
+                            timeout=min(YF_DOWNLOAD_HARD_TIMEOUT_SECONDS, remaining_budget()),
+                        )
+                    except Exception as exc:
+                        if frames and _captured_indicates_unavailable(str(exc).lower()):
+                            # One range proved the symbol exists. An ambiguous
+                            # absence in another cannot blacklist it or validate
+                            # the requested historical range.
+                            raise RuntimeError(f"Yahoo history window {window_start}..{window_end} unverified") from exc
+                        raise
+                    if source_page_observer is not None:
+                        source_page_observer()
+                    require_budget()
+                    if frame is not None and not frame.is_empty():
+                        successful_windows[window] = frame
+                        frames.append(frame)
+                frame = (
+                    pl.concat(frames, how="diagonal_relaxed") if len(frames) > 1
+                    else frames[0] if frames else _empty_feature_frame()
                 )
-                if source_page_observer is not None:
-                    source_page_observer()
-                require_budget()
                 normalized = _normalize_download_frame(
                     frame,
                     keep_zero_volume=asset_class != "forex",
                     daily=asset_class != "crypto",
                 )
-                captured = ""
-                captured_rate_limit = any(
-                    marker in captured
-                    for marker in ("too many requests", "rate limited", "rate limit")
-                )
-                if captured_rate_limit:
-                    if request_rate_limiter is not None:
-                        request_rate_limiter.defer(5.0)
-                    raise RuntimeError("Yahoo Too Many Requests from fallback route")
                 if (
                     yfinance_session is None
                     and bare_chart_rate_limit_error is not None
-                    and (
-                        normalized.is_empty()
-                        or _captured_indicates_unavailable(captured)
-                    )
+                    and normalized.is_empty()
                 ):
                     raise bare_chart_rate_limit_error
-                if _captured_indicates_unavailable(captured):
-                    _blacklist_symbol(candidate_symbol, blacklist_symbols, blacklist_path, blacklist_lock)
-                    last_error = f"{candidate_symbol}: unavailable or delisted"
-                    break
                 if normalized.is_empty():
                     if asset_class == "tw_stocks" and record.market == "tw_delisted":
                         _blacklist_symbol(
@@ -3683,7 +3742,7 @@ def _write_symbol_manifest(
 
 def _load_symbols_from_manifest_csv(manifest_path: Path, asset_class: str) -> list[SymbolRecord]:
     """Read a symbols.csv written by _write_symbol_manifest(). No pattern filter; works for all asset classes."""
-    if not manifest_path.exists():
+    if not path_exists(manifest_path):
         return []
     try:
         frame = _read_csv_frame(manifest_path)
@@ -3742,7 +3801,7 @@ def _write_download_artifacts(
     ]
     report_rows = [asdict(result) for result in results]
     report_frame = _report_frame_from_rows(report_rows, report_columns)
-    if manifest_codes is not None and report_path.is_file():
+    if manifest_codes is not None and source_is_file(report_path):
         try:
             # Security identifiers are strings: inferring 0050 as integer 50
             # silently drops a valid ETF when filtering the preserved rows.
@@ -3793,16 +3852,17 @@ def _write_download_artifacts(
 
 
 def _resolve_asset_output_dir(args: argparse.Namespace, asset_class: str) -> Path:
-    if args.output_dir:
+    explicit_output = getattr(args, "output_dir", None)
+    if explicit_output:
         if args.asset == "all":
             raise ValueError("--output-dir cannot be combined with --asset all. Use --output-root instead.")
-        return Path(args.output_dir)
+        return Path(explicit_output)
     output = Path(args.output_root) / asset_class
     return output / "1m" if asset_class == "crypto" else output
 
 
 def _load_existing_file_info(output_path: Path) -> ExistingFileInfo:
-    if not output_path.exists():
+    if not path_exists(output_path):
         return ExistingFileInfo(None, None, "missing", set())
 
     pyarrow_info = _load_existing_file_info_pyarrow(output_path)
@@ -3847,7 +3907,7 @@ def _summarize_post_repair_coverage(
         if check.status == "broken" or check.first_date is None:
             continue
         terminal_result = terminal_results.get(check.record.code)
-        if terminal_result is not None and not check.output_path.is_file():
+        if terminal_result is not None and not source_is_file(check.output_path):
             # A terminal refresh may quarantine an unverified legacy parquet.
             # Do not keep reporting its precheck dates after it left the active
             # input root. A valid existing history that remains active still
@@ -3913,7 +3973,7 @@ def _resolve_repair_plan(
         reason: str,
     ) -> RepairCheck:
         quarantined: Path | None = None
-        if output_path.exists():
+        if path_exists(output_path):
             try:
                 quarantined = _quarantine_unverified_yahoo_file(
                     output_dir=output_dir,
@@ -4356,14 +4416,29 @@ def _run_parallel_symbol_downloads(
 
 
 def _preserve_quality_original(original: Path, output_dir: Path) -> None:
-    if original.is_file():
+    if source_is_file(original):
+        from stockagent.data.partitioned_parquet import resolve_source
+        from stockagent.data.working_parquet import reference_path
+        if reference_path(original).is_file():
+            from stockagent.data.parquet_lineage import ParquetLineage
+            with ParquetLineage(original) as source:
+                lineage = source.identity
+            evidence_dir = output_dir / '_quality_evidence' / lineage['files'][0]['sha256']
+            evidence_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(evidence_dir / 'receipt.json', {
+                'contract':'yahoo_quality_working_source_preservation_v1',
+                'source_path':str(resolve_source(original)),
+                'reference':json.loads(reference_path(original).read_bytes()),
+                'source_byte_lineage':lineage,
+                'observation_is_not_valid_price_proof':True})
+            return
         # Preserve exact damaged/legacy bytes before a repair can rebuild an
         # incompatible grain. A repeated attempt reuses the same hash object.
         digest = sha256_file(original)
         evidence_dir = output_dir / '_quality_evidence' / digest
         evidence_dir.mkdir(parents=True, exist_ok=True)
         archived = evidence_dir / original.name
-        if not archived.exists():
+        if not path_exists(archived):
             shutil.copyfile(original, archived)
         if sha256_file(archived) != digest:
             raise RuntimeError('quality source preservation failed; no source overwrite allowed')
@@ -4372,6 +4447,163 @@ def _preserve_quality_original(original: Path, output_dir: Path) -> None:
             'original_name': original.name, 'sha256': digest,
             'bytes': archived.stat().st_size,
             'observation_is_not_valid_price_proof': True})
+
+
+def _recover_legacy_crypto_daily(args: argparse.Namespace) -> dict:
+    """Repair exact legacy day tables through the existing Yahoo quality queue."""
+    from downloader.artifact_io import atomic_write_bytes
+    from downloader.dataset_lock import exclusive_dataset_lock
+    from downloader.quality_priority import MAX_ATTEMPTS, load_plan
+    from stockagent.data.partitioned_parquet import ParquetSource
+    from stockagent.data.working_parquet import (
+        SourceWorkingCapacityDeferred, reference_path, require_source_acquisition_capacity, store_table,
+    )
+
+    if args.mode != "repair" or args.asset != "crypto" or args.output_dir is not None:
+        raise ValueError("legacy daily recovery requires --mode repair --asset crypto and the registered output root")
+    start = date.fromisoformat(args.start_date)
+    end = min(date.fromisoformat(args.end_date), datetime.now(timezone.utc).date() - timedelta(days=1))
+    if end < start:
+        raise ValueError("legacy daily recovery requires an elapsed UTC date range")
+
+    output_dir = Path(args.output_root) / "crypto"
+    plan_path = output_dir / "quality_priority_requests.json"
+    report = {"contract": "yahoo_legacy_crypto_daily_recovery_v1", "provider_calls": 0, "results": []}
+    with exclusive_dataset_lock(output_dir / ".quality_priority.lock", provider="yahoo",
+                                timeout_seconds=0, storage_maintenance=False):
+        plan = load_plan(output_dir)
+        now = datetime.now(timezone.utc)
+        selected = [row for row in plan["requests"] if row.get("state") in {
+                    "legacy_daily_ready", "legacy_daily_retryable"}
+                    and row.get("attempts", 0) < MAX_ATTEMPTS
+                    and datetime.fromisoformat(row["expires_at_utc"]) > now]
+        if len({row["code"] for row in selected}) != len(selected):
+            raise ValueError("multiple eligible recovery aliases for the same legacy crypto file")
+        session = None
+        for row in selected:
+            intent = row.get("legacy_daily_recovery")
+            if not isinstance(intent, dict):
+                raise ValueError("missing legacy daily recovery intent")
+            code = row["code"]
+            alias = str(intent.get("yahoo_symbol", ""))
+            original_sha = str(intent.get("damaged_sha256", ""))
+            proof_sha = str(intent.get("asset_identity_sha256", ""))
+            if (row["reason"] != "structural_integrity_failure" or intent.get("interval") != "1d"
+                    or not re.fullmatch(r"[A-Z0-9]{2,20}USD", code)
+                    or not re.fullmatch(r"[A-Z0-9]{2,28}-USD", alias)
+                    or any(not re.fullmatch(r"[a-f0-9]{64}", digest) for digest in (original_sha, proof_sha))):
+                raise ValueError("invalid legacy crypto daily identity or grain")
+            path = output_dir / f"{code}_features.parquet"
+            identity = {"contract": report["contract"], "provider": "yahoo", "interval": "1d",
+                        "yahoo_symbol": alias, "damaged_sha256": original_sha, "asset_identity_sha256": proof_sha}
+            observation = {"code": code, "yahoo_symbol": alias, "interval": "1d",
+                           "requested_start": start.isoformat(), "requested_end": end.isoformat()}
+            call_made = False
+
+            def verify_original() -> None:
+                if path.is_symlink() or not path.is_file() or sha256_file(path) != original_sha:
+                    raise ValueError("original legacy crypto bytes differ from the recovery intent")
+
+            try:
+                verify_original()
+                ref = reference_path(path)
+                if ref.is_file():
+                    record = json.loads(ref.read_bytes())
+                    if record.get("source_identity") != identity:
+                        raise ValueError("legacy crypto working reference belongs to a different publication")
+                    # The writer may have completed before its queue receipt.
+                    # Reuse the exact sealed result without another chart call.
+                    with ParquetSource(path) as saved:
+                        table = saved.read()
+                    observation["reused_existing_generation"] = True
+                else:
+                    require_source_acquisition_capacity(output_dir)
+                    if session is None:
+                        session = _build_yfinance_rate_limited_session(RequestRateLimiter(args.request_interval))
+                    call_made = True
+                    report["provider_calls"] += 1
+                    raw_frame = _download_yahoo_chart_frame(
+                        symbol=alias, start_date=start.isoformat(),
+                        end_date_exclusive=(end + timedelta(days=1)).isoformat(), interval="1d",
+                        session=session, verify_crypto_identity=True,
+                    )
+                    frame = _normalize_download_frame(raw_frame, daily=True)
+                    if not frame.is_empty():
+                        if not REPAIR_REQUIRED_COLUMNS.issubset(frame.columns):
+                            missing = sorted(REPAIR_REQUIRED_COLUMNS - set(frame.columns))
+                            raise ValueError(f"Yahoo daily source missing columns: {missing}")
+                        observation["returned_first_date"], observation["returned_last_date"] = _frame_date_bounds(frame)
+                        # The chart can append a current quote beyond period2.
+                        # Only complete UTC dates in the requested window can
+                        # become rows of this historical daily generation.
+                        window = frame.filter(pl.col("date").dt.date().is_between(start, end))
+                        observation["out_of_window_rows"] = frame.height - window.height
+                        frame = window
+                    if frame.is_empty():
+                        row["state"] = "waiting_verified_backup"
+                        observation["source_status"] = "no_daily_rows"
+                        table = None
+                    else:
+                        first, last = _frame_date_bounds(frame)
+                        if first is None or last is None:
+                            raise ValueError("Yahoo daily source date bounds unavailable after window filtering")
+                        prices = [pl.col(column) for column in ("open", "max", "min", "close", "adjclose")]
+                        invalid = [~price.is_finite().fill_null(False) | (price <= 0) for price in prices]
+                        volume = pl.col("Trading_Volume")
+                        invalid.extend((pl.col("max") < pl.max_horizontal("open", "min", "close"),
+                                        pl.col("min") > pl.min_horizontal("open", "close"),
+                                        (~volume.is_finite() | (volume < 0)).fill_null(False)))
+                        if frame.select(pl.any_horizontal(invalid).any()).item():
+                            raise ValueError("Yahoo daily source failed OHLCV validation")
+                        _preserve_quality_original(path, output_dir)
+                        table = _prepare_arrow_table_for_write(frame)
+                        table = table.replace_schema_metadata({
+                            PARQUET_META_SOURCE_KEY: b"yahoo", PARQUET_META_ASSET_CLASS_KEY: b"crypto",
+                            PARQUET_META_REQUESTED_START_KEY: start.isoformat().encode(),
+                            PARQUET_META_REQUESTED_END_KEY: end.isoformat().encode(),
+                            PARQUET_META_CHECKED_THROUGH_KEY: end.isoformat().encode(),
+                            PARQUET_META_FIRST_DATE_KEY: first.encode(), PARQUET_META_LAST_DATE_KEY: last.encode(),
+                            PARQUET_META_WRITE_TS_UTC_KEY: datetime.now(timezone.utc).isoformat().encode(),
+                            b"stockagent.yahoo_interval": b"1d", b"stockagent.yahoo_symbol": alias.encode(),
+                        })
+                        store_table(path, table, source_identity=identity, before_commit=verify_original)
+                        with ParquetSource(path) as saved:
+                            if not saved.read().equals(table, check_metadata=True):
+                                raise ValueError("legacy crypto daily generation readback differs")
+                if table is not None:
+                    metadata = table.schema.metadata
+                    observation.update(source_status="daily_history_readback_verified", rows=table.num_rows,
+                                       requested_start=metadata[PARQUET_META_REQUESTED_START_KEY].decode(),
+                                       requested_end=metadata[PARQUET_META_REQUESTED_END_KEY].decode(),
+                                       first_date=metadata[PARQUET_META_FIRST_DATE_KEY].decode(),
+                                       last_date=metadata[PARQUET_META_LAST_DATE_KEY].decode(),
+                                       source_sha256=json.loads(ref.read_bytes())["source_sha256"])
+                    row["state"] = "daily_history_readback_verified"
+            except SourceWorkingCapacityDeferred:
+                observation["source_status"] = "capacity_deferred"
+                report["results"].append(observation)
+                break
+            except HTTPError as error:
+                observation.update(source_status="source_unavailable" if error.code == 404 else "http_error",
+                                   http_status=error.code)
+                row["state"] = "waiting_verified_backup" if error.code == 404 else "legacy_daily_retryable"
+            except (OSError, RuntimeError, KeyError, TypeError, ValueError) as error:
+                observation.update(source_status="verification_deferred", error_type=type(error).__name__,
+                                   message=str(error)[:220])
+                row["state"] = "waiting_verified_backup"
+            if call_made:
+                row["attempts"] = row.get("attempts", 0) + 1
+            if row["state"] == "legacy_daily_retryable" and row["attempts"] >= MAX_ATTEMPTS:
+                row["state"] = "retry_exhausted"
+            observation.update(observed_at_utc=datetime.now(timezone.utc).isoformat(),
+                               provider_calls=int(call_made), state=row["state"])
+            row.setdefault("history", []).append(observation)
+            atomic_write_bytes(plan_path, (json.dumps(plan, ensure_ascii=False, indent=2) + "\n").encode(),
+                               durable=True, mode=0o600)
+            report["results"].append(observation)
+            if observation.get("http_status") in {401, 403, 429}:
+                break
+    return report
 
 
 def _transform_repair_result(
@@ -4398,7 +4630,7 @@ def _transform_repair_result(
         result.status = "not_found"
         terminal_unavailable = True
 
-    if check.status == "historical_head_extension" and check.output_path.is_file():
+    if check.status == "historical_head_extension" and source_is_file(check.output_path):
         # A 1900-start retry failing does not invalidate already captured
         # 2000+ observations, particularly for delisted symbols.  Keep their
         # rows in the persisted report and distinguish a missing *extension*
@@ -4709,9 +4941,10 @@ def _download_asset_class(asset_class: str, args: argparse.Namespace) -> dict[st
 
 def _run_one_asset(asset_class: str, args: argparse.Namespace) -> tuple[str, dict[str, int], float]:
     started = time.perf_counter()
+    output_dir = _resolve_asset_output_dir(args, asset_class)
+    require_source_acquisition_capacity(output_dir)
     print(f"[{args.mode}] asset={asset_class} start={args.start_date} end={args.end_date}")
     if _is_incremental_mode(args):
-        output_dir = _resolve_asset_output_dir(args, asset_class)
         if _asset_output_is_bootstrap_empty(output_dir):
             print(f"[{_mode_label(args)}] asset={asset_class} bootstrap empty output; switching to download mode")
             download_args = argparse.Namespace(**vars(args))
@@ -4723,6 +4956,12 @@ def _run_one_asset(asset_class: str, args: argparse.Namespace) -> tuple[str, dic
         counts = _repair_asset_class(asset_class, args)
     else:
         counts = _download_asset_class(asset_class, args)
+    from stockagent.data.working_parquet import migrate_existing_tables
+    migration = migrate_existing_tables(discover_sources(output_dir),
+        source_identity={'provider':'yahoo','asset_class':asset_class,'contract':'local_working_migration_v1'})
+    if migration['migrated'] or migration['issues']:
+        print(json.dumps({'event':'local_storage_migration','provider':'yahoo','asset_class':asset_class,
+            'provider_calls':0,'migrated':len(migration['migrated']),'issues':len(migration['issues'])}),flush=True)
     elapsed = time.perf_counter() - started
     print(f"[{args.mode}] completed asset={asset_class} elapsed_seconds={elapsed:.3f} status_counts={counts}")
     return asset_class, counts, elapsed
@@ -4747,6 +4986,13 @@ def _run_with_workspace_guard(args: argparse.Namespace) -> None:
         args.request_interval,
     )
     print(f"[yahoo] {describe_rate_limit('yahoo_finance', args.request_interval)}")
+    if getattr(args, "repair_legacy_crypto_daily", False):
+        report = _recover_legacy_crypto_daily(args)
+        print(json.dumps(report, ensure_ascii=False))
+        if args.fail_on_any_error and any(row["source_status"] != "daily_history_readback_verified"
+                                          for row in report["results"]):
+            raise SystemExit(1)
+        return
     asset_classes = list(ASSET_CLASSES) if args.asset == "all" else [args.asset]
     summaries: dict[str, dict[str, int]] = {}
     asset_elapsed_seconds: dict[str, float] = {}
@@ -4801,6 +5047,17 @@ def _run_with_workspace_guard(args: argparse.Namespace) -> None:
         }
         if getattr(args, "run_id", None):
             source_summary["run_id"] = str(args.run_id)
+        if args.mode == "daily-update":
+            report = _resolve_asset_output_dir(args, asset_class) / "download_report.csv"
+            if report.is_file():
+                try:
+                    stored = _read_csv_frame(report)
+                    if {"output_path", "last_date"} <= set(stored.columns):
+                        source_summary["observed_last_date"] = stored.filter(
+                            (pl.col("output_path") != "") & (pl.col("last_date") != "")
+                        ).get_column("last_date").max()
+                except (OSError, pl.exceptions.PolarsError):
+                    source_summary["observed_last_date"] = None
         atomic_write_json(
             summary_path.with_name(f"{summary_path.stem}.{asset_class}.json"),
             source_summary,
@@ -4825,4 +5082,4 @@ def _run_with_workspace_guard(args: argparse.Namespace) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run_source_cli(main))

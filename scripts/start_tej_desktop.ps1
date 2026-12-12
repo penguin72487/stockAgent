@@ -39,6 +39,66 @@ function Same-Session($a,$b) {
     }
     return $true
 }
+function Menu-RestoreAllowed([string[]]$books,[string]$owned,[bool]$ready,
+                             [int]$dialogs,[int]$addinProcesses,[bool]$menuExists) {
+    # A COM-created Excel can omit its registered XLA startup menu. Only the
+    # explicitly owned acquisition workbook permits restoring that installed
+    # vendor menu; never install a downloaded add-in or lower macro security.
+    return $books.Count -eq 1 -and $books[0] -ceq $owned -and $ready -and
+        $dialogs -eq 0 -and $addinProcesses -eq 0 -and $menuExists
+}
+function External-LinkNoticeMatches([string]$title,[string[]]$texts,[string[]]$buttons) {
+    return $title -ceq 'Microsoft Excel Security Notice' -and
+        @($texts|Where-Object{$_ -ceq 'Microsoft Office has identified a potential security concern.'}).Count -eq 1 -and
+        @($texts|Where-Object{$_ -clike 'Automatic update of links has been disabled.*'}).Count -eq 1 -and
+        @($buttons|Where-Object{$_ -ceq 'Disable'}).Count -eq 1 -and
+        @($buttons|Where-Object{$_ -ceq 'Enable'}).Count -eq 1 -and
+        @($buttons|Where-Object{$_ -cnotin @('Disable','Enable','Context help','Close')}).Count -eq 0
+}
+function Disable-OwnedExternalLinkNotice($proof,[string]$workbook) {
+    # Disabling link updates grants no external content or macro permission.
+    # COM can be blocked by this modal; bind the visible owner by exact title,
+    # class and interactive Excel process before touching this one dialog.
+    $captions=@(([IO.Path]::GetFileNameWithoutExtension($workbook)+' - Excel'),
+                ([IO.Path]::GetFileName($workbook)+' - Excel'))
+    $roots=@([Windows.Automation.AutomationElement]::RootElement.FindAll(
+        [Windows.Automation.TreeScope]::Children,[Windows.Automation.Condition]::TrueCondition)|
+        Where-Object{$_.Current.ClassName -ceq 'XLMAIN' -and $_.Current.Name -cin $captions})
+    $proof.external_link_observation=@{owned_roots=$roots.Count;notice_matched=$false}
+    if($roots.Count -ne 1){return}
+    $owner=$roots[0];$process=Get-Process -Id $owner.Current.ProcessId -ErrorAction Stop
+    $proof.external_link_observation.process=$process.ProcessName
+    $proof.external_link_observation.session_matches=($process.SessionId -eq $WindowsSessionId)
+    if($process.ProcessName -cne 'EXCEL' -or $process.SessionId -ne $WindowsSessionId){return}
+    $dialogs=@($owner.FindAll([Windows.Automation.TreeScope]::Descendants,
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [Windows.Automation.ControlType]::Window))|Where-Object{
+                $_.Current.Name -ceq 'Microsoft Excel Security Notice' -and $_.Current.NativeWindowHandle -gt 0})
+    if($dialogs.Count -ne 1){return}
+    $proof.external_link_observation.dialogs=$dialogs.Count
+    $dialog=$dialogs[0]
+    $proof.external_link_observation.dialog_process_matches=($dialog.Current.ProcessId -eq $process.Id)
+    $proof.external_link_observation.dialog_enabled=$dialog.Current.IsEnabled
+    if($dialog.Current.ProcessId -ne $process.Id -or -not $dialog.Current.IsEnabled){return}
+    $texts=@($dialog.FindAll([Windows.Automation.TreeScope]::Descendants,
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [Windows.Automation.ControlType]::Text))|ForEach-Object{$_.Current.Name})
+    $buttons=@($dialog.FindAll([Windows.Automation.TreeScope]::Descendants,
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [Windows.Automation.ControlType]::Button)))
+    $matched=External-LinkNoticeMatches $dialog.Current.Name $texts @($buttons|ForEach-Object{$_.Current.Name})
+    $proof.external_link_observation.text_count=$texts.Count
+    $proof.external_link_observation.button_names=@($buttons|ForEach-Object{$_.Current.Name})
+    $proof.external_link_observation.notice_matched=[bool]$matched
+    if(-not $matched){return}
+    $disable=@($buttons|Where-Object{$_.Current.Name -ceq 'Disable' -and $_.Current.IsEnabled})
+    if($disable.Count -ne 1){return}
+    $proof.external_link_notice=@{contract='owned_exact_excel_disable_external_links_v1';
+        action='Disable';excel_pid=$process.Id;dialog_handle=$dialog.Current.NativeWindowHandle;
+        external_content_enabled=$false;macro_security_changed=$false;provider_queries_sent=0}
+    [IO.File]::WriteAllText($Output+'.disable-links.intent.json',($proof.external_link_notice|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))
+    $disable[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
 function Launcher-RetryBasis($previous,$old,$proof,[string]$workbook,[DateTime]$now,
                             [bool]$addinAbsent,[bool]$excelReady) {
     # An absent result is NOT proof of an unsent launch. The explicit desktop
@@ -85,6 +145,7 @@ try {
             })
         }
         $forms=Owned-Forms
+        Disable-OwnedExternalLinkNotice $proof $OwnedWorkbook
         try{$excel=[Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application')}catch{$excel=$null}
         if($null -eq $excel){$excel=New-Object -ComObject Excel.Application;$excel.Visible=$true;$proof.excel_created=$true}
         foreach($candidate in $excel.Workbooks) {
@@ -120,6 +181,32 @@ try {
                 }
             }
             $book.Activate()
+            # An existing automation Excel is often hidden after reboot. Its
+            # ribbon and XLA menu cannot be assumed ready from COM readiness.
+            $menu=Join-Path $env:SystemDrive 'TejPro\TEJ Smart Wizard\excel03menu.xla'
+            $menuBooks=@($excel.Workbooks|ForEach-Object{$_.FullName})
+            $menuDialogs=[TejBridgeNative]::Dialogs([long]$book.Windows.Item(1).Hwnd).Length
+            $menuProcesses=@(Get-Process -Name TEJAddin -ErrorAction SilentlyContinue).Count
+            if(Menu-RestoreAllowed $menuBooks $OwnedWorkbook $excel.Ready $menuDialogs $menuProcesses (Test-Path -LiteralPath $menu -PathType Leaf)) {
+                $excel.Visible=$true
+                $menuBefore=(Get-FileHash -LiteralPath $menu -Algorithm SHA256).Hash
+                $registered=$null
+                foreach($item in $excel.AddIns2){
+                    if($item.FullName -ieq $menu){$registered=$item;break}
+                    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($item)
+                }
+                if($null -eq $registered){$registered=$excel.AddIns.Add($menu,$false)}
+                try {
+                    $proof.vendor_menu_restore=@{contract='owned_installed_vendor_xla_menu_v1';
+                        source_sha256=$menuBefore.ToLowerInvariant();installed_before=[bool]$registered.Installed;
+                        macro_security_changed=$false;provider_queries_sent=0}
+                    if(-not $registered.Installed){$registered.Installed=$true}
+                    if((Get-FileHash -LiteralPath $menu -Algorithm SHA256).Hash -cne $menuBefore){throw 'owned_vendor_menu_changed'}
+                    $proof.vendor_menu_restore.installed_after=[bool]$registered.Installed
+                } finally {
+                    if($null -ne $registered){[void][Runtime.InteropServices.Marshal]::ReleaseComObject($registered)}
+                }
+            }
             $excelRoot=[Windows.Automation.AutomationElement]::FromHandle([IntPtr]$book.Windows.Item(1).Hwnd)
             $tabs=$excelRoot.FindAll([Windows.Automation.TreeScope]::Descendants,
                 [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'TabAddIns'))
@@ -187,9 +274,11 @@ try {
     $code=$_.Exception.Message
     $allowed=@('interactive_session_required','desktop_writer_active','owned_query_needs_reconciliation',
         'retired_addin_still_present','owned_workbook_context_unavailable','owned_workbook_identity_changed',
-        'startup_launcher_outcome_unresolved','desktop_restart_cooldown','tej_addin_not_ready','desktop_waiting_login_or_addin','owned_query_identity_unverified')
+        'startup_launcher_outcome_unresolved','desktop_restart_cooldown','tej_addin_not_ready','desktop_waiting_login_or_addin','owned_query_identity_unverified','owned_vendor_menu_changed')
     $proof.state=$(if($code -in $allowed){$code}else{'desktop_startup_unverified'})
     $proof.private_error=$code
+    $proof.private_error_line=$_.InvocationInfo.ScriptLineNumber
+    $proof.private_error_stack=$_.ScriptStackTrace
 } finally {
     $proof.finished_at_utc=[DateTime]::UtcNow.ToString('o')
     [IO.File]::WriteAllText($Output,($proof|ConvertTo-Json -Depth 6 -Compress),[Text.UTF8Encoding]::new($false))

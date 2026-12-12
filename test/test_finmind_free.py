@@ -155,6 +155,21 @@ def test_capacity_pause_precedes_credentials_and_api_and_preserves_counts(tmp_pa
     assert not (tmp_path / "receipts").exists()
 
 
+def test_loop_rechecks_after_authentication_failure_without_systemd_restart(tmp_path, monkeypatch):
+    states = iter(['invalid_token', 'not_entitled', 'current'])
+    waits = []
+    def fetch(*_args, **_kwargs):
+        try:
+            return {'state': next(states)}
+        except StopIteration:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(finmind, 'run_once', fetch)
+    monkeypatch.setattr(finmind, 'wait_for_next_cycle',
+                        lambda _root, result, seconds, **_kw: waits.append((result['state'], seconds)))
+    assert finmind.main(['--root', str(tmp_path), '--loop']) == 130
+    assert waits == [('invalid_token', 300), ('not_entitled', 600), ('current', 3600)]
+
+
 def test_capacity_drop_between_requests_keeps_committed_session_and_resumes(tmp_path, monkeypatch):
     now, day = datetime(2026, 9, 27, 8, tzinfo=UTC), date(2026, 9, 23)
     admissions = iter([{"state": "admitted"}, {"state": "admitted"},

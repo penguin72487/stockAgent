@@ -35,7 +35,8 @@ def test_published_exceptions_early_closes_and_unverified_bounds():
         assert calendar.count(US, date.fromisoformat(day), date.fromisoformat(day)) == 1
     assert calendar.count(TW, FIRST, LAST) == 0
     assert calendar.count(FUTURES, FIRST, LAST) == 0
-    assert calendar.count(US, date(2027, 1, 1), date(2027, 1, 10)) == 0
+    assert calendar.count(US, date(2027, 1, 1), date(2027, 1, 10)) == 5
+    assert calendar.count(US, date(2029, 1, 1), date(2029, 1, 10)) == 0
     assert calendar.basis == 'official_published_us_cash_calendar'
     model = arrival_density(calendar, US, NOW)
     assert model['basis'] == 'published_schedule_not_observed_provider_sessions'

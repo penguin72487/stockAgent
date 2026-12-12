@@ -137,7 +137,7 @@ def estimate_completion(workload: dict[str, Any], telemetry: dict[str, Any], now
             '最慢另假設退回逐任務請求；它是保守情境，不是不可超過的期限。',
             '所有情境均假設請求成功、權限有效、持續運行及次要校驗准入；額外重試與停機會延長。',
             '當前追新欠帳只計入工作量一次；未來追新是模型負載，不把當下額度保留量再扣一次。',
-            '全量容量尚未驗證；估時假設磁碟空間足夠，既有 25 GiB 剩餘空間守門不會被略過。',
+            '全量容量尚未驗證；估時假設目前工作卷與實體磁碟的容量門檻持續放行。',
         ],
         'rate_evidence': {'request_processing': processing,
                           'official_requests_per_hour': official, 'paced_requests_per_hour': quota.get('paced_requests_per_hour'),
@@ -304,6 +304,9 @@ def snapshot_finmind_estimate(root: Path, *, now: datetime | None = None) -> dic
     admission = evaluate_finmind_secondary_admission(root=root, now=now, _workload_snapshot=(root, workload))
     estimate = ordered_estimate(workload, telemetry, now, day_is_protected=protected,
                                 secondary_admission=admission)
+    storage_hold = telemetry.get('shared_download_storage_hold')
+    if storage_hold:
+        apply_storage_wait(estimate, storage_hold)
     estimate['scenario_projection_contract'] = 1
     estimate['assumptions'].append('台股現貨僅排除已驗證的休市日；上市存續期間及其他市場未知日曆仍保留為搜尋工作量上側投影，不是缺失 K 棒數。')
     estimate['assumptions'].append('超過一年的未公布日曆僅按平日保護時段投影；持續新增資料另依週期負載預留。')
@@ -315,3 +318,21 @@ def snapshot_finmind_estimate(root: Path, *, now: datetime | None = None) -> dic
                 'secondary_admission': admission}
     atomic_write_json(root / 'eta_status.json', evidence)
     return estimate
+
+
+def apply_storage_wait(estimate: dict[str, Any], observations: dict[str, Any]) -> None:
+    """Retain work and measured speed while hiding ungrounded wall-clock dates."""
+    projections = [estimate, *estimate.get('stages', ()), *estimate.get('milestones', {}).values()]
+    for projection in projections:
+        if projection.get('state') == 'current':
+            continue
+        projection['state'] = 'waiting_storage'
+        projection.pop('retry_condition', None)
+        projection['blockers'] = [
+            {'code': 'shared_download_storage_hold', 'count': len(observations),
+             'reason': '三個下載器均因磁碟保留量暫緩。解除時間待確認，現有數值只估可運行工時。'},
+            *projection.get('blockers', ()),
+        ]
+        for scenario in projection.get('scenarios', {}).values():
+            scenario.update(state='waiting_storage', remaining_seconds=None,
+                            estimated_complete_at_utc=None, stage_start_at_utc=None, stage_duration_seconds=None)

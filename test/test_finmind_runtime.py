@@ -4,11 +4,26 @@ import json
 import pytest
 
 from downloader.download_finmind_complement import _db, _sponsor_delegated
-from downloader.finmind_runtime import idle_heartbeat, next_cycle_delay, wait_for_next_cycle
+from downloader.finmind_runtime import idle_heartbeat, mark_running, next_cycle_delay, wait_for_next_cycle
 from downloader.finmind_scheduling import _s
 
 
 NOW = datetime(2026, 9, 28, 9, 59, 40, tzinfo=UTC)
+
+
+def test_first_cycle_attests_pacing_without_an_acquisition_or_idle_claim(tmp_path):
+    from downloader.finmind_pacing import live_priority_ready
+    original = b'{"state":"previous-cycle","rows":17}'
+    for owner in ('sponsor','complement'):
+        root=tmp_path/owner;root.mkdir()
+        (root/'status.json').write_bytes(original)
+        mark_running(root,clock=lambda:NOW)
+        heartbeat=json.loads((root/'worker_status.json').read_text())
+        assert heartbeat['phase']=='running' and heartbeat['observed_at_utc']==NOW.isoformat()
+        assert 'next_check_at_utc' not in heartbeat
+        assert (root/'status.json').read_bytes()==original
+        assert not idle_heartbeat(root,{'state':'previous-cycle'},NOW)['alive']
+    assert live_priority_ready(tmp_path,NOW)
 
 
 def write_idle(root, status, *, age=0, until=None, **extra):
@@ -208,6 +223,49 @@ def test_priority_wait_releases_within_five_seconds_without_an_api_probe(tmp_pat
                         sleep=lambda seconds: ticks.__setitem__(0, ticks[0] + seconds),
                         monotonic=lambda: ticks[0])
     assert ticks[0] == 5
+
+
+def test_idle_local_work_uses_wait_time_and_revokes_the_idle_lease(tmp_path):
+    ticks = [0.0]
+    turns = []
+    def work(budget):
+        status = json.loads((tmp_path/'worker_status.json').read_text())
+        assert status['phase'] == 'local_maintenance'
+        turns.append(budget)
+        ticks[0] += budget
+        return True
+    wait_for_next_cycle(tmp_path,{'state':'rate_limited','observed_at_utc':NOW.isoformat()},20,
+        idle_work=work,clock=lambda:NOW+timedelta(seconds=ticks[0]),
+        sleep=lambda _s:pytest.fail('productive local work must replace idle sleep'),
+        monotonic=lambda:ticks[0])
+    assert turns == [5.,5.,5.,5.] and ticks[0] == 20
+    assert json.loads((tmp_path/'worker_status.json').read_text())['phase'] == 'running'
+
+
+def test_idle_conversion_rechecks_priority_between_turns(tmp_path,monkeypatch):
+    from downloader import finmind_runtime as runtime
+    ticks = [0.0]
+    calls = []
+    monkeypatch.setattr(runtime,'_backfill_ready',lambda *_a:ticks[0]>=5)
+    def work(budget):
+        calls.append(budget); ticks[0] += budget
+        return True
+    wait_for_next_cycle(tmp_path,{'state':'incremental_reserve','observed_at_utc':NOW.isoformat()},60,
+        idle_work=work,clock=lambda:NOW+timedelta(seconds=ticks[0]),
+        sleep=lambda _s:pytest.fail('ready priority must wake before sleeping'),monotonic=lambda:ticks[0])
+    assert calls == [5.] and ticks[0] == 5
+
+
+def test_opening_protection_never_runs_local_conversion(tmp_path,monkeypatch):
+    from downloader import finmind_runtime as runtime
+    ticks = [0.0]
+    monkeypatch.setattr(runtime,'stock_opening_protection_deadline',
+        lambda observed:NOW+timedelta(seconds=10) if observed<NOW+timedelta(seconds=10) else None)
+    wait_for_next_cycle(tmp_path,{'state':'protected_opening','observed_at_utc':NOW.isoformat()},10,
+        idle_work=lambda _budget:pytest.fail('opening protection must preserve resources'),
+        clock=lambda:NOW+timedelta(seconds=ticks[0]),
+        sleep=lambda seconds:ticks.__setitem__(0,ticks[0]+seconds),monotonic=lambda:ticks[0])
+    assert ticks[0] == 10
 
 
 def test_dashboard_distinguishes_idle_liveness_from_old_data_observation(tmp_path):

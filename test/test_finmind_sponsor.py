@@ -60,6 +60,20 @@ def test_sponsor_reserved_lane_dispatches_only_priority_zero(tmp_path: Path) -> 
         assert sponsor._next(connection, now).dataset == "Historical"
 
 
+def test_report_yield_reads_primary_eligibility_without_claiming_it(tmp_path: Path) -> None:
+    now = datetime(2026, 11, 16, tzinfo=UTC)
+    with sponsor._db(tmp_path/'queue.sqlite3') as con:
+        con.execute("INSERT INTO tasks(dataset,data_id,partition,kind,priority,state) "
+                    "VALUES ('Validation','','2026-11-13','day',8,'pending')")
+        assert not sponsor._primary_ready(con,now)
+        con.execute("INSERT INTO tasks(dataset,data_id,partition,kind,priority,state,next_attempt_at_utc) "
+                    "VALUES ('Release','','2026-11-13','day',0,'failed',?)",
+                    ((now+timedelta(minutes=1)).isoformat(),))
+        assert not sponsor._primary_ready(con,now)
+        assert sponsor._primary_ready(con,now+timedelta(minutes=1))
+        assert con.execute("SELECT state FROM tasks WHERE dataset='Release'").fetchone()[0]=='failed'
+
+
 @pytest.mark.parametrize("state", ["pending", "inflight", "failed", "blocked"])
 def test_secondary_cannot_jump_sleeping_or_blocked_necessary_work(tmp_path: Path, state: str) -> None:
     now = datetime(2026, 9, 26, 4, tzinfo=UTC)
@@ -227,6 +241,10 @@ def test_sponsor_catalog_is_explicit_about_expensive_unavailable_shapes() -> Non
     assert "TaiwanStockPriceTick" not in sponsor.SPECS
     assert "TaiwanStockKBar" not in sponsor.UNSCHEDULED
     assert not sponsor.UNSCHEDULED
+    from scripts.audit_finmind_query_ranges import registry
+    report = registry()['TaiwanStockFinancialReportFile']
+    assert report['primary_owner'] == 'sponsor'
+    assert report['query_shape'] == 'company_report_binary'
     assert sponsor.SPECS["TaiwanStockPrice"].grain == "day"
 
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
-import polars as pl
+from stockagent.data import polars_io as pl
 import pytest
 
 from stockagent.data.tw_public_research_features import (
@@ -121,14 +121,15 @@ def test_research_builder_backdates_obtainable_values_only_to_estimated_release(
     assert issuer.get_column("twpub_xbrl_basic_eps_ytd_raw").to_list() == [1.85]
     assert summary["xbrl"]["events"] == 9
     assert summary["macro"]["events"] == 1
-    original_inode = output.stat().st_ino
+    from stockagent.data.working_parquet import source_stat
+    original_inode = source_stat(output).st_ino
     again = build_tw_public_research_features(
         base_path=base_path, macro_events_path=macro_path, xbrl_root=xbrl,
         calendar_path=source / "twse_taiex_ohlc.parquet", output_path=output,
         minimum_year=2013,
     )
     assert again["reused"] is True
-    assert output.stat().st_ino == original_inode
+    assert source_stat(output).st_ino == original_inode
 
 
 def test_event_coverage_requires_both_venues_and_respects_open_boundary(

@@ -23,6 +23,10 @@ from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 import polars as pl
 try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet
+try:
     from downloader.common import SharedRateLimiter
     from downloader.download_tw_cbc_fx_release_archive import (
         BASE, LIST_URL, LIST_PAGE_SIZE, ListingPage, _fetch, _save_raw, _cached, _chinese_int,
@@ -283,8 +287,16 @@ def _verified_resume_rows(root: Path, prior: dict[str, object]) -> list[dict[str
             raise ValueError("resume raw path escapes dataset subtree")
         return path
 
-    body = verify(root / f"{OUTPUT_NAME}.parquet", prior.get("parquet_sha256"), capture=True)
-    frame = pl.read_parquet(io.BytesIO(body))
+    from stockagent.data.partitioned_parquet import resolve_source,is_partition_manifest,ParquetSource
+    logical = root / f"{OUTPUT_NAME}.parquet"
+    actual = resolve_source(logical)
+    if is_partition_manifest(actual):
+        verify(actual,prior.get('parquet_sha256'))
+        with ParquetSource(logical) as source:
+            frame = pl.from_arrow(source.read())
+    else:
+        body = verify(actual, prior.get("parquet_sha256"), capture=True)
+        frame = read_source_parquet(io.BytesIO(body))
     required = {"release_url", "metric", "period", "published_on", "html_path", "html_sha256"}
     if not required <= set(frame.columns) or frame.is_empty():
         raise ValueError("resume archive lacks required release columns or rows")

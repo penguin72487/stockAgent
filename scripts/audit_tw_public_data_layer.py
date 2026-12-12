@@ -45,6 +45,9 @@ from stockagent.data.tw_public_features import (
     _source_content_receipts,
     _symbol_universe_receipt,
 )
+from stockagent.data.tw_public_source_receipts import (
+    feature_receipt_is_archive_only, model_feature_receipt_exclusions,
+)
 from stockagent.data.tw_security import classify_tw_stock_or_etf, is_tw_stock_or_etf
 from scripts.build_tw_official_symbol_parquets import (
     LIFECYCLE_EVIDENCE_FILENAMES,
@@ -85,20 +88,20 @@ BASE_FEATURES = {
 
 
 def _scan_parquet(path: Path):
-    """Keep legacy pushdown; audit an explicit manifest as one verified copy.
+    """Project only audited columns while fencing every selected source batch.
 
-    The audit-wide generation fence additionally covers the manifest and every
-    immutable member. No later lazy collect can read a mixed member generation.
+    Eagerly decoding the full feature table consumed tens of GiB to audit a
+    handful of columns and contended with the public signal service. The
+    canonical logical scan verifies immutable members before and after reads.
     """
-    path = parquet_sources.resolve_source(path)
-    if path.name.endswith(parquet_sources.MANIFEST_SUFFIX):
-        return pl.from_arrow(parquet_sources.read_table(path)).lazy()
-    return pl.scan_parquet(path)
+    from stockagent.data.polars_io import scan_parquet
+
+    return scan_parquet(path)
 
 
 def _read_parquet(path: Path, *, columns=None):
     path = parquet_sources.resolve_source(path)
-    if path.name.endswith(parquet_sources.MANIFEST_SUFFIX):
+    if parquet_sources.is_partition_manifest(path):
         return pl.from_arrow(parquet_sources.read_table(path, columns=columns))
     return pl.read_parquet(path, columns=columns)
 
@@ -3365,9 +3368,9 @@ def audit_source_receipts(
     receipt_summary["taiex_archive_summary"] = str(taiex_summary_path)
     taiex_checks: dict[str, bool] = {
         "summary_present": taiex_receipt is not None,
-        "parquet_present": taiex_path.is_file(),
+        "parquet_present": parquet_sources.source_exists(taiex_path),
     }
-    if taiex_receipt is not None and taiex_path.is_file():
+    if taiex_receipt is not None and parquet_sources.source_exists(taiex_path):
         expected_columns = {
             "date",
             "opening_index",
@@ -3382,9 +3385,12 @@ def audit_source_receipts(
             "_url",
         }
         try:
-            schema = set(pq.read_schema(taiex_path).names)
+            from stockagent.data.working_parquet import byte_object_receipt
+
+            with parquet_sources.ParquetSource(taiex_path) as selected_source:
+                schema = set(selected_source.schema.names)
             stats = (
-                pl.scan_parquet(taiex_path)
+                _scan_parquet(taiex_path)
                 .select(
                     [
                         pl.len().alias("rows"),
@@ -3425,10 +3431,18 @@ def audit_source_receipts(
                 .collect()
                 .row(0, named=True)
             )
-            content_receipt = _file_content_receipt(taiex_path)
+            content_receipt = byte_object_receipt(taiex_path)
             declared_receipt = taiex_receipt.get("output_receipt")
             declared_receipt = (
                 declared_receipt if isinstance(declared_receipt, dict) else {}
+            )
+            receipt_path = Path(str(declared_receipt.get("path", "")))
+            selected_path = parquet_sources.resolve_source(taiex_path).resolve(strict=True)
+            receipt_names_selected = (
+                bool(receipt_path.parts)
+                and not receipt_path.is_absolute()
+                and ".." not in receipt_path.parts
+                and (public_dir / receipt_path).resolve(strict=True) == selected_path
             )
             public_end = (
                 str(public_receipt.get("end_date", ""))[:10]
@@ -3466,6 +3480,10 @@ def audit_source_receipts(
                     ),
                     "ohlc": int(stats["invalid_rows"] or 0) == 0,
                     "output_receipt": (
+                        receipt_names_selected
+                        and declared_receipt.get("source_byte_lineage")
+                        == content_receipt.get("source_byte_lineage")
+                        and
                         int(declared_receipt.get("size", -1))
                         == int(content_receipt["size"])
                         and str(declared_receipt.get("sha256", ""))
@@ -3611,7 +3629,18 @@ def audit_feature_build_receipt(
         int(summary.get("availability_contract_version", -1))
         == TW_PUBLIC_FEATURE_AVAILABILITY_CONTRACT_VERSION
     )
-    checks["source_bytes"] = summary.get("source_receipts") == _source_content_receipts(public_dir)
+    recorded_receipts = summary.get("source_receipts")
+    current_receipts = _source_content_receipts(public_dir)
+    archive_only = model_feature_receipt_exclusions(summary)
+
+    def model_receipts(rows):
+        if not isinstance(rows, list):
+            return rows
+        return [row for row in rows if not (
+            isinstance(row, dict) and feature_receipt_is_archive_only(row, archive_only))]
+
+    receipt_summary["all_archive_source_receipts_current"] = recorded_receipts == current_receipts
+    checks["source_bytes"] = model_receipts(recorded_receipts) == model_receipts(current_receipts)
     checks["symbol_universe"] = summary.get("symbol_universe_receipt") == _symbol_universe_receipt(
         parquet_root
     )
@@ -3845,6 +3874,14 @@ def _panel_kwargs(
     return kwargs
 
 
+_CACHE_DEFERRAL_BYTE_FIELDS = (
+    "capacity_bytes", "required_bytes", "maximum_growth_bytes",
+    "namespace_allocated_bytes", "external_usage_bytes", "reserved_growth_bytes",
+    "available_bytes", "reserved_and_requested_growth_bytes", "minimum_free_bytes",
+    "physical_free_bytes", "required_bytes_including_reserve",
+)
+
+
 def _load_or_build_panel(
     config: ExperimentConfig,
     parquet_root: Path,
@@ -3853,6 +3890,7 @@ def _load_or_build_panel(
     build_if_missing: bool,
     panel_cache_root: Path | None = None,
     allow_uncached_panel_on_capacity: bool = False,
+    cache_write_evidence: dict[str, Any] | None = None,
 ):
     if panel_cache_root is None and config.data.panel_cache_root:
         panel_cache_root = Path(config.data.panel_cache_root)
@@ -3878,7 +3916,20 @@ def _load_or_build_panel(
                       if allow_uncached_panel_on_capacity else {})
     panel = build_panel(parquet_root, panel_cache_root=panel_cache_root,
                         **optional_cache, **original_kwargs)
-    return panel, "built_uncached_physical_reserve" if deferred else "built"
+    if not deferred:
+        return panel, "built"
+    denial = deferred[0]
+    reason = denial["reason"]
+    if cache_write_evidence is not None:
+        # Keep the admission-time measurements without another inventory or
+        # exposing arbitrary exception details. This does not enter the verdict.
+        cache_write_evidence.update(status="deferred", reason=reason, allocation_admitted=False)
+        cache_write_evidence.update({
+            key: value for key in _CACHE_DEFERRAL_BYTE_FIELDS
+            if type(value := denial.get(key)) is int and value >= 0
+        })
+    return panel, ("built_uncached_physical_reserve" if reason == "physical_backing_reserve"
+                   else f"built_uncached_{reason}")
 
 
 def _empty_panel_accumulator(years: np.ndarray, feature_count: int) -> dict[str, np.ndarray]:
@@ -4411,7 +4462,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--build-panel", action="store_true")
     parser.add_argument(
         "--allow-uncached-panel-on-capacity", action="store_true",
-        help="After a full panel build, allow strict auditing in memory when the optional cache is deferred by physical reserve.",
+        help="After a full panel build, allow strict auditing in memory when an optional cache write is denied by capacity.",
     )
     parser.add_argument("--strict", action="store_true")
     parser.add_argument(
@@ -4575,6 +4626,7 @@ def main() -> None:
     findings.extend(table_findings)
     checkpoint("public_feature_table")
 
+    cache_write_evidence: dict[str, Any] = {}
     panel, panel_source = _load_or_build_panel(
         config,
         parquet_root,
@@ -4582,6 +4634,7 @@ def main() -> None:
         build_if_missing=bool(args.build_panel),
         panel_cache_root=panel_cache_root,
         allow_uncached_panel_on_capacity=bool(args.allow_uncached_panel_on_capacity),
+        cache_write_evidence=cache_write_evidence,
     )
     checkpoint("panel_load_or_build")
     findings.extend(audit_panel_feature_schema(panel, config))
@@ -4594,6 +4647,8 @@ def main() -> None:
     checkpoint("panel_feature_profiles")
     panel_summary, contract_findings = audit_panel_contract(panel, sessions)
     panel_summary["source"] = panel_source
+    if cache_write_evidence:
+        panel_summary["optional_cache_write"] = cache_write_evidence
     panel_summary["parquet_root"] = str(parquet_root)
     panel_summary["public_feature_path"] = str(public_feature_path)
     selected_build_kwargs = _panel_kwargs(config, public_feature_path)

@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,22 @@ def preparation_threads(*extra):
         *({'name': name} for name in extra)]}]
 
 
+@pytest.mark.parametrize('state,pid,accepted', [
+    ('inactive', '0', True), ('failed', '0', True),
+    ('active', '0', False), ('failed', '27', False), ('deactivating', '0', False),
+])
+def test_thaw_cleanup_only_accepts_proven_disappeared_unit(monkeypatch, state, pid, accepted):
+    def failed(*args, **kwargs):
+        raise subprocess.CalledProcessError(1, args[0])
+    monkeypatch.setattr(reload.subprocess, 'run', failed)
+    monkeypatch.setattr(reload, 'identity', lambda unit: {'ActiveState': state, 'MainPID': pid})
+    if accepted:
+        reload._thaw_if_present(reload.UNIT)
+    else:
+        with pytest.raises(subprocess.CalledProcessError):
+            reload._thaw_if_present(reload.UNIT)
+
+
 def test_preparation_stack_is_not_an_idle_flag_or_live_batch():
     assert reload.preparation_stack(preparation_threads())
     assert not reload.preparation_stack([])
@@ -27,6 +44,27 @@ def test_preparation_stack_is_not_an_idle_flag_or_live_batch():
     foreign = preparation_threads()
     foreign[0]['frames'][1]['filename'] = '/foreign.py'
     assert not reload.preparation_stack(foreign)
+
+
+def test_free_adoption_uses_completed_cycle_and_its_original_lock(tmp_path):
+    now = datetime.now(UTC)
+    status = {'observed_at_utc': now.isoformat(), 'state': 'current', 'active_task': None}
+    waiting = {'schema_version': 1, 'phase': 'waiting', 'reason': 'current', 'observed_at_utc': now.isoformat(),
+               'next_check_at_utc': (now+timedelta(seconds=120)).isoformat(),
+               'cycle_observed_at_utc': now.isoformat(), 'owner_pid': os.getpid()}
+    status_path, waiting_path = tmp_path/'status.json', tmp_path/'worker_status.json'
+    status_path.write_text(json.dumps(status))
+    waiting_path.write_text(json.dumps(waiting))
+    lock = tmp_path/'worker.lock'
+    lock.touch()
+    assert reload.idle_proof(tmp_path, now, free_owner_pid=os.getpid()) is None
+    with lock.open('r+') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        assert reload.idle_proof(tmp_path, now, free_owner_pid=os.getpid())['claims'] == {}
+        assert reload.idle_proof(tmp_path, now, free_owner_pid=os.getpid()+1) is None
+        waiting_path.write_text(json.dumps({**waiting, 'phase': 'running'}))
+        assert reload.idle_proof(tmp_path, now, free_owner_pid=os.getpid()) is None
+    assert not (tmp_path/'queue.sqlite3').exists()
 
 
 @pytest.mark.parametrize('provider_query', [False, True])
@@ -303,6 +341,37 @@ def test_frozen_termination_pins_process_and_queues_signal_before_thaw(tmp_path,
     with pytest.raises(ValueError, match='nondefault_sigterm'):
         reload.terminate_frozen_preparation(proof)
     assert calls == [('pin', 123), ('close', 99)]
+
+
+def test_post_publication_correction_boundary_rejects_live_fetchers():
+    assert reload.preparation_stack(preparation_threads('reconcile_worker_corrections'))
+    assert not reload.preparation_stack(preparation_threads('reconcile_worker_corrections') + [
+        {'thread_name': 'fetcher', 'frames': [{'name': '_fetch_rows', 'filename': 'worker.py'}]}])
+
+
+@pytest.mark.parametrize('exited', [True, False])
+def test_canonical_graceful_stop_observes_pinned_exit_and_never_escalates(monkeypatch, exited):
+    import signal
+    calls = []
+    monkeypatch.setattr(reload, '_pidfd_open', lambda pid: 99)
+    monkeypatch.setattr(reload.os, 'close', lambda fd: calls.append(('close', fd)))
+    monkeypatch.setattr(reload, '_pidfd_signal', lambda fd, sig: calls.append(('signal', fd, sig)))
+    monkeypatch.setattr(reload, '_pidfd_exited', lambda fd, timeout: calls.append(('wait', fd, timeout)) or exited)
+    monkeypatch.setattr(reload, 'canonical_interrupt_handler', lambda: True)
+    monkeypatch.setattr(Path, 'read_text', lambda *_a, **_kw: 'SigIgn:\t0\nSigCgt:\t4000\n')
+    monkeypatch.setattr(reload.subprocess, 'run', lambda args, **kw: calls.append(('systemctl', args[1])))
+    proof = {'mode': 'frozen_drained_preparation', 'pid': 123, 'claims': {'http': 0},
+             'canonical_keyboard_interrupt_handler': True}
+    if exited:
+        reload.terminate_frozen_preparation(proof)
+    else:
+        with pytest.raises(ValueError, match='did_not_exit_gracefully'):
+            reload.terminate_frozen_preparation(proof)
+    assert calls == [('signal', 99, signal.SIGTERM), ('systemctl', 'thaw'), ('wait', 99, 20), ('close', 99)]
+
+
+def test_current_canonical_term_handler_has_only_keyboard_interrupt():
+    assert reload.canonical_interrupt_handler()
 
 
 def test_pidfd_native_or_libc_binding_checks_own_process_without_signalling():

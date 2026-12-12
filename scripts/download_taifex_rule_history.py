@@ -40,6 +40,7 @@ INDEX_URL = BASE + '/cht/11/hisNews'
 LEGAL_INDEX_URL = BASE + '/cht/6/infor'
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 MAX_COMPRESSED_BYTES = MAX_RESPONSE_BYTES + 1024 * 1024
+MAX_MONTHLY_REPORT_BYTES = 128 * 1024 * 1024
 SEEDS = (
     ('legal_revisions', '歷史法規修訂資訊與原始附件', LEGAL_INDEX_URL),
     ('contract_adjustments', '契約調整近期表', BASE + '/cht/4/contractAdj'),
@@ -66,6 +67,16 @@ class ProviderBlockedError(ValueError):
 
 class ArchiveIntegrityError(ValueError):
     """Local immutable evidence failed validation; HTTP must not hide the failure."""
+
+
+class SourceDocumentMissing(ValueError):
+    """The official host confirmed an absent document."""
+
+
+def _is_not_found_path(url: str) -> bool:
+    return urlsplit(url).path.rstrip('/').rsplit('/', 1)[-1].lower() in {
+        '404', '404.html', '404.htm', '404.jsp', '404.aspx',
+    }
 
 
 def is_provider_deferral(error: Exception) -> bool:
@@ -254,6 +265,11 @@ def open_queue(root: Path) -> sqlite3.Connection:
     state.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(state / 'queue.sqlite3', timeout=10)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute('PRAGMA journal_mode=WAL').fetchone()
+    except sqlite3.Error:
+        conn.close()
+        raise
     conn.executescript('''
         CREATE TABLE IF NOT EXISTS index_windows (
             key TEXT PRIMARY KEY, start TEXT, end TEXT, checked_at TEXT,
@@ -301,6 +317,11 @@ def open_queue(root: Path) -> sqlite3.Connection:
     return conn
 
 
+def _queue_busy(error: BaseException) -> bool:
+    return (isinstance(error, sqlite3.OperationalError)
+            and (getattr(error, 'sqlite_errorcode', 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
+
+
 def current_parser_version() -> int:
     from downloader import taifex_rule_parsing
     version = getattr(taifex_rule_parsing, 'PARSER_VERSION', 1)
@@ -320,18 +341,32 @@ def local_evidence_path(root: Path, value: str) -> Path:
     return path
 
 
+def response_limit(url: str) -> int:
+    """Monthly exchange books contain scanned full issues, unlike notices.
+
+    Keep the larger bound confined to the official dated issue path. The same
+    URL policy governs network capture and subsequent immutable raw readback.
+    """
+    from downloader.taifex_rule_parsing import is_monthly_report_url
+    if is_monthly_report_url(url):
+        return MAX_MONTHLY_REPORT_BYTES
+    return MAX_RESPONSE_BYTES
+
+
 def read_verified_raw(root: Path, task) -> bytes:
     path = local_evidence_path(root, task['raw_path'])
-    if path.stat().st_size > MAX_COMPRESSED_BYTES:
+    limit = response_limit(task['url'])
+    compressed_limit = MAX_COMPRESSED_BYTES if limit == MAX_RESPONSE_BYTES else limit + 1024 * 1024
+    if path.stat().st_size > compressed_limit:
         raise ArchiveIntegrityError('compressed_archive_exceeds_limit')
     if sha256_path(path) != task['raw_sha256']:
         raise ArchiveIntegrityError('compressed_archive_sha256_mismatch')
     try:
         with gzip.open(path, 'rb') as handle:
-            body = handle.read(MAX_RESPONSE_BYTES + 1)
+            body = handle.read(limit + 1)
     except (OSError, EOFError, zlib.error) as error:
         raise ArchiveIntegrityError(f'compressed_archive_decode_failed:{type(error).__name__}') from error
-    if len(body) > MAX_RESPONSE_BYTES:
+    if len(body) > limit:
         raise ArchiveIntegrityError('decoded_archive_exceeds_limit')
     if digest(body) != task['content_sha256']:
         raise ArchiveIntegrityError('decoded_archive_sha256_mismatch')
@@ -385,6 +420,7 @@ def archive_raw(root: Path, content: bytes, format: str) -> tuple[str, str, str]
 def fetch(session: requests.Session, limiter: SharedRateLimiter, url: str, *, payload=None) -> tuple[bytes, str]:
     if official_url(url) is None:
         raise ValueError('off_domain_fetch_not_allowed')
+    limit = response_limit(url)
     # Validate each redirect BEFORE requesting it; source HTML cannot send the
     # collector to credentials, another host or an unbounded redirect chain.
     for _ in range(5):
@@ -395,8 +431,12 @@ def fetch(session: requests.Session, limiter: SharedRateLimiter, url: str, *, pa
                 target = official_url(response.headers.get('Location', ''), url)
                 if not target:
                     raise ValueError('off_domain_redirect')
+                if _is_not_found_path(target):
+                    raise SourceDocumentMissing('empty_or_error_response:official_redirect_to_not_found')
                 url, payload = target, None
                 continue
+            if response.status_code in {404, 410}:
+                raise SourceDocumentMissing(f'official_http_{response.status_code}')
             if response.status_code == 429:
                 delay = max(60, parse_retry_after_seconds(
                     response.headers.get('Retry-After'), now=datetime.now(UTC)
@@ -409,19 +449,18 @@ def fetch(session: requests.Session, limiter: SharedRateLimiter, url: str, *, pa
             chunks, length = [], 0
             for chunk in response.iter_content(65536):
                 length += len(chunk)
-                if length > MAX_RESPONSE_BYTES:
-                    raise ValueError('response_exceeds_32MiB_bounded_archive')
+                if length > limit:
+                    raise ValueError(f'response_exceeds_{limit}_bytes_bounded_archive')
                 chunks.append(chunk)
             body = b''.join(chunks)
             content_type = response.headers.get('Content-Type', '')
             if any(marker in body.upper() for marker in (b'REQUEST REJECTED', b'FOR SECURITY REASONS', b'ACCESS DENIED')):
                 limiter.defer(600)
                 raise ProviderBlockedError('WAF_provider_cooldown_600s')
-            error_page = urlsplit(url).path.rstrip('/').rsplit('/', 1)[-1].lower() in {
-                '404', '404.html', '404.htm', '404.jsp', '404.aspx',
-            }
-            if not body or error_page or re.search(br'<title>\s*404\b', body[:65536], re.I):
-                raise ValueError('empty_or_error_response')
+            if _is_not_found_path(url) or re.search(br'<title>\s*404\b', body[:65536], re.I):
+                raise SourceDocumentMissing('empty_or_error_response:official_not_found_page')
+            if not body:
+                raise ValueError('empty_or_error_response:empty_source_response')
             return body, content_type
     raise ValueError('too_many_redirects')
 
@@ -606,7 +645,7 @@ def process_document(conn, root: Path, task, session, limiter) -> None:
 
 def next_document(conn, *, prioritize_rules: bool = False):
     """Prioritize dated rules while retaining the full queue and retry clocks."""
-    order = "(d.state='failed'),d.priority,d.url DESC"
+    order = "(d.state!='pending'),d.priority,d.url DESC"
     if prioritize_rules:
         order = """CASE
             WHEN d.kind='attachment' AND d.source_id IN
@@ -618,12 +657,14 @@ def next_document(conn, *, prioritize_rules: bool = False):
                      OR a.title LIKE '%金計收%' OR a.title LIKE '%原始保證金%')) THEN 1
             WHEN d.source_id='position_limits' THEN 2
             WHEN d.source_id='contract_specs' THEN 3
-            ELSE 4 END,(d.state='failed'),d.priority,
+            ELSE 4 END,(d.state!='pending'),d.priority,
             COALESCE((SELECT MIN(a.published_date) FROM announcements a
                       WHERE a.url=d.url),'9999'),d.url"""
     return conn.execute(
-        "SELECT d.* FROM documents d WHERE d.state IN ('pending','failed') "
-        "AND (d.next_retry IS NULL OR d.next_retry<=?) ORDER BY " + order + " LIMIT 1",
+        "SELECT d.* FROM documents d WHERE d.state IN ('pending','failed','source_unavailable') "
+        "AND (d.next_retry IS NULL OR d.next_retry<=? OR "
+        "(d.state='failed' AND d.attempts>=3 AND d.error='ValueError: empty_or_error_response')) "
+        "ORDER BY " + order + " LIMIT 1",
         (now_iso(),),
     ).fetchone()
 
@@ -652,6 +693,69 @@ def reparse_document(conn, root: Path, task) -> dict:
     return result
 
 
+_CANONICAL_RULES_ROOT=Path(__file__).resolve().parents[1]/'data_taifex_public_history'/'rules'
+
+
+def _normalized_working_identity(logical: Path) -> dict:
+    root = next((p for p in (logical.absolute(),*logical.absolute().parents)
+                 if p.name.startswith('data_')),logical.parent)
+    return {'contract':'provider_native_working_table_v1','root':root.name,'logical_name':logical.name}
+
+
+def _unchanged_normalized_source(logical: Path, table) -> Path | None:
+    """Reuse a sealed byte source only when the existing writer would reuse every row."""
+    from stockagent.data.ordered_parquet_stream import row_blocks, write_ordered_stream
+    from stockagent.data.partitioned_parquet import ParquetSource, ROW_PARTS_CONTRACT
+    from stockagent.data.tw_public_incremental import table_content_sha256
+    from stockagent.data.working_parquet import resolve_working_source
+
+    candidate = resolve_working_source(logical)
+    if candidate == logical:
+        return None
+    current_writer = sha256_path(Path(write_ordered_stream.__code__.co_filename))
+    with ParquetSource(candidate) as previous:
+        old = previous.manifest
+        if (old.get('contract') != ROW_PARTS_CONTRACT
+                or old.get('writer_implementation_sha256') != current_writer
+                or old.get('source_identity') != _normalized_working_identity(logical)
+                or old.get('rows') != table.num_rows
+                or not previous.schema.equals(table.schema,check_metadata=True)):
+            return None
+        members=old['members']
+        grain=old['partition_rows']
+        blocks=row_blocks(table.to_batches(max_chunksize=grain),table.schema,grain)
+        offset = 0
+        for block,member in zip(blocks,members,strict=True):
+            if (member['row_start']!=offset or member['key']!=f"{offset:020d}"
+                    or member['rows']!=block.num_rows
+                    or member['values_sha256']!=table_content_sha256(block)):
+                return None
+            offset += block.num_rows
+        if offset!=table.num_rows:
+            return None
+        previous.verify()
+        if resolve_working_source(logical)!=candidate:
+            raise ValueError('normalized rules source changed during exact no-op validation')
+    return candidate
+
+
+def _write_normalized_rule(root: Path, name: str, table) -> Path:
+    from stockagent.data.working_parquet import store_stream, write_working_parquet
+    from stockagent.data_sync.packed_object_placement import WORKSPACE
+    logical=root/'normalized'/f'{name}.parquet'
+    unchanged=_unchanged_normalized_source(logical,table)
+    if unchanged is not None:
+        return unchanged
+    if (name=='parse_versions' and root.resolve()==_CANONICAL_RULES_ROOT.resolve()
+            and logical.parent.is_dir() and WORKSPACE.is_mount() and logical.parent.stat().st_dev==WORKSPACE.stat().st_dev):
+        # This owner keeps the exact same existing writer, source identity,
+        # schema/grain, shared E lease and floor; reserve each required chunk.
+        return Path(store_stream(logical,table.to_batches(max_chunksize=65536),table.schema,
+            rows=table.num_rows,maximum_growth_bytes=3*table.nbytes+64*1024**2,
+            source_identity=_normalized_working_identity(logical),reserve_as_written=True)['source_path'])
+    return write_working_parquet(logical,table)
+
+
 def publish_status(conn, root: Path, *, start_year: int, end: date, running: bool,
                    errors: list[dict], export: bool = False,
                    offline_reparsed_count: int = 0) -> dict:
@@ -674,18 +778,31 @@ def publish_status(conn, root: Path, *, start_year: int, end: date, running: boo
     outdated = conn.execute('SELECT count(*) FROM documents WHERE content_sha256 IS NOT NULL AND parser_version<?',
                             (parser_version,)).fetchone()[0]
     artifacts = {}
+    normalized_export = {'state': 'not_requested'}
     if export:
-        for name, query in (
-            ('announcements', 'SELECT * FROM announcements ORDER BY published_date,id'),
-            ('documents', 'SELECT * FROM documents ORDER BY url'),
-            ('document_links', 'SELECT * FROM links ORDER BY parent,child'),
-            ('parse_versions', 'SELECT * FROM parse_versions ORDER BY url,content_sha256,parser_version'),
-        ):
-            rows = [dict(row) for row in conn.execute(query)]
-            target = root / 'normalized' / f'{name}.parquet'
-            if rows:
-                atomic_write_parquet(target, pa.Table.from_pylist(rows), compression='zstd')
-                artifacts[name] = {'path': str(target.relative_to(root)), 'rows': len(rows), 'sha256': sha256_path(target)}
+        from stockagent.data.working_parquet import SourceWorkingCapacityDeferred
+
+        normalized_export = {'state': 'complete'}
+        try:
+            for name, query in (
+                ('announcements', 'SELECT * FROM announcements ORDER BY published_date,id'),
+                ('documents', 'SELECT * FROM documents ORDER BY url'),
+                ('document_links', 'SELECT * FROM links ORDER BY parent,child'),
+                ('parse_versions', 'SELECT * FROM parse_versions ORDER BY url,content_sha256,parser_version'),
+            ):
+                rows = [dict(row) for row in conn.execute(query)]
+                if not rows:
+                    continue
+                target = _write_normalized_rule(root,name,pa.Table.from_pylist(rows))
+                artifacts[name] = {'path': str(target.relative_to(root)), 'rows': len(rows),
+                                   'sha256': sha256_path(target)}
+        except SourceWorkingCapacityDeferred as error:
+            # SQLite commits and immutable raw objects precede this derived
+            # export. Publish their current counts even when export must wait.
+            # Consumers get no misleading mixture of current and old tables.
+            normalized_export = {'state': 'capacity_deferred', 'table': name,
+                                 'admission': error.admission}
+            artifacts.clear()
     sources = [{'source_id': 'his_news', 'name': '全部類型歷史公告索引', 'url': INDEX_URL,
                 'kind': 'historical_index', 'status': 'indexed' if index_count == end.year-start_year+1 else 'partial',
                 'rows': announcements, 'first_date': first, 'last_date': last}]
@@ -697,12 +814,16 @@ def publish_status(conn, root: Path, *, start_year: int, end: date, running: boo
     external_links = conn.execute('SELECT count(*) FROM announcements WHERE download_allowed=0').fetchone()[0]
     payload = {
         'schema_version': 1, 'dataset': 'taifex_public_rule_history', 'observed_at_utc': now_iso(),
-        'status': 'running' if running else 'partial' if pending or errors or parse_gaps or outdated or provider_deferred or index_count != index_total else 'current',
+        'status': 'running' if running else 'partial' if (
+            pending or errors or parse_gaps or outdated or provider_deferred
+            or index_count != index_total or normalized_export['state'] == 'capacity_deferred'
+        ) else 'current',
         'provider_deferred': provider_deferred,
         'provider_cooldown_until_utc': cooldown['deadline_utc'] if cooldown else None,
         'counts': {'index_years_complete': index_count, 'index_years_total': index_total,
                    'announcements': announcements, 'documents_complete': complete, 'documents_pending': pending,
                    'documents_failed': state_counts.get('failed', 0),
+                   'documents_source_unavailable': state_counts.get('source_unavailable', 0),
                    'documents_integrity_failed': state_counts.get('integrity_failed', 0),
                    'documents_reparse_failed': state_counts.get('reparse_failed', 0),
                    'documents_parser_outdated': outdated,
@@ -718,7 +839,7 @@ def publish_status(conn, root: Path, *, start_year: int, end: date, running: boo
                      'all_documents_fetched': not pending and index_count == index_total and not errors and not external_links and not provider_deferred,
                      'official_scope_documents_fetched': not pending and index_count == index_total and not errors and not provider_deferred,
                      'point_in_time_verified': False, 'historical_values_complete': False},
-        'sources': sources, 'outputs': artifacts, 'errors': errors[-30:],
+        'sources': sources, 'outputs': artifacts, 'normalized_export': normalized_export, 'errors': errors[-30:],
         'integrity_scope': 'write_time_hashes_and_resume_existence_not_full_archive_audit',
         'parse_integrity_scope': 'reparsed_raw_compressed_and_content_hashes_verified_per_document',
         'artifact_selection': 'documents.parsed_path_then_exact_versioned_shards_metadata_never_glob_all_versions',
@@ -733,15 +854,16 @@ def publish_status(conn, root: Path, *, start_year: int, end: date, running: boo
 
 def reparse_batch(conn, root: Path, *, started: float, max_documents: int, max_seconds: float,
                   errors: list[dict], explicit: bool, start_year: int, end: date,
-                  statuses: tuple[str, ...] = ()) -> tuple[int, int]:
+                  statuses: tuple[str, ...] = (), urls: tuple[str, ...] = ()) -> tuple[int, int]:
     version = current_parser_version()
     status_filter = (' AND parsing_status IN (' + ','.join('?' for _ in statuses) + ')') if statuses else ''
+    url_filter = (' AND url IN (' + ','.join('?' for _ in urls) + ')') if urls else ''
     tasks = conn.execute('''SELECT * FROM documents WHERE content_sha256 IS NOT NULL
         AND parser_version<? AND (? OR last_reparse_attempt_version<?)
-        ''' + status_filter + '''
+        ''' + status_filter + url_filter + '''
         ORDER BY (parsing_status='unsupported' AND
             (lower(url) LIKE '%.docx' OR lower(url) LIKE '%.odt' OR lower(url) LIKE '%.ods')) DESC,
-            priority,url LIMIT ?''', (version, int(explicit), version, *statuses, max_documents)).fetchall()
+            priority,url LIMIT ?''', (version, int(explicit), version, *statuses, *urls, max_documents)).fetchall()
     attempted = succeeded = 0
     for task in tasks:
         if time.monotonic() - started >= max_seconds:
@@ -752,6 +874,8 @@ def reparse_batch(conn, root: Path, *, started: float, max_documents: int, max_s
             succeeded += 1
         except Exception as error:
             conn.rollback()
+            if _queue_busy(error):
+                raise
             state = 'integrity_failed' if isinstance(error, ArchiveIntegrityError) else 'reparse_failed'
             message = f'{type(error).__name__}: {str(error)[:180]}'
             conn.execute('''UPDATE documents SET state=?,reparse_error=?,last_reparse_attempt_version=?,
@@ -786,6 +910,8 @@ def _main(argv=None) -> int:
     parser.add_argument('--reparse-status', action='append', default=[],
                         choices=('unsupported', 'pending_ocr', 'failed', 'partial', 'empty', 'parsed'),
                         help='Restrict an offline reparse to these previous statuses; repeat to select multiple')
+    parser.add_argument('--reparse-url', action='append', default=[],
+                        help='Reparse exact retained official URLs without any network request')
     parser.add_argument('--offline-audit', action='store_true',
                         help='Export local inventory without HTTP; not a full payload-hash audit')
     args = parser.parse_args(argv)
@@ -795,6 +921,8 @@ def _main(argv=None) -> int:
         parser.error('--download-only cannot be combined with offline or index-only modes')
     if args.reparse_status and not args.reparse_only:
         parser.error('--reparse-status requires --reparse-only')
+    if args.reparse_url and (not args.reparse_only or any(official_url(url) != url for url in args.reparse_url)):
+        parser.error('--reparse-url requires --reparse-only and exact canonical official URLs')
     if not 1997 <= args.start_year <= args.end.year or args.end > date.today():
         parser.error('valid 1997..today date range required')
     if args.request_interval < 1 or args.max_documents < 1 or args.max_seconds <= 0:
@@ -814,8 +942,9 @@ def _main(argv=None) -> int:
             if args.offline_audit:
                 report = publish_status(conn, root, start_year=args.start_year, end=args.end,
                                         running=False, errors=[], export=True)
-                print(json.dumps(report['counts'], ensure_ascii=False))
-                return 0
+                print(json.dumps({**report['counts'], 'normalized_export': report['normalized_export']},
+                                 ensure_ascii=False))
+                return 75 if report['normalized_export']['state'] == 'capacity_deferred' else 0
             started, attempted, reparsed = time.monotonic(), 0, 0
             errors = []
             if not args.index_only and not args.download_only:
@@ -824,12 +953,14 @@ def _main(argv=None) -> int:
                     max_seconds=args.max_seconds, errors=errors, explicit=args.reparse_only,
                     start_year=args.start_year, end=args.end,
                     statuses=tuple(args.reparse_status),
+                    urls=tuple(dict.fromkeys(args.reparse_url)),
                 )
             if args.reparse_only or attempted >= args.max_documents or time.monotonic() - started >= args.max_seconds:
                 report = publish_status(conn, root, start_year=args.start_year, end=args.end,
                                         running=False, errors=errors, export=True,
                                         offline_reparsed_count=reparsed)
                 print(json.dumps({'status': report['status'], 'offline_reparsed_count': reparsed,
+                                  'normalized_export': report['normalized_export'],
                                   **report['counts']}, ensure_ascii=False), flush=True)
                 return 1 if errors else 0
             cooldown = read_provider_cooldown(root)
@@ -876,6 +1007,8 @@ def _main(argv=None) -> int:
                     try:
                         index_year(conn, root, session, limiter, year, args.end)
                     except Exception as error:
+                        if _queue_busy(error):
+                            raise
                         errors.append({'stage': 'index', 'year': year, 'error_type': type(error).__name__, 'reason': str(error)[:220]})
                         if is_provider_deferral(error):
                             record_provider_cooldown(root, error)
@@ -892,12 +1025,18 @@ def _main(argv=None) -> int:
                         process_document(conn, root, task, session, limiter)
                     except Exception as error:
                         conn.rollback()
+                        if _queue_busy(error):
+                            raise
                         attempts = task['attempts'] + 1
                         next_retry = datetime.now(UTC) + timedelta(seconds=min(3600, 30 * 2**min(attempts, 7)))
                         if is_provider_deferral(error):
                             next_retry = max(next_retry, record_provider_cooldown(root, error))
                         status = getattr(getattr(error, 'response', None), 'status_code', None)
-                        failed_state = 'integrity_failed' if isinstance(error, ArchiveIntegrityError) else 'failed'
+                        if isinstance(error, SourceDocumentMissing):
+                            failed_state = 'source_unavailable'
+                            next_retry = datetime.now(UTC) + timedelta(days=7)
+                        else:
+                            failed_state = 'integrity_failed' if isinstance(error, ArchiveIntegrityError) else 'failed'
                         conn.execute("UPDATE documents SET state=?,attempts=?,next_retry=?,http_status=?,error=? WHERE url=?",
                                      (failed_state, attempts, next_retry.isoformat(), status, f'{type(error).__name__}: {str(error)[:180]}', task['url']))
                         conn.commit()
@@ -912,7 +1051,8 @@ def _main(argv=None) -> int:
                         print(json.dumps({'attempted': attempted, **report['counts']}, ensure_ascii=False), flush=True)
             report = publish_status(conn, root, start_year=args.start_year, end=args.end,
                                     running=False, errors=errors, export=True, offline_reparsed_count=reparsed)
-            print(json.dumps({'status': report['status'], **report['counts']}, ensure_ascii=False), flush=True)
+            print(json.dumps({'status': report['status'], 'normalized_export': report['normalized_export'],
+                              **report['counts']}, ensure_ascii=False), flush=True)
             # A successfully audited resumable batch is not a whole-history
             # completion claim. Failed work stays queued; all-index failure fails.
             return 0 if report['counts']['index_years_complete'] else 1
@@ -920,9 +1060,16 @@ def _main(argv=None) -> int:
 
 def main(argv=None) -> int:
     from stockagent.data_sync.taifex_workspace_guard import cli_writer_guard
-    with cli_writer_guard(argv, default_output='data_taifex_public_history/rules'):
-        return _main(argv)
+    try:
+        with cli_writer_guard(argv, default_output='data_taifex_public_history/rules'):
+            return _main(argv)
+    except sqlite3.OperationalError as error:
+        if not _queue_busy(error):
+            raise
+        print(json.dumps({'state': 'deferred', 'reason': 'taifex_rule_queue_busy'}), flush=True)
+        return 75
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    from downloader.common import run_source_cli
+    raise SystemExit(run_source_cli(main))

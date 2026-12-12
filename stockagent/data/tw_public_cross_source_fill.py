@@ -13,6 +13,7 @@ from pathlib import Path
 import sqlite3
 
 import polars as pl
+from stockagent.data.polars_io import read_parquet as read_source_parquet
 
 from downloader.parquet_integrity import parquet_receipt_error
 
@@ -122,11 +123,19 @@ def read_finmind(root: Path, dataset: str, *, first="2012-01-01", symbols=None):
     # Provider schema additions are kept; absent fields remain NULL.
     # Thousands of UNION children make query-planning dominate the tiny-file
     # read. Bounded batches preserve schema union without a quadratic plan.
-    def scan(path):
-        table = pl.scan_parquet(path)
-        return table.filter(pl.col("stock_id").is_in(symbols)) if symbols is not None else table
-    batches = [pl.concat([scan(p) for p in paths[i:i + 128]],
-        how="diagonal_relaxed").collect(engine="streaming") for i in range(0, len(paths), 128)]
+    from contextlib import ExitStack
+    from stockagent.data.partitioned_parquet import ParquetSource
+    batches = []
+    for offset in range(0, len(paths), 128):
+        # Bind every lazy scan to one verified explicit generation. Never
+        # glob older parts or release the source fence before collect().
+        with ExitStack() as readers:
+            scans = []
+            for path in paths[offset:offset + 128]:
+                source = readers.enter_context(ParquetSource(path))
+                table = source.scan()
+                scans.append(table.filter(pl.col('stock_id').is_in(symbols)) if symbols is not None else table)
+            batches.append(pl.concat(scans, how='diagonal_relaxed').collect(engine='streaming'))
     table = pl.concat(batches, how="diagonal_relaxed")
     return table, {"root": str(root.resolve()), "dataset": dataset,
         "states": states, "receipts": receipts, "downloaded_observations": table.height,
@@ -298,7 +307,7 @@ def verify_staged_snapshot_retention(root: Path, manifest: dict) -> None:
                 raise ValueError('snapshot retention economic identity changed')
             if manifest['files'][row[name]]['sha256']!=original['files'][native['path']]['sha256']:
                 raise ValueError('retained snapshot observation differs from original pinned source')
-        primary,prior,repaired,fills=[pl.read_parquet(root/p) for p in
+        primary,prior,repaired,fills=[read_source_parquet(root/p) for p in
             (row['latest'],row['prior'],spec['path'],row['fills'])]
         count=verify_wide_missing_only(primary,repaired,fills)
         observed=prior.unpivot(index='source_index',variable_name='symbol',value_name='value_prior')
@@ -337,13 +346,13 @@ def verify_staged_source_repairs(root: Path, manifest: dict) -> None:
         relative = repair.get('relative_fills_path')
         if relative not in manifest['files'] or manifest['files'][relative]['sha256'] != repair['fills_sha256']:
             raise ValueError('actual fill evidence is not receipt-bound')
-        fills = pl.read_parquet(root / relative).select('source_index', 'symbol', 'value')
+        fills = read_source_parquet(root / relative).select('source_index', 'symbol', 'value')
         keys = ['source_index', 'symbol']
         if (fills.select(pl.struct(keys).is_duplicated().any()).item()
                 or fills.select(pl.any_horizontal(pl.all().is_null()).any()).item()
                 or fills.filter(~pl.col('value').is_finite()).height):
             raise ValueError('invalid staged fill keys or observations')
-        table = pl.read_parquet(root / spec['path'])
+        table = read_source_parquet(root / spec['path'])
         fields = fills['symbol'].unique().to_list()
         if any(field not in table.columns for field in fields):
             raise ValueError('actual fills missing from staged source columns')

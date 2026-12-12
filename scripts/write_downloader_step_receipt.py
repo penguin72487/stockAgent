@@ -151,7 +151,7 @@ def main() -> None:
     parser.add_argument("--run-mode", required=True)
     parser.add_argument("--step", required=True)
     parser.add_argument(
-        "--state", choices=("running", "complete", "failed"), required=True
+        "--state", choices=("running", "complete", "deferred", "failed"), required=True
     )
     parser.add_argument("--started-epoch", type=float, required=True)
     parser.add_argument("--exit-code", type=int)

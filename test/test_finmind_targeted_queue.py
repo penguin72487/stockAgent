@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +19,25 @@ def _insert(conn, dataset, *, priority=2, state="pending", kind="year"):
         (dataset, "2025-01-01", kind, priority, state),
     )
     conn.commit()
+
+
+def test_early_bond_backfill_uses_verified_sessions_and_keeps_forward_cursor(tmp_path):
+    dataset = "TaiwanStockConvertibleBondDaily"
+    first, more, former, last = date(2007, 1, 2), date(2007, 1, 4), date(2011, 1, 1), date(2026, 11, 25)
+    sessions = sponsor.OfficialSessions(first, last, frozenset({first, more, former, last}), "a" * 64)
+    with sponsor._db(tmp_path / "queue.sqlite3") as conn:
+        conn.execute("CREATE TABLE seed_state(dataset TEXT PRIMARY KEY,last_partition TEXT NOT NULL)")
+        conn.execute("INSERT INTO seed_state VALUES (?,?)", (dataset, last.isoformat()))
+        _insert(conn, dataset, kind="day", state="inflight")
+        assert sponsor.seed_convertible_bond_early_sessions(conn, None) == 0
+        assert sponsor.seed_convertible_bond_early_sessions(conn, sessions) == 2
+        assert sponsor.seed_convertible_bond_early_sessions(conn, sessions) == 0
+        assert conn.execute("SELECT partition,state FROM tasks ORDER BY partition").fetchall() == [
+            (first.isoformat(), "pending"), (more.isoformat(), "pending"), ("2025-01-01", "inflight"),
+        ]
+        assert conn.execute("SELECT last_partition FROM seed_state WHERE dataset=?", (dataset,)).fetchone() == (
+            last.isoformat(),
+        )
 
 
 @pytest.mark.parametrize("cursor", ["", "ZZZ"])

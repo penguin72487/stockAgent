@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -14,12 +15,40 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import scan_parquet as scan_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import scan_parquet as scan_source_parquet
+from stockagent.data.working_parquet import source_is_file
 
 from downloader.artifact_io import sha256_file
 from downloader.artifact_io import atomic_write_json, atomic_write_parquet
 
 
 DEFAULT_FUTURES_ACTIVITY = Path('data_tw_futures/taifex_portfolio_daily_v4/continuous_daily.parquet')
+
+
+def release_history_slot_after_logout(*, logout_complete: bool, descriptor: int = 8,
+                                      lock_path: Path | None = None) -> bool:
+    """Let the original shell's history slot go before an offline receipt audit.
+
+    Direct CLI use has no inherited history FD. A different descriptor (for
+    example the minute runner singleton) never qualifies. The source-output
+    lock remains held while the final, complete summary is produced.
+    """
+    if logout_complete is not True:
+        return False
+    expected=(lock_path if lock_path is not None else Path(os.environ.get(
+        'SHIOAJI_HISTORY_LOGIN_LOCK_ROOT','artifacts/data_repair/shioaji_history_shared'))/'login.lock')
+    try:
+        current=os.fstat(descriptor);named=expected.lstat()
+        if (not stat_mode.S_ISREG(current.st_mode) or current.st_uid!=os.geteuid()
+                or current.st_nlink!=1 or not os.path.samestat(current,named)):
+            return False
+        fcntl.flock(descriptor,fcntl.LOCK_UN)
+        return True
+    except (OSError,ValueError):
+        return False
 
 
 def futures_date_is_closed(
@@ -39,7 +68,7 @@ def futures_date_is_closed(
 def latest_completed_futures_session(calendar: Path, now: datetime | None = None) -> date:
     local = (now or datetime.now(UTC)).astimezone(ZoneInfo('Asia/Taipei'))
     cutoff = local.date() if local.time() >= time(16, 30) else local.date() - timedelta(days=1)
-    result = (pl.scan_parquet(calendar)
+    result = (scan_source_parquet(calendar)
               .filter((pl.col('product') == 'TX') & (pl.col('date') <= pl.lit(cutoff)))
               .select(pl.col('date').max()).collect().item())
     if result is None:
@@ -181,11 +210,11 @@ def load_futures_activity(path: Path, *, start: date, end: date) -> FuturesActiv
     first two monthly series; weekly contracts must not shift those ranks.
     Missing official rows are unknown, never proof that a market did not trade.
     """
-    if not path.is_file():
+    if not source_is_file(path):
         raise FileNotFoundError(f'official futures activity missing: {path}')
     signature = path.stat()
     digest = sha256_file(path)
-    frame = (pl.scan_parquet(path)
+    frame = (scan_source_parquet(path)
              .filter((pl.col('date') >= pl.lit(start)) & (pl.col('date') <= pl.lit(end)))
              .select('date', 'product', 'contract', 'resolved_last_trade_date',
                      'shioaji_roots', 'volume')
@@ -214,7 +243,7 @@ def load_futures_activity(path: Path, *, start: date, end: date) -> FuturesActiv
 
 def prepare_query_calendar(calendar: Path, output: Path, public_root: Path) -> date:
     target = latest_completed_futures_session(calendar)
-    dates = (pl.scan_parquet(calendar)
+    dates = (scan_source_parquet(calendar)
              .filter((pl.col('product') == 'TX') & (pl.col('date') <= pl.lit(target)))
              .select('date').unique().collect())
     if dates.is_empty():

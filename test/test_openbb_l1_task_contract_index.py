@@ -239,21 +239,23 @@ def test_native_lookup_does_not_mask_other_sql_errors(tmp_path, monkeypatch):
         )
 
 
-def test_native_attempt_publishes_layout_and_keeps_schema_change_full_audit(tmp_path):
+def test_native_attempt_requires_explicit_schema_repair_without_automatic_full_sql(tmp_path):
     import json
 
     _publish_tasks(tmp_path, ["aa", "bb"])
     args = _incremental_args(tmp_path)
-    assert compactor.run(args) == 0
+    assert compactor.run([*args, '--force-full-source-audit']) == 0
     state = tmp_path / "_state"
     with sqlite3.connect(state / "openbb_archive.sqlite3") as connection:
         install(connection)
-    assert compactor.run(args) == 0
+    with pytest.raises(RuntimeError,match='schema_changed'):
+        compactor.run(args)
+    assert compactor.run([*args, '--force-full-source-audit']) == 0
     attempt = json.loads((state / "l1_compaction_attempt_latest.json").read_text())
     latest = json.loads((state / "l1_compaction_latest.json").read_text())
     assert attempt["source_task_lookup"]["index"] == lookup.TASK_CONTRACT_INDEX
     assert latest["source_audit"]["mode"] == "full"
-    assert latest["source_audit"]["reason"] == "schema_changed"
+    assert latest["source_audit"]["reason"] == "force_full"
     assert latest["compacted_files"] == 2
     assert compactor.run(args) == 0
     latest = json.loads((state / "l1_compaction_latest.json").read_text())

@@ -11,15 +11,13 @@ day-trade eligibility, MIS opening quotes, or a packed-data materialization.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
+from datetime import date, datetime
 import fcntl
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 import time
-import uuid
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
@@ -36,10 +34,16 @@ from scripts.run_tw_public_0830_check import (  # noqa: E402
 from scripts.watch_tw_public_publication_group import (  # noqa: E402
     _latest_completed_taiex_session,
 )
+from stockagent.live.tw_completed_session_source import (  # noqa: E402
+    STOCK_CLOSE_SOURCES, qualified_stock_close_events, stock_close_max_date,
+)
+from stockagent.data.working_parquet import (  # noqa: E402
+    SourceWorkingCapacityDeferred, require_working_stream_headroom,
+)
 
 
 TAIPEI = ZoneInfo("Asia/Taipei")
-CLOSE_PHASES = ("close_final", "close_revision", "close_initial", "close_event")
+CLOSE_PHASES = ("close_final", "close_revision", "close_initial", "close_event", "preopen_all")
 
 
 def parse_args() -> argparse.Namespace:
@@ -91,6 +95,8 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--accept-current-only", action="store_true",
+        help="Publish a verified existing generation under a shared source lock; never rebuild or replace a receipt on failure.")
     return parser.parse_args()
 
 
@@ -106,14 +112,50 @@ def _json(path: Path) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
+def _file_generation(path: Path) -> tuple[int, ...] | None:
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _new_entitlement_failure(path: Path, before: tuple[int, ...] | None, expected_date: str) -> bool:
+    after = _file_generation(path)
+    if after is None or after == before:
+        return False
+    attempt = _json(path)
+    return (attempt.get("coverage_end") == expected_date and attempt.get("coverage_complete") is False
+            and type(attempt.get("failure_count")) is int and attempt["failure_count"] > 0
+            and bool(attempt.get("raw_receipt_manifest")) and _file_generation(path) == after)
+
+
 def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
+    from downloader.artifact_io import atomic_write_json
+    atomic_write_json(path, dict(payload), durable=True)
+
+
+def _publish_current_receipt(path, result, *, admissible=None):
+    """Serialize competing read-only validators as well as writers of the latest close pointer."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + f".tmp.{uuid.uuid4().hex}")
-    temporary.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    os.replace(temporary, path)
+    with path.with_name(path.name + ".publish.lock").open("a+") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        previous = _json(path)
+        day = result["expected_date"]
+        previous_day = str(previous.get("expected_date") or "")
+        stale = previous_day > day or (admissible is not None and not admissible())
+        # An unqualified phase probe is not new financial evidence. Preserve
+        # the accepted same-day result while exposing the failed probe separately.
+        unqualified = (result.get("status") == "waiting_source" and previous_day == day
+                       and previous.get("status") == "ok")
+        if stale or unqualified:
+            _atomic_json(path.with_name(path.stem + ".last_unapplied.json"), {
+                "expected_date":day, "reason":"newer_session_or_source" if stale else "unqualified_probe",
+                "observed_at_taipei":datetime.now(TAIPEI).isoformat(),
+                "retained_phase":previous.get("source_publication_phase"), "attempt":result})
+            return False
+        _atomic_json(path, result)
+        return True
 
 
 def _phase_errors(
@@ -127,7 +169,16 @@ def _phase_errors(
         errors.append("status is not ok")
     if str(receipt.get("phase") or "") != phase:
         errors.append(f"phase is not {phase}")
-    if str(receipt.get("started_at_taipei") or "")[:10] != expected_date:
+    publication_day = str(receipt.get("started_at_taipei") or "")[:10]
+    if phase == "preopen_all":
+        # A full next-morning publication can establish yesterday's accepted
+        # close after an interrupted post-close sweep. Keep its real receipt
+        # clock; it is a late close acceptance, never a backdated close event.
+        if publication_day <= expected_date:
+            errors.append("preopen publication must follow the completed session")
+        if str(receipt.get("download_end_date") or "")[:10] != expected_date:
+            errors.append("preopen download end_date does not match completed session")
+    elif publication_day != expected_date:
         errors.append("receipt is not from the completed session date")
     summary = receipt.get("download_summary")
     if not isinstance(summary, Mapping):
@@ -158,7 +209,7 @@ def _accepted_close_publication(
     failures: dict[str, list[str]] = {}
     close_errors: list[str] = []
     if live_root is not None:
-        for dataset in ("twse_daily_ohlcv", "tpex_daily_ohlcv"):
+        for dataset in STOCK_CLOSE_SOURCES:
             actual = _max_date(live_root / f"{dataset}.parquet")
             if actual != expected_date:
                 close_errors.append(
@@ -176,22 +227,28 @@ def _accepted_close_publication(
         if not errors:
             return phase, receipt, failures
         failures[phase] = errors
+    if live_root is not None and required_phase in (None, "close_event") and not close_errors:
+        evidence = _qualified_stock_close_events(publication_root, expected_date=expected_date,
+                                                 live_root=live_root, dates_checked=True)
+        if evidence is not None:
+            return "close_event", evidence, failures
     return None, {}, failures
 
 
-def _max_date(path: Path) -> str | None:
-    try:
-        import polars as pl
+def _qualified_stock_close_events(publication_root, *, expected_date, live_root, dates_checked=False,
+                                  observed=None):
+    """Authorize a late stock close with the two canonical downloader ACKs.
 
-        value = (
-            pl.scan_parquet(path)
-            .select(pl.col("date").cast(pl.Date, strict=False).max())
-            .collect()
-            .item()
-        )
-    except Exception:
-        return None
-    return value.isoformat() if value is not None else None
+    This recovers an interrupted/unrelated phase without advancing any
+    execution clock or claiming the aggregate (e.g. TAIFEX) phase succeeded.
+    """
+    return qualified_stock_close_events(publication_root, expected_date=expected_date,
+                                        live_root=live_root, dates_checked=dates_checked,
+                                        observed=observed, max_date=_max_date)
+
+
+def _max_date(path: Path) -> str | None:
+    return stock_close_max_date(path)
 
 
 def _derived_state(
@@ -240,6 +297,7 @@ def _derived_state(
                 / "tw_public_stock_daily.summary.json",
                 live_root=live_root,
                 keys=("source_receipts",),
+                model_feature_inputs_only=True,
             )
         )
     return {
@@ -268,6 +326,8 @@ def _build_commands(
 
 def main() -> int:
     args = parse_args()
+    accept_only=getattr(args,'accept_current_only',False)
+    if accept_only and args.force:raise ValueError('read-only close acceptance cannot force a rebuild')
     if args.workers <= 0:
         raise ValueError("--workers must be positive")
     if args.step_attempts <= 0:
@@ -303,7 +363,7 @@ def main() -> int:
             "opening_activation_required": False,
             "next_session_eligibility_required": False,
         }
-        _atomic_json(receipt_path, payload)
+        if not accept_only:_publish_current_receipt(receipt_path, payload)
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
         return 75
 
@@ -312,6 +372,46 @@ def main() -> int:
     lock_started = time.perf_counter()
     source_lease_mode = "shared"
     derived_validation_count = 0
+    capacity_deferred = None
+    deferred_builder = None
+    event_close = publication.get("contract") == "stock_close_from_downloader_events_v1"
+
+    def newest_source():
+        # The source lease and derived validator separately check both physical
+        # stock closes. Inspect only the small authoritative phase receipts here.
+        selected, current, failures = _accepted_close_publication(publication_root, expected_date=expected_date)
+        if selected is None and event_close:
+            current = _qualified_stock_close_events(publication_root, expected_date=expected_date, live_root=live_root)
+            if current is not None:
+                selected = "close_event"
+        return selected, current, failures
+
+    def same_source(selected, current):
+        if selected != phase or not current:
+            return False
+        if event_close:
+            return (current.get("contract") == publication.get("contract")
+                    and current.get("source_versions") == publication.get("source_versions")
+                    and current.get("completed_at_taipei") == publication.get("completed_at_taipei"))
+        return current == publication  # includes the original publication clock and input receipt
+
+    def still_qualified() -> bool:
+        nonlocal phase, publication, phase_failures, event_close
+        selected, current, failures = newest_source()
+        if same_source(selected, current):
+            return True
+        if selected and args.publication_phase is None:
+            # This is before derived validation, never relabel an older result.
+            phase, publication, phase_failures = selected, current, failures
+            event_close = publication.get("contract") == "stock_close_from_downloader_events_v1"
+            return True
+        payload = {"schema_version": 1, "status": "waiting_source", "expected_date": expected_date,
+                   "reason": "stock_close_source_changed_before_derived_work", "requested_phase":phase,
+                   "current_phase":selected,
+                   "observed_at_taipei": datetime.now(TAIPEI).isoformat()}
+        if not accept_only:_publish_current_receipt(receipt_path, payload)
+        print(json.dumps(payload), flush=True)
+        return False
 
     def derived_state() -> dict[str, Any]:
         nonlocal derived_validation_count
@@ -322,12 +422,39 @@ def main() -> int:
             session_date=started.date().isoformat(),
         )
 
+    def source_date_matches(snapshot: dict[str, Any]) -> bool:
+        # Phase receipts are immutable, but the canonical stock closes can
+        # advance while a worker waits for the writer lease. Reuse the dated
+        # checks from derived_state; a previous day may no longer build assets
+        # or monopolize the current opening source fence.
+        dates = snapshot["dates"]
+        actual = {name: dates.get(name) for name in ("twse_close", "tpex_close")}
+        if any(value != expected_date for value in actual.values()):
+            payload = {"schema_version": 1, "status": "waiting_source",
+                       "reason": "official_stock_close_date_changed",
+                       "expected_date": expected_date, "actual_close_dates": actual,
+                       "observed_at_taipei": datetime.now(TAIPEI).isoformat(),
+                       "derived_commands_started": 0}
+            if not accept_only:
+                _publish_current_receipt(receipt_path, payload)
+            print(json.dumps(payload, ensure_ascii=False), flush=True)
+            return False
+        return True
+
     with lock_path.open("a+", encoding="utf-8") as lock_handle:
         # An already-current close is a read, not a source publication. Keep
         # the same writer fence while allowing live/cache consumers to share it.
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_SH)
         lock_wait_ms = (time.perf_counter() - lock_started) * 1000.0
+        if not still_qualified():
+            return 75
         before = derived_state()
+        if not source_date_matches(before):
+            return 75
+        if accept_only and not before["current"]:
+            print(json.dumps({"status":"waiting_source","reason":"existing_derived_generation_is_not_current",
+                              "expected_date":expected_date,"derived_commands_started":0}),flush=True)
+            return 75
         if args.force or not before["current"]:
             # POSIX lock conversion can yield to a writer. Never use the old
             # read state to authorize a build after acquiring the write lease.
@@ -335,8 +462,20 @@ def main() -> int:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
             lock_wait_ms += (time.perf_counter() - upgrade_started) * 1000.0
             source_lease_mode = "exclusive"
+            if not still_qualified():
+                return 75
             before = derived_state()
+            if not source_date_matches(before):
+                return 75
         if args.force or not before["current"]:
+            try:
+                # Admit the same canonical filesystem before calling any
+                # derivative downloader. The individual writers still guard
+                # their full growth and recheck immediately before publishing.
+                require_working_stream_headroom(live_root)
+            except SourceWorkingCapacityDeferred as error:
+                capacity_deferred = error.admission
+        if (args.force or not before["current"]) and capacity_deferred is None:
             for name, status_label, command in zip(
                 (
                     "refresh_corporate_action_reference",
@@ -367,8 +506,11 @@ def main() -> int:
                 step_started = time.perf_counter()
                 attempts: list[dict[str, Any]] = []
                 completed: subprocess.CompletedProcess[Any] | None = None
+                entitlement_attempt = (live_root / "tw_corporate_action_entitlements.attempt.summary.json"
+                                       if name == "refresh_corporate_action_entitlements" else None)
                 for attempt in range(1, int(args.step_attempts) + 1):
                     attempt_started = time.perf_counter()
+                    prior_attempt = _file_generation(entitlement_attempt) if entitlement_attempt else None
                     completed = subprocess.run(command, cwd=REPO_ROOT, check=False)
                     attempt_elapsed = time.perf_counter() - attempt_started
                     refreshed = derived_state()
@@ -388,11 +530,21 @@ def main() -> int:
                     )
                     if completed.returncode == 0 and not remaining:
                         break
-                    if name == "build_official_symbol_panel" and completed.returncode == 75:
-                        # This builder reserves exit 75 for a typed capacity
-                        # deferral. Preserve its failure and release the source
-                        # lease; the existing scheduled owner will retry later.
+                    if (entitlement_attempt and completed.returncode == 2
+                            and _new_entitlement_failure(entitlement_attempt, prior_attempt, expected_date)):
+                        # This child already spent its per-request retries and
+                        # recorded the exact incomplete generation. Release the
+                        # source lease; the existing durable source-event retry
+                        # lane can reattempt without monopolizing the readers.
+                        attempts[-1]["retry_deferred"] = "official_entitlements_incomplete"
+                        break
+                    if (name in {"build_official_symbol_panel", "build_public_feature_panel"}
+                            and completed.returncode == 75):
+                        # Only these builders reserve exit 75 for typed capacity
+                        # deferral. Release the lease without promoting stale
+                        # inputs or immediately starting this builder again.
                         attempts[-1]["retry_deferred"] = "capacity"
+                        deferred_builder = name
                         break
                     if attempt < int(args.step_attempts):
                         delay = min(
@@ -422,41 +574,62 @@ def main() -> int:
         # No writer can change a validated generation under either lease. If
         # we did not build anything, repeating all hashes/date scans adds no
         # new evidence. Stale/failed paths still require their final validation.
-        after = before if before["current"] and not steps else derived_state()
+        after = before if capacity_deferred is not None or (before["current"] and not steps) else derived_state()
 
-    status = "ok" if after["current"] and all(
-        int(row["return_code"]) == 0 for row in steps
-    ) else "failed"
-    payload = {
-        "schema_version": 1,
-        "status": status,
-        "expected_date": expected_date,
-        "started_at_taipei": started.isoformat(),
-        "completed_at_taipei": datetime.now(TAIPEI).isoformat(),
-        "source_publication_phase": phase,
-        "source_publication_receipt": str(
-            publication_root / phase / "latest.json"
-        ),
-        "source_publication_completed_at_taipei": publication.get(
-            "completed_at_taipei"
-        ),
-        "live_root": str(live_root),
-        "lock_wait_ms": round(lock_wait_ms, 3),
-        "derived_validation_contract": "completed_session_read_then_write_v2",
-        "derived_validation_count": derived_validation_count,
-        "source_lease_mode": source_lease_mode,
-        "before": before,
-        "after": after,
-        "steps": steps,
-        "reused": not steps,
-        "price_anchor": "official_session_close",
-        "opening_activation_required": False,
-        "next_session_eligibility_required": False,
-        "packed_materialization_required": False,
-    }
-    _atomic_json(receipt_path, payload)
+        # Publish the acceptance before relinquishing the source generation.
+        status = "ok" if after["current"] and all(
+            int(row["return_code"]) == 0 for row in steps
+        ) else "failed"
+        if capacity_deferred is not None or deferred_builder is not None:
+            status = "capacity_deferred"
+        payload = {
+            "schema_version": 1,
+            "status": status,
+            "expected_date": expected_date,
+            "started_at_taipei": started.isoformat(),
+            "completed_at_taipei": datetime.now(TAIPEI).isoformat(),
+            "source_publication_phase": phase,
+            "source_publication_receipt": (publication["source_event_receipt"] if event_close
+                                           else str(publication_root / phase / "latest.json")),
+            "source_publication_completed_at_taipei": publication.get(
+                "completed_at_taipei"
+            ),
+            "live_root": str(live_root),
+            "lock_wait_ms": round(lock_wait_ms, 3),
+            "derived_validation_contract": "completed_session_read_then_write_v2",
+            "derived_validation_count": derived_validation_count,
+            "source_lease_mode": source_lease_mode,
+            "before": before,
+            "after": after,
+            "steps": steps,
+            "reused": status == "ok" and not steps,
+            "price_anchor": "official_session_close",
+            "opening_activation_required": False,
+            "next_session_eligibility_required": False,
+            "packed_materialization_required": False,
+        }
+        if event_close:
+            payload["source_publication_evidence"] = publication
+            payload["aggregate_publication_failures"] = phase_failures
+        if capacity_deferred is not None:
+            payload.update(capacity_admission=capacity_deferred, derived_commands_started=0)
+        elif deferred_builder is not None:
+            # A worker may reach a second capacity fence after the parent's
+            # admission passed. Publish that typed deferral through the same
+            # receipt/exit-code pair consumed by the canonical retry owner.
+            # The builder's journal owns the exact probe reason; a pending
+            # measurement is not proof that physical space is exhausted.
+            payload.update(
+                capacity_admission={"state": "deferred", "reason": "builder_capacity_deferred",
+                                    "step": deferred_builder},
+                derived_commands_started=sum(row["attempt_count"] for row in steps),
+            )
+        if not _publish_current_receipt(receipt_path, payload, admissible=lambda: same_source(*newest_source()[:2])):
+            print(json.dumps({"status":"superseded", "expected_date":expected_date,
+                              "source_publication_phase":phase, "receipt_replaced":False}), flush=True)
+            return 75
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
-    return 0 if status == "ok" else 1
+    return 0 if status == "ok" else 75 if status == "capacity_deferred" else 1
 
 
 if __name__ == "__main__":

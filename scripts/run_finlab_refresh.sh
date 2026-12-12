@@ -6,7 +6,7 @@ cd "$finlab_repo_root"
 source "$finlab_repo_root/scripts/runtime_env.sh"
 # Keep the existing control/ledger reserve before SDK startup, credentials or
 # source requests. Exit 75 defers this timer pass without changing quota policy.
-run_fintech_python "$finlab_repo_root/scripts/check_acquisition_capacity.py" --path "$finlab_repo_root/data_finlab"
+run_fintech_python "$finlab_repo_root/scripts/check_acquisition_capacity.py" --path "$finlab_repo_root/data_finlab" --record-finlab-status
 finlab_python_bin="$(resolve_fintech_python)"
 "$finlab_python_bin" -c '
 from importlib.metadata import version
@@ -152,10 +152,15 @@ fi
 # proves the worker can still advance to later catalog keys.
 finlab_consecutive_timeouts=0
 finlab_state="not_run"
+finlab_resume_options=()
 if (( finlab_preopen )); then
   finlab_general_batch_size=1  # The original full-key opening runway stays binding.
 fi
 finlab_group_timeout_seconds=$((finlab_key_timeout_seconds * finlab_general_batch_size))
+finlab_handoff_options=()
+if [[ "$finlab_finite_general_only" == "0" ]]; then
+  finlab_handoff_options=(--allow-stock-minute-handoff)
+fi
 for ((finlab_batch = 1; finlab_batch <= finlab_max_batches; finlab_batch++)); do
   if ! finlab_has_key_runway; then
     echo "[finlab] pre-open runway ended; next sweep begins at 09:10 Asia/Taipei"
@@ -178,7 +183,8 @@ for ((finlab_batch = 1; finlab_batch <= finlab_max_batches; finlab_batch++)); do
       --key-timeout-seconds "$finlab_key_timeout_seconds" \
       --maximum-consecutive-timeouts "$finlab_max_timeouts" \
       --refresh-days "${FINLAB_SYNC_REFRESH_DAYS:-1}" \
-      --min-quota-remaining-mb "${FINLAB_SYNC_MIN_QUOTA_MB:-$finlab_default_history_floor}"; then
+      --min-quota-remaining-mb "${FINLAB_SYNC_MIN_QUOTA_MB:-$finlab_default_history_floor}" \
+      "${finlab_resume_options[@]}" "${finlab_handoff_options[@]}"; then
     finlab_consecutive_timeouts="$(run_fintech_python -c 'import json; from pathlib import Path; print(json.loads(Path("data_finlab/runs/latest.json").read_text()).get("consecutive_timeouts",0))')"
   else
     finlab_sync_exit=$?
@@ -195,9 +201,32 @@ for ((finlab_batch = 1; finlab_batch <= finlab_max_batches; finlab_batch++)); do
       --timeout-seconds "$finlab_group_timeout_seconds"
     finlab_consecutive_timeouts=$((finlab_consecutive_timeouts + 1))
   fi
-  finlab_state="$(run_fintech_python -c 'import json; from pathlib import Path; print(json.loads(Path("data_finlab/runs/latest.json").read_text())["state"])')"
+  finlab_resume_options=()
+  finlab_result_fields="$(run_fintech_python -c 'import json; from pathlib import Path; r=json.loads(Path("data_finlab/runs/latest.json").read_text()); print(r["state"], r.get("handoff_contract", ""))')"
+  read -r finlab_state finlab_handoff_contract <<< "$finlab_result_fields"
   if [[ "$finlab_state" == "priority_handoff" ]]; then
-    echo "[finlab] yielding the account to a registered day-trade source request"
+    if [[ ( "$finlab_handoff_contract" == "registered_futures_before_general_history_v1" ||
+            "$finlab_handoff_contract" == "registered_stock_minutes_before_general_history_v1" ) &&
+          "$finlab_finite_general_only" == "0" ]]; then
+      # The catalog always gets its next batch, including after a deferral.
+      if [[ "$finlab_handoff_contract" == "registered_futures_before_general_history_v1" ]]; then
+        finlab_intraday_options=(--capacity-deferred-priority --futures-workspace-only)
+      else
+        finlab_intraday_options=(--stock-minute-handoff --max-run-seconds 600)
+      fi
+      echo "[finlab] running $finlab_handoff_contract under the existing account lock"
+      if "$finlab_python_bin" "$finlab_repo_root/scripts/download_finlab_market_intraday.py" \
+        --kind tw_minute --priority-only --limit 31 --sync-lock-fd 9 "${finlab_intraday_options[@]}"; then
+        :
+      else
+        finlab_intraday_exit=$?
+        echo "[finlab] finite intraday turn returned code=$finlab_intraday_exit; resuming catalog work"
+      fi
+      finlab_resume_options=(--resume-after-futures-turn)
+      finlab_batch=$((finlab_batch - 1))
+      continue
+    fi
+    echo "[finlab] yielding the account to a registered source request at a safe key boundary"
     exit 0
   fi
   if [[ "$finlab_state" != "partial" ]]; then
@@ -215,6 +244,11 @@ done
 # above remain authoritative; a partial batch is not a completion claim.
 if [[ "$finlab_finite_general_only" == "1" ]]; then
   echo "[finlab] finite general-only pass ended; remaining work and timer state are unchanged"
+  exit 0
+fi
+
+if run_fintech_python -c 'from datetime import UTC, datetime; from pathlib import Path; from stockagent.data.finlab_plan_access import account_plan; raise SystemExit(account_plan(Path("data_finlab"), datetime.now(UTC)) != "free")'; then
+  echo "[finlab] confirmed Free scope; limited catalog pass ended"
   exit 0
 fi
 

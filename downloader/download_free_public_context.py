@@ -16,7 +16,6 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import polars as pl
-import pyarrow.parquet as pq
 from tqdm import tqdm
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -25,20 +24,28 @@ if str(SCRIPT_DIR) not in sys.path:
 if str(SCRIPT_DIR.parent) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR.parent))
 
+from stockagent.data import parquet_io as pq  # noqa: E402
 from common import (  # noqa: E402
     SharedRateLimiter,
+    run_source_cli,
     provider_rate_limit,
     retry_delay_seconds,
 )
 from artifact_io import (  # noqa: E402
     atomic_write_bytes as _atomic_bytes,
     atomic_write_json as _atomic_json,
-    atomic_write_parquet as _atomic_parquet,
     sha256_bytes as _sha256_bytes,
     sha256_file as _sha256_path,
 )
+from stockagent.data.working_parquet import (
+    SourceWorkingCapacityDeferred,
+    write_working_parquet as _atomic_parquet, append_working_parquet,
+    collect_parquet, read_frame, require_source_acquisition_capacity, source_exists,
+)
+from stockagent.data.partitioned_parquet import ParquetSource  # noqa: E402
 from downloader.dataset_lock import exclusive_dataset_lock  # noqa: E402
 from stockagent.data_sync.workspace_source_handoff import guard_path  # noqa: E402
+from stockagent.data_sync.workspace_volume import WorkspaceMountProbeTimeout
 
 
 SCHEMA_VERSION = 1
@@ -1510,45 +1517,27 @@ def _append_observations(path: Path, rows: list[dict[str, Any]]) -> tuple[int, i
     if fresh.is_empty():
         return (
             0,
-            int(pq.ParquetFile(path).metadata.num_rows) if path.is_file() else 0,
+            int(pq.ParquetFile(path).metadata.num_rows) if source_exists(path) else 0,
         )
     # Capture timestamps are assigned once per source response.  In the normal
     # append-only case every new vintage is later than the current maximum, so
     # sorting and deduplicating the entire multi-year observation table wastes
     # CPU and can force the host into swap.  Stream old row groups through a
     # sibling temporary file instead; readers still see one atomic Parquet.
-    if path.is_file():
-        latest_existing = (
-            pl.scan_parquet(path)
-            .select(pl.col("observed_at_utc").max())
-            .collect()
-            .item()
-        )
+    if source_exists(path):
+        latest_existing = collect_parquet(path, lambda scan:
+            scan.select(pl.col('observed_at_utc').max())).item()
         if latest_existing is not None and fresh["observed_at_utc"].min() > latest_existing:
             key = ["dataset", "entity", "metric", "event_ts_utc", "observed_at_utc"]
             fresh = fresh.unique(subset=key, keep="last").sort(
                 ["observed_at_utc", "dataset", "entity", "metric"]
             )
-            old = pq.ParquetFile(path)
+            from stockagent.data.parquet_io import ParquetFile
+            old = ParquetFile(path)
             old_rows = int(old.metadata.num_rows)
-            temporary_name: str | None = None
-            try:
-                with tempfile.NamedTemporaryFile(
-                    prefix=f".{path.name}.", suffix=".tmp", dir=path.parent, delete=False
-                ) as temporary:
-                    temporary_name = temporary.name
-                with pq.ParquetWriter(
-                    temporary_name, old.schema_arrow, compression="zstd"
-                ) as writer:
-                    for batch in old.iter_batches(batch_size=65_536):
-                        writer.write_batch(batch)
-                    writer.write_table(fresh.to_arrow().cast(old.schema_arrow))
-                os.replace(temporary_name, path)
-            finally:
-                if temporary_name is not None:
-                    Path(temporary_name).unlink(missing_ok=True)
+            append_working_parquet(path, fresh.to_arrow().cast(old.schema_arrow))
             return fresh.height, old_rows + fresh.height
-    existing = pl.read_parquet(path) if path.is_file() else _empty_observations()
+    existing = read_frame(path) if source_exists(path) else _empty_observations()
     combined = (
         pl.concat([existing, fresh], how="diagonal_relaxed")
         .unique(
@@ -1631,6 +1620,18 @@ def main() -> None:
         _run(args)
 
 
+def _observation_artifact(path: Path) -> dict[str, Any] | None:
+    if not source_exists(path):
+        return None
+    with ParquetSource(path) as source:
+        return {
+            "path": source.path.relative_to(path.parent.resolve()).as_posix(),
+            "bytes": source.path.stat().st_size,
+            "sha256": source.byte_sha256 or _sha256_path(source.path),
+            "rows": source.rows,
+        }
+
+
 def _run(args: argparse.Namespace) -> None:
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1652,6 +1653,7 @@ def _run(args: argparse.Namespace) -> None:
     ]
     observations_path = output_dir / "observations.parquet"
     progress_path = output_dir / "progress.json"
+    require_source_acquisition_capacity(output_dir)
     client = PublicClient(max_retries=args.max_retries, retry_base=args.retry_base)
     started = datetime.now(timezone.utc)
     results: list[DatasetResult] = []
@@ -1706,6 +1708,8 @@ def _run(args: argparse.Namespace) -> None:
                 try:
                     result, rows = future.result()
                     pending_rows.extend(rows)
+                except (SourceWorkingCapacityDeferred, WorkspaceMountProbeTimeout):
+                    raise
                 except Exception as exc:
                     result = DatasetResult(
                         dataset=spec.dataset,
@@ -1787,6 +1791,7 @@ def _run(args: argparse.Namespace) -> None:
         "results": manifest_results,
     }
     _atomic_json(manifest_path, manifest)
+    observations = _observation_artifact(observations_path)
     summary = {
         "asset_class": "free_public_market_context",
         "dataset_count": len(manifest_results),
@@ -1794,11 +1799,7 @@ def _run(args: argparse.Namespace) -> None:
         "registered_dataset_count": len(DATASETS),
         "status_counts": manifest_status_counts,
         "current_run_status_counts": status_counts,
-        "row_count": (
-            int(pq.ParquetFile(observations_path).metadata.num_rows)
-            if observations_path.is_file()
-            else 0
-        ),
+        "row_count": observations["rows"] if observations else 0,
         "rows_added": observations_added,
         "entities_observed": sum(result.entities for result in results),
         "started_at_utc": started.isoformat(),
@@ -1816,19 +1817,16 @@ def _run(args: argparse.Namespace) -> None:
         },
     }
     _atomic_json(summary_path, summary)
-    artifacts = [manifest_path, summary_path]
-    if observations_path.is_file():
-        artifacts.append(observations_path)
+    artifacts = {
+        path.name: {"bytes": path.stat().st_size, "sha256": _sha256_path(path)}
+        for path in (manifest_path, summary_path)
+    }
+    if observations is not None:
+        artifacts[observations_path.name] = observations
     receipt = {
         "schema_version": SCHEMA_VERSION,
         "generated_at_utc": ended.isoformat(),
-        "artifacts": {
-            path.name: {
-                "bytes": path.stat().st_size,
-                "sha256": _sha256_path(path),
-            }
-            for path in artifacts
-        },
+        "artifacts": artifacts,
         "status_counts": status_counts,
     }
     _atomic_json(receipt_path, receipt)
@@ -1845,4 +1843,4 @@ def _run(args: argparse.Namespace) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run_source_cli(main))

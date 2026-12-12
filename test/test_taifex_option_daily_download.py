@@ -3,10 +3,12 @@
 from datetime import date
 import json
 import os
+from types import SimpleNamespace
 
 import pytest
 
 from scripts import taifex_daily_download_common as common
+from scripts import download_taifex_option_daily_history as downloader
 from scripts.download_taifex_option_daily_history import (
     _can_reuse_normalized,
     _builder_fingerprint,
@@ -18,6 +20,28 @@ from scripts.taifex_daily_download_common import sha256_path
 from stockagent.data.tw_index_options_daily import (
     TAIFEX_OPTIONS_DAILY_DATA_CONTRACT_VERSION,
 )
+
+
+@pytest.mark.parametrize('target,expected_code',[('2026-11-13',0),('invalid',2)])
+def test_registered_auxiliary_passes_its_explicit_completed_session(tmp_path,target,expected_code):
+    import subprocess
+    from pathlib import Path
+    scripts = tmp_path/'scripts'; scripts.mkdir()
+    runner = scripts/'run_taifex_auxiliary_daily.sh'
+    runner.write_bytes((Path(__file__).resolve().parents[1]/'scripts'/runner.name).read_bytes())
+    (scripts/'runtime_env.sh').write_text(
+        'ensure_enrolled_wsl_identity() { return 0; }\n'
+        'run_fintech_python() { printf "%s\\n" "$*" >> "$CALL_LOG"; }\n')
+    log = tmp_path/'calls.log'
+    env = {**os.environ,'TAIFEX_AUXILIARY_TARGET_SESSION':target,'CALL_LOG':str(log)}
+    result = subprocess.run(['bash',str(runner)],env=env,capture_output=True,text=True)
+    assert result.returncode == expected_code
+    if expected_code:
+        assert not log.exists()
+    else:
+        calls = log.read_text().splitlines()
+        options = next(line for line in calls if 'download_taifex_option_daily_history.py' in line)
+        assert '--end-date 2026-11-13' in options
 
 
 def test_reuse_requires_identical_sources_code_and_output_bytes(tmp_path):
@@ -143,3 +167,57 @@ def test_source_signature_rejects_same_size_rewrite_even_with_restored_mtime(tmp
     link.symlink_to(path)
     with pytest.raises(ValueError, match="not a regular file"):
         _hashed_source_receipt(link)
+
+
+def _staged_case(tmp_path, monkeypatch):
+    atm, chain, manifest = (tmp_path / name for name in ('atm.parquet', 'chain.parquet', 'manifest.json'))
+    for path in (atm, chain, manifest):
+        path.write_bytes(('old-' + path.name).encode())
+    monkeypatch.setattr(downloader, '_prepare_atm_source_projections', lambda *a, **k: ([], 0))
+    monkeypatch.setattr(downloader, 'build_taifex_opening_atm_straddles',
+                        lambda receipts, futures, target, **kw: target.write_bytes(b'new-atm'))
+    monkeypatch.setattr(downloader, '_prepare_full_chain_shards', lambda *a, **k: ([], 0))
+    monkeypatch.setattr(downloader, '_merge_full_chain_shards',
+                        lambda shards, target, **kw: target.write_bytes(b'new-chain'))
+    monkeypatch.setattr(downloader, '_quality_summary', lambda *a, **k: {'rows': 2})
+    monkeypatch.setattr(downloader, '_full_chain_quality_summary', lambda *a, **k: {'rows': 4})
+    monkeypatch.setattr(downloader, '_require_unchanged_inputs', lambda *a: None)
+    return dict(output_dir=tmp_path, series_scope='monthly', dataset='taifex_monthly_opening_atm_straddles',
+                start_year=2001, end_date=date(2026, 11, 13), receipts=[], receipt_manifest=[],
+                futures_path=tmp_path / 'futures.parquet', futures_sha256='a' * 64,
+                futures_reference=SimpleNamespace(contract_open_by_date={}), normalized=atm,
+                full_chain=chain, manifest_name='manifest.json', input_signatures={}, builder_fingerprint={})
+
+
+def test_chain_failure_preserves_all_committed_projection_bytes(tmp_path, monkeypatch):
+    args = _staged_case(tmp_path, monkeypatch)
+    previous = {path: path.read_bytes() for path in tmp_path.iterdir()}
+    def fail(*_a, **_k):
+        raise ValueError('disputed historical expiry')
+    monkeypatch.setattr(downloader, '_prepare_full_chain_shards', fail)
+    with pytest.raises(ValueError, match='historical expiry'):
+        downloader._build_normalized_scope(**args)
+    assert {path: path.read_bytes() for path in tmp_path.iterdir()} == previous
+
+
+def test_validated_projection_commits_matching_manifest_and_removes_only_its_stage(tmp_path, monkeypatch):
+    args = _staged_case(tmp_path, monkeypatch)
+    result = downloader._build_normalized_scope(**args)
+    assert result == json.loads((tmp_path / 'manifest.json').read_bytes())
+    assert result['normalized_sha256'] == sha256_path(args['normalized'])
+    assert result['full_chain_sha256'] == sha256_path(args['full_chain'])
+    assert not list(tmp_path.glob('.normalize-*'))
+    assert str(tmp_path / 'atm.parquet') == result['normalized_path']
+
+
+def test_projection_refuses_to_overwrite_concurrently_changed_generation(tmp_path, monkeypatch):
+    args = _staged_case(tmp_path, monkeypatch)
+    old_chain = args['full_chain'].read_bytes()
+    old_manifest = (tmp_path / 'manifest.json').read_bytes()
+    monkeypatch.setattr(downloader, '_require_unchanged_inputs',
+                        lambda *a: args['normalized'].write_bytes(b'another-generation'))
+    with pytest.raises(ValueError, match='output generation changed'):
+        downloader._build_normalized_scope(**args)
+    assert args['normalized'].read_bytes() == b'another-generation'
+    assert args['full_chain'].read_bytes() == old_chain
+    assert (tmp_path / 'manifest.json').read_bytes() == old_manifest

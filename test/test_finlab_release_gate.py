@@ -424,6 +424,66 @@ if kind == 'tw_minute':
     assert order == expected_order
 
 
+@pytest.mark.parametrize('intraday_exit', [0, 75])
+@pytest.mark.parametrize('family', ['futures', 'stock_minutes'])
+def test_regular_finlab_timer_runs_intraday_and_resumes_catalog_under_same_lock(tmp_path, intraday_exit, family):
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[1]
+    scripts = tmp_path / 'scripts'
+    scripts.mkdir()
+    (tmp_path / 'data_finlab/runs').mkdir(parents=True)
+    (scripts / 'runtime_env.sh').write_text(f'''
+resolve_fintech_python() {{ printf '%s\\n' '{sys.executable}'; }}
+date() {{ if [[ "$*" == "+%H%M%S" ]]; then printf '120000\\n'; else /bin/date "$@"; fi; }}
+run_fintech_python() {{
+  case "$1" in
+    */check_acquisition_capacity.py) return 0;;
+    */finlab_refresh_policy.py) printf '%s\\n' '{{"minute_partitions_per_pass":1,"maximum_intraday_passes":1,"catalog_current":true,"history_floor_mb":50,"general_batch_size":1,"processing_threads":1,"tick_partitions_per_pass":1}}';;
+    -c) '{sys.executable}' "$@";;
+    *) return 97;;
+  esac
+}}
+''')
+    (scripts / 'download_finlab_history.py').write_text(f'''
+import json
+from pathlib import Path
+import sys
+
+assert '--allow-stock-minute-handoff' in sys.argv
+resumed = '--resume-after-futures-turn' in sys.argv
+with Path('work-order').open('a') as log:
+    log.write('catalog_resumed\\n' if resumed else 'catalog_yield\\n')
+result = {{'state': 'priority_handoff'}}
+if not resumed:
+    result['handoff_contract'] = 'registered_{family}_before_general_history_v1'
+Path('data_finlab/runs/latest.json').write_text(json.dumps(result))
+''')
+    (scripts / 'download_finlab_market_intraday.py').write_text(f'''
+import fcntl
+import os
+from pathlib import Path
+import sys
+
+assert ('--futures-workspace-only' in sys.argv) == {family == 'futures'}
+assert ('--stock-minute-handoff' in sys.argv) == {family == 'stock_minutes'}
+fd = int(sys.argv[sys.argv.index('--sync-lock-fd') + 1])
+assert os.path.samestat(os.fstat(fd), Path('data_finlab/.sync.lock').stat())
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+with Path('work-order').open('a') as log:
+    log.write('intraday_under_existing_lock\\n')
+sys.exit({intraday_exit})
+''')
+    result = subprocess.run(['bash', str(root / 'scripts/run_finlab_refresh.sh')], cwd=tmp_path,
+        env={**os.environ, 'FINLAB_REPO_ROOT': str(tmp_path), 'FINLAB_FINITE_GENERAL_ONLY': '0',
+             'FINLAB_SYNC_MAX_BATCHES': '1'}, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / 'work-order').read_text().splitlines() == [
+        'catalog_yield', 'intraday_under_existing_lock', 'catalog_resumed',
+    ]
+
+
 @pytest.mark.parametrize('general_state', ['partial', 'pass_complete'])
 def test_finite_general_pass_keeps_owner_and_does_not_enter_optional_work(tmp_path, general_state):
     """Exercise the real wrapper's finite branch with the provider replaced."""

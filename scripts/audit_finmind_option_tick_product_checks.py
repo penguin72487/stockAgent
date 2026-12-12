@@ -18,9 +18,11 @@ from scripts.audit_taifex_option_contract_presence import compare_contracts
 from scripts.run_finmind_option_tick_product_priority_wait import ROOT, checked_inputs
 
 
-def audit(source_plan: Path, root: Path, request_id: str, now: datetime) -> dict:
+def audit(source_plan: Path, root: Path, request_id: str, now: datetime,
+          *, retained_originals: bool = False) -> dict:
     root = root.resolve()
-    plan, status = checked_inputs(source_plan, root, request_id, now)
+    plan, status = checked_inputs(source_plan, root, request_id, now,
+                                  **({'retained_originals': True} if retained_originals else {}))
     states = {tuple(json.loads(item['key'])): item for item in status['items']}
     output = []
     for item in plan['checks']:
@@ -83,6 +85,9 @@ def audit(source_plan: Path, root: Path, request_id: str, now: datetime) -> dict
             'comparison_sha256': sha256_file(Path(__file__).with_name('audit_taifex_option_contract_presence.py')),
             'series_normalizer_sha256': sha256_file(Path('downloader/finmind_option_contract_keys.py')),
             'results': output, 'provider_calls': 0, 'training_ready': False,
+            **({'original_receipt_resolutions': plan['audit_original_receipt_resolutions'],
+                'producer_versions': plan['audit_producer_versions'],
+                'source_scope': 'exact_retained_originals_offline_only_no_dispatch'} if retained_originals else {}),
             'limitations': ['Candidate contract keys use the original audit float32 strike precision.',
                 'Vendor monthly YYYYMM.0 is compared as YYYYMM; weekly series and other decimals are not converted.',
                 'An observed-empty receipt proves only that response, not unavailable data or complete coverage.',
@@ -96,8 +101,13 @@ def main() -> None:
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--request-id', required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--retained-originals', action='store_true',
+                        help='Offline audit reads exact receipt history and records non-executed dispatcher version drift')
     args = parser.parse_args()
-    result = audit(args.source_plan, args.root, args.request_id, datetime.now(UTC))
+    if args.output.exists() or args.output.is_symlink():
+        raise FileExistsError('preserve existing source readbacks; select a new output')
+    result = audit(args.source_plan, args.root, args.request_id, datetime.now(UTC),
+                   retained_originals=args.retained_originals)
     atomic_write_json(args.output, result)
     print(json.dumps({'output': str(args.output), 'results': len(result['results']),
                       'training_ready': False, 'provider_calls': 0}))

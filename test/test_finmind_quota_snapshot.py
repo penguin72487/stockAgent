@@ -1,9 +1,34 @@
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from scripts import snapshot_finmind_quota as sampler
+
+
+@pytest.mark.parametrize('reason,inflight,age,state,issues', [
+    ('capacity_sample_expired', True, 1, 'waiting', []),
+    ('capacity_sample_expired', True, 1200, 'needs_attention', ['owner_evidence_stale']),
+    ('physical_backing_reserve', True, 1, 'needs_attention', ['disk_guard']),
+    ('capacity_probe_failed', False, 1, 'needs_attention', ['disk_guard']),
+])
+def test_health_distinguishes_capacity_sampling_from_reserve(tmp_path, reason, inflight, age, state, issues):
+    from scripts.check_finmind_health import inspect
+
+    now = datetime(2026, 12, 7, tzinfo=UTC)
+    owner = tmp_path / 'sponsor'
+    owner.mkdir()
+    (owner / 'status.json').write_text(json.dumps({
+        'state': 'disk_guard', 'observed_at_utc': (now - timedelta(seconds=age)).isoformat(),
+        'capacity_admission': {'reason': reason, 'probe_inflight': inflight},
+    }))
+    units = {'sponsor.service': {'LoadState': 'loaded', 'ActiveState': 'active'}}
+    report = inspect(tmp_path, audit_path=tmp_path / 'audit.json', now=now, units=units)
+    health = report['services']['sponsor.service']
+    assert health['state'] == state
+    assert health['reasons'] == issues
+    assert health['evidence']['capacity_reason'] == reason
 
 
 @pytest.mark.parametrize('message,code', [
@@ -43,10 +68,41 @@ def test_normal_sampler_still_refreshes_eta_if_previous_file_missing(monkeypatch
     calls = []
     monkeypatch.setattr(sampler, '__file__', str(tmp_path / 'scripts' / 'snapshot_finmind_quota.py'))
     monkeypatch.setattr(sampler, 'load_env_file', lambda *_a, **_kw: None)
-    monkeypatch.setattr(sampler, 'verified_account', lambda *_a: {
+    monkeypatch.setattr(sampler, 'verified_account', lambda *_a, **_kw: {
         'tier': 'Sponsor', 'provider_used_in_hour': 100, 'official_requests_per_hour': 6000})
-    monkeypatch.setattr(sampler, 'sample_local_eta', lambda root: calls.append(root))
+    monkeypatch.setattr(sampler, 'sample_local_eta', lambda root: calls.append(root) or {'state': 'current'})
+    monkeypatch.setattr('scripts.check_finmind_health.sample', lambda *_a, **_kw: {})
     monkeypatch.setenv('FINMIND_TOKEN', 'private-test-token')
     monkeypatch.setattr('sys.argv', ['snapshot_finmind_quota'])
     assert sampler.main() == 0
     assert calls == [tmp_path / 'data_finmind']
+
+
+def test_dispatch_failure_does_not_suppress_eta_and_next_quota_sample_recovers(tmp_path, monkeypatch):
+    account = {'tier': 'Free', 'official_requests_per_hour': 600, 'provider_used_in_hour': 10}
+    monkeypatch.setattr(sampler, 'verified_account', lambda *_a, **_kw: account)
+    monkeypatch.setattr('scripts.check_finmind_health.sample', lambda *_a, **_kw: {})
+    calls = []
+    def fail(*_args):
+        raise RuntimeError('private exception')
+    monkeypatch.setattr(sampler, 'sample_local_dispatch', fail)
+    monkeypatch.setattr(sampler, 'sample_local_eta', lambda root: calls.append(root) or {'state': 'current'})
+    assert sampler.sample_cycle(tmp_path, token='test', audit_path=tmp_path / 'unused') == 1
+    assert calls == [tmp_path]
+    status = tmp_path / 'quota_refresh_status.json'
+    assert json.loads(status.read_bytes())['failures'] == ['dispatch_sample_failed']
+    assert 'private exception' not in status.read_text()
+    monkeypatch.setattr(sampler, 'sample_local_dispatch', lambda *_a: {})
+    assert sampler.sample_cycle(tmp_path, token='test', audit_path=tmp_path / 'unused') == 0
+    assert json.loads(status.read_bytes())['state'] == 'ok'
+
+
+def test_slow_inventory_has_its_own_clock_while_quota_ticks_each_minute(tmp_path):
+    now = datetime(2026, 12, 2, tzinfo=UTC)
+    (tmp_path / 'eta_status.json').write_text('{}')
+    status = tmp_path / 'eta_refresh_status.json'
+    status.write_text(json.dumps({'state': 'ok', 'attempt_started_at_utc': now.isoformat()}))
+    assert not sampler._eta_due(tmp_path, now + timedelta(seconds=60))
+    assert sampler._eta_due(tmp_path, now + timedelta(seconds=120))
+    status.write_text(json.dumps({'state': 'failed', 'attempt_started_at_utc': now.isoformat()}))
+    assert sampler._eta_due(tmp_path, now + timedelta(seconds=60))

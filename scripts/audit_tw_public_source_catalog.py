@@ -12,10 +12,9 @@ import json
 from pathlib import Path
 import sys
 
-import pyarrow.parquet as pq
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from downloader.download_tw_public_data import EXTENDED_DATASETS
+from stockagent.data.partitioned_parquet import ParquetSource, discover_sources, resolve_source
 
 
 OFFICIAL_RELEASE_ARCHIVES = (
@@ -37,6 +36,18 @@ OFFICIAL_RELEASE_ARCHIVES = (
 )
 
 
+def _table(path: Path) -> dict:
+    record = {"present": False, "rows": None, "bytes": None, "schema_error": None}
+    try:
+        if resolve_source(path).is_file():
+            record["present"] = True
+            with ParquetSource(path) as source:
+                record.update(rows=source.rows, bytes=sum(member["size"] for member in source.signatures))
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        record["schema_error"] = f"{type(error).__name__}: {error}"
+    return record
+
+
 def inventory(root: Path) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for spec in sorted(EXTENDED_DATASETS.values(), key=lambda item: item.name):
@@ -56,17 +67,16 @@ def inventory(root: Path) -> list[dict[str, object]]:
             else int(unavailable or 0) if isinstance(unavailable, (int, float))
             else 0
         )
-        row_count: int | None = None
-        size_bytes: int | None = None
-        schema_error: str | None = None
-        if path.is_file():
-            size_bytes = path.stat().st_size
-            try:
-                row_count = int(pq.ParquetFile(path, memory_map=True).metadata.num_rows)
-            except Exception as exc:
-                schema_error = f"{type(exc).__name__}: {exc}"
+        table = _table(path)
         mode = {
             "historical_json_table": "official_date_query",
+            "monthly_rank": "official_month_query_first_observed_vintages",
+            "tpex_monthly_rank": "official_month_query_first_observed_vintages",
+            "etf_quarterly_holdings": "official_quarter_query_first_observed_vintages",
+            "etf_filing_index": "official_quarter_filing_index",
+            "etf_filing_holdings": "official_quarter_filing_pdf_contents",
+            "etf_issuer_holdings": "issuer_announcement_date_query_first_observed_vintages",
+            "settlement_default": "official_date_range_query_first_observed_vintages",
             "delisted_history": "official_history_listing",
             "snapshot_url": "current_snapshot_archive_from_first_capture",
             "data_gov": (
@@ -90,10 +100,7 @@ def inventory(root: Path) -> list[dict[str, object]]:
                 ),
                 "description": spec.description,
                 "tags": list(spec.tags),
-                "present": path.is_file(),
-                "rows": row_count,
-                "bytes": size_bytes,
-                "schema_error": schema_error,
+                **table,
                 "state_coverage_complete": (
                     all(item.get("complete") is True for item in state.get("datasets", {}).values())
                     and len(state.get("datasets", {})) >= int(state.get("catalog_entry_count") or 0)
@@ -135,13 +142,7 @@ def inventory(root: Path) -> list[dict[str, object]]:
                 state = {}
         except (OSError, ValueError):
             state = {}
-        row_count = None
-        schema_error = None
-        if path.is_file():
-            try:
-                row_count = int(pq.ParquetFile(path, memory_map=True).metadata.num_rows)
-            except Exception as exc:
-                schema_error = f"{type(exc).__name__}: {exc}"
+        table = _table(path)
         failures = state.get("failures")
         missing = state.get("missing_periods")
         missing_count = (
@@ -155,10 +156,8 @@ def inventory(root: Path) -> list[dict[str, object]]:
             "history_mode": "dated_original_release_archive",
             "declared_earliest": state.get("earliest_period"), "url": url,
             "description": description, "tags": ["macro", "original_release"],
-            "present": path.is_file(), "rows": row_count,
-            "bytes": path.stat().st_size if path.is_file() else None,
-            "schema_error": schema_error,
-            "state_coverage_complete": bool(state.get("complete")) and path.is_file(),
+            **table,
+            "state_coverage_complete": bool(state.get("complete")) and table["rows"] is not None,
             "state_checked_through": state.get("generated_at_utc"),
             "state_missing_dates_after": missing_count,
             "state_source_unavailable_dates": 0,
@@ -181,11 +180,8 @@ def inventory(root: Path) -> list[dict[str, object]]:
         "declared_earliest": None, "url": "https://www.cbc.gov.tw/tw/lp-2151-1.html",
         "description": "CBC annual daily USD/TWD closing rates; archived raw HTML",
         "tags": ["cbc", "macro", "fx", "daily", "official_page"],
-        "present": annual_path.is_file(),
-        "rows": int(pq.ParquetFile(annual_path).metadata.num_rows) if annual_path.is_file() else None,
-        "bytes": annual_path.stat().st_size if annual_path.is_file() else None,
-        "schema_error": None,
-        "state_coverage_complete": annual_state.get("status") == "complete" and annual_path.is_file(),
+        **_table(annual_path),
+        "state_coverage_complete": annual_state.get("status") == "complete" and resolve_source(annual_path).is_file(),
         "state_checked_through": annual_state.get("generated_at_utc"),
         "state_missing_dates_after": None, "state_source_unavailable_dates": 0,
         "historical_completeness": "annual_page_coverage_only_not_day_one_versions",
@@ -206,10 +202,7 @@ def inventory(root: Path) -> list[dict[str, object]]:
         "declared_earliest": None, "url": "https://www.cbc.gov.tw/tw/lp-641-1.html",
         "description": "CBC dated overnight interbank rate pages; raw HTML and ambiguity receipts",
         "tags": ["cbc", "macro", "rate", "daily", "official_page"],
-        "present": overnight_path.is_file(),
-        "rows": int(pq.ParquetFile(overnight_path).metadata.num_rows) if overnight_path.is_file() else None,
-        "bytes": overnight_path.stat().st_size if overnight_path.is_file() else None,
-        "schema_error": None,
+        **_table(overnight_path),
         "state_coverage_complete": bool(overnight_state.get("full_history_scanned")) and not overnight_state.get("ambiguous_dates"),
         "state_checked_through": overnight_state.get("generated_at_utc"),
         "state_missing_dates_after": len(overnight_state.get("ambiguous_dates") or []),
@@ -233,12 +226,9 @@ def inventory(root: Path) -> list[dict[str, object]]:
         "url": "https://www.mof.gov.tw/multiplehtml/384fb3077bb349ea973e7fc6f13b6974?categoryCode=STAT",
         "description": "MOF trade and tax news release dates with raw listing HTML",
         "tags": ["mof", "macro", "trade", "tax", "release_date"],
-        "present": mof_index_path.is_file(),
-        "rows": int(pq.ParquetFile(mof_index_path).metadata.num_rows) if mof_index_path.is_file() else None,
-        "bytes": mof_index_path.stat().st_size if mof_index_path.is_file() else None,
-        "schema_error": None,
+        **_table(mof_index_path),
         "state_coverage_complete": (
-            bool(mof_state.get("full_history_scanned")) and mof_index_path.is_file()
+            bool(mof_state.get("full_history_scanned")) and resolve_source(mof_index_path).is_file()
             and isinstance(mof_state.get("tax_pdf_fallback"), dict)
             and not (mof_state["tax_pdf_fallback"].get("not_found") or [])
             and not (mof_state["tax_pdf_fallback"].get("failures") or [])
@@ -268,11 +258,8 @@ def inventory(root: Path) -> list[dict[str, object]]:
         "url": "https://www.mof.gov.tw/multiplehtml/384fb3077bb349ea973e7fc6f13b6974?categoryCode=STAT_EXP",
         "description": "Initial trade PDF NTD values rounded to hundred-million dollars; not exact bulk precision",
         "tags": ["mof", "macro", "trade", "original_release", "rounded"],
-        "present": trade_pdf_path.is_file(),
-        "rows": int(pq.ParquetFile(trade_pdf_path).metadata.num_rows) if trade_pdf_path.is_file() else None,
-        "bytes": trade_pdf_path.stat().st_size if trade_pdf_path.is_file() else None,
-        "schema_error": None,
-        "state_coverage_complete": trade_pdf_state.get("status") == "complete" and trade_pdf_path.is_file(),
+        **_table(trade_pdf_path),
+        "state_coverage_complete": trade_pdf_state.get("status") == "complete" and resolve_source(trade_pdf_path).is_file(),
         "state_checked_through": trade_pdf_state.get("generated_at_utc"),
         "state_missing_dates_after": len(trade_pdf_state.get("unresolved_periods") or []),
         "state_source_unavailable_dates": 0,
@@ -298,12 +285,9 @@ def inventory(root: Path) -> list[dict[str, object]]:
         "url": "https://www.mof.gov.tw/multiplehtml/384fb3077bb349ea973e7fc6f13b6974?categoryCode=STAT",
         "description": "Dated original trade and tax release PDFs and source detail pages",
         "tags": ["mof", "macro", "trade", "tax", "original_release"],
-        "present": original_path.is_file(),
-        "rows": int(pq.ParquetFile(original_path).metadata.num_rows) if original_path.is_file() else None,
-        "bytes": original_path.stat().st_size if original_path.is_file() else None,
-        "schema_error": None,
+        **_table(original_path),
         "state_coverage_complete": (
-            original_path.is_file() and original_state.get("status") == "complete"
+            original_state.get("status") == "complete" and resolve_source(original_path).is_file()
             and original_state.get("continuous_index_history") is True
         ),
         "state_checked_through": original_state.get("generated_at_utc"),
@@ -320,16 +304,19 @@ def inventory(root: Path) -> list[dict[str, object]]:
             xbrl_state = {}
     except (OSError, ValueError):
         xbrl_state = {}
-    xbrl_files = sorted(xbrl_root.glob("normalized/*/*/*/facts.parquet"))
+    xbrl_files = discover_sources(xbrl_root / "normalized", "*/*/*/facts.parquet", logical_paths=True)
+    facts = [_table(path) for path in xbrl_files]
+    readable = bool(facts) and all(item["rows"] is not None for item in facts)
     rows.append({
         "dataset": "mops_xbrl_quarterly", "source": "MOPS",
         "kind": "quarterly_xbrl_bulk_archive", "history_mode": "official_quarterly_archive_not_filing_vintage",
         "declared_earliest": "2009Q4", "url": "https://mopsov.twse.com.tw/mops/web/t203sb02",
         "description": "GAAP / IFRS quarterly XBRL ZIP; raw versions and normalized facts",
         "tags": ["mops", "xbrl", "quarterly"], "present": bool(xbrl_files),
-        "rows": xbrl_state.get("fact_rows") if xbrl_state else None,
-        "bytes": sum(path.stat().st_size for path in xbrl_files), "schema_error": None,
-        "state_coverage_complete": bool(xbrl_files) and bool(xbrl_state.get("discovered_periods")) and (
+        "rows": sum(item["rows"] for item in facts) if readable else None,
+        "bytes": sum(item["bytes"] for item in facts) if readable else None,
+        "schema_error": next((item["schema_error"] for item in facts if item["schema_error"]), None),
+        "state_coverage_complete": readable and bool(xbrl_state.get("discovered_periods")) and (
             xbrl_state.get("completed_periods") == xbrl_state.get("discovered_periods")
         ),
         "state_checked_through": xbrl_state.get("generated_at_utc"),

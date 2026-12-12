@@ -298,3 +298,36 @@ def test_bounded_reader_ignores_interrupted_and_overlapping_batches_and_new_owne
     (folder / "batch_metrics.json").write_text(json.dumps({"contract_version": 1, "batches": [owner, interrupted]}))
     rows = load_batches(tmp_path)
     assert len(rows) == 1 and rows[0]["elapsed_seconds"] == 150
+
+
+def test_minute_eta_uses_completed_timed_batches_and_verified_general_handoff():
+    market, kwargs = inputs()
+    market.update(
+        acquisition_mode="minute_first_tick_residual",
+        general_acquisition_admission={"minute_residual_allowed": False},
+        minute_coverage_phases=market["coverage_phases"],
+    )
+    market["by_kind"]["tw_minute"] = market["by_kind"]["tw_tick"].copy()
+    start = NOW - timedelta(days=8)
+    settings = {"kind": "tw_minute", "processing_engine": "rolling_range_process_pool"}
+    kwargs["batches"] = [
+        {**batch(start, state="run_time_budget_reached"), **settings},
+        {**batch(start + timedelta(minutes=2), state="run_time_budget_reached"), **settings},
+        {**batch(start + timedelta(minutes=4), state="run_time_budget_reached"), **settings,
+         "selection_scope": "finite_registered_priority"},
+    ]
+    waiting = estimate_tick_progress(market, kind="tw_minute", **kwargs)
+    assert waiting["state"] == "waiting_required_general_data"
+    assert waiting["measurement"]["data_batches"] == 2
+    assert waiting["measurement"]["uses_older_data_samples"]
+    assert waiting["phases"][0]["remaining_work_items"] == 95
+    assert waiting["phases"][0]["finish_at_utc"] is None
+
+    handoff = NOW + timedelta(hours=1)
+    kwargs["workload"] = {"scenarios": {"reference": {
+        "state": "conditional", "finish_at_utc": handoff.isoformat(),
+    }}}
+    result = estimate_tick_progress(market, kind="tw_minute", **kwargs)
+    assert result["phases"][0]["scenarios"]["reference"]["general_queue_finish_at_utc"] == handoff.isoformat()
+    assert datetime.fromisoformat(result["phases"][0]["finish_at_utc"]) > handoff
+    assert result["phases"][0]["scenarios"]["fast"]["finish_at_utc"] is None

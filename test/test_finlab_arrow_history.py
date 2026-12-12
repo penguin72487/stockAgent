@@ -16,6 +16,29 @@ def ipc_file(path, table, *, batch_size=2):
     return path
 
 
+@pytest.mark.parametrize('key', ['broker_transactions', 'after_market_fixed_price:市場別'])
+def test_bounded_conversion_publishes_parts_without_a_whole_history_temporary(tmp_path, key):
+    from scripts.finlab_columnar import store_incremental_conversion
+    from stockagent.data.partitioned_parquet import ParquetSource
+    table = (pa.table({'date':[datetime(2018,1,2)]*3, 'stock_id':['2330','2303','2330'],
+                      'broker':['A','B','C'], 'buy':[0.0,None,1.25], 'sell':[2.0,0.5,None]})
+             if key == 'broker_transactions' else
+             pa.table({'date':[datetime(2020,1,2),datetime(2020,1,3)], '2330':['上市',None],
+                       '9999':pa.array([None,None], type=pa.string())}))
+    raw=ipc_file(tmp_path/'raw.feather',table)
+    expected_path=tmp_path/'expected.parquet'
+    arrow.convert_raw(key,raw,expected_path)
+    temporary=tmp_path/'must-not-write.parquet'
+    kwargs=dict(converter=lambda factory:arrow.convert_raw(key,raw,temporary,writer_factory=factory))
+    stats=store_incremental_conversion(key,tmp_path,raw,{},**kwargs)
+    storage=stats['incremental_storage']
+    assert not temporary.exists()
+    with ParquetSource(tmp_path/storage['parquet_path']) as source:
+        assert source.read().equals(pq.read_table(expected_path))
+    repeated=store_incremental_conversion(key,tmp_path,raw,{},**kwargs)
+    assert repeated['incremental_storage']['new_payload_bytes'] == 0
+
+
 def test_wide_metadata_projects_columns_retains_raw_labels_and_null_semantics(tmp_path):
     raw = ipc_file(tmp_path / "wide.feather", pa.table({
         "date": [datetime(2020, 1, 2), datetime(2020, 1, 3), datetime(2020, 1, 6)],
@@ -166,6 +189,8 @@ def test_inventory_dictionary_encoded_cloud_payload_keeps_real_labels_not_codes(
 
 
 def test_same_raw_generation_skips_reconversion_only_with_a_verified_normalized_object(tmp_path, monkeypatch):
+    from stockagent.data.partitioned_parquet import ParquetSource
+
     key = "after_market_fixed_price:市場別"
     raw = ipc_file(tmp_path / "raw.feather", pa.table({"date": [datetime(2020, 1, 2)], "2330 NAME": ["上市"]}))
     (tmp_path / "raw").mkdir()
@@ -175,10 +200,15 @@ def test_same_raw_generation_skips_reconversion_only_with_a_verified_normalized_
     with patch.object(arrow, "convert_raw", side_effect=AssertionError("unchanged raw must not decode again")):
         second = history.fetch_one(key, tmp_path, refresh=True)
     assert second["last_check_result"] == "unchanged" and second["sha256"] == first["sha256"]
-    (tmp_path/first["parquet_path"]).write_bytes(b"invalid normalized object")
-    with patch.object(arrow, "convert_raw", side_effect=RuntimeError("must rebuild corrupt object")):
-        with pytest.raises(RuntimeError, match="must rebuild"):
-            history.fetch_one(key, tmp_path, refresh=True)
+    damaged = b"invalid normalized object"
+    (tmp_path/first["parquet_path"]).write_bytes(damaged)
+    with patch.object(arrow, "convert_raw", side_effect=AssertionError("exact writer head must be reused")):
+        repaired = history.fetch_one(key, tmp_path, refresh=True)
+    assert repaired["sha256"] == first["sha256"]
+    evidence = list((tmp_path / "corrupt_parquet_evidence").glob("*/original.manifest.json"))
+    assert len(evidence) == 1 and evidence[0].read_bytes() == damaged
+    with ParquetSource(tmp_path / repaired["parquet_path"], verify_cache=False) as source:
+        assert source.table().num_rows == repaired["rows"]
 
 
 def test_raw_recent_metadata_reuses_exact_acquired_clock_without_decoding_or_charge(tmp_path, monkeypatch):
@@ -215,11 +245,11 @@ def test_raw_recent_metadata_reuses_exact_acquired_clock_without_decoding_or_cha
 
 @pytest.mark.parametrize("value,status", [(None, "provider_empty"), (float("nan"), "provider_empty"),
                                           (0.0, "normalization_error"), (1.25, "normalization_error")])
-def test_empty_sdk_result_compared_with_raw_values_without_inventing_data(tmp_path, value, status):
+@pytest.mark.parametrize("key", ["dividend_otc:權息", "etl:financial_statements_filing_evidence:late_days"])
+def test_empty_sdk_result_compared_with_raw_values_without_inventing_data(tmp_path, key, value, status):
     raw = ipc_file(tmp_path / "source.feather", pa.table({
         "date": [datetime(2020, 1, 2)], "2330": pa.array([value], type=pa.float64()),
     }))
-    key = "dividend_otc:權息"
     evidence = arrow.capture_empty_evidence(key, tmp_path, history.safe_stem(key), cache_path=raw)
     assert (tmp_path / evidence["empty_evidence_path"]).is_file()
     assert not (tmp_path / "receipts").exists()

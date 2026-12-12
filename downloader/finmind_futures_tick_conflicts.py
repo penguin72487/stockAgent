@@ -13,6 +13,10 @@ from pathlib import Path
 import re
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import scan_parquet as scan_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import scan_parquet as scan_source_parquet
 
 from downloader.artifact_io import sha256_file
 
@@ -92,7 +96,7 @@ def load_futures_tick_conflicts(root: Path, now: datetime, *, sidecar: Path):
                     or not re.fullmatch(r'\d{6}(?:W[1-5])?', key[1])):
                 raise ValueError('invalid futures conflict key')
             missing_by_day[row['date']].add(key)
-    expected = (pl.scan_parquet(official)
+    expected = (scan_source_parquet(official)
                 .filter(pl.col('date').is_in([date.fromisoformat(day) for day in dates])
                         & (pl.col('volume') > 0) & (pl.col('session') == '一般')
                         & pl.col('series_type').is_in(['monthly', 'weekly']))
@@ -117,7 +121,7 @@ def load_futures_tick_conflicts(root: Path, now: datetime, *, sidecar: Path):
             prior = _within(workspace, entry['payload_path'])
             if not prior.is_relative_to(root) or sha256_file(prior) != entry['payload_sha256']:
                 raise ValueError('futures conflict original source object changed')
-            actual = (pl.scan_parquet(prior).filter(pl.col('volume') > 0).select(
+            actual = (scan_source_parquet(prior).filter(pl.col('volume') > 0).select(
                 pl.col('futures_id').cast(pl.String).str.strip_chars().str.to_uppercase(),
                 pl.col('contract_date').cast(pl.String).str.strip_chars().str.to_uppercase(),
             ).unique().collect())

@@ -19,7 +19,7 @@ def release(version="1.7.8", **changes):
 
 @pytest.mark.parametrize("hour,minute,allowed", [
     (5, 0, False), (5, 14, False), (5, 15, True), (5, 30, True),
-    (6, 29, True), (6, 30, False), (8, 20, False), (9, 0, False),
+    (6, 29, True), (6, 30, True), (7, 24, True), (7, 25, False), (8, 20, False), (9, 0, False),
     (14, 30, False), (15, 0, False), (23, 0, False), (0, 1, False),
 ])
 def test_closed_session_window_does_not_depend_on_guessed_holiday(hour, minute, allowed):
@@ -31,6 +31,13 @@ def test_closed_session_window_does_not_depend_on_guessed_holiday(hour, minute, 
 def test_naive_maintenance_clock_is_rejected():
     with pytest.raises(ValueError, match="timezone"):
         sdk.maintenance_window(datetime(2026, 10, 14, 5, 30))
+
+
+def test_weekend_maintenance_waits_for_friday_us_market_and_taiwan_night_capture():
+    assert not sdk.maintenance_window(datetime(2026,12,5,2,0,tzinfo=sdk.TAIPEI))
+    assert not sdk.maintenance_window(datetime(2026,12,5,5,14,tzinfo=sdk.TAIPEI))
+    assert sdk.maintenance_window(datetime(2026,12,5,5,15,tzinfo=sdk.TAIPEI))
+    assert sdk.maintenance_window(datetime(2026,12,6,13,40,tzinfo=sdk.TAIPEI))
 
 
 def test_latest_stable_wheel_and_rollback_have_distinct_yank_policy():
@@ -179,15 +186,18 @@ def test_unmanaged_native_owner_is_not_killed(transaction, monkeypatch):
     assert commands == []
 
 
-def test_late_persistent_timer_is_version_check_only(transaction, monkeypatch):
+def test_late_persistent_timer_defers_external_checks_and_preserves_last_success(transaction, monkeypatch):
     state, _, _, _, original, running, commands, _ = transaction
     monkeypatch.setattr(sdk, "now", lambda: datetime(2026, 10, 14, 9, 0, tzinfo=sdk.TAIPEI))
-    monkeypatch.setattr(sdk, "official_release", lambda *args: release())
+    monkeypatch.setattr(sdk, "official_release", lambda *args: pytest.fail("PyPI called during market hours"))
+    previous = {"state":"latest","observed_at_utc":"2026-10-13T21:30:00Z"}
+    (state/"status.json").write_text(json.dumps(previous))
     def forbidden_stage(*args):
         raise AssertionError("a late timer must not stage/install/restart during trading")
     monkeypatch.setattr(sdk, "stage", forbidden_stage)
     result = sdk.maintain(state, apply=True)
-    assert result["state"] == "update_available"
+    assert result["state"] == "deferred_market_session"
+    assert json.loads((state/"status.json").read_text()) == previous
     assert commands == [] and running == original
 
 

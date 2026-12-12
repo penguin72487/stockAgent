@@ -44,6 +44,11 @@ from scripts.build_shioaji_tw_minute_dataset import (
 )
 
 
+class _ObservedUsage:
+    def usage(self):
+        return SimpleNamespace(bytes=100, limit_bytes=1000)
+
+
 def test_minute_worker_times_login_and_contracts_without_logging_keys(monkeypatch, capsys):
     from downloader import download_shioaji_tw_minute_kbars as collector
     calls = []
@@ -57,6 +62,53 @@ def test_minute_worker_times_login_and_contracts_without_logging_keys(monkeypatc
     assert "phase=login status=ok" in log and "phase=contracts status=ok" in log
     assert "elapsed_ms=" in log and "receive_window_ms=60000" in log
     assert "private-key" not in log and "private-secret" not in log
+
+
+def test_held_symbol_priority_does_not_change_universe_result_identity_or_source_admission(tmp_path):
+    import json
+    from datetime import datetime,timedelta
+    from types import SimpleNamespace
+    from downloader.download_shioaji_tw_minute_kbars import paper_exposure_queue
+    p=tmp_path/"positions.json"
+    now=datetime.fromisoformat("2026-12-02T14:31:00+08:00")
+    stocks=[SimpleNamespace(symbol=s) for s in ("1101","2303","6994","8102")]
+    book={"market":"example","open_position_count":2,"positions":[{"symbol":"8102","signed_shares":-1000},
+                                                                 {"symbol":"6994","signed_shares":2000}]}
+    base={"generated_at":now.isoformat(),"engine_run_id":"actual","simulation_only":True,
+          "production_order_possible":False,"modes":{"example":book}}
+    def run(obj):
+        p.write_text(json.dumps(obj))
+        queue,report=paper_exposure_queue(stocks,p,observed=now)
+        return [i for i,_ in queue],report["prioritized"]
+    assert run(base)==([3,4,1,2],2)
+    for bad in ({"production_order_possible":True},{"generated_at":(now-timedelta(hours=1)).isoformat()},
+                {"generated_at":(now+timedelta(seconds=1)).isoformat()},
+                {"modes":{"example":{**book,"open_position_count":1}}}):
+        assert run(base|bad)==([1,2,3,4],0)
+    assert run(base|{"modes":{"example":{**book,"positions":[{"symbol":"unknown","signed_shares":1000}],
+                                            "open_position_count":1}}})==([1,2,3,4],0)
+
+
+def test_exact_opening_recovery_priority_is_order_only_and_expires(tmp_path):
+    from downloader.download_shioaji_tw_minute_kbars import prioritize_opening_repair
+
+    path = tmp_path / "2026-12-03.json"
+    now = datetime.fromisoformat("2026-12-03T14:31:00+08:00")
+    original = [(2, SimpleNamespace(symbol="1101")), (1, SimpleNamespace(symbol="2303")),
+                (3, SimpleNamespace(symbol="6994"))]
+    scope = {"contract": "tw_paper_opening_repair_priority_v1", "session_date": "2026-12-03",
+             "simulation_only": True, "production_order_possible": False,
+             "created_at": "2026-12-03T11:46:00+08:00", "expires_at": "2026-12-04T06:00:00+08:00",
+             "symbols": ["6994", "8102"]}
+    path.write_text(json.dumps(scope), encoding="utf-8")
+    queued, count = prioritize_opening_repair(original, path, target_session=now.date(), observed=now)
+    assert count == 1 and queued == [original[2], original[0], original[1]]
+    assert prioritize_opening_repair(original, path, target_session=now.date()-timedelta(days=1),
+                                       observed=now) == (original, 0)
+    assert prioritize_opening_repair(original, path, target_session=now.date(),
+                                       observed=now+timedelta(days=1)) == (original, 0)
+    path.write_text(json.dumps({**scope, "production_order_possible": True}), encoding="utf-8")
+    assert prioritize_opening_repair(original, path, target_session=now.date(), observed=now) == (original, 0)
 
 
 def test_minute_worker_preserves_signature_failure_without_blind_retry(monkeypatch, capsys):
@@ -727,9 +779,9 @@ def test_historical_identity_rejects_missing_public_reference(
 
 
 def test_missing_kbars_tick_fallback_keeps_raw_evidence_and_time_units(tmp_path, monkeypatch):
-    from contextlib import nullcontext
     import numpy as np
     from downloader import download_shioaji_tw_minute_kbars as collector
+    from stockagent.live import shioaji_traffic_ledger as ledger
     day = date(2026, 2, 25)
     base = tmp_path / "3454.parquet"
     pl.DataFrame({"date": [day], "Trading_Volume": [3000.]}).write_parquet(base)
@@ -738,16 +790,15 @@ def test_missing_kbars_tick_fallback_keeps_raw_evidence_and_time_units(tmp_path,
                   int(np.datetime64(f"{day}T09:00:10", "ns").astype(np.int64))],
            "close": [102., 100.], "volume": [2, 1]}
     ticks = SimpleNamespace(**raw, dict=lambda: raw)
-    class API:
+    class API(_ObservedUsage):
         def kbars(self, **kwargs):
             raise RuntimeError("Data not found")
         def ticks(self, **kwargs):
             assert kwargs["date"] == str(day)
             return ticks
     monkeypatch.setattr(collector, "_taiwan_market_hours_now", lambda: False)
-    traffic_checks = []
-    monkeypatch.setattr(collector, "_check_traffic_budget", lambda api, *, max_fraction: traffic_checks.append(max_fraction))
-    monkeypatch.setattr(collector, "shioaji_query", lambda *args, **kwargs: nullcontext(lambda _: None))
+    events = []
+    monkeypatch.setattr(ledger, "record_traffic_event", events.append)
     slots = []
     frame, audit = collector.query_minute_chunk(
         API(), object(), row, contract_unit=1000, start=day, end=day, timeout_ms=10,
@@ -757,7 +808,8 @@ def test_missing_kbars_tick_fallback_keeps_raw_evidence_and_time_units(tmp_path,
     assert frame["Open"].item() == 100 and frame["Close"].item() == 102
     assert frame["Volume"].item() == 3 and frame["Amount"].item() == 304000
     assert audit["source_gap_dates"] == [] and audit["tick_fallback_queries"] == 1
-    assert len(slots) == 2 and traffic_checks == [.25]
+    assert len(slots) == 2
+    assert [row["method"] for row in events] == ["kbars", "ticks"]
     path = tmp_path / "minute.parquet"
     output = collector._write_minute_parquet(frame, path)
     proof = {"schema_version": collector.RECEIPT_SCHEMA_VERSION, "source": collector.SOURCE_NAME,
@@ -771,7 +823,6 @@ def test_missing_kbars_tick_fallback_keeps_raw_evidence_and_time_units(tmp_path,
 
 
 def test_tick_fallback_preserves_zero_placeholder_as_source_gap(tmp_path, monkeypatch):
-    from contextlib import nullcontext
     import numpy as np
     from downloader import download_shioaji_tw_minute_kbars as collector
 
@@ -783,13 +834,12 @@ def test_tick_fallback_preserves_zero_placeholder_as_source_gap(tmp_path, monkey
            "close": [0.0], "volume": [0]}
     ticks = SimpleNamespace(**raw, dict=lambda: raw)
 
-    class API:
+    class API(_ObservedUsage):
         def ticks(self, **kwargs):
             return ticks
 
     monkeypatch.setattr(collector, "_taiwan_market_hours_now", lambda: False)
     monkeypatch.setattr(collector, "_check_traffic_budget", lambda *_a, **_k: None)
-    monkeypatch.setattr(collector, "shioaji_query", lambda *_a, **_k: nullcontext(lambda _: None))
     frame, audit = collector.query_tick_minute_fallback(
         API(), object(), row, contract_unit=1000, days=[day], timeout_ms=10,
         request_started=None, output_root=tmp_path / "raw",
@@ -810,7 +860,6 @@ def test_tick_fallback_preserves_zero_placeholder_as_source_gap(tmp_path, monkey
 
 
 def test_empty_kbars_recovers_observed_ticks_without_duplicate_day_query(tmp_path, monkeypatch):
-    from contextlib import nullcontext
     import numpy as np
     from downloader import download_shioaji_tw_minute_kbars as collector
 
@@ -824,7 +873,7 @@ def test_empty_kbars_recovers_observed_ticks_without_duplicate_day_query(tmp_pat
         "close": [100.0], "volume": [1],
     }
 
-    class API:
+    class API(_ObservedUsage):
         kbar_calls = 0
 
         def kbars(self, **kwargs):
@@ -836,7 +885,6 @@ def test_empty_kbars_recovers_observed_ticks_without_duplicate_day_query(tmp_pat
 
     monkeypatch.setattr(collector, "_taiwan_market_hours_now", lambda: False)
     monkeypatch.setattr(collector, "_check_traffic_budget", lambda *_a, **_k: None)
-    monkeypatch.setattr(collector, "shioaji_query", lambda *_a, **_k: nullcontext(lambda _: None))
     api = API()
     slots = []
     frame, audit = collector.query_minute_chunk(
@@ -850,6 +898,133 @@ def test_empty_kbars_recovers_observed_ticks_without_duplicate_day_query(tmp_pat
     assert audit["source_gap_dates"] == []
     assert audit["tick_fallback_queries"] == 1
     assert audit["underlying_data_method"] == "observed_ticks_aggregated_to_right_labelled_1m"
+
+
+@pytest.mark.parametrize("recovery", ["same_day_kbar", "ticks"])
+@pytest.mark.parametrize("used", [900, None])
+def test_each_minute_recovery_request_rechecks_live_reserve(tmp_path, monkeypatch, recovery, used):
+    from downloader import download_shioaji_tw_minute_kbars as collector
+    from stockagent.live import shioaji_traffic_ledger as ledger
+
+    class API:
+        usage_calls = 0
+        kbar_calls = 0
+
+        def usage(self):
+            self.usage_calls += 1
+            if self.usage_calls >= 3 and used is None:
+                raise TimeoutError("usage not available")
+            return SimpleNamespace(bytes=899 if self.usage_calls == 1 else (used or 899), limit_bytes=1000)
+
+        def kbars(self, **_kwargs):
+            self.kbar_calls += 1
+            assert self.kbar_calls == 1, "must not consume live reserve on one-day fallback"
+            return {field: [] for field in ("ts", "Open", "High", "Low", "Close", "Volume", "Amount")}
+
+        def ticks(self, **_kwargs):
+            pytest.fail("must not consume live reserve on tick fallback")
+
+    events = []
+    monkeypatch.setattr(collector, "_taiwan_market_hours_now", lambda: False)
+    monkeypatch.setattr(ledger, "record_traffic_event", events.append)
+    api = API()
+    last_day = TRADE_DATE if recovery == "ticks" else TRADE_DATE + timedelta(days=1)
+    row = UniverseRow("2330", "fixture", "twse", "stock", tmp_path / "stocks.parquet")
+    error = collector.TrafficBudgetReached if used else collector.TrafficUsageUnavailable
+    with pytest.raises(error):
+        query_minute_chunk(
+            api, object(), row, contract_unit=1000, start=TRADE_DATE, end=last_day,
+            timeout_ms=10, retries=3, retry_backoff=0, expected_dates={TRADE_DATE},
+            tick_fallback_root=tmp_path / "raw" if recovery == "ticks" else None,
+        )
+
+    assert api.usage_calls == (2 if used else 3) and api.kbar_calls == 1
+    assert [row["method"] for row in events] == ["kbars"]
+    assert not (tmp_path / "raw").exists()
+
+
+@pytest.mark.parametrize("post_usage", [None, 900, 100])
+def test_empty_last_bar_requires_post_request_usage(post_usage):
+    from downloader import download_shioaji_tw_minute_kbars as collector
+
+    samples = iter((SimpleNamespace(bytes=100, limit_bytes=1000), post_usage))
+    class API:
+        def usage(self):
+            sample = next(samples)
+            return SimpleNamespace(bytes=sample, limit_bytes=1000) if isinstance(sample, int) else sample
+
+        def kbars(self, **_):
+            return {field: [] for field in ("ts", "Open", "High", "Low", "Close", "Volume", "Amount")}
+
+    row = UniverseRow("2330", "fixture", "twse", "stock", Path("unused.parquet"))
+    options = dict(contract_unit=1000, start=TRADE_DATE, end=TRADE_DATE, timeout_ms=10,
+                   retries=0, retry_backoff=0, expected_dates={TRADE_DATE})
+    if post_usage != 100:
+        expected = collector.TrafficUsageUnavailable if post_usage is None else collector.TrafficBudgetReached
+        with pytest.raises(expected):
+            query_minute_chunk(API(), object(), row, **options)
+    else:
+        frame, audit = query_minute_chunk(API(), object(), row, **options)
+        assert frame.is_empty() and audit["source_gap_dates"] == [str(TRADE_DATE)]
+
+
+@pytest.mark.parametrize("old_prefix", ["verified", "hash_changed", "new_required_date", "repair"])
+def test_native_backfill_uses_only_new_dates_after_verified_prefix(tmp_path, monkeypatch, old_prefix):
+    from threading import Event
+    from downloader import download_shioaji_tw_minute_kbars as collector
+
+    start, prior, old_end, latest = date(2026, 7, 23), TRADE_DATE, date(2026, 7, 25), date(2026, 7, 27)
+    fields = ("ts", "Open", "High", "Low", "Close", "Volume", "Amount")
+    def payload(days):
+        return {"ts": [datetime.combine(day, datetime.min.time()) + timedelta(hours=9, minutes=1) for day in days],
+                "Open": [100.] * len(days), "High": [101.] * len(days), "Low": [99.] * len(days),
+                "Close": [100.] * len(days), "Volume": [1.] * len(days), "Amount": [100_000.] * len(days)}
+
+    required = {prior, latest}
+    if old_prefix == "new_required_date":
+        required.add(start)
+    base = tmp_path / "2330_features.parquet"
+    pl.DataFrame({"date": sorted(required), "Trading_Volume": [1000] * len(required)}).write_parquet(base)
+    row = UniverseRow("2330", "fixture", "twse", "stock", base)
+    args = SimpleNamespace(output_dir=tmp_path, official_session_dates=required, simulation=True,
+                           retry_source_gaps=old_prefix == "repair", allow_market_hours=True,
+                           timeout_ms=100, retries=0, retry_backoff=0, request_interval=0., max_traffic_fraction=.9)
+    prefix_frame = collector.normalize_kbars(payload([prior]), symbol=row.symbol, market=row.market, contract_unit=1000.)
+    old_path, old_receipt = collector.minute_chunk_paths(tmp_path, row.symbol, start, old_end)
+    proof = collector._write_minute_parquet(prefix_frame, old_path)
+    collector._atomic_write_json(old_receipt, {"schema_version": 1, "source": collector.SOURCE_NAME,
+        "storage_frequency": "minute", "simulation": True, "symbol": row.symbol, "start_date": str(start),
+        "end_date": str(old_end), "status": "ok", "rows": 1, "sessions": 1, "contract_unit": 1000.,
+        "returned_dates": [str(prior)], "source_gap_dates": [], "output_receipt": proof})
+    collector._write_symbol_manifest(tmp_path, row, [(start, old_end)],
+                                      requested_start=start, requested_end=old_end, simulation=True)
+    if old_prefix == "hash_changed":
+        old_path.write_bytes(b"broken")
+    calls = []
+    class API(_ObservedUsage):
+        def kbars(self, *, start, end, **_):
+            calls.append((start, end))
+            return payload([day for day in sorted(required) if start <= str(day) <= end])
+
+    monkeypatch.setattr(collector, "contract_for_stock_symbol", lambda *args: (object(), 1000., ""))
+    result = collector._download_symbol(API(), {}, row, symbol_index=1, selected_count=1, worker_index=1,
+        args=args, start=start, end=latest, chunks=[(start, latest)],
+        limiter=SimpleNamespace(acquire=lambda event: None, snapshot=lambda: dict(total_requests=len(calls), overall_rps=1, window_rps=1)),
+        host_rate_limiter=SimpleNamespace(wait=lambda: None), counters=SimpleNamespace(record_chunk=lambda **_: dict(queried_chunks=1, skipped_empty_chunks=0)),
+        traffic_guard=SimpleNamespace(check=lambda api: None), stop_event=Event(),
+        stopped_for_traffic=SimpleNamespace(value=0), stopped_for_market_hours=SimpleNamespace(value=0))
+    assert result.status == "complete"
+    data_path, receipt_path = collector.minute_chunk_paths(tmp_path, row.symbol, start, latest)
+    published = json.loads(receipt_path.read_bytes())
+    if old_prefix == "verified":
+        assert calls == [(str(old_end + timedelta(days=1)), str(latest))]
+        assert published['incremental_source_prefix']['data_sha256'] == proof['sha256']
+        assert published['incremental_source_prefix']['receipt_sha256'] == collector._sha256(old_receipt)
+    else:
+        assert calls == [(str(start), str(latest))]
+        assert 'incremental_source_prefix' not in published
+    assert pl.read_parquet(data_path)['date'].to_list() == sorted(required)
+    assert set(fields) <= set(pl.read_parquet_schema(data_path))
 
 
 def test_source_gap_retry_queries_only_absent_days(monkeypatch):
@@ -1076,7 +1251,7 @@ def test_minute_validation_rejects_out_of_session_timestamp() -> None:
 
 
 def test_query_drops_only_fully_zero_shioaji_placeholders() -> None:
-    class FakeAPI:
+    class FakeAPI(_ObservedUsage):
         def kbars(self, **_: object) -> dict[str, list[object]]:
             return {
                 "ts": [
@@ -1115,7 +1290,7 @@ def test_query_drops_only_fully_zero_shioaji_placeholders() -> None:
     assert frame.height == 1
     assert frame["ts"][0] == datetime(2026, 7, 24, 9, 1)
 
-    class PartiallyInvalidAPI:
+    class PartiallyInvalidAPI(_ObservedUsage):
         def kbars(self, **_: object) -> dict[str, list[object]]:
             return {
                 "ts": [datetime(2026, 7, 24, 9, 1)],
@@ -1143,7 +1318,7 @@ def test_query_drops_only_fully_zero_shioaji_placeholders() -> None:
 
 
 def test_query_audits_non_executable_shioaji_rows() -> None:
-    class FakeAPI:
+    class FakeAPI(_ObservedUsage):
         def kbars(self, **_: object) -> dict[str, list[object]]:
             return {
                 "ts": [
@@ -1186,7 +1361,7 @@ def test_query_audits_non_executable_shioaji_rows() -> None:
 def test_query_drops_one_sided_corrections_and_pre_lifecycle_rows() -> None:
     pre_lifecycle = TRADE_DATE - timedelta(days=1)
 
-    class FakeAPI:
+    class FakeAPI(_ObservedUsage):
         def kbars(self, **_: object) -> dict[str, list[object]]:
             return {
                 "ts": [
@@ -1231,7 +1406,7 @@ def test_query_drops_one_sided_corrections_and_pre_lifecycle_rows() -> None:
 def test_query_retains_authorized_publication_tail_session() -> None:
     provisional_date = TRADE_DATE + timedelta(days=3)
 
-    class FakeAPI:
+    class FakeAPI(_ObservedUsage):
         def kbars(self, **_: object) -> dict[str, list[object]]:
             return {
                 "ts": [
@@ -1275,7 +1450,7 @@ def test_query_retains_authorized_publication_tail_session() -> None:
 def test_query_single_day_fallback_records_persistent_source_gap() -> None:
     missing_date = TRADE_DATE - timedelta(days=1)
 
-    class FakeAPI:
+    class FakeAPI(_ObservedUsage):
         def __init__(self) -> None:
             self.calls: list[tuple[str, str]] = []
 

@@ -16,7 +16,7 @@ import sqlite3
 
 import polars as pl
 
-from downloader.artifact_io import atomic_write_json, sha256_file
+from downloader.artifact_io import atomic_write_json, atomic_write_parquet, sha256_file
 
 
 TABLE_ID = "1bea200ec21f8f1a39056861"
@@ -121,13 +121,39 @@ def compare_first_observation(row: dict, values: list[dict]) -> str:
     return "listed_after_first_observation_conflict"
 
 
+def listing_record(row: dict, values: dict, *, product_aliases: dict | None = None) -> dict:
+    """Resolve only native full symbols; never strip a legal generation key."""
+    product,contract=row['product'],row['contract']
+    aliases={product,*(root for root,official in (product_aliases or {}).items() if official==product)}
+    source_rows=[]
+    for alias in sorted(aliases):
+        symbol=alias+contract
+        for native in values.get(symbol,[]):
+            item=dict(native)
+            # Some native Expiration Moon cells retain YYYY/MM only. The
+            # independently verified Future Code still carries the exact Wn.
+            if len(contract)>6 and native['symbol']==symbol:
+                base=contract[:4]+'/'+contract[4:6]
+                if item['month'] in {base,base+contract[6:],base+' '+contract[6:]}:
+                    item['month']=base+contract[6:]
+            source_rows.append(item)
+    state=compare_first_observation(row,source_rows)
+    return {'product':product,'contract':contract,'physical_contract':row['physical_contract'],
+        'first_observed_date':row['date'],
+        'vendor_listed_date':source_rows[0]['listed'] if source_rows else None,
+        'listing_evidence_state':state,
+        'vendor_source_task_ids':json.dumps(sorted({v['task_id'] for v in source_rows})),
+        'vendor_source_symbols':json.dumps(sorted({v['symbol'] for v in source_rows}))}
+
+
 def completed_tasks(db: sqlite3.Connection) -> list[tuple]:
     return db.execute("SELECT task_id, receipt_path, output_path, actual_rows FROM tasks "
                       "WHERE table_id=? AND kind='download' AND state='complete' ORDER BY task_id",
                       (TABLE_ID,)).fetchall()
 
 
-def audit(workspace: Path, candidates: Path, candidate_report: Path, report: Path) -> dict:
+def audit(workspace: Path, candidates: Path, candidate_report: Path, report: Path,
+          *, listing_output: Path | None = None, physical_lifetimes: Path | None = None) -> dict:
     workspace = workspace.resolve()
     candidates, candidate_report, report = candidates.resolve(), candidate_report.resolve(), report.resolve()
     if (not candidates.is_relative_to(workspace / "data_tw_index_futures")
@@ -143,6 +169,21 @@ def audit(workspace: Path, candidates: Path, candidate_report: Path, report: Pat
     panel = pl.read_parquet(candidates)
     if panel.is_empty() or panel.select("date", "physical_contract").is_duplicated().any():
         raise ValueError("first-observation axis is missing or duplicated")
+    lifetime_panel=None
+    extra_pins={}
+    if physical_lifetimes is not None:
+        if listing_output is None:
+            raise ValueError('physical lifetime comparison requires a listing evidence output')
+        physical_lifetimes=physical_lifetimes.resolve(strict=True)
+        if not physical_lifetimes.is_relative_to(workspace/'data_tw_index_futures'):
+            raise ValueError('canonical physical lifetime input required')
+        extra_pins[str(physical_lifetimes.relative_to(workspace))]=sha256_file(physical_lifetimes)
+        lifetime_panel=pl.read_parquet(physical_lifetimes).select('product','contract',
+            pl.col('physical_instance').alias('physical_contract'),pl.col('first_observed_date').alias('date'))
+        if lifetime_panel.select('date','physical_contract').is_duplicated().any():
+            raise ValueError('physical lifetime identities are duplicated')
+        alias_source=workspace/'stockagent/data/tw_futures_portfolio_daily.py'
+        extra_pins[str(alias_source.relative_to(workspace))]=sha256_file(alias_source)
     tej = (workspace / "data_tej").resolve()
     db_path = tej / "queue.sqlite3"
     uri = db_path.as_uri() + "?mode=ro"
@@ -180,10 +221,11 @@ def audit(workspace: Path, candidates: Path, candidate_report: Path, report: Pat
     if before != after or sha256_file(candidates) != candidate_sha:
         raise ValueError("source task inventory or candidate input changed during audit")
     counts, manual_counts, positive = Counter(), Counter(), {"0845": Counter(), "0900": Counter()}
-    samples = []
+    samples, listing_rows = [], []
     for row in panel.iter_rows(named=True):
         symbol = row["product"] + row["contract"]
         result = compare_first_observation(row, values.get(symbol, []))
+        listing_rows.append(listing_record(row,values))
         counts[result] += 1
         if row["state"] == "matches_2009_manual_schedule_candidate":
             manual_counts[result] += 1
@@ -207,11 +249,30 @@ def audit(workspace: Path, candidates: Path, candidate_report: Path, report: Pat
         "input_sha256": {str(candidates.relative_to(workspace)): candidate_sha,
                          str(candidate_report.relative_to(workspace)): sha256_file(candidate_report),
                          str(Path(__file__).resolve().relative_to(workspace)): sha256_file(Path(__file__)),
-                         **pins},
+                         **pins, **extra_pins},
         "scope": "Retrospective native vendor snapshots compared with first official observed trades. "
                  "Not a historical listing announcement, fill, position capacity, or model input.",
         "historical_point_in_time_verified": False, "financial_or_training_auto_adopted": False,
     }
+    if listing_output is not None:
+        if lifetime_panel is not None:
+            from stockagent.data.tw_futures_portfolio_daily import _OFFICIAL_PRODUCT_OVERRIDES
+            listing_rows=[listing_record(row,values,product_aliases=_OFFICIAL_PRODUCT_OVERRIDES)
+                          for row in lifetime_panel.iter_rows(named=True)]
+        listing_output = listing_output.absolute()
+        if (listing_output.exists() or listing_output.is_symlink()
+                or not listing_output.is_relative_to(workspace / 'data_tw_index_futures')):
+            raise ValueError('new data_tw_index_futures listing evidence output required')
+        frame = pl.DataFrame(listing_rows).with_columns(
+            pl.col('vendor_listed_date').cast(pl.Date), pl.col('first_observed_date').cast(pl.Date))
+        atomic_write_parquet(listing_output, frame)
+        result['listing_evidence'] = {'contract': 'tej_retrospective_listing_first_observation_bound_v1',
+            'path': str(listing_output.relative_to(workspace)), 'sha256': sha256_file(listing_output),
+            'rows': frame.height, 'membership_widened': False, 'usable_as_historical_feature': False,
+            'scope': 'all_canonical_physical_lifetimes' if lifetime_panel is not None else 'omitted_monthly_candidates',
+            'state_counts':dict(Counter(frame['listing_evidence_state']))}
+    if any(sha256_file(workspace/path)!=digest for path,digest in extra_pins.items()):
+        raise ValueError('physical lifetime source changed during listing audit')
     atomic_write_json(report, result)
     return result
 
@@ -222,8 +283,13 @@ def main() -> None:
     p.add_argument("--candidates", type=Path, required=True)
     p.add_argument("--candidate-report", type=Path, required=True)
     p.add_argument("--report", type=Path, required=True)
+    p.add_argument('--listing-output', type=Path,
+                   help='Materialize source-bound dates without widening observed lifetimes or declaring PIT admission')
+    p.add_argument('--physical-lifetimes', type=Path,
+                   help='Compare every canonical legal life, including native aliases and weekly full symbols')
     args = p.parse_args()
-    result = audit(args.workspace, args.candidates, args.candidate_report, args.report)
+    result = audit(args.workspace, args.candidates, args.candidate_report, args.report,
+                   listing_output=args.listing_output,physical_lifetimes=args.physical_lifetimes)
     print(json.dumps({key: result[key] for key in ("candidate_rows", "vendor_tasks_complete",
         "vendor_tasks_verified", "vendor_tasks_rejected", "comparison_counts",
         "manual_schedule_candidate_counts", "positive_raw_window_counts")}, ensure_ascii=False))

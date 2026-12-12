@@ -204,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--confirm-daily-reset", action="store_true")
     parser.add_argument("--wait-seconds", type=int, default=0)
     args = parser.parse_args(argv)
-    from finlab.auth import get_data_status
+    from finlab.auth import get_data_status, get_status
 
     if args.confirm_daily_reset:
         if not 0 <= args.wait_seconds <= 120:
@@ -243,22 +243,24 @@ def main(argv: list[str] | None = None) -> int:
     except (KeyError, TypeError, ValueError) as error:
         print(f"[finlab-quota] invalid provider status: {type(error).__name__}", file=sys.stderr)
         return 1
-    samples = persist_observation(args.output_root, observation)
-    # Reuse the minute worker and its authenticated status sample. Workload
-    # metering reads only local receipts/cache sizes/Parquet footers; opening
-    # the public page never imports the SDK or spends provider quota.
-    try:
-        if str(ROOT) not in sys.path:
-            sys.path.insert(0, str(ROOT))
-        from finlab import utils
-        from scripts.finlab_workload import snapshot_workload
+    from stockagent.data.finlab_plan_access import read_object
+    from stockagent.data.finlab_acquisition_contract import utc_time
 
-        snapshot_workload(ROOT, args.output_root, sdk_cache_root=Path(utils.get_tmp_dir()),
-                          quota=observation)
-    except Exception as error:
-        # Quota sampling must survive a broken local metadata file. A missing
-        # or aged workload snapshot is displayed as unavailable, not fresh.
-        print(f"[finlab-workload] local snapshot failed: {type(error).__name__}", file=sys.stderr)
+    prior = read_object(args.output_root / "quota_latest.json")
+    previous_role_at = utc_time(prior.get("role_observed_at_utc"))
+    observed = datetime.fromisoformat(observation["observed_at_utc"])
+    if (prior.get("limit_mb") == observation["limit_mb"] and previous_role_at
+            and timedelta(0) <= observed - previous_role_at < timedelta(minutes=10)):
+        observation.update(account_role=prior.get("account_role"), role_observed_at_utc=prior["role_observed_at_utc"])
+    else:
+        try:
+            plan = (get_status() or {}).get("plan") or {}
+            role = plan.get("role")
+        except (OSError, ValueError, TypeError, AttributeError):
+            role = None
+        if role in {"free", "vip", "vip_m", "vip_y", "trial", "ai", "ai_max"}:
+            observation.update(account_role=role, role_observed_at_utc=observed.isoformat())
+    samples = persist_observation(args.output_root, observation)
     print(json.dumps({
         "event": "finlab_quota_observed",
         "observed_at_utc": observation["observed_at_utc"],

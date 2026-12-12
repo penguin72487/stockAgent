@@ -9,9 +9,16 @@ if [[ ! -f "$ENV_FILE" ]]; then
   echo "[shioaji-top200] missing env file: $ENV_FILE" >&2
   exit 2
 fi
-set -a
-source "$ENV_FILE"
-set +a
+source scripts/service_env_data.sh
+stockagent_service_env "$ENV_FILE" shioaji
+if [[ "${1:-}" == --check-environment ]]; then
+  if [[ -z "${SHIOAJI_API_KEY:-}" || -z "${SHIOAJI_SECRET_KEY:-}" ]]; then
+    echo '[shioaji-top200] missing required account configuration' >&2
+    exit 2
+  fi
+  echo '[shioaji-top200] configuration_present=true provider_requests=0'
+  exit 0
+fi
 source scripts/runtime_env.sh
 
 RUN_ROOT="${SHIOAJI_MICRO_RUN_ROOT:-artifacts/data_capture/shioaji_top200}"

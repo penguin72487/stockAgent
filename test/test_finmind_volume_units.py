@@ -15,6 +15,23 @@ def test_finmind_daily_price_volume_is_already_shares() -> None:
     assert output[0]["Trading_Volume"] == 14557662
 
 
+def test_new_afterhours_exception_and_documented_share_histories_preserve_raw_values():
+    rows = [{'volume': 7, 'unfilled_buy_volume': 2, 'unfilled_sell_volume': 0}]
+    stored, units = annotate_stock_share_units('TaiwanStockAfterHoursFixedPriceTrading', rows)
+    assert stored is rows and stored[0]['volume'] == 7
+    assert units['canonical_share_fields'] == {}
+    assert units['requires_same_symbol_dated_trading_unit_evidence']
+    for dataset, values in (
+        ('TaiwanStockBrokerDailyConcentration', {'top_buy_volume': 7001, 'top_sell_volume': 2002}),
+        ('TaiwanStockDayTradingBorrowingFeeRate', {'InvestorBorrowedShares': 7001,
+                                                'InvestorBorrowingFeeRate': .0125}),
+    ):
+        source = [values]
+        stored, units = annotate_stock_share_units(dataset, source)
+        assert stored is source and stored[0] == values
+        assert all(unit == 'shares' for unit in units['canonical_share_fields'].values())
+
+
 @pytest.mark.parametrize("dataset", ["TaiwanStockKBar", "TaiwanStockPriceTick"])
 def test_intraday_provider_receipt_records_mixed_documented_units_without_backcast(dataset):
     rows = [{"stock_id": "2330", "date": "2019-01-02", "volume": 3}]

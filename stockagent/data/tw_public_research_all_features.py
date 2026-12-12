@@ -16,7 +16,9 @@ import os
 from pathlib import Path
 
 import polars as pl
-import pyarrow.parquet as pq
+from stockagent.data.working_parquet import source_is_file
+from stockagent.data.polars_io import (scan_parquet as scan_source_parquet)
+from stockagent.data import parquet_io as pq
 
 from stockagent.data.tw_public_research_taifex import MARKET_SYMBOL
 from stockagent.data.parquet_lineage import ParquetLineage, receipt_fields
@@ -44,6 +46,8 @@ DERIVED_SOURCES = {
 
 
 def _sha256(path: Path) -> str:
+    from stockagent.data.partitioned_parquet import resolve_source
+    path = resolve_source(path)
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
@@ -125,7 +129,7 @@ def _year_predicate(year: int | None, dtype: pl.DataType) -> pl.Expr:
     return pl.col("date").dt.year() == year
 
 
-def build_all_research_features(*, wide_path: Path, official_path: Path, output_path: Path) -> dict:
+def build_all_research_features(*, wide_path: Path, official_path: Path, output_path: Path, on_year=None) -> dict:
     wide_path, official_path, output_path = map(Path, (wide_path, official_path, output_path))
     if output_path.resolve() in {wide_path.resolve(), official_path.resolve()}:
         raise ValueError("research output must be distinct from its inputs")
@@ -140,7 +144,7 @@ def build_all_research_features(*, wide_path: Path, official_path: Path, output_
         "official": {"path": str(official_path.resolve()), **receipt_fields(formal.identity)},
     }
     receipt_path = output_path.with_suffix(".all_features.json")
-    if output_path.is_file() and receipt_path.is_file():
+    if source_is_file(output_path) and source_is_file(receipt_path):
         try:
             prior = json.loads(receipt_path.read_text())
         except (OSError, ValueError):
@@ -149,7 +153,7 @@ def build_all_research_features(*, wide_path: Path, official_path: Path, output_
             formal.verify()
             return {**prior, "reused": True}
 
-    wide, official = pl.scan_parquet(wide_path), formal.source.scan()
+    wide, official = scan_source_parquet(wide_path), formal.source.scan()
     wide_schema, official_schema = wide.collect_schema(), official.collect_schema()
     wide_names, official_names = set(wide_schema.names()), set(official_schema.names())
     if not set(DERIVED_SOURCES.values()) <= wide_names:
@@ -191,10 +195,15 @@ def build_all_research_features(*, wide_path: Path, official_path: Path, output_
     # once on the entire small market time series BEFORE partitioning joins.
     derived = _derived_market_values(wide)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output_path.with_suffix(output_path.suffix + ".tmp")
     actual_rows = 0
     peak_partition_rows = 0
     output_names = []
+    def unchanged():
+        if actual_rows != expected_rows:
+            raise ValueError(f'research join changed row count: {expected_rows} -> {actual_rows}')
+        formal.verify()
+        if _sha256(wide_path) != inputs['wide']['sha256']:
+            raise RuntimeError('research inputs changed during build')
     try:
         with ExitStack() as stack:
             writer = None
@@ -219,24 +228,33 @@ def build_all_research_features(*, wide_path: Path, official_path: Path, output_
                 table = joined.to_arrow()
                 if writer is None:
                     output_names = joined.columns
-                    writer = stack.enter_context(pq.ParquetWriter(temporary, table.schema, compression="zstd"))
+                    from stockagent.data.working_parquet import WorkingParquetWriter
+                    from stockagent.data.partitioned_parquet import ParquetSource
+                    writer = stack.enter_context(WorkingParquetWriter(output_path,table.schema,
+                        maximum_growth_bytes=64*1024**2+
+                            8*sum(path.stat().st_size for path in ParquetSource(wide_path).source_paths())+
+                            8*sum(path.stat().st_size for path in formal.source.source_paths()),
+                        source_identity={'dataset':'tw_public_research_all_features','version':contract_version},
+                        before_commit=unchanged))
                 elif not table.schema.equals(writer.schema):
                     raise ValueError("research union annual schema drift")
                 writer.write_table(table, row_group_size=16_384)
                 actual_rows += joined.height
                 peak_partition_rows = max(peak_partition_rows, joined.height)
                 print(f"[tw-public-research-all] year={year} rows={joined.height} total_rows={actual_rows}", flush=True)
+                if on_year is not None:
+                    on_year(year, actual_rows)
                 del joined, table
         if actual_rows != expected_rows:
             raise ValueError(f"research join changed row count: {expected_rows} -> {actual_rows}")
-        if pq.ParquetFile(temporary).metadata.num_rows != actual_rows:
+        output_path = Path(writer.result['source_path'])
+        if pq.ParquetFile(output_path).metadata.num_rows != actual_rows:
             raise ValueError("persisted research union row count differs")
         formal.verify()
         if _sha256(wide_path) != inputs["wide"]["sha256"]:
             raise RuntimeError("research inputs changed during build")
-        os.replace(temporary, output_path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    except BaseException:
+        raise
     summary = {
         "contract_version": contract_version,
         "inputs": inputs,

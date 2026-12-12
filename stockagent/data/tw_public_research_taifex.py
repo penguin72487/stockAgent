@@ -14,6 +14,8 @@ import os
 from pathlib import Path
 
 import polars as pl
+from stockagent.data.working_parquet import source_is_file
+from stockagent.data.polars_io import (read_parquet as read_source_parquet, scan_parquet as scan_source_parquet)
 
 
 CONTRACT_VERSION = 4
@@ -35,6 +37,8 @@ TX_FINAL_COLUMN = "twpub_taifex_tx_official_monthly_final_settlement_raw"
 
 
 def _sha256(path: Path) -> str:
+    from stockagent.data.partitioned_parquet import resolve_source
+    path = resolve_source(path)
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
@@ -64,7 +68,7 @@ def build_taifex_research_features(
         },
     }
     receipt_path = output_path.with_suffix(".taifex_research.json")
-    if output_path.is_file() and receipt_path.is_file():
+    if source_is_file(output_path) and source_is_file(receipt_path):
         try:
             prior = json.loads(receipt_path.read_text())
         except (OSError, ValueError):
@@ -72,7 +76,7 @@ def build_taifex_research_features(
         if prior.get("inputs") == inputs and prior.get("output_sha256") == _sha256(output_path):
             return {**prior, "reused": True}
 
-    history = pl.read_parquet(history_path).select(
+    history = read_source_parquet(history_path).select(
         pl.col("date").cast(pl.Date).alias("source_date"),
         pl.col("available_date").cast(pl.Date).alias("date"),
         pl.col("published_after_close"),
@@ -112,7 +116,7 @@ def build_taifex_research_features(
         raise ValueError("more than one TAIFEX source observation maps to one available date")
 
     tx = (
-        pl.scan_parquet(futures_path)
+        scan_source_parquet(futures_path)
         .filter((pl.col("product") == "TX") & (pl.col("session") == "一般"))
         .select("date", "contract", "volume", "open_interest", "settlement")
         .collect()
@@ -157,7 +161,7 @@ def build_taifex_research_features(
     # contracts in 2014 belong to MTX, so only six-digit monthly delivery
     # identities may become a TX feature.
     final_source = (
-        pl.scan_parquet(final_settlement_path)
+        scan_source_parquet(final_settlement_path)
         .filter(
             (pl.col("product") == "TX")
             & pl.col("contract").str.contains(r"^\d{6}$")
@@ -188,7 +192,7 @@ def build_taifex_research_features(
         raise ValueError("TX final settlement lacks an interior next futures session")
     final_available = final_available.filter(pl.col("date").is_not_null())
 
-    base = pl.scan_parquet(base_path)
+    base = scan_source_parquet(base_path)
     base_columns = base.collect_schema().names()
     if any(name in base_columns for name in (*SOURCE_COLUMNS.values(), *TX_COLUMNS, TX_FINAL_COLUMN)):
         raise ValueError("new TAIFEX research columns already exist in base")
@@ -217,9 +221,7 @@ def build_taifex_research_features(
         .join(final_sidecar.lazy(), on=["date", "symbol"], how="left")
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output_path.with_suffix(output_path.suffix + ".tmp")
-    try:
-        joined.sink_parquet(temporary, compression="zstd", statistics=True)
+    def verify_inputs():
         if (
             _sha256(base_path) != inputs["base"]["sha256"]
             or _sha256(history_path) != inputs["taifex"]["sha256"]
@@ -227,9 +229,17 @@ def build_taifex_research_features(
             or _sha256(final_settlement_path) != inputs["futures_final"]["sha256"]
         ):
             raise RuntimeError("research inputs changed during build")
-        os.replace(temporary, output_path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    from stockagent.data.working_parquet import store_lazy
+    from stockagent.data.partitioned_parquet import ParquetSource
+    snapshot = ParquetSource(base_path)
+    def unchanged():
+        snapshot.verify()
+        verify_inputs()
+    saved = store_lazy(output_path,joined,rows=snapshot.rows,
+        maximum_growth_bytes=64*1024**2+8*sum(path.stat().st_size for path in snapshot.source_paths()),
+        source_identity={'dataset':'tw_public_taifex_research_features','version':CONTRACT_VERSION},
+        before_commit=unchanged)
+    output_path = Path(saved['source_path'])
     summary = {
         "contract_version": CONTRACT_VERSION,
         "output_path": str(output_path.resolve()),

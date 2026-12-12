@@ -64,6 +64,10 @@ def test_lifecycle_uses_current_birth_pinned_interactive_relay(reset_scope,monke
     calls=[]
     monkeypatch.setattr('downloader.tej_startup.interactive_transport',lambda root:{
         'windows_session_id':7,'interop_socket':'/run/WSL/123_interop'})
+    selected=[]
+    def relay(owned,session_id,context):
+        selected.append((owned,session_id,context));return owned
+    monkeypatch.setattr('downloader.tej_windows_transport.verified_excel_relay',relay)
     def run(argv,**options):
         calls.append((argv,options));return CompletedProcess(argv,0,b'',b'')
     monkeypatch.setattr('downloader.tej_query_lifecycle.subprocess.run',run)
@@ -72,6 +76,7 @@ def test_lifecycle_uses_current_birth_pinned_interactive_relay(reset_scope,monke
     assert _execute_phase(bridge,root,'inspect-addin',output)=={'fixture':True}
     argv,options=calls[0]
     assert options['env']['WSL_INTEROP']=='/run/WSL/123_interop'
+    assert selected==[('/run/WSL/123_interop',7,{'workbook':'Book2','window':90})]
     assert argv[-1].startswith('if([Diagnostics.Process]::GetCurrentProcess().SessionId -ne 7){exit 77};')
     assert argv[-1].index('SessionId')<argv[-1].index('Copy-Item')
 

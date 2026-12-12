@@ -18,6 +18,7 @@ param(
     [Parameter(Mandatory=$true)][long]$ExpectedExcelWindow,
     [switch]$AllowDiscardQuerySettings,
     [switch]$AllowRestartAddin,
+    [long]$KnownSourceErrorWindow=0,
     [string]$ExpectedProcessStartUtc='',
     [string]$ExpectedImageSha256='',
     [string]$ExpectedLaunchAtUtc=''
@@ -28,6 +29,7 @@ if(Test-Path -LiteralPath $Output){throw 'Refusing to overwrite operator recover
 if(Test-Path -LiteralPath ($Output+'.submission.json')){throw 'Existing launcher intent; no action repeated'}
 if(-not $AllowDiscardQuerySettings){throw 'Explicit scratch-query reset authorization required'}
 if($Action -in @('inspect-addin','stop-addin') -and -not $AllowRestartAddin){throw 'Separate exact-addin restart authorization required'}
+if($KnownSourceErrorWindow -ne 0 -and (-not $AllowRestartAddin -or $Action -notin @('inspect-addin','stop-addin'))){throw 'Known source error is allowed only for the inspected add-in restart'}
 $titlePrefix='TEJ Smart Wizard (Version 4.1.1.7) -- '
 if($ExpectedTitle -cne ($titlePrefix+$ExpectedWorkbook) -and
    (-not $ExpectedTitle.StartsWith($titlePrefix,[StringComparison]::Ordinal) -or
@@ -94,6 +96,31 @@ try {
         # Ghosting can natively hide the original HWND. It remains the exact
         # process-pinned recovery target, never a reason to adopt another form.
         if($ExpectedWindow -notin $windows){$windows+=,$ExpectedWindow}
+        $knownSourceError=$false
+        if($KnownSourceErrorWindow -ne 0) {
+            # Only the exact previously retained provider error, in the pinned
+            # process and as its sole additional window, may be discarded by
+            # an expressly authorized add-in restart. No button is pressed.
+            if($windows.Count -ne 2 -or $KnownSourceErrorWindow -notin $windows -or
+               $KnownSourceErrorWindow -eq $ExpectedWindow){throw 'Exact source-error window set changed'}
+            $noticeOwner=[uint32]0
+            [void][TejBridgeNative]::GetWindowThreadProcessId([IntPtr]$KnownSourceErrorWindow,[ref]$noticeOwner)
+            $noticeChildren=@([TejBridgeNative]::Children($KnownSourceErrorWindow,''))
+            $noticeTexts=@([TejBridgeNative]::Children($KnownSourceErrorWindow,'Static')|ForEach-Object {[TejBridgeNative]::Text($_)})
+            $noticeButtons=@([TejBridgeNative]::Children($KnownSourceErrorWindow,'Button')|ForEach-Object {[TejBridgeNative]::Text($_)})
+            # Windows PowerShell 5.1 reads BOM-less scripts in the system ANSI
+            # code page. Keep source ASCII and construct the exact Unicode text.
+            $sourceErrorText='ERROR TEJD:GetFullDbId : '+[char]0x67e5+[char]0x7121+[char]0x6b64+"DB(wscap)(wscap)`r`n"
+            if($noticeOwner -ne $TejProcessId -or [TejBridgeNative]::WindowTitle($KnownSourceErrorWindow) -cne 'TEJAddin' -or
+               [TejBridgeNative]::WindowClass($KnownSourceErrorWindow) -cne '#32770' -or
+               [TejBridgeNative]::GetWindow([IntPtr]$KnownSourceErrorWindow,4).ToInt64() -ne 0 -or
+               [TejBridgeNative]::IsWindowEnabled([IntPtr]$ExpectedWindow) -or
+               $noticeChildren.Count -ne 3 -or $noticeTexts.Count -ne 2 -or $noticeButtons.Count -ne 1 -or
+               @($noticeTexts|Where-Object {$_ -ceq ''}).Count -ne 1 -or
+               @($noticeTexts|Where-Object {$_ -ceq $sourceErrorText}).Count -ne 1 -or
+               $noticeButtons[0] -cne 'OK'){throw 'Exact source-error notice changed'}
+            $knownSourceError=$true
+        }
         $connectors=@(foreach($handle in $windows) {
             $owner=[uint32]0
             [void][TejBridgeNative]::GetWindowThreadProcessId([IntPtr]$handle,[ref]$owner)
@@ -102,14 +129,15 @@ try {
         })
         $soleHungQuery=$connectors.Count -eq 0 -and $windows.Count -eq 1 -and
             $windows[0] -eq $ExpectedWindow -and [TejBridgeNative]::IsHungAppWindow([IntPtr]$ExpectedWindow)
-        if($connectors.Count -ne 1 -and -not $soleHungQuery){throw 'Exact independent add-in connector identity unavailable'}
-        $payload.connector_identity_basis=$(if($soleHungQuery){'sole_native_hung_query_no_other_application_windows_v1'}else{'exact_native_tej_pro_connector_v1'})
+        if($connectors.Count -ne 1 -and -not $soleHungQuery -and -not $knownSourceError){throw 'Exact independent add-in connector identity unavailable'}
+        $payload.connector_identity_basis=$(if($knownSourceError){'exact_retained_source_error_and_query_v1'}elseif($soleHungQuery){'sole_native_hung_query_no_other_application_windows_v1'}else{'exact_native_tej_pro_connector_v1'})
+        if($knownSourceError){$payload.source_error_window=$KnownSourceErrorWindow}
         $emptyConnectorDialogs=0;$scratchCloseConfirmations=0
         foreach($handle in $windows) {
             $owner=[uint32]0
             [void][TejBridgeNative]::GetWindowThreadProcessId([IntPtr]$handle,[ref]$owner)
             if($owner -ne $TejProcessId){throw 'Add-in window owner changed'}
-            if($handle -eq $ExpectedWindow -or $handle -eq $connectors[0]){continue}
+            if($handle -eq $ExpectedWindow -or $handle -eq $connectors[0] -or ($knownSourceError -and $handle -eq $KnownSourceErrorWindow)){continue}
             # Legacy connector UIA can report unnamed Pane controls despite
             # populated native Static/Button captions. Inspect exact native
             # children instead of inferring a genuinely empty notice.
@@ -244,8 +272,11 @@ try {
         if($AllowRestartAddin) {
             $newProcess=Get-Process -Id $newProcessId
             if($newProcess.ProcessName -cne 'TEJAddin' -or $newProcessId -eq $TejProcessId -or
+               $newProcess.StartTime.ToUniversalTime() -lt $launchAt.AddSeconds(-5) -or
                (Get-FileHash -LiteralPath $newProcess.MainModule.FileName -Algorithm SHA256).Hash -cne $ExpectedImageSha256){throw 'New add-in image/identity not verified'}
             $payload.image_sha256=$ExpectedImageSha256
+            $payload.process_name=$newProcess.ProcessName
+            $payload.process_start_utc=$newProcess.StartTime.ToUniversalTime().ToString('o')
         }
         Assert-Workbook
         $payload.query_open_verified=$true

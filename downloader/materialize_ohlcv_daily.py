@@ -3,16 +3,25 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-import threading
 import sys
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet
+from stockagent.data.working_parquet import (
+    require_working_stream_headroom, resolve_working_source, source_is_file, source_name, source_stat,
+    SourceWorkingCapacityDeferred,
+)
+from stockagent.data_sync.workspace_volume import WorkspaceMountProbeTimeout
+from stockagent.data.partitioned_parquet import ParquetSource, discover_sources
 import pyarrow as pa
-import pyarrow.parquet as pq
+from stockagent.data import parquet_io as pq
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -21,14 +30,13 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(1, str(REPO_ROOT))
 
-from common import PersistentProgress, atomic_write_text  # noqa: E402
-from artifact_io import atomic_write_parquet  # noqa: E402
-from dataset_lock import (  # noqa: E402
+from common import PersistentProgress, atomic_write_text, run_parallel_tasks  # noqa: E402
+from downloader.dataset_lock import (  # noqa: E402
     DEFAULT_LOCK_TIMEOUT_SECONDS,
     exclusive_dataset_lock,
     parse_lock_timeout_seconds,
 )
-from ohlcv_hot_tail import logical_mtime_ns, read_logical_parquet  # noqa: E402
+from ohlcv_hot_tail import CandleBaseProofs, hot_tail_path, logical_mtime_ns, read_logical_parquet  # noqa: E402
 
 
 @dataclass(slots=True)
@@ -39,6 +47,9 @@ class MaterializeResult:
     partial_days: int
     output_path: str | None
     message: str | None = None
+    first_data_date: str | None = None
+    last_data_date: str | None = None
+    last_day_minute_rows: int | None = None
 
 
 def parse_args() -> argparse.Namespace:
@@ -55,6 +66,7 @@ def parse_args() -> argparse.Namespace:
         "--workers", type=int, default=max(1, min(16, os.cpu_count() or 1))
     )
     parser.add_argument("--refresh", action="store_true")
+    parser.add_argument("--immutable-source-snapshot", action="store_true")
     parser.add_argument(
         "--lock-timeout-seconds", type=parse_lock_timeout_seconds,
         default=DEFAULT_LOCK_TIMEOUT_SECONDS,
@@ -63,12 +75,16 @@ def parse_args() -> argparse.Namespace:
 
 
 def _write_parquet_atomic(frame: pl.DataFrame, path: Path) -> None:
-    atomic_write_parquet(path, frame, compression="snappy", write_statistics=True)
+    from stockagent.data.working_parquet import write_working_parquet
+    write_working_parquet(path, frame)
 
 
-def _daily_frame(path: Path, *, start_day: date | None = None) -> pl.DataFrame:
+def _daily_frame(
+    path: Path, *, start_day: date | None = None, excluded_day: date | None = None,
+    pinned_parts: tuple[ParquetSource, ...] | None = None,
+) -> pl.DataFrame:
     required = {"date", "open", "max", "min", "close", "Trading_Volume"}
-    arrow_schema = pq.read_schema(path)
+    arrow_schema = pinned_parts[0].schema if pinned_parts else pq.read_schema(path)
     schema = set(arrow_schema.names)
     missing = required - schema
     if missing:
@@ -103,6 +119,7 @@ def _daily_frame(path: Path, *, start_day: date | None = None) -> pl.DataFrame:
         path,
         columns=selected,
         filters=filters,
+        pinned_parts=pinned_parts,
     )
     if frame.is_empty():
         return pl.DataFrame()
@@ -133,7 +150,7 @@ def _daily_frame(path: Path, *, start_day: date | None = None) -> pl.DataFrame:
     # A daily bar is a completed UTC calendar day.  The current day's partial
     # minute stream remains solely in the 1m dataset until the next UTC day.
     normalized = normalized.filter(
-        pl.col("__day") < pl.lit(datetime.now(timezone.utc).date())
+        pl.col("__day") < pl.lit(excluded_day or datetime.now(timezone.utc).date())
     )
     if normalized.is_empty():
         return pl.DataFrame()
@@ -187,63 +204,120 @@ def main() -> None:
 
 def _run_with_workspace_guard(args: argparse.Namespace, *, started: datetime) -> None:
     from stockagent.data_sync.workspace_source_handoff import guard_path
-    guard_path(Path(args.input_dir))
-    guard_path(Path(args.output_dir))
-    # Reuse the collectors' source lock, not a parallel projection-only lock.
-    # Keep it through the final receipt so a cooperative source writer cannot
-    # replace the base or hot tail midway through full-history aggregation.
+    input_dir = Path(args.input_dir)
+    output_dir = Path(args.output_dir)
+    guard_path(input_dir)
+    guard_path(output_dir)
     with exclusive_dataset_lock(
-        Path(args.input_dir) / ".download.lock",
+        output_dir.parent / f".{output_dir.name}.materialize.lock",
         provider=f"{args.provider.lower()}_daily_materialize",
         timeout_seconds=args.lock_timeout_seconds,
-    ) as acquisition:
-        guard_path(Path(args.input_dir))
-        guard_path(Path(args.output_dir))
+        kernel_wait=True,
+        storage_maintenance=False,
+    ):
+        # Capture the base and tail together under the collector's lock. The
+        # working store retains sealed generations when a writer moves a ref.
+        with exclusive_dataset_lock(
+            input_dir / ".download.lock",
+            provider=f"{args.provider.lower()}_daily_materialize_source",
+            timeout_seconds=args.lock_timeout_seconds,
+            kernel_wait=True,
+            storage_maintenance=False,
+        ) as acquisition:
+            guard_path(input_dir)
+            guard_path(output_dir)
+            base_proofs = CandleBaseProofs(input_dir) if args.immutable_source_snapshot and not args.refresh else None
+            pinned = _pin_working_sources(input_dir, base_proofs) if args.immutable_source_snapshot else None
+            if pinned is None:
+                _run_locked_materialization(
+                    args, started=started, lock_wait_seconds=acquisition.wait_seconds,
+                )
+                return
         _run_locked_materialization(
             args, started=started, lock_wait_seconds=acquisition.wait_seconds,
+            pinned=pinned, base_proofs=base_proofs,
         )
+
+
+def _pin_working_sources(
+    input_dir: Path, base_proofs: CandleBaseProofs | None,
+) -> dict[Path, tuple[Path, ...]] | None:
+    pinned: dict[Path, tuple[Path, ...]] = {}
+    for source in sorted(discover_sources(input_dir, "*_features.parquet")):
+        logical = input_dir / source_name(source)
+        tail = hot_tail_path(logical)
+        # Discovery can already return a sealed generation. Keep that exact
+        # selection and use the logical origin solely for naming/auxiliary data.
+        current_base = resolve_working_source(logical)
+        base_generation = source.resolve(strict=True) if source != logical else current_base
+        tail_generation = resolve_working_source(tail)
+        if not (base_generation.name.startswith("generation_") and
+                base_generation.parent.name.endswith(".parquet.manifest.json.parts")):
+            return None
+        if tail_generation == tail and tail.is_file():
+            return None
+        if base_proofs is not None and current_base == base_generation:
+            base_proofs.pin_reference(logical, base_generation)
+        pinned[logical] = (
+            (base_generation,) if tail_generation == tail else (base_generation, tail_generation)
+        )
+    return pinned or None
+
+
+def _saved_result(source: Path, target: Path, status: str, frame: pl.LazyFrame) -> MaterializeResult:
+    stats = frame.select(
+        pl.len().alias("rows"),
+        (~pl.col("minute_grid_complete")).sum().alias("partial"),
+        pl.col("date").min().alias("first"),
+        pl.col("date").max().alias("last"),
+        pl.col("source_minute_rows").sort_by("date").last().alias("last_day_rows"),
+    ).collect().row(0, named=True)
+    return MaterializeResult(
+        Path(source_name(source)).stem, status, stats["rows"], stats["partial"], str(target),
+        first_data_date=stats["first"], last_data_date=stats["last"],
+        last_day_minute_rows=stats["last_day_rows"],
+    )
 
 
 def _run_locked_materialization(
     args: argparse.Namespace, *, started: datetime, lock_wait_seconds: float,
+    pinned: dict[Path, tuple[Path, ...]] | None = None,
+    base_proofs: CandleBaseProofs | None = None,
 ) -> None:
     input_dir = Path(args.input_dir)
     output_dir = Path(args.output_dir)
-    paths = sorted(input_dir.glob("*_features.parquet"))
+    paths = list(pinned) if pinned is not None else sorted(discover_sources(input_dir, '*_features.parquet'))
+    required_day = (started.date() - timedelta(days=1)).isoformat()
     output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        previous = json.loads((output_dir / "download_summary.json").read_text())
+    except (OSError, ValueError):
+        previous = {}
+    same_completed_day = (
+        isinstance(previous, dict) and previous.get("latest_completed_utc_day") == required_day
+        and not previous.get("status_counts", {}).get("failed")
+    )
+    processing_started = datetime.now(timezone.utc)
     progress = PersistentProgress(
         output_dir / "progress.json",
         label=f"{args.provider} 1 分鐘轉日線",
         total=len(paths),
         unit="symbol",
-        basis="completed local one-minute parquet files divided by full elapsed time",
-        started_at=started,
+        basis="Processed symbol snapshots per second after the source lock and capture; unresolved source gaps are separate.",
+        started_at=processing_started,
     )
-    lock = threading.Lock()
-    results: list[MaterializeResult] = []
-
     def work(source: Path) -> MaterializeResult:
-        target = output_dir / source.name
+        target = output_dir / source_name(source)
+        parts = pinned[source] if pinned is not None else None
         if (
             not args.refresh
-            and target.is_file()
-            and target.stat().st_mtime_ns >= logical_mtime_ns(source)
-            and "minute_grid_complete" in pq.read_schema(target).names
+            and parts is None
+            and same_completed_day
+            and source_is_file(target)
+            and source_stat(target).st_mtime_ns >= logical_mtime_ns(source)
+            and {"minute_grid_complete", "source_minute_rows"} <= set(pq.read_schema(target).names)
         ):
-            rows = int(pq.ParquetFile(target, memory_map=True).metadata.num_rows)
-            partial_days = int(
-                pl.scan_parquet(target)
-                .select((~pl.col("minute_grid_complete")).sum())
-                .collect()
-                .item()
-            )
-            return MaterializeResult(
-                source.stem,
-                "skipped_up_to_date",
-                rows,
-                partial_days,
-                str(target),
-            )
+            return _saved_result(source, target, "skipped_up_to_date", scan_source_parquet(target))
         existing: pl.DataFrame | None = None
         recompute_start: date | None = None
         # Full reconciliation must ignore the existing projection, including its
@@ -251,35 +325,31 @@ def _run_locked_materialization(
         # discovered by a two-day tail read.
         if (
             not args.refresh
-            and target.is_file()
-            and "minute_grid_complete" in pq.read_schema(target).names
+            and source_is_file(target)
+            and {"minute_grid_complete", "source_minute_rows"} <= set(pq.read_schema(target).names)
         ):
-            existing = pl.read_parquet(target)
+            existing = read_source_parquet(target)
             if existing.height and "date" in existing.columns:
                 last_day = date.fromisoformat(str(existing["date"].max())[:10])
                 recompute_start = last_day - timedelta(days=1)
-        frame = _daily_frame(source, start_day=recompute_start)
+        with ExitStack() as resources:
+            snapshots = tuple(
+                resources.enter_context(ParquetSource(part, _member_witness=base_proofs if i == 0 else None))
+                for i, part in enumerate(parts)
+            ) if parts else None
+            frame = _daily_frame(source, start_day=recompute_start, excluded_day=started.date(), pinned_parts=snapshots)
         if frame.is_empty():
             # An empty refresh is not deletion authority. Preserve an existing
             # projection and report a skip, without treating it as rebuilt.
             if (
                 args.refresh
-                and target.is_file()
-                and "minute_grid_complete" in pq.read_schema(target).names
+                and source_is_file(target)
+                and {"minute_grid_complete", "source_minute_rows"} <= set(pq.read_schema(target).names)
             ):
-                existing = pl.read_parquet(target)
+                existing = read_source_parquet(target)
             if existing is not None:
-                partial_days = int(
-                    existing.select((~pl.col("minute_grid_complete")).sum()).item()
-                )
-                return MaterializeResult(
-                    source.stem,
-                    "skipped_no_completed_day",
-                    existing.height,
-                    partial_days,
-                    str(target),
-                )
-            return MaterializeResult(source.stem, "skipped_no_data", 0, 0, None)
+                return _saved_result(source, target, "skipped_no_completed_day", existing.lazy())
+            return MaterializeResult(target.stem, "skipped_no_data", 0, 0, None)
         if existing is not None:
             replace_from = str(frame["date"].min())
             frame = pl.concat(
@@ -287,64 +357,52 @@ def _run_locked_materialization(
                 how="diagonal_relaxed",
             ).sort("date")
             if frame.equals(existing):
-                partial_days = int(
-                    existing.select((~pl.col("minute_grid_complete")).sum()).item()
-                )
-                return MaterializeResult(
-                    source.stem,
-                    "skipped_daily_unchanged",
-                    existing.height,
-                    partial_days,
-                    str(target),
-                )
+                return _saved_result(source, target, "skipped_daily_unchanged", existing.lazy())
         _write_parquet_atomic(frame, target)
-        partial_days = int(frame.select((~pl.col("minute_grid_complete")).sum()).item())
-        return MaterializeResult(
-            source.stem,
-            "updated",
-            frame.height,
-            partial_days,
-            str(target),
+        return _saved_result(source, target, "updated", frame.lazy())
+
+    def failed(source: Path, error: Exception) -> MaterializeResult:
+        return MaterializeResult(Path(source_name(source)).stem, "failed", 0, 0, None,
+                                 f"{type(error).__name__}: {error}")
+
+    try:
+        require_working_stream_headroom(output_dir)
+        results = run_parallel_tasks(
+            paths, work, max_workers=args.workers, desc=f"{args.provider} daily", unit="symbol",
+            on_error=failed, on_result=lambda result: progress.update("daily_materialize", result.status),
         )
-
-    def record(result: MaterializeResult) -> None:
-        with lock:
-            results.append(result)
-        progress.update("daily_materialize", result.status)
-
-    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-        futures = {pool.submit(work, path): path for path in paths}
-        for future in as_completed(futures):
-            source = futures[future]
-            try:
-                record(future.result())
-            except Exception as exc:
-                record(
-                    MaterializeResult(
-                        source.stem,
-                        "failed",
-                        0,
-                        0,
-                        None,
-                        f"{type(exc).__name__}: {exc}",
-                    )
-                )
+    except (SourceWorkingCapacityDeferred, WorkspaceMountProbeTimeout):
+        progress.finish(state="source_deferred")
+        raise
 
     status_counts: dict[str, int] = {}
     for result in results:
         status_counts[result.status] = status_counts.get(result.status, 0) + 1
     ended = datetime.now(timezone.utc)
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "provider": args.provider,
         "source_granularity": "1m",
         "requested_reconciliation_scope": "full_source" if args.refresh else "incremental",
         "lock_wait_seconds": lock_wait_seconds,
+        "processing_seconds": (ended - processing_started).total_seconds(),
         "output_granularity": "daily",
         "timestamp_contract": "UTC calendar day aggregated from completed one-minute bars",
         "input_dir": str(input_dir),
         "output_dir": str(output_dir),
         "symbol_count": len(paths),
+        "symbols_through_latest_completed_day": sum(result.last_data_date == required_day for result in results),
+        "symbols_with_complete_latest_minute_grid": sum(
+            result.last_data_date == required_day and result.last_day_minute_rows == 1440
+            for result in results
+        ),
+        "first_data_date": min((result.first_data_date for result in results if result.first_data_date), default=None),
+        "last_data_date": max((result.last_data_date for result in results if result.last_data_date), default=None),
+        "latest_completed_utc_day": required_day,
+        "source_read_mode": "sealed_generations" if pinned is not None else "collector_lock",
+        "output_contract": "logical_symbol_daily_v1",
+        "minute_base_proof_hits": base_proofs.hits if base_proofs else 0,
+        "provider_calls": 0,
         "row_count": sum(result.rows for result in results),
         "partial_day_count": sum(result.partial_days for result in results),
         "status_counts": dict(sorted(status_counts.items())),
@@ -369,4 +427,5 @@ def _run_locked_materialization(
 
 
 if __name__ == "__main__":
-    main()
+    from downloader.common import run_source_cli
+    raise SystemExit(run_source_cli(main))

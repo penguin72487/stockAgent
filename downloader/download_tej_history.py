@@ -23,7 +23,7 @@ from downloader.tej_history import (
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=("register", "prioritize", "recover-unlaunched", "run", "watch", "recover", "recover-desktop", "retry-metadata", "retry-unknown", "restart-unknown", "repair-key-layout", "repair-period-grid", "reopen-query", "restart-addin", "verify-interface", "compact-queue", "revalidate-scopes", "settle-metadata-error", "isolate-metadata", "isolate-source-response", "recover-local-input", "settle-preview-limit", "upgrade-preview-planning", "upgrade-query-tiling", "upgrade-query-capacity", "verify-input"))
+    p.add_argument("action", choices=("register", "prioritize", "recover-unlaunched", "reconcile-metadata", "run", "watch", "recover", "recover-desktop", "retry-metadata", "retry-unknown", "restart-unknown", "repair-key-layout", "repair-period-grid", "reopen-query", "restart-addin", "verify-interface", "compact-queue", "revalidate-scopes", "settle-metadata-error", "isolate-metadata", "isolate-source-response", "recover-local-input", "settle-preview-limit", "upgrade-preview-planning", "upgrade-query-tiling", "upgrade-query-capacity", "verify-input"))
     p.add_argument("--root", type=Path, default=Path("data_tej"))
     p.add_argument("--inventory", type=Path)
     p.add_argument("--priority-plan", type=Path, help="Finite verified source scopes; metadata only, existing service executes")
@@ -136,12 +136,20 @@ def main(argv=None):
         p.error('--allow-discard-query-settings is only valid for explicit query lifecycle recovery')
     if a.allow_restart_addin and a.action not in {'restart-addin','restart-unknown'}:
         p.error('--allow-restart-addin is only valid for explicit restart-addin/restart-unknown')
-    if a.recovery_run is not None and a.action not in {'restart-addin','reopen-query'}:
+    if a.recovery_run is not None and a.action not in {'restart-addin','restart-unknown','reopen-query'}:
         p.error('--recovery-run is only valid for explicit query lifecycle recovery')
     if a.record_density_prior is not None and a.action!='restart-unknown':
         p.error('--record-density-prior is only valid for explicit restart-unknown')
     with exclusive_dataset_lock(root / ".download.lock", provider="tej_smart_wizard", timeout_seconds=0):
-        if a.action == "recover-unlaunched":
+        if a.action == "reconcile-metadata":
+            if a.task_id is None or a.evidence is not None or a.response is not None:
+                p.error("reconcile-metadata requires exact --task-id; reads only the owner's saved evidence")
+            from downloader.tej_metadata_recovery import reconcile_uncommitted_plan_failure
+            recovered = reconcile_uncommitted_plan_failure(root, task_id=a.task_id)
+            print(json.dumps({"task_id": a.task_id, "metadata_failure_reconciled": recovered,
+                              "desktop_actions": 0, "provider_queries_sent": 0}))
+            return 0 if recovered else 1
+        elif a.action == "recover-unlaunched":
             if a.task_id is None or a.evidence is None:
                 p.error("recover-unlaunched requires exact --task-id and original prepared --evidence; no desktop query")
             from downloader.tej_desktop_attempts import recover_unlaunched_metadata_claim
@@ -195,7 +203,8 @@ def main(argv=None):
             bridge=DesktopBridge(Path(__file__).resolve().parents[1],json.loads(a.session.read_text()))
             result=restart_unknown_download(root,a.task_id,bridge,a.session,a.evidence,
                 allow_restart=a.allow_restart_addin,allow_discard=a.allow_discard_query_settings,
-                acknowledge_unknown_usage=a.acknowledge_unknown_usage,record_density_prior=a.record_density_prior)
+                acknowledge_unknown_usage=a.acknowledge_unknown_usage,record_density_prior=a.record_density_prior,
+                adopt_previous=a.recovery_run)
             print(json.dumps(result))
             return 0 if result['state'] in {'completed_task','operator_unknown_geometry_replanned'} else 1
         elif a.action in {'reopen-query','verify-interface'}:

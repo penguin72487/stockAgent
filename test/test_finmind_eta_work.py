@@ -366,3 +366,20 @@ def test_queue_connection_closed_on_success_and_failure(tmp_path, monkeypatch, n
     assert len(connections) == 1
     with pytest.raises(sqlite3.ProgrammingError, match='closed'):
         connections[0].execute('SELECT 1')
+def test_binary_report_queue_counts_live_pending_and_source_missing(tmp_path):
+    import sqlite3
+    from downloader import finmind_eta_work
+    from downloader.finmind_report_files import schema
+
+    now = datetime(2026, 12, 2, tzinfo=UTC)
+    with sqlite3.connect(tmp_path / 'reports.sqlite3') as conn:
+        schema(conn)
+        conn.executemany('INSERT INTO report_file_tasks VALUES (?,?,?,?,?,?,?,?,?,?)', [
+            ('2330', 2024, 1, 'financial_report', '2024-03-31', 'complete', now.isoformat(), None, 'example', None),
+            ('2330', 2024, 2, 'financial_report', '2024-06-30', 'source_missing', now.isoformat(), now.isoformat(), None, None),
+            ('2330', 2024, 3, 'financial_report', '2024-09-30', 'pending', None, None, None, None),
+        ])
+        report = finmind_eta_work._report_file_work(conn, now)
+    assert report['required_requests'] == report['fastest_requests'] == 2
+    assert report['verified_report_files'] == report['source_missing_report_files'] == 1
+    assert report['pending_tasks'] == report['due_report_refresh_requests'] == 1

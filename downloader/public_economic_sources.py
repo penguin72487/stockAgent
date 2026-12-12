@@ -244,8 +244,9 @@ def parse_moi_zip(body: bytes, *, max_uncompressed: int = 1024**3, observed_date
             raw = valid
             table = pa.table({col: pa.array([row[idx] for row in raw], type=pa.string())
                               for idx, col in enumerate(header)})
-            if "交易年月日" in header:
-                parsed = [moi_trade_date(value) for value in table["交易年月日"].to_pylist()]
+            date_column = next((field for field in ("交易年月日", "租賃年月日") if field in header), None)
+            if date_column is not None:
+                parsed = [moi_trade_date(value) for value in table[date_column].to_pylist()]
                 issues = ["invalid_calendar_date" if d is None else "future_transaction_date" if d > observed_date.isoformat()
                           else "before_1990_requires_review" if d < "1990-01-01" else None for d in parsed]
                 suspicious_dates += sum(issue is not None for issue in issues)
@@ -268,4 +269,4 @@ def parse_moi_zip(body: bytes, *, max_uncompressed: int = 1024**3, observed_date
                     "suspicious_transaction_dates": suspicious_dates,
                     "date_quality_policy": "Future dates excluded from normalized date bounds; pre-1990 retained with review flag, not continuous historical coverage",
                     "invalid_transaction_dates": invalid_dates, "unit_contract": "TWD; area=m2; preserve source column labels",
-                    "date_semantics": "transaction date, not publication; season labels are source batch identifiers"}
+                    "date_semantics": "sale, presale or lease contract date, not publication; season labels are source batch identifiers"}

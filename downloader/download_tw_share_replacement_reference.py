@@ -108,17 +108,26 @@ def _issuer_dates(text: str, labels: str) -> set[date]:
     return found
 
 
+def _replacement_table(table: dict, *, source: str) -> tuple[list, list]:
+    fields, rows = table.get("fields"), table.get("data")
+    required = {"恢復買賣日期", "股票代號", "名稱", "減資原因", "詳細資料"}
+    if (not isinstance(fields, list) or not all(isinstance(field, str) for field in fields)
+            or len(set(fields)) != len(fields) or not required <= set(fields)):
+        raise ValueError(f"{source} share-replacement schema changed")
+    if not isinstance(rows, list) or any(not isinstance(row, list) or len(row) != len(fields) for row in rows):
+        raise ValueError(f"{source} share-replacement rows missing or malformed")
+    return fields, rows
+
+
 def parse_tpex(payload: dict, *, start: date, end: date) -> list[dict]:
     if payload.get("stat") != "ok" or payload.get("date") != f"{start:%Y%m%d}~{end:%Y%m%d}":
         raise ValueError("TPEx share-replacement response date/status mismatch")
-    tables = payload.get("tables") or []
-    if len(tables) != 1:
+    tables = payload.get("tables")
+    if not isinstance(tables, list) or len(tables) != 1 or not isinstance(tables[0], dict):
         raise ValueError("TPEx share-replacement table count changed")
-    fields = tables[0].get("fields") or []
-    if not {"恢復買賣日期", "股票代號", "名稱", "減資原因", "詳細資料"} <= set(fields):
-        raise ValueError("TPEx share-replacement schema changed")
+    fields, rows = _replacement_table(tables[0], source="TPEx")
     result, seen = [], set()
-    for values in tables[0].get("data", []):
+    for values in rows:
         row = dict(zip(fields, values, strict=True))
         text = str(row["恢復買賣日期"])
         if not re.fullmatch(r"\d{7}", text):
@@ -331,17 +340,34 @@ def _number(value: str, unit: str) -> float:
     return float(match.group(1))
 
 
+def _validated_listing(path: Path, *, parse, start: date, end: date, **request) -> list[dict]:
+    """A lifecycle listing must pass its exchange parser before cache admission."""
+    parsed = None
+
+    def validate(content: bytes) -> None:
+        nonlocal parsed
+        body = json.loads(content)
+        if not isinstance(body, dict):
+            raise ValueError("share-replacement listing is not a JSON object")
+        try:
+            parsed = parse(body, start=start, end=end)
+        except (KeyError, TypeError, IndexError, AttributeError) as exc:
+            raise ValueError("share-replacement listing has an invalid exchange schema") from exc
+
+    # The shared transport retains malformed/maintenance bytes separately,
+    # refetches a rejected cached candidate, and writes only accepted bytes.
+    content = _cached_or_post(path, validate=validate, **request)
+    if parsed is None:
+        validate(content)
+    return parsed
+
+
 def parse_list(payload: dict, *, start: date, end: date) -> list[dict]:
     if payload.get("stat") != "OK":
         raise ValueError("TWSE capital-reduction query was not successful")
-    fields = payload.get("fields", [])
-    required = {"恢復買賣日期", "股票代號", "名稱", "減資原因", "詳細資料"}
-    if not required <= set(fields):
-        raise ValueError("TWSE capital-reduction list schema changed")
+    fields, items = _replacement_table(payload, source="TWSE")
     rows: dict[tuple[str, date], dict] = {}
-    for values in payload.get("data", []):
-        if len(values) != len(fields):
-            raise ValueError("TWSE capital-reduction row length mismatch")
+    for values in items:
         row = dict(zip(fields, values, strict=True))
         symbol = str(row["股票代號"]).strip()
         resumed = _day(row["恢復買賣日期"])
@@ -470,10 +496,9 @@ def run(args: argparse.Namespace) -> dict:
         listing_path = raw / f"twse-{start}-{query_end}-asof-{end}-v2.json"
         twse_list_complete = False
         try:
-            content = _cached_or_post(listing_path, url=LIST_URL,
+            events = _validated_listing(listing_path, parse=parse_list, start=start, end=query_end, url=LIST_URL,
                 data={"startDate": start.strftime("%Y%m%d"), "endDate": query_end.strftime("%Y%m%d"), "response": "json"},
                 method="GET", timeout=args.timeout, retries=args.retries)
-            events = parse_list(json.loads(content), start=start, end=query_end)
             twse_list_complete = True
         except Exception as exc:
             failed("twse_list", exc)
@@ -526,13 +551,13 @@ def run(args: argparse.Namespace) -> dict:
             tpex_verify = _tpex_verify_bundle(
                 args.output_dir, timeout=args.timeout
             )
-            content = _cached_or_post(tpex_path, url=TPEX_URL,
+            tpex_rows = _validated_listing(tpex_path, parse=parse_tpex, start=start, end=query_end, url=TPEX_URL,
                 data={"startDate": start.strftime("%Y/%m/%d"), "endDate": query_end.strftime("%Y/%m/%d"), "response": "json"},
                 method="GET", timeout=args.timeout, retries=args.retries,
                 verify=tpex_verify)
-            rows.extend(row | {"list_source_sha256": _file_receipt(tpex_path)["sha256"],
-                                "detail_source_sha256": _file_receipt(tpex_path)["sha256"]}
-                        for row in parse_tpex(json.loads(content), start=start, end=query_end))
+            tpex_sha = _file_receipt(tpex_path)["sha256"]
+            rows.extend(row | {"list_source_sha256": tpex_sha, "detail_source_sha256": tpex_sha}
+                        for row in tpex_rows)
             covered("tpex")
         except Exception as exc:
             failed("tpex_reference", exc)

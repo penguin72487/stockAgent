@@ -45,6 +45,8 @@ from downloader.download_tw_public_data import (  # noqa: E402
     _select_specs,
     _validated_taiex_session_dates,
 )
+from stockagent.data.partitioned_parquet import resolve_source, source_exists  # noqa: E402
+from stockagent.data.polars_io import read_parquet_schema, scan_parquet  # noqa: E402
 from stockagent.live.market_status import tw_stock_day_decision  # noqa: E402
 
 
@@ -252,11 +254,11 @@ def _semantic_snapshot_sha256(path: Path) -> str:
     so a future Polars hash-version change cannot create a false publication.
     """
 
-    schema = pl.read_parquet_schema(path)
+    schema = read_parquet_schema(path)
     columns = [name for name in schema if name != "_downloaded_at_utc"]
     if not columns:
         return hashlib.sha256(b"empty-schema").hexdigest()
-    hashes = pl.scan_parquet(path).select(
+    hashes = scan_parquet(path).select(
         pl.struct(columns)
         .hash(seed=0, seed_1=1, seed_2=2, seed_3=3)
         .alias("h1"),
@@ -290,21 +292,21 @@ def _dataset_fingerprint(name: str, path: Path) -> str:
 
 def _file_hashes(live_root: Path, names: list[str]) -> dict[str, dict[str, object]]:
     paths = {
-        name: live_root / f"{name}.parquet"
+        name: resolve_source(live_root / f"{name}.parquet")
         for name in names
-        if (live_root / f"{name}.parquet").is_file()
+        if source_exists(live_root / f"{name}.parquet")
     }
+    def digest(item):
+        name, path = item
+        try:
+            return _dataset_fingerprint(name, path)
+        except Exception as error:
+            # Keep original error class/trace for callers; provider identities
+            # are allowlisted dataset names, never raw payload or HTTP secrets.
+            error.add_note(f"TW public dataset fingerprint: {name}")
+            raise
     with ThreadPoolExecutor(max_workers=min(8, max(1, len(paths)))) as executor:
-        hashes = dict(
-            zip(
-                paths,
-                executor.map(
-                    lambda item: _dataset_fingerprint(*item),
-                    paths.items(),
-                ),
-                strict=True,
-            )
-        )
+        hashes = dict(zip(paths, executor.map(digest, paths.items()), strict=True))
     return {
         name: {
             "sha256": hashes[name],
@@ -317,6 +319,25 @@ def _file_hashes(live_root: Path, names: list[str]) -> dict[str, dict[str, objec
         }
         for name in sorted(paths)
     }
+
+
+def _observed_file_hashes(live_root, names, *, receipt_root, phase, started, stage):
+    try:
+        return _file_hashes(live_root,names)
+    except Exception as error:
+        prefix="TW public dataset fingerprint: "
+        name=next((note[len(prefix):] for note in getattr(error,"__notes__",())
+                   if isinstance(note,str) and note.startswith(prefix) and note[len(prefix):] in names),None)
+        fail={"schema_version":1,"status":"failed","phase":phase.name,"stage":stage,"dataset":name,
+              "error_type":type(error).__name__,"started_at_taipei":started.isoformat(),
+              "failed_at_taipei":datetime.now(TAIPEI).isoformat(),"accepted":False}
+        directory=receipt_root/phase.name
+        try:
+            _atomic_json(directory/"failed_attempts"/(started.strftime("%Y%m%dT%H%M%S%f")+".json"),fail)
+            _atomic_json(directory/"latest_failure.json",fail)
+        except OSError as secondary:
+            error.add_note(f"could not persist source failure receipt: errno={secondary.errno}")
+        raise  # never promote any source by reporting the failure
 
 
 def resolve_phase(observed: datetime, *, window_minutes: float) -> PublicationPhase | None:
@@ -602,6 +623,31 @@ def _confirmed_closed_stock_session(live_root: Path, observed: datetime) -> str 
     return decision.reason if decision.status == "closed" else None
 
 
+def opening_retry_deferral(previous, *, observed, selected):
+    """A failed 161-source retry must not take the writer from opening readers.
+
+    This is scheduling, not an acceptance override. Exact eligibility, targeted
+    collectors and the continuously running event observer keep their owners.
+    """
+    local = observed.astimezone(TAIPEI)
+    if not datetime_time(8, 25) <= local.time() < datetime_time(9, 10):
+        return None
+    if (not isinstance(previous, dict) or previous.get("status") != "failed"
+            or previous.get("phase") != "preopen_all" or not previous.get("failed_datasets")
+            or previous.get("selected_datasets") != sorted(selected)):
+        return None
+    try:
+        finished = datetime.fromisoformat(previous["completed_at_taipei"])
+        if (finished.utcoffset() is None or finished > local
+                or finished.astimezone(TAIPEI).date() != local.date()):
+            return None
+    except (KeyError, TypeError, ValueError):
+        return None
+    return {"reason":"failed_bulk_retry_yields_to_opening_readers", "accepted":False,
+            "not_before":local.replace(hour=9, minute=10, second=0, microsecond=0).isoformat(),
+            "prior_attempt_completed":finished.isoformat(), "provider_requests":0}
+
+
 def main() -> int:
     args = parse_args()
     if args.workers <= 0 or args.date_workers <= 0:
@@ -689,11 +735,28 @@ def main() -> int:
     lock_started = time.perf_counter()
     commands: list[list[str]] = []
     return_codes: list[int] = []
+    def defer_bulk_retry():
+        if phase.name != "preopen_all":
+            return False
+        reason = opening_retry_deferral(_json(receipt_root / phase.name / "latest.json"),
+                                        observed=datetime.now(TAIPEI), selected=selected_names)
+        if reason is None:
+            return False
+        # Do not replace the source owner's original failed attempt or an ACK.
+        _atomic_json(receipt_root / phase.name / "opening_retry_wait.json",
+                     {**reason, "observed_at":datetime.now(TAIPEI).isoformat()})
+        print(json.dumps(reason, sort_keys=True))
+        return True
+    if defer_bulk_retry():
+        return 75
     with lock_path.open("a+", encoding="utf-8") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        if defer_bulk_retry():  # another writer can carry a queued retry across the boundary
+            return 75
         lock_wait_ms = (time.perf_counter() - lock_started) * 1000.0
         lock_acquired = datetime.now(TAIPEI)
-        before = _file_hashes(live_root, selected_names)
+        before = _observed_file_hashes(live_root, selected_names, receipt_root=receipt_root,
+                                      phase=phase, started=started, stage="before_download")
         if phase.refresh_taiex_calendar:
             commands.append(_taiex_calendar_command(live_root=live_root, args=args))
         commands.append(
@@ -710,7 +773,8 @@ def main() -> int:
             return_codes.append(int(completed.returncode))
             if completed.returncode != 0:
                 break
-        after = _file_hashes(live_root, selected_names)
+        after = _observed_file_hashes(live_root, selected_names, receipt_root=receipt_root,
+                                     phase=phase, started=started, stage="after_download")
         preopen_evidence = _download_evidence(metadata_dir)
         preopen_acceptance_errors: list[str] = []
         promoted_metadata: list[str] = []

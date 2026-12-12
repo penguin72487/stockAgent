@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import hashlib
 import json
+from pathlib import Path
 import uuid
 
 import pytest
@@ -11,8 +12,9 @@ from downloader.artifact_io import atomic_write_json
 from downloader.tej_history import (DESKTOP_INPUT_CONTRACT, DesktopBridge, MetadataPreparationError,
                                     configure_runtime_policy, connect, run_one, task_request)
 from downloader.tej_metadata_recovery import (
-    CONTRACT, LEGACY_REQUEUE_CONTRACT, RETRY_SCHEDULED, failed_plan_proof, metadata_recovery_policy,
-    recover_failed_metadata, requeue_legacy_metadata,
+    CONTRACT, LEGACY_REQUEUE_CONTRACT, REQUIRES_RECOVERY, RETRY_SCHEDULED, failed_plan_proof,
+    metadata_recovery_policy, reconcile_uncommitted_plan_failure, recover_failed_metadata,
+    requeue_legacy_metadata,
 )
 from downloader.tej_scheduler import watch_queue
 from test_tej_history import FakeBridge, MetadataRecoveryBridge, registry, runtime_notice
@@ -55,6 +57,43 @@ def failed_metadata(registry):
         con.execute("INSERT INTO traffic VALUES ('original','discover',?,?,'failed')", (started.isoformat(), finished.isoformat()))
         task = dict(con.execute("SELECT * FROM tasks WHERE task_id=?", (task["task_id"],)).fetchone())
     return repo, root, task, prepared, outcome, manifest, release
+
+
+@pytest.mark.parametrize("fault", [None, "current_boot", "possible_preview", "different_attempt"])
+def test_previous_boot_metadata_failure_commits_only_saved_negative_outcome(failed_metadata, fault):
+    _, root, task, prepared, outcome, manifest, release = failed_metadata
+    task_id, started = task["task_id"], task["attempted_at_utc"]
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    event_id = uuid.uuid4().hex
+    with closing(connect(root)) as con, con:
+        con.execute("UPDATE tasks SET state='running' WHERE task_id=?", (task_id,))
+        con.execute("UPDATE traffic SET event_id=?,state='running',completed_at_utc=NULL", (event_id,))
+    worker = {"contract_version": 4, "state": "running", "kind": "discover", "task_id": task_id,
+              "owner_pid": 1, "owner_start_ticks": "1", "observed_at_utc": started,
+              "linux_boot_id": boot if fault == "current_boot" else str(uuid.uuid4()),
+              "deadline_at_utc": (datetime.fromisoformat(started) + timedelta(minutes=15)).isoformat(),
+              "bridge_attempt_id": task_id + "-" + "a"*32 if fault == "different_attempt" else prepared.stem}
+    atomic_write_json(root / "worker_status.json", worker)
+    if fault == "possible_preview":
+        native = json.loads(outcome.read_bytes())
+        native["market_data_query_submission_possible"] = True
+        atomic_write_json(outcome, native)
+    originals = [p.read_bytes() for p in (prepared, outcome, manifest, release)]
+
+    assert not reconcile_uncommitted_plan_failure(root, task_id="different-task")
+    assert reconcile_uncommitted_plan_failure(root, task_id=task_id) == (fault is None)
+    with closing(connect(root)) as con:
+        task = dict(con.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone())
+        traffic = dict(con.execute("SELECT * FROM traffic WHERE event_id=?", (event_id,)).fetchone())
+        assert not con.execute("SELECT 1 FROM desktop_attempts").fetchone()
+    assert originals == [p.read_bytes() for p in (prepared, outcome, manifest, release)]
+    if fault is None:
+        assert (task["state"], task["last_error_code"], traffic["state"]) == ("blocked", REQUIRES_RECOVERY, "failed")
+        assert failed_plan_proof(root, task)["attempt_id"] == prepared.stem
+        assert not reconcile_uncommitted_plan_failure(root, task_id=task_id)
+    else:
+        assert (task["state"], traffic["state"]) == ("running", "running")
+        assert traffic["completed_at_utc"] is None
 
 
 class FreshBridge(MetadataRecoveryBridge):

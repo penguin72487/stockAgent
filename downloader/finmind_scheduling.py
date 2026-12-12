@@ -38,6 +38,7 @@ _clocks('Technical', {
     'TaiwanStockMonthPrice': (17, 30), 'TaiwanStockPriceTick': (15, 30),
     'TaiwanStockPER': (18, 0), 'TaiwanStockPriceLimit': (18, 0),
     'TaiwanStock10Year': (20, 0), 'TaiwanStockKBar': (15, 50),
+    'TaiwanStockAfterHoursFixedPriceTrading': (15, 0),
     'TaiwanStockTotalReturnIndex': (16, 50),
 })
 _clocks('Chip', {
@@ -312,6 +313,7 @@ SOURCES = (
     _s("TaiwanStockPrice", "1994-10-01", "day", 1, 17, 30),
     _s("TaiwanStockPriceAdj", "1994-10-01", "day", 2, 20),
     _s("TaiwanStockDayTrading", "2014-01-01", "day", 1, 18),
+    _s("TaiwanStockAfterHoursFixedPriceTrading", "2004-12-24", "day", 1, 15),
     _s("TaiwanStockPriceLimit", "2000-01-01", "day", 1, 18),
     _s("TaiwanStockMarginPurchaseShortSale", "2001-01-01", "day", 1, 21),
     _s("TaiwanStockInstitutionalInvestorsBuySell", "2005-01-01", "day", 1, 18),
@@ -361,7 +363,9 @@ SOURCES = (
     _s("TaiwanOptionFinalSettlementPrice", "2001-01-01", "year"),
     _s("TaiwanOptionVix", "2026-03-01", "month", 2, 18),
     _s("TaiwanStockConvertibleBondInfo", None, "snapshot"),
-    _s("TaiwanStockConvertibleBondDaily", "2011-01-01", "day"),
+    # Published coverage includes the earlier exchange sessions.
+    # https://finmind.github.io/DataQuality/TaiwanStockConvertibleBondDaily/
+    _s("TaiwanStockConvertibleBondDaily", "2007-01-02", "day"),
     _s("TaiwanStockConvertibleBondInstitutionalInvestors", "2011-01-01", "day"),
     _s("TaiwanStockConvertibleBondDailyOverview", "2011-01-01", "day"),
     _s("TaiwanStockConvertibleBondPutProvision", "2011-06-22", "year"),
@@ -380,6 +384,7 @@ SPECS = {source.dataset: source for source in SOURCES}
 # weekdays (Taiwan had historical Saturday sessions).
 SESSION_DAY_DATASETS = frozenset({
     "TaiwanStockPrice", "TaiwanStockPriceAdj", "TaiwanStockDayTrading",
+    "TaiwanStockAfterHoursFixedPriceTrading",
     "TaiwanStockPriceLimit", "TaiwanStockMarginPurchaseShortSale",
     "TaiwanStockInstitutionalInvestorsBuySell",
     "TaiwanStockInstitutionalInvestorsBuySellWide",

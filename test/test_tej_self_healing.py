@@ -270,6 +270,9 @@ def test_prequery_catch_guard_and_binding_repair_have_no_preview_submission_path
     source=(Path(__file__).resolve().parents[1]/'scripts/tej_smart_wizard_bridge.ps1').read_text()
     body=source.split('function Prepare-SourceBinding {',1)[1].split('function Click-Button',1)[0]
     assert 'BeginPreview' not in body and 'Select-Combo $parent $parentPair[1] $true' in body
+    assert '[TejBridgeNative]::ExactComboIndex($ExpectedWindow,$h,$pairs[$index][1]) -lt 0' in body
+    assert "SelectedComboText($ExpectedWindow,$parent) -ceq $parentPair[1]" in body
+    assert body.count('Select-Combo $parent $parentPair[1] $true')==1
     catch=source.split('# The durable negative proof covers EVERY',1)[1].split('if($requestDoc.action',2)
     assert '-not $querySubmissionPossible' in catch[1]
     assert "-not (Test-Path -LiteralPath ($Output+'.stage.json'))" in catch[1]

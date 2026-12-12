@@ -81,7 +81,12 @@ def test_delegated_priority_override_does_not_hide_next_allowed_override(tmp_pat
             {'TaiwanFuturesKBar', 'TaiwanStockPrice'})).dataset == 'TaiwanStockKBar'
 
 
-def test_dispatch_query_uses_partial_indexes_not_retained_success_scan(tmp_path):
+@pytest.mark.parametrize('optimized', [False, True])
+def test_dispatch_query_uses_partial_indexes_not_retained_success_scan(tmp_path, monkeypatch, optimized):
+    from downloader.finmind_queue_indexes import BACKGROUND_INDEX
+
+    if not optimized:
+        monkeypatch.setattr(worker, 'background_candidate', lambda *_a, **_kw: None)
     with worker._db(tmp_path / 'queue.sqlite3') as conn:
         worker._add_tasks(conn, [('GoldPrice', '', '2000', 'year', 3)])
         statements = []
@@ -90,6 +95,10 @@ def test_dispatch_query_uses_partial_indexes_not_retained_success_scan(tmp_path)
         conn.set_trace_callback(None)
         query = next(row for row in statements if row.startswith('WITH eligible'))
         details = ' '.join(row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + query))
+        if optimized:
+            assert f'SEARCH tasks USING COVERING INDEX {BACKGROUND_INDEX} (priority=? AND dataset=?' in details
+            assert 'SEARCH tasks USING INTEGER PRIMARY KEY (rowid=?)' in details
+            return
         assert 'idx_finmind_outstanding_dispatch' in details
         if 'idx_finmind_due_refresh' not in details:
             # The dominant first pass seeks only priority-zero accepted rows;

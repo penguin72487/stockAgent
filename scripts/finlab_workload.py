@@ -8,6 +8,7 @@ Neither is cumulative account billing. Footers are signature/time-budget cached.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 import fcntl
 import hashlib
@@ -24,10 +25,10 @@ if str(ROOT) not in sys.path:
 
 from scripts.download_finlab_history import (  # noqa: E402
     NON_NUMERIC_DEFERRED_KEYS,
-    _atomic_json, _sync_work_plan, has_local_download, load_catalog,
+    _atomic_json, _sync_work_plan, load_catalog,
     persist_local_integrity_cache, quota_cycle_start, local_plan_reads, read_key_state,
 )
-from scripts.check_outside_tw_opening_resource_window import evaluate  # noqa: E402
+from stockagent.data.finlab_quota_policy import catalog_current, load_policy, opening_workload_policy as _opening_policy  # noqa: E402
 from scripts.finlab_arrow_history import STREAMING_KEYS, whole_table_reserve_bytes  # noqa: E402
 from scripts.finlab_stage_schedule import forecast, stage_summary, next_release_waves  # noqa: E402
 from stockagent.data.finlab_acquisition_contract import (  # noqa: E402
@@ -35,10 +36,14 @@ from stockagent.data.finlab_acquisition_contract import (  # noqa: E402
     next_source_check, queue_stage, source_check_due, intraday_progress, WORKLOAD_CONTRACT_VERSION, process_owner_alive,
     last_acquisition_success,
 )
+from stockagent.live.data_monitor_dashboard import (  # noqa: E402
+    _fresh_refresh_service_snapshot, _refresh_service_states,
+)
 
 CONTRACT = WORKLOAD_CONTRACT_VERSION
 MEASURE_CONTRACT = 2
 MIB = 1024**2
+SERVICE_SNAPSHOT = Path("artifacts/live/data_monitor/refresh_services.json")
 GRAINS = {
     "wide_values": "寬表非空資料格（來源列 × 欄位）",
     "event_rows": "事件／明細列",
@@ -60,6 +65,10 @@ def timestamp(value) -> datetime | None:
         return value.astimezone(UTC) if value.tzinfo else None
     except (TypeError, ValueError):
         return None
+
+
+def catalog_key_sha256(keys: list[str]) -> str:
+    return hashlib.sha256(json.dumps(sorted(keys), ensure_ascii=False).encode()).hexdigest()
 
 
 def number(value, *, positive=False):
@@ -90,9 +99,9 @@ def local_object(root: Path, relative, prefix: str, *, resolved_root: Path | Non
 def record_measure(path: Path, receipt: dict) -> dict:
     """Read metadata only. Missing null statistics mean unknown, never zero."""
     import pyarrow as pa
-    import pyarrow.parquet as pq
 
-    footer = pq.read_metadata(path)
+    from stockagent.data.partitioned_parquet import ParquetSource
+    footer = ParquetSource(path).metadata
     layout = receipt.get("storage_layout")
     if layout in {"provider_long_arrow", "sparse_long_raw_columns"}:
         return {"unit": "event_rows" if layout == "provider_long_arrow" else "metadata_values",
@@ -117,6 +126,26 @@ def record_measure(path: Path, receipt: dict) -> dict:
             values += rg.num_rows - stats.null_count
     return {"unit": "wide_values", "count": values, "stored_rows": footer.num_rows,
             "basis": "parquet_footer_non_null_cells"}
+
+
+def receipt_record_measure(receipt: dict) -> dict | None:
+    """Use counts from the canonical writer after the object was verified."""
+    rows = receipt.get("rows")
+    if type(rows) is not int or rows < 0:
+        return None
+    layout = receipt.get("storage_layout")
+    if layout == "provider_long_arrow":
+        unit, count = "event_rows", rows
+    elif layout == "sparse_long_raw_columns":
+        unit, count = "metadata_values", rows
+    else:
+        fields, count = receipt.get("field_columns"), receipt.get("non_null_values")
+        if (receipt.get("processing_engine") != "polars_arrow_v1"
+                or receipt.get("processing_contract_version") != 1
+                or type(fields) is not int or type(count) is not int or not 0 <= count <= rows * fields):
+            return None
+        unit = "wide_values"
+    return {"unit": unit, "count": count, "stored_rows": rows, "basis": "verified_writer_receipt"}
 
 
 def schedule_jobs(jobs: list[dict], *, now: datetime, quota: dict, reserve_mb: float,
@@ -185,48 +214,46 @@ def schedule_jobs(jobs: list[dict], *, now: datetime, quota: dict, reserve_mb: f
             "duration_factor": duration_factor, "key_finish_at_utc": completions}
 
 
-def _opening_policy(root: Path):
-    sessions = {}
-
-    def shift(instant):
-        from zoneinfo import ZoneInfo
-        local = instant.astimezone(ZoneInfo("Asia/Taipei"))
-        if local.date() not in sessions:
-            result = evaluate(instant, official_calendar_root=root / "data_tw_public")
-            sessions[local.date()] = result["stock_session"]
-        if sessions[local.date()]:
-            # Default key timeout is 600 s plus 30 s termination grace.
-            start = local.replace(hour=8, minute=7, second=30, microsecond=0)
-            end = local.replace(hour=9, minute=10, second=0, microsecond=0)
-            if start <= local < end:
-                return end.astimezone(UTC)
-        return instant
-    return shift
-
-
 def build_workload(root: Path, *, sdk_cache_root: Path, now: datetime,
                    quota: dict, cache: dict | None = None,
+                   scheduler: dict | None = None,
                    footer_budget_seconds: float = 3.0) -> tuple[dict, dict]:
+    if scheduler is None:
+        services = _fresh_refresh_service_snapshot(root / SERVICE_SNAPSHOT, now=now) or {}
+        scheduler = services.get("finlab_local", {})
     with local_plan_reads():
         return _build_workload(root, sdk_cache_root=sdk_cache_root, now=now,
-                               quota=quota, cache=cache, footer_budget_seconds=footer_budget_seconds)
+                               quota=quota, cache=cache, scheduler=scheduler,
+                               footer_budget_seconds=footer_budget_seconds)
 
 
 def _build_workload(root: Path, *, sdk_cache_root: Path, now: datetime,
-                    quota: dict, cache: dict | None, footer_budget_seconds: float) -> tuple[dict, dict]:
+                    quota: dict, cache: dict | None, scheduler: dict,
+                    footer_budget_seconds: float) -> tuple[dict, dict]:
     """No SDK/API access; source-work weights and expected payload stay distinct."""
     started = time.monotonic()
     source = root / "data_finlab"
     source_bound = source.resolve()
     sdk_bound = sdk_cache_root.resolve()
+    capacity = read_json(root / "artifacts/live/finlab/dispatch_capacity.json")
+    capacity_at = timestamp(capacity.get("observed_at_utc"))
+    storage_wait = (capacity.get("state") == "deferred" and capacity_at is not None
+                    and timedelta(0) <= now - capacity_at <= timedelta(minutes=3))
     discovery = read_json(source / "catalog/discovery.json")
     keys = discovery.get("keys")
     if (not isinstance(keys, list) or not keys or any(not isinstance(k, str) for k in keys)
             or len(keys) != len(set(keys))):
-        return {"contract_version": CONTRACT, "state": "catalog_unverified",
-                "generated_at_utc": now.isoformat()}, {}
+        status = {"contract_version": CONTRACT, "state": "catalog_unverified",
+                  "generated_at_utc": now.isoformat()}
+        if storage_wait:
+            status["dispatch_capacity"] = capacity
+        return status, {}
+    from stockagent.data.finlab_plan_access import general_selection_scope, is_windowed_key
+    discovery_key_sha256 = catalog_key_sha256(keys)
+    native_keys = set(keys)
+    keys, _, extension_access = general_selection_scope(source, keys, now)
     catalog_at = timestamp(discovery.get("observed_at_utc"))
-    catalog_fresh = bool(catalog_at and timedelta(0) <= now - catalog_at <= timedelta(hours=4))
+    catalog_fresh = catalog_current(discovery, now=now, policy=load_policy())
     cache = cache if isinstance(cache, dict) and cache.get("contract_version") in {1, 2, 3, CONTRACT} else {}
     cached = cache.get("files", {})
     next_cache = {}
@@ -245,13 +272,17 @@ def _build_workload(root: Path, *, sdk_cache_root: Path, now: datetime,
     rows = []
     groups = {}
     completion_samples = []
+    cycle_sample_keys = cycle_sample_bytes = 0
+    cycle_start = quota_cycle_start(now)
     footer_reads = 0
+    receipt_measures = 0
+    footer_budget = footer_budget_seconds
+    plan_held = set(plan["free_plan_scope_held"])
     for key in keys:
-        if key.split(":", 1)[0] in {"tw_tick", "tw_minute"}:
+        if is_windowed_key(key):
             continue  # example keys are not the full-market denominator
         receipt = read_key_state(key, source)
-        path = local_object(source, receipt.get("parquet_path"), "datasets", resolved_root=source_bound)
-        valid = bool(path and has_local_download(key, source))
+        valid = plan["local_downloads"].get(key, False)
         attempt = read_key_state(key, source, "attempts")
         raw = local_object(source, receipt.get("raw_path"), "raw", resolved_root=source_bound) if valid else None
         # This name is SDK-owned. Refuse path separators and do not expose paths.
@@ -260,22 +291,30 @@ def _build_workload(root: Path, *, sdk_cache_root: Path, now: datetime,
             raw = candidate if candidate.is_file() and candidate.resolve().is_relative_to(sdk_bound) else None
         raw_stat = signature(raw) if raw else None
         size = raw_stat[2] if raw_stat and raw_stat[2] > 0 else None
-        stat = signature(path) if valid else None
-        binding = [MEASURE_CONTRACT, receipt.get("sha256"), stat, receipt.get("storage_layout"), receipt.get("source_index_columns")]
-        entry = cached.get(key, {})
-        measure = None
-        if valid and entry.get("binding") == binding:
-            measure = entry.get("measure")
-        elif valid and time.monotonic() - started < footer_budget_seconds:
-            try:
-                measure = record_measure(path, receipt)
-                footer_reads += 1
-                if signature(path) != stat:
-                    measure = None
-            except (OSError, ValueError):
-                measure = None
+        measure = receipt_record_measure(receipt) if valid else None
         if measure is not None:
-            next_cache[key] = {"binding": binding, "measure": measure}
+            receipt_measures += 1
+        elif valid:
+            path = source / receipt["parquet_path"]
+            stat = signature(path)
+            binding = [MEASURE_CONTRACT, receipt.get("sha256"), stat, receipt.get("storage_layout"),
+                       receipt.get("source_index_columns")]
+            entry = cached.get(key, {})
+            if stat is not None and entry.get("binding") == binding:
+                measure = entry.get("measure")
+            elif stat is not None and footer_budget > 0:
+                footer_started = time.monotonic()
+                try:
+                    measure = record_measure(path, receipt)
+                    footer_reads += 1
+                    if signature(path) != stat:
+                        measure = None
+                except (OSError, ValueError):
+                    measure = None
+                finally:
+                    footer_budget -= time.monotonic() - footer_started
+            if measure is not None:
+                next_cache[key] = {"binding": binding, "measure": measure}
         checked = timestamp(receipt.get("source_checked_at_utc"))
         current = bool(valid and checked and checked <= now and receipt.get("source_check_mode") in UPSTREAM_CHECK_MODES
                        and not source_check_due(receipt, now=now, days=refresh_days))
@@ -290,8 +329,10 @@ def _build_workload(root: Path, *, sdk_cache_root: Path, now: datetime,
         blocked = attempt.get("status") if not valid or failed_after_check else None
         if blocked not in {"provider_empty", "vip_only", "authentication_failed"}:
             blocked = None
+        if key in plan_held:
+            blocked = "free_plan_scope_limited"
         retry = attempt_retry_at(attempt, downloaded=valid) if failed_after_check else None
-        if attempted and attempted < quota_cycle_start(now):
+        if attempted and attempted < cycle_start:
             retry = None  # collector re-admits failures after the account reset
         duration = number(receipt.get("last_fetch_elapsed_seconds"), positive=True)
         if receipt.get("source_check_mode") not in UPSTREAM_CHECK_MODES or (duration and duration >= 86400):
@@ -299,28 +340,36 @@ def _build_workload(root: Path, *, sdk_cache_root: Path, now: datetime,
         category = key.split(":", 1)[0]
         if duration and duration < 86400 and size:
             groups.setdefault(category, []).append((duration, size))
-            if checked and quota_cycle_start(now) <= checked <= now:
+            if checked and cycle_start <= checked <= now:
                 completion_samples.append((checked, duration))
         stage = queue_stage(key, downloaded=valid, metadata=key in NON_NUMERIC_DEFERRED_KEYS)
         if blocked:
             stage = "source_issues"
         payload_sample = number(receipt.get("last_payload_bytes"), positive=True)
+        sdk_progress = (receipt.get("source_check_mode") in UPSTREAM_CHECK_MODES
+                        and receipt.get("payload_measurement_basis") == "sdk_progress_payload_estimate_not_billing")
+        if sdk_progress and valid and checked and cycle_start <= checked <= now:
+            measured = number(receipt.get("last_payload_bytes"))
+            if measured is not None:
+                cycle_sample_keys += 1
+                cycle_sample_bytes += measured
         payload_measured = (receipt.get("source_check_mode") == "upstream_incremental"
-                            and receipt.get("payload_measurement_basis") == "sdk_progress_payload_estimate_not_billing"
-                            and payload_sample is not None)
+                            and sdk_progress and payload_sample is not None)
         estimated_payload = payload_sample if payload_measured else size
         next_check = next_source_check(receipt, days=refresh_days) if valid else None
         rows.append({"key": key, "category": category, "downloaded": valid,
                      "incremental_quota_exempt": incremental_quota_exempt(key, downloaded=valid),
                      "needs_refresh": pending, "blocked_reason": blocked,
                      "queue_role": stage,
+                     "scope_tier": 0 if key in native_keys else 1 + int(extension_access[key].auth == "free"),
                      "queue_order": queue_order.get(key, len(order) + len(rows)),
                      "scheduled": key in outstanding,
                      "transfer_bytes": size, "transfer_basis": "previous_raw_object_bytes" if size else "unknown",
                      "expected_payload_bytes": estimated_payload,
                      "payload_basis": "same_key_sdk_payload_sample" if payload_measured else "conservative_full_object_proxy",
                      "admission_bytes": whole_table_reserve_bytes(key, size or 0) if key in STREAMING_KEYS else estimated_payload,
-                     "local_parquet_bytes": stat[2] if stat else None,
+                     "local_parquet_bytes": (receipt.get("logical_payload_bytes", receipt.get("parquet_size_bytes"))
+                                             if valid else None),
                      "fetch_seconds": duration, "time_basis": "same_key_previous_source_check" if duration else "unknown",
                      "record_count": measure.get("count") if measure else None,
                      "record_unit": measure.get("unit") if measure else None,
@@ -328,13 +377,19 @@ def _build_workload(root: Path, *, sdk_cache_root: Path, now: datetime,
                      "retry_at_utc": retry.isoformat() if retry else None,
                      "source_checked_at_utc": checked.isoformat() if checked else None,
                      "next_source_check_at_utc": next_check.isoformat() if next_check else None})
+    category_seconds = {group: statistics.median(s for s, _ in samples)
+                        for group, samples in groups.items() if len(samples) >= 3}
+    category_cost = {group: statistics.median(s / b for s, b in samples)
+                     for group, samples in groups.items() if len(samples) < 3}
     for row in rows:
-        samples = groups.get(row["category"], [])
-        if row["fetch_seconds"] is None and len(samples) >= 3:
-            row["fetch_seconds"] = statistics.median(s for s, _ in samples)
+        if row["fetch_seconds"] is not None:
+            continue
+        category = row["category"]
+        if category in category_seconds:
+            row["fetch_seconds"] = category_seconds[category]
             row["time_basis"] = "same_category_median"
-        elif row["fetch_seconds"] is None and row["transfer_bytes"] and samples:
-            row["fetch_seconds"] = row["transfer_bytes"] * statistics.median(s / b for s, b in samples)
+        elif row["transfer_bytes"] and category in category_cost:
+            row["fetch_seconds"] = row["transfer_bytes"] * category_cost[category]
             row["time_basis"] = "same_category_size_scaled_small_sample"
     # Fresh SDK processes, local selection and account checks occur between
     # fetches. Ignoring this cost seriously understates a hundreds-key queue.
@@ -365,11 +420,6 @@ def _build_workload(root: Path, *, sdk_cache_root: Path, now: datetime,
                          "completed_count": done, "remaining_estimate": left,
                          "total_estimate": done + left,
                          "ratio": done / (done + left) if done + left else None})
-    monitor = read_json(root / "artifacts/live/data_monitor/public_status.json")
-    acq = monitor.get("finlab_acquisition", {})
-    monitor_at = timestamp(monitor.get("generated_at_utc"))
-    monitor_fresh = bool(monitor_at and timedelta(0) <= now - monitor_at <= timedelta(minutes=3)
-                         and monitor.get("read_only") is True and monitor.get("production_control_possible") is False)
     run = read_json(source / "runs/latest.json")
     reserve = number(run.get("quota_reserve_mb"))
     reserve = 50 if reserve is None else reserve
@@ -380,37 +430,49 @@ def _build_workload(root: Path, *, sdk_cache_root: Path, now: datetime,
     simulation_rows = [dict(r, source_weight_bytes=r["transfer_bytes"],
                             transfer_bytes=r["expected_payload_bytes"]) for r in rows]
     active_started = timestamp(run.get("active_started_at_utc"))
-    owner = run.get("owner")
-    general_live = process_owner_alive(owner, started_at_utc=run.get("started_at_utc"), now=now)
+    general_live = (run.get("state") == "running"
+                    and process_owner_alive(run.get("owner"), started_at_utc=run.get("started_at_utc"), now=now))
     for job in simulation_rows:
         if job["fetch_seconds"] is not None and overhead is not None:
             job["fetch_seconds"] += overhead
-        if (general_live and run.get("state") == "running" and job["key"] == run.get("active_key")
+        if (general_live and job["key"] == run.get("active_key")
                 and active_started and active_started <= now and job["needs_refresh"]):
             elapsed = (now - active_started).total_seconds()
             expected = job["fetch_seconds"]
-            # An overrun is evidence against the old point estimate. Do not
-            # slide 'one more minute' indefinitely or restart a whole key's
-            # stopwatch on every snapshot.
-            job["fetch_seconds"] = expected - elapsed if expected is not None and expected > elapsed else None
-            job["time_basis"] = "active_remaining_sample" if job["fetch_seconds"] else "active_sample_overrun"
+            deadline = number(run.get("key_timeout_seconds"), positive=True)
+            if expected is not None and expected > elapsed:
+                job["fetch_seconds"] = expected - elapsed
+                job["time_basis"] = "active_remaining_sample"
+            elif deadline is not None and deadline > elapsed:
+                # Budget the remainder of the existing attempt. A deadline
+                # bounds this forecast assumption, not successful publication.
+                job["fetch_seconds"] = deadline - elapsed
+                job["time_basis"] = "active_attempt_deadline"
+            else:
+                job["fetch_seconds"] = None
+                job["time_basis"] = "active_sample_overrun"
     active_tick = intraday_progress(source, now=now)
-    next_run = now if acq.get("service_active") else timestamp(acq.get("next_run_at_utc"))
-    tick_running = active_tick.get("state") == "running" and active_tick.get("owner_alive")
+    scheduler_running = general_live or scheduler.get("active") is True
+    timer_active = scheduler.get("timer_active") is True
+    next_run = now if scheduler_running else timestamp(scheduler.get("next_run_at_utc")) if timer_active else None
+    intraday_running = active_tick.get("state") == "running" and active_tick.get("owner_alive")
+    scheduler_verified = next_run is not None or (intraday_running and timer_active)
     # Preemption rechecks at minute boundaries, then the existing one-minute
     # inactive timer hands the account lock back to the general sweep. Model
     # both clocks, not merely 'systemd active => can fetch immediately'. The
     # slow request component is our 180-second runway scenario, not an SLA.
     handoff = ({"fast": 0, "reference": 30 + (number(active_tick.get("seconds_per_attempt_estimate")) or 0),
-                "slow": 60 + 180} if tick_running else {})
+                "slow": 60 + 180} if intraday_running else {})
     unscheduled = [r["key"] for r in pending if r["key"] not in order]
     scenarios = {}
     for name, factor, share in [("fast", .75, 1.0), ("reference", 1.0, 1.0), ("slow", 1.5, .5)]:
         dispatch_delay = {"fast": 0, "reference": 30, "slow": 60}[name]
-        scenario_next_run = (now+timedelta(seconds=handoff[name]+dispatch_delay)) if tick_running else next_run
-        if not catalog_fresh:
+        scenario_next_run = (now+timedelta(seconds=handoff[name]+dispatch_delay)) if intraday_running else next_run
+        if storage_wait:
+            scenario = {"state": "workspace_capacity_wait", "finish_at_utc": None}
+        elif not catalog_fresh:
             scenario = {"state": "catalog_unverified", "finish_at_utc": None}
-        elif not monitor_fresh or (acq.get("timer_active") is not True and acq.get("service_active") is not True):
+        elif not scheduler_verified:
             scenario = {"state": "scheduler_unverified", "finish_at_utc": None}
         elif unscheduled:
             scenario = {"state": "unscheduled_work", "finish_at_utc": None}
@@ -426,15 +488,39 @@ def _build_workload(root: Path, *, sdk_cache_root: Path, now: datetime,
             for row in rows:
                 row["estimated_finish_at_utc"] = completions.get(row["key"])
         scenarios[name] = scenario
+    # Current receipts still bound a useful subset when other keys have no
+    # payload sample or the full catalog is waiting for an upstream refresh.
+    scheduled = [r for r in simulation_rows if r["scheduled"] and r["needs_refresh"] and not r["blocked_reason"]]
+    priced = [r for r in scheduled if number(r.get("transfer_bytes"), positive=True) is not None]
+    timed = [r for r in priced if number(r.get("fetch_seconds"), positive=True) is not None]
+    subset = {}
+    if timed and catalog_at and catalog_at <= now and scheduler_verified and not storage_wait:
+        subset = forecast(timed, now=now, quota=quota, reserve_mb=reserve,
+                          next_run=(now + timedelta(seconds=handoff["reference"] + 30)) if intraday_running else next_run,
+                          opening_policy=_opening_policy(root), refresh_days=refresh_days)
+    quota_at = timestamp(quota.get("observed_at_utc"))
+    quota_reset = (timestamp(quota.get("reset_at_utc")) if quota.get("remaining_mb") == 0 or subset.get("quota_resets", 0) > 0
+                   and quota_at and timedelta(0) <= now - quota_at <= timedelta(minutes=3) else None)
+    measured_queue = {"scheduled_keys": len(scheduled), "priced_keys": len(priced),
+                      "timed_keys": len(timed), "unknown_payload_keys": len(scheduled) - len(priced),
+                      "sdk_sample_keys": sum(r["payload_basis"] == "same_key_sdk_payload_sample" for r in priced),
+                      "estimated_payload_bytes": sum(r["transfer_bytes"] for r in priced) if priced else None,
+                      "processing_seconds": round(sum(r["fetch_seconds"] for r in timed), 1) if timed else None,
+                      "state": subset.get("state", "workspace_capacity_wait" if storage_wait else "insufficient_samples"),
+                      "finish_at_utc": subset.get("finish_at_utc"),
+                      "quota_reset_at_utc": quota_reset.isoformat() if quota_reset and quota_reset > now else None,
+                      "basis": ("加總同鍵 SDK 樣本及未量測增量時的整表估值。時間只估有流量及耗時樣本的已排工作，其他缺口與插隊另計。"
+                                f"本配額週期有 {cycle_sample_keys:,} 鍵回報最後一次成功查核的 SDK 傳輸量，合計 {cycle_sample_bytes/1024**3:.2f} GiB。")}
     blocked_keys = [r["key"] for r in rows if r["blocked_reason"]]
     market = read_json(source / "intraday/market_status.json")
     tick = market.get("by_kind", {}).get("tw_tick", {})
     payload = {
         "contract_version": CONTRACT, "state": "available" if catalog_fresh else "catalog_unverified", "generated_at_utc": now.isoformat(),
-        "catalog_sha256": hashlib.sha256(json.dumps(sorted(keys), ensure_ascii=False).encode()).hexdigest(),
+        "catalog_sha256": catalog_key_sha256(keys),
+        "discovery_keys_sha256": discovery_key_sha256, "measured_queue": measured_queue,
         "catalog_observed_at_utc": discovery.get("observed_at_utc"), "catalog_keys": len(keys),
         "scope": "general_catalog_refresh_excludes_windowed_examples",
-        "cycle_started_at_utc": quota_cycle_start(now).isoformat(), "refresh_days": refresh_days,
+        "cycle_started_at_utc": cycle_start.isoformat(), "refresh_days": refresh_days,
         "quota_policy_version": QUOTA_POLICY_VERSION,
         "incremental_quota_policy": "provider_enforced_no_local_reserve",
         "general_keys": len(rows), "refresh_pending": len(pending), "blocked_keys": blocked_keys,
@@ -466,11 +552,23 @@ def _build_workload(root: Path, *, sdk_cache_root: Path, now: datetime,
                  "receipted_partitions": tick.get("receipted_partitions"),
                  "remaining_transfer_bytes": None, "finish_at_utc": None,
                  "reason": "最低優先級；候選交易日不等於供應商可得歷史。缺逐分區傳輸量與代表性樣本，不能由2330或已收小樣本外推全市場。分鐘本機合成不重算API流量。"},
-        "datasets": rows, "measurement": {"footer_reads": footer_reads,
+        "datasets": rows, "measurement": {"footer_reads": footer_reads, "receipt_measures": receipt_measures,
+                                         "cycle_sdk_payload_sample_keys": cycle_sample_keys,
+                                         "cycle_sdk_payload_sample_bytes": cycle_sample_bytes,
                                          "elapsed_seconds": round(time.monotonic() - started, 3)},
     }
     payload["stages"] = stage_summary(simulation_rows, scenarios, now=now, tick=payload["tick"])
-    if catalog_fresh and monitor_fresh and (acq.get("service_active") or acq.get("timer_active")):
+    timed_by_stage = Counter(row["queue_role"] for row in timed)
+    measured_finishes = subset.get("stage_finish_at_utc", {})
+    for stage in payload["stages"]:
+        keys = timed_by_stage[stage["id"]]
+        finish = measured_finishes.get(stage["id"])
+        if keys and finish:
+            stage["measured_finish_at_utc"] = finish
+            stage["measured_keys"] = keys
+    if storage_wait:
+        payload["dispatch_capacity"] = capacity
+    if catalog_fresh and scheduler_verified and not storage_wait:
         waves = next_release_waves(simulation_rows, now=now, quota=quota, reserve_mb=reserve,
                                    next_run=next_run, opening_policy=_opening_policy(root),
                                    refresh_days=refresh_days, handoff_seconds=handoff)
@@ -478,8 +576,10 @@ def _build_workload(root: Path, *, sdk_cache_root: Path, now: datetime,
             if stage["id"] in waves:
                 stage["next_wave"] = waves[stage["id"]]
     payload["actionable_complete"] = not pending
-    if tick_running:
-        payload["eta_basis"] += " Tick共用帳號鎖；另計每分鐘交接檢查與下一次派工，參考加入半分鐘交接及單次樣本，慢速加入一分鐘交接及本機180秒請求runway情境。不是官方SLA。"
+    if any(job["time_basis"] == "active_attempt_deadline" for job in simulation_rows):
+        payload["eta_basis"] += " 執行中表超過歷史樣本時，以本次剩餘的單表逾時窗口估算，實際逾時會依收據重排。"
+    if intraday_running:
+        payload["eta_basis"] += " 分鐘／Tick 共用帳號鎖。情境計入每分鐘交接檢查與下一次派工。"
     payload["blocked_count"] = len(blocked_keys)
     payload["intraday_progress"] = {k: v for k, v in active_tick.items() if k != "owner"}
     for scenario in scenarios.values():
@@ -497,27 +597,67 @@ def snapshot_workload(root: Path, output_root: Path, *, sdk_cache_root: Path,
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return {"state": "another_snapshot_active"}
+        observed = now or datetime.now(UTC)
+        source = root / "data_finlab"
+        cache_path = output_root / "workload_file_cache.json"
+        workload_path = output_root / "workload_latest.json"
+        cache = read_json(cache_path)
+        capacity = read_json(root / "artifacts/live/finlab/dispatch_capacity.json")
+        capacity_at = timestamp(capacity.get("observed_at_utc"))
+        storage_hold = (capacity.get("state") == "deferred"
+                        and capacity.get("reason") in {"filesystem_reserve", "physical_backing_reserve"}
+                        and capacity_at is not None and timedelta(0) <= observed - capacity_at <= timedelta(minutes=2))
+        # A capacity wait does not produce new rows. While the original
+        # receipt snapshot is fresh, skip one redundant full catalog scan.
+        # Atomic receipt writes change the adjacent directory signature,
+        # including a same-size replacement and the arrival of a new key.
+        proof = ([capacity["reason"], quota_cycle_start(observed).isoformat(),
+                  *(signature(source / path) for path in
+                    ("receipts", "attempts", "catalog", "runs", "core_acquisition_status.json",
+                     "gap_priority_requests.json", "intraday/market_status.json"))]
+                 if storage_hold else None)
+        if proof is not None and proof == cache.get("storage_hold_inputs"):
+            previous = read_json(workload_path)
+            previous_at = timestamp(previous.get("generated_at_utc"))
+            if (previous_at is not None and timedelta(0) <= observed - previous_at < timedelta(seconds=120)
+                    and previous.get("contract_version") == CONTRACT
+                    and previous.get("measured_queue", {}).get("state") == "workspace_capacity_wait"):
+                return previous
+        scheduler = None
+        if root.resolve() == ROOT:
+            scheduler = _refresh_service_states(
+                service_names=("finlab_local",), now=observed,
+                snapshot_path=root / SERVICE_SNAPSHOT,
+            )["finlab_local"]
         payload, cache = build_workload(root, sdk_cache_root=sdk_cache_root,
-                                        now=now or datetime.now(UTC), quota=quota,
-                                        cache=read_json(output_root / "workload_file_cache.json"),
+                                        now=observed, quota=quota, scheduler=scheduler,
+                                        cache=cache,
                                         footer_budget_seconds=footer_budget_seconds)
-        _atomic_json(output_root / "workload_file_cache.json", cache)
-        _atomic_json(output_root / "workload_latest.json", payload)
-        persist_local_integrity_cache(root / 'data_finlab')
+        if proof is not None:
+            cache["storage_hold_inputs"] = proof
+        _atomic_json(cache_path, cache)
+        _atomic_json(workload_path, payload)
+        persist_local_integrity_cache(source)
         return payload
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--sdk-cache-root", type=Path, help="Existing local FinLab SDK cache directory")
     parser.add_argument("--footer-budget-seconds", type=float, default=3)
     args = parser.parse_args()
-    from finlab import utils
+    cache_root = args.sdk_cache_root
+    if cache_root is None:
+        from finlab import utils
+        cache_root = Path(utils.get_tmp_dir())
     output = args.root / "artifacts/live/finlab"
-    value = snapshot_workload(args.root, output, sdk_cache_root=Path(utils.get_tmp_dir()),
+    value = snapshot_workload(args.root, output, sdk_cache_root=cache_root,
                               quota=read_json(output / "quota_latest.json"),
                               footer_budget_seconds=args.footer_budget_seconds)
-    print(json.dumps({k: v for k, v in value.items() if k != "datasets"}, ensure_ascii=False))
+    print(json.dumps({key: value.get(key) for key in (
+        "state", "generated_at_utc", "catalog_keys", "refresh_pending", "all_data_finish_at_utc", "all_data_finish_reason",
+    )}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

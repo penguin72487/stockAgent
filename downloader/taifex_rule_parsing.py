@@ -22,8 +22,9 @@ from typing import Any, Iterable, Mapping
 from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree
 
-PARSER_VERSION = 7
+PARSER_VERSION = 8
 MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
+MAX_MONTHLY_REPORT_BYTES = 128 * 1024 * 1024
 MAX_PDF_PAGES = 80
 MAX_TEXT_CHARACTERS = 2_000_000
 MAX_TABLE_ROWS = 100_000
@@ -31,6 +32,15 @@ MAX_TABLE_COLUMNS = 256
 MAX_ZIP_MEMBERS = 256
 MAX_OFFICE_XML_BYTES = 4 * 1024 * 1024
 LEGACY_WORD_TIMEOUT_SECONDS = 20
+
+
+def is_monthly_report_url(url: str) -> bool:
+    """Allow a larger scanned issue only at the exchange's dated book path."""
+    parsed = urlsplit(url)
+    return bool(parsed.scheme in {'http','https'} and parsed.netloc == 'www.taifex.com.tw'
+        and not parsed.query and re.fullmatch(
+            r'/file/taifex/CHINESE/10/moth_all/(?:19|20)\d{2}(?:0[1-9]|1[0-2])_all\.pdf',
+            parsed.path,re.I))
 
 _WORD = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _ODF_OFFICE = "{urn:oasis:names:tc:opendocument:xmlns:office:1.0}"
@@ -424,7 +434,8 @@ def extract_document(content: bytes, content_type: str, url: str) -> dict[str, A
         "parsing_status": "unsupported", "temporal_mentions": [], "warnings": [],
     }
     warnings: list[str] = result["warnings"]
-    if len(content) > MAX_DOCUMENT_BYTES:
+    byte_limit = MAX_MONTHLY_REPORT_BYTES if is_monthly_report_url(url) else MAX_DOCUMENT_BYTES
+    if len(content) > byte_limit:
         result["parsing_status"] = "failed"
         warnings.append("document_byte_limit_exceeded")
         return result

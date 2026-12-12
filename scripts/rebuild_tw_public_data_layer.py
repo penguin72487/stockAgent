@@ -111,11 +111,11 @@ def _file_receipt(path: Path) -> dict[str, Any]:
     path = parquet_sources.resolve_source(path)
     if not path.is_file():
         raise ValueError(f"stage output must be a regular file: {path}")
-    if path.name.endswith(parquet_sources.MANIFEST_SUFFIX):
+    if parquet_sources.is_partition_manifest(path):
         with parquet_sources.ParquetSource(path) as source:
             proofs = source.fingerprints()
             return {"path": str(path), "size": proofs[0][1], "sha256": proofs[0][2],
-                    "contract": parquet_sources.CONTRACT,
+                    "contract": source.manifest['contract'],
                     "members": [{"path": name, "size": size, "sha256": digest}
                                 for name, size, digest in proofs[1:]]}
     digest = hashlib.sha256()
@@ -352,7 +352,7 @@ class RebuildRunner:
         receipts: list[dict[str, Any]] = []
         try:
             subprocess.run(command, cwd=REPO_ROOT, check=True)
-            missing = [str(path) for path in outputs if not path.exists()]
+            missing = [str(path) for path in outputs if not parquet_sources.source_exists(path)]
             if missing:
                 raise RuntimeError(f"stage completed without required outputs: {missing}")
             receipts = _output_receipts(outputs)

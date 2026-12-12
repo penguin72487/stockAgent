@@ -41,7 +41,8 @@ from scripts.download_finlab_history import (  # noqa: E402
     general_work_status, load_catalog, provider_catalog, record_provider_catalog,
 )
 from scripts.download_finlab_intraday import (  # noqa: E402
-    _checked_this_cycle, _partition_paths, _priority_scope_path, _stored_receipt, fetch_partition,
+    _attempt_checked_this_cycle, _checked_this_cycle, _partition_paths, _priority_scope_path,
+    _stored_receipt, fetch_partition,
     reconcile_stored_tick_unit, fetch_partitions, initialize_intraday_worker,
 )
 from scripts.derive_finlab_minute import derive_partition  # noqa: E402
@@ -50,9 +51,13 @@ from scripts.check_acquisition_capacity import check_dispatch, check_futures_wor
 from stockagent.data_sync.cache_capacity import acquisition_dispatch_status  # noqa: E402
 from stockagent.data_sync.completed_forward_capacity import CapacityDeferred  # noqa: E402
 from stockagent.data.finlab_acquisition_contract import (  # noqa: E402
-    INTRADAY_PROGRESS_VERSION, INTRADAY_MINIMUM_FREE_GB, process_owner,
+    INTRADAY_PROGRESS_VERSION, INTRADAY_MINIMUM_FREE_GB, RECENT_PUBLICATION_DAYS, process_owner,
+)
+from stockagent.data.finlab_gap_priority import (  # noqa: E402
+    FINITE_INTRADAY_RESERVE_MB, finite_intraday_may_precede_history,
 )
 from stockagent.data.finlab_progress import estimate_attempt_batch  # noqa: E402
+from stockagent.data.finlab_futures_sdk import FUTURES_RANGE_MAX_DAYS, FUTURES_REQUESTS_PER_PASS  # noqa: E402
 from stockagent.data.finlab_tick_eta import (  # noqa: E402
     ACCEPTED, BATCH_METRICS_VERSION, phase_for_day, read_json,
 )
@@ -64,6 +69,8 @@ from stockagent.data.finlab_transport import HTTP_COUNTERS, validate_prefetch_sd
 from scripts.check_outside_tw_opening_resource_window import (  # noqa: E402
     WINDOW_START, WINDOW_END, evaluate as opening_admission,
 )
+from stockagent.data.partitioned_parquet import source_exists  # noqa: E402
+from stockagent.data import polars_io as source_pl  # noqa: E402
 
 
 DEFAULT_PUBLIC_ROOT = REPO_ROOT / "data_tw_public"
@@ -227,9 +234,9 @@ def _paused_general_futures_priority(admission: dict) -> dict:
 
 
 def _dates_from_parquet(path: Path) -> tuple[date, date] | None:
-    if not path.is_file():
+    if not source_exists(path):
         return None
-    row = pl.scan_parquet(path).select(
+    row = source_pl.scan_parquet(path).select(
         pl.col("date").min().alias("first"),
         pl.col("date").max().alias("last"),
     ).collect().row(0, named=True)
@@ -250,9 +257,9 @@ def load_universe(public_root: Path, *, start: date = date(2003, 8, 1),
         ("tpex_basic_company.parquet", "SecuritiesCompanyCode"),
     ):
         source = public_root / filename
-        if not source.is_file():
+        if not source_exists(source):
             raise FileNotFoundError(f"official current listing snapshot missing: {source}")
-        frame = pl.read_parquet(source, columns=[code_col, "date"])
+        frame = source_pl.read_parquet(source, columns=[code_col, "date"])
         latest = frame["date"].max()
         current_codes.update(str(value).strip() for value in frame.filter(
             pl.col("date") == latest
@@ -271,9 +278,9 @@ def load_universe(public_root: Path, *, start: date = date(2003, 8, 1),
             }
     for venue in ("twse", "tpex"):
         path = public_root / f"{venue}_delisted_company.parquet"
-        if not path.is_file():
+        if not source_exists(path):
             raise FileNotFoundError(f"official delisted universe missing: {path}")
-        for row in pl.read_parquet(path, columns=["symbol", "date"]).iter_rows(named=True):
+        for row in source_pl.read_parquet(path, columns=["symbol", "date"]).iter_rows(named=True):
             symbol = str(row["symbol"] or "").strip()
             if not symbol:
                 continue
@@ -305,15 +312,15 @@ def load_universe(public_root: Path, *, start: date = date(2003, 8, 1),
 def session_days(public_root: Path, *, start: date, end: date) -> list[date]:
     """Use observed official TWSE/TPEx daily sessions, not generic weekdays."""
     path = public_root / "twse_market_index.parquet"
-    if not path.is_file():
+    if not source_exists(path):
         raise FileNotFoundError(f"official TWSE session source missing: {path}")
-    values = pl.scan_parquet(path).select("date").unique().collect()["date"].to_list()
+    values = source_pl.scan_parquet(path).select("date").unique().collect()["date"].to_list()
     if start < date(2009, 1, 5):
         for filename in ("twse_daily_ohlcv.parquet", "tpex_daily_ohlcv.parquet"):
             source = public_root / filename
-            if not source.is_file():
+            if not source_exists(source):
                 raise FileNotFoundError(f"official pre-2009 session source missing: {source}")
-            values.extend(pl.scan_parquet(source).filter(
+            values.extend(source_pl.scan_parquet(source).filter(
                 pl.col("date") < "2009-01-05"
             ).select("date").unique().collect()["date"].to_list())
     return sorted({day for value in values
@@ -353,7 +360,8 @@ def annotate_daily_close_coverage(root: Path, universe: list[dict]) -> dict:
                 relative.is_absolute() or relative.parts[:1] != ("datasets",) or
                 not source.is_relative_to(root.resolve()) or not source.is_file()):
             raise ValueError("daily close receipt is not a valid local source")
-        parquet = pq.ParquetFile(source)
+        from stockagent.data.partitioned_parquet import ParquetSource
+        parquet = ParquetSource(source)
         positions = {name: idx for idx, name in enumerate(parquet.schema_arrow.names)}
         for item in universe:
             position = positions.get(item["symbol"])
@@ -758,11 +766,11 @@ def _source_priority(db: sqlite3.Connection, universe: list[dict], days: list[da
     publication_delay = publication_recheck_delay(now=observed, policy=publication_policy)
     minute_due = db.execute("SELECT COUNT(*) FROM effective_partitions WHERE kind=? "
         "AND status='partition_not_ready' AND trade_date>=? AND checked_at_utc<?",
-        (kind, (days[-1]-timedelta(days=30)).isoformat(),
+        (kind, (days[-1]-timedelta(days=RECENT_PUBLICATION_DAYS)).isoformat(),
          (observed-publication_delay).isoformat())).fetchone()[0]
     next_check = db.execute("SELECT MIN(checked_at_utc) FROM effective_partitions WHERE kind=? "
         "AND status='partition_not_ready' AND trade_date>=?",
-        (kind, (days[-1]-timedelta(days=30)).isoformat())).fetchone()[0]
+        (kind, (days[-1]-timedelta(days=RECENT_PUBLICATION_DAYS)).isoformat())).fetchone()[0]
     next_check_at = min(datetime.fromisoformat(next_check)+publication_delay,
                         quota_cycle_start(observed)+timedelta(days=1)) if next_check else quota_cycle_start(observed)+timedelta(days=1)
     drain_at = quota_cycle_start(observed)+timedelta(days=1, minutes=-publication_policy.drain_before_reset_minutes)
@@ -954,21 +962,28 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
                 finite_priority_only: bool = False,
                 capacity_deferred_priority: bool = False,
                 futures_workspace_only: bool = False,
+                stock_minute_handoff: bool = False,
                 preferred_futures_request_ids: tuple[str, ...] = ()) -> dict:
     if kind not in KINDS:
         raise ValueError("unsupported FinLab intraday family")
     if type(finite_priority_only) is not bool or (finite_priority_only and not 1 <= limit <= 64):
         raise ValueError("finite priority requires a bounded 1..64 partition pass")
+    if stock_minute_handoff and (kind != 'tw_minute' or not finite_priority_only
+                                 or futures_workspace_only or capacity_deferred_priority):
+        raise ValueError('stock minute handoff requires an ordinary bounded stock-minute pass')
     if (not isinstance(preferred_futures_request_ids, tuple)
             or len(set(preferred_futures_request_ids)) != len(preferred_futures_request_ids)
             or any(not isinstance(value, str) or re.fullmatch(r'[0-9a-f]{64}', value) is None
                    for value in preferred_futures_request_ids)
             or preferred_futures_request_ids and not futures_workspace_only):
         raise ValueError("preferred request identities require finite futures workspace")
+    priority_day_limit = FUTURES_RANGE_MAX_DAYS if futures_workspace_only else (4 if kind == 'tw_minute' else 1)
     if (type(capacity_deferred_priority) is not bool or capacity_deferred_priority and (
-            not finite_priority_only or not 1 <= limit <= (4 if kind == "tw_minute" else 1)
+            not finite_priority_only or not 1 <= limit <= priority_day_limit
             or workers != 1 or range_calendar_days != 1
             or any(value not in (None, 1) for value in (download_threads, queue_depth, authorization_slots)))):
+        if futures_workspace_only:
+            raise ValueError('futures workspace requires 1..31 exact dates in a serial priority pass')
         raise ValueError("capacity-deferred priority requires at most four serial minute partitions or one stock Tick partition")
     if (type(futures_workspace_only) is not bool or futures_workspace_only and
             (not finite_priority_only or not capacity_deferred_priority or kind != "tw_minute")):
@@ -1024,6 +1039,8 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
         raise ValueError("no verified stock universe or observed session days")
     priority_universe = {item['symbol']: item for item in universe}
     priority_days = set(days)
+    priority_etfs: set[str] | None = None
+    priority_etf_days: dict[str, set[str]] = {}
     index = _open_index(root / "intraday/market_index.sqlite3")
     index_view_identity = _effective_partitions_view_identity(index)
     cursor_path = root / ("intraday/minute_cursor.json" if kind == "tw_minute" else "intraday/market_cursor.json")
@@ -1135,7 +1152,7 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
     queued_windows = inflight_windows = peak_inflight_windows = 0
     worker_slot_seconds = 0.0
     source_backoff_until = read_json(root / "intraday/source_backoff.json").get("retry_at_utc")
-    priority_capacity_checked_at = time.monotonic()
+    priority_capacity_checked_at = -math.inf if stock_minute_handoff else time.monotonic()
     priority_catalog_refresh = "not_needed"
     sdk_calls = fallback_calls = window_requests = 0
     source_seconds = persist_seconds = 0.0
@@ -1143,6 +1160,8 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
     futures_priority_seen: set[tuple[str, date]] = set()
     futures_priority_next_check = 0.0
     futures_priority_attempts = futures_priority_successes = 0
+    futures_priority_sdk_requests = 0
+    futures_priority_range_requests = futures_priority_grouped_days = 0
     futures_priority_sdk_unsupported = False
     futures_priority_overlay_checked = False
     futures_priority_overlay = None
@@ -1197,6 +1216,9 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
             "attempt_limit": limit, "attempted": attempts, "successful": successes,
             "futures_priority_attempts": futures_priority_attempts,
             "futures_priority_successes": futures_priority_successes,
+            "futures_priority_sdk_requests": futures_priority_sdk_requests,
+            "futures_priority_sdk_range_requests": futures_priority_range_requests,
+            "futures_priority_grouped_partition_days": futures_priority_grouped_days,
             "futures_priority_sdk_unsupported": futures_priority_sdk_unsupported,
             "stock_priority_attempts": stock_priority_attempts,
             "stock_priority_successes": stock_priority_successes,
@@ -1240,7 +1262,7 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
             _atomic_json(root / "intraday/market_status.json", summary)
             last_status_clock = time.monotonic()
 
-    def may_acquire(*, finite_stock_priority: bool = False) -> bool:
+    def may_acquire(*, finite_stock_priority: bool = False, historical_publication_retry: bool = False) -> bool:
         nonlocal general_admission, general_recheck_at, state, quota_checks, quota_cache_hits, policy_state
         nonlocal previous_quota, quota_pending_successes, account_delta_bytes, quota_sample_successes
         nonlocal minute_admission_checks, minute_admission_observation
@@ -1252,20 +1274,11 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
             return False
         boundary = datetime.now(UTC)
         if finite_priority_only:
-            # Preserve the account owner's day-trade handoff and recheck the
-            # physical backing reserve during a potentially long finite pass.
+            # Preserve the account owner's day-trade handoff at each request.
             from stockagent.data.finlab_gap_priority import pending_daytrade_priority
             if pending_daytrade_priority(root, now=boundary):
                 state = "priority_handoff"
                 return False
-            if futures_workspace_only or time.monotonic() - priority_capacity_checked_at >= 60:
-                priority_capacity_checked_at = time.monotonic()
-                if (check_futures_workspace_dispatch(root) if futures_workspace_only else
-                        check_dispatch(root, report_admitted=False, priority=True,
-                                       additional_priority_headroom_bytes=(
-                                           CAPACITY_DEFERRED_PRIORITY_HEADROOM_BYTES if capacity_deferred_priority else 0))):
-                    state = "capacity_deferred"
-                    return False
         if source_backoff_until:
             try:
                 retry_at = datetime.fromisoformat(source_backoff_until)
@@ -1315,10 +1328,22 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
         capacity_exception = capacity_deferred_priority and (
             general_admission.get("finite_capacity_exception", {}).get("allowed") is True)
         paused_exception = False
+        registered_futures_priority = False
         if futures_workspace_only and not allowed and not capacity_exception:
             general_admission["paused_general_futures_exception"] = _paused_general_futures_priority(general_admission)
             paused_exception = general_admission["paused_general_futures_exception"]["allowed"] is True
-        finite_exception = capacity_exception or paused_exception
+            if not paused_exception:
+                registered_futures_priority = (
+                    not historical_publication_retry and finite_intraday_may_precede_history(general_admission))
+                general_admission['registered_futures_priority'] = dict(
+                    allowed=registered_futures_priority,
+                    contract='registered_futures_before_general_history_v1',
+                    historical_publication_retry=historical_publication_retry,
+                    ordinary_history_remains_due=True)
+        registered_stock_priority = (not allowed and finite_stock_priority and stock_minute_handoff
+                                     and finite_intraday_may_precede_history(general_admission))
+        finite_exception = (capacity_exception or paused_exception
+                            or registered_futures_priority or registered_stock_priority)
         if minute_blocked and not capacity_exception:
             # A finite tick may overtake unavailable minute work only while
             # the normal acquisition owner is verifiably capacity-blocked.
@@ -1326,13 +1351,6 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
             state = "waiting_required_minutes"
             return False
         if not allowed and finite_exception:
-            # General work remains due, not completed. Before every finite
-            # request independently recheck the existing priority reserve.
-            if (check_futures_workspace_dispatch(root) if futures_workspace_only else
-                    check_dispatch(root, report_admitted=False, priority=True,
-                                   additional_priority_headroom_bytes=CAPACITY_DEFERRED_PRIORITY_HEADROOM_BYTES)):
-                state = "capacity_deferred"
-                return False
             allowed = True
         if (not allowed and finite_stock_priority and source_kind == 'tw_tick'
                 and general_admission.get('minute_residual_allowed') is True
@@ -1345,6 +1363,17 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
         if not allowed:
             state = "waiting_required_general_data"
             return False
+        if finite_priority_only and (futures_workspace_only or (finite_exception and not stock_minute_handoff)
+                                    or time.monotonic() - priority_capacity_checked_at >= 60):
+            # Every exception and futures-workspace request keeps its own
+            # physical admission, once the work is actually eligible.
+            priority_capacity_checked_at = time.monotonic()
+            if (check_futures_workspace_dispatch(root) if futures_workspace_only else
+                    check_dispatch(root, report_admitted=False, priority=not stock_minute_handoff,
+                                   additional_priority_headroom_bytes=(
+                                       CAPACITY_DEFERRED_PRIORITY_HEADROOM_BYTES if capacity_deferred_priority else 0))):
+                state = "capacity_deferred"
+                return False
         policy_state = quota_admission(kind=source_kind, now=boundary, reserve_mb=reserve_mb,
             scheduled_reserve_mb=general_admission.get("scheduled_reserve_mb", 0), policy=quota_policy)
         if finite_exception:
@@ -1355,12 +1384,15 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
             future = general_admission.get("scheduled_reserve_mb")
             if type(future) not in (int, float) or not math.isfinite(future) or future < 0:
                 future = 500.0
-            policy_state["effective_reserve_mb"] = max(policy_state["effective_reserve_mb"], 2000.0, future)
-            policy_state["finite_priority_reserve_mb"] = 2000.0
+            policy_state["effective_reserve_mb"] = max(policy_state["effective_reserve_mb"],
+                                                       FINITE_INTRADAY_RESERVE_MB, future)
+            policy_state["finite_priority_reserve_mb"] = FINITE_INTRADAY_RESERVE_MB
             if capacity_exception:
                 policy_state["capacity_deferred_priority_reserve_mb"] = 2000.0
             policy_state["basis"] = ("finite_capacity_exception" if capacity_exception else
-                                     "paused_general_futures_priority") + "; due_general_quota_cost_remains_unknown"
+                "paused_general_futures_priority" if paused_exception else
+                "registered_stock_minutes_before_general_history_v1" if registered_stock_priority else
+                "registered_futures_before_general_history_v1") + "; due_general_quota_cost_remains_unknown"
         effective_reserve = policy_state["effective_reserve_mb"]
         # The SDK still enforces official quota on every source request.
         # Reuse local observations for at most 4 Tick requests / 5 seconds;
@@ -1449,24 +1481,55 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
     def drain_futures_priorities():
         """Run exact futures partitions inside this owner and its usual admission gates."""
         nonlocal futures_priority_next_check, futures_priority_attempts, futures_priority_successes
+        nonlocal futures_priority_sdk_requests, futures_priority_range_requests, futures_priority_grouped_days
         nonlocal futures_priority_sdk_unsupported, futures_priority_overlay_checked, futures_priority_overlay
         nonlocal attempts, successes, active_key, active_day, state, last_success_at, last_completed_clock
         nonlocal quota_pending_successes, sdk_calls, source_backoff_until
-        if source_kind != 'tw_minute' or time.monotonic() < futures_priority_next_check:
+        if source_kind != 'tw_minute' or stock_minute_handoff or time.monotonic() < futures_priority_next_check:
             return
         futures_priority_next_check = time.monotonic() + 5
-        from downloader.provider_priority import finlab_futures_candidates
+        from downloader.provider_priority import (
+            finlab_futures_candidates, finlab_historical_publication_retry, finlab_partition_intent_active,
+        )
         from scripts.download_finlab_intraday import record_failed_partition
-        from stockagent.data.finlab_futures_sdk import PartitionFailure, validated_overlay, fetch_with_owner_session
-        for key, day in finlab_futures_candidates(index, datetime.now(UTC),
-                                                  prefer_request_ids=preferred_futures_request_ids):
+        from stockagent.data.finlab_futures_sdk import (PartitionFailure, fetch_futures_range_with_owner_session,
+                                                       fetch_with_owner_session, validated_overlay)
+        candidates = finlab_futures_candidates(index, datetime.now(UTC),
+            prefer_request_ids=preferred_futures_request_ids, newest_first=True)
+        candidate_keys = set(candidates) if futures_workspace_only else set()
+
+        def due(key, day, boundary):
             identity = (key, day)
-            if identity in futures_priority_seen or attempts >= limit or state != 'batch_limit':
-                continue
-            receipt_path, attempt_path = _partition_paths(root, key, day)
-            if (_stored_receipt(receipt_path, root, key, day, verify_hash=True) is not None or
-                    _checked_this_cycle(attempt_path, 'attempted_at_utc', datetime.now(UTC))):
+            if identity in futures_priority_seen:
+                return None
+            receipt, attempt_path = _partition_paths(root, key, day)
+            attempt = read_json(attempt_path)
+            if (_stored_receipt(receipt, root, key, day, verify_hash=True) is not None
+                    or _attempt_checked_this_cycle(attempt, 'attempted_at_utc', boundary)):
                 futures_priority_seen.add(identity)
+                return None
+            if finite_priority_only and not finlab_partition_intent_active(index, key, day, boundary):
+                return None
+            return (attempt_path, finlab_historical_publication_retry(index, key, day, boundary, attempt),
+                    attempt.get('provider_code') == 'futures_window_single_retry')
+
+        def ordered_work():
+            publication_rechecks = []
+            for key, day in candidates:
+                work = due(key, day, datetime.now(UTC))
+                if work is None:
+                    continue
+                if work[1]:
+                    publication_rechecks.append((key, day, work))
+                else:
+                    yield key, day, work
+            yield from publication_rechecks
+
+        for key, day, (attempt_path, publication_retry, single_retry) in ordered_work():
+            if (attempts >= limit or state != 'batch_limit'
+                    or futures_workspace_only and futures_priority_sdk_requests >= FUTURES_REQUESTS_PER_PASS):
+                break
+            if (key, day) in futures_priority_seen:
                 continue
             # The isolated, pinned SDK has an in-memory cache. Native SDK
             # versions may use a C-backed FileStorage, so this mode requires
@@ -1478,65 +1541,100 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
                     futures_priority_overlay_checked = True
                 if futures_priority_overlay is None:
                     futures_priority_sdk_unsupported = True
-                    futures_priority_seen.add(identity)
+                    futures_priority_seen.add((key, day))
                     continue
-            if not may_acquire():
+            if not may_acquire(historical_publication_retry=publication_retry):
                 break
-            if finite_priority_only and identity not in finlab_futures_candidates(index, datetime.now(UTC)):
+            if finite_priority_only and not finlab_partition_intent_active(index, key, day, datetime.now(UTC)):
                 # An account or quota check may outlive an intent's expiry.
                 continue
-            futures_priority_seen.add(identity)
-            quota_window.requested()
-            attempts += 1
-            futures_priority_attempts += 1
+            window = {day: attempt_path}
+            # An unrequested weekday, a native receipt or a single-day retry
+            # ends the range. Skipped weekends consume span, not target slots.
+            if futures_workspace_only and not single_retry:
+                boundary = datetime.now(UTC)
+                for offset in range(1, FUTURES_RANGE_MAX_DAYS):
+                    if len(window) >= limit - attempts:
+                        break
+                    neighbor = day - timedelta(days=offset)
+                    if (key, neighbor) not in candidate_keys:
+                        if neighbor.weekday() >= 5:
+                            continue
+                        break
+                    candidate = due(key, neighbor, boundary)
+                    if candidate is None or candidate[1] != publication_retry or candidate[2]:
+                        break
+                    window[neighbor] = candidate[0]
+            count = len(window)
+            for selected in window:
+                futures_priority_seen.add((key, selected))
+                quota_window.requested()
+            attempts += count
+            futures_priority_attempts += count
+            futures_priority_sdk_requests += 1
             sdk_calls += 1
             active_key, active_day = key, day.isoformat()
             phase = phase_metrics.setdefault('finite_futures_priority', {
                 'attempts': 0, 'newly_checked': 0, 'new_receipted': 0,
                 'rows': 0, 'local_bytes': 0, 'cycle_seconds': 0.0})
-            phase['attempts'] += 1
-            phase['newly_checked'] += int(not attempt_path.exists())
+            newly_checked = sum(not path.exists() for path in window.values())
+            phase['attempts'] += count
+            phase['newly_checked'] += newly_checked
             checkpoint()
             symbol = key.split(':', 1)[1]
             try:
-                receipt = (fetch(root, key, day, now=datetime.now(UTC), force_download=False)
+                if count > 1:
+                    outcomes = fetch_futures_range_with_owner_session(root, key, sorted(window),
+                                                                     overlay=futures_priority_overlay)
+                else:
+                    receipt = (fetch(root, key, day, now=datetime.now(UTC), force_download=False)
                            if native_sdk else fetch_with_owner_session(root, key, day,
                                overlay=futures_priority_overlay,
                                **({'futures_workspace': True} if futures_workspace_only else {})))
-                _record_source(index, root, 'tw_futures_minute', symbol, day, receipt)
-                successes += 1
-                futures_priority_successes += 1
-                quota_pending_successes += 1
-                phase['new_receipted'] += 1
-                phase['rows'] += int(receipt.get('rows') or 0)
-                phase['local_bytes'] += int(receipt.get('parquet_size_bytes') or 0)
-                last_success_at = datetime.now(UTC).isoformat()
-                print(f"[finlab-market] priority {key} {day}: {receipt['status']}", flush=True)
+                    outcomes = {day: {'receipt': receipt}}
             except Exception as exc:
-                failure = exc.category if isinstance(exc, PartitionFailure) else record_failed_partition(root, key, day, exc)
-                if failure == 'workspace_unavailable_before_source':
-                    # The child has not called the provider; do not turn an
-                    # unavailable mount into a source attempt or empty result.
-                    attempts -= 1
-                    futures_priority_attempts -= 1
-                    sdk_calls -= 1
-                    phase['attempts'] -= 1
-                    phase['newly_checked'] -= int(not attempt_path.exists())
-                    state = 'capacity_deferred'
-                else:
-                    _record(index, 'tw_futures_minute', symbol, day, failure)
-                print(f"[finlab-market] priority {key} {day}: {failure}", flush=True)
+                outcomes = {selected: {'failure': exc.category if isinstance(exc, PartitionFailure)
+                    else record_failed_partition(root, key, selected, exc)} for selected in window}
+            if all(result.get('failure') == 'workspace_unavailable_before_source' for result in outcomes.values()):
+                attempts -= count
+                futures_priority_attempts -= count
+                futures_priority_sdk_requests -= 1
+                sdk_calls -= 1
+                phase['attempts'] -= count
+                phase['newly_checked'] -= newly_checked
+                state = 'capacity_deferred'
+            elif count > 1:
+                futures_priority_range_requests += 1
+                futures_priority_grouped_days += count
+            for selected, result in outcomes.items():
+                receipt = result.get('receipt')
+                if receipt is not None:
+                    _record_source(index, root, 'tw_futures_minute', symbol, selected, receipt)
+                    successes += 1
+                    futures_priority_successes += 1
+                    quota_pending_successes += 1
+                    phase['new_receipted'] += 1
+                    phase['rows'] += int(receipt.get('rows') or 0)
+                    phase['local_bytes'] += int(receipt.get('parquet_size_bytes') or 0)
+                    last_success_at = datetime.now(UTC).isoformat()
+                    print(f"[finlab-market] priority {key} {selected}: {receipt['status']}", flush=True)
+                    continue
+                failure = result['failure']
+                if failure != 'workspace_unavailable_before_source':
+                    _record(index, 'tw_futures_minute', symbol, selected, failure)
+                print(f"[finlab-market] priority {key} {selected}: {failure}", flush=True)
                 if failure in {'quota_exhausted', 'authentication_failed', 'source_rate_limited'}:
                     state = failure
                 if failure == 'source_rate_limited':
-                    source_backoff_until = read_json(attempt_path).get('retry_at_utc')
+                    source_backoff_until = read_json(window[selected]).get('retry_at_utc')
                     _atomic_json(root / 'intraday/source_backoff.json', {
                         'contract_version': 1, 'observed_at_utc': datetime.now(UTC).isoformat(),
                         'retry_at_utc': source_backoff_until,
                         'basis': 'priority_partition_source_rate_limit; no_response_text_retained'})
             completed_clock = time.monotonic()
-            durations.append(completed_clock - last_completed_clock)
-            phase['cycle_seconds'] += durations[-1]
+            elapsed = completed_clock - last_completed_clock
+            durations.extend([elapsed / count] * count)
+            phase['cycle_seconds'] += elapsed
             last_completed_clock = completed_clock
             active_key = active_day = None
             checkpoint()
@@ -1544,6 +1642,7 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
     def drain_stock_priorities():
         """Run verified stock/day intents inside their existing account owner."""
         nonlocal stock_priority_next_check, stock_priority_attempts, stock_priority_successes
+        nonlocal priority_etfs
         if futures_workspace_only or time.monotonic() < stock_priority_next_check:
             return
         stock_priority_next_check = time.monotonic() + 5
@@ -1554,14 +1653,31 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
                 continue
             symbol = key.split(':', 1)[1]
             item = priority_universe.get(symbol)
-            if item is None or day not in priority_days or not _eligible(item, day):
+            eligible = item is not None and _eligible(item, day)
+            known_etf = False
+            if item is None and source_kind == 'tw_minute' and day in priority_days:
+                # Exact ETF requests need an official observation for the
+                # requested date. The ordinary stock-history cursor remains
+                # independent of these registered ETF partitions.
+                if priority_etfs is None:
+                    symbols = pl.read_csv(public_root / 'stocks/symbols.csv', columns=['code', 'security_type'],
+                                          infer_schema_length=0)
+                    priority_etfs = set(symbols.filter(pl.col('security_type').str.to_lowercase() == 'etf')['code'])
+                known_etf = symbol in priority_etfs
+                if known_etf:
+                    if symbol not in priority_etf_days:
+                        path = public_root / 'stocks' / f'{symbol}_features.parquet'
+                        priority_etf_days[symbol] = set(source_pl.scan_parquet(path).select(
+                            pl.col('date').cast(pl.String)).collect()['date']) if source_exists(path) else set()
+                    eligible = day.isoformat() in priority_etf_days[symbol]
+            if day not in priority_days or not eligible:
                 # This is a local scope observation, never a source attempt or
                 # proof of no trade. Only suppress repeated idle wakeups while
                 # the same source identity remains valid in the quota cycle.
                 # A bounded custom run must not suppress an out-of-range day.
                 if (start <= day <= end and dispatch_identity is not None
                         and intraday_source_identity(REPO_ROOT, public_root=public_root) == dispatch_identity):
-                    reason = ('symbol_not_in_universe' if item is None else
+                    reason = ('symbol_not_in_universe' if item is None and not known_etf else
                               'unverified_session' if day not in priority_days else 'symbol_ineligible')
                     _atomic_json(_priority_scope_path(root, key, day), {
                         'contract': 'finlab_stock_priority_local_scope_v1',
@@ -1789,7 +1905,8 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
 
     try:
         checkpoint(full=True)
-        if finite_priority_only and _general_work_admission(root, now=datetime.now(UTC)).get("state") == "discovery_unverified":
+        if (finite_priority_only and not stock_minute_handoff
+                and _general_work_admission(root, now=datetime.now(UTC)).get("state") == "discovery_unverified"):
             # A stale catalog would otherwise make a finite pass wait forever
             # while bulk history is paused. Refresh only if an exact, active,
             # unattempted partition exists, with the same account lock and
@@ -1854,6 +1971,9 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
                 "attempted_this_run": attempts, "successes_this_run": successes,
                 "futures_priority_attempts": futures_priority_attempts,
                 "futures_priority_successes": futures_priority_successes,
+                "futures_priority_sdk_requests": futures_priority_sdk_requests,
+                "futures_priority_sdk_range_requests": futures_priority_range_requests,
+                "futures_priority_grouped_partition_days": futures_priority_grouped_days,
                 "futures_priority_sdk_unsupported": futures_priority_sdk_unsupported,
                 "stock_priority_attempts": stock_priority_attempts,
                 "stock_priority_successes": stock_priority_successes,
@@ -1868,7 +1988,7 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
         # Recent unpublished partitions can appear later the same session;
         # older failures get a fair retry after the next account reset. Do
         # not let retries consume the entire new-symbol discovery budget.
-        recent_cutoff = (days[-1] - timedelta(days=30)).isoformat()
+        recent_cutoff = (days[-1] - timedelta(days=RECENT_PUBLICATION_DAYS)).isoformat()
         publication_delay = publication_recheck_delay(now=now, policy=quota_policy)
         retry_due = (now - publication_delay).isoformat()
         cycle_start = quota_cycle_start(now).isoformat()
@@ -2120,6 +2240,9 @@ def sync_market(root: Path, public_root: Path, *, start: date, end: date,
         summary["general_acquisition_admission"] = general_admission
         summary["futures_priority_attempts"] = futures_priority_attempts
         summary["futures_priority_successes"] = futures_priority_successes
+        summary["futures_priority_sdk_requests"] = futures_priority_sdk_requests
+        summary["futures_priority_sdk_range_requests"] = futures_priority_range_requests
+        summary["futures_priority_grouped_partition_days"] = futures_priority_grouped_days
         summary["futures_priority_sdk_unsupported"] = futures_priority_sdk_unsupported
         summary["stock_priority_attempts"] = stock_priority_attempts
         summary["stock_priority_successes"] = stock_priority_successes
@@ -2233,14 +2356,20 @@ def main() -> int:
                         help="allow four registered minute partitions or one stock Tick partition while ordinary dispatch is measurably capacity-blocked")
     parser.add_argument("--futures-workspace-only", action="store_true",
                         help="select only finite futures minutes and write validated objects to the enrolled E workspace")
+    parser.add_argument('--stock-minute-handoff', action='store_true',
+                        help='Run the existing account owner’s finite turn for registered stock-minute partitions')
     parser.add_argument("--preferred-futures-request-id", action="append", default=[],
                         help="order these registered futures requests first; retain all others")
     args = parser.parse_args()
     settings = load_policy()
-    if args.capacity_deferred_priority and (not args.priority_only or args.limit > (4 if args.kind == "tw_minute" else 1)):
-        parser.error("capacity-deferred-priority requires --priority-only and at most four minutes or one Tick")
+    priority_day_limit = FUTURES_RANGE_MAX_DAYS if args.futures_workspace_only else (4 if args.kind == 'tw_minute' else 1)
+    if args.capacity_deferred_priority and (not args.priority_only or args.limit > priority_day_limit):
+        parser.error('capacity-deferred-priority requires --priority-only and a bounded serial pass')
     if args.futures_workspace_only and (not args.capacity_deferred_priority or args.kind != "tw_minute"):
         parser.error("futures-workspace-only requires capacity-deferred finite minute priority")
+    if args.stock_minute_handoff and (not args.priority_only or args.kind != 'tw_minute'
+            or args.sync_lock_fd is None or args.capacity_deferred_priority):
+        parser.error('stock-minute-handoff requires finite stock minutes under the existing account lock')
     if args.preferred_futures_request_id and not args.futures_workspace_only:
         parser.error("preferred futures requests require futures-workspace-only")
     if args.priority_only:
@@ -2263,6 +2392,11 @@ def main() -> int:
         parser.error("invalid market range or resource guard")
     if args.derive_existing and not args.status_only:
         parser.error("--derive-existing requires --status-only")
+    from stockagent.data.finlab_plan_access import account_plan
+
+    if not args.status_only and account_plan(args.output_root, datetime.now(UTC)) == "free":
+        print(json.dumps({"state": "free_plan_scope_limited", "attempted_this_run": 0, "provider_calls": 0}))
+        return 0
     if args.status_only:
         # Do not let an inventory-only invocation race the account's writer.
         try:
@@ -2274,7 +2408,7 @@ def main() -> int:
     else:
         # The long-lived parent only checked capacity at launch. Recheck at
         # this new group boundary, before the account lock, SDK or queue writes.
-        capacity_kwargs = {"report_admitted": False, "priority": args.priority_only}
+        capacity_kwargs = {"report_admitted": False, "priority": args.priority_only and not args.stock_minute_handoff}
         if args.capacity_deferred_priority:
             capacity_kwargs["additional_priority_headroom_bytes"] = CAPACITY_DEFERRED_PRIORITY_HEADROOM_BYTES
         capacity_exit = (check_futures_workspace_dispatch(args.output_root) if args.futures_workspace_only
@@ -2298,6 +2432,7 @@ def main() -> int:
                                       finite_priority_only=args.priority_only,
                                       capacity_deferred_priority=args.capacity_deferred_priority,
                                       futures_workspace_only=args.futures_workspace_only,
+                                      stock_minute_handoff=args.stock_minute_handoff,
                                       preferred_futures_request_ids=tuple(args.preferred_futures_request_id),
                                       quota_policy=settings)
         except BlockingIOError:

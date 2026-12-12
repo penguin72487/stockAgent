@@ -1,17 +1,20 @@
 from __future__ import annotations
 
+from stockagent.data.working_parquet import source_stat
+
 from datetime import date, timedelta
 import json
 from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.parquet as pq
-import polars as pl
+from stockagent.data import parquet_io as pq
+from stockagent.data import polars_io as pl
 from polars.testing import assert_frame_equal
 import pytest
 
 import stockagent.data.panel as panel_module
+from scripts import build_tw_public_training_features as build_features_cli
 from scripts.audit_tw_public_data_layer import (
     audit_feature_availability_contract,
     audit_feature_build_receipt,
@@ -44,6 +47,28 @@ from stockagent.data.tw_public_features import (
     _source_content_receipts,
     build_tw_public_training_features,
 )
+
+
+def test_training_feature_cli_only_classifies_typed_capacity_deferral(monkeypatch, capsys):
+    from stockagent.data.working_parquet import SourceWorkingCapacityDeferred
+
+    def deferred():
+        raise SourceWorkingCapacityDeferred({"state": "deferred", "reason": "filesystem_reserve",
+                                             "available_bytes": 10, "required_bytes": 11})
+
+    monkeypatch.setattr(build_features_cli, "main", deferred)
+    assert build_features_cli._cli() == 75
+    error = json.loads(capsys.readouterr().err)
+    assert error["event"] == "public_feature_panel_capacity_deferred"
+    assert error["capacity"] == {"state": "deferred", "reason": "filesystem_reserve",
+                                  "available_bytes": 10, "required_bytes": 11}
+
+    def malformed():
+        raise OSError("ordinary builder failure")
+
+    monkeypatch.setattr(build_features_cli, "main", malformed)
+    with pytest.raises(OSError, match="ordinary builder failure"):
+        build_features_cli._cli()
 
 
 def test_large_session_aligned_frame_skips_asof_without_skipping_holiday_mapping(
@@ -910,7 +935,7 @@ def test_tw_public_feature_builder_outputs_sparse_stock_and_market_rows(tmp_path
     assert market["twpub_usdtwd_logret_1d"][1] is not None
     summary = json.loads(output_path.with_suffix(".summary.json").read_text(encoding="utf-8"))
     assert summary["source_receipts"]
-    assert summary["output_receipt"]["sha256"]
+    assert summary["output_receipt"]["source"]["rows"] == out.height
     assert summary["symbol_universe_receipt"]["file_count"] == 1
     receipt, findings = audit_feature_build_receipt(output_path, input_dir, symbols_root)
     assert receipt["valid"] is True
@@ -1001,8 +1026,8 @@ def test_incremental_feature_tail_matches_full_rebuild(tmp_path: Path) -> None:
         check_row_order=True,
         check_column_order=True,
     )
-    prior_identity = incremental_path.stat()
-    prior_summary = incremental_path.with_suffix(".summary.json").stat()
+    prior_identity = source_stat(incremental_path)
+    prior_summary = source_stat(incremental_path.with_suffix(".summary.json"))
     unchanged = build_tw_public_training_features(
         input_dir,
         incremental_path,
@@ -1013,9 +1038,9 @@ def test_incremental_feature_tail_matches_full_rebuild(tmp_path: Path) -> None:
     assert unchanged.build_mode == "unchanged_verified"
     assert unchanged.reused_rows == incremental.rows
     assert unchanged.stage_elapsed_seconds["total_before_summary"] >= 0
-    assert incremental_path.stat().st_ino == prior_identity.st_ino
-    assert incremental_path.stat().st_mtime_ns == prior_identity.st_mtime_ns
-    assert incremental_path.with_suffix(".summary.json").stat().st_mtime_ns == prior_summary.st_mtime_ns
+    assert source_stat(incremental_path).st_ino == prior_identity.st_ino
+    assert source_stat(incremental_path).st_mtime_ns == prior_identity.st_mtime_ns
+    assert source_stat(incremental_path.with_suffix(".summary.json")).st_mtime_ns == prior_summary.st_mtime_ns
 
     # The same bytes with a different causal-lag policy are not equivalent.
     rebuilt = build_tw_public_training_features(
@@ -1729,9 +1754,11 @@ def test_all_null_day_trade_rule_schema_is_absent_evidence_not_false_history(
     assert panel.day_trade_can_short_open_mask is None
 
 
+@pytest.mark.parametrize('native_source',[False,True])
 def test_rules_only_external_loader_projects_rule_columns(
     tmp_path: Path,
     monkeypatch,
+    native_source,
 ) -> None:
     external_path = tmp_path / "external.parquet"
     pl.DataFrame(
@@ -1743,13 +1770,17 @@ def test_rules_only_external_loader_projects_rule_columns(
         }
     ).write_parquet(external_path)
     observed_columns: list[list[str] | None] = []
-    original_read_table = panel_module.pq.read_table
+    from stockagent.data.partitioned_parquet import ParquetSource
+    if native_source:
+        from stockagent.data.working_parquet import store_table
+        store_table(external_path,panel_module.pq.read_table(external_path),source_identity={'provider':'test'})
+    original_read_table = ParquetSource.table
 
-    def recording_read_table(path, *args, **kwargs):
+    def recording_read_table(source, *args, **kwargs):
         observed_columns.append(kwargs.get("columns"))
-        return original_read_table(path, *args, **kwargs)
+        return original_read_table(source, *args, **kwargs)
 
-    monkeypatch.setattr(panel_module.pq, "read_table", recording_read_table)
+    monkeypatch.setattr(ParquetSource, "table", recording_read_table)
     loaded = panel_module._load_external_feature_arrays(
         external_path,
         include_features=False,

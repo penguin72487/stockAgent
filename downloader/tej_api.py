@@ -132,6 +132,8 @@ class TejTrialAPI:
         rows = con.execute("SELECT COUNT(*),COALESCE(SUM(COALESCE(actual_rows,reserved_rows)),0) "
                            "FROM requests WHERE account=? AND started>?", (self._account_id, start)).fetchone()
         calls_used, rows_used = int(rows[0]), int(rows[1])
+        reset_basis = "calendar_plus_rolling_24h_until_vendor_reset_verified"
+        counter_basis = "conservative_all_http_admission_plus_external_usage"
         if account:
             observed = datetime.fromisoformat(account["observed_at_utc"])
             # Server counters cover other callers too. Add only calls after
@@ -142,11 +144,40 @@ class TejTrialAPI:
                                     (self._account_id, observed.timestamp())).fetchone()
                 calls_used = max(calls_used, int(account["account"]["todayReqCount"]) + int(after[0]))
                 rows_used = max(rows_used, int(account["account"]["todayRows"]) + int(after[1]))
+                # TEJ documents these as today's counters. Only a fresh
+                # same-day source snapshot with a recent statistical clock
+                # may release the extra rolling-day guard; never release an
+                # unresolved earlier request whose charge is still unknown.
+                stat_ms = account['account'].get('lastStatTime')
+                try:
+                    stat = (datetime.fromtimestamp(stat_ms / 1000, UTC)
+                            if type(stat_ms) is int and stat_ms > 0 else None)
+                except (OverflowError, OSError, ValueError):
+                    stat = None
+                local = now.astimezone(ZoneInfo('Asia/Taipei'))
+                midnight = local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+                unresolved = con.execute("SELECT 1 FROM requests WHERE account=? AND started>? AND started<=? "
+                    "AND state IN ('reserved','unknown_transport_outcome') LIMIT 1",
+                    (self._account_id, start, observed.timestamp())).fetchone()
+                latest = con.execute("SELECT MAX(started) FROM requests WHERE account=? AND started<=? "
+                    "AND state='received' AND COALESCE(actual_rows,0)>0",
+                    (self._account_id, observed.timestamp())).fetchone()[0]
+                if (observed.tzinfo is not None and 0 <= (now-observed).total_seconds() <= 3600
+                        and observed.astimezone(ZoneInfo('Asia/Taipei')).date() == local.date()
+                        and stat is not None and -5 <= (observed-stat).total_seconds() <= 300
+                        and (latest is None or latest <= stat.timestamp()) and unresolved is None):
+                    same_day = con.execute("SELECT COUNT(*),COALESCE(SUM(COALESCE(actual_rows,reserved_rows)),0) "
+                        "FROM requests WHERE account=? AND started>=? AND started<=?",
+                        (self._account_id, midnight, now.timestamp())).fetchone()
+                    calls_used = max(int(same_day[0]), int(account['account']['todayReqCount']) + int(after[0]))
+                    rows_used = max(int(same_day[1]), int(account['account']['todayRows']) + int(after[1]))
+                    reset_basis = 'fresh_source_daily_counter_plus_local_calendar_guard'
+                    counter_basis = 'official_snapshot_and_local_reservations_without_double_counting'
         return {"calls_used": calls_used, "rows_used": rows_used,
                 "calls_remaining": max(0, limits["calls_per_day"] - calls_used),
                 "rows_remaining": max(0, limits["rows_per_day"] - rows_used),
-                "quota": limits, "reset_basis": "calendar_plus_rolling_24h_until_vendor_reset_verified",
-                "counter_basis": "conservative_all_http_admission_plus_external_usage",
+                "quota": limits, "reset_basis": reset_basis,
+                "counter_basis": counter_basis,
                 "official_usage_snapshot": {name: account["account"][name] for name in
                     ("todayRows", "todayReqCount", "lastStatTime")} if account else None,
                 "official_usage_observed_at_utc": account["observed_at_utc"] if account else None}
@@ -204,18 +235,28 @@ class TejTrialAPI:
                 from downloader.http_transport import _sanitized_error_body
                 encoding = next((value for name, value in response.headers.items()
                                  if name.casefold() == 'content-encoding'), 'identity').casefold()
-                preview = (_sanitized_error_body(response.body, url).decode('utf-8', errors='replace')
-                           if encoding in {'identity', ''} and len(response.body) <= 65536 else None)
+                diagnostic_body = None
+                if len(response.body) <= 65536:
+                    if encoding in {'identity', ''}:
+                        diagnostic_body = response.body
+                    elif encoding == 'gzip':
+                        try:
+                            with gzip.GzipFile(fileobj=io.BytesIO(response.body)) as stream:
+                                diagnostic_body = stream.read(65537)
+                        except (OSError,EOFError):
+                            pass  # Still retain the status and encoding.
+                preview = (_sanitized_error_body(diagnostic_body, url).decode('utf-8', errors='replace')
+                           if diagnostic_body is not None and len(diagnostic_body) <= 65536 else None)
                 if preview and self._key in preview:
                     preview = None
                 atomic_write_json(self.root / 'diagnostics' / (identifier + '.http-error.json'), {
                     'contract': 'tej_redacted_http_error_v1', 'request_id': identifier,
                     'task_id': task_id, 'observed_at_utc': self.now().isoformat(),
-                    'http_status': response.status, 'response_bytes': len(response.body),
+                    'http_status': response.status, 'response_bytes': len(response.body), 'body_encoding':encoding,
                     'body_preview': preview, 'endpoint': sanitized_url(BASE + path),
                     'credential_redaction': 'request_query_values_and_known_api_key',
                 })
-            except (OSError, ValueError, TypeError, UnicodeError):
+            except (OSError, ValueError, TypeError, UnicodeError, EOFError):
                 pass  # Diagnostic failure never turns a rejected request into a success.
             with closing(connect(self.root)) as con, con:
                 con.execute("UPDATE requests SET state=?,actual_rows=0 WHERE id=?", ("http_" + str(response.status), identifier))

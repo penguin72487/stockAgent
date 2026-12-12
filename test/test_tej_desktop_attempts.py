@@ -397,6 +397,90 @@ def test_authorized_unstaged_retry_cannot_become_automatic_repeat(unstaged_inter
     assert bridge.calls == ['inspect_query_runtime', 'download']
 
 
+@pytest.mark.parametrize('mutation', [None, 'later_stage', 'wrong_attempt', 'old_clock', 'symlink'])
+def test_prelaunch_display_progress_does_not_permanently_block_authorized_replay(unstaged_interop, mutation):
+    import hashlib
+    root, task, _, prepared, _ = unstaged_interop
+    attempt = task['active_attempt_id']
+    with closing(connect(root)) as con:
+        started = con.execute('SELECT started_at_utc FROM desktop_attempts WHERE attempt_id=?',
+                              (attempt,)).fetchone()[0]
+    progress = root / 'progress' / (attempt + '.json.progress.json')
+    value = {'contract': 'tej_native_readback_progress_v1', 'task_id': task['task_id'],
+             'attempt_id': attempt, 'stage': 'initializing_runtime', 'observed_at_utc': started}
+    if mutation == 'later_stage':
+        value['stage'] = 'preparing_scope'
+    elif mutation == 'wrong_attempt':
+        value['attempt_id'] = 'other'
+    elif mutation == 'old_clock':
+        value['observed_at_utc'] = '2000-01-01T00:00:00+00:00'
+    atomic_write_json(progress, value)
+    original = progress.read_bytes()
+    if mutation == 'symlink':
+        target = progress.with_suffix('.original')
+        progress.rename(target)
+        progress.symlink_to(target)
+    bridge = ReplayBridge('fields')
+    if mutation:
+        with pytest.raises(ValueError):
+            retry_unknown_download(root, task['task_id'], bridge, prepared, allow_unstaged_interop=True)
+        assert bridge.calls == []
+    else:
+        result = retry_unknown_download(root, task['task_id'], bridge, prepared, allow_unstaged_interop=True)
+        assert result['state'] == 'completed_task'
+        assert progress.read_bytes() == original
+        audit = json.loads(next((root / 'operator_replays').glob('*.json')).read_text())
+        assert audit['original_initialization_progress']['sha256'] == hashlib.sha256(original).hexdigest()
+        assert audit['original_outcome'] == 'unknown_retained_not_claimed_unsent'
+
+
+@pytest.mark.parametrize('mutation', [None, 'no_boot', 'older_boot', 'wrong_hash', 'stale_ready', 'wrong_session', 'source_stage'])
+def test_timed_out_transport_requires_verified_newer_boot_before_authorized_replay(unstaged_interop, mutation):
+    from datetime import UTC, datetime, timedelta
+    import hashlib
+    from downloader.tej_startup import CONTRACT
+    from test_tej_startup import session
+    root, task, _, prepared, diagnostic = unstaged_interop
+    now = datetime.now(UTC)
+    with closing(connect(root)) as con, con:
+        con.execute('UPDATE desktop_attempts SET started_at_utc=?,finished_at_utc=? WHERE attempt_id=?',
+                    ((now-timedelta(hours=3)).isoformat(), (now-timedelta(hours=2)).isoformat(), task['active_attempt_id']))
+    diagnostic.write_text('\nfinite_desktop_deadline_exceeded; no data query retry\n')
+    atomic_write_json(root / 'desktop_session.json', session())
+    evidence = root / 'desktop_startup/test.json'
+    proof = {'contract': CONTRACT, 'state': 'desktop_ready', 'new_session': session(),
+             'observed_at_utc': now.isoformat(), 'windows_boot_at_utc': (now-timedelta(hours=1)).isoformat()}
+    if mutation == 'no_boot':
+        proof.pop('windows_boot_at_utc')
+    elif mutation == 'older_boot':
+        proof['windows_boot_at_utc'] = (now-timedelta(hours=4)).isoformat()
+    elif mutation == 'wrong_session':
+        proof['new_session'] = session(100)
+    elif mutation == 'source_stage':
+        atomic_write_json(root / 'raw' / (task['active_attempt_id'] + '.json.stage.json'), {'preserve': True})
+    atomic_write_json(evidence, proof)
+    status = {'contract': CONTRACT, 'state': 'desktop_ready', 'observed_at_utc': now.isoformat(),
+              'session_sha256': hashlib.sha256((root / 'desktop_session.json').read_bytes()).hexdigest(),
+              'private_evidence_path': 'desktop_startup/test.json',
+              'private_evidence_sha256': hashlib.sha256(evidence.read_bytes()).hexdigest()}
+    if mutation == 'wrong_hash':
+        status['private_evidence_sha256'] = '0' * 64
+    elif mutation == 'stale_ready':
+        status['observed_at_utc'] = (now-timedelta(minutes=10)).isoformat()
+    atomic_write_json(root / 'desktop_startup_status.json', status)
+    bridge = ReplayBridge('fields')
+    if mutation:
+        with pytest.raises(ValueError):
+            retry_unknown_download(root, task['task_id'], bridge, prepared, allow_unstaged_interop=True)
+        assert bridge.calls == []
+    else:
+        assert retry_unknown_download(root, task['task_id'], bridge, prepared,
+                                      allow_unstaged_interop=True)['state'] == 'completed_task'
+        audit = json.loads(next((root / 'operator_replays').glob('*.json')).read_text())
+        assert audit['original_preboot_transport_timeout']['windows_boot_at_utc'] == proof['windows_boot_at_utc']
+        assert audit['original_outcome'] == 'unknown_retained_not_claimed_unsent'
+
+
 def _activate(root,task,req):
     attempt=task['task_id']+'-'+uuid.uuid4().hex
     prepared=root/'requests'/(attempt+'.json');output=root/'raw'/(attempt+'.json')

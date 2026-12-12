@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Callable
+from concurrent.futures import Future
 from contextlib import closing, contextmanager
 from datetime import UTC, date, datetime, timedelta
 import hashlib
@@ -16,6 +17,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import threading
 import time
 
 from downloader.artifact_io import atomic_write_json, sha256_file
@@ -407,3 +409,87 @@ def refresh_if_due(root: Path, *, now: datetime | None = None,
     except OSError:
         pass  # The canonical collector's own disk/headroom gate stays binding.
     return result
+
+
+class BackgroundPriorityRefresh:
+    """Build local ranking off the GUI critical path; install under its lock.
+
+    The background thread reads source metadata only. The owner calls poll
+    while holding its existing download lock, and only that call can commit
+    priority changes. A changed installed snapshot rejects the old result.
+    """
+    def __init__(self, root: Path):
+        self.root = root
+        self.future: Future | None = None
+        self.snapshot_sha256: str | None = None
+
+    def poll(self, *, now: datetime | None = None,
+             on_refresh: Callable[[], None] | None = None) -> dict | None:
+        now = now or datetime.now(UTC)
+        path = self.root/'value_priority.json'
+        status_path = self.root/'value_priority_refresh_status.json'
+        if self.future is not None:
+            if not self.future.done():
+                return None
+            future, expected = self.future, self.snapshot_sha256
+            self.future, self.snapshot_sha256 = None, None
+            try:
+                fresh, seconds = future.result()
+                if not path.is_file() or sha256_file(path) != expected:
+                    return {'state':'local_priority_refresh_superseded', 'provider_requests_sent':0}
+                started = time.monotonic()
+                result = {'state':'local_value_priorities_refreshed', 'channels':apply_snapshot(self.root,fresh),
+                          'provider_requests_sent':0, 'observed_at_utc':datetime.now(UTC).isoformat(),
+                          'local_inventory_seconds':seconds, 'total_refresh_seconds':seconds+time.monotonic()-started,
+                          'build_nonblocking_for_download':True}
+            except Exception:
+                result = {'state':'local_priority_refresh_deferred','existing_order_retained':True,
+                          'provider_requests_sent':0,'error_code':'local_inventory_unavailable',
+                          'next_retry_at_utc':(now+timedelta(minutes=15)).isoformat()}
+            try:
+                atomic_write_json(status_path,result)
+            except OSError:
+                pass
+            return result
+        if not path.is_file():
+            return None
+        try:
+            if status_path.is_file():
+                try:
+                    retry = json.loads(status_path.read_text()).get('next_retry_at_utc')
+                    if retry and now < datetime.fromisoformat(retry):
+                        return None
+                except (OSError, ValueError, TypeError, AttributeError):
+                    pass
+            raw = path.read_bytes(); snapshot = json.loads(raw)
+            if snapshot.get('contract') != CONTRACT:
+                raise ValueError('Incompatible acquisition value snapshot')
+            if now < datetime.fromisoformat(snapshot['next_refresh_at_utc']):
+                return None
+            validate_policy(snapshot['policy'])
+        except (OSError,ValueError,KeyError,TypeError,AttributeError):
+            result={'state':'local_priority_refresh_deferred','existing_order_retained':True,
+                    'provider_requests_sent':0,'error_code':'local_inventory_unavailable',
+                    'next_retry_at_utc':(now+timedelta(minutes=15)).isoformat()}
+            try:
+                atomic_write_json(status_path,result)
+            except OSError:
+                pass
+            return result
+        pending: Future = Future()
+        self.future, self.snapshot_sha256 = pending, hashlib.sha256(raw).hexdigest()
+        def build() -> None:
+            started = time.monotonic()
+            try:
+                fresh,_,_ = build_ranking(self.root.parent,self.root,snapshot['policy'])
+                pending.set_result((fresh,time.monotonic()-started))
+            except Exception as error:
+                pending.set_exception(error)
+        try:
+            threading.Thread(target=build,name='tej-priority-inventory',daemon=True).start()
+        except Exception as error:
+            pending.set_exception(error)
+        if on_refresh is not None:
+            on_refresh()
+        return {'state':'local_priority_refresh_started','provider_requests_sent':0,
+                'build_nonblocking_for_download':True}

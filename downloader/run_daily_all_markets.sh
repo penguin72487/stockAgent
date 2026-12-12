@@ -47,14 +47,13 @@ YAHOO_INCLUDE_US_DELISTED="${YAHOO_INCLUDE_US_DELISTED:-1}"
 YAHOO_VERIFY_US_HISTORY_HEAD="${YAHOO_VERIFY_US_HISTORY_HEAD:-0}"
 YAHOO_HISTORY_START_DATE="${YAHOO_HISTORY_START_DATE:-1900-01-01}"
 FRANKFURTER_TIMEOUT="${FRANKFURTER_TIMEOUT:-30}"
-FRANKFURTER_OUTPUT_DIR="${FRANKFURTER_OUTPUT_DIR:-data_yahoo/forex}"
+FRANKFURTER_OUTPUT_DIR="${FRANKFURTER_OUTPUT_DIR:-data_forex_frankfurter}"
 FRANKFURTER_SYMBOLS_FILE="${FRANKFURTER_SYMBOLS_FILE:-configs/forex_all_pairs_frankfurter.txt}"
 FRANKFURTER_SKIP_MANIFEST="${FRANKFURTER_SKIP_MANIFEST:-0}"
 FRANKFURTER_REQUEST_INTERVAL="${FRANKFURTER_REQUEST_INTERVAL:-}"
 RUN_FRANKFURTER="${RUN_FRANKFURTER:-1}"
-RUN_PEPPERSTONE_GROUPS="${RUN_PEPPERSTONE_GROUPS:-0}"
-PEPPERSTONE_WORKERS="${PEPPERSTONE_WORKERS:-8}"
 RUN_CEX_PERP="${RUN_CEX_PERP:-1}"
+RUN_BYBIT_PERP="${RUN_BYBIT_PERP:-1}"
 CRYPTO_TAIL_ONLY="${CRYPTO_TAIL_ONLY:-0}"
 CRYPTO_HISTORICAL_FEATURES="${CRYPTO_HISTORICAL_FEATURES:-1}"
 # Independent background passes can wait for the current canonical source
@@ -167,6 +166,7 @@ CEX_CLOSE_TZ="${CEX_CLOSE_TZ:-UTC}"
 CEX_CLOSE_TIME="${CEX_CLOSE_TIME:-00:10}"
 
 FAILED_STEPS=()
+HARD_FAILURE=0
 LAST_RUN_TW=""
 LAST_RUN_US=""
 LAST_RUN_FOREX=""
@@ -180,8 +180,22 @@ log() {
 init_run_logging() {
   mkdir -p "$RUN_LOG_DIR"
   if [[ "$TEE_LOG" == "1" ]]; then
-    exec > >(tee -a "$RUN_LOG_FILE") 2>&1
+    # A registered owner can start tee after acquiring fd 9. The logger
+    # should never extend the writer lease beyond the downloader itself.
+    exec > >(tee -a "$RUN_LOG_FILE" 9>&-) 2>&1
   fi
+}
+
+registered_log_scope() {
+  local scope
+  for scope in daily intraday; do
+    if [[ "$RUN_LOG_DIR" == "$ROOT_DIR/artifacts/daily_downloader/registered_${scope}" &&
+          "$LOCK_FILE" == "${RUN_LOG_DIR}.lock" && "$TEE_LOG" == "1" ]]; then
+      printf '%s\n' "$scope"
+      return 0
+    fi
+  done
+  return 1
 }
 
 append_cycle_record() {
@@ -211,11 +225,12 @@ append_cycle_record() {
 }
 
 record_failure() {
-  local step_name="$1"
+  local step_name="$1" code="${2:-1}"
   FAILED_STEPS+=("$step_name")
+  if (( code != 75 )); then HARD_FAILURE=1; fi
   if [[ "$FAIL_FAST" == "1" ]]; then
     log "fail_fast=1 step=${step_name} action=exit"
-    exit 1
+    exit "$code"
   fi
 }
 
@@ -225,12 +240,15 @@ run_parallel_groups() {
       local group_name="$1"
       local group_func="$2"
       shift 2
-      "$group_func" || true
+      local prior_failures="${#FAILED_STEPS[@]}" group_rc=0
+      "$group_func" || group_rc=$?
+      if (( group_rc != 0 && (${#FAILED_STEPS[@]} == prior_failures || (group_rc != 75 && ! HARD_FAILURE)) )); then
+        record_failure "$group_name" "$group_rc"
+      fi
     done
     return 0
   fi
 
-  local tmp_dir
   local pids=()
   local names=()
   local funcs=()
@@ -239,7 +257,6 @@ run_parallel_groups() {
   local name
   local rc
 
-  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/stockagent_daily_groups.XXXXXX")"
   while (( "$#" > 0 )); do
     names+=("$1")
     funcs+=("$2")
@@ -249,8 +266,13 @@ run_parallel_groups() {
   for idx in "${!names[@]}"; do
     name="${names[$idx]}"
     (
-      "${funcs[$idx]}"
-      printf "%s\n" "$?" > "${tmp_dir}/${name}.rc"
+      FAILED_STEPS=()
+      HARD_FAILURE=0
+      rc=0
+      "${funcs[$idx]}" || rc=$?
+      if (( HARD_FAILURE || (rc != 0 && rc != 75) )); then exit 1; fi
+      if (( ${#FAILED_STEPS[@]} )); then exit 75; fi
+      exit "$rc"
     ) &
     pids+=("$!")
     log "group=${name} pid=${pids[$idx]} start_async"
@@ -259,20 +281,16 @@ run_parallel_groups() {
   for idx in "${!pids[@]}"; do
     pid="${pids[$idx]}"
     name="${names[$idx]}"
-    wait "$pid" || true
-    rc=1
-    if [[ -f "${tmp_dir}/${name}.rc" ]]; then
-      rc="$(<"${tmp_dir}/${name}.rc")"
-    fi
+    rc=0
+    wait "$pid" || rc=$?
     if [[ "$rc" == "0" ]]; then
       log "group=${name} done"
     else
       log "group=${name} failed rc=${rc}"
-      record_failure "$name"
+      record_failure "$name" "$rc"
     fi
   done
 
-  rm -rf "$tmp_dir"
   return 0
 }
 
@@ -282,7 +300,7 @@ run_step() {
   local start_ts
   local end_ts
   local elapsed
-  local rc
+  local rc terminal_state=failed
   local -a source_summary_args=()
 
   if [[ -n "${STEP_SOURCE_SUMMARY_PATH:-}" ]]; then
@@ -331,13 +349,14 @@ run_step() {
 
   end_ts="$(date +%s)"
   elapsed="$((end_ts - start_ts))"
+  if (( rc == 75 )); then terminal_state=deferred; fi
   if ! "$PYTHON_BIN" scripts/write_downloader_step_receipt.py \
     --receipt-dir "$STEP_RECEIPT_DIR" \
     --latest-dir "$STEP_RECEIPT_LATEST_DIR" \
     --run-id "$RUN_ID" \
     --run-mode "$RUN_MODE" \
     --step "$name" \
-    --state failed \
+    --state "$terminal_state" \
     --started-epoch "$start_ts" \
     --elapsed-seconds "$elapsed" \
     --exit-code "$rc" \
@@ -346,9 +365,9 @@ run_step() {
     log "step=${name} receipt_failed state=failed"
     record_failure "${name}_receipt"
   fi
-  log "step=${name} failed elapsed_sec=${elapsed} exit_code=${rc}"
-  record_failure "$name"
-  return 1
+  log "step=${name} ${terminal_state} elapsed_sec=${elapsed} exit_code=${rc}"
+  record_failure "$name" "$rc"
+  return "$rc"
 }
 
 to_minutes() {
@@ -586,23 +605,6 @@ run_frankfurter_incremental() {
   fi
 }
 
-run_pepperstone_incremental() {
-  local today
-  today="$(date +%F)"
-  if [[ "$RUN_PEPPERSTONE_GROUPS" == "1" ]]; then
-    run_step pepperstone_groups_daily_update \
-      "$PYTHON_BIN" downloader/download_pepperstone.py \
-      --mode daily-update \
-      --groups all \
-      --end-date "$today" \
-      --workers "$PEPPERSTONE_WORKERS" \
-      --retries "$RETRIES" \
-      --repair-overlap-days "$REPAIR_OVERLAP_DAYS"
-  else
-    log "skip=pepperstone_groups_daily_update reason=RUN_PEPPERSTONE_GROUPS=${RUN_PEPPERSTONE_GROUPS}"
-  fi
-}
-
 # A head/full source reconciliation must rebuild the full daily projection.
 # Tail jobs keep their bounded two-day overlap; neither path issues more HTTP.
 run_perp_daily_materialize() {
@@ -617,7 +619,8 @@ run_perp_daily_materialize() {
     OMP_NUM_THREADS="$CRYPTO_COLUMNAR_THREADS" \
     OMP_THREAD_LIMIT="$CRYPTO_COLUMNAR_THREADS" \
     "$PYTHON_BIN" downloader/materialize_ohlcv_daily.py \
-    "$@" "${scope_args[@]}"
+    "$@" --immutable-source-snapshot \
+    --lock-timeout-seconds "$CRYPTO_SOURCE_LOCK_TIMEOUT_SECONDS" "${scope_args[@]}"
 }
 
 run_okx_perp_incremental() {
@@ -674,8 +677,8 @@ run_bybit_perp_incremental() {
   local -a cmd=()
 
   today="$(date +%F)"
-  if [[ "$RUN_CEX_PERP" != "1" ]]; then
-    log "skip=bybit_perp_1m_update reason=RUN_CEX_PERP=${RUN_CEX_PERP}"
+  if [[ "$RUN_CEX_PERP" != "1" || "$RUN_BYBIT_PERP" != "1" ]]; then
+    log "skip=bybit_perp_1m_update reason=RUN_CEX_PERP:${RUN_CEX_PERP},RUN_BYBIT_PERP:${RUN_BYBIT_PERP}"
     return 0
   fi
   read -r -a categories <<< "$BYBIT_CATEGORIES"
@@ -703,10 +706,19 @@ run_bybit_perp_incremental() {
   mkdir -p "$(dirname "$BYBIT_SOURCE_LOCK_FILE")"
   exec {bybit_lock_fd}>"$BYBIT_SOURCE_LOCK_FILE"
   bybit_lock_wait_start_ms="$(( $(date +%s%N) / 1000000 ))"
-  if ! flock -w "$CRYPTO_SOURCE_LOCK_TIMEOUT_SECONDS" "$bybit_lock_fd"; then
-    log "step=bybit_perp_1m_update failed reason=source_publish_lock_timeout wait_ms=$(( $(date +%s%N) / 1000000 - bybit_lock_wait_start_ms ))"
+  if flock -E 75 -w "$CRYPTO_SOURCE_LOCK_TIMEOUT_SECONDS" "$bybit_lock_fd"; then
+    :
+  else
+    bybit_rc=$?
+    local state=failed
+    if (( bybit_rc == 75 )); then state=deferred; fi
+    log "step=bybit_perp_1m_update ${state} reason=source_publish_lock rc=${bybit_rc} wait_ms=$(( $(date +%s%N) / 1000000 - bybit_lock_wait_start_ms ))"
     exec {bybit_lock_fd}>&-
-    return 1
+    "$PYTHON_BIN" scripts/write_downloader_step_receipt.py --receipt-dir "$STEP_RECEIPT_DIR" \
+      --latest-dir "$STEP_RECEIPT_LATEST_DIR" --run-id "$RUN_ID" --run-mode "$RUN_MODE" \
+      --step bybit_perp_1m_update --state "$state" --started-epoch "$((bybit_lock_wait_start_ms / 1000))" \
+      --elapsed-seconds "$(( $(date +%s) - bybit_lock_wait_start_ms / 1000 ))" --exit-code "$bybit_rc" --runner-pid "$$" || return 1
+    return "$bybit_rc"
   fi
   log "step=bybit_source_lock acquired wait_ms=$(( $(date +%s%N) / 1000000 - bybit_lock_wait_start_ms ))"
   run_step bybit_perp_1m_update "${cmd[@]}" || bybit_rc=$?
@@ -960,6 +972,7 @@ run_market_close_cycle() {
   local cex_date
 
   FAILED_STEPS=()
+  HARD_FAILURE=0
   cycle_start="$(date +%s)"
   log "cycle=${cycle_id} start mode=${RUN_MODE} root=${ROOT_DIR}"
 
@@ -989,9 +1002,7 @@ run_market_close_cycle() {
     fx_date="$(TZ="$FOREX_CLOSE_TZ" date +%F)"
     log "market=forex due date=${fx_date} close=${FOREX_CLOSE_TIME} tz=${FOREX_CLOSE_TZ}"
     failures_before="${#FAILED_STEPS[@]}"
-    run_parallel_groups \
-      frankfurter run_frankfurter_incremental \
-      pepperstone run_pepperstone_incremental
+    run_parallel_groups frankfurter run_frankfurter_incremental
     did_run=1
     if (( ${#FAILED_STEPS[@]} == failures_before )); then
       LAST_RUN_FOREX="$fx_date"
@@ -1029,6 +1040,10 @@ run_market_close_cycle() {
   cycle_elapsed="$((cycle_end - cycle_start))"
 
   if (( ${#FAILED_STEPS[@]} > 0 )); then
+    if (( ! HARD_FAILURE )); then
+      append_cycle_record "$cycle_id" "deferred" "$cycle_elapsed"
+      return 75
+    fi
     log "cycle=${cycle_id} completed_with_failures elapsed_sec=${cycle_elapsed} failed_steps=${FAILED_STEPS[*]}"
     append_cycle_record "$cycle_id" "completed_with_failures" "$cycle_elapsed"
     return 1
@@ -1045,6 +1060,7 @@ run_once_cycle() {
   local cycle_elapsed
 
   FAILED_STEPS=()
+  HARD_FAILURE=0
   cycle_start="$(date +%s)"
   log "cycle=${cycle_id} start mode=${RUN_MODE} root=${ROOT_DIR}"
 
@@ -1053,7 +1069,6 @@ run_once_cycle() {
     yahoo run_yahoo_incremental \
     tw_public run_tw_public_data_update \
     frankfurter run_frankfurter_incremental \
-    pepperstone run_pepperstone_incremental \
     okx_perpetuals run_okx_perp_incremental \
     bybit_perpetuals run_bybit_perp_incremental \
     binance_perpetuals run_binance_perp_incremental \
@@ -1070,6 +1085,10 @@ run_once_cycle() {
   cycle_elapsed="$((cycle_end - cycle_start))"
 
   if (( ${#FAILED_STEPS[@]} > 0 )); then
+    if (( ! HARD_FAILURE )); then
+      append_cycle_record "$cycle_id" "deferred" "$cycle_elapsed"
+      return 75
+    fi
     log "cycle=${cycle_id} completed_with_failures elapsed_sec=${cycle_elapsed} failed_steps=${FAILED_STEPS[*]}"
     append_cycle_record "$cycle_id" "completed_with_failures" "$cycle_elapsed"
     return 1
@@ -1250,14 +1269,14 @@ run_scheduler() {
       if run_market_close_cycle "$cycle"; then
         last_status=0
       else
-        last_status=1
+        last_status=$?
       fi
       next_interval="$MARKET_CHECK_INTERVAL_SECONDS"
     elif run_once_cycle "$cycle"; then
       last_status=0
       next_interval="$INTERVAL_SECONDS"
     else
-      last_status=1
+      last_status=$?
       next_interval="$INTERVAL_SECONDS"
     fi
 
@@ -1277,9 +1296,20 @@ run_scheduler() {
 }
 
 main() {
-  init_run_logging
-  validate_settings
-  acquire_lock
+  local registered_scope
+  if registered_scope="$(registered_log_scope)"; then
+    validate_settings
+    acquire_lock
+    mkdir -p "$RUN_LOG_DIR"
+    if ! "$PYTHON_BIN" -m downloader.registered_runtime_log "$registered_scope" --writer-log "$RUN_LOG_FILE"; then
+      log "registered_progress_head_unavailable scope=${registered_scope}"
+    fi
+    init_run_logging
+  else
+    init_run_logging
+    validate_settings
+    acquire_lock
+  fi
   load_schedule_state
   log "scheduler boot run_id=${RUN_ID} run_mode=${RUN_MODE} parallel_groups=${DAILY_PARALLEL_GROUPS} interval_sec=${INTERVAL_SECONDS} max_cycles=${MAX_CYCLES} crypto_grain=${CRYPTO_ACTIVE_INTRADAY_GRAIN} crypto_events=disabled python=${PYTHON_BIN} log_file=${RUN_LOG_FILE}"
   run_scheduler

@@ -25,6 +25,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from downloader.artifact_io import atomic_write_json, atomic_write_text
+from stockagent.live.data_monitor_feature_projection import read_feature_snapshot
 
 CONTRACT_VERSION = 2
 CATALOG_CONTRACT_VERSION = 1
@@ -356,7 +357,8 @@ def local_features(root: Path) -> tuple[list[dict], list[dict]]:
                          "snapshot_at_utc": rec.get("source_checked_at_utc", rec.get("fetched_at_utc"))})
     monitor = root / "artifacts/live/data_monitor/feature_inventory.json"
     if monitor.is_file():
-        doc, digest = read_json(monitor)
+        snapshot = read_feature_snapshot(monitor)
+        doc, digest = json.loads(snapshot.body), snapshot.source_sha256
         evidence.append({"path": str(monitor.relative_to(root)), "sha256": digest, "generated_at_utc": doc.get("generated_at_utc"),
                          "excluded_finlab_instrument_axis_rows": sum("FinLab" in r.get("provider", "") for r in doc["rows"])})
         for rec in doc["rows"]:

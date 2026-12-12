@@ -28,6 +28,8 @@ SHARE_FIELDS: dict[str, tuple[str, ...]] = {
     "TaiwanStockWarrantTradingDailyReport": ("buy", "sell"),
     "TaiwanStockTradingDailyReportSecIdAgg": ("buy_volume", "sell_volume"),
     "TaiwanStockIndustryChainMoneyFlow": ("trading_volume",),
+    "TaiwanStockBrokerDailyConcentration": ("top_buy_volume", "top_sell_volume"),
+    "TaiwanStockDayTradingBorrowingFeeRate": ("InvestorBorrowedShares",),
 }
 COLLATERAL_PREFIXES = (
     "Margin", "SecuritiesFirmLoan", "UnrestrictedLoan",
@@ -144,6 +146,17 @@ def annotate_stock_share_units(
         }
     if dataset == ORDER_BOOK_DATASET:
         return _annotate_order_book_units(rows)
+    if dataset == 'TaiwanStockAfterHoursFixedPriceTrading':
+        # The source explicitly excepts foreign-currency ETF trading units.
+        # Do not invent a shares conversion from the ticker/current master.
+        return rows, {
+            'stock_share_unit_status': 'lots_with_foreign_currency_etf_exception_requires_dated_unit_evidence',
+            'source_volume_units': {name: 'lots_or_foreign_currency_etf_trading_units' for name in (
+                'volume', 'unfilled_buy_volume', 'unfilled_sell_volume')},
+            'canonical_share_fields': {},
+            'requires_same_symbol_dated_trading_unit_evidence': True,
+            'unit_source': 'https://github.com/FinMind/FinMind-MCP/blob/master/knowledge/datasets.md',
+        }
     if dataset == "TaiwanStockLoanCollateralBalance":
         output: list[dict[str, Any]] = []
         observed: set[str] = set()

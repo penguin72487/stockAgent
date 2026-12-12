@@ -242,7 +242,9 @@ def write_release_rows_if_changed(
     the feature builder treat the entire historical source as revised.
     """
 
-    import polars as pl
+    from stockagent.data import polars_io as pl
+    from stockagent.data.partitioned_parquet import resolve_source
+    from stockagent.data.working_parquet import source_is_file,write_working_parquet
 
     def keyed(items: list[dict[str, Any]]) -> dict[tuple[Any, ...], dict[str, Any]]:
         result: dict[tuple[Any, ...], dict[str, Any]] = {}
@@ -257,7 +259,7 @@ def write_release_rows_if_changed(
         return {key: value for key, value in item.items() if key != "observed_at_utc"}
 
     new_by_key = keyed(rows)
-    prior_rows = pl.read_parquet(path).to_dicts() if path.is_file() else []
+    prior_rows = pl.read_parquet(path).to_dicts() if source_is_file(path) else []
     prior_by_key = keyed(prior_rows)
     missing_prior = prior_by_key.keys() - new_by_key.keys()
     upgraded_placeholders: dict[str, dict[str, Any]] = {}
@@ -289,18 +291,9 @@ def write_release_rows_if_changed(
         elif old is None and str(row.get("release_url")) in upgraded_placeholders:
             current["observed_at_utc"] = upgraded_placeholders[str(row["release_url"])].get("observed_at_utc")
         stable_rows.append(current)
-    if path.is_file() and stable_rows == prior_rows:
-        with path.open("rb") as handle:
+    if source_is_file(path) and stable_rows == prior_rows:
+        with resolve_source(path).open("rb") as handle:
             return hashlib.file_digest(handle, "sha256").hexdigest(), False
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent, delete=False) as handle:
-        temporary = Path(handle.name)
-    try:
-        pl.DataFrame(stable_rows, infer_schema_length=None).write_parquet(
-            temporary, compression="zstd", statistics=True
-        )
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
-    with path.open("rb") as handle:
+    actual = write_working_parquet(path,pl.DataFrame(stable_rows,infer_schema_length=None))
+    with actual.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest(), True

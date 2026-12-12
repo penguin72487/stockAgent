@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from contextvars import ContextVar
 from datetime import date, timedelta
+from fnmatch import fnmatchcase
+from glob import has_magic
 import hashlib
 import json
 import os
@@ -11,11 +13,81 @@ import time
 from typing import Callable, Iterable
 
 import polars as pl
-
+from stockagent.data import polars_io
+from stockagent.data.working_parquet import path_exists, source_is_file
+from stockagent.data.partitioned_parquet import discover_sources
+from stockagent.data.partitioned_parquet import ParquetSource, is_partition_manifest, logical_name, resolve_source
+from stockagent.data.parquet_lineage import ParquetLineage
 from stockagent.data.tw_delisting_rules import (
     classify_delisting_notice,
     split_announcement_symbols,
 )
+
+
+FEATURE_SOURCE_READ_SCOPE = "tw_public_declared_feature_sources_v2"
+# Declare model inputs, not a growing list of unrelated snapshots. Include
+# inputs to helper rules (e.g. the holiday fallback) and local supplemental
+# projections. Unknown files outside the downloader registry are NOT exempt.
+_MODEL_SOURCE_STEMS = frozenset({
+    "twse_daily_ohlcv", "tpex_daily_ohlcv", "twse_daily_valuation", "tpex_daily_valuation",
+    "twse_margin_balance", "tpex_margin_balance", "twse_institutional_trades", "tpex_institutional_trades",
+    "twse_day_trade_eligibility", "tpex_day_trade_eligibility", "twse_taiex_ohlc", "twse_market_index",
+    "twse_api_holidayschedule_holidayschedule", "twse_api_company_newlisting",
+    "twse_delisted_company", "tpex_delisted_company", "tw_delisting_short_sale_announcements",
+    "tpex_api_tpex_margin_sbl", "twse_api_sbl_twt96u", "twse_api_exchangereport_bfi84u",
+    "tpex_api_tpex_margin_trading_term", "tpex_short_sale_suspension_terms", "twse_api_exchangereport_twtawu",
+    "tpex_api_tpex_spendi_history", "tpex_api_tpex_cmode",
+    "tdcc_shareholding_distribution", "data_gov_tdcc_shareholding_distribution",
+    "twse_listed_company_basic", "tpex_basic_company", "twse_listed_dividend", "tpex_dividend",
+    "twse_ex_dividend_preview", "twse_listed_material_info", "twse_notice_stock", "tpex_attention_stock",
+    "twse_disposal_stock", "tpex_disposal_stock", "cbc_usdtwd_closing_rate", "cbc_overnight_rate",
+    "cbc_overnight_official_pages", "cbc_fx_reserve_release_vintages", "cbc_money_release_vintages",
+    "cbc_fx_reserves", "cbc_money_aggregates", "dgbas_release_vintages", "dgbas_cpi_basic",
+    "dgbas_unemployment_rate", "dgbas_gdp_expenditure_sa", "mof_customs_trade", "mof_tax_revenue",
+    "taifex_daily_futures", "taifex_daily_options", "taifex_institutional_total",
+    "taifex_large_trader_futures_oi", "taifex_final_settlement_price",
+})
+_MODEL_SOURCE_PATTERNS = frozenset({
+    "*_api_*t187ap05_[lo].parquet", "*_api_*t187ap06_*parquet", "*_api_*t187ap07_*parquet",
+    "*_api_*t187ap11_[lo].parquet", "*_api_*t187ap12_[lo].parquet",
+})
+
+
+def _declares_model_read(name: str) -> bool:
+    return (name.removesuffix(".parquet") in _MODEL_SOURCE_STEMS
+            or any(fnmatchcase(name, pattern) for pattern in _MODEL_SOURCE_PATTERNS))
+
+
+def _registered_archive_only_names() -> frozenset[str]:
+    from downloader.download_tw_public_data import EXTENDED_DATASETS
+
+    registered = (f"{name}.parquet" for name in EXTENDED_DATASETS)
+    return frozenset(name for name in registered if not _declares_model_read(name))
+
+
+RECEIPT_ONLY_FEATURE_SOURCES = _registered_archive_only_names()
+
+
+def _feature_table_path(path: Path) -> Path:
+    path = Path(path)
+    if has_magic(str(path)):
+        raise ValueError("TW public feature reads require one explicit table; resolve globs first")
+    name = logical_name(path)
+    if name in RECEIPT_ONLY_FEATURE_SOURCES:
+        raise ValueError(f"receipt-only TW public source is not a feature input: {name}")
+    return path
+
+
+def read_source_parquet(path: Path) -> pl.DataFrame:
+    return polars_io.read_parquet(_feature_table_path(path))
+
+
+def scan_source_parquet(path: Path) -> pl.LazyFrame:
+    return polars_io.scan_parquet(_feature_table_path(path))
+
+
+def read_source_parquet_schema(path: Path) -> pl.Schema:
+    return polars_io.read_parquet_schema(_feature_table_path(path))
 
 
 def _feature_implementation_sha256() -> str:
@@ -24,11 +96,12 @@ def _feature_implementation_sha256() -> str:
     root = Path(__file__).parent
     code = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in (
         "tw_public_features.py", "tw_public_incremental.py", "tw_delisting_rules.py", "tw_security.py",
-        "partitioned_parquet.py")}
+        "partitioned_parquet.py", "working_parquet.py", "polars_io.py", "parquet_io.py")}
     code["live/market_status.py"] = hashlib.sha256(
         (root.parent / "live" / "market_status.py").read_bytes()
     ).hexdigest()
-    return hashlib.sha256(json.dumps({"code": code, "polars": pl.__version__}, sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps({"code": code, "polars": pl.__version__,
+        "archive_only_registry": sorted(RECEIPT_ONLY_FEATURE_SOURCES)}, sort_keys=True).encode()).hexdigest()
 
 
 _LOADED_FEATURE_IMPLEMENTATION_SHA256 = _feature_implementation_sha256()
@@ -284,6 +357,7 @@ class TwPublicFeatureBuildResult:
     reused_rows: int = 0
     incremental_fallback_reason: str | None = None
     stage_elapsed_seconds: dict[str, float] = field(default_factory=dict)
+    storage_write: dict = field(default_factory=dict)
     input_partitions: dict = field(default_factory=dict)
     incremental_plan: dict = field(default_factory=dict)
     feature_implementation_sha256: str = ""
@@ -337,6 +411,12 @@ _MARKET_ONLY_SOURCE_NAMES = frozenset({
 
 
 def _file_content_receipt(path: Path) -> dict[str, str | int]:
+    source_path = resolve_source(path)
+    if is_partition_manifest(source_path):
+        with ParquetLineage(path) as source:
+            return {'name':logical_name(source_path), 'source':source.identity,
+                    'size':sum(entry['bytes'] for entry in source.identity['files']),
+                    'basis':'explicit_parquet_byte_lineage_v1'}
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
@@ -358,17 +438,17 @@ def _source_content_receipts(input_dir: Path) -> list[dict[str, str | int]]:
     }
     receipts = [
         _release_feature_content_receipt(path)
-        if path.name in {
+        if logical_name(path) in {
             "dgbas_release_vintages.parquet",
             "cbc_fx_reserve_release_vintages.parquet",
             "cbc_money_release_vintages.parquet",
         }
         else _file_content_receipt(path)
-        for path in sorted(input_dir.glob("*.parquet"))
-        if path.name not in background_catalogs
+        for path in sorted(discover_sources(input_dir, '*.parquet'))
+        if logical_name(path) not in background_catalogs
     ]
     supplemental = input_dir / "supplemental/cbc_overnight_official_pages.parquet"
-    if supplemental.is_file():
+    if source_is_file(supplemental):
         # The acceptance gate resolves receipt names relative to input_dir.
         # Keeping only the basename made a valid supplemental source appear
         # missing at input_dir/cbc_overnight_official_pages.parquet and caused
@@ -377,7 +457,7 @@ def _source_content_receipts(input_dir: Path) -> list[dict[str, str | int]]:
         receipt["name"] = supplemental.relative_to(input_dir).as_posix()
         receipts.append(receipt)
     calendar_receipt = input_dir / "twse_taiex_ohlc.summary.json"
-    if calendar_receipt.is_file():
+    if source_is_file(calendar_receipt):
         receipts.append(_session_calendar_content_receipt(calendar_receipt))
     return receipts
 
@@ -415,15 +495,15 @@ def _release_feature_content_receipt(path: Path) -> dict[str, str | int]:
     evidence-eligibility change *must* still invalidate the feature table.
     """
 
-    frame = pl.read_parquet(path)
-    if path.name == "dgbas_release_vintages.parquet":
+    frame = read_source_parquet(path)
+    if logical_name(path) == "dgbas_release_vintages.parquet":
         columns = (
             "source", "period", "published_on", "release_id", "release_kind",
             "metric", "value_pct", "value_evidence", "published_time_precision",
             "published_clock_taipei", "html_sha256",
         )
         ordering = ("source", "release_id")
-    elif path.name == "cbc_money_release_vintages.parquet":
+    elif logical_name(path) == "cbc_money_release_vintages.parquet":
         columns = ("period", "published_on", "release_url", "metric",
                    "value_pct", "value_evidence", "html_sha256")
         ordering = ("period", "published_on", "release_url", "metric")
@@ -442,7 +522,7 @@ def _release_feature_content_receipt(path: Path) -> dict[str, str | int]:
         separators=(",", ":"), allow_nan=False,
     ).encode("utf-8")
     return {
-        "name": path.name,
+        "name": logical_name(path),
         "size": len(payload),
         "sha256": hashlib.sha256(payload).hexdigest(),
         "basis": "feature_semantics_v1",
@@ -455,7 +535,7 @@ def _symbol_universe_receipt(symbols_root: str | Path | None) -> dict[str, str |
         available = False
     else:
         root = Path(symbols_root)
-        available = root.exists()
+        available = path_exists(root)
         from stockagent.data.partitioned_parquet import discover_sources, logical_name
         names = sorted(logical_name(path) for path in discover_sources(root)) if available else []
     payload = "\n".join(names).encode("utf-8")
@@ -467,7 +547,8 @@ def _symbol_universe_receipt(symbols_root: str | Path | None) -> dict[str, str |
 
 
 def _stable_file_identity(path: Path) -> tuple[int, int, int, int]:
-    stat = path.stat()
+    from stockagent.data.partitioned_parquet import resolve_source
+    stat = resolve_source(path).stat()
     return (
         int(stat.st_ino),
         int(stat.st_size),
@@ -498,7 +579,7 @@ def _incremental_base_is_compatible(
 
     try:
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        schema = pl.read_parquet_schema(output_path)
+        schema = read_source_parquet_schema(output_path)
     except (OSError, UnicodeError, json.JSONDecodeError):
         return False
     if not isinstance(summary, dict):
@@ -553,6 +634,17 @@ def _incremental_base_is_compatible(
         return False
 
 
+def _requested_feature_cutoff(summary: dict) -> date | None:
+    raw = summary.get("requested_end_date")
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = date.fromisoformat(raw)
+    except ValueError:
+        return None
+    return parsed if parsed.isoformat() == raw else None
+
+
 def build_tw_public_training_features(
     input_dir: str | Path = "data_tw_public",
     output_path: str | Path = "data_tw_public/features/tw_public_stock_daily.parquet",
@@ -583,6 +675,24 @@ def build_tw_public_training_features(
         raise ValueError("incremental_start_date must not be after end_date")
 
     build_started = time.perf_counter()
+    previous_summary: dict = {}
+    if incremental_auto:
+        if end_date is None:
+            raise ValueError("incremental_auto requires a completed end_date")
+        try:
+            recorded = json.loads(resolved_summary_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError):
+            recorded = None
+        if isinstance(recorded, dict):
+            previous_summary = recorded
+        previous_cutoff = _requested_feature_cutoff(previous_summary)
+        if previous_cutoff is not None and end_date < previous_cutoff:
+            # The existing requested cutoff is a lower bound on replacements,
+            # even if a different ABI or source generation requires a rebuild.
+            raise RuntimeError(f"TW public build would regress feature coverage: "
+                               f"target={end_date} existing={previous_cutoff}")
+        from stockagent.data.working_parquet import require_working_stream_headroom
+        require_working_stream_headroom(output_path.parent if output_path.parent.exists() else input_dir)
     feature_identity = _feature_implementation_sha256()
     if feature_identity != _LOADED_FEATURE_IMPLEMENTATION_SHA256:
         raise RuntimeError("TW public feature implementation changed after module load")
@@ -590,17 +700,9 @@ def build_tw_public_training_features(
     symbol_universe_receipt = _symbol_universe_receipt(symbols_root)
     input_partitions: dict = {}
     incremental_plan: dict = {}
-    previous_summary: dict = {}
     if incremental_auto:
-        if end_date is None:
-            raise ValueError("incremental_auto requires a completed end_date")
+        assert end_date is not None
         from stockagent.data.tw_public_incremental import affected_start, capture_partitions
-        try:
-            previous_summary = json.loads(resolved_summary_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeError):
-            pass
-        if not isinstance(previous_summary, dict):
-            previous_summary = {}
         input_partitions = capture_partitions(input_dir, source_receipts, previous_summary.get("input_partitions"))
         auto_start, incremental_plan = affected_start(previous_summary, source_receipts, input_partitions, end_date)
         if previous_summary.get("feature_implementation_sha256") != feature_identity:
@@ -609,7 +711,7 @@ def build_tw_public_training_features(
     else:
         auto_start = None
     base_compatible = bool(
-        output_path.is_file()
+        source_is_file(output_path)
         and _incremental_base_is_compatible(
             output_path,
             resolved_summary_path,
@@ -645,7 +747,7 @@ def build_tw_public_training_features(
     market_only_summary: dict[str, object] = {}
     if (
         (not incremental_auto or previous_summary.get("feature_implementation_sha256") == feature_identity)
-        and output_path.is_file()
+        and source_is_file(output_path)
         and end_date is not None
     ):
         changed_sources = set(incremental_plan.get("changed_sources", ()))
@@ -700,7 +802,7 @@ def build_tw_public_training_features(
                 market_rows=int(summary["market_rows"]),
                 market_symbol=market_symbol,
                 source_files=(
-                    sorted(str(path) for path in input_dir.glob("*.parquet"))
+                    sorted(str(path) for path in discover_sources(input_dir, '*.parquet'))
                     if proven_unchanged_sources_only else list(summary["source_files"])
                 ),
                 source_receipts=source_receipts,
@@ -933,7 +1035,6 @@ def build_tw_public_training_features(
     assembly_done = time.perf_counter()
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_output = output_path.with_suffix(output_path.suffix + ".tmp")
     reused_rows = 0
     output_symbols = output.get_column("symbol")
     output_stock_rows = int((output_symbols != market_symbol).sum())
@@ -941,7 +1042,7 @@ def build_tw_public_training_features(
     if use_market_only:
         if output_stock_rows:
             raise RuntimeError("market-only feature rebuild produced stock rows")
-        stock_base = pl.scan_parquet(output_path).filter(
+        stock_base = scan_source_parquet(output_path).filter(
             pl.col("symbol") != market_symbol
         )
         stock_rows = int(stock_base.select(pl.len()).collect(engine="streaming").item())
@@ -950,20 +1051,12 @@ def build_tw_public_training_features(
         combined = pl.concat([stock_base, output.lazy()], how="vertical").sort(
             ["date", "symbol"]
         )
-        combined.sink_parquet(
-            temporary_output,
-            compression="snappy",
-            statistics=True,
-            row_group_size=64_000,
-            maintain_order=True,
-            engine="streaming",
-        )
         reused_rows = stock_rows
         market_rows = int(output.height)
         rows = stock_rows + market_rows
     elif use_incremental:
         assert incremental_start_date is not None
-        prefix = pl.scan_parquet(output_path).filter(
+        prefix = scan_source_parquet(output_path).filter(
             pl.col("date") < pl.lit(incremental_start_date)
         )
         prefix_counts = prefix.select(
@@ -973,42 +1066,33 @@ def build_tw_public_training_features(
         ).collect(engine="streaming").row(0, named=True)
         reused_rows = int(prefix_counts["rows"] or 0)
         combined = pl.concat([prefix, output.lazy()], how="vertical")
-        combined.sink_parquet(
-            temporary_output,
-            compression="snappy",
-            statistics=True,
-            row_group_size=64_000,
-            maintain_order=True,
-            engine="streaming",
-        )
         stock_rows = int(prefix_counts["stock_rows"] or 0) + output_stock_rows
         market_rows = int(prefix_counts["market_rows"] or 0) + output_market_rows
         rows = reused_rows + int(output.height)
     else:
-        output.write_parquet(
-            temporary_output,
-            compression="snappy",
-            statistics=True,
-            row_group_size=64_000,
-        )
+        combined = output.lazy()
         rows = int(output.height)
         stock_rows = output_stock_rows
         market_rows = output_market_rows
-    if source_receipts != _source_content_receipts(input_dir):
-        temporary_output.unlink(missing_ok=True)
-        raise RuntimeError("TW public source parquet changed while features were being built")
-    if symbol_universe_receipt != _symbol_universe_receipt(symbols_root):
-        temporary_output.unlink(missing_ok=True)
-        raise RuntimeError("TW symbol universe changed while public features were being built")
-    if (use_incremental or use_market_only) and existing_identity != _stable_file_identity(output_path):
-        temporary_output.unlink(missing_ok=True)
-        raise RuntimeError("TW public feature base changed during incremental build")
-    if _feature_implementation_sha256() != feature_identity:
-        temporary_output.unlink(missing_ok=True)
-        raise RuntimeError("TW public feature implementation changed during build")
-    os.replace(temporary_output, output_path)
+    def verify_build_inputs():
+        if source_receipts != _source_content_receipts(input_dir):
+            raise RuntimeError("TW public source parquet changed while features were being built")
+        if symbol_universe_receipt != _symbol_universe_receipt(symbols_root):
+            raise RuntimeError("TW symbol universe changed while public features were being built")
+        if (use_incremental or use_market_only) and existing_identity != _stable_file_identity(output_path):
+            raise RuntimeError("TW public feature base changed during incremental build")
+        if _feature_implementation_sha256() != feature_identity:
+            raise RuntimeError("TW public feature implementation changed during build")
+    from stockagent.data.working_parquet import store_lazy
+    write_receipt = store_lazy(output_path,combined,rows=rows,
+        source_identity={'provider':'tw_public','dataset':'public_daily_features','version':1},
+        # A legacy baseline has no reusable row parts yet: its first native
+        # publication must admit the whole stream, including the prefix.
+        maximum_growth_bytes=(3*output.estimated_size()+512*1024**2)
+            if use_incremental and is_partition_manifest(output_path) else None,
+        before_commit=verify_build_inputs, reserve_as_written=incremental_auto)
 
-    source_files = sorted(str(path) for path in input_dir.glob("*.parquet"))
+    source_files = sorted(str(path) for path in discover_sources(input_dir, '*.parquet'))
     output_receipt = _file_content_receipt(output_path)
     committed_done = time.perf_counter()
     result = TwPublicFeatureBuildResult(
@@ -1042,6 +1126,9 @@ def build_tw_public_training_features(
             "parquet_write_and_proof": round(committed_done - assembly_done, 3),
             "total_before_summary": round(committed_done - build_started, 3),
         },
+        storage_write={key: write_receipt[key] for key in (
+            'written_partitions', 'reused_partitions', 'written_payload_bytes', 'generation_write_budget')
+            if key in write_receipt},
         input_partitions=input_partitions,
         incremental_plan=incremental_plan,
         feature_implementation_sha256=feature_identity,
@@ -1073,6 +1160,7 @@ def _write_summary(path: str | Path, result: TwPublicFeatureBuildResult) -> None
         "reused_rows": result.reused_rows,
         "incremental_fallback_reason": result.incremental_fallback_reason,
         "stage_elapsed_seconds": result.stage_elapsed_seconds,
+        "storage_write": result.storage_write,
         "input_partitions": result.input_partitions,
         "incremental_plan": result.incremental_plan,
         "feature_implementation_sha256": result.feature_implementation_sha256,
@@ -1088,7 +1176,7 @@ def _load_symbol_filter(symbols_root: str | Path | None) -> set[str] | None:
     if symbols_root is None or str(symbols_root).strip() == "":
         return None
     root = Path(symbols_root)
-    if not root.exists():
+    if not path_exists(root):
         return None
     from stockagent.data.partitioned_parquet import discover_sources, logical_name
     return {logical_name(path).removesuffix("_features.parquet").upper() for path in discover_sources(root)}
@@ -1101,10 +1189,10 @@ def _read_date_bounded_parquet(
     columns: list[str] | None = None,
 ) -> pl.DataFrame:
     read_range = _INCREMENTAL_READ_RANGE.get()
-    lazy = pl.scan_parquet(path)
+    lazy = scan_source_parquet(path)
     if read_range is not None and dataset in _INCREMENTAL_DATE_DATASETS:
         start, end = read_range
-        schema = pl.read_parquet_schema(path)
+        schema = read_source_parquet_schema(path)
         date_dtype = schema.get("date")
         if date_dtype == pl.String:
             predicate = pl.col("date").is_between(
@@ -1147,8 +1235,10 @@ def _read_date_bounded_parquet(
 
 
 def _read_optional(input_dir: Path, name: str) -> pl.DataFrame:
-    path = input_dir / f"{name}.parquet"
-    if not path.exists():
+    path = _feature_table_path(input_dir / f"{name}.parquet")
+    if not _declares_model_read(path.name):
+        raise ValueError(f"undeclared TW public feature source: {path.name}")
+    if not path_exists(path):
         return pl.DataFrame()
     return _read_date_bounded_parquet(path, dataset=name)
 
@@ -1159,11 +1249,11 @@ def _exchange_session_dates(input_dir: Path) -> pl.DataFrame:
     if cached is not None and cached[0] == input_dir.resolve():
         return cached[1]
     calendar_path = input_dir / "twse_taiex_ohlc.parquet"
-    calendar_schema = pl.read_parquet_schema(calendar_path) if calendar_path.is_file() else {}
+    calendar_schema = read_source_parquet_schema(calendar_path) if source_is_file(calendar_path) else {}
     if "date" in calendar_schema:
         # Session ownership is global, not limited to the mutable feature tail.
         # Project the small date column, not all historical index prices.
-        sessions = pl.scan_parquet(calendar_path).select(
+        sessions = scan_source_parquet(calendar_path).select(
             _date_column_expr("date").alias("_session_date")).collect(engine="streaming")
     else:
         # Minimal/older official archives may have OHLCV before the separate
@@ -1174,8 +1264,8 @@ def _exchange_session_dates(input_dir: Path) -> pl.DataFrame:
             "twse_daily_valuation", "tpex_daily_valuation",
         ):
             path = input_dir / f"{name}.parquet"
-            if path.exists():
-                sessions = pl.scan_parquet(path).select(
+            if path_exists(path):
+                sessions = scan_source_parquet(path).select(
                     _date_column_expr("date").alias("_session_date")
                 ).collect()
                 break
@@ -1186,10 +1276,10 @@ def _exchange_session_dates(input_dir: Path) -> pl.DataFrame:
     future: list[pl.DataFrame] = []
     for name in ("twse_day_trade_eligibility", "tpex_day_trade_eligibility"):
         path = input_dir / f"{name}.parquet"
-        if not path.exists():
+        if not path_exists(path):
             break
         future.append(
-            pl.scan_parquet(path)
+            scan_source_parquet(path)
             .select(_date_column_expr("date").alias("_session_date"))
             .filter(pl.col("_session_date") > latest)
             .drop_nulls("_session_date")
@@ -1887,7 +1977,9 @@ def _snapshot_symbol_expr(columns: set[str]):
 
 
 def _read_glob(input_dir: Path, pattern: str) -> list[pl.DataFrame]:
-    return [pl.read_parquet(path) for path in sorted(input_dir.glob(pattern))]
+    if pattern not in _MODEL_SOURCE_PATTERNS:
+        raise ValueError(f"undeclared TW public feature glob: {pattern}")
+    return [read_source_parquet(path) for path in discover_sources(input_dir, pattern)]
 
 
 def _build_model_useful_financial_features(input_dir: Path) -> pl.DataFrame:
@@ -2086,10 +2178,10 @@ def _normalize_day_trade_source(
     dataset: str,
 ) -> pl.DataFrame:
     path = input_dir / f"{dataset}.parquet"
-    if not path.exists():
+    if not path_exists(path):
         return pl.DataFrame()
     required = {"date", "證券代號", "證券名稱"}
-    schema_columns = set(pl.read_parquet_schema(path))
+    schema_columns = set(read_source_parquet_schema(path))
     missing = sorted(required - schema_columns)
     if missing:
         raise ValueError(
@@ -2174,10 +2266,10 @@ def _normalize_day_trade_universe(
     symbol_column: str,
 ) -> pl.DataFrame:
     path = input_dir / f"{dataset}.parquet"
-    if not path.exists():
+    if not path_exists(path):
         return pl.DataFrame()
     required = {"date", symbol_column}
-    schema_columns = set(pl.read_parquet_schema(path))
+    schema_columns = set(read_source_parquet_schema(path))
     missing = sorted(required - schema_columns)
     if missing:
         raise ValueError(
@@ -3505,8 +3597,8 @@ def _build_cbc_overnight_rate_features(input_dir: Path, *, market_symbol: str) -
     if not bulk.is_empty() and {"日期", "利率[%]"} <= set(bulk.columns):
         sources.append(bulk)
     pages_path = input_dir / "supplemental/cbc_overnight_official_pages.parquet"
-    if pages_path.is_file():
-        pages = pl.read_parquet(pages_path)
+    if source_is_file(pages_path):
+        pages = read_source_parquet(pages_path)
         if {"subject_date", "rate_pct", "status", "observed_at_utc"} <= set(pages.columns):
             pages = pages.filter(pl.col("status") == "ok").select(
                 pl.col("subject_date").alias("日期"),

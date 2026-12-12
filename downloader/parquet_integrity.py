@@ -2,17 +2,22 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import time
 
 import pyarrow.parquet as pq
 
-from downloader.artifact_io import atomic_write_json, sha256_file
+from downloader.artifact_io import atomic_write_bytes, durable_replace, sha256_file
 
 
 VERIFICATION_CACHE_CONTRACT = 1
+MAX_VERIFICATION_CACHE_BYTES = 8 * 1024**2
+MAX_VERIFICATION_CACHE_ENTRIES = 20_000
 
 
 def read_verification_cache(path: Path) -> dict:
@@ -21,8 +26,8 @@ def read_verification_cache(path: Path) -> dict:
         if path.is_symlink():
             return {}
         with path.open('rb') as stream:
-            raw = stream.read(8 * 1024**2 + 1)
-        if len(raw) > 8 * 1024**2:
+            raw = stream.read(MAX_VERIFICATION_CACHE_BYTES + 1)
+        if len(raw) > MAX_VERIFICATION_CACHE_BYTES:
             return {}
         payload = json.loads(raw)
         if (isinstance(payload, dict) and payload.get('contract_version') == VERIFICATION_CACHE_CONTRACT
@@ -40,21 +45,116 @@ def write_verification_cache(path: Path, cache: dict) -> bool:
     causing a recheck, never accepting a different file or receipt. Bound the
     cache to today's proofs; source observations/receipts are never rewritten.
     """
-    epoch = int(time.time() // 86400)
-    files = {key: value for key, value in cache.items()
-             if isinstance(value, list) and len(value) == 11 and value[-1] == epoch}
-    if len(files) > 20000 or path.is_symlink():
+    if path.is_symlink():
         return False
+    epoch = int(time.time() // 86400)
+    prefix = f'{{"contract_version":{VERIFICATION_CACHE_CONTRACT},"files":{{'.encode()
+    suffix = b"}}\n"
+    remaining = MAX_VERIFICATION_CACHE_BYTES - len(prefix) - len(suffix)
+    entries = []
+    # Prefer newer cache entries when old immutable generations take up
+    # space. Each retained entry remains a complete receipt/member proof.
+    for key, value in reversed(cache.items()):
+        binding = value.get('binding') if isinstance(value, dict) else value
+        if not isinstance(binding, list) or len(binding) != 11 or binding[-1] != epoch:
+            continue
+        name = json.dumps(key, ensure_ascii=False).encode()
+        proof = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+        entry = name + b":" + proof
+        used = len(entry) + bool(entries)
+        if used > remaining:
+            continue
+        entries.append(entry)
+        remaining -= used
+        if len(entries) >= MAX_VERIFICATION_CACHE_ENTRIES:
+            break
+    payload = prefix + b",".join(reversed(entries)) + suffix
     try:
-        atomic_write_json(path, {'contract_version': VERIFICATION_CACHE_CONTRACT, 'files': files})
+        try:
+            if path.stat().st_size == len(payload):
+                with path.open("rb") as stream:
+                    if stream.read(len(payload) + 1) == payload:
+                        return True
+        except FileNotFoundError:
+            pass
+        _replace_verification_cache(path, payload)
     except OSError:
         return False  # Optional cache failure must not fail a valid acquisition.
     return True
 
 
+def _replace_verification_cache(path: Path, payload: bytes) -> None:
+    """Bound crash residue to one staging file, even when the writer is killed."""
+    if os.name != 'posix':
+        atomic_write_bytes(path, payload, durable=True, mode=0o600)
+        return
+    import fcntl
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    lock_path = path.with_name(f'.{path.name}.writer.lock')
+    stage = path.with_name(f'.{path.name}.pending')
+
+    def private_stream(target):
+        descriptor = os.open(target, flags, 0o600)
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077):
+            os.close(descriptor)
+            raise OSError('Verification cache staging requires a private regular file')
+        return os.fdopen(descriptor, 'r+b')
+
+    with private_stream(lock_path) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with private_stream(stage) as handle:
+            # A preceding interrupted write belongs to this same optional
+            # cache. The published cache remains readable until the rename.
+            handle.truncate(0)
+            handle.write(payload)
+        durable_replace(stage, path)
+
+
 def signature(path: Path) -> tuple[int, ...]:
     stat = path.stat()
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _partition_memo_matches(source, entry, binding):
+    """A head-only memo can never witness immutable part generations."""
+    from stockagent.data.partitioned_parquet import _manifest_location, MAX_MEMBERS, MAX_MANIFEST_BYTES
+    if not isinstance(entry, dict) or entry.get('contract') != 'partition_receipt_members_v1' or entry.get('binding') != binding:
+        return False
+    members = entry.get('members')
+    if not isinstance(members, list) or len(members) > MAX_MEMBERS:
+        return False
+    base, name, _ = _manifest_location(source.resolve())
+    namespace = base / name
+    # The cached vector must cover the actual complete manifest, even if the
+    # optional cache itself was truncated/corrupted into otherwise valid JSON.
+    with source.open('rb') as stream:
+        raw = stream.read(MAX_MANIFEST_BYTES + 1)
+    if len(raw) > MAX_MANIFEST_BYTES or hashlib.sha256(raw).hexdigest() != binding[-2]:
+        return False
+    manifest = json.loads(raw)
+    if not isinstance(manifest, dict):
+        return False
+    declared = manifest.get('members')
+    if not isinstance(declared, list) or len(declared) != len(members):
+        return False
+    proofs = []
+    for item, declared_part in zip(members, declared, strict=True):
+        if (not isinstance(item, list) or len(item) != 2 or not isinstance(item[0], str)
+                or not isinstance(item[1], list) or len(item[1]) != 5):
+            return False
+        member = Path(item[0])
+        if (member.parent != namespace or not re.fullmatch(r'p_[a-f0-9]{64}_[a-f0-9]{32}\.parquet', member.name)
+                or not isinstance(declared_part, dict) or base / str(declared_part.get('path')) != member
+                or member.is_symlink() or list(signature(member)) != item[1]):
+            return False
+        proofs.append((member, item[1]))
+    # Two full metadata passes fence the complete member set. No footer decode
+    # or hash is repeated while the receipt AND every inode/ctime stay fixed.
+    return all(list(signature(path)) == expected for path, expected in proofs)
 
 
 @lru_cache(maxsize=8192)
@@ -105,6 +205,32 @@ def parquet_receipt_error(root: Path, receipt: dict, *, verify_hash: bool = True
     except OSError:
         return "unreadable_parquet"
     resolved = str(source.resolve())
+    from stockagent.data.partitioned_parquet import is_partition_manifest, ParquetSource
+    if is_partition_manifest(source):
+        # Cache only the complete verified member inventory, never the head
+        # inode alone. Like the legacy memo, force a full SHA check daily.
+        memo = verification_cache if verify_hash and isinstance(verification_cache, dict) else None
+        epoch = int(time.time() // 86400)
+        binding = [VERIFICATION_CACHE_CONTRACT, resolved, *before, rows, size, digest, epoch]
+        try:
+            if memo is not None and _partition_memo_matches(source, memo.get(resolved), binding):
+                return None if signature(source) == before else 'file_changed_during_check'
+            if before[2] != size or sha256_file(source) != digest:
+                return 'parquet_hash_mismatch'
+            snapshot = ParquetSource(source)
+            if snapshot.rows != rows:
+                return 'parquet_row_mismatch'
+            snapshot.verify()
+            if signature(source) != before:
+                return 'file_changed_during_check'
+            if memo is not None:
+                memo[resolved] = {'contract': 'partition_receipt_members_v1', 'binding': binding,
+                                 'members': [[str(path), list(signature(path))] for path in snapshot.members]}
+            return None
+        except (OSError, ValueError):
+            if memo is not None:
+                memo.pop(resolved, None)
+            return 'unreadable_parquet'
     # A positive memo binds the full receipt, file identity and mutation clocks.
     # Recheck at least daily even when filesystem metadata did not change.
     # Footer-only validation must never populate a SHA-256 verification memo.

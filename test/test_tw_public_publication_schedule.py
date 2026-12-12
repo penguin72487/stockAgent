@@ -30,6 +30,7 @@ from stockagent.live.tw_public_source_guard import (
     TWPublicSourceUpdatePending,
     live_tw_public_source_read_guard,
 )
+from stockagent.data.working_parquet import store_table
 
 
 TAIPEI = ZoneInfo("Asia/Taipei")
@@ -69,11 +70,40 @@ def test_0830_revalidates_after_lock_downgrade_before_audit() -> None:
     assert downgrade < revalidate < audit
 
 
-@pytest.mark.parametrize("refresh,raced", [(False, False), (True, False), (True, True)])
-@pytest.mark.parametrize("probe_failed", [False, True])
+def test_0830_failed_full_group_crossing_reader_window_does_not_poll_unrelated_receipt(tmp_path, monkeypatch):
+    owner = run_tw_public_0830_check
+    now = datetime.fromisoformat("2026-12-11T08:25:34+08:00")
+    monkeypatch.setattr(owner, "_accepted_source_names", lambda: {"a", "b"})
+    publication = {"status":"failed", "phase":"preopen_all", "failed_datasets":[{"dataset":"b"}],
+                   "selected_datasets":["a", "b"], "completed_at_taipei":"2026-12-11T08:25:33+08:00"}
+    def plan(pub=publication, failures=("source failed",), observed=now):
+        return owner._event_settle_plan(pub, failures, observed=observed, configured=70.0)
+
+    budget, step = plan()
+    assert budget == 0 and step["failed_publication_completed_at"] == publication["completed_at_taipei"]
+    assert step["not_before"] == "2026-12-11T09:10:00+08:00"
+    reads = []
+    monkeypatch.setattr(owner, "_json", lambda path: reads.append(path) or {"observed": True})
+    monkeypatch.setattr(owner, "_event_monitor_errors", lambda *_a, **_kw: ["failed_probe_count"])
+    monkeypatch.setattr(owner.time, "sleep", lambda *_: pytest.fail("useless sleep after fixed rejection"))
+    path = tmp_path / "events.json"
+    for _ in range(2):
+        receipt, errors, _ = owner._wait_for_event_monitor(path, timeout_seconds=budget)
+        assert receipt["observed"] and errors == ["failed_probe_count"]
+    assert reads == [path, path]
+    assert plan(failures=()) == (70.0, None)
+    assert plan({**publication, "completed_at_taipei": "2026-12-10T08:25:33+08:00"}) == (70.0, None)
+    assert plan({**publication, "selected_datasets": ["b"]}) == (70.0, None)
+    assert plan(observed=now.replace(hour=9, minute=10)) == (70.0, None)
+
+
+@pytest.mark.parametrize("refresh,raced,probe_failed,cold_stale", [
+    (refresh, raced, probe_failed, False)
+    for refresh, raced in [(False, False), (True, False), (True, True)] for probe_failed in (False, True)
+] + [(False, False, False, True)])
 def test_0830_main_read_scans_allow_inference_and_recheck_write_upgrade(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refresh: bool, raced: bool,
-    probe_failed: bool,
+    probe_failed: bool, cold_stale: bool,
 ) -> None:
     """Exercise actual flock calls, including conversion and receipt fencing."""
     owner = run_tw_public_0830_check
@@ -101,11 +131,28 @@ def test_0830_main_read_scans_allow_inference_and_recheck_write_upgrade(
     monkeypatch.setattr(owner, "_reuse_accepted_session", lambda **k: None)
     monkeypatch.setattr(owner, "_publication_errors", lambda *a, **k: [])
     probe_errors = ["failed_probe_count"] if probe_failed else []
-    monkeypatch.setattr(owner, "_wait_for_event_monitor", lambda *a, **k: ({}, probe_errors, 0.))
-    monkeypatch.setattr(owner, "_event_monitor_errors", lambda *a, **k: probe_errors)
+    waits = []
+
+    def wait(*_args, **_kwargs):
+        # The monitor must be able to apply its queued writes while acceptance
+        # waits, including when the early lease creation was a no-op.
+        if lock_path.exists():
+            with lock_path.open("a+") as writer:
+                fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        waits.append(True)
+        return {}, probe_errors, 0.
+
+    monkeypatch.setattr(owner, "_wait_for_event_monitor", wait)
+    checks = []
+
+    def monitor_errors(*_args, **_kwargs):
+        checks.append(True)
+        return ["status", "blocking_unapplied_event_count"] if cold_stale and len(checks) == 2 else probe_errors
+
+    monkeypatch.setattr(owner, "_event_monitor_errors", monitor_errors)
     monkeypatch.setattr(owner, "create_opening_revision_freeze", lambda *a, **k: {})
     monkeypatch.setattr(owner, "_defer_opening_bulk_step", lambda *a, **k: False)
-    monkeypatch.setattr(owner, "_reusable_audit", lambda *a, **k: ({"model_safe": True}, {}))
+    monkeypatch.setattr(owner, "_reusable_audit", lambda *a, **k: None if cold_stale else ({"model_safe": True}, {}))
     monkeypatch.setattr(owner, "_live_runtime_errors", lambda **k: [])
     monkeypatch.setattr(owner, "_derived_data_dates", lambda *a: {})
     scans, commands = [], []
@@ -135,10 +182,18 @@ def test_0830_main_read_scans_allow_inference_and_recheck_write_upgrade(
 
     monkeypatch.setattr(owner, "_derived_data_status", status)
     monkeypatch.setattr(owner.subprocess, "run", run)
-    assert owner.main() == (1 if probe_failed else 0)
+    assert owner.main() == (1 if probe_failed or cold_stale else 0)
     payload = json.loads(receipt.read_bytes())
-    assert payload["status"] == ("failed" if probe_failed else "ok")
-    if probe_failed:
+    assert payload["status"] == ("failed" if probe_failed or cold_stale else "ok")
+    assert len(waits) == 2
+    if not probe_failed:
+        handoff = next(row for row in payload["steps"] if row["step"] == "freeze_opening_source_revision")
+        assert handoff["status"] == "outside_freeze_window" and handoff["frozen_at_taipei"] is None
+    if cold_stale:
+        assert not commands, "do not scan a cold, already-blocked generation"
+        assert "event_monitor_before_cold_audit:status" in payload["failures"]
+        assert payload["acceptance"]["strict_model_safety_audit"] is False
+    elif probe_failed:
         assert scans == [True, True]
         assert not commands, "an upstream failure must not start source/audit rebuilds"
         assert "event_monitor:failed_probe_count" in payload["failures"]
@@ -183,7 +238,7 @@ def test_preopen_sweep_covers_every_registered_official_dataset() -> None:
     phase = publication.PUBLICATION_PHASES["preopen_all"]
     selected = publication._select_specs(list(phase.selectors))
     assert {spec.name for spec in selected} == set(DEFAULT_DATASETS)
-    assert len(selected) == 159
+    assert all("research_platform" not in spec.tags for spec in selected)
 
 
 def test_auto_phase_accepts_two_minute_retry() -> None:
@@ -418,6 +473,54 @@ def test_completed_session_gate_accepts_event_verified_close(tmp_path: Path) -> 
     }
 
 
+def test_completed_session_gate_accepts_late_preopen_close_with_selected_prices(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        "stockagent.data_sync.cache_capacity.acquisition_dispatch_status",
+        lambda *args, **kwargs: {"state": "admitted"},
+    )
+    root = tmp_path / "public"
+    root.mkdir()
+    for dataset in ("twse_daily_ohlcv", "tpex_daily_ohlcv"):
+        path = root / f"{dataset}.parquet"
+        pl.DataFrame({"date": [date(2026, 11, 13)]}).write_parquet(path)
+        store_table(
+            path,
+            pl.DataFrame({"date": [date(2026, 11, 13), date(2026, 11, 16)]}).to_arrow(),
+            source_identity={"provider": "test"},
+            partition_rows=1,
+        )
+    phase_root = tmp_path / "publications" / "preopen_all"
+    phase_root.mkdir(parents=True)
+    receipt = {
+        "status": "ok",
+        "phase": "preopen_all",
+        "started_at_taipei": "2026-11-17T07:50:00+08:00",
+        "download_end_date": "2026-11-16",
+        "selected_datasets": ["twse_daily_ohlcv", "tpex_daily_ohlcv"],
+        "download_summary": {
+            "end_date": "2026-11-16",
+            "daily_close_ready": True,
+            "blocking_failed_count": 0,
+            "incomplete_count": 0,
+        },
+    }
+    (phase_root / "latest.json").write_text(json.dumps(receipt), encoding="utf-8")
+    phase, accepted, _failures = completed_session._accepted_close_publication(
+        tmp_path / "publications", expected_date="2026-11-16", live_root=root,
+    )
+    assert phase == "preopen_all" and accepted == receipt
+
+    receipt["download_end_date"] = "2026-11-13"
+    (phase_root / "latest.json").write_text(json.dumps(receipt), encoding="utf-8")
+    phase, _accepted, failures = completed_session._accepted_close_publication(
+        tmp_path / "publications", expected_date="2026-11-16", live_root=root,
+    )
+    assert phase is None
+    assert "preopen download end_date does not match completed session" in failures["preopen_all"]
+
+
 def test_completed_session_gate_rejects_receipt_when_one_close_core_is_stale(
     tmp_path: Path,
 ) -> None:
@@ -596,6 +699,93 @@ def test_snapshot_fingerprint_ignores_download_clock_but_detects_content(
     ).write_parquet(path)
     changed = publication._file_hashes(tmp_path, [name])[name]["sha256"]
     assert changed != first
+
+
+def test_sweep_fingerprints_logical_only_government_dataset(tmp_path):
+    import pyarrow as pa
+    from stockagent.data.working_parquet import store_table
+
+    name = "sitca_domestic_fund_nav"
+    path = tmp_path / f"{name}.parquet"
+    store_table(path, pa.table({"date": ["2026-11-25"], "基金淨值": ["10.01"]}),
+                source_identity={"provider": "test"})
+    assert not path.exists()
+    result = publication._file_hashes(tmp_path, [name])
+    assert result[name]["fingerprint_kind"] == "semantic_without_download_clock"
+    assert len(result[name]["sha256"]) == 64
+
+
+def test_sitca_keeps_unissued_nav_separate_and_rejects_unidentified_values(tmp_path):
+    from downloader import download_tw_public_data as source
+
+    spec = next(spec for spec in source.DATA_GOV_DATASETS if spec.name == "sitca_domestic_fund_nav")
+    body = ("日期,會員代號,公司名稱,基金統編,基金代號,基金名稱,基金淨值,漲跌,漲跌幅,類型代號,幣別,受益憑證代號\n"
+            "20261202,A01,甲投信,1234,D1,甲基金,12.98,0.03,0.23,AB2,TWD,T01\n"
+            "20261202,A01,甲投信,4321,D2,乙基金,-,-,-,AB2,TWD,\n").encode()
+    digest = hashlib.sha256(body).hexdigest()
+    frame = source._parse_resource_bytes(body, url="https://example.com/nav.csv").with_columns(
+        pl.lit(digest).alias("_payload_sha256"))
+    observed = source._dated_gov_observations(spec, frame,
+        record_without_nav=lambda rows: source._record_sitca_without_nav(tmp_path, spec, rows))
+    assert observed.get_column("受益憑證代號").to_list() == ["T01"]
+    proof = tmp_path / "metadata/sitca_nav_nonobservations" / f"{digest}.json"
+    doc = json.loads(proof.read_bytes())
+    assert doc["payload_sha256"] == digest and doc["row_count"] == 1
+    assert doc["rows"][0]["基金淨值"] == "-" and doc["rows"][0]["基金統編"] == "4321"
+    assert doc["state"] == "source_has_no_nav_observation"
+    before = proof.stat().st_mtime_ns
+    source._dated_gov_observations(spec, frame,
+        record_without_nav=lambda rows: source._record_sitca_without_nav(tmp_path, spec, rows))
+    assert proof.stat().st_mtime_ns == before
+    for key, value in (("基金淨值", "0"), ("漲跌", "1"), ("漲跌幅", "0"), ("日期", "20261305"), ("幣別", "")):
+        invalid = frame.with_columns(pl.when(pl.col("基金代號") == "D2").then(pl.lit(value)).otherwise(pl.col(key)).alias(key))
+        with pytest.raises(ValueError, match="missing natural key|invalid source period"):
+            source._dated_gov_observations(spec, invalid, record_without_nav=lambda _: pytest.fail("not a proven empty measure"))
+    with pytest.raises(ValueError, match="no identified NAV"):
+        source._dated_gov_observations(spec, frame.tail(1), record_without_nav=lambda _: None)
+    with pytest.raises(ValueError, match="source receipt"):
+        source._dated_gov_observations(spec, frame)
+
+
+def test_unnamed_official_column_roundtrips_without_alias_or_lost_content(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from stockagent.data import polars_io
+    from stockagent.data.working_parquet import store_table
+
+    direct, logical = tmp_path/"physical.parquet", tmp_path/"logical.parquet"
+    # Polars' default name for field 1 would collide with the real field 0.
+    src = pa.table({"column_1":["A","B",None], "":["actual",None,"B"], "_downloaded_at_utc":["old"]*3})
+    pq.write_table(src,direct)
+    store_table(logical,src,source_identity={"provider":"test"})
+    assert polars_io.read_parquet_schema(logical) == pl.read_parquet_schema(direct)
+    assert polars_io.read_parquet(logical).equals(pl.read_parquet(direct))
+    assert polars_io.read_parquet(logical,columns=["","column_1"],n_rows=1).rows()==[("actual","A")]
+    assert polars_io.scan_parquet(logical).select("", "column_1").collect(engine="streaming").equals(
+        pl.read_parquet(direct).select("", "column_1"))
+    original=publication._semantic_snapshot_sha256(direct)
+    assert publication._semantic_snapshot_sha256(logical)==original
+    new = tmp_path/"changed.parquet"
+    store_table(new,src.set_column(1,"",pa.array(["edited",None,"B"])),source_identity={"provider":"test"})
+    assert publication._semantic_snapshot_sha256(new)!=original
+
+
+@pytest.mark.parametrize("stage",["before_download","after_download"])
+def test_fingerprint_failure_names_dataset_without_replacing_accepted_publication(tmp_path,monkeypatch,stage):
+    name="twse_api_exchangereport_mi_margn"
+    pl.DataFrame({"x":["a"]}).write_parquet(tmp_path/(name+".parquet"))
+    root=tmp_path/"receipts";phase=publication.PUBLICATION_PHASES["preopen_all"]
+    success=root/phase.name/"latest.json";success.parent.mkdir(parents=True);success.write_text('{"status":"ok"}')
+    def broken(*_):
+        raise ValueError("private transport detail")
+    monkeypatch.setattr(publication,"_dataset_fingerprint",broken)
+    with pytest.raises(ValueError,match="private transport detail"):
+        publication._observed_file_hashes(tmp_path,[name],receipt_root=root,phase=phase,
+                                         started=datetime.now(TAIPEI),stage=stage)
+    proof=json.loads((success.parent/"latest_failure.json").read_bytes())
+    assert proof["accepted"] is False and (proof["dataset"],proof["error_type"],proof["stage"])==(name,"ValueError",stage)
+    assert "private transport detail" not in str(proof) and json.loads(success.read_bytes())=={"status":"ok"}
+    failed,=(success.parent/"failed_attempts").glob("*.json");assert json.loads(failed.read_bytes())==proof
 
 
 def test_content_change_comparison_ignores_parquet_serialization_size() -> None:
@@ -829,7 +1019,7 @@ def test_0830_audit_cache_invalidates_on_rule_receipt_or_shared_panel_code_chang
 
 def test_0830_reuses_completed_session_only_for_exact_source_revision() -> None:
     datasets = {
-        name: {"applied_version": f"v-{index}"}
+        name: {"applied_version": f"v-{index}", "observed_version": f"v-{index}"}
         for index, name in enumerate(DEFAULT_DATASETS)
     }
     event = {
@@ -842,6 +1032,7 @@ def test_0830_reuses_completed_session_only_for_exact_source_revision() -> None:
         "blocking_unapplied_event_count": 0,
         "updated_at_taipei": datetime.now(TAIPEI).isoformat(),
         "datasets": datasets,
+        "registry": [{"dataset": name} for name in datasets],
     }
     candidate = {
         "status": "ok",
@@ -870,6 +1061,18 @@ def test_0830_reuses_completed_session_only_for_exact_source_revision() -> None:
         event_receipt=event,
         dependency_sha256="same",
     )
+    def reuse(flags):
+        return run_tw_public_0830_check._reusable_session_acceptance(
+            {**candidate, "acceptance": flags}, session_date="2026-09-16",
+            expected_latest="2026-09-15", event_receipt=event, dependency_sha256="same")
+
+    flags = dict(candidate["acceptance"])
+    flags["all_registered_sources"] = True
+    assert reuse(flags)
+    assert not reuse({**flags, "all_156_sources": False})
+    assert not reuse({**flags, "all_registered_sources": False})
+    del flags["all_156_sources"]
+    assert reuse(flags)
     event["datasets"][next(iter(datasets))]["applied_version"] = "changed"
     assert not run_tw_public_0830_check._reusable_session_acceptance(
         candidate,
@@ -878,6 +1081,71 @@ def test_0830_reuses_completed_session_only_for_exact_source_revision() -> None:
         event_receipt=event,
         dependency_sha256="same",
     )
+
+
+def test_early_0830_reuse_freezes_only_exact_sources_without_rewriting_acceptance_clock(tmp_path, monkeypatch):
+    owner = run_tw_public_0830_check
+    live = tmp_path / "live"
+    live.mkdir()
+    (tmp_path / "data_tw_public").symlink_to(live)
+    now = datetime(2026, 12, 1, 8, 20, tzinfo=TAIPEI)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+    monkeypatch.setattr(owner, "datetime", Clock)
+    monkeypatch.setattr(owner, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(owner, "_event_monitor_errors", lambda *a, **kw: [])
+    monkeypatch.setattr(owner, "_same_session_accepted", lambda *a, **kw: True)
+    monkeypatch.setattr(owner, "require_exact_session_eligibility", lambda **kw: {})
+    monkeypatch.setattr(owner, "_audit_dependency_state", lambda **kw: {"sha256": "source-proof"})
+    durable = tmp_path / "latest.json"
+    event_path = tmp_path / "events.json"
+    event_path.write_text("{}")
+    earlier = now.replace(hour=7, minute=59).isoformat()
+    original = {"status": "ok", "completed_at_taipei": earlier, "steps": [{"step": "strict"}]}
+    monkeypatch.setattr(owner, "_accepted_session_candidates", lambda *a: iter([original]))
+    matched = []
+    def exactly(_candidate, **params):
+        with (tmp_path / ".locks/tw-public-refresh.lock").open("a+") as writer:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(writer.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with opening_revision.opening_revision_gate_path(live).open("a+") as writer:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(writer.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        matched.append(params["dependency_sha256"])
+        return params["dependency_sha256"] == "source-proof"
+    monkeypatch.setattr(owner, "_reusable_session_acceptance", exactly)
+    args = dict(config=tmp_path/"config", live_root=live, event_path=event_path, receipt_path=durable,
+                started=now, expected_latest="2026-11-30")
+    gate = opening_revision.opening_revision_gate_path(live)
+    gate.parent.mkdir()
+    with gate.open("a+") as writer:
+        fcntl.flock(writer.fileno(), fcntl.LOCK_EX)
+        assert owner._try_reuse_accepted_preopen(**args) is None
+    assert matched == [] and not durable.exists()
+    assert not opening_revision.active_opening_revision_freeze(live, observed=now)
+    accepted = owner._try_reuse_accepted_preopen(**args)
+    assert matched == ["source-proof"]
+    assert accepted["completed_at_taipei"] == earlier
+    assert accepted["opening_revision_freeze"]["session_date"] == "2026-12-01"
+    assert accepted["opening_revision_freeze"]["defer_apply_until_taipei"] == "2026-12-01T09:05:00+08:00"
+    assert json.loads(durable.read_bytes())["reuse"]["original_completed_at_taipei"] == earlier
+
+
+def test_preopen_receipt_discovery_only_opens_same_session_archive(tmp_path, monkeypatch):
+    owner = run_tw_public_0830_check
+    receipts = tmp_path / "runs"
+    receipts.mkdir()
+    for name in ("20261130T080000000000.json","20261201T072500000000.json","20261201T080000000000.json"):
+        (receipts/name).touch()
+    opened = []
+    def read(path):
+        opened.append(path.name)
+        return {}
+    monkeypatch.setattr(owner, "_json", read)
+    assert len(list(owner._accepted_session_candidates(tmp_path/"latest.json","2026-12-01"))) == 4
+    assert opened == ["latest.json","accepted.json","20261201T080000000000.json","20261201T072500000000.json"]
 
 
 def test_0830_final_revision_rejects_event_applied_after_audit() -> None:
@@ -986,6 +1254,31 @@ def test_0830_explicit_full_rebuild_does_not_admit_incremental_proofs(tmp_path):
     assert "--incremental-tail-days" not in commands[-1]
 
 
+def test_0830_new_stock_universe_invalidates_same_date_feature_projection(tmp_path, monkeypatch):
+    from stockagent.data.tw_public_features import _symbol_universe_receipt
+
+    stocks = tmp_path / "stocks"
+    stocks.mkdir()
+    (tmp_path / "features").mkdir()
+    old_universe = _symbol_universe_receipt(stocks)
+    (tmp_path / "features/tw_public_stock_daily.summary.json").write_text(
+        json.dumps({"symbol_universe_receipt": old_universe}), encoding="utf-8")
+    pl.DataFrame({"date": [date(2026, 11, 16)], "value": [1.0]}).write_parquet(
+        stocks / "2330_features.parquet")
+    monkeypatch.setattr(run_tw_public_0830_check, "_derived_data_dates",
+                        lambda _: {key: "2026-11-16" for key in (
+                            "corporate_action_reference", "stock_panel",
+                            "corporate_action_entitlements", "public_features")})
+    monkeypatch.setattr(run_tw_public_0830_check, "_receipt_dependency_errors",
+                        lambda *args, **kwargs: [])
+    monkeypatch.setattr(run_tw_public_0830_check, "_taipei_receipt_date",
+                        lambda _: "2026-11-17")
+    status = run_tw_public_0830_check._derived_data_status(
+        tmp_path, expected_latest="2026-11-16", session_date="2026-11-17")
+    assert not status["current"]
+    assert "symbol universe receipt differs from current stock panel" in status["errors"]["public_features"]
+
+
 def test_0830_detects_same_date_source_content_revision(tmp_path: Path) -> None:
     source = tmp_path / "tdcc_shareholding_distribution.parquet"
     source.write_bytes(b"old")
@@ -1022,6 +1315,31 @@ def test_0830_detects_same_date_source_content_revision(tmp_path: Path) -> None:
     assert errors == ["source_receipts: sha256 mismatch tdcc_shareholding_distribution.parquet"]
 
 
+def test_feature_gate_ignores_archive_revision_only_under_exact_loaded_reader(tmp_path):
+    from stockagent.data.tw_public_features import _LOADED_FEATURE_IMPLEMENTATION_SHA256
+
+    archive = tmp_path / "mops_etf_quarterly_filing_holdings.parquet"
+    model_input = tmp_path / "twse_daily_ohlcv.parquet"
+    archive.write_bytes(b"new")
+    model_input.write_bytes(b"old")
+    summary = tmp_path / "tw_public_stock_daily.summary.json"
+    body = {"feature_implementation_sha256": _LOADED_FEATURE_IMPLEMENTATION_SHA256,
+            "source_receipts": [{"name": path.name, "size": 3, "sha256": hashlib.sha256(b"old").hexdigest()}
+                                for path in (archive, model_input)]}
+
+    def check(**options):
+        summary.write_text(json.dumps(body), encoding="utf-8")
+        return run_tw_public_0830_check._receipt_dependency_errors(
+            summary, live_root=tmp_path, keys=("source_receipts",), **options)
+
+    assert check(model_feature_inputs_only=True) == []
+    assert check() == [f"source_receipts: sha256 mismatch {archive.name}"]
+    model_input.write_bytes(b"new")
+    assert check(model_feature_inputs_only=True) == [f"source_receipts: sha256 mismatch {model_input.name}"]
+    body["feature_implementation_sha256"] = "0" * 64
+    assert len(check(model_feature_inputs_only=True)) == 2
+
+
 def test_0830_verifies_release_semantics_not_parquet_file_size(tmp_path: Path) -> None:
     import polars as pl
 
@@ -1056,6 +1374,29 @@ def test_0830_verifies_release_semantics_not_parquet_file_size(tmp_path: Path) -
     ]
 
 
+def test_semantic_receipt_names_logical_source_after_working_promotion(tmp_path, monkeypatch):
+    import pyarrow as pa
+    from stockagent.data.partitioned_parquet import resolve_source
+    from stockagent.data.tw_public_features import _release_feature_content_receipt
+    from stockagent.data.working_parquet import store_table
+
+    monkeypatch.setattr('stockagent.data_sync.cache_capacity.acquisition_dispatch_status',
+                        lambda *args, **kwargs: {'state': 'admitted'})
+    path = tmp_path / "cbc_fx_reserve_release_vintages.parquet"
+    row = {"period": "2026-07", "published_on": "2026-08-05",
+           "metric": "fx_reserve_usd_100m", "value": 5987.0,
+           "value_evidence": "official_release_headline", "html_sha256": "a" * 64}
+    pl.DataFrame([row]).write_parquet(path)
+    store_table(path, pa.Table.from_pylist([{**row, "value": 5990.0}]),
+                source_identity={"provider": "test"})
+    receipt = _release_feature_content_receipt(resolve_source(path))
+    assert receipt["name"] == path.name
+    summary = tmp_path / "feature.summary.json"
+    summary.write_text(json.dumps({"source_receipts": [receipt]}), encoding="utf-8")
+    assert run_tw_public_0830_check._receipt_dependency_errors(
+        summary, live_root=tmp_path, keys=("source_receipts",)) == []
+
+
 def test_0830_verifies_actual_session_calendar_semantics(tmp_path: Path) -> None:
     from stockagent.data.tw_public_features import _session_calendar_content_receipt
 
@@ -1086,6 +1427,101 @@ def test_0830_verifies_actual_session_calendar_semantics(tmp_path: Path) -> None
 
     source.write_text("{bad json", encoding="utf-8")
     assert check() == ["source_receipts: semantic schema mismatch twse_taiex_ohlc.summary.json"]
+
+
+def test_0830_accepts_only_exact_partitioned_source_lineage(tmp_path: Path, monkeypatch) -> None:
+    import pyarrow as pa
+    from stockagent.data import partitioned_parquet as parts
+    from stockagent.data.tw_public_features import _file_content_receipt
+    from stockagent.data_sync import cache_capacity
+
+    controls = tmp_path / "capacity-controls"
+    controls.mkdir()
+    monkeypatch.setattr(cache_capacity, "CONTROL_ROOT", controls)
+    monkeypatch.setattr(cache_capacity, "_admit_backing_volume", lambda *_: {})
+    source = tmp_path / "official.parquet"
+
+    def publish(value: int) -> None:
+        table = pa.table({"date": pa.array([date(2026, 11, 13)], type=pa.date32()),
+                          "value": pa.array([value], type=pa.int64())})
+        parts.write_partitioned_table(table, source, source_identity={"fixture": value})
+
+    publish(1)
+    receipt = _file_content_receipt(source)
+    assert receipt["basis"] == "explicit_parquet_byte_lineage_v1"
+    assert not source.exists()  # Logical file is represented by a manifest.
+    summary = tmp_path / "feature.summary.json"
+
+    def check(rows):
+        summary.write_text(json.dumps({"source_receipts": rows}), encoding="utf-8")
+        return run_tw_public_0830_check._receipt_dependency_errors(
+            summary, live_root=tmp_path, keys=("source_receipts",))
+
+    assert check([receipt]) == []
+    changed_claim = {**receipt, "source": {**receipt["source"], "rows": 999}}
+    assert check([receipt, changed_claim]) == ["source_receipts: lineage mismatch official.parquet"]
+    assert check([{**receipt, "sha256": "0" * 64}]) == ["source_receipts: invalid partition lineage receipt"]
+    publish(2)
+    assert check([receipt]) == ["source_receipts: lineage mismatch official.parquet"]
+
+
+def test_0830_partition_lineage_cannot_relabel_another_key_or_nested_path(tmp_path: Path) -> None:
+    source = {"contract": "parquet_byte_lineage_v1", "kind": "partitioned"}
+    receipt = {"name": "nested/official.parquet", "size": 1,
+               "basis": "explicit_parquet_byte_lineage_v1", "source": source}
+    summary = tmp_path / "feature.summary.json"
+    summary.write_text(json.dumps({"source_receipts": [receipt]}), encoding="utf-8")
+    errors = run_tw_public_0830_check._receipt_dependency_errors(
+        summary, live_root=tmp_path, keys=("source_receipts",))
+    assert errors == ["source_receipts: unsupported receipt basis explicit_parquet_byte_lineage_v1: official.parquet"]
+
+
+def test_0830_accepts_only_named_calendar_and_lifecycle_lineage_keys(tmp_path, monkeypatch):
+    import pyarrow as pa
+    from stockagent.data.partitioned_parquet import write_partitioned_table
+    from stockagent.data.tw_public_features import _file_content_receipt
+    from stockagent.data_sync import cache_capacity
+
+    controls = tmp_path / "capacity-controls"
+    controls.mkdir()
+    monkeypatch.setattr(cache_capacity, "CONTROL_ROOT", controls)
+    monkeypatch.setattr(cache_capacity, "_admit_backing_volume", lambda *_: {})
+    calendar = tmp_path / "twse_taiex_ohlc.parquet"
+    lifecycle = tmp_path / "twse_delisted_company.parquet"
+    for path in (calendar, lifecycle):
+        write_partitioned_table(pa.table({"date": pa.array([date(2026, 11, 16)], type=pa.date32()),
+                                          "value": [1]}),
+                                path, source_identity={"fixture": path.name})
+    summary = tmp_path / "feature.summary.json"
+    summary.write_text(json.dumps({
+        "session_calendar_receipt": _file_content_receipt(calendar),
+        "lifecycle_source_receipts": [_file_content_receipt(lifecycle)],
+    }), encoding="utf-8")
+    assert run_tw_public_0830_check._receipt_dependency_errors(
+        summary, live_root=tmp_path,
+        keys=("session_calendar_receipt", "lifecycle_source_receipts")) == []
+
+
+def test_0830_accepts_exact_cbc_supplemental_lineage_only(tmp_path: Path, monkeypatch) -> None:
+    import pyarrow as pa
+    from stockagent.data.partitioned_parquet import write_partitioned_table
+    from stockagent.data.tw_public_features import _file_content_receipt
+    from stockagent.data_sync import cache_capacity
+
+    controls = tmp_path / "capacity-controls"
+    controls.mkdir()
+    monkeypatch.setattr(cache_capacity, "CONTROL_ROOT", controls)
+    monkeypatch.setattr(cache_capacity, "_admit_backing_volume", lambda *_: {})
+    source = tmp_path / "supplemental" / "cbc_overnight_official_pages.parquet"
+    source.parent.mkdir()
+    write_partitioned_table(pa.table({"date": pa.array([date(2026, 11, 16)], type=pa.date32()),
+                                      "value": [1]}),
+                            source, source_identity={"fixture": True})
+    receipt = {**_file_content_receipt(source), "name": "supplemental/" + source.name}
+    summary = tmp_path / "feature.summary.json"
+    summary.write_text(json.dumps({"source_receipts": [receipt]}), encoding="utf-8")
+    assert run_tw_public_0830_check._receipt_dependency_errors(
+        summary, live_root=tmp_path, keys=("source_receipts",)) == []
 
 
 @pytest.mark.parametrize("misuse", ["other_file", "other_key", "nested_path"])
@@ -1141,6 +1577,7 @@ def test_0830_reuses_hash_bound_entitlements_without_timestamp_refresh(
     tmp_path: Path,
 ) -> None:
     import polars as pl
+    from stockagent.data.tw_public_features import _symbol_universe_receipt
 
     live_root = tmp_path / "live"
     stock_root = live_root / "stocks"
@@ -1208,7 +1645,9 @@ def test_0830_reuses_hash_bound_entitlements_without_timestamp_refresh(
         encoding="utf-8",
     )
     (feature_root / "tw_public_stock_daily.summary.json").write_text(
-        json.dumps({"source_receipts": []}), encoding="utf-8"
+        json.dumps({"source_receipts": [],
+                    "symbol_universe_receipt": _symbol_universe_receipt(stock_root)}),
+        encoding="utf-8",
     )
 
     status = run_tw_public_0830_check._derived_data_status(
@@ -1605,6 +2044,39 @@ def test_source_event_registry_covers_all_official_datasets() -> None:
     assert len(rows) == len(DEFAULT_DATASETS)
     assert {row["dataset"] for row in rows} == set(DEFAULT_DATASETS)
     assert {row["interval_seconds"] for row in rows} == {60.0, 300.0, 900.0}
+
+
+def test_preopen_requires_exact_published_registered_and_observed_source_names(monkeypatch):
+    required=frozenset(("A","B"));gate=run_tw_public_0830_check
+    monkeypatch.setattr(gate,"_accepted_source_names",lambda:required)
+    now=datetime.now(TAIPEI)
+    pub={"selected_datasets":["B","A"],"selected_dataset_count":2}
+    def publication(names):
+        return gate._publication_errors({**pub,"selected_datasets":names},session_date=now.date().isoformat(),expected_latest="2026-11-27")
+    tag="preopen publication does not cover all registered datasets"
+    assert tag not in publication(["B","A"])
+    for substituted in (["A","C"],["B","B"],None):assert tag in publication(substituted)
+    ev={"updated_at_taipei":now.isoformat(),"registry":[{"dataset":"B"},{"dataset":"A"}],
+        "datasets":{n:{"observed_version":"source"} for n in required}}
+    assert not {"registered_dataset_names","observed_dataset_names"}.intersection(gate._event_monitor_errors(ev,observed=now))
+    assert "registered_dataset_names" in gate._event_monitor_errors({**ev,"registry":[{"dataset":"A"}]*2},observed=now)
+    assert "observed_dataset_names" in gate._event_monitor_errors({**ev,"datasets":{"A":{"observed_version":"a"},"B":{}}},observed=now)
+
+
+def test_pure_registry_addition_only_probes_new_sources_and_never_trusts_unregistered_rows(tmp_path):
+    from types import SimpleNamespace
+    args=SimpleNamespace(fast_interval_seconds=60.,medium_interval_seconds=300.,slow_interval_seconds=900.)
+    prior=list(DEFAULT_DATASETS.values())[:3];fresh=list(DEFAULT_DATASETS.values())[3]
+    original=source_events._new_state(prior,args)
+    row={"observed_version":"receipt","next_probe_at_taipei":"2026-11-30T08:48:00+08:00"}
+    original["datasets"]={s.name:row.copy() for s in [*prior,fresh]}
+    path=tmp_path/"state.json";path.write_text(json.dumps(original))
+    result=source_events._load_state(path,[*prior,fresh],args)
+    assert all(result["datasets"][s.name]==row for s in prior)
+    assert result["datasets"][fresh.name]=={}
+    original["registry_sha256"]="0"*64;path.write_text(json.dumps(original))
+    uncertain=source_events._load_state(path,[*prior,fresh],args)
+    assert all("next_probe_at_taipei" not in r for r in uncertain["datasets"].values())
 
 
 def test_source_event_prioritizes_five_second_close_detection() -> None:
@@ -2353,8 +2825,8 @@ def test_0830_acceptance_uses_bounded_timer_retries() -> None:
     assert "09:15:00 Asia/Taipei" in timer
     assert "ExecStartPost" not in service
     assert "Nice=0" in service
-    assert "CPUWeight=5000" in service
-    assert "IOWeight=5000" in service
+    assert "CPUWeight=10000" in service
+    assert "IOWeight=10000" in service
     assert "MemoryHigh=infinity" in service
     assert "MemoryMax=infinity" in service
     assert "OOMScoreAdjust=-250" in service
@@ -2579,6 +3051,7 @@ def test_final_preopen_gate_rejects_legacy_materialized_snapshot_receipt() -> No
 
 def test_final_preopen_gate_rejects_unapplied_public_source_event() -> None:
     observed = datetime(2026, 8, 17, 8, 59, tzinfo=TAIPEI)
+    changed_name = next(iter(DEFAULT_DATASETS))
     event = {
         "status": "ok",
         "coverage_complete": True,
@@ -2588,6 +3061,9 @@ def test_final_preopen_gate_rejects_unapplied_public_source_event() -> None:
         "failed_probe_count": 0,
         "unapplied_event_count": 1,
         "updated_at_taipei": "2026-08-17T08:58:30+08:00",
+        "registry": [{"dataset": name} for name in DEFAULT_DATASETS],
+        "datasets": {name: {"observed_version": "v2" if name == changed_name else "v1",
+                            "applied_version": "v1"} for name in DEFAULT_DATASETS},
     }
     result = evaluate_readiness(
         observed=observed,
@@ -2609,6 +3085,9 @@ def test_final_preopen_gate_rejects_unapplied_public_source_event() -> None:
     event["blocking_unapplied_event_count"] = 0
     event["opening_apply_deferred"] = True
     event["opening_apply_deferred_count"] = 1
+    event["opening_apply_deferred_datasets"] = [changed_name]
+    event["opening_revision_frozen_at_taipei"] = "2026-08-17T08:26:30+08:00"
+    event["opening_apply_deferred_until_taipei"] = "2026-08-17T09:05:00+08:00"
     deferred = evaluate_readiness(
         observed=observed,
         strict_after=datetime(2026, 8, 17, 8, 57, tzinfo=TAIPEI).time(),
@@ -2629,6 +3108,9 @@ def test_final_preopen_gate_rejects_unapplied_public_source_event() -> None:
 
     event.pop("blocking_unapplied_event_count")
     event["unapplied_event_count"] = 0
+    event["datasets"][changed_name]["applied_version"] = "v2"
+    event.update(opening_apply_deferred=False, opening_apply_deferred_count=0,
+                 opening_apply_deferred_datasets=[])
     healthy = evaluate_readiness(
         observed=observed,
         strict_after=datetime(2026, 8, 17, 8, 57, tzinfo=TAIPEI).time(),

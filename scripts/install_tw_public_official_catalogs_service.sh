@@ -9,16 +9,21 @@ if (( EUID != 0 )); then
   exit 2
 fi
 
-rendered_service="$(mktemp --suffix=.service)"
-rendered_timer="$(mktemp --suffix=.timer)"
-trap 'rm -- "$rendered_service" "$rendered_timer"' EXIT
+rendered_dir="$(mktemp -d)"
+trap 'rm -r -- "$rendered_dir"' EXIT
+install -d -m 0700 "$repo_root/artifacts/data_refresh/tw_public/etf-filings/financial-statements" \
+  "$repo_root/artifacts/data_refresh/tw_public/etf-filings/association-quarterly" \
+  "$repo_root/artifacts/data_refresh/tw_public/rate-limits"
 escaped_repo_root="$(printf '%s' "$repo_root" | sed 's/[&|\\]/\\&/g')"
-sed "s|__REPO_ROOT__|$escaped_repo_root|g" \
-  "$repo_root/deploy/systemd/$service_name.in" > "$rendered_service"
-cp "$repo_root/deploy/systemd/$timer_name.in" "$rendered_timer"
-systemd-analyze verify "$rendered_service" "$rendered_timer"
-install -m 0644 "$rendered_service" "/etc/systemd/system/$service_name"
-install -m 0644 "$rendered_timer" "/etc/systemd/system/$timer_name"
+units=("$service_name" "$timer_name" stockagent-tw-etf-financial-statements.service stockagent-tw-public-etf-history.service stockagent-tw-public-etf-history.timer)
+for unit in "${units[@]}"; do
+  sed "s|__REPO_ROOT__|$escaped_repo_root|g" \
+    "$repo_root/deploy/systemd/$unit.in" > "$rendered_dir/$unit"
+done
+systemd-analyze verify "$rendered_dir/"*.service "$rendered_dir/"*.timer
+for unit in "${units[@]}"; do
+  install -m 0644 "$rendered_dir/$unit" "/etc/systemd/system/$unit"
+done
 systemctl daemon-reload
-systemctl enable --now "$timer_name"
+systemctl enable --now "$timer_name" stockagent-tw-public-etf-history.timer
 echo "[tw-public-catalogs] timer=$timer_name state=$(systemctl is-active "$timer_name")"

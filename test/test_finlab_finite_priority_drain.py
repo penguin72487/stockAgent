@@ -55,6 +55,17 @@ def test_drain_never_treats_busy_lock_as_a_completed_pass():
     assert result['attempted'] == 0
 
 
+def test_futures_drain_yields_per_pass_after_four_requests_even_below_day_limit():
+    grouped = {**_pass(12, successful=8), 'futures_workspace_only': True,
+               'futures_priority_sdk_requests': 4, 'futures_priority_sdk_range_requests': 3,
+               'futures_priority_grouped_partition_days': 11}
+    responses = iter([(0, grouped), (0, {**_pass(0), 'futures_workspace_only': True})])
+    code, result = drain(2, futures_workspace_only=True, run_batch=lambda: next(responses),
+                         owner_digest=lambda: 'stable')
+    assert code == 0 and result['passes'] == 2 and result['attempted'] == 12
+    assert result['futures_sdk_requests'] == 4 and result['futures_grouped_partition_days'] == 11
+
+
 def test_drain_retries_the_shared_account_lock_when_capacity_wait_is_enabled():
     responses = iter([(0, {'state': 'account_sync_active'}),
                       (0, _pass(0, kind='tw_tick'))])

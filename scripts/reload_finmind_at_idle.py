@@ -25,6 +25,28 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+
+def argument_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--acceptance", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--wait-seconds", type=int, default=300)
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument('--owner', choices=('complement', 'sponsor', 'free'), default='complement',
+                        help='Original queue owner; Sponsor permits only its existing nonreactive idle window')
+    parser.add_argument('--allow-preparation-boundary', action='store_true',
+                        help='Also permit a frozen, zero-claim preparation boundary; never interrupts an HTTP batch')
+    parser.add_argument('--allow-reserve-boundary', action='store_true',
+                        help='Also permit an exactly frozen, zero-claim incremental-reserve waiter')
+    parser.add_argument('--allow-canonical-graceful-stop', action='store_true',
+                        help='Allow the canonical KeyboardInterrupt handler at a frozen zero-request boundary')
+    return parser
+
+
+# Parse/help before loading provider/Arrow modules. Help never needs a queue,
+# source filesystem or provider runtime, even on a heavily loaded host.
+_COMMAND_LINE = argument_parser().parse_args() if __name__ == '__main__' else None
+
 from downloader.artifact_io import atomic_write_json
 from downloader.finmind_queue_indexes import (STATUS_INDEX, ETA_WORK_INDEX, ETA_RECENT_INDEX,
                                              eta_work_index, eta_recent_index)
@@ -41,6 +63,7 @@ PUBLICATION_MEASUREMENT = 'finmind_bounded_json_publication_pipeline_v1'
 PRODUCT_VERIFICATION_ACCEPTANCE = 'finmind_finite_product_query_semantics_v1'
 PROVIDER_QUERY_ACCEPTANCE = 'canonical_provider_priority_semantics_v1'
 CAPACITY_RESUME_ACCEPTANCE = 'finmind_capacity_resume_semantics_v1'
+BATCH_ACCEPTANCE = 'finmind_writer_batch_manifest_semantics_v1'
 
 
 def metadata(path, maximum=4 * 1024**2):
@@ -60,6 +83,21 @@ def identity(unit):
     return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
 
 
+def _thaw_if_present(unit):
+    """A deliberately exited unit has no freezer left to release.
+
+    Preserve real thaw failures. Only a fresh systemd read proving the unit
+    inactive with no main process can resolve the harmless disappearance race.
+    This never authorizes a stop, task mutation, or another restart.
+    """
+    try:
+        subprocess.run(['systemctl', 'thaw', unit], check=True, timeout=5)
+    except subprocess.CalledProcessError:
+        observed = identity(unit)
+        if observed.get('ActiveState') not in {'inactive', 'failed'} or observed.get('MainPID') != '0':
+            raise
+
+
 def preparation_stack(threads):
     """Only owner preparation outside a live batch; never infer from stale UI."""
     main = next((row for row in threads if row.get('thread_name') == 'MainThread'), None)
@@ -70,8 +108,14 @@ def preparation_stack(threads):
                 str(frame.get('filename', '')).endswith('/downloader/download_finmind_complement.py')
                 for frame in frames)
     names = {frame.get('name') for frame in frames}
-    prohibited = {'run_batch', '_fetch', '_request_independent', '_request', '_store', '_save_result'}
-    return bool(owner and names.intersection({'_populate', 'audit_completed_batch', '_status'})
+    capacity_wait = ('_background_transient_capacity' in names and any(
+        frame.get('name') == 'main' and str(frame.get('filename', '')).endswith(
+            '/downloader/download_finmind_complement.py') for frame in frames))
+    prohibited = {'run_batch', '_fetch', '_fetch_rows', '_request_independent', '_request',
+                  'fetch_history', 'fetch', '_store', '_publish_receipt', '_save_result', '_save_failure'}
+    return bool((capacity_wait or owner and names.intersection({'_populate', 'audit_completed_batch', '_status',
+                                             'reconcile_worker_corrections', 'apply_worker_corrections',
+                                             '_background_transient_capacity'}))
                 and not any(frame.get('name') in prohibited
                             for thread in threads for frame in thread.get('frames', [])))
 
@@ -94,6 +138,26 @@ def _stacks(pid):
                             capture_output=True, text=True, check=True, timeout=5)
     # py-spy never requests locals, bodies, tokens or HTTP URLs.
     return json.loads(result.stdout)
+
+
+def _holds_owner_lock(pid, lock):
+    expected = lock.stat()
+    process = Path('/proc')/str(pid)
+    for descriptor in (process/'fd').iterdir():
+        try:
+            if os.readlink(descriptor) != str(lock):
+                continue
+            info = descriptor.stat()
+            if (info.st_dev, info.st_ino) != (expected.st_dev, expected.st_ino):
+                continue
+            for line in (process/'fdinfo'/descriptor.name).read_text().splitlines():
+                fields = line.split()
+                if (len(fields) >= 6 and fields[0] == 'lock:'
+                        and fields[2:6] == ['FLOCK', 'ADVISORY', 'WRITE', str(pid)]):
+                    return True
+        except FileNotFoundError:
+            continue
+    return False
 
 
 def reserve_wait_stack(threads, owner):
@@ -144,7 +208,7 @@ def reserve_boundary(root, before, owner):
         yield proof
     finally:
         if frozen:
-            subprocess.run(['systemctl', 'thaw', unit], check=True, timeout=5)
+            _thaw_if_present(unit)
 
 
 @contextmanager
@@ -183,10 +247,10 @@ def preparation_boundary(root, before):
         yield proof
     finally:
         if frozen:
-            subprocess.run(['systemctl', 'thaw', UNIT], check=True, timeout=5)
+            _thaw_if_present(UNIT)
 
 
-def idle_proof(root, now, *, allow_disk_guard=False):
+def idle_proof(root, now, *, allow_disk_guard=False, free_owner_pid=None):
     status, waiting = metadata(root / "status.json"), metadata(root / "worker_status.json", 8192)
     reason = waiting.get("reason")
     # Complement's completed-cycle wait has no wake_if. Only quota-reserve
@@ -194,6 +258,8 @@ def idle_proof(root, now, *, allow_disk_guard=False):
     # genuine drained wait, but authorize it only while the canonical calendar
     # gate is still in force. Never create an artificial idle window.
     nonreactive = reason in {"batch_complete", "current_queue"} or (
+        free_owner_pid is not None and reason == 'current'
+    ) or (
         allow_disk_guard and reason == "disk_guard"
     ) or (
         reason == "protected_opening" and protected_stock_opening(now)
@@ -205,14 +271,22 @@ def idle_proof(root, now, *, allow_disk_guard=False):
     deadline = datetime.fromisoformat(waiting["next_check_at_utc"])
     if deadline - now < timedelta(seconds=2):
         return None
-    with closing(sqlite3.connect((root / "queue.sqlite3").resolve().as_uri() + "?mode=ro", uri=True, timeout=.2)) as connection:
-        claims = {}
-        for table in ("finmind_object_prefetch_claims", "complement_year_batch_claims"):
-            if connection.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
-                claims[table] = connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-        claims['inflight_tasks'] = connection.execute("SELECT count(*) FROM tasks WHERE state='inflight'").fetchone()[0]
-        if any(claims.values()):
+    claims = {}
+    if free_owner_pid is not None:
+        # Free runs one synchronous cycle under its original flock and has no
+        # queue.sqlite3. Do not create an empty SQL queue to prove it is idle.
+        if reason != 'current' or waiting.get('owner_pid') != free_owner_pid:
             return None
+        if not _holds_owner_lock(free_owner_pid, root/'worker.lock'):
+            return None
+    else:
+        with closing(sqlite3.connect((root / "queue.sqlite3").resolve().as_uri() + "?mode=ro", uri=True, timeout=.2)) as connection:
+            for table in ("finmind_object_prefetch_claims", "complement_year_batch_claims"):
+                if connection.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+                    claims[table] = connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            claims['inflight_tasks'] = connection.execute("SELECT count(*) FROM tasks WHERE state='inflight'").fetchone()[0]
+            if any(claims.values()):
+                return None
     return {"cycle_observed_at_utc": status["observed_at_utc"], "reason": status["state"],
             "deadline": deadline.isoformat(), "claims": claims, "last_task": status.get("last_task")}
 
@@ -260,12 +334,40 @@ def terminate_frozen_preparation(proof):
         status = dict(line.split(':', 1) for line in (Path('/proc') / str(pid) / 'status').read_text().splitlines()
                       if ':' in line)
         bit = 1 << (signal.SIGTERM - 1)
-        if int(status['SigIgn'], 16) & bit or int(status['SigCgt'], 16) & bit:
+        graceful = (proof.get('canonical_keyboard_interrupt_handler') is True
+                    and unit == UNIT and canonical_interrupt_handler())
+        if int(status['SigIgn'], 16) & bit or int(status['SigCgt'], 16) & bit and not graceful:
             raise ValueError('preparation_owner_has_nondefault_sigterm')
         _pidfd_signal(with_pid, signal.SIGTERM)
+        if graceful:
+            subprocess.run(['systemctl', 'thaw', unit], check=True, timeout=5)
+            # Do not let a systemd restart escalate a still-unwinding owner.
+            # This finite wait observes the original kernel process, not a
+            # potentially reused PID. No SIGKILL or active-request replay.
+            if not _pidfd_exited(with_pid, 20):
+                raise ValueError('canonical_owner_did_not_exit_gracefully')
+            return
     finally:
         os.close(with_pid)
     subprocess.run(['systemctl', 'thaw', unit], check=True, timeout=5)
+
+
+def canonical_interrupt_handler():
+    """Only the accepted canonical Complement's simple unwind contract."""
+    import ast
+    source = ast.parse((REPO / 'downloader/download_finmind_complement.py').read_text())
+    handler = next((node for node in source.body if isinstance(node, ast.FunctionDef)
+                    and node.name == '_interrupt_on_sigterm'), None)
+    body = handler.body if handler is not None else []
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+        body = body[1:]
+    return (len(body) == 1 and isinstance(body[0], ast.Raise)
+            and isinstance(body[0].exc, ast.Name) and body[0].exc.id == 'KeyboardInterrupt')
+
+
+def _pidfd_exited(fd, timeout):
+    import select
+    return bool(select.select([fd], [], [], timeout)[0])
 
 
 def _pidfd_call(name, arguments, types):
@@ -300,6 +402,12 @@ def code_matches(accepted):
     hashes = accepted.get("code_sha256", {})
     required = {str(REPO / "downloader/download_finmind_complement.py"),
                 str(REPO / "downloader/finmind_queue_indexes.py")}
+    if accepted.get('measurement_contract') == BATCH_ACCEPTANCE:
+        required.update(str(REPO / name) for name in (
+            'stockagent/data_sync/source_seals.py', 'downloader/download_finmind_free.py',
+            'downloader/download_finmind_sponsor.py', 'downloader/finmind_runtime.py',
+            'downloader/finmind_corrections.py', 'downloader/finmind_working_storage.py',
+            'scripts/reload_finmind_at_idle.py', 'test/test_source_seals.py'))
     if accepted.get('measurement_contract') == CAPACITY_RESUME_ACCEPTANCE:
         required.update(str(REPO / name) for name in (
             'stockagent/data_sync/acquisition_capacity_sampler.py',
@@ -344,6 +452,26 @@ def code_matches(accepted):
 
 def accepted_local_measurement(accepted):
     """Require the local verification appropriate to this exact change."""
+    if accepted.get('measurement_contract') == BATCH_ACCEPTANCE:
+        import xml.etree.ElementTree as ET
+        if (accepted.get('state') != 'finmind_writer_batch_manifest_accepted'
+                or accepted.get('exact_output_parity') is not True
+                or any(accepted.get(key) != 0 for key in ('provider_calls', 'production_queue_mutations', 'source_writes'))):
+            return False
+        try:
+            path = Path(accepted['semantic_junit_path'])
+            if file_sha(path) != accepted['semantic_junit_sha256']:
+                return False
+            cases = ET.parse(path).getroot().findall('.//testcase')
+            required = {'test_all_finmind_writer_receipts_keep_fixed_correction_members',
+                        'test_finmind_indexed_cold_demand_is_scoped_and_reads_fixed_bytes',
+                        'test_free_adoption_uses_completed_cycle_and_its_original_lock',
+                        'test_nonempty_refresh_archives_old_proof_and_repairs_only_after_real_new_receipt',
+                        'test_complement_derived_correction_waits_through_parent_error_then_rebuilds'}
+            return (required <= {case.get('name', '').split('[', 1)[0] for case in cases}
+                    and all(case.find(tag) is None for case in cases for tag in ('failure', 'error', 'skipped')))
+        except (OSError, ValueError, KeyError, TypeError, ET.ParseError):
+            return False
     if accepted.get('measurement_contract') == CAPACITY_RESUME_ACCEPTANCE:
         import xml.etree.ElementTree as ET
         if (accepted.get('state') != 'capacity_resume_semantics_accepted'
@@ -568,29 +696,22 @@ def _owner_readback_timeout(accepted):
 
 
 def _main(argv, resources):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--acceptance", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--wait-seconds", type=int, default=300)
-    parser.add_argument("--apply", action="store_true")
-    parser.add_argument('--owner', choices=('complement', 'sponsor'), default='complement',
-                        help='Original queue owner; Sponsor permits only its existing nonreactive idle window')
-    parser.add_argument('--allow-preparation-boundary', action='store_true',
-                        help='Also permit a frozen, zero-claim preparation boundary; never interrupts an HTTP batch')
-    parser.add_argument('--allow-reserve-boundary', action='store_true',
-                        help='Also permit an exactly frozen, zero-claim incremental-reserve waiter')
-    args = parser.parse_args(argv)
-    root = ROOT if args.owner == 'complement' else REPO / 'data_finmind/sponsor'
-    unit = UNIT if args.owner == 'complement' else 'stockagent-finmind-sponsor.service'
-    if args.owner == 'sponsor' and args.allow_preparation_boundary:
-        parser.error('Sponsor reload requires its natural, drained idle window')
-    if args.output.exists() or not 0 <= args.wait_seconds <= 600:
-        parser.error("new output required; bounded wait must be 0..600 seconds")
+    parser = argument_parser()
+    args = argv if isinstance(argv, argparse.Namespace) else parser.parse_args(argv)
+    root = {'complement': ROOT, 'sponsor': REPO / 'data_finmind/sponsor', 'free': REPO/'data_finmind'}[args.owner]
+    unit = f'stockagent-finmind-{args.owner}.service'
+    if args.owner != 'complement' and args.allow_preparation_boundary:
+        parser.error('this owner requires its natural, drained idle window')
     accepted = metadata(args.acceptance)
+    batch_reload = accepted.get('measurement_contract') == BATCH_ACCEPTANCE
+    if args.output.exists() or not 0 <= args.wait_seconds <= (86400 if batch_reload else 600):
+        parser.error('use a new output and a supported bounded wait')
+    if args.owner == 'free' and (not batch_reload or args.allow_reserve_boundary):
+        parser.error('Free requires verified batch code and a natural idle window')
     source_queue = Path(accepted.get('source_queue', ''))
     if args.owner == 'sponsor':
         manifest = accepted.get('source_manifest', {})
-        if accepted.get('measurement_contract') == PROVIDER_QUERY_ACCEPTANCE:
+        if accepted.get('measurement_contract') == PROVIDER_QUERY_ACCEPTANCE or batch_reload:
             pass  # Exact semantic evidence and code hashes are checked below for this owner root.
         elif (accepted.get('measurement_contract') in ETA_MEASUREMENTS
                 and 'data/sponsor/queue.sqlite3' in manifest.get('files', {})):
@@ -600,9 +721,11 @@ def _main(argv, resources):
     output_proof = (accepted.get('source_state_preserved') is True
                     if accepted.get('measurement_contract') == CAPACITY_RESUME_ACCEPTANCE
                     else accepted.get('exact_output_parity') is True)
+    same_source = (accepted.get('source_owner_lock') == str(root/'worker.lock')
+                   if args.owner == 'free' else source_queue.resolve() == (root/'queue.sqlite3').resolve())
     if (not output_proof or not accepted.get("code_stable")
             or not accepted_local_measurement(accepted)
-            or source_queue.resolve() != (root / "queue.sqlite3").resolve()
+            or not same_source
             or not code_matches(accepted)):
         raise ValueError("current_code_not_bound_to_accepted_measurement")
     if accepted.get('measurement_contract') == PUBLICATION_MEASUREMENT:
@@ -619,11 +742,16 @@ def _main(argv, resources):
     end = time.monotonic() + args.wait_seconds
     proof = None
     allow_disk_guard = (args.owner == 'complement'
-                        and accepted.get('measurement_contract') == CAPACITY_RESUME_ACCEPTANCE)
+                        and (accepted.get('measurement_contract') == CAPACITY_RESUME_ACCEPTANCE or batch_reload))
+    def observe_idle():
+        if args.owner == 'free':
+            process = _preparation_pid(unit, module='downloader.download_finmind_free')
+            return idle_proof(root.resolve(), datetime.now(UTC), free_owner_pid=process) if process else None
+        return idle_proof(root, datetime.now(UTC), **({'allow_disk_guard': True} if allow_disk_guard else {}))
+
     while True:
         try:
-            proof = (idle_proof(root, datetime.now(UTC), allow_disk_guard=True)
-                     if allow_disk_guard else idle_proof(root, datetime.now(UTC)))
+            proof = observe_idle()
             if proof is None and args.apply and args.allow_preparation_boundary:
                 with ExitStack() as attempt:
                     proof = attempt.enter_context(preparation_boundary(root, before))
@@ -638,7 +766,7 @@ def _main(argv, resources):
             proof = None
         if proof or time.monotonic() >= end or not args.apply:
             break
-        time.sleep(.5)
+        time.sleep(2 if batch_reload else .5)
     report = {"schema_version": 1, "observed_at_utc": datetime.now(UTC).isoformat(), "unit": unit,
               "service_before": before, "idle_proof": proof, "apply_requested": args.apply,
               "restart_requested": False, "provider_calls_by_this_command": 0, "source_writes": 0,
@@ -647,14 +775,13 @@ def _main(argv, resources):
         report["state"] = "deferred_no_safe_idle_window" if not proof else "idle_observed_no_action"
         atomic_write_json(args.output, report)
         return 0
-    samples = prior_files(root, proof["last_task"])
+    samples = [] if args.owner == 'free' else prior_files(root, proof['last_task'])
     report["sampled_prior_files"] = samples
     # The short batch-complete sleep is non-reactive. Check the exact same
     # service generation and remaining deadline immediately before dispatch.
     frozen = proof.get('mode') in {'frozen_drained_preparation', 'frozen_drained_reserve'}
     if (identity(unit) != before or not code_matches(accepted)
-            or not frozen and ((idle_proof(root, datetime.now(UTC), allow_disk_guard=True)
-                                 if allow_disk_guard else idle_proof(root, datetime.now(UTC))) != proof
+            or not frozen and (observe_idle() != proof
                 or datetime.fromisoformat(proof["deadline"]) - datetime.now(UTC) < timedelta(seconds=1))):
         report["state"] = "deferred_generation_or_deadline_changed"
         atomic_write_json(args.output, report)
@@ -663,9 +790,16 @@ def _main(argv, resources):
     report.update(state="restart_requested", restart_requested=True, restart_at_utc=stamp.isoformat())
     atomic_write_json(args.output, report)  # Retain action evidence even if interrupted.
     if frozen:
+        if args.allow_canonical_graceful_stop:
+            proof['canonical_keyboard_interrupt_handler'] = True
         try:
             terminate_frozen_preparation(proof)
         except ValueError as error:
+            if str(error) == 'canonical_owner_did_not_exit_gracefully':
+                report.update(state='graceful_stop_not_yet_exited', restart_requested=False,
+                              graceful_stop_requested=True, systemd_restart_requested=False)
+                atomic_write_json(args.output, report)
+                return 0
             if str(error) != 'preparation_owner_has_nondefault_sigterm':
                 raise
             # No signal was sent and systemd was not called. Do not leave the
@@ -682,6 +816,20 @@ def _main(argv, resources):
     while time.monotonic() < until:
         after = identity(unit)
         try:
+            if batch_reload:
+                worker = metadata(root/'worker_status.json', 8192)
+                source_sha = accepted['code_sha256'][str(REPO/'stockagent/data_sync/source_seals.py')]
+                process = _preparation_pid(unit, module=f'downloader.download_finmind_{args.owner}')
+                if (after['ActiveState'] == 'active' and after['InvocationID'] != before['InvocationID']
+                        and process is not None and worker.get('owner_pid') == process
+                        and datetime.fromisoformat(worker['observed_at_utc']) >= stamp
+                        and worker.get('loaded_source_seals_sha256') == source_sha):
+                    report.update(state='canonical_owner_schema_and_status_verified', service_after=after,
+                        loaded_source_seals_sha256=source_sha, writer_pid=process,
+                        status_observed_at_utc=worker['observed_at_utc'])
+                    break
+                time.sleep(1)
+                continue
             status = metadata(root / "status.json")
             with closing(sqlite3.connect((root / "queue.sqlite3").resolve().as_uri() + "?mode=ro", uri=True, timeout=.2)) as connection:
                 plan = [row[3] for row in connection.execute("EXPLAIN QUERY PLAN " + AGGREGATE_SQL)]
@@ -718,4 +866,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(_COMMAND_LINE))

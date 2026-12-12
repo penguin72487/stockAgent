@@ -15,8 +15,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
+import tempfile
 
 import polars as pl
+from stockagent.data.polars_io import scan_parquet as scan_source_parquet
+from stockagent.data.working_parquet import source_is_file
+from stockagent.data.partitioned_parquet import ParquetSource
 
 from stockagent.data.tw_mops_publication_timing import _deadline_proxy
 from stockagent.data.tw_public_research_taifex import MARKET_SYMBOL
@@ -55,6 +60,15 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def read_source_frame(path: Path, *, columns=None, date_lookup=None, prune_to_lookup=False):
+    """One complete generation; push the selected source labels into decoding."""
+    with ParquetSource(path) as source:
+        if prune_to_lookup and date_lookup is not None:
+            return (source.scan().filter(pl.col('source_index').is_in(date_lookup['source_index'].implode()))
+                    .collect(engine='streaming'))
+        return pl.from_arrow(source.read(columns=columns))
+
+
 def _verified_source(root: Path, key: str) -> tuple[Path, dict] | None:
     receipts = root / "receipts"
     for receipt_path in receipts.glob("*.json"):
@@ -66,8 +80,13 @@ def _verified_source(root: Path, key: str) -> tuple[Path, dict] | None:
                 or relative.parts[:1] != ("datasets",)):
             raise ValueError(f"unsafe FinLab receipt path for {key}")
         path = root / relative
-        if not path.is_file() or _sha256(path) != receipt.get("sha256"):
+        if not source_is_file(path) or _sha256(path) != receipt.get("sha256"):
             raise ValueError(f"FinLab source missing or hash mismatch: {key}")
+        from stockagent.data.partitioned_parquet import is_partition_manifest
+        if is_partition_manifest(path):
+            from downloader.parquet_integrity import parquet_receipt_error
+            if parquet_receipt_error(root, receipt):
+                raise ValueError(f'FinLab source/member proof mismatch: {key}')
         if receipt.get("publication_time_status") != "not_verified":
             raise ValueError(f"unexpected FinLab publication policy: {key}")
         return path, receipt
@@ -76,7 +95,7 @@ def _verified_source(root: Path, key: str) -> tuple[Path, dict] | None:
 
 def _calendar(base_path: Path) -> list[date]:
     values = (
-        pl.scan_parquet(base_path).select("date").unique().sort("date")
+        scan_source_parquet(base_path).select("date").unique().sort("date")
         .collect(engine="streaming").get_column("date").to_list()
     )
     if not values or len(values) != len(set(values)):
@@ -118,8 +137,7 @@ def _wide_stock(
     defer_collapse: bool = False,
     prune_to_lookup: bool = False,
 ) -> pl.DataFrame:
-    frame = (pl.scan_parquet(path).filter(pl.col("source_index").is_in(date_lookup["source_index"].implode()))
-             .collect(engine="streaming") if prune_to_lookup and date_lookup is not None else pl.read_parquet(path))
+    frame = read_source_frame(path, date_lookup=date_lookup, prune_to_lookup=prune_to_lookup)
     fields = [name for name in frame.columns if name != "source_index"]
     if not fields:
         raise ValueError(f"no stock fields for {feature}")
@@ -151,8 +169,7 @@ def _wide_market(
     keep_invalid_barriers: bool = False,
     prune_to_lookup: bool = False,
 ) -> pl.DataFrame:
-    frame = (pl.scan_parquet(path).filter(pl.col("source_index").is_in(date_lookup["source_index"].implode()))
-             .collect(engine="streaming") if prune_to_lookup and date_lookup is not None else pl.read_parquet(path))
+    frame = read_source_frame(path, date_lookup=date_lookup, prune_to_lookup=prune_to_lookup)
     values = [name for name in frame.columns if name != "source_index" and name.strip()]
     if len(values) != 1:
         raise ValueError(f"expected one market value for {feature}")
@@ -172,7 +189,7 @@ def _wide_market(
 
 
 def _futures_market(path: Path, calendar: list[date]) -> tuple[pl.DataFrame, dict[str, str]]:
-    frame = pl.read_parquet(path)
+    frame = read_source_frame(path)
     fields = sorted(name for name in frame.columns if name != "source_index" and name.strip())
     lookup = _date_lookup(frame.get_column("source_index").to_list(), calendar)
     mapping = {f"twfl_futures_net_oi_{n:03d}_raw": field for n, field in enumerate(fields, 1)}
@@ -187,7 +204,7 @@ def _futures_market(path: Path, calendar: list[date]) -> tuple[pl.DataFrame, dic
 
 
 def _etf_aggregate_market(path: Path, calendar: list[date]) -> tuple[pl.DataFrame, dict[str, str]]:
-    frame = pl.read_parquet(path)
+    frame = read_source_frame(path)
     fields = sorted(name for name in frame.columns if name not in {
         "source_index", "symbol", "date", "key_date", "stock_id",
     } and name.strip())
@@ -209,7 +226,7 @@ def _etf_aggregate_market(path: Path, calendar: list[date]) -> tuple[pl.DataFram
 
 
 def _event_counts(path: Path, feature: str, calendar: list[date], *, precise: bool) -> pl.DataFrame:
-    frame = pl.read_parquet(path, columns=["symbol", "date"])
+    frame = read_source_frame(path, columns=["symbol", "date"])
     lookup = {value: _available_on(value, calendar, event_clock=precise)
               for value in frame.get_column("date").unique().to_list()}
     result = frame.with_columns(
@@ -223,6 +240,34 @@ def _event_counts(path: Path, feature: str, calendar: list[date], *, precise: bo
     )
 
 
+def _publish_year_part(staged: Path, target: Path, previous: Path | None, previous_digest: str | None = None) -> str:
+    """Keep exact, sealed parts shared across successive local research builds."""
+    digest = _sha256(staged)
+    candidates = [target]
+    if previous != target and previous is not None and previous_digest in (None, digest):
+        candidates.append(previous)
+    for candidate in candidates:
+        if candidate is None or not candidate.is_file() or candidate.is_symlink():
+            continue
+        info = candidate.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o222 or info.st_size != staged.stat().st_size
+                or _sha256(candidate) != digest):
+            continue
+        if candidate != target and not (target.exists() and os.path.samefile(candidate, target)):
+            with tempfile.TemporaryDirectory(dir=target.parent) as scratch:
+                alias = Path(scratch) / target.name
+                os.link(candidate, alias, follow_symlinks=False)
+                linked = alias.lstat()
+                if ((linked.st_dev, linked.st_ino, linked.st_size, linked.st_mtime_ns, linked.st_mode)
+                        != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode)):
+                    raise RuntimeError("FinLab year part changed during publication")
+                os.replace(alias, target)
+        return digest
+    staged.chmod(staged.stat().st_mode & 0o555)
+    os.replace(staged, target)
+    return digest
+
+
 def build_finlab_research_overlay(*, finlab_root: Path, base_path: Path, output_path: Path) -> dict:
     finlab_root, base_path, output_path = map(Path, (finlab_root, base_path, output_path))
     if output_path.resolve() == base_path.resolve():
@@ -233,7 +278,8 @@ def build_finlab_research_overlay(*, finlab_root: Path, base_path: Path, output_
     verified_inputs = {key: item for key in eligible_keys
                        if (item := _verified_source(finlab_root, key)) is not None}
     receipt_path = output_path.with_suffix(".finlab_research.json")
-    if output_path.is_file() and receipt_path.is_file():
+    prior = {}
+    if source_is_file(output_path) and source_is_file(receipt_path):
         try:
             prior = json.loads(receipt_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -310,7 +356,7 @@ def build_finlab_research_overlay(*, finlab_root: Path, base_path: Path, output_
         raise ValueError("no verified local FinLab numeric or event research inputs")
     fingerprint = {"contract_version": CONTRACT_VERSION, "base_sha256": base_sha,
                    "sources": sources}
-    base = pl.scan_parquet(base_path)
+    base = scan_source_parquet(base_path)
     base_schema = set(base.collect_schema().names())
     columns = [name for _, _, names in overlays for name in names]
     if len(columns) != len(set(columns)) or set(columns) & base_schema:
@@ -321,17 +367,28 @@ def build_finlab_research_overlay(*, finlab_root: Path, base_path: Path, output_
     parts_root = finlab_root / "normalized" / "builds" / build_id
     parts_root.mkdir(parents=True, exist_ok=True)
     part_paths: list[Path] = []
+    previous_inputs = prior.get("inputs")
+    previous_root = None
+    if isinstance(previous_inputs, dict):
+        previous_id = hashlib.sha256(json.dumps(previous_inputs, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:24]
+        previous_root = parts_root.parent / previous_id
+        if previous_root.is_symlink():
+            raise ValueError("FinLab previous research build is redirected")
+    year_hashes = {}
     for year in sorted({day.year for day in calendar}):
         year_base = base.filter(pl.col("date").dt.year() == year)
         joined = year_base
         for _, path, _ in overlays:
-            same_year = pl.scan_parquet(path).filter(pl.col("date").dt.year() == year)
+            same_year = scan_source_parquet(path).filter(pl.col("date").dt.year() == year)
             joined = joined.join(same_year, on=["date", "symbol"], how="left", validate="m:1")
         part = parts_root / f"part-{year}.parquet"
         part_temp = part.with_suffix(".parquet.tmp")
         try:
             joined.sink_parquet(part_temp, compression="zstd", statistics=True)
-            os.replace(part_temp, part)
+            year_hashes[str(year)] = _publish_year_part(
+                part_temp, part, previous_root / part.name if previous_root else None,
+                prior.get("year_part_sha256", {}).get(str(year)),
+            )
         finally:
             part_temp.unlink(missing_ok=True)
         part_paths.append(part)
@@ -356,7 +413,7 @@ def build_finlab_research_overlay(*, finlab_root: Path, base_path: Path, output_
             current = _verified_source(finlab_root, key)
             if current is None or current[1].get("sha256") != source["sha256"]:
                 raise RuntimeError(f"FinLab source changed during research join: {key}")
-        rows = pl.scan_parquet(temporary).select(pl.len()).collect().item()
+        rows = scan_source_parquet(temporary).select(pl.len()).collect().item()
         expected = base.select(pl.len()).collect().item()
         if rows != expected:
             raise ValueError(f"FinLab research join changed row count: {expected} -> {rows}")
@@ -365,7 +422,7 @@ def build_finlab_research_overlay(*, finlab_root: Path, base_path: Path, output_
         temporary.unlink(missing_ok=True)
     summary = {
         "inputs": fingerprint, "output_path": str(output_path.resolve()),
-        "output_sha256": _sha256(output_path), "rows": rows,
+        "output_sha256": _sha256(output_path), "rows": rows, "year_part_sha256": year_hashes,
         "feature_columns": columns, "futures_field_mapping": future_field_map,
         "etf_aggregate_field_mapping": etf_field_map,
         "research_only": True, "historical_point_in_time": False,

@@ -49,8 +49,6 @@ run_binance_perp_incremental
     steps = [line for line in result.stdout.splitlines() if line.startswith('STEP:')]
     assert len(steps) == 3
     assert all('--lock-timeout-seconds 4321' in line for line in steps)
-    wrapper = Path('scripts/run_registered_data_refresh.sh').read_text()
-    assert wrapper.count('CRYPTO_SOURCE_LOCK_TIMEOUT_SECONDS="${CRYPTO_BACKGROUND_LOCK_WAIT_SECONDS:-21600}"') == 2
 
 
 def test_crypto_source_lock_wait_rejects_invalid_bounds() -> None:
@@ -64,7 +62,8 @@ def test_crypto_source_lock_wait_rejects_invalid_bounds() -> None:
     assert 'CRYPTO_SOURCE_LOCK_TIMEOUT_SECONDS' in result.stderr
 
 
-def test_crypto_only_backfill_reuses_runner_without_yahoo(tmp_path: Path) -> None:
+@pytest.mark.parametrize(('wait_override', 'expected_wait'), [(None, '30'), ('4321', '4321')])
+def test_crypto_only_backfill_reuses_runner_without_yahoo(tmp_path: Path, wait_override, expected_wait) -> None:
     root = Path(__file__).resolve().parents[1]
     (tmp_path / 'scripts').mkdir()
     (tmp_path / 'downloader').mkdir()
@@ -79,13 +78,17 @@ def test_crypto_only_backfill_reuses_runner_without_yahoo(tmp_path: Path) -> Non
         'printf "%s\\n" "$RUN_YAHOO|$CRYPTO_TAIL_ONLY|$CRYPTO_HISTORICAL_FEATURES|$CRYPTO_SOURCE_LOCK_TIMEOUT_SECONDS|$LOCK_FILE|$RUN_ID"\n'
     )
     runner.chmod(0o755)
+    env = {**os.environ, 'BACKFILL_CRYPTO_ONLY': '1'}
+    env.pop('CRYPTO_BACKGROUND_LOCK_WAIT_SECONDS', None)
+    if wait_override is not None:
+        env['CRYPTO_BACKGROUND_LOCK_WAIT_SECONDS'] = wait_override
     result = subprocess.run(
         ['bash', str(tmp_path / 'scripts/run_registered_data_refresh.sh'), 'backfill'],
-        env={**os.environ, 'BACKFILL_CRYPTO_ONLY': '1'},
+        env=env,
         text=True, capture_output=True, check=True,
     )
     fields = result.stdout.strip().split('|')
-    assert fields[:4] == ['0', '0', '1', '21600']
+    assert fields[:4] == ['0', '0', '1', expected_wait]
     assert fields[4].endswith('/registered_backfill_crypto_repair.lock')
     assert fields[5].startswith('registered-backfill-crypto-repair-')
 

@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from dataclasses import asdict, dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -20,6 +20,11 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import source_is_file
 import pyarrow.parquet as pq
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -136,6 +141,10 @@ class DuneCreditsExhausted(RuntimeError):
 
 class DuneSubscriptionBlocked(RuntimeError):
     """The API key's subscription cannot start programmatic executions."""
+
+
+class DuneExecutionUnconfirmed(RuntimeError):
+    """Submission may have been charged, but no matching execution is known."""
 
 
 def parse_args() -> argparse.Namespace:
@@ -274,7 +283,7 @@ def _migrate_legacy_partition(output_dir: Path, partition: Partition) -> None:
     """Adopt pre-stable-ID receipts without redownloading completed queries."""
 
     new_receipt = _receipt_path(output_dir, partition)
-    if new_receipt.is_file():
+    if source_is_file(new_receipt):
         return
     receipt_root = new_receipt.parent
     for candidate in sorted(receipt_root.glob(f"{partition.start.isoformat()}_*.json")):
@@ -291,10 +300,10 @@ def _migrate_legacy_partition(output_dir: Path, partition: Partition) -> None:
             continue
         old_parquet = Path(str(payload.get("parquet_path") or ""))
         new_parquet = _parquet_path(output_dir, partition)
-        if old_parquet.is_file() and old_parquet != new_parquet:
+        if source_is_file(old_parquet) and old_parquet != new_parquet:
             new_parquet.parent.mkdir(parents=True, exist_ok=True)
             os.replace(old_parquet, new_parquet)
-        if not new_parquet.is_file():
+        if not source_is_file(new_parquet):
             continue
         payload["partition_id"] = partition.partition_id
         payload["parquet_path"] = str(new_parquet)
@@ -310,7 +319,7 @@ def _migrate_legacy_partition(output_dir: Path, partition: Partition) -> None:
             / f"{candidate.stem}.json"
         )
         new_state = _execution_state_path(output_dir, partition)
-        if old_state.is_file() and not new_state.is_file():
+        if source_is_file(old_state) and not source_is_file(new_state):
             try:
                 state_payload = json.loads(old_state.read_text(encoding="utf-8"))
                 state_payload["partition_id"] = partition.partition_id
@@ -328,14 +337,14 @@ def _upgrade_partition_lineage(output_dir: Path, partition: Partition) -> None:
 
     receipt_path = _receipt_path(output_dir, partition)
     parquet_path = _parquet_path(output_dir, partition)
-    if not receipt_path.is_file() or not parquet_path.is_file():
+    if not source_is_file(receipt_path) or not source_is_file(parquet_path):
         return
     try:
         schema_names = set(pq.read_schema(parquet_path).names)
     except (OSError, ValueError):
         return
     if "_dune_contract_id" not in schema_names:
-        frame = pl.read_parquet(parquet_path)
+        frame = read_source_parquet(parquet_path)
         frame = frame.with_columns(
             pl.lit(partition.contract.query_id).alias("_dune_contract_id"),
             pl.lit(partition.contract.dune_query_id).alias("_dune_query_id"),
@@ -364,7 +373,7 @@ def _partition_due(
         return True
     receipt_path = _receipt_path(output_dir, partition)
     parquet_path = _parquet_path(output_dir, partition)
-    if not receipt_path.is_file() or not parquet_path.is_file():
+    if not source_is_file(receipt_path) or not source_is_file(parquet_path):
         return True
     try:
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -376,6 +385,8 @@ def _partition_due(
     if (
         receipt.get("status") != "complete"
         or receipt.get("sql_sha256") != partition.contract.sql_sha256
+        or receipt.get("window_start") != partition.start.isoformat()
+        or str(receipt.get("window_end_exclusive") or "") < partition.end.isoformat()
     ):
         return True
     if partition.end < today:
@@ -476,6 +487,10 @@ class DuneClient:
                     raise DuneCreditsExhausted(
                         "Dune returned HTTP 402; no additional executions will be started"
                     ) from exc
+                if exc.code == 401 or (exc.code == 403 and method == "POST" and path == "/sql/execute"):
+                    raise DuneSubscriptionBlocked(
+                        f"Dune denied SQL API access (HTTP {exc.code}); no additional partitions will be submitted"
+                    ) from exc
                 if exc.code == 400 and (
                     "performance tier is not available with your subscription"
                     in detail.lower()
@@ -485,8 +500,12 @@ class DuneClient:
                         "Dune subscription does not permit the requested API execution tier; "
                         "no additional partitions will be submitted"
                     ) from exc
+                if method == "POST" and (exc.code == 408 or exc.code >= 500):
+                    raise DuneExecutionUnconfirmed("Dune submission outcome is unknown") from exc
                 if retryable and attempt < self.max_retries:
                     continue
+                if method == "POST" and exc.code in {400, 401, 403, 404, 405, 422, 429}:
+                    raise
                 raise RuntimeError(f"Dune HTTP {exc.code}: {detail}") from exc
             except (
                 URLError,
@@ -496,6 +515,8 @@ class DuneClient:
                 ConnectionError,
             ) as exc:
                 last_error = exc
+                if method == "POST":
+                    raise DuneExecutionUnconfirmed("Dune submission outcome is unknown") from exc
                 if attempt < self.max_retries:
                     limiter.defer(retry_delay_seconds(attempt, base=self.retry_base))
                     continue
@@ -511,7 +532,7 @@ class DuneClient:
         )
         execution_id = str(payload.get("execution_id") or "").strip()
         if not execution_id:
-            raise RuntimeError(f"Dune execute response lacks execution_id: {payload}")
+            raise DuneExecutionUnconfirmed("Dune execute response lacks execution_id")
         return execution_id
 
     def wait_complete(
@@ -632,26 +653,44 @@ def _run_partition(
     rendered_sql = _render_sql(partition)
     execution_state_path = _execution_state_path(output_dir, partition)
     execution_id = ""
-    if execution_state_path.is_file():
+    execution_binding = {
+        "query_id": contract.query_id,
+        "partition_id": partition.partition_id,
+        "sql_sha256": contract.sql_sha256,
+        "window_start": partition.start.isoformat(),
+        "window_end_exclusive": partition.end.isoformat(),
+    }
+    if source_is_file(execution_state_path):
         try:
             execution_state = json.loads(
                 execution_state_path.read_text(encoding="utf-8")
             )
-            if execution_state.get("sql_sha256") == contract.sql_sha256:
+            state = execution_state.get("status")
+            if state == "submitting":
+                raise DuneExecutionUnconfirmed("Previous Dune submission needs reconciliation")
+            if state == "submitted" and any(execution_state.get(k) != v for k, v in execution_binding.items()):
+                raise DuneExecutionUnconfirmed("Saved Dune execution is not bound to this exact window")
+            if state == "submitted":
                 execution_id = str(execution_state.get("execution_id") or "")
+                if not execution_id:
+                    raise DuneExecutionUnconfirmed("Submitted Dune execution lacks its ID")
         except (OSError, UnicodeError, json.JSONDecodeError):
-            execution_id = ""
+            raise DuneExecutionUnconfirmed("Saved Dune execution state is unreadable")
     if not execution_id:
-        execution_id = client.execute(rendered_sql, contract.performance)
+        intent = {"schema_version": SCHEMA_VERSION, **execution_binding,
+                  "observed_at_utc": datetime.now(UTC).isoformat()}
+        _atomic_json(execution_state_path, {**intent, "status": "submitting"})
+        try:
+            execution_id = client.execute(rendered_sql, contract.performance)
+        except (DuneCreditsExhausted, DuneSubscriptionBlocked, HTTPError):
+            _atomic_json(execution_state_path, {**intent, "status": "rejected"})
+            raise
         _atomic_json(
             execution_state_path,
             {
-                "schema_version": SCHEMA_VERSION,
+                **intent,
                 "status": "submitted",
-                "query_id": contract.query_id,
-                "partition_id": partition.partition_id,
                 "execution_id": execution_id,
-                "sql_sha256": contract.sql_sha256,
                 "submitted_at_utc": datetime.now(UTC).isoformat(),
             },
         )
@@ -724,11 +763,9 @@ def _run_partition(
         execution_state_path,
         {
             "schema_version": SCHEMA_VERSION,
+            **execution_binding,
             "status": "complete",
-            "query_id": contract.query_id,
-            "partition_id": partition.partition_id,
             "execution_id": execution_id,
-            "sql_sha256": contract.sql_sha256,
             "completed_at_utc": retrieved_at.isoformat(),
             "receipt_path": str(receipt_path),
         },
@@ -765,21 +802,18 @@ def main() -> int:
     from stockagent.data_sync.workspace_source_handoff import guard_locked_path, guard_path
     guard_path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    lock_handle = (output_dir / ".download.lock").open("a+")
-    try:
-        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print(
-            f"[dune] another updater owns {output_dir / '.download.lock'}; skip",
-            flush=True,
-        )
-        return 0
-    try:
+    lock_path = output_dir / ".download.lock"
+    with lock_path.open("a+") as lock_handle:
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"[dune] another updater owns {lock_path}; skip", flush=True)
+            return 0
         guard_locked_path(output_dir, lock_handle)
-    except BaseException:
-        lock_handle.close()
-        raise
+        return _run_locked(args, config_path, output_dir, api_key)
 
+
+def _run_locked(args, config_path: Path, output_dir: Path, api_key: str) -> int:
     selected = set(args.queries) if args.queries else None
     contracts = _load_contracts(config_path, selected)
     end = _today(args.end_date)
@@ -810,15 +844,25 @@ def main() -> int:
     )
     results: list[PartitionResult] = []
     stop = threading.Event()
+    account_gate = output_dir / "state" / "account_gate.json"
+    gate_lock = threading.Lock()
+    stop_reason: str | None = None
+    try:
+        previous_gate = json.loads(account_gate.read_text())
+        if datetime.fromisoformat(previous_gate["recheck_after_utc"]) > datetime.now(UTC):
+            stop_reason = previous_gate["status"]
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
 
     def worker(partition: Partition) -> PartitionResult:
+        nonlocal stop_reason
         if stop.is_set():
             return PartitionResult(
                 partition.contract.query_id,
                 partition.partition_id,
-                "not_started",
+                "not_started_subscription" if stop_reason == "blocked_subscription" else "not_started_credits",
                 0,
-                message="stopped after another partition exhausted credits",
+                message="stopped by the existing Dune account gate",
             )
         pulse_stop = threading.Event()
         phase = f"{partition.contract.query_id}:{partition.partition_id}"
@@ -842,6 +886,7 @@ def main() -> int:
                 heartbeat=lambda: progress.heartbeat(phase),
             )
         except DuneCreditsExhausted as exc:
+            stop_reason = "blocked_credits"
             stop.set()
             result = PartitionResult(
                 partition.contract.query_id,
@@ -851,6 +896,7 @@ def main() -> int:
                 message=str(exc),
             )
         except DuneSubscriptionBlocked as exc:
+            stop_reason = "blocked_subscription"
             stop.set()
             result = PartitionResult(
                 partition.contract.query_id,
@@ -858,6 +904,11 @@ def main() -> int:
                 "blocked_subscription",
                 0,
                 message=str(exc),
+            )
+        except DuneExecutionUnconfirmed as exc:
+            result = PartitionResult(
+                partition.contract.query_id, partition.partition_id,
+                "blocked_execution", 0, message=str(exc),
             )
         except Exception as exc:  # each partition remains independently resumable
             result = PartitionResult(
@@ -869,6 +920,13 @@ def main() -> int:
             )
         finally:
             pulse_stop.set()
+            pulse_thread.join()
+        if result.status in {"blocked_credits", "blocked_subscription"}:
+            with gate_lock:
+                observed = datetime.now(UTC)
+                _atomic_json(account_gate, {"status": result.status,
+                    "observed_at_utc": observed.isoformat(),
+                    "recheck_after_utc": (observed + timedelta(hours=6)).isoformat()})
         progress.update(
             f"{partition.contract.query_id}:{partition.partition_id}", result.status
         )
@@ -878,16 +936,17 @@ def main() -> int:
     # tier failures are account-wide and permanent until the plan changes; the
     # old fan-out repeated the same HTTP 400 for every partition.
     remaining = list(due)
-    if remaining:
+    if stop_reason in {"blocked_credits", "blocked_subscription"}:
+        stop.set()
+    elif remaining:
         results.append(worker(remaining.pop(0)))
     if stop.is_set():
         for partition in remaining:
             result = PartitionResult(
                 partition.contract.query_id,
                 partition.partition_id,
-                "not_started_credits" if results[0].status == "blocked_credits" else "not_started_subscription",
-                0,
-                message="not submitted after subscription capability gate",
+                "not_started_subscription" if stop_reason == "blocked_subscription" else "not_started_credits",
+                0, message="waiting for the existing account access gate",
             )
             results.append(result)
             progress.update(
@@ -910,6 +969,7 @@ def main() -> int:
         in {
             "blocked_credits",
             "blocked_subscription",
+            "blocked_execution",
             "not_started",
             "not_started_subscription",
             "not_started_credits",
@@ -934,6 +994,7 @@ def main() -> int:
             item.status in {"blocked_subscription", "not_started_subscription"}
             for item in results
         ),
+        "blocked_execution_partitions": sum(item.status == "blocked_execution" for item in results),
         "rows": sum(item.rows for item in results),
         "results": [
             asdict(item)

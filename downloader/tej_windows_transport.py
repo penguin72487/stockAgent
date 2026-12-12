@@ -21,6 +21,9 @@ from downloader.artifact_io import atomic_write_bytes, atomic_write_json
 
 CONTRACT = 'windows_ready_then_durable_bridge_permit_v1'
 POWERSHELL = '/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe'
+MAX_RELAY_CANDIDATES = 32
+# Each launch retains its own paths and hash, even when no permit was issued.
+MAX_NEGATIVE_PROOF_BYTES = 32 * 1024
 
 
 class UnpermittedWindowsLaunch(RuntimeError):
@@ -33,13 +36,65 @@ def _quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _excel_prelude(context: dict) -> str:
+    """Read-only exact Excel ROT/workbook check, before any source permit."""
+    if (not isinstance(context, dict) or set(context) != {'workbook', 'window'}
+            or not isinstance(context['workbook'], str) or not 0 < len(context['workbook']) <= 1024
+            or '\x00' in context['workbook'] or type(context['window']) is not int or context['window'] <= 0):
+        raise ValueError('Exact Excel workbook/window required')
+    name = _quote(context['workbook'])
+    return ("try{$stockagentExcel=[Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application');"
+            "$stockagentBook=$stockagentExcel.Workbooks.Item("+name+");"
+            "if($null -eq $stockagentBook -or $stockagentBook.Name -cne "+name+
+            " -or $stockagentBook.Windows.Count -ne 1 -or $stockagentBook.Windows.Item(1).Hwnd -ne "
+            +str(context['window'])+"){exit 78};"
+            "$stockagentBook=$null;$stockagentExcel=$null}catch{exit 79};")
+
+
+def _excel_relay_candidates(owned: str) -> list[str]:
+    """Socket presence is only a candidate, never desktop or COM proof."""
+    candidates = [owned]
+    paths = sorted(Path('/run/WSL').glob('*_interop'),
+                   key=lambda p: int(p.name.removesuffix('_interop')) if p.name.removesuffix('_interop').isdigit() else -1,
+                   reverse=True)
+    for path in paths:
+        value = str(path)
+        if re.fullmatch(r'/run/WSL/[0-9]+_interop', value) and value not in candidates and path.is_socket():
+            candidates.append(value)
+    return candidates[:MAX_RELAY_CANDIDATES]
+
+
+def verified_excel_relay(owned: str, windows_session_id: int, context: dict) -> str:
+    """Select a live same-session relay with read-only exact Excel evidence."""
+    if (not re.fullmatch(r'/run/WSL/[0-9]+_interop', owned) or not Path(owned).is_socket()
+            or type(windows_session_id) is not int or windows_session_id <= 0):
+        raise ValueError('Exact owned interactive relay required')
+    command = ("$ErrorActionPreference='Stop';if([Diagnostics.Process]::GetCurrentProcess().SessionId -ne "
+               + str(windows_session_id) + "){exit 77};" + _excel_prelude(context)
+               + "[Console]::Write('owned-excel-ok')")
+    deadline = time.monotonic() + 45
+    for candidate in _excel_relay_candidates(owned):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            result = subprocess.run([POWERSHELL,'-NoProfile','-NonInteractive','-Command',command],
+                env={**os.environ,'WSL_INTEROP':candidate},capture_output=True,timeout=min(8,remaining))
+        except (OSError,subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0 and result.stdout == b'owned-excel-ok':
+            return candidate
+    raise ValueError('No same-session relay can read the exact owned Excel workbook')
+
+
 def _command(command: str, ready: str, permit: str, token: str, digest: str, wait_seconds: float,
-             windows_session_id: int | None = None) -> str:
+             windows_session_id: int | None = None, excel_context: dict | None = None) -> str:
     """The reviewed bridge command is unreachable until the exact permit exists."""
     acknowledgement = json.dumps({'contract':CONTRACT, 'token':token, 'request_sha256':digest}, separators=(',', ':'))
     return (
         "$ErrorActionPreference='Stop';" + ("if([Diagnostics.Process]::GetCurrentProcess().SessionId -ne " +
         str(windows_session_id) + "){exit 77};" if windows_session_id is not None else "") +
+        (_excel_prelude(excel_context) if excel_context is not None else '') +
         "$ready="+_quote(ready)+";$permit="+_quote(permit)+";"
         "$token="+_quote(token)+";$tmp=$ready+'.tmp';"
         "[IO.File]::WriteAllText($tmp,"+_quote(acknowledgement)+",[Text.UTF8Encoding]::new($false));"
@@ -76,7 +131,8 @@ def _stop_unpermitted(process) -> bytes:
 def run_guarded_windows(command: str, *, request: Path, windows_path, timeout: float = 900,
                         readiness_seconds: float = 20,
                         windows_session_id: int | None = None,
-                        interop_socket: str | None = None) -> subprocess.CompletedProcess:
+                        interop_socket: str | None = None,
+                        excel_context: dict | None = None) -> subprocess.CompletedProcess:
     transport_started = time.monotonic()
     request = request.resolve()
     if not re.fullmatch(r'[0-9a-f]{24}-[0-9a-f]{32}\.json', request.name):
@@ -88,6 +144,10 @@ def run_guarded_windows(command: str, *, request: Path, windows_path, timeout: f
     if interop_socket is not None and (windows_session_id is None or
             not re.fullmatch(r'/run/WSL/[0-9]+_interop', interop_socket) or not Path(interop_socket).is_socket()):
         raise ValueError('Exact live interactive WSL relay required')
+    if excel_context is not None:
+        _excel_prelude(excel_context)
+        if interop_socket is None or windows_session_id is None:
+            raise ValueError('Excel preflight requires an owned interactive relay')
     root = request.parent.parent
     digest = hashlib.sha256(request.read_bytes()).hexdigest()
     gates = root/'launches'
@@ -97,7 +157,12 @@ def run_guarded_windows(command: str, *, request: Path, windows_path, timeout: f
     # shell relay. It is a candidate, never considered healthy without an ACK.
     stable = Path('/run/WSL/1_interop')
     environments = [None]
-    if interop_socket is not None:
+    if excel_context is not None:
+        # Every alternative must independently prove the exact Windows
+        # session and Excel workbook BEFORE it can receive the durable permit.
+        environments = [{**os.environ,'WSL_INTEROP':candidate}
+                        for candidate in _excel_relay_candidates(interop_socket)]
+    elif interop_socket is not None:
         environments = [{**os.environ, 'WSL_INTEROP': interop_socket}]
         # A socket and its Linux owner may remain alive even when that WSL
         # relay no longer launches Windows processes. Only try the instance
@@ -117,7 +182,7 @@ def run_guarded_windows(command: str, *, request: Path, windows_path, timeout: f
         ready, permit = gates/(prefix+'.ready.json'), gates/(prefix+'.permit')
         argv = [POWERSHELL, '-NoProfile', '-NonInteractive', '-Command',
                 _command(command, windows_path(ready), windows_path(permit), token, digest,
-                         readiness_seconds+2, windows_session_id)]
+                         readiness_seconds+2, windows_session_id, excel_context)]
         started = time.monotonic()
         process = None
         try:
@@ -126,7 +191,7 @@ def run_guarded_windows(command: str, *, request: Path, windows_path, timeout: f
             # No child was created, and no permit was written.
             pass
         if process is not None:
-            deadline = started+readiness_seconds
+            deadline = min(started+readiness_seconds, transport_started+timeout)
             while time.monotonic() < deadline and process.poll() is None:
                 if _ready(ready, token, digest):
                     # This is the irrevocable submission boundary. Everything
@@ -135,7 +200,7 @@ def run_guarded_windows(command: str, *, request: Path, windows_path, timeout: f
                     atomic_write_bytes(permit, token.encode('ascii'))
                     permitted = time.monotonic()
                     try:
-                        stdout, stderr = process.communicate(timeout=max(1, timeout-(time.monotonic()-started)))
+                        stdout, stderr = process.communicate(timeout=max(1, timeout-(time.monotonic()-transport_started)))
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.communicate(timeout=2)
@@ -161,6 +226,8 @@ def run_guarded_windows(command: str, *, request: Path, windows_path, timeout: f
         attempts.append({'ready_path':str(ready.relative_to(root)), 'permit_path':str(permit.relative_to(root)),
                          'permit_published':False, 'diagnostic_path':str(diagnostic.relative_to(root)),
                          'wrapper_sha256':hashlib.sha256(argv[-1].encode()).hexdigest()})
+        if time.monotonic()-transport_started >= timeout:
+            break
     evidence = gates/(request.stem+'-unpermitted.json')
     atomic_write_json(evidence, {'contract':CONTRACT, 'request_path':str(request.relative_to(root)),
         'request_sha256':digest, 'attempt_id':request.stem, 'observed_at_utc':datetime.now(UTC).isoformat(),
@@ -168,10 +235,12 @@ def run_guarded_windows(command: str, *, request: Path, windows_path, timeout: f
     raise UnpermittedWindowsLaunch(evidence)
 
 
-def validate_unpermitted(root: Path, request: Path, evidence: Path) -> None:
+def validate_unpermitted(root: Path, request: Path, evidence: Path) -> dict:
+    if evidence.is_symlink():
+        raise ValueError('Exact bounded launch admission evidence required')
     root, request, evidence = root.resolve(), request.resolve(), evidence.resolve()
     if (evidence.parent != root/'launches' or evidence.name != request.stem+'-unpermitted.json'
-            or not evidence.is_file() or evidence.stat().st_size > 4096):
+            or not evidence.is_file() or evidence.stat().st_size > MAX_NEGATIVE_PROOF_BYTES):
         raise ValueError('Exact bounded launch admission evidence required')
     body = json.loads(evidence.read_text())
     if (body.get('contract') != CONTRACT or body.get('request_path') != str(request.relative_to(root))
@@ -179,7 +248,8 @@ def validate_unpermitted(root: Path, request: Path, evidence: Path) -> None:
             or body.get('request_sha256') != hashlib.sha256(request.read_bytes()).hexdigest()
             or body.get('bridge_invocation_permitted') is not False
             or body.get('market_data_query_submission_possible') is not False
-            or not isinstance(body.get('launches'), list) or not 1 <= len(body['launches']) <= 2):
+            or not isinstance(body.get('launches'), list)
+            or not 1 <= len(body['launches']) <= MAX_RELAY_CANDIDATES):
         raise ValueError('Launch admission identity/proof differs')
     for slot, entry in enumerate(body['launches']):
         permit = root/entry.get('permit_path','')
@@ -187,3 +257,4 @@ def validate_unpermitted(root: Path, request: Path, evidence: Path) -> None:
                 '-'+str(slot)+r'-[0-9a-f]{32}\.permit', permit.name)
                 or entry.get('permit_published') is not False or permit.exists() or permit.is_symlink()):
             raise ValueError('A durable launch permit prevents automatic replay')
+    return body

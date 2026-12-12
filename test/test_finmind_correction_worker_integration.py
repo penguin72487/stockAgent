@@ -94,7 +94,12 @@ def test_nonempty_refresh_archives_old_proof_and_repairs_only_after_real_new_rec
             complement._save_result(conn, task, receipt, NOW)
         assert receipt['fetched_at_utc'] == NOW.isoformat()
         assert receipt['finmind_corrections']['correction_ids'] == ['reviewed-correction-1']
-        assert corrections.reconcile_worker_corrections(conn, root, owner, NOW)['repaired'] == 1
+        after = NOW + timedelta(seconds=1)
+        assert corrections.reconcile_worker_corrections(
+            conn, root, owner, after, trigger_since=after)['checked'] == 0
+        assert conn.execute('SELECT state FROM finmind_correction_tasks').fetchone() == ('queued',)
+        assert corrections.reconcile_worker_corrections(
+            conn, root, owner, after, trigger_since=NOW)['repaired'] == 1
         assert conn.execute('SELECT state FROM finmind_correction_tasks').fetchone() == ('repaired',)
     _assert_old_proof(root, old, old_bytes)
 

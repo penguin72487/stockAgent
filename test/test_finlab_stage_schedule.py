@@ -73,6 +73,16 @@ def job(key, size=100, seconds=10, stage="updates", pending=True, next_check=Non
             "next_source_check_at_utc": next_check, "record_count": 42, "record_unit": "wide_values"}
 
 
+def test_native_stages_receive_eta_before_unmeasured_external_history():
+    rows = [job('price:close', stage='priority_updates'), job('feature:tw'),
+            {**job('us_ratios:current_ratio', stage='history'), 'scope_tier': 1, 'transfer_bytes': None}]
+    result = forecast(rows, now=NOW, quota=account(1000), reserve_mb=50, next_run=NOW)
+    assert result['state'] == 'insufficient_samples'
+    assert result['stage_finish_at_utc']['priority_updates'] == (NOW+timedelta(seconds=10)).isoformat()
+    assert result['stage_finish_at_utc']['updates'] == (NOW+timedelta(seconds=20)).isoformat()
+    assert 'history' not in result['stage_finish_at_utc']
+
+
 def sdk_mock(*, publication=True, marker=True, fail=False, content_hash="abc12345"):
     storage = SimpleNamespace(_publications={}, expiry=NOW, created=NOW)
     storage.get_time_created = lambda key: storage.created

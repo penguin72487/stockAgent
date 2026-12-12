@@ -6,7 +6,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from scripts.finlab_workload import MIB, build_workload, record_measure, schedule_jobs
+from scripts.finlab_workload import MIB, SERVICE_SNAPSHOT, build_workload, record_measure, schedule_jobs
 from scripts.download_finlab_history import refresh_due, safe_stem
 from stockagent.live.finlab_dashboard import _public_workload
 from stockagent.data.finlab_acquisition_contract import process_owner
@@ -106,9 +106,8 @@ def setup_root(root):
     keys = ["price:a", "price:b", "price:empty", "tw_tick:2330"]
     write(root / "configs/finlab_history_candidates.json", {"datasets": []})
     write(root / "data_finlab/catalog/discovery.json", {"keys": keys, "observed_at_utc": NOW.isoformat()})
-    write(root / "artifacts/live/data_monitor/public_status.json", {
-        "generated_at_utc": NOW.isoformat(), "read_only": True, "production_control_possible": False,
-        "finlab_acquisition": {"timer_active": True, "next_run_at_utc": NOW.isoformat()}})
+    write(root / SERVICE_SNAPSHOT, {"generated_at_utc": NOW.isoformat(),
+        "services": {"finlab_local": {"timer_active": True, "next_run_at_utc": NOW.isoformat()}}})
     for i, key in enumerate(keys[:2]):
         relative = f"datasets/{safe_stem(key)}.parquet"
         path = root / "data_finlab" / relative
@@ -137,6 +136,20 @@ def test_active_sample_overrun_cannot_slide_a_fake_finish_forward(tmp_path):
     assert next(r for r in result["datasets"] if r["key"] == "price:b")["estimated_finish_at_utc"] is None
 
 
+def test_running_overrun_uses_unscaled_remaining_dispatch_budget(tmp_path):
+    setup_root(tmp_path)
+    write(tmp_path / "data_finlab/runs/latest.json", {
+        "state": "running", "owner": process_owner(), "active_key": "price:b",
+        "started_at_utc": (NOW - timedelta(minutes=4)).isoformat(),
+        "active_started_at_utc": (NOW - timedelta(minutes=3)).isoformat(),
+        "key_timeout_seconds": 600,
+    })
+    result, _ = build_workload(tmp_path, sdk_cache_root=tmp_path / "sdk", now=NOW, quota=quota(5000))
+    for scenario in result["scenarios"].values():
+        assert scenario["state"] == "conditional"
+        assert scenario["processing_seconds"] == 420
+
+
 def test_snapshot_weights_bytes_includes_refresh_not_just_missing_keys(tmp_path):
     setup_root(tmp_path)
     result, cache = build_workload(tmp_path, sdk_cache_root=tmp_path/"sdk", now=NOW,
@@ -163,6 +176,20 @@ def test_no_footer_budget_keeps_counts_unknown_not_zero(tmp_path):
                                quota=quota(), footer_budget_seconds=0)
     assert result["unknown_record_keys"] == 2
     assert all(row["record_count"] is None for row in result["datasets"])
+
+
+def test_verified_writer_counts_need_no_footer_budget(tmp_path):
+    setup_root(tmp_path)
+    path = tmp_path / "data_finlab/receipts" / f"{safe_stem('price:a')}.json"
+    receipt = json.loads(path.read_text())
+    receipt.update(processing_engine="polars_arrow_v1", processing_contract_version=1,
+                   field_columns=1, non_null_values=1)
+    write(path, receipt)
+    result, _ = build_workload(tmp_path, sdk_cache_root=tmp_path / "sdk", now=NOW,
+                               quota=quota(), footer_budget_seconds=0)
+    assert result["measurement"]["footer_reads"] == 0
+    assert result["measurement"]["receipt_measures"] == 1
+    assert result["records"][0]["completed_count"] == 1
 
 
 @pytest.mark.parametrize("cache_version", [2, 3, 4])
@@ -281,12 +308,110 @@ def test_receipt_after_snapshot_cutoff_is_pending_not_unscheduled(tmp_path, chec
 
 def test_stale_scheduler_or_catalog_cannot_generate_finish(tmp_path):
     setup_root(tmp_path)
-    path = tmp_path / "artifacts/live/data_monitor/public_status.json"
-    value = json.loads(path.read_text()); value["generated_at_utc"] = (NOW-timedelta(hours=1)).isoformat()
+    path = tmp_path / SERVICE_SNAPSHOT
+    value = json.loads(path.read_text())
+    value["generated_at_utc"] = (NOW-timedelta(hours=1)).isoformat()
     write(path, value)
     result, _ = build_workload(tmp_path, sdk_cache_root=tmp_path/"sdk", now=NOW, quota=quota())
     assert result["scenarios"]["reference"]["finish_at_utc"] is None
     assert result["scenarios"]["reference"]["state"] == "scheduler_unverified"
+
+
+def test_verified_general_owner_supplies_eta_without_fresh_dashboard(tmp_path):
+    setup_root(tmp_path)
+    (tmp_path / SERVICE_SNAPSHOT).unlink()
+    run = {"state": "running", "owner": process_owner(), "active_key": "price:b",
+           "active_started_at_utc": NOW.isoformat(), "started_at_utc": NOW.isoformat()}
+    path = tmp_path / "data_finlab/runs/latest.json"
+    write(path, run)
+    result, _ = build_workload(tmp_path, sdk_cache_root=tmp_path / "sdk", now=NOW, quota=quota(5000))
+    assert result["scenarios"]["reference"]["state"] == "conditional"
+
+    run["owner"]["start_ticks"] = "0"
+    write(path, run)
+    result, _ = build_workload(tmp_path, sdk_cache_root=tmp_path / "sdk", now=NOW, quota=quota(5000))
+    assert result["scenarios"]["reference"]["state"] == "scheduler_unverified"
+
+
+def test_retained_catalog_keeps_measured_subset_and_reset_but_not_full_eta(tmp_path):
+    keys = setup_root(tmp_path)
+    discovery_path = tmp_path / "data_finlab/catalog/discovery.json"
+    discovery = json.loads(discovery_path.read_text())
+    discovery["observed_at_utc"] = (NOW - timedelta(hours=5)).isoformat()
+    discovery["keys"].append("unmeasured:new_key")
+    write(discovery_path, discovery)
+    budget = quota(0)
+    result, _ = build_workload(tmp_path, sdk_cache_root=tmp_path / "sdk", now=NOW, quota=budget)
+    assert result["scenarios"]["reference"]["state"] == "catalog_unverified"
+    assert result["all_data_finish_at_utc"] is None
+    queue = result["measured_queue"]
+    assert queue["unknown_payload_keys"] == 1 and queue["estimated_payload_bytes"] > 0
+    assert queue["timed_keys"] > 0 and queue["quota_reset_at_utc"] == budget["reset_at_utc"]
+    assert queue["finish_at_utc"] > budget["reset_at_utc"]
+    write(tmp_path / "artifacts/live/finlab/workload_latest.json", result)
+    public = [{"key": key} for key in [*keys, "retired:outside_discovery"]]
+    projected = _public_workload(tmp_path, public, NOW)
+    assert projected["measured_queue"] == queue
+    assert sum(stage.get("measured_keys", 0) for stage in projected["stages"]) == queue["timed_keys"]
+    assert all(stage["measured_keys"] > 0 for stage in projected["stages"] if "measured_finish_at_utc" in stage)
+    discovery["keys"].append("new:rebinding_needed")
+    write(discovery_path, discovery)
+    mismatched = _public_workload(tmp_path, public, NOW)
+    assert mismatched["state"] == "catalog_mismatch"
+    assert all("measured_finish_at_utc" not in stage for stage in mismatched["stages"])
+
+
+def test_recent_dispatch_capacity_wait_preserves_bytes_and_retracts_eta(tmp_path):
+    keys = setup_root(tmp_path)
+    status_path = tmp_path / "artifacts/live/finlab/dispatch_capacity.json"
+    blocked = {"state": "deferred", "reason": "filesystem_reserve", "observed_at_utc": NOW.isoformat(),
+               "available_bytes": 63 * 1024**3, "required_bytes": 64 * 1024**3}
+    write(status_path, blocked)
+    result, _ = build_workload(tmp_path, sdk_cache_root=tmp_path / "sdk", now=NOW, quota=quota(4000))
+    assert result["dispatch_capacity"] == blocked
+    assert result["measured_queue"]["estimated_payload_bytes"] > 0
+    assert result["measured_queue"]["finish_at_utc"] is None
+    assert result["scenarios"]["reference"]["state"] == "workspace_capacity_wait"
+    assert all("measured_finish_at_utc" not in stage and "next_wave" not in stage for stage in result["stages"])
+    workload_path = tmp_path / "artifacts/live/finlab/workload_latest.json"
+    write(workload_path, result)
+    public = _public_workload(tmp_path, [{"key": key} for key in keys], NOW)
+    assert public["dispatch_capacity"] == blocked
+    assert public.get("measured_queue", {}).get("finish_at_utc") is None
+    write(status_path, {**blocked, "state": "admitted"})
+    admitted, _ = build_workload(tmp_path, sdk_cache_root=tmp_path / "sdk", now=NOW, quota=quota(4000))
+    assert "dispatch_capacity" not in admitted
+    assert admitted["measured_queue"]["finish_at_utc"]
+
+    write(tmp_path / "data_finlab/catalog/discovery.json", {})
+    write(status_path, blocked)
+    no_roster, _ = build_workload(tmp_path, sdk_cache_root=tmp_path / "sdk", now=NOW, quota=quota(4000))
+    assert no_roster["state"] == "catalog_unverified"
+    write(workload_path, no_roster)
+    assert _public_workload(tmp_path, [], NOW)["dispatch_capacity"] == blocked
+
+
+def test_idle_capacity_snapshot_keeps_original_clock_and_resumes_on_new_evidence(tmp_path):
+    from scripts.finlab_workload import snapshot_workload
+
+    setup_root(tmp_path)
+    out = tmp_path / "artifacts/live/finlab"
+    capacity = out / "dispatch_capacity.json"
+    blocked = {"state": "deferred", "reason": "filesystem_reserve", "observed_at_utc": NOW.isoformat()}
+    write(capacity, blocked)
+
+    def sample(seconds):
+        return snapshot_workload(tmp_path, out, sdk_cache_root=tmp_path / "sdk",
+                                 now=NOW + timedelta(seconds=seconds), quota=quota(4000))
+
+    first = sample(0)
+    assert first["scenarios"]["reference"]["state"] == "workspace_capacity_wait"
+    assert sample(60)["generated_at_utc"] == first["generated_at_utc"]
+    receipt_dir = tmp_path / "data_finlab/receipts"
+    (receipt_dir / "publication.json").write_text("{}")
+    assert sample(61)["generated_at_utc"] != first["generated_at_utc"]
+    write(capacity, {**blocked, "state": "admitted"})
+    assert "dispatch_capacity" not in sample(62)
 
 
 def test_arrow_null_type_is_known_empty_even_without_statistics(tmp_path):

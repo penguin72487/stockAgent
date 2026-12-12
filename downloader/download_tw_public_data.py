@@ -1,20 +1,25 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from calendar import monthrange
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import csv
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 import html
 import io
-from itertools import islice
+from itertools import islice, zip_longest
 import json
+from multiprocessing import get_context
 import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -29,8 +34,21 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 import polars as pl
-import pyarrow.parquet as pq
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import path_exists, source_is_file, source_name
+from stockagent.data import parquet_io as pq
+from stockagent.data.working_parquet import (
+    SourceWorkingCapacityDeferred, collect_parquet, polars_schema, read_frame, source_exists, write_working_parquet,
+)
+from stockagent.data.partitioned_parquet import resolve_source
 import requests
 from bs4 import BeautifulSoup
 from tqdm import tqdm
@@ -38,6 +56,7 @@ from urllib3.exceptions import InsecureRequestWarning
 
 try:
     from downloader.common import (
+        RateLimitWaitCancelled,
         SharedRateLimiter,
         describe_rate_limit,
         provider_rate_limit,
@@ -49,6 +68,7 @@ try:
     from downloader.tw_public_contract import DAILY_CLOSE_OPTIONAL_DATASETS
 except ImportError:  # pragma: no cover - direct script execution from downloader/
     from common import (
+        RateLimitWaitCancelled,
         SharedRateLimiter,
         describe_rate_limit,
         provider_rate_limit,
@@ -61,6 +81,13 @@ except ImportError:  # pragma: no cover - direct script execution from downloade
 
 
 DATA_GOV_DATASET_API = "https://data.gov.tw/api/v2/rest/dataset/{dataset_id}"
+
+
+def customs_publisher_requires_verified_tls(url: str) -> bool:
+    """6053 must come from an authenticated catalogue and resource transport."""
+    parsed = urlparse(url)
+    return (parsed.hostname == "opendata.customs.gov.tw"
+            or (parsed.hostname == "data.gov.tw" and parsed.path == "/api/v2/rest/dataset/6053"))
 GCIS_CATALOG_URL = "https://data.gcis.nat.gov.tw/od/datacategory"
 GCIS_DETAIL_URL = "https://data.gcis.nat.gov.tw/od/detail?oid={oid}"
 GCIS_FILE_URL = "https://data.gcis.nat.gov.tw/od/file?oid={oid}"
@@ -82,6 +109,8 @@ HTML_CELL_CAPTURE_PATTERN = re.compile(r"<td\b(?P<attrs>[^>]*)>", re.IGNORECASE)
 SAFE_NAME_PATTERN = re.compile(r"[^A-Za-z0-9_.-]+")
 _HTTP_LOCAL = threading.local()
 _RATE_LIMITER: SharedRateLimiter | None = None
+_YUANTA_ETF_LIMITER: SharedRateLimiter | None = None
+_YUANTA_ETF_HOST = "etfapi.yuantaetfs.com"
 _RATE_LIMITER_LOCK = threading.Lock()
 _JOURNAL_LOCK = threading.Lock()
 _OPERATION_LOG_LOCK = threading.Lock()
@@ -356,7 +385,13 @@ TPEX_LEGACY_HTML_RESPONSE_KINDS = frozenset(
         "tpex_valuation_archive_html",
     }
 )
+TWSE_ODDLOT_REPORTS = {
+    "twse_intraday_oddlot": ("TWTC7U", "盤中零股交易行情單", "2020-10-26"),
+    "twse_after_hours_oddlot": ("TWT53U", "盤後零股交易行情單", "2004-12-24"),
+}
+TWSE_ODDLOT_TOTAL_COLUMNS = ("成交股數", "成交筆數", "成交金額")
 HISTORICAL_REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
+    **{name: ("證券代號", "證券名稱", *TWSE_ODDLOT_TOTAL_COLUMNS) for name in TWSE_ODDLOT_REPORTS},
     "twse_day_trade_eligibility": (
         "證券代號",
         "證券名稱",
@@ -395,11 +430,20 @@ HISTORICAL_REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
 }
 HISTORICAL_SYMBOL_COLUMNS = {
     **OHLCV_SYMBOL_COLUMNS,
+    **{name: "證券代號" for name in TWSE_ODDLOT_REPORTS},
     "twse_day_trade_eligibility": "證券代號",
     "tpex_day_trade_eligibility": "證券代號",
     "tpex_margin_balance": "代號",
     "tpex_institutional_trades": "代號",
     "tpex_daily_valuation": "股票代號",
+}
+TWSE_ODDLOT_PROOF_SPECS = {
+    name: DatasetSpec(name=name, kind="historical_json_table", source="TWSE",
+        description=f"Official dated {report} for regular-session nontrade reconciliation only.",
+        tags=("oddlot-proof",), start_date=start, table_mode=f"title_contains:{title}",
+        url_template=(f"https://www.twse.com.tw/rwd/zh/afterTrading/{report}"
+                      "?date={date}&type=ALLBUT0999&response=json"))
+    for name, (report, title, start) in TWSE_ODDLOT_REPORTS.items()
 }
 TPEX_INSTITUTIONAL_GROUPED_SOURCE_FIELDS = (
     "代號",
@@ -919,6 +963,22 @@ DATA_GOV_DATASETS: tuple[DatasetSpec, ...] = (
         data_gov_id="43476",
     ),
     DatasetSpec(
+        name="sitca_domestic_fund_nav",
+        kind="data_gov",
+        source="data.gov.tw / SITCA",
+        description="Official domestic fund NAV by share class, currency, and valuation date.",
+        tags=("sitca", "fund", "nav", "daily", "data_gov", "snapshot"),
+        data_gov_id="11109",
+    ),
+    DatasetSpec(
+        name="tdcc_offshore_fund_market_by_category",
+        kind="data_gov",
+        source="data.gov.tw / TDCC",
+        description="Monthly subscriptions, redemptions, net flows and Taiwan investor holdings of offshore funds by category.",
+        tags=("tdcc", "fund", "monthly", "data_gov", "snapshot"),
+        data_gov_id="20625",
+    ),
+    DatasetSpec(
         name="twse_etf_fund_basic",
         kind="data_gov",
         source="data.gov.tw / TWSE",
@@ -1029,6 +1089,160 @@ ADDITIONAL_OFFICIAL_CATALOGS: tuple[DatasetSpec, ...] = (
 )
 
 
+def _research_platform_sources() -> tuple[DatasetSpec, ...]:
+    routes = Path(__file__).resolve().parents[1] / "configs/tw_research_openapi_routes.json"
+    catalog = json.loads(routes.read_text(encoding="utf-8"))
+    return tuple(
+        DatasetSpec(name=_api_dataset_name(venue, path), kind="snapshot_url", source=f"{venue.upper()} OpenAPI",
+                    description=title.strip(),
+                    tags=("research_platform", "snapshot"), url=entry["api"] + path)
+        for venue, entry in catalog["venues"].items() for path, title in entry["additional_snapshots"].items()
+    )
+
+
+RESEARCH_PLATFORM_DATASETS = (*_research_platform_sources(), DatasetSpec(
+    name="twse_recurring_investment_rank", kind="monthly_rank", source="TWSE",
+    description="股票與 ETF 定期定額交易戶數月排行",
+    tags=("research_platform", "monthly", "etf"), start_date="2020-10-01",
+    url="https://www.twse.com.tw/rwd/zh/brokerService/ETFRank",
+))
+
+OFFICIAL_RESEARCH_REPORTS = (
+    DatasetSpec("twse_settlement_default_history", "settlement_default", "TWSE",
+                "上市違約交割申報金額與達門檻個股", ("official_research_report",),
+                url="https://www.twse.com.tw/rwd/zh/announcement/BFIGTU", start_date="2019-02-01"),
+    DatasetSpec("tpex_settlement_default_history", "settlement_default", "TPEx",
+                "上櫃與興櫃違約交割申報金額與達門檻個股", ("official_research_report",),
+                url="https://www.tpex.org.tw/www/zh-tw/bulletin/breach", start_date="2019-01-31"),
+    DatasetSpec("tpex_recurring_investment_rank", "tpex_monthly_rank", "TPEx",
+                "上櫃股票與 ETF 定期定額交易戶數月排行", ("official_research_report", "etf"),
+                url="https://www.tpex.org.tw/www/zh-tw/trading/regularReport", start_date="2022-11-01"),
+    DatasetSpec("mops_twse_passive_etf_quarterly_holdings", "etf_quarterly_holdings", "MOPS / TWSE",
+                "上市境內被動 ETF 季底持股權重", ("official_research_report", "etf"),
+                url="https://mopsov.twse.com.tw/mops/web/ajax_t78sb04", start_date="2003-01-01",
+                request_params=(("FUNTYPE", "02"), ("fund_no", "0"))),
+    DatasetSpec("mops_tpex_passive_etf_quarterly_holdings", "etf_quarterly_holdings", "MOPS / TPEx",
+                "上櫃境內被動 ETF 季底持股權重", ("official_research_report", "etf"),
+                url="https://mopsov.twse.com.tw/mops/web/ajax_o_t78sb04", start_date="2003-01-01",
+                request_params=(("off", "1"), ("EID", "0"))),
+)
+
+OFFICIAL_ETF_FILING_INDEXES = tuple(
+    DatasetSpec(f"mops_{market}_{category}_etf_quarterly_filings", "etf_filing_index", f"MOPS / {market.upper()}",
+                f"{venue}{label} ETF 季度實際投資明細原檔索引", ("official_etf_filing_index", "etf"),
+                url=f"https://mopsov.twse.com.tw/mops/web/ajax_{prefix}{route}", start_date=first,
+                table_mode=market, request_params=(("form_style", style),))
+    for market, venue, prefix in (("twse", "上市", ""), ("tpex", "上櫃", "o_"))
+    for category, label, route, first, style in (
+        ("foreign", "國外成分證券", "t78sb32", "2003-01-01", "holdings"),
+        ("leveraged", "槓桿與反向", "t78sb33", "2014-01-01", "assets"),
+        ("futures", "期貨", "t78sb34", "2014-01-01", "assets"),
+        ("balanced", "股債平衡", "t78sb38", "2025-01-01", "holdings"),
+    )
+) + (
+    DatasetSpec("mops_twse_offshore_etf_quarterly_filings", "etf_filing_index", "MOPS / TWSE",
+                "上市境外 ETF 季度實際投資明細原檔索引", ("official_etf_filing_index", "etf"),
+                url="https://mopsov.twse.com.tw/mops/web/ajax_t78sb31", start_date="2009-01-01",
+                table_mode="twse", request_params=(("form_style", "holdings"),)),
+)
+
+OFFICIAL_ETF_FILING_HOLDINGS = DatasetSpec(
+    "mops_etf_quarterly_filing_holdings", "etf_filing_holdings", "MOPS / TWSE / TPEx",
+    "上市櫃 ETF 季報 PDF 的實際投資明細", ("official_etf_filing_holdings", "etf"),
+    url="https://mopsov.twse.com.tw", start_date="2003-01-01",
+)
+
+OFFICIAL_ETF_ISSUER_HOLDINGS = DatasetSpec(
+    "yuanta_passive_etf_daily_holdings", "etf_issuer_holdings", "元大投信",
+    "元大被動 ETF 逐日實際持股與投資部位", ("official_etf_issuer_holdings", "etf"),
+    url="https://etfapi.yuantaetfs.com/ectranslation/api/bridge", start_date="2003-06-30",
+)
+
+# The quoted currency counters share the underlying fund's portfolio.
+# https://www.twse.com.tw/zh/products/system/dual-etf/introduction.html
+# https://www.twse.com.tw/rwd/staticFiles/product/publication/0005000055.pdf
+_MOPS_ETF_COUNTERS = {
+    ("A00037", "00636K"): "00636", ("A00037", "00657K"): "00657",
+    ("A00037", "00668K"): "00668", ("A00014", "00774C"): "00774B",
+}
+_MOPS_ETF_ENDED_LINKS = {
+    ("A00047", "00843B", "2026-09-30"): (
+        "https://www.tsit.com.tw/ETF/Home/NewsDetail?no=ART2025111047", "2022-07-20"),
+    ("A00005", "00667", "2020-09-30"): (
+        "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20181120&fund=00667&seq=1&type=listing",
+        "2018-12-19"),
+}
+_MOPS_ETF_INCEPTIONS = {
+    ("A00005", "00708L"): ("2017-08-23", "https://www.yuantaetf.com/product/detail/00708L/Basic_information"),
+    ("A00026", "00847B"): ("2019-07-23", "https://www.tpex.org.tw/storage/eb_data/10807/10800083591.html"),
+}
+_MOPS_ETF_ISSUER_REPLACEMENTS = {
+    "/nas/o_t78fun/2021/A00010_04_06_00696B_202104.pdf": (
+        "https://websys.fsit.com.tw/FubonETF/Trade/Assets.aspx?stkId=00696B&ddate=2021%2F12%2F31&lan=TW",
+        date(2021, 12, 30), "fubon"),
+    "/nas/o_t78fun/2025/A00049_04_06_00959B_202501.pdf": (
+        "https://www.uobam.com.tw/api/WebSite/pcfexcel/00515073/20250402", date(2025, 4, 2), "uobam"),
+    "/nas/o_t78fun/2026/A00049_04_06_00984B_202603.pdf": (
+        "https://www.uobam.com.tw/api/WebSite/pcfexcel/00580854/20261002", date(2026, 10, 2), "uobam"),
+    "/nas/o_t78fun/2026/A00041_04_06_00750B_202603.pdf": (
+        "https://www.kgifund.com.tw/Fund/DownLoadRedemptionExcel?fundID=J003&queryDate=10%2F02%2F2026%2000%3A00%3A00",
+        date(2026, 10, 2), "kgi"),
+}
+_MOPS_ETF_EXTENDED_TIMEOUT = {"/nas/t78fun/2017/A00005_05_06_00667_201701.pdf": 120}
+_MOPS_ETF_SWAPPED_2019_Q4 = {
+    "/nas/o_t78fun/2019/A00016_04_06_00755B_201904.pdf": (
+        "00793B", "68a38ab956783f8dfb41a2b8737e24be01d7eca682a50214310e40d6c63c78d2"),
+    "/nas/o_t78fun/2019/A00016_04_06_00793B_201904.pdf": (
+        "00755B", "9aa170ece1a715fc3252044dbbe227bdf656757f19a8980b8fe417d9d6ef1d86"),
+}
+
+
+def archive_research_report(metadata_dir: Path, root: Path, completed_at: str) -> Path:
+    stamp = datetime.fromisoformat(completed_at)
+    if stamp.tzinfo is None:
+        raise ValueError("research report completion time requires a timezone")
+    local_day = stamp.astimezone(timezone(timedelta(hours=8))).date().isoformat()
+    return _write_immutable_raw(
+        (metadata_dir / "download_report.csv").read_bytes(),
+        root / "state" / "research_platform_observations" / local_day,
+        "research_platform", ".csv", stem=stamp.astimezone(timezone.utc).strftime("%H%M%S%fZ"),
+    )
+
+
+def research_batch_current(metadata_dir: Path, root: Path) -> bool:
+    """A same-day retry can reuse the exact cohort already delivered by the owner."""
+    try:
+        summary = json.loads((metadata_dir / "download_summary.json").read_bytes())
+        observed = datetime.fromisoformat(summary["generated_at_utc"])
+        if (Path(summary["output_dir"]).resolve() != root.resolve() or observed.tzinfo is None
+                or observed.astimezone(timezone(timedelta(hours=8))).date().isoformat() != _snapshot_as_of_date()
+                or summary["failed_count"] != 0):
+            return False
+        specs = {spec.name: spec.url for spec in RESEARCH_PLATFORM_DATASETS}
+        manifest = json.loads((metadata_dir / "dataset_manifest.json").read_bytes())
+        if {r["name"]: r["url"] for r in manifest} != specs:
+            return False
+        with (metadata_dir / "download_report.csv").open(newline="", encoding="utf-8") as handle:
+            report = list(csv.DictReader(handle))
+        if len(report) != len(specs) or {r["dataset"] for r in report} != specs.keys():
+            return False
+        for row in report:
+            raw = None
+            if row.get("raw_path"):
+                raw = Path(row["raw_path"])
+                if not raw.is_file() or not raw.resolve().is_relative_to((root / "raw" / row["dataset"]).resolve()):
+                    return False
+            if row["status"] == "empty":
+                if raw is None or json.loads(raw.read_bytes()) != []:
+                    return False
+            elif (row["status"] not in {"ok", "up_to_date"} or int(row["rows"]) <= 0
+                  or _read_existing_row_count(root / (row["dataset"] + ".parquet")) != int(row["rows"])):
+                return False
+        return True
+    except (OSError, TypeError, ValueError, KeyError, csv.Error):
+        return False
+
+
 DEFAULT_DATASETS: dict[str, DatasetSpec] = {
     spec.name: spec
     for spec in (
@@ -1046,6 +1260,11 @@ DEFAULT_DATASETS: dict[str, DatasetSpec] = {
 EXTENDED_DATASETS: dict[str, DatasetSpec] = {
     **DEFAULT_DATASETS,
     **{spec.name: spec for spec in ADDITIONAL_OFFICIAL_CATALOGS},
+    **{spec.name: spec for spec in RESEARCH_PLATFORM_DATASETS},
+    **{spec.name: spec for spec in OFFICIAL_RESEARCH_REPORTS},
+    **{spec.name: spec for spec in OFFICIAL_ETF_FILING_INDEXES},
+    OFFICIAL_ETF_FILING_HOLDINGS.name: OFFICIAL_ETF_FILING_HOLDINGS,
+    OFFICIAL_ETF_ISSUER_HOLDINGS.name: OFFICIAL_ETF_ISSUER_HOLDINGS,
 }
 
 
@@ -1181,6 +1400,10 @@ def parse_args() -> argparse.Namespace:
         help="Optional smoke-test cap per historical dataset.",
     )
     parser.add_argument(
+        "--max-background-seconds", type=int, default=None,
+        help="Yield between ETF holdings waves after this many elapsed seconds.",
+    )
+    parser.add_argument(
         "--refresh",
         action="store_true",
         help="Overwrite eligible merged parquet outputs; for GCIS/FSC, recheck existing resource bytes for silent corrections while preserving immutable prior versions.",
@@ -1219,6 +1442,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--skip-raw", action="store_true", help="Do not persist raw response bytes."
     )
+    parser.add_argument('--retry-working-capacity', action='store_true',
+                        help='Exit 75 when every blocking dataset deferred for working storage capacity.')
     parser.add_argument(
         "--progress",
         action=argparse.BooleanOptionalAction,
@@ -1350,6 +1575,12 @@ def _historical_dataset_lock(output_dir: Path, spec: DatasetSpec):
                     f"another process is already updating {spec.name} in {output_dir}"
                 ) from exc
         yield
+        from stockagent.data.working_parquet import migrate_existing_tables
+        migration = migrate_existing_tables([output_dir/f'{spec.name}.parquet'],
+            source_identity={'provider':'tw_public','dataset':spec.name,'contract':'local_working_migration_v1'},
+            limit=1)
+        if migration['issues']:
+            print(f'[tw-public] local storage migration deferred dataset={spec.name}',file=sys.stderr,flush=True)
     finally:
         if fcntl is not None:
             try:
@@ -1392,7 +1623,7 @@ def _append_historical_journal_record(
     raw_sha256: str | None = None
     if result.raw_path:
         raw_path = Path(result.raw_path)
-        if raw_path.is_file():
+        if source_is_file(raw_path):
             try:
                 output_dir = cache.journal_path.parents[2]
                 raw_path_value = str(
@@ -1438,7 +1669,7 @@ def _iter_historical_journal_records(
 ):
     """Yield valid append-only records, tolerating only a torn final write."""
 
-    if not path.exists():
+    if not path_exists(path):
         return
     try:
         raw_text = path.read_text(encoding="utf-8")
@@ -1543,7 +1774,7 @@ def _validated_historical_failed_receipts(
             raw_path = raw_path.resolve()
         except OSError:
             continue
-        if raw_path.parent != expected_parent or not raw_path.is_file():
+        if raw_path.parent != expected_parent or not source_is_file(raw_path):
             continue
         filename_match = re.fullmatch(
             rf"{re.escape(day.isoformat())}\.([0-9a-f]{{16}})\.(html|json|bin)",
@@ -1689,7 +1920,7 @@ def _source_unavailable_receipt_path(
         expected_parent = (output_dir / "raw_empty" / spec.name).resolve()
     except OSError:
         return None
-    if resolved.parent != expected_parent or not resolved.is_file():
+    if resolved.parent != expected_parent or not source_is_file(resolved):
         return None
     return resolved
 
@@ -1783,13 +2014,13 @@ def _source_unavailable_result_receipt_is_valid(
     # incorrectly journal a verified known-gap receipt as failed. Normalize
     # the existing path to absolute before the confined receipt validator.
     if not raw_path.is_absolute():
-        if raw_path.is_file():
+        if source_is_file(raw_path):
             raw_path = raw_path.resolve()
         else:
             candidate = output_dir / raw_path
-            if candidate.is_file():
+            if source_is_file(candidate):
                 raw_path = candidate.resolve()
-    if not raw_path.is_file():
+    if not source_is_file(raw_path):
         return False
     try:
         content = raw_path.read_bytes()
@@ -1821,7 +2052,7 @@ def _load_coverage_state(path: Path, spec: DatasetSpec) -> dict[str, Any]:
         "failed_dates": {},
         "coverage_complete": False,
     }
-    if not path.exists():
+    if not path_exists(path):
         return empty
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -1863,17 +2094,16 @@ def _state_failed_date_set(state: dict[str, Any]) -> set[date]:
 
 
 def _existing_date_counts(path: Path) -> tuple[dict[date, int], list[str]]:
-    if not path.exists():
+    if not source_exists(path):
         return {}, []
     schema = pq.read_schema(path).names
     if DATE_COLUMN not in schema:
         raise ValueError(f"existing parquet has no {DATE_COLUMN!r} column: {path}")
     counts = (
-        pl.scan_parquet(path)
+        collect_parquet(path, lambda scan: (scan
         .select(pl.col(DATE_COLUMN).cast(pl.Utf8, strict=False).alias(DATE_COLUMN))
         .group_by(DATE_COLUMN)
-        .len()
-        .collect()
+        .len()))
     )
     output: dict[date, int] = {}
     invalid: list[str] = []
@@ -1894,16 +2124,15 @@ def _malformed_twse_ohlcv_source_dates(path: Path) -> set[date]:
     newly fetched official row must contain the same symbol before merge may
     retire the malformed copy.
     """
-    if not path.is_file():
+    if not source_exists(path):
         return set()
     schema = set(pq.read_schema(path).names)
     if not {DATE_COLUMN, "_url", "證券代號"} <= schema:
         raise ValueError("malformed TWSE OHLCV date cannot be traced to its source URL")
     invalid = (
-        pl.scan_parquet(path)
+        collect_parquet(path, lambda scan: (scan
         .select(DATE_COLUMN, "_url", "證券代號")
-        .filter(pl.col(DATE_COLUMN).str.strptime(pl.Date, "%Y-%m-%d", strict=False).is_null())
-        .collect()
+        .filter(pl.col(DATE_COLUMN).str.strptime(pl.Date, "%Y-%m-%d", strict=False).is_null())))
     )
     days: set[date] = set()
     for row in invalid.iter_rows(named=True):
@@ -1927,7 +2156,7 @@ def _suspicious_ohlcv_dates(
     required = OHLCV_REQUIRED_COLUMNS.get(spec.name) or HISTORICAL_REQUIRED_COLUMNS.get(
         spec.name
     )
-    if not required or not path.exists() or not counts:
+    if not required or not source_exists(path) or not counts:
         return set(), []
     schema = set(pq.read_schema(path).names)
     missing_columns = [column for column in required if column not in schema]
@@ -1938,7 +2167,7 @@ def _suspicious_ohlcv_dates(
     issues: list[str] = []
     symbol_column = HISTORICAL_SYMBOL_COLUMNS[spec.name]
     duplicate_dates = (
-        pl.scan_parquet(path)
+        collect_parquet(path, lambda scan: (scan
         .select(
             pl.col(DATE_COLUMN).cast(pl.Utf8, strict=False).alias(DATE_COLUMN),
             pl.col(symbol_column).cast(pl.Utf8, strict=False).alias("_symbol"),
@@ -1948,8 +2177,7 @@ def _suspicious_ohlcv_dates(
         .len()
         .filter(pl.col("len") > 1)
         .select(DATE_COLUMN)
-        .unique()
-        .collect()
+        .unique()))
     )
     for value in duplicate_dates.get_column(DATE_COLUMN).to_list():
         try:
@@ -2010,7 +2238,7 @@ def _suspicious_ohlcv_dates(
         else pl.lit(False)
     ).fill_null(False)
     invalid_bar_dates = (
-        pl.scan_parquet(path)
+        collect_parquet(path, lambda scan: (scan
         .select(
             pl.col(DATE_COLUMN).cast(pl.Utf8, strict=False).alias(DATE_COLUMN),
             number(volume_column).alias("_volume"),
@@ -2048,8 +2276,7 @@ def _suspicious_ohlcv_dates(
             )
         )
         .select(DATE_COLUMN)
-        .unique()
-        .collect()
+        .unique()))
     )
     invalid_dates: set[date] = set()
     for value in invalid_bar_dates.get_column(DATE_COLUMN).to_list():
@@ -2151,25 +2378,35 @@ def _validated_taiex_session_dates(
 
     parquet_path = output_dir / f"{TAIEX_SESSION_CALENDAR_DATASET}.parquet"
     summary_path = output_dir / f"{TAIEX_SESSION_CALENDAR_DATASET}.summary.json"
-    if not parquet_path.is_file() or not summary_path.is_file():
+    if not source_is_file(parquet_path) or not source_is_file(summary_path):
         raise RuntimeError(
             "strict historical coverage requires twse_taiex_ohlc.parquet and "
             "twse_taiex_ohlc.summary.json; run the TAIEX monthly stage first"
         )
 
-    parquet_stat = parquet_path.stat()
+    from stockagent.data.parquet_lineage import ParquetLineage
+    from stockagent.data.partitioned_parquet import is_partition_manifest
+    # The published logical table may now point at a sealed working manifest
+    # while its preserved legacy .parquet remains on disk. Validate and read
+    # the selected generation, never the stale compatibility file.
+    selected_path = resolve_source(parquet_path).resolve(strict=True)
+    # Legacy byte files must reach the historical size/hash receipt check
+    # before opening their Parquet footer; a damaged file remains a receipt
+    # mismatch, not an early parser exception.
+    lineage = ParquetLineage(parquet_path) if is_partition_manifest(selected_path) else None
+    parquet_stat = selected_path.stat()
     summary_stat = summary_path.stat()
-    parquet_identity = _stable_file_identity(parquet_path)
+    parquet_identity = _stable_file_identity(selected_path)
     summary_identity = _stable_file_identity(summary_path)
-    parquet_sha256 = _file_sha256(parquet_path)
+    parquet_sha256 = _file_sha256(selected_path)
     summary_sha256 = _file_sha256(summary_path)
     if (
-        _stable_file_identity(parquet_path) != parquet_identity
+        _stable_file_identity(selected_path) != parquet_identity
         or _stable_file_identity(summary_path) != summary_identity
     ):
         raise RuntimeError("TAIEX session calendar files changed during validation")
     cache_key = (
-        str(parquet_path.resolve()),
+        str(selected_path),
         int(parquet_stat.st_size),
         int(parquet_stat.st_mtime_ns),
         parquet_sha256,
@@ -2224,7 +2461,7 @@ def _validated_taiex_session_dates(
             )
 
         declared_canonical = Path(str(summary.get("canonical_path", "")))
-        if declared_canonical.name != parquet_path.name:
+        if declared_canonical.name != source_name(parquet_path):
             raise RuntimeError(
                 "TAIEX session calendar canonical_path does not name the expected parquet"
             )
@@ -2232,10 +2469,27 @@ def _validated_taiex_session_dates(
         if not isinstance(receipt, dict):
             raise RuntimeError("TAIEX session calendar summary has no output receipt")
         receipt_path = Path(str(receipt.get("path", "")))
-        if receipt_path.name != parquet_path.name:
+        if lineage is not None:
+            if (receipt_path.is_absolute() or ".." in receipt_path.parts
+                    or source_name(receipt_path) != source_name(parquet_path)
+                    or (output_dir / receipt_path).resolve(strict=True) != selected_path):
+                raise RuntimeError(
+                    "TAIEX session calendar receipt does not name the selected generation"
+                )
+            if receipt.get("source_byte_lineage") != lineage.identity:
+                raise RuntimeError(
+                    "TAIEX session calendar partition lineage disagrees with its receipt"
+                )
+        elif receipt_path.name != source_name(parquet_path):
             raise RuntimeError(
                 "TAIEX session calendar receipt does not name the expected parquet"
             )
+        elif receipt.get("source_byte_lineage") is not None:
+            lineage = ParquetLineage(parquet_path)
+            if receipt["source_byte_lineage"] != lineage.identity:
+                raise RuntimeError(
+                    "TAIEX session calendar file lineage disagrees with its receipt"
+                )
         try:
             receipt_size = int(receipt.get("size", -1))
         except (TypeError, ValueError) as exc:
@@ -2254,7 +2508,8 @@ def _validated_taiex_session_dates(
                 "TAIEX session calendar parquet sha256 disagrees with its receipt"
             )
 
-        schema = set(pq.read_schema(parquet_path).names)
+        schema = set(lineage.source.schema.names if lineage is not None
+                     else pq.read_schema(selected_path).names)
         missing_columns = [
             column
             for column in TAIEX_SESSION_CALENDAR_REQUIRED_COLUMNS
@@ -2265,8 +2520,8 @@ def _validated_taiex_session_dates(
                 "TAIEX session calendar parquet is missing required columns: "
                 + ", ".join(missing_columns)
             )
-        calendar = pl.read_parquet(
-            parquet_path,
+        calendar = read_source_parquet(
+            selected_path,
             columns=list(TAIEX_SESSION_CALENDAR_REQUIRED_COLUMNS),
         ).with_columns(pl.col("date").cast(pl.Date, strict=False))
         if calendar.is_empty():
@@ -2332,6 +2587,8 @@ def _validated_taiex_session_dates(
             _TAIEX_SESSION_CACHE.clear()
             _TAIEX_SESSION_CACHE[cache_key] = cached
 
+    if lineage is not None:
+        lineage.verify()
     coverage_start, coverage_end, sessions, receipt_sha256 = cached
     if coverage_start > start or coverage_end < end:
         raise RuntimeError(
@@ -2355,12 +2612,12 @@ def _validated_tpex_session_dates(
     spec = _tpex_calendar_spec()
     parquet_path = output_dir / f"{spec.name}.parquet"
     state_path = _coverage_state_path(output_dir, spec)
-    if not parquet_path.is_file() or not state_path.is_file():
+    if not source_exists(parquet_path) or not source_is_file(state_path):
         raise RuntimeError(
             "TPEx feature history requires a completed tpex_daily_ohlcv baseline; "
             "include tpex_daily_ohlcv in this run or rebuild it first"
         )
-    parquet_stat = parquet_path.stat()
+    parquet_stat = resolve_source(parquet_path).stat()
     state_stat = state_path.stat()
     cache_key = (
         str(parquet_path.resolve()),
@@ -2480,7 +2737,7 @@ def _calendar_end_before_same_session(
         tw_stock_day_decision,
     )
 
-    if not (schedule_root / TW_HOLIDAY_SCHEDULE_NAME).is_file():
+    if not source_is_file(schedule_root / TW_HOLIDAY_SCHEDULE_NAME):
         raise RuntimeError(
             "cannot prove the pre-session closure: canonical TWSE holiday "
             "schedule is missing from the requested output root"
@@ -2543,17 +2800,21 @@ def _plan_historical_download(
             raise ValueError(
                 "--same-session-rule-date must be inside the requested range"
             )
-    prior_open_session = (
-        _calendar_end_before_same_session(
-            same_session_day, schedule_root=output_dir
-        )
-        if same_session_day is not None else None
-    )
+    # An exact-date eligibility poll has no earlier sessions to validate.
+    # Looking up a previous session here could block today's official rule
+    # pair behind an unrelated prior-day calendar build. Wider rule requests
+    # still prove every intervening closure; the exact-date source parser and
+    # the independent live trading-calendar gate remain unchanged.
+    close_bridge_cut = None
+    if same_session_day is not None:
+        close_bridge_cut = (same_session_day - timedelta(days=1)
+                            if start == end == same_session_day else
+                            _calendar_end_before_same_session(same_session_day, schedule_root=output_dir))
     taiex_calendar_receipt: str | None = None
     if spec.name in TPEX_SESSION_DEPENDENT_DATASETS:
         calendar_end = (
-            min(end, prior_open_session)
-            if prior_open_session is not None
+            min(end, close_bridge_cut)
+            if close_bridge_cut is not None
             else end
         )
         expected_taiex_sessions: set[date] | None = None
@@ -2583,8 +2844,8 @@ def _plan_historical_download(
             all_weekdays.add(same_session_day)
     elif _uses_taiex_session_calendar(spec, args):
         calendar_end = (
-            min(end, prior_open_session)
-            if prior_open_session is not None
+            min(end, close_bridge_cut)
+            if close_bridge_cut is not None
             else end
         )
         if calendar_end >= start:
@@ -2605,22 +2866,22 @@ def _plan_historical_download(
                 include_weekends=bool(args.include_weekends),
             )
         )
-        if prior_open_session is not None:
+        if close_bridge_cut is not None:
             # The verified schedule proved every intervening weekday closed.
             # Keep all older historical obligations and the exact target rule.
             all_weekdays = {
                 day for day in all_weekdays
-                if day <= prior_open_session or day >= same_session_day
+                if day <= close_bridge_cut or day >= same_session_day
             }
     parquet_path = output_dir / f"{spec.name}.parquet"
     state_path = _coverage_state_path(output_dir, spec)
     state = _load_coverage_state(state_path, spec)
-    if prior_open_session is not None:
+    if close_bridge_cut is not None:
         state["same_session_rule_date"] = same_session_day.isoformat()
         state["same_session_official_closed_bridge"] = [
             day.isoformat()
             for day in _iter_dates(
-                prior_open_session + timedelta(days=1),
+                close_bridge_cut + timedelta(days=1),
                 same_session_day - timedelta(days=1),
                 include_weekends=False,
             )
@@ -2743,7 +3004,7 @@ def _plan_historical_download(
         ) | unresolved_failed
         requested = sorted(missing_before | suspicious_dates)
     elif mode == "daily":
-        if not parquet_path.exists() or not bool(state.get("baseline_established")):
+        if not source_exists(parquet_path) or not bool(state.get("baseline_established")):
             raise RuntimeError(
                 f"daily mode requires a complete baseline for {spec.name}; run --mode rebuild or --mode repair first"
             )
@@ -2886,6 +3147,30 @@ def _validate_json_historical_response_date(
         "twse_day_trade_eligibility",
         "tpex_day_trade_eligibility",
     }
+    if spec.name in TWSE_ODDLOT_REPORTS:
+        _, title, _ = TWSE_ODDLOT_REPORTS[spec.name]
+        if (not isinstance(payload, dict) or str(payload.get("stat")).upper() != "OK"
+                or title not in _strip_html(payload.get("title", ""))
+                or not isinstance(fields := payload.get("fields"), list)
+                or not all(isinstance(field, str) and field for field in fields) or len(fields) != len(set(fields))
+                or not isinstance(rows := payload.get("data"), list) or not rows
+                or any(not isinstance(row, list) or len(row) != len(fields) for row in rows)
+                or ("total" in payload and payload["total"] != len(rows))):
+            raise HistoricalResponseError(f"invalid official odd-lot report shape: {spec.name}")
+        if (_declared_dates_from_text(payload.get("title", "")) != {requested_day}
+                or _declared_dates_from_text(payload.get("date", "")) != {requested_day}):
+            raise HistoricalResponseError(f"official odd-lot report date mismatch: {spec.name}")
+        required = HISTORICAL_REQUIRED_COLUMNS[spec.name]
+        if not set(required) <= set(fields):
+            raise HistoricalResponseError(f"official odd-lot report is missing trade totals: {spec.name}")
+        footer = dict(zip(fields, rows[-1], strict=True))
+        if str(footer["證券代號"]).strip() or footer["證券名稱"] != "合計":
+            raise HistoricalResponseError(f"official odd-lot report is missing its exact totals row: {spec.name}")
+        amounts = [twse_report_trade_totals(dict(zip(fields, row, strict=True))) for row in rows[:-1]]
+        if (not amounts or any(item is None for item in amounts)
+                or twse_report_trade_totals(footer) != tuple(map(sum, zip(*amounts, strict=True)))):
+            raise HistoricalResponseError(f"official odd-lot report totals do not reconcile: {spec.name}")
+        return
     if strict_selected_table_and_payload_binding:
         if not relevant_table_dates:
             raise HistoricalResponseError(
@@ -2995,30 +3280,96 @@ def _global_tw_public_rate_limiter() -> SharedRateLimiter:
 
 
 def _configure_tw_public_rate_limiter(requested_interval: float | None) -> float:
-    global _RATE_LIMITER
+    global _RATE_LIMITER, _YUANTA_ETF_LIMITER
     interval = resolve_request_interval("tw_public", requested_interval)
     with _RATE_LIMITER_LOCK:
         _RATE_LIMITER = SharedRateLimiter(interval, name="tw_public")
+        _YUANTA_ETF_LIMITER = None
     return interval
+
+
+def _tw_public_request_limiter(url: str) -> SharedRateLimiter:
+    default = _global_tw_public_rate_limiter()
+    if urlparse(url).hostname != _YUANTA_ETF_HOST:
+        return default
+    global _YUANTA_ETF_LIMITER
+    if _YUANTA_ETF_LIMITER is None:
+        with _RATE_LIMITER_LOCK:
+            if _YUANTA_ETF_LIMITER is None:
+                _YUANTA_ETF_LIMITER = SharedRateLimiter(default.interval_seconds, name=_YUANTA_ETF_HOST)
+    return _YUANTA_ETF_LIMITER
+
+
+def _mops_handshake_alert(url: str, error: BaseException) -> bool:
+    return (urlparse(url).hostname == "mopsov.twse.com.tw"
+            and "SSLV3_ALERT_HANDSHAKE_FAILURE" in str(error))
+
+
+def _mops_system_tls_response(url: str, method: str, *, headers: dict, timeout: float,
+                              params=None, form=None, verify=True, wall_timeout=None) -> requests.Response:
+    """Use the OS TLS client for the same public request, preserving certificate checks."""
+    from email.parser import BytesParser
+
+    if not url.startswith("https://mopsov.twse.com.tw/") or method not in {"HEAD", "POST", "GET"}:
+        raise ValueError("unexpected MOPS transport target or method")
+    request = requests.Request(method, url, params=params, data=form).prepare()
+    total = wall_timeout or timeout
+    with tempfile.TemporaryFile() as response_headers:
+        cmd = ["curl", "--disable", "--silent", "--show-error", "--proto", "=https", "--connect-timeout", str(timeout),
+               "--max-time", str(total), "--dump-header", f"/proc/self/fd/{response_headers.fileno()}"]
+        if isinstance(verify, (str, Path)):
+            cmd.extend(("--cacert", str(verify)))
+        for key, value in headers.items():
+            cmd.extend(("--header", f"{key}: {value}"))
+        if method == "HEAD":
+            cmd.append("--head")
+        elif method == "POST":
+            cmd.extend(("--data-binary", "@-"))
+        try:
+            result = subprocess.run([*cmd, "--url", request.url], input=(request.body or "").encode(),
+                                    capture_output=True, pass_fds=(response_headers.fileno(),), timeout=total + 2)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise requests.ConnectionError("official system TLS transport unavailable") from error
+        if result.returncode:
+            raise requests.ConnectionError(f"official system TLS transport exit {result.returncode}")
+        response_headers.seek(0)
+        blocks = [b for b in response_headers.read().replace(b"\r\n", b"\n").split(b"\n\n") if b.startswith(b"HTTP/")]
+    status, _, fields = blocks[-1].partition(b"\n") if blocks else (b"", b"", b"")
+    parts = status.split(maxsplit=2)
+    if len(parts) < 2 or not parts[1].isdigit():
+        raise requests.ConnectionError("missing official HTTP response status")
+    response = requests.Response()
+    response.status_code, response.url, response.request = int(parts[1]), request.url, request
+    response.headers.update(dict(BytesParser().parsebytes(fields+b"\n\n", headersonly=True).items()))
+    response._content, response._content_consumed = (b"" if method == "HEAD" else result.stdout), True
+    response.encoding = requests.utils.get_encoding_from_headers(response.headers)
+    return response
 
 
 def _http_get(
     url: str,
     *,
     timeout: int,
-    verify_ssl: bool,
+    verify_ssl: bool | str,
     params: dict[str, str] | None = None,
+    form: dict[str, str] | None = None,
     conditional_etag: str | None = None,
     conditional_modified_since: str | None = None,
     retries: int = 3,
     retry_backoff: float = 1.0,
     retry_security_blocks: bool = True,
+    cancel_event: threading.Event | None = None,
+    response_body_timeout: float | None = None,
+    expected_response_bytes: int | None = None,
 ) -> requests.Response:
+    strict_customs_tls = customs_publisher_requires_verified_tls(url)
+    if strict_customs_tls and (urlparse(url).scheme != "https" or verify_ssl is False):
+        raise ValueError("dataset 6053 requires verified HTTPS")
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/json,text/csv,text/plain,text/javascript,application/xml,text/xml,*/*;q=0.8",
         "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
-        "Referer": "https://wwwc.twse.com.tw/",
+        "Referer": "https://www.yuantaetfs.com/" if urlparse(url).hostname == _YUANTA_ETF_HOST else "https://wwwc.twse.com.tw/",
         "X-Requested-With": "XMLHttpRequest",
     }
     if conditional_etag:
@@ -3044,27 +3395,34 @@ def _http_get(
         if callable(close):
             close()
 
-    def request_once(session: requests.Session, *, verify: bool) -> requests.Response:
+    def request_once(session: requests.Session, *, verify: bool | str) -> requests.Response:
         started = time.monotonic()
-        response = session.get(
+        wall_timeout = timeout if response_body_timeout is None else response_body_timeout
+        send = session.get if form is None else session.post
+        response = send(
             url,
             params=params,
             headers=headers,
             timeout=(timeout, timeout),
             verify=verify,
             stream=True,
+            **({"data": form} if form is not None else {}),
         )
         iter_content = getattr(response, "iter_content", None)
         if not callable(iter_content):
             return response
         try:
             chunks: list[bytes] = []
+            received = 0
             for chunk in iter_content(chunk_size=1024 * 1024):
                 if chunk:
                     chunks.append(chunk)
-                if time.monotonic() - started > timeout:
+                    received += len(chunk)
+                if expected_response_bytes is not None and received > expected_response_bytes:
+                    raise ValueError("official response exceeds the advertised document size")
+                if expected_response_bytes is None and time.monotonic() - started > wall_timeout:
                     raise requests.exceptions.Timeout(
-                        f"response exceeded {timeout}s wall timeout: "
+                        f"response exceeded {wall_timeout}s wall timeout: "
                         f"{getattr(response, 'url', url)}"
                     )
             response._content = b"".join(chunks)
@@ -3074,26 +3432,41 @@ def _http_get(
             close_response(response)
             raise
 
+    limiter = _tw_public_request_limiter(url)
+    wait_options = {"cancel_event": cancel_event} if cancel_event is not None else {}
     for attempt in range(retry_count + 1):
         try:
-            limiter = _global_tw_public_rate_limiter()
-            limiter.wait()
+            limiter.wait(**wait_options)
             session = _http_session()
             try:
                 network_attempts += 1
                 response = request_once(session, verify=verify_ssl)
-            except requests.exceptions.SSLError:
-                if not verify_ssl:
+            except requests.exceptions.SSLError as error:
+                if _mops_handshake_alert(url, error):
+                    limiter.wait(**wait_options)
+                    network_attempts += 1
+                    response = _mops_system_tls_response(url, "GET" if form is None else "POST", params=params,
+                        form=form, headers=headers, timeout=timeout, wall_timeout=response_body_timeout, verify=verify_ssl)
+                elif strict_customs_tls or verify_ssl is not True or urlparse(url).hostname == "mopsov.twse.com.tw":
                     raise
-                requests.packages.urllib3.disable_warnings(
-                    category=InsecureRequestWarning
-                )
-                limiter.wait()
-                network_attempts += 1
-                response = request_once(session, verify=False)
+                else:
+                    requests.packages.urllib3.disable_warnings(category=InsecureRequestWarning)
+                    limiter.wait(**wait_options)
+                    network_attempts += 1
+                    response = request_once(session, verify=False)
+            if (form is not None and urlparse(url).hostname == "mopsov.twse.com.tw"
+                    and b"Too many query requests" in response.content[:4096]):
+                # MOPS reports throttling in a successful HTML response.
+                limiter.defer(max(30.0, _retry_delay_seconds(response, attempt, retry_backoff)))
+                close_response(response)
+                if attempt >= retry_count:
+                    raise HistoricalResponseError("MOPS throttled the shared request window")
+                continue
             security_block = _response_is_tw_public_security_block(response)
             if security_block:
                 if not retry_security_blocks:
+                    if cancel_event is not None:
+                        response.raise_for_status()
                     return annotate_attempts(response)
                 delay = _retry_delay_seconds(response, attempt, retry_backoff)
                 limiter.defer(delay)
@@ -3119,7 +3492,7 @@ def _http_get(
                     pass
                 raise
             delay = _retry_delay_seconds(None, attempt, retry_backoff)
-            _global_tw_public_rate_limiter().defer(delay)
+            limiter.defer(delay)
             time.sleep(delay)
 
     if last_error is not None:
@@ -3251,6 +3624,15 @@ def _append_common_columns(
     return frame.with_columns(expressions)
 
 
+def twse_report_trade_totals(row) -> tuple[int, int, int] | None:
+    """Exact unrounded (shares, prints, TWD), or None if any cell is unknown."""
+    values = [str(row.get(field, "")).strip().replace(",", "") for field in TWSE_ODDLOT_TOTAL_COLUMNS]
+    if not all(value.isascii() and value.isdecimal() for value in values):
+        return None
+    shares, prints, twd = map(int, values)
+    return (shares, prints, twd) if (0 < prints <= shares and twd > 0) or shares == prints == twd == 0 else None
+
+
 def _parse_json_table_payload(
     payload: Any, spec: DatasetSpec, request_date: date
 ) -> pl.DataFrame:
@@ -3281,6 +3663,8 @@ def _parse_json_table_payload(
     fields = payload.get("fields")
     data = payload.get("data")
     if isinstance(fields, list) and isinstance(data, list):
+        if spec.name in TWSE_ODDLOT_REPORTS:
+            data = data[:-1]  # already verified against the official totals row
         normalized_fields = _normalize_historical_json_fields(spec, fields)
         _validate_day_trade_json_table_schema(
             spec=spec,
@@ -4665,6 +5049,47 @@ def _parse_csv_bytes(raw: bytes) -> pl.DataFrame:
     )
 
 
+CUSTOMS_TRADE_WIRE_CONTRACT = "data_gov_6053_monthly_twd_thousands_v1"
+
+
+def validate_customs_trade_monthly(raw: bytes) -> dict[str, Any]:
+    """Decode the actual 6053 distribution, not an HTTP-200 error page.
+
+    Preserve the official strings and dates; the observer and download owner
+    agree on the wire schema. Catalog row counts are not a payload checksum.
+    """
+    try:
+        rows = csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
+        header = next(rows, [])
+        needed = ("年度", "月份", "出口總值(新臺幣千元)", "進口總值(新臺幣千元)", "出入超(新臺幣千元)")
+        if len(header) != len(set(header)) or not set(needed).issubset(header):
+            raise ValueError("6053 distribution lacks unique ROC period and TWD-thousand trade columns")
+        indices = tuple(header.index(field) for field in needed)
+        periods = set()
+        for row in rows:
+            if not row:
+                continue
+            if len(row) != len(header):
+                raise ValueError("6053 distribution contains a ragged record")
+            year, month, exports, imports, balance = (row[i].strip() for i in indices)
+            if (not re.fullmatch(r"[0-9]{1,3}", year) or int(year) == 0
+                    or not re.fullmatch(r"[0-9]{1,2}", month) or not 1 <= int(month) <= 12
+                    or not all(re.fullmatch(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)", v) for v in (exports, imports))
+                    or not re.fullmatch(r"-?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)", balance)):
+                raise ValueError("6053 distribution has an invalid period or trade value")
+            period = int(year), int(month)
+            if period in periods:
+                raise ValueError("6053 distribution contains a duplicate year/month")
+            periods.add(period)
+        if not periods:
+            raise ValueError("6053 distribution contains no monthly observations")
+        year, month = max(periods)
+        return {"wire_contract": CUSTOMS_TRADE_WIRE_CONTRACT, "months": len(periods),
+                "latest_period": f"{year + 1911:04d}-{month:02d}"}
+    except (csv.Error, UnicodeError) as exc:
+        raise ValueError("6053 distribution is not a well-formed UTF-8 CSV") from exc
+
+
 def _strip_polars_duplicate_suffix(column: str) -> str:
     return re.sub(r"_duplicated_\d+$", "", column)
 
@@ -4810,7 +5235,7 @@ def _write_immutable_raw(
     raw_dir.mkdir(parents=True, exist_ok=True)
     base = _safe_name(stem or dataset)
     path = raw_dir / f"{base}{suffix}"
-    if path.exists():
+    if path_exists(path):
         if path.read_bytes() != raw:
             raise HistoricalResponseError(
                 f"immutable raw receipt changed for {dataset} {base}"
@@ -4834,13 +5259,13 @@ def _write_immutable_raw(
     return path
 
 
-def _write_json(path: Path, payload: Any) -> None:
+def _write_json(path: Path, payload: Any, *, preserve_if_equal: bool = False) -> None:
+    body = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    if preserve_if_equal and path.is_file() and path.read_bytes() == body.encode():
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    tmp.write_text(body, encoding="utf-8")
     os.replace(tmp, path)
 
 
@@ -4861,18 +5286,19 @@ def _write_csv_report(path: Path, rows: list[DownloadResult]) -> None:
 
 
 def _read_existing(path: Path) -> pl.DataFrame:
-    if not path.exists():
+    if not source_exists(path):
         return pl.DataFrame()
-    return pl.read_parquet(path)
+    return read_frame(path)
 
 
 def _read_existing_row_count(path: Path) -> int:
-    if not path.exists():
+    if not source_exists(path):
         return 0
-    try:
-        return int(pq.ParquetFile(path, memory_map=True).metadata.num_rows)
-    except Exception:
-        return int(_read_existing(path).height)
+    from stockagent.data.partitioned_parquet import ParquetSource
+    # The logical name can still be an older preserved baseline. Count the
+    # accepted generation, not that file or a full decode of its replacement.
+    with ParquetSource(path) as source:
+        return source.rows
 
 
 def _merge_frames(
@@ -4970,14 +5396,14 @@ def _unchanged_historical_overlap(
     # TWSE OHLCV malformed-date repair below.
     if (
         not frame.is_empty()
-        and path.is_file()
+        and source_exists(path)
         and not refresh
-        and path.name != "twse_daily_ohlcv.parquet"
+        and source_name(path) != "twse_daily_ohlcv.parquet"
         and DATE_COLUMN in frame.columns
         and "_as_of_date" not in frame.columns
         and "_payload_sha256" not in frame.columns
     ):
-        existing_schema = pl.read_parquet_schema(path)
+        existing_schema = polars_schema(path)
         # Official table columns have changed over the archive lifetime. The
         # current day's frame can omit old columns that are already null for
         # that day; diagonal_relaxed merge would restore those null columns.
@@ -5002,33 +5428,85 @@ def _unchanged_historical_overlap(
                 name for name in existing_schema if name != "_downloaded_at_utc"
             ]
             overlap = (
-                pl.scan_parquet(path)
+                collect_parquet(path, lambda scan: (scan
                 .filter(pl.col(DATE_COLUMN).is_in(overlap_dates))
-                .select(stable_columns)
-                .collect()
+                .select(stable_columns)))
             )
             if overlap.equals(comparable.select(stable_columns), null_equal=True):
                 # The full merge sorts by date.  Do not preserve a legacy
                 # archive whose physical order or date validity still needs
                 # that canonicalization.
                 date_column = pl.col(DATE_COLUMN)
-                order_check = pl.scan_parquet(path).select(
+                order_check = collect_parquet(path, lambda scan: (scan.select(
                     date_column.is_null().any().alias("has_null_date"),
                     (date_column < date_column.shift(1)).any().alias("out_of_order"),
-                ).collect().row(0, named=True)
+                ))).row(0, named=True)
                 return not order_check["has_null_date"] and not order_check["out_of_order"]
     return False
 
 
-def _write_parquet_merged(path: Path, frame: pl.DataFrame, *, refresh: bool) -> int:
+def _partitioned_snapshot_delta(base, frame: pl.DataFrame) -> pl.DataFrame | None:
+    """Same single-resource transition as _merge_frames, using only two historical columns.
+
+    A repeated body is not a new observation. A -> B -> A *is*. Use the
+    latest observation clock (last physical row for ties), not the last
+    member, a subject date, or membership in all previously seen hashes.
+    """
+    digest, clock = "_payload_sha256", "_downloaded_at_utc"
+    if (not base.manifest or not base.rows or not {digest, clock}.issubset(frame.columns)
+            or "_resource" in frame.columns):
+        return None
+    schema = pl.Schema(base.schema)
+    if (not {digest, clock}.issubset(schema) or "_resource" in schema
+            or any(schema.get(key) != dtype for key, dtype in frame.schema.items())):
+        return None  # Evolving schemas and distribution sets keep the original merge.
+    latest = (base.scan().select(pl.col(digest).filter(
+        pl.col(clock).eq_missing(pl.col(clock).max())).last()).collect().item())
+    return frame if latest is None else frame.filter(pl.col(digest) != latest)
+
+
+def _append_snapshot_transition(path: Path, frame: pl.DataFrame, *, reserve_as_written: bool) -> int | None:
+    if not source_exists(path) or "_resource" in frame.columns:
+        return None
+    from stockagent.data.partitioned_parquet import ParquetSource
+    from stockagent.data.working_parquet import append_working_parquet
+
+    base = ParquetSource(path)
+    delta = _partitioned_snapshot_delta(base, frame)
+    if delta is None:
+        return None
+    if delta.is_empty():
+        base.verify()
+        return base.rows
+    schema = pl.Schema(base.schema)
+    delta = delta.select([pl.col(key) if key in delta.columns else pl.lit(None, dtype=dtype).alias(key)
+                          for key, dtype in schema.items()])
+    arrow = delta.to_arrow()
+    if not base.schema.remove_metadata().equals(arrow.schema.remove_metadata()):
+        return None
+    root = next((p for p in path.absolute().parents if p.name.startswith("data_")), path.parent)
+    append_working_parquet(path, arrow, source_identity={
+        "contract": "provider_native_working_table_v1", "root": root.name, "logical_name": path.name,
+    }, before_commit=base.verify, reserve_as_written=reserve_as_written)
+    return base.rows + delta.height
+
+
+def _write_parquet_merged(path: Path, frame: pl.DataFrame, *, refresh: bool,
+                          reserve_as_written: bool = False) -> int:
     if frame.is_empty():
         return _read_existing_row_count(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if not refresh and "_payload_sha256" in frame.columns:
+        appended = _append_snapshot_transition(path, frame, reserve_as_written=reserve_as_written)
+        if appended is not None:
+            return appended
     if _unchanged_historical_overlap(path, frame, refresh=refresh):
         return _read_existing_row_count(path)
+    from stockagent.data.partitioned_parquet import ParquetSource
+    previous_source = ParquetSource(path) if source_exists(path) else None
     existing = _read_existing(path)
     repaired_malformed_dates = False
-    if (path.name == "twse_daily_ohlcv.parquet" and not existing.is_empty()
+    if (source_name(path) == "twse_daily_ohlcv.parquet" and not existing.is_empty()
             and {DATE_COLUMN, "_url", "證券代號"} <= set(existing.columns)
             and {DATE_COLUMN, "證券代號"} <= set(frame.columns)):
         # Remove a malformed-date copy only after the requested official day
@@ -5078,26 +5556,33 @@ def _write_parquet_merged(path: Path, frame: pl.DataFrame, *, refresh: bool) -> 
         )
     ):
         return int(existing.height)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    merged.write_parquet(tmp, compression="snappy", statistics=True)
-    os.replace(tmp, path)
+    def unchanged():
+        if previous_source is not None:
+            previous_source.verify()
+        elif source_exists(path):
+            raise ValueError('another public collector published this source during merge')
+    if reserve_as_written:
+        from stockagent.data.working_parquet import store_stream
+
+        # The C/WSL backing reserve protects encoded bytes and manifest staging,
+        # not the Arrow memory of the historical table. Keep the existing
+        # hard ceiling, complete merge and lineage, and reserve each write
+        # before it occurs, holding the lease through reference publication.
+        table = merged.to_arrow()
+        store_stream(
+            path, table.to_batches(max_chunksize=65536), table.schema,
+            rows=table.num_rows, maximum_growth_bytes=3*table.nbytes+64*1024**2,
+            source_identity={"contract": "provider_native_working_table_v1",
+                             "root": path.parent.name, "logical_name": path.name},
+            partition_rows=65536, before_commit=unchanged, reserve_as_written=True,
+        )
+    else:
+        write_working_parquet(path, merged, compression='snappy',before_commit=unchanged)
     return int(merged.height)
 
 
 def _copy_file_atomic(source: Path, destination: Path) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        prefix=f".{destination.name}.",
-        suffix=".tmp",
-        dir=destination.parent,
-        delete=False,
-    ) as handle:
-        tmp_path = Path(handle.name)
-    try:
-        shutil.copyfile(source, tmp_path)
-        os.replace(tmp_path, destination)
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    write_working_parquet(destination, read_frame(source))
 
 
 def _bootstrap_historical_partial_from_raw(
@@ -5388,7 +5873,7 @@ def _validate_historical_partial_for_publish(
 
 
 def _latest_existing_date(path: Path) -> date | None:
-    if not path.exists():
+    if not source_exists(path):
         return None
     try:
         metadata = pq.read_metadata(path)
@@ -5415,7 +5900,7 @@ def _latest_existing_date(path: Path) -> date | None:
     except Exception:
         pass
     try:
-        frame = pl.scan_parquet(path).select(pl.col(DATE_COLUMN).max()).collect()
+        frame = collect_parquet(path, lambda scan: (scan.select(pl.col(DATE_COLUMN).max())))
     except Exception:
         return None
     if frame.is_empty():
@@ -6124,6 +6609,20 @@ def _download_historical(
         return _download_historical_unlocked(spec, args, output_dir)
 
 
+def _uses_elastic_daily_public_budget(spec, args, output_dir, *, replace_output):
+    """Charge actual encoded growth for the canonical daily signal inputs."""
+    if (getattr(args, "mode", None) != "daily" or replace_output
+            or spec.name not in {"twse_daily_ohlcv", "tpex_daily_ohlcv", "twse_institutional_trades",
+                                 "taifex_daily_options", "twse_api_exchangereport_twt84u"}):
+        return False
+    # The enrolled /srv path is a bind mount. realpath alone doesn't recognize
+    # the repository alias, but both names must identify the *same directory*.
+    try:
+        return output_dir.samefile("/srv/stockagent-live/data_tw_public")
+    except OSError:
+        return False
+
+
 def _download_historical_unlocked(
     spec: DatasetSpec,
     args: argparse.Namespace,
@@ -6136,6 +6635,9 @@ def _download_historical_unlocked(
     dates = plan.dates
 
     working_path = cache.partial_path if plan.replace_output else parquet_path
+    elastic_close = _uses_elastic_daily_public_budget(
+        spec, args, output_dir, replace_output=plan.replace_output,
+    )
 
     fetched_at = _now_utc()
     frames: list[pl.DataFrame] = []
@@ -6146,7 +6648,7 @@ def _download_historical_unlocked(
     new_rows = 0
     raw_path: str | None = None
     rows = _read_existing_row_count(working_path)
-    wrote_any = working_path.exists()
+    wrote_any = source_exists(working_path)
     flush_every_dates = max(0, int(getattr(args, "flush_every_dates", 0) or 0))
     date_workers = max(1, int(getattr(args, "date_workers", 1) or 1))
     progress_iter = tqdm(
@@ -6169,6 +6671,7 @@ def _download_historical_unlocked(
             working_path,
             incoming,
             refresh=False,
+            **({"reserve_as_written": True} if elastic_close else {}),
         )
         frames = []
         wrote_any = True
@@ -6351,7 +6854,7 @@ def _download_historical_unlocked(
         plan.replace_output
         and not staged_unresolved
         and wrote_any
-        and working_path.exists()
+        and source_exists(working_path)
     ):
         _validate_historical_partial_for_publish(
             spec,
@@ -6399,7 +6902,7 @@ def _download_historical_unlocked(
         spec.name,
         status,
         rows,
-        str(parquet_path) if parquet_path.exists() else None,
+        str(parquet_path) if source_exists(parquet_path) else None,
         message=message,
         raw_path=raw_path,
         requested_dates=len(dates),
@@ -6429,6 +6932,7 @@ def _download_snapshot_url(
     fetched_at = _now_utc()
     as_of_date = _snapshot_as_of_date()
     digest = hashlib.sha256(response.content).hexdigest()
+    research_snapshot = "research_platform" in spec.tags
     raw_path: Path | None = None
     if not args.skip_raw:
         suffix = _suffix_from_url(spec.url, response.headers.get("content-type", ""))
@@ -6439,7 +6943,13 @@ def _download_snapshot_url(
             suffix,
             stem=digest[:16],
         )
-    frame = _parse_resource_bytes(response.content, url=spec.url)
+    if research_snapshot:
+        payload = json.loads(response.content)
+        if not isinstance(payload, list) or any(not isinstance(row, dict) or not row for row in payload):
+            raise HistoricalResponseError(f"{spec.name}: expected the documented OpenAPI record array")
+        frame = _frame_from_records(payload)
+    else:
+        frame = _parse_resource_bytes(response.content, url=spec.url)
     if frame.is_empty():
         return DownloadResult(
             spec.name, "empty", 0, None, raw_path=str(raw_path) if raw_path else None
@@ -6452,10 +6962,13 @@ def _download_snapshot_url(
         as_of_date=as_of_date,
     ).with_columns(pl.lit(digest).alias("_payload_sha256"))
     parquet_path = output_dir / f"{spec.name}.parquet"
+    previous_rows = _read_existing_row_count(parquet_path) if research_snapshot else 0
     rows = _write_parquet_merged(
         parquet_path,
         frame,
         refresh=False,
+        **({"reserve_as_written": True} if _uses_elastic_daily_public_budget(
+            spec, args, output_dir, replace_output=False) else {}),
     )
     return DownloadResult(
         spec.name,
@@ -6463,7 +6976,1594 @@ def _download_snapshot_url(
         rows,
         str(parquet_path),
         raw_path=str(raw_path) if raw_path else None,
+        fetched_dates=int(research_snapshot and rows > previous_rows),
+        skipped_dates=int(research_snapshot and rows == previous_rows),
     )
+
+
+def _recurring_rank_frame(payload: dict, month: date) -> pl.DataFrame:
+    title = re.match(r"\s*(\d{2,3})年\s*(\d{1,2})月", str(payload.get("title", "")))
+    groups = [(group.get("start"), group.get("span"), group.get("title"))
+              for group in payload.get("groups", [])]
+    if (payload.get("stat") != "OK" or not title
+            or (int(title[1]) + 1911, int(title[2])) != (month.year, month.month)
+            or groups[1:] != [(1, 3, "股票"), (4, 3, "ETF")]
+            or payload.get("fields", [])[1:] != ["代號", "名稱", "交易戶數"] * 2):
+        raise HistoricalResponseError(f"unexpected TWSE regular-investment month or columns: {month}")
+    records = []
+    seen = set()
+    for row in payload["data"]:
+        if len(row) != 7:
+            raise HistoricalResponseError("invalid TWSE regular-investment row width")
+        for group, start in (("stock", 1), ("etf", 4)):
+            code, name, accounts = (str(cell).strip() for cell in row[start:start+3])
+            if not code and not name and not accounts:
+                continue
+            rank = int(row[0])
+            count = int(accounts.replace(",", ""))
+            if not code or not name or rank < 1 or count < 0 or (group, rank) in seen:
+                raise HistoricalResponseError("invalid TWSE regular-investment rank")
+            seen.add((group, rank))
+            records.append({"report_month": month.isoformat()[:7], "instrument_type": group,
+                            "rank": rank, "symbol": code, "name": name, "trading_accounts": count})
+    if not records:
+        raise HistoricalResponseError("empty TWSE regular-investment ranking with OK status")
+    return pl.DataFrame(records)
+
+
+def _download_recurring_ranks(spec: DatasetSpec, args: argparse.Namespace, output_dir: Path) -> DownloadResult:
+    path = output_dir / f"{spec.name}.parquet"
+    prior = _read_existing(path)
+    known = set(prior["report_month"]) if not prior.is_empty() else set()
+    first = date.fromisoformat(spec.start_date)
+    if args.start_date != "earliest":
+        first = max(first, date.fromisoformat(str(args.start_date)).replace(day=1))
+    last_closed = date.fromisoformat(_snapshot_as_of_date()).replace(day=1) - timedelta(days=1)
+    last = min(last_closed, date.fromisoformat(resolve_end_date(str(args.end_date)))).replace(day=1)
+    month = first
+    missing, frames, errors = [], [], []
+    fetched = skipped = requested = 0
+    while month <= last:
+        period = month.isoformat()[:7]
+        if period in known and month < last and not args.refresh:
+            skipped += 1
+        else:
+            requested += 1
+            try:
+                response = _http_get(spec.url, params={"date": month.strftime("%Y%m%d"), "response": "json"},
+                    timeout=args.timeout, verify_ssl=args.verify_ssl, retries=args.retries, retry_backoff=args.retry_backoff)
+                observed = _now_utc()
+                raw = response.content
+                digest = hashlib.sha256(raw).hexdigest()
+                if not args.skip_raw:
+                    _write_immutable_raw(raw, output_dir / "raw" / spec.name, spec.name, ".json",
+                                         stem=f"{period}.{digest[:16]}")
+                payload = response.json()
+                if month == last and any(token in str(payload.get("stat", "")) for token in ("沒有符合", "大於資料庫最大月份")):
+                    if period not in known:
+                        missing.append(period)
+                else:
+                    frame = _recurring_rank_frame(payload, month)
+                    prior_period = prior.filter(pl.col("report_month") == period) if period in known else None
+                    if prior_period is not None and prior_period.sort("_downloaded_at_utc")["_payload_sha256"][-1] == digest:
+                        skipped += 1
+                    else:
+                        frames.append(_append_common_columns(frame, spec, fetched_at=observed, url=response.url,
+                            resource=period, as_of_date=_snapshot_as_of_date()).with_columns(
+                            pl.lit(digest).alias("_payload_sha256")))
+                        fetched += 1
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+                errors.append(f"{period}: {exc}")
+                missing.append(period)
+        month = (month + timedelta(days=32)).replace(day=1)
+    rows = _write_parquet_merged(path, pl.concat(frames), refresh=False) if frames else prior.height
+    return DownloadResult(spec.name, "failed" if errors else "pending_publication" if missing else "ok",
+        rows, str(path) if source_exists(path) else None, message=" | ".join(errors) or None,
+        requested_dates=requested, fetched_dates=fetched, skipped_dates=skipped, failed_dates=len(errors),
+        missing_dates_after=len(missing), coverage_complete=not missing and rows > 0)
+
+
+def _official_report_frame(spec: DatasetSpec, records: list[dict], period: str,
+                           observed: str, url: str, raw_sha256: str) -> pl.DataFrame:
+    content_sha256 = hashlib.sha256(json.dumps(records, ensure_ascii=False, sort_keys=True,
+                                               default=str).encode("utf-8")).hexdigest()
+    return _append_common_columns(
+        pl.DataFrame(records, infer_schema_length=None), spec, fetched_at=observed, url=url,
+        resource=period, as_of_date=observed_taipei_day(observed),
+    ).with_columns(pl.lit(content_sha256).alias("_payload_sha256"),
+                   pl.lit(raw_sha256).alias("_official_response_sha256"))
+
+
+def observed_taipei_day(observed: str) -> str:
+    return datetime.fromisoformat(observed).astimezone(timezone(timedelta(hours=8))).date().isoformat()
+
+
+def _fetch_official_report(spec: DatasetSpec, args: argparse.Namespace, output_dir: Path, unit: str,
+                           parse, *, params: dict[str, str] | None = None,
+                           form: dict[str, str] | None = None,
+                           reuse_empty: bool = False, reuse: bool = True,
+                           suffix: str | None = None, cancel_event: threading.Event | None = None, on_verified_response=None,
+                           retained_paths=None,
+                           ) -> tuple[list[dict], str, str, str, str | None]:
+    raw_dir = output_dir / "raw" / spec.name
+    if spec.kind == "etf_issuer_holdings":
+        raw_dir /= unit[:7]
+    suffix = suffix or (".html" if form is not None else ".csv")
+    if reuse and not args.refresh:
+        # A parse or commit can fail after acquisition. Recover the exact
+        # content-addressed response before requesting the same range again.
+        named = re.compile(rf"{re.escape(unit)}\.([a-f0-9]{{24}}){re.escape(suffix)}")
+        retained = []
+        for path in raw_dir.glob(f"{unit}.*{suffix}") if retained_paths is None else retained_paths:
+            match = named.fullmatch(path.name)
+            if match and path.is_file() and not path.is_symlink():
+                retained.append((path, match[1]))
+        if len(retained) == 1:
+            path, prefix = retained[0]
+            raw = path.read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest.startswith(prefix):
+                try:
+                    records = parse(raw)
+                except (ValueError, KeyError, TypeError):
+                    pass
+                else:
+                    if records or reuse_empty:
+                        url = requests.Request("POST" if form else "GET", spec.url, params=params).prepare().url
+                        checked = _now_utc()
+                        if on_verified_response is not None:
+                            on_verified_response(raw, checked, url, digest, records, True)
+                        return records, checked, url, digest, str(path)
+
+    options = dict(timeout=args.timeout, verify_ssl=args.verify_ssl, retries=args.retries,
+                   retry_backoff=args.retry_backoff, params=params, retry_security_blocks=False)
+    if cancel_event is not None:
+        options.update(cancel_event=cancel_event, retries=0, verify_ssl=requests.certs.where())
+    if form is not None:
+        options["form"] = form
+    response = _http_get(spec.url, **options)
+    observed = _now_utc()
+    raw = response.content
+    digest = hashlib.sha256(raw).hexdigest()
+    path = None if args.skip_raw else _write_immutable_raw(
+        raw, raw_dir, spec.name, suffix, stem=f"{unit}.{digest[:24]}",
+    )
+    records = parse(raw)
+    if on_verified_response is not None:
+        on_verified_response(raw, observed, response.url, digest, records, False)
+    return records, observed, response.url, digest, str(path) if path else None
+
+
+def _report_state(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    state = json.loads(path.read_bytes())
+    if not isinstance(state, dict):
+        raise ValueError(f"Invalid official report state: {path.name}")
+    return state
+
+
+def _download_settlement_defaults(spec: DatasetSpec, args: argparse.Namespace, root: Path) -> DownloadResult:
+    from stockagent.live.market_status import tw_stock_clearing_day_closed
+    from downloader.tw_research_official_reports import SettlementMaintenance, settlement_defaults, twse_empty_default_export
+
+    path = root / f"{spec.name}.parquet"
+    state_path = root / "state" / f"{spec.name}.json"
+    state = _report_state(state_path)
+    prior_rows = _read_existing_row_count(path)
+    if not args.refresh and state.get("maintenance_retry_at_utc", "") > _now_utc():
+        return DownloadResult(spec.name, "pending_publication", prior_rows, str(path) if prior_rows else None,
+                              message="Official maintenance notice retained. Waiting for the next source check.",
+                              coverage_complete=False)
+    start, target = _historical_bounds(spec, args)
+    latest_closed = date.fromisoformat(_snapshot_as_of_date()) - timedelta(days=1)
+    end = min(target, latest_closed)
+    cursor = state.get("checked_through") if prior_rows else None
+    if cursor and not args.refresh:
+        start = max(start, date.fromisoformat(cursor) + timedelta(days=1))
+    if start > end:
+        return DownloadResult(spec.name, "up_to_date", prior_rows, str(path) if prior_rows else None,
+                              coverage_complete=bool(prior_rows))
+
+    market = spec.source.lower()
+    date_style = "%Y%m%d" if market == "twse" else "%Y/%m/%d"
+    def parse(raw):
+        return [] if market == "twse" and twse_empty_default_export(raw) else settlement_defaults(raw, market, start, end)
+    unit = f"{start.isoformat()}_{end.isoformat()}"
+    try:
+        records, observed, url, digest, raw_path = _fetch_official_report(
+            spec, args, root, unit, parse,
+            params={"startDate": start.strftime(date_style), "endDate": end.strftime(date_style), "response": "csv"},
+            reuse=state.get("incomplete_window") != unit,
+        )
+    except SettlementMaintenance as exc:
+        digest = str(exc)
+        observed = datetime.fromisoformat(_now_utc())
+        attempts = int(state.get("maintenance_attempts", 0)) + 1
+        if not args.skip_raw:
+            _write_json(state_path, {**state, "coverage_complete": False, "maintenance_attempts": attempts,
+                "maintenance_checked_at_utc": observed.isoformat(), "maintenance_sha256": digest,
+                "maintenance_retry_at_utc": (observed + timedelta(seconds=min(900, 60 * 2 ** min(attempts-1, 4)))).isoformat()})
+        return DownloadResult(spec.name, "pending_publication", prior_rows, str(path) if prior_rows else None,
+                              message="TWSE returned its official maintenance page.", requested_dates=1, coverage_complete=False)
+    daily: dict[str, list[dict]] = {}
+    keys = set()
+    for record in records:
+        key = (record["date"], record["market"], record["report_type"], record["symbol"],
+               record["source_market_position"])
+        if key in keys:
+            raise ValueError(f"Repeated official settlement-default key: {key}")
+        keys.add(key)
+        daily.setdefault(record["date"], []).append(record)
+    venues = {market} if market == "twse" else {"tpex", "emerging"}
+    covered = {date.fromisoformat(day) for day, values in daily.items()
+               if {r["market"] for r in values if r["report_type"] == "market"} == venues}
+    totals_through = max(covered, default=start - timedelta(days=1))
+    if (end - start).days <= 31:
+        # A later report cannot prove an intermediate missing clearing day.
+        totals_through = start - timedelta(days=1)
+        for offset in range((end - start).days + 1):
+            day = start + timedelta(days=offset)
+            if day not in covered and not tw_stock_clearing_day_closed(day, parquet_root=root):
+                break
+            totals_through = day
+    else:
+        try:
+            trading_days, _ = _validated_taiex_session_dates(root, start, end)
+        except RuntimeError:
+            trading_days = set()
+        missing = (trading_days | {date.fromisoformat(day) for day in daily}) - covered
+        if missing:
+            totals_through = min(totals_through, min(missing) - timedelta(days=1))
+        else:
+            while totals_through < end:
+                next_day = totals_through + timedelta(days=1)
+                if not tw_stock_clearing_day_closed(next_day, parquet_root=root):
+                    break
+                totals_through = next_day
+    frames = [_official_report_frame(spec, day_rows, day, observed, url, digest)
+              for day, day_rows in sorted(daily.items())]
+    rows = _write_parquet_merged(path, pl.concat(frames, how="diagonal_relaxed"), refresh=False) if frames else prior_rows
+    # The cursor extends only the continuous archive from its configured start.
+    floor = date.fromisoformat(spec.start_date)
+    if not args.skip_raw and (start == floor or cursor and start <= date.fromisoformat(cursor) + timedelta(days=1)):
+        through = max(totals_through, date.fromisoformat(cursor) if cursor else floor - timedelta(days=1))
+        _write_json(state_path, {"checked_through": through.isoformat(), "coverage_complete": through >= end,
+                                 "last_observed_at_utc": observed, "raw_path": raw_path, "raw_sha256": digest,
+                                 **({"incomplete_window": unit} if through < end else {})})
+    return DownloadResult(spec.name, "ok" if totals_through >= end and rows else "pending_publication",
+                          rows, str(path) if rows else None, raw_path=raw_path, requested_dates=1,
+                          fetched_dates=int(rows > prior_rows), coverage_complete=totals_through >= end and bool(rows))
+
+
+def _official_periods(start: date, end: date, months: int):
+    month = date(start.year, (start.month - 1) // months * months + 1, 1)
+    while month <= end:
+        year, zero_month = divmod(month.year * 12 + month.month + months - 2, 12)
+        last = date(year, zero_month + 1, monthrange(year, zero_month + 1)[1])
+        if last > end:
+            break
+        yield month, last
+        month = last + timedelta(days=1)
+
+
+def _download_official_report_periods(spec: DatasetSpec, args: argparse.Namespace, root: Path) -> DownloadResult:
+    from downloader.tw_research_official_reports import mops_etf_filing_index, mops_etf_holdings, tpex_recurring_rank
+
+    path = root / f"{spec.name}.parquet"
+    state_path = root / "state" / f"{spec.name}.json"
+    receipt = _report_state(state_path)
+    state = receipt.get("periods", {})
+    prior = _read_existing_row_count(path)
+    published = {}
+    if prior and not args.refresh:
+        counts = collect_parquet(path, lambda scan: scan.group_by("_resource").len())
+        published = dict(counts.iter_rows())
+    start, end = _historical_bounds(spec, args)
+    today = date.fromisoformat(_snapshot_as_of_date())
+    end = min(end, today)
+    quarterly = spec.kind in {"etf_quarterly_holdings", "etf_filing_index"}
+    periods = list(_official_periods(start, end, 3 if quarterly else 1))
+    frames, errors = [], []
+    fetched = skipped = pending = confirmed_empty = 0
+    newest_raw_path = None
+
+    def fetch(period):
+        month, period_end = period
+        key = period_end.isoformat()
+        newest = period_end == periods[-1][1]
+        previous = state.get(key, {})
+        closing = quarterly and newest and today <= period_end + timedelta(days=31)
+        params, form = None, None
+        quarter = f"{(month.month - 1) // 3 + 1:02d}"
+        if spec.kind == "etf_filing_index":
+            style = dict(spec.request_params)["form_style"]
+            fields = {"type": "06", "yy": str(month.year), "ss": quarter} if style == "assets" else {
+                "submit_data": "06", "06year": str(month.year), "6season": quarter,
+            }
+            form = {"step": "1", "firstin": "1", "off": "1", **fields}
+        elif quarterly:
+            form = {"TYPEK": "all", "step": "1", "firstin": "true", "year": str(month.year - 1911),
+                    "season": quarter, **dict(spec.request_params)}
+        else:
+            params = {"date": month.strftime("%Y/%m/%d"), "response": "csv"}
+
+        def parse(raw):
+            if spec.kind == "etf_filing_index":
+                return mops_etf_filing_index(raw, period_end, spec.table_mode)
+            return mops_etf_holdings(raw, period_end) if quarterly else tpex_recurring_rank(raw, month)
+
+        try:
+            return key, _fetch_official_report(spec, args, root, key, parse, params=params, form=form,
+                                               reuse_empty=not newest,
+                                               reuse=not (closing and previous and published.get(key))), None
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, requests.RequestException) as error:
+            return key, None, f"{key}: {error}"
+
+    work = []
+    newest_key = periods[-1][1].isoformat() if periods else None
+    recent_publication = any(published.get(period_end.isoformat(), 0) for _, period_end in periods[-4:])
+    expect_latest = not quarterly or recent_publication or bool(
+        newest_key and today <= date.fromisoformat(newest_key) + timedelta(days=31))
+    for month, period_end in reversed(periods):
+        key = period_end.isoformat()
+        previous = state.get(key, {})
+        newest = key == newest_key
+        # Filings may arrive separately over the first month of the next
+        # quarter. A partial first publication must not freeze its cohort.
+        closing = quarterly and newest and today <= period_end + timedelta(days=31)
+        if not args.refresh and _report_period_can_reuse(
+                root, spec, previous, published.get(key, 0), newest and expect_latest, closing=closing):
+            skipped += 1
+            pending += previous["rows"] == 0 and newest and expect_latest
+        else:
+            work.append((month, period_end))
+
+    # The plan has no mutations while the shared HTTP clients are running.
+    # Parse/commit results in coherent period order even if a call is slow.
+    if work:
+        with ThreadPoolExecutor(max_workers=min(len(work), args.date_workers)) as executor:
+            responses = list(executor.map(fetch, work))
+        for key, fetched_result, error in responses:
+            if error:
+                errors.append(error)
+                continue
+            records, observed, url, digest, raw_path = fetched_result
+            if raw_path:
+                newest_raw_path = newest_raw_path or raw_path
+                state[key] = {"rows": len(records), "raw_path": raw_path, "raw_sha256": digest,
+                              "observed_at_utc": observed}
+            if records:
+                if not quarterly:
+                    for record in records:
+                        record["date"] = key
+                frames.append(_official_report_frame(spec, records, key, observed, url, digest))
+                fetched += 1
+            else:
+                confirmed_empty += 1
+                pending += key == newest_key and expect_latest
+    rows = _write_parquet_merged(path, pl.concat(frames, how="diagonal_relaxed"), refresh=False) if frames else prior
+    if not args.skip_raw and (work or not state_path.exists()):
+        _write_json(state_path, {"periods": state, "coverage_complete": bool(periods) and not errors and not pending})
+    return DownloadResult(spec.name, "failed" if errors else "pending_publication" if pending else
+                          "ok" if rows > prior else "up_to_date" if rows else "empty", rows, str(path) if rows else None,
+                          message=" | ".join(errors) or None, raw_path=newest_raw_path, requested_dates=len(work),
+                          fetched_dates=fetched if rows > prior else 0, skipped_dates=skipped, empty_dates=confirmed_empty,
+                          failed_dates=len(errors), missing_dates_after=len(errors) + pending,
+                          coverage_complete=not errors and not pending and bool(rows))
+
+
+def _report_period_can_reuse(root: Path, spec: DatasetSpec, previous: dict, rows: int, newest: bool,
+                             *, closing: bool = False) -> bool:
+    if not previous:
+        return False
+    raw = Path(previous["raw_path"])
+    if not raw.is_file() or not raw.resolve().is_relative_to((root / "raw" / spec.name).resolve()):
+        return False
+    same_day = observed_taipei_day(previous["observed_at_utc"]) == _snapshot_as_of_date()
+    if previous["rows"]:
+        return rows >= previous["rows"] and (not closing or same_day)
+    return not newest or same_day
+
+
+def _record_etf_progress(state_path: Path, progress: dict, rows: int, *,
+                         started: float, advanced: int, attempted: int) -> None:
+    path = state_path.with_suffix(".progress.json")
+    samples = list(_report_state(path).get("recent_rounds", ()))
+    if attempted:
+        samples = [*samples[-4:], {"observed_at_utc": _now_utc(), "advanced": max(0, advanced),
+                                   "attempted": attempted, "elapsed_seconds": round(time.monotonic() - started, 3)}]
+        if isinstance(progress.get("latest_round_transport"), dict):
+            samples[-1]["provider_requests"] = progress["latest_round_transport"].get("start_slots")
+    _write_json(path, {**progress, "rows": rows, "observed_at_utc": _now_utc(), "recent_rounds": samples})
+
+
+def _fetch_uobam_etf_workbook(url: str, args: argparse.Namespace) -> requests.Response:
+    import ssl
+
+    # This issuer omits its intermediate. Add the documented intermediate
+    # to a per-request CA bundle and retain ordinary root/hostname checks.
+    roots = requests.certs.where()
+    certificate = _http_get("https://secure.globalsign.com/cacert/chunghwatelecomgccr46ovtlsca2025.crt",
+                            timeout=args.timeout, verify_ssl=roots, retries=0).content
+    if hashlib.sha256(certificate).hexdigest() != "da1ee3b14a2e562bec2ad5e543548e0bb583296e39fadf69a8a13f30f0ac4dc5":
+        raise ValueError("UOB issuer intermediate changed")
+    with tempfile.NamedTemporaryFile() as bundle:
+        bundle.write(Path(roots).read_bytes() + b"\n" + ssl.DER_cert_to_PEM_cert(certificate).encode("ascii"))
+        bundle.flush()
+        return _http_get(url, timeout=args.timeout, verify_ssl=bundle.name, retries=args.retries,
+                         retry_backoff=args.retry_backoff, retry_security_blocks=False)
+
+
+def _fetch_twse_fund_financial_report(filename: str, args: argparse.Namespace, *, expected_size: int | None = None,
+                                      issuer: str = "A00037") -> requests.Response:
+    origin = "https://doc.twse.com.tw"
+    endpoint = f"{origin}/server-java/t57sb01"
+    options = dict(timeout=max(args.timeout, 60), verify_ssl=requests.certs.where(), retries=0,
+                   retry_security_blocks=False)
+    if not re.fullmatch(r"[A-Z0-9]+", issuer) or not re.fullmatch(rf"\d{{4}}_\d{{2}}_{issuer}_\w+\.pdf", filename):
+        raise ValueError("TWSE fund report filename differs from the requested issuer")
+    form = {"colorchg": "1", "step": "9", "kind": "D", "co_id": issuer, "filename": filename, "DEBUG": ""}
+    page = _http_get(endpoint, form=form, **options)
+    links = re.findall(rb'href=[\"\'](/pdf/[0-9A-Z_a-z.]+)[\"\']', page.content)
+    pattern = rf"/pdf/{re.escape(filename.removesuffix('.pdf'))}_\d{{8}}_\d{{6}}[.]pdf"
+    matches = {link.decode("ascii") for link in links if re.fullmatch(pattern, link.decode("ascii"))}
+    if page.url != endpoint or len(matches) != 1:
+        raise ValueError("TWSE did not disclose an exact download link for the financial report")
+    path = matches.pop()
+    # Published length bounds the whole body, the socket bounds read stalls and
+    # the scheduled owner bounds the run. A healthy transfer needs no guessed
+    # minimum sustained byte rate.
+    response = _http_get(origin + path, expected_response_bytes=expected_size,
+                         response_body_timeout=options["timeout"] + 300, **options)
+    if response.url != origin + path or expected_size is not None and len(response.content) != expected_size:
+        response.close()
+        raise ValueError("TWSE financial report download identity or advertised file size differs")
+    return response
+
+
+def _retained_fund_statement(filename: str, digest: str) -> tuple[bytes, str] | None:
+    # Official files can be reviewed while the shared working-table lease is
+    # busy. Adopt only a source-pinned original and its own observation clock.
+    folder = REPO_ROOT / "artifacts/data_refresh/tw_public/etf-filings/financial-statements"
+    meta = folder / (filename + ".receipt.json")
+    path = folder / filename
+    if not meta.is_file() or not path.is_file() or path.is_symlink() or meta.is_symlink():
+        return None
+    info = _report_state(meta)
+    url = info.get("source_url", "")
+    direct = re.fullmatch(r"https://doc\.twse\.com\.tw/pdf/" + re.escape(filename[:-4]) + r"_\d{8}_\d{6}\.pdf", url)
+    parts = re.fullmatch(r"(\d{4})_\d{2}_([A-Z\d]+)_[A-Za-z\d_]+\.pdf", filename)
+    retained = bool(parts and info.get("acquisition") == "retained_official_receipt" and url ==
+                    f"https://doc.twse.com.tw/server-java/t57sb01?step=1&colorchg=1&co_id={parts[2]}&year={int(parts[1])-1911}&mtype=D&CK=4&fund_no=")
+    if (info.get("state") != "source_archived" or info.get("file") != filename or info.get("sha256") != digest
+            or not (direct or retained)):
+        return None
+    try:
+        observed = datetime.fromisoformat(info["observed_at_utc"])
+    except (ValueError, TypeError, KeyError):
+        return None
+    if not observed.tzinfo or observed > datetime.now(timezone.utc):
+        return None
+    raw = path.read_bytes()
+    if (len(raw) != info.get("catalog_size_bytes") or not raw.startswith(b"%PDF-")
+            or hashlib.sha256(raw).hexdigest() != digest):
+        return None
+    return raw, observed.isoformat()
+
+
+def _yuanta_quarter_portfolio_references(root: Path, filings: dict[str, dict]) -> dict[str, dict]:
+    """Link a missing quarterly report to positions already acquired from its issuer."""
+    from downloader.tw_research_official_reports import yuanta_etf_holdings
+
+    name = "yuanta_passive_etf_daily_holdings"
+    path = root / f"{name}.parquet"
+    if not filings or not source_exists(path):
+        return {}
+    periods = {date.fromisoformat(row["date"]) for row in filings.values()}
+    calendar, _ = _validated_taiex_session_dates(root, min(periods) - timedelta(days=14), max(periods))
+    sessions = {period: max((day for day in calendar if period - timedelta(days=14) <= day <= period), default=None)
+                for period in periods}
+    targets = {(row["fund_symbol"], day.isoformat()): key for key, row in filings.items()
+               if (day := sessions[date.fromisoformat(row["date"])]) is not None}
+    fields = ["asset_type", "holding_row", "asset_symbol", "contract_month", "quantity", "quantity_unit", "holding_weight_pct"]
+    if not targets:
+        return {}
+    frame = collect_parquet(path, lambda scan: scan.filter(
+        pl.col("fund_symbol").is_in(sorted({sym for sym, _ in targets}))
+        & pl.col("date").is_in(sorted({day for _, day in targets}))
+    ).select("fund_symbol", "date", "source_announcement_date", "_resource", "_official_response_sha256",
+             "_downloaded_at_utc", *fields))
+    result = {}
+    for (symbol, held, announcement, resource), group in frame.sort("source_announcement_date").group_by(
+            ["fund_symbol", "date", "source_announcement_date", "_resource"], maintain_order=True):
+        filing = targets.get((symbol, held))
+        if not filing or filing in result or resource != f"{announcement}.{symbol}":
+            continue
+        identities = group.select("_official_response_sha256", "_downloaded_at_utc").unique().rows()
+        if len(identities) != 1:
+            continue
+        digest, observed = identities[0]
+        if not re.fullmatch(r"[0-9a-f]{64}", digest or ""):
+            continue
+        raw_path = root / "raw" / name / announcement[:7] / f"{resource}.{digest[:24]}.json"
+        if raw_path.is_symlink() or not raw_path.is_file():
+            continue
+        raw = raw_path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != digest:
+            continue
+        try:
+            rows = yuanta_etf_holdings(raw, symbol, date.fromisoformat(announcement))
+        except (ValueError, KeyError, TypeError):
+            continue
+        if (not rows or any(row["date"] != held for row in rows) or
+                sorted(tuple(row[field] for field in fields) for row in rows) != sorted(group.select(fields).rows())):
+            continue
+        result[filing] = {"dataset": name, "resource": resource, "raw_sha256": digest, "rows": len(rows),
+                          "portfolio_date": held, "announcement_date": announcement, "observed_at_utc": observed,
+                          "coverage": "issuer_reported_instrument_positions"}
+    return result
+
+
+def _mops_pdf_revision(url: str, retained: Path, receipt: dict, timeout: int) -> dict:
+    """Check the official file's validators without redownloading its retained PDF."""
+    limiter = _tw_public_request_limiter(url)
+    limiter.wait()
+    response = _mops_system_tls_response(url, "HEAD", headers={"User-Agent": USER_AGENT}, timeout=timeout)
+    headers = response.headers
+    if response.status_code != 200 or headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/pdf":
+        if response.status_code in (429, 503):
+            limiter.defer(_yuanta_cooldown_seconds(response, datetime.now(timezone.utc), 30))
+        raise ValueError(f"official PDF metadata unavailable ({response.status_code})")
+    size = headers.get("Content-Length", "")
+    etag, modified = headers.get("ETag"), headers.get("Last-Modified")
+    old = receipt.get("source_revision_probe") or {}
+    changed = size.isdecimal() and int(size) != retained.stat().st_size
+    if old.get("for_sha256") == receipt["sha256"] and old.get("etag") and etag:
+        changed |= old["etag"] != etag
+    if modified:
+        clock = parsedate_to_datetime(modified)
+        fetched = datetime.fromisoformat(receipt["observed_at_utc"])
+        if clock.tzinfo and fetched.tzinfo:
+            changed |= clock > fetched
+        if old.get("for_sha256") == receipt["sha256"] and old.get("last_modified"):
+            changed |= old["last_modified"] != modified
+    return {"for_sha256": receipt["sha256"], "etag": etag, "last_modified": modified,
+            "content_length": int(size) if size.isdecimal() else None, "changed": bool(changed)}
+
+
+def _download_etf_pdf_holdings(spec: DatasetSpec, args: argparse.Namespace, root: Path) -> DownloadResult:
+    from downloader.tw_research_official_reports import (
+        CATHAY_ANNUAL_REPORTS, CATHAY_HALF_YEAR_COMPLETE_COVERAGE, CATHAY_HALF_YEAR_DOCUMENTS,
+        CATHAY_HALF_YEAR_FILENAME, CATHAY_HALF_YEAR_FILING_PATH,
+        CATHAY_HALF_YEAR_SHA256, CTBC_REVIEWED_SCAN_PATH,
+        FUBON_INDIA_REVIEWED_PATH, FUBON_REVIEWED_SCAN_PATH, FUBON_REVIEWED_SCANS,
+        cathay_00658l_half_year_positions, cathay_reviewed_annual_positions, fubon_bond_holdings, kgi_bond_holdings,
+        mops_etf_pdf_holdings, uobam_bond_holdings, reviewed_exchange_statements, reviewed_exchange_statement_positions,
+    )
+    from downloader.tw_etf_offshore_ocr import apply_reviewed_scan_names, reviewed_scan_names
+    from downloader.tw_etf_financial_supplement import BOND_PRIMARY, BOND_STATEMENTS, bond_filing_positions
+    from downloader.tw_etf_yuanta_bitmap import REPORTS as yuanta_bitmap_reports
+    from downloader.tw_etf_sitca import URL as sitca_url, holdings as sitca_holdings
+    from downloader.tw_etf_vector_ocr import FILING_PATH as vector_filing_path, PAGE_COUNT as vector_page_count
+
+    issuer_parsers = {"uobam": uobam_bond_holdings, "kgi": kgi_bond_holdings, "fubon": fubon_bond_holdings}
+    bond_filename, _, _, bond_digest, *_ = BOND_STATEMENTS[("00884B", "2021-06-30")]
+    financial_reports = {
+        BOND_PRIMARY: (bond_filename, bond_digest,
+                       "https://doc.twse.com.tw/server-java/t57sb01?step=1&colorchg=1&co_id=A00026&year=110&mtype=D&CK=4&fund_no=",
+                       bond_filing_positions),
+        CATHAY_HALF_YEAR_FILING_PATH: (CATHAY_HALF_YEAR_FILENAME, CATHAY_HALF_YEAR_SHA256,
+                                     CATHAY_HALF_YEAR_DOCUMENTS, cathay_00658l_half_year_positions),
+        **{key: (filename, digest, "https://doc.twse.com.tw/server-java/t57sb01?step=1&colorchg=1&co_id=A00037"
+                f"&year={int(as_of[:4]) - 1911}&mtype=D&CK=4&fund_no=", cathay_reviewed_annual_positions)
+           for key, (filename, digest, _, as_of, _) in CATHAY_ANNUAL_REPORTS.items()},
+        **{key: (r["file"], r["sha256"], f"https://doc.twse.com.tw/server-java/t57sb01?step=1&colorchg=1&co_id={r['manager_code']}"
+                f"&year={int(r['date'][:4])-1911}&mtype=D&CK=4&fund_no=", reviewed_exchange_statement_positions)
+           for key, r in reviewed_exchange_statements().items()},
+    }
+    path = root / f"{spec.name}.parquet"
+    state_path = root / "state" / f"{spec.name}.json"
+    raw_dir = root / "raw" / spec.name
+    started = time.monotonic()
+    time_limit = getattr(args, "max_background_seconds", None)
+    checkpoint = _report_state(state_path)
+    previous = checkpoint.get("filings", {})
+    association_root = REPO_ROOT / "artifacts/data_refresh/tw_public/etf-filings/association-quarterly"
+    association_state = _report_state(association_root / "index.json")
+    association = {key: rec for key, rec in association_state.get("matched", {}).items()
+                   if association_state.get("contract") == "sitca_etf_quarterly_gap_supplement_v1"
+                   and previous.get(key, {}).get("state") in {"parse_pending", "verified_partial"}
+                   and key not in financial_reports and key not in _MOPS_ETF_ISSUER_REPLACEMENTS and key not in yuanta_bitmap_reports}
+    prior = _read_existing_row_count(path)
+    published = {}
+    if prior and not args.refresh:
+        counts = collect_parquet(path, lambda scan: scan.group_by("_resource").len())
+        published = dict(counts.iter_rows())
+    start, end = (value.isoformat() for value in _historical_bounds(spec, args))
+    candidates = {}
+    indexes_ready = True
+    for index in OFFICIAL_ETF_FILING_INDEXES:
+        receipt = _report_state(root / "state" / f"{index.name}.json")
+        indexes_ready &= receipt.get("coverage_complete") is True
+        index_path = root / f"{index.name}.parquet"
+        if not source_exists(index_path):
+            continue
+        fields = ["date", "market", "fund_symbol", "fund_name", "manager_code", "manager_name", "filing_path"]
+        newest = collect_parquet(index_path, lambda scan: (scan.filter(pl.col("date").is_between(pl.lit(start), pl.lit(end)))
+            .sort("_downloaded_at_utc").unique(subset="filing_path", keep="last").select(fields)))
+        for row in newest.iter_rows(named=True):
+            candidates[row["filing_path"]] = row
+
+    by_fund = {}
+    for resource, row in candidates.items():
+        key = (row["date"], row["market"], row["manager_code"], row["fund_symbol"])
+        by_fund.setdefault(key, []).append(resource)
+    aliases = {}
+    counter_portfolios = {}
+    for resource, row in candidates.items():
+        primary = _MOPS_ETF_COUNTERS.get((row["manager_code"], row["fund_symbol"]))
+        if primary and "加掛" in row["fund_name"]:
+            targets = by_fund.get((row["date"], row["market"], row["manager_code"], primary), ())
+            if len(targets) == 1:
+                counter_receipt = previous.get(resource, {})
+                if (counter_receipt.get("state") == "published" and counter_receipt.get("portfolio_primary_symbol") == primary
+                        and published.get(resource) == counter_receipt.get("rows") and targets[0] not in published):
+                    # A later index correction can add the primary URL. Its
+                    # existing, verified portfolio remains the single copy.
+                    aliases[targets[0]] = resource
+                    counter_portfolios[resource] = primary
+                else:
+                    aliases[resource] = targets[0]
+            elif not targets:
+                counter_portfolios[resource] = primary
+
+    alternate_sources = {}
+    for key, row in candidates.items():
+        old = previous.get(key, {})
+        if old.get("state") != "parse_pending" or old.get("alternate_source_url") or not old.get("raw_file"):
+            continue
+        evidence = re.fullmatch(r"PDF fund or period does not match the MOPS index: \['(00[0-9A-Z]{2,10})'\], \[\((\d{4}), ([1-4])\)\]",
+                                old.get("error", ""))
+        period = date.fromisoformat(row["date"])
+        if evidence and (period.year, (period.month - 1) // 3 + 1) == (int(evidence[2]), int(evidence[3])):
+            identity = (row["date"], row["market"], row["manager_code"], evidence[1])
+            alternate_sources.setdefault(identity, []).append((key, old))
+    # The rejected code is a routing hint. The full parser must still prove
+    # the new fund/quarter and all holdings from the original response.
+    reassignments = {targets[0]: options[0] for identity, options in alternate_sources.items()
+                     if len(options) == 1 and len(targets := by_fund.get(identity, ())) == 1
+                     and previous.get(targets[0], {}).get("state") == "parse_pending" and targets[0] != options[0][0]}
+
+    def fetch(item):
+        resource, filing = item
+        receipt = previous.get(resource, {})
+        replacement = _MOPS_ETF_ISSUER_REPLACEMENTS.get(resource)
+        financial_report = financial_reports.get(resource)
+        if replacement and replacement[2] == "fubon":
+            suffix, signature = ".html", b"<!DOCTYPE html>"
+        else:
+            suffix, signature = (".xlsx", b"PK\x03\x04") if replacement else (".pdf", b"%PDF-")
+        url = replacement[0] if replacement else financial_report[2] if financial_report else spec.url + resource
+        folder = raw_dir / filing["date"]
+        stem = f"{filing['fund_symbol']}.{hashlib.sha256(resource.encode()).hexdigest()[:16]}"
+        cache = raw_dir / receipt["raw_file"] if receipt.get("raw_file") else None
+        try:
+            if receipt.get("source_revision_pending"):
+                url = spec.url + resource
+                response = _http_get(url, timeout=args.timeout, verify_ssl=requests.certs.where(), retries=args.retries,
+                                     retry_backoff=args.retry_backoff, retry_security_blocks=False)
+                raw = response.content
+                if response.url != url or not raw.startswith(b"%PDF-"):
+                    raise ValueError("revised MOPS filing did not supply its own PDF")
+                digest = hashlib.sha256(raw).hexdigest()
+                stored = None if args.skip_raw else _write_immutable_raw(raw,folder,spec.name,".pdf",stem=f"{stem}.{digest}")
+                return resource,raw,url,_now_utc(),stored,None,True
+            supplemental = association.get(resource)
+            if supplemental and not receipt.get("source_revision_pending"):
+                digest = supplemental["sha256"]
+                relative = supplemental["relative_path"]
+                if (not re.fullmatch(r"tables/\d{6}-A\d{4}\."+re.escape(digest)+r"\.html", relative)
+                        or not re.fullmatch(r"[a-f0-9]{64}", digest) or supplemental["source_url"] != sitca_url):
+                    raise ValueError("SITCA local index has an invalid official document identity")
+                original = association_root / relative
+                raw = original.read_bytes()
+                if original.is_symlink() or hashlib.sha256(raw).hexdigest() != digest:
+                    raise ValueError("SITCA local original failed readback")
+                stored = None if args.skip_raw else _write_immutable_raw(raw, folder, spec.name, ".html",
+                    stem="sitca-"+Path(relative).stem)
+                return resource,raw,sitca_url,supplemental["observed_at_utc"],stored,None,False
+            if not args.refresh and not receipt.get("source_revision_pending"):
+                if (alternate := reassignments.get(resource)) and not (replacement or financial_report):
+                    source_key, sibling = alternate
+                    source = raw_dir / sibling["raw_file"]
+                    if source.parent == folder and source.is_file() and not source.is_symlink():
+                        raw = source.read_bytes()
+                        if raw.startswith(b"%PDF-") and hashlib.sha256(raw).hexdigest() == sibling["sha256"]:
+                            return resource, raw, spec.url + source_key, sibling["observed_at_utc"], source, None, False
+                if swap := _MOPS_ETF_SWAPPED_2019_Q4.get(resource):
+                    symbol, digest = swap
+                    alternate = resource.replace(f"_{filing['fund_symbol']}_", f"_{symbol}_")
+                    alias_stem = f"{symbol}.{hashlib.sha256(alternate.encode()).hexdigest()[:16]}"
+                    source = folder / f"{alias_stem}.{digest}.pdf"
+                    if source.is_file() and not source.is_symlink():
+                        raw = source.read_bytes()
+                        if hashlib.sha256(raw).hexdigest() == digest and raw.startswith(signature):
+                            sibling = previous.get(alternate, {})
+                            observed = sibling.get("observed_at_utc") if sibling.get("sha256") == digest else None
+                            return resource, raw, spec.url + alternate, observed or _now_utc(), source, None, False
+                if financial_report:
+                    exact = folder / f"{stem}.{financial_report[1]}.pdf"
+                    retained = [exact] if exact.is_file() else []
+                else:
+                    retained = [cache] if cache and cache.suffix == suffix and cache.is_file() else list(folder.glob(f"{stem}.*{suffix}"))
+                if len(retained) == 1:
+                    prior_file = retained[0]
+                    if prior_file.parent == folder and prior_file.is_file() and not prior_file.is_symlink():
+                        raw = prior_file.read_bytes()
+                        digest = hashlib.sha256(raw).hexdigest()
+                        if prior_file.name == f"{stem}.{digest}{suffix}" and raw.lstrip().startswith(signature):
+                            observed = receipt.get("observed_at_utc") if receipt.get("sha256") == digest else None
+                            return resource, raw, url, observed or _now_utc(), prior_file, None, False
+            if financial_report and (saved := _retained_fund_statement(financial_report[0], financial_report[1])):
+                raw, observed = saved
+                stored = None if args.skip_raw else _write_immutable_raw(raw, folder, spec.name, suffix,
+                    stem=f"{stem}.{financial_report[1]}")
+                return resource, raw, url, observed, stored, None, False
+            if financial_report:
+                response = _fetch_twse_fund_financial_report(financial_report[0], args, issuer=filing["manager_code"])
+            elif replacement and replacement[2] == "uobam":
+                response = _fetch_uobam_etf_workbook(url, args)
+            else:
+                response = _http_get(url, timeout=max(args.timeout, _MOPS_ETF_EXTENDED_TIMEOUT.get(resource, 0)),
+                                     verify_ssl=requests.certs.where() if replacement else args.verify_ssl, retries=args.retries,
+                                     retry_backoff=args.retry_backoff, retry_security_blocks=False)
+            if (not financial_report and response.url != url) or not response.content.lstrip().startswith(signature):
+                raise ValueError("ETF filing received an unexpected URL or format")
+            raw = response.content
+            digest = hashlib.sha256(raw).hexdigest()
+            if financial_report and digest != financial_report[1]:
+                raise ValueError("TWSE fund financial report bytes differ from the reviewed document")
+            stored = None if args.skip_raw else _write_immutable_raw(raw, folder, spec.name, suffix, stem=f"{stem}.{digest}")
+            return resource, raw, url, _now_utc(), stored, None, True
+        except (OSError, ValueError, RuntimeError, requests.RequestException) as error:
+            return resource, None, url, _now_utc(), None, str(error), False
+
+    active_date = max((r["date"] for r in candidates.values()), default="")
+    present_funds = {r["fund_symbol"] for r in candidates.values() if r["date"] == active_date}
+    ordered = sorted(candidates.items(), key=lambda item: (item[1]["date"], item[1]["fund_symbol"], item[0]), reverse=True)
+    identity_version = 2
+    parse_version = 7
+    parse_versions = {vector_filing_path: 6, CATHAY_HALF_YEAR_FILING_PATH: 15}
+    parse_versions.update(dict.fromkeys(CATHAY_ANNUAL_REPORTS, 10))
+    parse_versions.update({key: 8 for key in candidates
+                           if key in _MOPS_ETF_SWAPPED_2019_Q4 or key == FUBON_REVIEWED_SCAN_PATH
+                           or (previous.get(key, {}).get("error", "").startswith("Unsupported MOPS PDF holdings page"))})
+    parse_versions.update({key: 9 for key, row in candidates.items() if row["manager_code"] == "A00025"})
+    parse_versions.update({key: 12 for key, row in candidates.items()
+                           if key in reassignments or row["manager_code"] in {"A00022", "A00026", "A00043"}
+                           or (row["manager_code"], row["fund_symbol"]) == ("A00041", "008201")})
+    parse_versions.update({key: 13 for key, row in candidates.items() if previous.get(key, {}).get('state') == 'parse_pending'
+                           and (row['manager_code'] in {'A00010', 'A00041'}
+                                or previous[key].get('error', '').startswith('CTBC scan')
+                                or previous[key].get('error', '').endswith("'―'")
+                                or (row['manager_code'] == 'A00037'
+                                    and previous[key].get('error') == 'Missing holdings or discrepant MOPS PDF filing date'))})
+    parse_versions[CTBC_REVIEWED_SCAN_PATH] = 14
+    parse_versions.update({key: 17 for key, row in candidates.items() if previous.get(key, {}).get("state") == "parse_pending"
+                           and (row["manager_code"] == "A00047"
+                                or (row["manager_code"], row["fund_symbol"]) == ("A00025", "00838B"))})
+    closing_calendar_managers = {"A00001", "A00016", "A00026", "A00037", "A00047", "5801"}
+    parse_versions.update({key: 18 for key, row in candidates.items() if previous.get(key, {}).get("state") == "parse_pending"
+                           and (key in counter_portfolios or row["manager_code"] in closing_calendar_managers | {"A00045"})})
+    parse_versions.update({key: 19 for key, row in candidates.items() if row["manager_code"] == "A00026"
+                           and previous.get(key, {}).get("state") == "parse_pending"
+                           and (previous[key].get("error") or "").startswith("CTBC scan")})
+    parse_versions.update({key: 20 for key, row in candidates.items() if row["manager_code"] == "A00005"
+                           and previous.get(key, {}).get("state") == "parse_pending"
+                           and (previous[key].get("error") or "").startswith("Unsupported MOPS PDF holdings page")})
+    parse_versions.update({key: 21 for key, row in candidates.items() if previous.get(key, {}).get("state") == "parse_pending"
+                           and (row["manager_code"] == "A00045" or row["manager_code"] == "A00037"
+                                and (row["date"] == "2016-12-31" or (previous[key].get("error") or "").startswith(
+                                    "Unexpected PDF holdings number:")))})
+    parse_versions.update({key: 22 for key, row in candidates.items() if row["manager_code"] == "A00037"
+                           and previous.get(key, {}).get("state") == "parse_pending"
+                           and (row["fund_symbol"], row["date"]) in {("00656R", "2016-12-31"), ("00669R", "2016-12-31"),
+                               ("00656R", "2018-06-30"), ("00736", "2018-06-30"), ("00732", "2023-03-31")}})
+    parse_versions.update({key: 23 for key in FUBON_REVIEWED_SCANS
+                           if previous.get(key, {}).get("state") == "parse_pending"})
+    parse_versions.update({key: 24 for key, row in candidates.items() if row["manager_code"] == "A00025"
+                           and row["fund_symbol"] == "00858" and previous.get(key, {}).get("state") == "parse_pending"})
+    parse_versions.update({key: 25 for key, row in candidates.items() if previous.get(key, {}).get("state") == "parse_pending"
+                           and (key == FUBON_INDIA_REVIEWED_PATH or (row["fund_symbol"], row["date"]) in {
+                               ("00851", "2025-03-31"), ("00981B", "2026-03-31"), ("00864B", "2022-09-30"),
+                               ("00982T", "2025-12-31"), ("00911", "2024-03-31")})})
+    parse_versions.update({key: 26 for key, row in candidates.items() if row["manager_code"] == "A00026"
+                           and row["fund_symbol"] in {"00847B", "00848B", "00864B"}
+                           and "2019-12-31" <= row["date"] <= "2020-09-30"
+                           and previous.get(key, {}).get("state") == "parse_pending"})
+    parse_versions.update({key: 28 for key in candidates if key in {"/nas/t78fun/2019/A00005_06_06_00707R_201902.pdf",
+                                                                   "/nas/t78fun/2023/A00037_05_06_00736_202304.pdf"}})
+    parse_versions.update({key: 29 for key, report in financial_reports.items()
+                           if previous.get(key, {}).get("state") in {"parse_pending", "verified_partial"}
+                           and previous[key].get("sha256") != report[1]})
+    parse_versions.update(dict.fromkeys(yuanta_bitmap_reports, 30))
+    parse_versions.update({k:31 for k,v in association.items() if previous[k].get("sha256") != v.get("sha256")})
+    parse_versions.update({k:32 for k,r in candidates.items() if r["manager_code"] in {"A00005","A00037"} and k not in
+                           financial_reports and k not in association and previous.get(k,{}).get("state")=="parse_pending"
+                           and previous[k].get("error","").startswith("Unsupported MOPS PDF holdings page 1")})
+    calendar_periods = {date.fromisoformat(row["date"]) for key, row in candidates.items()
+                        if row["manager_code"] in closing_calendar_managers
+                        and previous.get(key, {}).get("state") == "parse_pending"
+                        and previous[key].get("parse_version", 0) < parse_versions.get(key, parse_version)}
+    last_sessions = {}
+    if calendar_periods:
+        try:
+            calendar, _ = _validated_taiex_session_dates(root, min(calendar_periods) - timedelta(days=14), max(calendar_periods))
+        except (ValueError, RuntimeError, OSError):
+            calendar = set()  # Unverified session dates cannot broaden PDF admission.
+        for period in calendar_periods:
+            eligible = [day for day in calendar if period - timedelta(days=14) <= day <= period]
+            if eligible:
+                last_sessions[period.isoformat()] = max(eligible).isoformat()
+    today = _snapshot_as_of_date()
+    skipped = 0
+    repair, current, historical = [], [], []
+    review_keys = set()
+    review_digests = {digest: hashlib.sha256(json.dumps(sorted(names.items()), ensure_ascii=False).encode()).hexdigest()
+                      for digest, names in reviewed_scan_names().items()}
+    assignments_changed = False
+    for resource, row in ordered:
+        record = previous.get(resource, {})
+        if resource in aliases and resource not in published:
+            skipped += 1
+            continue
+        ending = _MOPS_ETF_ENDED_LINKS.get((row["manager_code"], row["fund_symbol"], row["date"]))
+        inception = _MOPS_ETF_INCEPTIONS.get((row["manager_code"], row["fund_symbol"]))
+        if resource not in published and (ending or inception and row["date"] < inception[0]):
+            evidence = ({"lifecycle_notice_url": ending[0], "fund_delisted_on": ending[1]} if ending else
+                        {"lifecycle_notice_url": inception[1], "fund_inception_date": inception[0]})
+            previous[resource] = {**record, **evidence, "state": "outside_fund_life"}
+            assignments_changed |= previous[resource] != record
+            skipped += 1
+            continue
+        if not args.refresh:
+            raw = raw_dir / record["raw_file"] if record.get("raw_file") else None
+            retained = raw is not None and raw.is_file()
+            if record.get("source_revision_pending"):
+                if (record.get("revision_retry_at_utc") or "") <= _now_utc():
+                    repair.append((resource,row))
+                continue
+            version = record.get("parse_version", 0)
+            required_version = parse_versions.get(resource, parse_version)
+            review_digest = review_digests.get(record.get("sha256"))
+            if (retained and record.get("state") in {"ocr_review", "published"} and review_digest
+                    and record.get("name_review_sha256") != review_digest and record.get("rows") == published.get(resource)):
+                review_keys.add(resource)
+                repair.append((resource, row))
+                continue
+            if retained and (version < identity_version or
+                             (record.get("state") in {"parse_pending", "ocr_review", "verified_partial"} and version < required_version)):
+                repair.append((resource, row))
+                continue
+            if retained and record.get("state") == "source_empty":
+                skipped += 1
+                continue
+            if retained and record.get("rows", 0) and published.get(resource, 0) >= record["rows"]:
+                skipped += 1
+                continue
+            if retained and version >= required_version and record.get("state") in {"parse_pending", "ocr_review"}:
+                continue
+            if (record.get("state") == "download_pending" and record.get("checked_on") == today
+                    and (resource not in _MOPS_ETF_ISSUER_REPLACEMENTS or record.get("tested_replacement"))
+                    and (resource not in financial_reports or record.get("tested_financial_report"))
+                    and (resource not in _MOPS_ETF_EXTENDED_TIMEOUT or record.get("tested_extended_timeout"))):
+                continue
+        if resource in parse_versions or resource in _MOPS_ETF_ISSUER_REPLACEMENTS or resource in _MOPS_ETF_EXTENDED_TIMEOUT:
+            repair.append((resource, row))
+            continue
+        (current if row["date"] == active_date else historical).append((resource, row))
+    # Read recent reports and older funds absent from the latest cohort in the
+    # same run. Absence is only a scheduling signal, never a delisting label.
+    repair.sort(key=lambda item: 0 if item[0] in parse_versions or item[0] in _MOPS_ETF_ISSUER_REPLACEMENTS
+                else 1 if item[1]["fund_symbol"] in {"0080", "0081"} else 2)
+    first_inactive = {}
+    for resource, row in historical:
+        if row["fund_symbol"] not in present_funds:
+            first_inactive.setdefault(row["fund_symbol"], resource)
+    historical.sort(key=lambda item: 0 if first_inactive.get(item[1]["fund_symbol"]) == item[0]
+                    else 1 if item[1]["fund_symbol"] in first_inactive else 2)
+    if args.max_dates is not None:
+        first = current[: (args.max_dates + 1) // 2] if historical else current
+        # Existing published resources using an older validation contract
+        # must all be rechecked before the table can keep its published head.
+        retained_repairs = [item for item in repair if item[0] in published]
+        work = (repair + first + historical + current[len(first):])[:max(args.max_dates, len(retained_repairs))]
+        if retained_repairs:
+            work = retained_repairs + [item for item in work if item[0] not in published]
+    else:
+        work = repair + current + historical
+    if not work and not args.skip_raw and not args.refresh:
+        # Historical corrections can replace a PDF under its unchanged URL.
+        # Run lightweight checks only once the ordinary current/repair queue drains.
+        probes = []
+        for key, row in ordered:
+            record = previous.get(key, {})
+            identity = record.get("indexed_original") or (None if record.get("alternate_source_url") else record)
+            if (record.get("state") not in {"parse_pending", "verified_partial", "download_pending"}
+                    or not identity or not identity.get("raw_file") or not identity.get("sha256") or record.get("source_revision_pending")
+                    or key in aliases
+                    or (record.get("source_revision_probe") or {}).get("checked_on") == today):
+                continue
+            retained = raw_dir / identity["raw_file"]
+            if retained.parent == raw_dir / row["date"] and retained.is_file() and not retained.is_symlink():
+                probes.append((key, row, record, retained))
+        def check_revision(item):
+            key, _, record, retained = item
+            try:
+                identity = record.get("indexed_original") or record
+                return _mops_pdf_revision(spec.url + key, retained, {**identity, "source_revision_probe":record.get("source_revision_probe")}, min(args.timeout, 15))
+            except (OSError, ValueError, KeyError, TypeError, OverflowError, subprocess.SubprocessError) as error:
+                return {"error": str(error)}
+        if probes:
+            workers = max(1, min(args.date_workers, len(probes)))
+            limit = args.max_dates if args.max_dates is not None else len(probes)
+            if time_limit:
+                remaining = max(0, time_limit - (time.monotonic() - started))
+                limit = min(limit, int(remaining / (min(args.timeout, 15) + 2)) * workers)
+            with ThreadPoolExecutor(max_workers=workers) as readers:
+                probes = probes[:limit]
+                for (key, row, record, _), probe in zip(probes, readers.map(check_revision, probes), strict=True):
+                    old_probe = record.get("source_revision_probe") or {}
+                    record["source_revision_probe"] = {**(old_probe if "error" in probe else {}), **probe, "checked_on": today}
+                    if probe.get("changed"):
+                        record["source_revision_pending"] = True
+                    if record.get("source_revision_pending"):
+                        work.append((key, row))
+                    assignments_changed = True
+    frames = []
+    cached_reviews = {}
+    if review_keys:
+        matched = collect_parquet(path, lambda scan: scan.filter(pl.col("_resource").is_in(sorted(review_keys)))
+                                 .sort("holding_row"))
+        for (resource,), frame in matched.group_by("_resource", maintain_order=True):
+            digest = previous[resource]["sha256"]
+            if (frame.height != previous[resource]["rows"] or frame["_official_response_sha256"].unique().to_list() != [digest]
+                    or frame["source_read_method"].unique().to_list() != ["offshore_ruled_scan_two_pass_v1"]):
+                continue
+            cached_reviews[resource] = (digest, frame.select(pl.exclude("^_.*$")).to_dicts())
+    newest_raw_path = None
+    revalidated = set()
+    attempted = 0
+    newly_archived = 0
+    repair_checked = 0
+    repaired = 0
+    partial_updates = partial_rows = 0
+    if work:
+        batch_size = args.date_workers * 4
+        with (ThreadPoolExecutor(max_workers=args.date_workers) as downloads,
+              ProcessPoolExecutor(max_workers=args.date_workers, mp_context=get_context("spawn")) as parsers):
+            for offset in range(0, len(work), batch_size):
+                if attempted and time_limit is not None and time.monotonic() - started >= time_limit:
+                    break
+                batch = work[offset:offset + batch_size]
+                attempted += len(batch)
+                ready = []
+                for resource, raw, url, observed, stored, error, fetched in downloads.map(fetch, batch):
+                    if error:
+                        old = previous.get(resource,{})
+                        if old.get("source_revision_pending"):
+                            # Keep any validated alternative available while the corrected primary is in transit.
+                            previous[resource] = {**old, "revision_fetch_error":error,
+                                "revision_retry_at_utc":(datetime.fromisoformat(_now_utc())+timedelta(minutes=5)).isoformat()}
+                            continue
+                        previous[resource] = {**previous.get(resource, {}), "state": "download_pending",
+                                              "checked_on": today, "error": error,
+                                              "tested_replacement": resource in _MOPS_ETF_ISSUER_REPLACEMENTS,
+                                              "tested_financial_report": resource in financial_reports,
+                                              "tested_extended_timeout": resource in _MOPS_ETF_EXTENDED_TIMEOUT}
+                        continue
+                    digest = hashlib.sha256(raw).hexdigest()
+                    item = {"sha256": digest, "observed_at_utc": observed, "checked_on": today,
+                            "parse_version": parse_versions.get(resource, parse_version)}
+                    before = previous.get(resource, {})
+                    if probe := before.get("source_revision_probe"):
+                        item["source_revision_probe"] = {**probe, "for_sha256": digest, "changed": False}
+                    if before.get("source_revision_pending"):
+                        indexed = before.get("indexed_original") or before
+                        evidence_fields = ("raw_file", "sha256", "observed_at_utc")
+                        if indexed.get("sha256") != digest:
+                            item["superseded_original"] = {k: indexed[k] for k in evidence_fields}
+                        if before.get("alternate_source_url") and before.get("sha256") != digest:
+                            item["superseded_alternative"] = {k: before[k] for k in (*evidence_fields, "alternate_source_url")}
+                    if stored:
+                        item["raw_file"] = str(stored.relative_to(raw_dir))
+                        newest_raw_path = newest_raw_path or str(stored)
+                        newly_archived += fetched and not previous.get(resource, {}).get("raw_file")
+                    replacement = _MOPS_ETF_ISSUER_REPLACEMENTS.get(resource)
+                    if (resource in _MOPS_ETF_SWAPPED_2019_Q4 or resource in reassignments) and url != spec.url + resource:
+                        item["alternate_source_url"] = url
+                        item["original_source_error"] = previous.get(resource, {}).get("original_source_error") or previous.get(resource, {}).get("error")
+                    financial_report = financial_reports.get(resource)
+                    if url == spec.url + resource:
+                        replacement = financial_report = None
+                    if replacement or financial_report or url == sitca_url:
+                        item["alternate_source_url"] = url
+                        item["original_source_error"] = previous.get(resource, {}).get("original_source_error") or previous.get(resource, {}).get("error")
+                        if before.get("indexed_original"):
+                            item["indexed_original"] = before["indexed_original"]
+                        elif before.get("raw_file") and before.get("sha256") != digest and not before.get("alternate_source_url"):
+                            item["indexed_original"] = {k: before.get(k) for k in ("raw_file", "sha256", "observed_at_utc")}
+                        if url == sitca_url:
+                            future = parsers.submit(sitca_holdings, raw, candidates[resource])
+                        elif replacement:
+                            future = parsers.submit(issuer_parsers[replacement[2]], raw, candidates[resource], replacement[1])
+                        else:
+                            future = parsers.submit(financial_report[3], raw, candidates[resource])
+                    elif resource in cached_reviews and cached_reviews[resource][0] == digest:
+                        future = parsers.submit(apply_reviewed_scan_names, cached_reviews[resource][1], digest)
+                    else:
+                        filing = candidates[resource]
+                        if primary_symbol := counter_portfolios.get(resource):
+                            # Bind to the primary code actually printed in the
+                            # PDF, while retaining the official counter index.
+                            item["portfolio_primary_symbol"] = primary_symbol
+                            filing = {**filing, "source_counter_symbol": filing["fund_symbol"],
+                                      "fund_symbol": primary_symbol}
+                        future = parsers.submit(mops_etf_pdf_holdings, raw, filing,
+                                                last_session=last_sessions.get(filing["date"]))
+                    ready.append((resource, url, item, future))
+                for resource, url, item, future in ready:
+                    repairing = previous.get(resource, {}).get("state") in {"parse_pending", "ocr_review"}
+                    repair_checked += repairing
+                    if resource in published and previous.get(resource, {}).get("parse_version", 0) < identity_version:
+                        revalidated.add(resource)
+                    try:
+                        positions = future.result()
+                        needs_review = sum(row.get("source_read_method") is not None and row["asset_name"] is None
+                                           and not row.get("source_name_blank") for row in positions)
+                        if positions:
+                            frames.append(_official_report_frame(spec, positions, resource, item["observed_at_utc"], url, item["sha256"]))
+                            if item["sha256"] in review_digests:
+                                item["name_review_sha256"] = review_digests[item["sha256"]]
+                            if resource in review_keys:
+                                # A transcription correction of the same raw
+                                # filing replaces its working rows; immutable
+                                # raw and earlier Parquet generations survive.
+                                revalidated.add(resource)
+                        complete_financial_report = (resource == CATHAY_HALF_YEAR_FILING_PATH and bool(positions)
+                            and all(row.get("source_coverage") == CATHAY_HALF_YEAR_COMPLETE_COVERAGE for row in positions))
+                        partial_report = ((resource in financial_reports and url == financial_reports[resource][2] and not complete_financial_report)
+                            or any(row.get("source_coverage") in {"reported_top_five_only", "as_reported_before_quarter_end", "holdings_at_least_one_percent"}
+                                   for row in positions))
+                        state = ("verified_partial" if partial_report else "ocr_review" if needs_review
+                                 else "published" if positions else "source_empty")
+                        old = previous.get(resource, {})
+                        if state == "verified_partial" and (old.get("state"), old.get("sha256"), old.get("rows")) != (state, item["sha256"], len(positions)):
+                            partial_updates += 1
+                            partial_rows += len(positions)
+                        # An explicitly empty corrected filing must retire the old working rows as well.
+                        if resource in published and previous.get(resource, {}).get("state") == "verified_partial":
+                            revalidated.add(resource)
+                        previous[resource] = {**item, "state": state, "rows": len(positions),
+                                              "ocr_names_to_review": needs_review}
+                        repaired += repairing and state in {"published", "source_empty"}
+                    except (ValueError, RuntimeError) as error:
+                        from concurrent.futures.process import BrokenProcessPool
+                        if isinstance(error, BrokenProcessPool):
+                            raise
+                        old = previous.get(resource,{})
+                        if old.get("state") == "verified_partial" and old.get("rows") == published.get(resource) and old.get("source_revision_pending"):
+                            replacement_original = {k:item[k] for k in ("sha256","raw_file","observed_at_utc") if k in item}
+                            kept = {**old,"indexed_original":replacement_original,"source_revision_probe":item.get("source_revision_probe"),
+                                    "original_source_error":str(error),"source_revision_pending":False}
+                            kept["superseded_indexed_original"] = old.get("indexed_original") or {
+                                k:old[k] for k in ("sha256","raw_file","observed_at_utc") if k in old}
+                            previous[resource] = kept
+                        else:
+                            previous[resource] = {**item, "state": "parse_pending", "error": str(error)}
+    rows = prior
+    if revalidated:
+        from stockagent.data.partitioned_parquet import ParquetSource
+        previous_source = ParquetSource(path)
+        kept = previous_source.scan().filter(~pl.col("_resource").is_in(sorted(revalidated))).collect()
+        validated = pl.concat([kept, *frames], how="diagonal_relaxed")
+        write_working_parquet(path, validated, before_commit=previous_source.verify)
+        rows = validated.height
+    elif frames:
+        rows = _write_parquet_merged(path, pl.concat(frames, how="diagonal_relaxed"), refresh=False)
+    written_resources = {frame["_resource"][0] for frame in frames}
+    for alias, primary in aliases.items():
+        primary_record = previous.get(primary, {})
+        primary_state = primary_record.get("state")
+        has_rows = primary in published or primary in written_resources
+        if alias not in published and (primary_state == "source_empty" or primary_state == "published" and has_rows):
+            old = previous.get(alias, {})
+            updated = {**old, "state": "shared_fund", "portfolio_resource": primary,
+                       "portfolio_sha256": primary_record["sha256"]}
+            previous[alias] = updated
+            assignments_changed |= updated != old
+    # Keep issuer and MOPS publications at their original grain. The link adds
+    # usable positions without copying rows or claiming a complete MOPS report.
+    issuer_gaps = {key: row for key, row in candidates.items() if row["manager_code"] == "A00005"
+                   and previous.get(key, {}).get("state") in {"parse_pending", "verified_partial"}}
+    issuer_pointer = root / "yuanta_passive_etf_daily_holdings.parquet.source.json"
+    reference_inputs = sorted((key, row["fund_symbol"], row["date"], previous[key].get("sha256"),
+                               previous[key].get("parse_version", 0)) for key, row in issuer_gaps.items())
+    issuer_generation = (hashlib.sha256(issuer_pointer.read_bytes() + json.dumps(reference_inputs).encode()).hexdigest()
+                         if issuer_pointer.is_file() and issuer_gaps else None)
+    retained_references = sum(bool(previous[key].get("issuer_portfolio_reference")) for key in issuer_gaps)
+    if issuer_generation and (issuer_generation != checkpoint.get("issuer_reference_generation")
+                              or retained_references != checkpoint.get("issuer_referenced_filings")):
+        try:
+            references = _yuanta_quarter_portfolio_references(root, issuer_gaps)
+        except (ValueError, OSError, RuntimeError, pl.exceptions.PolarsError):
+            issuer_generation = None  # Recheck when the daily source and calendar can both be read.
+        else:
+            for key in issuer_gaps:
+                if key in references:
+                    previous[key]["issuer_portfolio_reference"] = references[key]
+                else:
+                    previous[key].pop("issuer_portfolio_reference", None)
+        assignments_changed = True
+    issuer_references = [previous[key]["issuer_portfolio_reference"] for key in issuer_gaps
+                         if previous[key].get("issuer_portfolio_reference")]
+    accepted = sum(previous.get(key, {}).get("state") in {"published", "source_empty", "shared_fund"}
+                   for key in candidates)
+    excluded = sum(previous.get(key, {}).get("state") == "outside_fund_life" for key in candidates)
+    parser_gaps = sum(previous.get(key, {}).get("state") in {"parse_pending", "ocr_review"}
+                      for key in candidates if key not in aliases)
+    repair_queue = sum(previous.get(key, {}).get("state") in {"parse_pending", "ocr_review"}
+                       and previous[key].get("parse_version", 0) < parse_versions.get(key, parse_version)
+                       for key in candidates if key not in aliases)
+    partial = sum(previous.get(key, {}).get("state") == "verified_partial" for key in candidates if key not in aliases)
+    alias_gaps = sum(previous.get(key, {}).get("state") not in {"published", "source_empty", "shared_fund", "outside_fund_life"}
+                     for key in aliases)
+    download_gaps = len(candidates) - accepted - excluded - parser_gaps - alias_gaps - partial
+    source_not_found = sum(previous.get(key, {}).get("state") == "download_pending"
+                           and (previous[key].get("error") or "").startswith("404 Client Error:")
+                           for key in candidates if key not in aliases)
+    complete = indexes_ready and bool(candidates) and accepted + excluded == len(candidates)
+    scans = [previous.get(key, {}) for key, row in candidates.items() if row["fund_symbol"] in {"0080", "0081"}]
+    vector_receipt = previous.get(vector_filing_path, {})
+    cathay_receipt = previous.get(CATHAY_HALF_YEAR_FILING_PATH, {})
+    if not args.skip_raw and (attempted or assignments_changed or checkpoint.get("financial_statement_review_version") != 1
+                              or not state_path.with_suffix(".progress.json").exists()):
+        parse_samples = _report_state(state_path.with_suffix(".progress.json")).get("recent_parse_rounds", [])
+        if repair_checked or partial_updates:
+            parse_samples = [*parse_samples[-4:], {"observed_at_utc": _now_utc(), "attempted": attempted,
+                "accepted": repaired, "partial_updated": partial_updates, "partial_rows": partial_rows,
+                "elapsed_seconds": round(time.monotonic() - started, 3)}]
+        progress = {"indexed": len(candidates), "parse_pending": parser_gaps, "published": accepted,
+                    "incorrect_performance_files": sum(r.get("state") == "parse_pending" and r.get("error","").startswith(
+                        "MOPS index supplied a fund performance comparison") for r in previous.values()),
+                    "incorrect_fund_or_period_files": sum(r.get("state") == "parse_pending" and r.get("error","").startswith(
+                        "PDF fund or period does not match") for r in previous.values()),
+                    "download_pending": download_gaps, "source_not_found": source_not_found,
+                    "shared_fund_pending": alias_gaps, "outside_fund_life": excluded,
+                    "parse_retry_ready": repair_queue, "recent_parse_rounds": parse_samples,
+                    "scans_total": len(scans), "scans_with_weights": sum(bool(r.get("rows")) for r in scans),
+                    "scans_names_to_review": sum(r.get("ocr_names_to_review", 0) for r in scans),
+                    "verified_partial": partial, "financial_statement_review_version": 1, "issuer_reference_generation": issuer_generation,
+                    "issuer_referenced_filings": len(issuer_references),
+                    "issuer_referenced_positions": sum(item["rows"] for item in issuer_references),
+                    "00658L_2018_q2_official_positions": cathay_receipt.get("rows", 0),
+                    "00658L_2018_q2_named_fund_verified": cathay_receipt.get("state") == "published"
+                        and cathay_receipt.get("parse_version", 0) >= 15,
+                    "00667_2017_q1_ocr": {"pages_total": vector_page_count,
+                                        "pages_verified": vector_page_count if vector_receipt.get("state") == "published" else 0,
+                                        "rows": vector_receipt.get("rows", 0)},
+                    "coverage_complete": complete}
+        _write_json(state_path, {"filings": previous, **progress})
+        _record_etf_progress(state_path, progress, rows, started=started,
+                             advanced=newly_archived, attempted=attempted)
+    return DownloadResult(spec.name, "ok" if rows > prior and complete else "up_to_date" if complete else "backfill_pending",
+                          rows, str(path) if rows else None, raw_path=newest_raw_path,
+                          message=(f"indexed={len(candidates)}; published={accepted}; parse_pending={parser_gaps}; "
+                                   f"download_pending={download_gaps}; shared_fund_pending={alias_gaps}"),
+                          requested_dates=attempted, fetched_dates=len(frames), skipped_dates=skipped,
+                          missing_dates_after=len(candidates) - accepted - excluded, coverage_complete=complete)
+
+
+def _yuanta_portfolio_windows(root: Path, days: list[date]) -> tuple[dict[str, tuple[date, date | None]], list[str]]:
+    """Build each fund's request interval from issuer identity and evidenced operating dates."""
+    from stockagent.data.tw_current_trading_universe import load_recorded_universe, receipt_path
+
+    records = None
+    for day in days:
+        receipt = receipt_path(day.isoformat())
+        if receipt.is_file():
+            fingerprint = json.loads(receipt.read_bytes())["fingerprint"]
+            records = load_recorded_universe(day.isoformat(), expected_fingerprint=fingerprint)["records"]
+            break
+    if records is None:
+        raise ValueError("No recorded official trading registry")
+    master = root / "twse_etf_fund_basic.parquet"
+    disclosed = collect_parquet(master, lambda scan: scan.filter(
+        pl.col("基金中文名稱").str.starts_with("元大") & pl.col("基金類型").str.contains("指數股票型")
+    ).select("基金代號", "成立日期", "上市日期").unique())
+    starts = {}
+    for symbol, inception, listing in disclosed.iter_rows():
+        dates = [_parse_roc_compact_date(str(value)) for value in (inception, listing)
+                 if re.fullmatch(r"\d{6,7}", str(value))]
+        if dates:
+            starts[symbol] = min(*dates, starts.get(symbol, date.max))
+    by_market = {"twse": set(disclosed.get_column("基金代號")), "tpex": set()}
+    for index in OFFICIAL_ETF_FILING_INDEXES:
+        index_path = root / f"{index.name}.parquet"
+        if source_exists(index_path):
+            funds = collect_parquet(index_path, lambda scan: scan.filter(
+                (pl.col("manager_code") == "A00005") & ~pl.col("fund_name").str.contains("主動")
+            ).select("market", "fund_symbol").unique())
+            for market, symbol in funds.iter_rows():
+                by_market[market].add(symbol)
+    windows = {}
+    for record in records:
+        market, symbol = record["market"], record["symbol"]
+        if record["security_type"] == "etf" and (symbol in by_market.get(market, ()) or
+                market == "tpex" and "元大" in record["name"] and not symbol.endswith("A")):
+            windows[symbol] = (min(starts.get(symbol, date.max), date.fromisoformat(record["listing_date"])), None)
+    # A missing current registry entry alone cannot define a last trading day.
+    # Keep the last day actually quoted, including halted days inside the range.
+    missing_bounds = []
+    for market, column in (("twse", "證券代號"), ("tpex", "代號")):
+        retired = by_market[market] - windows.keys()
+        if not retired:
+            continue
+        quoted = collect_parquet(root / f"{market}_daily_ohlcv.parquet", lambda scan: scan.filter(
+            pl.col(column).is_in(sorted(retired))
+        ).group_by(column).agg(pl.col("date").min().alias("first"), pl.col("date").max().alias("last")))
+        for symbol, first, last in quoted.iter_rows():
+            windows[symbol] = (min(starts.get(symbol, date.max), date.fromisoformat(first)), date.fromisoformat(last))
+        missing_bounds.extend(retired - windows.keys())
+    return windows, sorted(missing_bounds)
+
+
+def _yuanta_cooldown_seconds(response: requests.Response, now: datetime, fallback: float) -> float:
+    restart = (response.headers.get("Retry-After") or "").strip()
+    if restart.isascii() and restart.isdecimal():
+        return int(restart)
+    if restart:
+        try:
+            resume_at = parsedate_to_datetime(restart)
+            if resume_at.tzinfo is None:
+                resume_at = resume_at.replace(tzinfo=timezone.utc)
+            return max(0.0, (resume_at - now).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return fallback
+
+
+def _yuanta_worker_limit(max_workers: int, previous: dict) -> int:
+    last_limit = int(previous.get("active_worker_limit") or max_workers)
+    last_limit = min(max_workers, last_limit)
+    sent = int(previous.get("start_slots") or 0)
+    if sent < last_limit:
+        return last_limit
+    ratio = int(previous.get("read_timeouts") or 0) / sent
+    if ratio >= 0.50:
+        return max(min(4, max_workers), last_limit // 2)
+    if ratio <= 0.10:
+        return min(max_workers, last_limit + max(1, last_limit // 4))
+    return last_limit
+
+
+def _yuanta_historical_order(work: list[tuple[date, str]]):
+    """Keep a stalled span from taking every slot in a historical round."""
+    edges = [(len(work) * i) // 4 for i in range(5)]
+    spans = [work[left:right] for left, right in zip(edges, edges[1:])]
+    for group in zip_longest(spans[3][::-1], spans[0], spans[2][::-1], spans[1]):
+        yield from (pair for pair in group if pair is not None)
+
+
+def _yuanta_provisional_retry_at(observed: str) -> datetime:
+    """Check an early empty only at the next source release watch window."""
+    taipei = timezone(timedelta(hours=8))
+    checked = datetime.fromisoformat(observed).astimezone(taipei)
+    # PCFs commonly appear around midnight. Underlying or futures files can
+    # lag, so recheck still-empty keys before trading and after the session.
+    for hour, minute in ((8, 30), (16, 0), (22, 0)):
+        boundary = checked.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if boundary > checked:
+            return boundary
+    return checked.replace(hour=8, minute=30, second=0, microsecond=0) + timedelta(days=1)
+
+
+def _download_etf_issuer_holdings(spec: DatasetSpec, args: argparse.Namespace, root: Path) -> DownloadResult:
+    from downloader.tw_research_official_reports import yuanta_etf_holdings
+    from stockagent.live.market_status import tw_stock_day_decision
+
+    started = time.monotonic()
+    time_limit = getattr(args, "max_background_seconds", None)
+    stage_only = getattr(args, "prepare_issuer_responses", False)
+    stop_file = getattr(args, "preparation_stop_file", None)
+    spool_dir = os.environ.get("STOCKAGENT_YUANTA_ETF_RESPONSE_SPOOL")
+    spool = None
+    if spool_dir and not args.refresh:
+        from downloader.yuanta_response_spool import YuantaResponseSpool
+        spool = YuantaResponseSpool(Path(spool_dir))
+    if stage_only and (spool is None or not args.skip_raw):
+        raise ValueError("source preparation needs the shared spool and a read-only working table")
+    prepared = spool.keys() if spool else {}
+    path = root / f"{spec.name}.parquet"
+    state_path = root / "state" / f"{spec.name}.json"
+    checkpoint = _report_state(state_path)
+    state = checkpoint.get("announcements", {})
+    failures = checkpoint.get("failures", {})
+    timestamp = _now_utc()
+    now = datetime.fromisoformat(timestamp)
+    cooldown_until = checkpoint.get("cooldown_until_utc") or ""
+    prior = _read_existing_row_count(path)
+    published = {}
+    source_link = path.with_suffix(".parquet.source.json")
+    head = hashlib.sha256(source_link.read_bytes()).hexdigest() if source_link.is_file() else None
+    if prior and not args.refresh:
+        if head is not None and head == checkpoint.get("working_head_sha256") and prior == checkpoint.get("working_rows"):
+            published = {key: record["rows"] for key, record in state.items() if record["rows"]}
+        else:
+            counts = collect_parquet(path, lambda scan: scan.group_by("_resource").len())
+            published = dict(counts.iter_rows())
+    first, end = _historical_bounds(spec, args)
+    today = date.fromisoformat(_snapshot_as_of_date())
+    last = min(end, today - timedelta(days=1))
+    while last > first and tw_stock_day_decision(last, parquet_root=root).status == "closed":
+        last -= timedelta(days=1)
+    calendar, _ = _validated_taiex_session_dates(root, first, last)
+    if end >= today and tw_stock_day_decision(today, parquet_root=root).status in {"actual_open", "scheduled_open"}:
+        calendar.add(today)
+    days = sorted(calendar, reverse=True)
+    # The issuer cohort comes from a current official registry even when an
+    # operator explicitly narrows the announcement dates for repair.
+    funds, missing_bounds = _yuanta_portfolio_windows(root, [today - timedelta(days=i) for i in range(8)])
+    if not days or not funds:
+        raise ValueError("Missing verified trade-day calendar or official Yuanta fund list")
+    latest = days[0]
+    fund_listing = sorted(funds.items())
+    scope = [(day, symbol) for day in days for symbol, (first_day, last_day) in fund_listing
+             if first_day <= day and (last_day is None or day <= last_day)]
+    work = []
+    skipped = previous_pending = 0
+    for day, symbol in scope:
+        key = f"{day}.{symbol}"
+        if stage_only and (day >= latest or key in prepared):
+            continue
+        previous = state.get(key, {})
+        retained = previous and Path(previous["raw_path"]).is_file()
+        confirmed = retained and (previous["rows"] > 0 and published.get(key, 0) >= previous["rows"])
+        provisional_wait = False
+        if retained and previous["rows"] == 0:
+            observed = previous["observed_at_utc"]
+            last_check = date.fromisoformat(observed_taipei_day(observed))
+            confirmed = last_check > day
+            provisional_wait = last_check == day and _yuanta_provisional_retry_at(observed) > now
+        if not args.refresh and (confirmed or provisional_wait):
+            skipped += 1
+            previous_pending += provisional_wait
+        else:
+            if not stage_only and key in prepared:
+                work.append((day, symbol))
+                continue
+            failure = failures.get(key)
+            if not args.refresh and (cooldown_until > timestamp or failure == today.isoformat()
+                    or isinstance(failure, dict) and failure["retry_at_utc"] > timestamp):
+                continue
+            work.append((day, symbol))
+    limiter = _tw_public_request_limiter(spec.url)
+    stop_dispatch = threading.Event()
+    worker_limit = _yuanta_worker_limit(args.date_workers, checkpoint.get("latest_round_transport") or {})
+    monthly_raw_files = {}
+    monthly_raw_lock = threading.Lock()
+
+    def retained_for_key(key):
+        month = key[:7]
+        with monthly_raw_lock:
+            if month not in monthly_raw_files:
+                grouped = {}
+                for path in (root / "raw" / spec.name / month).glob("*.json"):
+                    parts = path.name.rsplit(".", 2)
+                    if len(parts) == 3:
+                        grouped.setdefault(parts[0], []).append(path)
+                monthly_raw_files[month] = grouped
+            return monthly_raw_files[month].get(key, ())
+
+    def fetch(pair):
+        day, symbol = pair
+        key = f"{day}.{symbol}"
+        params = {"APIType": "ETFAPI", "CompanyName": "YUANTAFUNDS", "DeviceId": "null", "FuncId": "PCF/Daily",
+                  "AppName": "ETF", "Device": "3", "Platform": "ETF", "PageName": f"/product/detail/{symbol}/ratio",
+                  "ticker": symbol, "date": day.strftime("%Y%m%d")}
+        try:
+            previous = state.get(key, {})
+            provisional = previous and previous["rows"] == 0 and observed_taipei_day(previous["observed_at_utc"]) <= day.isoformat()
+            parse = lambda raw: yuanta_etf_holdings(raw, symbol, day)
+            options = dict(params=params, suffix=".json", reuse_empty=day < latest and not provisional, cancel_event=stop_dispatch)
+            if spool is not None and day < latest:
+                url = requests.Request("GET", spec.url, params=params).prepare().url
+                with spool.claim(key):
+                    source = spool.load(key, url)
+                    if source is not None:
+                        observed, digest, count, raw = source
+                        try:
+                            records = parse(raw)
+                            if len(records) != count:
+                                raise ValueError("Yuanta prepared response position count differs")
+                        except (ValueError, TypeError, KeyError):
+                            spool.quarantine(key)
+                            source = None
+                    if source is not None:
+                        stored = None if stage_only else _write_immutable_raw(raw, root / "raw" / spec.name / key[:7],
+                            spec.name, ".json", stem=f"{key}.{digest[:24]}")
+                        result = (records, observed, url, digest, str(stored) if stored else None)
+                    else:
+                        def save(raw, observed, official_url, digest, records, reused):
+                            if official_url != url:
+                                raise ValueError("Yuanta official response URL differs from the requested date and fund")
+                            if reused and previous.get("raw_sha256") == digest and previous.get("observed_at_utc"):
+                                observed = previous["observed_at_utc"]
+                            spool.save(key, observed, url, digest, len(records), raw)
+                        result = _fetch_official_report(spec, args, root, key, parse, on_verified_response=save,
+                                                       retained_paths=retained_for_key(key), **options)
+            else:
+                result = _fetch_official_report(spec, args, root, key, parse, **options)
+            return key, result, None, None
+        except RateLimitWaitCancelled:
+            return key, None, None, None
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, requests.RequestException) as error:
+            response = getattr(error, "response", None)
+            cooldown = None
+            if response is not None and (response.status_code in {429, 503} or _response_is_tw_public_security_block(response)):
+                stop_dispatch.set()
+                fallback = TW_PUBLIC_WAF_COOLDOWN_SECONDS if _response_is_tw_public_security_block(response) else 60.0
+                cooldown = _yuanta_cooldown_seconds(response, datetime.now(timezone.utc), fallback)
+                limiter.defer(cooldown)
+            return key, None, f"{key}: {error}", cooldown
+
+    frames, errors = [], []
+    newly_confirmed = []
+    network_candidates = 0
+    confirmed_empty = pending = attempted = cancelled = 0
+    retry_attempted = 0
+    newest_raw_path = None
+    dispatch_started = time.monotonic()
+    grants_before = limiter.grant_activity()["grants_total"]
+    projection_at = 0.0
+    def project_preparation(completed):
+        nonlocal projection_at
+        elapsed = time.monotonic() - dispatch_started
+        slots = limiter.grant_activity()["grants_total"] - grants_before
+        _write_json(spool.directory / "progress.json", {"contract":"yuanta_response_preparation_v1", "observed_at_utc":_now_utc(),
+            "state":"drained" if completed else "preparing", "prepared_keys":spool.count(),
+            "remaining_to_prepare":max(0, len(work) - attempted + len(errors) + cancelled),
+            "start_slots":slots, "elapsed_seconds":round(elapsed,3), "failures":len(errors),
+            "stopped_for_commit":stop_file is not None and stop_file.exists()})
+        projection_at = time.monotonic()
+    if stage_only:
+        project_preparation(False)
+    with ThreadPoolExecutor(max_workers=worker_limit) as executor:
+        current = deque(pair for pair in work if pair[0] == latest)
+        fresh, retry, prepared_work = deque(), deque(), deque()
+        for day, symbol in _yuanta_historical_order([pair for pair in work if pair[0] != latest]):
+            key = f"{day}.{symbol}"
+            (prepared_work if key in prepared else retry if key in failures else fresh).append((day, symbol))
+        active = {}
+        retry_limit = max(1, min(4, worker_limit // 4))
+        retry_inflight = 0
+
+        def fill_slots():
+            nonlocal attempted, retry_attempted, retry_inflight, network_candidates
+            if stage_only and stop_file is not None and stop_file.exists():
+                stop_dispatch.set()
+            while len(active) < worker_limit and not stop_dispatch.is_set():
+                use_retry = bool(not current and not prepared_work and retry and retry_inflight < retry_limit)
+                queue = current or prepared_work or (retry if use_retry else fresh)
+                if not queue:
+                    break
+                if queue is not prepared_work:
+                    if args.max_dates is not None and network_candidates >= args.max_dates:
+                        break
+                    network_candidates += 1
+                active[executor.submit(fetch, queue.popleft())] = use_retry
+                attempted += 1
+                if use_retry:
+                    retry_attempted += 1
+                    retry_inflight += 1
+
+        fill_slots()
+        consecutive_errors = 0
+        while active:
+            done, _ = wait(active, return_when=FIRST_COMPLETED)
+            for future in done:
+                retry_inflight -= active.pop(future)
+                key, result, error, cooldown = future.result()
+                if error:
+                    errors.append(error)
+                    prev_failure = failures.get(key)
+                    attempts = int(prev_failure.get("attempts", 0)) + 1 if isinstance(prev_failure, dict) else 1
+                    now = datetime.fromisoformat(_now_utc())
+                    delay = cooldown if cooldown is not None else min(3600, 300 * 2 ** min(attempts - 1, 4))
+                    retry_at = now + timedelta(seconds=delay)
+                    failures[key] = {"retry_at_utc": retry_at.isoformat(), "attempts": attempts}
+                    if cooldown is not None:
+                        cooldown_until = max(cooldown_until, retry_at.isoformat())
+                    consecutive_errors += 1
+                    continue
+                if result is None:
+                    cancelled += 1
+                    continue
+                consecutive_errors = 0
+                failures.pop(key, None)
+                records, observed, url, digest, raw_path = result
+                if stage_only:
+                    confirmed_empty += not records
+                    continue
+                if raw_path:
+                    newest_raw_path = newest_raw_path or raw_path
+                    state[key] = {"rows": len(records), "raw_path": raw_path, "raw_sha256": digest, "observed_at_utc": observed}
+                    if spool:
+                        newly_confirmed.append((key, digest))
+                if records:
+                    frames.append(_official_report_frame(spec, records, key, observed, url, digest).with_columns(
+                        pl.col("quantity", "source_qty", "holding_weight_pct").cast(pl.Decimal(38, 10)),
+                        pl.col("quantity_unit", "contract_month", "source_package_uploaded_at_taipei", "fund_name").cast(pl.String),
+                    ))
+                else:
+                    confirmed_empty += 1
+                    pending += key.startswith(today.isoformat())
+            if (consecutive_errors < max(20, worker_limit) and not stop_dispatch.is_set() and cooldown_until <= _now_utc()
+                    and (time_limit is None or time.monotonic() - started < time_limit)):
+                fill_slots()
+            if stage_only and time.monotonic() - projection_at >= 20:
+                project_preparation(False)
+    dispatched = limiter.grant_activity()["grants_total"] - grants_before
+    dispatch_seconds = time.monotonic() - dispatch_started
+    if stage_only:
+        project_preparation(True)
+        return DownloadResult(spec.name, "prepared_responses", 0, None, fetched_dates=dispatched, failed_dates=len(errors))
+    remaining = len(scope) - skipped - attempted + len(errors) + cancelled + pending + previous_pending
+    if frames:
+        new = pl.concat(frames)
+        if prior and not args.refresh and not any(resource in published for resource in new["_resource"].unique()):
+            from stockagent.data.working_parquet import append_working_parquet
+            append_working_parquet(path, new)
+            rows = prior + new.height
+        else:
+            rows = _write_parquet_merged(path, new, refresh=False)
+    else:
+        rows = prior
+    cohort_changed = (len(scope) != checkpoint.get("scheduled") or len(funds) != checkpoint.get("funds")
+                      or missing_bounds != checkpoint.get("funds_without_verified_dates"))
+    if not args.skip_raw and (attempted or cohort_changed or not state_path.with_suffix(".progress.json").exists()):
+        progress = {"scheduled": len(scope), "queried": len(scope) - remaining, "remaining": remaining,
+                    "empty_results_this_run": confirmed_empty, "latest_planned_announcement": latest.isoformat(),
+                    "historical_only_funds": sum(end is not None for _, end in funds.values()),
+                    "funds_without_verified_dates": missing_bounds,
+                    "funds": len(funds), "failed_waiting_retry": sum(key in failures for day, symbol in scope
+                                                                    for key in (f"{day}.{symbol}",)),
+                    "cooldown_until_utc": cooldown_until or None,
+                    "latest_round_transport": {"start_slots": dispatched, "dispatch_seconds": round(dispatch_seconds, 3),
+                        "active_worker_limit": worker_limit,
+                        "retry_attempts": retry_attempted,
+                        "read_timeouts": sum("timed out" in error.lower() or "wall timeout" in error.lower() for error in errors),
+                        "cancelled_before_send": cancelled, "local_requests_per_second": 1 / limiter.interval_seconds
+                        if limiter.interval_seconds else None}}
+        head = hashlib.sha256(source_link.read_bytes()).hexdigest() if source_link.is_file() else None
+        _write_json(state_path, {"announcements": state, "failures": failures,
+                                 "working_head_sha256": head, "working_rows": rows, **progress})
+        advanced = attempted - len(errors) - cancelled - pending
+        _record_etf_progress(state_path, progress, rows, started=started, advanced=advanced, attempted=attempted - cancelled)
+    if spool and not args.skip_raw:
+        acknowledged = [(k, sha) for k, sha in prepared.items() if k not in failures and state.get(k, {}).get("raw_sha256") == sha
+                        and Path(state[k]["raw_path"]).is_file() and (not state[k]["rows"] or published.get(k, 0) == state[k]["rows"])]
+        if acknowledged or newly_confirmed:
+            spool.acknowledge(acknowledged + newly_confirmed)
+            _write_json(spool.directory / "accepted.json", {"observed_at_utc":_now_utc(),
+                        "prepared_keys":spool.count(), "working_rows":rows, "working_head_sha256":head})
+    return DownloadResult(spec.name, "failed" if attempted and len(errors) == attempted else "backfill_pending" if remaining or missing_bounds else
+                          "ok" if rows > prior else "up_to_date", rows, str(path) if rows else None,
+                          message=f"funds={len(funds)}; remaining={remaining}" + (" | " + " | ".join(errors) if errors else ""),
+                          raw_path=newest_raw_path, requested_dates=attempted, fetched_dates=len(frames) if rows > prior else 0,
+                          skipped_dates=skipped, empty_dates=confirmed_empty, failed_dates=len(errors),
+                          missing_dates_after=remaining, coverage_complete=not remaining and not missing_bounds and bool(rows))
 
 
 def _parse_roc_delisted_date(value: Any) -> str | None:
@@ -6622,7 +8722,7 @@ def _download_delisted_history(
             spec.name,
             "no_new_rows",
             _read_existing_row_count(parquet_path),
-            str(parquet_path) if parquet_path.exists() else None,
+            str(parquet_path) if source_exists(parquet_path) else None,
             raw_path=str(raw_path) if raw_path else None,
         )
     incoming = pl.concat(frames, how="diagonal_relaxed")
@@ -6657,6 +8757,110 @@ def _suffix_from_url(url: str, content_type: str) -> str:
     return ".bin"
 
 
+_DATED_GOV_ROW_KEYS = {
+    "sitca_domestic_fund_nav": (
+        DATE_COLUMN, "會員代號", "基金統編", "基金代號", "幣別", "受益憑證代號",
+    ),
+    "tdcc_offshore_fund_market_by_category": (DATE_COLUMN, "基金類別"),
+}
+
+
+def _dated_gov_observations(
+    spec: DatasetSpec, frame: pl.DataFrame, *, record_without_nav=None
+) -> pl.DataFrame:
+    """Keep the issuer's observation clock separate from our receipt time."""
+    if spec.name == "sitca_domestic_fund_nav":
+        period = pl.col("日期").cast(pl.String).str.strip_chars().str.to_date("%Y%m%d", strict=False)
+    else:
+        month = pl.col("年月").cast(pl.String).str.strip_chars()
+        period = (month + pl.lit("01")).str.to_date("%Y%m%d", strict=False).dt.month_end()
+    frame = frame.with_columns(period.dt.to_string("%Y-%m-%d").alias(DATE_COLUMN))
+    keys = _DATED_GOV_ROW_KEYS[spec.name]
+
+    def empty(key):
+        return pl.col(key).cast(pl.String).str.strip_chars().fill_null("") == ""
+
+    if spec.name == "sitca_domestic_fund_nav":
+        # SITCA may list a class that has not published a valuation or a
+        # certificate code. An explicit dash in *all* three measures is not
+        # an NAV observation. Preserve these exact source rows in a separate
+        # receipt; never fill a missing code or treat zero as unavailable.
+        certificate = "受益憑證代號"
+        without_nav = (empty(certificate) & ~pl.any_horizontal(empty(k) for k in keys if k != certificate)
+                       & pl.all_horizontal(pl.col(k).cast(pl.String).str.strip_chars().fill_null("") == "-"
+                                           for k in ("基金淨值", "漲跌", "漲跌幅")))
+        excluded = frame.filter(without_nav)
+        if excluded.height:
+            if record_without_nav is None:
+                raise ValueError(f"{spec.name} explicit rows without NAV require a source receipt")
+            frame = frame.filter(~without_nav)
+            record_without_nav(excluded)
+            if frame.is_empty():
+                raise ValueError(f"{spec.name} published no identified NAV observations")
+    if frame.select(pl.any_horizontal(
+        empty(key) for key in keys
+    ).any()).item():
+        raise ValueError(f"{spec.name} has a missing natural key or invalid source period")
+    if frame.select(pl.struct(keys).n_unique()).item() != frame.height:
+        raise ValueError(f"{spec.name} repeats a source observation key")
+    return frame
+
+
+def _record_sitca_without_nav(output_dir: Path, spec: DatasetSpec, frame: pl.DataFrame) -> int:
+    # Repeated deliveries of the same immutable body retain one receipt, not
+    # a recurring synthetic value/history row. Original capture times stay in
+    # the raw-owner receipts. The source date and original row remain exact.
+    fields = [col for col in frame.columns if not col.startswith("_")]
+    for (digest,), group in frame.partition_by("_payload_sha256", as_dict=True).items():
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise ValueError("missing raw payload identity for SITCA rows without NAV")
+        path = output_dir / "metadata" / "sitca_nav_nonobservations" / (digest + ".json")
+        _write_json(path, {"contract": "sitca_nav_source_nonobservations_v1", "dataset": spec.name,
+            "payload_sha256": digest, "state": "source_has_no_nav_observation",
+            "row_count": group.height, "rows": group.select(fields).to_dicts()}, preserve_if_equal=True)
+    return frame.height
+
+
+def _store_dated_gov_observations(path: Path, spec: DatasetSpec, incoming: pl.DataFrame) -> int:
+    """Append observations and revisions. Skip unchanged overlap and recurring history."""
+    from stockagent.data.partitioned_parquet import ParquetSource
+    from stockagent.data.working_parquet import append_working_parquet
+
+    if not source_exists(path):
+        return _write_parquet_merged(path, incoming, refresh=False)
+    keys = _DATED_GOV_ROW_KEYS[spec.name]
+    values = [column for column in incoming.columns if not column.startswith("_")]
+    periods = incoming.get_column(DATE_COLUMN).unique().to_list()
+    with ParquetSource(path) as history:
+        column_order = history.schema.names
+        existing_columns = set(column_order)
+        if not set(keys).issubset(existing_columns):
+            raise ValueError(f"{spec.name} has an incompatible retained observation key")
+        available_values = [column for column in values if column in existing_columns]
+        newest = (
+            pl.scan_parquet(history.members, hive_partitioning=False)
+            .filter(pl.col(DATE_COLUMN).is_in(periods))
+            .select(*available_values, "_downloaded_at_utc")
+            .sort("_downloaded_at_utc", maintain_order=True)
+            .unique(subset=keys, keep="last")
+            .drop("_downloaded_at_utc")
+            .collect()
+        )
+        if set(values) == set(available_values):
+            delta = incoming.join(newest, on=values, how="anti", nulls_equal=True, maintain_order="left")
+        else:
+            delta = incoming
+        if delta.is_empty():
+            return history.rows
+    if existing_columns != set(incoming.columns):
+        return _write_parquet_merged(path, delta, refresh=False)
+    updated = append_working_parquet(path, delta.select(column_order), source_identity={
+        "provider": spec.source, "contract": "data_gov_dated_observations_v1",
+        "dataset": spec.name, "period_column": DATE_COLUMN, "observation_key": list(keys),
+    })
+    return ParquetSource(updated).rows
+
+
 def _download_data_gov(
     spec: DatasetSpec, args: argparse.Namespace, output_dir: Path
 ) -> DownloadResult:
@@ -6669,7 +8873,13 @@ def _download_data_gov(
         retries=int(args.retries),
         retry_backoff=float(args.retry_backoff),
     )
-    metadata = metadata_response.json().get("result", {})
+    catalog = metadata_response.json()
+    metadata = catalog.get("result") if isinstance(catalog, dict) else None
+    if not isinstance(metadata, dict) or (spec.data_gov_id == "6053" and str(metadata.get("datasetId")) != "6053"):
+        return DownloadResult(spec.name, "failed", 0, None, message=f"invalid catalog record for dataset {spec.data_gov_id}")
+    if spec.name in _DATED_GOV_ROW_KEYS and str(metadata.get("license")) != "1":
+        return DownloadResult(spec.name, "failed", 0, None,
+                              message="the registered Government Open Data License could not be verified")
     distributions = metadata.get("distribution") or []
     if not isinstance(distributions, list) or not distributions:
         return DownloadResult(
@@ -6715,9 +8925,9 @@ def _download_data_gov(
                     ),
                     stem=f"{idx}.{digest[:16]}",
                 )
-            frame = _parse_resource_bytes(
-                response.content, url=str(url), resource_format=resource_format
-            )
+            if spec.data_gov_id == "6053":
+                validate_customs_trade_monthly(response.content)
+            frame = _parse_resource_bytes(response.content, url=str(url), resource_format=resource_format)
         except Exception as exc:
             messages.append(f"{idx}:{exc}")
             continue
@@ -6745,7 +8955,7 @@ def _download_data_gov(
             "failed" if messages else "empty",
             _read_existing_row_count(output_dir / f"{spec.name}.parquet"),
             str(output_dir / f"{spec.name}.parquet")
-            if (output_dir / f"{spec.name}.parquet").exists()
+            if path_exists(output_dir / f"{spec.name}.parquet")
             else None,
             message="; ".join(messages) if messages else None,
             raw_path=str(raw_path) if raw_path else None,
@@ -6757,20 +8967,32 @@ def _download_data_gov(
             spec.name,
             "failed",
             _read_existing_row_count(parquet_path),
-            str(parquet_path) if parquet_path.exists() else None,
+            str(parquet_path) if source_exists(parquet_path) else None,
             message="; ".join(messages),
             raw_path=str(raw_path) if raw_path else None,
         )
 
     incoming = pl.concat(frames, how="diagonal_relaxed")
     parquet_path = output_dir / f"{spec.name}.parquet"
-    rows = _write_parquet_merged(parquet_path, incoming, refresh=False)
+    without_nav_count = 0
+
+    def record_without_nav(frame):
+        nonlocal without_nav_count
+        without_nav_count = _record_sitca_without_nav(output_dir, spec, frame)
+
+    if spec.name in _DATED_GOV_ROW_KEYS:
+        incoming = _dated_gov_observations(spec, incoming,
+            record_without_nav=record_without_nav if spec.name == "sitca_domestic_fund_nav" else None)
+        rows = _store_dated_gov_observations(parquet_path, spec, incoming)
+    else:
+        rows = _write_parquet_merged(parquet_path, incoming, refresh=False)
     return DownloadResult(
         spec.name,
         "ok",
         rows,
         str(parquet_path),
-        message="; ".join(messages) if messages else None,
+        message=(f"{without_nav_count} source rows explicitly contain no NAV observation; see source receipt"
+                 if without_nav_count else None),
         raw_path=str(raw_path) if raw_path else None,
     )
 
@@ -6786,7 +9008,7 @@ def _catalog_get(url: str, args: argparse.Namespace) -> requests.Response:
 
 
 def _load_catalog_state(path: Path) -> dict[str, Any]:
-    if not path.is_file():
+    if not source_is_file(path):
         return {"schema_version": 1, "datasets": {}}
     state = json.loads(path.read_text(encoding="utf-8"))
     if state.get("schema_version") != 1 or not isinstance(state.get("datasets"), dict):
@@ -6828,7 +9050,7 @@ def _catalog_existing_raw(
         return False
     raw_root = (output_dir / "raw").resolve()
     path = (output_dir / relative).resolve()
-    if not path.is_relative_to(raw_root) or not path.is_file() or path.stat().st_size <= 0:
+    if not path.is_relative_to(raw_root) or not source_is_file(path) or path.stat().st_size <= 0:
         return False
     return not verify_digest or _file_sha256(path) == digest
 
@@ -6890,9 +9112,8 @@ def _write_catalog_inventory(
             })
     path = output_dir / f"{spec.name}.parquet"
     if rows:
-        temporary = path.with_suffix(".parquet.tmp")
-        pl.DataFrame(rows).write_parquet(temporary)
-        os.replace(temporary, path)
+        from stockagent.data.working_parquet import write_working_parquet
+        write_working_parquet(path,pl.DataFrame(rows))
     return path
 
 
@@ -7004,7 +9225,7 @@ def _download_gcis_catalog(
     return DownloadResult(
         spec.name, status,
         sum(len(item.get("resources", {})) for item in state["datasets"].values()),
-        str(inventory) if inventory.is_file() else None,
+        str(inventory) if source_is_file(inventory) else None,
         message=f"catalog_entries={len(entries)} new_versions={downloaded} skipped={skipped} errors={len(errors)}" +
                 ("; " + "; ".join(errors[:5]) if errors else ""),
         fetched_dates=downloaded,
@@ -7088,7 +9309,7 @@ def _download_fsc_catalog(
     return DownloadResult(
         spec.name, status,
         len(state["datasets"]),
-        str(inventory) if inventory.is_file() else None,
+        str(inventory) if source_is_file(inventory) else None,
         message=f"catalog_entries={len(entries)} new_versions={downloaded} skipped={skipped} errors={len(errors)}" +
                 ("; " + "; ".join(errors[:5]) if errors else ""),
         fetched_dates=downloaded,
@@ -7107,6 +9328,16 @@ def _download_dataset_dispatch(
             return _download_delisted_history(spec, args, output_dir)
         if spec.kind == "snapshot_url":
             return _download_snapshot_url(spec, args, output_dir)
+        if spec.kind == "monthly_rank":
+            return _download_recurring_ranks(spec, args, output_dir)
+        if spec.kind == "settlement_default":
+            return _download_settlement_defaults(spec, args, output_dir)
+        if spec.kind in {"tpex_monthly_rank", "etf_quarterly_holdings", "etf_filing_index"}:
+            return _download_official_report_periods(spec, args, output_dir)
+        if spec.kind == "etf_filing_holdings":
+            return _download_etf_pdf_holdings(spec, args, output_dir)
+        if spec.kind == "etf_issuer_holdings":
+            return _download_etf_issuer_holdings(spec, args, output_dir)
         if spec.kind == "data_gov":
             return _download_data_gov(spec, args, output_dir)
         if spec.kind == "gcis_catalog":
@@ -7219,6 +9450,10 @@ def _select_specs(tokens: list[str]) -> list[DatasetSpec]:
         return list(DEFAULT_DATASETS.values())
 
     selected: list[DatasetSpec] = []
+    # Only exact names opt into evidence reports. They never delay a broad
+    # default/calendar/model source update or start a historical backfill.
+    selected.extend(spec for name, spec in TWSE_ODDLOT_PROOF_SPECS.items() if name in normalized_tokens)
+    normalized_tokens -= TWSE_ODDLOT_PROOF_SPECS.keys()
     for spec in EXTENDED_DATASETS.values():
         labels = {
             spec.name.lower(),
@@ -7339,7 +9574,7 @@ def _run_selected_downloads(
                         dataset=spec.name,
                         status="up_to_date",
                         rows=_read_existing_row_count(path),
-                        output_path=str(path) if path.is_file() else None,
+                        output_path=str(path) if source_is_file(path) else None,
                         message=(
                             f"daily refresh uses maintained equivalent dataset "
                             f"{replacement}"
@@ -7457,6 +9692,7 @@ def main() -> None:
         _write_json(
             metadata_dir / "dataset_manifest.json",
             [asdict(spec) for spec in specs],
+            preserve_if_equal=True,
         )
 
     results = _run_selected_downloads(specs, args, output_dir)
@@ -7509,6 +9745,8 @@ def main() -> None:
         and row.dataset not in publication_lag_names
         and row.dataset not in allowed_failure_names
     ]
+    capacity_deferrals = [row.dataset for row in blocking_failures
+                          if row.message == SourceWorkingCapacityDeferred.REASON]
     allowed_failures = [
         row
         for row in results
@@ -7537,6 +9775,7 @@ def main() -> None:
         "up_to_date_count": sum(row.status == "up_to_date" for row in results),
         "failed_count": sum(row.status in failed_statuses for row in results),
         "blocking_failed_count": len(blocking_failures),
+        'working_capacity_deferred_datasets': sorted(capacity_deferrals),
         "allowed_failed_count": len(allowed_failures),
         "allowed_failed_datasets": sorted(row.dataset for row in allowed_failures),
         "configured_allowed_failed_datasets": sorted(allowed_failure_names),
@@ -7565,6 +9804,9 @@ def main() -> None:
         "rows_total": sum(row.rows for row in results),
     }
     if args.write_run_metadata:
+        if (selected_names == {spec.name for spec in RESEARCH_PLATFORM_DATASETS}
+                or selected_names == {spec.name for spec in OFFICIAL_RESEARCH_REPORTS}):
+            archive_research_report(metadata_dir, output_dir, summary["generated_at_utc"])
         _write_json(metadata_dir / "download_summary.json", summary)
         print(
             f"[tw-public] download_report.csv -> {metadata_dir / 'download_report.csv'}"
@@ -7586,6 +9828,8 @@ def main() -> None:
     )
 
     if summary["blocking_failed_count"]:
+        if getattr(args, 'retry_working_capacity', False) and len(capacity_deferrals) == len(blocking_failures):
+            sys.exit(75)
         sys.exit(1)
 
 

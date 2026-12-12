@@ -17,6 +17,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet, read_parquet_schema as read_source_parquet_schema
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet, read_parquet_schema as read_source_parquet_schema
+from stockagent.data.working_parquet import path_exists, source_name
+from stockagent.data.partitioned_parquet import discover_sources
 from tqdm import tqdm
 
 from downloader.download_yahoo_ohlcv import (
@@ -65,7 +71,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def _existing_symbols(root: Path) -> set[str]:
-    return {path.name.removesuffix("_features.parquet").upper() for path in root.glob("*_features.parquet")}
+    return {source_name(path).removesuffix("_features.parquet").upper() for path in discover_sources(root, '*_features.parquet')}
 
 
 _DELISTED_ARCHIVE_FILE_RE = re.compile(
@@ -76,15 +82,15 @@ _DELISTED_ARCHIVE_FILE_RE = re.compile(
 
 def _normalize_delisted_archive_files(root: Path, *, dry_run: bool) -> tuple[int, int]:
     grouped: dict[str, list[Path]] = {}
-    for path in root.glob("*_features.parquet"):
-        match = _DELISTED_ARCHIVE_FILE_RE.fullmatch(path.name)
+    for path in discover_sources(root, '*_features.parquet'):
+        match = _DELISTED_ARCHIVE_FILE_RE.fullmatch(source_name(path))
         if match is not None:
             grouped.setdefault(match.group("symbol").upper(), []).append(path)
     normalized = 0
     removed = 0
     for symbol, archive_paths in sorted(grouped.items()):
         canonical_path = root / f"{symbol}_features.parquet"
-        source_paths = [*sorted(archive_paths), *([canonical_path] if canonical_path.exists() else [])]
+        source_paths = [*sorted(archive_paths), *([canonical_path] if path_exists(canonical_path) else [])]
         merged = None
         for source_path in source_paths:
             frame = _read_parquet_frame(source_path)
@@ -115,9 +121,9 @@ def _official_delisted_symbols(input_dir: Path) -> set[str]:
     symbols: set[str] = set()
     for market in ("twse", "tpex"):
         path = input_dir / f"{market}_delisted_company.parquet"
-        if not path.exists() or "symbol" not in pl.read_parquet_schema(path):
+        if not path_exists(path) or "symbol" not in read_source_parquet_schema(path):
             continue
-        values = pl.read_parquet(path, columns=["symbol"])["symbol"].cast(pl.Utf8, strict=False)
+        values = read_source_parquet(path, columns=["symbol"])["symbol"].cast(pl.Utf8, strict=False)
         symbols.update(
             value.strip().upper()
             for value in values.drop_nulls().to_list()
@@ -155,10 +161,10 @@ def _merge_official_feature_frame(existing: pl.DataFrame, fresh: pl.DataFrame) -
 
 def _max_existing_date(root: Path, *, sample_symbols: int = 128) -> date | None:
     newest: date | None = None
-    paths = sorted(root.glob("*_features.parquet"))[: max(1, int(sample_symbols))]
+    paths = sorted(discover_sources(root, '*_features.parquet'))[: max(1, int(sample_symbols))]
     for path in paths:
         try:
-            frame = pl.read_parquet(path, columns=["date"])
+            frame = read_source_parquet(path, columns=["date"])
         except Exception:
             continue
         if frame.is_empty():
@@ -203,8 +209,8 @@ def _resolve_start_date(
 def _public_ohlcv_frame(input_dir: Path, symbols: set[str], start: date | None, end: date | None) -> pl.DataFrame:
     frames: list[pl.DataFrame] = []
     twse_path = input_dir / "twse_daily_ohlcv.parquet"
-    if twse_path.exists():
-        twse = pl.scan_parquet(twse_path)
+    if path_exists(twse_path):
+        twse = scan_source_parquet(twse_path)
         frames.append(
             twse.select(
                 [
@@ -220,8 +226,8 @@ def _public_ohlcv_frame(input_dir: Path, symbols: set[str], start: date | None, 
             )
         )
     tpex_path = input_dir / "tpex_daily_ohlcv.parquet"
-    if tpex_path.exists():
-        tpex = pl.scan_parquet(tpex_path)
+    if path_exists(tpex_path):
+        tpex = scan_source_parquet(tpex_path)
         frames.append(
             tpex.select(
                 [
@@ -284,9 +290,9 @@ def _public_ohlcv_frame(input_dir: Path, symbols: set[str], start: date | None, 
 def _official_symbol_name_frame(input_dir: Path) -> pl.DataFrame:
     frames: list[pl.LazyFrame] = []
     twse_path = input_dir / "twse_daily_ohlcv.parquet"
-    if twse_path.exists():
+    if path_exists(twse_path):
         frames.append(
-            pl.scan_parquet(twse_path).select(
+            scan_source_parquet(twse_path).select(
                 [
                     _date_column_expr("date").alias("date"),
                     _symbol_expr("證券代號").alias("code"),
@@ -295,9 +301,9 @@ def _official_symbol_name_frame(input_dir: Path) -> pl.DataFrame:
             )
         )
     tpex_path = input_dir / "tpex_daily_ohlcv.parquet"
-    if tpex_path.exists():
+    if path_exists(tpex_path):
         frames.append(
-            pl.scan_parquet(tpex_path).select(
+            scan_source_parquet(tpex_path).select(
                 [
                     _date_column_expr("date").alias("date"),
                     _symbol_expr("代號").alias("code"),
@@ -320,7 +326,7 @@ def _official_symbol_name_frame(input_dir: Path) -> pl.DataFrame:
 
 def _update_symbols_csv_names(input_dir: Path, root: Path, symbols: set[str], *, dry_run: bool) -> int:
     symbols_path = root / "symbols.csv"
-    if not symbols_path.exists():
+    if not path_exists(symbols_path):
         return 0
     names = _official_symbol_name_frame(input_dir)
     if names.is_empty():
@@ -364,9 +370,9 @@ def _upsert_created_symbols_manifest(
     candidates: list[pl.DataFrame] = []
     for market, yahoo_suffix in (("twse", ".TW"), ("tpex", ".TWO")):
         path = input_dir / f"{market}_delisted_company.parquet"
-        if not path.exists():
+        if not path_exists(path):
             continue
-        schema = set(pl.read_parquet_schema(path))
+        schema = set(read_source_parquet_schema(path))
         if not {"symbol", "date"} <= schema:
             continue
         name_expr = (
@@ -375,7 +381,7 @@ def _upsert_created_symbols_manifest(
             else pl.col("symbol").cast(pl.Utf8, strict=False)
         )
         candidates.append(
-            pl.read_parquet(path)
+            read_source_parquet(path)
             .select(
                 _date_column_expr("date").alias("date"),
                 pl.col("symbol").cast(pl.Utf8, strict=False).str.strip_chars().alias("code"),
@@ -396,7 +402,7 @@ def _upsert_created_symbols_manifest(
         .select(["code", "name", "market", "yahoo_symbol"])
     )
     symbols_path = root / "symbols.csv"
-    if symbols_path.exists():
+    if path_exists(symbols_path):
         existing = pl.read_csv(symbols_path, infer_schema_length=None).select(
             ["code", "name", "market", "yahoo_symbol"]
         )
@@ -425,7 +431,7 @@ def _update_return_price_provenance(
         return 0
     path = root / "return_price_provenance.json"
     payload: dict[str, Any] = {"schema_version": 1, "symbols": {}}
-    if path.exists():
+    if path_exists(path):
         loaded = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(loaded, dict) or not isinstance(loaded.get("symbols", {}), dict):
             raise ValueError(f"invalid return-price provenance manifest: {path}")
@@ -454,8 +460,8 @@ def _official_date_bounds(input_dir: Path) -> tuple[date | None, date | None]:
     frames = []
     for name in ("twse_daily_ohlcv", "tpex_daily_ohlcv"):
         path = input_dir / f"{name}.parquet"
-        if path.exists():
-            frames.append(pl.scan_parquet(path).select(_date_column_expr("date").alias("date")))
+        if path_exists(path):
+            frames.append(scan_source_parquet(path).select(_date_column_expr("date").alias("date")))
     if not frames:
         return None, None
     bounds = (
@@ -514,7 +520,7 @@ def _write_symbol(
 ) -> BackfillResult:
     output_path = root / f"{symbol}_features.parquet"
     try:
-        exists = output_path.exists()
+        exists = path_exists(output_path)
         if not exists and not create_missing:
             return BackfillResult(symbol, "missing_existing_file", 0, None, None, str(output_path))
         first = fresh.select(pl.col("date").min()).item()

@@ -7,10 +7,12 @@ partial source menu as full discovery. It retains expired and failed claims.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 import json
 from pathlib import Path
 import re
+import sqlite3
 import sys
 import time
 
@@ -18,14 +20,50 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from downloader.artifact_io import atomic_write_json, sha256_file
+from downloader.dataset_lock import exclusive_dataset_lock
 from downloader.tej_capture_claims import find_capture_claim, verified_unsent_failure
 from downloader.tej_history import DesktopBridge
 from downloader.tej_startup import owner_alive
 from scripts.audit_tej_finite_option_axis_capture import audit
 from scripts.audit_tej_large_axis_capture import NAME as SNAPSHOT_NAME
-from scripts.register_tej_finite_option_axis_capture import register
+from scripts.register_tej_finite_option_axis_capture import register, retained_readback
 
 MAX_SAFE_FAILURE_RETRIES = 3
+PREARM_LEAD = timedelta(minutes=2)
+
+
+def archive_expired_intent(root: Path, path: Path, task_id: str, now: datetime) -> None:
+    """Retire an unclaimed intent without racing the native bridge claim."""
+    if not path.exists():
+        return
+    with exclusive_dataset_lock(root / '.download.lock', provider='tej_smart_wizard', timeout_seconds=60):
+        if not path.exists():
+            return
+        if path.is_symlink() or path.stat().st_size > 256 * 1024:
+            raise ValueError('An invalid finite capture intent needs reconciliation')
+        intent = json.loads(path.read_bytes())
+        expires = datetime.fromisoformat(intent['expires_at_utc'])
+        if intent.get('task_id') != task_id or not expires.tzinfo:
+            raise ValueError('An invalid finite capture intent needs reconciliation')
+        if expires > now:
+            return
+        archived = path.parent / 'expired'
+        archived.mkdir(mode=0o700, exist_ok=True)
+        target = archived / (task_id + '-' + sha256_file(path) + '.json')
+        if target.exists() or target.is_symlink():
+            raise FileExistsError('Expired finite evidence already exists')
+        path.rename(target)
+
+
+def pending_dispatch_soon(root: Path, task_id: str, now: datetime) -> bool:
+    """Leave most of the intent lifetime for dispatch and native preparation."""
+    try:
+        with closing(sqlite3.connect((root / 'queue.sqlite3').as_uri() + '?mode=ro', uri=True, timeout=1)) as con:
+            row = con.execute("SELECT next_attempt_at_utc FROM tasks WHERE task_id=? AND kind='discover' AND state='pending'",
+                              (task_id,)).fetchone()
+    except sqlite3.OperationalError:
+        return False  # A busy reader leaves the existing native clock intact.
+    return bool(row is not None and (not row[0] or datetime.fromisoformat(row[0]) <= now + PREARM_LEAD))
 
 
 def verified_plan_failure(root: Path, attempt: str, bridge_sha: str) -> Path | None:
@@ -133,10 +171,30 @@ def wait(root: Path, snapshot: Path, candidates: Path, priority_id: str,
                REPO / 'downloader/tej_capture_claims.py', snapshot, candidates]
     pins = {path: sha256_file(path) for path in tracked}
     deadline = datetime.now(UTC) + timedelta(hours=hours)
+    snapshot_sha = json.loads(snapshot.read_bytes()).get("binary_sha256")
+    if snapshot_sha:
+        retained = retained_readback(root, task_id, day, snapshot_sha, pins[candidates], check_unresolved=False)
+        if retained is not None:
+            atomic_write_json(output, retained, durable=True)
+            print(json.dumps({'state': 'reused_independent_readback', 'receipt': str(output),
+                              'labels': retained['company_labels'], 'market_data_queries': 0}), flush=True)
+            return 0
     intent_path = root / 'finite_axis_capture_intents' / (task_id + '.json')
-    if intent_path.exists():
-        raise ValueError('An existing finite capture intent needs reconciliation')
+    archive_expired_intent(root, intent_path, task_id, datetime.now(UTC))
     armed = None
+    if intent_path.exists():
+        if intent_path.is_symlink() or intent_path.stat().st_size > 256 * 1024:
+            raise ValueError('An invalid finite capture intent needs reconciliation')
+        retained_intent = json.loads(intent_path.read_bytes())
+        if (retained_intent.get('task_id') != task_id or retained_intent.get('date') != day.isoformat()
+                or retained_intent.get('priority_request_id') != priority_id
+                or retained_intent.get('candidate_manifest_sha256') != pins[candidates]
+                or retained_intent.get('snapshot_manifest_sha256') != pins[snapshot]
+                or retained_intent.get('bridge_script_sha256') != pins[tracked[0]]
+                or retained_intent.get('market_data_query_authorized') is not False):
+            raise ValueError('An existing finite capture intent needs reconciliation')
+        armed = {'sha256': sha256_file(intent_path), 'attempt': None,
+                 'expires': datetime.fromisoformat(retained_intent['expires_at_utc'])}
     failed_attempts = set()
     last_status = 0.0
     print(json.dumps({'state': 'waiting_for_exact_existing_owner', 'task_id': task_id,
@@ -154,13 +212,16 @@ def wait(root: Path, snapshot: Path, candidates: Path, priority_id: str,
                 and worker.get('task_id') == task_id and isinstance(attempt, str)
                 and re.fullmatch(re.escape(task_id) + r'-[0-9a-f]{32}', attempt)
                 and owner_alive(worker))
-        if armed is None and live and attempt not in failed_attempts:
+        release_sha = None
+        if live:
             request = root / 'requests' / (attempt + '.json')
             try:
                 _, release_sha = DesktopBridge.bound_script_release(root, attempt, request)
             except (OSError, ValueError):
-                release_sha = None
-            if release_sha == pins[tracked[0]]:
+                pass
+        if armed is None:
+            prepared = (snapshot_sha and not live and pending_dispatch_soon(root, task_id, datetime.now(UTC)))
+            if prepared or (release_sha == pins[tracked[0]] and attempt not in failed_attempts):
                 try:
                     result = register(root, snapshot, candidates, priority_id, day)
                 except ValueError as exc:
@@ -168,12 +229,20 @@ def wait(root: Path, snapshot: Path, candidates: Path, priority_id: str,
                                       'market_data_queries': 0}), flush=True)
                     time.sleep(30)
                     continue
+                if (retained := result.get('retained_readback')) is not None:
+                    atomic_write_json(output, retained, durable=True)
+                    print(json.dumps({'state': 'reused_independent_readback', 'receipt': str(output),
+                                      'labels': retained['company_labels'], 'market_data_queries': 0}), flush=True)
+                    return 0
                 armed = {'sha256': result['intent_sha256'],
-                         'expires': datetime.fromisoformat(result['expires_at_utc']), 'attempt': attempt}
-                print(json.dumps({'state': 'armed_for_existing_owner', 'attempt_id': attempt,
+                         'expires': datetime.fromisoformat(result['expires_at_utc']), 'attempt': attempt if live else None}
+                print(json.dumps({'state': 'armed_for_existing_owner' if live else 'staged_for_pending_discovery',
+                                  'attempt_id': armed['attempt'],
                                   'labels': result['labels'], 'expires_utc': armed['expires'].isoformat(),
                                   'market_data_queries': 0}), flush=True)
         if armed is not None:
+            if armed['attempt'] is None and release_sha == pins[tracked[0]]:
+                armed['attempt'] = attempt
             claim = find_capture_claim(intent_path.parent / 'claimed', task_id, armed['sha256'], armed['attempt'])
             if claim is not None:
                 attempt = claim.stem
@@ -207,7 +276,7 @@ def wait(root: Path, snapshot: Path, candidates: Path, priority_id: str,
                         return 75
                     armed = None
                     continue
-            elif not (live and attempt != armed['attempt']):
+            elif armed['attempt'] is not None and not (live and attempt != armed['attempt']):
                 retained = retire_unclaimed_failure(root, intent_path, armed['attempt'],
                                                    armed['sha256'], pins[tracked[0]])
                 if retained is not None:

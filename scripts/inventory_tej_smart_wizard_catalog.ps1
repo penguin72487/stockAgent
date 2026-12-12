@@ -12,6 +12,9 @@ param(
     [Parameter(Mandatory=$true)][string]$Output,
     [string]$ResumeSource='',
     [int[]]$TypeIndices=@(),
+    [string]$TypeName='',
+    [string]$SmartIdName='',
+    [switch]$MenusOnly,
     [switch]$NavigateMainPage,
     [switch]$CaptureQueryImage,
     [ValidateRange(1,5000)][int]$MaxBindings=2000
@@ -170,6 +173,14 @@ $original=@{Type=(Selected $type);Smart=(Selected $smart);Data=(Selected $data)}
 $bindings=0
 $types=Items $type
 $selectedTypes=@($types)
+if(($MenusOnly -or $TypeName -or $SmartIdName) -and
+   (-not $TypeName -or -not $SmartIdName -or $TypeIndices.Count -ne 0 -or $ResumeSource)) {
+    throw 'Named catalog readback requires one exact Type and SmartID, without a retained manifest'
+}
+if($TypeName) {
+    if(@($types | Where-Object {$_ -ceq $TypeName}).Count -ne 1) {throw 'Exact named catalog Type is unavailable'}
+    $selectedTypes=@($TypeName)
+}
 if($TypeIndices.Count -gt 0) {
     if(@($TypeIndices | Where-Object {$_ -lt 0 -or $_ -ge $types.Count}).Count -gt 0) {throw 'Invalid type index'}
     $selectedTypes=@($TypeIndices | Select-Object -Unique | ForEach-Object {$types[$_]})
@@ -208,11 +219,29 @@ try {
         provider='tej_smart_wizard';extraction_method='scoped_win32_visible_catalog';types=@($types);
         resume_source_sha256=$(if($ResumeSource){(Get-FileHash -LiteralPath $ResumeSource -Algorithm SHA256).Hash}else{$null});
         selected_types=@($selectedTypes);
+        selected_smart_id=$(if($SmartIdName){$SmartIdName}else{$null});
         market_data_requested=$false;catalog_provider_request_count=$null;login_or_credentials_read=$false}
     foreach($typeLabel in $selectedTypes) {
         $typeStart=$bindings
         Select-Label $type $typeLabel
         $smartLabels=Items $smart
+        if($SmartIdName) {
+            if(@($smartLabels | Where-Object {$_ -ceq $SmartIdName}).Count -ne 1) {throw 'Exact named SmartID is unavailable'}
+            $smartLabels=@($SmartIdName)
+        }
+        if($MenusOnly) {
+            Select-Label $smart $SmartIdName
+            $first=Items $data
+            Start-Sleep -Milliseconds 750
+            $second=Items $data
+            if((Selected $type) -cne $TypeName -or (Selected $smart) -cne $SmartIdName -or
+               $first.Count -eq 0 -or @($first | Select-Object -Unique).Count -ne $first.Count -or
+               ($first -join "`n") -cne ($second -join "`n")) {throw 'Exact owned option menu did not settle'}
+            Emit @{record_kind='native_data_menu';type=$typeLabel;smart_id=$SmartIdName;
+                tables=@($first);table_count=$first.Count;observed_at_utc=[DateTime]::UtcNow.ToString('o');
+                market_data_requested=$false}
+            continue
+        }
         Write-Output ("catalog_type="+$typeLabel+";smart_ids="+$smartLabels.Count)
         if($smartLabels.Count -eq 0) {Emit @{record_kind='empty_type';type=$typeLabel}}
         foreach($smartLabel in $smartLabels) {
@@ -253,8 +282,13 @@ try {
                 Write-Output ("catalog_binding="+$bindings+";fields="+$labels.Count+";table="+$dataLabel)
             }
         }
-        Emit @{record_kind='type_completion';type=$typeLabel;smart_id_count=$smartLabels.Count;
-            bindings=($bindings-$typeStart);complete=$true}
+        if($SmartIdName) {
+            Emit @{record_kind='smart_id_completion';type=$typeLabel;smart_id=$SmartIdName;
+                bindings=($bindings-$typeStart);complete=$true}
+        } else {
+            Emit @{record_kind='type_completion';type=$typeLabel;smart_id_count=$smartLabels.Count;
+                bindings=($bindings-$typeStart);complete=$true}
+        }
     }
     $complete=$true
 } finally {
@@ -267,7 +301,7 @@ try {
     } catch {Write-Warning 'Original catalog selection could not be restored; no workbook was closed'}
     Emit @{record_kind='completion';observed_at_utc=[DateTime]::UtcNow.ToString('o');
         complete=$complete;bindings=$bindings;type_count=$types.Count;selectors_restored=$restored;
-        selected_type_count=$selectedTypes.Count;full_type_scan=($complete -and $selectedTypes.Count -eq $types.Count);
+        selected_type_count=$selectedTypes.Count;full_type_scan=($complete -and -not $SmartIdName -and $selectedTypes.Count -eq $types.Count);
         historical_data_or_api_entitlement_proven=$false}
     $writer.Dispose()
 }

@@ -27,6 +27,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import path_exists, source_name
 import requests
 
 try:
@@ -36,7 +41,7 @@ except ImportError:  # pragma: no cover - direct script execution from downloade
 
 try:
     import pyarrow as pa
-    import pyarrow.parquet as pq
+    from stockagent.data import parquet_io as pq
 except Exception:  # pragma: no cover - optional runtime dependency
     pa = None
     pq = None
@@ -135,9 +140,9 @@ def _load_symbol_records(
         ]
 
     manifest = symbols_file or output_dir / "symbols.csv"
-    if not manifest.exists():
+    if not path_exists(manifest):
         manifest = DEFAULT_SYMBOLS_FALLBACK
-    if not manifest.exists():
+    if not path_exists(manifest):
         raise FileNotFoundError(f"symbol manifest not found: {manifest}")
 
     frame = pl.read_csv(manifest, infer_schema_length=0)
@@ -167,7 +172,7 @@ def _write_symbol_manifest(records: list[SymbolRecord], output_dir: Path) -> Non
     rows = [asdict(item) for item in records]
     if rows:
         output_path = output_dir / "symbols.csv"
-        temporary = output_path.with_name(f".{output_path.name}.{os.getpid()}.tmp")
+        temporary = output_path.with_name(f".{source_name(output_path)}.{os.getpid()}.tmp")
         try:
             pl.DataFrame(rows).write_csv(temporary)
             os.replace(temporary, output_path)
@@ -176,9 +181,9 @@ def _write_symbol_manifest(records: list[SymbolRecord], output_dir: Path) -> Non
 
 
 def _read_existing(path: Path) -> pl.DataFrame:
-    if not path.exists():
+    if not path_exists(path):
         return pl.DataFrame({column: [] for column in BASE_COLUMNS})
-    frame = pl.read_parquet(path)
+    frame = read_source_parquet(path)
     expressions = []
     for column in BASE_COLUMNS:
         if column in frame.columns:
@@ -214,7 +219,7 @@ def _date_bounds(frame: pl.DataFrame) -> tuple[str | None, str | None]:
 
 
 def _read_parquet_metadata(path: Path) -> dict[str, str | int]:
-    if not path.exists() or pq is None:
+    if not path_exists(path) or pq is None:
         return {}
     try:
         parquet_file = pq.ParquetFile(path)
@@ -248,53 +253,20 @@ def _write_parquet_atomic(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     frame = frame.select(BASE_COLUMNS).sort("date")
     first, last = _date_bounds(frame)
-    handle = tempfile.NamedTemporaryFile(
-        prefix=f".{output_path.name}.",
-        suffix=".tmp",
-        dir=output_path.parent,
-        delete=False,
-    )
-    tmp_path = Path(handle.name)
-    handle.close()
-    try:
-        if pa is not None and pq is not None:
-            table = frame.to_arrow()
-            metadata = dict(table.schema.metadata or {})
-            metadata.update(
-                {
-                    PARQUET_META_SOURCE_KEY: b"alpaca",
-                    PARQUET_META_PROVIDER_KEY: b"alpaca_market_data",
-                    PARQUET_META_ASSET_CLASS_KEY: ASSET_CLASS.encode("utf-8"),
-                    PARQUET_META_REQUESTED_END_KEY: requested_end_date.encode("utf-8"),
-                    PARQUET_META_CHECKED_THROUGH_KEY: requested_end_date.encode(
-                        "utf-8"
-                    ),
-                    PARQUET_META_WRITE_TS_UTC_KEY: datetime.now(timezone.utc)
-                    .replace(microsecond=0)
-                    .isoformat()
-                    .encode("utf-8"),
-                }
-            )
-            if first is not None:
-                metadata[PARQUET_META_FIRST_DATE_KEY] = first.encode("utf-8")
-            if last is not None:
-                metadata[PARQUET_META_LAST_DATE_KEY] = last.encode("utf-8")
-            pq.write_table(
-                table.replace_schema_metadata(metadata),
-                tmp_path,
-                compression="snappy",
-                use_dictionary=True,
-                write_statistics=True,
-                row_group_size=128_000,
-                coerce_timestamps="us",
-                allow_truncated_timestamps=True,
-            )
-        else:
-            frame.write_parquet(tmp_path, compression="snappy")
-        os.replace(tmp_path, output_path)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
+    from stockagent.data.working_parquet import write_working_parquet
+    table = frame.to_arrow()
+    metadata = dict(table.schema.metadata or {})
+    metadata.update({PARQUET_META_SOURCE_KEY:b'alpaca',
+        PARQUET_META_PROVIDER_KEY:b'alpaca_market_data',
+        PARQUET_META_ASSET_CLASS_KEY:ASSET_CLASS.encode(),
+        PARQUET_META_REQUESTED_END_KEY:requested_end_date.encode(),
+        PARQUET_META_CHECKED_THROUGH_KEY:requested_end_date.encode(),
+        PARQUET_META_WRITE_TS_UTC_KEY:datetime.now(timezone.utc).replace(microsecond=0).isoformat().encode()})
+    if first is not None:
+        metadata[PARQUET_META_FIRST_DATE_KEY] = first.encode()
+    if last is not None:
+        metadata[PARQUET_META_LAST_DATE_KEY] = last.encode()
+    write_working_parquet(output_path,table.replace_schema_metadata(metadata))
     return first, last
 
 
@@ -544,7 +516,7 @@ def _existing_result(
     first = str(metadata.get("first_date")) if metadata.get("first_date") else None
     last = str(metadata.get("last_date")) if metadata.get("last_date") else None
     rows = int(metadata.get("rows") or 0)
-    if (first is None or last is None) and output_path.exists():
+    if (first is None or last is None) and path_exists(output_path):
         frame = _read_existing(output_path)
         first, last = _date_bounds(frame)
         rows = frame.height

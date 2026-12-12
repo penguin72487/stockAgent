@@ -16,6 +16,8 @@ except ModuleNotFoundError:  # direct script execution
     from common import resolve_end_date, run_parallel_tasks
     from ohlcv_hot_tail import read_logical_parquet
 
+from stockagent.data.partitioned_parquet import discover_sources, logical_name
+
 try:
     import pyarrow.parquet as pq
 except Exception:  # pragma: no cover - optional dependency guard
@@ -140,7 +142,7 @@ def _utc_run_id() -> str:
 
 
 def _code_from_path(path: Path) -> str:
-    name = path.name
+    name = logical_name(path)
     if name.endswith(FEATURE_SUFFIX):
         return name[: -len(FEATURE_SUFFIX)]
     return path.stem
@@ -381,7 +383,7 @@ def _collect_files(roots: list[str], limit: int | None) -> list[tuple[Path, Path
         root = Path(root_text)
         if not root.exists():
             continue
-        for path in sorted(root.glob(f"*{FEATURE_SUFFIX}")):
+        for path in discover_sources(root, f"*{FEATURE_SUFFIX}", logical_paths=True):
             items.append((root, path))
             if limit is not None and len(items) >= limit:
                 return items

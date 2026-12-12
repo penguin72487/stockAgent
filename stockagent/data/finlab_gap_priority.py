@@ -16,6 +16,24 @@ from stockagent.data.finlab_acquisition_contract import UPSTREAM_CHECK_MODES, sa
 
 CONTRACT = "finlab_owner_gap_recheck_priority_v1"
 DAYTRADE_PRIORITY_REASON = "當沖模型已登錄依賴的到期來源核對"
+FINITE_INTRADAY_RESERVE_MB = 2000.0
+
+
+def finite_intraday_may_precede_history(admission: dict) -> bool:
+    """Rank a bounded registered query below due prices and general intents.
+
+    The intraday owner still proves the exact live request and every ordinary
+    account/quota/opening/capacity boundary. Historical table debt is retained;
+    zero higher-priority debt is not a claim that the catalog is complete.
+    Unknown or older admission schemas cannot grant this ordering.
+    """
+    return (isinstance(admission, dict)
+        and admission.get('priority_queue_contract') == 'finlab_general_priority_counts_v1'
+        and admission.get('state') == 'general_work_pending'
+        and type(admission.get('actionable_pending')) is int
+        and admission['actionable_pending'] > 0
+        and all(type(admission.get(key)) is int and admission[key] == 0 for key in
+                ('priority_updates_pending', 'registered_general_priority_pending')))
 
 
 def pending_gap_requests(root: Path, *, now: datetime, available=None) -> dict[str, dict]:

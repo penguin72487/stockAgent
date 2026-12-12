@@ -4,15 +4,36 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-ENV_FILE="${SHIOAJI_ENV_FILE:-$REPO_ROOT/.env}"
-if [[ ! -f "$ENV_FILE" ]]; then
-  echo "[shioaji-minute-runner] missing env file: $ENV_FILE" >&2
-  exit 2
-fi
-set -a
-source "$ENV_FILE"
-set +a
 source scripts/runtime_env.sh
+if [[ "${1:-}" != "--allowlisted-env-loaded" ]]; then
+  # This file is shared with unrelated providers. Load just this owner's
+  # configuration as data; do not evaluate it as a shell program.
+  exec_fintech_python - "${SHIOAJI_ENV_FILE:-$REPO_ROOT/.env}" \
+    "$REPO_ROOT/scripts/run_shioaji_minute_full_backfill.sh" "$@" <<'PY'
+import os
+import sys
+
+from downloader.common import load_env_file
+
+path, launcher, *args = sys.argv[1:]
+credentials = ("SHIOAJI_API_KEY", "SHIOAJI_SECRET_KEY")
+load_env_file(path, allowed_names=(*credentials, "SHIOAJI_MINUTE_END_DATE", "SHIOAJI_MINUTE_RUN_ROOT",
+    "SHIOAJI_MINUTE_WORKERS", "SHIOAJI_RESERVED_STOCK_QUOTE_CLIENTS", "SHIOAJI_MINUTE_RETRY_SOURCE_GAPS",
+    "SHIOAJI_MINUTE_REQUESTS_PER_SECOND", "SHIOAJI_MINUTE_MAX_TRAFFIC_FRACTION"))
+if not all(os.environ.get(key, "").strip() for key in credentials):
+    raise SystemExit("[shioaji-minute-runner] missing required account configuration")
+os.execv("/usr/bin/bash", ["/usr/bin/bash", launcher, "--allowlisted-env-loaded", *args])
+PY
+fi
+shift
+case "${1:-}" in
+  "") ;;
+  --check-environment)
+    echo "[shioaji-minute-runner] configuration_present=true provider_requests=0"
+    exit 0
+    ;;
+  *) echo "[shioaji-minute-runner] unsupported argument" >&2; exit 2 ;;
+esac
 ensure_enrolled_wsl_identity "$REPO_ROOT"
 
 RUN_ROOT="${SHIOAJI_MINUTE_RUN_ROOT:-artifacts/data_repair/shioaji_minute_full}"
@@ -49,6 +70,32 @@ seconds_until_after_close() {
   run_fintech_python - <<'PY'
 from stockagent.live.shioaji_schedule import historical_query_pause_seconds
 print(historical_query_pause_seconds())
+PY
+}
+
+minute_publication_needs_capacity() {
+  local target_day="$1"
+  local cold_root="${STOCKAGENT_PACKED_ROOT:-/srv/stockagent-packed}"
+  [[ "$cold_root" == /srv/stockagent-packed ]] || return 1
+  run_fintech_python - "$target_day" "$cold_root" <<'PY'
+from pathlib import Path
+import json
+import shutil
+import sys
+from stockagent.data_sync.cold_primary import _check_d_primary_mount
+from stockagent.data_sync.dataset_migration import _source_cold_minimum
+
+target, root = sys.argv[1], Path(sys.argv[2])
+summary = Path("data_tw_minute/shioaji_1m/download_summary.json")
+try:
+    saved = json.loads(summary.read_bytes())
+except (OSError, ValueError):
+    raise SystemExit(1)
+if (saved.get("resumable_collection_complete") is not True or saved.get("end_date") != target
+        or saved.get("failed_symbols") != 0 or saved.get("partial_symbols") != 0):
+    raise SystemExit(1)
+_check_d_primary_mount(root)
+raise SystemExit(0 if shutil.disk_usage(root).free <= _source_cold_minimum(root) else 1)
 PY
 }
 
@@ -154,6 +201,8 @@ except (OSError, ValueError, json.JSONDecodeError):
 else:
     if payload.get("stopped_for_traffic"):
         print("traffic")
+    elif payload.get("traffic_sample_unavailable"):
+        print("traffic_unknown")
     elif payload.get("stopped_for_schedule"):
         print("schedule")
     elif payload.get("stopped_for_market_hours"):
@@ -171,7 +220,7 @@ resolve_worker_count() {
   fi
   local fop_workers history_workers quote_clients
   fop_workers="$(pgrep -fc 'python .*downloader\.stream_shioaji_taifex_bidask' || true)"
-  history_workers="$(pgrep -fc 'python .*(downloader\.download_shioaji_tx_futures_ticks|downloader\.download_shioaji_historical_market_data)' || true)"
+  history_workers="$(pgrep -fc 'python .*(downloader\.download_shioaji_tx_futures_ticks|downloader\.download_shioaji_historical_market_data|downloader\.download_shioaji_us_history)' || true)"
   quote_clients="${SHIOAJI_RESERVED_STOCK_QUOTE_CLIENTS:-2}"
   if [[ ! "$quote_clients" =~ ^[0-9]+$ ]] || (( quote_clients > 4 )); then
     echo "[shioaji-minute-runner] SHIOAJI_RESERVED_STOCK_QUOTE_CLIENTS must be within 0..4" >&2
@@ -220,6 +269,7 @@ PY
 
 echo "[shioaji-minute-runner] started_at=$(TZ=Asia/Taipei date --iso-8601=seconds) rolling_target=true"
 
+deferred_publication_day=""
 while true; do
   # A boot or completed C-to-E handoff may have changed the raw alias while
   # this runner released its source lock for an idle sleep. Refuse a C
@@ -232,6 +282,13 @@ PY
   BACKFILL_END_DATE="$(resolve_backfill_end_date)"
   publish_target "$BACKFILL_END_DATE"
   echo "[shioaji-minute-runner] target_end_date=$BACKFILL_END_DATE boundary=latest_completed_tw_stock_session"
+  # Only a previous deferred publication can park a finished frontier. A
+  # later trading day always gets a fresh downloader turn, even with D full.
+  if [[ "${deferred_publication_day:-}" == "$BACKFILL_END_DATE" ]] && minute_publication_needs_capacity "$BACKFILL_END_DATE"; then
+    echo "[shioaji-minute-runner] waiting_seconds=60 reason=publication_D_capacity"
+    minute_runner_sleep_unlocked 60
+    continue
+  fi
 
   # Futures history has its own publication calendar.  Its receipt is useful
   # downstream for joined curves, but must not gate independent stock K-bars.
@@ -441,10 +498,21 @@ PY
       minute_raw_notification=(--defer-scan --result-receipt "$minute_publication_run/raw.json")
       minute_research_notification=(--defer-scan --result-receipt "$minute_publication_run/research.json")
     fi
+    publication_rc=0
     bash scripts/run_data_release.sh publish tw-minute-source-cold \
-      --sync-root "$minute_publication_sync_root" --source-lock-fd 9 "${minute_raw_notification[@]}"
-    bash scripts/run_data_release.sh publish tw-minute-train \
-      --sync-root "$minute_publication_sync_root" --source-lock-fd 9 "${minute_research_notification[@]}"
+      --sync-root "$minute_publication_sync_root" --source-lock-fd 9 "${minute_raw_notification[@]}" || publication_rc=$?
+    if (( publication_rc == 0 )); then
+      bash scripts/run_data_release.sh publish tw-minute-train \
+        --sync-root "$minute_publication_sync_root" --source-lock-fd 9 "${minute_research_notification[@]}" || publication_rc=$?
+    fi
+    if (( publication_rc == 75 )); then
+      deferred_publication_day="$BACKFILL_END_DATE"
+      echo "[shioaji-minute-runner] waiting_seconds=60 reason=publication_deferred"
+      minute_runner_sleep_unlocked 60
+      continue
+    fi
+    if (( publication_rc != 0 )); then exit "$publication_rc"; fi
+    deferred_publication_day=""
     echo "[shioaji-minute-runner] research_ready=true contract=audited_available_source source_gaps_are_masked=true"
     echo "[shioaji-minute-runner] daily_ready=true materialization=verified_local_minute api_requests_started=0"
     echo "[shioaji-minute-runner] cold_publication=committed recipe_refresh=automatic training_started=false"
@@ -483,6 +551,9 @@ PY
   elif [[ "$stop_reason" == traffic ]]; then
     next_delay="$(seconds_until_next_quota_window)"
     echo "[shioaji-minute-runner] waiting_seconds=$next_delay reason=observed_traffic_ceiling"
+  elif [[ "$stop_reason" == traffic_unknown ]]; then
+    next_delay=60
+    echo "[shioaji-minute-runner] waiting_seconds=$next_delay reason=traffic_sample_unavailable"
   elif [[ "$stop_reason" == schedule ]]; then
     echo "[shioaji-minute-runner] reason=scheduled_pre_night_yield rechecking_connection_plan=true"
     continue

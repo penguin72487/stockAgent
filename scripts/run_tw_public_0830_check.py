@@ -10,7 +10,7 @@ independent, post-open cold-backup workflow.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
+from datetime import datetime, time as wall_time, timedelta
 import fcntl
 import hashlib
 import json
@@ -34,17 +34,25 @@ from stockagent.data.tw_public_features import (  # noqa: E402
     _release_feature_content_receipt,
     _session_calendar_content_receipt,
 )
+from stockagent.data.parquet_lineage import ParquetLineage  # noqa: E402
 from stockagent.data.tw_public_source_receipts import (  # noqa: E402
     DERIVED_INPUT_RECEIPTS,
+    event_monitor_errors,
+    feature_receipt_is_archive_only,
+    matched_source_names as _matched_source_names,
+    model_feature_receipt_exclusions,
 )
 from scripts.watch_tw_public_publication_group import (  # noqa: E402
+    opening_retry_deferral,
     _latest_completed_taiex_session,
     _preopen_acceptance_errors,
 )
 from stockagent.live.tw_day_trade_simulation import (  # noqa: E402
     require_exact_session_eligibility,
 )
+from stockagent.live.tw_public_capacity_admission import publication_capacity_deferral  # noqa: E402
 from stockagent.live.tw_public_opening_revision import (  # noqa: E402
+    active_opening_revision_freeze,
     create_opening_revision_freeze,
     opening_revision_gate_path,
 )
@@ -57,6 +65,7 @@ AUDIT_CODE_DEPENDENCIES = (
     "scripts/build_tw_public_training_features.py",
     "stockagent/data/tw_public_incremental.py",
     "stockagent/data/tw_public_features.py",
+    "stockagent/data/tw_public_source_receipts.py",
     "stockagent/data/panel.py",
     "stockagent/data/panel_cache.py",
     "stockagent/data/panel_chunks.py",
@@ -68,6 +77,7 @@ AUDIT_CODE_DEPENDENCIES = (
     "stockagent/data_sync/recovery_queue.py",
     "configs/training_rescue.json",
     "configs/data_sync/cache_capacity.json",
+    "configs/data_sync/tw_day_trade_signal_storage.json",
 )
 
 
@@ -167,6 +177,11 @@ def refresh_command(_config: Path, *, force: bool = False) -> list[str]:
     return command
 
 
+def _accepted_source_names() -> frozenset[str]:
+    """Exact approved data roster, independent of order, model weights, or today's HTTP results."""
+    return frozenset(DEFAULT_DATASETS)
+
+
 def _publication_errors(
     receipt: Mapping[str, Any],
     *,
@@ -180,13 +195,16 @@ def _publication_errors(
         failures.append("preopen publication phase is not preopen_all")
     if str(receipt.get("started_at_taipei") or "")[:10] != session_date:
         failures.append("preopen publication is not from this Taipei session")
-    if int(receipt.get("selected_dataset_count") or -1) != len(DEFAULT_DATASETS):
+    required = _accepted_source_names()
+    if (type(receipt.get("selected_dataset_count")) is not int
+            or receipt["selected_dataset_count"] != len(required)
+            or not _matched_source_names(receipt.get("selected_datasets"), required)):
         failures.append("preopen publication does not cover all registered datasets")
     failures.extend(
         _preopen_acceptance_errors(
             receipt.get("download_summary"),
             expected_end_date=expected_latest,
-            expected_dataset_count=len(DEFAULT_DATASETS),
+            expected_dataset_count=len(required),
         )
     )
     promoted = receipt.get("promoted_live_metadata")
@@ -195,40 +213,66 @@ def _publication_errors(
     return failures
 
 
+def _pending_exact_eligibility_for_bulk(
+    receipt: Mapping[str, Any], *, live_root: Path, observed: datetime,
+) -> dict[str, Any] | None:
+    """Let a freshly observed pair of rules use the existing write lease first."""
+    if observed.utcoffset() is None:
+        return None
+    local = observed.astimezone(TAIPEI)
+    day = local.date().isoformat()
+    if (not wall_time(5, 30) <= local.time() < wall_time(9, 15)
+            or receipt.get("status") != "waiting_source"
+            or receipt.get("observed_rule_date") != day
+            or receipt.get("minimum_acceptable_rule_date") != day
+            or receipt.get("live_root") != str(live_root)):
+        return None
+    try:
+        updated, both, twse, tpex = (datetime.fromisoformat(receipt[key]) for key in (
+            "updated_at", "both_sources_observed_at", "first_twse_observed_at", "first_tpex_observed_at"))
+        if (any(stamp.utcoffset() is None for stamp in (updated, both, twse, tpex))
+                or not max(twse, tpex) <= both <= updated <= local
+                or local - updated > timedelta(minutes=15)):
+            return None
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    return {"reason": "exact_session_eligibility_writer_priority", "trading_date": day,
+            "both_official_sources_observed_at": both.isoformat(), "receipt_updated_at": updated.isoformat(),
+            "eligibility_written": False, "broad_refresh_attempted": False}
+
+
+def _write_publication_deferral(receipt_path, *, started, expected_latest, session_state,
+                               publication_failures, kind, evidence):
+    finished = datetime.now(TAIPEI)
+    payload = {
+        "schema_version": 3,
+        "status": f"waiting_{kind}",
+        "started_at_taipei": started.isoformat(),
+        "completed_at_taipei": finished.isoformat(),
+        "elapsed_seconds": (finished - started).total_seconds(),
+        "deadline_taipei": f"{started.date().isoformat()}T08:30:00+08:00",
+        "expected_latest_date": expected_latest,
+        "session_state": session_state,
+        kind: evidence,
+        "failures": [f"{kind}:{evidence['reason']}"],
+        "publication_failures": publication_failures,
+        "steps": [{"step": f"{kind}_admission", "status": "deferred"}],
+        "acceptance": {
+            "subprocess_ok": False,
+            "same_session_eligibility": False,
+            "strict_model_safety_audit": False,
+            "live_root_receipt_fresh": False,
+        },
+    }
+    _atomic_json(receipt_path.parent / "runs" / (started.strftime("%Y%m%dT%H%M%S%f") + ".json"), payload)
+    _atomic_json(receipt_path, payload)
+    print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+
+
 def _event_monitor_errors(
     receipt: Mapping[str, Any], *, observed: datetime
 ) -> list[str]:
-    failures: list[str] = []
-    try:
-        updated = datetime.fromisoformat(str(receipt.get("updated_at_taipei")))
-        if updated.tzinfo is None:
-            updated = updated.replace(tzinfo=TAIPEI)
-        age = (observed - updated.astimezone(TAIPEI)).total_seconds()
-    except (TypeError, ValueError):
-        age = float("inf")
-    expected = len(DEFAULT_DATASETS)
-    blocking_unapplied = (
-        receipt.get("blocking_unapplied_event_count")
-        if "blocking_unapplied_event_count" in receipt
-        else receipt.get("unapplied_event_count")
-    )
-    checks = {
-        "status": receipt.get("status") == "ok",
-        "coverage_complete": receipt.get("coverage_complete") is True,
-        "registered_dataset_count": int(
-            receipt.get("registered_dataset_count") or -1
-        )
-        == expected,
-        "monitored_dataset_count": int(receipt.get("monitored_dataset_count") or -1)
-        == expected,
-        "observed_dataset_count": int(receipt.get("observed_dataset_count") or -1)
-        == expected,
-        "failed_probe_count": int(receipt.get("failed_probe_count") or 0) == 0,
-        "blocking_unapplied_event_count": int(blocking_unapplied or 0) == 0,
-        "heartbeat_age_seconds": -60.0 <= age <= 180.0,
-    }
-    failures.extend(name for name, passed in checks.items() if not passed)
-    return failures
+    return event_monitor_errors(receipt, expected=_accepted_source_names(), observed=observed)
 
 
 def _wait_for_event_monitor(
@@ -246,6 +290,21 @@ def _wait_for_event_monitor(
         if not errors or time.monotonic() >= deadline:
             return receipt, errors, time.monotonic() - started
         time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+
+
+def _event_settle_plan(publication, publication_failures, *, observed, configured):
+    """A fixed failed publication cannot be rescued by polling a different receipt."""
+    if publication_failures:
+        defer = opening_retry_deferral(publication, observed=observed, selected=_accepted_source_names())
+        if defer is not None:
+            # Only when the same-session full group is already in the canonical
+            # opening-reader cooldown. Preserve both event observations and the
+            # final source lease; this changes neither evidence nor retry policy.
+            return 0.0, {"step": "source_event_wait_policy", "status": "observe_without_wait",
+                         "reason": defer["reason"], "not_before": defer["not_before"],
+                         "failed_publication_completed_at": defer["prior_attempt_completed"],
+                         "configured_seconds_per_check": configured}
+    return configured, None
 
 
 def _same_session_accepted(
@@ -326,12 +385,8 @@ def _audit_command(
     ]
 
 
-def _audit_dependency_state(*, config: Path, live_root: Path) -> dict[str, Any]:
-    """Fingerprint small authoritative receipts that define one full audit."""
-
-    paths = (
-        config,
-        *(REPO_ROOT / relative for relative in AUDIT_CODE_DEPENDENCIES),
+def _audit_live_dependencies(live_root: Path) -> tuple[Path, ...]:
+    return (
         live_root / "download_summary.json",
         live_root / "tw_short_sale_download_report.json",
         live_root / "twse_taiex_ohlc.summary.json",
@@ -341,6 +396,13 @@ def _audit_dependency_state(*, config: Path, live_root: Path) -> dict[str, Any]:
         live_root / "stocks" / "official_symbol_build_report.csv",
         live_root / "features" / "tw_public_stock_daily.summary.json",
     )
+
+
+def _audit_dependency_state(*, config: Path, live_root: Path) -> dict[str, Any]:
+    """Fingerprint small authoritative receipts that define one full audit."""
+
+    paths = (config, *(REPO_ROOT / relative for relative in AUDIT_CODE_DEPENDENCIES),
+             *_audit_live_dependencies(live_root))
     receipts: list[dict[str, Any]] = []
     for path in paths:
         stat = path.stat()
@@ -441,11 +503,13 @@ def _event_applied_versions(receipt: Mapping[str, Any]) -> dict[str, str]:
     datasets = receipt.get("datasets")
     if not isinstance(datasets, Mapping):
         return {}
-    return {
-        str(name): str(row.get("applied_version") or "")
-        for name, row in datasets.items()
-        if isinstance(row, Mapping)
-    }
+    versions: dict[str, str] = {}
+    for name, row in datasets.items():
+        version = row.get("applied_version") if isinstance(row, Mapping) else None
+        if not isinstance(name, str) or not isinstance(version, str) or not version.strip():
+            return {}
+        versions[name] = version
+    return versions
 
 
 def _reusable_session_acceptance(
@@ -455,6 +519,7 @@ def _reusable_session_acceptance(
     expected_latest: str,
     event_receipt: Mapping[str, Any],
     dependency_sha256: str,
+    observed: datetime | None = None,
 ) -> bool:
     """Prove a completed same-session acceptance still names this revision."""
 
@@ -479,33 +544,116 @@ def _reusable_session_acceptance(
         "live_root_verified",
         "coverage_complete",
         "same_session_eligibility",
-        "all_156_sources",
         "source_event_monitor",
         "strict_model_safety_audit",
     )
     current_versions = _event_applied_versions(event_receipt)
+    roster_flags = [acceptance[name] for name in ("all_registered_sources", "all_156_sources")
+                    if name in acceptance]
     return bool(
         all(acceptance.get(name) is True for name in required)
+        # Legacy schema-3 consumers use the old field name. It is never the
+        # roster proof: the actual named source generations must still match.
+        and roster_flags and all(flag is True for flag in roster_flags)
         and acceptance.get("runtime_materialization_required") is False
         and acceptance.get("runtime_materialized_snapshot") is False
         and str(final_dependency.get("sha256") or "") == dependency_sha256
         and not _event_monitor_errors(
-            event_receipt, observed=datetime.now(TAIPEI)
+            event_receipt, observed=observed or datetime.now(TAIPEI)
         )
         and current_versions == _event_applied_versions(accepted_event)
-        and len(current_versions) == len(DEFAULT_DATASETS)
+        and set(current_versions) == _accepted_source_names()
         and all(current_versions.values())
     )
 
 
-def _accepted_session_candidates(receipt_path: Path) -> Iterator[dict[str, Any]]:
+def _accepted_session_candidates(receipt_path: Path, session_date: str) -> Iterator[dict[str, Any]]:
     """Return newest receipts first, including a run hidden by a later retry."""
 
     yield _json(receipt_path)
+    yield _json(receipt_path.with_name("accepted.json"))
     runs = receipt_path.parent / "runs"
     if runs.is_dir():
-        for path in sorted(runs.glob("*.json"), reverse=True):
+        # Each archived run's filename is its Taipei start. Older dates
+        # cannot qualify for same-session reuse. Do not reopen months of
+        # full audit receipts on the first morning attempt.
+        prefix = datetime.fromisoformat(session_date).strftime("%Y%m%d")
+        for path in sorted(runs.glob(f"{prefix}T*.json"), reverse=True):
             yield _json(path)
+
+
+def _accepted_live_dependency_sha(gate: Mapping[str, Any], live_root: Path) -> str | None:
+    """Recheck the data generation from a separately pinned consumer."""
+    state = gate.get("final_audit_dependency_state") or {}
+    members = state.get("receipts")
+    if not isinstance(members, list) or not all(isinstance(row, dict) for row in members):
+        return None
+    paths = {row.get("path"): row for row in members}
+    if len(paths) != len(members):
+        return None
+    actual = hashlib.sha256(json.dumps(members, ensure_ascii=False, sort_keys=True,
+                                      separators=(",", ":")).encode()).hexdigest()
+    if actual != state.get("sha256"):
+        return None
+    # The authority has verified its own code/config under the final lease.
+    # Do not hash the Discord release's mounted copies in its place.
+    for path in _audit_live_dependencies(live_root):
+        row = paths.get(str(path))
+        if not row or row.get("size") != path.stat().st_size or row.get("sha256") != _sha256_file(path):
+            return None
+    return actual
+
+
+def accepted_preopen_reference(*, repo_root: Path, parquet_root: Path, session_date: str,
+                               expected_latest: str, observed: datetime):
+    """Check the exact 08:30 acceptance, not merely the presence of downloads.
+
+    The caller holds the normal TW source read lease. Use the authority's
+    audit receipt and recheck live dependencies, never substitute Discord's
+    mounted code for the authority's implementation proof.
+    """
+    from stockagent.live.tw_day_trade_daily_references import (
+        ReferenceGeneration,
+        clock,
+        generation_digest,
+    )
+
+    base = repo_root / "artifacts/data_refresh/tw_public"
+    live_root = parquet_root.resolve().parent
+    for name in ("accepted.json", "latest.json"):
+        gate = _json(base / "0830" / name)
+        if (gate.get("schema_version") == 3 and gate.get("status") == "ok"
+                and str(gate.get("started_at_taipei") or "")[:10] == session_date
+                and gate.get("expected_latest_date") == expected_latest):
+            break
+    else:
+        return None
+    runtime = gate.get("live_runtime") or {}
+    if (runtime.get("authority") != "catalog_mutable_live_root"
+            or Path(runtime.get("active_target") or ".").resolve() != live_root
+            or (gate.get("derived_data_status_final") or {}).get("current") is not True
+            or (gate.get("audit") or {}).get("model_safe") is not True):
+        return None
+    try:
+        accepted_at = clock(gate.get("completed_at_taipei"))
+        if accepted_at.date().isoformat() != session_date or accepted_at > observed:
+            return None
+        dependency_sha = _accepted_live_dependency_sha(gate, live_root)
+        if not dependency_sha:
+            return None
+        event = _json(base / "events/latest.json")
+        if not _reusable_session_acceptance(
+            gate, session_date=session_date, expected_latest=expected_latest, event_receipt=event,
+            dependency_sha256=dependency_sha, observed=observed,
+        ):
+            return None
+        return ReferenceGeneration(
+            "preopen", session_date, expected_latest,
+            generation_digest({"audit": dependency_sha, "sources": _event_applied_versions(event)}),
+            accepted_at.isoformat(),
+        )
+    except (OSError, TypeError, ValueError):
+        return None
 
 
 def _reuse_accepted_session(
@@ -516,10 +664,11 @@ def _reuse_accepted_session(
     expected_latest: str,
     event_receipt: Mapping[str, Any],
     dependency_sha256: str,
+    live_root: Path | None = None,
 ) -> dict[str, Any] | None:
     """Refresh the accepted receipt without repeating a full panel audit."""
 
-    for candidate in _accepted_session_candidates(receipt_path):
+    for candidate in _accepted_session_candidates(receipt_path, session_date):
         if not _reusable_session_acceptance(
             candidate,
             session_date=session_date,
@@ -530,6 +679,18 @@ def _reuse_accepted_session(
             continue
         payload = json.loads(json.dumps(candidate, ensure_ascii=False))
         verified_at = datetime.now(TAIPEI)
+        # The caller passes live_root only with both the source read lock and
+        # the opening publication gate held. An exact early acceptance can
+        # be reused at 08:20 without silently skipping the stable handoff.
+        if live_root is not None:
+            freeze = active_opening_revision_freeze(live_root, observed=verified_at)
+            if not freeze:
+                freeze = create_opening_revision_freeze(
+                    live_root, observed=verified_at,
+                    owner={"service": "tw-public-0830-check", "pid": os.getpid()},
+                )
+            if freeze:
+                payload["opening_revision_freeze"] = freeze
         payload["last_verified_at_taipei"] = verified_at.isoformat()
         payload["last_verification_elapsed_seconds"] = (
             verified_at - started
@@ -550,12 +711,46 @@ def _reuse_accepted_session(
             }
         ]
         _atomic_json(receipt_path, payload)
+        _atomic_json(receipt_path.with_name("accepted.json"), payload)
         run_path = receipt_path.parent / "runs" / (
             started.strftime("%Y%m%dT%H%M%S%f") + ".json"
         )
         _atomic_json(run_path, payload)
         return payload
     return None
+
+
+def _try_reuse_accepted_preopen(*, config: Path, live_root: Path, event_path: Path,
+                                receipt_path: Path, started: datetime, expected_latest: str):
+    """Reuse a truly identical acceptance, without racing an official writer."""
+    session_date = started.astimezone(TAIPEI).date().isoformat()
+    gate = opening_revision_gate_path(live_root)
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    source_lock = gate.with_name("tw-public-refresh.lock")
+    try:
+        # Same lock order as the source monitor and cold acceptance path.
+        with gate.open("a+", encoding="utf-8") as publication_lease:
+            fcntl.flock(publication_lease.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with source_lock.open("a+", encoding="utf-8") as source_lease:
+                fcntl.flock(source_lease.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                current_event = _json(event_path)
+                dependency_state = _audit_dependency_state(config=config, live_root=live_root)
+                eligibility = require_exact_session_eligibility(
+                    rule_data_dir=live_root, parquet_root=live_root / "stocks",
+                    trading_date=started.astimezone(TAIPEI).date(),
+                )
+                if (not _same_session_accepted({"same_session_eligibility": {
+                        "trading_date": session_date, "venues": eligibility,
+                    }}, trading_date=session_date)
+                    or (REPO_ROOT / "data_tw_public").resolve(strict=True) != live_root):
+                    return None
+                return _reuse_accepted_session(
+                    receipt_path=receipt_path, started=started, session_date=session_date,
+                    expected_latest=expected_latest, event_receipt=current_event,
+                    dependency_sha256=str(dependency_state.get("sha256") or ""), live_root=live_root,
+                )
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def _derived_data_commands(
@@ -624,12 +819,18 @@ def _derived_data_commands(
             expected_latest,
             "--mode",
             "daily",
+            "--finlab-etf-corroboration-root",
+            str(REPO_ROOT / "data_finlab"),
+            "--same-session-receipt-dir",
+            str(live_root / "execution_actions"),
             "--timeout",
             "20",
             "--retries",
-            "2",
+            "5",
             "--workers",
             str(max(1, int(workers))),
+            "--request-interval",
+            "0.5",
         ],
         [
             sys.executable,
@@ -686,6 +887,7 @@ def _derived_data_dates(live_root: Path) -> dict[str, str | None]:
 
     try:
         import polars as pl
+        from stockagent.data.polars_io import scan_parquet
     except ImportError:
         return {
             "corporate_action_reference": None,
@@ -715,7 +917,7 @@ def _derived_data_dates(live_root: Path) -> dict[str, str | None]:
     ):
         try:
             value = (
-                pl.scan_parquet(path)
+                scan_parquet(path)
                 .select(pl.col("date").cast(pl.Date, strict=False).max())
                 .collect()
                 .item()
@@ -739,18 +941,20 @@ def _receipt_dependency_errors(
     *,
     live_root: Path,
     keys: tuple[str, ...],
+    model_feature_inputs_only: bool = False,
 ) -> list[str]:
     """Verify recorded inputs, including same-date upstream revisions."""
 
     summary = _json(summary_path)
     if not summary:
         return [f"missing summary: {summary_path}"]
+    archive_only = model_feature_receipt_exclusions(summary) if model_feature_inputs_only else frozenset()
     errors: list[str] = []
     # Deduplicate only identical claims, not merely the path. Two references
     # to one file can carry different expected hashes, sizes, semantic bases,
     # or key scopes; silently skipping the later claim would certify a
     # contradictory or unauthorized receipt.
-    checked: set[tuple[Path, str, str, str, str]] = set()
+    checked: set[tuple[Path, str, str, str, str, str]] = set()
     for key in keys:
         payload = summary.get(key)
         if isinstance(payload, Mapping):
@@ -760,20 +964,66 @@ def _receipt_dependency_errors(
         else:
             continue
         for receipt in receipts:
+            if key == "source_receipts" and feature_receipt_is_archive_only(receipt, archive_only):
+                continue
             raw_path = receipt.get("path") or receipt.get("name")
             expected_sha256 = str(receipt.get("sha256") or "")
             expected_size = receipt.get("size")
+            basis = str(receipt.get("basis") or "")
+            if basis == "explicit_parquet_byte_lineage_v1" and (
+                    not raw_path or type(expected_size) is not int or expected_size < 0
+                    or expected_sha256 or not isinstance(receipt.get("source"), Mapping)):
+                errors.append(f"{key}: invalid partition lineage receipt")
+                continue
             if not raw_path or (not expected_sha256 and expected_size is None):
                 continue
             path = Path(str(raw_path)).expanduser()
             if not path.is_absolute():
                 path = live_root / path
             path = path.resolve(strict=False)
-            basis = str(receipt.get("basis") or "")
-            claim = (path, key, basis, str(expected_size), expected_sha256)
+            try:
+                source_claim = (json.dumps(receipt.get("source"), sort_keys=True,
+                                           separators=(",", ":"), allow_nan=False)
+                                if basis == "explicit_parquet_byte_lineage_v1" else "")
+            except (TypeError, ValueError):
+                errors.append(f"{key}: invalid partition lineage receipt")
+                continue
+            claim = (path, key, basis, str(expected_size), expected_sha256, source_claim)
             if claim in checked:
                 continue
             checked.add(claim)
+            if basis == "explicit_parquet_byte_lineage_v1":
+                # One canonical supplemental CBC source is an explicitly
+                # nested feature dependency; arbitrary nested paths remain
+                # outside this receipt contract.
+                source_root = live_root.resolve(strict=False)
+                permitted_nested = path == (
+                    source_root / "supplemental"
+                    / "cbc_overnight_official_pages.parquet"
+                )
+                from scripts.build_tw_official_symbol_parquets import LIFECYCLE_EVIDENCE_FILENAMES
+                permitted = (
+                    key == "source_receipts" and (path.parent == source_root or permitted_nested)
+                    or key == "lifecycle_source_receipts"
+                    and path.parent == source_root and path.name in LIFECYCLE_EVIDENCE_FILENAMES
+                    or key == "session_calendar_receipt"
+                    and path == source_root / "twse_taiex_ohlc.parquet"
+                )
+                if not permitted or path.suffix != ".parquet":
+                    errors.append(f"{key}: unsupported receipt basis {basis}: {path.name}")
+                    continue
+                try:
+                    with ParquetLineage(path) as lineage:
+                        actual_source = lineage.identity
+                    actual_size = sum(item["bytes"] for item in actual_source["files"])
+                except Exception as exc:
+                    errors.append(f"{key}: unreadable lineage dependency {path.name}: {type(exc).__name__}: {exc}")
+                    continue
+                if actual_source != receipt["source"]:
+                    errors.append(f"{key}: lineage mismatch {path.name}")
+                elif actual_size != expected_size:
+                    errors.append(f"{key}: size mismatch {path.name}: receipt={expected_size} current={actual_size}")
+                continue
             try:
                 actual_size = path.stat().st_size
             except OSError:
@@ -854,6 +1104,7 @@ def _derived_data_status(
     )
     reference_summary = _json(reference_summary_path)
     entitlement_summary = _json(entitlement_summary_path)
+    feature_summary = _json(feature_summary_path)
     errors: dict[str, list[str]] = {
         "corporate_action_reference": [],
         "stock_panel": [],
@@ -923,8 +1174,20 @@ def _derived_data_status(
             feature_summary_path,
             live_root=live_root,
             keys=DERIVED_INPUT_RECEIPTS["public_features"][1],
+            model_feature_inputs_only=True,
         )
     )
+    # The feature builder's symbol filter is an input even when every public
+    # table receipt and the output's maximum date remain unchanged. A newly
+    # listed symbol must invalidate yesterday's otherwise fresh projection.
+    try:
+        from stockagent.data.tw_public_features import _symbol_universe_receipt
+        universe = _symbol_universe_receipt(live_root / "stocks")
+        if feature_summary.get("symbol_universe_receipt") != universe:
+            errors["public_features"].append("symbol universe receipt differs from current stock panel")
+    except Exception as exc:
+        errors["public_features"].append(
+            f"symbol universe receipt unavailable: {type(exc).__name__}: {exc}")
     return {
         "dates": dates,
         "errors": errors,
@@ -960,7 +1223,7 @@ def _live_runtime_errors(
     errors = _preopen_acceptance_errors(
         active_summary,
         expected_end_date=expected_latest,
-        expected_dataset_count=len(DEFAULT_DATASETS),
+        expected_dataset_count=len(_accepted_source_names()),
     )
     try:
         active_target = active_link.resolve(strict=True)
@@ -1035,43 +1298,10 @@ def main() -> int:
     # after this exact source and dependency revision has already passed.
     # Heartbeat timestamps may change, so compare canonical applied versions.
     if not args.force:
-        current_event = _json(event_path)
-        try:
-            dependency_state = _audit_dependency_state(
-                config=config,
-                live_root=live_root,
-            )
-            current_eligibility = require_exact_session_eligibility(
-                rule_data_dir=live_root,
-                parquet_root=live_root / "stocks",
-                trading_date=started.date(),
-            )
-            exact_eligibility = _same_session_accepted(
-                {
-                    "same_session_eligibility": {
-                        "trading_date": session_date,
-                        "venues": current_eligibility,
-                    }
-                },
-                trading_date=session_date,
-            )
-            runtime_link_matches = (
-                REPO_ROOT / "data_tw_public"
-            ).resolve(strict=True) == live_root
-        except (OSError, RuntimeError, ValueError):
-            dependency_state = {}
-            exact_eligibility = False
-            runtime_link_matches = False
-        reused = None
-        if exact_eligibility and runtime_link_matches:
-            reused = _reuse_accepted_session(
-                receipt_path=receipt_path,
-                started=started,
-                session_date=session_date,
-                expected_latest=expected_latest,
-                event_receipt=current_event,
-                dependency_sha256=str(dependency_state.get("sha256") or ""),
-            )
+        reused = _try_reuse_accepted_preopen(
+            config=config, live_root=live_root, event_path=event_path, receipt_path=receipt_path,
+            started=started, expected_latest=expected_latest,
+        )
         if reused is not None:
             print(json.dumps(reused, ensure_ascii=False, sort_keys=True))
             return 0
@@ -1083,8 +1313,35 @@ def main() -> int:
         expected_latest=expected_latest,
     )
     if args.force or publication_failures:
+        opening_wait = opening_retry_deferral(publication, observed=datetime.now(TAIPEI), selected=_accepted_source_names())
+        if opening_wait is not None:
+            _write_publication_deferral(
+                receipt_path, started=started, expected_latest=expected_latest, session_state=session_state,
+                publication_failures=publication_failures, kind="opening_reader_priority", evidence=opening_wait)
+            return 0
+        eligibility_wait = _pending_exact_eligibility_for_bulk(
+            _json(eligibility_path), live_root=live_root, observed=datetime.now(TAIPEI),
+        )
+        if eligibility_wait is not None:
+            _write_publication_deferral(
+                receipt_path, started=started, expected_latest=expected_latest, session_state=session_state,
+                publication_failures=publication_failures, kind="exact_session_eligibility", evidence=eligibility_wait,
+            )
+            return 0
+        capacity = publication_capacity_deferral(live_root, observed=datetime.now(TAIPEI))
+        if capacity is not None:
+            # An existing morning timer/guardian will recheck this condition.
+            # A nonzero exit here only restarts the same expensive job with
+            # the same shortage. Keep the failed business gate in the receipt,
+            # without touching the last accepted generation.
+            _write_publication_deferral(
+                receipt_path, started=started, expected_latest=expected_latest, session_state=session_state,
+                publication_failures=publication_failures, kind="publication_capacity", evidence=capacity,
+            )
+            return 0
         command = refresh_command(config, force=bool(args.force))
         refresh_started = time.perf_counter()
+        refresh_clock = datetime.now(TAIPEI)
         completed = subprocess.run(command, cwd=REPO_ROOT, check=False)
         steps.append(
             {
@@ -1093,6 +1350,17 @@ def main() -> int:
                 "elapsed_seconds": round(time.perf_counter() - refresh_started, 3),
             }
         )
+        if completed.returncode != 0:
+            cause = _json(publication_path.with_name("latest_failure.json"))
+            try:
+                cause_clock = datetime.fromisoformat(str(cause["started_at_taipei"]))
+                finished = datetime.fromisoformat(str(cause["failed_at_taipei"]))
+                current = refresh_clock <= cause_clock <= finished <= datetime.now(TAIPEI)
+            except (KeyError, TypeError, ValueError):
+                current = False
+            if (current and cause.get("phase") == "preopen_all" and cause.get("accepted") is False
+                    and cause.get("stage") in {"before_download", "after_download"}):
+                steps[-1]["source_failure"] = {k:cause.get(k) for k in ("dataset","stage","error_type","failed_at_taipei")}
         publication = _json(publication_path)
         publication_failures = _publication_errors(
             publication,
@@ -1101,9 +1369,13 @@ def main() -> int:
         )
 
     failures = [f"publication:{item}" for item in publication_failures]
+    event_settle, settle_proof = _event_settle_plan(
+        publication, publication_failures, observed=datetime.now(TAIPEI), configured=args.event_settle_seconds)
+    if settle_proof is not None:
+        steps.append(settle_proof)
     event_receipt, event_failures, event_wait_seconds = _wait_for_event_monitor(
         event_path,
-        timeout_seconds=args.event_settle_seconds,
+        timeout_seconds=event_settle,
     )
     if event_wait_seconds >= 0.01:
         steps.append(
@@ -1121,7 +1393,6 @@ def main() -> int:
     # the bounded 09:05 lease expires.
     opening_gate_handle = None
     opening_revision_freeze: dict[str, Any] = {}
-    opening_revision_handoff_complete = False
     if not failures:
         gate_path = opening_revision_gate_path(live_root)
         gate_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1146,11 +1417,10 @@ def main() -> int:
                 observed=datetime.now(TAIPEI),
                 owner={"service": "tw-public-0830-check", "pid": os.getpid()},
             )
-            opening_revision_handoff_complete = True
             steps.append(
                 {
                     "step": "freeze_opening_source_revision",
-                    "status": "ok",
+                    "status": "ok" if opening_revision_freeze else "outside_freeze_window",
                     "lock_wait_seconds": round(
                         time.perf_counter() - gate_started, 3
                     ),
@@ -1339,6 +1609,12 @@ def main() -> int:
                     expected_latest=expected_latest,
                     dependency_sha256=str(audit_dependency_state["sha256"]),
                 )
+                # An early handoff can be a no-op (before 08:20). Even during
+                # a freeze, the monitor may have lost health since preparation.
+                # If the source is already known to block final acceptance,
+                # do not hold its writer behind another multi-minute scan.
+                cold_audit_event_errors = [] if reusable is not None else _event_monitor_errors(
+                    _json(event_path), observed=datetime.now(TAIPEI))
                 if reusable is not None:
                     audit, audit_cache_receipt = reusable
                     steps.append(
@@ -1354,6 +1630,10 @@ def main() -> int:
                             "dependency_sha256": audit_dependency_state["sha256"],
                         }
                     )
+                elif cold_audit_event_errors:
+                    steps.append({"step": "strict_model_safety_audit", "status": "waiting_source",
+                                  "blocking_checks": cold_audit_event_errors})
+                    failures.extend(f"event_monitor_before_cold_audit:{item}" for item in cold_audit_event_errors)
                 elif _defer_opening_bulk_step(
                     "strict_model_safety_audit", datetime.now(TAIPEI), required=True
                 ):
@@ -1430,21 +1710,12 @@ def main() -> int:
     failures.extend(f"live_runtime:{item}" for item in runtime_failures)
     active_ready = not runtime_failures
 
-    # Reload the heartbeat at the acceptance boundary so the receipt describes
-    # current monitor state instead of the pre-audit snapshot.
-    if opening_revision_handoff_complete:
-        event_receipt = _json(event_path)
-        final_event_failures = _event_monitor_errors(
-            event_receipt, observed=datetime.now(TAIPEI)
-        )
-        final_event_wait_seconds = 0.0
-    else:
-        event_receipt, final_event_failures, final_event_wait_seconds = (
-            _wait_for_event_monitor(
-                event_path,
-                timeout_seconds=args.event_settle_seconds,
-            )
-        )
+    # Wait outside the refresh lease so the source owner can actually recover.
+    # A healthy current heartbeat returns immediately, and neither an early
+    # no-op nor a real (possibly expired) freeze can waive this final check.
+    _, _, final_event_wait_seconds = _wait_for_event_monitor(
+        event_path, timeout_seconds=event_settle,
+    )
     if final_event_wait_seconds >= 0.01:
         steps.append(
             {
@@ -1569,7 +1840,8 @@ def main() -> int:
             "same_session_eligibility": _same_session_accepted(
                 live_runtime, trading_date=session_date
             ),
-            "all_156_sources": not publication_failures,
+            "all_registered_sources": not publication_failures,
+            "all_156_sources": not publication_failures,  # frozen schema-3 consumers
             "source_event_monitor": not _event_monitor_errors(
                 event_receipt, observed=completed_at
             ),
@@ -1579,6 +1851,8 @@ def main() -> int:
         },
     }
     _atomic_json(receipt_path, payload)
+    if accepted:
+        _atomic_json(receipt_path.with_name("accepted.json"), payload)
     run_path = receipt_path.parent / "runs" / (
         started.strftime("%Y%m%dT%H%M%S%f") + ".json"
     )

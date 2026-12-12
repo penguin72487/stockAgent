@@ -10,6 +10,10 @@ from pathlib import Path
 from collections.abc import Sequence
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import scan_parquet as scan_source_parquet, read_parquet_schema as read_source_parquet_schema
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import scan_parquet as scan_source_parquet, read_parquet_schema as read_source_parquet_schema
 
 
 STOCK_MINUTE_RAW_COLUMNS = (
@@ -34,7 +38,7 @@ def scan_stock_minute_sources(paths: Sequence[str | Path]) -> pl.LazyFrame:
     union: dict[str, pl.DataType] = {}
     for raw_path in paths:
         path = str(raw_path)
-        schema = pl.read_parquet_schema(path)
+        schema = read_source_parquet_schema(path)
         missing = set(STOCK_MINUTE_RAW_COLUMNS) - set(schema)
         if missing:
             raise ValueError(f"minute source lacks required raw fields {sorted(missing)}: {path}")
@@ -55,7 +59,7 @@ def scan_stock_minute_sources(paths: Sequence[str | Path]) -> pl.LazyFrame:
     frames = []
     for items, selected in groups.items():
         schema = dict(items)
-        frame = pl.scan_parquet(selected, schema=schema)
+        frame = scan_source_parquet(selected, schema=schema)
         additions = [pl.lit(None, dtype=union[name]).alias(name) for name in columns if name not in schema]
         safe_casts = [pl.col(name).cast(union[name]) for name in schema
                       if schema[name] != union[name] and (

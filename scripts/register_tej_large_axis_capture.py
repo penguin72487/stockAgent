@@ -22,7 +22,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from downloader.artifact_io import atomic_write_json, sha256_file
-from downloader.tej_capture_claims import require_reconciled_failures
+from downloader.tej_capture_claims import require_reconciled_failures, verified_unsent_failure
 from downloader.provider_priority import inspect
 from downloader.tej_history import (CONTRACT_VERSION, DESKTOP_INPUT_CONTRACT,
                                     DesktopBridge, task_request)
@@ -36,7 +36,40 @@ MAX_CAPTURE_BYTES = 256 * 1024 * 1024
 PRIORITY_BUFFER = 24 * 1024 ** 3
 
 
-def register(root: Path, sample_path: Path, priority_id: str) -> dict:
+def reconcile_changed_samples(root: Path, claimed: Path, task_id: str,
+                              sample: dict, request: dict) -> list[dict]:
+    """A new count may refresh a verified old menu, never an unknown attempt."""
+    from scripts.audit_tej_large_axis_capture import audit
+    result = []
+    for claim in claimed.glob(task_id + '-*.json'):
+        manifest_path = root/'raw'/(claim.stem+'.json.company-axis.snapshot.json')
+        if not manifest_path.exists() and not manifest_path.is_symlink():
+            if verified_unsent_failure(root, claim, 'large') is None:
+                raise ValueError('A prior capture outcome is unknown and requires reconciliation')
+            continue
+        proof = audit(root, manifest_path)
+        old_request = root/'requests'/(claim.stem+'.json')
+        old_manifest = json.loads(manifest_path.read_text(encoding='utf-8-sig'))
+        old_clock = datetime.fromisoformat(old_manifest['observed_at_utc'].replace('Z', '+00:00'))
+        new_clock = datetime.fromisoformat(sample['observed_at_utc'].replace('Z', '+00:00'))
+        if (any(proof.get(k) != sample.get(k) for k in ('task_id', 'type', 'smart_id', 'table'))
+                or json.loads(old_request.read_text(encoding='utf-8-sig')) != request
+                or old_clock.tzinfo is None or new_clock.tzinfo is None
+                or not old_clock < new_clock <= datetime.now(UTC) + timedelta(seconds=5)
+                or proof['source_proof']['count'] == sample['available_count']):
+            raise ValueError('Reuse prior captured menu unless a newer exact source sample changes its count')
+        result.append({'contract': 'tej_verified_large_menu_changed_sample_refresh_v1',
+            'prior_manifest_path': str(manifest_path), 'prior_manifest_sha256': proof['snapshot_manifest_sha256'],
+            'prior_claim_sha256': sha256_file(claim), 'prior_snapshot_sha256': proof['source_proof']['sha256'],
+            'prior_count': proof['source_proof']['count'], 'new_sample_count': sample['available_count'],
+            'prior_observed_at_utc': old_clock.isoformat(), 'new_sample_observed_at_utc': new_clock.isoformat(),
+            'old_capture_retained': True, 'market_data_query_authorized': False})
+    return result
+
+
+def register(root: Path, sample_path: Path, priority_id: str, *, refresh_changed_sample: bool = False) -> dict:
+    if type(refresh_changed_sample) is not bool:
+        raise ValueError('Explicit changed-sample refresh selector required')
     root = root.resolve(strict=True)
     sample_path = sample_path.absolute()
     match = SAMPLE.fullmatch(sample_path.name)
@@ -101,7 +134,11 @@ def register(root: Path, sample_path: Path, priority_id: str) -> dict:
     claimed_dir.mkdir(mode=0o700, exist_ok=True)
     if claimed_dir.is_symlink():
         raise ValueError('Capture intent directory redirected')
-    require_reconciled_failures(root, claimed_dir, task_id, 'large')
+    if refresh_changed_sample:
+        prior_captures = reconcile_changed_samples(root, claimed_dir, task_id, sample, request)
+    else:
+        require_reconciled_failures(root, claimed_dir, task_id, 'large')
+        prior_captures = []
     destination = intent_dir / (task_id + '.json')
     body = {'contract': INTENT, 'task_id': task_id, 'priority_request_id': priority_id,
             'type': request['type'], 'smart_id': request['smart_id'], 'table': request['table'],
@@ -111,6 +148,8 @@ def register(root: Path, sample_path: Path, priority_id: str) -> dict:
             'expires_at_utc': expires.isoformat(), 'capacity_checked_at_utc': now.isoformat(),
             'capacity': capacity, 'maximum_capture_bytes': MAX_CAPTURE_BYTES,
             'provider_queries_by_registration': 0, 'market_data_query_authorized': False}
+    if prior_captures:
+        body['reconciled_prior_captures'] = prior_captures
     temporary = intent_dir / ('.' + task_id + '-' + uuid.uuid4().hex + '.tmp')
     try:
         atomic_write_json(temporary, body, durable=True)
@@ -128,8 +167,10 @@ def main() -> None:
     parser.add_argument('--root', type=Path, default=REPO / 'data_tej')
     parser.add_argument('--sample', type=Path, required=True)
     parser.add_argument('--priority-request-id', required=True)
+    parser.add_argument('--refresh-changed-sample', action='store_true')
     args = parser.parse_args()
-    print(json.dumps(register(args.root, args.sample, args.priority_request_id), ensure_ascii=False))
+    print(json.dumps(register(args.root, args.sample, args.priority_request_id,
+                              refresh_changed_sample=args.refresh_changed_sample), ensure_ascii=False))
 
 
 if __name__ == '__main__':

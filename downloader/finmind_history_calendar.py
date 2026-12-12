@@ -112,6 +112,7 @@ def reconcile_closures(connection: sqlite3.Connection, sources: Mapping[str, Any
     from downloader.finmind_storage_objects import CASH_OBJECTS
     datasets = frozenset(name for name, source in sources.items()
                          if source.grain == 'day' and (source.universe in {'stocks', 'brokers'}
+                         or name == 'TaiwanStockDayTradingBorrowingFeeRate'
                          or (source.endpoint == 'storage_objects' and name in CASH_OBJECTS)))
     connection.execute('CREATE TABLE IF NOT EXISTS finmind_history_calendar ('
                        'singleton INTEGER PRIMARY KEY CHECK(singleton=1),metadata_json TEXT NOT NULL,sha256 TEXT NOT NULL)')

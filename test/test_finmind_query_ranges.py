@@ -35,7 +35,7 @@ def expected_datasets():
         | set(free.SESSION_DATASETS)
         | {free.CALENDAR_DATASET, free.MASTER_DATASET}
         | set(sponsor.UNSCHEDULED)
-        | {"TaiwanStockNews"}
+        | {"TaiwanStockNews", "TaiwanStockFinancialReportFile"}
     )
 
 
@@ -85,7 +85,7 @@ def test_missing_queues_are_unknown_and_inventory_has_no_side_effects(tmp_path):
     assert report['coverage']['explicit_disabled_news_rows'] == 0
     current_alias_count = (
         len(sponsor.SOURCES) + len(complement.ALL_DATASETS)
-        + len(free.SESSION_DATASETS) + 2 + len(sponsor.UNSCHEDULED)
+        + len(free.SESSION_DATASETS) + 3 + len(sponsor.UNSCHEDULED)
     )
     migrated_alias_count = len(set(PRODUCT_HISTORY_STARTS) & set(complement.ALL_DATASETS))
     assert report["coverage"]["current_catalog_alias_count"] == current_alias_count

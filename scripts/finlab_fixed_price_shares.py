@@ -12,7 +12,6 @@ import json
 from pathlib import Path
 
 import polars as pl
-import pyarrow.parquet as pq
 
 from scripts.download_finlab_history import safe_stem
 
@@ -41,7 +40,8 @@ def _source_column(root: Path, key: str, symbol: str) -> tuple[pl.DataFrame, str
             digest.update(block)
     if digest.hexdigest() != receipt["sha256"]:
         raise ValueError("FinLab fixed-price file hash mismatch")
-    parquet = pq.ParquetFile(path)
+    from stockagent.data.partitioned_parquet import ParquetSource
+    parquet = ParquetSource(path)
     if symbol not in parquet.schema_arrow.names:
         raise ValueError(f"symbol {symbol} absent from {key}")
     if parquet.metadata.num_rows != receipt["rows"]:

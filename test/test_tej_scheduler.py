@@ -2,11 +2,35 @@ from contextlib import closing
 import json
 from pathlib import Path
 from threading import Event
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from downloader.tej_history import connect
 from downloader.tej_scheduler import CONTRACT, WatchPolicy, watch_queue
+
+
+def test_due_priority_inventory_does_not_block_next_source_task(queue,monkeypatch):
+    from downloader.artifact_io import atomic_write_json
+    from downloader.tej_value_priority import CONTRACT as VALUE_CONTRACT
+    root,config=queue
+    policy=json.loads((Path(__file__).parents[1]/'configs/tej_value_priority.json').read_text())
+    atomic_write_json(root/'value_priority.json',{'contract':VALUE_CONTRACT,'policy':policy,
+        'next_refresh_at_utc':(datetime.now(UTC)-timedelta(seconds=1)).isoformat()})
+    entered=Event();release=Event();calls=[]
+    def build(*args):
+        entered.set();release.wait(5)
+        return {},[],[]
+    monkeypatch.setattr('downloader.tej_value_priority.build_ranking',build)
+    def run(*args):
+        assert entered.wait(2) and not release.is_set()
+        calls.append('source')
+        return 'completed_task'
+    try:
+        watch_queue(root,None,config,stop=InstantWait(),runner=run,max_cycles=1,emit=emit)
+        assert calls==['source']
+    finally:
+        release.set()
 
 
 @pytest.mark.parametrize('duration,expected',[(30,0),(2,0),(.5,1.5)])

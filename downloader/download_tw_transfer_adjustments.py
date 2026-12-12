@@ -17,6 +17,11 @@ import tempfile
 from typing import Any, Callable
 
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet, scan_parquet as scan_source_parquet
+from stockagent.data.working_parquet import path_exists, source_is_file, source_name
 import pyarrow.parquet as pq
 
 
@@ -80,22 +85,15 @@ def _sha256_bytes(content: bytes) -> str:
 
 
 def _file_receipt(path: Path, *, role: str | None = None) -> dict[str, Any]:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    receipt: dict[str, Any] = {
-        "path": str(path),
-        "size": int(path.stat().st_size),
-        "sha256": digest.hexdigest(),
-    }
+    from stockagent.data.working_parquet import byte_object_receipt
+    receipt = byte_object_receipt(path)
     if role is not None:
         receipt["role"] = role
     return receipt
 
 
 def _receipt_matches(path: Path, receipt: Any) -> bool:
-    if not path.is_file() or not isinstance(receipt, dict):
+    if not source_is_file(path) or not isinstance(receipt, dict):
         return False
     try:
         actual = _file_receipt(path)
@@ -111,7 +109,7 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
     with tempfile.NamedTemporaryFile(
         mode="w",
         encoding="utf-8",
-        prefix=f".{path.name}.",
+        prefix=f".{source_name(path)}.",
         suffix=".tmp",
         dir=path.parent,
         delete=False,
@@ -134,7 +132,8 @@ def _write_parquet_atomic(path: Path, frame: pl.DataFrame) -> None:
         }
     )
     table = frame.to_arrow().replace_schema_metadata(metadata)
-    atomic_write_parquet(path, table, compression="zstd", durable=True)
+    from stockagent.data.working_parquet import write_working_parquet
+    return write_working_parquet(path,table)
 
 
 def _safe_stem(value: str) -> str:
@@ -154,13 +153,13 @@ def _write_immutable_raw(
     digest = _sha256_bytes(content)
     raw_dir.mkdir(parents=True, exist_ok=True)
     path = raw_dir / f"{_safe_stem(logical_key)}-{digest}{suffix}"
-    if path.exists():
+    if path_exists(path):
         if path.read_bytes() != content:
             raise TransferAdjustmentError(f"immutable raw receipt collision: {path}")
         reused = True
     else:
         with tempfile.NamedTemporaryFile(
-            prefix=f".{path.name}.", suffix=".tmp", dir=raw_dir, delete=False
+            prefix=f".{source_name(path)}.", suffix=".tmp", dir=raw_dir, delete=False
         ) as handle:
             handle.write(content)
             handle.flush()
@@ -198,7 +197,7 @@ def _cached_valid_raw(
         try:
             content = path.read_bytes()
             digest = _sha256_bytes(content)
-            if path.name != f"{prefix}{digest}{suffix}":
+            if source_name(path) != f"{prefix}{digest}{suffix}":
                 continue
             parsed = validator(content)
             receipt = _write_immutable_raw(
@@ -429,7 +428,7 @@ def _validate_official_inputs(
         / "tw_corporate_action_reference.summary.json",
         "taiex_summary": official_dir / "twse_taiex_ohlc.summary.json",
     }
-    missing = [str(path) for path in paths.values() if not path.is_file()]
+    missing = [str(path) for path in paths.values() if not source_is_file(path)]
     if missing:
         raise TransferAdjustmentError(
             f"required official inputs are missing: {missing}"
@@ -506,7 +505,7 @@ def _validate_yahoo_source(
     end: date,
     calendar_dates: set[date],
 ) -> tuple[pl.DataFrame, dict[str, Any], dict[str, str]]:
-    if not path.is_file():
+    if not source_is_file(path):
         raise TransferAdjustmentError(
             f"Yahoo source is missing for transfer {symbol}: {path}"
         )
@@ -542,7 +541,7 @@ def _validate_yahoo_source(
             f"Yahoo source metadata is not coverage-eligible for {symbol}: {metadata}"
         )
     frame = (
-        pl.read_parquet(path, columns=sorted(required))
+        read_source_parquet(path, columns=sorted(required))
         .select(
             _date_expr("date").alias("date"),
             *[
@@ -582,7 +581,7 @@ def _validate_yahoo_source(
 
 def _load_calendar(path: Path) -> tuple[pl.DataFrame, set[date]]:
     frame = (
-        pl.read_parquet(
+        read_source_parquet(
             path,
             columns=[
                 "date",
@@ -631,7 +630,7 @@ def _load_calendar(path: Path) -> tuple[pl.DataFrame, set[date]]:
 
 
 def _load_manifest(path: Path) -> tuple[pl.DataFrame, dict[str, Any]]:
-    if not path.is_file():
+    if not source_is_file(path):
         raise TransferAdjustmentError(f"Yahoo symbols manifest is missing: {path}")
     frame = pl.read_csv(path, infer_schema_length=10000)
     required = {"code", "market", "yahoo_symbol"}
@@ -657,7 +656,7 @@ def _load_candidates(
     list[dict[str, Any]],
     date,
 ]:
-    newlisting = pl.read_parquet(paths["newlisting"])
+    newlisting = read_source_parquet(paths["newlisting"])
     if {"Code", "Company", "Note"} - set(newlisting.columns):
         raise TransferAdjustmentError("newlisting input lacks Code/Company/Note")
     transfer_rows = (
@@ -683,7 +682,7 @@ def _load_candidates(
         raise TransferAdjustmentError("newlisting input contains no 櫃轉市 candidates")
 
     twse_dates = (
-        pl.scan_parquet(paths["twse_ohlcv"])
+        scan_source_parquet(paths["twse_ohlcv"])
         .select(_date_expr("date").alias("date"))
         .drop_nulls()
         .collect()
@@ -695,7 +694,7 @@ def _load_candidates(
         raise TransferAdjustmentError("TWSE OHLCV start date is unresolved")
 
     tpex = (
-        pl.scan_parquet(paths["tpex_ohlcv"])
+        scan_source_parquet(paths["tpex_ohlcv"])
         .select(
             _date_expr("date").alias("date"),
             pl.col("代號")
@@ -757,7 +756,7 @@ def _load_candidates(
             )
             continue
         yahoo_path = yahoo_dir / f"{symbol}_features.parquet"
-        if not yahoo_path.is_file():
+        if not source_is_file(yahoo_path):
             exclusions.append(
                 {
                     "symbol": symbol,
@@ -809,7 +808,7 @@ def _load_candidates(
 
 def _load_twse_quotes(path: Path, symbols: list[str]) -> pl.DataFrame:
     frame = (
-        pl.scan_parquet(path)
+        scan_source_parquet(path)
         .select(
             _date_expr("date").alias("date"),
             pl.col("證券代號")
@@ -855,7 +854,7 @@ def _load_corporate_references(path: Path, symbols: list[str]) -> pl.DataFrame:
             f"corporate reference lacks columns {sorted(required - schema)}"
         )
     frame = (
-        pl.read_parquet(path, columns=sorted(required))
+        read_source_parquet(path, columns=sorted(required))
         .select(
             _date_expr("date").alias("date"),
             pl.col("symbol")
@@ -1237,9 +1236,9 @@ def _run(args: argparse.Namespace) -> int:
     required_candidate_count = 0
     candidate_keys: list[str] = []
     discovery_exclusions: list[dict[str, Any]] = []
-    old_output_receipt = _file_receipt(output_path) if output_path.is_file() else None
+    old_output_receipt = _file_receipt(output_path) if source_is_file(output_path) else None
     try:
-        old_summary = _read_json_object(summary_path) if summary_path.is_file() else {}
+        old_summary = _read_json_object(summary_path) if source_is_file(summary_path) else {}
     except TransferAdjustmentError:
         old_summary = {}
     preserve_old_summary = (

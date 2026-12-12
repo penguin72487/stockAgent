@@ -114,11 +114,17 @@ def registry() -> dict[str, dict[str, Any]]:
                                  contract_version=complement.supplemental.CONTRACT_VERSION)
             if dataset == 'USStockPriceMinute':
                 contract.update(request_end_date_supported=False, whole_market_query_supported=False,
-                                query_contract_basis='official_single_id_day_and_verified_live_contract_probes',
-                                contract_evidence='artifacts/data_quality/finmind_request_efficiency_2026-10-07/us_minute_contract_probes.json',
-                                source_urls=['https://finmind.github.io/tutor/UnitedStatesMarket/Technical/'])
+                                query_contract_basis='single_id_day_retained_from_dated_live_probe_not_a_permanent_official_limit',
+                                prior_contract_probe_date='2026-11-11',
+                                current_documentation_lists_optional_end_date=True,
+                                needs_fresh_range_parity_probe_before_adoption=False,
+                                contract_evidence='artifacts/data_quality/finmind_incremental_workspaces_2026-11-11/current-us-minute-range-probes.json',
+                                source_urls=['https://finmind.github.io/tutor/UnitedStatesMarket/Technical/',
+                                             'https://github.com/FinMind/FinMind-MCP/blob/master/knowledge/datasets.md'])
             if source.universe == 'market' and source.grain == 'day':
-                contract['contract_evidence'] = complement.supplemental.MARKET_DAY_PROOF
+                contract['contract_evidence'] = (
+                    'artifacts/data_quality/finmind_incremental_workspaces_2026-11-11/borrowing-fee-range-acceptance.json'
+                    if dataset == 'TaiwanStockDayTradingBorrowingFeeRate' else complement.supplemental.MARKET_DAY_PROOF)
         elif dataset in PRODUCT_HISTORY_STARTS:
             contract = _contract('per_product_history', PRODUCT_HISTORY_STARTS[dataset].isoformat(),
                                  'one_product_documented_start_through_today_inclusive',
@@ -169,6 +175,12 @@ def registry() -> dict[str, dict[str, Any]]:
     for dataset in (free.CALENDAR_DATASET, free.MASTER_DATASET):
         add(dataset, 'free', _contract('calendar_snapshot' if dataset == free.CALENDAR_DATASET else 'snapshot',
                                        None, 'one_provider_table'))
+    add('TaiwanStockFinancialReportFile', 'sponsor', _contract('company_report_binary', '2013-01-01',
+        'one_company_year_quarter_category_file', endpoint='storage_objects',
+        source_kind='pdf_or_legacy_word_not_table',
+        required_params=['data_id', 'year', 'quarter', 'report_category'],
+        report_categories=['financial_report', 'annual_report'], annual_report_quarter=4,
+        source_urls=['https://finmind.github.io/llms-full.txt']))
     for dataset, reason in sponsor.UNSCHEDULED.items():
         if 'snapshot' in reason:
             shape, span = 'unscheduled_live_snapshot', 'current_snapshot_not_history'
@@ -383,7 +395,7 @@ def build_inventory(root: Path, now: datetime | None = None) -> dict[str, Any]:
                 'historical_universe_verified_complete': False,
                 'is_proven_minimum': False,
             }
-    alias_count = len(sponsor.SOURCES) + len(complement.ALL_DATASETS) + len(free.SESSION_DATASETS) + 2 + len(sponsor.UNSCHEDULED)
+    alias_count = len(sponsor.SOURCES) + len(complement.ALL_DATASETS) + len(free.SESSION_DATASETS) + 3 + len(sponsor.UNSCHEDULED)
     migrated_alias_count = len(set(PRODUCT_HISTORY_STARTS) & set(complement.ALL_DATASETS))
     return {
         'schema_version': 4, 'observed_at_utc': now.isoformat(), 'api_requests': 0,

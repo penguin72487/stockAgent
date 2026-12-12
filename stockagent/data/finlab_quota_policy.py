@@ -56,6 +56,32 @@ class QuotaPolicy:
         return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def opening_workload_policy(root: Path):
+    """Read-only opening runway shared by acquisition ETA and dashboards.
+
+    Import neither the downloader nor capacity dispatch just to estimate ETA.
+    Unknown official sessions keep the original conservative protection.
+    """
+    from datetime import UTC
+    from zoneinfo import ZoneInfo
+    from scripts.check_outside_tw_opening_resource_window import evaluate
+
+    sessions = {}
+
+    def shift(instant):
+        local = instant.astimezone(ZoneInfo("Asia/Taipei"))
+        if local.date() not in sessions:
+            result = evaluate(instant, official_calendar_root=root / "data_tw_public")
+            sessions[local.date()] = result["stock_session"]
+        if sessions[local.date()]:
+            start = local.replace(hour=8, minute=7, second=30, microsecond=0)
+            end = local.replace(hour=9, minute=10, second=0, microsecond=0)
+            if start <= local < end:
+                return end.astimezone(UTC)
+        return instant
+    return shift
+
+
 def load_policy(path: Path = DEFAULT_CONFIG) -> QuotaPolicy:
     try:
         raw = json.loads(path.read_text())

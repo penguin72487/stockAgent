@@ -2,19 +2,22 @@ from datetime import date
 import hashlib
 import json
 
-import polars as pl
 from polars.testing import assert_frame_equal
 import pytest
 
+from stockagent.data import polars_io as pl
+from stockagent.data.partitioned_parquet import resolve_source
 import stockagent.data.tw_public_features as feature_module
 import stockagent.data.tw_public_incremental as incremental_module
 from stockagent.data.tw_public_features import build_tw_public_training_features
+from stockagent.data.working_parquet import write_working_parquet
 
 
 DAYS = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"]
 
 
 def _unchanged_file_evidence(path):
+    path = resolve_source(path)
     info = path.stat()
     return ((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns),
             hashlib.sha256(path.read_bytes()).hexdigest())
@@ -165,7 +168,8 @@ def test_notice_projection_matches_full_producer(tmp_path, change, expected_mode
         summary["input_partitions"]["sources"][notice.name]["schema_sha256"] = "invalid"
         summary_path.write_text(json.dumps(summary))
     if change == "output_damaged":
-        pl.read_parquet(output).with_columns(pl.lit(123.0).alias("twpub_attention_count_log")).write_parquet(output)
+        write_working_parquet(output, pl.read_parquet(output).with_columns(
+            pl.lit(123.0).alias("twpub_attention_count_log")))
 
     actual = build_tw_public_training_features(**common, output_path=output, incremental_auto=True)
     assert actual.build_mode == expected_mode

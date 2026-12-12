@@ -16,6 +16,11 @@ import re
 
 from bs4 import BeautifulSoup
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import source_is_file
 
 try:
     from downloader.common import SharedRateLimiter
@@ -65,7 +70,7 @@ def collect(root: Path, *, request_interval: float = 0.5, recent_pages: int = 10
     if request_interval <= 0 or recent_pages < 0:
         raise ValueError("request interval must be positive and recent-pages nonnegative")
     output = root / "supplemental" / f"{NAME}.parquet"
-    old = pl.read_parquet(output).to_dicts() if output.is_file() else []
+    old = read_source_parquet(output).to_dicts() if source_is_file(output) else []
     state_path = root / "state" / f"{NAME}.json"
     try:
         prior_state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -122,9 +127,8 @@ def collect(root: Path, *, request_interval: float = 0.5, recent_pages: int = 10
         )
     output.parent.mkdir(parents=True, exist_ok=True)
     if rows != old:
-        temporary = output.with_suffix(".parquet.tmp")
-        pl.DataFrame(rows).write_parquet(temporary, compression="zstd")
-        os.replace(temporary, output)
+        from stockagent.data.working_parquet import write_working_parquet
+        write_working_parquet(output,pl.DataFrame(rows))
     full_history_scanned = full_history_scanned or pages_to_read == page_count
     state = {"dataset": NAME, "status": "complete" if full_history_scanned else "partial",
              "full_history_scanned": full_history_scanned,

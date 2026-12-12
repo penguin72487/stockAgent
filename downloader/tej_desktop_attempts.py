@@ -22,6 +22,7 @@ ANNOTATION_RECONCILIATION_CONTRACT = 'exact_unsent_attempt_annotation_reconcilia
 OPERATOR_REPLAY_CONTRACT = 'exact_unknown_download_operator_replay_v1'
 AUTHORIZED_REPLAY_CONTRACT = 'exact_unknown_download_user_authorized_replay_v1'
 INTERRUPTED_STAGE_CONTRACT = 'exact_interrupted_stage_write_authorized_replay_v1'
+NATIVE_PREVIEW_STAGE_RELEASE = 'daec305e48193ed053acc7ac814750672ad01570b2e18617a59867073a1acbd9'
 
 
 def authorized_replay_policy(config: dict) -> dict | None:
@@ -384,12 +385,56 @@ def recover_prequery_outcome(root: Path, task_id: str) -> bool:
     with closing(_connect(root)) as con,con:
         row=con.execute('SELECT * FROM tasks WHERE task_id=?',(task_id,)).fetchone()
         if (row is None or row['kind']!='download' or row['scope_contract']!=SOURCE_SCOPE_CONTRACT
-                or not (row['state']=='running' or row['state']=='blocked' and row['last_error_code']=='unknown_outcome_no_auto_retry')):
+                or not (row['state']=='running' or row['state']=='blocked' and row['last_error_code'] in {
+                    'unknown_outcome_no_auto_retry', 'source_validation_failed'})):
             return False
         task=dict(row);attempt=task['active_attempt_id']
         if not isinstance(attempt,str) or not re.fullmatch(re.escape(task_id)+r'-[0-9a-f]{32}',attempt):
             return False
         outcome=root/'raw'/(attempt+'.json.outcome.json')
+        launch_recovered_at = None
+        if row['last_error_code'] == 'source_validation_failed':
+            from downloader.tej_history import DesktopBridge
+            from downloader.tej_windows_transport import validate_unpermitted
+
+            evidence = root/'launches'/(attempt+'-unpermitted.json')
+            if not evidence.exists():
+                return False
+            prepared = root/'requests'/(attempt+'.json')
+            response = root/'raw'/(attempt+'.json')
+            registered = con.execute('SELECT * FROM desktop_attempts WHERE attempt_id=?', (attempt,)).fetchone()
+            if (registered is None or registered['task_id'] != task_id or registered['state'] != 'prepared'
+                    or registered['finished_at_utc'] is not None
+                    or registered['request_path'] != str(prepared.relative_to(root))
+                    or registered['raw_path'] != str(response.relative_to(root))
+                    or any(path.exists() or path.is_symlink() for path in (response, response.with_suffix('.json.stage.json')))
+                    or any(task[key] is not None for key in ('actual_rows', 'receipt_path', 'completed_at_utc'))):
+                raise ValueError('Only an exact unadopted prelaunch attempt may be reconciled')
+            DesktopBridge.bound_script_release(root, attempt, prepared)
+            admission = validate_unpermitted(root, prepared, evidence)
+            # A one-shot permit is authoritative even if it is absent from a
+            # malformed negative-proof list. The prefix is the active attempt.
+            if next((root/'launches').glob(attempt+'-*.permit'), None) is not None:
+                raise ValueError('A retained launch permit prevents prequery recovery')
+            from downloader.tej_history import task_request
+            request = task_request(root, task, connection=con)
+            original = _read_private(prepared, root/'requests', task_id)
+            started = datetime.fromisoformat(registered['started_at_utc'])
+            launch_end = datetime.fromisoformat(admission['observed_at_utc'])
+            if (not prepared_request_matches(original, request, task) or not started.tzinfo or not launch_end.tzinfo
+                    or not started <= launch_end <= min(datetime.now(UTC), started+timedelta(seconds=900))):
+                raise ValueError('Retained launch admission does not match the exact request and attempt clock')
+            launch_recovered_at = launch_end.isoformat()
+            reconstructed = {'contract_version': CONTRACT_VERSION, 'provider': 'tej_smart_wizard', 'action': 'download',
+                'task_id': task_id, 'query_attempt_id': attempt, 'observed_at_utc': launch_recovered_at,
+                **{key: request[key] for key in ('type', 'smart_id', 'table')},
+                'market_data_query_submission_possible': False, 'bridge_invoked': False,
+                'launch_admission_path': str(evidence.relative_to(root)),
+                'error_code': 'desktop_transport_unavailable_before_preview'}
+            if outcome.is_symlink() or (outcome.exists() and _read_private(outcome, root/'raw', task_id) != reconstructed):
+                raise ValueError('Retained prequery outcome differs from the launch admission')
+            if not outcome.exists():
+                atomic_write_json(outcome, reconstructed, durable=True)
         if not outcome.is_file():
             return False
         verified=proved_unsent_prequery(root,con,task)
@@ -406,9 +451,15 @@ def recover_prequery_outcome(root: Path, task_id: str) -> bool:
         atomic_write_json(audit_path,audit,durable=True)
         state=_mark_prequery_failure(con,task,proof['error_code'])
         con.execute("UPDATE desktop_attempts SET state='proven_not_submitted',finished_at_utc=? WHERE attempt_id=?",
-                    (audit['observed_at_utc'],attempt))
-        con.execute("UPDATE traffic SET state='failed_before_preview',completed_at_utc=? WHERE state='running' "
-                    "AND action='download' AND started_at_utc=?",(audit['observed_at_utc'],task['attempted_at_utc']))
+                    (launch_recovered_at or audit['observed_at_utc'],attempt))
+        original_traffic = 'failed' if launch_recovered_at else 'running'
+        con.execute("UPDATE traffic SET state='failed_before_preview',completed_at_utc=? WHERE state=? "
+                    "AND action='download' AND started_at_utc=?",
+                    (launch_recovered_at or audit['observed_at_utc'], original_traffic, task['attempted_at_utc']))
+        if launch_recovered_at and not con.execute("SELECT 1 FROM tasks WHERE table_id=? AND state='blocked' LIMIT 1",
+                                                 (task['table_id'],)).fetchone():
+            con.execute("UPDATE tables SET state='backfilling',last_error_code=NULL WHERE table_id=? "
+                        "AND last_error_code='source_validation_failed'", (task['table_id'],))
     audit.update(state='committed',worker_state=state)
     try:
         atomic_write_json(audit_path,audit,durable=True)
@@ -709,6 +760,47 @@ def receipt_attempt_evidence(root: Path, task: dict, request: dict, payload: dic
             'query_stage_sha256': hashlib.sha256(stage_path.read_bytes()).hexdigest()}
 
 
+def _preboot_transport_timeout(root: Path, attempt: dict) -> dict:
+    """A verified Windows reboot retires a timed-out pre-stage transport.
+
+    Timeout alone cannot exclude a late native worker. Keep the outcome unknown;
+    only a newer, fresh native boot observation plus normal replay authorization
+    and idle UI readback can admit another attempt.
+    """
+    from downloader.tej_startup import CONTRACT, _read, desktop_ready, valid_session
+    status_path = root / 'desktop_startup_status.json'
+    status = _read(status_path)
+    relative = Path(str(status.get('private_evidence_path', '')))
+    if relative.is_absolute() or '..' in relative.parts or relative.parent != Path('desktop_startup'):
+        raise ValueError('Exact startup boot evidence required')
+    evidence = root / relative
+    if evidence.is_symlink() or not evidence.is_file() or evidence.stat().st_size > 16384:
+        raise ValueError('Bounded original startup boot evidence required')
+    raw = evidence.read_bytes()
+    proof = json.loads(raw.decode('utf-8-sig'))
+    session = _read(root / 'desktop_session.json')
+    if (not desktop_ready(root) or status.get('contract') != CONTRACT
+            or status.get('private_evidence_sha256') != hashlib.sha256(raw).hexdigest()
+            or proof.get('contract') != CONTRACT or proof.get('state') != 'desktop_ready'
+            or not valid_session(session) or proof.get('new_session') != session):
+        raise ValueError('Fresh exact replacement desktop boot required')
+    try:
+        boot = datetime.fromisoformat(proof['windows_boot_at_utc'].replace('Z', '+00:00'))
+        started = datetime.fromisoformat(attempt['started_at_utc'])
+        finished = datetime.fromisoformat(attempt['finished_at_utc'])
+        observed = datetime.fromisoformat(proof['observed_at_utc'].replace('Z', '+00:00'))
+        if (any(value.tzinfo is None for value in (boot, started, finished, observed))
+                or not started <= finished < boot <= observed <= datetime.now(UTC) + timedelta(seconds=5)):
+            raise ValueError('Original unknown timeout must precede the verified Windows boot')
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError('Explicit aware boot and attempt clocks required') from error
+    return {'contract': 'preboot_unknown_transport_timeout_v1',
+            'windows_boot_at_utc': boot.isoformat(),
+            'original_finished_at_utc': finished.isoformat(),
+            'startup_evidence_path': str(relative), 'startup_evidence_sha256': hashlib.sha256(raw).hexdigest(),
+            'original_outcome': 'unknown_not_proven_unsent'}
+
+
 def unstaged_interop_diagnostic(root: Path, task: dict, request: dict, prepared: Path, *,
                                script_preparation: bool = False) -> Path:
     """Bind a known WSL launch diagnostic; NOT evidence the query was unsent.
@@ -724,9 +816,9 @@ def unstaged_interop_diagnostic(root: Path, task: dict, request: dict, prepared:
     if not prepared_request_matches(original, request, task):
         raise ValueError('Original interop request scope differs')
     raw = root / 'raw' / (active + '.json')
-    if any(p.exists() for p in (raw, raw.with_suffix('.json.stage.json'), raw.with_suffix('.json.outcome.json'),
-                                root / 'progress' / (active + '.json.progress.json'))):
-        raise ValueError('Source/stage/progress evidence exists; use exact original result recovery')
+    if any(p.exists() or p.is_symlink() for p in
+           (raw, raw.with_suffix('.json.stage.json'), raw.with_suffix('.json.outcome.json'))):
+        raise ValueError('Source/stage evidence exists; use exact original result recovery')
     diagnostic = root / 'diagnostics' / (active + '.txt')
     if diagnostic.is_symlink() or not diagnostic.is_file() or diagnostic.stat().st_size > 4096:
         raise ValueError('Bounded original WSL diagnostic required')
@@ -738,14 +830,34 @@ def unstaged_interop_diagnostic(root: Path, task: dict, request: dict, prepared:
            and sum('FullyQualifiedErrorId' in line for line in lines)==1
            and any(re.fullmatch(r'\s*\+ FullyQualifiedErrorId : Script copy mismatch\s*',line) for line in lines)) if script_preparation else bool(
            re.fullmatch(r'<3>WSL \([0-9]+ - \) ERROR: UtilAcceptVsock:[0-9]+: accept4 failed 110\s*',text))
-    if not known:
+    preboot_timeout = not script_preparation and text.strip() == 'finite_desktop_deadline_exceeded; no data query retry'
+    if not known and not preboot_timeout:
         raise ValueError('Unreviewed unstaged error; operator replay refused')
     with closing(_connect(root)) as con:
         attempt = con.execute('SELECT * FROM desktop_attempts WHERE attempt_id=?', (active,)).fetchone()
     if (attempt is None or attempt['task_id'] != task['task_id'] or attempt['state'] != 'unknown_outcome'
+            or not attempt['finished_at_utc']
             or attempt['request_path'] != str(prepared.resolve().relative_to(root.resolve()))
             or attempt['raw_path'] != str(raw.relative_to(root))):
         raise ValueError('Exact registered unknown interop attempt required')
+    progress = root / 'progress' / (active + '.json.progress.json')
+    if progress.exists() or progress.is_symlink():
+        if progress.is_symlink() or not progress.is_file() or progress.stat().st_size > 4096:
+            raise ValueError('Bounded original initialization progress required')
+        value = _read_private(progress, root / 'progress', task['task_id'])
+        # DesktopBridge writes this display-only placeholder BEFORE launching
+        # Windows. Its presence cannot make every WSL launch failure permanently
+        # unrecoverable. Later native progress remains a reconciliation barrier;
+        # even this placeholder does not prove the original query was unsent.
+        if (set(value) != {'contract', 'task_id', 'attempt_id', 'stage', 'observed_at_utc'}
+                or value.get('contract') != 'tej_native_readback_progress_v1'
+                or value.get('task_id') != task['task_id'] or value.get('attempt_id') != active
+                or value.get('stage') != 'initializing_runtime'):
+            raise ValueError('Native or unreviewed progress requires original result recovery')
+        source_operation_clock(value['observed_at_utc'],
+            datetime.fromisoformat(attempt['started_at_utc']), datetime.fromisoformat(attempt['finished_at_utc']))
+    if preboot_timeout:
+        _preboot_transport_timeout(root, dict(attempt))
     return diagnostic
 
 
@@ -828,6 +940,79 @@ def interrupted_stage_write_proof(root: Path, task: dict, request: dict, prepare
             'original_preparation_progress_sha256': progress_digest}
 
 
+def unstaged_native_exit_proof(root: Path, task: dict, request: dict, prepared: Path) -> dict:
+    """Bind a completed transport and the original atomic pre-Preview boundary."""
+    from downloader.tej_history import DesktopBridge
+    from downloader.tej_windows_transport import CONTRACT as TRANSPORT_CONTRACT
+
+    active = task.get('active_attempt_id')
+    task_id = task['task_id']
+    if (not isinstance(active, str) or not re.fullmatch(re.escape(task_id) + r'-[0-9a-f]{32}', active)
+            or prepared != root / 'requests' / (active + '.json') or task.get('receipt_path')):
+        raise ValueError('Exact unadopted native attempt required')
+    original = _read_private(prepared, root / 'requests', task_id)
+    if not prepared_request_matches(original, request, task) or original.get('query_attempt_id') != active:
+        raise ValueError('Original native request scope differs')
+    _, bridge_sha = DesktopBridge.bound_script_release(root, active, prepared)
+    # This release atomically publishes the stage before its only Preview call,
+    # and never removes the published stage. Empty stderr alone proves nothing.
+    if bridge_sha != NATIVE_PREVIEW_STAGE_RELEASE:
+        raise ValueError('Native release has no reviewed durable Preview boundary')
+    raw = root / 'raw' / prepared.name
+    diagnostic = root / 'diagnostics' / (active + '.txt')
+    if (any(p.exists() or p.is_symlink() for p in
+            (raw, raw.with_suffix('.json.stage.json'), raw.with_suffix('.json.outcome.json')))
+            or diagnostic.is_symlink() or not diagnostic.is_file() or diagnostic.stat().st_size != 0):
+        raise ValueError('Native exit requires the original empty diagnostic and no source artifacts')
+
+    progress_path = root / 'progress' / (prepared.name + '.progress.json')
+    transport_path = root / 'progress' / (prepared.name + '.transport.json')
+    progress = _read_private(progress_path, root / 'progress', task_id)
+    transport = _read_private(transport_path, root / 'progress', task_id)
+    request_sha = hashlib.sha256(prepared.read_bytes()).hexdigest()
+    if (progress.get('contract') != 'tej_native_readback_progress_v1'
+            or progress.get('stage') != 'preparing_scope'
+            or progress.get('scope_phase') != 'date_selection_and_verification'
+            or transport.get('contract') != 'tej_monotonic_guarded_transport_timing_v1'
+            or transport.get('request_sha256') != request_sha or transport.get('launches') != 1
+            or any(record.get('task_id') != task_id or record.get('attempt_id') != active
+                   for record in (progress, transport))):
+        raise ValueError('Original date preparation and single completed transport required')
+
+    launches = root / 'launches'
+    permits = list(launches.glob(active + '-*.permit'))
+    if len(permits) != 1 or permits[0].is_symlink() or not permits[0].is_file() or permits[0].stat().st_size != 32:
+        raise ValueError('Single exact original transport permit required')
+    permit = permits[0]
+    prefix = re.fullmatch(re.escape(active) + r'-0-([0-9a-f]{32})', permit.stem)
+    ready = permit.with_suffix('.ready.json')
+    if (prefix is None or permit.read_bytes() != prefix[1].encode('ascii')
+            or _read_private(ready, launches, task_id) != {
+                'contract': TRANSPORT_CONTRACT, 'token': prefix[1], 'request_sha256': request_sha}):
+        raise ValueError('Original launch admission does not match the request')
+
+    with closing(_connect(root)) as con:
+        attempt = con.execute('SELECT * FROM desktop_attempts WHERE attempt_id=?', (active,)).fetchone()
+        traffic = con.execute('SELECT action,state FROM traffic WHERE started_at_utc=? LIMIT 2',
+                              (task['attempted_at_utc'],)).fetchall()
+    if (attempt is None or attempt['task_id'] != task_id or attempt['state'] != 'unknown_outcome'
+            or not attempt['finished_at_utc'] or attempt['request_path'] != str(prepared.relative_to(root))
+            or attempt['raw_path'] != str(raw.relative_to(root))
+            or [tuple(row) for row in traffic] != [('download', 'failed')]):
+        raise ValueError('Exact finished failed transport attempt required')
+    started = datetime.fromisoformat(attempt['started_at_utc'])
+    finished = datetime.fromisoformat(attempt['finished_at_utc'])
+    transport_finished = datetime.fromisoformat(transport['observed_at_utc'])
+    if not started <= transport_finished <= finished <= datetime.now(UTC):
+        raise ValueError('Completed native transport clock differs from the attempt')
+    source_operation_clock(progress.get('observed_at_utc'), started, transport_finished)
+
+    return {'contract': 'exact_unstaged_native_exit_authorized_replay_v1', 'bridge_sha256': bridge_sha,
+            'original_evidence_sha256': {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in (prepared, diagnostic, progress_path, transport_path, ready, permit)},
+            'original_outcome': 'unknown_retained_not_claimed_unsent'}
+
+
 def retry_unknown_download(root: Path, task_id: str, bridge, prepared: Path, *,
                            allow_unstaged_interop: bool = False,
                            allow_unstaged_script_preparation: bool = False,
@@ -835,6 +1020,7 @@ def retry_unknown_download(root: Path, task_id: str, bridge, prepared: Path, *,
                            allow_orphaned_worker_loss: bool = False,
                            allow_retained_preview_preservation: bool = False,
                            allow_interrupted_stage_write: bool = False,
+                           allow_unstaged_native_exit: bool = False,
                            standing_authorization: dict | None = None) -> dict:
     """Canonical one-shot replay, with manual or bounded standing user authority.
 
@@ -871,14 +1057,17 @@ def retry_unknown_download(root: Path, task_id: str, bridge, prepared: Path, *,
                 or (root / 'raw' / (task['active_attempt_id'] + '.json')).exists()):
             raise ValueError('Reconcile exact saved response before any authorized replay')
     modes = (allow_unstaged_interop, allow_unstaged_script_preparation,
-             allow_orphaned_desktop_loss, allow_orphaned_worker_loss, allow_interrupted_stage_write)
+             allow_orphaned_desktop_loss, allow_orphaned_worker_loss, allow_interrupted_stage_write,
+             allow_unstaged_native_exit)
     if any(type(mode) is not bool for mode in modes) or sum(modes) > 1:
         raise ValueError('Explicit operator replay mode required')
+    if allow_unstaged_native_exit and not automatic:
+        raise ValueError('Unstaged native exit requires the standing replay authority')
     if (type(allow_retained_preview_preservation) is not bool
             or allow_retained_preview_preservation and not allow_orphaned_worker_loss):
         raise ValueError('Retained Preview preservation requires explicit worker-loss replay')
     unstaged=any(modes)
-    interrupted = None
+    interrupted = native_exit = diagnostic = None
     if allow_interrupted_stage_write:
         interrupted = interrupted_stage_write_proof(root, task, request, prepared)
         diagnostic = root / interrupted['original_diagnostic_path']
@@ -888,6 +1077,8 @@ def retry_unknown_download(root: Path, task_id: str, bridge, prepared: Path, *,
     elif allow_orphaned_worker_loss:
         from downloader.tej_startup import surviving_desktop_worker_loss_proof
         diagnostic = surviving_desktop_worker_loss_proof(root, task, request, prepared)
+    elif allow_unstaged_native_exit:
+        native_exit = unstaged_native_exit_proof(root, task, request, prepared)
     else:
         diagnostic = unstaged_interop_diagnostic(root, task, request, prepared,
             script_preparation=allow_unstaged_script_preparation) if unstaged else None
@@ -960,6 +1151,25 @@ def retry_unknown_download(root: Path, task_id: str, bridge, prepared: Path, *,
         surviving_desktop_worker_loss_proof(root, task, request, prepared)
     if interrupted is not None and interrupted_stage_write_proof(root, task, request, prepared) != interrupted:
         raise ValueError('Interrupted stage evidence changed during fresh readback')
+    if native_exit is not None and (payload.get('current_preview_grids') != []
+            or unstaged_native_exit_proof(root, task, request, prepared) != native_exit):
+        raise ValueError('Retained Preview or changed native exit evidence requires review')
+    initialization_progress = preboot_timeout = None
+    if allow_unstaged_interop or allow_unstaged_script_preparation:
+        # Recheck after native inspection, keeping the original telemetry and
+        # diagnostic immutable and independently bound to the replay audit.
+        unstaged_interop_diagnostic(root, task, request, prepared,
+            script_preparation=allow_unstaged_script_preparation)
+        progress = root / 'progress' / (task['active_attempt_id'] + '.json.progress.json')
+        if progress.exists():
+            initialization_progress = {'path': str(progress.relative_to(root)),
+                'sha256': hashlib.sha256(progress.read_bytes()).hexdigest(),
+                'basis': 'prelaunch_display_telemetry_not_unsent_proof'}
+        if diagnostic.read_text(encoding='utf-8-sig').strip() == 'finite_desktop_deadline_exceeded; no data query retry':
+            with closing(connect(root)) as con:
+                attempt = dict(con.execute('SELECT * FROM desktop_attempts WHERE attempt_id=?',
+                                           (task['active_attempt_id'],)).fetchone())
+            preboot_timeout = _preboot_transport_timeout(root, attempt)
     authorization = uuid.uuid4().hex
     audit_path = root / 'operator_replays' / (task_id + '-' + authorization + '.json')
     audit = {'contract':AUTHORIZED_REPLAY_CONTRACT if automatic else OPERATOR_REPLAY_CONTRACT,
@@ -975,6 +1185,9 @@ def retry_unknown_download(root: Path, task_id: str, bridge, prepared: Path, *,
              'surviving_desktop_dead_worker_replay_authorized':allow_orphaned_worker_loss,
              'retained_unbound_preview_preservation':preservation,
              'interrupted_stage_write_replay_proof':interrupted,
+             'unstaged_native_exit_replay_proof':native_exit,
+             'original_initialization_progress':initialization_progress,
+             'original_preboot_transport_timeout':preboot_timeout,
              'original_launch_diagnostic_path':str(diagnostic.relative_to(root)) if diagnostic else None,
              'original_launch_diagnostic_sha256':hashlib.sha256(diagnostic.read_bytes()).hexdigest() if diagnostic else None,
              'readback_path':str(output.relative_to(root)), 'readback_sha256':hashlib.sha256(output.read_bytes()).hexdigest(),

@@ -18,6 +18,37 @@ from scripts.openbb_l1_source_journal import (
 NOW = datetime(2026, 9, 26, tzinfo=timezone.utc)
 
 
+def test_continuous_mode_uses_all_changed_tasks_without_age_or_count_fallback(tmp_path):
+    path=tmp_path/'manifest.sqlite3';connection=_database(path)
+    _baseline(connection,path)
+    connection.executemany('INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?)',
+        [(str(i),1,'success','e',f'{i}.parquet',1,'t',0) for i in range(102)])
+    connection.commit()
+    plan=prepare_source_audit(connection,path,contract_fingerprint='contract-v1',
+        now=NOW+timedelta(days=365),max_task_ids=1,incremental_only=True)
+    assert plan.mode=='incremental' and len(plan.task_ids)==102
+    assert plan.last_full_at_utc==NOW.isoformat()
+    finish_source_audit(connection,path,plan,now=NOW+timedelta(days=365))
+    assert journal_task_ids(connection)==()
+    connection.close()
+
+
+@pytest.mark.parametrize('fault',['baseline','schema','contract','gap'])
+def test_continuous_mode_reports_repair_without_selecting_full_compute(tmp_path,fault):
+    path=tmp_path/'manifest.sqlite3';connection=_database(path)
+    if fault!='baseline': _baseline(connection,path)
+    if fault=='schema': connection.execute('CREATE TABLE untrusted(x)')
+    if fault=='gap':
+        connection.execute("INSERT INTO tasks VALUES('a',1,'success','e','a',1,'t',0)")
+        connection.execute('DELETE FROM l1_source_task_changes')
+    connection.commit()
+    plan=prepare_source_audit(connection,path,contract_fingerprint='changed' if fault=='contract' else 'contract-v1',
+                              now=NOW,incremental_only=True)
+    assert plan.mode=='repair_required'
+    with pytest.raises(RuntimeError): finish_source_audit(connection,path,plan,now=NOW)
+    connection.close()
+
+
 def _database(path: Path) -> sqlite3.Connection:
     connection = sqlite3.connect(path)
     connection.executescript(
@@ -47,6 +78,22 @@ def _baseline(connection: sqlite3.Connection, path: Path) -> None:
     )
     assert plan.mode == "full"
     finish_source_audit(connection, path, plan, now=NOW)
+
+
+@pytest.mark.parametrize('unrelated_schema_change', [False, True])
+def test_plan_only_hook_upgrade_keeps_exact_prior_cutoff_without_waiving_other_ddl(tmp_path, unrelated_schema_change):
+    path=tmp_path/'manifest.sqlite3';connection=_database(path)
+    connection.execute('ALTER TABLE tasks ADD COLUMN plan_token TEXT');connection.commit()
+    _baseline(connection,path)
+    connection.execute("INSERT INTO tasks(task_id,active,status,endpoint,output_path,rows,updated_at) VALUES('a',1,'success','e','a.parquet',2,'t')")
+    connection.commit()
+    if unrelated_schema_change:
+        connection.execute('CREATE TABLE unrelated(x)');connection.commit()
+    plan=prepare_source_audit(connection,path,contract_fingerprint='contract-v1',now=NOW,count_plan_changes=True)
+    assert plan.mode==('full' if unrelated_schema_change else 'incremental')
+    if not unrelated_schema_change:
+        assert plan.task_ids==('a',) and plan.last_full_at_utc==NOW.isoformat()
+    connection.close()
 
 
 def test_journal_hook_install_is_atomic_and_rolls_back_late_failure(tmp_path):

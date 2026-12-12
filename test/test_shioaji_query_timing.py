@@ -16,7 +16,8 @@ def _after_session_history_clock(monkeypatch):
     monkeypatch.setattr(provider, "_defer_live_0901_history", lambda *_a, **_kw: False)
 
 
-@pytest.mark.parametrize("mode", ["ticks", "fallback", "failed", "ledger_failed", "quota", "callback"])
+@pytest.mark.parametrize("mode", ["ticks", "fallback", "failed", "ledger_failed", "quota", "unknown",
+                                 "fallback_lost_usage", "callback"])
 def test_remote_price_receipt_attributes_full_context_and_preserves_source_rules(monkeypatch, mode):
     clock = [0.0]
     events = []
@@ -36,6 +37,8 @@ def test_remote_price_receipt_attributes_full_context_and_preserves_source_rules
         def usage(self):
             calls["usage"] += 1
             advance(3)
+            if mode == "unknown" or (mode == "fallback_lost_usage" and calls["usage"] >= 3):
+                raise OSError("fixture account usage unavailable")
             return SimpleNamespace(bytes=900 if mode == "quota" else 100, limit_bytes=1_000)
 
         def ticks(self, **_kwargs):
@@ -43,7 +46,7 @@ def test_remote_price_receipt_attributes_full_context_and_preserves_source_rules
             advance(6)
             if mode == "failed":
                 raise RuntimeError("fixture native query failed")
-            if mode == "fallback":
+            if mode in {"fallback", "fallback_lost_usage"}:
                 return SimpleNamespace(ts=[], close=[], volume=[])
             return SimpleNamespace(
                 ts=[int(np.datetime64(t, "ns").astype(np.int64)) for t in (
@@ -92,22 +95,34 @@ def test_remote_price_receipt_attributes_full_context_and_preserves_source_rules
     timing = receipt["timing"]
     assert timing["contract"] == "historical-0901-fetch-phases-v1"
     assert timing["api_ready_ms"] == 2.0
-    assert timing["guard_usage_calls"] == (4 if mode == "fallback" else 3)
-    assert timing["guard_usage_ms"] == (12.0 if mode == "fallback" else 9.0)
+    denied = mode in {"quota", "unknown", "fallback_lost_usage"}
+    assert timing["guard_usage_calls"] == int(denied)
+    assert timing["guard_usage_ms"] == (3.0 if denied else 0.0)
+    assert timing["traffic_observation"] == "reuse_query_ledger_admission_sample"
     assert timing["unmeasured_query_contexts"] == 0
     assert timing["remaining_processing_ms"] == 0.0
     assert timing["ledger_record_failures"] == int(mode == "ledger_failed")
     assert timing["resolved_callback_calls"] == int(mode == "callback")
     assert timing["resolved_callback_ms"] == (9.0 if mode == "callback" else 0.0)
 
-    if mode == "quota":
+    if mode in {"quota", "unknown"}:
         assert prices == {}
-        assert receipt["stopped_for_traffic"] is True
+        assert receipt["stopped_for_traffic"] is (mode == "quota")
+        assert receipt["traffic_usage_unavailable"] is (mode == "unknown")
         assert receipt["unqueried_symbols"] == 1
+        assert receipt["source_empty_symbols"] == 0 and receipt["attempted_symbols"] == []
         assert timing["measured_query_contexts"] == 0
         assert all(v is None for v in timing["query_phase_totals_ms"].values())
-        assert timing["total_fetch_ms"] == 11.0
-        assert calls == {"usage": 3, "ticks": 0, "kbars": 0}
+        assert timing["total_fetch_ms"] == 10.0
+        assert calls == {"usage": 1, "ticks": 0, "kbars": 0}
+        assert events == []
+        return
+    if mode == "fallback_lost_usage":
+        assert prices == {} and receipt["deferred_kbar_symbols"] == ["2330"]
+        assert receipt["retry_symbols"] == ["2330"] and receipt["source_empty_symbols"] == 0
+        assert receipt["traffic_usage_unavailable"] and not receipt["stopped_for_traffic"]
+        assert timing["measured_query_contexts"] == 1
+        assert calls == {"usage": 3, "ticks": 1, "kbars": 0}
         return
 
     assert timing["measured_query_contexts"] == (2 if mode == "fallback" else 1)
@@ -115,8 +130,8 @@ def test_remote_price_receipt_attributes_full_context_and_preserves_source_rules
     assert timing["history_admission_ms"] == (8.0 if mode == "fallback" else 4.0)
     assert timing["query_phase_totals_ms"]["total_context_ms"] == (40.0 if mode == "fallback" else 19.0)
     assert timing["query_phase_totals_ms"]["ledger_record_ms"] == (14.0 if mode == "fallback" else 7.0)
-    assert timing["total_fetch_ms"] == (63.0 if mode == "fallback" else 35.0) + (9.0 if mode == "callback" else 0.0)
-    assert calls == {"usage": 8 if mode == "fallback" else 5, "ticks": 1, "kbars": int(mode == "fallback")}
+    assert timing["total_fetch_ms"] == (51.0 if mode == "fallback" else 26.0) + (9.0 if mode == "callback" else 0.0)
+    assert calls == {"usage": 4 if mode == "fallback" else 2, "ticks": 1, "kbars": int(mode == "fallback")}
     if mode == "failed":
         assert prices == {}
         assert receipt["retry_symbols"] == ["2330"]

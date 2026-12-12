@@ -17,6 +17,11 @@ from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet
+from stockagent.data.working_parquet import source_is_file
 
 try:
     from downloader.common import SharedRateLimiter
@@ -107,7 +112,7 @@ def collect(root: Path, *, request_interval: float = 0.5) -> dict:
     if not listings:
         raise ValueError("CBC FX annual index has no year links")
     output = root / "supplemental" / f"{NAME}.parquet"
-    old = pl.read_parquet(output).to_dicts() if output.is_file() else []
+    old = read_source_parquet(output).to_dicts() if source_is_file(output) else []
     prior = {str(row["subject_date"]): row for row in old}
     rows: list[dict] = []
     for year, url in sorted(listings.items()):
@@ -125,9 +130,8 @@ def collect(root: Path, *, request_interval: float = 0.5) -> dict:
         raise ValueError("CBC FX annual index has overlapping/duplicate daily values")
     output.parent.mkdir(parents=True, exist_ok=True)
     if rows != old:
-        temporary = output.with_suffix(".parquet.tmp")
-        pl.DataFrame(rows).write_parquet(temporary, compression="zstd")
-        os.replace(temporary, output)
+        from stockagent.data.working_parquet import write_working_parquet
+        write_working_parquet(output,pl.DataFrame(rows))
     state = {"dataset": NAME, "status": "complete", "years": sorted(listings),
              "index_pages": pages, "distinct_dates": len(rows),
              "first_subject_date": rows[0]["subject_date"],

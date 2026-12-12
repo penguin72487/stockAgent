@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only A/B for a stable TWSE/TPEx institutional-date refresh.
+"""Read-only A/B for a stable institutional-date or snapshot-vintage refresh.
 
 The latest raw body must represent the same accepted rows already in the
 canonical Parquet. If the official source changed, report ineligibility instead
@@ -28,24 +28,53 @@ from downloader.download_tw_public_data import (  # noqa: E402
     _append_common_columns,
     _merge_frames,
     _parse_historical_response_content,
+    _partitioned_snapshot_delta,
     _read_existing,
     _unchanged_historical_overlap,
 )
+from stockagent.data.partitioned_parquet import ParquetSource, source_exists  # noqa: E402
 
 
 DATASETS = ("twse_institutional_trades", "tpex_institutional_trades")
+SNAPSHOTS = ("taifex_daily_options", "twse_api_exchangereport_twt84u")
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", choices=DATASETS, required=True)
-    parser.add_argument("--date", type=date.fromisoformat, required=True)
+    parser.add_argument("--dataset", choices=DATASETS + SNAPSHOTS, required=True)
+    parser.add_argument("--date", type=date.fromisoformat, help="institutional observation day (required for historical feeds)")
     parser.add_argument(
         "--live-root",
         type=Path,
         default=Path("/srv/stockagent-live/data_tw_public"),
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if (args.dataset in DATASETS) != (args.date is not None):
+        parser.error("supply --date only for an institutional historical feed")
+    return args
+
+
+def snapshot_recheck(path: Path) -> dict:
+    # Only an already recorded row is used, never a made-up new receipt.
+    # Both paths below are readers; even if publication races this benchmark
+    # neither can append to or rewrite the live source.
+    with ParquetSource(path) as base:
+        incoming = pl.from_arrow(base.table(tail_rows=1))
+        started = time.perf_counter()
+        with ParquetSource(path) as checked:
+            delta = _partitioned_snapshot_delta(checked, incoming)
+        fast_s = time.perf_counter() - started
+        started = time.perf_counter()
+        original = _read_existing(path)
+        expected = _merge_frames(original, incoming, refresh=False)
+        unchanged = original.equals(expected, null_equal=True)
+        old_s = time.perf_counter() - started
+        if delta is None or delta.height != 0 or not unchanged:
+            raise ValueError("tail row is not a verified unchanged single-resource snapshot")
+        return {"scope": "existing_vintage_noop_read_only", "dataset": path.stem,
+                "source_generation_sha256": base.byte_sha256, "archive_rows": base.rows,
+                "part_count": len(base.members), "same_ordered_rows_and_schema": True,
+                "projected_seconds": round(fast_s, 6), "full_merge_seconds": round(old_s, 6)}
 
 
 def main() -> int:
@@ -54,16 +83,20 @@ def main() -> int:
     day = args.date
     root = args.live_root
     path = root / f"{name}.parquet"
+    if name in SNAPSHOTS:
+        print(json.dumps(snapshot_recheck(path), sort_keys=True))
+        return 0
     raw_path = root / "raw" / name / f"{day.isoformat()}.json"
-    if not path.is_file() or not raw_path.is_file():
+    if not source_exists(path) or not raw_path.is_file():
         raise FileNotFoundError(f"canonical parquet or accepted raw is absent: {path}, {raw_path}")
 
     spec = DEFAULT_DATASETS[name]
     parsed, _ = _parse_historical_response_content(
         spec, day, raw_path.read_bytes(), "json"
     )
+    source = ParquetSource(path)
     observed_urls = (
-        pl.scan_parquet(path)
+        source.scan()
         .filter(pl.col("date") == day.isoformat())
         .select(pl.col("_url").unique())
         .collect()
@@ -78,7 +111,7 @@ def main() -> int:
         fetched_at="benchmark-only-download-clock",
         url=observed_urls[0],
     )
-    before = path.stat()
+    source.verify()
     started = time.perf_counter()
     fast_noop = _unchanged_historical_overlap(path, incoming, refresh=False)
     fast_seconds = time.perf_counter() - started
@@ -117,11 +150,7 @@ def main() -> int:
         })
         if not old_noop:
             raise AssertionError("fast no-op disagrees with the original full merge")
-    after = path.stat()
-    if (before.st_ino, before.st_mtime_ns, before.st_size) != (
-        after.st_ino, after.st_mtime_ns, after.st_size
-    ):
-        raise RuntimeError("canonical parquet changed during read-only measurement")
+    source.verify()
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 0
 

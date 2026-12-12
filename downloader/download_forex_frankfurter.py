@@ -1,5 +1,15 @@
 from __future__ import annotations
 
+try:
+    from downloader.source_parquet_io import parquet as _source_parquet_reader
+except ModuleNotFoundError:
+    from source_parquet_io import parquet as _source_parquet_reader
+from stockagent.data.working_parquet import (
+    SourceWorkingCapacityDeferred, path_exists, require_source_acquisition_capacity, source_is_file,
+)
+from stockagent.data_sync.workspace_volume import WorkspaceMountProbeTimeout
+
+
 import argparse
 import json
 import math
@@ -11,7 +21,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import polars as pl
-import pyarrow.parquet as pq
+try:
+    from downloader.source_parquet_io import parquet as pq
+except ModuleNotFoundError:
+    from source_parquet_io import parquet as pq
+from stockagent.data.working_parquet import write_working_parquet
 import requests
 
 if __package__ in {None, ""}:
@@ -24,6 +38,7 @@ from downloader.common import (
     resolve_request_interval,
     retry_delay_seconds,
     run_parallel_tasks,
+    run_source_cli,
 )
 from downloader.artifact_io import (
     atomic_write_json, atomic_write_parquet, atomic_write_text, sha256_bytes, sha256_file,
@@ -33,7 +48,7 @@ from downloader.dataset_lock import (
 )
 
 API_BASE = "https://api.frankfurter.dev/v1"
-HEAD_COVERAGE_VERSION = 2
+HEAD_COVERAGE_VERSION = 3
 DEFAULT_SYMBOLS_PATH = Path("data_yahoo") / "forex" / "symbols.csv"
 _RATE_LIMITER: SharedRateLimiter | None = None
 _HTTP_LOCAL = threading.local()
@@ -69,7 +84,7 @@ def _read_date_column(path: Path) -> pl.DataFrame:
 
 
 def _write_parquet(frame: pl.DataFrame, path: Path) -> None:
-    atomic_write_parquet(path, frame, compression="snappy", write_statistics=True)
+    write_working_parquet(path, frame)
 
 
 def _write_csv(frame: pl.DataFrame, path: Path) -> None:
@@ -268,7 +283,7 @@ def _verified_base_absence(base: str, start: str, end: str, directory: Path, tim
     source_path = _pivot_source_path(directory, start, end)
     query = _pivot_source_query(start, end)
     with _HEAD_SOURCE_LOCK:
-        if source_path.exists():
+        if path_exists(source_path):
             source = _read_pivot_source(source_path)
         else:
             source = None
@@ -280,7 +295,7 @@ def _verified_base_absence(base: str, start: str, end: str, directory: Path, tim
         with _HEAD_SOURCE_LOCK:
             # Sibling quote workers share both the network future and this
             # immutable source evidence. Do not overwrite prior source bytes.
-            if source_path.exists():
+            if path_exists(source_path):
                 source = _read_pivot_source(source_path)
             else:
                 atomic_write_json(source_path, candidate)
@@ -308,6 +323,12 @@ def _first_observed_date(path: Path) -> str:
     return dates.select(pl.col("date").min()).item().date().isoformat()
 
 
+def _head_source_binding(path):
+    from stockagent.data.parquet_lineage import ParquetLineage, receipt_fields
+    with ParquetLineage(path) as source:
+        return receipt_fields(source.identity, hash_key='source_sha256', source_key='source_byte_lineage')
+
+
 def _repair_history_head(record: SymbolRecord, start: str, end: str, path: Path, timeout: int) -> None:
     """Changing --start-date must actually repair the front, not only the tail."""
     proof_path = path.with_suffix(".head.json")
@@ -315,8 +336,9 @@ def _repair_history_head(record: SymbolRecord, start: str, end: str, path: Path,
         proof = json.loads(proof_path.read_text())
     except (OSError, ValueError):
         proof = {}
+    binding = _head_source_binding(path)
     bound = (isinstance(proof, dict) and proof.get("requested_start", "9999") <= start
-             and proof.get("source_sha256") == sha256_file(path))
+             and all(proof.get(key) == value for key,value in binding.items()))
     first_value = proof.get("first_observed_date") if bound else None
     first = datetime.strptime(first_value or _first_observed_date(path), "%Y-%m-%d").date()
     through = min(end, (first - timedelta(days=1)).isoformat())
@@ -324,8 +346,8 @@ def _repair_history_head(record: SymbolRecord, start: str, end: str, path: Path,
         if proof.get("head_status") != "verified_base_unpublished":
             return
         pivot_path = _pivot_source_path(path.parent, proof["requested_start"], proof["checked_through"])
-        if (proof.get("head_coverage_version") == HEAD_COVERAGE_VERSION
-                and proof.get("unpublished_base") == record.base and pivot_path.is_file()
+        if (proof.get("head_coverage_version") in {2, HEAD_COVERAGE_VERSION}
+                and proof.get("unpublished_base") == record.base and source_is_file(pivot_path)
                 and proof.get("pivot_source_sha256") == sha256_file(pivot_path)):
             return
     evidence = {"head_status": "not_required"}
@@ -364,7 +386,7 @@ def _repair_history_head(record: SymbolRecord, start: str, end: str, path: Path,
     atomic_write_json(proof_path, {"provider": "ECB", "head_coverage_version": HEAD_COVERAGE_VERSION,
                                   "requested_start": start, **evidence,
                                   "first_observed_date": first.isoformat(),
-                                  "checked_through": through, "source_sha256": sha256_file(path),
+                                  "checked_through": through, **_head_source_binding(path),
                                   "coverage_basis": "queried source; non-publication days are not fabricated"})
 
 
@@ -375,7 +397,10 @@ def _advance_head_proof_after_tail(path: Path, requested_start: str) -> None:
     except (OSError, ValueError):
         proof = {"provider": "ECB", "requested_start": requested_start,
                  "coverage_basis": "original full-window source query"}
-    proof["source_sha256"] = sha256_file(path)
+    proof.pop('source_sha256',None)
+    proof.pop('source_byte_lineage',None)
+    proof.update(_head_source_binding(path))
+    proof['head_coverage_version'] = HEAD_COVERAGE_VERSION
     atomic_write_json(proof_path, proof)
 
 
@@ -388,7 +413,7 @@ def _resolve_api_end_date(timeout: int) -> str:
 
 
 def _load_default_pairs() -> list[str]:
-    if not DEFAULT_SYMBOLS_PATH.exists():
+    if not path_exists(DEFAULT_SYMBOLS_PATH):
         return [
             "EURUSD",
             "GBPUSD",
@@ -542,7 +567,7 @@ def _download_pair(
     has_existing = False
     fetch_start_date = start_date
 
-    if output_path.exists() and incremental:
+    if path_exists(output_path) and incremental:
         try:
             _repair_history_head(record, start_date, end_date, output_path, timeout)
             existing_rows, latest_date = _existing_row_count_and_latest_date(
@@ -565,6 +590,8 @@ def _download_pair(
                     rows=existing_rows,
                     output_path=str(output_path),
                 )
+        except (SourceWorkingCapacityDeferred, WorkspaceMountProbeTimeout):
+            raise
         except Exception as exc:
             source_failure = isinstance(exc, (requests.RequestException, HistoricalSourceError))
             if source_failure:
@@ -580,7 +607,7 @@ def _download_pair(
                 message=str(exc),
             )
 
-    if output_path.exists() and not refresh and not incremental:
+    if path_exists(output_path) and not refresh and not incremental:
         try:
             rows = _read_parquet_row_count(output_path)
             return DownloadResult(
@@ -679,6 +706,8 @@ def _download_pair(
             rows=int(frame.height),
             output_path=str(output_path),
         )
+    except (SourceWorkingCapacityDeferred, WorkspaceMountProbeTimeout):
+        raise
     except Exception as exc:
         return DownloadResult(
             code=record.code,
@@ -712,6 +741,7 @@ def _run_download(args: argparse.Namespace) -> None:
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    require_source_acquisition_capacity(output_dir)
     supported = _load_supported_currencies(args.timeout)
     api_latest = _resolve_api_end_date(args.timeout)
     requested_end = resolve_end_date(str(args.end_date))
@@ -816,4 +846,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run_source_cli(main))

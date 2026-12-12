@@ -53,7 +53,36 @@ OWNERS = tuple(REPO / name for name in (
 TERMINAL = frozenset({'complete', 'observed_empty'})
 
 
-def checked_inputs(path: Path, root: Path, request_id: str, now: datetime) -> tuple[dict, dict]:
+def retained_original_receipt(root: Path, row: dict) -> Path:
+    """Read an exact old source receipt after its current pointer advances.
+
+    Only offline auditing uses this path. Dispatch still requires the original
+    current receipt, so this cannot authorize a requery against a changed source.
+    """
+    source = Path(row['original_receipt']).absolute()
+    expected = (root / 'receipts' / row['dataset'] / 'all' / (row['partition'] + '.json')).absolute()
+    if source != expected:
+        raise ValueError('retained original receipt is not the exact whole-market task')
+    digest = row['original_receipt_sha256']
+    if not isinstance(digest, str) or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
+        raise ValueError('invalid retained original receipt digest')
+    if source.is_file() and sha256_file(source) == digest:
+        return source
+    archived = root / 'receipt_history' / row['dataset'] / 'all' / row['partition'] / (digest + '.json')
+    if (archived.is_symlink() or not archived.resolve().is_relative_to(root.resolve())
+            or not archived.is_file() or sha256_file(archived) != digest):
+        raise ValueError('exact retained original receipt is absent or changed')
+    original = json.loads(archived.read_bytes())
+    if (original.get('dataset') != row['dataset'] or original.get('data_id') != ''
+            or original.get('partition') != row['partition'] or original.get('status') != 'complete'
+            or original.get('sha256') != row['original_parquet_sha256']
+            or (root / original.get('parquet_path', '')).resolve() != Path(row['original_parquet']).resolve()):
+        raise ValueError('retained original receipt and pinned payload identity differ')
+    return archived
+
+
+def checked_inputs(path: Path, root: Path, request_id: str, now: datetime,
+                   *, retained_originals: bool = False) -> tuple[dict, dict]:
     plan = json.loads(path.read_bytes())
     dataset = {CONTRACT: DATASET, FUTURES_CONTRACT: 'TaiwanFuturesTick'}.get(plan.get('contract'))
     if dataset is None or plan.get('scope') != 'per_product_physical_day_source_comparison_only_no_training_injection':
@@ -61,7 +90,7 @@ def checked_inputs(path: Path, root: Path, request_id: str, now: datetime) -> tu
     rows = plan.get('checks')
     if not isinstance(rows, list) or not 0 < len(rows) <= 64:
         raise ValueError('source comparison needs 1 to 64 explicit product days')
-    commitments, additional_sources = {}, set()
+    commitments, additional_sources, original_resolutions, producer_versions = {}, set(), [], []
 
     def declare(source: Path, digest: str) -> None:
         source = source.absolute()
@@ -73,6 +102,18 @@ def checked_inputs(path: Path, root: Path, request_id: str, now: datetime) -> tu
         evidence = Path(source).resolve()
         if not evidence.is_relative_to(root.parents[1]):
             raise ValueError('additional source evidence changed')
+        # The historical dispatcher's implementation is not executed by an
+        # offline source readback. Its original hash stays in the pinned plan;
+        # record version drift explicitly while all data, parser, comparison
+        # and native receipt commitments remain mandatory. Live dispatch has
+        # no such exception and must still match its original implementation.
+        producer = root.parents[1] / 'scripts/run_finmind_option_corrected_product_backlog.py'
+        if retained_originals and evidence == producer:
+            current_digest = sha256_file(evidence)
+            producer_versions.append({'path': str(evidence), 'original_sha256': digest,
+                'current_sha256': current_digest, 'executed_in_offline_readback': False})
+            declare(evidence, current_digest)
+            continue
         declare(evidence, digest)
         additional_sources.add(evidence.absolute())
     for row in rows:
@@ -86,7 +127,13 @@ def checked_inputs(path: Path, root: Path, request_id: str, now: datetime) -> tu
         if 'baseline_parquet' in row:
             pins.append(('baseline_parquet', 'baseline_parquet_sha256'))
         for field, digest in pins:
-            declare(Path(row[field]), row[digest])
+            source = (retained_original_receipt(root, row)
+                      if retained_originals and field == 'original_receipt' else Path(row[field]))
+            declare(source, row[digest])
+            if retained_originals and field == 'original_receipt':
+                original_resolutions.append({'dataset': row['dataset'], 'data_id': row['data_id'],
+                    'partition': row['partition'], 'requested_path': row[field],
+                    'read_path': str(source), 'sha256': row[digest]})
     # Multiple products on the same day share the original all-market source
     # and conflict plan. Verify each complete byte file once per readback,
     # retaining a fresh before/after generation check across the whole check.
@@ -107,6 +154,9 @@ def checked_inputs(path: Path, root: Path, request_id: str, now: datetime) -> tu
         raise ValueError('source and registered priority identities differ')
     if any(signature(source.stat()) != before for source, before in verified.items()):
         raise ValueError('retained original or conflict evidence changed during readback')
+    if retained_originals:
+        plan['audit_original_receipt_resolutions'] = original_resolutions
+        plan['audit_producer_versions'] = producer_versions
     return plan, status
 
 

@@ -17,6 +17,7 @@ from downloader.artifact_io import atomic_write_json, atomic_write_parquet, sha2
 from downloader.tej_company_axis_snapshot import iter_snapshot
 from scripts.audit_tej_option_axis_labels import parse_label
 from scripts.check_acquisition_capacity import priority_dispatch_status
+from stockagent.data.tw_option_product_daily import iter_option_product_daily_batches
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -65,6 +66,36 @@ def link(rows: list[dict], labels) -> list[dict]:
     return result
 
 
+def _read_daily_archive(receipt: dict) -> tuple[list[dict], dict[str, str], int]:
+    path = Path(receipt['path']).resolve(strict=True)
+    start, end = date.fromisoformat(receipt['range_start']), date.fromisoformat(receipt['range_end'])
+    query = receipt.get('request') or {}
+    if (receipt['contract'] != 'taifex_option_all_products_daily_raw_v1'
+            or receipt.get('url') != 'https://www.taifex.com.tw/cht/3/optDataDown'
+            or query.get('commodity_id') != 'all' or path.stat().st_size != receipt['bytes']
+            or not path.is_relative_to(ROOT / 'data_tw_index_options_daily')):
+        raise ValueError('An official, bound all-product archive receipt is required')
+    columns = ('date', 'product', 'series', 'strike_raw', 'right', 'session',
+               'source_member', 'source_record_ordinal', 'source_sha256')
+    selected = []
+    outside_contract = 0
+    for batch in iter_option_product_daily_batches(path, expected_sha256=receipt['sha256']):
+        if batch.filter(~pl.col('date').is_between(start, end)).height:
+            raise ValueError('Official day rows fall outside the requested archive window')
+        positive = batch.filter(
+            pl.col('session').is_in(['day', 'unreported'])
+            & (pl.col('volume_raw').str.strip_chars().str.replace_all(',', '')
+               .cast(pl.Int64, strict=False) > 0))
+        for row in positive.select(columns).iter_rows(named=True):
+            try:
+                identity(row['product'], row['series'], row['strike_raw'], row['right'])
+            except ValueError:
+                outside_contract += 1
+            else:
+                selected.append(row)
+    return selected, {str(path): receipt['sha256']}, outside_contract
+
+
 def build(official_manifest: Path, profile_path: Path, output_dir: Path, report: Path) -> dict:
     official_manifest, profile_path = official_manifest.resolve(), profile_path.resolve()
     output_dir, report = output_dir.resolve(), report.resolve()
@@ -77,34 +108,42 @@ def build(official_manifest: Path, profile_path: Path, output_dir: Path, report:
         raise RuntimeError('research candidate capacity not admitted')
     off = json.loads(official_manifest.read_bytes())
     menu = json.loads(profile_path.read_bytes())
-    if (off.get('contract') != 'taifex_option_daily_finmind_empty_product_days_v1'
-            or off.get('training_ready') is not False
+    archive_scope = off.get('contract') == 'taifex_option_all_products_daily_raw_v1'
+    if ((not archive_scope and (off.get('contract') != 'taifex_option_daily_finmind_empty_product_days_v1'
+                               or off.get('training_ready') is not False))
             or menu.get('contract') != 'tej_option_source_menu_label_profile_v1'
             or menu.get('market_observations_obtained') is not False
             or menu.get('full_axis_admitted_to_plan') is not False
             or menu.get('training_input_admitted') is not False):
         raise ValueError('source-only official and TEJ receipts required')
-    official_data = Path(off['data_path'])
     snapshot = Path(menu['source_snapshot_path'])
     source_pins = {str(official_manifest): sha256_file(official_manifest),
                    str(profile_path): sha256_file(profile_path),
-                   str(official_data): off['data_sha256'],
-                   str(snapshot): menu['source_snapshot_sha256'],
-                   **off['official_archives'],
-                   **{v['receipt_path']: v['receipt_sha256'] for v in off['finmind_empty_receipts'].values()}}
+                   str(snapshot): menu['source_snapshot_sha256']}
+    outside_contract = 0
+    if archive_scope:
+        selected, payload_pins, outside_contract = _read_daily_archive(off)
+    else:
+        official_data = Path(off['data_path'])
+        payload_pins = {str(official_data): off['data_sha256'], **off['official_archives'],
+                        **{v['receipt_path']: v['receipt_sha256'] for v in off['finmind_empty_receipts'].values()}}
+    source_pins.update(payload_pins)
     for path, digest in source_pins.items():
         if sha256_file(Path(path)) != digest:
             raise ValueError('source receipt or content differs')
     code_paths = [Path(__file__).resolve(), ROOT / 'scripts/audit_tej_option_axis_labels.py',
                   ROOT / 'downloader/tej_company_axis_snapshot.py']
+    if archive_scope:
+        code_paths.append(ROOT / 'stockagent/data/tw_option_product_daily.py')
     code_pins = {str(p): sha256_file(p) for p in code_paths}
     if menu['implementation_sha256'] != code_pins[str(code_paths[1])]:
         raise ValueError('menu label profile implementation differs')
-    data = pl.read_parquet(official_data)
-    if data.height != off['official_positive_rows']:
-        raise ValueError('official positive row count differs')
-    selected = data.select('date', 'product', 'series', 'strike_raw', 'right', 'session',
-                           'source_member', 'source_record_ordinal', 'source_sha256').to_dicts()
+    if not archive_scope:
+        data = pl.read_parquet(official_data)
+        if data.height != off['official_positive_rows']:
+            raise ValueError('official positive row count differs')
+        selected = data.select('date', 'product', 'series', 'strike_raw', 'right', 'session',
+                               'source_member', 'source_record_ordinal', 'source_sha256').to_dicts()
     records = link(selected, iter_snapshot(snapshot))
     counters = defaultdict(Counter)
     for row in records:
@@ -122,6 +161,8 @@ def build(official_manifest: Path, profile_path: Path, output_dir: Path, report:
               'data_path': str(result_path), 'data_sha256': sha256_file(result_path),
               'source_pins': source_pins, 'implementation_sha256': code_pins,
               'official_rows': len(records), 'match_status_by_date': {k: dict(v) for k, v in sorted(counters.items())},
+              **({'selection_kind': 'official_all_product_archive_positive_regular_session',
+                  'outside_selector_contract': outside_contract} if archive_scope else {}),
               'source_table': menu['source_table'], 'provider_queries': 0,
               'market_observations_obtained': False, 'full_axis_admitted_to_plan': False,
               'training_ready': False,

@@ -1,4 +1,4 @@
-"""A rebooted metadata action is retained as unknown, never replayed."""
+"""Keep rebooted metadata unknown; explicit retries need exact retained proof."""
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import hashlib
@@ -100,3 +100,91 @@ def test_unproved_or_conflicting_source_stays_blocked_in_running_state(interrupt
     assert not recovery.quarantine(root, now=now, boot_at=boot)
     with closing(connect(root)) as con:
         assert con.execute('SELECT state FROM tasks WHERE task_id=?', (task['task_id'],)).fetchone()[0] == 'running'
+
+
+def test_explicit_requeue_keeps_unknown_traffic_and_original_quarantine(interrupted):
+    from downloader.tej_metadata_recovery import requeue_legacy_metadata
+    from test_tej_metadata_recovery import FreshBridge
+    root, task, prepared, manifest, release, now, boot = interrupted
+    assert recovery.quarantine(root, now=now, boot_at=boot)
+    audit_path = root/json.loads((root/'worker_status.json').read_text())['audit_path']
+    paths = (prepared, manifest, release, audit_path)
+    originals = [p.read_bytes() for p in paths]
+    with closing(connect(root)) as con:
+        event = dict(con.execute("SELECT * FROM traffic WHERE event_id='reboot-fixture'").fetchone())
+        quarantine = con.execute("SELECT value FROM meta WHERE key LIKE 'rebooted_metadata_quarantine.%'").fetchone()[0]
+    bridge = FreshBridge()
+    result = requeue_legacy_metadata(root, task['task_id'], bridge, prepared, acknowledge_unknown_usage=True)
+    assert result['contract'] == recovery.REQUEUE_CONTRACT
+    assert bridge.calls == ['inspect_notices', 'confirm_metadata_error_cleared']
+    with closing(connect(root)) as con:
+        row = con.execute('SELECT * FROM tasks WHERE task_id=?', (task['task_id'],)).fetchone()
+        assert row['state'] == 'pending' and row['last_error_code'] == 'metadata_retry_scheduled'
+        assert row['receipt_path'] is None and row['actual_rows'] is None
+        assert dict(con.execute("SELECT * FROM traffic WHERE event_id='reboot-fixture'").fetchone()) == event
+        assert con.execute("SELECT value FROM meta WHERE key LIKE 'rebooted_metadata_quarantine.%'").fetchone()[0] == quarantine
+        assert not con.execute('SELECT 1 FROM desktop_replays').fetchone()
+    assert [p.read_bytes() for p in paths] == originals
+    retry = json.loads((root/result['audit_path']).read_text())
+    assert retry['state'] == 'committed' and retry['old_query_proven_unsent'] is False
+    assert retry['retained_quarantine']['original_outcome'] == 'unknown_not_adopted'
+    with pytest.raises(ValueError):
+        requeue_legacy_metadata(root, task['task_id'], bridge, prepared, acknowledge_unknown_usage=True)
+    assert len(bridge.calls) == 2
+
+
+@pytest.mark.parametrize('fault', ['no_grant', 'audit_changed', 'request_changed', 'bridge_changed',
+                                  'unreviewed_bridge', 'event_changed', 'preview_attempt',
+                                  'raw', 'stage', 'outcome', 'other_worker', 'stale_interface'])
+def test_explicit_reboot_retry_rejects_missing_or_changed_evidence(interrupted, monkeypatch, fault):
+    from downloader.tej_metadata_recovery import requeue_legacy_metadata
+    from test_tej_metadata_recovery import FreshBridge
+    root, task, prepared, manifest, release, now, boot = interrupted
+    assert recovery.quarantine(root, now=now, boot_at=boot)
+    audit_path = root/json.loads((root/'worker_status.json').read_text())['audit_path']
+    if fault == 'audit_changed':
+        audit = json.loads(audit_path.read_text()); audit['provider_queries_sent'] = 1
+        atomic_write_json(audit_path, audit)
+    elif fault == 'request_changed': prepared.write_text('{}')
+    elif fault == 'bridge_changed': release.write_text('changed')
+    elif fault == 'unreviewed_bridge': monkeypatch.setattr(recovery, 'REVIEWED_PLAN_BRIDGES', frozenset())
+    elif fault in {'raw', 'stage', 'outcome'}:
+        suffix = {'raw': '', 'stage': '.stage.json', 'outcome': '.outcome.json'}[fault]
+        atomic_write_json(root/'raw'/(prepared.name+suffix), {})
+    with closing(connect(root)) as con, con:
+        if fault == 'event_changed':
+            con.execute("UPDATE traffic SET state='failed' WHERE event_id='reboot-fixture'")
+        elif fault == 'preview_attempt':
+            con.execute("INSERT INTO desktop_attempts(attempt_id,task_id,request_path,raw_path,started_at_utc,state) "
+                        "VALUES('unexpected',?,'r','p',?,'running')", (task['task_id'], task['attempted_at_utc']))
+        elif fault == 'other_worker':
+            other = dict(con.execute('SELECT * FROM tasks WHERE task_id=?', (task['task_id'],)).fetchone())
+            other.update(task_id='other-running-task', kind='download', state='running')
+            con.execute('INSERT INTO tasks (' + ','.join(other) + ') VALUES ('
+                        + ','.join('?' for _ in other) + ')', tuple(other.values()))
+        before = dict(con.execute('SELECT * FROM tasks WHERE task_id=?', (task['task_id'],)).fetchone())
+    bridge = FreshBridge(stale=fault == 'stale_interface')
+    with pytest.raises((ValueError, KeyError)):
+        requeue_legacy_metadata(root, task['task_id'], bridge, prepared, acknowledge_unknown_usage=fault != 'no_grant')
+    with closing(connect(root)) as con:
+        assert dict(con.execute('SELECT * FROM tasks WHERE task_id=?', (task['task_id'],)).fetchone()) == before
+    if fault != 'stale_interface': assert bridge.calls == []
+
+
+def test_reboot_retry_rechecks_quarantine_after_fresh_interface(interrupted, monkeypatch):
+    from downloader import tej_history
+    from downloader.tej_metadata_recovery import requeue_legacy_metadata
+    from test_tej_metadata_recovery import FreshBridge
+    root, task, prepared, manifest, release, now, boot = interrupted
+    assert recovery.quarantine(root, now=now, boot_at=boot)
+    isolate = tej_history.isolate_failed_metadata
+    def changed(*args, **kwargs):
+        result = isolate(*args, **kwargs)
+        manifest.write_text('{}')
+        return result
+    monkeypatch.setattr(tej_history, 'isolate_failed_metadata', changed)
+    with pytest.raises(ValueError):
+        requeue_legacy_metadata(root, task['task_id'], FreshBridge(), prepared, acknowledge_unknown_usage=True)
+    with closing(connect(root)) as con:
+        row = con.execute('SELECT * FROM tasks WHERE task_id=?', (task['task_id'],)).fetchone()
+        assert row['state'] == 'blocked' and row['last_error_code'] == recovery.QUARANTINE

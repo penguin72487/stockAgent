@@ -20,7 +20,9 @@ from downloader.parquet_integrity import parquet_receipt_error
 
 
 DAILY_EQUITY = frozenset({"USStockPrice", "UKStockPrice", "EuropeStockPrice", "JapanStockPrice"})
-CONTRACT_VERSION = 3  # Missing rows in a full response do not prove deletion.
+BROKER_CONCENTRATION = "TaiwanStockBrokerDailyConcentration"
+INCREMENTAL_HISTORY = DAILY_EQUITY | {BROKER_CONCENTRATION}
+CONTRACT_VERSION = 4  # Missing rows in any ordinary response do not prove deletion.
 FULL_RECHECK_DAYS = 7
 OVERLAP_DAYS = 7
 
@@ -74,26 +76,94 @@ def read_baseline(root: Path, task: Any) -> tuple[dict, list[dict]]:
     error = parquet_receipt_error(root, receipt)
     if error:
         raise ValueError("history_baseline:" + error)
-    rows = pq.read_table(root / receipt["parquet_path"]).to_pylist()
+    from stockagent.data.partitioned_parquet import read_table
+    rows = read_table(root / receipt["parquet_path"]).to_pylist()
     validate_rows(rows, task.data_id, date(1900, 1, 1), date.max)
     return receipt, rows
 
 
-def request_plan(baseline: dict, now: datetime, today: date) -> dict:
+def fetch_history(session, limiter, root, task, token, *, now, today,
+                  correction=None, force_full_history=False, had_prior_rows=False):
+    """One exact-key handler for serial and parallel daily history refreshes.
+
+    Independent IDs may overlap I/O; the original owner still claims tasks,
+    chooses correction scope and commits receipts. A changed adjustment may
+    require a second, independently paced full-history request.
+    """
+    import pyarrow as pa
+    from downloader import download_finmind_complement as worker
+    from downloader.finmind_pacing import for_task
+    from downloader.finmind_updates import retain_observation
+
+    limiter = for_task(limiter, task)
+    endpoint, provider_params, source_metadata = worker.API_URL, {'dataset': task.dataset, 'data_id': task.data_id}, {}
+    options = {}
+    if task.dataset == BROKER_CONCENTRATION:
+        from downloader.finmind_supplemental import request_contract
+        endpoint, provider_params, source_metadata = request_contract(task.dataset, task.data_id, task.partition, today)
+        # Raw broker-share sums have no price-adjustment cascade. Preserve
+        # the last day as overlap and retain official corrections as the
+        # trigger for rereading an older accepted history.
+        options = {'floor': date.fromisoformat(provider_params['start_date']),
+                   'overlap_days': 0, 'full_recheck_days': None}
+    baseline_error = None
+    try:
+        baseline, old_rows = worker.read_baseline(root, task)
+    except (OSError, ValueError, pa.ArrowException):
+        baseline, old_rows = {}, []
+        baseline_error = 'invalid_local_baseline_full_refetch'
+    metadata = {**source_metadata, **request_plan(baseline, now, today, **options)}
+    if correction or force_full_history:
+        metadata = {**source_metadata, **request_plan({}, now, today, **options)}
+        metadata['baseline_sha256'] = baseline.get('sha256')
+        if not correction:
+            metadata['full_refetch_reason'] = 'unexpected_empty_history_retry'
+
+    def fetch(plan):
+        rows = worker._fetch_rows(session, limiter, root.parent, task.dataset, token,
+            {**provider_params,
+             'start_date': plan['request_start_date'], 'end_date': plan['request_end_date']},
+            **({'endpoint': endpoint} if endpoint != worker.API_URL else {}),
+            max_response_bytes=worker.BULK_MAX_RESPONSE_BYTES)
+        if len(rows) > worker.BULK_MAX_RESPONSE_ROWS:
+            raise worker.SourceError('response_row_limit')
+        return rows
+
+    incoming = fetch(metadata)
+    if baseline_error and not incoming and had_prior_rows:
+        raise worker.SourceError('empty_response_without_valid_baseline', retry_after=300)
+    if (task.dataset in DAILY_EQUITY and metadata['query_shape'] == 'per_id_incremental_overlap'
+            and adjusted_history_changed(old_rows, incoming)):
+        metadata = request_plan({}, now, today, **options)
+        metadata['baseline_sha256'] = baseline.get('sha256')
+        incoming = fetch(metadata)
+        metadata.update(request_count=2, full_refetch_reason='adjusted_history_changed')
+    rows = retain_observation(merge_response(old_rows, incoming, task.data_id, metadata,
+                                            authoritative_replace=bool(correction) and task.dataset in DAILY_EQUITY),
+                              incoming)
+    metadata['response_rows'] = len(incoming)
+    if baseline_error:
+        metadata['baseline_recovery'] = baseline_error
+    return rows, metadata
+
+
+def request_plan(baseline: dict, now: datetime, today: date, *, floor: date = date(1900, 1, 1),
+                 overlap_days: int = OVERLAP_DAYS, full_recheck_days: int | None = FULL_RECHECK_DAYS) -> dict:
     previous = baseline.get("request") or {}
     checked = previous.get("full_history_checked_at_utc") or baseline.get("fetched_at_utc")
     try:
         stamp = datetime.fromisoformat(checked)
-        recent = stamp.tzinfo is not None and timedelta(0) <= now - stamp <= timedelta(days=FULL_RECHECK_DAYS)
+        recent = (stamp.tzinfo is not None and stamp <= now and
+                  (full_recheck_days is None or now - stamp <= timedelta(days=full_recheck_days)))
         last = date.fromisoformat(baseline["source_last_date"][:10])
     except (TypeError, ValueError, KeyError):
-        recent, last = False, date(1900, 1, 1)
-    incremental = bool(baseline) and recent
+        recent, last = False, floor
+    incremental = bool(baseline) and recent and floor <= last <= today
     return {
         "history_refresh_contract_version": CONTRACT_VERSION,
         "query_shape": "per_id_incremental_overlap" if incremental else "per_id_full_history",
-        "request_start_date": (max(date(1900, 1, 1), last - timedelta(days=OVERLAP_DAYS))
-                               if incremental else date(1900, 1, 1)).isoformat(),
+        "request_start_date": (max(floor, last - timedelta(days=overlap_days))
+                               if incremental else floor).isoformat(),
         "request_end_date": today.isoformat(), "request_end_inclusive": True, "request_count": 1,
         "full_history_checked_at_utc": checked if incremental else now.astimezone(UTC).isoformat(),
         "baseline_sha256": baseline.get("sha256"),
@@ -147,8 +217,18 @@ def merge_response(old: list[dict], rows: list[dict], identifier: str, plan: dic
                             provider_history_completeness_verified=False)
                 return sorted([*retained, *rows], key=lambda row: row["date"])
         return sorted(rows, key=lambda row: row["date"])
-    # The overlap is replaced, not appended; corrections/deletions can propagate.
-    merged = [row for row in old if not start.isoformat() <= row["date"] <= end.isoformat()]
+    validate_rows(old, identifier, date(1900, 1, 1), date.max)
+    observed = {row['date'] for row in rows}
+    if not authoritative_replace:
+        omitted = sum(start.isoformat() <= row['date'] <= end.isoformat()
+                      and row['date'] not in observed for row in old)
+        if omitted:
+            plan.update(overlap_response_policy='retain_unreturned_verified_observations',
+                        retained_baseline_rows=omitted, provider_history_completeness_verified=False)
+        merged = [row for row in old if row['date'] not in observed]
+    else:
+        # Only the explicit source-correction scope authorizes deletions.
+        merged = [row for row in old if not start.isoformat() <= row["date"] <= end.isoformat()]
     merged.extend(rows)
     return sorted(merged, key=lambda row: row["date"])
 

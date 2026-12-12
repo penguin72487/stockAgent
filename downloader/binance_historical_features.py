@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+try:
+    from downloader.source_parquet_io import parquet as _source_parquet_reader
+except ModuleNotFoundError:
+    from source_parquet_io import parquet as _source_parquet_reader
+from stockagent.data.working_parquet import SourceWorkingCapacityDeferred, source_is_file, source_name
+
+
 import json
 import os
 import threading
@@ -13,7 +20,7 @@ from typing import Any, Callable, Protocol
 
 import numpy as np
 import polars as pl
-import pyarrow.parquet as pq
+from stockagent.data import parquet_io as pq
 from tqdm import tqdm
 
 try:
@@ -323,7 +330,7 @@ def preserved_statistics_clock(paths: list[Path]) -> dict[bytes, bytes]:
     """
     certified = False
     for path in paths:
-        if not path.is_file():
+        if not source_is_file(path):
             continue
         schema = pq.read_schema(path)
         if set(START_STAMPED_COLUMNS).intersection(schema.names):
@@ -337,7 +344,8 @@ def _write_parquet_atomic(frame: pl.DataFrame, path: Path) -> None:
     table = frame.to_arrow().replace_schema_metadata({
         STATISTICS_CLOCK_KEY: STATISTICS_CLOCK_CONTRACT,
     })
-    atomic_write_parquet(path, table, compression="snappy", write_statistics=True)
+    from stockagent.data.working_parquet import write_working_parquet
+    write_working_parquet(path, table)
 
 
 def _timestamp_from_row(row: Any, field: str | int) -> int | None:
@@ -765,18 +773,29 @@ def enrich_symbol_historical_features(
     base_start = original.select(_datetime_ms_expr("date").min()).item()
     base_end = original.select(_datetime_ms_expr("date").max()).item()
     if base_start is None or base_end is None:
-        raise ValueError(f"{output_path.name} has no valid candle timestamps")
+        raise ValueError(f"{source_name(output_path)} has no valid candle timestamps")
     dataset_start_ms = max(start_ms, int(base_start))
     closed_end_ms = min(end_ms, int(base_end))
     observation_ms = observed_at_ms or int(
         datetime.now(timezone.utc).timestamp() * 1000
     )
+    # A pre-market contract has no ordinary spot index yet. Its official mark
+    # is based on recent trades, so it must not substitute for index or basis.
+    # Only CURRENT exchangeInfo can admit this classification. Each next pass
+    # rechecks exchangeInfo and resumes both endpoints after normal listing.
+    premarket = (getattr(record, "current_exchange_info", False) is True
+                 and getattr(record, "underlying_type", None) == "PREMARKET")
 
     def run_stage(stage: str, fn: Callable[[], None]) -> None:
         stage_started = time.perf_counter()
         status = "ok"
         try:
-            fn()
+            if premarket and stage in {"index_price", "basis"}:
+                status = "not_available_premarket"
+            else:
+                fn()
+        except SourceWorkingCapacityDeferred:
+            raise
         except Exception as exc:
             status = "failed"
             errors[stage] = f"{type(exc).__name__}: {exc}"
@@ -1081,6 +1100,8 @@ def enrich_symbol_historical_features(
     stage_elapsed_seconds["coverage"] = round(time.perf_counter() - stage_started, 6)
     failed = len(errors)
     status = "partial" if failed else "updated" if changed else "unchanged"
+    if not failed and "not_available_premarket" in stage_status.values():
+        status = "source_unavailable"
     if failed == len(FEATURE_STAGE_IDS):
         status = "failed"
     return HistoricalFeatureResult(
@@ -1153,7 +1174,7 @@ def run_historical_feature_downloads(
     eligible = [
         record
         for record in records
-        if (output_dir / f"{record.code}_features.parquet").is_file()
+        if source_is_file(output_dir / f"{record.code}_features.parquet")
     ]
     if not eligible:
         return []
@@ -1167,7 +1188,7 @@ def run_historical_feature_downloads(
         return enrich_symbol_historical_features(
             client,
             record,
-            tail_path if tail_only and tail_path.is_file() else base_path,
+            tail_path if tail_only and source_is_file(tail_path) else base_path,
             start_ms=start_ms,
             end_ms=end_ms,
             observed_at_ms=(observed_at_ms + int((time.perf_counter() - batch_started) * 1000)
@@ -1185,23 +1206,25 @@ def run_historical_feature_downloads(
                 try:
                     results.append(future.result())
                 except Exception as exc:
-                    progress.fill_missing(str(record.code), "failed")
+                    deferred = isinstance(exc, SourceWorkingCapacityDeferred)
+                    status = "capacity_deferred" if deferred else "failed"
+                    progress.fill_missing(str(record.code), status)
                     results.append(
                         HistoricalFeatureResult(
                             code=str(record.code),
                             binance_symbol=str(record.binance_symbol),
-                            status="failed",
+                            status=status,
                             rows=0,
                             output_path=str(
                                 hot_tail_path(output_dir / f"{record.code}_features.parquet")
-                                if tail_only and hot_tail_path(output_dir / f"{record.code}_features.parquet").is_file()
+                                if tail_only and source_is_file(hot_tail_path(output_dir / f"{record.code}_features.parquet"))
                                 else output_dir / f"{record.code}_features.parquet"
                             ),
                             changed=False,
                             stage_status_json="{}",
                             coverage_json="{}",
                             errors_json=json.dumps(
-                                {"worker": f"{type(exc).__name__}: {exc}"},
+                                {"admission": exc.admission} if deferred else {"worker": f"{type(exc).__name__}: {exc}"},
                                 ensure_ascii=False,
                             ),
                         )

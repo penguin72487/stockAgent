@@ -20,7 +20,7 @@ from downloader.artifact_io import atomic_write_json, sha256_file
 from downloader.tej_company_axis_snapshot import iter_snapshot
 from downloader.tej_history import DesktopBridge, normalize_period
 from scripts.audit_tej_large_axis_capture import audit as audit_snapshot
-from scripts.register_tej_finite_option_axis_capture import INTENT, candidate_labels
+from scripts.register_tej_finite_option_axis_capture import INTENT, LIVE_COMPANY_BINDING, candidate_labels, date_extension
 
 NAME = re.compile(r'^([0-9a-f]{24}-[0-9a-f]{32})\.json\.finite-axis\.json$')
 
@@ -81,35 +81,43 @@ def audit(root: Path, observation_path: Path) -> dict:
         raise ValueError('Prior menu manifest changed')
     snapshot = audit_snapshot(root, snapshot_path)
     day = date.fromisoformat(intent['date'])
-    labels, candidate_sha = candidate_labels(Path(intent['candidate_manifest_path']), snapshot, day)
+    candidate_path = Path(intent['candidate_manifest_path'])
+    labels, candidate_sha = candidate_labels(candidate_path, snapshot, day)
+    extension = date_extension(request, day, candidate_path, created)
     indices = observation.get('company_indices')
     dates = observation.get('date_labels')
+    binding = intent.get('company_binding', '')
+    live_count = observation.get('available_company_count')
+    good_count = (live_count == snapshot['source_proof']['count'] if binding == ''
+                  else type(live_count) is int and 150000 < live_count <= 2_000_000)
     if (snapshot['task_id'] != task_id or snapshot['table'] != request['table']
             or snapshot['source_proof']['sha256'] != intent.get('prior_snapshot_sha256')
             or observation.get('prior_snapshot_sha256') != intent.get('prior_snapshot_sha256')
             or candidate_sha != intent.get('candidate_manifest_sha256')
             or observation.get('candidate_manifest_sha256') != candidate_sha
-            or observation.get('available_company_count') != snapshot['source_proof']['count']
+            or binding not in ('', LIVE_COMPANY_BINDING) or observation.get('company_binding', '') != binding
+            or not good_count
             or intent.get('expected_count') != snapshot['source_proof']['count']
             or labels != intent.get('company_labels') or labels != observation.get('company_labels')
             or not isinstance(indices, list) or len(indices) != len(labels)
-            or any(type(i) is not int or i < 0 or i >= intent['expected_count'] for i in indices)
+            or any(type(i) is not int or i < 0 or i >= live_count for i in indices)
             or len(set(indices)) != len(indices)
-            or not request['start'] <= day.isoformat() <= request['end']
+            or intent.get('date_extension') != extension
             or observation.get('date_search_start') != day.isoformat()
             or observation.get('date_search_end') != day.isoformat()
             or not isinstance(dates, list) or len(dates) > 1
             or any(normalize_period(value) != day.isoformat() for value in dates)):
         raise ValueError('Finite menu labels, indices, date or source evidence differs')
-    positions = dict(zip(indices, labels, strict=True))
-    observed_positions = {}
-    for index, label in enumerate(iter_snapshot(Path(snapshot['snapshot_path']))):
-        if index in positions:
-            observed_positions[index] = label
-            if len(observed_positions) == len(positions):
-                break
-    if observed_positions != positions:
-        raise ValueError('Retained and live native menu positions differ')
+    if binding == '':
+        positions = dict(zip(indices, labels, strict=True))
+        observed_positions = {}
+        for index, label in enumerate(iter_snapshot(Path(snapshot['snapshot_path']))):
+            if index in positions:
+                observed_positions[index] = label
+                if len(observed_positions) == len(positions):
+                    break
+        if observed_positions != positions:
+            raise ValueError('Retained and live native menu positions differ')
     return {'contract': 'tej_finite_company_date_axis_independent_readback_v1',
             'observed_at_utc': datetime.now(UTC).isoformat(), 'task_id': task_id,
             'query_attempt_id': attempt, 'type': request['type'], 'smart_id': request['smart_id'],

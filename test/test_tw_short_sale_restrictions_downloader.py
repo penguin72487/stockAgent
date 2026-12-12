@@ -1,7 +1,8 @@
+from stockagent.data.working_parquet import path_exists
 import json
 from pathlib import Path
 
-import polars as pl
+from stockagent.data import polars_io as pl
 import pytest
 
 import downloader.download_tw_short_sale_restrictions as downloader
@@ -1002,7 +1003,7 @@ def test_partial_archive_failure_is_nonzero_unless_explicitly_allowed(
         ]
     )
     assert rejected == 1
-    assert not (rejected_dir / "tw_delisting_short_sale_announcements.parquet").exists()
+    assert not path_exists(rejected_dir / "tw_delisting_short_sale_announcements.parquet")
     rejected_report = json.loads(
         (rejected_dir / "tw_short_sale_download_report.json").read_text(encoding="utf-8")
     )

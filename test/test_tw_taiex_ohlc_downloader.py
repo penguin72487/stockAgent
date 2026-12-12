@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from stockagent.data.partitioned_parquet import resolve_source
+
+from stockagent.data.working_parquet import path_exists
+
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
-import polars as pl
+from stockagent.data import polars_io as pl
 import pytest
 import requests
 
@@ -190,7 +194,7 @@ def test_failed_rebuild_persists_partial_and_resume_only_requests_unresolved(
     )
     canonical_path = taiex._canonical_path(output_dir)
     taiex._write_parquet_atomic(canonical_path, canonical)
-    original_bytes = canonical_path.read_bytes()
+    original_bytes = resolve_source(canonical_path).read_bytes()
 
     january = _payload(
         "1999-01",
@@ -212,7 +216,7 @@ def test_failed_rebuild_persists_partial_and_resume_only_requests_unresolved(
     monkeypatch.setattr(taiex, "_request_once", first_request)
     assert taiex._run(_args(output_dir)) == 1
     assert sorted(first_calls) == ["1999-01", "1999-02"]
-    assert canonical_path.read_bytes() == original_bytes
+    assert resolve_source(canonical_path).read_bytes() == original_bytes
 
     partial = pl.read_parquet(taiex._partial_path(output_dir))
     assert partial.get_column("date").to_list() == [taiex.date(1999, 1, 5)]
@@ -275,8 +279,8 @@ def test_failed_daily_attempt_recovers_matching_canonical_from_journal(
     monkeypatch.setattr(taiex, "_request_once", successful_request)
     assert taiex._run(_args(output_dir)) == 0
     canonical_path = taiex._canonical_path(output_dir)
-    canonical_bytes = canonical_path.read_bytes()
-    accepted_summary_bytes = taiex._summary_path(output_dir).read_bytes()
+    canonical_bytes = resolve_source(canonical_path).read_bytes()
+    accepted_summary_bytes = resolve_source(taiex._summary_path(output_dir)).read_bytes()
 
     def failed_request(_url: str, _args: object) -> _Response:
         raise requests.ConnectionError("temporary failure")
@@ -284,14 +288,14 @@ def test_failed_daily_attempt_recovers_matching_canonical_from_journal(
     monkeypatch.setattr(taiex, "_request_once", failed_request)
     assert taiex._run(_args(output_dir, mode="daily")) == 0
 
-    assert canonical_path.read_bytes() == canonical_bytes
+    assert resolve_source(canonical_path).read_bytes() == canonical_bytes
     recovered = json.loads(taiex._summary_path(output_dir).read_text(encoding="utf-8"))
     assert recovered["coverage_complete"] is True
     assert recovered["replacement_promoted"] is True
     assert recovered["canonical_recovered_from_journal"] is True
     assert recovered["failed_month_count"] == 0
     assert len(recovered["nonblocking_latest_refresh_failed_months"]) == 2
-    assert taiex._summary_path(output_dir).read_bytes() != accepted_summary_bytes
+    assert resolve_source(taiex._summary_path(output_dir)).read_bytes() != accepted_summary_bytes
     attempt = json.loads(
         taiex._latest_attempt_summary_path(output_dir).read_text(encoding="utf-8")
     )
@@ -300,6 +304,15 @@ def test_failed_daily_attempt_recovers_matching_canonical_from_journal(
     assert attempt["preserved_previous_canonical_summary"] is True
     assert attempt["canonical_recovered_from_journal"] is True
     assert attempt["failed_month_count"] == 2
+
+    recovered_bytes = taiex._summary_path(output_dir).read_bytes()
+    new_clock = "2026-12-05T15:00:00+00:00"
+    monkeypatch.setattr(taiex, "_utc_now", lambda: new_clock)
+    assert taiex._run(_args(output_dir, mode="daily")) == 0
+    assert taiex._summary_path(output_dir).read_bytes() == recovered_bytes
+    latest_attempt = json.loads(taiex._latest_attempt_summary_path(output_dir).read_bytes())
+    assert latest_attempt["updated_at_utc"] == new_clock
+    assert latest_attempt["canonical_recovered_from_journal"] is True
 
 
 def test_failed_daily_attempt_preserves_older_summary_when_target_is_missing(
@@ -325,8 +338,8 @@ def test_failed_daily_attempt_preserves_older_summary_when_target_is_missing(
     monkeypatch.setattr(taiex, "_request_once", successful_request)
     assert taiex._run(_args(output_dir)) == 0
     canonical_path = taiex._canonical_path(output_dir)
-    canonical_bytes = canonical_path.read_bytes()
-    accepted_summary_bytes = taiex._summary_path(output_dir).read_bytes()
+    canonical_bytes = resolve_source(canonical_path).read_bytes()
+    accepted_summary_bytes = resolve_source(taiex._summary_path(output_dir)).read_bytes()
 
     def failed_request(_url: str, _args: object) -> _Response:
         raise requests.ConnectionError("temporary failure")
@@ -343,8 +356,8 @@ def test_failed_daily_attempt_preserves_older_summary_when_target_is_missing(
         == 1
     )
 
-    assert canonical_path.read_bytes() == canonical_bytes
-    assert taiex._summary_path(output_dir).read_bytes() == accepted_summary_bytes
+    assert resolve_source(canonical_path).read_bytes() == canonical_bytes
+    assert resolve_source(taiex._summary_path(output_dir)).read_bytes() == accepted_summary_bytes
     attempt = json.loads(
         taiex._latest_attempt_summary_path(output_dir).read_text(encoding="utf-8")
     )
@@ -408,7 +421,8 @@ def test_repair_rehydrates_removed_partial_from_published_canonical_and_journal(
         lambda *_args: _Response(payload),
     )
     assert taiex._run(_args(output_dir, end="1999-01-31")) == 0
-    taiex._partial_path(output_dir).unlink()
+    from stockagent.data.working_parquet import reference_path
+    reference_path(taiex._partial_path(output_dir)).unlink()
 
     monkeypatch.setattr(
         taiex,
@@ -555,8 +569,8 @@ def test_daily_refreshes_every_month_intersecting_recent_calendar_overlap(
     )
     assert taiex._run(_args(output_dir)) == 0
     canonical_path = taiex._canonical_path(output_dir)
-    accepted_bytes = canonical_path.read_bytes()
-    accepted_summary = taiex._summary_path(output_dir).read_bytes()
+    accepted_bytes = resolve_source(canonical_path).read_bytes()
+    accepted_summary = resolve_source(taiex._summary_path(output_dir)).read_bytes()
 
     calls: list[str] = []
 
@@ -570,8 +584,8 @@ def test_daily_refreshes_every_month_intersecting_recent_calendar_overlap(
     daily_args.daily_overlap_days = 7  # 1999-01-30 through 1999-02-05
     assert taiex._run(daily_args) == 0
     assert sorted(calls) == ["1999-01", "1999-02"]
-    assert canonical_path.read_bytes() == accepted_bytes
-    assert taiex._summary_path(output_dir).read_bytes() == accepted_summary
+    assert resolve_source(canonical_path).read_bytes() == accepted_bytes
+    assert resolve_source(taiex._summary_path(output_dir)).read_bytes() == accepted_summary
     attempt = json.loads(taiex._latest_attempt_summary_path(output_dir).read_text())
     assert attempt["semantic_noop"] is True
     assert attempt["replacement_promoted"] is False
@@ -581,8 +595,8 @@ def test_daily_refreshes_every_month_intersecting_recent_calendar_overlap(
         "1999-02", [("1999-02-01", 10.5, 11.5, 10.0, 11.25)]
     )
     assert taiex._run(daily_args) == 0
-    assert canonical_path.read_bytes() != accepted_bytes
-    assert taiex._summary_path(output_dir).read_bytes() != accepted_summary
+    assert resolve_source(canonical_path).read_bytes() != accepted_bytes
+    assert resolve_source(taiex._summary_path(output_dir)).read_bytes() != accepted_summary
     assert pl.read_parquet(canonical_path).get_column("closing_index")[-1] == 11.25
     attempt = json.loads(taiex._latest_attempt_summary_path(output_dir).read_text())
     assert attempt["semantic_noop"] is False
@@ -672,8 +686,8 @@ def test_taiex_outer_command_and_partial_cleanup_are_source_scoped(
         partial_dir,
         preserve_prefixes=("twse_taiex_ohlc.",),
     )
-    assert taiex_partial.read_bytes() == b"keep"
-    assert not public_partial.exists()
+    assert resolve_source(taiex_partial).read_bytes() == b"keep"
+    assert not path_exists(public_partial)
 
 
 def test_outer_runs_taiex_before_strict_public_sources(tmp_path: Path) -> None:

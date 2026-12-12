@@ -29,10 +29,16 @@ if str(REPO_ROOT) not in sys.path:
 from stockagent.data.tw_public_features import (  # noqa: E402
     DEFAULT_MARKET_SYMBOL,
     _incremental_base_is_compatible,
+    _requested_feature_cutoff,
     _source_content_receipts,
     _symbol_universe_receipt,
 )
-from stockagent.live.data_monitor_inventory import parquet_footer_stats  # noqa: E402
+from stockagent.data.working_parquet import source_is_file  # noqa: E402
+from stockagent.live.tw_completed_session_source import (  # noqa: E402
+    STOCK_CLOSE_SOURCES,
+    qualified_stock_close_events,
+    stock_close_max_date,
+)
 
 
 def _read_json(path: Path) -> dict:
@@ -64,7 +70,7 @@ def _source_update_lock(root: Path):
 def _accepted_close_end_date(input_dir: Path, publication_root: Path) -> str | None:
     """Advance past a stale morning summary only with a verified close event."""
 
-    close_dates: list[str] = []
+    close_dates: set[str] = set()
     for phase in ("close_initial", "close_final"):
         receipt = publication_root / phase / "latest.json"
         try:
@@ -81,22 +87,25 @@ def _accepted_close_end_date(input_dir: Path, publication_root: Path) -> str | N
             or summary.get("daily_close_ready") is not True
             or summary.get("blocking_failed_count") not in (0, "0")
             or summary.get("incomplete_count") not in (0, "0")
-            or not {"twse_daily_ohlcv", "tpex_daily_ohlcv"}
+            or not set(STOCK_CLOSE_SOURCES)
             <= set(accepted.get("selected_datasets") or ())
         ):
             continue
         candidate = str(summary.get("end_date") or "")
-        try:
-            date.fromisoformat(candidate)
-        except ValueError:
-            continue
-        verified = []
-        for name in ("twse_daily_ohlcv", "tpex_daily_ohlcv"):
-            stats = parquet_footer_stats(input_dir / f"{name}.parquet")
-            verified.append(str((stats or {}).get("last") or "")[:10])
-        if all(last >= candidate for last in verified):
-            close_dates.append(candidate)
-    return max(close_dates) if close_dates else None
+        close_dates.add(candidate)
+    if not close_dates and not (publication_root.parent / "events" / "latest.json").is_file():
+        return None
+    # The monitor's physical footer can be a retained legacy baseline. Use
+    # the finalizer's logical, current-generation view of the official date.
+    dates = {stock_close_max_date(input_dir / f"{name}.parquet") for name in STOCK_CLOSE_SOURCES}
+    if len(dates) != 1 or None in dates:
+        return None
+    verified = dates.pop()
+    if verified in close_dates or qualified_stock_close_events(
+        publication_root, expected_date=verified, live_root=input_dir, dates_checked=True,
+    ) is not None:
+        return verified
+    return None
 
 
 def needs_rebuild(input_dir: Path, symbols_root: Path, output_path: Path) -> tuple[bool, str, bool]:
@@ -114,6 +123,21 @@ def needs_rebuild(input_dir: Path, symbols_root: Path, output_path: Path) -> tup
     # publication lag after both official close files are present. Preserve
     # that exact build contract when a later macro archive is reconciled.
     allow_daily_publication_lag = target_end > complete_end
+    try:
+        prior = _read_json(output_path.with_suffix(".summary.json"))
+    except (OSError, ValueError, UnicodeError):
+        prior = {}
+    previous_cutoff = _requested_feature_cutoff(prior)
+    built_through = previous_cutoff.isoformat() if previous_cutoff else ""
+    if not built_through and source_is_file(output_path):
+        # Older feature producers did not record an explicit cutoff. Prefer
+        # the effective logical table, never its preserved legacy file.
+        built_through = stock_close_max_date(output_path) or ""
+    if built_through and target_end < built_through:
+        raise RuntimeError(
+            f"TW public reconcile would regress feature coverage: "
+            f"target={target_end} existing={built_through}"
+        )
     compatible = _incremental_base_is_compatible(
         output_path,
         output_path.with_suffix(".summary.json"),
@@ -122,18 +146,6 @@ def needs_rebuild(input_dir: Path, symbols_root: Path, output_path: Path) -> tup
         symbol_universe_receipt=_symbol_universe_receipt(symbols_root),
         allow_daily_publication_lag=allow_daily_publication_lag,
     )
-    footer = parquet_footer_stats(output_path) if output_path.is_file() else None
-    prior = _read_json(output_path.with_suffix(".summary.json")) if compatible else {}
-    built_through = str(prior.get("requested_end_date") or "")
-    if not built_through and footer:
-        # Backward compatibility for a pre-cutoff-receipt output.  A future
-        # rebuild records the requested cutoff even on an empty holiday.
-        built_through = str(footer.get("last") or "")[:10]
-    if built_through and target_end < built_through:
-        raise RuntimeError(
-            f"TW public reconcile would regress feature coverage: "
-            f"target={target_end} existing={built_through}"
-        )
     if compatible and built_through >= target_end:
         return False, target_end, allow_daily_publication_lag
     return True, target_end, allow_daily_publication_lag
@@ -204,11 +216,16 @@ def main() -> int:
                 ]
                 if allow_lag:
                     command.append("--allow-daily-publication-lag")
-                subprocess.run(
-                    command,
-                    cwd=REPO_ROOT,
-                    check=True,
-                )
+                try:
+                    subprocess.run(command, cwd=REPO_ROOT, check=True)
+                except subprocess.CalledProcessError as exc:
+                    if exc.returncode != 75:
+                        raise
+                    # The builder proved no safe write admission. Release the
+                    # source lease before the owner retries; do not certify a
+                    # stale feature output or start its dependent consumers.
+                    print("[tw-public-feature-reconcile] deferred=working_capacity", flush=True)
+                    return 75
                 rebuild_again, checked_end, checked_allow_lag = needs_rebuild(
                     args.input_dir, args.symbols_root, args.output_path
                 )

@@ -15,7 +15,6 @@ from typing import Final
 import pandas as pd
 import polars as pl
 import pyarrow as pa
-import pyarrow.parquet as pq
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -26,6 +25,7 @@ from downloader.verified_merge import (  # noqa: E402
     VerifiedMergeProjection,
     pandas_timestamp_schema,
 )
+from stockagent.data import parquet_io as pq
 from downloader.http_transport import (  # noqa: E402
     HttpRequestPolicy,
     ResilientHttpTransport,
@@ -107,6 +107,11 @@ def _valid_receipt(
 
 def _merge_vix_shards(root: Path, unique_shards: list[Path], calendar_sha256: str) -> dict:
     """Keep existing stable last-shard-wins revision semantics, without pandas."""
+    from stockagent.data.partitioned_parquet import resolve_source,ParquetSource
+    unique_shards = [resolve_source(path) for path in unique_shards]
+    for path in unique_shards:
+        with ParquetSource(path):
+            pass
     output = root / "normalized" / "taifex_vix_daily_recent.parquet"
     projection = VerifiedMergeProjection(
         root / "state" / "merge_projections" / "taifex_vix_daily_recent.json", output,
@@ -125,7 +130,7 @@ def _merge_vix_shards(root: Path, unique_shards: list[Path], calendar_sha256: st
     table = pa.concat_tables([pq.read_table(path) for path in unique_shards], promote_options="default")
     frame = (pl.from_arrow(table).sort("date", maintain_order=True, nulls_last=True)
              .unique(subset=["date"], keep="last", maintain_order=True))
-    _atomic_write_parquet(frame.to_arrow().cast(pandas_timestamp_schema(table.schema)), output)
+    output = _atomic_write_parquet(frame.to_arrow().cast(pandas_timestamp_schema(table.schema)), output)
     return projection.save({
         "rows": len(frame), "first_date": frame["date"].min().date().isoformat(),
         "last_date": frame["date"].max().date().isoformat(),
@@ -185,7 +190,7 @@ def _main() -> int:
                 raw_path, gzip.compress(content, compresslevel=9, mtime=0)
             )
             if not shard_path.is_file():
-                _atomic_write_parquet(frame, shard_path)
+                shard_path = _atomic_write_parquet(frame, shard_path)
             receipt = {
                 "contract_version": CONTRACT_VERSION,
                 "dataset": "taifex_vix_daily_recent",
@@ -250,4 +255,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from downloader.common import run_source_cli
+    raise SystemExit(run_source_cli(main))

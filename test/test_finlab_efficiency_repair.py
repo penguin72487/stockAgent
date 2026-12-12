@@ -92,6 +92,10 @@ def test_sync_catalog_reuses_fresh_discovery_not_stale_or_invented_entitlement(t
                                     "keys": ["cached:key"]}))
         assert history.sync_provider_catalog(tmp_path, now=datetime.now(UTC)) == ["fresh:key"]
         assert native.call_count == 1
+        receipt = json.loads(path.read_bytes())
+        assert receipt["keys"] == ["fresh:key"] and receipt["entitlement"] == "not_checked"
+        assert history.sync_provider_catalog(tmp_path, now=datetime.now(UTC)) == ["fresh:key"] and native.call_count == 1
+        assert json.loads(path.read_bytes())["observed_at_utc"] == receipt["observed_at_utc"]
 
 
 def test_unresolved_provider_errors_retry_three_times_not_once_a_day(tmp_path):

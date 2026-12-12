@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
 import hashlib
@@ -14,13 +15,20 @@ from typing import Callable
 
 import numpy as np
 import polars as pl
+try:
+    from downloader.source_parquet_io import read_parquet as read_source_parquet
+except ModuleNotFoundError:  # direct downloader CLI
+    from source_parquet_io import read_parquet as read_source_parquet
+from stockagent.data.partitioned_parquet import ParquetSource
+from stockagent.data.tw_public_incremental import table_content_sha256
+from stockagent.data.working_parquet import MINUTE_TAIL_LAYOUT, path_exists, resolve_working_source, source_is_file, source_stat
 import pyarrow as pa
-import pyarrow.parquet as pq
+from stockagent.data import parquet_io as pq
 
 from common import PersistentProgress, atomic_write_text
 from artifact_io import atomic_write_parquet, sha256_file
 from feature_stage_timing import stage_latency_summary
-from ohlcv_hot_tail import hot_tail_path, logical_mtime_ns, read_logical_parquet
+from ohlcv_hot_tail import CandleBaseProofs, hot_tail_path, logical_mtime_ns, logical_parts, read_logical_parquet
 from download_bybit_funding_history import _historical_instrument_records
 
 
@@ -153,7 +161,8 @@ def _clock_hhmm(execution_minutes_utc: int) -> str:
 
 
 def _sha256(path: Path) -> str:
-    return sha256_file(path)
+    from stockagent.data.partitioned_parquet import resolve_source
+    return sha256_file(resolve_source(path))
 
 
 def _write_parquet_atomic(
@@ -162,13 +171,9 @@ def _write_parquet_atomic(
     *,
     before_replace: Callable[[], None] | None = None,
 ) -> None:
-    atomic_write_parquet(
-        path,
-        frame,
-        compression="snappy",
-        write_statistics=True,
-        before_replace=before_replace,
-    )
+    from stockagent.data.working_parquet import store_table
+    store_table(path, frame, source_identity={'contract':'bybit_daily_materialization_v1'},
+                before_commit=before_replace)
 
 
 def _parse_utc(column: str, schema: pl.Schema) -> pl.Expr:
@@ -187,7 +192,7 @@ def _receipt_utc(value: object) -> datetime:
 
 
 def _standard_instruments(path: Path) -> pl.DataFrame:
-    if not path.is_file():
+    if not source_is_file(path):
         raise FileNotFoundError(
             f"missing current Bybit instrument snapshot: {path}; run funding downloader first"
         )
@@ -222,7 +227,7 @@ def _select_materialize_instruments(
 ) -> pl.DataFrame:
     if historical_path is not None and not requested:
         raise ValueError("historical instruments require explicit nonempty symbols")
-    if historical_path is not None and not historical_path.is_file():
+    if historical_path is not None and not source_is_file(historical_path):
         raise FileNotFoundError(f"missing historical instrument CSV: {historical_path}")
     instruments = _standard_instruments(current_path)
     if not requested:
@@ -248,43 +253,62 @@ def _select_materialize_instruments(
     return instruments
 
 
+def _read_daily_source(
+    source_path: Path,
+    *,
+    read_from_utc: datetime | None,
+    base_proofs: CandleBaseProofs | None,
+) -> pl.DataFrame:
+    with ExitStack() as stack:
+        snapshots = None
+        if base_proofs is not None:
+            generation = resolve_working_source(source_path)
+            if generation != source_path:
+                parts = logical_parts(source_path)
+                if not parts or parts[0] != generation:
+                    raise ValueError("Bybit candle base changed during source selection")
+                base_proofs.pin_reference(source_path, generation)
+                snapshots = tuple(stack.enter_context(ParquetSource(part, _member_witness=
+                                  base_proofs if index == 0 else None)) for index, part in enumerate(parts))
+        schema = snapshots[0].schema if snapshots else pq.read_schema(source_path)
+        columns = ["date", "open", "max", "min", "close", "Trading_Volume"]
+        missing = set(columns) - set(schema.names)
+        if missing:
+            raise ValueError(f"one-minute source missing columns: {sorted(missing)}")
+        if "bybit_turnover" in schema.names:
+            columns.append("bybit_turnover")
+        filters = None
+        if read_from_utc is not None:
+            if read_from_utc.tzinfo is None or read_from_utc.utcoffset() != timedelta(0):
+                raise ValueError("read_from_utc must be timezone-aware UTC")
+            date_type = schema.field("date").type
+            if not (pa.types.is_string(date_type) or pa.types.is_large_string(date_type)):
+                raise ValueError("bounded Bybit read requires canonical string timestamps")
+            filters = [("date", ">=", read_from_utc.strftime("%Y-%m-%d %H:%M:%S"))]
+        return read_logical_parquet(source_path, columns=columns, filters=filters, pinned_parts=snapshots)
+
+
+def _policy_tradable() -> pl.Expr:
+    return (
+        (pl.col("minute_grid_complete").cast(pl.Int16).rolling_sum(
+            window_size=MODEL_RAW_SESSION_WINDOW_DAYS,
+            min_samples=MODEL_RAW_SESSION_WINDOW_DAYS,
+        ) == MODEL_RAW_SESSION_WINDOW_DAYS)
+        & (pl.col("__decision_cutoff_utc") - pl.col("__decision_cutoff_utc").shift(MODEL_LOOKBACK_DAYS)
+           == pl.duration(days=MODEL_LOOKBACK_DAYS))
+    ).fill_null(False)
+
+
 def _daily_bars(
     source_path: Path,
     *,
     execution_minutes_utc: int = DEFAULT_EXECUTION_MINUTES_UTC,
     read_from_utc: datetime | None = None,
     audit: dict[str, object] | None = None,
+    base_proofs: CandleBaseProofs | None = None,
 ) -> tuple[pl.DataFrame, int, int]:
     _contract_version(execution_minutes_utc)
-    schema = pq.read_schema(source_path)
-    required = {"date", "open", "max", "min", "close", "Trading_Volume"}
-    missing = required - set(schema.names)
-    if missing:
-        raise ValueError(f"one-minute source missing columns: {sorted(missing)}")
-    columns = [
-        name
-        for name in (
-            "date",
-            "open",
-            "max",
-            "min",
-            "close",
-            "Trading_Volume",
-            "bybit_turnover",
-        )
-        if name in schema.names
-    ]
-    filters = None
-    if read_from_utc is not None:
-        if read_from_utc.tzinfo is None or read_from_utc.utcoffset() != timedelta(0):
-            raise ValueError("read_from_utc must be timezone-aware UTC")
-        date_type = schema.field("date").type
-        if not (pa.types.is_string(date_type) or pa.types.is_large_string(date_type)):
-            raise ValueError("bounded Bybit read requires canonical string timestamps")
-        filters = [
-            ("date", ">=", read_from_utc.strftime("%Y-%m-%d %H:%M:%S"))
-        ]
-    raw = read_logical_parquet(source_path, columns=columns, filters=filters)
+    raw = _read_daily_source(source_path, read_from_utc=read_from_utc, base_proofs=base_proofs)
     if audit is not None:
         audit["canonical_string_dates"] = bool(
             raw.schema.get("date") == pl.String
@@ -387,26 +411,7 @@ def _daily_bars(
             .fill_null(False)
             .alias("execution_available")
         )
-        .with_columns(
-            (
-                (
-                    pl.col("minute_grid_complete")
-                    .cast(pl.Int16)
-                    .rolling_sum(
-                        window_size=MODEL_RAW_SESSION_WINDOW_DAYS,
-                        min_samples=MODEL_RAW_SESSION_WINDOW_DAYS,
-                    )
-                    == MODEL_RAW_SESSION_WINDOW_DAYS
-                )
-                & (
-                    pl.col("__decision_cutoff_utc")
-                    - pl.col("__decision_cutoff_utc").shift(MODEL_LOOKBACK_DAYS)
-                    == pl.duration(days=MODEL_LOOKBACK_DAYS)
-                )
-            )
-            .fill_null(False)
-            .alias("policy_tradable")
-        )
+        .with_columns(_policy_tradable().alias("policy_tradable"))
     )
     incomplete_retained = int(
         grouped.select(
@@ -434,21 +439,24 @@ def _daily_bars(
 
 
 def _file_identity(path: Path) -> dict[str, int] | None:
-    if not path.exists():
+    if not path_exists(path):
         return None
-    if path.is_symlink() or not path.is_file():
+    if path.is_symlink() or not source_is_file(path):
         raise ValueError(f"materialization source is not a regular file: {path}")
-    info = path.stat(follow_symlinks=False)
+    from stockagent.data.partitioned_parquet import resolve_source
+    actual = resolve_source(path)
+    info = actual.stat(follow_symlinks=False)
     return {
         "device": info.st_dev,
         "inode": info.st_ino,
         "size": info.st_size,
         "mtime_ns": info.st_mtime_ns,
+        "ctime_ns": info.st_ctime_ns,
     }
 
 
 def _tail_start_date(path: Path) -> str | None:
-    if not path.is_file():
+    if not source_is_file(path):
         return None
     parquet = pq.ParquetFile(path)
     try:
@@ -474,8 +482,42 @@ def _tail_start_date(path: Path) -> str | None:
     return min(starts).isoformat()
 
 
+def _closed_tail_digest(path: Path, boundary: datetime) -> str | None:
+    """Prove the already executable portion of the ordinary minute hot tail."""
+    if not source_is_file(path):
+        return None
+    with ParquetSource(path) as source:
+        # Other physical layouts still use the full, source-bound build.
+        layout = (source.manifest or {}).get("source_identity", {}).get("working_layout")
+        if layout not in ("minute_hot_tail_v1", MINUTE_TAIL_LAYOUT) or source.rows > 8192:
+            return None
+        columns = ["date", "open", "max", "min", "close", "Trading_Volume"]
+        if "bybit_turnover" in source.schema.names:
+            columns.append("bybit_turnover")
+        frame = pl.from_arrow(source.read(columns=columns))
+    if frame.schema.get("date") != pl.String or not frame.select(
+        pl.col("date").str.contains(CANONICAL_MINUTE_DATE_PATTERN).fill_null(False).all()
+    ).item():
+        return None
+    timestamps = frame["date"].str.to_datetime(strict=False, time_zone="UTC")
+    if (timestamps.null_count() or timestamps.n_unique() != frame.height
+            or (timestamps.dt.second() != 0).any()
+            or (frame.height and timestamps.max().date() > boundary.date())):
+        return None
+    # The rest of this UTC date can contribute only an excluded session in
+    # this invocation. Retain its presence, including the price-null rule.
+    eligible = frame.filter(timestamps <= boundary).sort("date")
+    late = frame.filter(timestamps > boundary)
+    if late.drop_nulls(["open", "max", "min", "close"]).height != late.height:
+        return None
+    late_session_present = not late.is_empty()
+    digest = hashlib.sha256(bytes.fromhex(table_content_sha256(eligible.to_arrow())))
+    digest.update(bytes([late_session_present]))
+    return digest.hexdigest()
+
+
 def _daily_from_verified_output(path: Path, *, contract_version: int) -> pl.DataFrame:
-    prior = pl.read_parquet(path)
+    prior = read_source_parquet(path)
     required = {
         "date", "execution_price", "source_minute_rows", "unique_minute_rows",
         "minute_grid_complete", "policy_tradable", "execution_available",
@@ -512,8 +554,9 @@ def _incremental_daily_bars(
     sidecar: Path,
     *,
     execution_minutes_utc: int,
+    base_proofs: CandleBaseProofs | None = None,
 ) -> tuple[pl.DataFrame, int, int, list[str]] | None:
-    if not sidecar.is_file() or not target.is_file():
+    if not source_is_file(sidecar) or not source_is_file(target):
         return None
     try:
         proof = json.loads(sidecar.read_text(encoding="utf-8"))
@@ -542,7 +585,7 @@ def _incremental_daily_bars(
             excluded_dates = excluded_before
         else:
             read_from = datetime.combine(
-                earliest - timedelta(days=MODEL_RAW_SESSION_WINDOW_DAYS),
+                earliest - timedelta(days=1),
                 datetime.min.time(),
                 tzinfo=timezone.utc,
             )
@@ -552,6 +595,7 @@ def _incremental_daily_bars(
                 execution_minutes_utc=execution_minutes_utc,
                 read_from_utc=read_from,
                 audit=tail_audit,
+                base_proofs=base_proofs,
             )
             if tail_audit.get("canonical_string_dates") is not True:
                 return None
@@ -562,6 +606,16 @@ def _incremental_daily_bars(
                 ],
                 how="diagonal_relaxed",
             ).sort("__decision_cutoff_utc")
+            # The verified prefix already carries the historical minute-grid
+            # results. Its omitted execution-less sessions could never make
+            # a window eligible: the exact calendar span exposes every gap.
+            # Recompute the rolling mask across the prefix/suffix boundary.
+            daily = daily.with_columns(
+                pl.when(pl.col("__session_end_date") >= earliest)
+                .then(_policy_tradable())
+                .otherwise(pl.col("policy_tradable"))
+                .alias("policy_tradable")
+            )
             excluded_dates = [value for value in excluded_before if value < earliest.isoformat()]
             excluded_dates.extend(
                 value
@@ -605,7 +659,7 @@ def _attach_funding_total_return(
         raise ValueError("funding coverage is not head-complete")
     # Bounded repair callers may merge verified old events and an official
     # API tail in memory, without duplicating a complete funding source file.
-    funding = funding_path if isinstance(funding_path, pl.DataFrame) else pl.read_parquet(funding_path)
+    funding = funding_path if isinstance(funding_path, pl.DataFrame) else read_source_parquet(funding_path)
     required = {
         "funding_time_utc",
         "funding_rate",
@@ -816,8 +870,8 @@ def _attach_funding_total_return(
 
 def main() -> None:
     args = parse_args()
-    from stockagent.data_sync.bybit_workspace_guard import writer_guard
-    with writer_guard(args.input_dir, args.funding_dir, args.output_dir):
+    from stockagent.data_sync.bybit_workspace_guard import writer_guard,dataset_writer_guard
+    with dataset_writer_guard(args.output_dir),writer_guard(args.input_dir,args.funding_dir):
         _run_with_workspace_guard(args)
 
 
@@ -846,7 +900,7 @@ def _run_with_workspace_guard(args) -> None:
     )
     if args.limit is not None:
         instruments = instruments.head(max(0, int(args.limit)))
-    if not coverage_path.is_file():
+    if not source_is_file(coverage_path):
         raise FileNotFoundError(f"missing funding coverage receipt: {coverage_path}")
     coverage = {
         str(row["symbol"]): row
@@ -857,6 +911,8 @@ def _run_with_workspace_guard(args) -> None:
     ):
         raise RuntimeError("Bybit funding receipt changed while loading symbol coverage")
     records = instruments.to_dicts()
+    base_proofs = CandleBaseProofs(input_dir) if not args.refresh else None
+    execution_boundary_today = started.replace(hour=0, minute=execution_minutes_utc, second=0, microsecond=0)
     progress = PersistentProgress(
         output_dir / "progress.json",
         label=f"Bybit 永續日頻 00:00 決策 / {execution_clock} 執行",
@@ -872,58 +928,97 @@ def _run_with_workspace_guard(args) -> None:
         funding_path = funding_dir / f"{symbol}_funding.parquet"
         target = output_dir / f"{symbol}_features.parquet"
         sidecar = output_dir / f"{symbol}_features.materialize.json"
-        if not source.is_file():
+        if not source_is_file(source):
             raise FileNotFoundError(f"missing one-minute source: {source}")
-        if not funding_path.is_file() or symbol not in coverage:
+        if not source_is_file(funding_path) or symbol not in coverage:
             raise FileNotFoundError(
                 f"missing complete funding source/receipt for {symbol}"
             )
-        if (
-            not args.refresh
-            and target.is_file()
-            and target.stat().st_mtime_ns
-            >= max(logical_mtime_ns(source), funding_path.stat().st_mtime_ns)
-            and "bybit_perpetual_contract_version" in pq.read_schema(target).names
-            and "execution_volume_equivalent" in pq.read_schema(target).names
-            and int(
-                pl.read_parquet(target, columns=["bybit_perpetual_contract_version"])[
-                    "bybit_perpetual_contract_version"
-                ].max()
-            )
-            == contract_version
+        tail = hot_tail_path(source)
+        source_identity = (
+            _file_identity(source), _file_identity(tail), _file_identity(funding_path),
+            _file_identity(instruments_path), _file_identity(coverage_path),
+        )
+        if source_identity[-2:] != receipt_identity_before:
+            raise RuntimeError("Bybit source changed during daily materialization")
+
+        def assert_sources_unchanged() -> None:
+            if source_identity != (
+                _file_identity(source), _file_identity(tail), _file_identity(funding_path),
+                _file_identity(instruments_path), _file_identity(coverage_path),
+            ):
+                raise RuntimeError("Bybit source changed during daily materialization")
+
+        closed_inputs = None
+        retained_output_sha256 = None
+        has_closed_proof = False
+        prior_proof = {}
+        if not args.refresh:
+            try:
+                prior_record = json.loads(sidecar.read_bytes()) if source_is_file(sidecar) else {}
+                prior_proof = prior_record if isinstance(prior_record, dict) else {}
+                has_closed_proof = isinstance(prior_proof.get("closed_inputs"), dict)
+                digest = _closed_tail_digest(tail, execution_boundary_today)
+                if digest is not None:
+                    closed_inputs = {
+                        "boundary_utc": execution_boundary_today.isoformat(), "tail_sha256": digest,
+                        "base_identity": source_identity[0], "funding_identity": source_identity[2],
+                        "funding_coverage": {key: str(coverage[symbol][key]) for key in (
+                            "head_complete", "coverage_start_utc", "coverage_end_utc",
+                        )},
+                    }
+                    if (source_is_file(target) and prior_proof.get("schema_version") == 1
+                            and prior_proof.get("canonical_string_dates") is True
+                            and prior_proof.get("closed_inputs") == closed_inputs
+                            and prior_proof.get("execution_contract_version") == contract_version
+                            and prior_proof.get("last_output_date", "9999") <= started.date().isoformat()):
+                        output_sha = _sha256(target)
+                        if prior_proof.get("output_sha256") == output_sha:
+                            retained_output_sha256 = output_sha
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, pl.exceptions.PolarsError):
+                closed_inputs = None
+        candidate = None
+        if not args.refresh and source_is_file(target) and (
+            retained_output_sha256 is not None or (not has_closed_proof and source_stat(target).st_mtime_ns
+            >= max(logical_mtime_ns(source), source_stat(funding_path).st_mtime_ns))
         ):
-            frame = pl.read_parquet(target)
-            target_sha256 = _sha256(target)
+            candidate = read_source_parquet(target)
+        if candidate is not None and {"bybit_perpetual_contract_version", "execution_volume_equivalent"} <= set(candidate.columns):
+            versions = candidate["bybit_perpetual_contract_version"]
+            if versions.null_count() or versions.min() != contract_version or versions.max() != contract_version:
+                candidate = None
+        else:
+            candidate = None
+        if candidate is not None:
+            frame = candidate
+            target_sha256 = retained_output_sha256 or _sha256(target)
+            assert_sources_unchanged()
             elapsed = round(time.perf_counter() - work_started, 6)
+            build_mode = "reused_closed_input" if retained_output_sha256 is not None else "skipped_up_to_date"
+            excluded = prior_proof.get("execution_excluded_dates")
             return MaterializeResult(
                 symbol,
                 "skipped_up_to_date",
                 frame.height,
                 int((~frame["return_quarantined"]).sum()),
-                0,
-                0,
+                int((~frame["minute_grid_complete"] & frame["execution_available"]).sum()),
+                len(excluded) if prior_proof.get("output_sha256") == target_sha256 and isinstance(excluded, list) else 0,
                 int(frame["funding_event_count_to_next"].sum()),
                 str(target),
                 target_sha256,
-                build_mode="skipped_up_to_date",
+                build_mode=build_mode,
                 stage_elapsed_seconds_json=json.dumps(
                     {"up_to_date_proof": elapsed, "total": elapsed},
                     sort_keys=True,
                 ),
             )
-        source_identity = (
-            _file_identity(source),
-            _file_identity(hot_tail_path(source)),
-            _file_identity(funding_path),
-            _file_identity(instruments_path),
-            _file_identity(coverage_path),
-        )
         incremental = (
             _incremental_daily_bars(
                 source,
                 target,
                 sidecar,
                 execution_minutes_utc=execution_minutes_utc,
+                base_proofs=base_proofs,
             )
             if not args.refresh
             else None
@@ -934,6 +1029,7 @@ def _run_with_workspace_guard(args) -> None:
                 source,
                 execution_minutes_utc=execution_minutes_utc,
                 audit=daily_audit,
+                base_proofs=base_proofs,
             )
             excluded_dates = daily_audit["execution_excluded_dates"]
             canonical_string_dates = daily_audit["canonical_string_dates"]
@@ -950,21 +1046,11 @@ def _run_with_workspace_guard(args) -> None:
             execution_minutes_utc=execution_minutes_utc,
         )
         funding_done = time.perf_counter()
-        def assert_sources_unchanged() -> None:
-            if source_identity != (
-                _file_identity(source),
-                _file_identity(hot_tail_path(source)),
-                _file_identity(funding_path),
-                _file_identity(instruments_path),
-                _file_identity(coverage_path),
-            ):
-                raise RuntimeError("Bybit source changed during daily materialization")
-
         _write_parquet_atomic(output, target, before_replace=assert_sources_unchanged)
         output_sha256 = _sha256(target)
         assert_sources_unchanged()
         try:
-            tail_start_date = _tail_start_date(hot_tail_path(source))
+            tail_start_date = _tail_start_date(tail)
         except ValueError:
             # A source without row-group statistics still has a valid full
             # materialization, but cannot certify a bounded future rebuild.
@@ -984,6 +1070,8 @@ def _run_with_workspace_guard(args) -> None:
                         "tail_start_date": tail_start_date,
                         "execution_excluded_dates": excluded_dates,
                         "output_sha256": output_sha256,
+                        "closed_inputs": closed_inputs,
+                        "last_output_date": output["date"].max(),
                     },
                     ensure_ascii=False,
                     sort_keys=True,
@@ -1049,9 +1137,11 @@ def _run_with_workspace_guard(args) -> None:
         "failed_symbols": len(failed),
         "build_mode_counts": {
             mode: sum(item.build_mode == mode for item in ordered)
-            for mode in ("full", "incremental", "skipped_up_to_date", "unknown")
+            for mode in ("full", "incremental", "skipped_up_to_date", "reused_closed_input", "unknown")
         },
         "stage_latency": stage_latency_summary(ordered),
+        "source_base_proof_hits": base_proofs.hits if base_proofs else 0,
+        "source_base_proof_misses": base_proofs.misses if base_proofs else 0,
         "rows": sum(item.rows for item in ordered),
         "executable_return_rows": sum(item.executable_return_rows for item in ordered),
         "incomplete_feature_sessions_retained": sum(
