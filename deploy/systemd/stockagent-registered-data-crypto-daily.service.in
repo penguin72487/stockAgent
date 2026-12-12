@@ -11,6 +11,9 @@ Group=@SERVICE_GROUP@
 WorkingDirectory=@REPO_ROOT@
 Environment="HOME=@SERVICE_HOME@"
 Environment="PYTHONUNBUFFERED=1"
+# Wait in the collector's kernel queue across a long incremental minute pass.
+# Leaving after six minutes loses our place and retries the other venues too.
+Environment="CRYPTO_DAILY_LOCK_WAIT_SECONDS=1800"
 ExecCondition=/usr/bin/bash "@REPO_ROOT@/scripts/run_outside_tw_opening_resource_window.sh"
 ExecStart=/usr/bin/bash "@REPO_ROOT@/scripts/run_registered_data_refresh.sh" crypto-daily
 # Exit 75 covers a temporary storage admission or source-lock wait.
@@ -19,4 +22,6 @@ RestartSec=2min
 Nice=10
 CPUWeight=20
 IOWeight=20
-TimeoutStartSec=8min
+# The output and input locks have independent deadlines. Leave time to
+# project the sealed UTC day even if both locks have to be acquired in turn.
+TimeoutStartSec=90min

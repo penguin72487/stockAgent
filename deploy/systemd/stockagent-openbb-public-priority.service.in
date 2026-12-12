@@ -19,4 +19,6 @@ CPUWeight=10
 IOWeight=10
 MemoryHigh=768M
 MemoryMax=1536M
-TimeoutStartSec=10min
+# The enrolled 20 GiB catalog can take longer than ten minutes while cold
+# publication is reading the same volume. Retain a bounded hourly turn.
+TimeoutStartSec=30min

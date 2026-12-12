@@ -1,6 +1,6 @@
 [Unit]
 Description=Observe FinMind account quota once per minute
-Wants=network-online.target
+Wants=network-online.target stockagent-finmind-local-eta.service
 After=network-online.target
 
 [Service]
@@ -9,7 +9,7 @@ User=@SERVICE_USER@
 Group=@SERVICE_GROUP@
 WorkingDirectory=@REPO_ROOT@
 Environment="HOME=@SERVICE_HOME@"
-ExecStart=/usr/bin/bash -lc 'source "@REPO_ROOT@/scripts/runtime_env.sh" && run_fintech_python -m scripts.snapshot_finmind_quota'
+ExecStart=/usr/bin/bash -lc 'source "@REPO_ROOT@/scripts/runtime_env.sh" && run_fintech_python -m scripts.snapshot_finmind_quota --quota-only'
 TimeoutStartSec=55s
 Nice=10
 CPUWeight=20

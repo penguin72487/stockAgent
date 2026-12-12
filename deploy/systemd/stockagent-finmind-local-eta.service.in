@@ -1,0 +1,16 @@
+[Unit]
+Description=Estimate FinMind workload from local receipts on the quota timer
+# A slow scan can span several quota ticks. One unit coalesces those requests.
+After=stockagent-finmind-quota-snapshot.service
+
+[Service]
+Type=oneshot
+User=@SERVICE_USER@
+Group=@SERVICE_GROUP@
+WorkingDirectory=@REPO_ROOT@
+Environment="HOME=@SERVICE_HOME@"
+ExecStart=/usr/bin/bash -lc 'source "@REPO_ROOT@/scripts/runtime_env.sh" && run_fintech_python -m scripts.snapshot_finmind_quota --eta-if-due'
+TimeoutStartSec=4min
+Nice=10
+CPUWeight=20
+IOWeight=20
